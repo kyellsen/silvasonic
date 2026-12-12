@@ -23,6 +23,7 @@ import argparse
 import base64
 import contextlib
 import dataclasses
+import datetime as dt
 import grp
 import hashlib
 import hmac
@@ -31,12 +32,16 @@ import json
 import os
 import pwd
 import re
+import secrets
 import shutil
 import stat
 import subprocess
 import sys
 import time
 import traceback
+import urllib.error
+import urllib.parse
+import urllib.request
 import zipfile
 from pathlib import Path
 from typing import Any, NoReturn
@@ -1331,10 +1336,1352 @@ def cmd_check(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     return EXIT_OK, payload
 
 
+_POLL_INTERVAL_S = 0.1
+_API_HEALTH_URL_ENV = "SILVASONIC_MIGRATE_API_HEALTH_URL"
+_NETWORK_HELPER_MIGRATING_REL = "var/lib/.silvasonic-network-helper.migrating"
+
+_SQLITE_SNAPSHOT_HELPER = """
+import contextlib, json, os, sqlite3, stat, sys, urllib.parse
+
+def _sync(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+def _main():
+    req = json.loads(sys.stdin.read())
+    db_path = req["db_path"]
+    snap_path = req["snapshot_path"]
+    st = os.lstat(db_path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise RuntimeError(f"database path is not a regular file: {db_path}")
+    wal_path = db_path + "-wal"
+    has_nonempty_wal = False
+    try:
+        wst = os.lstat(wal_path)
+        has_nonempty_wal = stat.S_ISREG(wst.st_mode) and wst.st_size > 0
+    except OSError:
+        has_nonempty_wal = False
+    query = "mode=ro" if has_nonempty_wal else "mode=ro&immutable=1"
+    uri = "file:" + urllib.parse.quote(db_path, safe="/") + "?" + query
+    partial = snap_path + ".partial"
+    with contextlib.suppress(OSError):
+        os.unlink(partial)
+    try:
+        conn = sqlite3.connect(uri, uri=True, isolation_level=None, timeout=30.0)
+        try:
+            conn.execute("VACUUM INTO ?", (partial,))
+        finally:
+            conn.close()
+        _sync(partial)
+        os.replace(partial, snap_path)
+        _sync(os.path.dirname(snap_path) or ".")
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(partial)
+        raise
+    print(json.dumps({"snapshot_path": snap_path, "size_bytes": os.stat(snap_path).st_size}))
+
+try:
+    _main()
+except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
+    sys.stderr.write(f"{exc}\\n")
+    sys.exit(1)
+"""
+
+
+def _utc_stamp() -> str:
+    return dt.datetime.now(dt.UTC).strftime("%Y%m%dT%H%M%SZ")
+
+
+def _utc_iso() -> str:
+    return dt.datetime.now(dt.UTC).isoformat().replace("+00:00", "Z")
+
+
+def _ensure_state_dir(root: Path) -> Path:
+    """Create or tighten ``<root>/etc/silvasonic/stage2-migration`` (0700 root:root)."""
+    state_dir = root / STATE_DIR_REL
+    _install._ensure_dir_mode(state_dir.parent, mode=0o755, root=root)
+    try:
+        st: os.stat_result | None = os.lstat(state_dir)
+    except FileNotFoundError:
+        st = None
+    if st is not None:
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise MigrateError(EXIT_ERROR, f"refusing non-directory state dir: {state_dir}")
+    else:
+        os.mkdir(state_dir, 0o700)
+    os.chmod(state_dir, 0o700)
+    if os.geteuid() == 0:
+        os.chown(state_dir, 0, 0)
+    return state_dir
+
+
+def _atomic_write_strict(
+    dest: Path,
+    content: bytes,
+    *,
+    mode: int,
+    uid: int,
+    gid: int,
+    root: Path | None = None,
+) -> None:
+    """Atomically write ``content`` to ``dest`` with exact permissions and ownership."""
+    if dest.is_symlink():
+        raise MigrateError(EXIT_ERROR, f"refusing symlink target: {dest}")
+    _install._ensure_dir_mode(dest.parent, mode=0o755, root=root)
+    clean_mode = mode & 0o777
+    initial_mode = clean_mode & 0o600
+    tmp = dest.parent / f".{dest.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}"
+    fd = os.open(
+        tmp,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+        initial_mode,
+    )
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+            if os.geteuid() == 0:
+                os.fchown(fh.fileno(), uid, gid)
+            os.fchmod(fh.fileno(), clean_mode)
+        os.replace(tmp, dest)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
+
+
+def _save_state(root: Path, state: dict[str, Any]) -> Path:
+    """Persist ``state.json`` atomically (0600 root:root) with zero secrets."""
+    state_dir = _ensure_state_dir(root)
+    state_path = state_dir / "state.json"
+    safe_state = _redact_json(state, root=root)
+    payload = (json.dumps(safe_state, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    _atomic_write_strict(state_path, payload, mode=0o600, uid=0, gid=0, root=root)
+    return state_path
+
+
+def _resolve_api_health_url() -> str:
+    raw = os.environ.get(_API_HEALTH_URL_ENV, "").strip()
+    if not raw:
+        return DEFAULT_API_HEALTH_URL
+    parsed = urllib.parse.urlsplit(raw)
+    if parsed.scheme != "http" or parsed.hostname not in ("127.0.0.1", "::1", "localhost"):
+        raise MigrateError(
+            EXIT_USAGE,
+            f"{_API_HEALTH_URL_ENV} must target loopback http://127.0.0.1, got {raw!r}",
+        )
+    return raw
+
+
+def _run_installer(
+    root: Path,
+    sub_argv: list[str],
+    *,
+    timeout: float = 900.0,
+) -> tuple[int, dict[str, Any] | None, str]:
+    """Run ``deploy/native/install.py`` as a child process and return redacted outcome."""
+    argv = [sys.executable, "-I", str(_INSTALL_SCRIPT), "--root", str(root), *sub_argv]
+    proc = _run_cmd(argv, timeout=timeout, env_extra={"PYTHONDONTWRITEBYTECODE": "1"})
+    safe_stdout = _redact_text(proc.stdout.strip(), root=root)
+    safe_stderr = _redact_text(proc.stderr.strip(), root=root)
+    parsed: dict[str, Any] | None = None
+    if safe_stdout:
+        with contextlib.suppress(json.JSONDecodeError):
+            doc = json.loads(safe_stdout)
+            if isinstance(doc, dict):
+                parsed = _redact_json(doc, root=root)
+    detail = ""
+    if parsed is not None and isinstance(parsed.get("error"), str):
+        detail = parsed["error"]
+    elif safe_stderr:
+        detail = safe_stderr
+    elif safe_stdout:
+        detail = safe_stdout[:400]
+    else:
+        detail = f"exit code {proc.returncode}"
+    return proc.returncode, parsed, detail
+
+
+def _is_allowlisted_station_env_key(key: str) -> bool:
+    if key not in STATION_ENV_ALLOWLIST:
+        return False
+    if key in _EXCLUDED_ENV_EXACT:
+        return False
+    if any(key.startswith(prefix) for prefix in _EXCLUDED_ENV_PREFIXES):
+        return False
+    return not _is_secret_env_key(key)
+
+
+def _ensure_credentials_dir(root: Path) -> Path:
+    cred_dir = root / _install._CREDENTIALS_DIR_REL
+    _install._ensure_dir_mode(cred_dir.parent, mode=0o755, root=root)
+    if cred_dir.is_symlink():
+        raise MigrateError(EXIT_ERROR, f"refusing symlink credentials dir: {cred_dir}")
+    if not cred_dir.exists():
+        os.mkdir(cred_dir, 0o700)
+    elif not cred_dir.is_dir():
+        raise MigrateError(EXIT_ERROR, f"credentials path is not a directory: {cred_dir}")
+    os.chmod(cred_dir, 0o700)
+    if os.geteuid() == 0:
+        os.chown(cred_dir, 0, 0)
+    return cred_dir
+
+
+def _chown_tree_nofollow(
+    tree_root: Path,
+    uid: int,
+    gid: int,
+    *,
+    skip_top_dirs: frozenset[str] = frozenset(),
+) -> None:
+    """Recursively ``lchown`` ``tree_root`` without following symlinks (root only)."""
+    if os.geteuid() != 0:
+        return
+    os.lchown(tree_root, uid, gid)
+    for dirpath, dirnames, filenames in os.walk(tree_root, followlinks=False):
+        current = Path(dirpath)
+        if current == tree_root and skip_top_dirs:
+            dirnames[:] = [d for d in dirnames if d not in skip_top_dirs]
+        for name in dirnames:
+            os.lchown(current / name, uid, gid)
+        for name in filenames:
+            os.lchown(current / name, uid, gid)
+
+
+def _tighten_network_helper_dir(nh_dir: Path) -> None:
+    """Keep ``network-helper/`` at ``0700 root:root`` without following symlinks."""
+    if not nh_dir.exists() or nh_dir.is_symlink() or not nh_dir.is_dir():
+        return
+    os.chmod(nh_dir, 0o700)
+    if os.geteuid() == 0:
+        os.lchown(nh_dir, 0, 0)
+        for dirpath, dirnames, filenames in os.walk(nh_dir, followlinks=False):
+            current = Path(dirpath)
+            for name in dirnames:
+                os.lchown(current / name, 0, 0)
+            for name in filenames:
+                os.lchown(current / name, 0, 0)
+
+
+def _backup_recorder_dropins(root: Path, state: dict[str, Any]) -> None:
+    """Copy every file in ``silvasonic-recorder@.service.d/`` before Step 10."""
+    if "recorder_dropins_backup" in state:
+        return
+    state_dir = _ensure_state_dir(root)
+    backup_dir = state_dir / "recorder-dropins-backup"
+    if not backup_dir.exists():
+        os.mkdir(backup_dir, 0o700)
+    os.chmod(backup_dir, 0o700)
+    if os.geteuid() == 0:
+        os.chown(backup_dir, 0, 0)
+
+    dropin_dir = root / _install._DROPIN_DIR_REL
+    entries: list[dict[str, Any]] = []
+    existed = dropin_dir.is_dir() and not dropin_dir.is_symlink()
+    if existed:
+        for src in sorted(dropin_dir.iterdir()):
+            st = os.lstat(src)
+            if stat.S_ISLNK(st.st_mode):
+                entries.append(
+                    {
+                        "name": src.name,
+                        "is_symlink": True,
+                        "link_target": os.readlink(src),
+                        "mode": st.st_mode & 0o777,
+                        "uid": st.st_uid,
+                        "gid": st.st_gid,
+                    }
+                )
+            elif stat.S_ISREG(st.st_mode):
+                raw = src.read_bytes()
+                dst = backup_dir / src.name
+                _atomic_write_strict(
+                    dst,
+                    raw,
+                    mode=st.st_mode & 0o777,
+                    uid=0,
+                    gid=0,
+                    root=root,
+                )
+                entries.append(
+                    {
+                        "name": src.name,
+                        "backup": src.name,
+                        "is_symlink": False,
+                        "mode": st.st_mode & 0o777,
+                        "uid": st.st_uid,
+                        "gid": st.st_gid,
+                    }
+                )
+    state["recorder_dropins_dir_existed"] = existed
+    state["recorder_dropins_backup"] = entries
+    _save_state(root, state)
+
+
+def _verify_recorder_recording(
+    root: Path,
+    runtime_path: str,
+    unit: str,
+    expected_release: str,
+    *,
+    before_mtime_ns: int,
+    started_wall_s: float,
+    timeout_s: float,
+) -> tuple[bool, str]:
+    """Wait until ``unit`` is active on ``expected_release`` and reporting ``recording``."""
+    instance_id = _install._instance_from_unit(unit)
+    status_path = _install.under_root(root, runtime_path) / instance_id / "status.json"
+    deadline = time.monotonic() + timeout_s
+    last_reason = "status_not_updated"
+
+    while True:
+        if not _is_unit_active(unit):
+            last_reason = "unit_not_active"
+        else:
+            pid = _install._unit_main_pid(unit)
+            exe = _install._read_proc_exe(root, pid)
+            if not _install._exe_in_release(root, exe, expected_release):
+                last_reason = f"exe_outside_release (pid={pid}, exe={exe!r})"
+            else:
+                doc, st, err = _install.read_and_validate_status(
+                    status_path, expected_instance_id=instance_id
+                )
+                if doc is None or st is None:
+                    last_reason = err or "status_invalid"
+                else:
+                    ts_val = float(doc["timestamp"])
+                    written_after = (
+                        st.st_mtime_ns > before_mtime_ns
+                        if before_mtime_ns > 0
+                        else ts_val >= started_wall_s - 2.0 or st.st_mtime >= started_wall_s - 2.0
+                    )
+                    if not written_after:
+                        last_reason = "status_not_updated_after_start"
+                    elif doc.get("version") != expected_release:
+                        last_reason = (
+                            f"version_mismatch (got={doc.get('version')!r}, "
+                            f"expected={expected_release!r})"
+                        )
+                    else:
+                        rec = doc.get("recorder")
+                        rec_state = rec.get("state") if isinstance(rec, dict) else None
+                        if rec_state != "recording":
+                            last_reason = f"recorder_state={rec_state!r} (expected 'recording')"
+                        else:
+                            return True, "ok"
+
+        if time.monotonic() >= deadline:
+            return False, last_reason
+        time.sleep(_POLL_INTERVAL_S)
+
+
+def _check_recorder_still_recording(
+    root: Path, runtime_path: str, unit: str, expected_release: str
+) -> tuple[bool, str]:
+    """Single-shot check that ``unit`` is still active and reporting ``recording``."""
+    if not _is_unit_active(unit):
+        return False, "unit_not_active"
+    pid = _install._unit_main_pid(unit)
+    exe = _install._read_proc_exe(root, pid)
+    if not _install._exe_in_release(root, exe, expected_release):
+        return False, f"exe_outside_release (pid={pid}, exe={exe!r})"
+    instance_id = _install._instance_from_unit(unit)
+    status_path = _install.under_root(root, runtime_path) / instance_id / "status.json"
+    doc, _st, err = _install.read_and_validate_status(status_path, expected_instance_id=instance_id)
+    if doc is None:
+        return False, err or "status_invalid"
+    if doc.get("version") != expected_release:
+        return False, f"version_mismatch (got={doc.get('version')!r})"
+    rec = doc.get("recorder")
+    rec_state = rec.get("state") if isinstance(rec, dict) else None
+    if rec_state != "recording":
+        return False, f"recorder_state={rec_state!r}"
+    return True, "ok"
+
+
+def _poll_api_health(url: str, *, timeout_s: float) -> tuple[bool, str]:
+    """Poll ``GET <url>`` with proxies disabled until HTTP 200 or timeout."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    deadline = time.monotonic() + timeout_s
+    last_err = "no response"
+    while True:
+        try:
+            with opener.open(url, timeout=min(5.0, max(0.5, deadline - time.monotonic()))) as resp:
+                if resp.status == 200:
+                    return True, "ok"
+                last_err = f"HTTP {resp.status}"
+        except urllib.error.HTTPError as exc:
+            last_err = f"HTTP {exc.code}"
+        except (urllib.error.URLError, OSError, TimeoutError) as exc:
+            last_err = str(exc)
+        if time.monotonic() >= deadline:
+            return False, last_err
+        time.sleep(_POLL_INTERVAL_S)
+
+
+def _poll_controller_first_reconcile(
+    root: Path,
+    runtime_path: str,
+    target_release: str,
+    *,
+    before_mtime_ns: int,
+    started_wall_s: float,
+    timeout_s: float,
+) -> tuple[bool, str]:
+    """Wait for native Controller's first full ``_reconcile_once()`` cycle.
+
+    In ``services/controller/src/silvasonic/controller/native_service.py``,
+    ``_setup()`` writes an initial ``controller/status.json`` before the loop
+    starts where ``health.components.worker_markers.details`` and
+    ``status_files.details`` are the placeholder ``"ok"``
+    (``native_reconciler.py:849-850``).  Every completed ``_reconcile_once()``
+    overwrites ``worker_markers`` to ``"enabled: ..."`` / ``"no workers
+    enabled"`` and ``status_files`` to ``"<N> fresh"`` / ``"no status files"``
+    (never ``"ok"``), and ``_record_loop_progress()`` writes the updated
+    ``controller/status.json``.
+    """
+    status_path = _install.under_root(root, runtime_path) / "controller" / "status.json"
+    deadline = time.monotonic() + timeout_s
+    last_reason = "controller_status_missing"
+    while True:
+        if not _is_unit_active("silvasonic-controller.service"):
+            last_reason = "silvasonic-controller.service not active"
+        else:
+            doc, st, err = _install.read_and_validate_status(
+                status_path, expected_instance_id="controller"
+            )
+            if doc is None or st is None:
+                last_reason = err or "controller status invalid"
+            else:
+                ts_val = float(doc["timestamp"])
+                fresh = (
+                    st.st_mtime_ns > before_mtime_ns
+                    if before_mtime_ns > 0
+                    else ts_val >= started_wall_s - 2.0 or st.st_mtime >= started_wall_s - 2.0
+                )
+                health = doc.get("health")
+                comps = health.get("components") if isinstance(health, dict) else None
+                if not fresh:
+                    last_reason = "controller status not yet updated after Stage 2 start"
+                elif doc.get("version") != target_release:
+                    last_reason = f"controller version {doc.get('version')!r} != {target_release!r}"
+                elif not isinstance(health, dict) or health.get("live") is not True:
+                    last_reason = "controller health.live is not true"
+                elif health.get("status") != "ok":
+                    last_reason = f"controller health.status={health.get('status')!r}"
+                elif not isinstance(comps, dict):
+                    last_reason = "controller health.components missing"
+                else:
+                    rec_comp = comps.get("reconciler")
+                    wm_comp = comps.get("worker_markers")
+                    sf_comp = comps.get("status_files")
+                    rec_ok = isinstance(rec_comp, dict) and rec_comp.get("healthy") is True
+                    wm_details = wm_comp.get("details") if isinstance(wm_comp, dict) else None
+                    sf_details = sf_comp.get("details") if isinstance(sf_comp, dict) else None
+                    wm_reconciled = isinstance(wm_details, str) and wm_details.strip() not in (
+                        "",
+                        "ok",
+                    )
+                    sf_reconciled = isinstance(sf_details, str) and sf_details.strip() not in (
+                        "",
+                        "ok",
+                    )
+                    if not rec_ok:
+                        last_reason = "controller reconciler component not healthy"
+                    elif not (wm_reconciled and sf_reconciled):
+                        last_reason = (
+                            "controller has not yet published a post-reconcile status "
+                            f"(worker_markers={wm_details!r}, status_files={sf_details!r})"
+                        )
+                    else:
+                        return True, "ok"
+        if time.monotonic() >= deadline:
+            return False, last_reason
+        time.sleep(_POLL_INTERVAL_S)
+
+
+def _step_stop_containers(state: dict[str, Any]) -> None:
+    """M5 Step 2: disable/stop user container service and stop silvasonic-* containers."""
+    c_user = str(state["container_user"])
+    c_uid = int(state["container_uid"])
+    dis = _run_user_session(
+        c_user,
+        c_uid,
+        ["systemctl", "--user", "disable", "--now", "silvasonic.service"],
+        timeout=120.0,
+    )
+    if dis.returncode != 0 and (
+        state.get("container_service_enabled_before")
+        or state.get("container_service_active_before")
+    ):
+        detail = dis.stderr.strip() or dis.stdout.strip() or f"exit {dis.returncode}"
+        raise MigrateError(EXIT_ERROR, f"failed to disable/stop user silvasonic.service: {detail}")
+
+    ps1 = _run_user_session(c_user, c_uid, ["podman", "ps", "--format", "{{.Names}}"], timeout=30.0)
+    if ps1.returncode != 0:
+        detail = ps1.stderr.strip() or ps1.stdout.strip() or f"exit {ps1.returncode}"
+        raise MigrateError(EXIT_ERROR, f"podman ps failed as {c_user}: {detail}")
+    running = [
+        line.strip() for line in ps1.stdout.splitlines() if line.strip().startswith("silvasonic-")
+    ]
+    if running:
+        stop_proc = _run_user_session(c_user, c_uid, ["podman", "stop", *running], timeout=120.0)
+        if stop_proc.returncode != 0:
+            detail = (
+                stop_proc.stderr.strip()
+                or stop_proc.stdout.strip()
+                or f"exit {stop_proc.returncode}"
+            )
+            raise MigrateError(EXIT_ERROR, f"podman stop failed: {detail}")
+
+    ps2 = _run_user_session(c_user, c_uid, ["podman", "ps", "--format", "{{.Names}}"], timeout=30.0)
+    if ps2.returncode != 0:
+        detail = ps2.stderr.strip() or ps2.stdout.strip() or f"exit {ps2.returncode}"
+        raise MigrateError(EXIT_ERROR, f"podman verification ps failed as {c_user}: {detail}")
+    still_running = [
+        line.strip() for line in ps2.stdout.splitlines() if line.strip().startswith("silvasonic-")
+    ]
+    if still_running:
+        raise MigrateError(
+            EXIT_ERROR,
+            "silvasonic-* container(s) still running after podman stop: "
+            + ", ".join(still_running),
+        )
+
+
+def _step_snapshot_database(root: Path, state: dict[str, Any]) -> None:
+    """M5 Step 3: VACUUM INTO snapshot as database owner beside (not inside) old data dir."""
+    old_data_dir = _install.under_root(root, state["old_data_host"])
+    db_path = old_data_dir / "database" / "silvasonic.db"
+    fallback_owner = _install.OwnerInfo(
+        uid=int(state["old_data_uid"]),
+        gid=int(state["old_data_gid"]),
+        user=str(state["old_data_user"]),
+        group=str(state["old_data_group"]),
+    )
+    try:
+        db_owner = _install._resolve_db_owner(db_path, fallback_owner)
+    except _install.InstallerError as exc:
+        raise MigrateError(EXIT_ERROR, str(exc)) from exc
+
+    stamp = _utc_stamp()
+    base_name = f"silvasonic-stage1-snapshot-{stamp}.db"
+    snap_path = old_data_dir.parent / base_name
+    counter = 1
+    while snap_path.exists():
+        snap_path = old_data_dir.parent / f"silvasonic-stage1-snapshot-{stamp}-{counter}.db"
+        counter += 1
+
+    payload = json.dumps({"db_path": str(db_path), "snapshot_path": str(snap_path)})
+    proc = _run_cmd(
+        [
+            "runuser",
+            "-u",
+            db_owner.user,
+            "--",
+            sys.executable,
+            "-I",
+            "-B",
+            "-c",
+            _SQLITE_SNAPSHOT_HELPER,
+        ],
+        timeout=600.0,
+        input_text=payload,
+        env_extra={"PYTHONDONTWRITEBYTECODE": "1"},
+    )
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+        raise MigrateError(EXIT_ERROR, f"SQLite VACUUM INTO snapshot failed: {detail}")
+    if not snap_path.is_file() or snap_path.stat().st_size == 0:
+        raise MigrateError(EXIT_ERROR, f"snapshot file missing or empty at {snap_path}")
+    state["snapshot_path"] = str(snap_path)
+    state["snapshot_created_at"] = _utc_iso()
+
+
+def _step_move_leftovers(root: Path, state: dict[str, Any]) -> None:
+    """M5 Step 4: move Stage 1 journald/network-helper leftovers into the state directory."""
+    state_dir = _ensure_state_dir(root)
+    leftovers_dir = state_dir / "leftovers"
+    if not leftovers_dir.exists():
+        os.mkdir(leftovers_dir, 0o700)
+    os.chmod(leftovers_dir, 0o700)
+    if os.geteuid() == 0:
+        os.chown(leftovers_dir, 0, 0)
+
+    moved: list[dict[str, Any]] = list(state.get("moved_leftovers", []))
+    already_rels = {entry["rel"] for entry in moved}
+    for rel in LEFTOVER_RELS:
+        if rel in already_rels:
+            continue
+        src = root / rel
+        if not src.exists() and not src.is_symlink():
+            continue
+        st = os.lstat(src)
+        backup_name = rel.replace("/", "__")
+        dst = leftovers_dir / backup_name
+        is_link = stat.S_ISLNK(st.st_mode)
+        link_target = os.readlink(src) if is_link else None
+        if dst.exists() or dst.is_symlink():
+            dst.unlink()
+        os.replace(src, dst)
+        moved.append(
+            {
+                "rel": rel,
+                "backup": backup_name,
+                "mode": st.st_mode & 0o777,
+                "uid": st.st_uid,
+                "gid": st.st_gid,
+                "is_symlink": is_link,
+                "link_target": link_target,
+            }
+        )
+        parent = src.parent
+        if parent.name.endswith(".d") and parent.is_dir() and not parent.is_symlink():
+            with contextlib.suppress(OSError):
+                if not any(parent.iterdir()):
+                    parent.rmdir()
+    state["moved_leftovers"] = moved
+
+
+def _step_ensure_station_user(root: Path, state: dict[str, Any]) -> None:
+    """M5 Step 5: create system user/group if absent, or keep existing station user."""
+    station_user = str(state["station_user"])
+    existing = _lookup_user(root, station_user)
+    if existing is not None:
+        state["created_station_user"] = False
+        state["created_station_group"] = False
+        state["station_uid"] = existing[0]
+        state["station_gid"] = existing[1]
+        state["station_group"] = existing[2]
+        return
+
+    group_existed = _lookup_group(root, station_user) is not None
+    cmd = [
+        "useradd",
+        "--system",
+        *(["-g", station_user] if group_existed else ["--user-group"]),
+        "--no-create-home",
+        "--home-dir",
+        STAGE2_DATA_ROOT,
+        "--shell",
+        "/usr/sbin/nologin",
+        station_user,
+    ]
+    proc = _run_cmd(cmd, timeout=30.0)
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+        raise MigrateError(EXIT_ERROR, f"useradd failed for {station_user!r}: {detail}")
+
+    created = _lookup_user(root, station_user)
+    if created is None:
+        raise MigrateError(
+            EXIT_ERROR, f"useradd succeeded but user {station_user!r} still cannot be resolved"
+        )
+    state["created_station_user"] = True
+    state["created_station_group"] = not group_existed
+    state["station_uid"] = created[0]
+    state["station_gid"] = created[1]
+    state["station_group"] = created[2]
+
+
+def _step_write_credentials(
+    root: Path,
+    state: dict[str, Any],
+    *,
+    gateway_address_arg: str | None,
+) -> None:
+    """M5 Step 6: write encryption-key, gateway.env, and optional fleet files."""
+    old_repo_dir = Path(state["old_repo_dir"])
+    env_file = old_repo_dir / ".env"
+    if env_file.is_symlink() or not env_file.is_file():
+        raise MigrateError(EXIT_ERROR, f"cannot read Stage 1 .env: {env_file}")
+    parsed = parse_dotenv(env_file.read_text(encoding="utf-8"))
+
+    enc_key = parsed.get("SILVASONIC_ENCRYPTION_KEY", "")
+    gw_hash = parsed.get("SILVASONIC_GATEWAY_PASSWORD_HASH", "")
+    gw_user = parsed.get("SILVASONIC_GATEWAY_USER", "").strip() or DEFAULT_GATEWAY_USER
+    if not _is_valid_encryption_key(enc_key):
+        raise MigrateError(EXIT_ERROR, "SILVASONIC_ENCRYPTION_KEY in .env is invalid")
+    if not gw_hash or "\n" in gw_hash or "\r" in gw_hash:
+        raise MigrateError(EXIT_ERROR, "SILVASONIC_GATEWAY_PASSWORD_HASH in .env is invalid")
+    if "\n" in gw_user or "\r" in gw_user:
+        raise MigrateError(EXIT_ERROR, "SILVASONIC_GATEWAY_USER contains newline")
+
+    written: list[str] = list(state.get("written_credential_files", []))
+
+    def _track(rel: str) -> None:
+        if rel not in written:
+            written.append(rel)
+
+    _ensure_credentials_dir(root)
+    enc_path = root / _install._ENCRYPTION_KEY_REL
+    if enc_path.exists():
+        existing_key = enc_path.read_text(encoding="utf-8").strip()
+        _register_secret(existing_key)
+        if not hmac.compare_digest(existing_key, enc_key):
+            raise MigrateError(
+                EXIT_ERROR,
+                f"existing {enc_path} disagrees with .env SILVASONIC_ENCRYPTION_KEY",
+            )
+    else:
+        _atomic_write_strict(enc_path, enc_key.encode("ascii"), mode=0o600, uid=0, gid=0, root=root)
+        _track(_install._ENCRYPTION_KEY_REL)
+
+    gw_lines = [
+        f"SILVASONIC_GATEWAY_USER={gw_user}",
+        f"SILVASONIC_GATEWAY_PASSWORD_HASH={gw_hash}",
+    ]
+    if gateway_address_arg is not None:
+        _parse_gateway_address(gateway_address_arg)
+        gw_lines.append(f"SILVASONIC_GATEWAY_ADDRESS={gateway_address_arg.strip()}")
+    gw_rel = "etc/silvasonic/gateway.env"
+    _atomic_write_strict(
+        root / gw_rel,
+        ("\n".join(gw_lines) + "\n").encode("utf-8"),
+        mode=0o600,
+        uid=0,
+        gid=0,
+        root=root,
+    )
+    _track(gw_rel)
+
+    fleet_url = parsed.get("SILVASONIC_FLEET_URL", "").strip()
+    fleet_token = parsed.get(FLEET_TOKEN_KEY, "").strip()
+    if fleet_url:
+        if not fleet_token or "\n" in fleet_token or "\r" in fleet_token:
+            raise MigrateError(
+                EXIT_ERROR, "SILVASONIC_FLEET_URL is set without a valid SILVASONIC_FLEET_TOKEN"
+            )
+        fleet_lines: list[str] = []
+        for fkey in FLEET_ENV_NON_SECRET_KEYS:
+            fval = parsed.get(fkey, "").strip()
+            if fval:
+                if "\n" in fval or "\r" in fval:
+                    raise MigrateError(EXIT_ERROR, f"{fkey} contains newline")
+                fleet_lines.append(f"{fkey}={fval}")
+        station_gid = int(state["station_gid"])
+        fleet_env_rel = "etc/silvasonic/fleet.env"
+        _atomic_write_strict(
+            root / fleet_env_rel,
+            ("\n".join(fleet_lines) + "\n").encode("utf-8"),
+            mode=0o640,
+            uid=0,
+            gid=station_gid,
+            root=root,
+        )
+        _track(fleet_env_rel)
+
+        fleet_tok_rel = f"{_install._CREDENTIALS_DIR_REL}/fleet-token"
+        _atomic_write_strict(
+            root / fleet_tok_rel,
+            fleet_token.encode("utf-8"),
+            mode=0o600,
+            uid=0,
+            gid=0,
+            root=root,
+        )
+        _track(fleet_tok_rel)
+
+    state["written_credential_files"] = written
+
+
+def _step_stop_recorders(state: dict[str, Any], *, timeout_s: float) -> None:
+    """M5 Step 7: stop every recorded Recorder instance and wait until inactive."""
+    units: list[str] = list(state.get("active_recorders", []))
+    for unit in units:
+        proc = _run_cmd(["systemctl", "stop", unit], timeout=60.0)
+        if proc.returncode != 0:
+            detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+            raise MigrateError(EXIT_ERROR, f"failed to stop {unit}: {detail}")
+
+    deadline = time.monotonic() + timeout_s
+    for unit in units:
+        while _is_unit_active(unit):
+            if time.monotonic() >= deadline:
+                raise MigrateError(EXIT_ERROR, f"timed out waiting for {unit} to become inactive")
+            time.sleep(_POLL_INTERVAL_S)
+
+    state["recorders_stopped_wall_s"] = time.time()
+    state["recording"] = False
+
+
+def _step_move_data_dir(root: Path, state: dict[str, Any]) -> None:
+    """M5 Step 8: rename old data dir to /var/lib/silvasonic and hand ownership safely."""
+    old_data_dir = _install.under_root(root, state["old_data_host"])
+    target_dir = root / STAGE2_DATA_ROOT.lstrip("/")
+    migrating_nh = root / _NETWORK_HELPER_MIGRATING_REL
+    _install._ensure_dir_mode(target_dir.parent, mode=0o755, root=root)
+
+    had_target_nh = False
+    if target_dir.exists() and not target_dir.is_symlink():
+        nh_src = target_dir / "network-helper"
+        if nh_src.exists() and not nh_src.is_symlink():
+            if migrating_nh.exists():
+                raise MigrateError(
+                    EXIT_ERROR, f"temporary migration path already exists: {migrating_nh}"
+                )
+            os.rename(nh_src, migrating_nh)
+            had_target_nh = True
+
+    os.rename(old_data_dir, target_dir)
+
+    if had_target_nh and migrating_nh.exists():
+        os.rename(migrating_nh, target_dir / "network-helper")
+
+    old_uid = int(state["old_data_uid"])
+    old_gid = int(state["old_data_gid"])
+    station_uid = int(state["station_uid"])
+    station_gid = int(state["station_gid"])
+
+    if (old_uid, old_gid) == (station_uid, station_gid):
+        state["ownership_changed"] = False
+    else:
+        _chown_tree_nofollow(
+            target_dir,
+            station_uid,
+            station_gid,
+            skip_top_dirs=frozenset({"network-helper"}),
+        )
+        state["ownership_changed"] = True
+
+    _tighten_network_helper_dir(target_dir / "network-helper")
+
+
+def _step_write_station_env(root: Path, state: dict[str, Any]) -> None:
+    """M5 Step 9: write Stage 2 station.env via install.py init-env + explicit allowlist."""
+    state_dir = _ensure_state_dir(root)
+    env_path = root / _install._STATION_ENV_REL
+    stage1_backup = state_dir / "stage1-station.env"
+    if env_path.exists() and not env_path.is_symlink():
+        if not stage1_backup.exists():
+            os.replace(env_path, stage1_backup)
+        else:
+            os.replace(env_path, state_dir / "station.env.previous-attempt")
+
+    rc, _parsed, detail = _run_installer(
+        root,
+        [
+            "init-env",
+            "--data-root",
+            STAGE2_DATA_ROOT,
+            "--runtime-path",
+            STAGE2_RUNTIME_PATH,
+        ],
+    )
+    if rc != 0:
+        raise MigrateError(EXIT_ERROR, f"install.py init-env failed (exit {rc}): {detail}")
+
+    old_repo_dir = Path(state["old_repo_dir"])
+    old_env = parse_dotenv((old_repo_dir / ".env").read_text(encoding="utf-8"))
+
+    carried_keys: list[str] = []
+    extra_lines: list[str] = []
+    for key in STATION_ENV_ALLOWLIST:
+        if not _is_allowlisted_station_env_key(key):
+            continue
+        val = old_env.get(key, "").strip()
+        if not val:
+            continue
+        if "\n" in val or "\r" in val:
+            raise MigrateError(EXIT_ERROR, f"allowlisted key {key} contains newline")
+        extra_lines.append(f"{key}={val}")
+        carried_keys.append(key)
+
+    base_text = env_path.read_text(encoding="utf-8").rstrip("\n")
+    final_lines = [base_text, *extra_lines]
+    station_gid = int(state["station_gid"])
+    _atomic_write_strict(
+        env_path,
+        ("\n".join(final_lines) + "\n").encode("utf-8"),
+        mode=0o640,
+        uid=0,
+        gid=station_gid,
+        root=root,
+    )
+    state["carried_over_env_keys"] = carried_keys
+
+
+def _step_install_stage2_nostart(
+    root: Path,
+    state: dict[str, Any],
+    *,
+    tarball: Path,
+    models_cache: Path | None,
+    check_timeout: float,
+) -> None:
+    """M5 Step 10: back up Stage 1 Recorder drop-ins and invoke install.py --no-start-target."""
+    _backup_recorder_dropins(root, state)
+    argv = [
+        "install",
+        str(tarball),
+        "--no-start-target",
+        "--containers-stopped",
+        "--check-timeout",
+        str(check_timeout),
+    ]
+    if models_cache is not None:
+        argv.extend(["--models-cache", str(models_cache)])
+    rc, _parsed, detail = _run_installer(root, argv)
+    if rc != 0:
+        raise MigrateError(
+            EXIT_ERROR,
+            f"install.py install --no-start-target failed (exit {rc}): {detail}",
+        )
+
+
+def _step_start_and_verify_recorders(
+    root: Path, state: dict[str, Any], *, timeout_s: float
+) -> None:
+    """M5 Step 11: start every recorded Recorder and verify recording on the Stage 2 release."""
+    units: list[str] = list(state.get("active_recorders", []))
+    target_release = str(state["target_release"])
+    for unit in units:
+        inst_id = _install._instance_from_unit(unit)
+        status_path = _install.under_root(root, STAGE2_RUNTIME_PATH) / inst_id / "status.json"
+        _, before_st, _ = _install._read_status_file_safe(status_path)
+        before_mtime_ns = before_st.st_mtime_ns if before_st is not None else 0
+        started_wall_s = time.time()
+
+        proc = _run_cmd(["systemctl", "start", unit], timeout=60.0)
+        if proc.returncode != 0:
+            detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+            raise MigrateError(EXIT_ERROR, f"failed to start {unit}: {detail}")
+
+        ok, reason = _verify_recorder_recording(
+            root,
+            STAGE2_RUNTIME_PATH,
+            unit,
+            target_release,
+            before_mtime_ns=before_mtime_ns,
+            started_wall_s=started_wall_s,
+            timeout_s=timeout_s,
+        )
+        if not ok:
+            raise MigrateError(EXIT_ERROR, f"Recorder {unit} failed Stage 2 verification: {reason}")
+
+    resumed_wall = time.time()
+    stopped_wall = float(state.get("recorders_stopped_wall_s", resumed_wall))
+    gap_s = max(0.0, round(resumed_wall - stopped_wall, 3))
+    state["recorders_resumed_wall_s"] = resumed_wall
+    state["recording_gap_s"] = gap_s
+    state["recording"] = True
+
+
+def _step_activate_stage2_services(
+    root: Path,
+    state: dict[str, Any],
+    *,
+    tarball: Path,
+    models_cache: Path | None,
+    check_timeout: float,
+) -> None:
+    """M5 Step 12: second install.py install to activate target/Caddy, plus network helper."""
+    ctrl_status = _install.under_root(root, STAGE2_RUNTIME_PATH) / "controller" / "status.json"
+    _, before_ctrl_st, _ = _install._read_status_file_safe(ctrl_status)
+    state["controller_status_before_mtime_ns"] = (
+        before_ctrl_st.st_mtime_ns if before_ctrl_st is not None else 0
+    )
+    state["step12_started_wall_s"] = time.time()
+    _save_state(root, state)
+
+    argv = [
+        "install",
+        str(tarball),
+        "--containers-stopped",
+        "--check-timeout",
+        str(check_timeout),
+    ]
+    if models_cache is not None:
+        argv.extend(["--models-cache", str(models_cache)])
+    rc, _parsed, detail = _run_installer(root, argv)
+    if rc != 0:
+        raise MigrateError(EXIT_ERROR, f"second install.py install failed (exit {rc}): {detail}")
+
+    if not state.get("caddy_enabled_before"):
+        en_caddy = _run_cmd(["systemctl", "enable", "caddy.service"], timeout=30.0)
+        if en_caddy.returncode != 0:
+            detail = (
+                en_caddy.stderr.strip() or en_caddy.stdout.strip() or f"exit {en_caddy.returncode}"
+            )
+            raise MigrateError(EXIT_ERROR, f"failed to enable caddy.service: {detail}")
+
+    if state.get("network_helper_enabled_before"):
+        re_nh = _run_cmd(
+            ["systemctl", "reenable", "silvasonic-network-helper.service"], timeout=30.0
+        )
+        if re_nh.returncode != 0:
+            detail = re_nh.stderr.strip() or re_nh.stdout.strip() or f"exit {re_nh.returncode}"
+            raise MigrateError(
+                EXIT_ERROR, f"failed to reenable silvasonic-network-helper.service: {detail}"
+            )
+        rs_nh = _run_cmd(
+            ["systemctl", "restart", "silvasonic-network-helper.service"], timeout=30.0
+        )
+        if rs_nh.returncode != 0:
+            detail = rs_nh.stderr.strip() or rs_nh.stdout.strip() or f"exit {rs_nh.returncode}"
+            raise MigrateError(
+                EXIT_ERROR, f"failed to restart silvasonic-network-helper.service: {detail}"
+            )
+
+
+def _step_verify_stage2(root: Path, state: dict[str, Any], *, timeout_s: float) -> None:
+    """M5 Step 13: verify Stage 2 target, Caddy, API health, Controller reconcile, Recorders."""
+    if not _is_unit_active("silvasonic.target"):
+        raise MigrateError(EXIT_ERROR, "silvasonic.target is not active")
+    if not _is_unit_active("caddy.service"):
+        raise MigrateError(EXIT_ERROR, "caddy.service is not active")
+    if state.get("network_helper_enabled_before"):
+        if not _is_unit_enabled("silvasonic-network-helper.service"):
+            raise MigrateError(EXIT_ERROR, "silvasonic-network-helper.service is not enabled")
+        if not _is_unit_active("silvasonic-network-helper.service"):
+            raise MigrateError(EXIT_ERROR, "silvasonic-network-helper.service is not active")
+
+    if _install._is_stage2_start_pending(root):
+        raise MigrateError(EXIT_ERROR, "installer stage2_start_pending marker is still set")
+
+    api_url = _resolve_api_health_url()
+    api_ok, api_err = _poll_api_health(api_url, timeout_s=timeout_s)
+    if not api_ok:
+        raise MigrateError(EXIT_ERROR, f"Station API health check failed ({api_url}): {api_err}")
+
+    target_release = str(state["target_release"])
+    ctrl_ok, ctrl_err = _poll_controller_first_reconcile(
+        root,
+        STAGE2_RUNTIME_PATH,
+        target_release,
+        before_mtime_ns=int(state.get("controller_status_before_mtime_ns", 0)),
+        started_wall_s=float(state.get("step12_started_wall_s", time.time())),
+        timeout_s=timeout_s,
+    )
+    if not ctrl_ok:
+        raise MigrateError(
+            EXIT_ERROR, f"Controller first reconcile verification failed: {ctrl_err}"
+        )
+
+    # Confirm every pre-existing config/recorder/<id>.json survived Controller's first reconcile.
+    cfg_dir = root / STAGE2_DATA_ROOT.lstrip("/") / "config" / "recorder"
+    missing_cfgs = [
+        name
+        for name in state.get("existing_recorder_configs", [])
+        if not (cfg_dir / name).is_file()
+    ]
+    if missing_cfgs:
+        raise MigrateError(
+            EXIT_ERROR,
+            "Recorder config file(s) missing after Controller first reconcile: "
+            + ", ".join(missing_cfgs),
+        )
+
+    for unit in state.get("active_recorders", []):
+        rec_ok, rec_err = _check_recorder_still_recording(
+            root, STAGE2_RUNTIME_PATH, unit, target_release
+        )
+        if not rec_ok:
+            state["recording"] = False
+            raise MigrateError(EXIT_ERROR, f"Recorder {unit} is no longer recording: {rec_err}")
+    state["recording"] = True
+
+
+def _build_initial_state(
+    root: Path,
+    ctx: _CheckContext,
+    *,
+    station_user: str,
+) -> dict[str, Any]:
+    assert ctx.old_data_host is not None
+    assert ctx.old_data_dir is not None
+    assert ctx.old_data_owner is not None
+    assert ctx.old_repo_dir is not None
+    assert ctx.station_env is not None
+
+    cfg_dir = ctx.old_data_dir / "config" / "recorder"
+    existing_cfgs = (
+        sorted(p.name for p in cfg_dir.glob("*.json") if p.is_file() and not p.is_symlink())
+        if cfg_dir.is_dir()
+        else []
+    )
+    st_env_path = root / _install._STATION_ENV_REL
+    st_env_stat = os.lstat(st_env_path)
+    return {
+        "schema_version": 1,
+        "status": "in_progress",
+        "started_at": _utc_iso(),
+        "completed_steps": ["preflight_check"],
+        "failed_step": None,
+        "recording": True,
+        "old_data_host": ctx.old_data_host,
+        "old_data_uid": ctx.old_data_owner.uid,
+        "old_data_gid": ctx.old_data_owner.gid,
+        "old_data_user": ctx.old_data_owner.user,
+        "old_data_group": ctx.old_data_owner.group,
+        "old_repo_dir": str(ctx.old_repo_dir),
+        "container_user": ctx.container_user,
+        "container_uid": ctx.container_uid,
+        "station_user": station_user,
+        "stage1_release": ctx.current_release,
+        "target_release": ctx.target_release,
+        "stage1_runtime_path": ctx.station_env.runtime_path,
+        "stage1_station_env_content": st_env_path.read_text(encoding="utf-8"),
+        "stage1_station_env_mode": st_env_stat.st_mode & 0o777,
+        "user_version": ctx.user_version,
+        "db_mode": ctx.db_mode if ctx.db_mode is not None else 0o644,
+        "active_recorders": list(ctx.active_recorder_units),
+        "recorder_instances": list(ctx.recorder_instances),
+        "existing_recorder_configs": existing_cfgs,
+        "network_helper_enabled_before": ctx.network_helper_enabled,
+        "network_helper_active_before": ctx.network_helper_active,
+        "caddy_enabled_before": ctx.caddy_enabled,
+        "caddy_active_before": ctx.caddy_active,
+        "container_service_enabled_before": bool(ctx.container_service.get("enabled")),
+        "container_service_active_before": bool(ctx.container_service.get("active")),
+        "pre_existing_target_dir": ctx.pre_existing_target_dir,
+        "pre_existing_target_network_helper": ctx.pre_existing_target_network_helper,
+        "pre_existing_credentials_dir": ctx.pre_existing_credentials_dir,
+        "pre_existing_encryption_key": ctx.pre_existing_encryption_key,
+    }
+
+
+def _forward_result_payload(
+    *,
+    ok: bool,
+    dry_run: bool,
+    state: dict[str, Any],
+    warnings: list[str],
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "ok": ok,
+        "command": "forward",
+        "dry_run": dry_run,
+        "completed_steps": list(state.get("completed_steps", [])),
+        "failed_step": state.get("failed_step"),
+        "recording": bool(state.get("recording", False)),
+        "warnings": list(warnings),
+    }
+    if "recording_gap_s" in state and state["recording_gap_s"] is not None:
+        payload["recording_gap_s"] = state["recording_gap_s"]
+    if extra:
+        payload.update(extra)
+    return payload
+
+
 def cmd_forward(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     """Execute Stage 1 -> Stage 2 migration (M3, M5)."""
-    _ = args
-    raise MigrateError(EXIT_ERROR, "forward is not yet implemented")
+    root: Path = args.root
+    dry_run: bool = bool(args.dry_run)
+    warnings: list[str] = getattr(args, "_warnings", [])
+    completed_ref: list[str] = getattr(args, "_completed_steps", [])
+
+    if args.old_repo is None:
+        raise MigrateError(EXIT_USAGE, "--old-repo is required for 'forward'")
+
+    already, existing_state, current = _is_already_migrated(root)
+    if already and existing_state is not None:
+        completed_ref[:] = list(existing_state.get("completed_steps", []))
+        return EXIT_OK, _forward_result_payload(
+            ok=True,
+            dry_run=dry_run,
+            state=existing_state,
+            warnings=warnings,
+            extra={"already_migrated": True, "current_release": current},
+        )
+
+    state = _load_state(root)
+    resuming = (
+        state is not None
+        and state.get("status") in ("in_progress", "failed")
+        and "preflight_check" in state.get("completed_steps", [])
+    )
+
+    if dry_run:
+        ctx = _evaluate_check(
+            root=root,
+            station_user=args.station_user,
+            old_repo=args.old_repo,
+            old_data_arg=args.old_data,
+            container_user_arg=args.container_user,
+            tarball=args.tarball,
+            models_cache=args.models_cache,
+            allow_model_download=bool(args.allow_model_download),
+            gateway_address_arg=args.gateway_address,
+        )
+        warnings.extend(ctx.warnings)
+        if ctx.failed_preconditions:
+            return EXIT_PRECONDITION, {
+                "ok": False,
+                "command": "forward",
+                "dry_run": True,
+                "completed_steps": [],
+                "failed_step": "preflight_check",
+                "recording": False,
+                "warnings": list(warnings),
+                "failed_preconditions": ctx.failed_preconditions,
+                "exit_code": EXIT_PRECONDITION,
+                "error_type": "PreconditionError",
+                "error": (
+                    f"{len(ctx.failed_preconditions)} precondition(s) failed: "
+                    + ", ".join(p["name"] for p in ctx.failed_preconditions)
+                ),
+            }
+        return EXIT_OK, {
+            "ok": True,
+            "command": "forward",
+            "dry_run": True,
+            "completed_steps": [],
+            "failed_step": None,
+            "recording": True,
+            "warnings": list(warnings),
+            "plan": _build_forward_plan(ctx, args.tarball, ctx.gateway_address),
+        }
+
+    if not resuming:
+        ctx = _evaluate_check(
+            root=root,
+            station_user=args.station_user,
+            old_repo=args.old_repo,
+            old_data_arg=args.old_data,
+            container_user_arg=args.container_user,
+            tarball=args.tarball,
+            models_cache=args.models_cache,
+            allow_model_download=bool(args.allow_model_download),
+            gateway_address_arg=args.gateway_address,
+        )
+        warnings.extend(ctx.warnings)
+        if ctx.failed_preconditions:
+            return EXIT_PRECONDITION, {
+                "ok": False,
+                "command": "forward",
+                "dry_run": False,
+                "completed_steps": [],
+                "failed_step": "preflight_check",
+                "recording": False,
+                "warnings": list(warnings),
+                "failed_preconditions": ctx.failed_preconditions,
+                "exit_code": EXIT_PRECONDITION,
+                "error_type": "PreconditionError",
+                "error": (
+                    f"{len(ctx.failed_preconditions)} precondition(s) failed: "
+                    + ", ".join(p["name"] for p in ctx.failed_preconditions)
+                ),
+            }
+        state = _build_initial_state(root, ctx, station_user=args.station_user)
+        _save_state(root, state)
+    else:
+        assert state is not None
+        # Register secrets from .env on resume so nothing can leak.
+        env_path_resume = Path(state["old_repo_dir"]) / ".env"
+        if env_path_resume.is_file() and not env_path_resume.is_symlink():
+            with contextlib.suppress(OSError, UnicodeDecodeError):
+                parse_dotenv(env_path_resume.read_text(encoding="utf-8"))
+        state["status"] = "in_progress"
+        state["failed_step"] = None
+        _save_state(root, state)
+
+    assert state is not None
+    completed: list[str] = list(state.get("completed_steps", []))
+    completed_ref[:] = completed
+
+    step_runners: list[tuple[int, str, Any]] = [
+        (2, "stop_containers", lambda: _step_stop_containers(state)),
+        (3, "snapshot_database", lambda: _step_snapshot_database(root, state)),
+        (4, "move_leftovers", lambda: _step_move_leftovers(root, state)),
+        (5, "ensure_station_user", lambda: _step_ensure_station_user(root, state)),
+        (
+            6,
+            "write_credentials",
+            lambda: _step_write_credentials(root, state, gateway_address_arg=args.gateway_address),
+        ),
+        (
+            7,
+            "stop_recorders",
+            lambda: _step_stop_recorders(state, timeout_s=args.check_timeout),
+        ),
+        (8, "move_data_dir", lambda: _step_move_data_dir(root, state)),
+        (9, "write_station_env", lambda: _step_write_station_env(root, state)),
+        (
+            10,
+            "install_stage2_nostart",
+            lambda: _step_install_stage2_nostart(
+                root,
+                state,
+                tarball=args.tarball,
+                models_cache=args.models_cache,
+                check_timeout=args.check_timeout,
+            ),
+        ),
+        (
+            11,
+            "start_and_verify_recorders",
+            lambda: _step_start_and_verify_recorders(root, state, timeout_s=args.check_timeout),
+        ),
+        (
+            12,
+            "activate_stage2_services",
+            lambda: _step_activate_stage2_services(
+                root,
+                state,
+                tarball=args.tarball,
+                models_cache=args.models_cache,
+                check_timeout=args.check_timeout,
+            ),
+        ),
+        (
+            13,
+            "verify_stage2",
+            lambda: _step_verify_stage2(root, state, timeout_s=args.check_timeout),
+        ),
+    ]
+
+    for step_num, step_name, runner in step_runners:
+        if step_name in completed:
+            continue
+        if step_num == 7:
+            state["recording"] = False
+            _save_state(root, state)
+        try:
+            runner()
+        except MigrateError as exc:
+            state["failed_step"] = step_name
+            state["status"] = "failed"
+            if 7 <= step_num <= 11:
+                state["recording"] = False
+            _save_state(root, state)
+            return EXIT_ERROR, _forward_result_payload(
+                ok=False,
+                dry_run=False,
+                state=state,
+                warnings=warnings,
+                extra={
+                    "exit_code": EXIT_ERROR,
+                    "error_type": type(exc).__name__,
+                    "error": str(exc),
+                },
+            )
+        completed.append(step_name)
+        completed_ref[:] = completed
+        state["completed_steps"] = list(completed)
+        if step_name == "verify_stage2":
+            state["status"] = "completed"
+            state["completed_at"] = _utc_iso()
+            state["failed_step"] = None
+        _save_state(root, state)
+
+    return EXIT_OK, _forward_result_payload(
+        ok=True,
+        dry_run=False,
+        state=state,
+        warnings=warnings,
+        extra={
+            "stage1_release": state.get("stage1_release"),
+            "target_release": state.get("target_release"),
+            "snapshot_path": state.get("snapshot_path"),
+        },
+    )
 
 
 def cmd_rollback(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
