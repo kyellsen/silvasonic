@@ -515,6 +515,81 @@ class TestNativeSignalHandlersAndWatchdogHonesty:
         assert "WATCHDOG=1" not in notifications
         assert notifications[-1] == "STOPPING=1"
 
+    @pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT], ids=["SIGTERM", "SIGINT"])
+    async def test_signal_during_blocked_initial_scan_stops_promptly_and_emits_stopping(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sig: signal.Signals
+    ) -> None:
+        """L6: SIGTERM/SIGINT during blocked setup (initial scan) exits promptly with STOPPING=1."""
+        monkeypatch.setenv("SILVASONIC_DATA_ROOT", str(tmp_path / "data"))
+        runtime_dir = tmp_path / "run"
+        runtime_dir.mkdir()
+        monkeypatch.setenv("SILVASONIC_RUNTIME_PATH", str(runtime_dir))
+        monkeypatch.setenv("SILVASONIC_HEALTH_HTTP_ENABLED", "false")
+        monkeypatch.setenv("WATCHDOG_USEC", "200000")
+        monkeypatch.delenv("WATCHDOG_PID", raising=False)
+
+        blocked_entered = threading.Event()
+        release_scan = threading.Event()
+
+        class _BlockedInitialScanner:
+            def scan(self) -> ScanResult:
+                blocked_entered.set()
+                release_scan.wait(timeout=5.0)
+                return ScanResult(devices=[])
+
+        notifications: list[str] = []
+
+        cfg = ControllerSettings(
+            CONTROLLER_MODE="native",
+            RECONCILE_INTERVAL_S=0.05,
+            HEARTBEAT_INTERVAL_S=60.0,
+            CONTROLLER_MONITOR_POLL_INTERVAL_S=60.0,
+        )
+        svc = NativeControllerService(cfg=cfg, device_scanner=_BlockedInitialScanner())  # ty: ignore[invalid-argument-type]
+
+        with (
+            patch("silvasonic.controller.native_service.configure_logging"),
+            patch(
+                "silvasonic.controller.native_service.run_all_seeders",
+                new_callable=AsyncMock,
+                return_value=[],
+            ),
+            patch(
+                "silvasonic.controller.native_service.check_database_connection",
+                new_callable=AsyncMock,
+                return_value=True,
+            ),
+            patch(
+                "silvasonic.controller.native_service.sd_notify.ready",
+                side_effect=lambda: (notifications.append("READY=1"), True)[1],
+            ),
+            patch(
+                "silvasonic.controller.native_service.sd_notify.watchdog",
+                side_effect=lambda: (notifications.append("WATCHDOG=1"), True)[1],
+            ),
+            patch(
+                "silvasonic.controller.native_service.sd_notify.stopping",
+                side_effect=lambda: (notifications.append("STOPPING=1"), True)[1],
+            ),
+        ):
+            task = asyncio.create_task(svc._main())
+            try:
+                for _ in range(200):
+                    if blocked_entered.is_set():
+                        break
+                    await asyncio.sleep(0.01)
+                assert blocked_entered.is_set(), "Initial scan never blocked"
+
+                svc._record_signal(sig)
+                await asyncio.wait_for(task, timeout=1.0)
+            finally:
+                release_scan.set()
+                if not task.done():
+                    svc._record_signal(sig)
+                    await asyncio.wait_for(task, timeout=5.0)
+
+        assert notifications == ["STOPPING=1"]
+
     async def test_watchdog_emitted_after_every_cycle_so_slow_cycle_under_watchdog_sec_survives(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
