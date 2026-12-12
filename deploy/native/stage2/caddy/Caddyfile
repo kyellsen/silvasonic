@@ -1,0 +1,68 @@
+# Silvasonic native Station Gateway (ADR-0042 §2.4, §2.10).
+#
+# Plain HTTP on the station's listen address today (auto_https off); enabling
+# HTTPS later requires changing only the site address / TLS config in one place
+# with no web app rebuild. Credentials come from /etc/silvasonic/gateway.env
+# (0600 root:root, loaded via caddy.service.d/silvasonic.conf).
+
+# Move the admin API off loopback TCP (default localhost:2019) onto a private
+# Unix socket inside RuntimeDirectory=caddy (0700 caddy:caddy) so no local
+# station service can read the adapted config (including basic_auth hash) or
+# mutate Gateway rules, while Debian's `ExecReload` keeps working.
+{
+    auto_https off
+    admin unix//run/caddy/admin.sock
+}
+
+# Single listen address and port (default :80 — every interface, any host name
+# or station IP). Override via SILVASONIC_GATEWAY_ADDRESS in gateway.env.
+{$SILVASONIC_GATEWAY_ADDRESS::80} {
+    # Per-installation login from /etc/silvasonic/gateway.env.
+    # Requires Caddy >= 2.8.0 (`basic_auth` replaced `basicauth` in Caddy 2.8.0).
+    basic_auth /* {
+        {$SILVASONIC_GATEWAY_USER:admin} {$SILVASONIC_GATEWAY_PASSWORD_HASH}
+    }
+
+    # Access logs write to stderr so systemd-journald captures and bounds them.
+    log {
+        output stderr
+    }
+
+    # Station API on loopback (ADR-0032, ADR-0042). `handle`, not `handle_path`,
+    # keeps the /api/v1 prefix intact and forwards the incoming scheme and
+    # host+port ({hostport}, never {host} which strips non-default ports) so
+    # the API's trusted-proxy CSRF checks work identically on HTTP and HTTPS.
+    handle /api/* {
+        reverse_proxy 127.0.0.1:8000 {
+            header_up X-Forwarded-Proto {scheme}
+            header_up X-Forwarded-Host {hostport}
+        }
+    }
+
+    # Station SPA static build from the active release (ADR-0036, ADR-0042).
+    handle {
+        root * /opt/silvasonic/current/web
+
+        # Content-hashed build assets never change; only cache existing files.
+        @immutable {
+            path /_app/immutable/*
+            file
+        }
+        header @immutable Cache-Control "public, max-age=31536000, immutable"
+
+        # Everything else revalidates so a release switch shows at once.
+        @mutable not path /_app/immutable/*
+        header @mutable Cache-Control "no-cache"
+
+        @page {
+            not path /_app/*
+            file {
+                try_files {path} /index.html
+            }
+        }
+        rewrite @page {file_match.relative}
+        file_server {
+            precompressed br gzip
+        }
+    }
+}
