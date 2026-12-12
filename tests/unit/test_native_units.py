@@ -1,0 +1,1276 @@
+"""Static unit, hardening, Caddyfile, drop-in, and ADR-0020 budget checks for Stage 2 native units.
+
+Verifies every Stage 2 systemd unit and host drop-in under ``deploy/native/`` against:
+- ADR-0042 (§2.2, §2.4, §2.6, §2.10)
+- ADR-0020 (§2.1-§2.3: 4 GB Pi 5 memory budget <= 2560 MiB and OOM priority hierarchy)
+- Chief Addendum (2026-12-12): runtime directory ownership, prototype network-helper parity,
+  station-user rendering via ``deploy/native/install.py``, slice isolation, plain-HTTP-now /
+  HTTPS-later Caddyfile invariants, and per-unit directory enumeration with named exceptions.
+"""
+
+from __future__ import annotations
+
+import ast
+import importlib.util
+import os
+import re
+import shutil
+import subprocess
+import sys
+from collections import defaultdict
+from pathlib import Path
+from typing import Any
+
+import pytest
+from silvasonic.core.schemas import network
+
+_ROOT = Path(__file__).resolve().parents[2]
+_NATIVE_DIR = _ROOT / "deploy" / "native"
+_SYSTEMD_DIR = _NATIVE_DIR / "systemd"
+_CADDY_DIR = _NATIVE_DIR / "caddy"
+_CADDYFILE = _CADDY_DIR / "Caddyfile"
+_CADDY_DROPIN = _CADDY_DIR / "caddy.service.d" / "silvasonic.conf"
+_JOURNALD_CONF = _NATIVE_DIR / "journald" / "50-silvasonic.conf"
+_TMPFILES_CONF = _NATIVE_DIR / "tmpfiles" / "silvasonic.conf"
+_RAM_DROPIN_PY = _NATIVE_DIR / "ram_dropin.py"
+_INSTALL_PY = _NATIVE_DIR / "install.py"
+_PROTOTYPE_HELPER_UNIT = _ROOT / "deploy" / "network-helper" / "silvasonic-network-helper.service"
+_ADR_0042 = _ROOT / "docs" / "adr" / "0042-native-units-rust-first.md"
+
+_EXPECTED_STAGE2_UNITS: frozenset[str] = frozenset(
+    {
+        "silvasonic.target",
+        "silvasonic-database-migrate.service",
+        "silvasonic-controller.service",
+        "silvasonic-processor.service",
+        "silvasonic-api.service",
+        "silvasonic-birdnet.service",
+        "silvasonic-bats.service",
+        "silvasonic-fleet-agent.service",
+        "silvasonic-network-helper.service",
+    }
+)
+
+_STAGE2_PYTHON_SERVICES: frozenset[str] = frozenset(
+    {
+        "silvasonic-database-migrate.service",
+        "silvasonic-controller.service",
+        "silvasonic-processor.service",
+        "silvasonic-api.service",
+        "silvasonic-birdnet.service",
+        "silvasonic-bats.service",
+        "silvasonic-fleet-agent.service",
+        "silvasonic-network-helper.service",
+    }
+)
+
+_SERVICE_CONTEXT_UNITS: frozenset[str] = frozenset(
+    {
+        "silvasonic-controller.service",
+        "silvasonic-processor.service",
+        "silvasonic-api.service",
+        "silvasonic-birdnet.service",
+        "silvasonic-bats.service",
+        "silvasonic-fleet-agent.service",
+    }
+)
+
+_DB_CLIENT_SERVICES: frozenset[str] = frozenset(
+    {
+        "silvasonic-controller.service",
+        "silvasonic-processor.service",
+        "silvasonic-api.service",
+        "silvasonic-birdnet.service",
+        "silvasonic-bats.service",
+    }
+)
+
+# Named per-unit hardening exceptions with explicit reasons (Addendum #8).
+# Any unit in deploy/native/systemd/ absent from an exception table MUST meet the baseline.
+_ROOT_SERVICE_EXCEPTIONS: dict[str, str] = {
+    "silvasonic-network-helper.service": (
+        "Host link-control daemon talking to NetworkManager over system D-Bus and AF_NETLINK "
+        "(ADR-0048)."
+    ),
+}
+
+_DBUS_ACCESS_EXCEPTIONS: dict[str, str] = {
+    "silvasonic-network-helper.service": (
+        "Requires /run/dbus/system_bus_socket to manage NetworkManager (ADR-0048)."
+    ),
+}
+
+_NETWORK_EXCEPTIONS: dict[str, str] = {
+    "silvasonic-processor.service": (
+        "Outbound internet for Cloud-Sync (rclone) and sole species portrait fetcher "
+        "(ADR-0042 §2.10)."
+    ),
+    "silvasonic-api.service": (
+        "Loopback-only HTTP listener (127.0.0.1:8000) behind Caddy "
+        "(IPAddressDeny=any, IPAddressAllow=localhost)."
+    ),
+    "silvasonic-fleet-agent.service": (
+        "Polls local Station API on loopback and pushes outbound HTTPS reports to fleet server "
+        "(ADR-0047)."
+    ),
+    "silvasonic-network-helper.service": (
+        "Host link control via AF_NETLINK and system D-Bus; IPAddressDeny=any blocks IP traffic."
+    ),
+}
+
+_MDWE_EXCEPTIONS: dict[str, str] = {
+    "silvasonic-processor.service": "soundfile/cffi dynamic FFI closures require W^X exemption.",
+    "silvasonic-birdnet.service": "ONNX Runtime / LiteRT JIT code generation requires W^X.",
+    "silvasonic-bats.service": "ONNX Runtime JIT execution requires W^X.",
+}
+
+_PROTECT_CLOCK_EXCEPTIONS: dict[str, str] = {
+    "silvasonic-recorder@.service": (
+        "Calls read-only adjtimex(2) (modes=0) in clock.rs with CapabilityBoundingSet= empty."
+    ),
+}
+
+_NO_WATCHDOG_EXCEPTIONS: dict[str, str] = {
+    "silvasonic-database-migrate.service": "Type=oneshot schema migration exits on completion.",
+    "silvasonic-network-helper.service": (
+        "Type=notify Unix-socket daemon without a watchdog loop (signals READY=1 and STOPPING=1)."
+    ),
+}
+
+_NON_ROOT_BASELINE_HARDENING: dict[str, str] = {
+    "NoNewPrivileges": "yes",
+    "PrivateTmp": "yes",
+    "ProtectSystem": "strict",
+    "ProtectHome": "yes",
+    "ProtectKernelTunables": "yes",
+    "ProtectKernelModules": "yes",
+    "ProtectControlGroups": "yes",
+    "LockPersonality": "yes",
+    "RestrictSUIDSGID": "yes",
+    "RestrictRealtime": "yes",
+    "RestrictNamespaces": "yes",
+    "CapabilityBoundingSet": "",
+    "DevicePolicy": "closed",
+}
+
+_FOUR_GB_BUDGET_CAP_MIB = 2560
+_EXPECTED_FOUR_GB_SUM_MIB = 2528
+_RECORDERS_ON_DEFAULT_STATION = 2
+
+
+def _load_module_by_path(module_name: str, file_path: Path) -> Any:
+    """Load a standalone Python script by filesystem path (ty-clean)."""
+    assert file_path.is_file(), f"Missing module file: {file_path}"
+    spec = importlib.util.spec_from_file_location(module_name, file_path)
+    assert spec is not None and spec.loader is not None, f"Cannot build spec for {file_path}"
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _parse_unit_text(text: str) -> dict[str, dict[str, list[str]]]:
+    """Parse a systemd unit or drop-in file, preserving repeated directives."""
+    sections: dict[str, dict[str, list[str]]] = defaultdict(lambda: defaultdict(list))
+    current: str | None = None
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith(("#", ";")):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            current = line[1:-1]
+            continue
+        if current is not None and "=" in line:
+            key, value = line.split("=", 1)
+            sections[current][key.strip()].append(value.strip())
+    return sections
+
+
+def _parse_unit(path: Path) -> dict[str, dict[str, list[str]]]:
+    """Parse ``path`` as a systemd INI file."""
+    assert path.is_file(), f"Missing systemd file: {path}"
+    return _parse_unit_text(path.read_text(encoding="utf-8"))
+
+
+def _service_env(unit: dict[str, dict[str, list[str]]]) -> dict[str, str]:
+    """Extract ``Environment=KEY=VALUE`` assignments from ``[Service]``."""
+    env: dict[str, str] = {}
+    for entry in unit["Service"].get("Environment", []):
+        assert "=" in entry, f"Malformed Environment= entry: {entry!r}"
+        key, value = entry.split("=", 1)
+        env[key] = value
+    return env
+
+
+def _tokens(unit: dict[str, dict[str, list[str]]], section: str, key: str) -> list[str]:
+    """Split all space-separated tokens across repeated ``section`` / ``key`` directives."""
+    result: list[str] = []
+    for entry in unit[section].get(key, []):
+        result.extend(entry.split())
+    return result
+
+
+def _mib(raw: str) -> int:
+    """Convert a systemd memory value (e.g. ``256M``, ``1G``) to MiB."""
+    match = re.fullmatch(r"(\d+)([MG])", raw)
+    assert match is not None, f"Unexpected systemd memory format: {raw!r}"
+    amount = int(match.group(1))
+    return amount if match.group(2) == "M" else amount * 1024
+
+
+def _discovered_service_units() -> list[Path]:
+    """Enumerate every ``*.service`` file present in ``deploy/native/systemd/``."""
+    units = sorted(_SYSTEMD_DIR.glob("*.service"))
+    assert units, f"No .service files found in {_SYSTEMD_DIR}"
+    return units
+
+
+def _strip_caddy_comments(text: str) -> list[str]:
+    """Return non-empty Caddyfile lines with ``#`` comments stripped."""
+    active: list[str] = []
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if line:
+            active.append(line)
+    return active
+
+
+def _caddy_top_level_blocks(active: list[str]) -> list[tuple[str, list[str]]]:
+    """Split a Caddyfile into top-level ``(header, body_lines)`` blocks."""
+    blocks: list[tuple[str, list[str]]] = []
+    header = ""
+    body: list[str] = []
+    depth = 0
+    for line in active:
+        opens = line.count("{")
+        closes = line.count("}")
+        if depth == 0:
+            header = line.split("{", 1)[0].strip()
+            body = []
+            depth += opens - closes
+            if depth == 0:
+                blocks.append((header, body))
+        else:
+            depth += opens - closes
+            if depth == 0:
+                blocks.append((header, body))
+            else:
+                body.append(line)
+    assert depth == 0, "Unbalanced braces in Caddyfile"
+    return blocks
+
+
+def _adr_0042_var_lib_rw_paths() -> dict[str, set[str]]:
+    """Parse ADR-0042 §2.10 table and extract each unit's RW ``/var/lib/silvasonic/...`` set."""
+    text = _ADR_0042.read_text(encoding="utf-8")
+    section_start = text.index("### 2.10 Unit Layout Table")
+    section_text = text[section_start:]
+    table_end = section_text.index("\n**4 GB Pi 5 steady-state memory sum")
+    table_lines = [
+        line for line in section_text[:table_end].splitlines() if line.startswith("| **`")
+    ]
+    rw_by_unit: dict[str, set[str]] = {}
+    for line in table_lines:
+        cols = [col.strip() for col in line.strip("|").split("|")]
+        unit_match = re.search(r"`([^`]+)`", cols[0])
+        assert unit_match is not None, f"Could not parse unit name from ADR-0042 row: {line}"
+        unit_name = unit_match.group(1)
+        reads_writes = cols[4]
+        if "**RW:**" not in reads_writes:
+            rw_by_unit[unit_name] = set()
+            continue
+        rw_part = reads_writes.split("**RW:**", 1)[1]
+        if "**Dev:**" in rw_part:
+            rw_part = rw_part.split("**Dev:**", 1)[0]
+        paths = set(re.findall(r"`(/var/lib/silvasonic(?:/[A-Za-z0-9._-]+)*)`", rw_part))
+        rw_by_unit[unit_name] = paths
+    return rw_by_unit
+
+
+@pytest.mark.unit
+class TestStage2UnitSetAndDirectives:
+    """R1: Complete Stage 2 unit set, ordering, credentials, and environment isolation."""
+
+    def test_all_nine_stage2_units_exist(self) -> None:
+        present = {p.name for p in _SYSTEMD_DIR.iterdir() if p.is_file()}
+        missing = sorted(_EXPECTED_STAGE2_UNITS - present)
+        assert not missing, f"Missing Stage 2 unit files under {_SYSTEMD_DIR}: {missing}"
+
+    def test_target_wants_tier1_and_workers_and_never_references_recorder(self) -> None:
+        target_path = _SYSTEMD_DIR / "silvasonic.target"
+        raw = target_path.read_text(encoding="utf-8")
+        assert "silvasonic-recorder" not in raw, (
+            "silvasonic.target must never reference or block silvasonic-recorder@*"
+        )
+        target = _parse_unit(target_path)
+        assert target["Install"]["WantedBy"] == ["multi-user.target"]
+        wants = set(_tokens(target, "Unit", "Wants"))
+        expected_wants = {
+            "silvasonic-controller.service",
+            "silvasonic-processor.service",
+            "silvasonic-api.service",
+            "silvasonic-birdnet.service",
+            "silvasonic-bats.service",
+            "silvasonic-fleet-agent.service",
+            "silvasonic-network-helper.service",
+        }
+        assert expected_wants <= wants, f"silvasonic.target Wants= missing {expected_wants - wants}"
+
+    @pytest.mark.parametrize("unit_name", sorted(_STAGE2_PYTHON_SERVICES))
+    def test_stage2_python_unit_common_env_and_release_env(self, unit_name: str) -> None:
+        unit = _parse_unit(_SYSTEMD_DIR / unit_name)
+        service = unit["Service"]
+        env = _service_env(unit)
+
+        exec_starts = service.get("ExecStart", [])
+        assert len(exec_starts) == 1, f"{unit_name} must define exactly one ExecStart="
+        assert exec_starts[0].startswith("/opt/silvasonic/current/venv/bin/python -m "), (
+            f"{unit_name} ExecStart= must use the release venv python: {exec_starts[0]!r}"
+        )
+        assert env.get("SILVASONIC_DEVELOPMENT_MODE") == "false", (
+            f"{unit_name} must set SILVASONIC_DEVELOPMENT_MODE=false"
+        )
+        assert "-/opt/silvasonic/current/release.env" in service.get("EnvironmentFile", []), (
+            f"{unit_name} must load EnvironmentFile=-/opt/silvasonic/current/release.env"
+        )
+        assert "SILVASONIC_RELEASE_VERSION" not in env, (
+            f"{unit_name} must not hardcode empty SILVASONIC_RELEASE_VERSION in Environment="
+        )
+        assert "PYTHONPYCACHEPREFIX" not in env, (
+            f"{unit_name} must not set PYTHONPYCACHEPREFIX (bytecode ships beside sources)"
+        )
+
+    @pytest.mark.parametrize(
+        ("unit_name", "watchdog", "expect_health_disabled"),
+        [
+            ("silvasonic-controller.service", "60s", True),
+            ("silvasonic-processor.service", "120s", True),
+            ("silvasonic-api.service", "60s", False),
+            ("silvasonic-birdnet.service", "180s", True),
+            ("silvasonic-bats.service", "180s", True),
+            ("silvasonic-fleet-agent.service", "120s", True),
+        ],
+    )
+    def test_service_context_units_notify_watchdog_and_disable_redis(
+        self, unit_name: str, watchdog: str, expect_health_disabled: bool
+    ) -> None:
+        unit = _parse_unit(_SYSTEMD_DIR / unit_name)
+        service = unit["Service"]
+        env = _service_env(unit)
+
+        assert service.get("Type") == ["notify"]
+        assert service.get("NotifyAccess") == ["main"]
+        assert service.get("WatchdogSec") == [watchdog]
+        assert "SILVASONIC_REDIS_URL" in env and env["SILVASONIC_REDIS_URL"] == "", (
+            f"{unit_name} must set empty SILVASONIC_REDIS_URL= before Wave 7"
+        )
+        if expect_health_disabled:
+            assert env.get("SILVASONIC_HEALTH_HTTP_ENABLED") == "false"
+
+    def test_database_migrate_unit_directives(self) -> None:
+        unit = _parse_unit(_SYSTEMD_DIR / "silvasonic-database-migrate.service")
+        service = unit["Service"]
+
+        assert service.get("Type") == ["oneshot"]
+        assert service.get("RemainAfterExit") == ["yes"]
+        assert service.get("User") == ["silvasonic"]
+        assert service.get("Group") == ["silvasonic"]
+        assert "/etc/silvasonic/station.env" in service.get("EnvironmentFile", [])
+        assert service["ExecStart"] == [
+            "/opt/silvasonic/current/venv/bin/python -m silvasonic.core.database.migrate "
+            '--database "${SILVASONIC_DATA_ROOT}/database/silvasonic.db"'
+        ]
+        before = set(_tokens(unit, "Unit", "Before"))
+        assert before >= _DB_CLIENT_SERVICES, (
+            f"database-migrate Before= missing {_DB_CLIENT_SERVICES - before}"
+        )
+        assert "WatchdogSec" not in service
+
+    def test_controller_unit_directives(self) -> None:
+        unit = _parse_unit(_SYSTEMD_DIR / "silvasonic-controller.service")
+        service = unit["Service"]
+        env = _service_env(unit)
+
+        assert _tokens(unit, "Service", "SupplementaryGroups") == ["audio"]
+        assert service.get("Restart") == ["on-failure"]
+        assert service.get("RestartSec") == ["5s"]
+        assert "silvasonic.target" in _tokens(unit, "Unit", "PartOf")
+        assert "silvasonic-database-migrate.service" in _tokens(unit, "Unit", "After")
+        assert "silvasonic.target" in _tokens(unit, "Install", "WantedBy")
+        assert env.get("SILVASONIC_CONFIG_DIR") == "/opt/silvasonic/current/share/config"
+        assert env.get("SILVASONIC_CONTROLLER_MODE") == "native"
+        assert service["ExecStart"] == [
+            "/opt/silvasonic/current/venv/bin/python -m silvasonic.controller"
+        ]
+
+    def test_processor_unit_directives(self) -> None:
+        path = _SYSTEMD_DIR / "silvasonic-processor.service"
+        raw = path.read_text(encoding="utf-8")
+        unit = _parse_unit(path)
+        service = unit["Service"]
+
+        assert service.get("Restart") == ["on-failure"]
+        assert service.get("RestartSec") == ["5s"]
+        assert "silvasonic.target" in _tokens(unit, "Unit", "PartOf")
+        after = set(_tokens(unit, "Unit", "After"))
+        assert {"silvasonic-database-migrate.service", "silvasonic-controller.service"} <= after
+        assert set(_tokens(unit, "Service", "RestrictAddressFamilies")) == {
+            "AF_UNIX",
+            "AF_INET",
+            "AF_INET6",
+        }
+        assert service.get("MemoryDenyWriteExecute") == ["no"]
+        assert "soundfile" in raw.lower() and "cffi" in raw.lower()
+        assert service["ExecStart"] == [
+            "/opt/silvasonic/current/venv/bin/python -m silvasonic.processor"
+        ]
+
+    def test_api_unit_directives_follow_addendum_1(self) -> None:
+        unit = _parse_unit(_SYSTEMD_DIR / "silvasonic-api.service")
+        service = unit["Service"]
+        env = _service_env(unit)
+
+        assert _tokens(unit, "Service", "SupplementaryGroups") == ["systemd-journal"], (
+            "API must keep systemd-journal and never add silvasonic-net (Addendum #1)"
+        )
+        assert service.get("Restart") == ["on-failure"]
+        assert service.get("RestartSec") == ["5s"]
+        assert "silvasonic.target" in _tokens(unit, "Unit", "PartOf")
+        after = set(_tokens(unit, "Unit", "After"))
+        assert {"silvasonic-database-migrate.service", "silvasonic-controller.service"} <= after
+        assert service.get("IPAddressDeny") == ["any"]
+        assert service.get("IPAddressAllow") == ["localhost"]
+        assert set(_tokens(unit, "Service", "RestrictAddressFamilies")) == {
+            "AF_UNIX",
+            "AF_INET",
+            "AF_INET6",
+        }
+        assert env.get("SILVASONIC_API_HOST") == "127.0.0.1"
+        assert (
+            env.get("SILVASONIC_API_CONTRACT_PATH") == "/opt/silvasonic/current/share/openapi.yaml"
+        )
+        assert env.get("SILVASONIC_LOG_SOURCE") == "journald"
+        assert env.get("SILVASONIC_API_TRUSTED_PROXIES") == "127.0.0.1,::1"
+        assert "SILVASONIC_NETWORK_HELPER_SOCKET" not in env, (
+            "API unit must not set SILVASONIC_NETWORK_HELPER_SOCKET (uses DEFAULT_SOCKET)"
+        )
+        assert service["ExecStart"] == ["/opt/silvasonic/current/venv/bin/python -m silvasonic.api"]
+
+    @pytest.mark.parametrize(
+        ("unit_name", "module", "extra_env"),
+        [
+            ("silvasonic-birdnet.service", "silvasonic.birdnet", {}),
+            ("silvasonic-bats.service", "silvasonic.bats", {"OPENBLAS_NUM_THREADS": "1"}),
+        ],
+    )
+    def test_analysis_worker_units_directives(
+        self, unit_name: str, module: str, extra_env: dict[str, str]
+    ) -> None:
+        unit = _parse_unit(_SYSTEMD_DIR / unit_name)
+        service = unit["Service"]
+        env = _service_env(unit)
+
+        assert unit["Unit"].get("StartLimitBurst") == ["5"]
+        assert unit["Unit"].get("StartLimitIntervalSec") == ["600s"]
+        assert "StartLimitBurst" not in service
+        assert "StartLimitIntervalSec" not in service
+        assert service.get("Restart") == ["on-failure"]
+        assert service.get("RestartSec") == ["5s"]
+        assert service.get("RestartSteps") == ["5"]
+        assert service.get("RestartMaxDelaySec") == ["300s"]
+        assert "silvasonic.target" in _tokens(unit, "Unit", "PartOf")
+        assert "silvasonic.target" in _tokens(unit, "Install", "WantedBy")
+        assert "silvasonic-database-migrate.service" in _tokens(unit, "Unit", "After")
+        assert env.get("SILVASONIC_WORKER_MARKER_REQUIRED") == "true"
+        for key, expected in extra_env.items():
+            assert env.get(key) == expected
+        assert service.get("MemoryDenyWriteExecute") == ["no"]
+        assert service["ExecStart"] == [f"/opt/silvasonic/current/venv/bin/python -m {module}"]
+
+    def test_fleet_agent_unit_directives(self) -> None:
+        unit = _parse_unit(_SYSTEMD_DIR / "silvasonic-fleet-agent.service")
+        service = unit["Service"]
+        env = _service_env(unit)
+
+        assert unit["Unit"].get("ConditionPathExists") == ["/etc/silvasonic/fleet.env"]
+        assert "silvasonic.target" in _tokens(unit, "Unit", "PartOf")
+        assert "silvasonic.target" in _tokens(unit, "Install", "WantedBy")
+        env_files = service.get("EnvironmentFile", [])
+        assert "/etc/silvasonic/station.env" in env_files
+        assert "/etc/silvasonic/fleet.env" in env_files
+        assert service.get("Restart") == ["on-failure"]
+        assert service.get("RestartSec") == ["10s"]
+        assert set(_tokens(unit, "Service", "RestrictAddressFamilies")) == {
+            "AF_UNIX",
+            "AF_INET",
+            "AF_INET6",
+        }
+        assert env.get("SILVASONIC_FLEET_STATION_API_URL") == "http://127.0.0.1:8000"
+        assert service["ExecStart"] == [
+            "/opt/silvasonic/current/venv/bin/python -m silvasonic.fleet_agent"
+        ]
+
+    def test_network_helper_unit_directives_and_prototype_parity(self) -> None:
+        native = _parse_unit(_SYSTEMD_DIR / "silvasonic-network-helper.service")
+        proto = _parse_unit(_PROTOTYPE_HELPER_UNIT)
+        service = native["Service"]
+        native_env = _service_env(native)
+        proto_env = _service_env(proto)
+
+        assert service.get("User") == ["root"]
+        assert service.get("Group") == ["root"]
+        assert service.get("Type") == ["notify"]
+        assert service.get("Restart") == ["on-failure"]
+        assert service.get("RestartSec") == ["5s"]
+        assert "silvasonic.target" in _tokens(native, "Unit", "PartOf")
+        after = set(_tokens(native, "Unit", "After"))
+        assert {"NetworkManager.service", "dbus.service"} <= after
+        assert service.get("IPAddressDeny") == ["any"]
+        assert set(_tokens(native, "Service", "RestrictAddressFamilies")) == {
+            "AF_UNIX",
+            "AF_NETLINK",
+        }
+        assert native_env.get("SILVASONIC_NETWORK_HELPER_SOCKET") == str(network.DEFAULT_SOCKET)
+        assert native_env.get("SILVASONIC_NETWORK_HELPER_ALLOWED_USERS") == "silvasonic"
+        assert service["ExecStart"] == [
+            "/opt/silvasonic/current/venv/bin/python -m silvasonic.network_helper"
+        ]
+
+        # Addendum #2: Stage 2 unit and Stage 1 prototype unit must agree so they cannot drift.
+        parity_keys = (
+            "SILVASONIC_NETWORK_HELPER_SOCKET",
+            "SILVASONIC_NETWORK_HELPER_SOCKET_MODE",
+            "SILVASONIC_NETWORK_HELPER_SOCKET_GROUP",
+            "SILVASONIC_NETWORK_HELPER_STATE_PATH",
+            "SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S",
+        )
+        for key in parity_keys:
+            assert native_env.get(key) == proto_env.get(key), (
+                f"Stage 2 network-helper drifted from prototype unit on {key}: "
+                f"native={native_env.get(key)!r} vs prototype={proto_env.get(key)!r}"
+            )
+
+    def test_load_credential_strict_isolation(self) -> None:
+        """E-4: encryption-key on controller & processor only; fleet-token on fleet-agent only."""
+        enc_holders: set[str] = set()
+        fleet_holders: set[str] = set()
+        other_creds: dict[str, list[str]] = {}
+
+        for unit_path in _discovered_service_units():
+            unit = _parse_unit(unit_path)
+            for cred in unit["Service"].get("LoadCredential", []):
+                if cred == "encryption-key:/etc/silvasonic/credentials/encryption-key":
+                    enc_holders.add(unit_path.name)
+                elif cred == "fleet-token:/etc/silvasonic/credentials/fleet-token":
+                    fleet_holders.add(unit_path.name)
+                else:
+                    other_creds.setdefault(unit_path.name, []).append(cred)
+
+        assert enc_holders == {"silvasonic-controller.service", "silvasonic-processor.service"}, (
+            f"encryption-key must be loaded ONLY by controller & processor, got {enc_holders}"
+        )
+        assert fleet_holders == {"silvasonic-fleet-agent.service"}, (
+            f"fleet-token must be loaded ONLY by fleet-agent, got {fleet_holders}"
+        )
+        assert not other_creds, f"Unexpected LoadCredential= entries: {other_creds}"
+
+
+@pytest.mark.unit
+class TestPerUnitHardeningAndSlices:
+    """Addendum #4 & #8: directory-enumerated per-unit hardening with named exceptions."""
+
+    def test_exception_tables_reference_real_units_with_reasons(self) -> None:
+        existing = {p.name for p in _discovered_service_units()}
+        for table_name, table in (
+            ("_ROOT_SERVICE_EXCEPTIONS", _ROOT_SERVICE_EXCEPTIONS),
+            ("_DBUS_ACCESS_EXCEPTIONS", _DBUS_ACCESS_EXCEPTIONS),
+            ("_NETWORK_EXCEPTIONS", _NETWORK_EXCEPTIONS),
+            ("_MDWE_EXCEPTIONS", _MDWE_EXCEPTIONS),
+            ("_PROTECT_CLOCK_EXCEPTIONS", _PROTECT_CLOCK_EXCEPTIONS),
+            ("_NO_WATCHDOG_EXCEPTIONS", _NO_WATCHDOG_EXCEPTIONS),
+        ):
+            for unit_name, reason in table.items():
+                assert unit_name in existing, f"Stale entry {unit_name!r} in {table_name}"
+                assert reason.strip(), f"Empty exception reason for {unit_name!r} in {table_name}"
+
+    def test_every_discovered_service_unit_meets_baseline_or_named_exception(self) -> None:
+        for unit_path in _discovered_service_units():
+            name = unit_path.name
+            raw = unit_path.read_text(encoding="utf-8")
+            unit = _parse_unit(unit_path)
+            service = unit["Service"]
+
+            # Universal prohibitions across every unit.
+            assert "RuntimeDirectory" not in service, f"{name} must never set RuntimeDirectory="
+            assert "RuntimeDirectoryMode" not in service
+            assert "RuntimeDirectoryPreserve" not in service
+            assert "0.0.0.0" not in raw, f"{name} must never bind 0.0.0.0"
+            assert "PYTHONPYCACHEPREFIX" not in raw, f"{name} must never set PYTHONPYCACHEPREFIX"
+            assert "silvasonic-net" not in raw, f"{name} must not use removed group silvasonic-net"
+            assert "/run/silvasonic/network-helper" not in raw, (
+                f"{name} must not reference legacy /run/silvasonic/network-helper"
+            )
+
+            # Common baseline for all services (root and non-root).
+            for key in (
+                "NoNewPrivileges",
+                "PrivateTmp",
+                "ProtectSystem",
+                "ProtectHome",
+                "ProtectKernelTunables",
+                "ProtectKernelModules",
+                "ProtectControlGroups",
+                "LockPersonality",
+                "RestrictSUIDSGID",
+                "RestrictRealtime",
+                "RestrictNamespaces",
+            ):
+                expected = _NON_ROOT_BASELINE_HARDENING[key]
+                assert service.get(key) == [expected], (
+                    f"{name} must set {key}={expected}, got {service.get(key)!r}"
+                )
+
+            # Non-root user/group, capabilities, device policy, clock protection.
+            if name in _ROOT_SERVICE_EXCEPTIONS:
+                assert service.get("User") == ["root"], f"{name} is root-excepted"
+                assert service.get("Group") == ["root"], f"{name} is root-excepted"
+            else:
+                assert service.get("User") == ["silvasonic"], f"{name} must set User=silvasonic"
+                assert service.get("Group") == ["silvasonic"], f"{name} must set Group=silvasonic"
+                assert service.get("CapabilityBoundingSet") == [""], (
+                    f"{name} must clear CapabilityBoundingSet="
+                )
+                assert service.get("DevicePolicy") == ["closed"], (
+                    f"{name} must set DevicePolicy=closed"
+                )
+                if name in _PROTECT_CLOCK_EXCEPTIONS:
+                    assert service.get("ProtectClock") == ["no"]
+                else:
+                    assert service.get("ProtectClock") == ["yes"], (
+                        f"{name} must set ProtectClock=yes"
+                    )
+
+            # D-Bus isolation.
+            inaccessible = set(_tokens(unit, "Service", "InaccessiblePaths"))
+            if name in _DBUS_ACCESS_EXCEPTIONS:
+                assert "/run/dbus/system_bus_socket" not in inaccessible
+            else:
+                assert "/run/dbus/system_bus_socket" in inaccessible, (
+                    f"{name} must set InaccessiblePaths=/run/dbus/system_bus_socket"
+                )
+
+            # Network isolation.
+            if name not in _NETWORK_EXCEPTIONS:
+                assert service.get("PrivateNetwork") == ["yes"], (
+                    f"{name} must set PrivateNetwork=yes"
+                )
+                assert service.get("IPAddressDeny") == ["any"], f"{name} must set IPAddressDeny=any"
+                assert _tokens(unit, "Service", "RestrictAddressFamilies") == ["AF_UNIX"], (
+                    f"{name} must restrict address families to AF_UNIX"
+                )
+
+            # MemoryDenyWriteExecute.
+            if name in _MDWE_EXCEPTIONS:
+                assert service.get("MemoryDenyWriteExecute") == ["no"]
+            else:
+                assert service.get("MemoryDenyWriteExecute") == ["yes"], (
+                    f"{name} must set MemoryDenyWriteExecute=yes"
+                )
+
+            # Watchdog requirement for notify services.
+            if name not in _NO_WATCHDOG_EXCEPTIONS:
+                assert service.get("WatchdogSec"), f"{name} must set WatchdogSec="
+
+    def test_only_recorder_is_in_capture_slice(self) -> None:
+        """Addendum #4: only silvasonic-recorder@.service sits in silvasonic-capture.slice."""
+        capture_members: set[str] = set()
+        for unit_path in _discovered_service_units():
+            unit = _parse_unit(unit_path)
+            slices = unit["Service"].get("Slice", [])
+            assert len(slices) == 1, f"{unit_path.name} must declare exactly one Slice="
+            if slices[0] == "silvasonic-capture.slice":
+                capture_members.add(unit_path.name)
+            else:
+                assert slices[0] == "silvasonic.slice", (
+                    f"{unit_path.name} must sit in silvasonic.slice, got {slices[0]!r}"
+                )
+        assert capture_members == {"silvasonic-recorder@.service"}, (
+            f"Only Recorder belongs in silvasonic-capture.slice, got {capture_members}"
+        )
+
+
+@pytest.mark.unit
+class TestStationUserRenderingViaInstaller:
+    """Addendum #3: verify station user/group convention against deploy/native/install.py."""
+
+    def test_tmpfiles_renders_invented_station_user_via_install_py(self) -> None:
+        install_mod = _load_module_by_path("silvasonic_install_s2_3", _INSTALL_PY)
+        env = install_mod.StationEnv(
+            data_root="/var/lib/silvasonic",
+            runtime_path="/run/silvasonic",
+        )
+        owner = install_mod.OwnerInfo(
+            uid=2042,
+            gid=2042,
+            user="station_alpha",
+            group="station_alpha_grp",
+        )
+        raw_tmpfiles = _TMPFILES_CONF.read_text(encoding="utf-8")
+        rendered = install_mod._render_tmpfiles(raw_tmpfiles, env, owner).decode("utf-8")
+
+        orig_entries = [
+            line.split()
+            for line in raw_tmpfiles.splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        ]
+        rendered_entries = [
+            line.split()
+            for line in rendered.splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        ]
+        assert len(rendered_entries) == len(orig_entries) >= 8
+
+        for orig, out in zip(orig_entries, rendered_entries, strict=True):
+            assert out[0] == orig[0]
+            assert out[1] == orig[1], f"Path changed unexpectedly: {orig[1]} -> {out[1]}"
+            assert out[2] == orig[2]
+            if orig[3] == "root":
+                assert out[3] == "root", f"root owner must stay root on {orig[1]}"
+            else:
+                assert out[3] == owner.user, f"User column not substituted on {orig[1]}: {out}"
+            assert out[4] == owner.group, f"Group column not substituted on {orig[1]}: {out}"
+
+    def test_units_follow_recorder_user_group_convention_and_preserve_paths(self) -> None:
+        """All non-root Stage 2 units declare User=silvasonic / Group=silvasonic like Recorder."""
+        install_mod = _load_module_by_path("silvasonic_install_s2_3_units", _INSTALL_PY)
+        env = install_mod.StationEnv(
+            data_root="/var/lib/silvasonic",
+            runtime_path="/run/silvasonic",
+        )
+        owner = install_mod.OwnerInfo(
+            uid=2042,
+            gid=2042,
+            user="station_alpha",
+            group="station_alpha_grp",
+        )
+
+        # Feed every real systemd unit and tmpfiles entry through install.py's host-file mapper.
+        source_files: dict[str, bytes] = {}
+        for unit_path in sorted(_SYSTEMD_DIR.iterdir()):
+            if unit_path.is_file():
+                source_files[f"deploy/native/systemd/{unit_path.name}"] = unit_path.read_bytes()
+        source_files["deploy/native/tmpfiles/silvasonic.conf"] = _TMPFILES_CONF.read_bytes()
+
+        desired = install_mod._desired_host_files_from_mapping(source_files, env, owner)
+        assert "etc/tmpfiles.d/silvasonic.conf" in desired
+
+        # Verify Recorder drop-in substitutes user/group without changing /var/lib/silvasonic.
+        dropin_text = install_mod._render_dropin(env, owner).decode("utf-8")
+        dropin = _parse_unit_text(dropin_text)
+        assert dropin["Service"]["User"] == [owner.user]
+        assert dropin["Service"]["Group"] == [owner.group]
+        assert "/var/lib/silvasonic/recorder" in dropin_text
+        assert "/run/silvasonic" in dropin_text
+
+        # Verify every unit's user/group directives follow the exact Recorder convention so
+        # substituting user/group positions changes every silvasonic user/group while keeping
+        # root, unit names, and /var/lib/silvasonic, /run/silvasonic, /opt/silvasonic,
+        # /etc/silvasonic paths intact.
+        for unit_path in _discovered_service_units():
+            host_rel = f"etc/systemd/system/{unit_path.name}"
+            assert host_rel in desired
+            text = desired[host_rel].decode("utf-8")
+            unit = _parse_unit_text(text)
+            if unit_path.name in _ROOT_SERVICE_EXCEPTIONS:
+                assert unit["Service"]["User"] == ["root"]
+                assert unit["Service"]["Group"] == ["root"]
+            else:
+                assert unit["Service"]["User"] == ["silvasonic"]
+                assert unit["Service"]["Group"] == ["silvasonic"]
+            for prefix in (
+                "/var/lib/silvasonic",
+                "/run/silvasonic",
+                "/opt/silvasonic",
+                "/etc/silvasonic",
+            ):
+                if prefix in unit_path.read_text(encoding="utf-8"):
+                    assert prefix in text
+
+
+@pytest.mark.unit
+class TestNativeMemoryBudgetAndQos:
+    """R2: ADR-0020 4 GB Pi 5 memory budget (2528 MiB <= 2560 MiB) and OOM priority hierarchy."""
+
+    def test_four_gb_memory_budget_sum_fits_adr_0020_cap(self) -> None:
+        caddy_max = _mib(_parse_unit(_CADDY_DROPIN)["Service"]["MemoryMax"][-1])
+        controller_max = _mib(
+            _parse_unit(_SYSTEMD_DIR / "silvasonic-controller.service")["Service"]["MemoryMax"][-1]
+        )
+        processor_max = _mib(
+            _parse_unit(_SYSTEMD_DIR / "silvasonic-processor.service")["Service"]["MemoryMax"][-1]
+        )
+        api_max = _mib(
+            _parse_unit(_SYSTEMD_DIR / "silvasonic-api.service")["Service"]["MemoryMax"][-1]
+        )
+        fleet_max = _mib(
+            _parse_unit(_SYSTEMD_DIR / "silvasonic-fleet-agent.service")["Service"]["MemoryMax"][-1]
+        )
+        helper_max = _mib(
+            _parse_unit(_SYSTEMD_DIR / "silvasonic-network-helper.service")["Service"]["MemoryMax"][
+                -1
+            ]
+        )
+        recorder_max = _mib(
+            _parse_unit(_SYSTEMD_DIR / "silvasonic-recorder@.service")["Service"]["MemoryMax"][-1]
+        )
+        birdnet_max = _mib(
+            _parse_unit(_SYSTEMD_DIR / "silvasonic-birdnet.service")["Service"]["MemoryMax"][-1]
+        )
+        bats_max = _mib(
+            _parse_unit(_SYSTEMD_DIR / "silvasonic-bats.service")["Service"]["MemoryMax"][-1]
+        )
+
+        breakdown = {
+            "caddy": caddy_max,
+            "controller": controller_max,
+            "processor": processor_max,
+            "api": api_max,
+            "fleet-agent": fleet_max,
+            "network-helper": helper_max,
+            "2x-recorder": _RECORDERS_ON_DEFAULT_STATION * recorder_max,
+            "birdnet": birdnet_max,
+            "bats": bats_max,
+        }
+        assert breakdown == {
+            "caddy": 64,
+            "controller": 160,
+            "processor": 256,
+            "api": 256,
+            "fleet-agent": 128,
+            "network-helper": 128,
+            "2x-recorder": 512,
+            "birdnet": 512,
+            "bats": 512,
+        }
+        total = sum(breakdown.values())
+        assert total == _EXPECTED_FOUR_GB_SUM_MIB, (
+            f"Expected {_EXPECTED_FOUR_GB_SUM_MIB} MiB steady-state sum, "
+            f"got {total} MiB: {breakdown}"
+        )
+        assert total <= _FOUR_GB_BUDGET_CAP_MIB, (
+            f"4 GB steady-state sum {total} MiB exceeds ADR-0020 cap {_FOUR_GB_BUDGET_CAP_MIB} MiB"
+        )
+
+    def test_every_unit_sets_memory_high_below_memory_max_and_expected_qos(self) -> None:
+        expected_limits: dict[str, tuple[int, int, str | None, str | None, str, int, int]] = {
+            # name: (MemHigh, MemMax, CPUWeight, CPUQuota, IOWeight, OOM, Nice)
+            "caddy.service.d/silvasonic.conf": (48, 64, "50", "50%", "50", 300, 0),
+            "silvasonic-database-migrate.service": (192, 256, None, "50%", "100", 300, 0),
+            "silvasonic-controller.service": (128, 160, "100", "100%", "100", 300, 0),
+            "silvasonic-processor.service": (208, 256, "80", "100%", "80", 300, 5),
+            "silvasonic-api.service": (192, 256, "100", "50%", "100", 300, 0),
+            "silvasonic-birdnet.service": (448, 512, "50", "100%", "50", 500, 10),
+            "silvasonic-bats.service": (448, 512, "50", "100%", "50", 500, 10),
+            "silvasonic-fleet-agent.service": (96, 128, "20", "10%", "50", 300, 10),
+            "silvasonic-network-helper.service": (96, 128, "20", "25%", "50", 900, 10),
+            "silvasonic-recorder@.service": (192, 256, "1000", None, "1000", -999, -10),
+        }
+        for label, (high, max_, cpu_w, cpu_q, io_w, oom, nice) in expected_limits.items():
+            path = _CADDY_DROPIN if label.startswith("caddy.") else _SYSTEMD_DIR / label
+            service = _parse_unit(path)["Service"]
+            actual_high = _mib(service["MemoryHigh"][-1])
+            actual_max = _mib(service["MemoryMax"][-1])
+            assert actual_high < actual_max, f"{label}: MemoryHigh must be < MemoryMax"
+            assert actual_high == high, f"{label}: MemoryHigh={actual_high}M != {high}M"
+            assert actual_max == max_, f"{label}: MemoryMax={actual_max}M != {max_}M"
+            if cpu_w is not None:
+                assert service.get("CPUWeight") == [cpu_w], f"{label}: CPUWeight mismatch"
+            if cpu_q is not None:
+                assert service.get("CPUQuota") == [cpu_q], f"{label}: CPUQuota mismatch"
+            assert service.get("IOWeight") == [io_w], f"{label}: IOWeight mismatch"
+            assert int(service["OOMScoreAdjust"][-1]) == oom, f"{label}: OOMScoreAdjust mismatch"
+            assert int(service["Nice"][-1]) == nice, f"{label}: Nice mismatch"
+
+    def test_oom_priority_hierarchy(self) -> None:
+        def _oom(path: Path) -> int:
+            return int(_parse_unit(path)["Service"]["OOMScoreAdjust"][-1])
+
+        recorder = _oom(_SYSTEMD_DIR / "silvasonic-recorder@.service")
+        infra = {
+            "caddy": _oom(_CADDY_DROPIN),
+            "database-migrate": _oom(_SYSTEMD_DIR / "silvasonic-database-migrate.service"),
+            "controller": _oom(_SYSTEMD_DIR / "silvasonic-controller.service"),
+            "processor": _oom(_SYSTEMD_DIR / "silvasonic-processor.service"),
+            "api": _oom(_SYSTEMD_DIR / "silvasonic-api.service"),
+            "fleet-agent": _oom(_SYSTEMD_DIR / "silvasonic-fleet-agent.service"),
+        }
+        workers = {
+            "birdnet": _oom(_SYSTEMD_DIR / "silvasonic-birdnet.service"),
+            "bats": _oom(_SYSTEMD_DIR / "silvasonic-bats.service"),
+        }
+        helper = _oom(_SYSTEMD_DIR / "silvasonic-network-helper.service")
+
+        assert recorder == -999
+        assert set(infra.values()) == {300}
+        assert set(workers.values()) == {500}
+        assert helper == 900
+        assert recorder < min(infra.values()) < min(workers.values()) < helper
+
+
+@pytest.mark.unit
+class TestSystemdAnalyzeVerify:
+    """R2: Offline ``systemd-analyze verify`` against all native units and drop-ins."""
+
+    def test_all_units_and_dropins_pass_systemd_analyze_verify(self, tmp_path: Path) -> None:
+        systemd_analyze = shutil.which("systemd-analyze")
+        if systemd_analyze is None:
+            pytest.skip("systemd-analyze not installed")
+
+        root = tmp_path / "sysroot"
+        unit_dir = root / "etc" / "systemd" / "system"
+        unit_dir.mkdir(parents=True)
+
+        # Stub release executables, env files, credentials, and directories under --root.
+        for exe_rel in (
+            "opt/silvasonic/current/venv/bin/python",
+            "opt/silvasonic/current/bin/silvasonic-recorder",
+        ):
+            exe = root / exe_rel
+            exe.parent.mkdir(parents=True, exist_ok=True)
+            exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            exe.chmod(0o755)
+
+        for env_rel in (
+            "etc/silvasonic/station.env",
+            "etc/silvasonic/fleet.env",
+            "etc/silvasonic/gateway.env",
+            "etc/silvasonic/credentials/encryption-key",
+            "etc/silvasonic/credentials/fleet-token",
+            "opt/silvasonic/current/release.env",
+        ):
+            env_file = root / env_rel
+            env_file.parent.mkdir(parents=True, exist_ok=True)
+            env_file.write_text("", encoding="utf-8")
+
+        # Stub Debian host units referenced in After=/Wants=/WantedBy=.
+        for stub in (
+            "multi-user.target",
+            "local-fs.target",
+            "sound.target",
+            "slices.target",
+            "network-online.target",
+            "systemd-tmpfiles-setup.service",
+            "NetworkManager.service",
+            "dbus.service",
+        ):
+            (unit_dir / stub).write_text(
+                f"[Unit]\nDescription=Stub {stub}\nDefaultDependencies=no\n",
+                encoding="utf-8",
+            )
+
+        # Stub Debian packaged caddy.service + our real silvasonic.conf drop-in.
+        caddy_bin = root / "usr" / "bin" / "caddy"
+        caddy_bin.parent.mkdir(parents=True, exist_ok=True)
+        caddy_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        caddy_bin.chmod(0o755)
+        (unit_dir / "caddy.service").write_text(
+            "[Unit]\nDescription=Stub Caddy\n"
+            "[Service]\nType=notify\nUser=caddy\nGroup=caddy\n"
+            "ExecStart=/usr/bin/caddy run --config /etc/caddy/Caddyfile\n"
+            "[Install]\nWantedBy=multi-user.target\n",
+            encoding="utf-8",
+        )
+        caddy_dropin_dir = unit_dir / "caddy.service.d"
+        caddy_dropin_dir.mkdir(parents=True)
+        shutil.copy2(_CADDY_DROPIN, caddy_dropin_dir / "silvasonic.conf")
+
+        # Copy all real units from deploy/native/systemd/.
+        verify_targets: list[str] = []
+        for src in sorted(_SYSTEMD_DIR.iterdir()):
+            if not src.is_file():
+                continue
+            dst = unit_dir / src.name
+            shutil.copy2(src, dst)
+            if src.name.endswith("@.service"):
+                verify_targets.append(
+                    f"/etc/systemd/system/{src.name.replace('@.service', '@test_instance.service')}"
+                )
+            else:
+                verify_targets.append(f"/etc/systemd/system/{src.name}")
+        verify_targets.append("/etc/systemd/system/caddy.service")
+
+        # Also install rendered 8 GB worker drop-ins to prove systemd accepts them too.
+        ram_mod = _load_module_by_path("silvasonic_ram_dropin_verify", _RAM_DROPIN_PY)
+        for rel_path, content in ram_mod.render_dropin_files(8062).items():
+            target = root / rel_path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(content)
+
+        proc = subprocess.run(
+            [
+                systemd_analyze,
+                f"--root={root}",
+                "verify",
+                "--recursive-errors=no",
+                *verify_targets,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        detail = (proc.stderr or proc.stdout).strip()
+        if proc.returncode != 0 and "Read-only file system" in detail:
+            pytest.skip(f"systemd-analyze cannot initialize in read-only sandbox: {detail}")
+        assert proc.returncode == 0, f"systemd-analyze verify failed:\n{detail}"
+
+
+@pytest.mark.unit
+class TestNativeCaddyfileAndDropin:
+    """R3 & Addendum #7: Native Caddyfile (plain HTTP now, HTTPS later) and systemd drop-in."""
+
+    def test_caddyfile_structure_logging_and_https_readiness(self) -> None:
+        assert _CADDYFILE.is_file(), f"Missing native Caddyfile: {_CADDYFILE}"
+        raw = _CADDYFILE.read_text(encoding="utf-8")
+        active = _strip_caddy_comments(raw)
+        active_text = "\n".join(active)
+
+        # S3-3: No output file, no /var/log/caddy, no legacy dev proxies, no 0.0.0.0.
+        assert "output file" not in raw
+        assert "/var/log/caddy" not in raw
+        assert "output stderr" in active_text
+        for forbidden in ("/db-viewer", "/docs", "host.containers.internal", "api:8000", "0.0.0.0"):
+            assert forbidden not in raw, f"Forbidden token {forbidden!r} in native Caddyfile"
+
+        # Addendum #7 property 1: no absolute http:// URL anywhere in redirects, headers, or file.
+        assert "http://" not in raw, (
+            "Native Caddyfile must not assume plain http:// in any redirect, header, or directive"
+        )
+
+        # Addendum #7: automatic HTTPS off in global options block; single listen address/port.
+        blocks = _caddy_top_level_blocks(active)
+        global_blocks = [body for header, body in blocks if not header]
+        site_blocks = [(header, body) for header, body in blocks if header]
+        assert len(global_blocks) == 1, "Expected one global options block"
+        assert "auto_https off" in global_blocks[0], "Global block must set auto_https off"
+        assert not any(
+            line.startswith(("http_port ", "https_port ")) for line in global_blocks[0]
+        ), "Listen port must come from one place (the site block), not global http_port"
+
+        # Addendum #7 property 2: listen address and port come from one place.
+        assert len(site_blocks) == 1, f"Expected exactly one site block, found {len(site_blocks)}"
+        site_header, site_lines = site_blocks[0]
+        assert site_header == "{$SILVASONIC_GATEWAY_ADDRESS::80}", (
+            f"Single site address should default to :80 via env var, got {site_header!r}"
+        )
+        assert not any(line.startswith("bind ") for line in site_lines), (
+            "Listen address must come from the single site address, not a separate bind directive"
+        )
+
+        # S3-3: basic_auth from SILVASONIC_GATEWAY_USER & SILVASONIC_GATEWAY_PASSWORD_HASH.
+        assert any(
+            "SILVASONIC_GATEWAY_USER" in line and "SILVASONIC_GATEWAY_PASSWORD_HASH" in line
+            for line in site_lines
+        )
+        assert any(line.startswith("basic_auth ") for line in site_lines)
+
+        # S3-3 & Addendum #7: /api/* reverse_proxy forwards scheme and host to 127.0.0.1:8000.
+        assert "handle /api/* {" in site_lines
+        assert any(line.startswith("reverse_proxy 127.0.0.1:8000") for line in site_lines)
+        assert "header_up X-Forwarded-Proto {scheme}" in site_lines
+        assert "header_up X-Forwarded-Host {host}" in site_lines
+
+        # S3-3: static web root at /opt/silvasonic/current/web.
+        assert "root * /opt/silvasonic/current/web" in site_lines
+
+    def test_caddyfile_passes_caddy_validate_when_installed(self) -> None:
+        caddy_bin = shutil.which("caddy")
+        if caddy_bin is None:
+            pytest.skip("caddy binary not installed on PATH")
+        env = {
+            **os.environ,
+            "SILVASONIC_GATEWAY_PASSWORD_HASH": (
+                "$2a$14$T0vFTVr0QOSNT4/fbg.h0.GFYp9mdKI8iyDF7IdBndoovRnhW.mVa"
+            ),
+        }
+        proc = subprocess.run(
+            [caddy_bin, "validate", "--config", str(_CADDYFILE), "--adapter", "caddyfile"],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        assert proc.returncode == 0, f"caddy validate failed:\n{proc.stderr}\n{proc.stdout}"
+
+    def test_caddy_systemd_dropin_directives(self) -> None:
+        raw = _CADDY_DROPIN.read_text(encoding="utf-8")
+        assert "/var/log/caddy" not in raw, (
+            "caddy.service.d/silvasonic.conf must grant no /var/log/caddy path"
+        )
+        assert "/etc/silvasonic/station.env" not in raw, (
+            "caddy drop-in must isolate credentials in gateway.env, not station.env"
+        )
+        dropin = _parse_unit(_CADDY_DROPIN)
+        assert set(_tokens(dropin, "Unit", "After")) >= {
+            "network-online.target",
+            "silvasonic-api.service",
+        }
+        service = dropin["Service"]
+        assert service.get("EnvironmentFile") == ["-/etc/silvasonic/gateway.env"]
+        assert service.get("Slice") == ["silvasonic.slice"]
+        assert service.get("ProtectSystem") == ["strict"]
+        assert service.get("ProtectHome") == ["yes"]
+        assert "/run/dbus/system_bus_socket" in _tokens(dropin, "Service", "InaccessiblePaths")
+        assert "CAP_NET_BIND_SERVICE" in _tokens(dropin, "Service", "AmbientCapabilities")
+
+
+@pytest.mark.unit
+class TestTmpfilesJournaldAndReadWritePathsParity:
+    """R3: tmpfiles.d coverage, ADR-0042 §2.10 ReadWritePaths parity, and journald drop-in."""
+
+    def test_tmpfiles_preserves_stage1_lines_and_covers_all_runtime_rw_paths(self) -> None:
+        raw = _TMPFILES_CONF.read_text(encoding="utf-8")
+        assert "/run/silvasonic/network-helper" not in raw
+        assert "silvasonic-net" not in raw
+
+        lines = [
+            line.strip()
+            for line in raw.splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        ]
+        # Stage 1's two lines stay first (preserving existing playbook test invariants).
+        assert lines[0] == "d /run/silvasonic 0755 silvasonic silvasonic -"
+        assert lines[1] == "d /run/silvasonic-network-helper 0750 root silvasonic -"
+
+        declared_dirs: dict[str, tuple[str, str, str]] = {}
+        for line in lines:
+            parts = line.split()
+            assert len(parts) == 6 and parts[0] == "d" and parts[5] == "-"
+            declared_dirs[parts[1]] = (parts[2], parts[3], parts[4])
+
+        expected_singletons = (
+            "controller",
+            "processor",
+            "api",
+            "birdnet",
+            "bats",
+            "fleet-agent",
+        )
+        for svc in expected_singletons:
+            subdir = f"/run/silvasonic/{svc}"
+            assert declared_dirs.get(subdir) == ("0755", "silvasonic", "silvasonic"), (
+                f"tmpfiles.d missing singleton dir {subdir}"
+            )
+
+        # Every unit's ReadWritePaths= entry under /run/ must be pre-created by tmpfiles.d.
+        for unit_path in _discovered_service_units():
+            unit = _parse_unit(unit_path)
+            for token in _tokens(unit, "Service", "ReadWritePaths"):
+                clean = token.lstrip("-")
+                if clean.startswith("/run/"):
+                    assert clean in declared_dirs, (
+                        f"{unit_path.name} sets ReadWritePaths={clean}, "
+                        f"which is not declared in {_TMPFILES_CONF.name}"
+                    )
+
+    def test_stage2_units_var_lib_read_write_paths_match_adr_0042_table(self) -> None:
+        adr_rw = _adr_0042_var_lib_rw_paths()
+        for unit_name in sorted(_STAGE2_PYTHON_SERVICES):
+            assert unit_name in adr_rw, f"{unit_name} missing from ADR-0042 §2.10 table"
+            unit = _parse_unit(_SYSTEMD_DIR / unit_name)
+            unit_var_lib = {
+                token.lstrip("-")
+                for token in _tokens(unit, "Service", "ReadWritePaths")
+                if token.lstrip("-").startswith("/var/lib/silvasonic")
+            }
+            assert unit_var_lib == adr_rw[unit_name], (
+                f"{unit_name} /var/lib/silvasonic ReadWritePaths mismatch: "
+                f"unit={sorted(unit_var_lib)} vs ADR-0042 §2.10={sorted(adr_rw[unit_name])}"
+            )
+
+    def test_journald_dropin_directives(self) -> None:
+        conf = _parse_unit(_JOURNALD_CONF)
+        journal = conf["Journal"]
+        assert journal.get("Storage") == ["persistent"]
+        assert journal.get("SystemMaxUse") == ["500M"]
+        assert journal.get("SyncIntervalSec") == ["30s"]
+
+
+@pytest.mark.unit
+class TestRamDropinGenerator:
+    """R3 & Rule 3: stdlib-only per-RAM-class worker drop-in generator."""
+
+    def test_ram_dropin_uses_stdlib_imports_only_and_no_type_ignore(self) -> None:
+        assert _RAM_DROPIN_PY.is_file(), f"Missing {_RAM_DROPIN_PY}"
+        source = _RAM_DROPIN_PY.read_text(encoding="utf-8")
+        assert not re.search(r"#\s*type:\s*ignore\b", source), (
+            "deploy/native/ram_dropin.py must not contain # type: ignore"
+        )
+        tree = ast.parse(source, filename=str(_RAM_DROPIN_PY))
+        imported: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    imported.add(alias.name.split(".", 1)[0])
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                imported.add(node.module.split(".", 1)[0])
+        non_stdlib = sorted(m for m in imported if m not in sys.stdlib_module_names)
+        assert not non_stdlib, f"ram_dropin.py imports non-stdlib module(s): {non_stdlib}"
+
+    @pytest.mark.parametrize(
+        ("label", "mem_total_kb", "expected_birdnet", "expected_bats"),
+        [
+            ("2gb", 2 * 1024 * 1024, ("448M", "512M"), ("448M", "512M")),
+            ("4gb-rpi5", 4_126_720, ("448M", "512M"), ("448M", "512M")),
+            ("4gb-exact-boundary", 4096 * 1024, ("448M", "512M"), ("448M", "512M")),
+            ("above-4gb-boundary", 4097 * 1024, ("1024M", "1152M"), ("512M", "640M")),
+            ("8gb-rpi5", 8_255_488, ("1024M", "1152M"), ("512M", "640M")),
+            ("16gb", 16 * 1024 * 1024, ("1024M", "1152M"), ("512M", "640M")),
+        ],
+    )
+    def test_meminfo_fixtures_render_expected_worker_dropins(
+        self,
+        tmp_path: Path,
+        label: str,
+        mem_total_kb: int,
+        expected_birdnet: tuple[str, str],
+        expected_bats: tuple[str, str],
+    ) -> None:
+        ram_mod = _load_module_by_path("silvasonic_ram_dropin_test", _RAM_DROPIN_PY)
+        meminfo = tmp_path / f"meminfo-{label}"
+        meminfo.write_text(
+            f"MemTotal:       {mem_total_kb:8d} kB\n"
+            f"MemFree:          512000 kB\n"
+            f"MemAvailable:    1024000 kB\n",
+            encoding="utf-8",
+        )
+        total_mib = ram_mod.read_mem_total_mib(meminfo)
+        assert total_mib == mem_total_kb // 1024
+
+        dropins = ram_mod.render_worker_dropins(total_mib)
+        assert set(dropins) == {"silvasonic-birdnet.service", "silvasonic-bats.service"}
+
+        birdnet = _parse_unit_text(dropins["silvasonic-birdnet.service"])["Service"]
+        bats = _parse_unit_text(dropins["silvasonic-bats.service"])["Service"]
+        assert (birdnet["MemoryHigh"][-1], birdnet["MemoryMax"][-1]) == expected_birdnet
+        assert (bats["MemoryHigh"][-1], bats["MemoryMax"][-1]) == expected_bats
+
+        files = ram_mod.render_dropin_files(total_mib)
+        assert set(files) == {
+            f"etc/systemd/system/silvasonic-birdnet.service.d/{ram_mod.DROPIN_FILENAME}",
+            f"etc/systemd/system/silvasonic-bats.service.d/{ram_mod.DROPIN_FILENAME}",
+        }
+
+    @pytest.mark.parametrize(
+        "bad_meminfo",
+        [
+            "",
+            "MemFree: 1024 kB\n",
+            "MemTotal: 0 kB\n",
+            "MemTotal: -4096 kB\n",
+            "MemTotal: notanumber kB\n",
+        ],
+    )
+    def test_invalid_meminfo_raises_value_error(self, bad_meminfo: str) -> None:
+        ram_mod = _load_module_by_path("silvasonic_ram_dropin_err", _RAM_DROPIN_PY)
+        with pytest.raises(ValueError):
+            ram_mod.parse_meminfo_total_mib(bad_meminfo)
