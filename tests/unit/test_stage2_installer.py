@@ -4407,3 +4407,292 @@ class TestStage2UninstallAndStage1RollbackOwnership:
         assert ["stop", "silvasonic.target"] in calls2, calls2
         reload_idx2 = calls2.index(["daemon-reload"])
         assert ["restart", helper] in calls2[reload_idx2 + 1 :], calls2
+
+    def test_c3_f8_stale_stage1_dropins_preserved_and_restored_on_stage1_rollback_and_uninstall(
+        self, tmp_path: Path
+    ) -> None:
+        """C3 F8: stale Stage 1 Recorder drop-ins are preserved before removal and restored."""
+        stale_rel = "etc/systemd/system/silvasonic-recorder@.service.d/20-legacy-home.conf"
+        stale_body = "[Service]\nReadWritePaths=/home/silvasonic/recordings\n"
+
+        # Case 1: Stage 1 -> Stage 2 v1 -> Stage 2 v2 -> rollback Stage 2 v1 -> rollback Stage 1.
+        c1 = tmp_path / "case1"
+        c1.mkdir()
+        root1, _ = _setup_station_root(c1)
+        bin_dir1, _, _ = _install_fake_tools(c1, root=root1)
+        _init_station_env(bin_dir1, root1)
+        tb_s1, _ = _build_stage2_tarball(c1, version="0.12.0", commit="1" * 40, stage=1)
+        assert _run_installer(bin_dir1, ["--root", str(root1), "install", str(tb_s1)])[0] == 0
+
+        stale1 = root1 / stale_rel
+        stale1.parent.mkdir(parents=True, exist_ok=True)
+        stale1.write_text(stale_body, encoding="utf-8")
+        os.chmod(stale1, 0o640)
+
+        tb_s2_v1, _ = _build_stage2_tarball(c1, version="0.14.0", commit="2" * 40, stage=2)
+        code, out = _run_installer(
+            bin_dir1,
+            [
+                "--root",
+                str(root1),
+                "install",
+                "--skip-models",
+                "--containers-stopped",
+                str(tb_s2_v1),
+            ],
+        )
+        assert code == 0, out
+        assert not stale1.exists(), "Stage 2 must remove stale Stage 1 drop-in"
+        state1 = json.loads(
+            (root1 / "opt" / "silvasonic" / "managed-host-files.json").read_text(encoding="utf-8")
+        )
+        assert stale_rel in state1.get("preserved", {}), state1
+        backup1 = root1 / state1["preserved"][stale_rel]["backup"]
+        assert backup1.is_file()
+        assert backup1.read_text(encoding="utf-8") == stale_body
+        assert (backup1.stat().st_mode & 0o777) == 0o640
+
+        # Upgrading Stage 2 v1 -> Stage 2 v2 keeps the stale drop-in absent and preserved.
+        tb_s2_v2, _ = _build_stage2_tarball(c1, version="0.15.0", commit="3" * 40, stage=2)
+        code, out = _run_installer(
+            bin_dir1,
+            ["--root", str(root1), "install", "--skip-models", str(tb_s2_v2)],
+        )
+        assert code == 0, out
+        assert not stale1.exists()
+        state2 = json.loads(
+            (root1 / "opt" / "silvasonic" / "managed-host-files.json").read_text(encoding="utf-8")
+        )
+        assert stale_rel in state2.get("preserved", {}), state2
+        assert backup1.is_file()
+
+        # Rolling back Stage 2 v2 -> Stage 2 v1 keeps it absent and preserved.
+        code, out = _run_installer(bin_dir1, ["--root", str(root1), "rollback"])
+        assert code == 0, out
+        assert not stale1.exists()
+        state_rb_s2 = json.loads(
+            (root1 / "opt" / "silvasonic" / "managed-host-files.json").read_text(encoding="utf-8")
+        )
+        assert stale_rel in state_rb_s2.get("preserved", {}), state_rb_s2
+
+        # Rolling back to Stage 1 restores the preserved stale drop-in with original mode.
+        code, out = _run_installer(
+            bin_dir1,
+            ["--root", str(root1), "rollback", "--to", "0.12.0+11111111"],
+        )
+        assert code == 0, out
+        assert stale1.is_file(), "rollback to Stage 1 must restore preserved stale drop-in"
+        assert stale1.read_text(encoding="utf-8") == stale_body
+        assert (stale1.stat().st_mode & 0o777) == 0o640
+        state_s1 = json.loads(
+            (root1 / "opt" / "silvasonic" / "managed-host-files.json").read_text(encoding="utf-8")
+        )
+        assert "preserved" not in state_s1, state_s1
+        assert list(state_s1.keys()) == ["release", "files", "reloads_pending"], state_s1
+        assert not (root1 / "opt" / "silvasonic" / "preserved-host-files").exists()
+
+        # Case 2: Stage 1 -> Stage 2 -> uninstall (dry-run + real) restores the stale drop-in.
+        c2 = tmp_path / "case2"
+        c2.mkdir()
+        root2, _ = _setup_station_root(c2)
+        bin_dir2, _, _ = _install_fake_tools(c2, root=root2)
+        _init_station_env(bin_dir2, root2)
+        tb2_s1, _ = _build_stage2_tarball(c2, version="0.12.0", commit="4" * 40, stage=1)
+        assert _run_installer(bin_dir2, ["--root", str(root2), "install", str(tb2_s1)])[0] == 0
+        stale2 = root2 / stale_rel
+        stale2.parent.mkdir(parents=True, exist_ok=True)
+        stale2.write_text(stale_body, encoding="utf-8")
+        os.chmod(stale2, 0o640)
+        tb2_s2, _ = _build_stage2_tarball(c2, version="0.14.0", commit="5" * 40, stage=2)
+        assert (
+            _run_installer(
+                bin_dir2,
+                [
+                    "--root",
+                    str(root2),
+                    "install",
+                    "--skip-models",
+                    "--containers-stopped",
+                    str(tb2_s2),
+                ],
+            )[0]
+            == 0
+        )
+        assert not stale2.exists()
+
+        code_dr, out_dr = _run_installer(bin_dir2, ["--root", str(root2), "uninstall", "--dry-run"])
+        assert code_dr == 0, out_dr
+        assert stale_rel in out_dr.get("restored_host_files", []), out_dr
+        assert not any(a == f"rmdir {stale2.parent}" for a in out_dr.get("actions", [])), out_dr
+        assert not stale2.exists()
+
+        code_un, out_un = _run_installer(bin_dir2, ["--root", str(root2), "uninstall"])
+        assert code_un == 0, out_un
+        assert stale_rel in out_un.get("restored_host_files", []), out_un
+        assert stale2.is_file()
+        assert stale2.read_text(encoding="utf-8") == stale_body
+        assert (stale2.stat().st_mode & 0o777) == 0o640
+        assert not (root2 / "opt" / "silvasonic" / "preserved-host-files").exists()
+
+        # Case 3: Fresh Stage 2 install failing after host files restores the stale drop-in.
+        c3 = tmp_path / "case3"
+        c3.mkdir()
+        root3, _ = _setup_station_root(c3)
+        stale3 = root3 / stale_rel
+        stale3.parent.mkdir(parents=True, exist_ok=True)
+        stale3.write_text(stale_body, encoding="utf-8")
+        os.chmod(stale3, 0o640)
+        bin_dir3, _, _ = _install_fake_tools(
+            c3, root=root3, fail_restart_units=["silvasonic-migrate.service"]
+        )
+        _init_station_env(bin_dir3, root3)
+        tb3_s2, _ = _build_stage2_tarball(c3, version="0.14.0", commit="6" * 40, stage=2)
+        code_f, out_f = _run_installer(
+            bin_dir3, ["--root", str(root3), "install", "--skip-models", str(tb3_s2)]
+        )
+        assert code_f != 0, out_f
+        assert stale3.is_file(), "failed fresh Stage 2 cleanup must restore stale drop-in"
+        assert stale3.read_text(encoding="utf-8") == stale_body
+        assert (stale3.stat().st_mode & 0o777) == 0o640
+
+    def test_c3_f9_preserved_dir_is_0700_and_copies_keep_original_mode_and_owner(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """C3 F9: preserved dir is 0700 root and copies/restores keep original mode & owner."""
+        # Part A: End-to-end non-root mode preservation + tightening of pre-existing wider dir.
+        e2e = tmp_path / "e2e"
+        e2e.mkdir()
+        root, _ = _setup_station_root(e2e)
+        preserved_dir = root / "opt" / "silvasonic" / "preserved-host-files"
+        preserved_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(preserved_dir, 0o755)  # Pre-existing wider mode must be tightened to 0700.
+
+        caddyfile = root / "etc" / "caddy" / "Caddyfile"
+        caddyfile.parent.mkdir(parents=True, exist_ok=True)
+        secret_caddy = ":443 {\n    basicauth * {\n        admin $2a$14$secret\n    }\n}\n"
+        caddyfile.write_text(secret_caddy, encoding="utf-8")
+        os.chmod(caddyfile, 0o600)
+
+        helper = root / "etc" / "systemd" / "system" / "silvasonic-network-helper.service"
+        helper.parent.mkdir(parents=True, exist_ok=True)
+        proto_helper = "[Unit]\nDescription=Prototype\n[Service]\nExecStart=/usr/bin/true\n"
+        helper.write_text(proto_helper, encoding="utf-8")
+        os.chmod(helper, 0o640)
+
+        bin_dir, _, _ = _install_fake_tools(e2e, root=root)
+        _init_station_env(bin_dir, root)
+        tb, _ = _build_stage2_tarball(e2e, stage=2)
+        code, out = _run_installer(
+            bin_dir, ["--root", str(root), "install", "--skip-models", str(tb)]
+        )
+        assert code == 0, out
+
+        assert (preserved_dir.stat().st_mode & 0o777) == 0o700, (
+            f"preserved dir must be 0700, got {oct(preserved_dir.stat().st_mode & 0o777)}"
+        )
+        state = json.loads(
+            (root / "opt" / "silvasonic" / "managed-host-files.json").read_text(encoding="utf-8")
+        )
+        c_entry = state["preserved"]["etc/caddy/Caddyfile"]
+        h_entry = state["preserved"]["etc/systemd/system/silvasonic-network-helper.service"]
+        assert c_entry["mode"] == 0o600
+        assert c_entry["uid"] == os.getuid()
+        assert c_entry["gid"] == os.getgid()
+        assert h_entry["mode"] == 0o640
+        assert (root / c_entry["backup"]).stat().st_mode & 0o777 == 0o600
+        assert (root / h_entry["backup"]).stat().st_mode & 0o777 == 0o640
+
+        code_un, out_un = _run_installer(bin_dir, ["--root", str(root), "uninstall"])
+        assert code_un == 0, out_un
+        assert caddyfile.read_text(encoding="utf-8") == secret_caddy
+        assert (caddyfile.stat().st_mode & 0o777) == 0o600
+        assert helper.read_text(encoding="utf-8") == proto_helper
+        assert (helper.stat().st_mode & 0o777) == 0o640
+
+        # Part B: Simulated root (geteuid() == 0) verifies dir chown(0, 0), never-wider open
+        # modes, and fchown(orig_uid, orig_gid) before fchmod(orig_mode) on preserve & restore.
+        inst = _load_module("silvasonic_install_f9", _INSTALL_SCRIPT)
+        unit_root = tmp_path / "root_sim"
+        unit_root.mkdir()
+        orig_path = unit_root / "etc" / "caddy" / "Caddyfile"
+        orig_path.parent.mkdir(parents=True, exist_ok=True)
+        orig_path.write_bytes(b"secret-caddy-content\n")
+        os.chmod(orig_path, 0o640)
+
+        orig_fstat = os.fstat
+        orig_open = os.open
+        orig_fchmod = os.fchmod
+        events: list[tuple[str, Any]] = []
+
+        def _fake_fstat(fd: int) -> os.stat_result:
+            st = orig_fstat(fd)
+            return os.stat_result(
+                (
+                    st.st_mode,
+                    st.st_ino,
+                    st.st_dev,
+                    st.st_nlink,
+                    112,
+                    119,
+                    st.st_size,
+                    st.st_atime,
+                    st.st_mtime,
+                    st.st_ctime,
+                )
+            )
+
+        def _spy_open(path: Any, flags: int, mode: int = 0o777, **kwargs: Any) -> int:
+            if flags & os.O_CREAT:
+                events.append(("open_create", (str(path), mode)))
+            return orig_open(path, flags, mode, **kwargs)
+
+        def _spy_chown(path: Any, uid: int, gid: int) -> None:
+            events.append(("chown", (str(path), uid, gid)))
+
+        def _spy_fchown(fd: int, uid: int, gid: int) -> None:
+            events.append(("fchown", (uid, gid)))
+
+        def _spy_fchmod(fd: int, mode: int) -> None:
+            events.append(("fchmod", mode))
+            orig_fchmod(fd, mode)
+
+        monkeypatch.setattr(inst.os, "geteuid", lambda: 0)
+        monkeypatch.setattr(inst.os, "fstat", _fake_fstat)
+        monkeypatch.setattr(inst.os, "open", _spy_open)
+        monkeypatch.setattr(inst.os, "chown", _spy_chown)
+        monkeypatch.setattr(inst.os, "fchown", _spy_fchown)
+        monkeypatch.setattr(inst.os, "fchmod", _spy_fchmod)
+
+        snap = inst._preserve_pre_existing_host_file(
+            unit_root, "etc/caddy/Caddyfile", dry_run=False, actions=[]
+        )
+        assert snap is not None
+        assert snap["mode"] == 0o640
+        assert snap["uid"] == 112
+        assert snap["gid"] == 119
+        pdir = unit_root / "opt" / "silvasonic" / "preserved-host-files"
+        assert (pdir.stat().st_mode & 0o777) == 0o700
+        assert ("chown", (str(pdir), 0, 0)) in events, events
+        open_creates = [m for k, (_, m) in events if k == "open_create"]
+        assert open_creates, f"preserve must use os.open(O_CREAT) with bounded mode, got {events}"
+        assert all((m & ~0o640) == 0 and (m & 0o077) == 0 for m in open_creates), open_creates
+        assert ("fchown", (112, 119)) in events, events
+        assert ("fchmod", 0o640) in events, events
+        assert events.index(("fchown", (112, 119))) < events.index(("fchmod", 0o640)), events
+
+        # Replace destination with a world-readable Stage 2 file, then restore.
+        orig_path.write_bytes(b"stage2-caddy\n")
+        os.chmod(orig_path, 0o644)
+        events.clear()
+        ok_restored = inst._restore_preserved_host_file(
+            unit_root, "etc/caddy/Caddyfile", snap, dry_run=False, actions=[]
+        )
+        assert ok_restored is True
+        assert orig_path.read_bytes() == b"secret-caddy-content\n"
+        assert (orig_path.stat().st_mode & 0o777) == 0o640
+        restore_opens = [m for k, (_, m) in events if k == "open_create"]
+        assert restore_opens, f"restore must use os.open(O_CREAT) with bounded mode, got {events}"
+        assert all((m & ~0o640) == 0 and (m & 0o077) == 0 for m in restore_opens), restore_opens
+        assert ("fchown", (112, 119)) in events, events
+        assert ("fchmod", 0o640) in events, events
+        assert events.index(("fchown", (112, 119))) < events.index(("fchmod", 0o640)), events
