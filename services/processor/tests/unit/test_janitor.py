@@ -2012,3 +2012,86 @@ class TestClosedJournalPruningEfficiency:
             assert r_25h.kept_unindexed == 1
             assert spy_validate.call_count == 0
             assert session.execute.call_count == 0
+
+    async def test_e3_prune_many_closed_dual_stream_journals_stays_memory_bounded(
+        self, tmp_path: Path
+    ) -> None:
+        """F1: Pruning many 8,640-line dual-stream journals processes incrementally in O(1) RAM."""
+        import gc
+        import tracemalloc
+        from datetime import UTC, date, datetime
+
+        from silvasonic.processor import janitor
+        from silvasonic.processor.janitor import prune_closed_journals
+
+        days = 6
+        mics = 2
+        lines_per_day = 8640
+        base_ord = date(2026, 11, 1).toordinal()
+        for m in range(mics):
+            ws = tmp_path / f"mic-{m:02d}"
+            (ws / "data" / "raw").mkdir(parents=True, exist_ok=True)
+            (ws / "data" / "processed").mkdir(parents=True, exist_ok=True)
+            jdir = ws / "journal"
+            jdir.mkdir(parents=True, exist_ok=True)
+            for d in range(days):
+                day = date.fromordinal(base_ord + d).isoformat()
+                with (jdir / f"segments-{day}.jsonl").open("w", encoding="utf-8") as fh:
+                    for i in range(lines_per_day):
+                        h = (i * 10) // 3600
+                        mi = ((i * 10) % 3600) // 60
+                        sec = (i * 10) % 60
+                        seq = d * lines_per_day + i
+                        stem = f"{day}T{h:02d}-{mi:02d}-{sec:02d}Z_10s_1a2b3c4d_{seq:08d}"
+                        fh.write(
+                            f'{{"v":1,"segment":"{stem}","run_id":"1a2b3c4d","sequence":{seq},'
+                            f'"started_at":"{day}T{h:02d}:{mi:02d}:{sec:02d}Z","clock_synced":true,'
+                            f'"frames_lost_before":0,"files":{{"raw":{{"name":"{stem}.flac",'
+                            f'"sample_rate_hz":384000,"channels":1,"frames":3840000,'
+                            f'"size_bytes":3921024,"sha256":"{"0" * 64}"}},'
+                            f'"processed":{{"name":"{stem}.flac","sample_rate_hz":48000,'
+                            f'"channels":1,"frames":480000,"size_bytes":412000,'
+                            f'"sha256":"{"f" * 64}"}}}}}}\n'
+                        )
+
+        first_journal = tmp_path / "mic-00" / "journal" / "segments-2026-11-01.jsonl"
+        deleted_at = datetime(2026, 11, 20, tzinfo=UTC)
+
+        class _NoOpDeletedSession:
+            async def execute(self, stmt: Any, *_args: Any, **_kwargs: Any) -> Any:
+                paths = next(iter(stmt.compile().params.values()))
+                res = MagicMock()
+                res.all.return_value = [(p, deleted_at) for p in paths]
+                return res
+
+            async def rollback(self) -> None:
+                pass
+
+        real_parse = janitor._parse_and_check_closed_journal
+        parse_calls = 0
+        first_unlinked_before_last_parse = False
+
+        def spy_parse(*args: Any, **kwargs: Any) -> Any:
+            nonlocal parse_calls, first_unlinked_before_last_parse
+            parse_calls += 1
+            if parse_calls == days * mics:
+                first_unlinked_before_last_parse = not first_journal.exists()
+            return real_parse(*args, **kwargs)
+
+        session: Any = _NoOpDeletedSession()
+        gc.collect()
+        tracemalloc.start()
+        try:
+            with patch.object(janitor, "_parse_and_check_closed_journal", new=spy_parse):
+                result = await prune_closed_journals(session, tmp_path, now=self._now())
+            _cur_b, peak_b = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        assert result.pruned == days * mics
+        assert peak_b < 16 * 1024 * 1024, (
+            f"peak traced memory {peak_b / (1024 * 1024):.1f} MiB exceeds 16 MiB bound"
+        )
+        assert first_unlinked_before_last_parse is True, (
+            "first journal must be verified and unlinked before all remaining journals are parsed"
+        )
