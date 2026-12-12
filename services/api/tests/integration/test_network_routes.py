@@ -184,7 +184,10 @@ class TestWithoutHelper:
 
     async def test_default_path_is_the_hosts_socket(self) -> None:
         """Unset, the API looks where the helper puts its socket."""
-        assert Path("/run/silvasonic/network-helper.sock") == ApiSettings().NETWORK_HELPER_SOCKET
+        assert (
+            Path("/run/silvasonic-network-helper/network-helper.sock")
+            == ApiSettings().NETWORK_HELPER_SOCKET
+        )
 
 
 @pytest.mark.integration
