@@ -80,6 +80,12 @@ TABLE_WRITERS: dict[str, frozenset[str]] = {
             "processor.janitor",
         }
     ),
+    # core.database.environment is the single writer for the long-form
+    # environmental tables (ADR-0053 §2.3).
+    "environment_fetches": frozenset({"core.database.environment"}),
+    "environment_observations": frozenset({"core.database.environment"}),
+    "environment_series": frozenset({"core.database.environment"}),
+    "environment_sources": frozenset({"core.database.environment"}),
     "microphone_profiles": frozenset({"controller.seeder"}),
     # By column: the Station API writes what a client sets — name, enabled,
     # enrollment_state, profile_slug (PATCH /microphones/{microphone_id});
