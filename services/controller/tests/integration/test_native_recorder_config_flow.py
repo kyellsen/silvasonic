@@ -205,3 +205,132 @@ class TestNativeRecorderConfigAndMarkerFlow:
         time.sleep(0.08)
         await loop._reconcile_once()
         assert not file_b.exists()
+
+    async def test_refused_card_stays_connected_visible_in_health_and_does_not_block_siblings(
+        self, tmp_path: Path, runtime_dir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """M1: refused card stays connected (no new row), shows in device_scan, never holds siblings."""
+        data_root = tmp_path / "data-root"
+        monkeypatch.setenv("SILVASONIC_DATA_ROOT", str(data_root))
+        monkeypatch.delenv("SILVASONIC_RECORDER_CONFIG_DIR", raising=False)
+        monkeypatch.delenv("SILVASONIC_RECORDINGS_DIR", raising=False)
+        monkeypatch.delenv("SILVASONIC_WORKER_MARKERS_DIR", raising=False)
+
+        upgraded_bad_id = "0869-0389-SN 01"
+        async with get_session() as session:
+            await ConfigSeeder().seed(session)
+            await ProfileBootstrapper().seed(session)
+            await ModuleSeeder().seed(session)
+            # Pre-existing upgraded row whose USB serial has a space.
+            session.add(
+                Microphone(
+                    hardware_id=upgraded_bad_id,
+                    name="Legacy Space Serial Mic",
+                    serial_number="SN 01",
+                    model="UltraMic 384K",
+                    connection_state="connected",
+                    enrollment_state="enrolled",
+                    enabled=True,
+                    profile_slug="ultramic_384_evo",
+                    workspace_name="ultramic-384-evo-sn01",
+                    hardware={"usb_vendor_id": "0869", "usb_product_id": "0389"},
+                )
+            )
+            await session.commit()
+
+        # Build a real synthetic sysfs tree with:
+        # card 1 = valid good mic, card 2 = upgraded refused mic ("SN 01"),
+        # card 3 = brand-new refused mic ("BAD/02", no DB row).
+        sys_root = tmp_path / "sysfs"
+        sound_class = sys_root / "class" / "sound"
+        sound_class.mkdir(parents=True)
+        usb_bus = sys_root / "bus" / "usb"
+        usb_bus.mkdir(parents=True)
+
+        def _add_usb_card(idx: int, bus_path: str, serial: str) -> None:
+            usb_dev = sys_root / "devices" / "pci0000:00" / "usb1" / bus_path
+            card_dir = usb_dev / f"{bus_path}:1.0" / "sound" / f"card{idx}"
+            card_dir.mkdir(parents=True)
+            (usb_dev / "subsystem").symlink_to(usb_bus)
+            (usb_dev / "uevent").write_text("DEVTYPE=usb_device\n", encoding="utf-8")
+            (usb_dev / "idVendor").write_text("0869\n", encoding="utf-8")
+            (usb_dev / "idProduct").write_text("0389\n", encoding="utf-8")
+            (usb_dev / "serial").write_text(f"{serial}\n", encoding="utf-8")
+            (sound_class / f"card{idx}").symlink_to(card_dir)
+
+        _add_usb_card(1, "1-1.1", "TEST0001CAFE")
+        _add_usb_card(2, "1-1.2", "SN 01")
+        _add_usb_card(3, "1-1.3", "BAD/02")
+
+        cards_file = tmp_path / "cards"
+        cards_file.write_text(
+            " 1 [GoodMic ]: USB-Audio - UltraMic 384K\n"
+            " 2 [SpaceMic]: USB-Audio - UltraMic 384K\n"
+            " 3 [SlashMic]: USB-Audio - UltraMic 384K\n",
+            encoding="utf-8",
+        )
+
+        health = HealthMonitor()
+        loop = NativeReconciliationLoop(
+            device_scanner=DeviceScanner(cards_path=cards_file, sys_sound_path=sound_class),
+            profile_matcher=ProfileMatcher(),
+            runtime_path=runtime_dir,
+            interval=1.0,
+            grace_period_s=0.0,
+        )
+        loop.set_health(health)
+
+        # Two cycles with grace_period_s=0.0 to ensure missing-check runs past grace.
+        await loop._reconcile_once()
+        await loop._reconcile_once()
+
+        cfg_dir = data_root / "config" / "recorder"
+        good_file = cfg_dir / f"{MIC_A.stable_device_id}.json"
+        assert good_file.is_file(), "valid sibling mic must still receive its config"
+
+        async with get_session() as session:
+            all_mics = {
+                m.hardware_id: m
+                for m in (await session.execute(select(Microphone))).scalars().all()
+            }
+        # Existing row for card 2 stays connected (plugged in); no row created for card 3.
+        assert upgraded_bad_id in all_mics
+        assert all_mics[upgraded_bad_id].connection_state == "connected"
+        assert "0869-0389-BAD/02" not in all_mics
+
+        # device_scan is unhealthy and names card and reason.
+        ds = health.get_status()["components"]["device_scan"]
+        assert ds["healthy"] is False
+        assert ds["required"] is False
+        assert "card 2 refused: invalid character ' ' in serial" in ds["details"]
+        assert "card 3 refused: invalid character '/' in serial" in ds["details"]
+
+        # Refused cards must NOT hold config changes for sibling mics (scan_ok stays True).
+        async with get_session() as session:
+            good_row = (
+                await session.execute(
+                    select(Microphone).where(Microphone.hardware_id == MIC_A.stable_device_id)
+                )
+            ).scalar_one()
+            good_row.enabled = False
+            await session.commit()
+
+        await loop._reconcile_once()
+        assert not good_file.exists(), "sibling mic disable must take effect despite refused cards"
+
+        # Unplug both refused cards -> device_scan recovers and upgraded row turns disconnected.
+        cards_file.write_text(" 1 [GoodMic ]: USB-Audio - UltraMic 384K\n", encoding="utf-8")
+        await loop._reconcile_once()
+        await loop._reconcile_once()
+
+        ds_after = health.get_status()["components"]["device_scan"]
+        assert ds_after["healthy"] is True
+        assert ds_after["details"] == "ok"
+
+        async with get_session() as session:
+            upgraded_after = (
+                await session.execute(
+                    select(Microphone).where(Microphone.hardware_id == upgraded_bad_id)
+                )
+            ).scalar_one()
+        assert upgraded_after.connection_state == "disconnected"
