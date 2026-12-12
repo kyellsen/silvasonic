@@ -251,3 +251,23 @@ class TestBirdnetNativePaths:
         await svc._activate_model(BIRDNET_V2_4.key)
         assert model_runtime.load_engine.call_args.args[1] == expected_dir
         assert model_runtime.read_label_table.call_args.args[1] == expected_dir
+
+    def test_module_model_dir_is_always_a_path_and_patches_override_service(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``service.MODEL_DIR`` stays a ``Path`` for external probes while patches still win."""
+        assert isinstance(birdnet_service.MODEL_DIR, Path)
+
+        monkeypatch.setenv("SILVASONIC_DATA_ROOT", str(tmp_path))
+        svc = BirdNETService()
+        assert svc._model_dir() == tmp_path / "models" / "birdnet"
+
+        patched_dir = tmp_path / "patched-models"
+        with patch.object(birdnet_service, "MODEL_DIR", patched_dir):
+            assert svc._model_dir() == patched_dir
+        assert svc._model_dir() == tmp_path / "models" / "birdnet"
+
+        same_value_new_path = Path(str(birdnet_service.MODEL_DIR))
+        with patch.object(birdnet_service, "MODEL_DIR", same_value_new_path):
+            assert svc._model_dir() == same_value_new_path
+        assert svc._model_dir() == tmp_path / "models" / "birdnet"
