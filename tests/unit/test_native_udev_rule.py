@@ -96,6 +96,18 @@ def _unescape_udev_value(raw: str) -> str:
     return raw.replace(r"\"", '"').replace(r"\\", "\\")
 
 
+def _is_match_token(token: UdevToken) -> bool:
+    return (
+        token.key in _SIMPLE_MATCH_KEYS
+        or token.key in _PARENT_MATCH_KEYS
+        or (token.key == "ENV" and token.op in {"==", "!="})
+    )
+
+
+def _is_assignment_token(token: UdevToken) -> bool:
+    return token.key == "TAG" or (token.key == "ENV" and token.op == "+=")
+
+
 def _expand_env_substitutions(value: str, env: dict[str, str], *, lineno: int) -> str:
     """Expand ``$env{KEY}`` substitutions and fail on any unknown ``$``/``%`` token."""
     out: list[str] = []
@@ -115,29 +127,63 @@ def _expand_env_substitutions(value: str, env: dict[str, str], *, lineno: int) -
 
 
 def _validate_token(token: UdevToken, *, lineno: int) -> None:
-    """Fail immediately on any key, attribute, or operator this evaluator does not implement."""
+    """Fail immediately on any key, attribute, operator, or substitution not implemented."""
     key, attr, op = token.key, token.attr, token.op
     if key in _SIMPLE_MATCH_KEYS or key in _PARENT_MATCH_KEYS:
         if attr is not None or op not in {"==", "!="}:
             raise AssertionError(f"Line {lineno}: unsupported token {token!r}")
-        return
-    if key == "ENV":
+    elif key == "ENV":
         if not attr or op not in {"==", "!=", "+="}:
             raise AssertionError(f"Line {lineno}: unsupported ENV token {token!r}")
-        return
-    if key in {"GOTO", "LABEL"}:
+    elif key in {"GOTO", "LABEL"}:
         if attr is not None or op != "=":
             raise AssertionError(f"Line {lineno}: unsupported {key} token {token!r}")
-        return
-    if key == "IMPORT":
+    elif key == "IMPORT":
         if attr != "program" or op != "=":
             raise AssertionError(f"Line {lineno}: unsupported IMPORT token {token!r}")
-        return
-    if key == "TAG":
+    elif key == "TAG":
         if attr is not None or op != "+=":
             raise AssertionError(f"Line {lineno}: unsupported TAG token {token!r}")
-        return
-    raise AssertionError(f"Line {lineno}: unknown udev key {key!r} in token {token!r}")
+    else:
+        raise AssertionError(f"Line {lineno}: unknown udev key {key!r} in token {token!r}")
+
+    if _is_match_token(token):
+        if "$" in token.value or "%" in token.value:
+            raise AssertionError(
+                f"Line {lineno}: unsupported substitution in match value {token.value!r}"
+            )
+    elif _is_assignment_token(token) or key == "IMPORT":
+        _expand_env_substitutions(token.value, {}, lineno=lineno)
+
+
+def _validate_line_ordering(tokens: Sequence[UdevToken], *, lineno: int) -> None:
+    """Reject rule lines that cannot be ordered as matches -> IMPORT -> assignments -> GOTO."""
+    goto_tokens = [tok for tok in tokens if tok.key == "GOTO"]
+    if len(goto_tokens) > 1:
+        raise AssertionError(f"Line {lineno}: multiple GOTO tokens on one rule line")
+
+    import_indices = [i for i, tok in enumerate(tokens) if tok.key == "IMPORT"]
+    if len(import_indices) > 1:
+        raise AssertionError(f"Line {lineno}: cannot order multiple IMPORT tokens on one rule line")
+    if import_indices:
+        imp_idx = import_indices[0]
+        if any(_is_assignment_token(tok) for tok in tokens):
+            raise AssertionError(
+                f"Line {lineno}: cannot order IMPORT{{program}} with assignments on one rule line"
+            )
+        if any(_is_match_token(tok) for tok in tokens[imp_idx + 1 :]):
+            raise AssertionError(
+                f"Line {lineno}: cannot order match key after IMPORT{{program}} on one rule line"
+            )
+
+    assigned_env = {tok.attr for tok in tokens if tok.key == "ENV" and tok.op == "+="}
+    matched_env = {tok.attr for tok in tokens if tok.key == "ENV" and tok.op in {"==", "!="}}
+    overlap = sorted(k for k in (assigned_env & matched_env) if k is not None)
+    if overlap:
+        raise AssertionError(
+            f"Line {lineno}: cannot order assignment and match on the same ENV key(s) "
+            f"{overlap!r} on one rule line"
+        )
 
 
 def _parse_udev_rules(text: str) -> tuple[list[UdevRuleLine], dict[str, int]]:
@@ -190,6 +236,8 @@ def _parse_udev_rules(text: str) -> tuple[list[UdevRuleLine], dict[str, int]]:
             if label_name in labels:
                 raise AssertionError(f"Line {lineno}: duplicate LABEL {label_name!r}")
             labels[label_name] = len(rules)
+        else:
+            _validate_line_ordering(tokens, lineno=lineno)
 
         rules.append(UdevRuleLine(lineno=lineno, raw=raw_line, tokens=tuple(tokens)))
 
@@ -260,55 +308,57 @@ def evaluate_udev_rules(
             idx += 1
             continue
 
+        # Phase 1: apply all match keys (parent-chain, simple, and ENV matches) before any
+        # import, assignment, or GOTO takes effect, matching udev(7) rule execution order.
         parent_tokens = [tok for tok in rule.tokens if tok.key in _PARENT_MATCH_KEYS]
         if parent_tokens and not _match_parent_tokens(parent_tokens, chain):
             idx += 1
             continue
 
-        jumped = False
+        line_matched = True
         for tok in rule.tokens:
-            if tok.key in _PARENT_MATCH_KEYS:
-                continue
             if tok.key == "ACTION":
                 matched = _udev_match(action, tok.value)
-                if tok.op == "!=":
-                    matched = not matched
-                if not matched:
-                    break
             elif tok.key == "SUBSYSTEM":
                 matched = _udev_match(dev_subsystem, tok.value)
-                if tok.op == "!=":
-                    matched = not matched
-                if not matched:
-                    break
             elif tok.key == "KERNEL":
                 matched = _udev_match(dev_kernel, tok.value)
-                if tok.op == "!=":
-                    matched = not matched
-                if not matched:
-                    break
             elif tok.key == "ENV" and tok.op in {"==", "!="}:
                 assert tok.attr is not None
                 matched = _udev_match(env.get(tok.attr, ""), tok.value)
-                if tok.op == "!=":
-                    matched = not matched
-                if not matched:
-                    break
-            elif tok.key == "IMPORT":
-                cmd = _expand_env_substitutions(tok.value, env, lineno=rule.lineno)
-                imports.append(cmd)
-                output = import_program(cmd) if import_program is not None else ""
-                for out_line in output.splitlines():
-                    cleaned = out_line.strip()
-                    if not cleaned:
-                        continue
-                    if "=" not in cleaned:
-                        raise AssertionError(
-                            f"Line {rule.lineno}: malformed IMPORT{{program}} line {cleaned!r}"
-                        )
-                    k, v = cleaned.split("=", 1)
-                    env[k.strip()] = v.strip()
-            elif tok.key == "TAG":
+            else:
+                continue
+            if tok.op == "!=":
+                matched = not matched
+            if not matched:
+                line_matched = False
+                break
+
+        if not line_matched:
+            idx += 1
+            continue
+
+        # Phase 2: IMPORT{program}, if present.
+        for tok in rule.tokens:
+            if tok.key != "IMPORT":
+                continue
+            cmd = _expand_env_substitutions(tok.value, env, lineno=rule.lineno)
+            imports.append(cmd)
+            output = import_program(cmd) if import_program is not None else ""
+            for out_line in output.splitlines():
+                cleaned = out_line.strip()
+                if not cleaned:
+                    continue
+                if "=" not in cleaned:
+                    raise AssertionError(
+                        f"Line {rule.lineno}: malformed IMPORT{{program}} line {cleaned!r}"
+                    )
+                k, v = cleaned.split("=", 1)
+                env[k.strip()] = v.strip()
+
+        # Phase 3: assignments (TAG+= and ENV{...}+=) in line order.
+        for tok in rule.tokens:
+            if tok.key == "TAG":
                 tag = _expand_env_substitutions(tok.value, env, lineno=rule.lineno)
                 if tag:
                     tags.add(tag)
@@ -317,14 +367,12 @@ def evaluate_udev_rules(
                 val = _expand_env_substitutions(tok.value, env, lineno=rule.lineno)
                 existing = env.get(tok.attr, "")
                 env[tok.attr] = f"{existing} {val}" if existing else val
-            elif tok.key == "GOTO":
-                idx = labels[tok.value]
-                jumped = True
-                break
-            else:  # pragma: no cover - guarded by _validate_token
-                raise AssertionError(f"Line {rule.lineno}: unhandled token {tok!r}")
 
-        if not jumped:
+        # Phase 4: GOTO takes effect only after the whole line matched and assignments ran.
+        goto_token = next((tok for tok in rule.tokens if tok.key == "GOTO"), None)
+        if goto_token is not None:
+            idx = labels[goto_token.value]
+        else:
             idx += 1
 
     return EvalResult(env=env, tags=frozenset(tags), imports=tuple(imports))
@@ -486,29 +534,65 @@ class TestRecorderUdevRuleEvaluation:
         assert "SYSTEMD_WANTS" not in result.env
 
     @pytest.mark.parametrize(
-        "unsupported_rule",
+        ("unsupported_rule", "expected_match"),
         [
-            'ATTR{idVendor}=="0869", TAG+="systemd"\n',
-            'ENV{FOO}:="bar"\n',
-            'TAG="systemd"\n',
-            'IMPORT{builtin}="usb_id"\n',
-            'ENV{SYSTEMD_WANTS}+="$kernel.service"\n',
-            'ENV{SYSTEMD_WANTS}+="%k.service"\n',
-            'GOTO="missing_label"\n',
-            'LABEL="top"\nGOTO="top"\n',
-            'ACTION=="add", RUN+="/bin/true"\n',
+            ('ATTR{idVendor}=="0869", TAG+="systemd"\n', r"unknown udev key 'ATTR'"),
+            ('ACTION=="add", RUN+="/bin/true"\n', r"unknown udev key 'RUN'"),
+            ('ENV{FOO}:="bar"\n', r"unsupported ENV token"),
+            ('TAG="systemd"\n', r"unsupported TAG token"),
+            ('IMPORT{builtin}="usb_id"\n', r"unsupported IMPORT token"),
+            ('ENV{SYSTEMD_WANTS}+="$kernel.service"\n', r"unsupported udev substitution"),
+            ('ENV{SYSTEMD_WANTS}+="%k.service"\n', r"unsupported udev substitution"),
+            ('KERNEL=="$env{CARD}"\n', r"substitution in match value"),
+            ('ENV{SOUND_INITIALIZED}=="%k"\n', r"substitution in match value"),
+            ('SUBSYSTEMS=="$subsys"\n', r"substitution in match value"),
+            ('GOTO="missing_label"\n', r"has no matching LABEL"),
+            ('LABEL="top"\nGOTO="top"\n', r"backward GOTO"),
+            ('ENV{FOO}+="1", ENV{FOO}=="1"\n', r"cannot order"),
+            ('IMPORT{program}="/bin/true", ENV{FOO}=="1"\n', r"cannot order"),
+            ('ENV{FOO}+="1", IMPORT{program}="/bin/true"\n', r"cannot order"),
+            ('IMPORT{program}="/bin/true", IMPORT{program}="/bin/true"\n', r"cannot order"),
+            ('GOTO="a", GOTO="b"\nLABEL="a"\nLABEL="b"\n', r"multiple GOTO"),
+            ('LABEL="a", TAG+="systemd"\n', r"LABEL must appear alone"),
+            ('LABEL="dup"\nLABEL="dup"\n', r"duplicate LABEL"),
+            ('ACTION=="add", \\\nTAG+="systemd"\n', r"line continuations are not supported"),
         ],
     )
     def test_evaluator_fails_on_unknown_keys_operators_or_substitutions(
-        self, unsupported_rule: str
+        self, unsupported_rule: str, expected_match: str
     ) -> None:
-        with pytest.raises(AssertionError):
+        with pytest.raises(AssertionError, match=expected_match):
             evaluate_udev_rules(
                 unsupported_rule,
                 action="add",
                 chain=_USB_CARD_CHAIN,
                 initial_env={"SOUND_INITIALIZED": "1"},
             )
+
+    @pytest.mark.parametrize(
+        ("first_line", "expected_tags"),
+        [
+            ('GOTO="skip", ACTION=="remove"', frozenset({"reached"})),
+            ('GOTO="skip", SUBSYSTEM=="block"', frozenset({"reached"})),
+            ('GOTO="skip", ENV{SOUND_INITIALIZED}=="0"', frozenset({"reached"})),
+            ('TAG+="not_applied", GOTO="skip", ACTION=="remove"', frozenset({"reached"})),
+            (
+                'GOTO="skip", TAG+="applied_before_jump", ACTION=="add"',
+                frozenset({"applied_before_jump"}),
+            ),
+        ],
+    )
+    def test_evaluator_applies_matches_before_assignments_and_goto_after_line_matches(
+        self, first_line: str, expected_tags: frozenset[str]
+    ) -> None:
+        rule = f'{first_line}\nTAG+="reached"\nLABEL="skip"\n'
+        result = evaluate_udev_rules(
+            rule,
+            action="add",
+            chain=_USB_CARD_CHAIN,
+            initial_env={"SOUND_INITIALIZED": "1"},
+        )
+        assert result.tags == expected_tags
 
     def test_evaluator_appends_space_separated_env_values(self) -> None:
         rule = (
