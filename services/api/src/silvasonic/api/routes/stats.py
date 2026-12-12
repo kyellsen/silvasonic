@@ -333,16 +333,18 @@ async def get_stats_summary(
     to: To = None,
     min_confidence: MinConfidence = None,
     category: ListParam = None,
+    analyzer: ListParam = None,
     model_id: ListParam = None,
 ) -> v1.StatsSummary:
     """Headline numbers for a window: recordings, detections, species, new species.
 
-    ``category`` narrows the detection and species figures to species of
-    those categories (e.g. the animals, without noise classes); the
-    recording figures do not depend on a species and stay as they are.
+    ``category`` and ``analyzer`` narrow the detection and species figures
+    (e.g. the animals without noise classes, or one analyzer's models); the
+    recording figures do not depend on a species or analyzer and stay as they are.
     """
     check_range(from_, to)
     categories = split_list(category)
+    analyzers = split_list(analyzer)
     floor = confidence_floor(min_confidence)
     start_us, end_us = hour_aligned("from", from_), hour_aligned("to", to)
 
@@ -355,7 +357,9 @@ async def get_stats_summary(
 
     models = split_list(model_id)
     conditions = [
-        *rollup_conditions(start_us, end_us, (), (), (), categories=categories, models=models),
+        *rollup_conditions(
+            start_us, end_us, (), analyzers, (), categories=categories, models=models
+        ),
         *floor,
     ]
     await refuse_mixed_models(session, await models_of(session, conditions))
@@ -370,11 +374,13 @@ async def get_stats_summary(
 
     first = (
         select(func.min(_hour_us).label("first_us"))
-        .where(_OF_SPECIES, *floor, *rollup_conditions(None, None, (), (), (), models=models))
+        .where(
+            _OF_SPECIES,
+            *floor,
+            *rollup_conditions(None, None, (), analyzers, (), categories=categories, models=models),
+        )
         .group_by(DetectionRollup.species_id)
     )
-    if categories:
-        first = first.where(of_categories(categories))
     first_hours = first.subquery()
     new_species = select(func.count()).select_from(first_hours)
     if start_us is not None:
