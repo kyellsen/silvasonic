@@ -1,0 +1,81 @@
+# Silvasonic Fleet Status Agent (ADR-0047, ADR-0042 §2.4, §2.10).
+#
+# Optional unit gated by ConditionPathExists=/etc/silvasonic/fleet.env.
+# Polls the local Station API on loopback and pushes outbound HTTPS status
+# reports to the fleet server using LoadCredential=fleet-token (E-4).
+# Has no database access, no recordings access, and no listening TCP port.
+
+[Unit]
+Description=Silvasonic Fleet Status Agent
+Documentation=https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0047-fleet-stage-1-status-reports.md
+ConditionPathExists=/etc/silvasonic/fleet.env
+PartOf=silvasonic.target
+After=local-fs.target systemd-tmpfiles-setup.service silvasonic-api.service network-online.target
+Wants=network-online.target
+
+[Service]
+Slice=silvasonic.slice
+Type=notify
+NotifyAccess=main
+WatchdogSec=120s
+Restart=on-failure
+RestartSec=10s
+
+User=silvasonic
+Group=silvasonic
+
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=SILVASONIC_DATA_ROOT=/var/lib/silvasonic
+Environment=SILVASONIC_RUNTIME_PATH=/run/silvasonic
+Environment=SILVASONIC_FLEET_STATION_API_URL=http://127.0.0.1:8000
+Environment=SILVASONIC_HEALTH_HTTP_ENABLED=false
+Environment=SILVASONIC_REDIS_URL=
+Environment=SILVASONIC_DEVELOPMENT_MODE=false
+EnvironmentFile=/etc/silvasonic/station.env
+EnvironmentFile=/etc/silvasonic/fleet.env
+EnvironmentFile=-/opt/silvasonic/current/release.env
+
+# E-4: Fleet station token (sft_...) delivered strictly to Fleet-Agent via LoadCredential.
+LoadCredential=fleet-token:/etc/silvasonic/credentials/fleet-token
+
+ExecStart=/opt/silvasonic/current/venv/bin/python -m silvasonic.fleet_agent
+
+# Resource Limits & QoS (ADR-0020, ADR-0042 §2.10)
+MemoryHigh=96M
+MemoryMax=128M
+CPUWeight=20
+CPUQuota=10%
+IOWeight=50
+OOMScoreAdjust=300
+Nice=10
+
+# Baseline non-root hardening (loopback API poll + outbound HTTPS fleet reports)
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+LockPersonality=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+DevicePolicy=closed
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+InaccessiblePaths=/run/dbus/system_bus_socket
+
+ReadWritePaths=/run/silvasonic/fleet-agent
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=silvasonic-fleet-agent
+
+[Install]
+WantedBy=silvasonic.target

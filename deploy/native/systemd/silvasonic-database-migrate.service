@@ -1,0 +1,67 @@
+# Silvasonic database schema migration oneshot unit (ADR-0039, ADR-0042 §2.10).
+#
+# Runs strictly unprivileged as User=silvasonic before all 5 SQLite DB-client
+# services. Writes a dated VACUUM INTO backup before applying pending migrations.
+
+[Unit]
+Description=Silvasonic Database Schema Migration
+Documentation=https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0042-native-units-rust-first.md
+After=local-fs.target
+Before=silvasonic-controller.service silvasonic-processor.service silvasonic-api.service silvasonic-birdnet.service silvasonic-bats.service
+
+[Service]
+Slice=silvasonic.slice
+Type=oneshot
+RemainAfterExit=yes
+
+User=silvasonic
+Group=silvasonic
+
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=SILVASONIC_DATA_ROOT=/var/lib/silvasonic
+Environment=SILVASONIC_DEVELOPMENT_MODE=false
+EnvironmentFile=/etc/silvasonic/station.env
+EnvironmentFile=-/opt/silvasonic/current/release.env
+
+ExecStart=/opt/silvasonic/current/venv/bin/python -m silvasonic.core.database.migrate --database "${SILVASONIC_DATA_ROOT}/database/silvasonic.db"
+
+# Resource Limits & QoS (ADR-0020, ADR-0042 §2.10; short-lived oneshot)
+MemoryHigh=192M
+MemoryMax=256M
+CPUQuota=50%
+IOWeight=100
+OOMScoreAdjust=300
+Nice=0
+
+# Baseline non-root hardening (offline local SQLite only)
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+LockPersonality=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+DevicePolicy=closed
+MemoryDenyWriteExecute=yes
+PrivateNetwork=yes
+IPAddressDeny=any
+RestrictAddressFamilies=AF_UNIX
+InaccessiblePaths=/run/dbus/system_bus_socket
+
+ReadWritePaths=/var/lib/silvasonic/database
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=silvasonic-database-migrate
+
+[Install]
+RequiredBy=silvasonic-controller.service silvasonic-processor.service silvasonic-api.service silvasonic-birdnet.service silvasonic-bats.service
