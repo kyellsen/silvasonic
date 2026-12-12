@@ -597,6 +597,46 @@
         chdir: "{{ silvasonic_control_checkout }}"
       register: silvasonic_compose
       changed_when: false
+      check_mode: false
+
+    - name: Check whether the ref's Controller references an FFmpeg Recorder container image
+      delegate_to: localhost
+      ansible.builtin.command:
+        argv:
+          - git
+          - grep
+          - -q
+          - -E
+          - "silvasonic_recorder|RECORDER_IMAGE"
+          - "{{ silvasonic_commit }}"
+          - --
+          - services/controller/src/
+        chdir: "{{ silvasonic_control_checkout }}"
+      register: silvasonic_controller_uses_ffmpeg_recorder
+      changed_when: false
+      failed_when: silvasonic_controller_uses_ffmpeg_recorder.rc not in [0, 1]
+      check_mode: false
+
+    # Legacy FFmpeg Recorder container cleanup (R2) and retired Recorder image
+    # removal (R4) are decided by whether the played commit's compose.yml and
+    # Controller no longer reference an FFmpeg Recorder — not merely by the
+    # presence of deploy/native/install.py. A commit that ships install.py while
+    # still referencing a `recorder` service or image keeps its legacy Recorder
+    # containers and images intact.
+    - name: Record whether this ref retires the FFmpeg Recorder container and image
+      ansible.builtin.set_fact:
+        silvasonic_retires_ffmpeg_recorder: >-
+          {%- set services = ((silvasonic_compose.stdout | from_yaml).services | default({})) -%}
+          {%- set ns = namespace(compose_has_recorder=('recorder' in services)) -%}
+          {%- for _name, svc in services.items() -%}
+          {%-   set img = (svc.image | default('')) | string -%}
+          {%-   set df = ((svc.build.dockerfile | default('')) if (svc.build is mapping) else '') | string -%}
+          {%-   if 'silvasonic_recorder' in img or 'silvasonic-recorder' in img or 'services/recorder' in df -%}
+          {%-     set ns.compose_has_recorder = true -%}
+          {%-   endif -%}
+          {%- endfor -%}
+          {{ (not ns.compose_has_recorder)
+             and (silvasonic_controller_uses_ffmpeg_recorder.rc == 1) }}
 
     # The Fleet-Agent runs when the station's own .env sets a non-empty
     # SILVASONIC_FLEET_URL, matching scripts/compose.py::fleet_agent_runs()
@@ -1338,7 +1378,7 @@
                 ):
                     print(f"{cid}\t{name}")
       register: silvasonic_legacy_recorders_before_stop
-      when: silvasonic_has_native_recorder | bool
+      when: silvasonic_retires_ffmpeg_recorder | bool
       changed_when: false
       check_mode: false
 
@@ -1378,7 +1418,7 @@
     # runs) and no legacy FFmpeg Recorder container may survive (it would hold
     # the ALSA sound card and block the native Recorder in device_busy).
     - name: Ensure no legacy FFmpeg Recorder container survives before the new stack starts
-      when: silvasonic_has_native_recorder | bool
+      when: silvasonic_retires_ffmpeg_recorder | bool
       block:
         - name: Check whether an old Controller container is still running after stack stop
           ansible.builtin.command:
@@ -1767,7 +1807,7 @@
     # Repeat the zero-survivor check directly before starting the new stack so
     # nothing spawned during checkout or `just setup` can hold a sound card.
     - name: Verify no legacy FFmpeg Recorder container survives immediately before starting the stack
-      when: silvasonic_has_native_recorder | bool
+      when: silvasonic_retires_ffmpeg_recorder | bool
       block:
         - name: Re-check for any legacy FFmpeg Recorder container immediately before start
           ansible.builtin.command:
@@ -1930,7 +1970,7 @@
     # Recorder image from Podman's store (local and registry names). Never
     # removes host apt packages.
     - name: Remove retired FFmpeg Recorder images after the new stack is up
-      when: silvasonic_has_native_recorder | bool
+      when: silvasonic_retires_ffmpeg_recorder | bool
       block:
         - name: Find retired FFmpeg Recorder images in the station's Podman store
           ansible.builtin.command:
