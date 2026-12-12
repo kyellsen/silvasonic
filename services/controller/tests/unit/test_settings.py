@@ -8,6 +8,7 @@ These are pure contract tests against the settings model, not the service.
 from unittest.mock import patch
 
 import pytest
+from pydantic import ValidationError
 from silvasonic.controller.settings import ControllerSettings
 
 
@@ -39,6 +40,12 @@ class TestControllerSettingsDefaults:
         """DEVICE_OFFLINE_GRACE_PERIOD_S defaults to 3.0."""
         cfg = ControllerSettings()
         assert cfg.DEVICE_OFFLINE_GRACE_PERIOD_S == 3.0
+
+    def test_controller_mode_default_is_container(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """CONTROLLER_MODE defaults to 'container' for E-5 compatibility."""
+        monkeypatch.delenv("SILVASONIC_CONTROLLER_MODE", raising=False)
+        cfg = ControllerSettings()
+        assert cfg.CONTROLLER_MODE == "container"
 
 
 @pytest.mark.unit
@@ -74,3 +81,17 @@ class TestControllerSettingsEnvOverride:
         with patch.dict("os.environ", {"SILVASONIC_DEVICE_OFFLINE_GRACE_PERIOD_S": "10.0"}):
             cfg = ControllerSettings()
             assert cfg.DEVICE_OFFLINE_GRACE_PERIOD_S == 10.0
+
+    def test_controller_mode_native_env_override(self) -> None:
+        """CONTROLLER_MODE accepts 'native' via SILVASONIC_CONTROLLER_MODE."""
+        with patch.dict("os.environ", {"SILVASONIC_CONTROLLER_MODE": "native"}):
+            cfg = ControllerSettings()
+            assert cfg.CONTROLLER_MODE == "native"
+
+    def test_controller_mode_invalid_value_rejected(self) -> None:
+        """Unknown CONTROLLER_MODE values are rejected at startup."""
+        with (
+            patch.dict("os.environ", {"SILVASONIC_CONTROLLER_MODE": "systemd"}),
+            pytest.raises(ValidationError),
+        ):
+            ControllerSettings()
