@@ -1,3 +1,7 @@
+# Standalone Wi-Fi reconnect watchdog.
+# Switched off by turning the Wi-Fi radio off (silvasonic_wifi: false or
+# `nmcli radio wifi off`); a device-level disconnect is reconnected on purpose
+# after the 3-minute grace window.
 [Unit]
 Description=Silvasonic Wi-Fi Reconnect Watchdog
 After=NetworkManager.service
