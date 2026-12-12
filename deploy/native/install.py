@@ -49,7 +49,6 @@ import stat
 import subprocess
 import sys
 import tarfile
-import tempfile
 import time
 import traceback
 import urllib.error
@@ -2111,44 +2110,245 @@ def _copy_file_to_fh(src: Path, out_fh: Any, *, max_bytes: int | None = None) ->
     return total, digest.hexdigest()
 
 
+def _stream_fh_sha256(fh: Any) -> str:
+    """Compute SHA-256 hex digest of an already-open seekable binary file from offset 0."""
+    fh.seek(0)
+    digest = hashlib.sha256()
+    while True:
+        chunk = fh.read(_MODEL_CHUNK_BYTES)
+        if not chunk:
+            break
+        digest.update(chunk)
+    fh.seek(0)
+    return digest.hexdigest()
+
+
+class _ModelsArchiveStaging:
+    """Root-private, fd-pinned archive staging area under ``<data_root>/models/`` (H1).
+
+    Never ``chown``s the staging directory to the station user; opens ``models/`` and the
+    ``0700`` staging directory with ``O_DIRECTORY | O_NOFOLLOW``, creates archive files via
+    ``dir_fd`` with ``O_CREAT | O_EXCL | O_NOFOLLOW`` (``0600``), and passes verified open
+    file descriptors straight to ``zipfile.ZipFile`` so no path re-open TOCTOU exists.
+    """
+
+    def __init__(self, data_root_dir: Path, owner: OwnerInfo) -> None:
+        self._data_root_dir = data_root_dir
+        self._owner = owner
+        self._models_dir = data_root_dir / "models"
+        self._models_dir_fd: int | None = None
+        self._staging_name: str | None = None
+        self._staging_dir_fd: int | None = None
+        self._staging_dev_ino: tuple[int, int] | None = None
+        self._created_files: list[str] = []
+        self._open_handles: list[Any] = []
+
+    def track_handle(self, fh: Any) -> None:
+        self._open_handles.append(fh)
+
+    def _ensure_ready(self) -> tuple[int, Path]:
+        if self._staging_dir_fd is not None and self._staging_name is not None:
+            return self._staging_dir_fd, self._models_dir / self._staging_name
+        _ensure_data_root_dir_as_owner(self._data_root_dir, ["models"], self._owner, mode=0o755)
+        models_fd = _open_dir_chain_nofollow(self._data_root_dir, ["models"])
+        staging_name: str | None = None
+        sfd: int | None = None
+        try:
+            for _ in range(64):
+                cand = f".staging-archives-{os.getpid()}-{secrets.token_hex(8)}"
+                try:
+                    os.mkdir(cand, 0o700, dir_fd=models_fd)
+                    staging_name = cand
+                    break
+                except FileExistsError:
+                    continue
+                except OSError as exc:
+                    raise InstallerError(
+                        EXIT_VERIFICATION,
+                        f"cannot create model archive staging dir below {self._models_dir}: {exc}",
+                    ) from exc
+            if staging_name is None:
+                raise InstallerError(
+                    EXIT_ERROR,
+                    f"cannot allocate unique archive staging directory below {self._models_dir}",
+                )
+            try:
+                sfd = os.open(
+                    staging_name,
+                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    dir_fd=models_fd,
+                )
+            except OSError as exc:
+                raise InstallerError(
+                    EXIT_VERIFICATION,
+                    f"refusing unsafe model archive staging dir {staging_name!r}: {exc}",
+                ) from exc
+            st = os.fstat(sfd)
+            if not stat.S_ISDIR(st.st_mode):
+                raise InstallerError(
+                    EXIT_VERIFICATION,
+                    f"model archive staging path {staging_name!r} is not a directory",
+                )
+            os.fchmod(sfd, 0o700)
+            st = os.fstat(sfd)
+            if (st.st_mode & 0o777) != 0o700:
+                raise InstallerError(
+                    EXIT_VERIFICATION,
+                    f"model archive staging dir {staging_name!r} mode is not 0700",
+                )
+            if st.st_uid not in (0, os.getuid()):
+                raise InstallerError(
+                    EXIT_VERIFICATION,
+                    f"model archive staging dir {staging_name!r} has unexpected owner {st.st_uid}",
+                )
+            self._models_dir_fd = models_fd
+            self._staging_name = staging_name
+            self._staging_dir_fd = sfd
+            self._staging_dev_ino = (st.st_dev, st.st_ino)
+            return sfd, self._models_dir / staging_name
+        except BaseException:
+            if sfd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(sfd)
+            with contextlib.suppress(OSError):
+                os.close(models_fd)
+            raise
+
+    def open_new_archive(self) -> tuple[Any, str]:
+        sfd, staging_path = self._ensure_ready()
+        for _ in range(64):
+            fname = f".dl-{secrets.token_hex(12)}.zip"
+            display = str(staging_path / fname)
+
+            def _opener(_path: str, _flags: int, *, name: str = fname, dfd: int = sfd) -> int:
+                return os.open(
+                    name,
+                    os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    0o600,
+                    dir_fd=dfd,
+                )
+
+            try:
+                fh = open(display, "w+b", opener=_opener)  # noqa: SIM115
+            except FileExistsError:
+                continue
+            except OSError as exc:
+                raise InstallerError(
+                    EXIT_VERIFICATION,
+                    f"cannot create model archive staging file {fname!r}: {exc}",
+                ) from exc
+            self._created_files.append(fname)
+            self._open_handles.append(fh)
+            return fh, fname
+        raise InstallerError(
+            EXIT_ERROR,
+            f"cannot allocate unique archive staging file below {staging_path}",
+        )
+
+    def discard_archive(self, fh: Any, fname: str) -> None:
+        with contextlib.suppress(OSError):
+            fh.close()
+        if fh in self._open_handles:
+            self._open_handles.remove(fh)
+        if self._staging_dir_fd is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(fname, dir_fd=self._staging_dir_fd)
+        if fname in self._created_files:
+            self._created_files.remove(fname)
+
+    def close_and_cleanup(self) -> None:
+        for fh in list(self._open_handles):
+            with contextlib.suppress(OSError):
+                fh.close()
+        self._open_handles.clear()
+        if self._staging_dir_fd is not None:
+            for fname in list(self._created_files):
+                with contextlib.suppress(OSError):
+                    os.unlink(fname, dir_fd=self._staging_dir_fd)
+            self._created_files.clear()
+            with contextlib.suppress(OSError):
+                os.close(self._staging_dir_fd)
+            self._staging_dir_fd = None
+        if self._models_dir_fd is not None:
+            if self._staging_name is not None and self._staging_dev_ino is not None:
+                try:
+                    st_cur = os.lstat(self._staging_name, dir_fd=self._models_dir_fd)
+                except OSError:
+                    st_cur = None
+                if (
+                    st_cur is not None
+                    and stat.S_ISDIR(st_cur.st_mode)
+                    and not stat.S_ISLNK(st_cur.st_mode)
+                    and (st_cur.st_dev, st_cur.st_ino) == self._staging_dev_ino
+                ):
+                    with contextlib.suppress(OSError):
+                        os.rmdir(self._staging_name, dir_fd=self._models_dir_fd)
+            with contextlib.suppress(OSError):
+                os.close(self._models_dir_fd)
+            self._models_dir_fd = None
+            self._staging_name = None
+            self._staging_dev_ino = None
+
+
 def _obtain_verified_archive(
     *,
     archive_url: str,
     archive_sha256: str | None,
     cache_dir: Path | None,
-    get_staging_dir: Callable[[], Path],
-    verified_archives: dict[str, tuple[Path, str | None]],
+    staging: _ModelsArchiveStaging,
+    verified_archives: dict[str, tuple[Any, str, str | None]],
     timeout_s: float,
-) -> Path:
-    """Resolve and verify an archive at most once per ``archive_url``."""
+) -> tuple[Any, str]:
+    """Resolve and verify an archive at most once per ``archive_url`` via open fd (H1)."""
     cached_entry = verified_archives.get(archive_url)
     if cached_entry is not None:
-        cached_path, cached_sha = cached_entry
+        cached_fh, cached_label, cached_sha = cached_entry
         if archive_sha256 is not None:
             actual_sha = cached_sha
             if actual_sha is None:
                 try:
-                    _, actual_sha = _file_size_and_sha256(cached_path)
+                    actual_sha = _stream_fh_sha256(cached_fh)
                 except OSError as exc:
                     raise InstallerError(
-                        EXIT_VERIFICATION, f"cannot read model archive {cached_path}: {exc}"
+                        EXIT_VERIFICATION, f"cannot read model archive {cached_label}: {exc}"
                     ) from exc
-                verified_archives[archive_url] = (cached_path, actual_sha)
+                verified_archives[archive_url] = (cached_fh, cached_label, actual_sha)
             if actual_sha != archive_sha256:
                 raise InstallerError(
                     EXIT_VERIFICATION,
                     f"archive SHA-256 mismatch for {archive_url}: "
                     f"expected {archive_sha256}, got {actual_sha}",
                 )
-        return cached_path
+        cached_fh.seek(0)
+        return cached_fh, cached_label
 
     archive_name = _archive_filename(archive_url)
     local_cached = _find_cached_archive(cache_dir, archive_name)
     if local_cached is not None:
+        try:
+            fd = os.open(
+                local_cached,
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+            )
+        except OSError as exc:
+            raise InstallerError(
+                EXIT_VERIFICATION, f"cannot open cached archive {local_cached}: {exc}"
+            ) from exc
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise InstallerError(
+                    EXIT_VERIFICATION, f"cached archive {local_cached} is not a regular file"
+                )
+        except BaseException:
+            os.close(fd)
+            raise
+        local_fh = os.fdopen(fd, "rb")
+        staging.track_handle(local_fh)
         actual_sha: str | None = None
         if archive_sha256 is not None:
             try:
-                _, actual_sha = _file_size_and_sha256(local_cached)
+                actual_sha = _stream_fh_sha256(local_fh)
             except OSError as exc:
                 raise InstallerError(
                     EXIT_VERIFICATION, f"cannot read cached archive {local_cached}: {exc}"
@@ -2159,28 +2359,27 @@ def _obtain_verified_archive(
                     f"cached archive SHA-256 mismatch for {local_cached}: "
                     f"expected {archive_sha256}, got {actual_sha}",
                 )
-        verified_archives[archive_url] = (local_cached, actual_sha)
-        return local_cached
+        local_fh.seek(0)
+        verified_archives[archive_url] = (local_fh, local_cached.name, actual_sha)
+        return local_fh, local_cached.name
 
-    staging_dir = get_staging_dir()
-    staged_path = staging_dir / f".dl-{hashlib.sha256(archive_url.encode()).hexdigest()[:16]}.zip"
+    out_fh, staged_name = staging.open_new_archive()
     try:
-        with staged_path.open("wb") as out_fh:
-            _, downloaded_sha = _download_https_to_file(archive_url, out_fh, timeout_s=timeout_s)
+        _, downloaded_sha = _download_https_to_file(archive_url, out_fh, timeout_s=timeout_s)
+        out_fh.flush()
     except BaseException:
-        with contextlib.suppress(OSError):
-            staged_path.unlink()
+        staging.discard_archive(out_fh, staged_name)
         raise
     if archive_sha256 is not None and downloaded_sha != archive_sha256:
-        with contextlib.suppress(OSError):
-            staged_path.unlink()
+        staging.discard_archive(out_fh, staged_name)
         raise InstallerError(
             EXIT_VERIFICATION,
             f"downloaded archive SHA-256 mismatch for {archive_url}: "
             f"expected {archive_sha256}, got {downloaded_sha}",
         )
-    verified_archives[archive_url] = (staged_path, downloaded_sha)
-    return staged_path
+    out_fh.seek(0)
+    verified_archives[archive_url] = (out_fh, archive_name, downloaded_sha)
+    return out_fh, archive_name
 
 
 def _verify_archive_member_info(
@@ -2242,7 +2441,28 @@ def _set_aside_existing_model_in_dir(
         suffix = f".replaced-{stamp}" if seq == 0 else f".replaced-{stamp}-{seq}"
         candidate = f"{filename}{suffix}"
         try:
-            os.link(filename, candidate, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            os.link(
+                filename,
+                candidate,
+                src_dir_fd=dir_fd,
+                dst_dir_fd=dir_fd,
+                follow_symlinks=False,
+            )
+            try:
+                st_cand = os.lstat(candidate, dir_fd=dir_fd)
+            except OSError as exc:
+                with contextlib.suppress(OSError):
+                    os.unlink(candidate, dir_fd=dir_fd)
+                raise InstallerError(
+                    EXIT_VERIFICATION,
+                    f"cannot stat set-aside model {parent_dir / candidate}: {exc}",
+                ) from exc
+            if stat.S_ISLNK(st_cand.st_mode) or not stat.S_ISREG(st_cand.st_mode):
+                with contextlib.suppress(OSError):
+                    os.unlink(candidate, dir_fd=dir_fd)
+                raise InstallerError(
+                    EXIT_VERIFICATION, f"model target {asset_path!r} is not a regular file"
+                )
             return candidate, True
         except FileExistsError:
             continue
@@ -2360,20 +2580,8 @@ def _stage_models(
     skipped = 0
     planned = 0
     set_aside_paths: list[str] = []
-    staging_dir_holder: list[Path] = []
-    verified_archives: dict[str, tuple[Path, str | None]] = {}
-
-    def _get_models_archive_staging_dir() -> Path:
-        if staging_dir_holder:
-            return staging_dir_holder[0]
-        _ensure_data_root_dir_as_owner(data_root_dir, ["models"], owner, mode=0o755)
-        models_dir = data_root_dir / "models"
-        created = Path(tempfile.mkdtemp(prefix=".staging-archives-", dir=str(models_dir)))
-        os.chmod(created, 0o700)
-        if os.geteuid() == 0:
-            os.chown(created, owner.uid, owner.gid)
-        staging_dir_holder.append(created)
-        return created
+    staging = _ModelsArchiveStaging(data_root_dir, owner)
+    verified_archives: dict[str, tuple[Any, str, str | None]] = {}
 
     try:
         for asset in assets:
@@ -2454,20 +2662,21 @@ def _stage_models(
                     EXIT_VERIFICATION,
                     f"model asset {asset.id!r}: archive_member is required with archive_url",
                 )
-            archive_path = _obtain_verified_archive(
+            archive_fh, archive_label = _obtain_verified_archive(
                 archive_url=asset.archive_url,
                 archive_sha256=asset.archive_sha256,
                 cache_dir=models_cache,
-                get_staging_dir=_get_models_archive_staging_dir,
+                staging=staging,
                 verified_archives=verified_archives,
                 timeout_s=timeout_s,
             )
             try:
-                with zipfile.ZipFile(archive_path, "r") as zf:
+                archive_fh.seek(0)
+                with zipfile.ZipFile(archive_fh, "r") as zf:
                     info = _verify_archive_member_info(
                         zf,
                         asset.archive_member,
-                        archive_path.name,
+                        archive_label,
                         expected_size_bytes=asset.size_bytes,
                     )
 
@@ -2517,12 +2726,11 @@ def _stage_models(
                         set_aside_paths.append(sa)
             except zipfile.BadZipFile as exc:
                 raise InstallerError(
-                    EXIT_VERIFICATION, f"corrupted model archive {archive_path.name}: {exc}"
+                    EXIT_VERIFICATION, f"corrupted model archive {archive_label}: {exc}"
                 ) from exc
             fetched += 1
     finally:
-        for sdir in staging_dir_holder:
-            shutil.rmtree(sdir, ignore_errors=True)
+        staging.close_and_cleanup()
 
     summary: dict[str, Any] = {
         "skipped_all": False,
