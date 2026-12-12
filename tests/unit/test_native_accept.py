@@ -58,7 +58,6 @@ hook_op = os.environ["SILVASONIC_TEST_HOOK_OP"]
 marker_path = Path(os.environ["SILVASONIC_TEST_HOOK_MARKER"])
 release_raw = os.environ.get("SILVASONIC_TEST_HOOK_RELEASE", "")
 release_path = Path(release_raw) if release_raw else None
-hold_after_marker = os.environ.get("SILVASONIC_TEST_HOOK_HOLD", "0") == "1"
 wait_limit_s = float(os.environ.get("SILVASONIC_TEST_HOOK_WAIT_S", "30.0"))
 hook_phase = os.environ.get("SILVASONIC_TEST_HOOK_PHASE", "after_mutation")
 
@@ -73,8 +72,6 @@ def _rendezvous(label):
     tmp = marker_path.with_suffix(".tmp")
     tmp.write_text(label, encoding="utf-8")
     os.replace(tmp, marker_path)
-    if not hold_after_marker:
-        return
     deadline = time.monotonic() + wait_limit_s
     while time.monotonic() < deadline:
         if release_path is not None and release_path.exists():
@@ -153,6 +150,13 @@ def _read_max_restart_delay_s(root: Path) -> float:
     return max(delays) if delays else _DEFAULT_SIGKILL_RESTART_DELAY_S
 
 
+def _release_rendezvous(release_marker: Path) -> None:
+    """Atomically write the 'go' marker releasing a child parked in the mutation rendezvous."""
+    tmp = release_marker.with_suffix(".tmp")
+    tmp.write_text("go", encoding="utf-8")
+    os.replace(tmp, release_marker)
+
+
 def _spawn_accept_with_mutation_hook(
     env: _FakeStationEnv,
     argv: list[str],
@@ -160,18 +164,16 @@ def _spawn_accept_with_mutation_hook(
     hook_op: str,
     ready_marker: Path,
     release_marker: Path | None = None,
-    hold_after_marker: bool = False,
     wait_limit_s: float = 30.0,
     hook_phase: str = "after_mutation",
 ) -> subprocess.Popen[str]:
-    """Spawn ``accept_recorder.py`` with a deterministic hook firing after ``hook_op`` returns."""
+    """Spawn ``accept_recorder.py`` with a bounded rendezvous after ``hook_op`` completes."""
     proc_env = {
         **os.environ,
         "PATH": f"{env.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
         "SILVASONIC_TEST_HOOK_OP": hook_op,
         "SILVASONIC_TEST_HOOK_MARKER": str(ready_marker),
         "SILVASONIC_TEST_HOOK_RELEASE": str(release_marker) if release_marker is not None else "",
-        "SILVASONIC_TEST_HOOK_HOLD": "1" if hold_after_marker else "0",
         "SILVASONIC_TEST_HOOK_WAIT_S": str(wait_limit_s),
         "SILVASONIC_TEST_HOOK_PHASE": hook_phase,
     }
@@ -3537,16 +3539,10 @@ class TestNativeAcceptRecorder:
             env_kill.db_path, [f"{env_kill.workspace_name}/data/raw/{e1['files']['raw']['name']}"]
         )
         orig_text = env_kill.config_file.read_text(encoding="utf-8")
-        proc_env = {
-            **os.environ,
-            "PATH": f"{env_kill.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
-        }
-        proc_kill = subprocess.Popen(
+        kill_marker = tmp_path / "sigkill" / "mutation-ready.marker"
+        proc_kill = _spawn_accept_with_mutation_hook(
+            env_kill,
             [
-                sys.executable,
-                str(_ACCEPT_SCRIPT),
-                "--root",
-                str(env_kill.root),
                 "--window",
                 "0",
                 "--window-start",
@@ -3558,15 +3554,14 @@ class TestNativeAcceptRecorder:
                 "--fault-timeout",
                 "20",
             ],
-            env=proc_env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
+            hook_op="rename_file",
+            ready_marker=kill_marker,
         )
         try:
-            deadline = time.monotonic() + 15.0
-            while time.monotonic() < deadline and env_kill.config_file.exists():
-                time.sleep(0.02)
+            deadline = time.monotonic() + 30.0
+            while time.monotonic() < deadline and not kill_marker.exists():
+                time.sleep(0.01)
+            assert kill_marker.exists(), "mutation rendezvous did not fire for SIGKILL test"
             assert not env_kill.config_file.exists(), "config was not moved aside during fault"
             aside_files = [
                 p
@@ -3576,7 +3571,7 @@ class TestNativeAcceptRecorder:
             assert len(aside_files) == 1, f"expected aside backup on disk, got {aside_files}"
             assert aside_files[0].read_text(encoding="utf-8") == orig_text
             proc_kill.send_signal(signal.SIGKILL)
-            proc_kill.wait(timeout=15)
+            proc_kill.wait(timeout=30)
         finally:
             if proc_kill.poll() is None:
                 proc_kill.kill()
@@ -3596,6 +3591,7 @@ class TestNativeAcceptRecorder:
             )
             orig_sig_text = env_sig.config_file.read_text(encoding="utf-8")
             ready_marker = tmp_path / f"sig-{sig.name}" / "mutation-ready.marker"
+            release_marker = tmp_path / f"sig-{sig.name}" / "mutation-go.marker"
             proc_sig = _spawn_accept_with_mutation_hook(
                 env_sig,
                 [
@@ -3612,17 +3608,19 @@ class TestNativeAcceptRecorder:
                 ],
                 hook_op="rename_file",
                 ready_marker=ready_marker,
+                release_marker=release_marker,
             )
             sig_out = ""
             sig_err = ""
             try:
-                deadline = time.monotonic() + 15.0
+                deadline = time.monotonic() + 30.0
                 while time.monotonic() < deadline and not ready_marker.exists():
                     time.sleep(0.01)
                 assert ready_marker.exists(), "mutation hook did not fire for config-remove"
                 assert not env_sig.config_file.exists()
                 proc_sig.send_signal(sig)
-                sig_out, sig_err = proc_sig.communicate(timeout=15)
+                _release_rendezvous(release_marker)
+                sig_out, sig_err = proc_sig.communicate(timeout=30)
             finally:
                 if proc_sig.poll() is None:
                     proc_sig.kill()
@@ -3632,6 +3630,8 @@ class TestNativeAcceptRecorder:
                 _parse_accept_result(proc_sig.returncode, sig_out, sig_err), nonzero=True
             )
             sig_diag = f"rc={proc_sig.returncode} stdout={sig_out!r} stderr={sig_err!r}"
+            assert proc_sig.returncode == 128 + int(sig), f"wrong rc on {sig.name} ({sig_diag})"
+            assert sig_err == "", f"unexpected stderr on {sig.name} ({sig_diag})"
             assert env_sig.config_file.is_file(), f"config not restored on {sig.name} ({sig_diag})"
             assert env_sig.config_file.read_text(encoding="utf-8") == orig_sig_text, (
                 f"config content mismatch after {sig.name} ({sig_diag})"
@@ -3898,6 +3898,7 @@ class TestNativeAcceptRecorder:
             )
             orig_sig_text = env_sig.config_file.read_text(encoding="utf-8")
             ready_marker = tmp_path / f"cfg-change-{sig.name}" / "mutation-ready.marker"
+            release_marker = tmp_path / f"cfg-change-{sig.name}" / "mutation-go.marker"
             proc_sig = _spawn_accept_with_mutation_hook(
                 env_sig,
                 [
@@ -3914,11 +3915,12 @@ class TestNativeAcceptRecorder:
                 ],
                 hook_op="write_file",
                 ready_marker=ready_marker,
+                release_marker=release_marker,
             )
             sig_out = ""
             sig_err = ""
             try:
-                deadline = time.monotonic() + 15.0
+                deadline = time.monotonic() + 30.0
                 while time.monotonic() < deadline and not ready_marker.exists():
                     time.sleep(0.01)
                 assert ready_marker.exists(), "mutation hook did not fire for config-change"
@@ -3927,7 +3929,8 @@ class TestNativeAcceptRecorder:
                     f"config revision was not bumped to 2 during fault: {cur_doc}"
                 )
                 proc_sig.send_signal(sig)
-                sig_out, sig_err = proc_sig.communicate(timeout=15)
+                _release_rendezvous(release_marker)
+                sig_out, sig_err = proc_sig.communicate(timeout=30)
             finally:
                 if proc_sig.poll() is None:
                     proc_sig.kill()
@@ -3937,6 +3940,8 @@ class TestNativeAcceptRecorder:
                 _parse_accept_result(proc_sig.returncode, sig_out, sig_err), nonzero=True
             )
             sig_diag = f"rc={proc_sig.returncode} stdout={sig_out!r} stderr={sig_err!r}"
+            assert proc_sig.returncode == 128 + int(sig), f"wrong rc on {sig.name} ({sig_diag})"
+            assert sig_err == "", f"unexpected stderr on {sig.name} ({sig_diag})"
             assert env_sig.config_file.read_text(encoding="utf-8") == orig_sig_text, (
                 f"config not restored byte-for-byte after {sig.name} ({sig_diag})"
             )
@@ -4852,9 +4857,20 @@ class TestAcceptExitHelper:
             *,
             hook_op: str,
             ready_marker: Path,
+            release_marker: Path | None = None,
+            wait_limit_s: float = 30.0,
+            hook_phase: str = "after_mutation",
         ) -> subprocess.Popen[str]:
             hook_ops.append(hook_op)
-            return real_spawn(env, argv, hook_op=hook_op, ready_marker=ready_marker)
+            return real_spawn(
+                env,
+                argv,
+                hook_op=hook_op,
+                ready_marker=ready_marker,
+                release_marker=release_marker,
+                wait_limit_s=wait_limit_s,
+                hook_phase=hook_phase,
+            )
 
         def _spy_sleep(seconds: float) -> None:
             if seconds >= 0.1:
@@ -4869,7 +4885,13 @@ class TestAcceptExitHelper:
             tmp_path / "o7", monkeypatch
         )
 
-        assert hook_ops == ["write_file", "write_file", "rename_file", "rename_file"], hook_ops
+        assert hook_ops == [
+            "write_file",
+            "write_file",
+            "rename_file",
+            "rename_file",
+            "rename_file",
+        ], hook_ops
         assert long_sleeps == [], f"unexpected wall-clock settle sleep(s) in f6/o7: {long_sleeps}"
 
     @pytest.mark.timeout(150)
@@ -5331,7 +5353,6 @@ class TestAcceptExitHelper:
             hook_op="rename_file",
             ready_marker=ready_marker,
             release_marker=release_marker,
-            hold_after_marker=True,
             hook_phase="wait_loop",
         )
         out = ""
@@ -5342,9 +5363,7 @@ class TestAcceptExitHelper:
                 time.sleep(0.01)
             assert ready_marker.exists(), "wait-loop hook did not fire for config-remove"
             assert not env.config_file.exists(), "config was not moved aside in wait loop"
-            release_tmp = release_marker.with_suffix(".tmp")
-            release_tmp.write_text("go", encoding="utf-8")
-            os.replace(release_tmp, release_marker)
+            _release_rendezvous(release_marker)
             proc.send_signal(sig)
             out, err = proc.communicate(timeout=30)
         finally:
