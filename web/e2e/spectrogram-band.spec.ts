@@ -256,3 +256,100 @@ test("the recording inspector panel offers the same frequency band controls", as
     "true",
   );
 });
+
+test("the recording inspector pages detections up to 1000 and notes when more exist", async ({
+  page,
+}, testInfo) => {
+  const phone = onPhone(testInfo.project.name);
+  const twoPageRec: Schemas["Recording"] = {
+    ...ULTRASONIC,
+    id: "01a24749-990a-7177-9f28-40a4b03d1aa1",
+    detection_count: 150,
+  };
+  const cappedRec: Schemas["Recording"] = {
+    ...ULTRASONIC,
+    id: "01a24749-990a-7177-9f28-40a4b03d1aa2",
+    started_at: new Date(Date.parse(ULTRASONIC.started_at) - 60_000).toISOString(),
+    detection_count: 1200,
+  };
+
+  function makeBatch(recording: Schemas["Recording"], count: number, offset: number) {
+    const startMs = Date.parse(recording.started_at);
+    return Array.from({ length: count }, (_, idx) => {
+      const n = offset + idx;
+      const sec = (n % 90) * 0.1;
+      return {
+        ...BIRD_DET,
+        id: `${recording.id.slice(0, 8)}-0000-7000-8000-${String(n).padStart(12, "0")}`,
+        recording_id: recording.id,
+        offset_s: sec,
+        started_at: new Date(startMs + Math.round(sec * 1000)).toISOString(),
+        ended_at: new Date(startMs + Math.round((sec + 0.1) * 1000)).toISOString(),
+        details: {},
+      };
+    });
+  }
+
+  const cursorsSeen: Array<string | null> = [];
+  await playBack(page, {
+    "/recordings": { items: [twoPageRec, cappedRec], next_cursor: null },
+  });
+  await page.route("**/api/v1/detections?*", async (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname !== "/api/v1/detections") {
+      await route.fallback();
+      return;
+    }
+    const recId = url.searchParams.get("recording_id");
+    const cursor = url.searchParams.get("cursor");
+    cursorsSeen.push(cursor);
+    if (recId === twoPageRec.id) {
+      const body =
+        cursor === null
+          ? { items: makeBatch(twoPageRec, 100, 0), next_cursor: "p2" }
+          : { items: makeBatch(twoPageRec, 50, 100), next_cursor: null };
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify(body),
+      });
+      return;
+    }
+    if (recId === cappedRec.id) {
+      const body =
+        cursor === null
+          ? { items: makeBatch(cappedRec, 500, 0), next_cursor: "c2" }
+          : { items: makeBatch(cappedRec, 500, 500), next_cursor: "c3" };
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify(body),
+      });
+      return;
+    }
+    await route.fallback();
+  });
+
+  await page.goto("/timeline");
+  const rows = page.getByTestId("timeline-recordings").getByRole("button");
+
+  // 150 detections across two pages: every marker is shown and no cap notice appears.
+  await rows.nth(0).click();
+  const inspector = details(page, phone).getByTestId("recording-details");
+  const spectrogram = inspector.getByTestId("spectrogram");
+  await expect(spectrogram).toHaveAttribute("data-state", "ok");
+  await expect(spectrogram.getByTestId("spectrogram-detection")).toHaveCount(150);
+  await expect(inspector.getByTestId("recording-detections-capped")).toHaveCount(0);
+
+  if (phone) {
+    await details(page, true).getByRole("button", { name: "Close" }).click();
+    await expect(details(page, true)).toHaveCount(0);
+  }
+
+  // >1000 detections: stops after two 500-item pages (never requests cursor "c3") and notes the cap.
+  await rows.nth(1).click();
+  await expect(spectrogram).toHaveAttribute("data-state", "ok");
+  await expect(spectrogram.getByTestId("spectrogram-detection")).toHaveCount(1000);
+  await expect(inspector.getByTestId("recording-detections-capped")).toContainText("1,000");
+  expect(cursorsSeen).not.toContain("c3");
+});
