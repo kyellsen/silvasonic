@@ -19,6 +19,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 import pytest
+import structlog
 from silvasonic.api.logs import (
     MAX_EXCEPTION_CHARS,
     MAX_FIELD_CHARS,
@@ -34,7 +35,9 @@ from silvasonic.api.logs_journald import (
     CHILD_ENV,
     JournaldLogHub,
     _BoundedLineReader,
+    _extract_permission_hint,
     journalctl_args,
+    journalctl_probe_args,
     map_unit,
     parse_journal_entry,
     validate_journalctl_bin,
@@ -198,6 +201,97 @@ class TestJournaldUnitMapping:
         )
         assert (
             parse_journal_entry(journal_line("null origin", _SYSTEMD_UNIT=None, unit=None), NOW)
+            is None
+        )
+
+    def test_systemd_manager_messages_for_allowlisted_units_are_shown_without_rejects(
+        self,
+    ) -> None:
+        """PID 1 init.scope messages about allowlisted units attribute to that unit (L2)."""
+        hub = JournaldLogHub(clock=lambda: NOW)
+        with structlog.testing.capture_logs() as logged:
+            rec_entry = hub.accept(
+                journal_line(
+                    "Started silvasonic-recorder@0869-0389-TEST0001.service - Silvasonic Recorder.",
+                    unit="init.scope",
+                    _PID="1",
+                    UNIT="silvasonic-recorder@0869-0389-TEST0001.service",
+                    priority="6",
+                    __CURSOR="s=mgr;i=1",
+                )
+            )
+            api_entry = hub.accept(
+                journal_line(
+                    "Main process exited, code=exited, status=1/FAILURE",
+                    unit="init.scope",
+                    _PID="1",
+                    UNIT="silvasonic-api.service",
+                    priority="4",
+                    __CURSOR="s=mgr;i=2",
+                )
+            )
+        assert rec_entry is not None
+        assert rec_entry.line.component_id == "recorder:0869-0389-TEST0001"
+        assert rec_entry.line.fields["service"] == "recorder"
+        assert rec_entry.line.fields["instance_id"] == "0869-0389-TEST0001"
+        assert rec_entry.line.level == "info"
+
+        assert api_entry is not None
+        assert api_entry.line.component_id == "api"
+        assert api_entry.line.level == "warning"
+
+        assert hub.rejected == 0
+        assert not [e for e in logged if e.get("event") == "api.log_lines_rejected"]
+
+    def test_forged_manager_or_cross_unit_attribution_is_refused(self) -> None:
+        """Non-PID-1 init.scope, foreign UNIT, or cross-unit UNIT= cannot forge origin (L2)."""
+        # Our unit setting UNIT= of another unit MUST keep its own _SYSTEMD_UNIT attribution.
+        cross = must_parse(
+            journal_line(
+                "forged claim",
+                unit="silvasonic-bats.service",
+                _PID="4321",
+                UNIT="silvasonic-controller.service",
+            )
+        )
+        assert cross.component_id == "bats"
+        assert cross.fields["service"] == "bats"
+
+        # Non-PID-1 process under init.scope cannot attribute to an allowlisted unit.
+        assert (
+            parse_journal_entry(
+                journal_line(
+                    "spoofed pid",
+                    unit="init.scope",
+                    _PID="999",
+                    UNIT="silvasonic-api.service",
+                ),
+                NOW,
+            )
+            is None
+        )
+        assert (
+            parse_journal_entry(
+                journal_line(
+                    "missing pid",
+                    unit="init.scope",
+                    UNIT="silvasonic-api.service",
+                ),
+                NOW,
+            )
+            is None
+        )
+        # PID 1 init.scope about a non-Silvasonic unit is still rejected.
+        assert (
+            parse_journal_entry(
+                journal_line(
+                    "Started sshd.service",
+                    unit="init.scope",
+                    _PID="1",
+                    UNIT="sshd.service",
+                ),
+                NOW,
+            )
             is None
         )
 
@@ -511,6 +605,93 @@ class TestJournaldCommandAndHubGuards:
         assert tuple(unit for _, unit in unit_pairs) == ALLOWED_UNIT_ARGS
         assert len(ALLOWED_UNIT_ARGS) == 9
         assert "silvasonic-recorder@*.service" in ALLOWED_UNIT_ARGS
+
+        resumed = journalctl_args(500, after_cursor="s=abc;i=42")
+        assert resumed[:4] == (
+            "--output=json",
+            "--follow",
+            "--after-cursor=s=abc;i=42",
+            "--no-pager",
+        )
+        assert "-n" not in resumed
+        assert tuple(resumed[5::2]) == ALLOWED_UNIT_ARGS
+
+        probe = journalctl_probe_args()
+        assert probe[:4] == ("--output=json", "-n", "1", "--no-pager")
+        assert "--follow" not in probe
+        assert tuple(probe[5::2]) == ALLOWED_UNIT_ARGS
+
+    def test_cursor_tracking_deduplication_and_spawn_args_fallback(self) -> None:
+        """Duplicate __CURSOR entries are skipped silently and restart args resume cleanly (L1)."""
+        hub = JournaldLogHub(capacity=5, clock=lambda: NOW)
+        hub._available = True
+        assert hub._spawn_args()[:5] == ("--output=json", "--follow", "-n", "5", "--no-pager")
+
+        stream = hub.open_stream(LogFilter())
+        first = hub.accept(journal_line("one", __CURSOR="s=1;i=1"))
+        second = hub.accept(journal_line("two", __CURSOR="s=1;i=2"))
+        assert first is not None and second is not None
+        assert hub._spawn_args()[:4] == (
+            "--output=json",
+            "--follow",
+            "--after-cursor=s=1;i=2",
+            "--no-pager",
+        )
+
+        # Replaying seen cursors must not duplicate buffer entries, emit to streams,
+        # increment rejected, or roll _last_cursor backwards.
+        assert hub.accept(journal_line("one", __CURSOR="s=1;i=1")) is None
+        assert hub.accept(journal_line("two", __CURSOR="s=1;i=2")) is None
+        assert hub.rejected == 0
+        assert [e.line.message for e in hub.recent()] == ["one", "two"]
+        assert hub._spawn_args()[2] == "--after-cursor=s=1;i=2"
+        assert stream.queue.qsize() == 2
+
+        # A deliberately skipped entry (e.g. null MESSAGE) with a new cursor also advances
+        # _last_cursor so a restarted journalctl does not re-read it.
+        assert hub.accept(journal_line(None, __CURSOR="s=1;i=3")) is None
+        assert hub._spawn_args()[2] == "--after-cursor=s=1;i=3"
+        stream.close()
+
+        # Without any cursor yet, a non-empty buffer falls back to -n 0 on restart.
+        cursorless = JournaldLogHub(capacity=5, clock=lambda: NOW)
+        assert cursorless.accept(journal_line("no-cursor")) is not None
+        assert cursorless._spawn_args()[:5] == (
+            "--output=json",
+            "--follow",
+            "-n",
+            "0",
+            "--no-pager",
+        )
+
+    @pytest.mark.parametrize(
+        ("stderr_text", "expected_match"),
+        [
+            (
+                "Hint: You are currently not seeing messages from other users and the system.\n"
+                "      Users in groups 'adm', 'systemd-journal' can see all messages.\n",
+                "not seeing messages from other users",
+            ),
+            (
+                "No journal files were opened due to insufficient permissions.\n",
+                "insufficient permissions",
+            ),
+            (
+                "Failed to open system journal: Permission denied\n",
+                "Permission denied",
+            ),
+            ("Journal file /var/log/journal/x is truncated, ignoring file.\n", None),
+        ],
+    )
+    def test_extract_permission_hint_detects_systemd_notices(
+        self, stderr_text: str, expected_match: str | None
+    ) -> None:
+        hint = _extract_permission_hint(stderr_text)
+        if expected_match is None:
+            assert hint is None
+        else:
+            assert hint is not None
+            assert expected_match.lower() in hint.lower()
 
     @pytest.mark.parametrize(
         "valid",

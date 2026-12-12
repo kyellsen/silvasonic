@@ -23,12 +23,14 @@ from typing import Any, cast
 
 import httpx
 import pytest
+import structlog
 import yaml
 from fastapi import FastAPI
 from jsonschema import Draft202012Validator
 from silvasonic.api.app import create_app
 from silvasonic.api.logs import HEARTBEAT_COMMENT, STREAM_OPENING
 from silvasonic.api.logs_journald import JournaldLogHub, journalctl_args
+from silvasonic.api.settings import ApiSettings
 from silvasonic.core.database.session import create_station_engine
 
 from .test_contract import CONTRACT_FILE, FORMATS, assert_conforms
@@ -167,6 +169,9 @@ class TestJournaldLogHubIntegration:
             f"""
 import json, os, signal, sys, time
 from pathlib import Path
+
+if "--follow" not in sys.argv[1:]:
+    sys.exit(0)
 
 Path({str(argv_file)!r}).write_text(json.dumps(sys.argv[1:]), encoding="utf-8")
 Path({str(env_file)!r}).write_text(json.dumps(dict(os.environ)), encoding="utf-8")
@@ -373,6 +378,11 @@ from pathlib import Path
 
 signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
 
+if "--follow" not in sys.argv[1:]:
+    if Path({str(crash_first)!r}).exists() and not Path({str(allow_second)!r}).exists():
+        sys.exit(1)
+    sys.exit(0)
+
 starts_path = Path({str(starts_file)!r})
 count = int(starts_path.read_text(encoding="utf-8")) + 1 if starts_path.exists() else 1
 starts_path.write_text(str(count), encoding="utf-8")
@@ -512,6 +522,9 @@ from pathlib import Path
 
 signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
 
+if "--follow" not in sys.argv[1:]:
+    sys.exit(0)
+
 p = Path({str(starts_file)!r})
 n = int(p.read_text(encoding="utf-8")) + 1 if p.exists() else 1
 p.write_text(str(n), encoding="utf-8")
@@ -556,3 +569,297 @@ while True:
             )
         finally:
             await hub.stop()
+
+    @pytest.mark.parametrize("honours_after_cursor", [True, False])
+    async def test_crash_and_recover_never_duplicates_entries_or_stream_events(
+        self, tmp_path: Path, honours_after_cursor: bool
+    ) -> None:
+        """Restart uses --after-cursor and deduplicates even if journalctl replays (L1)."""
+        starts_file = tmp_path / "starts.txt"
+        argvs_file = tmp_path / "argvs.jsonl"
+        crash_first = tmp_path / "crash_first"
+        emit_third = tmp_path / "emit_third"
+
+        fake_bin = _write_executable(
+            tmp_path / "cursor_journalctl.py",
+            f"""
+import json, signal, sys, time
+from pathlib import Path
+
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+
+# Non-following probe call exits cleanly to prove history access.
+if "--follow" not in sys.argv[1:]:
+    sys.exit(0)
+
+with Path({str(argvs_file)!r}).open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(sys.argv[1:]) + "\\n")
+
+starts_path = Path({str(starts_file)!r})
+run_no = int(starts_path.read_text(encoding="utf-8")) + 1 if starts_path.exists() else 1
+starts_path.write_text(str(run_no), encoding="utf-8")
+
+after_cursor = None
+for arg in sys.argv[1:]:
+    if arg.startswith("--after-cursor="):
+        after_cursor = arg.split("=", 1)[1]
+
+history = [
+    ("s=c;i=1", "entry-1"),
+    ("s=c;i=2", "entry-2"),
+]
+
+def emit(cursor, msg):
+    sys.stdout.write(json.dumps({{
+        "__CURSOR": cursor,
+        "_SYSTEMD_UNIT": "silvasonic-api.service",
+        "PRIORITY": "6",
+        "MESSAGE": msg,
+    }}) + "\\n")
+    sys.stdout.flush()
+
+honours = {honours_after_cursor!r}
+if run_no == 1:
+    for cur, msg in history:
+        emit(cur, msg)
+    while not Path({str(crash_first)!r}).exists():
+        time.sleep(0.02)
+    sys.exit(1)
+
+# Run 2: either honour --after-cursor (skip history) or ignore it and replay history
+# (replaying entry-2 AFTER the client opens an SSE stream to prove streams never get duplicates).
+if not honours or after_cursor is None:
+    emit("s=c;i=1", "entry-1")
+    while not Path({str(emit_third)!r}).exists():
+        time.sleep(0.02)
+    emit("s=c;i=2", "entry-2")
+else:
+    seen_target = False
+    for cur, msg in history:
+        if seen_target:
+            emit(cur, msg)
+        elif cur == after_cursor:
+            seen_target = True
+    while not Path({str(emit_third)!r}).exists():
+        time.sleep(0.02)
+
+emit("s=c;i=3", "entry-3")
+while True:
+    time.sleep(0.1)
+""",
+        )
+
+        hub = JournaldLogHub(
+            journalctl_bin=str(fake_bin),
+            capacity=20,
+            retry_delays_s=(0.05,),
+            startup_grace_s=0.05,
+        )
+        engine = create_station_engine(tmp_path / "unused.db", read_only=True)
+        app = create_app(engine=engine, log_hub=hub)
+        await hub.start()
+        try:
+            async with asyncio.timeout(DEADLINE_S):
+                await hub.wait_available()
+            await _wait_for_condition(lambda: len(hub.recent()) == 2)
+
+            crash_first.write_text("crash", encoding="utf-8")
+            async with asyncio.timeout(DEADLINE_S):
+                await hub.wait_available(False)
+                await hub.wait_available()
+
+            # Open stream right after recovery, then emit a new entry.
+            stream = open_stream(app)
+            assert (await stream.start())["status"] == 200
+            assert await stream.chunk() == STREAM_OPENING
+
+            emit_third.write_text("go", encoding="utf-8")
+            received_messages: list[str] = []
+            async with asyncio.timeout(DEADLINE_S):
+                while "entry-3" not in received_messages:
+                    chunk = await stream.chunk()
+                    for part in chunk.split(b"\n\n"):
+                        if part.startswith(b"data: "):
+                            received_messages.append(
+                                json.loads(part.removeprefix(b"data: "))["message"]
+                            )
+            await close_stream(stream)
+
+            # Stream received only the new live entry, never replayed history.
+            assert received_messages == ["entry-3"]
+
+            # Buffer holds every entry exactly once (newest first on /logs).
+            resp = await get(app, "/api/v1/logs")
+            assert resp.status_code == 200
+            assert [i["message"] for i in resp.json()["items"]] == [
+                "entry-3",
+                "entry-2",
+                "entry-1",
+            ]
+
+            # Restart passed --after-cursor=s=c;i=2.
+            argvs = [
+                json.loads(line)
+                for line in argvs_file.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            assert len(argvs) >= 2
+            assert "--after-cursor=s=c;i=2" in argvs[1]
+            assert "-n" not in argvs[1]
+        finally:
+            await hub.stop()
+            await engine.dispose()
+
+    async def test_permission_hint_with_silent_stdout_stays_unavailable_and_logs_hint(
+        self, tmp_path: Path
+    ) -> None:
+        """A journalctl that prints a permission hint and stays silent stays 503 (C1)."""
+        pids_file = tmp_path / "perm.pids"
+        hint_line = "Hint: You are currently not seeing messages from other users and the system."
+        fake_bin = _write_executable(
+            tmp_path / "no_perm_journalctl.py",
+            f"""
+import os, signal, sys, time
+from pathlib import Path
+
+with Path({str(pids_file)!r}).open("a", encoding="utf-8") as fh:
+    fh.write(f"{{os.getpid()}}\\n")
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+sys.stderr.write({hint_line!r} + "\\n")
+sys.stderr.write("      Users in groups 'adm', 'systemd-journal' can see all messages.\\n")
+sys.stderr.flush()
+if "--follow" not in sys.argv[1:]:
+    sys.exit(0)
+while True:
+    time.sleep(0.1)
+""",
+        )
+
+        hub = JournaldLogHub(
+            journalctl_bin=str(fake_bin),
+            retry_delays_s=(0.5,),
+            startup_grace_s=0.05,
+        )
+        engine = create_station_engine(tmp_path / "unused.db", read_only=True)
+        app = create_app(engine=engine, log_hub=hub)
+        with structlog.testing.capture_logs() as logged:
+            await hub.start()
+            try:
+                async with asyncio.timeout(DEADLINE_S):
+                    await hub.wait_available(False)
+                assert not hub.available
+                resp = await get(app, "/api/v1/logs")
+                assert resp.status_code == 503
+                assert resp.json()["code"] == "log_source_unavailable"
+            finally:
+                await hub.stop()
+                await engine.dispose()
+
+        unavailable_events = [
+            ev for ev in logged if ev.get("event") == "api.log_source_unavailable"
+        ]
+        assert unavailable_events
+        assert "not seeing messages from other users" in str(unavailable_events[0].get("error", ""))
+        pids = [int(p) for p in pids_file.read_text(encoding="utf-8").splitlines() if p.strip()]
+        assert pids
+        for pid in pids:
+            _assert_pid_reaped(pid)
+
+    async def test_quiet_journal_with_access_becomes_available_after_probe(
+        self, tmp_path: Path
+    ) -> None:
+        """A quiet station with 0 matching lines becomes available only once probe exits 0 (C1)."""
+        probe_file = tmp_path / "probe_ran"
+        fake_bin = _write_executable(
+            tmp_path / "quiet_journalctl.py",
+            f"""
+import signal, sys, time
+from pathlib import Path
+
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+if "--follow" not in sys.argv[1:]:
+    Path({str(probe_file)!r}).write_text("ok", encoding="utf-8")
+    sys.exit(0)
+while True:
+    time.sleep(0.1)
+""",
+        )
+        hub = JournaldLogHub(
+            journalctl_bin=str(fake_bin),
+            retry_delays_s=(0.2,),
+            startup_grace_s=0.05,
+        )
+        engine = create_station_engine(tmp_path / "unused.db", read_only=True)
+        app = create_app(engine=engine, log_hub=hub)
+        await hub.start()
+        try:
+            async with asyncio.timeout(DEADLINE_S):
+                await hub.wait_available()
+            assert probe_file.exists(), "quiet journal must run probe before becoming available"
+            resp = await get(app, "/api/v1/logs")
+            assert resp.status_code == 200
+            assert resp.json()["items"] == []
+        finally:
+            await hub.stop()
+            await engine.dispose()
+
+    async def test_app_lifespan_starts_journald_hub_and_reaps_child_without_af_unix(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """App lifespan with fake journalctl reaps child at shutdown without AF_UNIX (L7)."""
+        monkeypatch.delenv("NOTIFY_SOCKET", raising=False)
+        monkeypatch.delenv("WATCHDOG_USEC", raising=False)
+        runtime_dir = tmp_path / "run"
+        runtime_dir.mkdir()
+        pid_file = tmp_path / "lifespan_journal.pid"
+
+        fake_bin = _write_executable(
+            tmp_path / "lifespan_journalctl.py",
+            f"""
+import json, os, signal, sys, time
+from pathlib import Path
+
+if "--follow" not in sys.argv[1:]:
+    sys.exit(0)
+Path({str(pid_file)!r}).write_text(str(os.getpid()), encoding="utf-8")
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+sys.stdout.write(json.dumps({{
+    "__CURSOR": "s=life;i=1",
+    "_SYSTEMD_UNIT": "silvasonic-api.service",
+    "PRIORITY": "6",
+    "MESSAGE": "lifespan-journal-line",
+}}) + "\\n")
+sys.stdout.flush()
+while True:
+    time.sleep(0.1)
+""",
+        )
+
+        settings = ApiSettings(
+            REDIS_URL="",
+            RUNTIME_PATH=runtime_dir,
+            JOURNALCTL_BIN=str(fake_bin),
+            API_STORAGE_PATH=tmp_path,
+        )
+        engine = create_station_engine(tmp_path / "unused.db", read_only=True)
+        app = create_app(settings, engine=engine)
+        try:
+            async with app.router.lifespan_context(app):
+                assert isinstance(app.state.log_hub, JournaldLogHub)
+                async with asyncio.timeout(DEADLINE_S):
+                    await app.state.log_hub.wait_available()
+                await _wait_for_condition(
+                    lambda: any(
+                        e.line.message == "lifespan-journal-line"
+                        for e in app.state.log_hub.recent()
+                    )
+                )
+                resp = await get(app, "/api/v1/logs")
+                assert resp.status_code == 200
+                assert [i["message"] for i in resp.json()["items"]] == ["lifespan-journal-line"]
+                child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+
+            # Lifespan shutdown must have terminated and reaped the journalctl child.
+            _assert_pid_reaped(child_pid)
+        finally:
+            await engine.dispose()
