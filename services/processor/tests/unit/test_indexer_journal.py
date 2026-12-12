@@ -608,3 +608,125 @@ class TestSegmentJournalIngestion:
         assert second_cursor is not None
         assert second_cursor[0] != first_cursor[0]
         assert state.journal_entry(ws, f"{stem2}.flac") is not None
+
+
+@pytest.mark.unit
+class TestJournalMemoryBounds:
+    """F1: Indexer restart memory stays strictly bounded over multi-day journals."""
+
+    @staticmethod
+    def _write_bulk_journal(
+        root: Path,
+        *,
+        count: int,
+        create_audio: bool,
+        workspace: str = "mic-01",
+    ) -> list[str]:
+        jdir = root / workspace / "journal"
+        raw_dir = root / workspace / "data" / "raw"
+        jdir.mkdir(parents=True, exist_ok=True)
+        raw_dir.mkdir(parents=True, exist_ok=True)
+        start = datetime(2026, 6, 1, tzinfo=UTC)
+        stems: list[str] = []
+        with (jdir / "segments-2026-06-01.jsonl").open("w", encoding="utf-8") as fh:
+            for i in range(count):
+                t = start + timedelta(seconds=10 * i)
+                stem = f"{t:%Y-%m-%dT%H-%M-%S}Z_10s_1a2b3c4d_{i:08d}"
+                stems.append(stem)
+                if create_audio:
+                    (raw_dir / f"{stem}.flac").write_bytes(b"opaque-not-decoded")
+                fh.write(
+                    json.dumps(
+                        _make_journal_entry(
+                            stem=stem,
+                            sequence=i,
+                            started_at=t.isoformat().replace("+00:00", "Z"),
+                            raw_rate=48000,
+                            raw_frames=480000,
+                            raw_size_bytes=500000,
+                            include_processed=False,
+                        ),
+                        separators=(",", ":"),
+                    )
+                    + "\n"
+                )
+        return stems
+
+    def test_restart_refresh_caps_journal_cache_inline_for_aged_out_segments(
+        self, tmp_path: Path
+    ) -> None:
+        """Aged-out journal lines never accumulate above the cache cap during refresh."""
+        import tracemalloc
+
+        lines = 3000
+        cap = indexer._MAX_UNMATERIALIZED_JOURNAL_ENTRIES
+        self._write_bulk_journal(tmp_path, count=lines, create_audio=False)
+
+        state = indexer.IndexerState()
+        peak_entries = 0
+        original = state._record_journal_entry
+
+        def spy(workspace: str, entry: Any) -> None:
+            nonlocal peak_entries
+            original(workspace, entry)
+            peak_entries = max(peak_entries, sum(len(b) for b in state._journal_entries.values()))
+
+        tracemalloc.start()
+        try:
+            with patch.object(state, "_record_journal_entry", side_effect=spy):
+                state.refresh(tmp_path)
+            _current, peak_bytes = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        assert peak_entries <= cap, f"{peak_entries} journal entries held at once (cap {cap})"
+        assert peak_bytes < 5 * 1024 * 1024, f"peak traced memory {peak_bytes} exceeded 5 MiB"
+
+    async def test_restart_refresh_bounds_cache_with_on_disk_files_and_loads_evicted_on_demand(
+        self, tmp_path: Path
+    ) -> None:
+        """On-disk segments stay capped in RAM; evicted unindexed ones load from journal."""
+        import tracemalloc
+
+        lines = 2500
+        cap = indexer._MAX_UNMATERIALIZED_JOURNAL_ENTRIES
+        stems = self._write_bulk_journal(tmp_path, count=lines, create_audio=True)
+
+        state = indexer.IndexerState()
+        tracemalloc.start()
+        try:
+            state.refresh(tmp_path)
+            _current, peak_bytes = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        held_entries = sum(len(b) for b in state._journal_entries.values())
+        assert held_entries <= cap, f"{held_entries} journal entries still held (cap {cap})"
+        assert peak_bytes < 5 * 1024 * 1024, f"peak traced memory {peak_bytes} exceeded 5 MiB"
+
+        # Simulate restart where segments 1..2499 are already in DB, only evicted segment 0 is new
+        existing_rows = [(f"mic-01/data/raw/{stem}.flac", None, 500000) for stem in stems[1:]]
+        session = AsyncMock()
+        # _existing_rows batches by 1000 -> 3 SELECT calls for 2500 segments
+        batch1 = MagicMock()
+        batch1.all.return_value = existing_rows[:999]
+        batch2 = MagicMock()
+        batch2.all.return_value = existing_rows[999:1999]
+        batch3 = MagicMock()
+        batch3.all.return_value = existing_rows[1999:]
+        mic_res = MagicMock()
+        mic_res.fetchone.return_value = (MIC_ID,)
+        ins_res = MagicMock()
+        ins_res.rowcount = 1
+        session.execute.side_effect = [batch1, batch2, batch3, mic_res, ins_res]
+
+        with patch.object(
+            indexer,
+            "extract_metadata",
+            side_effect=AssertionError("evicted segment must load from journal, not soundfile"),
+        ):
+            result = await indexer.index_recordings(session, tmp_path, state=state)
+
+        assert result.new == 1
+        assert result.skipped == lines - 1
+        assert result.errors == 0
