@@ -93,6 +93,8 @@ class ProcessorService(SilvaService):
         self._files_deleted_total: int = 0
         # Monotonic time of the last Janitor cycle's start
         self._last_cleanup_at: float | None = None
+        # Process-lifetime memo for E-3 closed-day journal pruning
+        self._journal_prune_state = janitor.JournalPruneState()
         # Monotonic time of the last WAL checkpoint attempt (ADR-0037)
         self._last_wal_checkpoint_at: float | None = None
         self._maintenance_task: asyncio.Task[None] | None = None
@@ -230,6 +232,7 @@ class ProcessorService(SilvaService):
             await janitor.prune_closed_journals_safe(
                 self._recordings_dir,
                 on_progress=self.health.touch,
+                state=getattr(self, "_journal_prune_state", None),
             )
         except Exception:
             log.exception("processor.journal_pruning_error")
