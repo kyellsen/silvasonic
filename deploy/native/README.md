@@ -160,7 +160,7 @@ python3 -I /opt/silvasonic/current/deploy/native/accept_recorder.py --soak 2
 
 ## First Rollout on a Station (TO-BE)
 
-Runbook for cutting a Raspberry Pi 5 station (Debian 13, arm64, systemd 257) over from the containerized FFmpeg Recorder (`v0.9.3`) to the native Rust Recorder (`silvasonic-recorder@<id>.service`). Examples below use invented identifiers (`station@station-bench-01.local`, `0869-0389-00000000CAFE`, `ultramic-384-evo-cafe`).
+Runbook for cutting a Raspberry Pi 5 station (Debian 13, arm64, systemd 257) over from the containerized FFmpeg Recorder (`v0.9.3`) to the native Rust Recorder (`silvasonic-recorder@<id>.service`). Examples below use invented identifiers (`station@station-bench-01.local`, `0869-0389-00000000CAFE`, `ultramic-384-evo-cafe`). The station play is executed with `ansible-core` 2.22, and `tests/unit/test_station_playbook_exec.py` runs its preflight and native Recorder logic against the `ansible-playbook` engine on `PATH`.
 
 > **Never pass `--diff` when running `ansible-playbook` against a station.** Tasks in `station.yml` that write `~/silvasonic/.env` set `no_log: true` and `diff: false`, and tasks that inspect `.env` or manage `/etc/silvasonic/station.env` set `no_log: true`; omitting `--diff` ensures no other station configuration leaks into terminal logs.
 
