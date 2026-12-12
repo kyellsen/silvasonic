@@ -1059,17 +1059,20 @@ class TestStage2DetectionAndPreflightRefusals:
         assert _tree_digest(root) == digest_before_dry
         assert not [c for c in _read_calls(log_file) if c["tool"] == "systemctl"]
 
-        # Case C: Even when .install.lock is absent, refusal happens before creating a lock file.
-        lock_file = root / "opt" / "silvasonic" / ".install.lock"
-        if lock_file.exists():
-            lock_file.unlink()
+        # Case C: Even when run/silvasonic-install.lock is absent, refusal happens before
+        # creating the installer's real lock file (L2).
+        lock_file = root / "run" / "silvasonic-install.lock"
+        assert lock_file.is_file(), "Stage 2 install must have created run/silvasonic-install.lock"
+        lock_file.unlink()
         digest_nolock = _tree_digest(root)
         log_file.write_text("", encoding="utf-8")
         code_nolock, out_nolock = _run_installer(
             bin_dir, ["--root", str(root), "install", "--check-timeout", "3", str(tb1)]
         )
         assert code_nolock == 3, out_nolock
-        assert not lock_file.exists(), "refusal must happen before creating .install.lock"
+        assert not lock_file.exists(), (
+            "refusal must happen before creating run/silvasonic-install.lock"
+        )
         assert _tree_digest(root) == digest_nolock
         assert not [c for c in _read_calls(log_file) if c["tool"] == "systemctl"]
 
@@ -1125,6 +1128,92 @@ class TestStage2InstallHostFilesDropinsAndBoundary:
         pycache_dirs = [p for p in rel_dir.rglob("__pycache__") if p.is_dir()]
         assert not pyc_files, f"B4: installer wrote .pyc into release dir: {pyc_files}"
         assert not pycache_dirs, f"B4: installer created __pycache__ in release dir: {pycache_dirs}"
+
+    def test_c4_f5_l3_stage2_refuses_wrong_or_failing_recorder_version_before_flip(
+        self, tmp_path: Path
+    ) -> None:
+        """C4 F5 / L3: wrong or failing Recorder --version in Stage 2 bundle refused before flip."""
+        rec1 = "silvasonic-recorder@0869-0389-00000001.service"
+
+        # Case A: Fresh Stage 2 install refuses mismatched --version (reported_version) before flip.
+        ca = tmp_path / "fresh_mismatch"
+        ca.mkdir()
+        root_a, _ = _setup_station_root(ca)
+        bin_a, log_a, _ = _install_fake_tools(ca, root=root_a)
+        _init_station_env(bin_a, root_a)
+        etc_a_before = _tree_digest(root_a / "etc")
+        log_a.write_text("", encoding="utf-8")
+
+        tb_wrong_ver, _ = _build_stage2_tarball(
+            ca,
+            version="0.14.0",
+            commit="a" * 40,
+            stage=2,
+            reported_version="0.99.9+deadbeef",
+        )
+        code_a, out_a = _run_installer(
+            bin_a, ["--root", str(root_a), "install", "--skip-models", str(tb_wrong_ver)]
+        )
+        assert code_a == 4, out_a
+        assert out_a["ok"] is False
+        assert not (root_a / "opt" / "silvasonic" / "current").exists()
+        assert _tree_digest(root_a / "etc") == etc_a_before
+        assert not [c for c in _read_calls(log_a) if c["tool"] == "systemctl"]
+
+        # Case B: Stage 2 upgrade refuses non-zero Recorder --version exit (recorder_exit_code=2)
+        # before switching current, touching /etc, migrating DB, or calling systemctl.
+        cb = tmp_path / "upgrade_exit_fail"
+        cb.mkdir()
+        root_b, data_b = _setup_station_root(cb)
+        db_b = data_b / "database" / "silvasonic.db"
+        _create_station_sqlite_db(db_b, schema_version=1, station_name="l3-v1")
+        bin_b, log_b, _ = _install_fake_tools(cb, root=root_b, active_units=[rec1])
+        _init_station_env(bin_b, root_b)
+
+        tb_v1, rel_v1 = _build_stage2_tarball(
+            cb,
+            version="0.13.0",
+            commit="b" * 40,
+            stage=2,
+            min_schema_version=1,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=1),
+        )
+        assert (
+            _run_installer(
+                bin_b,
+                [
+                    "--root",
+                    str(root_b),
+                    "install",
+                    "--containers-stopped",
+                    "--check-timeout",
+                    "3",
+                    str(tb_v1),
+                ],
+            )[0]
+            == 0
+        )
+
+        etc_b_before = _tree_digest(root_b / "etc")
+        log_b.write_text("", encoding="utf-8")
+        tb_bad_rc, _ = _build_stage2_tarball(
+            cb,
+            version="0.14.0",
+            commit="c" * 40,
+            stage=2,
+            min_schema_version=2,
+            recorder_exit_code=2,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=2),
+        )
+        code_b, out_b = _run_installer(
+            bin_b, ["--root", str(root_b), "install", "--skip-models", str(tb_bad_rc)]
+        )
+        assert code_b == 4, out_b
+        assert out_b["ok"] is False
+        assert (root_b / "opt" / "silvasonic" / "current").resolve().name == rel_v1
+        assert _tree_digest(root_b / "etc") == etc_b_before
+        assert _read_db_summary(db_b)[0] == 1
+        assert not [c for c in _read_calls(log_b) if c["tool"] == "systemctl"]
 
     def test_rv1_l1_b4_venv_import_check_prevents_pyc_without_env_var(self, tmp_path: Path) -> None:
         """RV1 L1/B4: -B alone prevents .pyc creation even when PYTHONDONTWRITEBYTECODE is unset."""
