@@ -90,7 +90,6 @@ class ProcessorService(SilvaService):
         # HealthMonitor.touch(), gated on background maintenance progress.
         self._maintenance_progress_at: float | None = None
         self._maintenance_stalled: bool = False
-        self._upload_progress_at: float | None = None
 
         # Janitor metrics (reported in heartbeat)
         self._disk_usage_percent: float = 0.0
@@ -189,10 +188,6 @@ class ProcessorService(SilvaService):
         if getattr(self, "_maintenance_stalled", False):
             self._maintenance_stalled = False
             log.info("processor.maintenance_resumed")
-
-    def _touch_upload(self) -> None:
-        """Record forward progress in the optional UploadWorker without touching liveness."""
-        self._upload_progress_at = time.monotonic()
 
     def _touch_main_loop(self) -> None:
         """Advance the process liveness watchdog from the main loop only.
@@ -423,7 +418,6 @@ class ProcessorService(SilvaService):
         """
         self._maintenance_progress_at = None
         self._maintenance_stalled = False
-        self._upload_progress_at = None
         if self._indexer_state.on_progress is None:
             self._indexer_state.on_progress = self._touch_main_loop
         self.health.update_status("processor", True, "running")
@@ -452,7 +446,7 @@ class ProcessorService(SilvaService):
             self.health,
             self._recordings_dir,
             stats=upload_stats,
-            on_progress=self._touch_upload,
+            on_progress=lambda: None,
         )
 
         # --- Phase 1: Reconciliation Audit (once on startup) ---
