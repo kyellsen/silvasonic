@@ -528,6 +528,9 @@ class ReconciliationCore:
         self._cycle_stuck_reported = False
         try:
             await self._reconcile_once()
+        except asyncio.CancelledError:
+            self._cycle_started = None
+            raise
         except CycleAbortedError:
             self._end_cycle()
             self._report_cycle(ok=False)

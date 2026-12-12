@@ -267,7 +267,11 @@ class NativeControllerService:
         self._reconciliation_loop.set_health(self.health)
 
         await self.load_config()
+        if self._shutdown_event.is_set():
+            return
         await self._maybe_check_database()
+        if self._shutdown_event.is_set():
+            return
         self.health.touch()
         self._write_status_file()
         self._last_heartbeat_at = time.monotonic()
@@ -291,6 +295,35 @@ class NativeControllerService:
             self._health_server = None
         log.info("service_stopped", service=self.service_name, mode="native")
 
+    async def _run_cycle_until_shutdown(self) -> bool:
+        """Run one reconcile cycle, cancelling it immediately if a shutdown signal arrives.
+
+        Returns ``True`` when the cycle finished normally without shutdown, or
+        ``False`` when shutdown interrupted the cycle.
+        """
+        cycle_task = asyncio.create_task(self._reconciliation_loop._run_cycle_once())
+        shutdown_task = asyncio.create_task(self._shutdown_event.wait())
+        try:
+            done, pending = await asyncio.wait(
+                {cycle_task, shutdown_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for pending_task in pending:
+                pending_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await pending_task
+            if cycle_task in done:
+                cycle_task.result()
+                return not self._shutdown_event.is_set()
+            return False
+        except BaseException:
+            for task in (cycle_task, shutdown_task):
+                if not task.done():
+                    task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await task
+            raise
+
     async def _main(self) -> None:
         """Full native lifecycle: signal registration -> setup -> loop -> teardown."""
         loop = asyncio.get_running_loop()
@@ -303,14 +336,19 @@ class NativeControllerService:
         watch_task: asyncio.Task[Any] | None = None
         try:
             await self._setup()
-            # Slow/stuck cycle logger only — NEVER touches health or WATCHDOG=1.
+            if self._shutdown_event.is_set():
+                return
+            # Slow/stuck cycle observer (marks optional reconciler component if stuck)
+            # — NEVER touches liveness or WATCHDOG=1.
             watch_task = asyncio.create_task(self._reconciliation_loop._watch_cycles())
 
             while not self._shutdown_event.is_set():
-                await self._reconciliation_loop._run_cycle_once()
-                if self._shutdown_event.is_set():
+                completed = await self._run_cycle_until_shutdown()
+                if not completed or self._shutdown_event.is_set():
                     break
                 await self._maybe_check_database()
+                if self._shutdown_event.is_set():
+                    break
                 self._record_loop_progress()
                 if self._shutdown_event.is_set():
                     break
