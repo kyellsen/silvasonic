@@ -1120,7 +1120,9 @@
           ansible.builtin.assert:
             that:
               - silvasonic_native_state.env_mismatch is none
-            fail_msg: "{{ silvasonic_native_state.env_mismatch }}"
+            fail_msg: >-
+              {{ silvasonic_native_state.env_mismatch
+                 | default('/etc/silvasonic/station.env disagrees with the play', true) }}
 
         # On a brand-new station ~/silvasonic-data does not exist before
         # `just setup`, and install.py init-env refuses a missing or root-owned
