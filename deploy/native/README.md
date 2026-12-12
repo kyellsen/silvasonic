@@ -283,23 +283,44 @@ Use this manual procedure if the first rollout must return to `v0.9.3` (containe
    rm -rf ~/silvasonic-data/config/recorder
    ```
 
-2. **Schema caveat (`main` is schema 5, `v0.9.3` is schema 4):** there is no automatic downgrade of SQLite migrations. Before starting `v0.9.3`, set the schema-5 database aside and restore the dated pre-migration backup written during Step 2 (by `station.yml`'s preflight database migration task, `silvasonic.db.pre-migration-<YYYYMMDDTHHMMSSZ>`, logged in `migrate.backup_written`), deleting any `-wal` and `-shm` files:
+2. **On the station — set the schema-5 database aside with its WAL/SHM files and restore the schema-4 backup:** `main` is schema 5 while `v0.9.3` is schema 4, and there is no automatic downgrade of SQLite migrations. Move `silvasonic.db`, `silvasonic.db-wal`, and `silvasonic.db-shm` **together** to the dated name (delete nothing, so any un-checkpointed WAL writes stay intact in the set-aside copy), then copy the dated pre-migration backup written by `station.yml`'s preflight database migration task (`silvasonic.db.pre-migration-<YYYYMMDDTHHMMSSZ>`, logged in `migrate.backup_written`) into place:
 
    ```bash
    ls -lt ~/silvasonic-data/database/silvasonic.db*
    STAMP=$(date -u +%Y%m%dT%H%M%SZ)
-   mv ~/silvasonic-data/database/silvasonic.db ~/silvasonic-data/database/silvasonic-schema5-${STAMP}.db
-   rm -f ~/silvasonic-data/database/silvasonic.db-wal ~/silvasonic-data/database/silvasonic.db-shm
+   for suffix in "" -wal -shm; do
+     if [ -e ~/silvasonic-data/database/silvasonic.db${suffix} ]; then
+       mv ~/silvasonic-data/database/silvasonic.db${suffix} ~/silvasonic-data/database/silvasonic-schema5-${STAMP}.db${suffix}
+     fi
+   done
    cp -a ~/silvasonic-data/database/silvasonic.db.pre-migration-<YYYYMMDDTHHMMSSZ> ~/silvasonic-data/database/silvasonic.db
    ```
 
    *(FLAC files recorded during the test stay safely on disk under `~/silvasonic-data/recorder/<workspace>/data/raw/`; `v0.9.3` simply ignores them and resumes recording WAV.)*
 
-3. **On the control machine — replay `v0.9.3`** (omit `silvasonic_release_tarball`, because `v0.9.3` does not carry `deploy/native/install.py`, and never pass `--diff`):
+3. **On the station — clear `SILVASONIC_RUNTIME_PATH=/run/silvasonic` from `~/silvasonic/.env`:** `install.py uninstall` removes `/etc/tmpfiles.d/silvasonic.conf`, so `/run/silvasonic` will not be recreated after the next reboot, whereas `~/silvasonic/.env` still names `SILVASONIC_RUNTIME_PATH=/run/silvasonic` (which `v0.9.3`'s unprivileged `scripts/compose.py` cannot create under `/run`). Remove that line so `v0.9.3` uses its default per-user `$XDG_RUNTIME_DIR/silvasonic` (`/run/user/<uid>/silvasonic`):
 
    ```bash
-   ansible-playbook -i deploy/prototype/inventory.yml deploy/prototype/station.yml \
-     -e silvasonic_ref=v0.9.3 \
-     -e silvasonic_image_source=ghcr \
-     -e silvasonic_ghcr_tag=v0.9.3-arm64
+   sed -i '/^SILVASONIC_RUNTIME_PATH=/d' ~/silvasonic/.env
    ```
+
+   *(If you run Step 4 using a post-cut-over checkout's `deploy/prototype/station.yml` instead of `v0.9.3`'s own playbook, pass `-e silvasonic_runtime_path=/run/user/<station_uid>/silvasonic` or remove the `SILVASONIC_RUNTIME_PATH=` line again afterwards, because the newer playbook writes `silvasonic_runtime_path` into `.env`.)*
+
+4. **On the control machine — restore the FFmpeg Recorder image and replay `v0.9.3`:** Step 2's post-proof cleanup (R4) removed all tags of the retired FFmpeg Recorder image from Podman's store on the station, so returning to `v0.9.3` needs that image back in the store. Omit `silvasonic_release_tarball` (`v0.9.3` does not carry `deploy/native/install.py`) and never pass `--diff`.
+   * **Local build (works without any registry tag):** run with the default `silvasonic_image_source=local`, which builds every image `v0.9.3`'s `compose.yml` declares (including `recorder`) under QEMU on the control machine and transfers the missing ones to the station:
+
+     ```bash
+     ansible-playbook -i deploy/prototype/inventory.yml deploy/prototype/station.yml \
+       -e silvasonic_ref=v0.9.3 \
+       -e silvasonic_runtime_path=/run/user/<station_uid>/silvasonic
+     ```
+
+   * **Pull from GHCR:** pass `-e silvasonic_image_source=ghcr -e silvasonic_ghcr_tag=<prior_tag>`, where `<prior_tag>` is the tag the station ran before (read it from the surviving non-Recorder images on the station with `podman images --format '{{.Repository}}:{{.Tag}}' | grep 'ghcr.io/.*/silvasonic-'`, from your prior rollout command/log, or omit `-e silvasonic_ghcr_tag` to use `station.yml`'s default `sha-<commit>-arm64` tag for `git rev-parse v0.9.3`):
+
+     ```bash
+     ansible-playbook -i deploy/prototype/inventory.yml deploy/prototype/station.yml \
+       -e silvasonic_ref=v0.9.3 \
+       -e silvasonic_image_source=ghcr \
+       -e silvasonic_ghcr_tag=<prior_tag> \
+       -e silvasonic_runtime_path=/run/user/<station_uid>/silvasonic
+     ```
