@@ -1451,3 +1451,69 @@ class TestCrossRunGapEdgeCases:
         assert a5_key in by_raw_path
         assert by_raw_path[a5_key]["duration_s"] == pytest.approx(10.0)
         assert by_raw_path[a5_key]["started_at"] == datetime(2027, 3, 1, 10, 0, 50, tzinfo=UTC)
+
+    async def test_first_read_of_new_day_journal_must_not_swallow_live_gap_or_frames_lost(
+        self, tmp_path: Path
+    ) -> None:
+        """L1: New UTC day journal in a running process must not downgrade live alerts to replay."""
+        ws = "mic-01"
+        raw = tmp_path / ws / "data" / "raw"
+        jdir = tmp_path / ws / "journal"
+        a0 = "2027-01-01T23-59-40Z_10s_aaaa1111_00000000"
+        b0 = "2027-01-02T00-00-30Z_10s_bbbb2222_00000000"
+
+        # Cycle 1: run A on day 1, journaled
+        _create_real_wav(raw / f"{a0}.wav", duration_s=10.0, sample_rate_hz=8000)
+        _append_journal_line(
+            jdir / "segments-2027-01-01.jsonl",
+            _make_journal_entry(
+                stem=a0,
+                run_id="aaaa1111",
+                sequence=0,
+                started_at="2027-01-01T23:59:40Z",
+                raw_rate=8000,
+                raw_frames=80000,
+                raw_size_bytes=160044,
+                ext="wav",
+                include_processed=False,
+            ),
+        )
+        state = indexer.IndexerState()
+        r1 = await indexer.index_recordings(_mock_session(), tmp_path, state=state)
+        assert r1.new == 1
+
+        # Cycle 2: B0 promoted on day 2 before its journal line arrives -> directory fallback
+        _create_real_wav(raw / f"{b0}.wav", duration_s=10.0, sample_rate_hz=8000)
+        r2 = await indexer.index_recordings(_mock_session(), tmp_path, state=state)
+        assert r2.new == 1
+
+        # Cycle 3: first line of brand-new day-2 journal arrives (B0 row already exists in DB)
+        _append_journal_line(
+            jdir / "segments-2027-01-02.jsonl",
+            _make_journal_entry(
+                stem=b0,
+                run_id="bbbb2222",
+                sequence=0,
+                started_at="2027-01-02T00:00:30Z",
+                raw_rate=8000,
+                raw_frames=80000,
+                raw_size_bytes=160044,
+                frames_lost_before=512,
+                ext="wav",
+                include_processed=False,
+            ),
+        )
+        b0_rel = f"{ws}/data/raw/{b0}.wav"
+        with structlog.testing.capture_logs() as logs:
+            r3 = await indexer.index_recordings(
+                _mock_session(existing_rows=[(b0_rel, None, 160044)]), tmp_path, state=state
+            )
+
+        assert len(r3.cross_run_gaps) == 1
+        assert r3.cross_run_gaps[0].gap_s == pytest.approx(40.0)
+        gap_events = [e for e in logs if e.get("event") == "indexer.cross_run_gap"]
+        fl_events = [e for e in logs if e.get("event") == "indexer.segment_frames_lost"]
+        assert len(gap_events) == 1
+        assert gap_events[0]["gap_s"] == pytest.approx(40.0)
+        assert len(fl_events) == 1
+        assert fl_events[0]["frames_lost_before"] == 512
