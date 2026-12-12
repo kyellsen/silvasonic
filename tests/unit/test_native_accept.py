@@ -48,6 +48,9 @@ _PYPROJECT_DEFAULT_TIMEOUT_S = float(
 _DEFAULT_CONFIG_FAULT_TIMEOUT_S = 5.0
 _DEFAULT_SIGKILL_RESTART_DELAY_S = 5.0
 _FAULT_BUDGET_HEADROOM_S = 10.0
+# Strictly above Linux's kernel PID_MAX_LIMIT (4_194_304) and any victim.pid + 1000
+# respawn PID, so no real child process can ever collide with the fixture's default PID.
+_FAKE_DEFAULT_PID = 5_000_000
 
 _MUTATION_HOOK_BOOTSTRAP = """
 import importlib.util, os, sys, time
@@ -737,11 +740,9 @@ sys.exit(0)
         (self.workspace / "journal").mkdir(parents=True)
 
         # Fake /proc/<pid>/exe
-        self.pid = 4242
-        proc_dir = self.root / "proc" / str(self.pid)
-        proc_dir.mkdir(parents=True)
+        self.pid = _FAKE_DEFAULT_PID
         exe_target = binary if exe_in_release else Path("/usr/local/bin/old-recorder")
-        (proc_dir / "exe").symlink_to(exe_target)
+        self.set_proc_exe(self.pid, exe_target)
 
         # Status file
         self.status_file = self.root / "run" / "silvasonic" / instance_id / "status.json"
@@ -858,6 +859,23 @@ sys.exit(0)
             self.sys_state_file,
             json.dumps(self.sys_state).encode("utf-8"),
         )
+
+    def set_proc_exe(self, pid: int, target: Path | None = None) -> Path:
+        """Create or atomically replace fake ``/proc/<pid>/exe`` pointing to ``target``."""
+        proc_dir = self.root / "proc" / str(pid)
+        proc_dir.mkdir(parents=True, exist_ok=True)
+        exe_link = proc_dir / "exe"
+        link_target = (
+            target if target is not None else self.release_dir / "bin" / "silvasonic-recorder"
+        )
+        tmp_link = proc_dir / f".exe.{secrets.token_hex(6)}.tmp"
+        tmp_link.symlink_to(link_target)
+        try:
+            os.replace(tmp_link, exe_link)
+        except BaseException:
+            tmp_link.unlink(missing_ok=True)
+            raise
+        return exe_link
 
     def write_status(
         self,
@@ -1446,9 +1464,7 @@ class TestNativeAcceptRecorder:
         env.pid = victim.pid
         env.sys_state[env.unit]["MainPID"] = victim.pid
         env._save_sys_state()
-        proc_dir = env.root / "proc" / str(victim.pid)
-        proc_dir.mkdir(parents=True, exist_ok=True)
-        (proc_dir / "exe").symlink_to(env.release_dir / "bin" / "silvasonic-recorder")
+        env.set_proc_exe(victim.pid)
 
         stop_supervisor = threading.Event()
 
@@ -1458,9 +1474,7 @@ class TestNativeAcceptRecorder:
                 return
             # Simulate systemd restart with a new PID, rescued segment + gap segment.
             new_pid = victim.pid + 1000
-            new_proc = env.root / "proc" / str(new_pid)
-            new_proc.mkdir(parents=True, exist_ok=True)
-            (new_proc / "exe").symlink_to(env.release_dir / "bin" / "silvasonic-recorder")
+            env.set_proc_exe(new_pid)
             _write_segment(
                 env.workspace,
                 start=t0 + dt.timedelta(seconds=10),
@@ -1567,9 +1581,7 @@ class TestNativeAcceptRecorder:
         env.pid = victim.pid
         env.sys_state[env.unit]["MainPID"] = victim.pid
         env._save_sys_state()
-        proc_dir = env.root / "proc" / str(victim.pid)
-        proc_dir.mkdir(parents=True, exist_ok=True)
-        (proc_dir / "exe").symlink_to(env.release_dir / "bin" / "silvasonic-recorder")
+        env.set_proc_exe(victim.pid)
 
         stop_supervisor = threading.Event()
 
@@ -1578,9 +1590,7 @@ class TestNativeAcceptRecorder:
             if stop_supervisor.is_set():
                 return
             new_pid = victim.pid + 1000
-            new_proc = env.root / "proc" / str(new_pid)
-            new_proc.mkdir(parents=True, exist_ok=True)
-            (new_proc / "exe").symlink_to(env.release_dir / "bin" / "silvasonic-recorder")
+            env.set_proc_exe(new_pid)
             # Deliberately DO NOT rescue run_id "1a2b3c4d"; write ONLY a brand-new run_id segment!
             _write_segment(
                 env.workspace,
@@ -1643,9 +1653,7 @@ class TestNativeAcceptRecorder:
         env.pid = victim.pid
         env.sys_state[env.unit]["MainPID"] = victim.pid
         env._save_sys_state()
-        proc_dir = env.root / "proc" / str(victim.pid)
-        proc_dir.mkdir(parents=True, exist_ok=True)
-        (proc_dir / "exe").symlink_to(env.release_dir / "bin" / "silvasonic-recorder")
+        env.set_proc_exe(victim.pid)
 
         stop_supervisor = threading.Event()
         phase1_done = threading.Event()
@@ -1660,9 +1668,7 @@ class TestNativeAcceptRecorder:
                     return
                 # Phase 1 (before virtual restart_deadline): reactivate and rescue open segment.
                 new_pid = victim.pid + 1000
-                new_proc = env.root / "proc" / str(new_pid)
-                new_proc.mkdir(parents=True, exist_ok=True)
-                (new_proc / "exe").symlink_to(env.release_dir / "bin" / "silvasonic-recorder")
+                env.set_proc_exe(new_pid)
                 _write_segment(
                     env.workspace,
                     start=t0 + dt.timedelta(seconds=30),
@@ -2448,9 +2454,7 @@ class TestNativeAcceptRecorder:
         env.pid = victim.pid
         env.sys_state[env.unit]["MainPID"] = victim.pid
         env._save_sys_state()
-        proc_dir = env.root / "proc" / str(victim.pid)
-        proc_dir.mkdir(parents=True, exist_ok=True)
-        (proc_dir / "exe").symlink_to(env.release_dir / "bin" / "silvasonic-recorder")
+        env.set_proc_exe(victim.pid)
 
         stop_sup = threading.Event()
 
@@ -2459,9 +2463,7 @@ class TestNativeAcceptRecorder:
             if stop_sup.is_set():
                 return
             new_pid = victim.pid + 1000
-            new_proc = env.root / "proc" / str(new_pid)
-            new_proc.mkdir(parents=True, exist_ok=True)
-            (new_proc / "exe").symlink_to(env.release_dir / "bin" / "silvasonic-recorder")
+            env.set_proc_exe(new_pid)
             # Rescued segment: 12:00:10..12:00:14 (4 s captured before SIGKILL).
             _write_segment(
                 env.workspace,
@@ -2543,9 +2545,7 @@ class TestNativeAcceptRecorder:
         env.pid = victim.pid
         env.sys_state[env.unit]["MainPID"] = victim.pid
         env._save_sys_state()
-        proc_dir = env.root / "proc" / str(victim.pid)
-        proc_dir.mkdir(parents=True, exist_ok=True)
-        (proc_dir / "exe").symlink_to(env.release_dir / "bin" / "silvasonic-recorder")
+        env.set_proc_exe(victim.pid)
 
         stop_sup = threading.Event()
 
@@ -2554,9 +2554,7 @@ class TestNativeAcceptRecorder:
             if stop_sup.is_set():
                 return
             new_pid = victim.pid + 1000
-            new_proc = env.root / "proc" / str(new_pid)
-            new_proc.mkdir(parents=True, exist_ok=True)
-            (new_proc / "exe").symlink_to(env.release_dir / "bin" / "silvasonic-recorder")
+            env.set_proc_exe(new_pid)
 
             rescued = _write_segment(
                 env.workspace,
@@ -4042,6 +4040,54 @@ class TestNativeAcceptRecorder:
             )
             assert_accept_exit(_parse_accept_result(proc.returncode, proc.stdout, proc.stderr), 2)
             assert "--soak" in proc.stderr, proc.stderr
+
+    def test_fake_station_env_proc_exe_does_not_collide_with_real_pids(
+        self, tmp_path: Path
+    ) -> None:
+        """Fixture default PID is above Linux PID_MAX_LIMIT and set_proc_exe replaces links."""
+        env = _FakeStationEnv(tmp_path)
+
+        # Registering the fixture's historical default PID (4242) via the same code path
+        # used by SIGKILL victim tests must not fail with FileExistsError.
+        expected_binary = env.release_dir / "bin" / "silvasonic-recorder"
+        link_4242 = env.set_proc_exe(4242)
+        assert Path(os.readlink(link_4242)) == expected_binary
+
+        # The fixture's default PID must be strictly above Linux's kernel PID_MAX_LIMIT.
+        assert env.pid == _FAKE_DEFAULT_PID
+        assert env.pid > 4_194_304
+
+        # Replacing an existing live symlink, then replacing a dangling symlink, must succeed.
+        dangling_target = Path("/usr/local/bin/other-recorder")
+        env.set_proc_exe(4242, dangling_target)
+        assert Path(os.readlink(link_4242)) == dangling_target
+        env.set_proc_exe(4242, expected_binary)
+        assert Path(os.readlink(link_4242)) == expected_binary
+
+        # Replacing the fixture's own default PID symlink must also succeed.
+        default_link = env.set_proc_exe(env.pid, expected_binary)
+        assert Path(os.readlink(default_link)) == expected_binary
+
+        # accept_recorder.py must accept the large fake default PID in unit_and_status.
+        t0 = dt.datetime(2026, 12, 10, 12, 0, 0, tzinfo=dt.UTC)
+        entry = _write_segment(env.workspace, start=t0, seq=0)
+        _init_recordings_db(
+            env.db_path, [f"{env.workspace_name}/data/raw/{entry['files']['raw']['name']}"]
+        )
+        res = env.run_accept(
+            [
+                "--window",
+                "0",
+                "--window-start",
+                "2026-12-10T12:00:00Z",
+                "--window-end",
+                "2026-12-10T12:00:10Z",
+            ]
+        )
+        assert_accept_exit(res, 0)
+        unit_chk = _check_map(res.json)["unit_and_status"]
+        assert unit_chk["ok"] is True
+        assert unit_chk["instances"][env.instance_id]["main_pid"] == env.pid
 
 
 @pytest.mark.unit
