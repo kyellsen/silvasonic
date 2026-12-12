@@ -1,0 +1,1832 @@
+"""Unit tests for ``deploy/native/accept_station.py`` (WP-s2-12a).
+
+Exercises the Stage 2 full-stack acceptance check against a fabricated ``--root``
+tree with fake ``systemctl``, ``ss``, ``runuser``, a fake ``silvasonic-recorder``
+binary, a real SQLite database, and local loopback ``http.server`` instances for
+the Station API and Gateway.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import dataclasses
+import datetime as dt
+import grp
+import hashlib
+import http.server
+import importlib.util
+import io
+import json
+import os
+import pwd
+import sqlite3
+import stat
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+import pytest
+
+_ROOT = Path(__file__).resolve().parents[2]
+_STATION_SCRIPT = _ROOT / "deploy" / "native" / "accept_station.py"
+_RECORDER_SCRIPT = _ROOT / "deploy" / "native" / "accept_recorder.py"
+_STAGE2_TARGET_SRC = _ROOT / "deploy" / "native" / "stage2" / "systemd" / "silvasonic.target"
+
+# PIDs strictly above Linux's kernel PID_MAX_LIMIT (4_194_304) so fake /proc/<pid>
+# entries under --root can never collide with real host processes.
+_BASE_FAKE_PID = 5_100_000
+_UNIT_PIDS: dict[str, int] = {
+    "silvasonic-controller.service": _BASE_FAKE_PID + 1,
+    "silvasonic-processor.service": _BASE_FAKE_PID + 2,
+    "silvasonic-api.service": _BASE_FAKE_PID + 3,
+    "silvasonic-birdnet.service": _BASE_FAKE_PID + 4,
+    "silvasonic-bats.service": _BASE_FAKE_PID + 5,
+    "silvasonic-fleet-agent.service": _BASE_FAKE_PID + 6,
+    "silvasonic-network-helper.service": _BASE_FAKE_PID + 7,
+    "caddy.service": _BASE_FAKE_PID + 8,
+    "recorder": _BASE_FAKE_PID + 9,
+}
+
+_MIB = 1024 * 1024
+_DEFAULT_RELEASE_ID = "0.13.0+01234567"
+_DEFAULT_INSTANCE_ID = "0869-0389-00000000CAFE"
+_DEFAULT_WORKSPACE_NAME = "ultramic-384-evo-cafe"
+_DEFAULT_API_START_UTC = dt.datetime(2026, 12, 12, 10, 0, 0, tzinfo=dt.UTC)
+_DEFAULT_BCRYPT_HASH = "$2a$14$abcdefghijklmnopqrstuuABCDEFGHIJKLMNOPQRSTUVWXYZ01234"
+
+
+def _load_station_module(name: str = "silvasonic_accept_station_test") -> Any:
+    """Import ``deploy/native/accept_station.py`` directly by file path."""
+    if not _STATION_SCRIPT.is_file():
+        raise FileNotFoundError(f"accept_station.py not found at {_STATION_SCRIPT}")
+    spec = importlib.util.spec_from_file_location(name, _STATION_SCRIPT)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _hash_tree(root: Path) -> dict[str, tuple[str, int, str]]:
+    """Snapshot every entry under ``root``: relative path -> (kind_and_digest, mode, target)."""
+    snap: dict[str, tuple[str, int, str]] = {}
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames.sort()
+        filenames.sort()
+        rel_dir = Path(dirpath).relative_to(root).as_posix()
+        for dname in dirnames:
+            p = Path(dirpath) / dname
+            rel = dname if rel_dir == "." else f"{rel_dir}/{dname}"
+            st = os.lstat(p)
+            if stat.S_ISLNK(st.st_mode):
+                snap[rel] = ("symlink", stat.S_IMODE(st.st_mode), os.readlink(p))
+            else:
+                snap[rel] = ("dir", stat.S_IMODE(st.st_mode), "")
+        for fname in filenames:
+            p = Path(dirpath) / fname
+            rel = fname if rel_dir == "." else f"{rel_dir}/{fname}"
+            st = os.lstat(p)
+            if stat.S_ISLNK(st.st_mode):
+                snap[rel] = ("symlink", stat.S_IMODE(st.st_mode), os.readlink(p))
+            else:
+                digest = hashlib.sha256(p.read_bytes()).hexdigest()
+                snap[rel] = (f"file:{digest}", stat.S_IMODE(st.st_mode), "")
+    return snap
+
+
+def _write_segment(
+    workspace: Path,
+    *,
+    start: dt.datetime,
+    seq: int = 0,
+    run_id: str = "1a2b3c4d",
+    duration_s: int = 10,
+    sample_rate_hz: int = 384000,
+    processed_enabled: bool = True,
+) -> dict[str, Any]:
+    """Write one synthetic audio segment and matching journal entry into ``workspace``."""
+    ts_slug = start.astimezone(dt.UTC).strftime("%Y-%m-%dT%H-%M-%SZ")
+    stem = f"{ts_slug}_{duration_s}s_{run_id}_{seq:08d}"
+    raw_name = f"{stem}.flac"
+    raw_bytes = f"FAKE-RAW-FLAC-{stem}".encode()
+    raw_path = workspace / "data" / "raw" / raw_name
+    raw_path.parent.mkdir(parents=True, exist_ok=True)
+    raw_path.write_bytes(raw_bytes)
+    files_obj: dict[str, Any] = {
+        "raw": {
+            "name": raw_name,
+            "sha256": hashlib.sha256(raw_bytes).hexdigest(),
+            "size_bytes": len(raw_bytes),
+            "sample_rate_hz": sample_rate_hz,
+            "frames": duration_s * sample_rate_hz,
+        }
+    }
+    if processed_enabled:
+        proc_bytes = f"FAKE-PROC-FLAC-{stem}".encode()
+        proc_path = workspace / "data" / "processed" / raw_name
+        proc_path.parent.mkdir(parents=True, exist_ok=True)
+        proc_path.write_bytes(proc_bytes)
+        files_obj["processed"] = {
+            "name": raw_name,
+            "sha256": hashlib.sha256(proc_bytes).hexdigest(),
+            "size_bytes": len(proc_bytes),
+            "sample_rate_hz": 48000,
+            "frames": duration_s * 48000,
+        }
+    entry: dict[str, Any] = {
+        "v": 1,
+        "segment": stem,
+        "run_id": run_id,
+        "sequence": seq,
+        "started_at": start.astimezone(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "clock_synced": True,
+        "frames_lost_before": 0,
+        "files": files_obj,
+    }
+    day = start.astimezone(dt.UTC).strftime("%Y-%m-%d")
+    jfile = workspace / "journal" / f"segments-{day}.jsonl"
+    jfile.parent.mkdir(parents=True, exist_ok=True)
+    with jfile.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(entry) + "\n")
+    return entry
+
+
+def _init_station_db(db_path: Path, *, user_version: int = 5) -> None:
+    """Create a real WAL-mode SQLite station database with ``PRAGMA user_version``."""
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute(f"PRAGMA user_version = {int(user_version)}")
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS recordings ("
+            "id TEXT PRIMARY KEY, raw_path TEXT UNIQUE NOT NULL, deleted_at TEXT)"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    for suffix in ("-wal", "-shm"):
+        sidecar = Path(f"{db_path}{suffix}")
+        if sidecar.exists():
+            sidecar.unlink()
+
+
+@dataclasses.dataclass
+class _ApiServerState:
+    health_status: int = 200
+    status_code: int = 200
+    recording_count: int = 1
+    expected_count: int = 1
+    logs_status: int = 200
+    log_items: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+    microphones: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+    recordings: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+
+
+@dataclasses.dataclass
+class _GatewayServerState:
+    root_status: int = 401
+    health_status: int = 401
+
+
+class _LocalHttpServer:
+    """Threaded loopback ``http.server`` wrapper cleanly closed on teardown."""
+
+    def __init__(self, handler_cls: type[http.server.BaseHTTPRequestHandler]) -> None:
+        self._server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+        self.host, self.port = self._server.server_address[:2]
+        self.url = f"http://{self.host}:{self.port}"
+        self._thread = threading.Thread(
+            target=self._server.serve_forever,
+            kwargs={"poll_interval": 0.05},
+            daemon=True,
+        )
+        self._thread.start()
+
+    def close(self) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=5.0)
+
+
+def _ss_line(local: str, proc: str, pid: int, fd: int = 7, peer: str = "0.0.0.0:*") -> str:
+    """Format one ``ss -H -tlnp`` listener line."""
+    return f'LISTEN 0 4096 {local} {peer} users:(("{proc}",pid={pid},fd={fd}))'
+
+
+def _start_api_server(state: _ApiServerState) -> _LocalHttpServer:
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            parsed = urlparse(self.path)
+            path = parsed.path
+            if path == "/api/v1/health":
+                self._send_json(state.health_status, {"status": "ok"})
+            elif path == "/api/v1/station/status":
+                body: dict[str, Any] = {
+                    "state": "ok",
+                    "time": "2026-12-12T10:05:00Z",
+                    "clock": {"synced": True},
+                    "uptime_s": 300,
+                    "resources": {
+                        "cpu_percent": 12.0,
+                        "cpu_count": 4,
+                        "memory_total_bytes": 4 * 1024 * _MIB,
+                        "memory_used_bytes": 512 * _MIB,
+                    },
+                    "storage": {
+                        "total_bytes": 64 * 1024 * _MIB,
+                        "used_bytes": 10 * 1024 * _MIB,
+                        "free_bytes": 54 * 1024 * _MIB,
+                        "used_percent": 15.6,
+                    },
+                    "recording": {
+                        "recording_count": state.recording_count,
+                        "expected_count": state.expected_count,
+                        "last_segment_at": "2026-12-12T10:04:50Z",
+                    },
+                    "analysis": {"pending_count": 0},
+                    "alerts": {"critical_count": 0, "warning_count": 0},
+                    "components": [],
+                }
+                self._send_json(state.status_code, body)
+            elif path == "/api/v1/logs":
+                if state.logs_status != 200:
+                    self._send_json(
+                        state.logs_status,
+                        {"code": "log_source_unavailable", "detail": "journald unavailable"},
+                    )
+                else:
+                    self._send_json(200, {"items": state.log_items, "next_cursor": None})
+            elif path == "/api/v1/microphones":
+                self._send_json(200, {"items": state.microphones, "next_cursor": None})
+            elif path == "/api/v1/recordings":
+                self._send_json(200, {"items": state.recordings, "next_cursor": None})
+            else:
+                self._send_json(404, {"code": "not_found"})
+
+        def _send_json(self, code: int, payload: dict[str, Any]) -> None:
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    return _LocalHttpServer(_Handler)
+
+
+def _start_gateway_server(state: _GatewayServerState) -> _LocalHttpServer:
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            path = urlparse(self.path).path
+            if path == "/":
+                code = state.root_status
+            elif path == "/api/v1/health":
+                code = state.health_status
+            else:
+                code = 404
+            body = b'{"status":"ok"}' if code == 200 else b"Unauthorized"
+            self.send_response(code)
+            if code == 401:
+                self.send_header("WWW-Authenticate", 'Basic realm="Silvasonic"')
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    return _LocalHttpServer(_Handler)
+
+
+@dataclasses.dataclass(frozen=True)
+class _RunResult:
+    returncode: int
+    stdout: str
+    stderr: str
+    data: dict[str, Any]
+
+    def check(self, name: str) -> dict[str, Any]:
+        for item in self.data.get("checks", []):
+            if item.get("name") == name:
+                return dict(item)
+        raise KeyError(f"check {name!r} not found in {self.data.get('checks', [])}")
+
+
+def _assert_only_check_failed(res: _RunResult, failed_name: str) -> None:
+    """Assert exit 1, ``failed_name`` failed, and every other check remained ok."""
+    assert res.returncode == 1, (
+        f"expected exit 1, got {res.returncode}\nstdout={res.stdout}\nstderr={res.stderr}"
+    )
+    assert res.data["ok"] is False
+    checks = {c["name"]: c for c in res.data["checks"]}
+    assert failed_name in checks, f"missing check {failed_name!r} in {sorted(checks)}"
+    assert checks[failed_name]["ok"] is False, (
+        f"{failed_name} unexpectedly passed: {checks[failed_name]}"
+    )
+    assert checks[failed_name]["issues"], f"{failed_name} failed without any issues"
+    other_failures = {
+        name: chk for name, chk in checks.items() if name != failed_name and not chk["ok"]
+    }
+    assert not other_failures, f"other checks unexpectedly failed: {other_failures}"
+
+
+class _FakeStage2Station:
+    """Complete fabricated Stage 2 station under ``tmp_path`` for end-to-end unit tests."""
+
+    def __init__(
+        self,
+        tmp_path: Path,
+        *,
+        release_id: str = _DEFAULT_RELEASE_ID,
+        stage: int = 2,
+        min_schema_version: int = 5,
+        db_user_version: int = 5,
+        fleet_enabled: bool = False,
+        network_helper_enabled: bool = False,
+        include_recorder: bool = True,
+        verify_exit_code: int = 0,
+        worker_rss_mib: int = 85,
+        auto_emit_segment: bool = True,
+    ) -> None:
+        self.tmp_path = tmp_path
+        self.root = tmp_path / "root"
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.release_id = release_id
+        self.instance_id = _DEFAULT_INSTANCE_ID
+        self.workspace_name = _DEFAULT_WORKSPACE_NAME
+        self.recorder_unit = f"silvasonic-recorder@{self.instance_id}.service"
+        self.fleet_enabled = fleet_enabled
+        self.network_helper_enabled = network_helper_enabled
+        self.include_recorder = include_recorder
+
+        self.uid = os.geteuid()
+        self.gid = os.getegid()
+        self.user = pwd.getpwuid(self.uid).pw_name
+        self.group = grp.getgrgid(self.gid).gr_name
+
+        # /etc/silvasonic/{station.env,gateway.env,credentials/*}
+        self.etc_dir = self.root / "etc" / "silvasonic"
+        self.etc_dir.mkdir(parents=True, exist_ok=True)
+        self.station_env_path = self.etc_dir / "station.env"
+        self.station_env_path.write_text(
+            "SILVASONIC_DATA_ROOT=/var/lib/silvasonic\nSILVASONIC_RUNTIME_PATH=/run/silvasonic\n",
+            encoding="utf-8",
+        )
+        self.station_env_path.chmod(0o640)
+
+        self.gateway_env_path = self.etc_dir / "gateway.env"
+        self.gateway_env_path.write_text(
+            "SILVASONIC_GATEWAY_USER=admin\n"
+            f"SILVASONIC_GATEWAY_PASSWORD_HASH={_DEFAULT_BCRYPT_HASH}\n"
+            "SILVASONIC_GATEWAY_ADDRESS=:80\n",
+            encoding="utf-8",
+        )
+        self.gateway_env_path.chmod(0o600)
+
+        self.creds_dir = self.etc_dir / "credentials"
+        self.creds_dir.mkdir(parents=True, exist_ok=True)
+        self.creds_dir.chmod(0o700)
+        self.encryption_key_path = self.creds_dir / "encryption-key"
+        self.encryption_key_path.write_text(
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n", encoding="utf-8"
+        )
+        self.encryption_key_path.chmod(0o600)
+
+        self.fleet_env_path = self.etc_dir / "fleet.env"
+        self.fleet_token_path = self.creds_dir / "fleet-token"
+        if fleet_enabled:
+            self.fleet_env_path.write_text(
+                "SILVASONIC_FLEET_SERVER_URL=https://fleet.example.invalid\n",
+                encoding="utf-8",
+            )
+            self.fleet_env_path.chmod(0o640)
+            self.fleet_token_path.write_text("sft_test_fleet_token_value\n", encoding="utf-8")
+            self.fleet_token_path.chmod(0o600)
+
+        # /opt/silvasonic/releases/<release_id> + current symlink + managed-host-files.json
+        self.release_dir = self.root / "opt" / "silvasonic" / "releases" / release_id
+        (self.release_dir / "bin").mkdir(parents=True, exist_ok=True)
+        (self.release_dir / "venv" / "bin").mkdir(parents=True, exist_ok=True)
+        (self.release_dir / "deploy" / "native" / "stage2" / "systemd").mkdir(
+            parents=True, exist_ok=True
+        )
+        target_text = _STAGE2_TARGET_SRC.read_text(encoding="utf-8")
+        rel_target = (
+            self.release_dir / "deploy" / "native" / "stage2" / "systemd" / "silvasonic.target"
+        )
+        rel_target.write_text(target_text, encoding="utf-8")
+        host_systemd = self.root / "etc" / "systemd" / "system"
+        host_systemd.mkdir(parents=True, exist_ok=True)
+        (host_systemd / "silvasonic.target").write_text(target_text, encoding="utf-8")
+
+        self.fake_venv_python = self.release_dir / "venv" / "bin" / "python"
+        self.fake_venv_python.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        self.fake_venv_python.chmod(0o755)
+
+        self.fake_recorder_bin = self.release_dir / "bin" / "silvasonic-recorder"
+        self.set_recorder_verify_exit(verify_exit_code)
+
+        artifacts: list[dict[str, Any]] = [
+            {
+                "path": "bin/silvasonic-recorder",
+                "kind": "binary",
+                "size_bytes": self.fake_recorder_bin.stat().st_size,
+                "sha256": hashlib.sha256(self.fake_recorder_bin.read_bytes()).hexdigest(),
+                "executable": True,
+            }
+        ]
+        if stage == 2:
+            artifacts.append(
+                {
+                    "path": "venv/bin/python",
+                    "kind": "python_env",
+                    "size_bytes": self.fake_venv_python.stat().st_size,
+                    "sha256": hashlib.sha256(self.fake_venv_python.read_bytes()).hexdigest(),
+                    "executable": True,
+                }
+            )
+        manifest: dict[str, Any] = {
+            "contract_version": 1,
+            "version": release_id.split("+")[0],
+            "commit": release_id.split("+")[1] + "0" * 32,
+            "built_at": "2026-12-12T09:00:00Z",
+            "target_arch": "x86_64",
+            "contracts": {"release-manifest": "1.1.0"},
+            "artifacts": artifacts,
+        }
+        if stage == 2:
+            manifest["min_schema_version"] = min_schema_version
+        (self.release_dir / "manifest.json").write_text(
+            json.dumps(manifest, indent=2), encoding="utf-8"
+        )
+        (self.root / "opt" / "silvasonic" / "current").symlink_to(f"releases/{release_id}")
+
+        self.managed_state_path = self.root / "opt" / "silvasonic" / "managed-host-files.json"
+        self.set_stage2_start_pending(False)
+
+        # Data root + database + recorder config + workspace
+        self.data_root = self.root / "var" / "lib" / "silvasonic"
+        (self.data_root / "config" / "modules").mkdir(parents=True, exist_ok=True)
+        (self.data_root / "config" / "recorder").mkdir(parents=True, exist_ok=True)
+        self.db_path = self.data_root / "database" / "silvasonic.db"
+        _init_station_db(self.db_path, user_version=db_user_version)
+
+        self.workspace = self.data_root / "recorder" / self.workspace_name
+        (self.workspace / "data" / "raw").mkdir(parents=True, exist_ok=True)
+        (self.workspace / "data" / "processed").mkdir(parents=True, exist_ok=True)
+        (self.workspace / "journal").mkdir(parents=True, exist_ok=True)
+
+        self.recorder_config_path = (
+            self.data_root / "config" / "recorder" / f"{self.instance_id}.json"
+        )
+        if include_recorder:
+            self.recorder_config_path.write_text(
+                json.dumps(
+                    {
+                        "contract_version": 1,
+                        "revision": 1,
+                        "instance_id": self.instance_id,
+                        "profile_slug": "ultramic_384_evo",
+                        "workspace_name": self.workspace_name,
+                        "device": {"kind": "alsa", "alsa_device": "hw:0,0"},
+                        "audio": {
+                            "sample_rate_hz": 384000,
+                            "channels": 1,
+                            "sample_format": "S16LE",
+                        },
+                        "processing": {"gain_db": 0.0},
+                        "stream": {
+                            "raw_enabled": True,
+                            "processed_enabled": True,
+                            "segment_duration_s": 10,
+                        },
+                        "output_format": "flac",
+                        "heartbeat_interval_s": 10.0,
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            self.recorder_config_path.chmod(0o644)
+
+        # Runtime status.json files
+        self.runtime_dir = self.root / "run" / "silvasonic"
+        self.runtime_dir.mkdir(parents=True, exist_ok=True)
+        for svc_id, activity in (
+            ("controller", "running"),
+            ("processor", "running"),
+            ("api", "running"),
+            ("birdnet", "idle"),
+            ("bats", "idle"),
+        ):
+            self.write_service_status(svc_id, version=release_id, activity=activity)
+        if fleet_enabled:
+            self.write_service_status("fleet-agent", version=release_id, activity="running")
+        if include_recorder:
+            self.write_recorder_status(version=release_id)
+
+        # Fake /proc/<pid>/{exe,status,cgroup}
+        for unit, pid in _UNIT_PIDS.items():
+            if unit == "caddy.service":
+                self.set_proc(pid, exe=Path("/usr/bin/caddy"), rss_mib=24, cgroup_unit=unit)
+            elif unit == "recorder":
+                self.set_proc(
+                    pid,
+                    exe=self.fake_recorder_bin,
+                    rss_mib=30,
+                    cgroup_unit=self.recorder_unit,
+                )
+            elif unit in ("silvasonic-birdnet.service", "silvasonic-bats.service"):
+                self.set_proc(
+                    pid,
+                    exe=self.fake_venv_python,
+                    rss_mib=worker_rss_mib,
+                    cgroup_unit=unit,
+                )
+            else:
+                self.set_proc(pid, exe=self.fake_venv_python, rss_mib=60, cgroup_unit=unit)
+
+        # Fake tools directory (systemctl, ss, runuser)
+        self.bin_dir = tmp_path / "fake-bin"
+        self.bin_dir.mkdir(parents=True, exist_ok=True)
+        self.systemctl_state_path = tmp_path / "systemctl-state.json"
+        self.ss_output_path = tmp_path / "ss-output.txt"
+        self.runuser_log_path = tmp_path / "runuser-calls.jsonl"
+        self.systemctl_counter_path = tmp_path / "systemctl-counters.json"
+
+        api_start_str = _DEFAULT_API_START_UTC.strftime("%a %Y-%m-%d %H:%M:%S UTC")
+        self.systemctl_state: dict[str, Any] = {
+            "units": {
+                "silvasonic.target": {
+                    "active": True,
+                    "enabled": True,
+                    "ActiveState": "active",
+                    "SubState": "active",
+                },
+                "silvasonic-database-migrate.service": {
+                    "active": True,
+                    "enabled": True,
+                    "ActiveState": "active",
+                    "SubState": "exited",
+                    "Result": "success",
+                    "MainPID": 0,
+                    "NRestarts": 0,
+                    "User": self.user,
+                    "MemoryCurrent": "[not set]",
+                    "MemoryHigh": 192 * _MIB,
+                },
+                "silvasonic-controller.service": {
+                    "active": True,
+                    "enabled": True,
+                    "ActiveState": "active",
+                    "SubState": "running",
+                    "Result": "success",
+                    "MainPID": _UNIT_PIDS["silvasonic-controller.service"],
+                    "NRestarts": 0,
+                    "User": self.user,
+                    "MemoryCurrent": 50 * _MIB,
+                    "MemoryHigh": 128 * _MIB,
+                },
+                "silvasonic-processor.service": {
+                    "active": True,
+                    "enabled": True,
+                    "ActiveState": "active",
+                    "SubState": "running",
+                    "Result": "success",
+                    "MainPID": _UNIT_PIDS["silvasonic-processor.service"],
+                    "NRestarts": 0,
+                    "User": self.user,
+                    "MemoryCurrent": 70 * _MIB,
+                    "MemoryHigh": 208 * _MIB,
+                },
+                "silvasonic-api.service": {
+                    "active": True,
+                    "enabled": True,
+                    "ActiveState": "active",
+                    "SubState": "running",
+                    "Result": "success",
+                    "MainPID": _UNIT_PIDS["silvasonic-api.service"],
+                    "NRestarts": 0,
+                    "User": self.user,
+                    "MemoryCurrent": 80 * _MIB,
+                    "MemoryHigh": 192 * _MIB,
+                    "ExecMainStartTimestamp": api_start_str,
+                    "ActiveEnterTimestamp": api_start_str,
+                },
+                "silvasonic-birdnet.service": {
+                    "active": True,
+                    "enabled": True,
+                    "ActiveState": "active",
+                    "SubState": "running",
+                    "Result": "success",
+                    "MainPID": _UNIT_PIDS["silvasonic-birdnet.service"],
+                    "NRestarts": 0,
+                    "User": self.user,
+                    "MemoryCurrent": worker_rss_mib * _MIB,
+                    "MemoryHigh": 448 * _MIB,
+                },
+                "silvasonic-bats.service": {
+                    "active": True,
+                    "enabled": True,
+                    "ActiveState": "active",
+                    "SubState": "running",
+                    "Result": "success",
+                    "MainPID": _UNIT_PIDS["silvasonic-bats.service"],
+                    "NRestarts": 0,
+                    "User": self.user,
+                    "MemoryCurrent": worker_rss_mib * _MIB,
+                    "MemoryHigh": 448 * _MIB,
+                },
+                "silvasonic-fleet-agent.service": {
+                    "active": fleet_enabled,
+                    "enabled": True,
+                    "ActiveState": "active" if fleet_enabled else "inactive",
+                    "SubState": "running" if fleet_enabled else "dead",
+                    "Result": "success",
+                    "MainPID": _UNIT_PIDS["silvasonic-fleet-agent.service"] if fleet_enabled else 0,
+                    "NRestarts": 0,
+                    "User": self.user,
+                    "MemoryCurrent": 40 * _MIB if fleet_enabled else "[not set]",
+                    "MemoryHigh": 96 * _MIB,
+                },
+                "silvasonic-network-helper.service": {
+                    "active": network_helper_enabled,
+                    "enabled": network_helper_enabled,
+                    "ActiveState": "active" if network_helper_enabled else "inactive",
+                    "SubState": "running" if network_helper_enabled else "dead",
+                    "Result": "success",
+                    "MainPID": (
+                        _UNIT_PIDS["silvasonic-network-helper.service"]
+                        if network_helper_enabled
+                        else 0
+                    ),
+                    "NRestarts": 0,
+                    "User": "root",
+                    "MemoryCurrent": 32 * _MIB if network_helper_enabled else "[not set]",
+                    "MemoryHigh": 96 * _MIB,
+                },
+                "caddy.service": {
+                    "active": True,
+                    "enabled": True,
+                    "ActiveState": "active",
+                    "SubState": "running",
+                    "Result": "success",
+                    "MainPID": _UNIT_PIDS["caddy.service"],
+                    "NRestarts": 0,
+                    "User": "caddy",
+                    "MemoryCurrent": 24 * _MIB,
+                    "MemoryHigh": 48 * _MIB,
+                },
+            },
+            "auto_emit_segment": auto_emit_segment and include_recorder,
+            "workspace": str(self.workspace),
+            "recorder_unit": self.recorder_unit,
+            "bump_nrestarts_unit": None,
+        }
+        if include_recorder:
+            self.systemctl_state["units"][self.recorder_unit] = {
+                "active": True,
+                "enabled": False,
+                "ActiveState": "active",
+                "SubState": "running",
+                "Result": "success",
+                "MainPID": _UNIT_PIDS["recorder"],
+                "NRestarts": 0,
+                "User": self.user,
+                "OOMScoreAdjust": -999,
+                "Nice": -10,
+                "CPUWeight": 1000,
+                "IOWeight": 1000,
+                "MemoryCurrent": 48 * _MIB,
+                "MemoryHigh": 192 * _MIB,
+                "RestartUSec": "2s",
+            }
+        self.save_systemctl_state()
+
+        self.set_ss_lines(
+            [
+                _ss_line("127.0.0.1:8000", "python", _UNIT_PIDS["silvasonic-api.service"], fd=7),
+                _ss_line("*:80", "caddy", _UNIT_PIDS["caddy.service"], fd=8, peer="*:*"),
+            ]
+        )
+        self._install_fake_binaries()
+
+        # Local loopback HTTP servers for API and Gateway
+        self.api_state = _ApiServerState(
+            recording_count=1 if include_recorder else 0,
+            expected_count=1 if include_recorder else 0,
+            log_items=[
+                {
+                    "time": (_DEFAULT_API_START_UTC + dt.timedelta(seconds=30)).strftime(
+                        "%Y-%m-%dT%H:%M:%SZ"
+                    ),
+                    "component_id": "api",
+                    "level": "info",
+                    "message": "api.started",
+                }
+            ],
+            microphones=(
+                [{"id": "mic-0001", "hardware_id": self.instance_id}] if include_recorder else []
+            ),
+            recordings=[],
+        )
+        self.gateway_state = _GatewayServerState()
+        self.api_server = _start_api_server(self.api_state)
+        self.gateway_server = _start_gateway_server(self.gateway_state)
+
+    def close(self) -> None:
+        self.api_server.close()
+        self.gateway_server.close()
+
+    def set_stage2_start_pending(self, pending: bool) -> None:
+        self.managed_state_path.parent.mkdir(parents=True, exist_ok=True)
+        self.managed_state_path.write_text(
+            json.dumps(
+                {
+                    "managed_files": ["etc/systemd/system/silvasonic.target"],
+                    "stage2_start_pending": pending,
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+    def set_recorder_verify_exit(self, exit_code: int) -> None:
+        self.fake_recorder_bin.write_text(
+            f"#!{sys.executable}\n"
+            "import json, sys\n"
+            "if len(sys.argv) >= 2 and sys.argv[1] == 'verify':\n"
+            f"    print(json.dumps({{'ok': {exit_code == 0}, 'checked': len(sys.argv) - 2}}))\n"
+            f"    sys.exit({exit_code})\n"
+            f"print('silvasonic-recorder {self.release_id}')\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        self.fake_recorder_bin.chmod(0o755)
+
+    def set_proc(
+        self,
+        pid: int,
+        *,
+        exe: Path,
+        rss_mib: int = 50,
+        cgroup_unit: str | None = None,
+    ) -> None:
+        proc_dir = self.root / "proc" / str(pid)
+        proc_dir.mkdir(parents=True, exist_ok=True)
+        exe_link = proc_dir / "exe"
+        if exe_link.exists() or exe_link.is_symlink():
+            exe_link.unlink()
+        exe_link.symlink_to(str(exe))
+        rss_kb = rss_mib * 1024
+        (proc_dir / "status").write_text(
+            f"Name:\tpython\nPid:\t{pid}\nVmRSS:\t{rss_kb} kB\n",
+            encoding="utf-8",
+        )
+        if cgroup_unit is not None:
+            (proc_dir / "cgroup").write_text(
+                f"0::/system.slice/{cgroup_unit}\n",
+                encoding="utf-8",
+            )
+
+    def write_service_status(
+        self,
+        service_id: str,
+        *,
+        version: str,
+        activity: str = "running",
+        age_s: float = 1.0,
+        interval_s: float = 10.0,
+    ) -> Path:
+        path = self.runtime_dir / service_id / "status.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        now = time.time() - age_s
+        doc = {
+            "contract_version": 1,
+            "service": service_id,
+            "instance_id": service_id,
+            "timestamp": round(now, 3),
+            "health": {"status": "ok", "live": True, "components": {}},
+            "activity": activity,
+            "meta": {"resources": {}},
+            "interval_s": interval_s,
+            "version": version,
+        }
+        path.write_text(json.dumps(doc), encoding="utf-8")
+        os.utime(path, (now, now))
+        return path
+
+    def write_recorder_status(
+        self,
+        *,
+        version: str,
+        state: str = "recording",
+        age_s: float = 1.0,
+    ) -> Path:
+        path = self.runtime_dir / self.instance_id / "status.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        now = time.time() - age_s
+        doc = {
+            "contract_version": 1,
+            "service": "recorder",
+            "instance_id": self.instance_id,
+            "timestamp": round(now, 3),
+            "health": {"status": "ok", "live": True, "components": {}},
+            "activity": state,
+            "meta": {"resources": {}},
+            "interval_s": 10.0,
+            "version": version,
+            "recorder": {
+                "state": state,
+                "reason": None,
+                "start_count": 1,
+                "frames_dropped": 0,
+                "segments_promoted": 5,
+                "config_revision": 1,
+                "profile_slug": "ultramic_384_evo",
+                "clock_synchronized": True,
+            },
+        }
+        path.write_text(json.dumps(doc), encoding="utf-8")
+        os.utime(path, (now, now))
+        return path
+
+    def save_systemctl_state(self) -> None:
+        self.systemctl_state_path.write_text(
+            json.dumps(self.systemctl_state, indent=2), encoding="utf-8"
+        )
+
+    def set_ss_lines(self, lines: list[str]) -> None:
+        self.ss_output_path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+
+    def _install_fake_binaries(self) -> None:
+        systemctl_path = self.bin_dir / "systemctl"
+        systemctl_path.write_text(
+            f"#!{sys.executable}\n"
+            "import datetime as dt, fnmatch, hashlib, json, sys\n"
+            "from pathlib import Path\n"
+            f"state_path = Path({str(self.systemctl_state_path)!r})\n"
+            f"counter_path = Path({str(self.systemctl_counter_path)!r})\n"
+            "state = json.loads(state_path.read_text(encoding='utf-8'))\n"
+            "units = state.get('units', {})\n"
+            "args = sys.argv[1:]\n"
+            "if not args:\n"
+            "    sys.exit(2)\n"
+            "cmd = args[0]\n"
+            "if cmd == 'is-active':\n"
+            "    unit = args[-1]\n"
+            "    info = units.get(unit, {})\n"
+            "    if info.get('active'):\n"
+            "        print('active')\n"
+            "        sys.exit(0)\n"
+            "    print(info.get('ActiveState', 'inactive'))\n"
+            "    sys.exit(3)\n"
+            "if cmd == 'is-enabled':\n"
+            "    unit = args[-1]\n"
+            "    info = units.get(unit, {})\n"
+            "    if info.get('enabled'):\n"
+            "        print('enabled')\n"
+            "        sys.exit(0)\n"
+            "    print('disabled')\n"
+            "    sys.exit(1)\n"
+            "if cmd == 'list-units':\n"
+            "    pattern = args[-1] if args and not args[-1].startswith('-') else '*'\n"
+            "    only_active = '--state=active' in args\n"
+            "    for uname, info in sorted(units.items()):\n"
+            "        if not fnmatch.fnmatch(uname, pattern):\n"
+            "            continue\n"
+            "        if only_active and not info.get('active'):\n"
+            "            continue\n"
+            "        st = 'active' if info.get('active') else info.get('ActiveState', 'inactive')\n"
+            "        sub = info.get('SubState', 'running' if info.get('active') else 'dead')\n"
+            "        print(f'{uname} loaded {st} {sub} Fake unit')\n"
+            "    sys.exit(0)\n"
+            "if cmd == 'show':\n"
+            "    props = []\n"
+            "    unit = None\n"
+            "    i = 1\n"
+            "    while i < len(args):\n"
+            "        if args[i] == '-p' and i + 1 < len(args):\n"
+            "            props.extend(args[i + 1].split(','))\n"
+            "            i += 2\n"
+            "        elif args[i].startswith('--'):\n"
+            "            i += 1\n"
+            "        else:\n"
+            "            unit = args[i]\n"
+            "            i += 1\n"
+            "    info = units.get(unit or '', {})\n"
+            "    # Emit one live segment right when accept_recorder snapshots before-state.\n"
+            "    if (\n"
+            "        state.get('auto_emit_segment')\n"
+            "        and unit == state.get('recorder_unit')\n"
+            "        and set(props) == {'NRestarts', 'ControlGroup'}\n"
+            "    ):\n"
+            "        ws = Path(state['workspace'])\n"
+            "        start = dt.datetime.now(dt.UTC).replace(microsecond=0)\n"
+            "        ts_slug = start.strftime('%Y-%m-%dT%H-%M-%SZ')\n"
+            "        stem = f'{ts_slug}_10s_1a2b3c4d_00000001'\n"
+            "        raw_name = f'{stem}.flac'\n"
+            "        raw_b = f'FAKE-RAW-{stem}'.encode()\n"
+            "        proc_b = f'FAKE-PROC-{stem}'.encode()\n"
+            "        (ws / 'data' / 'raw' / raw_name).write_bytes(raw_b)\n"
+            "        (ws / 'data' / 'processed' / raw_name).write_bytes(proc_b)\n"
+            "        raw_info = {\n"
+            "            'name': raw_name,\n"
+            "            'sha256': hashlib.sha256(raw_b).hexdigest(),\n"
+            "            'size_bytes': len(raw_b),\n"
+            "            'sample_rate_hz': 384000,\n"
+            "            'frames': 3840000,\n"
+            "        }\n"
+            "        proc_info = {\n"
+            "            'name': raw_name,\n"
+            "            'sha256': hashlib.sha256(proc_b).hexdigest(),\n"
+            "            'size_bytes': len(proc_b),\n"
+            "            'sample_rate_hz': 48000,\n"
+            "            'frames': 480000,\n"
+            "        }\n"
+            "        entry = {\n"
+            "            'v': 1, 'segment': stem, 'run_id': '1a2b3c4d', 'sequence': 1,\n"
+            "            'started_at': start.strftime('%Y-%m-%dT%H:%M:%SZ'),\n"
+            "            'clock_synced': True, 'frames_lost_before': 0,\n"
+            "            'files': {'raw': raw_info, 'processed': proc_info},\n"
+            "        }\n"
+            "        jf = ws / 'journal' / f\"segments-{start.strftime('%Y-%m-%d')}.jsonl\"\n"
+            "        with jf.open('a', encoding='utf-8') as fh:\n"
+            "            fh.write(json.dumps(entry) + '\\n')\n"
+            "        state['auto_emit_segment'] = False\n"
+            "        state_path.write_text(json.dumps(state, indent=2), encoding='utf-8')\n"
+            "    # Support deterministic NRestarts bump on second query of a unit.\n"
+            "    bump_unit = state.get('bump_nrestarts_unit')\n"
+            "    nrestarts_val = info.get('NRestarts', 0)\n"
+            "    if bump_unit and unit == bump_unit and 'NRestarts' in props:\n"
+            "        counters = (\n"
+            "            json.loads(counter_path.read_text(encoding='utf-8'))\n"
+            "            if counter_path.exists()\n"
+            "            else {}\n"
+            "        )\n"
+            "        seen = int(counters.get(unit, 0)) + 1\n"
+            "        counters[unit] = seen\n"
+            "        counter_path.write_text(json.dumps(counters), encoding='utf-8')\n"
+            "        if seen >= 2:\n"
+            "            nrestarts_val = int(nrestarts_val) + 1\n"
+            "    for p in props:\n"
+            "        if p == 'NRestarts':\n"
+            "            print(f'NRestarts={nrestarts_val}')\n"
+            "        elif p in info:\n"
+            "            print(f'{p}={info[p]}')\n"
+            "        else:\n"
+            "            print(f'{p}=')\n"
+            "    sys.exit(0)\n"
+            "sys.exit(2)\n",
+            encoding="utf-8",
+        )
+        systemctl_path.chmod(0o755)
+
+        ss_path = self.bin_dir / "ss"
+        ss_path.write_text(
+            f"#!{sys.executable}\n"
+            "import sys\n"
+            "from pathlib import Path\n"
+            f"p = Path({str(self.ss_output_path)!r})\n"
+            "sys.stdout.write(p.read_text(encoding='utf-8'))\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        ss_path.chmod(0o755)
+
+        runuser_path = self.bin_dir / "runuser"
+        runuser_path.write_text(
+            f"#!{sys.executable}\n"
+            "import json, subprocess, sys\n"
+            "from pathlib import Path\n"
+            f"log_path = Path({str(self.runuser_log_path)!r})\n"
+            "argv = sys.argv[1:]\n"
+            "with log_path.open('a', encoding='utf-8') as fh:\n"
+            "    fh.write(json.dumps(argv) + '\\n')\n"
+            "if '--' not in argv:\n"
+            "    sys.stderr.write('missing -- separator\\n')\n"
+            "    sys.exit(2)\n"
+            "cmd = argv[argv.index('--') + 1:]\n"
+            "proc = subprocess.run(cmd, stdin=sys.stdin, check=False)\n"
+            "sys.exit(proc.returncode)\n",
+            encoding="utf-8",
+        )
+        runuser_path.chmod(0o755)
+
+    def default_argv(
+        self,
+        *,
+        include_gateway_url: bool = True,
+        extra: list[str] | None = None,
+    ) -> list[str]:
+        argv = [
+            "--root",
+            str(self.root),
+            "--window",
+            "0",
+            "--index-grace",
+            "600",
+            "--api-url",
+            self.api_server.url,
+        ]
+        if include_gateway_url:
+            argv.extend(["--gateway-url", self.gateway_server.url])
+        if extra:
+            argv.extend(extra)
+        return argv
+
+    def run_cli(
+        self,
+        argv: list[str] | None = None,
+        *,
+        isolated: bool = False,
+    ) -> _RunResult:
+        cmd_argv = self.default_argv() if argv is None else argv
+        env = {
+            **os.environ,
+            "PATH": f"{self.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+        py_flags = ["-I", "-B"] if isolated else ["-B"]
+        proc = subprocess.run(
+            [sys.executable, *py_flags, str(_STATION_SCRIPT), *cmd_argv],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=60.0,
+            check=False,
+        )
+        data = json.loads(proc.stdout)
+        assert isinstance(data, dict)
+        return _RunResult(
+            returncode=proc.returncode,
+            stdout=proc.stdout,
+            stderr=proc.stderr,
+            data=data,
+        )
+
+    def run_inprocess(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        mod: Any,
+        argv: list[str] | None = None,
+    ) -> _RunResult:
+        cmd_argv = self.default_argv() if argv is None else argv
+        monkeypatch.setenv("PATH", f"{self.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            rc = mod.main(cmd_argv)
+        stdout = out_buf.getvalue()
+        stderr = err_buf.getvalue()
+        data = json.loads(stdout)
+        assert isinstance(data, dict)
+        return _RunResult(returncode=rc, stdout=stdout, stderr=stderr, data=data)
+
+
+@pytest.mark.unit
+class TestCleanStackR1:
+    """R1: Healthy Stage 2 station passes every check with exit 0."""
+
+    def test_clean_stack_default_fleet_absent_helper_disabled_workers_idle_85_mib(
+        self, tmp_path: Path
+    ) -> None:
+        station = _FakeStage2Station(
+            tmp_path,
+            fleet_enabled=False,
+            network_helper_enabled=False,
+            worker_rss_mib=85,
+        )
+        try:
+            res = station.run_cli()
+        finally:
+            station.close()
+
+        assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
+        assert res.data["ok"] is True
+        assert res.data["release_id"] == _DEFAULT_RELEASE_ID
+        assert res.data["stage"] == 2
+        names = [c["name"] for c in res.data["checks"]]
+        assert names == [
+            "units",
+            "status_files",
+            "listeners",
+            "resources",
+            "host_files",
+            "recorder",
+            "api",
+            "gateway",
+            "database",
+        ]
+        assert all(c["ok"] is True for c in res.data["checks"])
+        assert res.check("recorder")["result"]["ok"] is True
+        assert res.data["totals"]["failed"] == 0
+        assert res.data["totals"]["skipped"] == 0
+
+    def test_clean_stack_isolated_python_mode_and_optional_services_enabled(
+        self, tmp_path: Path
+    ) -> None:
+        station = _FakeStage2Station(
+            tmp_path,
+            fleet_enabled=True,
+            network_helper_enabled=True,
+            worker_rss_mib=85,
+        )
+        try:
+            res = station.run_cli(isolated=True)
+        finally:
+            station.close()
+
+        assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
+        assert res.data["ok"] is True
+        assert all(c["ok"] is True for c in res.data["checks"])
+        assert "fleet-agent" in res.check("status_files")["services"]
+        assert "network-helper" not in res.check("status_files")["services"]
+        assert res.check("units")["network_helper"]["checked"] is True
+
+    def test_clean_stack_skip_recorder_reported_explicitly(self, tmp_path: Path) -> None:
+        station = _FakeStage2Station(tmp_path, include_recorder=False)
+        try:
+            res = station.run_cli(station.default_argv(extra=["--skip-recorder"]))
+        finally:
+            station.close()
+
+        assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
+        assert res.data["ok"] is True
+        rec_chk = res.check("recorder")
+        assert rec_chk["ok"] is True
+        assert rec_chk["skipped"] is True
+        assert res.data["totals"]["skipped"] == 1
+
+    def test_clean_stack_derives_gateway_url_from_gateway_env(self, tmp_path: Path) -> None:
+        station = _FakeStage2Station(tmp_path)
+        try:
+            gw_addr = f"127.0.0.1:{station.gateway_server.port}"
+            station.gateway_env_path.write_text(
+                "SILVASONIC_GATEWAY_USER=admin\n"
+                f"SILVASONIC_GATEWAY_PASSWORD_HASH={_DEFAULT_BCRYPT_HASH}\n"
+                f"SILVASONIC_GATEWAY_ADDRESS={gw_addr}\n",
+                encoding="utf-8",
+            )
+            station.gateway_env_path.chmod(0o600)
+            station.set_ss_lines(
+                [
+                    _ss_line("127.0.0.1:8000", "python", _UNIT_PIDS["silvasonic-api.service"], 7),
+                    _ss_line(gw_addr, "caddy", _UNIT_PIDS["caddy.service"], 8),
+                ]
+            )
+            res = station.run_cli(station.default_argv(include_gateway_url=False))
+        finally:
+            station.close()
+
+        assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
+        assert res.data["ok"] is True
+
+
+@pytest.mark.unit
+class TestNamedFailuresR2:
+    """R2: One test per required failure mode asserting exit 1, named check false, others ok."""
+
+    def test_unit_inactive_fails_units_only(self, tmp_path: Path) -> None:
+        station = _FakeStage2Station(tmp_path)
+        try:
+            station.systemctl_state["units"]["silvasonic-processor.service"]["active"] = False
+            station.systemctl_state["units"]["silvasonic-processor.service"]["ActiveState"] = (
+                "inactive"
+            )
+            station.save_systemctl_state()
+            res = station.run_cli()
+        finally:
+            station.close()
+        _assert_only_check_failed(res, "units")
+
+    def test_unit_running_from_another_release_fails_units_only(self, tmp_path: Path) -> None:
+        station = _FakeStage2Station(tmp_path)
+        try:
+            old_py = (
+                station.root
+                / "opt"
+                / "silvasonic"
+                / "releases"
+                / "0.12.0+deadbeef"
+                / "venv"
+                / "bin"
+                / "python"
+            )
+            old_py.parent.mkdir(parents=True, exist_ok=True)
+            old_py.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            station.set_proc(
+                _UNIT_PIDS["silvasonic-processor.service"],
+                exe=old_py,
+                rss_mib=60,
+                cgroup_unit="silvasonic-processor.service",
+            )
+            res = station.run_cli()
+        finally:
+            station.close()
+        _assert_only_check_failed(res, "units")
+
+    def test_nrestarts_rose_during_window_fails_units_only(self, tmp_path: Path) -> None:
+        station = _FakeStage2Station(tmp_path)
+        try:
+            station.systemctl_state["bump_nrestarts_unit"] = "silvasonic-processor.service"
+            station.save_systemctl_state()
+            res = station.run_cli()
+        finally:
+            station.close()
+        _assert_only_check_failed(res, "units")
+
+    def test_stage2_start_pending_true_fails_units_only(self, tmp_path: Path) -> None:
+        station = _FakeStage2Station(tmp_path)
+        try:
+            station.set_stage2_start_pending(True)
+            res = station.run_cli()
+        finally:
+            station.close()
+        _assert_only_check_failed(res, "units")
+
+    def test_stale_status_json_fails_status_files_only(self, tmp_path: Path) -> None:
+        station = _FakeStage2Station(tmp_path)
+        try:
+            station.write_service_status("processor", version=station.release_id, age_s=120.0)
+            res = station.run_cli()
+        finally:
+            station.close()
+        _assert_only_check_failed(res, "status_files")
+
+    def test_wrong_version_status_json_fails_status_files_only(self, tmp_path: Path) -> None:
+        station = _FakeStage2Station(tmp_path)
+        try:
+            station.write_service_status("processor", version="0.12.0+deadbeef", age_s=1.0)
+            res = station.run_cli()
+        finally:
+            station.close()
+        _assert_only_check_failed(res, "status_files")
+
+    def test_api_on_wildcard_0_0_0_0_8000_fails_listeners_only(self, tmp_path: Path) -> None:
+        station = _FakeStage2Station(tmp_path)
+        try:
+            station.set_ss_lines(
+                [
+                    _ss_line("0.0.0.0:8000", "python", _UNIT_PIDS["silvasonic-api.service"], 7),
+                    _ss_line("*:80", "caddy", _UNIT_PIDS["caddy.service"], 8, peer="*:*"),
+                ]
+            )
+            res = station.run_cli()
+        finally:
+            station.close()
+        _assert_only_check_failed(res, "listeners")
+
+    def test_listener_on_6379_fails_listeners_only(self, tmp_path: Path) -> None:
+        station = _FakeStage2Station(tmp_path)
+        try:
+            station.set_ss_lines(
+                [
+                    _ss_line("127.0.0.1:8000", "python", _UNIT_PIDS["silvasonic-api.service"], 7),
+                    _ss_line("*:80", "caddy", _UNIT_PIDS["caddy.service"], 8, peer="*:*"),
+                    _ss_line("127.0.0.1:6379", "redis-server", 5_999_999, 6),
+                ]
+            )
+            res = station.run_cli()
+        finally:
+            station.close()
+        _assert_only_check_failed(res, "listeners")
+
+    def test_recorder_oom_score_adjust_not_minus_999_fails_resources_only(
+        self, tmp_path: Path
+    ) -> None:
+        station = _FakeStage2Station(tmp_path)
+        try:
+            station.systemctl_state["units"][station.recorder_unit]["OOMScoreAdjust"] = 0
+            station.save_systemctl_state()
+            res = station.run_cli()
+        finally:
+            station.close()
+        _assert_only_check_failed(res, "resources")
+
+    def test_memory_current_above_memory_high_fails_resources_only(self, tmp_path: Path) -> None:
+        station = _FakeStage2Station(tmp_path)
+        try:
+            station.systemctl_state["units"]["silvasonic-processor.service"]["MemoryCurrent"] = (
+                220 * _MIB
+            )
+            station.save_systemctl_state()
+            res = station.run_cli()
+        finally:
+            station.close()
+        _assert_only_check_failed(res, "resources")
+
+    def test_idle_worker_at_101_mib_fails_resources_only(self, tmp_path: Path) -> None:
+        station = _FakeStage2Station(tmp_path, worker_rss_mib=85)
+        try:
+            station.set_proc(
+                _UNIT_PIDS["silvasonic-birdnet.service"],
+                exe=station.fake_venv_python,
+                rss_mib=101,
+                cgroup_unit="silvasonic-birdnet.service",
+            )
+            res = station.run_cli()
+        finally:
+            station.close()
+        _assert_only_check_failed(res, "resources")
+
+    def test_redis_url_in_station_env_fails_host_files_only(self, tmp_path: Path) -> None:
+        station = _FakeStage2Station(tmp_path)
+        try:
+            station.station_env_path.write_text(
+                "SILVASONIC_DATA_ROOT=/var/lib/silvasonic\n"
+                "SILVASONIC_RUNTIME_PATH=/run/silvasonic\n"
+                "SILVASONIC_REDIS_URL=redis://127.0.0.1:6379/0\n",
+                encoding="utf-8",
+            )
+            station.station_env_path.chmod(0o640)
+            res = station.run_cli()
+        finally:
+            station.close()
+        _assert_only_check_failed(res, "host_files")
+
+    def test_token_key_in_station_env_fails_host_files_only(self, tmp_path: Path) -> None:
+        station = _FakeStage2Station(tmp_path)
+        try:
+            station.station_env_path.write_text(
+                "SILVASONIC_DATA_ROOT=/var/lib/silvasonic\n"
+                "SILVASONIC_RUNTIME_PATH=/run/silvasonic\n"
+                "SILVASONIC_FLEET_TOKEN=should_not_be_here\n",
+                encoding="utf-8",
+            )
+            station.station_env_path.chmod(0o640)
+            res = station.run_cli()
+        finally:
+            station.close()
+        _assert_only_check_failed(res, "host_files")
+        assert "should_not_be_here" not in res.stdout
+        assert "should_not_be_here" not in res.stderr
+
+    def test_gateway_env_missing_fails_host_files_only(self, tmp_path: Path) -> None:
+        station = _FakeStage2Station(tmp_path)
+        try:
+            station.gateway_env_path.unlink()
+            res = station.run_cli()
+        finally:
+            station.close()
+        _assert_only_check_failed(res, "host_files")
+
+    def test_gateway_env_hash_empty_fails_host_files_only(self, tmp_path: Path) -> None:
+        station = _FakeStage2Station(tmp_path)
+        try:
+            station.gateway_env_path.write_text(
+                "SILVASONIC_GATEWAY_USER=admin\n"
+                "SILVASONIC_GATEWAY_PASSWORD_HASH=\n"
+                "SILVASONIC_GATEWAY_ADDRESS=:80\n",
+                encoding="utf-8",
+            )
+            station.gateway_env_path.chmod(0o600)
+            res = station.run_cli()
+        finally:
+            station.close()
+        _assert_only_check_failed(res, "host_files")
+
+    def test_gateway_env_hash_in_single_quotes_fails_host_files_only(self, tmp_path: Path) -> None:
+        station = _FakeStage2Station(tmp_path)
+        try:
+            station.gateway_env_path.write_text(
+                "SILVASONIC_GATEWAY_USER=admin\n"
+                f"SILVASONIC_GATEWAY_PASSWORD_HASH='{_DEFAULT_BCRYPT_HASH}'\n"
+                "SILVASONIC_GATEWAY_ADDRESS=:80\n",
+                encoding="utf-8",
+            )
+            station.gateway_env_path.chmod(0o600)
+            res = station.run_cli()
+        finally:
+            station.close()
+        _assert_only_check_failed(res, "host_files")
+        assert _DEFAULT_BCRYPT_HASH not in res.stdout
+
+    def test_gateway_env_mode_0644_fails_host_files_only(self, tmp_path: Path) -> None:
+        station = _FakeStage2Station(tmp_path)
+        try:
+            station.gateway_env_path.chmod(0o644)
+            res = station.run_cli()
+        finally:
+            station.close()
+        _assert_only_check_failed(res, "host_files")
+
+    def test_credentials_dir_mode_0755_fails_host_files_only(self, tmp_path: Path) -> None:
+        station = _FakeStage2Station(tmp_path)
+        try:
+            station.creds_dir.chmod(0o755)
+            res = station.run_cli()
+        finally:
+            station.close()
+        _assert_only_check_failed(res, "host_files")
+
+    def test_accept_recorder_child_fails_recorder_only(self, tmp_path: Path) -> None:
+        station = _FakeStage2Station(tmp_path, verify_exit_code=1)
+        try:
+            res = station.run_cli()
+        finally:
+            station.close()
+        _assert_only_check_failed(res, "recorder")
+        assert res.check("recorder")["result"]["ok"] is False
+
+    def test_accept_recorder_child_prints_no_json_fails_recorder_only(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        mod = _load_station_module("silvasonic_accept_station_nojson")
+        station = _FakeStage2Station(tmp_path)
+        broken_child = tmp_path / "broken_accept_recorder.py"
+        broken_child.write_text(
+            "import sys\n"
+            "sys.stderr.write('line one\\nfinal fatal stderr detail\\n')\n"
+            "sys.exit(42)\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(mod, "_ACCEPT_RECORDER_SCRIPT", broken_child)
+        try:
+            res = station.run_inprocess(monkeypatch, mod)
+        finally:
+            station.close()
+        _assert_only_check_failed(res, "recorder")
+        rec_chk = res.check("recorder")
+        assert rec_chk["exit_code"] == 42
+        assert rec_chk["last_stderr_line"] == "final fatal stderr detail"
+
+    def test_station_status_fewer_recording_than_configs_fails_api_only(
+        self, tmp_path: Path
+    ) -> None:
+        station = _FakeStage2Station(tmp_path)
+        try:
+            station.api_state.recording_count = 0
+            station.api_state.expected_count = 1
+            res = station.run_cli()
+        finally:
+            station.close()
+        _assert_only_check_failed(res, "api")
+
+    def test_station_status_expected_above_recording_passes_with_warning(
+        self, tmp_path: Path
+    ) -> None:
+        station = _FakeStage2Station(tmp_path)
+        try:
+            station.api_state.recording_count = 1
+            station.api_state.expected_count = 2
+            res = station.run_cli()
+        finally:
+            station.close()
+        assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
+        assert res.data["ok"] is True
+        api_chk = res.check("api")
+        assert api_chk["ok"] is True
+        assert api_chk["warnings"], "expected warning when expected_count > recording_count"
+        joined = " ".join(api_chk["warnings"])
+        assert "2" in joined and "1" in joined
+        assert res.data["totals"]["warnings"] >= 1
+
+    def test_logs_503_fails_api_only(self, tmp_path: Path) -> None:
+        station = _FakeStage2Station(tmp_path)
+        try:
+            station.api_state.logs_status = 503
+            res = station.run_cli()
+        finally:
+            station.close()
+        _assert_only_check_failed(res, "api")
+
+    def test_gateway_200_without_credentials_fails_gateway_only(self, tmp_path: Path) -> None:
+        station = _FakeStage2Station(tmp_path)
+        try:
+            station.gateway_state.root_status = 200
+            station.gateway_state.health_status = 200
+            res = station.run_cli()
+        finally:
+            station.close()
+        _assert_only_check_failed(res, "gateway")
+
+    def test_database_user_version_below_min_schema_version_fails_database_only(
+        self, tmp_path: Path
+    ) -> None:
+        station = _FakeStage2Station(tmp_path, min_schema_version=5, db_user_version=4)
+        try:
+            res = station.run_cli()
+        finally:
+            station.close()
+        _assert_only_check_failed(res, "database")
+
+    def test_database_owned_by_root_fails_database_only_without_crashing(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        mod = _load_station_module("silvasonic_accept_station_rootdb")
+        station = _FakeStage2Station(tmp_path)
+        real_lstat = os.lstat
+
+        def _fake_lstat(path: Any, *, dir_fd: int | None = None) -> os.stat_result:
+            st = real_lstat(path, dir_fd=dir_fd)
+            if dir_fd is None and Path(path) == station.db_path:
+                fields = list(st)
+                fields[4] = 0  # st_uid = 0 (root)
+                return os.stat_result(fields)
+            return st
+
+        monkeypatch.setattr(os, "lstat", _fake_lstat)
+        try:
+            res = station.run_inprocess(monkeypatch, mod)
+        finally:
+            station.close()
+        _assert_only_check_failed(res, "database")
+        assert "root" in " ".join(res.check("database")["issues"]).lower()
+
+
+@pytest.mark.unit
+class TestReadOnlyAndSecretFreeR3:
+    """R3: Zero mutations under --root and zero secret leaks to stdout or stderr."""
+
+    def test_root_tree_hash_identical_for_passing_and_failing_runs(self, tmp_path: Path) -> None:
+        # Passing run (--skip-recorder so no fake recorder thread writes segments to --root).
+        station_ok = _FakeStage2Station(
+            tmp_path / "ok_case",
+            include_recorder=False,
+            auto_emit_segment=False,
+        )
+        try:
+            before_ok = _hash_tree(station_ok.root)
+            res_ok = station_ok.run_cli(station_ok.default_argv(extra=["--skip-recorder"]))
+            after_ok = _hash_tree(station_ok.root)
+        finally:
+            station_ok.close()
+
+        assert res_ok.returncode == 0, f"stdout={res_ok.stdout}\nstderr={res_ok.stderr}"
+        assert after_ok == before_ok
+        assert not (station_ok.db_path.parent / "silvasonic.db-wal").exists()
+        assert not (station_ok.db_path.parent / "silvasonic.db-shm").exists()
+
+        # Failing run (with real accept_recorder.py running and failing on zero live segments,
+        # plus multiple host/gateway/database failures — still strictly read-only).
+        station_fail = _FakeStage2Station(
+            tmp_path / "fail_case",
+            include_recorder=True,
+            auto_emit_segment=False,
+            db_user_version=3,
+        )
+        try:
+            station_fail.gateway_state.root_status = 200
+            before_fail = _hash_tree(station_fail.root)
+            res_fail = station_fail.run_cli()
+            after_fail = _hash_tree(station_fail.root)
+        finally:
+            station_fail.close()
+
+        assert res_fail.returncode == 1
+        assert after_fail == before_fail
+        assert not (station_fail.db_path.parent / "silvasonic.db-wal").exists()
+        assert not (station_fail.db_path.parent / "silvasonic.db-shm").exists()
+
+    def test_secrets_never_appear_in_passing_failing_or_injected_exception(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        mod = _load_station_module("silvasonic_accept_station_secrets")
+        gw_user_marker = "MARKER_GW_USER_998877"
+        gw_hash_marker = "$2a$14$MARKERHASHVALUE99887766554433221100AABBCCDD"
+        enc_key_marker = "MARKER_ENCRYPTION_KEY_99887766554433221100="
+        fleet_tok_marker = "sft_MARKER_FLEET_TOKEN_9988776655"
+        markers = (gw_user_marker, gw_hash_marker, enc_key_marker, fleet_tok_marker)
+
+        station = _FakeStage2Station(tmp_path, fleet_enabled=True)
+        try:
+            station.gateway_env_path.write_text(
+                f"SILVASONIC_GATEWAY_USER={gw_user_marker}\n"
+                f"SILVASONIC_GATEWAY_PASSWORD_HASH={gw_hash_marker}\n"
+                "SILVASONIC_GATEWAY_ADDRESS=:80\n",
+                encoding="utf-8",
+            )
+            station.gateway_env_path.chmod(0o600)
+            station.encryption_key_path.write_text(enc_key_marker + "\n", encoding="utf-8")
+            station.encryption_key_path.chmod(0o600)
+            station.fleet_token_path.write_text(fleet_tok_marker + "\n", encoding="utf-8")
+            station.fleet_token_path.chmod(0o600)
+
+            # 1. Passing run
+            res_pass = station.run_cli()
+            assert res_pass.returncode == 0
+            for m in markers:
+                assert m not in res_pass.stdout
+                assert m not in res_pass.stderr
+
+            # 2. Failing run (quoted hash + bad mode + bad gateway)
+            station.gateway_env_path.write_text(
+                f"SILVASONIC_GATEWAY_USER={gw_user_marker}\n"
+                f"SILVASONIC_GATEWAY_PASSWORD_HASH='{gw_hash_marker}'\n"
+                "SILVASONIC_GATEWAY_ADDRESS=:80\n",
+                encoding="utf-8",
+            )
+            station.gateway_env_path.chmod(0o644)
+            station.gateway_state.root_status = 200
+            res_fail = station.run_cli()
+            assert res_fail.returncode == 1
+            for m in markers:
+                assert m not in res_fail.stdout
+                assert m not in res_fail.stderr
+
+            # 3. Injected exception literally carrying all marker values + Authorization header
+            def _boom(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+                raise RuntimeError(
+                    f"unexpected boom user={gw_user_marker} hash={gw_hash_marker} "
+                    f"enc={enc_key_marker} fleet={fleet_tok_marker} "
+                    "Authorization: Bearer SECRET_BEARER_MARKER_12345"
+                )
+
+            monkeypatch.setattr(mod, "_check_gateway", _boom)
+            res_exc = station.run_inprocess(monkeypatch, mod)
+            assert res_exc.returncode == 1
+            assert res_exc.data["ok"] is False
+            for m in (*markers, "SECRET_BEARER_MARKER_12345"):
+                assert m not in res_exc.stdout
+                assert m not in res_exc.stderr
+        finally:
+            station.close()
+
+
+@pytest.mark.unit
+class TestBoundaryAndExitsR4:
+    """R4: Outermost exception boundary, JSON usage exit 2, Stage 1 / no-current exit 3."""
+
+    def test_injected_exception_in_check_returns_json_with_completed_checks_exit_1(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        mod = _load_station_module("silvasonic_accept_station_boundary")
+        station = _FakeStage2Station(tmp_path)
+
+        def _boom(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+            raise RuntimeError("injected failure inside api check")
+
+        monkeypatch.setattr(mod, "_check_api", _boom)
+        try:
+            res = station.run_inprocess(monkeypatch, mod)
+        finally:
+            station.close()
+
+        assert res.returncode == 1
+        assert res.data["ok"] is False
+        assert res.data["error_type"] == "RuntimeError"
+        assert "injected failure inside api check" in res.data["error"]
+        completed_names = [c["name"] for c in res.data["checks"]]
+        assert completed_names == [
+            "units",
+            "status_files",
+            "listeners",
+            "resources",
+            "host_files",
+            "recorder",
+        ]
+        assert "Traceback" in res.stderr
+
+    def test_usage_error_emits_one_json_object_and_exits_2(self, tmp_path: Path) -> None:
+        station = _FakeStage2Station(tmp_path, include_recorder=False)
+        try:
+            res = station.run_cli(["--unknown-flag-xyz"])
+        finally:
+            station.close()
+
+        assert res.returncode == 2
+        assert res.data["ok"] is False
+        assert res.data["exit_code"] == 2
+        assert res.data["checks"] == []
+
+    def test_negative_window_emits_usage_json_and_exits_2(self, tmp_path: Path) -> None:
+        station = _FakeStage2Station(tmp_path, include_recorder=False)
+        try:
+            res = station.run_cli(["--root", str(station.root), "--window", "-5"])
+        finally:
+            station.close()
+
+        assert res.returncode == 2
+        assert res.data["ok"] is False
+        assert res.data["exit_code"] == 2
+
+    def test_stage1_root_exits_3_and_runs_no_checks(self, tmp_path: Path) -> None:
+        station = _FakeStage2Station(tmp_path, stage=1)
+        try:
+            res = station.run_cli()
+        finally:
+            station.close()
+
+        assert res.returncode == 3
+        assert res.data["ok"] is False
+        assert res.data["stage"] == 1
+        assert res.data["checks"] == []
+
+    def test_missing_current_symlink_exits_3_and_runs_no_checks(self, tmp_path: Path) -> None:
+        empty_root = tmp_path / "empty-root"
+        empty_root.mkdir(parents=True)
+        station = _FakeStage2Station(tmp_path / "helper", include_recorder=False)
+        try:
+            res = station.run_cli(["--root", str(empty_root), "--window", "0"])
+        finally:
+            station.close()
+
+        assert res.returncode == 3
+        assert res.data["ok"] is False
+        assert res.data["checks"] == []
+
+
+@pytest.mark.unit
+class TestAdditionalInvariants:
+    """Extra edge-case coverage: runuser SQLite delegation, stale logs, fleet/migrate checks."""
+
+    def test_sqlite_read_delegates_via_runuser_when_euid_differs(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        mod = _load_station_module("silvasonic_accept_station_runuser")
+        station = _FakeStage2Station(tmp_path, include_recorder=False)
+        monkeypatch.setattr(os, "geteuid", lambda: 0)
+
+        def _forbid_direct_connect(*_args: Any, **_kwargs: Any) -> Any:
+            raise AssertionError("root must never call sqlite3.connect directly")
+
+        monkeypatch.setattr(sqlite3, "connect", _forbid_direct_connect)
+        # Under faked euid==0, also simulate root:root ownership on root-owned etc files
+        # while keeping data_root and db_path non-root.
+        real_lstat = os.lstat
+        root_owned_paths = {
+            station.station_env_path,
+            station.gateway_env_path,
+            station.creds_dir,
+            station.encryption_key_path,
+        }
+
+        def _fake_lstat(path: Any, *, dir_fd: int | None = None) -> os.stat_result:
+            st = real_lstat(path, dir_fd=dir_fd)
+            if dir_fd is None and Path(path) in root_owned_paths:
+                fields = list(st)
+                fields[4] = 0  # uid=0
+                if Path(path) != station.station_env_path:
+                    fields[5] = 0  # gid=0 (station.env keeps data_root group)
+                return os.stat_result(fields)
+            return st
+
+        monkeypatch.setattr(os, "lstat", _fake_lstat)
+        try:
+            res = station.run_inprocess(
+                monkeypatch, mod, station.default_argv(extra=["--skip-recorder"])
+            )
+        finally:
+            station.close()
+
+        assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
+        assert res.check("database")["ok"] is True
+        assert res.check("database")["user_version"] == 5
+        assert station.runuser_log_path.is_file()
+        calls = [
+            json.loads(line)
+            for line in station.runuser_log_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        assert any(call[:2] == ["-u", station.user] for call in calls), calls
+
+    def test_logs_only_older_than_api_unit_start_fails_api_only(self, tmp_path: Path) -> None:
+        station = _FakeStage2Station(tmp_path)
+        try:
+            station.api_state.log_items = [
+                {
+                    "time": (_DEFAULT_API_START_UTC - dt.timedelta(minutes=5)).strftime(
+                        "%Y-%m-%dT%H:%M:%SZ"
+                    ),
+                    "component_id": "api",
+                    "level": "info",
+                    "message": "old line before restart",
+                }
+            ]
+            res = station.run_cli()
+        finally:
+            station.close()
+        _assert_only_check_failed(res, "api")
+
+    def test_database_migrate_failed_result_fails_units_only(self, tmp_path: Path) -> None:
+        station = _FakeStage2Station(tmp_path)
+        try:
+            station.systemctl_state["units"]["silvasonic-database-migrate.service"]["Result"] = (
+                "exit-code"
+            )
+            station.save_systemctl_state()
+            res = station.run_cli()
+        finally:
+            station.close()
+        _assert_only_check_failed(res, "units")
+
+    def test_fleet_env_present_without_fleet_token_fails_host_files_only(
+        self, tmp_path: Path
+    ) -> None:
+        station = _FakeStage2Station(tmp_path, fleet_enabled=True)
+        try:
+            station.fleet_token_path.unlink()
+            res = station.run_cli()
+        finally:
+            station.close()
+        _assert_only_check_failed(res, "host_files")
