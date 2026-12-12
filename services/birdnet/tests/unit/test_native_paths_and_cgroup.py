@@ -139,6 +139,21 @@ class TestCgroupV2MemoryMaxReader:
         bad_proc.write_text("0::/../../etc\n", encoding="utf-8")
         assert memory_max_mib(proc_cgroup=bad_proc, cgroup_root=tmp_path) is None
 
+    def test_outside_namespace_root_cgroup_falls_back_to_root_memory_max(
+        self, tmp_path: Path
+    ) -> None:
+        """L3: ``0::/../...`` stays inside ``cgroup_root`` and honours root ``memory.max``."""
+        outside_decoy = tmp_path / "outside.slice"
+        outside_decoy.mkdir()
+        (outside_decoy / "memory.max").write_text(f"{128 * 1024 * 1024}\n", encoding="ascii")
+
+        proc_file, cg_root = _write_cgroup(
+            tmp_path,
+            "0::/../outside.slice\n",
+            {"": str(512 * 1024 * 1024)},
+        )
+        assert memory_max_mib(proc_cgroup=proc_file, cgroup_root=cg_root) == 512
+
     @pytest.mark.asyncio
     @pytest.mark.usefixtures("model_registration")
     @pytest.mark.parametrize(
