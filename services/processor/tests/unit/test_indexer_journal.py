@@ -179,14 +179,52 @@ class TestSegmentJournalIngestion:
         session = _mock_session()
         state = indexer.IndexerState()
 
-        # Verify no .buffer directory exists and extract_metadata is never called
-        assert not (tmp_path / ws / ".buffer").exists()
-        with patch.object(
-            indexer,
-            "extract_metadata",
-            side_effect=AssertionError("must not decode audio when journal covers segment"),
+        # Place a legacy .buffer/pending_sync marker beside the promoted files and spy on
+        # filesystem calls to prove Ruling S-1: the Indexer never inspects .buffer/ at all.
+        pending_marker = tmp_path / ws / ".buffer" / "pending_sync" / f"{stem}.flac"
+        pending_marker.parent.mkdir(parents=True)
+        pending_marker.write_bytes(b"stale-marker")
+
+        touched_paths: list[str] = []
+        real_stat = os.stat
+        real_lstat = os.lstat
+        real_scandir = os.scandir
+        real_listdir = os.listdir
+
+        def _record(path: Any) -> None:
+            touched_paths.append(os.fspath(path))
+
+        def spy_stat(path: Any, *args: Any, **kwargs: Any) -> Any:
+            _record(path)
+            return real_stat(path, *args, **kwargs)
+
+        def spy_lstat(path: Any, *args: Any, **kwargs: Any) -> Any:
+            _record(path)
+            return real_lstat(path, *args, **kwargs)
+
+        def spy_scandir(path: Any = ".", *args: Any, **kwargs: Any) -> Any:
+            _record(path)
+            return real_scandir(path, *args, **kwargs)
+
+        def spy_listdir(path: Any = ".", *args: Any, **kwargs: Any) -> Any:
+            _record(path)
+            return real_listdir(path, *args, **kwargs)
+
+        with (
+            patch.object(
+                indexer,
+                "extract_metadata",
+                side_effect=AssertionError("must not decode audio when journal covers segment"),
+            ),
+            patch("os.stat", side_effect=spy_stat),
+            patch("os.lstat", side_effect=spy_lstat),
+            patch("os.scandir", side_effect=spy_scandir),
+            patch("os.listdir", side_effect=spy_listdir),
         ):
             result = await indexer.index_recordings(session, tmp_path, state=state)
+
+        assert not any(".buffer" in p or "pending_sync" in p for p in touched_paths)
+        assert pending_marker.exists()
 
         assert result.new == 1
         assert result.errors == 0
