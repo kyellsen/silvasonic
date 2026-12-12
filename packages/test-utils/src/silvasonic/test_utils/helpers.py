@@ -39,17 +39,19 @@ def wait_for_http(
     port: int,
     path: str = "/healthy",
     timeout: float = 60.0,
+    poll_interval: float = 0.25,
 ) -> None:
     """Poll an HTTP endpoint until it returns 200 or the timeout expires.
 
-    Used to wait for a containerised HTTP service to become ready before
-    running tests against it.
+    Used to wait for a containerised or native HTTP service to become ready
+    before running tests against it.
 
     Args:
         host: Hostname or IP of the service.
         port: Port number.
         path: URL path to poll. Defaults to ``/healthy``.
         timeout: Maximum seconds to wait. Defaults to 60.
+        poll_interval: Seconds between polls. Defaults to 0.25.
 
     Raises:
         TimeoutError: If the service does not respond within ``timeout`` seconds.
@@ -57,12 +59,15 @@ def wait_for_http(
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
-            resp = httpx.get(f"http://{host}:{port}{path}", timeout=3.0)
+            resp = httpx.get(f"http://{host}:{port}{path}", timeout=3.0, trust_env=False)
             if resp.status_code == 200:
                 return
         except httpx.HTTPError:
             pass
-        time.sleep(2)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(poll_interval, remaining))
     msg = f"Service on {host}:{port}{path} did not become healthy within {timeout}s"
     raise TimeoutError(msg)
 
