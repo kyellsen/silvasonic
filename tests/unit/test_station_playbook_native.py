@@ -102,6 +102,7 @@ def _jinja_env() -> jinja2.Environment:
 
     env.filters["bool"] = _ansible_bool
     env.filters["from_json"] = json.loads
+    env.filters["from_yaml"] = yaml.safe_load
     env.tests["match"] = lambda val, pat: bool(__import__("re").match(pat, str(val)))
     return env
 
@@ -928,6 +929,133 @@ class TestR4RetiredRecorderImagesAndHostPackages:
                 "stdout_lines": ["localhost/silvasonic_recorder:latest"]
             },
         ) == ["podman", "rmi", "--ignore", "localhost/silvasonic_recorder:latest"]
+
+    def test_c8_ref_with_install_py_and_recorder_reference_keeps_containers_and_images(
+        self,
+    ) -> None:
+        """C8: container/image removal keys on compose.yml + Controller, not install.py."""
+        tasks = _load_play()["tasks"]
+
+        retired_gated_names = (
+            "Find legacy FFmpeg Recorder containers before stopping the stack",
+            "Ensure no legacy FFmpeg Recorder container survives before the new stack starts",
+            "Verify no legacy FFmpeg Recorder container survives immediately before starting "
+            "the stack",
+            "Remove retired FFmpeg Recorder images after the new stack is up",
+        )
+        for name in retired_gated_names:
+            _, task = _find_top_task(tasks, name)
+            when = str(task.get("when", ""))
+            assert "silvasonic_retires_ffmpeg_recorder" in when, (
+                f"Task {name!r} must key on silvasonic_retires_ffmpeg_recorder, got when={when!r}"
+            )
+            assert (
+                _eval_expr(
+                    when,
+                    silvasonic_has_native_recorder=True,
+                    silvasonic_retires_ffmpeg_recorder=False,
+                )
+                is False
+            )
+            assert (
+                _eval_expr(
+                    when,
+                    silvasonic_has_native_recorder=True,
+                    silvasonic_retires_ffmpeg_recorder=True,
+                )
+                is True
+            )
+
+        _, grep_task = _find_top_task(
+            tasks,
+            "Check whether the ref's Controller references an FFmpeg Recorder container image",
+        )
+        assert grep_task.get("delegate_to") == "localhost"
+        _, fact_task = _find_top_task(
+            tasks,
+            "Record whether this ref retires the FFmpeg Recorder container and image",
+        )
+        fact_expr = str(
+            fact_task["ansible.builtin.set_fact"]["silvasonic_retires_ffmpeg_recorder"]
+        )
+
+        # 1. Transition ref: has install.py + compose.yml still defines `recorder` service.
+        compose_with_recorder_service = yaml.safe_dump(
+            {
+                "services": {
+                    "controller": {"build": {"dockerfile": "services/controller/Containerfile"}},
+                    "recorder": {"build": {"dockerfile": "services/recorder/Containerfile"}},
+                }
+            }
+        )
+        assert (
+            _eval_expr(
+                fact_expr,
+                silvasonic_compose={"stdout": compose_with_recorder_service},
+                silvasonic_controller_uses_ffmpeg_recorder={"rc": 1},
+            )
+            is False
+        )
+
+        # 2. Transition ref: has install.py + another service references a recorder image.
+        compose_with_recorder_image = yaml.safe_dump(
+            {
+                "services": {
+                    "controller": {"build": {"dockerfile": "services/controller/Containerfile"}},
+                    "capture": {"image": "localhost/silvasonic_recorder:latest"},
+                }
+            }
+        )
+        assert (
+            _eval_expr(
+                fact_expr,
+                silvasonic_compose={"stdout": compose_with_recorder_image},
+                silvasonic_controller_uses_ffmpeg_recorder={"rc": 1},
+            )
+            is False
+        )
+
+        # 3. Transition ref: compose.yml dropped recorder, Controller still references it (rc == 0).
+        compose_without_recorder = yaml.safe_dump(
+            {
+                "services": {
+                    "controller": {"build": {"dockerfile": "services/controller/Containerfile"}},
+                    "api": {"build": {"dockerfile": "services/api/Containerfile"}},
+                }
+            }
+        )
+        assert (
+            _eval_expr(
+                fact_expr,
+                silvasonic_compose={"stdout": compose_without_recorder},
+                silvasonic_controller_uses_ffmpeg_recorder={"rc": 0},
+            )
+            is False
+        )
+
+        # 4. Real HEAD: compose.yml and Controller both dropped FFmpeg Recorder -> True.
+        head = _head_commit()
+        argv = [
+            _render_str(str(arg), silvasonic_commit=head)
+            for arg in grep_task["ansible.builtin.command"]["argv"]
+        ]
+        head_grep = subprocess.run(argv, cwd=_ROOT, capture_output=True, text=True, check=False)
+        assert head_grep.returncode == 1
+        head_compose = subprocess.run(
+            ["git", "show", f"{head}:compose.yml"],
+            cwd=_ROOT,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert (
+            _eval_expr(
+                fact_expr,
+                silvasonic_compose={"stdout": head_compose.stdout},
+                silvasonic_controller_uses_ffmpeg_recorder={"rc": head_grep.returncode},
+            )
+            is True
+        )
 
     def test_no_task_removes_host_apt_packages(self) -> None:
         play = _load_play()
