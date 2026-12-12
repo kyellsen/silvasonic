@@ -19,7 +19,8 @@ from silvasonic.core.health import HealthMonitor
 from silvasonic.core.runtime_status import STATUS_FILE
 from silvasonic.core.schemas.recorder import RecorderConfig
 from silvasonic.core.schemas.status import HeartbeatPayload, RecorderStatus
-from sqlalchemy import select
+from sqlalchemy import delete, select
+from structlog.testing import capture_logs
 
 pytestmark = [pytest.mark.integration]
 
@@ -334,3 +335,79 @@ class TestNativeRecorderConfigAndMarkerFlow:
                 )
             ).scalar_one()
         assert upgraded_after.connection_state == "disconnected"
+
+    async def test_missing_modules_row_preserves_marker_and_logs_once_per_state_change(
+        self, tmp_path: Path, runtime_dir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """L3: missing modules row is 'no information' (keeps marker, logs once); disabled unlinks."""
+        data_root = tmp_path / "data-root"
+        monkeypatch.setenv("SILVASONIC_DATA_ROOT", str(data_root))
+        monkeypatch.delenv("SILVASONIC_RECORDER_CONFIG_DIR", raising=False)
+        monkeypatch.delenv("SILVASONIC_RECORDINGS_DIR", raising=False)
+        monkeypatch.delenv("SILVASONIC_WORKER_MARKERS_DIR", raising=False)
+
+        async with get_session() as session:
+            await ConfigSeeder().seed(session)
+            await ProfileBootstrapper().seed(session)
+            await ModuleSeeder().seed(session)
+            await session.commit()
+
+        health = HealthMonitor()
+        loop = NativeReconciliationLoop(
+            device_scanner=_FakeScanner([]),
+            profile_matcher=ProfileMatcher(),
+            runtime_path=runtime_dir,
+            interval=1.0,
+        )
+        loop.set_health(health)
+
+        # Cycle 1: seeded birdnet=True, bats=False -> birdnet.enabled created.
+        await loop._reconcile_once()
+        mod_dir = data_root / "config" / "modules"
+        birdnet_marker = mod_dir / "birdnet.enabled"
+        bats_marker = mod_dir / "bats.enabled"
+        assert birdnet_marker.is_file()
+        assert not bats_marker.exists()
+        before_bytes = birdnet_marker.read_bytes()
+        before_ino = birdnet_marker.stat().st_ino
+
+        # Delete birdnet row from modules -> missing row = no information, NOT disabled.
+        async with get_session() as session:
+            await session.execute(delete(Module).where(Module.id == "birdnet"))
+            await session.commit()
+
+        with capture_logs() as missing_logs:
+            await loop._reconcile_once()
+            await loop._reconcile_once()
+
+        assert birdnet_marker.is_file()
+        assert birdnet_marker.read_bytes() == before_bytes
+        assert birdnet_marker.stat().st_ino == before_ino
+        assert not bats_marker.exists()
+
+        missing_events = [
+            e for e in missing_logs if e["event"] == "worker_markers.module_row_missing"
+        ]
+        assert len(missing_events) == 1
+        assert missing_events[0]["worker"] == "birdnet"
+        wm_health = health.get_status()["components"]["worker_markers"]
+        assert wm_health["healthy"] is False
+        assert "birdnet" in wm_health["details"]
+
+        # Re-insert birdnet row explicitly disabled -> marker is removed and restoration logged once.
+        async with get_session() as session:
+            session.add(Module(id="birdnet", enabled=False))
+            await session.commit()
+
+        with capture_logs() as restored_logs:
+            await loop._reconcile_once()
+            await loop._reconcile_once()
+
+        assert not birdnet_marker.exists()
+        assert not bats_marker.exists()
+        restored_events = [
+            e for e in restored_logs if e["event"] == "worker_markers.module_row_restored"
+        ]
+        assert len(restored_events) == 1
+        assert restored_events[0]["worker"] == "birdnet"
+        assert health.get_status()["components"]["worker_markers"]["healthy"] is True
