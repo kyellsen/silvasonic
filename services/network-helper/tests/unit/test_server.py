@@ -27,24 +27,111 @@ from silvasonic.network_helper.server import PeerCredentials, PeerPolicy, UnixSo
 from silvasonic.network_helper.service import NetworkHelperService
 from structlog.testing import capture_logs
 
+_MAX_SOCKET_PATH_BYTES = 100
+_MAX_SOCKET_RELATIVE = Path("silvasonic-network-helper") / "network-helper.sock"
+_SESSION_BASETEMP: Path | None = None
 
-def _short_socket_path() -> tuple[Path, Path]:
-    tmp_root = Path.cwd() / ".tmp"
-    tmp_root.mkdir(exist_ok=True)
-    directory = Path(tempfile.mkdtemp(prefix="nh-srv-", dir=tmp_root))
+
+@pytest.fixture(scope="session", autouse=True)
+def _record_session_basetemp(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
+    """Expose pytest's session basetemp to the socket-dir chooser helper."""
+    global _SESSION_BASETEMP
+    _SESSION_BASETEMP = tmp_path_factory.getbasetemp()
+    try:
+        yield
+    finally:
+        _SESSION_BASETEMP = None
+
+
+def _fits_socket_limit(
+    directory: Path,
+    relative_socket: Path,
+    limit: int = _MAX_SOCKET_PATH_BYTES,
+) -> bool:
+    return len(str(directory / relative_socket).encode("utf-8")) <= limit
+
+
+def _try_mkdtemp(parent: Path, prefix: str, relative_socket: Path) -> Path | None:
+    # Check worst-case length (prefix + 8 random chars) before touching disk.
+    if not _fits_socket_limit(parent / f"{prefix}{'x' * 8}", relative_socket):
+        return None
+    try:
+        parent.mkdir(parents=True, exist_ok=True)
+        created = Path(tempfile.mkdtemp(prefix=prefix, dir=parent))
+    except OSError:
+        return None
+    if not _fits_socket_limit(created, relative_socket):
+        shutil.rmtree(created, ignore_errors=True)
+        return None
+    return created
+
+
+def _choose_socket_dir(
+    *,
+    prefix: str = "nh-srv-",
+    relative_socket: Path = _MAX_SOCKET_RELATIVE,
+    checkout_root: Path | None = None,
+    basetemp: Path | None = None,
+) -> Path:
+    """Return the first writable directory keeping ``<dir>/<relative_socket>`` <= 100 bytes.
+
+    Tries the checkout's ``.tmp`` first, then a short directory under the
+    pytest session's base temp, and finally ``tempfile.mkdtemp(prefix="nh")``
+    in the system temporary directory.
+    """
+    root = Path.cwd() if checkout_root is None else checkout_root
+    session_base = _SESSION_BASETEMP if basetemp is None else basetemp
+
+    candidates: list[tuple[Path, str]] = [(root / ".tmp", prefix)]
+    if session_base is not None:
+        candidates.append((session_base, "nh-"))
+    for parent, cand_prefix in candidates:
+        created = _try_mkdtemp(parent, cand_prefix, relative_socket)
+        if created is not None:
+            return created
+
+    fallback = Path(tempfile.mkdtemp(prefix="nh"))
+    if not _fits_socket_limit(fallback, relative_socket):
+        shutil.rmtree(fallback, ignore_errors=True)
+        fallback = Path(tempfile.mkdtemp(prefix="nh", dir="/tmp"))
+    if not _fits_socket_limit(fallback, relative_socket):
+        shutil.rmtree(fallback, ignore_errors=True)
+        msg = f"Cannot place socket {relative_socket} within {_MAX_SOCKET_PATH_BYTES} bytes"
+        raise OSError(msg)
+    return fallback
+
+
+def _short_socket_path(
+    *,
+    checkout_root: Path | None = None,
+    basetemp: Path | None = None,
+) -> tuple[Path, Path]:
+    directory = _choose_socket_dir(
+        prefix="nh-srv-",
+        relative_socket=_MAX_SOCKET_RELATIVE,
+        checkout_root=checkout_root,
+        basetemp=basetemp,
+    )
     return directory, directory / "helper.sock"
 
 
 @pytest.fixture
-def notify_dgram_socket() -> Iterator[tuple[socket.socket, str]]:
-    """Bind a real AF_UNIX SOCK_DGRAM server under a short clone-local path."""
-    tmp_root = Path.cwd() / ".tmp"
-    tmp_root.mkdir(exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="nh-sdn-", dir=tmp_root) as raw_dir:
-        sock_path = str(Path(raw_dir) / "n.sock")
+def notify_dgram_socket(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> Iterator[tuple[socket.socket, str]]:
+    """Bind a real AF_UNIX SOCK_DGRAM server under a short writable directory."""
+    directory = _choose_socket_dir(
+        prefix="nh-sdn-",
+        relative_socket=Path("n.sock"),
+        basetemp=tmp_path_factory.getbasetemp(),
+    )
+    try:
+        sock_path = str(directory / "n.sock")
         with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as server:
             server.bind(sock_path)
             yield server, sock_path
+    finally:
+        shutil.rmtree(directory, ignore_errors=True)
 
 
 def _drain_datagrams(server: socket.socket) -> list[bytes]:
@@ -816,3 +903,74 @@ class TestDaemonSdNotify:
             assert not sock_path.exists()
         finally:
             shutil.rmtree(directory, ignore_errors=True)
+
+
+@pytest.mark.unit
+class TestSocketDirChooser:
+    """``_short_socket_path`` keeps socket paths <= 100 bytes even under deep checkouts."""
+
+    def test_90_byte_checkout_root_skips_dot_tmp_and_stays_within_100_bytes(
+        self, tmp_path: Path
+    ) -> None:
+        checkout_90 = tmp_path
+        while len(str(checkout_90).encode("utf-8")) < 90:
+            checkout_90 = checkout_90 / ("c" * 24)
+        checkout_90.mkdir(parents=True, exist_ok=True)
+        assert len(str(checkout_90).encode("utf-8")) >= 90
+
+        short_base = Path(tempfile.mkdtemp(prefix="nb-", dir="/tmp"))
+        created_dirs: list[Path] = []
+        try:
+            # Candidate 2: passes over .tmp and chooses the short basetemp.
+            dir_from_base, sock_from_base = _short_socket_path(
+                checkout_root=checkout_90,
+                basetemp=short_base,
+            )
+            created_dirs.append(dir_from_base)
+            assert not dir_from_base.is_relative_to(checkout_90 / ".tmp")
+            assert dir_from_base.is_relative_to(short_base)
+            assert len(str(sock_from_base).encode("utf-8")) <= _MAX_SOCKET_PATH_BYTES
+            nested_from_base = dir_from_base / _MAX_SOCKET_RELATIVE
+            assert len(str(nested_from_base).encode("utf-8")) <= _MAX_SOCKET_PATH_BYTES
+
+            # Candidate 3: when basetemp is also too long, falls back to system temp (prefix="nh").
+            long_base = checkout_90 / "basetemp"
+            long_base.mkdir(exist_ok=True)
+            dir_from_sys, sock_from_sys = _short_socket_path(
+                checkout_root=checkout_90,
+                basetemp=long_base,
+            )
+            created_dirs.append(dir_from_sys)
+            assert not dir_from_sys.is_relative_to(checkout_90 / ".tmp")
+            assert not dir_from_sys.is_relative_to(long_base)
+            assert dir_from_sys.name.startswith("nh")
+            assert len(str(sock_from_sys).encode("utf-8")) <= _MAX_SOCKET_PATH_BYTES
+            nested_from_sys = dir_from_sys / _MAX_SOCKET_RELATIVE
+            assert len(str(nested_from_sys).encode("utf-8")) <= _MAX_SOCKET_PATH_BYTES
+        finally:
+            for directory in created_dirs:
+                shutil.rmtree(directory, ignore_errors=True)
+            shutil.rmtree(short_base, ignore_errors=True)
+
+    def test_unwritable_dot_tmp_falls_back_to_later_candidate(self) -> None:
+        short_root = Path(tempfile.mkdtemp(prefix="nr-", dir="/tmp"))
+        short_base = Path(tempfile.mkdtemp(prefix="nb-", dir="/tmp"))
+        created_dirs: list[Path] = []
+        try:
+            # Blocking .tmp with a regular file makes candidate 1 unwritable as a directory.
+            (short_root / ".tmp").write_text("not a dir", encoding="utf-8")
+            directory, sock_path = _short_socket_path(
+                checkout_root=short_root,
+                basetemp=short_base,
+            )
+            created_dirs.append(directory)
+            assert directory.is_relative_to(short_base)
+            assert len(str(sock_path).encode("utf-8")) <= _MAX_SOCKET_PATH_BYTES
+            assert len(str(directory / _MAX_SOCKET_RELATIVE).encode("utf-8")) <= (
+                _MAX_SOCKET_PATH_BYTES
+            )
+        finally:
+            for directory in created_dirs:
+                shutil.rmtree(directory, ignore_errors=True)
+            shutil.rmtree(short_root, ignore_errors=True)
+            shutil.rmtree(short_base, ignore_errors=True)
