@@ -404,3 +404,14 @@ class TestObservationBatchRefusals:
             _sensor_source(latitude=0.0, longitude=None)
         with pytest.raises(ValidationError, match="latitude and longitude"):
             _sensor_source(latitude=None, longitude=0.0)
+
+    def test_superseded_is_a_valid_fetch_outcome_but_refused_as_batch_input(self) -> None:
+        """P3: superseded is valid in FetchRecord and refused on an incoming ObservationBatch."""
+        record = _fetch_record(outcome="superseded", row_count=0)
+        assert record.outcome == "superseded"
+        with pytest.raises(ValidationError, match="superseded"):
+            ObservationBatch(
+                source=_provider_source(),
+                series=[_mean_series(observations=[])],
+                fetch=record,
+            )
