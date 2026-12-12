@@ -1153,7 +1153,11 @@ class CgroupMemorySample:
     memory_current: int | None
     anon: int | None
     file: int | None
+    active_file: int | None
     inactive_file: int | None
+    file_dirty: int | None
+    file_writeback: int | None
+    shmem: int | None
     events_high: int | None
     events_oom_kill: int | None
 
@@ -1169,7 +1173,11 @@ class MemoryVerdict:
     non_file: int | None
     anon: int | None
     file: int | None
+    active_file: int | None
     inactive_file: int | None
+    file_dirty: int | None
+    file_writeback: int | None
+    shmem: int | None
     high_delta: int | None
     oom_kill_delta: int | None
 
@@ -1207,7 +1215,11 @@ def parse_cgroup_memory(
         memory_current=parse_cgroup_uint(current_text),
         anon=stat_map.get("anon"),
         file=stat_map.get("file"),
+        active_file=stat_map.get("active_file"),
         inactive_file=stat_map.get("inactive_file"),
+        file_dirty=stat_map.get("file_dirty"),
+        file_writeback=stat_map.get("file_writeback"),
+        shmem=stat_map.get("shmem"),
         events_high=events_map.get("high"),
         events_oom_kill=events_map.get("oom_kill"),
     )
@@ -1237,10 +1249,14 @@ def evaluate_memory_verdict(
 ) -> MemoryVerdict:
     """Judge unit memory from cgroup files, falling back to ``MemoryCurrent < MemoryHigh``.
 
-    When cgroup ``memory.current``, ``memory.stat:file``, and ``memory.events:oom_kill`` are
-    available, fails iff non-file memory (``memory.current - file``) reaches 80% of
-    ``MemoryHigh`` or ``oom_kill`` rose during the window (plus systemd's ``Result`` /
-    ``OOMKills``). ``inactive_file`` and the rise of ``high`` are reported without judgment.
+    When cgroup ``memory.current``, ``memory.stat`` (``file``, ``active_file``,
+    ``inactive_file``, ``file_dirty``, ``file_writeback``, ``shmem``), and
+    ``memory.events:oom_kill`` are available, excludes only clean page cache
+    (``max(0, inactive_file + active_file - file_dirty - file_writeback)``) and
+    fails iff the remaining memory reaches 80% of ``MemoryHigh`` or ``oom_kill``
+    rose during the window (plus systemd's ``Result`` / ``OOMKills``).
+    ``memory.events:high`` delta and the raw stat counters are reported without
+    judgment.
     """
     issues: list[str] = []
     if systemd_result == "oom-kill" or systemd_oom_kills > 0:
@@ -1271,6 +1287,16 @@ def evaluate_memory_verdict(
             missing_keys.append("memory.current")
         if sample.file is None:
             missing_keys.append("memory.stat:file")
+        if sample.active_file is None:
+            missing_keys.append("memory.stat:active_file")
+        if sample.inactive_file is None:
+            missing_keys.append("memory.stat:inactive_file")
+        if sample.file_dirty is None:
+            missing_keys.append("memory.stat:file_dirty")
+        if sample.file_writeback is None:
+            missing_keys.append("memory.stat:file_writeback")
+        if sample.shmem is None:
+            missing_keys.append("memory.stat:shmem")
         if sample.events_oom_kill is None:
             missing_keys.append("memory.events:oom_kill")
 
@@ -1280,16 +1306,28 @@ def evaluate_memory_verdict(
         and not missing_keys
         and sample.memory_current is not None
         and sample.file is not None
+        and sample.active_file is not None
+        and sample.inactive_file is not None
+        and sample.file_dirty is not None
+        and sample.file_writeback is not None
+        and sample.shmem is not None
     ):
-        non_file = max(0, sample.memory_current - sample.file)
+        clean_file_cache = max(
+            0,
+            sample.inactive_file + sample.active_file - sample.file_dirty - sample.file_writeback,
+        )
+        non_file = max(0, sample.memory_current - clean_file_cache)
         if systemd_mem_high is None:
             issues.append(f"MemoryHigh unavailable or unbounded ({systemd_mem_high_raw!r})")
         elif non_file * 5 >= systemd_mem_high * 4:
             limit_80 = (systemd_mem_high * 4) // 5
             issues.append(
-                f"non-file memory ({non_file}) >= 80% of MemoryHigh ({limit_80}, "
+                f"non-clean-cache memory ({non_file}) >= 80% of MemoryHigh ({limit_80}, "
                 f"MemoryHigh={systemd_mem_high}, memory.current={sample.memory_current}, "
-                f"file={sample.file})"
+                f"clean_file_cache={clean_file_cache}, file={sample.file}, "
+                f"active_file={sample.active_file}, inactive_file={sample.inactive_file}, "
+                f"file_dirty={sample.file_dirty}, file_writeback={sample.file_writeback}, "
+                f"shmem={sample.shmem})"
             )
         return MemoryVerdict(
             issues=tuple(issues),
@@ -1299,7 +1337,11 @@ def evaluate_memory_verdict(
             non_file=non_file,
             anon=sample.anon,
             file=sample.file,
+            active_file=sample.active_file,
             inactive_file=sample.inactive_file,
+            file_dirty=sample.file_dirty,
+            file_writeback=sample.file_writeback,
+            shmem=sample.shmem,
             high_delta=high_delta,
             oom_kill_delta=oom_kill_delta,
         )
@@ -1333,7 +1375,11 @@ def evaluate_memory_verdict(
         non_file=None,
         anon=sample.anon if sample is not None else None,
         file=sample.file if sample is not None else None,
+        active_file=sample.active_file if sample is not None else None,
         inactive_file=sample.inactive_file if sample is not None else None,
+        file_dirty=sample.file_dirty if sample is not None else None,
+        file_writeback=sample.file_writeback if sample is not None else None,
+        shmem=sample.shmem if sample is not None else None,
         high_delta=high_delta,
         oom_kill_delta=oom_kill_delta,
     )
@@ -1387,7 +1433,7 @@ def _check_stability_and_memory(
     targets: list[RecorderTarget],
     before_snapshots: dict[str, dict[str, Any]],
 ) -> tuple[dict[str, Any], int, dict[str, dict[str, Any]]]:
-    """Check 4: no restart during window, no OOM kill, non-file memory below 80% of MemoryHigh."""
+    """Check 4: no restart, no OOM kill, non-clean-cache memory below 80% of MemoryHigh."""
     issues: list[str] = []
     details: dict[str, Any] = {}
     after_snapshots: dict[str, dict[str, Any]] = {}
@@ -1485,7 +1531,11 @@ def _check_stability_and_memory(
             "memory_non_file": verdict.non_file,
             "anon": verdict.anon,
             "file": verdict.file,
+            "active_file": verdict.active_file,
             "inactive_file": verdict.inactive_file,
+            "file_dirty": verdict.file_dirty,
+            "file_writeback": verdict.file_writeback,
+            "shmem": verdict.shmem,
             "memory_events_high_delta": verdict.high_delta,
             "memory_events_oom_kill_delta": verdict.oom_kill_delta,
             "memory_check_mode": verdict.mode,
