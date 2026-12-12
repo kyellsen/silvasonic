@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import threading
 import time
 from collections.abc import Sequence
 from pathlib import Path
@@ -121,6 +122,7 @@ class BatsService(AnalysisWorker[Classifier, BatsStats]):
         # Snapshot Refresh: monitor the worker's tuning (ADR-0031)
         self._config_sections = [SETTINGS_SECTION]
         self._model = model
+        self._model_load_lock = threading.Lock()
         self._provenance: AnalysisModelInfo | None = None
         self._backlog_pending = 0
         self._housekeeping_due = 0.0
@@ -167,6 +169,11 @@ class BatsService(AnalysisWorker[Classifier, BatsStats]):
             )
         self.bats_config = config
 
+    def _load_model_serialized(self, model_dir: Path, threads: int) -> Classifier:
+        """Open weights inside a process-wide lock so rapid E-1 toggles never overlap."""
+        with self._model_load_lock:
+            return BsgBatModel(model_dir, threads)
+
     async def _open_model(self) -> Classifier:
         """Return the classifier.
 
@@ -180,9 +187,11 @@ class BatsService(AnalysisWorker[Classifier, BatsStats]):
         """
         if self._model is None:
             loop = asyncio.get_running_loop()
+            self.health.touch()
             model = await loop.run_in_executor(
-                None, BsgBatModel, self.model_dir, self.bats_config.thread_count
+                None, self._load_model_serialized, self.model_dir, self.bats_config.thread_count
             )
+            self.health.touch()
             result = await loop.run_in_executor(None, self_test, model)
             log.info(
                 "bats.self_test_passed",
