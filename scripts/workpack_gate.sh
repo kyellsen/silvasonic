@@ -7,9 +7,10 @@
 #
 #   1. Ruff, check and format, on the Python files the package changed
 #   2. the type-ignore rule of scripts/check.py
-#   3. the repo-wide unit suite on the clone's sources
-#   4. cargo fmt, clippy and test, when the package changed Rust
-#   5. the web gate and the recorded browser specs, when the package changed
+#   3. ty check on the clone's own sources (with [tool.ty] from pyproject.toml)
+#   4. the repo-wide unit suite on the clone's sources
+#   5. cargo fmt, clippy and test, when the package changed Rust
+#   6. the web gate and the recorded browser specs, when the package changed
 #      web/ (the browser run needs the user's Podman socket and is skipped
 #      without one)
 #
@@ -34,14 +35,19 @@ heavy=()
 [ -n "${SILVASONIC_HEAVY:-}" ] && [ -x "$SILVASONIC_HEAVY" ] && heavy=("$SILVASONIC_HEAVY")
 failed=()
 
-step() { # step <name> <log> <command ...>: run, keep the log, print its end when red
+step() { # step [--head] <name> <log> <command ...>: run, keep the log, print 40 lines when red
+  local slice="tail"
+  if [ "$1" = "--head" ]; then
+    slice="head"
+    shift
+  fi
   local name=$1 log=$out/$2
   shift 2
   if "$@" > "$log" 2>&1; then
     echo "gate: $name: ok ($(tail -n 1 "$log" | tr -d '=' | cut -c1-90))"
   else
     echo "gate: $name: FAILED"
-    tail -n 40 "$log" | cut -c1-300
+    "$slice" -n 40 "$log" | cut -c1-300
     failed+=("$name")
   fi
 }
@@ -56,7 +62,23 @@ fi
 step "type-ignore rule" type_ignore.txt "$venv/python" -c \
   'import sys; sys.path.insert(0, "scripts"); import check; check.check_type_ignores()'
 
-sources=$(/usr/bin/ls -d "$PWD"/packages/*/src "$PWD"/services/*/src | paste -sd:)
+source_dirs=()
+for dir in "$PWD"/packages/*/src "$PWD"/services/*/src; do
+  [ -d "$dir" ] && source_dirs+=("$dir")
+done
+
+ty_extra_paths=()
+for dir in "${source_dirs[@]}"; do
+  ty_extra_paths+=(--extra-search-path "$dir")
+done
+
+step --head "ty check" ty_check.txt "$venv/ty" check \
+  --no-progress --color never --python "$project/.venv" "${ty_extra_paths[@]}"
+
+sources=$(
+  IFS=:
+  echo "${source_dirs[*]}"
+)
 step "unit suite" unit.txt "${heavy[@]}" env PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$sources" \
   "$venv/python" -m pytest -m unit -n 4 -p no:cacheprovider -q --basetemp="$scratch/pytest"
 grep -E '^(FAILED|ERROR) ' "$out/unit.txt" | cut -c1-240 | head -n 20
