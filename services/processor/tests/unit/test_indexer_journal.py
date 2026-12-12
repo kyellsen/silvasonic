@@ -1181,3 +1181,149 @@ class TestCrossRunGapEdgeCases:
             evt.get("segment") for evt in logs2 if evt.get("event") == "indexer.segment_frames_lost"
         ]
         assert warn_live == [stem_live]
+
+    async def test_new_unsynced_run_after_clock_regression_emits_gap(self, tmp_path: Path) -> None:
+        """M1: Power-cut clock regression (synced A -> unsynced earlier B) emits A -> B gap."""
+        ws = "mic-01"
+        jpath = tmp_path / ws / "journal" / "segments-2027-03-01.jsonl"
+        _append_journal_line(
+            jpath,
+            _make_journal_entry(
+                stem="2027-03-01T10-00-50Z_10s_aaaa1111_00000005",
+                run_id="aaaa1111",
+                sequence=5,
+                started_at="2027-03-01T10:00:50Z",
+                clock_synced=True,
+                raw_rate=48000,
+                raw_frames=480000,
+                include_processed=False,
+            ),
+        )
+        _append_journal_line(
+            jpath,
+            _make_journal_entry(
+                stem="2027-03-01T09-41-00Z_10s_bbbb2222_00000000_unsynced",
+                run_id="bbbb2222",
+                sequence=0,
+                started_at="2027-03-01T09:41:00Z",
+                clock_synced=False,
+                raw_rate=48000,
+                raw_frames=480000,
+                include_processed=False,
+            ),
+        )
+
+        session = AsyncMock()
+        empty = MagicMock()
+        empty.all.return_value = []
+        session.execute.return_value = empty
+
+        state = indexer.IndexerState()
+        result = await indexer.index_recordings(session, tmp_path, state=state)
+        assert [(g.prev_run_id, g.run_id) for g in result.cross_run_gaps] == [
+            ("aaaa1111", "bbbb2222")
+        ]
+
+    async def test_run_after_regressed_run_measures_from_regressed_run(
+        self, tmp_path: Path
+    ) -> None:
+        """M1: After clock-regressed B syncs and runs, C's gap measures from B, not A."""
+        ws = "mic-01"
+        jpath = tmp_path / ws / "journal" / "segments-2027-03-01.jsonl"
+        stem_b800 = "2027-03-01T12-00-00Z_10s_bbbb2222_00000800"
+        for stem, run_id, seq, started_at, synced in [
+            (
+                "2027-03-01T10-00-50Z_10s_aaaa1111_00000005",
+                "aaaa1111",
+                5,
+                "2027-03-01T10:00:50Z",
+                True,
+            ),
+            (
+                "2027-03-01T09-41-00Z_10s_bbbb2222_00000000_unsynced",
+                "bbbb2222",
+                0,
+                "2027-03-01T09:41:00Z",
+                False,
+            ),
+            (stem_b800, "bbbb2222", 800, "2027-03-01T12:00:00Z", True),
+            (
+                "2027-03-01T12-00-15Z_10s_cccc3333_00000000",
+                "cccc3333",
+                0,
+                "2027-03-01T12:00:15Z",
+                True,
+            ),
+        ]:
+            _append_journal_line(
+                jpath,
+                _make_journal_entry(
+                    stem=stem,
+                    run_id=run_id,
+                    sequence=seq,
+                    started_at=started_at,
+                    clock_synced=synced,
+                    raw_rate=48000,
+                    raw_frames=480000,
+                    include_processed=False,
+                ),
+            )
+
+        session = AsyncMock()
+        empty = MagicMock()
+        empty.all.return_value = []
+        session.execute.return_value = empty
+
+        state = indexer.IndexerState()
+        result = await indexer.index_recordings(session, tmp_path, state=state)
+        assert [(g.prev_run_id, g.run_id) for g in result.cross_run_gaps] == [
+            ("aaaa1111", "bbbb2222"),
+            ("bbbb2222", "cccc3333"),
+        ]
+        last = result.cross_run_gaps[-1]
+        assert last.prev_segment == stem_b800
+        assert last.gap_s == pytest.approx(5.0)
+
+    async def test_offline_station_restart_after_clock_reset_emits_gap(
+        self, tmp_path: Path
+    ) -> None:
+        """M1: Offline station (unsynced A -> unsynced earlier B) still emits A -> B gap."""
+        ws = "mic-01"
+        jpath = tmp_path / ws / "journal" / "segments-2027-03-01.jsonl"
+        _append_journal_line(
+            jpath,
+            _make_journal_entry(
+                stem="2027-03-01T10-00-50Z_10s_aaaa1111_00000005_unsynced",
+                run_id="aaaa1111",
+                sequence=5,
+                started_at="2027-03-01T10:00:50Z",
+                clock_synced=False,
+                raw_rate=48000,
+                raw_frames=480000,
+                include_processed=False,
+            ),
+        )
+        _append_journal_line(
+            jpath,
+            _make_journal_entry(
+                stem="2027-03-01T09-30-00Z_10s_bbbb2222_00000000_unsynced",
+                run_id="bbbb2222",
+                sequence=0,
+                started_at="2027-03-01T09:30:00Z",
+                clock_synced=False,
+                raw_rate=48000,
+                raw_frames=480000,
+                include_processed=False,
+            ),
+        )
+
+        session = AsyncMock()
+        empty = MagicMock()
+        empty.all.return_value = []
+        session.execute.return_value = empty
+
+        state = indexer.IndexerState()
+        result = await indexer.index_recordings(session, tmp_path, state=state)
+        assert [(g.prev_run_id, g.run_id) for g in result.cross_run_gaps] == [
+            ("aaaa1111", "bbbb2222")
+        ]
