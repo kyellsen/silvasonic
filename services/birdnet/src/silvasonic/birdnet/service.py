@@ -88,10 +88,16 @@ SEAM_SAMPLES = WINDOW_SAMPLES // 2
 # run may appear up to this far apart.
 CONTIGUITY_TOLERANCE_S = 1.0
 
-MODEL_DIR = Path(os.environ.get("SILVASONIC_BIRDNET_MODEL_DIR", "/app/models"))
+#: Optional legacy module-level model directory override (patched by system
+#: tests); ``None`` defers to ``BirdNETService.model_dir`` resolved via
+#: ``silvasonic.core.paths.models_dir("birdnet")``.
+MODEL_DIR: Path | None = None
 
-#: The worker's memory limit, as its cgroup holds it.
-CGROUP_MEMORY_MAX = Path("/sys/fs/cgroup/memory.max")
+#: Process cgroup membership file (cgroup v2 unified entry ``0::<rel_path>``).
+PROC_SELF_CGROUP = Path("/proc/self/cgroup")
+
+#: Root mount point of the unified cgroup v2 hierarchy.
+CGROUP_ROOT = Path("/sys/fs/cgroup")
 
 
 class NoModelLoadedError(RuntimeError):
@@ -102,13 +108,54 @@ class _ShutdownRequestedError(Exception):
     """Internal signal that shutdown arrived during a startup retry wait."""
 
 
-def memory_max_mib() -> int | None:
-    """The container's memory limit in MiB; None where it has none or it cannot be read."""
+def _cgroup_v2_rel_path(proc_cgroup: Path) -> Path | None:
+    """Parse the unified cgroup v2 relative path (``0::<rel_path>``) from *proc_cgroup*."""
     try:
-        value = CGROUP_MEMORY_MAX.read_text(encoding="ascii").strip()
+        text = proc_cgroup.read_text(encoding="utf-8")
     except OSError:
         return None
-    return int(value) // MIB if value.isdigit() else None
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if line.startswith("0::"):
+            rel = line[3:].strip()
+            parts = [part for part in rel.split("/") if part and part != "."]
+            if any(part == ".." for part in parts):
+                return None
+            return Path(*parts) if parts else Path()
+    return None
+
+
+def memory_max_mib(
+    *,
+    proc_cgroup: Path | None = None,
+    cgroup_root: Path | None = None,
+) -> int | None:
+    """The worker's cgroup v2 memory limit in MiB; ``None`` where unbounded or unreadable.
+
+    Parses ``0::<rel_path>`` from ``/proc/self/cgroup`` and walks from
+    ``<cgroup_root>/<rel_path>/memory.max`` up to ``<cgroup_root>/memory.max``,
+    returning the smallest finite integer limit in MiB (ADR-0042 §2.6, §2.10, B-9).
+    """
+    proc_path = PROC_SELF_CGROUP if proc_cgroup is None else proc_cgroup
+    root = CGROUP_ROOT if cgroup_root is None else cgroup_root
+    rel = _cgroup_v2_rel_path(proc_path)
+    if rel is None:
+        return None
+
+    current = root / rel if rel.parts else root
+    limits: list[int] = []
+    while True:
+        try:
+            value = (current / "memory.max").read_text(encoding="ascii").strip()
+        except OSError:
+            value = ""
+        if value.isdigit():
+            limits.append(int(value))
+        if current == root:
+            break
+        current = current.parent
+
+    return min(limits) // MIB if limits else None
 
 
 def write_clip(dest: Path, samples: np.ndarray, sample_rate: int) -> bool:
@@ -296,6 +343,7 @@ class BirdNETService(SilvaService):
         # container.  Unset (a worker started by hand), the setting decides.
         self.controller_model = self._controller_model(env_settings.BIRDNET_MODEL)
         self.recordings_dir = Path(env_settings.RECORDINGS_DIR)
+        self.model_dir = Path(env_settings.BIRDNET_MODEL_DIR)
 
         self.clips_dir = Path(env_settings.WORKSPACE_DIR) / "clips"
         self.clips_dir.mkdir(parents=True, exist_ok=True)
@@ -321,6 +369,10 @@ class BirdNETService(SilvaService):
             consequence="the model setting decides",
         )
         return None
+
+    def _model_dir(self) -> Path:
+        """Return the model directory, honouring legacy module-level test overrides."""
+        return MODEL_DIR if MODEL_DIR is not None else self.model_dir
 
     def _wanted(self) -> str:
         """The model to run: the Controller's choice, else the ``model`` setting."""
@@ -384,11 +436,12 @@ class BirdNETService(SilvaService):
 
         if self.station_config.latitude is not None and self.station_config.longitude is not None:
             loc_filter_active = True
+            model_dir = self._model_dir()
             try:
                 if self.range_model is None:
-                    self.range_model = load_range_model(self.model, MODEL_DIR)
+                    self.range_model = load_range_model(self.model, model_dir)
                 if self.label_table is None:
-                    self.label_table = read_label_table(self.model, MODEL_DIR)
+                    self.label_table = read_label_table(self.model, model_dir)
                 probabilities = self.range_model.probabilities(
                     self.station_config.latitude, self.station_config.longitude, week
                 )
@@ -730,11 +783,12 @@ class BirdNETService(SilvaService):
         assert self.birdnet_config is not None
         model = MODELS[key]
         threads = self.birdnet_config.thread_count
+        model_dir = self._model_dir()
 
         def _load() -> tuple[AcousticEngine, LabelTable]:
-            verify_files(model, MODEL_DIR)
-            table = read_label_table(model, MODEL_DIR)
-            return load_engine(model, MODEL_DIR, threads), table
+            verify_files(model, model_dir)
+            table = read_label_table(model, model_dir)
+            return load_engine(model, model_dir, threads), table
 
         # A switch loads up to two models in a row: each load starts the
         # watchdog's interval afresh (touched on the event loop, see
