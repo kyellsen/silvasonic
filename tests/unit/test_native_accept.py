@@ -5116,7 +5116,8 @@ class TestAcceptExitHelper:
         assert "Controller" in joined
         assert "stop the Controller" in joined
         assert "within 20.0s" not in joined
-        assert env.config_file.read_text(encoding="utf-8") == original_text
+        # L3: keep the Controller's newer revision instead of overwriting it with older revision N.
+        assert json.loads(env.config_file.read_text(encoding="utf-8")) == rewritten_doc
         leftovers = [p for p in env.config_file.parent.iterdir() if ".accept-fault." in p.name]
         assert leftovers == [], leftovers
 
