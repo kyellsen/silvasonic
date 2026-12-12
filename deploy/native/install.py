@@ -178,7 +178,26 @@ _SECRET_REDACTION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 
 _MAX_ENV_SCAN_BYTES = 64 * 1024
 _NON_SECRET_LITERAL_STOPWORDS: frozenset[str] = frozenset(
-    {"true", "false", "null", "none", "root", "admin"}
+    {"true", "false", "null", "none", "root", "admin", "silvasonic", "caddy"}
+)
+_SECRET_ENV_KEY_RE = re.compile(
+    r"(?i)(?:PASSWORD|PASSWD|SECRET|TOKEN|HASH|CREDENTIAL|API_KEY|"
+    r"ENCRYPTION_KEY|PRIVATE_KEY|PASSPHRASE|AUTH|SALT|COOKIE|SIGNING|KEY$)"
+)
+_STRUCTURED_PATH_JSON_KEYS: frozenset[str] = frozenset(
+    {
+        "encryption_key_path",
+        "pruned_backups",
+        "backup_path",
+        "set_aside_path",
+        "set_aside_wal_path",
+        "set_aside_shm_path",
+        "path",
+        "data_root",
+        "runtime_path",
+        "removed_host_files",
+        "restored_host_files",
+    }
 )
 
 _HELP_EPILOG = """exit codes:
@@ -203,40 +222,10 @@ class InstallerError(RuntimeError):
         self.extra: dict[str, Any] = extra or {}
 
 
-def _collect_env_secrets(root: Path | None) -> list[str]:
-    """Collect literal secret strings from env/credential files under ``root`` (B5)."""
+def _collect_credential_secrets(root: Path | None) -> list[str]:
+    """Collect high-confidence secrets (runtime keys and ``credentials/*`` files) (B5)."""
     found: set[str] = {s for s in _RUNTIME_SECRETS if s}
     if root is not None:
-        etc_dir = root / "etc" / "silvasonic"
-        if etc_dir.is_dir() and not etc_dir.is_symlink():
-            try:
-                entries = sorted(etc_dir.iterdir())
-            except OSError:
-                entries = []
-            for entry in entries:
-                if not entry.name.endswith(".env") or entry.is_symlink() or not entry.is_file():
-                    continue
-                try:
-                    if entry.stat().st_size > _MAX_ENV_SCAN_BYTES:
-                        continue
-                    raw = entry.read_text(encoding="utf-8", errors="replace")
-                except OSError:
-                    continue
-                is_station_env = entry.name == "station.env"
-                for raw_line in raw.splitlines():
-                    line = raw_line.strip()
-                    if not line or line.startswith("#"):
-                        continue
-                    if is_station_env:
-                        key = line.split("=", 1)[0].strip() if "=" in line else ""
-                        if key in {"SILVASONIC_DATA_ROOT", "SILVASONIC_RUNTIME_PATH"}:
-                            continue
-                    found.add(line)
-                    if "=" in line:
-                        val = line.split("=", 1)[1].strip().strip("'\"")
-                        if len(val) >= 4 and val.lower() not in _NON_SECRET_LITERAL_STOPWORDS:
-                            found.add(val)
-
         cred_dir = root / _CREDENTIALS_DIR_REL
         if cred_dir.is_dir() and not cred_dir.is_symlink():
             try:
@@ -258,14 +247,58 @@ def _collect_env_secrets(root: Path | None) -> list[str]:
                     stripped = raw_line.strip()
                     if len(stripped) >= 4:
                         found.add(stripped)
+    return sorted(found, key=len, reverse=True)
+
+
+def _collect_env_secrets(root: Path | None) -> list[str]:
+    """Collect secret strings and env lines from env/credential files under ``root`` (B5)."""
+    found: set[str] = set(_collect_credential_secrets(root))
+    if root is not None:
+        etc_dir = root / "etc" / "silvasonic"
+        if etc_dir.is_dir() and not etc_dir.is_symlink():
+            try:
+                entries = sorted(etc_dir.iterdir())
+            except OSError:
+                entries = []
+            for entry in entries:
+                if not entry.name.endswith(".env") or entry.is_symlink() or not entry.is_file():
+                    continue
+                try:
+                    if entry.stat().st_size > _MAX_ENV_SCAN_BYTES:
+                        continue
+                    raw = entry.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                is_station_env = entry.name == "station.env"
+                for raw_line in raw.splitlines():
+                    line = raw_line.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    key = line.split("=", 1)[0].strip() if "=" in line else ""
+                    if is_station_env and key in {
+                        "SILVASONIC_DATA_ROOT",
+                        "SILVASONIC_RUNTIME_PATH",
+                    }:
+                        continue
+                    found.add(line)
+                    if "=" in line:
+                        val = line.split("=", 1)[1].strip().strip("'\"")
+                        if len(val) < 4 or val.lower() in _NON_SECRET_LITERAL_STOPWORDS:
+                            continue
+                        is_secret_key = bool(_SECRET_ENV_KEY_RE.search(key))
+                        # Never treat bare filesystem paths from non-secret keys (e.g.
+                        # SILVASONIC_DATA_ROOT=/var/lib/silvasonic in fleet.env) as bare literals
+                        # to scrub across output paths (L2).
+                        if not is_secret_key and val.startswith("/"):
+                            continue
+                        found.add(val)
 
     return sorted(found, key=len, reverse=True)
 
 
-def _redact_secrets(text: str, *, root: Path | None = None) -> str:
-    """Scrub env lines, hashes, keys, and tokens from ``text`` before output (B5)."""
+def _redact_text_with_literals(text: str, literals: list[str]) -> str:
     result = text
-    for literal in _collect_env_secrets(root):
+    for literal in literals:
         if literal in result:
             result = result.replace(literal, "<REDACTED>")
     for pattern, repl in _SECRET_REDACTION_PATTERNS:
@@ -273,17 +306,32 @@ def _redact_secrets(text: str, *, root: Path | None = None) -> str:
     return result
 
 
+def _redact_secrets(text: str, *, root: Path | None = None) -> str:
+    """Scrub env lines, hashes, keys, and tokens from ``text`` before output (B5)."""
+    return _redact_text_with_literals(text, _collect_env_secrets(root))
+
+
 def _redact_json(obj: Any, *, root: Path | None = None) -> Any:
-    """Recursively scrub secrets from every string value inside a JSON-serializable object."""
-    if isinstance(obj, str):
-        return _redact_secrets(obj, root=root)
-    if isinstance(obj, list):
-        return [_redact_json(item, root=root) for item in obj]
-    if isinstance(obj, tuple):
-        return [_redact_json(item, root=root) for item in obj]
-    if isinstance(obj, dict):
-        return {k: _redact_json(v, root=root) for k, v in obj.items()}
-    return obj
+    """Recursively scrub secrets from JSON output without mangling structured paths (B5, L2)."""
+    full_literals = _collect_env_secrets(root)
+    cred_literals = _collect_credential_secrets(root)
+
+    def _walk(node: Any, *, path_field: bool = False) -> Any:
+        if isinstance(node, str):
+            literals = cred_literals if path_field else full_literals
+            return _redact_text_with_literals(node, literals)
+        if isinstance(node, list):
+            return [_walk(item, path_field=path_field) for item in node]
+        if isinstance(node, tuple):
+            return [_walk(item, path_field=path_field) for item in node]
+        if isinstance(node, dict):
+            return {
+                k: _walk(v, path_field=path_field or (k in _STRUCTURED_PATH_JSON_KEYS))
+                for k, v in node.items()
+            }
+        return node
+
+    return _walk(obj)
 
 
 def is_stage2_manifest(manifest: dict[str, Any]) -> bool:
@@ -380,13 +428,20 @@ def _check_no_running_containers(
     """Refuse Stage 2 install if container API/Controller still runs or isn't attested stopped (B2).
 
     Performs zero Podman calls as root:
-    1. Inspects ``<runtime_path>/{api,controller}/status.json`` and
-       ``/run/user/<owner.uid>/silvasonic/{api,controller}/status.json`` under ``root``:
-       a fresh, live status file while the corresponding native systemd unit is inactive
-       proves a non-systemd (container) instance is still running.
-    2. When transitioning from a non-Stage-2 station (existing Stage 1 ``current`` or
-       pre-existing ``silvasonic.db``), requires explicit ``--containers-stopped``.
+    - When ``--containers-stopped`` is passed (for example by ``migrate_station.py`` right after
+      ``podman stop``), trusts the caller's attestation even if a residual ``status.json`` from
+      the recently stopped container remains on disk (``heartbeat.py`` does not delete it on stop).
+    - Otherwise:
+      1. Inspects ``<runtime_path>/{api,controller}/status.json`` and
+         ``/run/user/<owner.uid>/silvasonic/{api,controller}/status.json`` under ``root``:
+         a fresh (``<= max(3 * interval_s, 60 s)``) status file with ``health.live`` not False
+         while the corresponding native systemd unit is inactive causes refusal.
+      2. When transitioning from a non-Stage-2 station (existing Stage 1 ``current`` or
+         pre-existing ``silvasonic.db``), requires explicit ``--containers-stopped``.
     """
+    if containers_stopped:
+        return
+
     now = time.time()
     runtime_dirs = [
         under_root(root, env.runtime_path),
@@ -417,7 +472,7 @@ def _check_no_running_containers(
                     EXIT_PRECONDITION,
                     f"container {svc} appears to be running (fresh {status_path} while "
                     f"silvasonic-{svc}.service is inactive); stop the container stack "
-                    "before installing Stage 2",
+                    "and re-run with --containers-stopped",
                 )
 
     cur_is_stage2 = current_before is not None and is_stage2_release_dir(
@@ -425,7 +480,7 @@ def _check_no_running_containers(
     )
     existing_stage1 = current_before is not None and not cur_is_stage2
     existing_db = (under_root(root, env.data_root) / "database" / "silvasonic.db").is_file()
-    if not cur_is_stage2 and (existing_stage1 or existing_db) and not containers_stopped:
+    if not cur_is_stage2 and (existing_stage1 or existing_db):
         raise InstallerError(
             EXIT_PRECONDITION,
             "existing non-Stage-2 station detected; stop the container stack (api and "
@@ -4734,6 +4789,7 @@ def _cmd_install_unlocked(
                 "release_id": release_id,
                 "rolled_back": rolled_back,
                 **({"rollback_error": rollback_error} if rollback_error else {}),
+                **({"pruned_backups": pruned_backups} if is_stage2 else {}),
                 "actions": actions,
             },
         ) from exc
@@ -4774,6 +4830,7 @@ def _cmd_install_unlocked(
                 "failed_check": failed_check,
                 "rolled_back": rolled_back,
                 "rollback": rollback_info,
+                **({"pruned_backups": pruned_backups} if is_stage2 else {}),
                 "actions": actions,
             },
         )
