@@ -6,11 +6,14 @@ Builds a lockfile-pinned virtual environment at its exact final release path::
     /opt/silvasonic/releases/<version>+<sha>/python   # copied uv standalone CPython 3.14
     /opt/silvasonic/releases/<version>+<sha>/venv     # non-editable station packages
 
-Stations never run ``uv sync`` or ``pip`` (ADR-0042 §2.8, B-8).  After building,
-this script runs a self-containment check, console-script check, isolated import
-probe, and ``readelf`` ABI audit across every ELF shared library inside ``venv/``
-and ``python/`` (enforcing ``GLIBC <= 2.41`` and the Debian 13 ``DT_NEEDED``
-runtime allowlist).
+Stations never run ``uv sync`` or ``pip`` (ADR-0042 §2.8, B-8).  After syncing,
+this script pre-compiles both the bundled standard library (``python/lib``) and
+installed packages (``venv/lib``) into PEP 552 ``unchecked-hash`` ``.pyc``
+bytecode using the release's own interpreter, then runs a self-containment
+check, console-script check, isolated no-write import probe, behavioural
+bytecode verification, and ``readelf`` ABI audit across every ELF shared library
+inside ``venv/`` and ``python/`` (enforcing ``GLIBC <= 2.41`` and the Debian 13
+``DT_NEEDED`` runtime allowlist).
 
 Standard library only (runs under system Python 3.12+).
 """
@@ -18,6 +21,7 @@ Standard library only (runs under system Python 3.12+).
 from __future__ import annotations
 
 import argparse
+import ast
 import dataclasses
 import json
 import os
@@ -134,6 +138,30 @@ _COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
 _NEEDED_RE = re.compile(r"\(NEEDED\)\s+Shared library:\s+\[([^\]]+)\]")
 _SONAME_RE = re.compile(r"\(SONAME\)\s+Library soname:\s+\[([^\]]+)\]")
 _GLIBC_VER_RE = re.compile(r"\bName:\s+GLIBC_([0-9][0-9.]*|PRIVATE)\b")
+
+#: PEP 552 ``.pyc`` invalidation mode used when pre-compiling release bytecode.
+#:
+#: Hash-based unchecked bytecode ignores file modification times (surviving
+#: deterministic tarball packing and ``deploy/native/install.py`` unpacking
+#: without modifying the installer) and avoids opening and hashing every ``.py``
+#: source file on every service start from the read-only release tree.  Safe
+#: because nothing in the release pipeline edits any ``.py`` file after the
+#: compile step.
+BYTECODE_INVALIDATION_MODE: str = "unchecked-hash"
+
+#: PEP 552 ``.pyc`` header flag word (little-endian uint32 at bytes 4..8).
+_INVALIDATION_MODE_FLAGS: dict[str, int] = {
+    "timestamp": 0b00,
+    "unchecked-hash": 0b01,
+    "checked-hash": 0b11,
+}
+_FLAGS_TO_INVALIDATION_MODE: dict[int, str] = {
+    flags: mode for mode, flags in _INVALIDATION_MODE_FLAGS.items()
+}
+_CHECK_HASH_BASED_PYCS_MODES: frozenset[str] = frozenset({"default", "always", "never"})
+_BYTECODE_PROBE_MARKER = "__SILVASONIC_BYTECODE_PROBE__:"
+_TRACE_MATCHES_RE = re.compile(r"^# (.+\.pyc) matches (.+)$")
+_TRACE_CODE_OBJECT_RE = re.compile(r"^# code object from (.+)$")
 
 
 class VenvBuildError(RuntimeError):
@@ -363,6 +391,101 @@ def install_standalone_python(
     return target_python
 
 
+def _bytecode_target_dirs(release_dir: Path) -> list[Path]:
+    """Return distinct stdlib and venv library directories to compile inside ``release_dir``."""
+    required_libs = (release_dir / "python" / "lib", release_dir / "venv" / "lib")
+    missing = [str(path) for path in required_libs if not path.is_dir()]
+    if missing:
+        raise VenvBuildError(
+            f"cannot compile release bytecode; missing library directory: {', '.join(missing)}"
+        )
+    targets: list[Path] = []
+    seen: set[Path] = set()
+    for candidate in (
+        release_dir / "python" / "lib",
+        release_dir / "python" / "lib64",
+        release_dir / "venv" / "lib",
+        release_dir / "venv" / "lib64",
+    ):
+        if not candidate.is_dir():
+            continue
+        resolved = candidate.resolve()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        targets.append(candidate)
+    return targets
+
+
+def compile_release_bytecode(
+    release_dir: Path,
+    *,
+    invalidation_mode: str = BYTECODE_INVALIDATION_MODE,
+    workers: int = 0,
+    python_executable: Path | None = None,
+    target_dirs: Sequence[Path] | None = None,
+) -> dict[str, Any]:
+    """Pre-compile bundled stdlib and venv packages with the release interpreter.
+
+    Runs ``compileall`` under ``<release_dir>/venv/bin/python -I -B`` with
+    ``--invalidation-mode=<invalidation_mode>`` and ``-f`` so pre-existing
+    timestamp-based ``.pyc`` files copied from standalone Python are replaced.
+    """
+    if invalidation_mode not in _INVALIDATION_MODE_FLAGS:
+        allowed = ", ".join(sorted(_INVALIDATION_MODE_FLAGS))
+        raise VenvBuildError(
+            f"unsupported bytecode invalidation mode {invalidation_mode!r} (expected: {allowed})"
+        )
+    if workers < 0:
+        raise VenvBuildError(f"compileall workers must be >= 0, got {workers}")
+
+    exe = python_executable or (release_dir / "venv" / "bin" / "python")
+    if not exe.exists():
+        raise VenvBuildError(f"missing Python executable for bytecode compilation: {exe}")
+
+    dirs = list(target_dirs) if target_dirs is not None else _bytecode_target_dirs(release_dir)
+    if not dirs:
+        raise VenvBuildError(f"no target directories to compile under {release_dir}")
+
+    resolved_root = release_dir.resolve()
+    resolved_dirs = [d.resolve() for d in dirs]
+    cmd: list[str] = [
+        str(exe),
+        "-I",
+        "-B",
+        "-m",
+        "compileall",
+        "-q",
+        "-f",
+        "-j",
+        str(workers),
+        "-e",
+        str(resolved_root),
+        f"--invalidation-mode={invalidation_mode}",
+        *(str(d) for d in resolved_dirs),
+    ]
+    clean_env = {
+        "PATH": "/usr/bin:/bin",
+        "LC_ALL": "C.UTF-8",
+        "LANG": "C.UTF-8",
+    }
+    proc = subprocess.run(cmd, env=clean_env, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit code {proc.returncode}"
+        raise VenvBuildError(f"bytecode compilation failed: {detail}")
+
+    compiled_rel: list[str] = []
+    for resolved_target in resolved_dirs:
+        if _is_within(resolved_target, resolved_root):
+            compiled_rel.append(resolved_target.relative_to(resolved_root).as_posix())
+        else:
+            compiled_rel.append(str(resolved_target))
+    return {
+        "invalidation_mode": invalidation_mode,
+        "compiled_dirs": compiled_rel,
+    }
+
+
 def build_release_venv(
     *,
     repo_root: Path,
@@ -371,7 +494,7 @@ def build_release_venv(
     python_version: str,
     offline: bool = False,
 ) -> None:
-    """Build ``<release_dir>/python`` and ``<release_dir>/venv`` at their exact target path."""
+    """Build ``<release_dir>/python`` and ``<release_dir>/venv`` and compile bytecode."""
     resolved_uv = _resolve_uv(uv_bin)
     paths.release_dir.mkdir(parents=True, exist_ok=True)
     install_standalone_python(
@@ -387,6 +510,8 @@ def build_release_venv(
     proc = subprocess.run(cmd, cwd=repo_root, env=env, check=False)
     if proc.returncode != 0:
         raise VenvBuildError(f"uv sync failed with exit code {proc.returncode}")
+
+    compile_release_bytecode(paths.release_dir)
 
 
 def _is_within(child: Path, parent: Path) -> bool:
@@ -540,7 +665,7 @@ def run_import_probe(
     excluded_packages: Sequence[str] = EXCLUDED_PACKAGES,
     station_packages: Sequence[str] = STATION_PACKAGES,
 ) -> dict[str, Any]:
-    """Execute the isolated import probe using ``<release_dir>/venv/bin/python -I``."""
+    """Execute the isolated no-write import probe using ``<release_dir>/venv/bin/python -I -B``."""
     venv_python = release_dir / "venv" / "bin" / "python"
     if not venv_python.exists():
         raise VenvBuildError(f"missing venv Python executable: {venv_python}")
@@ -554,11 +679,12 @@ def run_import_probe(
         "PATH": "/usr/bin:/bin",
         "LC_ALL": "C.UTF-8",
         "LANG": "C.UTF-8",
+        "PYTHONDONTWRITEBYTECODE": "1",
         "OPENBLAS_NUM_THREADS": "1",
         "OMP_NUM_THREADS": "1",
     }
     proc = subprocess.run(
-        [str(venv_python), "-I", "-c", script],
+        [str(venv_python), "-I", "-B", "-c", script],
         env=clean_env,
         capture_output=True,
         text=True,
@@ -575,6 +701,293 @@ def run_import_probe(
         details = "; ".join(payload.get("errors", [])) or proc.stderr.strip()
         raise VenvBuildError(f"import probe failed: {details}")
     return payload
+
+
+def build_bytecode_probe_script(
+    *,
+    release_dir: Path,
+    required_modules: Sequence[str],
+    extra_sys_path: Sequence[Path] = (),
+) -> str:
+    """Render a Python probe that imports ``required_modules`` and inspects ``.pyc`` headers."""
+    cfg_json = json.dumps(
+        {
+            "release_dir": str(release_dir.resolve()),
+            "required_modules": list(required_modules),
+            "extra_sys_path": [str(p.resolve()) for p in extra_sys_path],
+            "marker": _BYTECODE_PROBE_MARKER,
+        }
+    )
+    return (
+        "import importlib, importlib.abc, importlib.util, json, struct, sys\n"
+        "from pathlib import Path\n"
+        f"cfg = json.loads({cfg_json!r})\n"
+        "for extra in reversed(cfg['extra_sys_path']):\n"
+        "    if extra not in sys.path:\n"
+        "        sys.path.insert(0, extra)\n"
+        "root = Path(cfg['release_dir']).resolve()\n"
+        "import_errors = []\n"
+        "for mod_name in cfg['required_modules']:\n"
+        "    try:\n"
+        "        importlib.import_module(mod_name)\n"
+        "    except Exception as exc:\n"
+        "        import_errors.append(f'{mod_name}: {type(exc).__name__}: {exc}')\n"
+        "source_modules = {}\n"
+        "for mod_name, mod in sorted(sys.modules.items()):\n"
+        "    spec = getattr(mod, '__spec__', None)\n"
+        "    loader = getattr(spec, 'loader', None)\n"
+        "    raw_file = getattr(mod, '__file__', None)\n"
+        "    if (\n"
+        "        not isinstance(loader, importlib.abc.SourceLoader)\n"
+        "        or not isinstance(raw_file, str)\n"
+        "    ):\n"
+        "        continue\n"
+        "    resolved_src = Path(raw_file).resolve()\n"
+        "    if resolved_src != root and root not in resolved_src.parents:\n"
+        "        continue\n"
+        "    pyc_path = Path(importlib.util.cache_from_source(raw_file)).resolve()\n"
+        "    header_info = {'exists': pyc_path.is_file(), 'magic_ok': False, 'flags': None}\n"
+        "    if header_info['exists']:\n"
+        "        try:\n"
+        "            hdr = pyc_path.read_bytes()[:16]\n"
+        "        except OSError:\n"
+        "            hdr = b''\n"
+        "        if len(hdr) == 16:\n"
+        "            header_info['magic_ok'] = hdr[:4] == importlib.util.MAGIC_NUMBER\n"
+        "            header_info['flags'] = struct.unpack('<I', hdr[4:8])[0]\n"
+        "    source_modules[mod_name] = {\n"
+        "        'source': str(resolved_src),\n"
+        "        'pyc': str(pyc_path),\n"
+        "        'header': header_info,\n"
+        "    }\n"
+        "payload = {\n"
+        "    'dont_write_bytecode': sys.dont_write_bytecode,\n"
+        "    'import_errors': import_errors,\n"
+        "    'source_modules': source_modules,\n"
+        "}\n"
+        "sys.stdout.write('\\n' + cfg['marker'] + json.dumps(payload) + '\\n')\n"
+        "sys.exit(0 if not import_errors else 1)\n"
+    )
+
+
+def _parse_verbose_import_trace(
+    stderr: str,
+    release_dir: Path,
+) -> tuple[dict[Path, Path], set[Path]]:
+    """Parse CPython ``-v`` stderr into ``(matched_pyc_by_source, compiled_sources)``."""
+    resolved_root = release_dir.resolve()
+    matched_by_source: dict[Path, Path] = {}
+    compiled_from_source: set[Path] = set()
+
+    for line in stderr.splitlines():
+        match = _TRACE_MATCHES_RE.match(line)
+        if match is not None:
+            pyc_path = Path(match.group(1)).resolve()
+            src_path = Path(match.group(2)).resolve()
+            if _is_within(src_path, resolved_root):
+                matched_by_source[src_path] = pyc_path
+            continue
+
+        code_match = _TRACE_CODE_OBJECT_RE.match(line)
+        if code_match is None:
+            continue
+        raw_target = code_match.group(1)
+        if raw_target.startswith("<") and raw_target.endswith(">"):
+            continue
+        if len(raw_target) >= 2 and raw_target[0] == raw_target[-1] and raw_target[0] in ("'", '"'):
+            try:
+                unquoted = ast.literal_eval(raw_target)
+            except (SyntaxError, ValueError):
+                unquoted = None
+            if isinstance(unquoted, str) and unquoted.endswith(".pyc"):
+                continue
+        compiled_path = Path(raw_target).resolve()
+        if _is_within(compiled_path, resolved_root):
+            compiled_from_source.add(compiled_path)
+
+    return matched_by_source, compiled_from_source
+
+
+def verify_release_bytecode(
+    *,
+    release_dir: Path,
+    required_modules: Sequence[str],
+    expected_invalidation_mode: str = BYTECODE_INVALIDATION_MODE,
+    python_executable: Path | None = None,
+    extra_sys_path: Sequence[Path] = (),
+    check_hash_based_pycs: str = "always",
+    dont_write_bytecode: bool = True,
+) -> dict[str, Any]:
+    """Prove by behaviour that importing ``required_modules`` loads only ``.pyc`` bytecode.
+
+    Starts the release interpreter with ``-I -v`` (plus ``-B`` when
+    ``dont_write_bytecode=True`` and ``--check-hash-based-pycs``), imports
+    ``required_modules``, and verifies both the CPython ``-v`` loader trace and
+    every imported in-release ``.pyc`` header.  Raises ``VenvBuildError`` on
+    any module compiled from source, any unexpected invalidation mode, or any
+    failure to prove the result.
+    """
+    if expected_invalidation_mode not in _INVALIDATION_MODE_FLAGS:
+        allowed = ", ".join(sorted(_INVALIDATION_MODE_FLAGS))
+        raise VenvBuildError(
+            f"unsupported bytecode invalidation mode {expected_invalidation_mode!r} "
+            f"(expected: {allowed})"
+        )
+    if check_hash_based_pycs not in _CHECK_HASH_BASED_PYCS_MODES:
+        allowed = ", ".join(sorted(_CHECK_HASH_BASED_PYCS_MODES))
+        raise VenvBuildError(
+            f"unsupported --check-hash-based-pycs mode {check_hash_based_pycs!r} "
+            f"(expected: {allowed})"
+        )
+
+    exe = python_executable or (release_dir / "venv" / "bin" / "python")
+    if not exe.exists():
+        raise VenvBuildError(f"missing Python executable for bytecode check: {exe}")
+
+    resolved_root = release_dir.resolve()
+    script = build_bytecode_probe_script(
+        release_dir=resolved_root,
+        required_modules=required_modules,
+        extra_sys_path=extra_sys_path,
+    )
+    cmd: list[str] = [str(exe), "-I"]
+    if dont_write_bytecode:
+        cmd.append("-B")
+    cmd.extend(["-v", "--check-hash-based-pycs", check_hash_based_pycs, "-c", script])
+
+    clean_env: dict[str, str] = {
+        "PATH": "/usr/bin:/bin",
+        "LC_ALL": "C.UTF-8",
+        "LANG": "C.UTF-8",
+        "OPENBLAS_NUM_THREADS": "1",
+        "OMP_NUM_THREADS": "1",
+    }
+    if dont_write_bytecode:
+        clean_env["PYTHONDONTWRITEBYTECODE"] = "1"
+
+    proc = subprocess.run(cmd, env=clean_env, capture_output=True, text=True, check=False)
+
+    payload: dict[str, Any] | None = None
+    for line in reversed(proc.stdout.splitlines()):
+        if line.startswith(_BYTECODE_PROBE_MARKER):
+            raw_json = line[len(_BYTECODE_PROBE_MARKER) :]
+            try:
+                parsed = json.loads(raw_json)
+            except json.JSONDecodeError as exc:
+                raise VenvBuildError(
+                    f"bytecode probe emitted invalid JSON (exit {proc.returncode}): {exc}"
+                ) from exc
+            if isinstance(parsed, dict):
+                payload = parsed
+            break
+
+    if payload is None:
+        raise VenvBuildError(
+            f"bytecode probe produced no structured result (exit {proc.returncode}): "
+            f"stdout={proc.stdout.strip()!r}"
+        )
+
+    import_errors = payload.get("import_errors", [])
+    if proc.returncode != 0 or import_errors:
+        detail = "; ".join(str(err) for err in import_errors) or f"exit code {proc.returncode}"
+        raise VenvBuildError(f"bytecode probe import failed: {detail}")
+
+    actual_dont_write = payload.get("dont_write_bytecode")
+    if actual_dont_write is not dont_write_bytecode:
+        raise VenvBuildError(
+            f"bytecode probe sys.dont_write_bytecode={actual_dont_write!r}, "
+            f"expected {dont_write_bytecode!r}"
+        )
+
+    source_modules = payload.get("source_modules")
+    if not isinstance(source_modules, dict) or not source_modules:
+        raise VenvBuildError("bytecode verification checked zero in-release Python source modules")
+
+    matched_by_source, compiled_from_source = _parse_verbose_import_trace(
+        proc.stderr, resolved_root
+    )
+
+    modules_by_source: dict[Path, list[str]] = {}
+    for mod_name, info in source_modules.items():
+        src_path = Path(info["source"]).resolve()
+        modules_by_source.setdefault(src_path, []).append(mod_name)
+
+    expected_flags = _INVALIDATION_MODE_FLAGS[expected_invalidation_mode]
+    errors: list[str] = []
+
+    for compiled_path in sorted(compiled_from_source):
+        names = modules_by_source.get(compiled_path)
+        rel = compiled_path.relative_to(resolved_root).as_posix()
+        if names:
+            label = ", ".join(sorted(names))
+            errors.append(f"{label} ({rel}): compiled from source at import time")
+        else:
+            errors.append(f"{rel}: compiled from source at import time")
+
+    stdlib_root = (resolved_root / "python").resolve()
+    venv_root = (resolved_root / "venv").resolve()
+    stdlib_checked = 0
+    venv_checked = 0
+
+    for mod_name in sorted(source_modules):
+        info = source_modules[mod_name]
+        src_path = Path(info["source"]).resolve()
+        expected_pyc = Path(info["pyc"]).resolve()
+        rel_src = src_path.relative_to(resolved_root).as_posix()
+
+        if _is_within(src_path, stdlib_root):
+            stdlib_checked += 1
+        elif _is_within(src_path, venv_root):
+            venv_checked += 1
+
+        if src_path in compiled_from_source:
+            continue
+
+        matched_pyc = matched_by_source.get(src_path)
+        if matched_pyc is None:
+            errors.append(f"{mod_name} ({rel_src}): import trace did not witness a .pyc load")
+            continue
+        if matched_pyc != expected_pyc:
+            errors.append(
+                f"{mod_name} ({rel_src}): loaded bytecode from unexpected path {matched_pyc} "
+                f"(expected {expected_pyc})"
+            )
+
+        header = info.get("header", {})
+        if not header.get("exists"):
+            errors.append(f"{mod_name} ({rel_src}): missing .pyc at {expected_pyc}")
+        elif not header.get("magic_ok"):
+            errors.append(f"{mod_name} ({rel_src}): .pyc magic does not match interpreter")
+        else:
+            actual_flags = header.get("flags")
+            if actual_flags != expected_flags:
+                actual_label = (
+                    _FLAGS_TO_INVALIDATION_MODE.get(actual_flags, f"flags={actual_flags!r}")
+                    if isinstance(actual_flags, int)
+                    else f"flags={actual_flags!r}"
+                )
+                errors.append(
+                    f"{mod_name} ({rel_src}): unexpected .pyc invalidation mode "
+                    f"{actual_label!r} (expected {expected_invalidation_mode!r})"
+                )
+
+    if errors:
+        preview = "; ".join(errors[:10])
+        suffix = f" (+{len(errors) - 10} more)" if len(errors) > 10 else ""
+        raise VenvBuildError(
+            f"bytecode verification failed ({len(errors)} errors): {preview}{suffix}"
+        )
+
+    return {
+        "ok": True,
+        "invalidation_mode": expected_invalidation_mode,
+        "check_hash_based_pycs": check_hash_based_pycs,
+        "dont_write_bytecode": dont_write_bytecode,
+        "modules_checked": len(source_modules),
+        "stdlib_modules_checked": stdlib_checked,
+        "venv_modules_checked": venv_checked,
+        "compiled_from_source": 0,
+    }
 
 
 def parse_glibc_version(raw: str) -> tuple[int, ...]:
@@ -772,7 +1185,7 @@ def verify_release_venv(
     paths: ReleasePaths,
     expected_arch: str | None = None,
 ) -> dict[str, Any]:
-    """Run all four verification gates on a built release Python tree."""
+    """Run all five verification gates on a built release Python tree."""
     self_errors = verify_self_contained(paths.release_dir)
     if self_errors:
         raise VenvBuildError("self-containment check failed: " + "; ".join(self_errors))
@@ -788,6 +1201,12 @@ def verify_release_venv(
         required_modules=imports,
         excluded_packages=EXCLUDED_PACKAGES,
         station_packages=STATION_PACKAGES,
+    )
+
+    bytecode_result = verify_release_bytecode(
+        release_dir=paths.release_dir,
+        required_modules=imports,
+        expected_invalidation_mode=BYTECODE_INVALIDATION_MODE,
     )
 
     elf_count, abi_errors = verify_tree_abi(paths.release_dir, expected_arch=expected_arch)
@@ -811,6 +1230,7 @@ def verify_release_venv(
         "console_scripts_checked": list(scripts),
         "imports_checked": len(imports),
         "dbus_fast_checked": is_dbus_fast_declared(repo_root),
+        "bytecode_verification": bytecode_result,
         "elf_files_checked": elf_count,
     }
 
