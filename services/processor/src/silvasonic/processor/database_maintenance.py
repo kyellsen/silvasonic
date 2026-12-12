@@ -399,6 +399,7 @@ async def delete_expired_detections(
     batch_rows: int,
     max_batches: int = MAX_BATCHES_PER_CYCLE,
     pause_s: float = BATCH_PAUSE_S,
+    on_progress: Callable[[], None] | None = None,
 ) -> DetectionRetentionResult:
     """Delete detections that started before ``cutoff``, in short batches.
 
@@ -423,6 +424,7 @@ async def delete_expired_detections(
             ``detection_cleanup_batch_rows`` to 1..1000.
         max_batches: Batches after which the cycle stops.
         pause_s: Pause between two batches.
+        on_progress: Optional callback invoked on each batch (e.g. ``health.touch``).
 
     Returns:
         The counts of this cycle; ``complete`` tells whether it reached the
@@ -432,6 +434,8 @@ async def delete_expired_detections(
     after: tuple[int, str] | None = None
 
     for batch_number in range(max_batches):
+        if on_progress is not None:
+            on_progress()
         if batch_number:
             await asyncio.sleep(pause_s)
 
