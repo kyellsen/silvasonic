@@ -1,15 +1,26 @@
 """Live log streaming backed by ``systemd-journald`` (ADR-0042 §2.5, §2.10, S7-1).
 
-Spawns ``journalctl --output=json --follow -n <capacity> --no-pager`` restricted
-strictly to the 9 allowlisted Silvasonic systemd units, using stdlib
+Spawns ``journalctl --output=json --follow`` restricted strictly to the 9
+allowlisted Silvasonic systemd units, using stdlib
 :func:`asyncio.create_subprocess_exec` with a fixed argument vector and a minimal
 environment (never a shell).
 
 Every parsed entry is attributed strictly by journald's own ``_SYSTEMD_UNIT``
-field (never by untrusted fields or JSON keys inside ``MESSAGE``), normalised to
-the existing OpenAPI ``LogLine`` shape, and sanitised through the shared
-``clean_text()``, ``logged_fields()`` / ``clean_value()``, ``_SECRETS``, and
-``MAX_PAYLOAD_BYTES`` guards in :mod:`silvasonic.api.logs`.
+field (or, for PID 1 systemd manager messages where journald sets both
+``_SYSTEMD_UNIT=init.scope`` and ``_PID=1``, by the allowlisted ``UNIT``
+named in the manager entry) — never by untrusted fields or JSON keys inside
+``MESSAGE``.  Entries are normalised to the existing OpenAPI ``LogLine`` shape
+and sanitised through the shared ``clean_text()``, ``logged_fields()`` /
+``clean_value()``, ``_SECRETS``, and ``MAX_PAYLOAD_BYTES`` guards in
+:mod:`silvasonic.api.logs`.
+
+Reconnects resume from the last recorded journal ``__CURSOR`` via
+``--after-cursor=<cursor>`` (falling back to ``-n 0`` only when the buffer is
+non-empty and no cursor is known yet) and deduplicate replayed cursors so
+neither the ring buffer nor live SSE streams emit an entry twice.  Availability
+is advertised only once either a trusted journal entry arrives or a
+non-following history probe exits cleanly without a journal-permission hint on
+stderr.
 """
 
 from __future__ import annotations
@@ -21,9 +32,11 @@ import os
 import re
 import shutil
 import time
+from collections import OrderedDict
 from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any, TypeGuard
+from typing import Any, NoReturn, TypeGuard
 
 import structlog
 from silvasonic.api.logs import (
@@ -54,8 +67,11 @@ logger = structlog.get_logger()
 #: Default ``journalctl`` executable name when ``SILVASONIC_JOURNALCTL_BIN`` is unset.
 DEFAULT_JOURNALCTL_BIN = "journalctl"
 
-#: Seconds to wait for the first line or an immediate exit before marking available.
-DEFAULT_STARTUP_GRACE_S = 0.05
+#: Seconds to wait for the first entry or an immediate exit before probing history access.
+DEFAULT_STARTUP_GRACE_S = 0.2
+
+#: Seconds to wait for the non-following journal access probe before treating it as failed.
+DEFAULT_PROBE_TIMEOUT_S = 2.0
 
 #: Minimum subprocess lifetime (seconds) before reconnect backoff resets to attempt 0.
 DEFAULT_STABLE_UPTIME_S = 5.0
@@ -66,8 +82,26 @@ DEFAULT_STOP_TIMEOUT_S = 2.0
 #: Maximum bytes kept from ``journalctl`` stderr for unavailability diagnostics.
 _STDERR_TAIL_BYTES = 512
 
+#: Maximum bytes buffered for one incomplete stderr line while scanning for hints.
+_STDERR_LINE_LIMIT_BYTES = 4096
+
+#: Maximum accepted length of a journald ``__CURSOR`` token.
+_MAX_CURSOR_CHARS = 1024
+
+#: Minimum deduplication window of seen journal cursors.
+_MIN_SEEN_CURSORS = 4096
+
 #: Chunk size (bytes) for bounded reads from ``journalctl`` stdout.
 _READ_CHUNK_BYTES = 16 * 1024
+
+#: Substrings (case-insensitive) in ``journalctl`` stderr indicating missing journal access.
+_PERMISSION_HINT_MARKERS: tuple[str, ...] = (
+    "not seeing messages from other users",
+    "insufficient permissions",
+    "permission denied",
+    "access denied",
+    "systemd-journal",
+)
 
 #: Minimal fixed environment passed to ``journalctl`` — never inherits host secrets.
 CHILD_ENV: Mapping[str, str] = {
@@ -130,12 +164,21 @@ _JSON_HEADER_KEYS = frozenset(
 )
 
 
+@dataclass(frozen=True, slots=True)
+class _ParsedJournalRecord:
+    """Result of parsing one raw ``journalctl --output=json`` line."""
+
+    line: v1.LogLine | None
+    cursor: str | None
+    trusted_origin: bool
+
+
 def validate_journalctl_bin(value: str) -> str:
     """Validate ``SILVASONIC_JOURNALCTL_BIN`` as an absolute path or bare executable name.
 
     Rejects relative paths (``./journalctl``, ``../...``, ``dir/bin``), whitespace,
     and NUL characters so executable resolution never depends on the working
-    directory or shell splitting.
+    directory or shell splitting.  Error messages never echo *value*.
 
     Raises:
         ValueError: If *value* is not a valid absolute path or bare name.
@@ -155,29 +198,40 @@ def validate_journalctl_bin(value: str) -> str:
         raise ValueError(msg)
     if not os.path.isabs(cleaned) and "/" in cleaned:
         msg = (
-            f"SILVASONIC_JOURNALCTL_BIN={cleaned!r} must be an absolute path or a bare "
-            "executable name, not a relative path."
+            "SILVASONIC_JOURNALCTL_BIN must be an absolute path or a bare executable name, "
+            "not a relative path."
         )
         raise ValueError(msg)
     return cleaned
 
 
-def journalctl_args(lines: int) -> tuple[str, ...]:
-    """Build the fixed ``journalctl`` argument vector restricted to Silvasonic units."""
-    args: list[str] = [
-        "--output=json",
-        "--follow",
-        "-n",
-        str(lines),
-        "--no-pager",
-    ]
+def journalctl_args(lines: int, *, after_cursor: str | None = None) -> tuple[str, ...]:
+    """Build the fixed ``journalctl`` argument vector restricted to Silvasonic units.
+
+    When *after_cursor* is given, passes ``--after-cursor=<cursor>`` without
+    ``-n`` so ``journalctl`` resumes strictly after the last processed entry.
+    """
+    args: list[str] = ["--output=json", "--follow"]
+    if after_cursor is not None:
+        args.append(f"--after-cursor={after_cursor}")
+    else:
+        args.extend(("-n", str(lines)))
+    args.append("--no-pager")
+    for unit in ALLOWED_UNIT_ARGS:
+        args.extend(("-u", unit))
+    return tuple(args)
+
+
+def journalctl_probe_args() -> tuple[str, ...]:
+    """Build a non-following ``journalctl`` argument vector to probe journal read access."""
+    args: list[str] = ["--output=json", "-n", "1", "--no-pager"]
     for unit in ALLOWED_UNIT_ARGS:
         args.extend(("-u", unit))
     return tuple(args)
 
 
 def map_unit(unit: str) -> tuple[str, str] | None:
-    """Map an allowlisted ``_SYSTEMD_UNIT`` value to ``(service, instance_id)``.
+    """Map an allowlisted systemd unit name to ``(service, instance_id)``.
 
     Returns ``None`` for any non-Silvasonic or malformed unit name.
     """
@@ -188,6 +242,54 @@ def map_unit(unit: str) -> tuple[str, str] | None:
         instance_id = unit[len(_RECORDER_UNIT_PREFIX) : -len(_UNIT_SUFFIX)]
         if _INSTANCE_ID_RE.fullmatch(instance_id):
             return "recorder", instance_id
+    return None
+
+
+def _resolve_origin(entry: Mapping[str, Any]) -> tuple[str, str] | None:
+    """Resolve ``(service, instance_id)`` strictly from journald-trusted origin fields.
+
+    1. If journald's ``_SYSTEMD_UNIT`` is itself an allowlisted Silvasonic unit,
+       that unit always wins (ignoring any ``UNIT`` or ``USER_UNIT`` field a
+       process may have attached).
+    2. Otherwise, if journald set both ``_SYSTEMD_UNIT="init.scope"`` and
+       ``_PID="1"`` (the system systemd manager, unforgeable by unprivileged
+       services) and ``UNIT`` names an allowlisted Silvasonic unit, attribute
+       the manager lifecycle message ("Started ...", "Main process exited") to
+       that unit.
+    3. Everything else is rejected.
+    """
+    raw_unit = entry.get("_SYSTEMD_UNIT")
+    if not isinstance(raw_unit, str):
+        return None
+    mapped = map_unit(raw_unit)
+    if mapped is not None:
+        return mapped
+    if raw_unit == "init.scope" and entry.get("_PID") == "1":
+        target_unit = entry.get("UNIT")
+        if isinstance(target_unit, str):
+            return map_unit(target_unit)
+    return None
+
+
+def _extract_cursor(entry: Mapping[str, Any]) -> str | None:
+    """Extract a safe printable-ASCII journald ``__CURSOR`` string, or ``None``."""
+    raw = entry.get("__CURSOR")
+    if not isinstance(raw, str) or not raw or len(raw) > _MAX_CURSOR_CHARS:
+        return None
+    if not all(0x21 <= ord(ch) <= 0x7E for ch in raw):
+        return None
+    return raw
+
+
+def _extract_permission_hint(text: str) -> str | None:
+    """Return the first bounded stderr line indicating missing journal access, if any."""
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        lowered = stripped.lower()
+        if any(marker in lowered for marker in _PERMISSION_HINT_MARKERS):
+            return clean_text(stripped, 200)[0]
     return None
 
 
@@ -279,36 +381,28 @@ def _realtime_timestamp(entry: Mapping[str, Any], received: datetime) -> datetim
         return received
 
 
-def parse_journal_entry(data: str | bytes, received: datetime) -> v1.LogLine | None:
-    """Parse one ``journalctl --output=json`` line into a sanitised ``LogLine``.
-
-    Returns ``None`` if the line exceeds :data:`MAX_PAYLOAD_BYTES`, is malformed
-    JSON, lacks a trusted allowlisted ``_SYSTEMD_UNIT``, or carries a ``null`` /
-    unusable ``MESSAGE``.
-    """
+def _parse_journal_record(data: str | bytes, received: datetime) -> _ParsedJournalRecord:
+    """Parse one ``journalctl --output=json`` line along with its ``__CURSOR``."""
     if len(data) > MAX_PAYLOAD_BYTES:
-        return None
+        return _ParsedJournalRecord(None, None, False)
     text = data.decode("utf-8", errors="replace") if isinstance(data, bytes) else data
     try:
         entry = json.loads(text)
     except ValueError, TypeError, RecursionError:
-        return None
+        return _ParsedJournalRecord(None, None, False)
     if not isinstance(entry, dict):
-        return None
+        return _ParsedJournalRecord(None, None, False)
 
-    # Trust ONLY journald's leading-underscore _SYSTEMD_UNIT for origin.
-    raw_unit = entry.get("_SYSTEMD_UNIT")
-    if not isinstance(raw_unit, str):
-        return None
-    mapped = map_unit(raw_unit)
+    cursor = _extract_cursor(entry)
+    mapped = _resolve_origin(entry)
     if mapped is None:
-        return None
+        return _ParsedJournalRecord(None, cursor, False)
 
     if "MESSAGE" not in entry:
-        return None
+        return _ParsedJournalRecord(None, cursor, True)
     raw_message = _decode_journal_message(entry["MESSAGE"])
     if raw_message is None:
-        return None
+        return _ParsedJournalRecord(None, cursor, True)
 
     service, _ = clean_text(mapped[0], MAX_NAME_CHARS)
     instance_id, _ = clean_text(mapped[1], MAX_NAME_CHARS)
@@ -323,7 +417,7 @@ def parse_journal_entry(data: str | bytes, received: datetime) -> v1.LogLine | N
         parsed = None
 
     if isinstance(parsed, dict):
-        return _from_structured_json(
+        line = _from_structured_json(
             parsed,
             raw_message=raw_message,
             service=service,
@@ -332,15 +426,26 @@ def parse_journal_entry(data: str | bytes, received: datetime) -> v1.LogLine | N
             priority_level=priority_level,
             journal_time=journal_time,
         )
+    else:
+        line = _from_raw_message(
+            raw_message,
+            service=service,
+            instance_id=instance_id,
+            component_id=component_id,
+            priority_level=priority_level,
+            journal_time=journal_time,
+        )
+    return _ParsedJournalRecord(line, cursor, True)
 
-    return _from_raw_message(
-        raw_message,
-        service=service,
-        instance_id=instance_id,
-        component_id=component_id,
-        priority_level=priority_level,
-        journal_time=journal_time,
-    )
+
+def parse_journal_entry(data: str | bytes, received: datetime) -> v1.LogLine | None:
+    """Parse one ``journalctl --output=json`` line into a sanitised ``LogLine``.
+
+    Returns ``None`` if the line exceeds :data:`MAX_PAYLOAD_BYTES`, is malformed
+    JSON, lacks a trusted allowlisted origin, or carries a ``null`` / unusable
+    ``MESSAGE``.
+    """
+    return _parse_journal_record(data, received).line
 
 
 def _from_structured_json(
@@ -482,16 +587,55 @@ class _BoundedLineReader:
             self._buf.extend(chunk)
 
 
-async def _drain_stderr(stream: asyncio.StreamReader) -> bytes:
-    """Drain child stderr continuously so its pipe never blocks; keep a bounded tail."""
-    tail = bytearray()
-    while True:
-        chunk = await stream.read(4096)
-        if not chunk:
-            return bytes(tail)
-        tail.extend(chunk)
-        if len(tail) > _STDERR_TAIL_BYTES:
-            del tail[: len(tail) - _STDERR_TAIL_BYTES]
+class _StderrWatcher:
+    """Drain ``journalctl`` stderr continuously, keeping a bounded tail and detecting hints."""
+
+    def __init__(self, stream: asyncio.StreamReader) -> None:
+        """Watch *stream* for permission notices while keeping at most ``_STDERR_TAIL_BYTES``."""
+        self._stream = stream
+        self._tail = bytearray()
+        self._line_buf = bytearray()
+        self.permission_hint: str | None = None
+        self.hint_event = asyncio.Event()
+
+    @property
+    def tail(self) -> bytes:
+        """Bounded tail of stderr bytes observed so far."""
+        return bytes(self._tail)
+
+    def _inspect_line(self, raw_line: bytes) -> None:
+        if self.permission_hint is not None or not raw_line:
+            return
+        hint = _extract_permission_hint(raw_line.decode("utf-8", errors="replace"))
+        if hint is not None:
+            self.permission_hint = hint
+            self.hint_event.set()
+
+    async def drain(self) -> bytes:
+        """Drain child stderr until EOF so its pipe never blocks."""
+        while True:
+            chunk = await self._stream.read(4096)
+            if not chunk:
+                if self._line_buf:
+                    self._inspect_line(bytes(self._line_buf))
+                    self._line_buf.clear()
+                return bytes(self._tail)
+
+            self._tail.extend(chunk)
+            if len(self._tail) > _STDERR_TAIL_BYTES:
+                del self._tail[: len(self._tail) - _STDERR_TAIL_BYTES]
+
+            self._line_buf.extend(chunk)
+            while True:
+                newline = self._line_buf.find(b"\n")
+                if newline == -1:
+                    break
+                line = bytes(self._line_buf[:newline])
+                del self._line_buf[: newline + 1]
+                self._inspect_line(line)
+            if len(self._line_buf) > _STDERR_LINE_LIMIT_BYTES:
+                self._inspect_line(bytes(self._line_buf))
+                self._line_buf.clear()
 
 
 async def _collect_stderr(task: asyncio.Task[bytes]) -> bytes:
@@ -507,18 +651,42 @@ async def _collect_stderr(task: asyncio.Task[bytes]) -> bytes:
         return b""
 
 
+async def _cancel_task(task: asyncio.Task[Any] | None) -> None:
+    """Cancel and await *task* if still pending, suppressing cancellation/errors."""
+    if task is None:
+        return
+    if not task.done():
+        task.cancel()
+    with contextlib.suppress(asyncio.CancelledError, Exception):
+        await task
+
+
 async def _terminate_process(proc: asyncio.subprocess.Process, *, timeout_s: float) -> None:
-    """Terminate and always reap *proc* so no zombie child remains."""
+    """Terminate and always reap *proc* so no zombie child remains, even on cancellation."""
     if proc.returncode is not None:
         return
     with contextlib.suppress(ProcessLookupError):
         proc.terminate()
+    cancelled = False
     try:
         await asyncio.wait_for(proc.wait(), timeout=timeout_s)
     except TimeoutError:
         with contextlib.suppress(ProcessLookupError):
             proc.kill()
-        await proc.wait()
+        while proc.returncode is None:
+            try:
+                await proc.wait()
+            except asyncio.CancelledError:
+                cancelled = True
+    except asyncio.CancelledError:
+        cancelled = True
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+        while proc.returncode is None:
+            with contextlib.suppress(asyncio.CancelledError):
+                await proc.wait()
+    if cancelled:
+        raise asyncio.CancelledError
 
 
 def _exit_message(returncode: int, stderr_tail: bytes) -> str:
@@ -527,6 +695,11 @@ def _exit_message(returncode: int, stderr_tail: bytes) -> str:
     if detail:
         return f"journalctl exited with status {returncode}: {detail}"
     return f"journalctl exited with status {returncode}"
+
+
+def _permission_error(hint: str) -> PermissionError:
+    """Build a :class:`PermissionError` carrying the bounded journalctl permission hint."""
+    return PermissionError(f"journalctl cannot read system journal: {hint}")
 
 
 class JournaldLogHub(LogHub):
@@ -549,6 +722,7 @@ class JournaldLogHub(LogHub):
         queue_lines: int = STREAM_QUEUE_LINES,
         retry_delays_s: Iterable[float] = RETRY_DELAYS_S,
         startup_grace_s: float = DEFAULT_STARTUP_GRACE_S,
+        probe_timeout_s: float = DEFAULT_PROBE_TIMEOUT_S,
         stable_uptime_s: float = DEFAULT_STABLE_UPTIME_S,
         stop_timeout_s: float = DEFAULT_STOP_TIMEOUT_S,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
@@ -556,11 +730,15 @@ class JournaldLogHub(LogHub):
     ) -> None:
         """Prepare the journald hub; nothing spawns before :meth:`start`."""
         self._journalctl_bin = validate_journalctl_bin(journalctl_bin)
-        self._args = journalctl_args(capacity)
+        self._capacity = capacity
         self._startup_grace_s = startup_grace_s
+        self._probe_timeout_s = probe_timeout_s
         self._stable_uptime_s = stable_uptime_s
         self._stop_timeout_s = stop_timeout_s
         self._resolved_bin: str | None = None
+        self._last_cursor: str | None = None
+        self._seen_cursors: OrderedDict[str, None] = OrderedDict()
+        self._max_seen_cursors = max(capacity * 4, _MIN_SEEN_CURSORS)
         super().__init__(
             "",
             capacity=capacity,
@@ -575,8 +753,23 @@ class JournaldLogHub(LogHub):
 
     @property
     def available(self) -> bool:
-        """Whether the ``journalctl`` follower process is running and not closing."""
+        """Whether ``journalctl`` has proven journal access and is not closing."""
         return self._available is True and not self._closing
+
+    def _spawn_args(self) -> tuple[str, ...]:
+        """Choose startup or resume flags without replaying buffered history."""
+        if self._last_cursor is not None:
+            return journalctl_args(self._capacity, after_cursor=self._last_cursor)
+        if self._lines:
+            return journalctl_args(0)
+        return journalctl_args(self._capacity)
+
+    def _remember_cursor(self, cursor: str) -> None:
+        """Record an unseen journal cursor and advance the resume watermark."""
+        self._seen_cursors[cursor] = None
+        while len(self._seen_cursors) > self._max_seen_cursors:
+            self._seen_cursors.popitem(last=False)
+        self._last_cursor = cursor
 
     def _resolve_once(self) -> str | None:
         """Resolve an absolute path as-is, or a bare executable name once via ``PATH``."""
@@ -604,23 +797,45 @@ class JournaldLogHub(LogHub):
         await super().stop()
         self._resolved_bin = None
 
+    def _ingest(self, data: str | bytes) -> tuple[LogEntry | None, bool]:
+        """Parse and deduplicate one journald line.
+
+        Returns ``(entry, proved_access)`` where *proved_access* is ``True``
+        when the entry came from a trusted allowlisted origin (either newly
+        accepted or skipped as a previously seen cursor replay).
+        """
+        record = _parse_journal_record(data, self._clock())
+        if record.cursor is not None and record.cursor in self._seen_cursors:
+            # Duplicate replay (e.g. an older journalctl ignoring --after-cursor):
+            # skip silently without buffering, emitting, rejecting, or rolling back.
+            self._seen_cursors.move_to_end(record.cursor)
+            return None, record.trusted_origin and record.line is not None
+
+        if record.cursor is not None:
+            self._remember_cursor(record.cursor)
+
+        if record.line is None:
+            self._reject(len(data))
+            return None, False
+
+        return self._record_line(record.line, len(data)), True
+
     def accept(self, data: str | bytes) -> LogEntry | None:
         """Parse one journald JSON line, keep it in the ring buffer, and fan out."""
-        line = parse_journal_entry(data, self._clock())
-        if line is None:
-            self._reject(len(data))
-            return None
-        return self._record_line(line, len(data))
+        entry, _ = self._ingest(data)
+        return entry
 
-    def _handle_read_item(self, line_bytes: bytes, raw_size: int, oversized: bool) -> None:
+    def _handle_read_item(self, line_bytes: bytes, raw_size: int, oversized: bool) -> bool:
         """Ingest one line returned by :class:`_BoundedLineReader`; never raise."""
         if oversized:
             self._reject(raw_size)
-            return
+            return False
         try:
-            self.accept(line_bytes)
+            _, proved_access = self._ingest(line_bytes)
+            return proved_access
         except Exception as exc:
             self._reject(raw_size, exc)
+            return False
 
     def _set_available(self, available: bool, error: Exception | None = None) -> None:
         """Transition availability once per state change and end streams on outage."""
@@ -638,19 +853,69 @@ class JournaldLogHub(LogHub):
         (self._up if available else self._down).set()
         (self._down if available else self._up).clear()
 
+    async def _probe_history_access(self, executable: str) -> None:
+        """Run a short non-following ``journalctl`` probe to prove journal readability."""
+        probe: asyncio.subprocess.Process | None = None
+        probe_stderr_task: asyncio.Task[bytes] | None = None
+        try:
+            probe = await asyncio.create_subprocess_exec(
+                executable,
+                *journalctl_probe_args(),
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+                env=dict(CHILD_ENV),
+            )
+            assert probe.stderr is not None
+            watcher = _StderrWatcher(probe.stderr)
+            probe_stderr_task = asyncio.create_task(
+                watcher.drain(), name="log-hub-journald-probe-stderr"
+            )
+            try:
+                code = await asyncio.wait_for(probe.wait(), timeout=self._probe_timeout_s)
+            except TimeoutError as exc:
+                msg = "journalctl history probe timed out"
+                raise RuntimeError(msg) from exc
+            err_tail = await _collect_stderr(probe_stderr_task)
+            probe_stderr_task = None
+            if watcher.permission_hint is not None:
+                raise _permission_error(watcher.permission_hint)
+            if code != 0:
+                raise RuntimeError(_exit_message(code, err_tail))
+        finally:
+            if probe is not None:
+                await _terminate_process(probe, timeout_s=self._stop_timeout_s)
+            await _cancel_task(probe_stderr_task)
+
+    async def _raise_child_exit(
+        self,
+        proc: asyncio.subprocess.Process,
+        stderr_watcher: _StderrWatcher,
+        stderr_task: asyncio.Task[bytes],
+    ) -> NoReturn:
+        """Collect exit status and stderr after EOF and raise a descriptive error."""
+        code = await proc.wait()
+        err_tail = await _collect_stderr(stderr_task)
+        if stderr_watcher.permission_hint is not None:
+            raise _permission_error(stderr_watcher.permission_hint)
+        raise RuntimeError(_exit_message(code, err_tail))
+
     async def run(self) -> None:
         """Spawn and follow ``journalctl`` until :meth:`stop`; reconnect with bounded backoff."""
         attempt = 0
         while not self._stopping.is_set():
             proc: asyncio.subprocess.Process | None = None
             stderr_task: asyncio.Task[bytes] | None = None
+            hint_task: asyncio.Task[bool] | None = None
             read_task: asyncio.Task[tuple[bytes, int, bool] | None] | None = None
+            probe_task: asyncio.Task[None] | None = None
             started_at = self._monotonic()
+            failure: Exception | None = None
             try:
                 executable = self._executable()
                 proc = await asyncio.create_subprocess_exec(
                     executable,
-                    *self._args,
+                    *self._spawn_args(),
                     stdin=asyncio.subprocess.DEVNULL,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
@@ -658,63 +923,114 @@ class JournaldLogHub(LogHub):
                 )
                 assert proc.stdout is not None
                 assert proc.stderr is not None
+                stderr_watcher = _StderrWatcher(proc.stderr)
                 stderr_task = asyncio.create_task(
-                    _drain_stderr(proc.stderr), name="log-hub-journald-stderr"
+                    stderr_watcher.drain(), name="log-hub-journald-stderr"
+                )
+                hint_task = asyncio.create_task(
+                    stderr_watcher.hint_event.wait(), name="log-hub-journald-hint"
                 )
                 reader = _BoundedLineReader(proc.stdout, max_bytes=MAX_PAYLOAD_BYTES)
-
-                # Wait up to startup_grace_s for either a first line or an immediate
-                # exit without cancelling the read task on timeout.
                 read_task = asyncio.create_task(reader.read_line())
+
+                # Availability gate: wait briefly for a first trusted entry, a permission
+                # hint, or an immediate exit; if still silent, prove history access via a
+                # non-following journalctl call before advertising availability (C1).
+                proved_ready = False
                 if self._startup_grace_s > 0:
-                    done, _ = await asyncio.wait({read_task}, timeout=self._startup_grace_s)
+                    done, _ = await asyncio.wait(
+                        {read_task, hint_task},
+                        timeout=self._startup_grace_s,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if hint_task in done or stderr_watcher.permission_hint is not None:
+                        raise _permission_error(stderr_watcher.permission_hint or "access denied")
                     if read_task in done:
                         first_item = read_task.result()
                         read_task = None
                         if first_item is None:
-                            code = await proc.wait()
-                            err_tail = await _collect_stderr(stderr_task)
-                            stderr_task = None
-                            raise RuntimeError(_exit_message(code, err_tail))
-                        self._set_available(True)
-                        self._handle_read_item(*first_item)
-                    else:
-                        # Still running quietly (idle station with no lines yet).
-                        self._set_available(True)
-                else:
+                            await self._raise_child_exit(proc, stderr_watcher, stderr_task)
+                        proved_ready = self._handle_read_item(*first_item)
+                        await asyncio.sleep(0)
+                        if stderr_watcher.permission_hint is not None:
+                            raise _permission_error(stderr_watcher.permission_hint)
+
+                if not proved_ready and not self._stopping.is_set():
+                    probe_task = asyncio.create_task(
+                        self._probe_history_access(executable),
+                        name="log-hub-journald-probe",
+                    )
+                    while not self._stopping.is_set() and not proved_ready:
+                        if read_task is None:
+                            read_task = asyncio.create_task(reader.read_line())
+                        wait_set: set[asyncio.Task[Any]] = {read_task, hint_task, probe_task}
+                        done, _ = await asyncio.wait(
+                            wait_set,
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        if hint_task in done or stderr_watcher.permission_hint is not None:
+                            raise _permission_error(
+                                stderr_watcher.permission_hint or "access denied"
+                            )
+                        if probe_task in done:
+                            probe_task.result()
+                            probe_task = None
+                            if stderr_watcher.permission_hint is not None:
+                                raise _permission_error(stderr_watcher.permission_hint)
+                            if proc.returncode is not None:
+                                await self._raise_child_exit(proc, stderr_watcher, stderr_task)
+                            proved_ready = True
+                            break
+                        if read_task in done:
+                            item = read_task.result()
+                            read_task = None
+                            if item is None:
+                                await self._raise_child_exit(proc, stderr_watcher, stderr_task)
+                            if self._handle_read_item(*item):
+                                await asyncio.sleep(0)
+                                if stderr_watcher.permission_hint is not None:
+                                    raise _permission_error(stderr_watcher.permission_hint)
+                                proved_ready = True
+                                break
+
+                if probe_task is not None:
+                    await _cancel_task(probe_task)
+                    probe_task = None
+
+                if proved_ready and not self._stopping.is_set():
                     self._set_available(True)
 
                 while not self._stopping.is_set():
-                    if read_task is not None:
-                        item = await read_task
-                        read_task = None
-                    else:
-                        item = await reader.read_line()
+                    if read_task is None:
+                        read_task = asyncio.create_task(reader.read_line())
+                    done, _ = await asyncio.wait(
+                        {read_task, hint_task},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if hint_task in done or stderr_watcher.permission_hint is not None:
+                        raise _permission_error(stderr_watcher.permission_hint or "access denied")
+                    item = read_task.result()
+                    read_task = None
                     if item is None:
                         break
                     self._handle_read_item(*item)
 
                 if not self._stopping.is_set():
-                    code = await proc.wait()
-                    err_tail = await _collect_stderr(stderr_task)
-                    stderr_task = None
-                    raise RuntimeError(_exit_message(code, err_tail))
+                    await self._raise_child_exit(proc, stderr_watcher, stderr_task)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                self._set_available(False, exc)
+                failure = exc
             finally:
-                if read_task is not None and not read_task.done():
-                    read_task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError, Exception):
-                        await read_task
+                await _cancel_task(probe_task)
+                await _cancel_task(hint_task)
+                await _cancel_task(read_task)
                 if proc is not None:
                     await _terminate_process(proc, timeout_s=self._stop_timeout_s)
-                if stderr_task is not None:
-                    if not stderr_task.done():
-                        stderr_task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError, Exception):
-                        await stderr_task
+                await _cancel_task(stderr_task)
+
+            if failure is not None and not self._stopping.is_set():
+                self._set_available(False, failure)
 
             if self._stopping.is_set():
                 return
