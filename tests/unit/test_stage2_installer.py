@@ -403,6 +403,7 @@ def _install_fake_tools(
     caddy_version_output: str | None = "v2.8.4 h1:synthetic",
     caddy_exit_code: int = 0,
     fail_systemctl_cmd: dict[str, tuple[int, str]] | None = None,
+    fail_once_systemctl_cmd: dict[str, tuple[int, str]] | None = None,
 ) -> tuple[Path, Path, Path]:
     """Install fake host CLI binaries into a private directory."""
     bin_dir = tmp_path / "fake-bin"
@@ -422,6 +423,7 @@ def _install_fake_tools(
                 "next_pid": pid_counter + 1,
                 "fail_modes": fail_check_units or {},
                 "fail_cmds": fail_systemctl_cmd or {},
+                "fail_once_cmds": fail_once_systemctl_cmd or {},
                 "root": str(root),
                 "runtime_rel": runtime_rel,
             }
@@ -448,6 +450,11 @@ with log_file.open("a", encoding="utf-8") as fh:
 
 state = json.loads(state_file.read_text(encoding="utf-8"))
 cmd_key = " ".join(args)
+if cmd_key in state.get("fail_once_cmds", {{}}):
+    rc, msg = state["fail_once_cmds"].pop(cmd_key)
+    state_file.write_text(json.dumps(state), encoding="utf-8")
+    sys.stderr.write(msg + "\\n")
+    sys.exit(rc)
 if cmd_key in state["fail_cmds"]:
     rc, msg = state["fail_cmds"][cmd_key]
     sys.stderr.write(msg + "\\n")
@@ -2540,6 +2547,143 @@ class TestStage2RollbackAndDataMonotonicity:
         stop_idx = sys_calls.index(["stop", "silvasonic.target"])
         assert ["restart", "silvasonic-database-migrate.service"] in sys_calls[stop_idx + 1 :]
         assert ["restart", "silvasonic.target"] in sys_calls[stop_idx + 1 :]
+
+    def test_r2_f1_failed_stage2_restart_rollback_restarts_previous_stage2_services(
+        self, tmp_path: Path
+    ) -> None:
+        """R2 F1: automatic rollback after failed Stage 2 restart brings v1 services back up."""
+        root, data_dir = _setup_station_root(tmp_path)
+        db_path = data_dir / "database" / "silvasonic.db"
+        _create_station_sqlite_db(db_path, schema_version=1, station_name="r2-f1")
+        bin_dir, log_file, state_file = _install_fake_tools(tmp_path, root=root)
+        _init_station_env(bin_dir, root)
+
+        tb_v1, rel_v1 = _build_stage2_tarball(
+            tmp_path,
+            version="0.13.0",
+            commit="1" * 40,
+            min_schema_version=1,
+            web_marker="web-v1",
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=1),
+        )
+        code1, out1 = _run_installer(
+            bin_dir, ["--root", str(root), "install", "--containers-stopped", str(tb_v1)]
+        )
+        assert code1 == 0, out1
+
+        tb_v2, _ = _build_stage2_tarball(
+            tmp_path,
+            version="0.14.0",
+            commit="2" * 40,
+            min_schema_version=2,
+            web_marker="web-v2",
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=2),
+        )
+        state = json.loads(state_file.read_text(encoding="utf-8"))
+        state["fail_once_cmds"] = {"restart silvasonic-database-migrate.service": (1, "v2 boom")}
+        state_file.write_text(json.dumps(state), encoding="utf-8")
+        log_file.write_text("", encoding="utf-8")
+
+        code2, out2 = _run_installer(bin_dir, ["--root", str(root), "install", str(tb_v2)])
+        assert code2 != 0, out2
+        assert out2["rolled_back"] is True, out2
+        assert (root / "opt" / "silvasonic" / "current").resolve().name == rel_v1
+        assert _read_db_summary(db_path)[0] == 1
+
+        sys_calls = [c["args"] for c in _read_calls(log_file) if c["tool"] == "systemctl"]
+        assert ["stop", "silvasonic.target"] in sys_calls, sys_calls
+        stop_idx = sys_calls.index(["stop", "silvasonic.target"])
+        after_stop = sys_calls[stop_idx + 1 :]
+        assert ["restart", "silvasonic-database-migrate.service"] in after_stop, sys_calls
+        assert ["restart", "silvasonic.target"] in after_stop, sys_calls
+        assert ["restart", "caddy.service"] in after_stop, sys_calls
+
+    def test_r2_f1_fresh_stage2_install_failure_stops_started_target_and_cleans_up(
+        self, tmp_path: Path
+    ) -> None:
+        """R2 F1: fresh Stage 2 install failure stops silvasonic.target before removing units."""
+        root, _ = _setup_station_root(tmp_path)
+        bin_dir, log_file, _ = _install_fake_tools(
+            tmp_path,
+            root=root,
+            fail_systemctl_cmd={"restart caddy.service": (1, "caddy boom")},
+        )
+        _init_station_env(bin_dir, root)
+        tb, _ = _build_stage2_tarball(tmp_path, stage=2)
+        log_file.write_text("", encoding="utf-8")
+
+        code, out = _run_installer(
+            bin_dir, ["--root", str(root), "install", "--skip-models", str(tb)]
+        )
+        assert code != 0, out
+        sys_calls = [c["args"] for c in _read_calls(log_file) if c["tool"] == "systemctl"]
+        assert ["restart", "silvasonic.target"] in sys_calls, sys_calls
+        start_idx = sys_calls.index(["restart", "silvasonic.target"])
+        assert ["stop", "silvasonic.target"] in sys_calls[start_idx + 1 :], sys_calls
+        assert not (root / "opt" / "silvasonic" / "current").exists()
+        assert not (root / "etc" / "systemd" / "system" / "silvasonic.target").exists()
+
+    def test_r2_f5_oserror_after_current_switch_rolls_back_symlink_etc_and_db(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """R2 F5: OSError during post-switch apply_host_files rolls back current, /etc, and DB."""
+        inst = _load_module("silvasonic_install_r2_f5", _INSTALL_SCRIPT)
+        root, data_dir = _setup_station_root(tmp_path)
+        db_path = data_dir / "database" / "silvasonic.db"
+        _create_station_sqlite_db(db_path, schema_version=1, station_name="r2-f5")
+        bin_dir, log_file, _ = _install_fake_tools(tmp_path, root=root)
+        _init_station_env(bin_dir, root)
+
+        tb_v1, rel_v1 = _build_stage2_tarball(
+            tmp_path,
+            version="0.13.0",
+            commit="1" * 40,
+            min_schema_version=1,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=1),
+        )
+        assert (
+            _run_installer(
+                bin_dir, ["--root", str(root), "install", "--containers-stopped", str(tb_v1)]
+            )[0]
+            == 0
+        )
+        etc_v1 = _tree_digest(root / "etc")
+
+        tb_v2, _ = _build_stage2_tarball(
+            tmp_path,
+            version="0.14.0",
+            commit="2" * 40,
+            min_schema_version=2,
+            caddyfile_extra="# v2 change triggers host write\n",
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=2),
+        )
+
+        orig_write = inst._atomic_write_bytes
+        tripped = {"done": False}
+
+        def _fail_once_on_caddyfile(dest: Path, *args: Any, **kwargs: Any) -> None:
+            if not tripped["done"] and dest == root / "etc" / "caddy" / "Caddyfile":
+                tripped["done"] = True
+                raise OSError(28, "No space left on device")
+            orig_write(dest, *args, **kwargs)
+
+        monkeypatch.setattr(inst, "_atomic_write_bytes", _fail_once_on_caddyfile)
+        monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ.get('PATH', '')}")
+        log_file.write_text("", encoding="utf-8")
+
+        rc = inst.main(["--root", str(root), "install", str(tb_v2)])
+        captured = capsys.readouterr()
+        payload = json.loads(captured.out)
+        assert rc == inst.EXIT_ERROR
+        assert payload["ok"] is False
+        assert payload["rolled_back"] is True, payload
+        assert (root / "opt" / "silvasonic" / "current").resolve().name == rel_v1
+        assert _tree_digest(root / "etc") == etc_v1
+        assert _read_db_summary(db_path)[0] == 1
+        sys_calls = [c["args"] for c in _read_calls(log_file) if c["tool"] == "systemctl"]
+        assert ["stop", "silvasonic.target"] in sys_calls, sys_calls
+        stop_idx = sys_calls.index(["stop", "silvasonic.target"])
+        assert ["restart", "silvasonic.target"] in sys_calls[stop_idx + 1 :], sys_calls
 
     def test_b6_data_root_files_only_grow_across_install_auto_rollback_and_explicit_rollback(
         self, tmp_path: Path
