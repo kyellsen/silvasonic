@@ -10,7 +10,9 @@ everything instead of nothing (fail open).
 
 from __future__ import annotations
 
+import asyncio
 import json
+import time
 from collections.abc import Generator
 from contextlib import contextmanager
 from typing import Any
@@ -43,7 +45,7 @@ def _spec(name: str, service: str) -> Tier2ServiceSpec:
 
 
 WORKER = _spec("silvasonic-bats", "bats")
-RECORDER = _spec("silvasonic-recorder-mic", "recorder")
+UNHELD_SERVICE = _spec("silvasonic-auxiliary", "auxiliary")
 
 
 def _running(spec: Tier2ServiceSpec) -> dict[str, object]:
@@ -59,7 +61,7 @@ class _Evaluator(MicrophoneStateEvaluator, SystemWorkerEvaluator):
         self.specs = specs
         self.failed_hardware_ids = frozenset()
 
-    async def evaluate(self, session: Any) -> list[Tier2ServiceSpec]:
+    async def evaluate(self, session: Any) -> list[Any]:
         return list(self.specs)
 
 
@@ -74,12 +76,8 @@ def _no_database() -> Generator[None]:
 def _loop(specs: list[Tier2ServiceSpec], mgr: Any, **kwargs: Any) -> ReconciliationLoop:
     return ReconciliationLoop(
         mgr,
-        hardware_evaluator=_Evaluator(
-            [s for s in specs if s.labels["io.silvasonic.service"] == "recorder"]
-        ),
-        sys_evaluator=_Evaluator(
-            [s for s in specs if s.labels["io.silvasonic.service"] != "recorder"]
-        ),
+        hardware_evaluator=_Evaluator([]),
+        sys_evaluator=_Evaluator(specs),
         interval=1.0,
         **kwargs,
     )
@@ -138,23 +136,23 @@ class TestReconcilerBackoff:
         assert start.call_count == 1
         stop.assert_not_called()
 
-    async def test_a_recorder_is_never_held(self) -> None:
-        """A Recorder that ends at once starts again every cycle; its short runs are logged."""
+    async def test_a_non_worker_service_is_never_held(self) -> None:
+        """A service outside HELD_SERVICES starts every cycle; its short runs are logged."""
         mgr = MagicMock()
         mgr.list_managed.return_value = []
-        loop = _loop([RECORDER, WORKER], mgr)
+        loop = _loop([UNHELD_SERVICE, WORKER], mgr)
 
         with _no_database(), capture_logs() as logs:
             for _ in range(9):
                 await loop._reconcile_once()
-                assert RECORDER.name in _desired(mgr)
+                assert UNHELD_SERVICE.name in _desired(mgr)
 
         short = [e["short_runs"] for e in logs if e["event"] == "reconciler.short_run"]
         assert short == [1, 2, 4, 8]
         assert not [
             e
             for e in logs
-            if e["event"] == "reconciler.start_held" and e["container"] == RECORDER.name
+            if e["event"] == "reconciler.start_held" and e["container"] == UNHELD_SERVICE.name
         ]
 
     async def test_a_lapsed_watchdog_soon_after_the_start_is_a_short_run(self) -> None:
@@ -193,6 +191,100 @@ class TestReconcilerBackoff:
         assert [e["container"] for e in logs if e["event"] == "reconciler.start_held"] == [
             WORKER.name
         ]
+
+    async def test_deadlocked_worker_missing_heartbeat_is_removed_held_then_recreated(
+        self,
+    ) -> None:
+        """Missing Redis heartbeat removes worker in step 6, holds one cycle, then recreates it."""
+        containers: dict[str, dict[str, object]] = {}
+        next_id = 0
+
+        class _FakeManager:
+            def list_managed(self) -> list[dict[str, object]]:
+                return list(containers.values())
+
+            def get(self, name: str) -> dict[str, object] | None:
+                return next((c for c in containers.values() if c["name"] == name), None)
+
+            def sync_state(
+                self, desired: list[Tier2ServiceSpec], actual: list[dict[str, object]]
+            ) -> list[str]:
+                nonlocal next_id
+                actual_names = {str(c["name"]) for c in actual}
+                for spec in desired:
+                    if spec.name not in actual_names:
+                        next_id += 1
+                        cid = f"cid-{next_id}"
+                        containers[cid] = {**_running(spec), "id": cid}
+                return []
+
+            def stop_and_remove(self, name_or_id: str, timeout: int = 10) -> bool:
+                for key, c in list(containers.items()):
+                    if name_or_id in (key, c["name"]):
+                        del containers[key]
+                        return True
+                return False
+
+        mgr = _FakeManager()
+        loop = _loop(
+            [WORKER],
+            mgr,
+            redis_url="redis://unused",
+            stale_timeout_s=0.05,
+            start_backoff=StartBackoff(first_delay_s=0.05),
+        )
+        redis_store: dict[str, bytes] = {}
+        redis = AsyncMock()
+        redis.get = AsyncMock(side_effect=lambda k: redis_store.get(k))
+        redis.aclose = AsyncMock()
+
+        with (
+            _no_database(),
+            patch(
+                "silvasonic.core.redis.get_redis_connection",
+                new_callable=AsyncMock,
+                return_value=redis,
+            ),
+            capture_logs() as logs,
+        ):
+            # 1. Start worker
+            await loop._reconcile_once()
+            first = mgr.get(WORKER.name)
+            assert first is not None
+            first_id = first["id"]
+
+            # 2. Live heartbeat keeps it running
+            key = f"silvasonic:status:{WORKER.labels['io.silvasonic.device_id']}"
+            redis_store[key] = json.dumps(
+                {"timestamp": time.time(), "health": {"status": "ok", "live": True}}
+            ).encode()
+            await loop._reconcile_once()
+            assert (mgr.get(WORKER.name) or {}).get("id") == first_id
+
+            # 3. Missing heartbeat starts grace period only
+            redis_store.clear()
+            await loop._reconcile_once()
+            assert (mgr.get(WORKER.name) or {}).get("id") == first_id
+
+            # 4. Past stale_timeout_s: step 6 removes deadlocked worker
+            await asyncio.sleep(0.08)
+            await loop._reconcile_once()
+            assert mgr.get(WORKER.name) is None
+
+            # 5. Next cycle observes the short run and starts the hold
+            await loop._reconcile_once()
+            assert mgr.get(WORKER.name) is None
+
+            # 6. Past first_delay_s: replacement container starts
+            await asyncio.sleep(0.08)
+            await loop._reconcile_once()
+            replacement = mgr.get(WORKER.name)
+            assert replacement is not None
+            assert replacement["id"] != first_id
+
+        events = [e["event"] for e in logs]
+        assert "reconciler.worker_removed" in events
+        assert "reconciler.start_held" in events
 
     async def test_a_hung_worker_whose_config_drifted_leaves_its_successor_running(
         self,
@@ -270,17 +362,17 @@ class _BrokenBackoff(StartBackoff):
 @pytest.mark.asyncio
 class TestBackoffFailsOpen:
     async def test_a_backoff_that_raises_starts_everything(self) -> None:
-        """Recorder and worker reach ``sync_state`` as without the backoff."""
+        """All desired specs reach ``sync_state`` as without the backoff."""
         mgr = MagicMock()
         mgr.list_managed.return_value = []
-        loop = _loop([RECORDER, WORKER], mgr, start_backoff=_BrokenBackoff())
+        loop = _loop([UNHELD_SERVICE, WORKER], mgr, start_backoff=_BrokenBackoff())
         health = HealthMonitor()
         loop.set_health(health)
 
         with _no_database(), capture_logs() as logs:
             await loop._reconcile_once()
 
-        assert _desired(mgr) == [RECORDER.name, WORKER.name]
+        assert _desired(mgr) == [UNHELD_SERVICE.name, WORKER.name]
         failed = [e for e in logs if e["event"] == "reconciler.start_backoff_failed"]
         assert len(failed) == 1
         assert failed[0]["log_level"] == "error"
@@ -292,7 +384,7 @@ class TestBackoffFailsOpen:
         """The logging and the health report of the step are covered too."""
         mgr = MagicMock()
         mgr.list_managed.return_value = []
-        loop = _loop([RECORDER, WORKER], mgr)
+        loop = _loop([UNHELD_SERVICE, WORKER], mgr)
         loop.set_health(HealthMonitor())
 
         with (
@@ -300,15 +392,15 @@ class TestBackoffFailsOpen:
             patch.object(loop, "_report_backoff", side_effect=ValueError("bad field")),
         ):
             await loop._reconcile_once()
-            assert _desired(mgr) == [RECORDER.name, WORKER.name]
+            assert _desired(mgr) == [UNHELD_SERVICE.name, WORKER.name]
             await loop._reconcile_once()  # the worker is gone at once: held, but raises
-            assert _desired(mgr) == [RECORDER.name, WORKER.name]
+            assert _desired(mgr) == [UNHELD_SERVICE.name, WORKER.name]
 
     async def test_a_backoff_that_keeps_raising_fails_no_cycle(self) -> None:
         """Not ``reconciler.cycle_failed``, and logged at 1, 2, 4 … faults in a row."""
         mgr = MagicMock()
         mgr.list_managed.return_value = []
-        loop = _loop([RECORDER, WORKER], mgr, start_backoff=_BrokenBackoff())
+        loop = _loop([UNHELD_SERVICE, WORKER], mgr, start_backoff=_BrokenBackoff())
         health = HealthMonitor()
         loop.set_health(health)
 

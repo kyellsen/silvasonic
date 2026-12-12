@@ -185,6 +185,53 @@ class TestFastDeployCommands:
         missing = deploy_dev.check_recorders_untouched([r1, r2], [r1])
         assert missing == ["silvasonic-recorder-b is no longer running"]
 
+    def test_parse_recorder_snapshots_reads_systemd_show_output(self) -> None:
+        raw = (
+            "Id=silvasonic-recorder@0869-0389-BBBB.service\n"
+            "ActiveState=active\n"
+            "MainPID=5102\n"
+            "ActiveEnterTimestamp=Thu 2026-12-10 08:05:00 UTC\n"
+            "\n"
+            "Id=silvasonic-recorder@0869-0389-DEAD.service\n"
+            "ActiveState=inactive\n"
+            "MainPID=0\n"
+            "ActiveEnterTimestamp=\n"
+            "\n"
+            "Id=silvasonic-recorder@0869-0389-AAAA.service\n"
+            "ActiveState=active\n"
+            "MainPID=4101\n"
+            "ActiveEnterTimestamp=Thu 2026-12-10 08:00:00 UTC\n"
+        )
+        snaps = deploy_dev.parse_recorder_snapshots(raw)
+        assert len(snaps) == 2
+        assert snaps[0].name == "silvasonic-recorder@0869-0389-AAAA.service"
+        assert getattr(snaps[0], "main_pid", None) == "4101"
+        assert snaps[0].started_at == "Thu 2026-12-10 08:00:00 UTC"
+        assert snaps[1].name == "silvasonic-recorder@0869-0389-BBBB.service"
+        assert getattr(snaps[1], "main_pid", None) == "5102"
+
+    def test_snapshot_recorders_queries_native_systemd_units(self) -> None:
+        captured: list[str] = []
+        raw = (
+            "Id=silvasonic-recorder@0869-0389-AAAA.service\n"
+            "ActiveState=active\n"
+            "MainPID=4101\n"
+            "ActiveEnterTimestamp=Thu 2026-12-10 08:00:00 UTC\n"
+        )
+
+        def fake_ssh(_target: str, cmd: str) -> subprocess.CompletedProcess[str]:
+            captured.append(cmd)
+            return _done(0, stdout=raw)
+
+        with patch.object(deploy_dev, "_ssh_capture", side_effect=fake_ssh):
+            snaps = deploy_dev._snapshot_recorders("silvasonic@pi-desk")
+
+        assert len(captured) == 1
+        assert "systemctl" in captured[0]
+        assert "silvasonic-recorder@*.service" in captured[0]
+        assert "podman" not in captured[0]
+        assert [s.name for s in snaps] == ["silvasonic-recorder@0869-0389-AAAA.service"]
+
 
 @pytest.mark.unit
 class TestFastDeployMainFlow:
@@ -231,6 +278,22 @@ class TestFastDeployMainFlow:
         assert ran[1] == [str(_TRANSFER_SH), "localhost/silvasonic_gateway:dev"]
         assert ran[2][:3] == ["ssh", "-o", "BatchMode=yes"]
         assert "--no-deps" in ran[2][-1] and "--force-recreate" in ran[2][-1]
+
+    def test_warns_when_no_active_native_recorders_found(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        with (
+            patch.object(deploy_dev.shutil, "which", return_value="/usr/bin/tool"),
+            patch.object(deploy_dev, "_remote_station_commit", return_value="abc1234deadbeef"),
+            patch.object(deploy_dev, "detect_migration_changes", return_value=[]),
+            patch.object(deploy_dev, "_snapshot_recorders", side_effect=[[], []]),
+            patch.object(deploy_dev.subprocess, "run", return_value=_done(0)),
+        ):
+            deploy_dev.main(["gateway", "--host", "silvasonic@pi-desk"])
+
+        out = capsys.readouterr().out
+        assert "0 running, 0 restarted" not in out
+        assert "No active native Recorder units" in out
 
 
 @pytest.mark.unit

@@ -1,7 +1,8 @@
 """Hardware-dependent system tests — require real USB microphone(s).
 
 Tests the full device detection pipeline with real hardware:
-``/proc/asound/cards`` + ``sysfs`` → DeviceScanner → ProfileMatcher → DB.
+``/proc/asound/cards`` + ``sysfs`` → DeviceScanner → ProfileMatcher → DB →
+``RecorderConfigStore`` atomic config file verified by ``silvasonic-recorder check-config``.
 
 These tests are **never** included in CI or ``just ci``.
 Run manually with:
@@ -15,37 +16,30 @@ Configuration via environment variables (see ``.env.example``):
 Skip conditions:
 - No USB-Audio device detected → all tests skipped
 - Primary/secondary mic not connected → respective tests skipped
-- Podman socket not available → container tests skipped
-- Recorder image not built → container tests skipped
 """
 
 from __future__ import annotations
 
-import contextlib
+import subprocess
 from pathlib import Path
 
 import pytest
-from silvasonic.controller.container_manager import ContainerManager
-from silvasonic.controller.container_spec import (
-    MountSpec,
-    RestartPolicy,
-    Tier2ServiceSpec,
-)
 from silvasonic.controller.microphone_repository import upsert_microphone
-from silvasonic.controller.podman_client import SilvasonicPodmanClient
 from silvasonic.controller.profile_matcher import ProfileMatcher
 from silvasonic.controller.reconciler import MicrophoneStateEvaluator
+from silvasonic.controller.recorder_config import RecorderConfigStore
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from ._hw_helpers import find_by_config, get_usb_devices, has_usb_audio_device, mic_connected
+from ._hw_helpers import (
+    find_by_config,
+    get_usb_devices,
+    has_usb_audio_device,
+    mic_connected,
+    require_recorder_binary,
+)
 from .conftest import (
-    PODMAN_SOCKET,
     PRIMARY_MIC,
-    RECORDER_IMAGE,
-    SOCKET_AVAILABLE,
-    TEST_RUN_ID,
     require_primary_mic,
-    require_recorder_image,
 )
 
 pytestmark = [
@@ -55,11 +49,6 @@ pytestmark = [
 
 _USB_PRESENT = has_usb_audio_device()
 _PRIMARY_CONNECTED = _USB_PRESENT and PRIMARY_MIC is not None and mic_connected(PRIMARY_MIC)
-
-
-# ---------------------------------------------------------------------------
-# Test: Real USB Device Detection (any mic)
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.skipif(not _USB_PRESENT, reason="No USB-Audio device connected")
@@ -84,7 +73,6 @@ class TestRealDeviceDetection:
         assert len(devices) >= 1
 
         device = devices[0]
-        # Real USB devices should have at least vendor and product IDs
         assert device.usb_vendor_id is not None, f"USB vendor ID missing for {device.alsa_name}"
         assert device.usb_product_id is not None, f"USB product ID missing for {device.alsa_name}"
 
@@ -96,16 +84,10 @@ class TestRealDeviceDetection:
         device = devices[0]
         device_id = device.stable_device_id
 
-        # With real USB, should be vendor-product-serial or vendor-product-portN
         assert not device_id.startswith("alsa-card"), (
             f"Real USB device should not use ALSA fallback: {device_id}"
         )
         assert "-" in device_id, f"Expected '{{vendor}}'-'{{product}}'-... format, got: {device_id}"
-
-
-# ---------------------------------------------------------------------------
-# Test: Real Profile Matching with DB (any mic)
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.skipif(not _USB_PRESENT, reason="No USB-Audio device connected")
@@ -124,8 +106,6 @@ class TestRealProfileMatching:
         async with seeded_db() as session:
             match_result = await matcher.match(devices[0], session)
 
-        # We can't guarantee a match (depends on which mic is connected),
-        # but the matcher must not crash and must return a valid MatchResult.
         assert match_result.score >= 0
         assert match_result.score in {0, 50, 100}
 
@@ -148,54 +128,51 @@ class TestRealProfileMatching:
             assert microphone.name == microphone.model
 
 
-# ---------------------------------------------------------------------------
-# Test: Full Hardware Spawn Cycle (requires Podman + image + primary mic)
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.skipif(not _PRIMARY_CONNECTED, reason="Primary mic not connected")
-@pytest.mark.skipif(
-    not SOCKET_AVAILABLE,
-    reason=f"Podman socket not found at {PODMAN_SOCKET}",
-)
-class TestHardwareSpawnCycle:
-    """Full cycle: real USB device → seed → match → evaluate → spawn container."""
+class TestHardwareConfigCycle:
+    """Full cycle: real USB device → match → DB → RecorderConfig file → binary check-config."""
 
-    async def test_full_spawn_cycle(
+    async def test_full_config_cycle_and_udev_identity_agreement(
         self,
         tmp_path: Path,
         seeded_db: async_sessionmaker[AsyncSession],
-        hw_redis: tuple[str, int, str],
     ) -> None:
-        """Detection → matching → DB upsert → evaluation → real container spawn."""
-        require_recorder_image()
-
-        _redis_host, _redis_port, hw_network = hw_redis
+        """Detection → matching → DB upsert → config file → Rust check-config & udev-identify."""
+        recorder_bin = require_recorder_binary()
         session_factory = seeded_db
 
-        # Scan real hardware — find the primary mic
         mic = require_primary_mic()
-        assert mic is not None
         devices = get_usb_devices()
         primary_devices = find_by_config(devices, mic)
         assert len(primary_devices) >= 1
         device_info = primary_devices[0]
 
-        # Match
+        # Verify live host sysfs udev-identify agrees with Controller stable_device_id
+        udev_proc = subprocess.run(
+            [
+                str(recorder_bin),
+                "udev-identify",
+                "--devpath",
+                f"/class/sound/card{device_info.alsa_card_index}",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        assert udev_proc.returncode == 0, udev_proc.stderr
+        assert udev_proc.stdout.strip() == f"SILVASONIC_DEVICE_ID={device_info.stable_device_id}"
+
         matcher = ProfileMatcher()
         async with session_factory() as session:
             match_result = await matcher.match(device_info, session)
 
         if match_result.score < 100:
-            slug = mic.slug
             pytest.skip(
                 f"Primary mic ({device_info.alsa_name}) did not match "
-                f"profile '{slug}' "
-                f"(score={match_result.score}). "
-                f"Check profile YAML match criteria."
+                f"profile '{mic.slug}' (score={match_result.score})."
             )
 
-        # Upsert as enrolled
         async with session_factory() as session:
             await upsert_microphone(
                 device_info,
@@ -205,75 +182,33 @@ class TestHardwareSpawnCycle:
             )
             await session.commit()
 
-        # Evaluate
         evaluator = MicrophoneStateEvaluator()
         async with session_factory() as session:
-            specs = await evaluator.evaluate(session)
+            configs = await evaluator.evaluate(session)
 
-        matching = [
-            s
-            for s in specs
-            if s.labels.get("io.silvasonic.device_id") == device_info.stable_device_id
-        ]
+        matching = [c for c in configs if c.instance_id == device_info.stable_device_id]
         assert len(matching) == 1, (
-            f"Expected 1 spec for {device_info.stable_device_id}, got {len(matching)}"
+            f"Expected 1 RecorderConfig for {device_info.stable_device_id}, got {len(matching)}"
         )
 
-        # Spawn a real container (using a minimal test spec to avoid /dev/snd issues)
-        spec = matching[0]
-        test_name = f"silvasonic-recorder-system-test-hw-spawn-{TEST_RUN_ID}"
-        test_spec = Tier2ServiceSpec(
-            image=RECORDER_IMAGE,
-            name=test_name,
-            network=hw_network,
-            environment=spec.environment,
-            labels={
-                **spec.labels,
-                "io.silvasonic.test": "system_hw_auto",
-                "io.silvasonic.owner": f"controller-test-{TEST_RUN_ID}",
-            },
-            mounts=[
-                MountSpec(
-                    source=str(tmp_path / "recorder" / "hw-spawn"),
-                    target="/app/workspace",
-                    read_only=False,
-                ),
+        config_dir = tmp_path / "config" / "recorder"
+        store = RecorderConfigStore(config_dir)
+        sync_res = store.sync(matching)
+        assert sync_res.written == frozenset({device_info.stable_device_id})
+        cfg_file = config_dir / f"{device_info.stable_device_id}.json"
+        assert cfg_file.is_file()
+
+        check_proc = subprocess.run(
+            [
+                str(recorder_bin),
+                "check-config",
+                "--instance",
+                device_info.stable_device_id,
+                str(cfg_file),
             ],
-            devices=[],  # Don't pass /dev/snd in test — Recorder starts without audio
-            group_add=[],
-            privileged=False,
-            restart_policy=RestartPolicy(name="no", max_retry_count=0),
-            memory_limit="128m",
-            cpu_limit=0.5,
-            oom_score_adj=-999,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
         )
-        (tmp_path / "recorder" / "hw-spawn").mkdir(parents=True, exist_ok=True)
-
-        client = SilvasonicPodmanClient(
-            socket_path=PODMAN_SOCKET,
-            max_retries=2,
-            retry_delay=0.5,
-        )
-        client.connect()
-
-        try:
-            mgr = ContainerManager(client, owner_profile=f"controller-test-{TEST_RUN_ID}")
-            info = mgr.start(test_spec)
-            assert info is not None, "Container start failed"
-            assert info.get("name") == test_name
-
-            # Verify labels
-            container = mgr.get(test_name)
-            assert container is not None
-            labels = container.get("labels", {})
-            assert isinstance(labels, dict)
-            assert labels.get("io.silvasonic.device_id") == device_info.stable_device_id
-            assert labels.get("io.silvasonic.owner") == f"controller-test-{TEST_RUN_ID}"
-
-            # Cleanup
-            mgr.stop(test_name, timeout=3)
-            mgr.remove(test_name)
-        finally:
-            with contextlib.suppress(Exception):
-                client.containers.get(test_name).remove(force=True)
-            client.close()
+        assert check_proc.returncode == 0, check_proc.stderr

@@ -4,11 +4,11 @@ Covers device eligibility evaluation, reconciliation triggering, and Redis
 pub/sub message handling.
 """
 
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from silvasonic.controller.container_manager import ContainerManager
 from silvasonic.controller.container_spec import Tier2ServiceSpec
 from silvasonic.controller.device_scanner import ScanResult
 from silvasonic.controller.reconciler import (
@@ -17,7 +17,13 @@ from silvasonic.controller.reconciler import (
     MicrophoneStateEvaluator,
     ReconciliationLoop,
 )
+from silvasonic.controller.recorder_config import RecorderConfigStore
 from silvasonic.controller.worker_evaluator import SystemWorkerEvaluator
+from silvasonic.core.schemas.recorder import (
+    AlsaDeviceSelector,
+    RecorderAudioConfig,
+    RecorderConfig,
+)
 from sqlalchemy.exc import OperationalError
 
 
@@ -25,22 +31,41 @@ from sqlalchemy.exc import OperationalError
 # Test fixtures
 # ---------------------------------------------------------------------------
 def _make_spec(**overrides: Any) -> Tier2ServiceSpec:
-    """Create a minimal Tier2ServiceSpec for testing."""
+    """Create a minimal worker Tier2ServiceSpec for testing."""
     defaults: dict[str, Any] = {
-        "image": "localhost/silvasonic_recorder:latest",
-        "name": "silvasonic-recorder-test",
+        "image": "localhost/silvasonic_birdnet:latest",
+        "name": "silvasonic-birdnet",
         "network": "silvasonic-net",
         "memory_limit": "512m",
         "cpu_limit": 1.0,
-        "oom_score_adj": -999,
+        "oom_score_adj": 500,
         "labels": {
             "io.silvasonic.tier": "2",
             "io.silvasonic.owner": "controller",
-            "io.silvasonic.service": "recorder",
+            "io.silvasonic.service": "birdnet",
         },
     }
     defaults.update(overrides)
     return Tier2ServiceSpec(**defaults)
+
+
+def _make_recorder_config(
+    instance_id: str = "0869-0389-00000000CAFE",
+    *,
+    workspace_name: str = "test",
+    profile_slug: str = "ultramic_384_evo",
+) -> RecorderConfig:
+    """Create a minimal native RecorderConfig for testing."""
+    return RecorderConfig(
+        contract_version=1,
+        revision=1,
+        instance_id=instance_id,
+        profile_slug=profile_slug,
+        workspace_name=workspace_name,
+        device=AlsaDeviceSelector(kind="alsa", alsa_device="hw:1,0"),
+        audio=RecorderAudioConfig(sample_rate_hz=48_000, channels=1, sample_format="S16LE"),
+        output_format="flac",
+    )
 
 
 class FakeEvaluator(MicrophoneStateEvaluator, SystemWorkerEvaluator):
@@ -51,16 +76,16 @@ class FakeEvaluator(MicrophoneStateEvaluator, SystemWorkerEvaluator):
 
     def __init__(
         self,
-        specs: list[Tier2ServiceSpec] | None = None,
+        specs: list[Any] | None = None,
         error: Exception | None = None,
         failed: set[str] | None = None,
     ) -> None:
-        """Initialize with static specs, an error to raise, or failed hardware ids."""
+        """Initialize with static items, an error to raise, or failed hardware ids."""
         self.specs = specs or []
         self.error = error
         self.failed_hardware_ids = frozenset(failed or ())
 
-    async def evaluate(self, session: Any) -> list[Tier2ServiceSpec]:
+    async def evaluate(self, session: Any) -> list[Any]:
         if self.error:
             raise self.error
         return self.specs
@@ -125,6 +150,23 @@ class TestMicrophoneStateEvaluator:
 
         assert len(specs) == 0
 
+    async def test_evaluate_missing_profile_preserves_existing_config_via_failed_hardware_ids(
+        self,
+    ) -> None:
+        """A missing profile row keeps hardware_id in failed_hardware_ids (K-01, L4)."""
+        device = MagicMock()
+        device.hardware_id = "mic-02"
+        device.profile_slug = "nonexistent"
+        device.hardware = {}
+
+        session = FakeSession(microphones=[device], profile=None)
+
+        evaluator = MicrophoneStateEvaluator()
+        specs = await evaluator.evaluate(session)  # ty: ignore[invalid-argument-type]
+
+        assert specs == []
+        assert evaluator.failed_hardware_ids == {"mic-02"}
+
     async def test_evaluate_missing_profile_rate_limited(self) -> None:
         """Second call for same device+slug logs debug instead of warning."""
         device = MagicMock()
@@ -150,13 +192,14 @@ class TestMicrophoneStateEvaluator:
             assert mock_log.debug.call_count == 2
 
     async def test_spec_build_failed_skips_device(self) -> None:
-        """Evaluator skips microphones where build_recorder_spec raises."""
+        """Evaluator skips microphones where build_recorder_config raises."""
         device = MagicMock()
         device.hardware_id = "broken-mic"
         device.connection_state = "connected"
         device.enabled = True
         device.enrollment_state = "enrolled"
         device.profile_slug = "broken_profile"
+        device.workspace_name = "broken-ws"
 
         profile = MagicMock()
         profile.slug = "broken_profile"
@@ -166,17 +209,17 @@ class TestMicrophoneStateEvaluator:
         evaluator = MicrophoneStateEvaluator()
 
         with patch(
-            "silvasonic.controller.reconciler.build_recorder_spec",
+            "silvasonic.controller.reconciler.build_recorder_config",
             side_effect=ValueError("invalid config"),
         ):
-            specs = await evaluator.evaluate(session)  # ty: ignore[invalid-argument-type]
+            configs = await evaluator.evaluate(session)  # ty: ignore[invalid-argument-type]
 
-        assert len(specs) == 0
-        # K-01: the reconciler keeps this microphone's running Recorder
+        assert len(configs) == 0
+        # K-01: the reconciler preserves this microphone's existing config file
         assert evaluator.failed_hardware_ids == {"broken-mic"}
 
     async def test_only_a_missing_name_is_held(self) -> None:
-        """No spec before the scan stored a name; a stored name of another profile is used."""
+        """No config before the scan stored a name; a stored name of another profile is used."""
         profile = MagicMock()
         profile.slug = "p"
         evaluator = MicrophoneStateEvaluator()
@@ -188,12 +231,12 @@ class TestMicrophoneStateEvaluator:
             device.workspace_name = stored
             session = FakeSession(microphones=[device], profile=profile)
             with patch(
-                "silvasonic.controller.reconciler.build_recorder_spec",
-                return_value=_make_spec(),
+                "silvasonic.controller.reconciler.build_recorder_config",
+                return_value=_make_recorder_config("mic-01", workspace_name=stored or "test"),
             ):
-                specs = await evaluator.evaluate(session)  # ty: ignore[invalid-argument-type]
+                configs = await evaluator.evaluate(session)  # ty: ignore[invalid-argument-type]
 
-            assert (specs == []) is held
+            assert (configs == []) is held
             assert evaluator.failed_hardware_ids == ({"mic-01"} if held else set())
 
     async def test_each_hold_warns_once_it_outlasts_a_scan(self) -> None:
@@ -211,8 +254,8 @@ class TestMicrophoneStateEvaluator:
             device.workspace_name = stored
             session = FakeSession(microphones=[device], profile=profile)
             with patch(
-                "silvasonic.controller.reconciler.build_recorder_spec",
-                return_value=_make_spec(),
+                "silvasonic.controller.reconciler.build_recorder_config",
+                return_value=_make_recorder_config("mic-01", workspace_name=stored or "p-tea"),
             ):
                 await evaluator.evaluate(session)  # ty: ignore[invalid-argument-type]
 
@@ -272,7 +315,7 @@ class TestMicrophoneStateEvaluator:
         assert log.info.call_args.kwargs["reason"] == "workspace_name_unclaimed"
 
     async def test_two_specs_of_one_name_are_never_merged(self) -> None:
-        """A name claimed twice holds both microphones; neither replaces the other."""
+        """A workspace name claimed twice holds both microphones; neither replaces the other."""
         first, second = MagicMock(), MagicMock()
         first.hardware_id, second.hardware_id = "mic-a", "mic-b"
         for mic in (first, second):
@@ -285,14 +328,17 @@ class TestMicrophoneStateEvaluator:
 
         with (
             patch(
-                "silvasonic.controller.reconciler.build_recorder_spec",
-                side_effect=[_make_spec(), _make_spec()],
+                "silvasonic.controller.reconciler.build_recorder_config",
+                side_effect=[
+                    _make_recorder_config("mic-a", workspace_name="test"),
+                    _make_recorder_config("mic-b", workspace_name="test"),
+                ],
             ),
             patch("silvasonic.controller.reconciler.log") as log,
         ):
-            specs = await evaluator.evaluate(session)  # ty: ignore[invalid-argument-type]
+            configs = await evaluator.evaluate(session)  # ty: ignore[invalid-argument-type]
 
-        assert specs == []
+        assert configs == []
         assert evaluator.failed_hardware_ids == {"mic-a", "mic-b"}
         events = [c.args[0] for c in log.warning.call_args_list]
         assert events == ["reconciler.workspace_name_claimed_twice"] * 2
@@ -307,17 +353,17 @@ class TestMicrophoneStateEvaluator:
         profile.slug = "fixed_profile"
         session = FakeSession(microphones=[device], profile=profile)
         evaluator = MicrophoneStateEvaluator()
-        spec = _make_spec()
+        cfg = _make_recorder_config("mic-01", workspace_name="test")
 
         with patch(
-            "silvasonic.controller.reconciler.build_recorder_spec",
-            side_effect=[ValueError("invalid config"), spec],
+            "silvasonic.controller.reconciler.build_recorder_config",
+            side_effect=[ValueError("invalid config"), cfg],
         ):
             await evaluator.evaluate(session)  # ty: ignore[invalid-argument-type]
             assert evaluator.failed_hardware_ids == {"mic-01"}
-            specs = await evaluator.evaluate(session)  # ty: ignore[invalid-argument-type]
+            configs = await evaluator.evaluate(session)  # ty: ignore[invalid-argument-type]
 
-        assert specs == [spec]
+        assert configs == [cfg]
         assert evaluator.failed_hardware_ids == frozenset()
 
 
@@ -339,21 +385,19 @@ class TestReconciliationLoop:
         loop.trigger()
         assert loop._trigger_event.is_set()
 
-    async def test_reconcile_once_passes_desired_and_actual_to_sync(self) -> None:
-        """Contract: _reconcile_once feeds evaluated specs and running containers to sync_state.
-
-        This is the core reconciliation contract (ADR-0017):
-        desired state (from DB evaluation) + actual state (from Podman)
-        → sync_state(desired, actual) to converge the system.
-        """
+    async def test_reconcile_once_passes_desired_and_actual_to_sync(self, tmp_path: Path) -> None:
+        """Contract: _reconcile_once writes recorder configs and syncs workers via Podman."""
         mgr = MagicMock()
         mgr.list_managed.return_value = [{"name": "existing"}]
-        mock_spec = _make_spec()
+        worker_spec = _make_spec()
+        recorder_cfg = _make_recorder_config()
+        config_dir = tmp_path / "config" / "recorder"
 
         loop = ReconciliationLoop(
             mgr,
-            hardware_evaluator=FakeEvaluator([mock_spec]),
-            sys_evaluator=FakeEvaluator([]),
+            hardware_evaluator=FakeEvaluator([recorder_cfg]),
+            sys_evaluator=FakeEvaluator([worker_spec]),
+            recorder_config_dir=config_dir,
             interval=1.0,
         )
 
@@ -364,10 +408,11 @@ class TestReconciliationLoop:
 
             await loop._reconcile_once()
 
-        # Core contract: sync_state receives desired specs and actual containers
+        # Native Recorder config written; only workers go to Podman sync_state
+        assert (config_dir / f"{recorder_cfg.instance_id}.json").is_file()
         mgr.sync_state.assert_called_once()
         desired, actual = mgr.sync_state.call_args[0]
-        assert desired == [mock_spec]
+        assert desired == [worker_spec]
         assert actual == [{"name": "existing"}]
 
     async def test_reconcile_once_with_scanner_calls_rescan(self) -> None:
@@ -658,19 +703,16 @@ class TestReconciliationLoop:
         await loop._rescan_hardware()
 
     async def test_reconcile_once_hardware_eval_failure_leaves_containers_untouched(
-        self,
+        self, tmp_path: Path
     ) -> None:
-        """K-01: a failed microphone evaluation aborts the cycle before sync_state.
+        """K-01: a failed microphone evaluation aborts before syncing config files or workers."""
+        config_dir = tmp_path / "config" / "recorder"
+        store = RecorderConfigStore(config_dir)
+        recorder = _make_recorder_config("mic-01", workspace_name="mic-ws")
+        store.write_if_changed(recorder)
 
-        The desired state is then unknown, not empty: syncing against an empty
-        list would stop every running Recorder as orphaned. The next cycle
-        retries.
-        """
         mgr = MagicMock()
-        mgr.list_managed.return_value = [
-            {"name": "silvasonic-recorder-mic", "labels": {"io.silvasonic.device_id": "mic-01"}}
-        ]
-        recorder = _make_spec(name="silvasonic-recorder-mic")
+        mgr.list_managed.return_value = [{"name": "worker1", "labels": {}}]
         worker = _make_spec(name="worker1")
         hardware = FakeEvaluator(
             error=OperationalError("SELECT ...", {}, Exception("database is locked"))
@@ -680,6 +722,7 @@ class TestReconciliationLoop:
             mgr,
             hardware_evaluator=hardware,
             sys_evaluator=FakeEvaluator([worker]),
+            recorder_config_store=store,
             interval=1.0,
         )
 
@@ -692,6 +735,7 @@ class TestReconciliationLoop:
             with pytest.raises(CycleAbortedError):
                 await loop._reconcile_once()
 
+            assert (config_dir / "mic-01.json").is_file()
             mgr.sync_state.assert_not_called()
             mgr.stop_and_remove.assert_not_called()
             mgr.start.assert_not_called()
@@ -701,62 +745,59 @@ class TestReconciliationLoop:
             hardware.specs = [recorder]
             await loop._reconcile_once()
 
+        assert (config_dir / "mic-01.json").is_file()
         mgr.sync_state.assert_called_once()
         desired, _actual = mgr.sync_state.call_args[0]
-        assert desired == [recorder, worker]
+        assert desired == [worker]
 
-    async def test_reconcile_once_keeps_recorder_whose_spec_failed(self) -> None:
-        """K-01: a microphone whose spec fails to build keeps its running Recorder.
+    async def test_reconcile_once_keeps_recorder_whose_spec_failed(self, tmp_path: Path) -> None:
+        """K-01: a microphone whose config fails to build keeps its existing config file.
 
-        Without a spec it is not desired; it must still not count as orphaned.
-        A Recorder whose microphone is no longer eligible is stopped as before.
+        Without a desired config it must still not be deleted as orphaned.
+        An orphaned microphone's config file is removed as usual.
         """
-        kept = {
-            "name": "silvasonic-recorder-broken",
-            "labels": {"io.silvasonic.device_id": "mic-broken"},
-        }
-        orphan = {
-            "name": "silvasonic-recorder-gone",
-            "labels": {"io.silvasonic.device_id": "mic-gone"},
-        }
-        mgr = ContainerManager(MagicMock())
+        config_dir = tmp_path / "config" / "recorder"
+        store = RecorderConfigStore(config_dir)
+        store.write_if_changed(_make_recorder_config("mic-broken", workspace_name="broken-ws"))
+        store.write_if_changed(_make_recorder_config("mic-gone", workspace_name="gone-ws"))
+
+        mgr = MagicMock()
+        mgr.list_managed.return_value = []
+        mgr.sync_state.return_value = set()
 
         loop = ReconciliationLoop(
             mgr,
             hardware_evaluator=FakeEvaluator(failed={"mic-broken"}),
             sys_evaluator=FakeEvaluator([]),
+            recorder_config_store=store,
             interval=1.0,
         )
 
-        with (
-            patch("silvasonic.controller.reconciler.get_session") as mock_session,
-            patch.object(mgr, "list_managed", return_value=[kept, orphan]),
-            patch.object(mgr, "stop_and_remove", return_value=True) as stop,
-            patch.object(mgr, "start") as start,
-        ):
+        with patch("silvasonic.controller.reconciler.get_session") as mock_session:
             mock_ctx = AsyncMock()
             mock_session.return_value.__aenter__ = AsyncMock(return_value=mock_ctx)
             mock_session.return_value.__aexit__ = AsyncMock()
 
             await loop._reconcile_once()
 
-        stop.assert_called_once_with("silvasonic-recorder-gone")
-        start.assert_not_called()
+        assert (config_dir / "mic-broken.json").is_file()
+        assert not (config_dir / "mic-gone.json").exists()
+        mgr.stop_and_remove.assert_not_called()
+        mgr.start.assert_not_called()
 
-    async def test_reconcile_once_worker_eval_failure_leaves_containers_untouched(self) -> None:
-        """A failed worker evaluation aborts the cycle like a failed microphone one.
-
-        Without the worker specs every running worker would count as orphaned,
-        be stopped and leave its claim behind.
-        """
+    async def test_reconcile_once_worker_eval_failure_leaves_containers_untouched(
+        self, tmp_path: Path
+    ) -> None:
+        """A failed worker evaluation aborts the cycle like a failed microphone one."""
         mgr = MagicMock()
         mgr.list_managed.return_value = [{"name": "worker1", "labels": {}}]
-        spec = _make_spec(name="recorder1")
+        cfg = _make_recorder_config("mic-01")
 
         loop = ReconciliationLoop(
             mgr,
-            hardware_evaluator=FakeEvaluator([spec]),
+            hardware_evaluator=FakeEvaluator([cfg]),
             sys_evaluator=FakeEvaluator(error=Exception("DB dead")),
+            recorder_config_dir=tmp_path / "config" / "recorder",
             interval=1.0,
         )
 
@@ -875,11 +916,11 @@ class TestReconciliationLoopStats:
         mgr.list_managed.return_value = []  # No containers running
         mgr.sync_state = MagicMock()
 
-        spec = _make_spec(name="silvasonic-recorder-new-mic")
+        spec = _make_spec(name="silvasonic-birdnet")
         reconciler = ReconciliationLoop(
             mgr,
-            hardware_evaluator=FakeEvaluator([spec]),  # One desired container
-            sys_evaluator=FakeEvaluator([]),
+            hardware_evaluator=FakeEvaluator([]),
+            sys_evaluator=FakeEvaluator([spec]),  # One desired worker container
             interval=1.0,
         )
         stats = ControllerStats(startup_duration_s=0.0, summary_interval_s=9999.0)
@@ -938,7 +979,7 @@ class TestReconciliationLoopStats:
         # Actual running container has an OLD config hash label
         mgr.list_managed.return_value = [
             {
-                "name": "silvasonic-recorder-drift",
+                "name": "silvasonic-birdnet",
                 "status": "running",
                 "labels": {"io.silvasonic.config_hash": "old_hash_123"},
             }
@@ -947,14 +988,14 @@ class TestReconciliationLoopStats:
 
         # Desired spec has a NEW config hash (simulating config drift)
         spec = _make_spec(
-            name="silvasonic-recorder-drift",
+            name="silvasonic-birdnet",
             labels={"io.silvasonic.config_hash": "new_hash_456"},
         )
 
         reconciler = ReconciliationLoop(
             mgr,
-            hardware_evaluator=FakeEvaluator([spec]),
-            sys_evaluator=FakeEvaluator([]),
+            hardware_evaluator=FakeEvaluator([]),
+            sys_evaluator=FakeEvaluator([spec]),
             interval=1.0,
         )
         stats = ControllerStats(startup_duration_s=0.0, summary_interval_s=9999.0)

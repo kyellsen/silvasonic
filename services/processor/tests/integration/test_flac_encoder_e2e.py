@@ -1,4 +1,4 @@
-"""Integration tests for the FLAC encoder against a real ffmpeg subprocess."""
+"""Integration tests for the in-process libFLAC encoder."""
 
 from __future__ import annotations
 
@@ -29,15 +29,11 @@ def synthetic_wav(tmp_path: Path) -> Path:
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_real_wav_to_flac(synthetic_wav: Path) -> None:
-    """Verify that encode_wav_to_flac successfully uses ffmpeg to create a FLAC file.
-
-    This ensures the CLI arguments inside the Python module are syntactically
-    correct for the ffmpeg binary installed in our environment.
-    """
+    """Verify that encode_wav_to_flac creates a valid FLAC file via libsndfile/libFLAC."""
     output_dir = synthetic_wav.parent
     result_flac = await encode_wav_to_flac(synthetic_wav, output_dir)
 
-    assert result_flac.exists(), "FLAC file was not created by ffmpeg"
+    assert result_flac.exists(), "FLAC file was not created"
     assert result_flac.suffix == ".flac", "Output file does not have .flac extension"
     assert result_flac.stat().st_size > 0, "FLAC file is empty"
 

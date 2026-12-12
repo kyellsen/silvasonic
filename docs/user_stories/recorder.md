@@ -1,6 +1,6 @@
 # User Stories — Recorder Service
 
-> **Service:** Recorder · **Tier:** 2 (Immutable)
+> **Service:** Recorder · **Tier:** 2 (Native systemd template unit `silvasonic-recorder@<instance_id>.service`, [ADR-0042](../adr/0042-native-units-rust-first.md), [ADR-0051](../adr/0051-rust-recorder-and-flac-first-storage.md))
 
 ---
 
@@ -37,14 +37,14 @@
 ### Acceptance Criteria
 
 #### Recording Robustness
-- [x] The recording service is the last to be terminated by the system — in case of memory shortage, analysis services are stopped first.
-- [x] A failure of status transmission (Redis) does not stop the recording.
-- [x] A failure of the Controller → recording continues undisturbed.
-- [x] On errors in the recording pipeline, an automatic restart occurs.
+- [x] The recording service is the last to be terminated by the system (`OOMScoreAdjust=-999`) — in case of memory shortage, analysis services are stopped first.
+- [x] Recording has zero dependency on Redis, the database, or the network — status is written atomically to `<SILVASONIC_RUNTIME_PATH>/<instance_id>/status.json`.
+- [x] A failure of the Controller → recording continues undisturbed (`udev` + systemd own the Recorder process lifecycle).
+- [x] On errors in the recording pipeline, systemd restarts the unit automatically (`Restart=always`, `StartLimitIntervalSec=0`).
 
 #### Isolation from other services
-- [x] No other service (BirdNET, Bats) may impact the recording (Enforced by Controller cgroups).
-- [x] All non-recording services receive CPU and memory limits (Enforced by Controller).
+- [x] No other service (BirdNET, Bats) may impact the recording (Enforced by systemd unit slices/limits and Controller container limits).
+- [x] All non-recording services receive CPU and memory limits (Enforced by systemd / Controller).
 - [x] Analysis and upload services access recording files **read-only** (Enforced by Zero-Trust mounts).
 - [x] The crash of any analysis or upload service has no impact.
 
@@ -71,14 +71,15 @@
 
 ### Acceptance Criteria
 
-- [x] Original recording: hardware-native sample rate and bit depth → `recorder/{name}/data/raw/*.wav`.
-- [x] Standard recording: 48 kHz, 16-bit → `recorder/{name}/data/processed/*.wav`.
+- [x] Original recording: hardware-native sample rate and bit depth → `recorder/{name}/data/raw/*.flac` (legacy `.wav` stays readable).
+- [x] Standard recording: 48 kHz, 16-bit → `recorder/{name}/data/processed/*.flac` (when enabled by profile).
 - [x] Both streams are written simultaneously without mutual interference.
-- [x] Incomplete segments remain in `.buffer/` — only fully written files appear in `data/`.
+- [x] Incomplete segments remain in `.buffer/` — only synced, complete files are promoted atomically into `data/`.
 
 ### References
 
 - [ADR-0011: Audio Recording Strategy](../adr/0011-audio-recording-strategy.md)
+- [ADR-0051: Native Rust Recorder Binary & FLAC-First Storage](../adr/0051-rust-recorder-and-flac-first-storage.md)
 - [Recorder README](https://github.com/kyellsen/silvasonic/blob/main/services/recorder/README.md)
 
 ---

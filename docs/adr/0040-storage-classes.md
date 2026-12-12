@@ -16,7 +16,7 @@ From 2027-01-01 two stations at the house record for a year. **Station 1** carri
 
 A 1 TB NVMe at the Janitor's warning threshold of 70 % holds about **8 days** of station 1's audio; at the Panic threshold of 90 % about 10.
 
-**What FLAC saves (measured).** Recordings in the workspace of the development workstation (`~/workspaces/silvasonic/recorder/`), indoors: the 2026-12-05 sets at the desk, the 2026-05-06 set at a place not recorded. Encoded the way the Upload Worker encodes them (`ffmpeg`, FLAC level 5), size of the FLAC file over the size of the WAV file:
+**What FLAC saves (measured).** Recordings in the workspace of the development workstation (`~/workspaces/silvasonic/recorder/`), indoors: the 2026-12-05 sets at the desk, the 2026-05-06 set at a place not recorded. Encoded at FLAC level 5 (the compression level used by the native Recorder and the Upload Worker's legacy WAV encoder; [ADR-0051](0051-rust-recorder-and-flac-first-storage.md)), size of the FLAC file over the size of the WAV file:
 
 | Stream | Set | Files | Median | Range |
 | --- | --- | --- | --- | --- |

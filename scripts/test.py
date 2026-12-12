@@ -18,6 +18,7 @@ Usage:
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import subprocess
 import sys
@@ -174,6 +175,8 @@ def cmd_system() -> list[str]:
         "system",
         "-n",
         str(SYSTEM_WORKERS),
+        "--dist",
+        "loadscope",
         "-p",
         "no:cov",
         "--override-ini",
@@ -301,6 +304,8 @@ def cmd_all() -> list[str]:
         "unit or integration or system or smoke or e2e",
         "-n",
         str(SYSTEM_WORKERS),
+        "--dist",
+        "loadscope",
         "-p",
         "no:cov",
         "--override-ini",
@@ -323,6 +328,8 @@ def cmd_cov_all() -> list[str]:
         "unit or integration or system or smoke or e2e",
         "-n",
         str(SYSTEM_WORKERS),
+        "--dist",
+        "loadscope",
         "--tb=short",
         "-q",
         "-rs",
@@ -352,6 +359,40 @@ def run_smoke() -> int:
 def run_system() -> int:
     """Run system lifecycle tests. Returns exit code."""
     return _pytest("System", cmd_system())
+
+
+_RECORDER_PATH_MODULE = (
+    PROJECT_ROOT
+    / "packages"
+    / "test-utils"
+    / "src"
+    / "silvasonic"
+    / "test_utils"
+    / "_recorder_path.py"
+)
+
+
+def _find_recorder_binary() -> Path | None:
+    """Locate the native Recorder binary via ``find_recorder_binary()``.
+
+    Uses ``silvasonic.test_utils.recorder_binary.find_recorder_binary`` when
+    the workspace virtualenv is active, and loads the stdlib-only
+    ``_recorder_path.py`` module directly when invoked under system
+    ``BOOTSTRAP_PYTHON`` so preflight and tests always share one search order.
+    """
+    try:
+        from silvasonic.test_utils.recorder_binary import find_recorder_binary
+    except ImportError:
+        spec = importlib.util.spec_from_file_location(
+            "_silvasonic_recorder_path", _RECORDER_PATH_MODULE
+        )
+        if spec is None or spec.loader is None:
+            return None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        finder: Callable[..., Path | None] = module.find_recorder_binary
+        return finder(repo_root=PROJECT_ROOT)
+    return find_recorder_binary(repo_root=PROJECT_ROOT)
 
 
 def _preflight_hw() -> None:
@@ -403,17 +444,12 @@ def _preflight_hw() -> None:
     icon = ok if socket_ok else fail
     print(f"  {icon}  Podman socket ...... {socket_detail}")
 
-    # 3. Recorder image
-    image = os.environ.get("SILVASONIC_RECORDER_IMAGE", "localhost/silvasonic_recorder:latest")
-    image_ok = (
-        subprocess.run(
-            ["podman", "image", "exists", image],
-            capture_output=True,
-        ).returncode
-        == 0
-    )
-    icon = ok if image_ok else fail
-    print(f"  {icon}  Recorder image ..... {image}")
+    # 3. Native Recorder binary (ADR-0042 / ADR-0051) — exact same finder the tests use
+    recorder_bin = _find_recorder_binary()
+    binary_ok = recorder_bin is not None
+    binary_detail = str(recorder_bin) if recorder_bin is not None else "NOT FOUND"
+    icon = ok if binary_ok else fail
+    print(f"  {icon}  Recorder binary .... {binary_detail}")
 
     # 4. Check for conflicting background services
     conflict_ok = True
@@ -427,8 +463,6 @@ def _preflight_hw() -> None:
                 "ps",
                 "--filter",
                 "name=silvasonic-controller",
-                "--filter",
-                "name=silvasonic-recorder",
                 "--format",
                 "json",
             ],
@@ -472,7 +506,7 @@ def _preflight_hw() -> None:
 
     print(f"  {thin}")
 
-    if usb_found and socket_ok and image_ok and conflict_ok:
+    if usb_found and socket_ok and binary_ok and conflict_ok:
         print(
             f"  {Colors.OKGREEN}{Colors.BOLD}"
             f"✅ All prerequisites met — running full test suite."
@@ -489,8 +523,8 @@ def _preflight_hw() -> None:
             hints.append(
                 "  → Start Podman: systemctl --user start podman.socket",
             )
-        if not image_ok:
-            hints.append("  → Build images: just build")
+        if not binary_ok:
+            hints.append("  → Build native Recorder: cargo build -p silvasonic-recorder")
         if not conflict_ok:
             hints.append(
                 "  → Stop background services: just stop\n"

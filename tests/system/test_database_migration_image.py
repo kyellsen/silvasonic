@@ -285,6 +285,17 @@ def _backups(directory: Path) -> list[Path]:
     )
 
 
+# Both playbook-step tests execute deploy/prototype/station.yml's fixed container name
+# ``silvasonic-database-migrate-preflight``; keep them module-level (grouped into one
+# scope under ``scripts/test.py``'s ``--dist loadscope``) and carry an explicit
+# ``xdist_group`` mark so two ``podman run --rm --replace --name ...`` calls never race.
+# Note: pytest-xdist 3.8.0 ``--dist loadgroup`` writes ``item._nodeid``, which pytest
+# 9.2.0 ignores (``Node.nodeid`` reads ``self._id``), so ``--dist loadscope`` enforces
+# the serialization today.
+_PREFLIGHT_XDIST_GROUP = pytest.mark.xdist_group("database_migrate_preflight")
+
+
+@_PREFLIGHT_XDIST_GROUP
 @pytest.mark.parametrize("version", range(1, SCHEMA_VERSION))
 def test_step_migrates_a_predecessor_database_and_keeps_a_backup(
     tmp_path: Path, version: int
@@ -313,6 +324,7 @@ def test_step_migrates_a_predecessor_database_and_keeps_a_backup(
     assert schema_version(backup) == version, "a run with nothing to do replaced the backup"
 
 
+@_PREFLIGHT_XDIST_GROUP
 @pytest.mark.parametrize("release", sorted(RELEASED_SCHEMA_VERSIONS))
 def test_step_on_the_database_a_release_left(tmp_path: Path, release: str) -> None:
     """The rollout over a station of that release: migrated with a backup, or left alone."""

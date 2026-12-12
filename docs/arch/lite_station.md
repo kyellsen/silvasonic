@@ -33,8 +33,8 @@ Podman, compose, and Redis do not fit comfortably in 512 MB RAM alongside record
 
 | Service / Unit | Role on Lite Station | State |
 | --- | --- | --- |
-| `silvasonic-recorder@<hardware_id>.service` | udev-started native host unit (`OOMScoreAdjust=-999`), FFmpeg 48 kHz mono capture into local SD ring buffer | Enabled |
-| `processor` | Indexes segments, manages local SD retention (Janitor), compresses to FLAC and uploads completed segments via Store & Forward | Enabled |
+| `silvasonic-recorder@<hardware_id>.service` | udev-started native host unit (`OOMScoreAdjust=-999`), native Rust binary ([ADR-0051](../adr/0051-rust-recorder-and-flac-first-storage.md)) 48 kHz mono FLAC capture into local SD ring buffer | Enabled |
+| `processor` | Indexes segments, manages local SD retention (Janitor), and uploads completed FLAC segments via Store & Forward | Enabled |
 | `fleet-agent` *(or hub-proxied reporting)* | Reports station health and upload backlog to `services/fleet` (exact mechanism TBD below) | Optional |
 | `birdnet`, `bats` | On-device inference workers | Disabled |
 | `web-interface`, `gateway`, `icecast`, `db-viewer` | Local UI and streaming | Disabled |

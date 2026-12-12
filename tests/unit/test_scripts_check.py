@@ -567,7 +567,7 @@ class TestValidationCommandFailureOutput:
 
 @pytest.mark.unit
 class TestRootConftestSlimming:
-    """Root conftest avoids container imports, ffmpeg spawns, and event loops on unit runs."""
+    """Root conftest avoids container imports and event loops on unit runs."""
 
     def test_importing_root_conftest_does_not_import_container_libraries(self) -> None:
         root = Path(__file__).resolve().parents[2]
@@ -615,7 +615,7 @@ class TestRootConftestSlimming:
         fn(int_req)
         int_req.getfixturevalue.assert_called_once_with("_dispose_default_database_engine_async")
 
-    def test_pytest_report_header_skips_ffmpeg_on_unit_runs(self) -> None:
+    def test_root_conftest_has_no_report_header_subprocess_hook(self) -> None:
         root = Path(__file__).resolve().parents[2]
         sys.path.insert(0, str(root))
         try:
@@ -623,29 +623,7 @@ class TestRootConftestSlimming:
         finally:
             sys.path.remove(str(root))
 
-        unit_by_marker: Any = SimpleNamespace(option=SimpleNamespace(markexpr="unit"), args=[])
-        unit_by_path: Any = SimpleNamespace(
-            option=SimpleNamespace(markexpr=""), args=["tests/unit/test_scripts_check.py"]
-        )
-        integration_run: Any = SimpleNamespace(
-            option=SimpleNamespace(markexpr="integration"), args=[]
-        )
-
-        with patch("subprocess.run") as run:
-            assert root_conftest.pytest_report_header(unit_by_marker) is None
-            assert root_conftest.pytest_report_header(unit_by_path) is None
-            run.assert_not_called()
-
-        fake_ffmpeg = subprocess.CompletedProcess(
-            args=["ffmpeg", "-version"], returncode=0, stdout="ffmpeg version 9.0\n", stderr=""
-        )
-        with (
-            patch("shutil.which", return_value="/usr/bin/ffmpeg"),
-            patch("subprocess.run", return_value=fake_ffmpeg) as run,
-        ):
-            header = root_conftest.pytest_report_header(integration_run)
-        assert header == "ffmpeg: ffmpeg version 9.0 (/usr/bin/ffmpeg)"
-        run.assert_called_once()
+        assert not hasattr(root_conftest, "pytest_report_header")
 
     @pytest.mark.parametrize(
         ("fixture_name", "args"),

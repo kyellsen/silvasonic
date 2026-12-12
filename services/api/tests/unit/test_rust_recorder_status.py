@@ -1,9 +1,8 @@
-"""Unit tests for native Rust Recorder status mapping and stopped-state freshness (N-7, R4).
+"""Unit tests for native Rust Recorder status mapping and stopped-state freshness (N-7, R2).
 
 Feeds the drift-checked Rust golden files under ``contracts/service-status/examples/``
 through :func:`activity_from_beat`, :func:`clock_synced`, and :class:`FileStatusSource`,
-verifying both the new typed ``recorder`` block and backward compatibility with the
-legacy container Recorder's ``watchdog_*`` keys.
+verifying the typed ``recorder`` block and stopped-state freshness semantics.
 """
 
 from __future__ import annotations
@@ -38,7 +37,7 @@ def _load_golden(name: str) -> HeartbeatPayload:
 
 @pytest.mark.unit
 class TestRustRecorderStatusMapping:
-    """Station API maps native Recorder ``recorder`` payloads and keeps legacy fallback."""
+    """Station API maps native Recorder ``recorder`` payloads."""
 
     def test_golden_recording_maps_state_counters_and_clock(self) -> None:
         beat = _load_golden("valid_recorder_rust_recording.json")
@@ -138,37 +137,6 @@ class TestRustRecorderStatusMapping:
         assert activity.segment_count == 421
         assert activity.restart_count == 0
         assert activity.restart_limit is None
-
-    def test_legacy_watchdog_status_maps_as_before(self) -> None:
-        beat = HeartbeatPayload(
-            service="recorder",
-            instance_id="0869-0389-00000000CAFE",
-            timestamp=1_798_785_000.0,
-            health={"status": "error", "live": True, "components": {}},
-            activity="error",
-            meta={
-                "recording": {
-                    "active": False,
-                    "segments_promoted": 17,
-                    "watchdog_restarts": 5,
-                    "watchdog_max_restarts": 5,
-                    "watchdog_giving_up": True,
-                    "watchdog_last_failure": "alsa xrun loop",
-                    "clock_synchronized": False,
-                }
-            },
-        )
-
-        activity = activity_from_beat(beat, last_segment_at=None)
-
-        assert activity.state == "failed"
-        assert activity.segment_count == 17
-        assert activity.restart_count == 5
-        assert activity.restart_limit == 5
-        assert activity.failure_reason == "alsa xrun loop"
-        assert (
-            clock_synced(Heartbeats(available=True, by_instance={beat.instance_id: beat})) is False
-        )
 
 
 @pytest.mark.unit

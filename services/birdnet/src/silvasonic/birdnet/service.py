@@ -593,7 +593,7 @@ class BirdNETService(SilvaService):
         """Return the file of the segment right before ``recording``, if contiguous.
 
         Same device, ending where ``recording`` starts, still on disk.  A gap
-        (FFmpeg restart, device unplugged) or a deleted file yields ``None``.
+        (Recorder restart, device unplugged) or a deleted file yields ``None``.
         """
         result = await session.execute(
             select(
