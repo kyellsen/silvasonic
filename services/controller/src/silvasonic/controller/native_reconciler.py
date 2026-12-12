@@ -613,11 +613,13 @@ class ReconciliationCore:
         sync_failed_ids: frozenset[str] = frozenset()
         sync_error: str | None = None
         try:
+            scan_ok = not scan_failed and not self._unknown_cards
             sync_result = await self._to_thread(
                 self._recorder_config_store.sync,
                 desired_recorders,
                 preserve_ids=self._evaluator.failed_hardware_ids,
-                remove_orphans=not scan_failed and not self._unknown_cards,
+                remove_orphans=scan_ok,
+                overwrite_existing=scan_ok,
             )
             if isinstance(sync_result, ConfigSyncResult):
                 sync_failed_ids = sync_result.failed
