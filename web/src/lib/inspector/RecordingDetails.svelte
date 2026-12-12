@@ -7,6 +7,7 @@
 import AudioLines from "@lucide/svelte/icons/audio-lines";
 import Play from "@lucide/svelte/icons/play";
 import TriangleAlert from "@lucide/svelte/icons/triangle-exclamation-point";
+import { untrack } from "svelte";
 import type { Schemas } from "#lib/api/client.ts";
 import EmptyState from "#lib/components/EmptyState.svelte";
 import Facts from "#lib/components/Facts.svelte";
@@ -24,15 +25,26 @@ import { recordingPath } from "#lib/shell/nav.ts";
 import { player } from "#lib/shell/player.svelte.ts";
 import { station } from "#lib/shell/station.svelte.ts";
 import Spectrogram from "#lib/spectrogram/Spectrogram.svelte";
-import { audioGone, audioOf } from "#lib/timeline/audio.ts";
+import { audioGone, audioOf, downloadableStreams } from "#lib/timeline/audio.ts";
+import DownloadLink from "#lib/timeline/DownloadLink.svelte";
+import { MediaDownloader } from "#lib/timeline/download.svelte.ts";
 
 let { recording }: { recording: Schemas["Recording"] } = $props();
+
+const downloader = new MediaDownloader();
+
+$effect(() => {
+  void recording.id;
+  untrack(() => downloader.reset());
+  return () => downloader.reset();
+});
 
 let microphone = $derived(station.microphoneName(recording.microphone_id));
 let when = $derived(formatDateTimeFull(new Date(recording.started_at), i18n.locale, range.zone));
 /** The file to listen to: the standard format where there is one, else the raw one (lib/timeline/audio.ts). */
 let audio = $derived(audioOf(recording));
 let gone = $derived(audioGone(recording));
+let streams = $derived(downloadableStreams(recording));
 
 function play(): void {
   if (!audio) return;
@@ -85,6 +97,35 @@ let analysis = $derived(
       <AudioLines aria-hidden="true" />{m.recording_open()}
     </Button>
   </div>
+
+  {#if streams.length > 0}
+    <div class="space-y-2">
+      <div class="grid gap-2">
+        {#each streams as stream (stream.kind)}
+          <DownloadLink
+            {downloader}
+            key={stream.kind}
+            url={stream.url}
+            label={stream.kind === "raw"
+              ? m.recording_download_raw()
+              : m.recording_download_processed()}
+            class="w-full"
+            testid={`recording-download-${stream.kind}`}
+          />
+        {/each}
+      </div>
+      {#if downloader.busy}
+        <p class="text-xs text-muted-foreground" role="status" data-testid="recording-download-status">
+          {m.media_download_preparing()}
+        </p>
+      {/if}
+      {#if downloader.error}
+        <p class="text-sm text-danger-text" role="alert" data-testid="recording-download-error">
+          {downloader.error}
+        </p>
+      {/if}
+    </div>
+  {/if}
 
   {#if audio}
     {#key recording.id}<Spectrogram {recording} />{/key}
