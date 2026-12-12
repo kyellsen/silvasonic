@@ -3070,6 +3070,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../../adr/0051-rust-recorder-and-flac-first-storage/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0051: Native Rust Recorder & FLAC-First Storage
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../../adr/0053-environmental-data-model-and-sources/" class="md-nav__link">
         
   
@@ -4528,7 +4556,7 @@
 
 <h1 id="port-allocation">Port Allocation<a class="headerlink" href="#port-allocation" title="Permanent link">&para;</a></h1>
 <blockquote>
-<p><strong>Status:</strong> Normative (Mandatory) · <strong>Implemented:</strong> Partial (since v0.1.0) — Database (5432), Controller (9100), Recorder health (9500) are AS-IS; all others TO-BE
+<p><strong>Status:</strong> Normative (Mandatory) · <strong>Implemented:</strong> Partial (since v0.1.0) — Redis (6379), Controller (9100), Processor (9200), API (8000), Fleet-Agent (9300), Gateway HTTP (80/8080) are AS-IS; Database is SQLite (no port) and the native Recorder opens no TCP port (network-isolated)
 <strong>Scope:</strong> System-wide port scheme</p>
 </blockquote>
 <p>All Silvasonic services use a consistent port scheme. <code>.env</code> chooses the host ports; the internal ports are fixed in <code>compose.yml</code>.</p>
@@ -4580,11 +4608,11 @@
 <td>✅ Implemented (ADR-0047)</td>
 </tr>
 <tr>
-<td><strong>Recorder</strong> (Health)</td>
-<td>9500</td>
+<td><strong>Recorder</strong> (Native)</td>
 <td>—</td>
-<td>— (internal only)</td>
-<td>✅ Scaffold</td>
+<td>—</td>
+<td>— (no TCP port; status file at <code>/run/silvasonic/&lt;id&gt;/status.json</code>)</td>
+<td>✅ Implemented (ADR-0042, ADR-0051)</td>
 </tr>
 <tr>
 <td><strong>BirdNET</strong> (Health)</td>
@@ -4648,14 +4676,14 @@
 <h2 id="health-port-convention">Health Port Convention<a class="headerlink" href="#health-port-convention" title="Permanent link">&para;</a></h2>
 <ul>
 <li>Services <strong>with an API</strong> (Controller, API): Health is a route on the API port (<code>/healthy</code> on <code>9100</code>, <code>8000</code>)</li>
-<li>Services <strong>without an API</strong> (Recorder, BirdNET, Bats, Weather): Use <code>silvasonic.core.health</code> on default port <code>9500</code></li>
+<li>Containerized Tier 2 workers <strong>without an API</strong> (BirdNET, Bats, Weather): Use <code>silvasonic.core.health</code> on default port <code>9500</code></li>
 <li>Compose health checks run <strong>inside</strong> the container — no host port needed</li>
-<li>Multiple recorder instances can all use <code>9500</code> internally (container isolation)</li>
+<li>The native Rust Recorder runs with network isolation (<code>PrivateNetwork=yes</code>), opens no TCP port, and reports health via <code>&lt;SILVASONIC_RUNTIME_PATH&gt;/&lt;instance_id&gt;/status.json</code></li>
 </ul>
 <h2 id="production-vs-development">Production vs. Development<a class="headerlink" href="#production-vs-development" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>Production</strong>: Only Caddy exposes ports (80 today, 443 with TLS in v0.12.0 — requires <code>net.ipv4.ip_unprivileged_port_start=80</code> in <code>/etc/sysctl.conf</code> or override via <code>.env</code>). All other services communicate via the internal <code>silvasonic-net</code> Podman network.</li>
-<li><strong>Development</strong>: Gateway uses 8080 (rootless-safe; 8443 with TLS in v0.12.0). Controller (9100), Database (5432), Redis (6379) exposed on localhost for debugging. Recorder has no host port.</li>
+<li><strong>Development</strong>: Gateway uses 8080 (rootless-safe; 8443 with TLS in v0.12.0). Controller (9100), Processor (9200), API (8000), Redis (6379) exposed on localhost for debugging. The native Recorder has no TCP port.</li>
 </ul>
 
 

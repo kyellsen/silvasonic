@@ -2024,10 +2024,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#7-implementation-ffmpeg-audio-engine-v040" class="md-nav__link">
+  <a href="#7-implementation-native-rust-recorder-v0130-as-is" class="md-nav__link">
     <span class="md-ellipsis">
       
-        7. Implementation: FFmpeg Audio Engine (v0.4.0)
+        7. Implementation: Native Rust Recorder (v0.13.0 — AS-IS)
       
     </span>
   </a>
@@ -3122,6 +3122,34 @@
     
   
     ADR-0050: Fleet Platform Identity, Tenancy and Remote Access
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0051-rust-recorder-and-flac-first-storage/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0051: Native Rust Recorder & FLAC-First Storage
   
 
     
@@ -4640,10 +4668,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#7-implementation-ffmpeg-audio-engine-v040" class="md-nav__link">
+  <a href="#7-implementation-native-rust-recorder-v0130-as-is" class="md-nav__link">
     <span class="md-ellipsis">
       
-        7. Implementation: FFmpeg Audio Engine (v0.4.0)
+        7. Implementation: Native Rust Recorder (v0.13.0 — AS-IS)
       
     </span>
   </a>
@@ -4672,8 +4700,8 @@
 
 <h1 id="adr-0011-audio-recording-strategy-raw-vs-processed">ADR-0011: Audio Recording Strategy (Raw vs Processed)<a class="headerlink" href="#adr-0011-audio-recording-strategy-raw-vs-processed" title="Permanent link">&para;</a></h1>
 <blockquote>
-<p><strong>Status:</strong> Accepted (amended 2026-03-30; amended 2026-12-10 by <a href="../0042-native-units-rust-first/">ADR-0042</a> and ADR-0051 <em>Native Rust Recorder Binary &amp; FLAC-First Storage</em>) • <strong>Date:</strong> 2026-01-31</p>
-<p><strong>Amended 2026-12-10 (<a href="../0042-native-units-rust-first/">ADR-0042</a>, B-1):</strong> The Dual Stream Architecture (<code>raw</code> and optional <code>processed</code>) and segment naming stay in force; local storage format moves from WAV to <strong>FLAC</strong> (both streams, one channel per capsule) under <strong>ADR-0051</strong> (<em>Native Rust Recorder Binary &amp; FLAC-First Storage</em>, authored on the Recorder's branch; storage part accepted 2026-12-10; CPU figures stay marked unverified until measured during the Stage 1 soak).</p>
+<p><strong>Status:</strong> Accepted (amended 2026-03-30; amended 2026-12-10 by <a href="../0042-native-units-rust-first/">ADR-0042</a> and 2026-12-11 by <a href="../0051-rust-recorder-and-flac-first-storage/">ADR-0051</a>) • <strong>Date:</strong> 2026-01-31</p>
+<p><strong>Amended 2026-12-10 / 2026-12-11 (<a href="../0042-native-units-rust-first/">ADR-0042</a> B-1, <a href="../0051-rust-recorder-and-flac-first-storage/">ADR-0051</a>):</strong> The Dual Stream Architecture (<code>raw</code> and optional <code>processed</code>) and segment naming stay in force; local storage format moved from WAV to <strong>FLAC</strong> (both streams) written directly by the native Rust Recorder binary (<code>crates/silvasonic-recorder</code>, <code>alsa-rs</code> + <code>libsoxr</code> + <code>libFLAC</code>), while legacy <code>.wav</code> files remain readable across the stack. CPU figures stay marked unverified until measured on the Raspberry Pi 5.</p>
 <p><strong>NOTE:</strong> The <code>processor</code> (v0.5.0) is implemented. The <code>uploader</code> has been archived as a standalone service and is being integrated into the Processor as a Cloud-Sync-Worker (v0.6.0). References to <code>birdnet</code>, <code>batdetect</code>, or <code>weather</code> refer to planned services.</p>
 </blockquote>
 <h2 id="1-context-problem">1. Context &amp; Problem<a class="headerlink" href="#1-context-problem" title="Permanent link">&para;</a></h2>
@@ -4743,7 +4771,7 @@
 </li>
 <li><strong>Negative:</strong><ul>
 <li>Requires up to double the storage for local recordings when both streams are active (raw + processed).</li>
-<li>CPU overhead for real-time resampling to produce the processed stream (handled by FFmpeg, see ADR-0024).</li>
+<li>CPU overhead for real-time resampling to produce the processed stream (handled natively by <code>libsoxr</code> in the Rust Recorder, see <a href="../0051-rust-recorder-and-flac-first-storage/">ADR-0051</a>).</li>
 </ul>
 </li>
 </ul>
@@ -4803,13 +4831,12 @@ If upload <em>is</em> enabled, the <code>uploaded_at</code> condition is strictl
 <p><em>Amended 2026-12-05 (<a href="../0040-storage-classes/">ADR-0040</a>):</em> <code>uploaded_at</code> means <strong>settled</strong>: the archive owes nothing more for the recording, because every file the archive wanted is uploaded or it wanted none. A file the archive does not want is released to the Janitor as if it were uploaded. The fallback also applies when the <code>cloud_sync</code> module is on but no target (<code>sync.remote_type</code>) is set.</p>
 <p><em>Amended 2026-12-06:</em> the warning comes once when the fallback starts, <code>janitor.cloud_sync_fallback_cleared</code> once when it ends; <code>cloud_sync_fallback</code> in the cycle's own log lines says it every cycle.</p>
 <p>The exact implementation details, thresholds, and deletion rules are maintained authoritatively in the <strong><a href="../../services/processor/">Processor Service Documentation</a></strong>.</p>
-<h2 id="7-implementation-ffmpeg-audio-engine-v040">7. Implementation: FFmpeg Audio Engine (v0.4.0)<a class="headerlink" href="#7-implementation-ffmpeg-audio-engine-v040" title="Permanent link">&para;</a></h2>
+<h2 id="7-implementation-native-rust-recorder-v0130-as-is">7. Implementation: Native Rust Recorder (v0.13.0 — AS-IS)<a class="headerlink" href="#7-implementation-native-rust-recorder-v0130-as-is" title="Permanent link">&para;</a></h2>
 <blockquote>
-<p><strong>Status:</strong> Implemented (since v0.4.0)
-<strong>See:</strong> <a href="../0024-ffmpeg-audio-engine/">ADR-0024</a> for the full architectural decision.</p>
+<p><strong>Status:</strong> Implemented (direct cut-over 2026-12-11, superseding v0.4.0 <a href="../0024-ffmpeg-audio-engine/">ADR-0024</a>)
+<strong>See:</strong> <a href="../0051-rust-recorder-and-flac-first-storage/">ADR-0051</a> and <a href="../0042-native-units-rust-first/">ADR-0042</a> for the full architectural decision.</p>
 </blockquote>
-<p>The Dual Stream output (Raw + Processed) is produced by a single <strong>FFmpeg subprocess</strong> managed by the Recorder service. FFmpeg handles ALSA capture, resampling, segmentation, and WAV encoding in native C code — the Python GIL never touches the audio path.</p>
-<p>The Recorder's Python process manages FFmpeg's lifecycle and atomically promotes completed segments from <code>.buffer/</code> to <code>data/</code> via filesystem polling and <code>os.replace()</code>.</p>
+<p>The Dual Stream output (Raw + Processed) is produced by the standalone native Rust binary (<code>crates/silvasonic-recorder</code>), running as a <code>udev</code>-activated systemd template unit (<code>silvasonic-recorder@&lt;instance_id&gt;.service</code>). It captures directly from ALSA into a lock-free ring buffer, resamples to 48 kHz via <code>libsoxr</code>, encodes lossless <code>.flac</code> segments directly via <code>libFLAC</code>, and atomically promotes synced segments from <code>.buffer/</code> to <code>data/</code> alongside a daily UTC segment journal.</p>
 
 
 

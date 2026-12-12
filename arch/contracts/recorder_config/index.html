@@ -754,10 +754,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#2-file-location-identity-lifecycle-to-be" class="md-nav__link">
+  <a href="#2-file-location-identity-lifecycle-as-is" class="md-nav__link">
     <span class="md-ellipsis">
       
-        2. File Location, Identity &amp; Lifecycle (TO-BE)
+        2. File Location, Identity &amp; Lifecycle (AS-IS)
       
     </span>
   </a>
@@ -3072,6 +3072,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../../../adr/0051-rust-recorder-and-flac-first-storage/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0051: Native Rust Recorder & FLAC-First Storage
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../../../adr/0053-environmental-data-model-and-sources/" class="md-nav__link">
         
   
@@ -4476,10 +4504,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#2-file-location-identity-lifecycle-to-be" class="md-nav__link">
+  <a href="#2-file-location-identity-lifecycle-as-is" class="md-nav__link">
     <span class="md-ellipsis">
       
-        2. File Location, Identity &amp; Lifecycle (TO-BE)
+        2. File Location, Identity &amp; Lifecycle (AS-IS)
       
     </span>
   </a>
@@ -4530,21 +4558,20 @@
 
 <h1 id="contract-recorder-config">Contract: <code>recorder-config</code><a class="headerlink" href="#contract-recorder-config" title="Permanent link">&para;</a></h1>
 <blockquote>
-<p><strong>Status:</strong> Normative (<strong>TO-BE</strong>, Stage 1) · <strong>Version:</strong> <code>1.0.0</code>
+<p><strong>Status:</strong> Normative (<strong>AS-IS</strong>, enforced since 2026-12-11) · <strong>Version:</strong> <code>1.0.0</code>
 <strong>Source Model:</strong> <code>silvasonic.core.schemas.recorder.RecorderConfig</code>
 <strong>JSON Schema:</strong> <a href="https://github.com/kyellsen/silvasonic/blob/main/contracts/recorder-config/schema.json"><code>contracts/recorder-config/schema.json</code></a>
 <strong>Identity Vectors:</strong> <a href="https://github.com/kyellsen/silvasonic/blob/main/contracts/recorder-config/examples/device_identity_vectors.json"><code>contracts/recorder-config/examples/device_identity_vectors.json</code></a>
-<strong>Authority:</strong> <a href="../../../adr/0042-native-units-rust-first/">ADR-0042</a> (D-3, D-8, B-1 to B-4, B-3a, B-6, B-6a)</p>
+<strong>Authority:</strong> <a href="../../../adr/0042-native-units-rust-first/">ADR-0042</a> (D-3, D-8, B-1 to B-4, B-3a, B-6, B-6a), <a href="../../../adr/0051-rust-recorder-and-flac-first-storage/">ADR-0051</a></p>
 </blockquote>
 <h2 id="1-purpose">1. Purpose<a class="headerlink" href="#1-purpose" title="Permanent link">&para;</a></h2>
-<p><strong>AS-IS:</strong> The Controller injects Recorder settings into each Podman container through environment variables (<code>SILVASONIC_RECORDER_DEVICE</code>, <code>SILVASONIC_RECORDER_PROFILE_SLUG</code>, <code>SILVASONIC_INSTANCE_ID</code>, <code>SILVASONIC_RECORDER_CONFIG_JSON</code>) and a bind-mounted workspace directory.</p>
-<p><strong>TO-BE:</strong> <code>recorder-config</code> is a standalone model of its own (it no longer reuses the legacy <code>RecorderRuntimeConfig</code> sections; B-4). A field appears here only if the native Rust Recorder reads it and behaves differently by it, or echoes it in <code>RecorderStatus</code> for correlation (<code>revision</code>, <code>profile_slug</code>). Legacy fields (<code>audio.match</code>, <code>stream.live_stream_enabled</code>, <code>processing.chunk_frames</code>, <code>processing.highpass_filter_hz</code>, <code>log_startup_s</code>, <code>log_summary_interval_s</code>, every <code>watchdog_*</code> field, and the 60 s segment-duration ceiling) are removed.</p>
-<h2 id="2-file-location-identity-lifecycle-to-be">2. File Location, Identity &amp; Lifecycle (TO-BE)<a class="headerlink" href="#2-file-location-identity-lifecycle-to-be" title="Permanent link">&para;</a></h2>
+<p><strong>AS-IS:</strong> <code>recorder-config</code> is the Controller's sole lever over the native Rust Recorder (<code>RecorderConfigStore</code>, <code>services/controller/src/silvasonic/controller/recorder_config.py</code>). It is a standalone contract model (<code>silvasonic.core.schemas.recorder.RecorderConfig</code>; the former container env-var injection and legacy <code>RecorderRuntimeConfig</code> sections were removed on 2026-12-11 under <a href="../../../adr/0051-rust-recorder-and-flac-first-storage/">ADR-0051</a>). A field appears here only if the native Rust Recorder reads it and behaves differently by it, or echoes it in <code>RecorderStatus</code> for correlation (<code>revision</code>, <code>profile_slug</code>).</p>
+<h2 id="2-file-location-identity-lifecycle-as-is">2. File Location, Identity &amp; Lifecycle (AS-IS)<a class="headerlink" href="#2-file-location-identity-lifecycle-as-is" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>Path:</strong> <code>&lt;data_root&gt;/config/recorder/&lt;instance_id&gt;.json</code> (default <code>/var/lib/silvasonic/config/recorder/&lt;instance_id&gt;.json</code>), mode <code>0644</code>, owner <code>silvasonic:silvasonic</code>.</li>
-<li><strong>Atomic write &amp; single Controller lever (B-6):</strong> To enable or reconfigure a microphone, the Controller writes to a sibling temporary file, fsyncs, and renames onto <code>&lt;instance_id&gt;.json</code>, bumping <code>revision</code> on every material change. To disable a microphone, the Controller removes <code>&lt;instance_id&gt;.json</code>. The Controller never talks to systemd and no root <code>reconcile</code> service exists.</li>
+<li><strong>Atomic write &amp; single Controller lever (B-6):</strong> To enable or reconfigure a microphone, the Controller writes to a sibling temporary file, fsyncs, sets mode <code>0644</code>, renames onto <code>&lt;instance_id&gt;.json</code>, and fsyncs the directory, bumping <code>revision</code> on every material change (persisted across removals and restarts in <code>.revisions</code>). To disable a microphone, the Controller removes <code>&lt;instance_id&gt;.json</code>. The Controller never talks to systemd or Podman for Recorders, and no root <code>reconcile</code> service exists.</li>
 <li><strong>Self-waiting Recorder (B-3, B-3a, B-6, B-6a):</strong> <code>udev</code> starts <code>silvasonic-recorder@&lt;instance_id&gt;.service</code> for every plugged USB capture device whose identity matches <code>INSTANCE_ID_PATTERN</code> (with no <code>ConditionPathExists=</code> and no <code>BindsTo=</code> on a device unit). The Recorder watches <code>&lt;data_root&gt;/config/recorder/&lt;instance_id&gt;.json</code> and its ALSA device by itself:<ul>
-<li>File absent: stays in <code>standby</code> (<code>reason: "no_config"</code>) and <strong>never opens or probes the capture device</strong> (during Stage 1 a microphone may still belong to a container Recorder, B-6a).</li>
+<li>File absent: stays in <code>standby</code> (<code>reason: "no_config"</code>) and <strong>never opens or probes the capture device</strong> (B-6a).</li>
 <li>File invalid, unreadable, higher major <code>contract_version</code>, or <code>instance_id != %i</code> at start: stays in <code>standby</code> (<code>reason: "config_rejected"</code> with <code>detail</code>), does <strong>not</strong> exit.</li>
 <li>File invalid, unreadable, higher major <code>contract_version</code>, or <code>instance_id != %i</code> while recording: <strong>keeps recording with the active configuration</strong> and reports <code>state: "recording", reason: "config_rejected"</code> with <code>detail</code> (B-3).</li>
 <li>File valid and changed while recording: taken over <strong>in the running process</strong> — finalises the open segment and re-initialises on the same path as a device that went and returned (B-3a). The Recorder <strong>never exits for a configuration change</strong> (with <code>Restart=always</code> and growing delay, exiting would cost up to the restart delay cap after earlier restarts); every exit is a failure or the answer to a signal.</li>

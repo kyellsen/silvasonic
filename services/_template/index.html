@@ -2973,6 +2973,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../../adr/0051-rust-recorder-and-flac-first-storage/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0051: Native Rust Recorder & FLAC-First Storage
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../../adr/0053-environmental-data-model-and-sources/" class="md-nav__link">
         
   
@@ -4627,7 +4655,7 @@ Instead, strictly follow the format in <code>../../services/_template_readme.md<
 
 <ul>
 <li><strong>ML Model:</strong> e.g., BatDetect2, BirdNET</li>
-<li><strong>Audio:</strong> e.g., <code>soundfile</code> (reading WAV), <code>numpy</code> — Note: Recorder uses <code>ffmpeg</code> (ADR-0024)</li>
+<li><strong>Audio:</strong> e.g., <code>soundfile</code> (reading <code>.flac</code>/<code>.wav</code>), <code>numpy</code> — Note: Recorder is a native Rust binary using <code>alsa-rs</code>, <code>libsoxr</code>, and <code>libFLAC</code> (ADR-0051)</li>
 <li><strong>External APIs:</strong> e.g., OpenMeteo</li>
 </ul>
 <h2 id="7-open-questions-future-ideas">7. Open Questions &amp; Future Ideas<a class="headerlink" href="#7-open-questions-future-ideas" title="Permanent link">&para;</a></h2>

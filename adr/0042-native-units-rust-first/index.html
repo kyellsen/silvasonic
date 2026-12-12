@@ -3253,6 +3253,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../0051-rust-recorder-and-flac-first-storage/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0051: Native Rust Recorder & FLAC-First Storage
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../0053-environmental-data-model-and-sources/" class="md-nav__link">
         
   
@@ -4900,21 +4928,21 @@
 <strong>Carries forward:</strong> <a href="../0041-service-status-and-logs-without-redis/">ADR-0041</a>, <a href="../0047-fleet-stage-1-status-reports/">ADR-0047</a>, <a href="../0048-network-setup-wifi/">ADR-0048</a>, <a href="../0049-reference-hardware-media-and-platforms/">ADR-0049</a></p>
 </blockquote>
 <h2 id="1-context-problem">1. Context &amp; Problem<a class="headerlink" href="#1-context-problem" title="Permanent link">&para;</a></h2>
-<p><strong>AS-IS:</strong> A Silvasonic station runs on a Raspberry Pi 5 (Debian 13, <code>aarch64</code>) as a stack of rootless Podman containers managed by <code>podman-compose</code> (under a systemd user unit) and a privileged Python Controller speaking to the host Podman socket (<a href="../0004-use-podman/">ADR-0004</a>, <a href="../0013-tier2-container-management/">ADR-0013</a>). Redis carries status heartbeats, live log streaming, and an unused reconcile nudge (<a href="../0019-unified-service-infrastructure/">ADR-0019</a>, <a href="../0022-live-log-streaming/">ADR-0022</a>), while status files under <code>$XDG_RUNTIME_DIR/silvasonic</code> have been introduced beside Redis for the Station API (<a href="../0041-service-status-and-logs-without-redis/">ADR-0041</a> stage 1). Only the network helper already runs as a native systemd system unit (<a href="../0048-network-setup-wifi/">ADR-0048</a>).</p>
+<p><strong>AS-IS (pre-ADR-0042 baseline, 2026-12-10; Stage 1 native Recorder cut-over landed with <a href="../0051-rust-recorder-and-flac-first-storage/">ADR-0051</a>):</strong> A Silvasonic station ran on a Raspberry Pi 5 (Debian 13, <code>aarch64</code>) as a stack of rootless Podman containers managed by <code>podman-compose</code> (under a systemd user unit) and a privileged Python Controller speaking to the host Podman socket (<a href="../0004-use-podman/">ADR-0004</a>, <a href="../0013-tier2-container-management/">ADR-0013</a>). Redis carries status heartbeats, live log streaming, and an unused reconcile nudge (<a href="../0019-unified-service-infrastructure/">ADR-0019</a>, <a href="../0022-live-log-streaming/">ADR-0022</a>), while status files (originally under <code>$XDG_RUNTIME_DIR/silvasonic</code> in <a href="../0041-service-status-and-logs-without-redis/">ADR-0041</a> stage 1, now defaulting to <code>/run/silvasonic</code> to match the native Recorder unit) were introduced beside Redis for the Station API. Only the network helper already ran as a native systemd system unit (<a href="../0048-network-setup-wifi/">ADR-0048</a>).</p>
 <p>Running the station stack on real hardware surfaced structural defects that containers and rootless user units cannot fix cleanly:</p>
 <ol>
 <li><strong>No real kernel OOM protection or I/O priority for the Recorder.</strong> Rootless Podman lacks <code>CAP_SYS_RESOURCE</code> and silently clamps <code>oom_score_adj=-999</code> to the user session's floor (<code>200</code> under a user systemd session, <code>0</code> under SSH; <a href="../0020-resource-limits-qos/">ADR-0020 §2.3</a>). On Debian 13, the user slice (<code>user@1000.service</code>) delegates <code>cpu</code>, <code>memory</code>, and <code>pids</code> but <strong>not</strong> <code>io</code>, so <code>IOWeight</code> cannot be enforced for user-owned processes. Podman also dropped Tier 2 CPU quotas when sent without a period.</li>
 <li><strong>Recording startup depends on the control plane.</strong> After a power cut, no Recorder can start until <code>podman-compose</code> → <code>database-migrate</code> → Redis → Controller → SQLite → Podman socket all succeed. Any failure in the orchestration chain blocks audio capture.</li>
 <li><strong>Container assumptions collide with native operation.</strong> Every Tier 2 service binds port <code>9500</code> on <code>0.0.0.0</code>, which collides natively and exposes internal endpoints on the LAN. <code>/run/silvasonic</code> had competing <code>RuntimeDirectory=silvasonic</code> declarations across units. Container paths (<code>/data/...</code>, <code>/app/...</code>), container DNS hostnames (<code>api:8000</code>), and baked-in ML model layers inside OCI images add deployment weight (~13+ GB in the container image store).</li>
-<li><strong>Audio capture and ultrasonic DSP bottlenecks.</strong> Driving FFmpeg as a subprocess ties the most critical path to FFmpeg CLI flag drift across releases and adds subprocess supervision complexity. Ultrasonic bat triggering and signal processing in Python/NumPy consume multiple seconds of CPU per 10-second 384 kHz segment.</li>
+<li><strong>Audio capture and ultrasonic DSP bottlenecks.</strong> Driving an external media CLI as a subprocess (<a href="../0024-ffmpeg-audio-engine/">ADR-0024</a>) tied the most critical path to CLI flag drift across releases and added subprocess supervision complexity. Ultrasonic bat triggering and signal processing in Python/NumPy consume multiple seconds of CPU per 10-second 384 kHz segment.</li>
 </ol>
-<p><strong>Direction (2026-12-10):</strong> The owner set a clear MVP direction: the product is built as an MVP and the measuring station serves as a test bench where planned rollout interruptions are accepted (while silent audio loss and unintended audio deletion remain defects); Rust is used where the admission rule of <a href="../0045-rust-signal-kernels/">ADR-0045</a> holds (plus the Recorder now and, later, the root network helper for security); the Rust Recorder without FFmpeg and a container-free station stack move forward now rather than after 2027-01-01; automated verification is mandatory at every layer; and cross-component interfaces are specified, versioned, and tolerant of additive evolution up front.</p>
+<p><strong>Direction (2026-12-10, updated 2026-12-11):</strong> The owner set a clear MVP direction: the product is built as an MVP and the measuring station serves as a test bench where planned rollout interruptions are accepted (while silent audio loss and unintended audio deletion remain defects); Rust is used where the admission rule of <a href="../0045-rust-signal-kernels/">ADR-0045</a> holds (plus the Recorder now and, later, the root network helper for security); the standalone Rust Recorder (<a href="../0051-rust-recorder-and-flac-first-storage/">ADR-0051</a>, accepted 2026-12-11 with direct cut-over and full removal of the superseded Python Recorder) and a container-free station stack move forward now rather than after 2027-01-01; automated verification is mandatory at every layer; and cross-component interfaces are specified, versioned, and tolerant of additive evolution up front.</p>
 <hr />
 <h2 id="2-decision">2. Decision<a class="headerlink" href="#2-decision" title="Permanent link">&para;</a></h2>
 <p><strong>TO-BE:</strong> <strong>We chose:</strong> Every service on a Silvasonic station runs as a <strong>native systemd system unit</strong> under an unprivileged system user <code>silvasonic</code> (with <strong>no root code of ours besides the station installer and, later, the network helper</strong>, plus the distribution's system Caddy unit), with <strong>no containers, no Podman, and no Redis on the station</strong>. The native Rust Recorder writes <strong>FLAC locally</strong> (both streams, one channel per capsule; B-1), waits on its own for its configuration file and capture device without any root reconciler (B-3, B-6), and reports a typed <code>RecorderStatus</code> with an explicit <code>stopped</code> end state (B-5). All cross-language interfaces are defined once as Pydantic models in <code>packages/core</code>, exported to JSON Schema under <code>contracts/</code>, tolerant of unknown fields within one major version (B-2), and tested against shared example and vector suites in both Python and Rust.</p>
 <p>The off-station <strong>fleet server</strong> (<code>services/fleet</code>) is unaffected by the container exit on stations and remains a container deployed as a Podman Quadlet on its host (<a href="../0047-fleet-stage-1-status-reports/">ADR-0047</a>).</p>
 <h3 id="21-language-split-and-local-format-d-1-b-1-b-12">2.1 Language Split and Local Format (D-1, B-1, B-12)<a class="headerlink" href="#21-language-split-and-local-format-d-1-b-1-b-12" title="Permanent link">&para;</a></h3>
-<p>The admission rule of <a href="../0045-rust-signal-kernels/">ADR-0045</a> remains in force: a component moves to Rust only where the rule is met (plus the Recorder now and the root network helper later strictly for the security reason of keeping an interpreter out of a root daemon). ADR-0045's earlier exclusions ("capture stays FFmpeg" and "all Rust lives in one crate / one wheel") are replaced by this ADR. This supersedes <a href="../0024-ffmpeg-audio-engine/">ADR-0024</a> for target capture (keeping Python+FFmpeg as fallback during the Stage 1 soak).</p>
+<p>The admission rule of <a href="../0045-rust-signal-kernels/">ADR-0045</a> remains in force: a component moves to Rust only where the rule is met (plus the Recorder now and the root network helper later strictly for the security reason of keeping an interpreter out of a root daemon). ADR-0045's earlier exclusions (keeping the superseded Python/subprocess capture engine and keeping all Rust in one crate / one wheel) are replaced by this ADR and <a href="../0051-rust-recorder-and-flac-first-storage/">ADR-0051</a>. Together they supersede <a href="../0024-ffmpeg-audio-engine/">ADR-0024</a> completely (direct cut-over decided 2026-12-11, no station fallback).</p>
 <table>
 <thead>
 <tr>
@@ -4927,9 +4955,9 @@
 <tbody>
 <tr>
 <td><strong>Recorder</strong></td>
-<td>Python + FFmpeg in container</td>
-<td><strong>Rust</strong> standalone binary (no FFmpeg), native systemd template unit</td>
-<td>Stage 1 (soak) / Stage 2 (final layout)</td>
+<td><strong>Rust</strong> standalone binary (<code>silvasonic-recorder</code>, <a href="../0051-rust-recorder-and-flac-first-storage/">ADR-0051</a>), native systemd template unit</td>
+<td>Same native systemd template unit in final <code>silvasonic</code> layout</td>
+<td>Stage 1 (direct cut-over) / Stage 2 (final layout)</td>
 </tr>
 <tr>
 <td><strong>Bat trigger &amp; ultrasonic DSP</strong></td>
@@ -4993,7 +5021,7 @@
 </tr>
 </tbody>
 </table>
-<p><strong>Local audio format (B-1, decided 2026-12-10):</strong> The native Recorder writes <strong>FLAC locally</strong> for both streams, one channel per capsule. The storage decision of <strong>ADR-0051</strong> (<em>Native Rust Recorder Binary &amp; FLAC-First Storage</em>, authored on the Recorder's branch and not duplicated here) is <strong>accepted</strong>; its CPU figures remain marked as <strong>not reproduced until the Stage 1 soak on the measuring station has measured them</strong>. <a href="../0011-audio-recording-strategy/">ADR-0011</a> is amended accordingly: the dual-stream architecture stays, while local storage format moves to ADR-0051. <code>recorder-config.output_format</code> is required with no default (<code>"flac"</code> or <code>"wav"</code>). <strong>Rollout pre-flight guard:</strong> a rollout installing a native Recorder on a station <strong>aborts before changing anything</strong> if the station's other services (Indexer, Janitor, Station API media route, analysis workers) do not yet understand <code>.flac</code>.</p>
+<p><strong>Local audio format (B-1, decided 2026-12-10; ADR-0051 accepted 2026-12-11):</strong> The native Recorder writes <strong>FLAC locally</strong> for both streams, one channel per capsule (<a href="../0051-rust-recorder-and-flac-first-storage/">ADR-0051</a>; CPU figures remain marked as <strong>not reproduced until the Stage 1 soak on the measuring station has measured them</strong>). <a href="../0011-audio-recording-strategy/">ADR-0011</a> is amended accordingly: the dual-stream architecture stays, while local storage format moves to ADR-0051. <code>recorder-config.output_format</code> is required with no default (<code>"flac"</code> or <code>"wav"</code>). <strong>Rollout pre-flight guard:</strong> a rollout installing a native Recorder on a station <strong>aborts before changing anything</strong> if the station's other services (Indexer, Janitor, Station API media route, analysis workers) do not yet understand <code>.flac</code>.</p>
 <h3 id="22-native-systemd-system-units-d-2-b-6-b-9">2.2 Native systemd System Units (D-2, B-6, B-9)<a class="headerlink" href="#22-native-systemd-system-units-d-2-b-6-b-9" title="Permanent link">&para;</a></h3>
 <p>Every station service runs as a <strong>systemd system unit</strong> installed from the active release into <code>/etc/systemd/system/</code>, grouped under <code>silvasonic.target</code>:</p>
 <ul>
@@ -5123,7 +5151,7 @@
 <li><strong>Automatic rollback (A-4, B-8):</strong> On acceptance failure, the installer flips <code>/opt/silvasonic/current</code> back to the previous release and calls the <strong>same</strong> host-file apply function. If <code>PRAGMA user_version</code> increased during the upgrade, it stops all database-client units (<code>silvasonic.target</code>, <code>silvasonic-birdnet.service</code>, <code>silvasonic-bats.service</code>), <strong>sets the current database files (<code>silvasonic.db</code>, <code>-wal</code>, <code>-shm</code>) aside under a dated name (never deletes them)</strong>, and copies the dated pre-migration <code>VACUUM INTO</code> backup into place preserving <code>silvasonic:silvasonic</code> ownership and mode (<code>0644</code>). It then restarts <code>silvasonic-database-migrate.service</code>, <code>silvasonic.target</code>, active analysis workers, reloads/restarts <code>caddy.service</code> when Gateway or web files changed, and restarts active Recorders <strong>one at a time</strong> with the same per-instance check.</li>
 <li><strong>Measuring-station migration (D-10, B-10, B-10a):</strong><ul>
 <li><strong>Precondition:</strong> the Python side that understands <code>.flac</code> (Indexer, Janitor, Station API media routes, and analysis workers) lands on <code>main</code> alongside the native Recorder release tooling before the station switches over.</li>
-<li><strong>Stage 1 (direct Recorder cut-over — decided 2026-12-11, replacing the earlier scripted hand-over):</strong> The earlier scripted dual-Recorder hand-over (B-10a) was retired on 2026-12-11: there is no period running both the container Recorder and the native Recorder. Instead, Stage 1 lands the Rust Recorder binary, units, Debian 13 release tarball, <code>deploy/native/install.py</code>, <code>deploy/native/accept_recorder.py</code>, and <code>.flac</code>-capable Python services, then switches the Controller directly to writing <code>&lt;data_root&gt;/config/recorder/&lt;instance_id&gt;.json</code> files and removes the Python/FFmpeg Recorder completely. Stage 2 migrates the remaining station services to native systemd units and repeats acceptance in the final <code>silvasonic</code> unit layout.</li>
+<li><strong>Stage 1 (direct Recorder cut-over — decided 2026-12-11, no hand-over):</strong> The earlier scripted dual-Recorder hand-over (B-10a) was retired on 2026-12-11: there is no period running both the container Recorder and the native Recorder, and no station fallback. Stage 1 lands the Rust Recorder binary, units, Debian 13 release tarball, <code>deploy/native/install.py</code>, <code>deploy/native/accept_recorder.py</code>, and <code>.flac</code>-capable Python services, switches the Controller directly to writing <code>&lt;data_root&gt;/config/recorder/&lt;instance_id&gt;.json</code> files and reading <code>&lt;runtime&gt;/&lt;instance_id&gt;/status.json</code> (never Redis, zero Podman calls for Recorders), and removes the superseded Python container Recorder (<a href="../0024-ffmpeg-audio-engine/">ADR-0024</a>) completely. Stage 2 migrates the remaining station services to native systemd units and repeats acceptance in the final <code>silvasonic</code> unit layout.</li>
 <li><strong>Stage 2 (cut-over):</strong> The existing workspace is moved once into <code>/var/lib/silvasonic/</code> and handed over to <code>silvasonic:silvasonic</code>; nothing is deleted, and the stopped container stack stays installed for one week as fallback. Rebooting, kernel command line edits, boot order changes, and network configuration remain owner-executed actions.</li>
 </ul>
 </li>
@@ -5146,7 +5174,7 @@
 </tr>
 <tr>
 <td><strong>Stage 1</strong></td>
-<td><strong>Native Rust Recorder cut-over (decided 2026-12-11, replacing scripted hand-over):</strong> Rust Recorder without FFmpeg (FLAC local default per B-1, standby/config lifecycle per B-3/B-3a/B-6/B-6a, <code>RecorderStatus</code> &amp; <code>SILVASONIC_RELEASE_VERSION</code> per B-5/B-5a, per-segment journal per B-7), fault-injection tests, Debian 13 release tarball (<code>&lt;version&gt;+&lt;sha&gt;/manifest.json</code>), installer and acceptance script landed beside <code>.flac</code>-capable Python services, followed by direct Controller cut-over and full removal of the Python/FFmpeg Recorder (no dual-Recorder period)</td>
+<td><strong>Direct native Rust Recorder cut-over (decided 2026-12-11, no hand-over):</strong> Native Rust Recorder (<a href="../0051-rust-recorder-and-flac-first-storage/">ADR-0051</a>, FLAC local default per B-1, standby/config lifecycle per B-3/B-3a/B-6/B-6a, <code>RecorderStatus</code> &amp; <code>SILVASONIC_RELEASE_VERSION</code> per B-5/B-5a, per-segment journal per B-7), fault-injection tests, Debian 13 release tarball (<code>&lt;version&gt;+&lt;sha&gt;/manifest.json</code>), installer and acceptance script landed beside <code>.flac</code>-capable Python services, with direct Controller cut-over to <code>recorder-config</code> files and status files and full removal of the superseded Python container Recorder (no dual-Recorder period, no fallback)</td>
 <td>2026-12-13</td>
 </tr>
 <tr>
@@ -5310,7 +5338,7 @@
 <hr />
 <h2 id="3-options-considered">3. Options Considered<a class="headerlink" href="#3-options-considered" title="Permanent link">&para;</a></h2>
 <ul>
-<li><strong>Stage 1 transition — scripted hand-over (superseded 2026-12-11 by direct Recorder cut-over):</strong> Originally planned (B-10a) to soak the native Recorder on one microphone alongside the container Recorder; retired on 2026-12-11 in favour of landing the Rust Recorder release tooling and <code>.flac</code>-capable Python services first, then switching the Controller directly to <code>recorder-config</code> files and removing the Python/FFmpeg Recorder completely without a dual-Recorder period. Stage 2 replaces the remaining container stack wholesale and repeats acceptance in the final <code>silvasonic</code> unit layout.</li>
+<li><strong>Stage 1 transition — scripted hand-over (superseded 2026-12-11 by direct Recorder cut-over):</strong> Originally planned (B-10a) to soak the native Recorder on one microphone alongside the container Recorder; retired on 2026-12-11 in favour of landing the Rust Recorder release tooling and <code>.flac</code>-capable Python services first, then switching the Controller directly to <code>recorder-config</code> files and status files and removing the superseded Python container Recorder completely without a dual-Recorder period or station fallback. Stage 2 replaces the remaining container stack wholesale and repeats acceptance in the final <code>silvasonic</code> unit layout.</li>
 <li><strong>Rootless systemd user units (<code>systemctl --user</code>):</strong> Rejected. User managers cannot set negative <code>OOMScoreAdjust</code> (silently clamped to the session floor), Debian 13 does not delegate the <code>io</code> cgroup controller to <code>user@1000.service</code> so <code>IOWeight</code> is unavailable, <code>udev</code> cannot natively activate user template units without brittle hooks, and <code>$XDG_RUNTIME_DIR</code> depends on <code>user-runtime-dir@</code> rather than existing before user login at <code>/run/silvasonic</code>.</li>
 <li><strong>Root <code>reconcile</code> oneshot (<code>silvasonic-reconcile.path</code> / <code>.service</code>) for Recorder and worker lifecycle:</strong> Rejected (B-6, B-9). Adding custom root code to start/stop units widens the root attack surface unnecessarily. Having the Recorder wait on its own for its config file and device eliminates root lifecycle code for Recorders completely; worker activation uses systemd primitives without any root code of ours.</li>
 <li><strong>Keeping Podman containers (or Quadlets) for Python services while running only the Recorder natively:</strong> Rejected. Maintaining two runtime worlds on the same edge device preserves OCI image builds, ~13+ GB of container storage overhead on the station, UID-mapping ownership mismatches between native <code>silvasonic</code> and rootless containers, and container networking/mount plumbing — without delivering stronger isolation than systemd unit sandboxing inside a dedicated appliance OS. Containers stay only where they fit: the off-station fleet server (<a href="../0047-fleet-stage-1-status-reports/">ADR-0047</a>).</li>
@@ -5332,7 +5360,7 @@
 </li>
 <li><strong>Negative:</strong><ul>
 <li><strong>Two toolchains in CI:</strong> CI must build and test both Python (pinned 3.14 target venv for <code>aarch64</code> Debian 13) and Rust (<code>aarch64</code> in Debian 13 + <code>x86_64</code>), plus cross-language contract checks.</li>
-<li><strong>Host dependency management:</strong> Host binaries/libraries (<code>caddy</code>, <code>rclone</code>, <code>libasound2t64</code>, <code>libflac14</code>, <code>libsoxr0</code>, plus <code>ffmpeg</code> only until Python Recorder/Processor FLAC migration completes) must be installed by host provisioning rather than hidden in Containerfiles.</li>
+<li><strong>Host dependency management:</strong> Host binaries/libraries (<code>caddy</code>, <code>rclone</code>, <code>libasound2t64</code>, <code>libflac14</code>, <code>libsoxr0</code>) must be installed by host provisioning rather than hidden in Containerfiles.</li>
 <li><strong>Test harness transition:</strong> Integration and system tests that currently rely on <code>compose.yml</code> and a Redis testcontainer must migrate to the Stage 2 native process harness before station <code>compose.yml</code> is deleted (B-11).</li>
 <li><strong>One-time station migration:</strong> Moving the measuring station workspace into <code>/var/lib/silvasonic/</code> and switching ownership to <code>silvasonic:silvasonic</code> in Stage 2 requires a planned maintenance window (with the stopped container stack retained for one week as fallback).</li>
 </ul>
@@ -5395,8 +5423,8 @@
 </tr>
 <tr>
 <td><a href="../0024-ffmpeg-audio-engine/">ADR-0024</a></td>
-<td><strong>Superseded for stations</strong></td>
-<td>Target Recorder capture leaves the FFmpeg subprocess for the standalone Rust binary; Python+FFmpeg stays untouched during the Stage 1 soak (B-10).</td>
+<td><strong>Superseded</strong></td>
+<td>Superseded completely on 2026-12-11 by <a href="../0051-rust-recorder-and-flac-first-storage/">ADR-0051</a> and ADR-0042: Recorder capture runs in the standalone native Rust binary, and the Python container Recorder has been deleted with no station fallback.</td>
 </tr>
 <tr>
 <td><a href="../0029-system-worker-orchestration/">ADR-0029</a></td>
@@ -5416,7 +5444,7 @@
 <tr>
 <td><a href="../0045-rust-signal-kernels/">ADR-0045</a></td>
 <td><strong>Amended</strong></td>
-<td>The Rust admission rule stays in force; "capture stays FFmpeg" and "one crate, one wheel" are replaced by ADR-0042 (B-12).</td>
+<td>The Rust admission rule stays in force; the earlier exclusions (keeping the superseded Python capture engine and one crate / one wheel) are replaced by ADR-0042 and <a href="../0051-rust-recorder-and-flac-first-storage/">ADR-0051</a> (B-12).</td>
 </tr>
 <tr>
 <td><a href="../0048-network-setup-wifi/">ADR-0048</a></td>
@@ -5435,7 +5463,7 @@
 <li><strong>Typed <code>RecorderStatus</code>, end state &amp; single version source (B-5, B-5a):</strong> Named open model <code>RecorderStatus</code> (no <code>watchdog_*</code>, no <code>oom_score_adj</code>), closed <code>reason</code> vocabulary, boot-scoped <code>start_count</code>, optional top-level <code>version</code> compiled into the Recorder from <code>SILVASONIC_RELEASE_VERSION</code> (<code>&lt;version&gt;+&lt;short_sha&gt;</code> in release builds, <code>&lt;crate&gt;-dev</code> otherwise) and reported identically by <code>--version</code> and <code>status.json</code>; <code>state: "stopped"</code> never goes stale.</li>
 <li><strong>Per-segment journal (B-7):</strong> One daily UTC file per microphone at <code>&lt;data_root&gt;/recorder/&lt;workspace_name&gt;/journal/segments-YYYY-MM-DD.jsonl</code>, one line per segment (<code>v</code>, <code>segment</code>, <code>frames_lost_before</code>, <code>files</code> map, no <code>duration_s</code>, no float gap, no <code>fsync</code> per line), with ADR-0011 <code>segment_name_vectors.json</code>.</li>
 <li><strong>Release layout, installer &amp; CI Python venv (A-4, B-5a, B-8):</strong> <code>/opt/silvasonic/releases/&lt;version&gt;+&lt;sha&gt;/manifest.json</code>; installer refuses any binary whose <code>--version</code> names another release; one shared host-file apply function for install and rollback; Recorders restarted one at a time proving <code>status.version == &lt;manifest.version&gt;+&lt;manifest.commit[:8]&gt;</code> + release path + fresh status; CI builds and ships the target Python venv (stations never run <code>uv sync</code> or <code>pip</code>); unprivileged <code>User=silvasonic</code> DB migrations with non-destructive rollback.</li>
-<li><strong>Workers, Stage 1 cut-over &amp; end of Compose (B-9, B-10, B-11; updated 2026-12-11):</strong> Workers use systemd <code>Restart=on-failure</code> with growing delay and start limit plus installer-written per-RAM-class memory drop-ins; Stage 1 lands the Rust Recorder release tooling and <code>.flac</code>-capable Python services and then cuts the Controller over directly while removing the Python/FFmpeg Recorder completely (the 2026-12-10 scripted hand-over B-10a was retired on 2026-12-11); Stage 2 moves system tests to a native process harness and deletes station <code>compose.yml</code> at the end of Stage 2.</li>
+<li><strong>Workers, Stage 1 cut-over &amp; end of Compose (B-9, B-10, B-11; updated 2026-12-11):</strong> Workers use systemd <code>Restart=on-failure</code> with growing delay and start limit plus installer-written per-RAM-class memory drop-ins; Stage 1 lands the Rust Recorder release tooling and <code>.flac</code>-capable Python services and cuts the Controller over directly to <code>recorder-config</code> and status files while removing the superseded Python container Recorder completely (the 2026-12-10 scripted hand-over B-10a was retired on 2026-12-11); Stage 2 moves system tests to a native process harness and deletes station <code>compose.yml</code> at the end of Stage 2.</li>
 <li><strong>Native library linking, journald drop-in &amp; D-Bus isolation (A-3, A-6):</strong> Rust Recorder links dynamically against Debian 13's <code>libasound2t64</code>, <code>libflac14</code>, and <code>libsoxr0</code> for the MVP, <strong>switching to static linking when the first station runs on another Linux distribution</strong> (A-6); <code>journald</code> retention ships as <code>/etc/systemd/journald.conf.d/50-silvasonic.conf</code>; network helper socket lives under <code>/run/silvasonic/network-helper/</code> (<code>root:silvasonic-net</code>, <code>0750</code>), and every other unit sets <code>InaccessiblePaths=/run/dbus/system_bus_socket</code>.</li>
 </ol>
 <h3 id="remaining-open-points">Remaining Open Points<a class="headerlink" href="#remaining-open-points" title="Permanent link">&para;</a></h3>
@@ -5480,7 +5508,7 @@
 </ul>
 </li>
 <li><strong>Service adoption of <code>fleet-report</code> <code>protocol_version</code> and Station API <code>RecorderStatus</code> mapping.</strong><ul>
-<li><em>Note:</em> Stage 4 adopts explicit <code>protocol_version: 1</code> emission in <code>services/fleet-agent</code> and <code>N</code>/<code>N - 1</code> enforcement in <code>services/fleet</code>. Stage 2 updates <code>services/api/src/silvasonic/api/activity.py</code> to read the typed <code>beat.recorder</code> (<code>RecorderStatus</code>) when present and fall back to legacy <code>meta["recording"]</code> (<code>watchdog_*</code>) otherwise (B-5), and settles how <code>standby</code> maps to <code>ActivityState</code> (which currently defines <code>recording</code>, <code>starting</code>, <code>stopped</code>, <code>failed</code>, <code>unknown</code> and has no <code>standby</code> value).</li>
+<li><em>Note:</em> Stage 4 adopts explicit <code>protocol_version: 1</code> emission in <code>services/fleet-agent</code> and <code>N</code>/<code>N - 1</code> enforcement in <code>services/fleet</code>. Stage 1 (<code>rc2</code>) already updated <code>services/api/src/silvasonic/api/activity.py</code> to read Recorder state strictly from the typed <code>beat.recorder</code> (<code>RecorderStatus</code>) block in <code>&lt;SILVASONIC_RUNTIME_PATH&gt;/&lt;instance_id&gt;/status.json</code> (never Redis, with the legacy <code>meta["recording"]</code> fallback removed; <code>standby</code> maps to <code>starting</code> for <code>no_config</code> and <code>failed</code> for <code>config_rejected</code>/<code>device_missing</code>/<code>device_busy</code>, while <code>stopped</code> maps to <code>failed</code> with its <code>reason</code> when recording is desired).</li>
 </ul>
 </li>
 </ol>

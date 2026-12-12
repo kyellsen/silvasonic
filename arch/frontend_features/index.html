@@ -3407,6 +3407,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../../adr/0051-rust-recorder-and-flac-first-storage/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0051: Native Rust Recorder & FLAC-First Storage
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../../adr/0053-environmental-data-model-and-sources/" class="md-nav__link">
         
   
@@ -6237,16 +6265,16 @@
 </thead>
 <tbody>
 <tr>
-<td><strong>OOM Score Adj</strong> (<code>-999</code> for Recorder)</td>
+<td><strong>OOM Score Adj</strong> (<code>-999</code> for native Recorder)</td>
 <td>US-C04, US-R02</td>
-<td>Controller</td>
-<td>OS-level cgroups configuration — user needs no interaction here</td>
+<td>systemd unit</td>
+<td>OS-level cgroup configuration (<code>silvasonic-recorder@.service</code>) — user needs no interaction here</td>
 </tr>
 <tr>
-<td><strong>CPU/Memory Limits</strong> per Container</td>
+<td><strong>CPU/Memory Limits</strong> per Service</td>
 <td>US-C04</td>
-<td>Controller</td>
-<td>Set automatically on container creation — no tuning necessary</td>
+<td>systemd / Controller</td>
+<td>Set automatically on unit or container creation — no tuning necessary</td>
 </tr>
 <tr>
 <td><strong>Zero-Trust Bind Mounts</strong> (RO/RW)</td>
@@ -6255,10 +6283,10 @@
 <td>Security measure that works transparently</td>
 </tr>
 <tr>
-<td><strong>Restart Policy</strong> (Recorder <code>on-failure</code>, max 5; workers <code>no</code>, restarted by the reconciler — AS-IS)</td>
+<td><strong>Restart Policy</strong> (native Recorder <code>Restart=always</code> via systemd; workers <code>no</code>, restarted by the reconciler — AS-IS)</td>
 <td>US-C02</td>
-<td>Controller/Podman</td>
-<td>Container runtime feature — user only sees the result</td>
+<td>systemd / Controller</td>
+<td>Runtime supervision feature — user only sees the result</td>
 </tr>
 <tr>
 <td><strong>Reconciliation Loop</strong> (1s Polling)</td>

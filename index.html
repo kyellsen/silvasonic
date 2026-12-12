@@ -3182,6 +3182,34 @@
   
   
     <li class="md-nav__item">
+      <a href="adr/0051-rust-recorder-and-flac-first-storage/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0051: Native Rust Recorder & FLAC-First Storage
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="adr/0053-environmental-data-model-and-sources/" class="md-nav__link">
         
   
@@ -4827,15 +4855,17 @@
 <a id="__codelineno-2-14" name="__codelineno-2-14" href="#__codelineno-2-14"></a>│   ├── analysis/        # silvasonic-analysis: the loop of the analysis workers
 <a id="__codelineno-2-15" name="__codelineno-2-15" href="#__codelineno-2-15"></a>│   ├── core/            # silvasonic-core: service base class, DB, Redis, heartbeat
 <a id="__codelineno-2-16" name="__codelineno-2-16" href="#__codelineno-2-16"></a>│   └── test-utils/      # silvasonic-test-utils: shared testcontainer fixtures
-<a id="__codelineno-2-17" name="__codelineno-2-17" href="#__codelineno-2-17"></a>├── services/            # Container service definitions &amp; Containerfiles
-<a id="__codelineno-2-18" name="__codelineno-2-18" href="#__codelineno-2-18"></a>│   ├── api/             # Station API (/api/v1, read-only slice)
-<a id="__codelineno-2-19" name="__codelineno-2-19" href="#__codelineno-2-19"></a>│   ├── database/        # Station database docs (SQLite file, no container)
-<a id="__codelineno-2-20" name="__codelineno-2-20" href="#__codelineno-2-20"></a>│   ├── controller/      # Hardware/Container manager
-<a id="__codelineno-2-21" name="__codelineno-2-21" href="#__codelineno-2-21"></a>│   ├── gateway/         # Caddy reverse proxy, HTTPS termination &amp; routing
-<a id="__codelineno-2-22" name="__codelineno-2-22" href="#__codelineno-2-22"></a>│   ├── processor/       # Data ingestion, indexing &amp; retention (Janitor)
-<a id="__codelineno-2-23" name="__codelineno-2-23" href="#__codelineno-2-23"></a>│   └── recorder/        # Audio capture (FFmpeg, Dual Stream)
-<a id="__codelineno-2-24" name="__codelineno-2-24" href="#__codelineno-2-24"></a>├── scripts/             # Build &amp; lifecycle scripts (Python)
-<a id="__codelineno-2-25" name="__codelineno-2-25" href="#__codelineno-2-25"></a>└── tests/               # Cross-cutting tests (integration, system, smoke, e2e)
+<a id="__codelineno-2-17" name="__codelineno-2-17" href="#__codelineno-2-17"></a>├── crates/              # Native Rust binaries
+<a id="__codelineno-2-18" name="__codelineno-2-18" href="#__codelineno-2-18"></a>│   └── silvasonic-recorder/ # Native ALSA + libsoxr + libFLAC Recorder (ADR-0051)
+<a id="__codelineno-2-19" name="__codelineno-2-19" href="#__codelineno-2-19"></a>├── services/            # Container service definitions &amp; service READMEs
+<a id="__codelineno-2-20" name="__codelineno-2-20" href="#__codelineno-2-20"></a>│   ├── api/             # Station API (/api/v1, read-only slice)
+<a id="__codelineno-2-21" name="__codelineno-2-21" href="#__codelineno-2-21"></a>│   ├── database/        # Station database docs (SQLite file, no container)
+<a id="__codelineno-2-22" name="__codelineno-2-22" href="#__codelineno-2-22"></a>│   ├── controller/      # Hardware/config &amp; analysis worker manager
+<a id="__codelineno-2-23" name="__codelineno-2-23" href="#__codelineno-2-23"></a>│   ├── gateway/         # Caddy reverse proxy, HTTPS termination &amp; routing
+<a id="__codelineno-2-24" name="__codelineno-2-24" href="#__codelineno-2-24"></a>│   ├── processor/       # Data ingestion, indexing &amp; retention (Janitor)
+<a id="__codelineno-2-25" name="__codelineno-2-25" href="#__codelineno-2-25"></a>│   └── recorder/        # Native Recorder documentation (binary in crates/silvasonic-recorder)
+<a id="__codelineno-2-26" name="__codelineno-2-26" href="#__codelineno-2-26"></a>├── scripts/             # Build &amp; lifecycle scripts (Python)
+<a id="__codelineno-2-27" name="__codelineno-2-27" href="#__codelineno-2-27"></a>└── tests/               # Cross-cutting tests (integration, system, smoke, e2e)
 </code></pre></div>
 <hr />
 <h2 id="current-services">Current Services<a class="headerlink" href="#current-services" title="Permanent link">&para;</a></h2>
@@ -4895,7 +4925,7 @@
 <tr>
 <td><strong>recorder</strong></td>
 <td>2</td>
-<td>Audio Capture — FFmpeg engine, dual-stream WAV output (ADR-0024)</td>
+<td>Audio Capture — Native Rust binary (<code>crates/silvasonic-recorder</code>), dual-stream FLAC output (ADR-0042, ADR-0051)</td>
 <td>✅ Running</td>
 </tr>
 </tbody>
@@ -5144,7 +5174,7 @@
 <li><a href="adr/0021-frontend-design-system/">ADR-0021: Frontend Design System — Tailwind CSS + DaisyUI + ECharts + Wavesurfer.js</a></li>
 <li><a href="adr/0022-live-log-streaming/">ADR-0022: Live Log Streaming — Podman Logs via Redis SSE</a> <em>(amended by ADR-0042)</em></li>
 <li><a href="adr/0023-configuration-management/">ADR-0023: Configuration Management — YAML Seed, DB Settings, Users Table</a></li>
-<li><a href="adr/0024-ffmpeg-audio-engine/">ADR-0024: FFmpeg Audio Engine — Externalizing the Real-Time Audio Path</a> <em>(superseded by ADR-0042 for stations)</em></li>
+<li><a href="adr/0024-ffmpeg-audio-engine/">ADR-0024: FFmpeg Audio Engine — Externalizing the Real-Time Audio Path</a> <em>(superseded by ADR-0051 and ADR-0042)</em></li>
 <li><a href="adr/0025-recordings-standard-table/">ADR-0025: Recordings Table — Standard PostgreSQL Table (No Hypertable)</a> <em>(retired — obsolete, superseded by ADR-0037)</em></li>
 <li><a href="adr/0026-timescaledb-edge-analytics/">ADR-0026: Database Engine Selection for Edge Analytics</a> <em>(retired — obsolete, superseded by ADR-0037)</em></li>
 <li><a href="adr/0027-birdnet-inference-engine/">ADR-0027: BirdNET Inference Engine</a></li>
@@ -5171,6 +5201,7 @@
 <li><a href="adr/0048-network-setup-wifi/">ADR-0048: Network Setup of a Station — Wi-Fi</a></li>
 <li><a href="adr/0049-reference-hardware-media-and-platforms/">ADR-0049: Reference Hardware, Storage Media and Platforms</a></li>
 <li><a href="adr/0050-fleet-platform-identity-and-tenancy/">ADR-0050: Fleet Platform Identity, Tenancy and Remote Access (Stage 2)</a> <em>(proposed)</em></li>
+<li><a href="adr/0051-rust-recorder-and-flac-first-storage/">ADR-0051: Native Rust Recorder Binary and FLAC-First Local Storage</a> <em>(accepted)</em></li>
 <li><a href="adr/0053-environmental-data-model-and-sources/">ADR-0053: Environmental Data — One Model for Sensors, Weather Stations and Weather Models</a> <em>(proposed)</em></li>
 </ul>
 <h2 id="development">Development<a class="headerlink" href="#development" title="Permanent link">&para;</a></h2>

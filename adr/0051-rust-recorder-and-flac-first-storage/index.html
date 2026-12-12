@@ -15,6 +15,10 @@
         <link rel="canonical" href="https://docs.silvasonic.de/adr/0051-rust-recorder-and-flac-first-storage/">
       
       
+        <link rel="prev" href="../0050-fleet-platform-identity-and-tenancy/">
+      
+      
+        <link rel="next" href="../0053-environmental-data-model-and-sources/">
       
       
         
@@ -25,7 +29,7 @@
     
     
       
-        <title>ADR-0051: Native Rust Recorder Binary and FLAC-First Local Storage - Silvasonic</title>
+        <title>ADR-0051: Native Rust Recorder & FLAC-First Storage - Silvasonic</title>
       
     
     
@@ -102,7 +106,7 @@
         <div class="md-header__topic" data-md-component="header-topic">
           <span class="md-ellipsis">
             
-              ADR-0051: Native Rust Recorder Binary and FLAC-First Local Storage
+              ADR-0051: Native Rust Recorder & FLAC-First Storage
             
           </span>
         </div>
@@ -1523,18 +1527,20 @@
       
   
   
+    
   
   
+  
     
     
     
     
     
-    <li class="md-nav__item md-nav__item--nested">
+    <li class="md-nav__item md-nav__item--active md-nav__item--nested">
       
         
         
-        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_9" >
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_9" checked>
         
           
           <label class="md-nav__link" for="__nav_9" id="__nav_9_label" tabindex="0">
@@ -1555,7 +1561,7 @@
             <span class="md-nav__icon md-icon"></span>
           </label>
         
-        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_9_label" aria-expanded="false">
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_9_label" aria-expanded="true">
           <label class="md-nav__title" for="__nav_9">
             <span class="md-nav__icon md-icon"></span>
             
@@ -2970,6 +2976,203 @@
                 
   
   
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0051: Native Rust Recorder & FLAC-First Storage
+  
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="./" class="md-nav__link md-nav__link--active">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0051: Native Rust Recorder & FLAC-First Storage
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+      
+        
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1-context" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1. Context
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#2-decision" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2. Decision
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="2. Decision">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#21-native-rust-recorder-binary-cratessilvasonic-recorder-as-is" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.1 Native Rust Recorder Binary (crates/silvasonic-recorder) — AS-IS
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#22-full-stack-flac-first-storage-backwards-compatible-with-wav-as-is" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.2 Full-Stack FLAC-First Storage (Backwards-Compatible with .wav) — AS-IS
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#23-direct-cut-over-rollback-reality-as-is" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.3 Direct Cut-Over &amp; Rollback Reality — AS-IS
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#3-ad-hoc-workstation-measurements-unreproduced-reference-only" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        3. Ad-Hoc Workstation Measurements (Unreproduced Reference Only)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#4-verification-status-device-requirements" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4. Verification Status &amp; Device Requirements
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="4. Verification Status &amp; Device Requirements">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#41-what-automated-tests-now-cover-as-is" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4.1 What Automated Tests Now Cover (AS-IS)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#42-what-only-a-run-on-the-real-raspberry-pi-5-device-can-show-to-be" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4.2 What Only a Run on the Real Raspberry Pi 5 Device Can Show (TO-BE)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#5-consequences" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        5. Consequences
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
   
   
     <li class="md-nav__item">
@@ -4366,10 +4569,10 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
-  <a href="#1-context-as-is" class="md-nav__link">
+  <a href="#1-context" class="md-nav__link">
     <span class="md-ellipsis">
       
-        1. Context (AS-IS)
+        1. Context
       
     </span>
   </a>
@@ -4411,10 +4614,10 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#23-rollout-rollback-reality-as-is-to-be" class="md-nav__link">
+  <a href="#23-direct-cut-over-rollback-reality-as-is" class="md-nav__link">
     <span class="md-ellipsis">
       
-        2.3 Rollout &amp; Rollback Reality — AS-IS / TO-BE
+        2.3 Direct Cut-Over &amp; Rollback Reality — AS-IS
       
     </span>
   </a>
@@ -4509,23 +4712,22 @@
 
 <h1 id="adr-0051-native-rust-recorder-binary-and-flac-first-local-storage">ADR-0051: Native Rust Recorder Binary and FLAC-First Local Storage<a class="headerlink" href="#adr-0051-native-rust-recorder-binary-and-flac-first-local-storage" title="Permanent link">&para;</a></h1>
 <blockquote>
-<p><strong>Status:</strong> Proposed (implemented and unit/integration-hardened; pending Raspberry Pi 5 soak, reference comparison, and physical fault-injection verification)
-<strong>Date:</strong> 2026-12-09
-<strong>Supersedes:</strong> <a href="../0024-ffmpeg-audio-engine/">ADR-0024</a> (FFmpeg audio engine, upon acceptance)
+<p><strong>Status:</strong> Accepted • <strong>Date:</strong> 2026-12-11 (proposed 2026-12-09; accepted on the owner's decision of 2026-12-11 to cut over directly to the native Rust Recorder with full removal of the superseded Python container Recorder and no station fallback; rollback is git history and release tags)
+<strong>Supersedes:</strong> <a href="../0024-ffmpeg-audio-engine/">ADR-0024</a>
 <strong>Amends:</strong> <a href="../0011-audio-recording-strategy/">ADR-0011</a> §2.3 (local WAV → FLAC), <a href="../0045-rust-signal-kernels/">ADR-0045</a> (Rust crate workspace)</p>
 </blockquote>
-<h2 id="1-context-as-is">1. Context (AS-IS)<a class="headerlink" href="#1-context-as-is" title="Permanent link">&para;</a></h2>
-<p>Silvasonic stations record continuously on a Raspberry Pi 5 with limited flash endurance (SD card or NVMe SSD, <a href="../0049-reference-hardware-media-and-platforms/">ADR-0049</a>) and often constrained remote uplinks (<a href="../0038-connection-classes-and-upload-path/">ADR-0038</a>). Auditing the previous Python+FFmpeg audio pipeline revealed four compounding limitations:</p>
+<h2 id="1-context">1. Context<a class="headerlink" href="#1-context" title="Permanent link">&para;</a></h2>
+<p>Silvasonic stations record continuously on a Raspberry Pi 5 with limited flash endurance (SD card or NVMe SSD, <a href="../0049-reference-hardware-media-and-platforms/">ADR-0049</a>) and often constrained remote uplinks (<a href="../0038-connection-classes-and-upload-path/">ADR-0038</a>). Auditing the previous Python container audio pipeline (<a href="../0024-ffmpeg-audio-engine/">ADR-0024</a>) revealed four compounding limitations:</p>
 <ol>
-<li><strong>Uncompressed local WAV + duplicate re-encoding:</strong> The Python+FFmpeg Recorder wrote raw PCM <code>.wav</code> segments locally, and the Processor's <code>UploadWorker</code> then spawned <code>ffmpeg -c:a flac -compression_level 5</code> per file before uploading via <code>rclone</code>. Every recorded byte was written twice to disk and decoded/re-encoded on upload.</li>
-<li><strong>FFmpeg segment muxer cannot write valid standalone FLAC segments:</strong> Empirical testing showed that <code>ffmpeg -f segment -segment_format flac</code> reuses one encoder state across segments, writing <code>STREAMINFO.total_samples = 0</code> and an all-zero MD5 on non-final segments and the cumulative stream total/MD5 on the final segment (<code>flac -t</code> fails with <code>MD5 signature mismatch</code>, and <code>libsndfile</code> fails to seek).</li>
+<li><strong>Uncompressed local WAV + duplicate re-encoding:</strong> The superseded container Recorder wrote raw PCM <code>.wav</code> segments locally, and the Processor's <code>UploadWorker</code> then spawned a separate subprocess encoder per file at FLAC level 5 before uploading via <code>rclone</code>. Every recorded byte was written twice to disk and decoded/re-encoded on upload.</li>
+<li><strong>External segment muxer cannot write valid standalone FLAC segments:</strong> Empirical testing of the superseded subprocess segment muxer showed that it reused one encoder state across segments, writing <code>STREAMINFO.total_samples = 0</code> and an all-zero MD5 on non-final segments and the cumulative stream total/MD5 on the final segment (<code>flac -t</code> failed with <code>MD5 signature mismatch</code>, and <code>libsndfile</code> failed to seek).</li>
 <li><strong>Stereo storage for single-capsule USB microphones:</strong> The RØDE NT-USB requires 2-channel ALSA capture (<code>hw:X,0</code>) despite having a single condenser capsule, doubling storage, RAM, and upload volume unless channel 0 is selected before writing.</li>
 <li><strong>10 s audible segments fragment BirdNET inference:</strong> 10 s segments force redundant overlap windows for BirdNET (3 s / 5 s windows) and create 3× more files, <code>fsync</code>s, and SQLite transactions than 30 s segments.</li>
 </ol>
 <p>Archive selection policy stays as decided in <a href="../0040-storage-classes/">ADR-0040</a> §2.2: every stream of every microphone is archived unless an opted-in microphone's ultrasonic raw file is judged silent (<code>release_silent</code>). This ADR does <strong>not</strong> amend ADR-0040 §2.2.</p>
 <h2 id="2-decision">2. Decision<a class="headerlink" href="#2-decision" title="Permanent link">&para;</a></h2>
 <h3 id="21-native-rust-recorder-binary-cratessilvasonic-recorder-as-is">2.1 Native Rust Recorder Binary (<code>crates/silvasonic-recorder</code>) — AS-IS<a class="headerlink" href="#21-native-rust-recorder-binary-cratessilvasonic-recorder-as-is" title="Permanent link">&para;</a></h3>
-<p>Implement the recording pipeline as a single native Rust binary (<code>silvasonic-recorder</code>, dynamically linked against <code>alsa-lib</code>, <code>libsoxr</code>, and <code>libFLAC</code>) with zero Python and zero FFmpeg runtime dependencies:</p>
+<p>Implement the recording pipeline as a single native Rust binary (<code>silvasonic-recorder</code>, dynamically linked against <code>alsa-lib</code>, <code>libsoxr</code>, and <code>libFLAC</code>) with zero Python and zero external media-CLI runtime dependencies:</p>
 <ul>
 <li><strong>Direct ALSA capture (<code>alsa-rs</code> on <code>hw:X,0</code>):</strong> Dedicated capture thread with non-blocking ALSA PCM (<code>pcm.wait</code> 250 ms poll so <code>SIGTERM</code> and stall detection interrupt hung devices promptly), verified negotiated hardware sample rate and channel count, pre-allocated buffers, and no disk/network/stdout blocking on the audio hot path. Explicit <code>EPIPE</code>/<code>ESTRPIPE</code> XRUN recovery (calling <code>pcm.start()</code> only when <code>pcm.state() == State::Prepared</code>), rolling-window monotonic XRUN lost-duration measurement (anchored on the first non-zero audio packet and re-anchored every 5 s of steady capture so USB startup latency and crystal drift never accumulate), ALSA <code>S24_LE</code> sign normalization, and <code>S32LE</code> capture (bit-exact in WAV; top 24 bits in FLAC). (<code>cpal</code> is avoided due to ARM sample-rate issues.)</li>
 <li><strong>Pre-allocated lock-free ring buffer (<code>rtrb</code>):</strong> 25 seconds of audio buffered in RAM (~19.2 MB for 384 kHz S16LE mono; ~2.4 MB for 48 kHz mono), absorbing multi-second storage write stalls up to the ring capacity without dropping samples.</li>
@@ -4534,7 +4736,7 @@
 <li><code>processed</code> stream: software <code>gain_db</code> + <code>libsoxr</code> (<code>SOXR_HQ</code>) resampling to 48 kHz with a reusable scratch buffer and explicit stall error detection.</li>
 <li><strong>Gap boundaries:</strong> Both ring overruns and ALSA XRUNs enqueue an exact sample-position <code>GapEvent</code> alongside the sample ring (<code>4096</code> slots), and unflushed overflow drops are immediately counted in <code>pending_gap_samples()</code> so pre-gap segment timestamps stay accurate and monotonic across long storage stalls. If the gap-marker queue fills up, failed pushes are counted in <code>meta.recording.dropped_gap_markers</code> and coalesced into one combined marker (conserving lost samples) pushed as soon as queue room opens; if the producer drops while the queue is still full, the coalesced marker is handed lock-free to <code>SampleConsumer::pop_gap()</code> or logged as a warning (<code>ring.coalesced_gap_undelivered</code>) with exact frame/sample counts if the consumer is already gone or drops without draining. The writer bounds every ring pop by the pre-gap availability snapshot, re-observes both queues after every gap flush, drains any frames pushed before producer drop, and synchronises <code>raw</code>/<code>processed</code> sequence numbers across boundary-adjacent gaps — no segment is promoted as full-length with a silent splice inside, and <code>segment.short</code> / <code>short_segments.missing_s</code> reports the actual lost audio duration.</li>
 <li>Per-segment <code>libFLAC</code> encoder using <code>FLAC__stream_encoder_init_stream</code> over a raw-pointer-owned (<code>Box::into_raw</code>) Rust <code>File</code> callback sink (compression level 5 default): every segment receives exact <code>STREAMINFO.total_samples</code>, a valid 128-bit PCM MD5 checksum, and Vorbis comment provenance tags (<code>SILVASONIC_RECORDER</code>, <code>SILVASONIC_STREAM</code>, <code>SILVASONIC_RUN_ID</code>, <code>SILVASONIC_SEQ</code>, <code>SILVASONIC_STARTED_AT</code> with microsecond RFC 3339 precision, <code>SILVASONIC_CLOCK_SYNCED</code>, plus rescue tags <code>SILVASONIC_RESCUED_TAIL=truncated</code>, <code>SILVASONIC_RESCUED_REPLACED_FRAMES=&lt;frames&gt;</code>, <code>SILVASONIC_RESCUED_DROPPED_TAIL_FRAMES=&lt;frames|unknown&gt;</code>, or <code>SILVASONIC_RESCUED_HEADER_REPAIRED=true</code> where applicable). Using <code>init_stream</code> ensures write, seek, and flush errors during <code>finish()</code> surface as real I/O errors instead of being swallowed by stdio <code>fclose</code>.</li>
-<li>Pure-Rust RIFF/WAVE fallback (<code>--format wav</code> / <code>SILVASONIC_RECORDER_FORMAT=wav</code>) retained for A/B testing.</li>
+<li>Pure-Rust RIFF/WAVE encoding retained for diagnostics and legacy verification via <code>output_format: "wav"</code> in the <code>contracts/recorder-config</code> JSON file (and <code>silvasonic-recorder verify --format wav</code>).</li>
 <li><strong>Strict configuration &amp; fail-fast error handling:</strong></li>
 <li>Single standalone <code>contracts/recorder-config</code> JSON file read tolerantly within major version 1 (unknown fields ignored everywhere except inside the closed <code>device</code> union); invalid startup configs, higher major versions, mismatched <code>instance_id</code>, or missing <code>output_format</code> hold the Recorder in <code>standby</code> (<code>config_rejected</code>) without opening capture hardware. Valid live updates reload in-process; invalid live updates leave recording running on the active revision with <code>reason: "config_rejected"</code>.</li>
 <li><code>SIGXFSZ</code> is ignored so <code>RLIMIT_FSIZE</code> surfaces <code>EFBIG</code> to the writer thread instead of killing the process silently.</li>
@@ -4552,20 +4754,17 @@
 </ul>
 <h3 id="22-full-stack-flac-first-storage-backwards-compatible-with-wav-as-is">2.2 Full-Stack FLAC-First Storage (Backwards-Compatible with <code>.wav</code>) — AS-IS<a class="headerlink" href="#22-full-stack-flac-first-storage-backwards-compatible-with-wav-as-is" title="Permanent link">&para;</a></h3>
 <ul>
-<li><strong>Processor:</strong> <code>Indexer</code> and <code>Janitor</code> panic fallback handle both <code>.flac</code> and <code>.wav</code>. <code>UploadWorker</code> uploads <code>.flac</code> recordings directly without re-encoding or copying (and never unlinks source <code>.flac</code> files), encodes legacy <code>.wav</code> files in-process via <code>soundfile</code>/<code>libFLAC</code> into <code>&lt;system temp&gt;/silvasonic-upload</code> (local/container temporary directory — not a RAM tmpfs unless mounted as one), uses <code>async with rclone:</code> to cache <code>rclone.conf</code> once per batch, and removes <code>ffmpeg</code> from <code>services/processor/Containerfile</code>.</li>
+<li><strong>Processor:</strong> <code>Indexer</code> and <code>Janitor</code> panic fallback handle both <code>.flac</code> and <code>.wav</code>. <code>UploadWorker</code> uploads <code>.flac</code> recordings directly without re-encoding or copying (and never unlinks source <code>.flac</code> files), encodes legacy <code>.wav</code> files in-process via <code>soundfile</code>/<code>libFLAC</code> into <code>&lt;system temp&gt;/silvasonic-upload</code> (local/container temporary directory — not a RAM tmpfs unless mounted as one), uses <code>async with rclone:</code> to cache <code>rclone.conf</code> once per batch, and needs no external audio CLI in <code>services/processor/Containerfile</code>.</li>
 <li><strong>Archive Selection:</strong> Unchanged from <a href="../0040-storage-classes/">ADR-0040</a> §2.2 — every stream (<code>raw</code> and <code>processed</code>) goes up unless an opted-in microphone's ultrasonic <code>raw</code> file is judged silent (<code>release_silent</code>).</li>
-<li><strong>Profiles:</strong> Schema supports <code>capture_channels</code> in <code>AudioConfig</code> (<code>packages/core</code>). Shipped YAML profiles under <code>config/profiles/</code> stay at <code>main</code>'s settings (<code>rode_nt_usb</code> at <code>channels: 2</code>, all profiles at <code>segment_duration_s: 10</code>) while the Python/FFmpeg Recorder still runs; switching <code>rode_nt_usb</code> to mono with <code>capture_channels: 2</code> and audible 48 kHz profiles to <code>segment_duration_s: 30</code> moves with the Recorder cut-over (<code>rc2</code>).</li>
+<li><strong>Profiles:</strong> Schema supports <code>capture_channels</code> in <code>AudioConfig</code> (<code>packages/core</code>), and the Controller's <code>build_recorder_config()</code> writes <code>output_format: "flac"</code> and <code>audio.channels = effective_capture_channels</code> to <code>&lt;data_root&gt;/config/recorder/&lt;instance_id&gt;.json</code>. Shipped YAML profiles under <code>config/profiles/</code> keep <code>rode_nt_usb</code> at <code>channels: 2</code> and <code>segment_duration_s: 10</code> until <code>contracts/recorder-config</code> adds a separate capture/output channel split and 30 s audible profiles are enabled.</li>
 <li><strong>Analyzers:</strong> BirdNET and Bats workers write detection clips as lossless <code>.flac</code> (both decode <code>.flac</code> and legacy <code>.wav</code> via <code>soundfile</code>).</li>
 <li><strong>Station API &amp; OpenAPI:</strong> <code>spectrogram.py</code> decodes <code>.flac</code> and <code>.wav</code> sequentially via <code>soundfile</code> (<code>libsndfile1</code> in API image) without backwards seeks. <code>GET /recordings/{id}/audio</code> and <code>GET /detections/{id}/clip</code> serve <code>audio/flac</code> for <code>.flac</code> and <code>audio/wav</code> for <code>.wav</code>; <code>docs/api/openapi.yaml</code> declares both.</li>
 </ul>
-<h3 id="23-rollout-rollback-reality-as-is-to-be">2.3 Rollout &amp; Rollback Reality — AS-IS / TO-BE<a class="headerlink" href="#23-rollout-rollback-reality-as-is-to-be" title="Permanent link">&para;</a></h3>
+<h3 id="23-direct-cut-over-rollback-reality-as-is">2.3 Direct Cut-Over &amp; Rollback Reality — AS-IS<a class="headerlink" href="#23-direct-cut-over-rollback-reality-as-is" title="Permanent link">&para;</a></h3>
 <ul>
-<li><strong>AS-IS on this branch:</strong> <code>services/recorder/Containerfile</code> stays on the Python+FFmpeg entrypoint as the Stage 1 fallback without a Rust stage. Native host deployment is defined under <code>deploy/native/</code> (<code>systemd/silvasonic-recorder@.service</code>, <code>systemd/silvasonic-capture.slice</code>, <code>systemd/silvasonic.slice</code>, <code>udev/90-silvasonic-recorder.rules</code>, <code>tmpfiles/silvasonic.conf</code>).</li>
-<li><strong>Rollback caveats (honest assessment):</strong> Rolling back to the Python+FFmpeg recorder is <strong>not</strong> a one-flag switch without preparation:</li>
-<li>The legacy Python <code>FFmpegPipeline</code> reads <code>config.audio.channels</code> and ignores <code>capture_channels</code> (<code>A2-F1</code>, tracked separately), so switching the RØDE NT-USB profile to <code>channels: 1</code> with <code>capture_channels: 2</code> requires retiring or updating FFmpeg first.</li>
-<li>Existing stations keep seeded profile rows in SQLite (<code>ProfileBootstrapper</code> skips existing slugs), and <code>.flac</code> files already written to <code>data/</code> require the FLAC-capable Processor/API/analyzers.</li>
-<li>The Controller does not select between Rust and Python entrypoints at runtime.</li>
-<li><strong>TO-BE:</strong> Do not remove the Python+FFmpeg fallback or switch ADR-0051 to <code>Accepted</code> until the device verification plan in §4 passes on a bench Raspberry Pi 5.</li>
+<li><strong>AS-IS (decided 2026-12-11):</strong> The Python container Recorder (<code>services/recorder/src/</code>, <code>services/recorder/Containerfile</code>, and the <code>compose.yml</code> <code>recorder</code> service) has been deleted completely with no fallback on the station. Native host deployment lives under <code>deploy/native/</code> (<code>systemd/silvasonic-recorder@.service</code>, <code>systemd/silvasonic-capture.slice</code>, <code>systemd/silvasonic.slice</code>, <code>udev/90-silvasonic-recorder.rules</code>, <code>tmpfiles/silvasonic.conf</code>).</li>
+<li><strong>Control &amp; health:</strong> The Controller writes and removes atomic <code>&lt;data_root&gt;/config/recorder/&lt;instance_id&gt;.json</code> files (<code>RecorderConfigStore</code>) and makes zero Podman calls for Recorders; both the Controller and the Station API read Recorder state exclusively from <code>&lt;SILVASONIC_RUNTIME_PATH&gt;/&lt;instance_id&gt;/status.json</code> (typed <code>recorder</code> block, never Redis). Recorder logs go to <code>systemd-journald</code> (<code>journalctl -u 'silvasonic-recorder@*'</code>) and are no longer forwarded to the API log view until Stage 2 migrates all station logs to journald.</li>
+<li><strong>Rollback:</strong> Rollback is git history and the previous release tag (plus restoring any pre-migration SQLite backup when crossing schema versions), never a parallel legacy container on the station. Existing <code>.wav</code> recordings remain readable beside new <code>.flac</code> segments across Processor, analyzers, and Station API.</li>
 </ul>
 <h2 id="3-ad-hoc-workstation-measurements-unreproduced-reference-only">3. Ad-Hoc Workstation Measurements (Unreproduced Reference Only)<a class="headerlink" href="#3-ad-hoc-workstation-measurements-unreproduced-reference-only" title="Permanent link">&para;</a></h2>
 <p>The figures below were recorded informally on an x86_64 workstation during initial prototyping. No automated benchmark script in this repository reproduces them yet, and none of them have been measured on the target Raspberry Pi 5 Cortex-A76 hardware:</p>
@@ -4573,7 +4772,7 @@
 <thead>
 <tr>
 <th>Workload</th>
-<th>Previous (WAV + FFmpeg)</th>
+<th>Previous (Superseded WAV pipeline)</th>
 <th>New (Rust + <code>libFLAC</code>)</th>
 <th>Notes</th>
 </tr>
@@ -4581,13 +4780,13 @@
 <tbody>
 <tr>
 <td>10 s 384 kHz mono S16 encode</td>
-<td>~241.5 ms (<code>ffmpeg -5</code>)</td>
+<td>~241.5 ms (level 5 CLI)</td>
 <td>~23.6 ms (<code>libFLAC</code> lvl 5)</td>
 <td>Informal x86_64 measurement; Pi 5 unmeasured</td>
 </tr>
 <tr>
 <td>10 s 48 kHz bird audio encode</td>
-<td>~135.0 ms (<code>ffmpeg -5</code>)</td>
+<td>~135.0 ms (level 5 CLI)</td>
 <td>~4.2 ms (<code>libFLAC</code> lvl 5)</td>
 <td>Informal x86_64 measurement; Pi 5 unmeasured</td>
 </tr>
@@ -4611,7 +4810,7 @@
 </tr>
 <tr>
 <td>UploadWorker <code>.flac</code> pass-through</td>
-<td><code>ffmpeg</code> subprocess → disk</td>
+<td>external subprocess → disk</td>
 <td>0 ms re-encode</td>
 <td>Verified by unit/integration tests</td>
 </tr>
@@ -4627,19 +4826,23 @@
 <li><strong>Exact gap cutting, overflow coalescing, timestamps &amp; two-way pairing (R3 / A1-F3, A1-F4, C-4, C-6, C-7):</strong> Ring overflows (including unflushed overflow lag and monotonic pre/post-gap timestamps), full gap-marker queue counting and coalesced combined-marker delivery (<code>dropped_gap_markers</code>), concurrent gaps during gap flushes, post-gap shutdown drains, deferred first-frame anchoring with microsecond <code>SILVASONIC_STARTED_AT</code>, two-way stream pairing with exact counts across boundary-adjacent dual-stream XRUNs (<code>+0</code>, <code>+1</code>, <code>+4</code>, <code>+8</code> raw frames), decoded <code>processed</code> PCM splice checks, and 10-hour ±50 ppm USB crystal drift simulations verify zero silent splices, zero dropped post-gap frames, 1:1 <code>raw</code>/<code>processed</code> pairing, and accurate <code>short_segments.missing_s</code>.</li>
 <li><strong>Native lifecycle, segment journal, <code>verify</code> &amp; systemd units (R2a, R11):</strong> Static unit, slice, tmpfiles, and udev tests pass <code>systemd-analyze verify</code> and <code>udevadm verify</code> with zero warnings; standby <code>WATCHDOG=1</code> pings are verified against a real notify socket via <code>health::sd_watchdog_ping_interval</code>; journal crash tails without trailing <code>\n</code> are trimmed before completion and live append; UTC midnight rollover falls back one daily journal file (and no further) in both completion and inter-run gap detection; <code>verify</code> emits a single <code>format_mismatch</code> per mismatched file; workspace-switching reloads rescue the new workspace and update status immediately while same-workspace reloads perform zero directory listings and zero journal reads.</li>
 <li><strong>Strict config &amp; <code>libFLAC</code> <code>init_stream</code> finish checks (R5 / A1-F8, A1-F9, A1-F12):</strong> Invalid JSON or unknown formats exit with code <code>2</code>; <code>FLAC__stream_encoder_init_stream</code> owns its callback sink via <code>Box::into_raw</code> (no <code>Box</code> aliasing UB, verified leak-free on error and drop) and surfaces write, seek, and flush errors during <code>finish()</code>.</li>
-<li><strong>Processor &amp; archive compatibility (R7, R8):</strong> ADR-0040 §2.2 dual-stream archive selection, late-processed race guard, partial-upload single-stream retry, vanished-FLAC audit safety, <code>async with rclone:</code> batch lifecycle, and mandatory Rust binary / <code>flac -t</code> hardware-test contracts.</li>
+<li>
+<p><strong>Processor &amp; archive compatibility (R7, R8):</strong> ADR-0040 §2.2 dual-stream archive selection, late-processed race guard, partial-upload single-stream retry, vanished-FLAC audit safety, <code>async with rclone:</code> batch lifecycle, and mandatory Rust binary / <code>flac -t</code> hardware-test contracts.</p>
+</li>
+<li>
+<p><strong>End-to-end native stack &amp; system tests (AS-IS):</strong> <code>tests/system/test_recorder_segment_integrity.py</code> runs <code>silvasonic-recorder run</code> with mock capture at 384 kHz + 12 dB gain + <code>libsoxr</code> 48 kHz resampling and verifies bit-exact sine, <code>flac -t</code>, <code>silvasonic-recorder verify</code>, and clean JSON logs. <code>tests/system/test_processor_lifecycle.py::TestControllerBinaryIndexerChain</code> exercises the full chain without Podman: <code>udev-identify</code> matching Controller <code>stable_device_id</code>, atomic Controller config file write (zero Podman calls), native binary recording <code>.flac</code> segments + typed <code>status.json</code>, Controller/API status reading, and Processor <code>index_recordings()</code> creating SQLite <code>recordings</code> rows from <code>.flac</code>. All surviving system, smoke, and hardware tests use the native binary via <code>silvasonic.test_utils.recorder_binary</code>.</p>
+</li>
 </ul>
 <h3 id="42-what-only-a-run-on-the-real-raspberry-pi-5-device-can-show-to-be">4.2 What Only a Run on the Real Raspberry Pi 5 Device Can Show (TO-BE)<a class="headerlink" href="#42-what-only-a-run-on-the-real-raspberry-pi-5-device-can-show-to-be" title="Permanent link">&para;</a></h3>
-<p>Automated tests run against a mock capture source and cannot prove real ALSA hardware or flash-storage behaviour. Before changing ADR-0051 from <code>Proposed</code> to <code>Accepted</code> or retiring the Python+FFmpeg fallback, the following must pass on a bench Raspberry Pi 5 (4 GB RAM, endurance SD card, <a href="../0049-reference-hardware-media-and-platforms/">ADR-0049</a>):</p>
+<p>Automated tests run against a mock capture source and cannot prove real ALSA hardware or flash-storage behaviour. While ADR-0051 is <strong>Accepted</strong> (2026-12-11) for direct Stage 1 cut-over, the following station measurements remain required during bench and field acceptance on Raspberry Pi 5 (4 GB RAM, endurance SD card, <a href="../0049-reference-hardware-media-and-platforms/">ADR-0049</a>):</p>
 <ol>
-<li><strong>Real USB ALSA capture &amp; hot-plug:</strong> Physical unplug/replug cycles (repeated, both UltraMic 384K EVO and RØDE NT-USB) verifying <code>alsa-rs</code> <code>ENODEV</code>/<code>ESTRPIPE</code> recovery, ALSA card renumbering, clean <code>SIGTERM</code> drain, and zero stuck handles (<code>just test-hw</code> and <code>just test-hw-manual</code>).</li>
-<li><strong>Reference comparison against FFmpeg:</strong> Parallel capture via <code>snd-aloop</code> or dual microphones comparing raw PCM bit-for-bit and processed 48 kHz spectra between the Rust and FFmpeg recorders.</li>
-<li><strong>Multi-day soak under real station load (≥ 72 h):</strong> UltraMic 384 kHz + 48 kHz mic running alongside BirdNET and Bats workers on an SD card, auditing that total promoted frames match elapsed monotonic time × sample rate within logged XRUN gaps, and measuring actual Pi 5 Cortex-A76 CPU%, steady-state RSS, and <code>memory.events</code>.</li>
+<li><strong>Real USB ALSA capture &amp; hot-plug:</strong> Physical unplug/replug cycles (repeated, both UltraMic 384K EVO and RØDE NT-USB) verifying <code>alsa-rs</code> <code>ENODEV</code>/<code>ESTRPIPE</code> recovery, ALSA card renumbering, udev <code>instance_id</code> equality, systemd 257 <code>ExecStopPost=</code>/<code>WATCHDOG_USEC</code>, clean <code>SIGTERM</code> drain, and zero stuck handles (<code>just test-hw</code>, <code>just test-hw-manual</code>, and <code>deploy/native/accept_recorder.py</code>).</li>
+<li><strong>Multi-day soak under real station load (≥ 72 h):</strong> UltraMic 384 kHz + 48 kHz mic running alongside BirdNET and Bats workers on an SD card, auditing that total promoted frames match elapsed monotonic time × sample rate within logged XRUN gaps, and measuring actual Pi 5 Cortex-A76 CPU%, steady-state RSS, and <code>memory.events</code> (reproducing or updating the unverified workstation figures in §3).</li>
 <li><strong>Device fault injection:</strong> Scripted power cuts (verifying filesystem/card flush honesty and startup rescue after real power loss), real <code>ENOSPC</code> on a small loop filesystem, real <code>EIO</code> (<code>dm-flakey</code>/<code>dm-error</code>), sustained &gt; 25 s write stalls (<code>io.max wiops=1</code>), CPU-starvation ALSA XRUNs, and real NTP forward/backward steps plus unsynced boot without RTC.</li>
 </ol>
 <h2 id="5-consequences">5. Consequences<a class="headerlink" href="#5-consequences" title="Permanent link">&para;</a></h2>
 <ul>
-<li><strong>Positive:</strong> Halves ultrasonic flash writes compared to local WAV, eliminates duplicate UploadWorker FLAC encoding, decouples ALSA capture from storage latency via a 25 s lock-free ring, preserves partial segments across hard stops instead of discarding them, cuts segments cleanly at gaps with accurate lost-time accounting, and removes FFmpeg from the Processor image.</li>
+<li><strong>Positive:</strong> Halves ultrasonic flash writes compared to local WAV, eliminates duplicate UploadWorker FLAC encoding, decouples ALSA capture from storage latency via a 25 s lock-free ring, preserves partial segments across hard stops instead of discarding them, cuts segments cleanly at gaps with accurate lost-time accounting, and removes the external media-CLI dependency from both Recorder and Processor.</li>
 <li><strong>Trade-offs:</strong> Adds a Rust workspace (<code>crates/silvasonic-recorder</code>, 6 minimal crates, repository licence via <code>license-file = "../../LICENCE"</code>), native audio library dependencies (<code>libasound2</code>, <code>libflac</code>, <code>libsoxr</code>), and a Rust CI matrix (<code>ubuntu-24.04</code> + <code>ubuntu-24.04-arm</code>).</li>
 </ul>
 

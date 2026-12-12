@@ -3273,6 +3273,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../adr/0051-rust-recorder-and-flac-first-storage/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0051: Native Rust Recorder & FLAC-First Storage
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../adr/0053-environmental-data-model-and-sources/" class="md-nav__link">
         
   
@@ -4958,12 +4986,12 @@ Any operation that risks the continuity of sound recording is forbidden.</p>
 <h3 id="containerized-as-is-replaced-on-stations-by-adr-0042">Containerized (AS-IS — Replaced on Stations by ADR-0042)<a class="headerlink" href="#containerized-as-is-replaced-on-stations-by-adr-0042" title="Permanent link">&para;</a></h3>
 <p><strong>AS-IS:</strong> Station services currently run in <strong>Podman containers</strong> (<a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0004-use-podman.md">ADR-0004</a>, superseded for stations by <a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0042-native-units-rust-first.md">ADR-0042</a>). Processes run as root inside each container, with rootless Podman mapping container-root to the unprivileged host user.</p>
 <h3 id="native-systemd-units-rust-first-language-split-to-be-adr-0042">Native systemd Units &amp; Rust-First Language Split (TO-BE — ADR-0042)<a class="headerlink" href="#native-systemd-units-rust-first-language-split-to-be-adr-0042" title="Permanent link">&para;</a></h3>
-<p><strong>TO-BE:</strong> Decided on 2026-12-10 (<a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0042-native-units-rust-first.md">ADR-0042</a>): every station service runs directly on the host as a <strong>native systemd system unit</strong> under the dedicated unprivileged user <code>silvasonic</code> (with <strong>no root code besides the station installer and, later, the network helper</strong>, plus system-package Caddy), with <strong>no containers, no Podman, and no Redis on stations</strong>. Rust is used for the FFmpeg-free Recorder (FLAC local storage accepted via ADR-0051, B-1), ultrasonic bat trigger/DSP, and any compute block meeting <a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0045-rust-signal-kernels.md">ADR-0045</a>'s admission rule (plus the root network helper later strictly for security: no interpreter as root), while ecosystem-bound services stay in <strong>Python</strong> (Processor, Station API, BirdNET, reduced Controller, and the off-station Fleet Server). Tolerant cross-language contracts are defined once in <code>packages/core</code> and exported to JSON Schema under <code>contracts/</code>. The off-station <strong>fleet server</strong> stays a container deployed as a Podman Quadlet (<a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0047-fleet-stage-1-status-reports.md">ADR-0047</a>).</p>
+<p><strong>TO-BE:</strong> Decided on 2026-12-10 (<a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0042-native-units-rust-first.md">ADR-0042</a>): every station service runs directly on the host as a <strong>native systemd system unit</strong> under the dedicated unprivileged user <code>silvasonic</code> (with <strong>no root code besides the station installer and, later, the network helper</strong>, plus system-package Caddy), with <strong>no containers, no Podman, and no Redis on stations</strong>. Rust is used for the standalone native Recorder (FLAC local storage accepted via <a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0051-rust-recorder-and-flac-first-storage.md">ADR-0051</a>, direct cut-over 2026-12-11), ultrasonic bat trigger/DSP, and any compute block meeting <a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0045-rust-signal-kernels.md">ADR-0045</a>'s admission rule (plus the root network helper later strictly for security: no interpreter as root), while ecosystem-bound services stay in <strong>Python</strong> (Processor, Station API, BirdNET, reduced Controller, and the off-station Fleet Server). Tolerant cross-language contracts are defined once in <code>packages/core</code> and exported to JSON Schema under <code>contracts/</code>. The off-station <strong>fleet server</strong> stays a container deployed as a Podman Quadlet (<a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0047-fleet-stage-1-status-reports.md">ADR-0047</a>).</p>
 <h3 id="store-forward">Store &amp; Forward<a class="headerlink" href="#store-forward" title="Permanent link">&para;</a></h3>
 <p><strong>TO-BE:</strong> Recordings are written to the local disk (SD card or SSD) first. Synchronization to central infrastructure happens opportunistically — the station never depends on network connectivity for its primary mission.</p>
 <hr />
 <h2 id="services-architecture">Services Architecture<a class="headerlink" href="#services-architecture" title="Permanent link">&para;</a></h2>
-<p><strong>TO-BE (<a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0042-native-units-rust-first.md">ADR-0042</a>, accepted 2026-12-10):</strong> A station runs every service as a hardened <strong>native systemd system unit</strong> as user <code>silvasonic</code> without containers, Podman, Redis, or any root lifecycle reconciler (replacing both the earlier Podman Quadlet plan of ADR-0014 and the 2026-12-07 plan that deferred non-Recorder units past 2027-01-01). Recording is fully decoupled from the control plane: <code>udev</code> starts <code>silvasonic-recorder@&lt;instance-id&gt;.service</code> (Rust, no FFmpeg, writing FLAC locally) with real kernel <code>OOMScoreAdjust=-999</code>; the Recorder waits by itself for <code>/var/lib/silvasonic/config/recorder/&lt;instance-id&gt;.json</code> and its ALSA device with no database or network listener. Remaining station services run as native units from an immutable CI release tarball under <code>/opt/silvasonic/releases/&lt;version&gt;+&lt;sha&gt;/</code> (<code>manifest.json</code>, pre-built target Python venv, linked via <code>/opt/silvasonic/current</code>), with persistent state under <code>/var/lib/silvasonic/</code>, status files under <code>/run/silvasonic/</code> (owned by one <code>tmpfiles.d</code> entry), and logs via <code>systemd-journald</code>. Only the Gateway (system-package Caddy) faces the network; the Station API binds loopback only. Station <code>compose.yml</code> is deleted at the end of Stage 2 once system tests move to the native process harness (B-11); the off-station fleet server stays a container (Podman Quadlet on its host, <a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0047-fleet-stage-1-status-reports.md">ADR-0047</a>).</p>
+<p><strong>TO-BE (<a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0042-native-units-rust-first.md">ADR-0042</a>, accepted 2026-12-10):</strong> A station runs every service as a hardened <strong>native systemd system unit</strong> as user <code>silvasonic</code> without containers, Podman, Redis, or any root lifecycle reconciler (replacing both the earlier Podman Quadlet plan of ADR-0014 and the 2026-12-07 plan that deferred non-Recorder units past 2027-01-01). Recording is fully decoupled from the control plane: <code>udev</code> starts <code>silvasonic-recorder@&lt;instance-id&gt;.service</code> (native Rust binary writing FLAC locally, <a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0051-rust-recorder-and-flac-first-storage.md">ADR-0051</a>) with real kernel <code>OOMScoreAdjust=-999</code>; the Recorder waits by itself for <code>/var/lib/silvasonic/config/recorder/&lt;instance-id&gt;.json</code> and its ALSA device with no database or network listener. Remaining station services run as native units from an immutable CI release tarball under <code>/opt/silvasonic/releases/&lt;version&gt;+&lt;sha&gt;/</code> (<code>manifest.json</code>, pre-built target Python venv, linked via <code>/opt/silvasonic/current</code>), with persistent state under <code>/var/lib/silvasonic/</code>, status files under <code>/run/silvasonic/</code> (owned by one <code>tmpfiles.d</code> entry), and logs via <code>systemd-journald</code>. Only the Gateway (system-package Caddy) faces the network; the Station API binds loopback only. Station <code>compose.yml</code> is deleted at the end of Stage 2 once system tests move to the native process harness (B-11); the off-station fleet server stays a container (Podman Quadlet on its host, <a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0047-fleet-stage-1-status-reports.md">ADR-0047</a>).</p>
 <h3 id="tier-1-infrastructure-as-is-podman-compose-to-be-native-systemd-units">Tier 1: Infrastructure (AS-IS: Podman Compose · TO-BE: Native systemd Units)<a class="headerlink" href="#tier-1-infrastructure-as-is-podman-compose-to-be-native-systemd-units" title="Permanent link">&para;</a></h3>
 <table>
 <thead>
@@ -5068,9 +5096,9 @@ Any operation that risks the continuity of sound recording is forbidden.</p>
 <tbody>
 <tr>
 <td><strong>recorder</strong></td>
-<td>Critical path. <strong>AS-IS:</strong> Managed by Controller via Profile Injection (No DB Access), capturing via FFmpeg subprocess (ADR-0024). <strong>TO-BE (<a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0042-native-units-rust-first.md">ADR-0042</a>, Stage 1):</strong> native Rust Recorder binary without FFmpeg, run as a <code>udev</code>-started systemd template unit (<code>OOMScoreAdjust=-999</code>, <code>CPUWeight=1000</code>, <code>IOWeight=1000</code>), writing FLAC locally (storage part of ADR-0051 accepted 2026-12-10; CPU figures unverified until soak) and a per-segment <code>segment-journal</code> NDJSON log with zero control-plane dependency. 🔮 Will send a live Opus stream to Icecast</td>
+<td>Critical path. <strong>AS-IS (<a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0042-native-units-rust-first.md">ADR-0042</a>, <a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0051-rust-recorder-and-flac-first-storage.md">ADR-0051</a>, Stage 1 direct cut-over 2026-12-11):</strong> standalone native Rust binary (<code>crates/silvasonic-recorder</code>), run as a <code>udev</code>-started systemd template unit (<code>OOMScoreAdjust=-999</code>, <code>CPUWeight=1000</code>, <code>IOWeight=1000</code>, <code>MemoryMax=256M</code>), configured atomically via <code>&lt;data_root&gt;/config/recorder/&lt;instance_id&gt;.json</code>, writing dual-stream FLAC locally and a per-segment <code>segment-journal</code> NDJSON log, and reporting typed status to <code>&lt;SILVASONIC_RUNTIME_PATH&gt;/&lt;instance_id&gt;/status.json</code> with zero DB, Redis, or control-plane dependency. <strong>TO-BE:</strong> Pi 5 field soak measurement and 🔮 live Opus stream to Icecast</td>
 <td>Critical</td>
-<td>✅ AS-IS / 🔨 Rust TO-BE</td>
+<td>✅ AS-IS</td>
 </tr>
 </tbody>
 </table>
