@@ -8,7 +8,9 @@ standard library only).  Every filesystem path is scoped under ``--root``
 
 Exit codes (also shown in ``--help``):
     0  Success.
-    1  Operational or runtime failure (also outermost JSON error boundary).
+    1  Operational or runtime failure (also outermost JSON error boundary,
+       and failed Stage 2 re-run of the current release with
+       ``rolled_back: false``).
     2  CLI usage error.
     3  Precondition error (missing or root-owned data root or database,
        missing station.env, caddy < 2.8, running containers without
@@ -220,7 +222,8 @@ _STRUCTURED_INSTALLER_JSON_KEYS: frozenset[str] = frozenset(
 
 _HELP_EPILOG = """exit codes:
   0  success
-  1  operational or runtime failure (also outermost JSON error boundary)
+  1  operational or runtime failure (also outermost JSON error boundary, and failed
+     Stage 2 re-run of the current release with rolled_back: false)
   2  CLI usage error
   3  precondition error (missing/root-owned data root or database, missing station.env,
      caddy < 2.8, running containers without --containers-stopped, Stage 1 install over
@@ -4812,6 +4815,16 @@ def _save_last_migration_record(root: Path, record: dict[str, Any]) -> None:
     _atomic_write_bytes(root / _LAST_MIGRATION_REL, payload, mode=0o644, uid=0, gid=0, root=root)
 
 
+def _mark_migration_record_completed(root: Path, record: dict[str, Any]) -> None:
+    """Mark a migration record completed once the installing run passed all checks (D4)."""
+    completed = {
+        **record,
+        "completed": True,
+        "completed_at": dt.datetime.now(dt.UTC).isoformat().replace("+00:00", "Z"),
+    }
+    _save_last_migration_record(root, completed)
+
+
 def _clear_last_migration_record(root: Path) -> None:
     path = root / _LAST_MIGRATION_REL
     if path.exists() or path.is_symlink():
@@ -4918,6 +4931,7 @@ def _run_pre_switch_db_migration(
             "post_version": post_version,
             "backup_path": backup_path_str,
             "recorded_at": dt.datetime.now(dt.UTC).isoformat().replace("+00:00", "Z"),
+            "completed": False,
         }
         _save_last_migration_record(root, record)
 
@@ -4946,6 +4960,7 @@ def _run_pre_switch_db_migration(
                     dry_run=False,
                     actions=actions,
                     migration_record=record,
+                    allow_disk_record=False,
                 )
             except Exception as db_exc:
                 if managed_has_target or cur_is_stage2:
@@ -5092,18 +5107,23 @@ def _plan_database_rollback(
     prev_manifest: dict[str, Any] | None,
     dry_run: bool,
     migration_record: dict[str, Any] | None = None,
+    allow_disk_record: bool = True,
 ) -> dict[str, Any]:
     """Read-only check deciding whether DB rollback is needed and validating its backup.
 
     Called during step (c) of ``_execute_rollback`` via ``_maybe_rollback_database`` after
     code and Recorder rollback (D1), strictly validating the recorded pre-migration backup.
+    When ``allow_disk_record=False`` (automatic install rollbacks under D4), uses ONLY the
+    in-memory ``migration_record`` created by this process and never reads disk records.
     """
     db_path = under_root(root, env.data_root) / "database" / "silvasonic.db"
     if not db_path.exists() and not db_path.is_symlink():
         return {"needed": False}
 
     effective_mig = migration_record
-    if effective_mig is None:
+    if effective_mig is None and not allow_disk_record:
+        return {"needed": False}
+    if effective_mig is None and allow_disk_record:
         persisted = _load_last_migration_record(root)
         if (
             persisted is not None
@@ -5194,6 +5214,7 @@ def _maybe_rollback_database(
     dry_run: bool,
     actions: list[str],
     migration_record: dict[str, Any] | None = None,
+    allow_disk_record: bool = True,
 ) -> dict[str, Any]:
     """Non-destructively roll back ``silvasonic.db`` if schema increased above ``prev_id``."""
     plan = _plan_database_rollback(
@@ -5205,6 +5226,7 @@ def _maybe_rollback_database(
         prev_manifest=prev_manifest,
         dry_run=dry_run,
         migration_record=migration_record,
+        allow_disk_record=allow_disk_record,
     )
     if not plan.get("needed", False):
         if dry_run and plan.get("planned"):
@@ -5264,8 +5286,9 @@ def _execute_rollback(
     previous_before: str | None = None,
     migration_record: dict[str, Any] | None = None,
     force_stage2_restart: bool = False,
+    automatic: bool = False,
 ) -> dict[str, Any]:
-    """Unified code-first rollback (D1): code/host -> Recorders -> DB -> Stage 2 services."""
+    """Unified code-first rollback (D1, D4): code/host -> Recorders -> DB -> Stage 2 services."""
     prev_id = _read_symlink_release(root, _PREVIOUS_REL)
     if prev_id is None:
         raise InstallerError(EXIT_PRECONDITION, "no previous release recorded for rollback")
@@ -5281,13 +5304,19 @@ def _execute_rollback(
     previous_managed = set(prev_files_rb)
     managed_has_target = "etc/systemd/system/silvasonic.target" in previous_managed
 
-    needs_db_check = (
-        cur_is_stage2
-        or prev_is_stage2
-        or managed_has_target
-        or migration_record is not None
-        or _load_last_migration_record(root) is not None
-    )
+    # D4: Automatic rollbacks restore the DB ONLY when THIS process ran the migration,
+    # never from a record found on disk.
+    allow_disk_record = not automatic
+    if automatic:
+        needs_db_check = migration_record is not None
+    else:
+        needs_db_check = (
+            cur_is_stage2
+            or prev_is_stage2
+            or managed_has_target
+            or migration_record is not None
+            or _load_last_migration_record(root) is not None
+        )
 
     # (a) Flip current to previous and re-apply its host files.
     # When rolling back from Stage 2 to Stage 1, stop silvasonic.target and disable ONLY
@@ -5376,6 +5405,7 @@ def _execute_rollback(
                 dry_run=dry_run,
                 actions=actions,
                 migration_record=migration_record,
+                allow_disk_record=allow_disk_record,
             )
             if db_rollback.get("performed") and (managed_has_target or prev_is_stage2):
                 target_stopped = True
@@ -5533,14 +5563,24 @@ def _restart_stage2_services(
     if enable_target:
         actions.append("run systemctl enable silvasonic.target")
         if not dry_run:
-            _run_tool(["systemctl", "enable", "silvasonic.target"])
+            try:
+                _run_tool(["systemctl", "enable", "silvasonic.target"])
+            except InstallerError as exc:
+                raise InstallerError(
+                    exc.code, str(exc), extra={**exc.extra, "failed_unit": "silvasonic.target"}
+                ) from exc
     units = ["silvasonic-database-migrate.service", "silvasonic.target"]
     if restart_caddy:
         units.append("caddy.service")
     for unit in units:
         actions.append(f"run systemctl restart {unit}")
         if not dry_run:
-            _run_tool(["systemctl", "restart", unit])
+            try:
+                _run_tool(["systemctl", "restart", unit])
+            except InstallerError as exc:
+                raise InstallerError(
+                    exc.code, str(exc), extra={**exc.extra, "failed_unit": unit}
+                ) from exc
     return units
 
 
@@ -5553,8 +5593,13 @@ def _start_stage2_target(
     actions.append("run systemctl enable silvasonic.target")
     actions.append("run systemctl start silvasonic.target")
     if not dry_run:
-        _run_tool(["systemctl", "enable", "silvasonic.target"])
-        _run_tool(["systemctl", "start", "silvasonic.target"])
+        try:
+            _run_tool(["systemctl", "enable", "silvasonic.target"])
+            _run_tool(["systemctl", "start", "silvasonic.target"])
+        except InstallerError as exc:
+            raise InstallerError(
+                exc.code, str(exc), extra={**exc.extra, "failed_unit": "silvasonic.target"}
+            ) from exc
     return ["silvasonic.target"]
 
 
@@ -5741,22 +5786,39 @@ def _cmd_install_unlocked(
             }
         started_stage2_conv: list[str] = []
         if is_stage2:
-            if prev_start_pending or host_changed:
-                restart_caddy_conv = (
-                    True if prev_start_pending else bool(apply_changes.get("caddy_changed", False))
-                )
-                started_stage2_conv = _restart_stage2_services(
-                    restart_caddy=restart_caddy_conv,
-                    dry_run=dry_run,
-                    actions=actions,
-                )
-                if not dry_run:
-                    _set_stage2_start_pending(root, False)
-            elif not _is_systemd_unit_active("silvasonic.target"):
-                started_stage2_conv = _start_stage2_target(
-                    dry_run=dry_run,
-                    actions=actions,
-                )
+            try:
+                if prev_start_pending or host_changed:
+                    restart_caddy_conv = (
+                        True
+                        if prev_start_pending
+                        else bool(apply_changes.get("caddy_changed", False))
+                    )
+                    started_stage2_conv = _restart_stage2_services(
+                        restart_caddy=restart_caddy_conv,
+                        dry_run=dry_run,
+                        actions=actions,
+                    )
+                    if not dry_run:
+                        _set_stage2_start_pending(root, False)
+                elif not _is_systemd_unit_active("silvasonic.target"):
+                    started_stage2_conv = _start_stage2_target(
+                        dry_run=dry_run,
+                        actions=actions,
+                    )
+            except InstallerError as exc:
+                # D4a: A Stage 2 re-run of the current release never rolls back by itself.
+                raise InstallerError(
+                    EXIT_ERROR,
+                    str(exc),
+                    extra={
+                        **exc.extra,
+                        "release_id": release_id,
+                        "stage": 2,
+                        "already_current": True,
+                        "rolled_back": False,
+                        "actions": actions,
+                    },
+                ) from exc
         active_units = _list_active_recorder_units()
         units_to_restart = [
             unit for unit in active_units if not _unit_matches_release(root, env, unit, release_id)
@@ -5773,6 +5835,23 @@ def _cmd_install_unlocked(
             )
             if failure is not None and not dry_run:
                 failed_unit, failed_check = failure
+                if is_stage2:
+                    # D4a: Stage 2 re-run of current release reports failure without rollback;
+                    # current, host files, and database stay as they are.
+                    raise InstallerError(
+                        EXIT_ERROR,
+                        f"recorder check failed for {failed_unit}: {failed_check} "
+                        "(Stage 2 re-run of current release does not auto-roll back)",
+                        extra={
+                            "release_id": release_id,
+                            "stage": 2,
+                            "already_current": True,
+                            "failed_unit": failed_unit,
+                            "failed_check": failed_check,
+                            "rolled_back": False,
+                            "actions": actions,
+                        },
+                    )
                 rolled_back = False
                 rollback_info: dict[str, Any] | None = None
                 if previous_before is not None and previous_before != release_id:
@@ -5792,6 +5871,7 @@ def _cmd_install_unlocked(
                         actions=actions,
                         restore_previous_on_failure=True,
                         previous_before=previous_before,
+                        automatic=True,
                     )
                     rolled_back = True
                 raise InstallerError(
@@ -6013,6 +6093,8 @@ def _cmd_install_unlocked(
             mark_stage2_start_pending=is_stage2,
         )
         if is_stage2 and no_start_target:
+            if migration_record is not None:
+                _mark_migration_record_completed(root, migration_record)
             return {
                 "ok": True,
                 "command": "install",
@@ -6068,6 +6150,7 @@ def _cmd_install_unlocked(
                     previous_before=previous_before,
                     migration_record=migration_record,
                     force_stage2_restart=stage2_restart_attempted,
+                    automatic=True,
                 )
                 rolled_back = True
                 for key in (
@@ -6124,6 +6207,7 @@ def _cmd_install_unlocked(
                         dry_run=False,
                         actions=actions,
                         migration_record=migration_record,
+                        allow_disk_record=False,
                     )
                     if db_rb_fresh.get("performed"):
                         d1_extra["database_restored"] = True
@@ -6184,6 +6268,7 @@ def _cmd_install_unlocked(
                 restore_previous_on_failure=True,
                 previous_before=previous_before,
                 migration_record=migration_record,
+                automatic=True,
             )
             rolled_back = True
         raise InstallerError(
@@ -6224,6 +6309,9 @@ def _cmd_install_unlocked(
                 "actions": actions,
             },
         )
+
+    if migration_record is not None:
+        _mark_migration_record_completed(root, migration_record)
 
     final_res: dict[str, Any] = {
         "ok": True,
