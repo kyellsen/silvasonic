@@ -2281,3 +2281,92 @@ class TestR12RunbookExecutableCommands:
             Path(line).resolve() for line in unhealthy.stdout.splitlines() if line.strip()
         }
         assert unhealthy_paths == {stale_part.resolve(), rescued.resolve()}
+
+    def test_c10_runbook_wal_set_aside_preserves_uncheckpointed_write(
+        self, tmp_path: Path
+    ) -> None:
+        """C10/L1: moving silvasonic.db with -wal and -shm preserves un-checkpointed WAL rows."""
+        import sqlite3
+
+        readme = _NATIVE_README.read_text(encoding="utf-8")
+        section_marker = "### 4. Manual Way Back to `v0.9.3`"
+        assert section_marker in readme
+        way_back = readme.split(section_marker, 1)[1]
+
+        # Must NEVER delete -wal or -shm files when setting the schema-5 database aside.
+        assert "rm -f ~/silvasonic-data/database/silvasonic.db-wal" not in way_back
+        assert "rm -f ~/silvasonic-data/database/silvasonic.db-shm" not in way_back
+        # Must cover SILVASONIC_RUNTIME_PATH cleanup and avoid unverified hardcoded GHCR tags.
+        assert "SILVASONIC_RUNTIME_PATH" in way_back
+        assert "v0.9.3-arm64" not in way_back
+
+        # Extract the exact set-aside loop from Step 2.
+        loop_match = re.search(
+            r"(STAMP=\$\(date -u \+%Y%m%dT%H%M%SZ\)\n\s*for suffix in .*?\n\s*done)",
+            way_back,
+            re.DOTALL,
+        )
+        assert loop_match is not None, "Expected WAL/SHM set-aside loop in Manual Way Back"
+        loop_script = loop_match.group(1)
+
+        db_dir = tmp_path / "database"
+        db_dir.mkdir()
+        db_path = db_dir / "silvasonic.db"
+
+        # Create a real WAL-mode DB with an un-checkpointed committed row and exit via os._exit(0)
+        # so zero open file descriptors remain and the row exists strictly inside silvasonic.db-wal.
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import os, sqlite3, sys\n"
+                "p = sys.argv[1]\n"
+                "w = sqlite3.connect(p)\n"
+                "r = sqlite3.connect(p)\n"
+                "w.execute('PRAGMA journal_mode=WAL')\n"
+                "w.execute('PRAGMA wal_autocheckpoint=0')\n"
+                "w.execute('CREATE TABLE recordings (id INTEGER PRIMARY KEY, note TEXT)')\n"
+                "w.execute(\"INSERT INTO recordings (id, note) VALUES (1, 'initial')\")\n"
+                "w.commit()\n"
+                "w.execute('PRAGMA wal_checkpoint(TRUNCATE)')\n"
+                "r.execute('BEGIN')\n"
+                "assert r.execute('SELECT COUNT(*) FROM recordings').fetchone() == (1,)\n"
+                "w.execute(\"INSERT INTO recordings (id, note) VALUES (2, 'uncheckpointed-wal-row')\")\n"
+                "w.commit()\n"
+                "os._exit(0)\n",
+                str(db_path),
+            ],
+            check=True,
+        )
+        wal_path = db_dir / "silvasonic.db-wal"
+        assert wal_path.is_file() and wal_path.stat().st_size > 0
+        # Confirm row 2 is NOT in the main db file alone (copying main file without -wal loses it).
+        probe_db = tmp_path / "without_wal.db"
+        probe_db.write_bytes(db_path.read_bytes())
+        probe_conn = sqlite3.connect(probe_db)
+        try:
+            assert probe_conn.execute("SELECT id, note FROM recordings").fetchall() == [
+                (1, "initial")
+            ]
+        finally:
+            probe_conn.close()
+
+        # Run the exact set-aside loop from deploy/native/README.md.
+        script_cmd = loop_script.replace("~/silvasonic-data/database", f'"{db_dir}"')
+        subprocess.run(["bash", "-eu", "-c", script_cmd], check=True)
+
+        assert not db_path.exists()
+        assert not (db_dir / "silvasonic.db-wal").exists()
+        assert not (db_dir / "silvasonic.db-shm").exists()
+
+        aside_dbs = sorted(db_dir.glob("silvasonic-schema5-*.db"))
+        assert len(aside_dbs) == 1
+        aside_db = aside_dbs[0]
+        assert (aside_db.parent / f"{aside_db.name}-wal").is_file()
+
+        check_conn = sqlite3.connect(aside_db)
+        try:
+            rows = check_conn.execute("SELECT id, note FROM recordings ORDER BY id").fetchall()
+        finally:
+            check_conn.close()
+        assert rows == [(1, "initial"), (2, "uncheckpointed-wal-row")]
