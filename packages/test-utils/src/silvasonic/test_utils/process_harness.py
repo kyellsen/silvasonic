@@ -23,9 +23,11 @@ Key guarantees:
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import os
 import secrets
+import select
 import shutil
 import signal
 import socket
@@ -40,7 +42,7 @@ from collections import deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import IO, NoReturn
+from typing import IO, Literal, NoReturn
 
 import httpx
 import pytest
@@ -115,6 +117,7 @@ _STRIPPED_ENV_VARS: tuple[str, ...] = (
     "SILVASONIC_API_TRUSTED_PROXIES",
     "SILVASONIC_API_SETUP_CODE_PATH",
     "SILVASONIC_API_FLEET_TOKEN_PATH",
+    "SILVASONIC_NETWORK_HELPER_SOCKET",
     "SILVASONIC_FLEET_URL",
     "SILVASONIC_FLEET_TOKEN",
     "SILVASONIC_FLEET_ALLOW_HTTP",
@@ -158,6 +161,7 @@ import os
 import signal
 import sys
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import quote, unquote
 
@@ -301,10 +305,38 @@ def _read_complete_lines(path: Path, start_offset: int) -> tuple[list[tuple[str,
     return lines, pos
 
 
-def _emit(unit: str, message: str, cursor: str) -> None:
+def _file_mtime_us(path: Path) -> int:
+    try:
+        return path.stat().st_mtime_ns // 1000
+    except OSError:
+        return int(time.time() * 1_000_000)
+
+
+def _parse_line_timestamp_us(text: str, fallback_us: int) -> int:
+    if text.startswith("{{"):
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict):
+            raw_ts = parsed.get("timestamp")
+            if isinstance(raw_ts, str) and raw_ts:
+                try:
+                    dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=UTC)
+                    return int(dt.astimezone(UTC).timestamp() * 1_000_000)
+                except ValueError:
+                    pass
+            elif isinstance(raw_ts, (int, float)):
+                return int(float(raw_ts) * 1_000_000)
+    return fallback_us
+
+
+def _emit(unit: str, message: str, cursor: str, realtime_us: int) -> None:
     record = {{
         "__CURSOR": cursor,
-        "__REALTIME_TIMESTAMP": str(int(time.time() * 1_000_000)),
+        "__REALTIME_TIMESTAMP": str(realtime_us),
         "_SYSTEMD_UNIT": unit,
         "PRIORITY": "6",
         "MESSAGE": message,
@@ -327,43 +359,78 @@ def main() -> int:
     offsets: dict[str, int] = _decode_cursor(after_cursor) if after_cursor else {{}}
 
     try:
-        # Initial pass across existing files.
-        backlog: list[tuple[str, str, str, int, dict[str, int]]] = []
+        # Initial pass across existing files, ordered chronologically across units.
+        initial_offsets = dict(offsets)
+        end_offsets = dict(offsets)
+        backlog: list[tuple[int, int, str, str, str, int]] = []
+        seq = 0
         for path, unit in _matching_files(unit_patterns):
             name = path.name
             start_off = offsets.get(name, 0)
             new_lines, end_off = _read_complete_lines(path, start_off)
+            end_offsets[name] = end_off
+            fallback_us = _file_mtime_us(path)
             for text, line_end in new_lines:
-                offsets[name] = line_end
-                backlog.append((name, unit, text, line_end, dict(offsets)))
-            offsets[name] = end_off
+                ts_us = _parse_line_timestamp_us(text, fallback_us)
+                backlog.append((ts_us, seq, name, unit, text, line_end))
+                seq += 1
 
+        backlog.sort(key=lambda item: (item[0], item[1]))
         if after_cursor is None and lines_limit is not None:
-            to_emit = [] if lines_limit == 0 else backlog[-lines_limit:]
+            if lines_limit == 0:
+                skipped = backlog
+                to_emit = []
+            else:
+                split_at = max(0, len(backlog) - lines_limit)
+                skipped = backlog[:split_at]
+                to_emit = backlog[split_at:]
         else:
+            skipped = []
             to_emit = backlog
 
-        for name, unit, text, line_end, snap in to_emit:
-            _emit(unit, text, _encode_cursor(snap, name, line_end))
+        emitted_offsets = dict(initial_offsets)
+        for _ts_us, _seq, name, _unit, _text, line_end in skipped:
+            if line_end > emitted_offsets.get(name, 0):
+                emitted_offsets[name] = line_end
+
+        for ts_us, _seq, name, unit, text, line_end in to_emit:
+            if line_end > emitted_offsets.get(name, 0):
+                emitted_offsets[name] = line_end
+            _emit(unit, text, _encode_cursor(emitted_offsets, name, line_end), ts_us)
+
+        offsets = dict(end_offsets)
 
         if not follow:
             return 0
 
         while not stop_requested:
-            emitted_any = False
+            batch: list[tuple[int, int, str, str, str, int]] = []
+            pass_end_offsets = dict(offsets)
+            now_us = int(time.time() * 1_000_000)
             for path, unit in _matching_files(unit_patterns):
                 if stop_requested:
                     break
                 name = path.name
                 start_off = offsets.get(name, 0)
                 new_lines, end_off = _read_complete_lines(path, start_off)
+                pass_end_offsets[name] = end_off
                 for text, line_end in new_lines:
-                    offsets[name] = line_end
-                    _emit(unit, text, _encode_cursor(offsets, name, line_end))
-                    emitted_any = True
-                offsets[name] = end_off
-            if not emitted_any and not stop_requested:
-                time.sleep(_POLL_S)
+                    ts_us = _parse_line_timestamp_us(text, now_us)
+                    batch.append((ts_us, seq, name, unit, text, line_end))
+                    seq += 1
+            if batch:
+                batch.sort(key=lambda item: (item[0], item[1]))
+                for ts_us, _seq, name, unit, text, line_end in batch:
+                    if stop_requested:
+                        break
+                    if line_end > offsets.get(name, 0):
+                        offsets[name] = line_end
+                    _emit(unit, text, _encode_cursor(offsets, name, line_end), ts_us)
+                offsets = dict(pass_end_offsets)
+            else:
+                offsets = dict(pass_end_offsets)
+                if not stop_requested:
+                    time.sleep(_POLL_S)
     except BrokenPipeError:
         return 0
     return 0
@@ -463,21 +530,28 @@ def allocate_ephemeral_port(host: str = "127.0.0.1") -> int:
         return int(sock.getsockname()[1])
 
 
-def _allocate_distinct_ports(count: int, host: str = "127.0.0.1") -> tuple[int, ...]:
-    """Allocate *count* guaranteed-distinct free TCP ports simultaneously."""
-    sockets: list[socket.socket] = []
+def _reserve_distinct_ports(
+    count: int, host: str = "127.0.0.1"
+) -> tuple[tuple[int, socket.socket], ...]:
+    """Bind and hold *count* guaranteed-distinct free TCP sockets until released."""
+    reserved: list[tuple[int, socket.socket]] = []
     try:
-        ports: list[int] = []
         for _ in range(count):
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            sockets.append(sock)
-            sock.bind((host, 0))
-            ports.append(int(sock.getsockname()[1]))
-        return tuple(ports)
-    finally:
-        for sock in sockets:
+            try:
+                sock.bind((host, 0))
+                port = int(sock.getsockname()[1])
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    sock.close()
+                raise
+            reserved.append((port, sock))
+        return tuple(reserved)
+    except BaseException:
+        for _port, sock in reserved:
             with contextlib.suppress(OSError):
                 sock.close()
+        raise
 
 
 def _resolve_proc_pid(pid: int) -> int | None:
@@ -777,7 +851,7 @@ class NotifySocketReceiver:
         self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
         try:
             self._sock.bind(str(self.path))
-            self._sock.settimeout(0.05)
+            self._sock.setblocking(False)
         except BaseException:
             self._sock.close()
             raise
@@ -798,10 +872,18 @@ class NotifySocketReceiver:
             self._cond.notify_all()
 
     def _serve(self) -> None:
+        poller = select.poll()
+        poller.register(self._sock, select.POLLIN)
         while not self._stop_event.is_set():
             try:
+                events = poller.poll(50)
+            except OSError, ValueError:
+                break
+            if not events:
+                continue
+            try:
                 data, _addr = self._sock.recvfrom(65536)
-            except TimeoutError:
+            except BlockingIOError:
                 continue
             except OSError:
                 break
@@ -856,28 +938,27 @@ class NotifySocketReceiver:
                     raise TimeoutError(msg)
                 self._cond.wait(timeout=min(0.05, remaining))
 
-    def _drain_unlocked(self) -> None:
-        """Read any queued non-blocking datagrams while holding ``self._lock``."""
+    def _drain_unlocked(self, *, max_messages: int = 1024) -> None:
+        """Read up to *max_messages* queued datagrams while holding ``self._cond``."""
         if self._closed:
             return
-        try:
-            self._sock.setblocking(False)
-            while True:
-                try:
-                    data, _addr = self._sock.recvfrom(65536)
-                except BlockingIOError, OSError:
-                    break
-                if data:
-                    text = data.decode("utf-8", errors="replace")
-                    self._messages.append(text)
-                    self._states.extend(line.strip() for line in text.splitlines() if line.strip())
-        finally:
-            with contextlib.suppress(OSError):
-                self._sock.settimeout(0.05)
+        drained = False
+        for _ in range(max_messages):
+            try:
+                data, _addr = self._sock.recvfrom(65536)
+            except BlockingIOError, OSError:
+                break
+            if data:
+                text = data.decode("utf-8", errors="replace")
+                self._messages.append(text)
+                self._states.extend(line.strip() for line in text.splitlines() if line.strip())
+                drained = True
+        if drained:
+            self._cond.notify_all()
 
     def drain(self) -> None:
         """Flush any datagrams currently buffered in the kernel socket."""
-        with self._lock:
+        with self._cond:
             self._drain_unlocked()
 
     def close(self) -> None:
@@ -886,7 +967,7 @@ class NotifySocketReceiver:
             return
         self._stop_event.set()
         self._thread.join(timeout=1.0)
-        with self._lock:
+        with self._cond:
             self._drain_unlocked()
             self._closed = True
             with contextlib.suppress(OSError):
@@ -924,7 +1005,7 @@ def _in_same_pid_namespace(host_pid: int, self_ns: str | None, self_depth: int) 
         try:
             return os.readlink(f"/proc/{host_pid}/ns/pid") == self_ns
         except OSError:
-            pass
+            return False
     status = _read_proc_status(host_pid)
     if status is None:
         return False
@@ -1254,16 +1335,25 @@ class NativeStationHarness:
 
         self.socket_dir = _create_short_socket_dir(basetemp)
         self._socket_counter = 0
+        self.network_helper_socket_path: Path = self.allocate_socket_path("nh.sock")
         self._pidns_shim_dir: Path | None = (
             _write_pidns_psutil_shim(self.bin_dir) if _has_mismatched_pid_namespace() else None
         )
         write_fake_journalctl(self.fake_journalctl_path, self.logs_dir)
 
-        self.api_port, self.caddy_port = _allocate_distinct_ports(2)
+        (self.api_port, api_sock), (self.caddy_port, caddy_sock) = _reserve_distinct_ports(2)
+        self._reserved_port_sockets: dict[str, socket.socket | None] = {
+            "api": api_sock,
+            "caddy": caddy_sock,
+        }
         self._gateway_credentials = generate_gateway_credentials(caddy_bin=None)
+        basic_token = base64.b64encode(
+            f"{self._gateway_credentials.username}:{self._gateway_credentials.password}".encode()
+        ).decode("ascii")
         self._redacted_secrets: list[str] = [
             self._gateway_credentials.username,
             self._gateway_credentials.password,
+            basic_token,
         ]
         self.processes: dict[str, ManagedProcess] = {}
         self._start_order: list[str] = []
@@ -1313,6 +1403,39 @@ class NativeStationHarness:
                 redacted = redacted.replace(secret, "<redacted>")
         return redacted
 
+    def _scrub_log_files(self) -> None:
+        """Redact every registered secret from kept on-disk log files in place."""
+        if not self._redacted_secrets or not self.logs_dir.is_dir():
+            return
+        for log_file in self.logs_dir.glob("*.log"):
+            if not log_file.is_file():
+                continue
+            with contextlib.suppress(OSError):
+                original = log_file.read_text(encoding="utf-8", errors="replace")
+                redacted = self._redact(original)
+                if redacted != original:
+                    log_file.write_text(redacted, encoding="utf-8")
+
+    def release_port(self, name: Literal["api", "caddy"]) -> int:
+        """Release the reserved TCP loopback socket for *name* right before server bind."""
+        if name not in self._reserved_port_sockets:
+            msg = f"Unknown reserved port {name!r}; expected 'api' or 'caddy'"
+            raise ValueError(msg)
+        sock = self._reserved_port_sockets[name]
+        if sock is not None:
+            self._reserved_port_sockets[name] = None
+            with contextlib.suppress(OSError):
+                sock.close()
+        return self.api_port if name == "api" else self.caddy_port
+
+    def _release_all_ports(self) -> None:
+        for name in tuple(self._reserved_port_sockets):
+            sock = self._reserved_port_sockets[name]
+            if sock is not None:
+                self._reserved_port_sockets[name] = None
+                with contextlib.suppress(OSError):
+                    sock.close()
+
     def allocate_socket_path(self, filename: str) -> Path:
         """Return a socket path inside :attr:`socket_dir`, validated ``<= 107`` bytes."""
         return _validate_socket_path(self.socket_dir / filename)
@@ -1345,6 +1468,7 @@ class NativeStationHarness:
                 "SILVASONIC_API_HOST": "127.0.0.1",
                 "SILVASONIC_API_PORT": str(self.api_port),
                 "SILVASONIC_API_TRUSTED_PROXIES": "127.0.0.1,::1",
+                "SILVASONIC_NETWORK_HELPER_SOCKET": str(self.network_helper_socket_path),
                 "SILVASONIC_HEARTBEAT_INTERVAL_S": "2.0",
                 "SILVASONIC_RECONCILE_INTERVAL_S": "0.5",
             }
@@ -1496,6 +1620,9 @@ class NativeStationHarness:
             service_env["SILVASONIC_FLEET_STATION_API_URL"] = self.api_url
         if extra_env:
             service_env.update(extra_env)
+
+        if service == "api":
+            self.release_port("api")
 
         proc = self.start_command(
             service,
@@ -1653,6 +1780,7 @@ class NativeStationHarness:
         if extra_env:
             caddy_env.update(extra_env)
 
+        self.release_port("caddy")
         proc = self.start_command(
             "caddy",
             [
@@ -1751,22 +1879,27 @@ class NativeStationHarness:
         self._closed = True
 
         leaked_pgids: list[int] = []
-        for name in reversed(self._start_order):
-            proc = self.processes.get(name)
-            if proc is None:
-                continue
-            proc.stop(timeout=timeout)
-            if _process_group_alive(proc.pgid):
-                leaked_pgids.append(proc.pgid)
+        try:
+            for name in reversed(self._start_order):
+                proc = self.processes.get(name)
+                if proc is None:
+                    continue
+                proc.stop(timeout=timeout)
+                if _process_group_alive(proc.pgid):
+                    leaked_pgids.append(proc.pgid)
 
-        if print_logs:
-            formatted = self.format_logs()
-            if formatted.strip():
-                print(formatted, file=sys.stderr)
+            if keep_logs:
+                self._scrub_log_files()
 
-        shutil.rmtree(self.socket_dir, ignore_errors=True)
-        if not keep_logs:
-            shutil.rmtree(self.root, ignore_errors=True)
+            if print_logs:
+                formatted = self.format_logs()
+                if formatted.strip():
+                    print(formatted, file=sys.stderr)
+        finally:
+            self._release_all_ports()
+            shutil.rmtree(self.socket_dir, ignore_errors=True)
+            if not keep_logs:
+                shutil.rmtree(self.root, ignore_errors=True)
 
         if leaked_pgids:
             msg = f"NativeStationHarness teardown left surviving process groups: {leaked_pgids}"
