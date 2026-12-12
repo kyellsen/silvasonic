@@ -1563,6 +1563,432 @@ class TestR7EndOfPlayNativeRecorderSummary:
 
 
 @pytest.mark.unit
+class TestC2RecordingProof:
+    """C2: activate and prove native Recorders record before removing retired images."""
+
+    @staticmethod
+    def _make_sysfs_sound_tree(
+        tmp_path: Path,
+        cards: list[tuple[int, bool, bool]],
+    ) -> Path:
+        """Build a fake ``/sys/class/sound`` tree.
+
+        Each tuple is ``(card_num, is_usb, has_capture)``.
+        """
+        sys_root = tmp_path / "sys"
+        sound_dir = sys_root / "class" / "sound"
+        sound_dir.mkdir(parents=True)
+        usb_subsys = sys_root / "bus" / "usb"
+        usb_subsys.mkdir(parents=True)
+        platform_subsys = sys_root / "bus" / "platform"
+        platform_subsys.mkdir(parents=True)
+
+        for card_num, is_usb, has_capture in cards:
+            if is_usb:
+                usb_dev = sys_root / "devices" / "pci0" / "usb1" / f"1-{card_num}"
+                card_real = usb_dev / f"1-{card_num}:1.0" / "sound" / f"card{card_num}"
+                card_real.mkdir(parents=True)
+                (usb_dev / "subsystem").symlink_to(usb_subsys)
+                (usb_dev / "uevent").write_text("DEVTYPE=usb_device\n", encoding="utf-8")
+            else:
+                plat_dev = sys_root / "devices" / "platform" / f"hdmi{card_num}"
+                card_real = plat_dev / "sound" / f"card{card_num}"
+                card_real.mkdir(parents=True)
+                (plat_dev / "subsystem").symlink_to(platform_subsys)
+                (plat_dev / "uevent").write_text("DRIVER=vc4-hdmi\n", encoding="utf-8")
+
+            (sound_dir / f"card{card_num}").symlink_to(card_real)
+            if has_capture:
+                pcm_real = card_real / f"pcmC{card_num}D0c"
+                pcm_real.mkdir()
+                (sound_dir / f"pcmC{card_num}D0c").symlink_to(pcm_real)
+            else:
+                pcm_play = card_real / f"pcmC{card_num}D0p"
+                pcm_play.mkdir()
+                (sound_dir / f"pcmC{card_num}D0p").symlink_to(pcm_play)
+
+        return sound_dir
+
+    @staticmethod
+    def _proof_script_and_tasks() -> tuple[str, dict[str, Any], dict[str, Any], dict[str, Any]]:
+        play = _load_play()
+        tasks = play["tasks"]
+        proof_task = _find_leaf_task(
+            tasks,
+            "Activate native Recorder units and prove plugged USB microphones are recording",
+        )
+        fail_task = _find_leaf_task(
+            tasks, "Fail if any plugged USB capture microphone is not recording"
+        )
+        warn_task = _find_leaf_task(
+            tasks, "Warn when a plugged USB capture microphone is not recording (bench mode)"
+        )
+        argv = proof_task["ansible.builtin.command"]["argv"]
+        c_idx = argv.index("-c")
+        return argv[c_idx + 1], proof_task, fail_task, warn_task
+
+    @staticmethod
+    def _when_matches(task: dict[str, Any], ctx: dict[str, Any]) -> bool:
+        when = task.get("when", [])
+        clauses = [when] if isinstance(when, str) else list(when)
+        return all(bool(_eval_expr(str(expr), **ctx)) for expr in clauses)
+
+    def test_c2_proof_order_defaults_and_header_docs(self) -> None:
+        play = _load_play()
+        play_vars = play["vars"]
+        tasks = play["tasks"]
+
+        assert play_vars.get("silvasonic_recorder_proof_seconds") == 120
+        assert play_vars.get("silvasonic_require_recording") is True
+
+        header = "\n".join(_PLAYBOOK.read_text(encoding="utf-8").splitlines()[:80])
+        assert "silvasonic_require_recording" in header
+        assert "silvasonic_recorder_proof_seconds" in header
+
+        start_idx, _ = _find_top_task(tasks, "Start the stack")
+        boot_idx, _ = _find_top_task(tasks, "Enable the unit that starts the stack at boot")
+        proof_idx, proof_block = _find_top_task(
+            tasks,
+            "Activate and prove native Recorder units for plugged USB microphones",
+        )
+        rmi_idx, _ = _find_top_task(
+            tasks, "Remove retired FFmpeg Recorder images after the new stack is up"
+        )
+        show_idx, show_task = _find_top_task(tasks, "Show the native Recorders")
+
+        assert start_idx < boot_idx < proof_idx < rmi_idx < show_idx
+        assert proof_block.get("when") == "silvasonic_has_native_recorder | bool"
+
+        # R7 summary shows proven state directly — no separate 5-second snapshot reader.
+        top_names = [t.get("name") for t in tasks]
+        assert "Read the native Recorder units and status files" not in top_names
+        assert "silvasonic_recorder_proof_result.summary_lines" in str(
+            show_task["ansible.builtin.debug"]["msg"]
+        )
+
+    def test_c2_trigger_noop_falls_back_to_systemctl_start_and_succeeds(
+        self, tmp_path: Path
+    ) -> None:
+        script, proof_task, fail_task, warn_task = self._proof_script_and_tasks()
+        # card0: non-USB HDMI capture; card1: USB playback-only; card2: USB capture (trigger no-op).
+        sound_dir = self._make_sysfs_sound_tree(
+            tmp_path,
+            [(0, False, True), (1, True, False), (2, True, True)],
+        )
+        runtime_dir = tmp_path / "run_silvasonic"
+        runtime_dir.mkdir()
+        state_file = tmp_path / "unit_active"
+        calls_log = tmp_path / "calls.log"
+
+        fake_bin = tmp_path / "bin"
+        fake_bin.mkdir()
+        fake_recorder = _write_fake_tool(
+            fake_bin,
+            "silvasonic-recorder",
+            "#!/bin/sh\n"
+            'if [ "$1" = "udev-identify" ] && [ "$3" = "/class/sound/card2" ]; then\n'
+            f'  echo "SILVASONIC_DEVICE_ID={_INVENTED_ID_1}"\n'
+            "  exit 0\n"
+            "fi\n"
+            'echo "unexpected card $3" >&2\n'
+            "exit 2\n",
+        )
+        _write_fake_tool(
+            fake_bin,
+            "udevadm",
+            "#!/bin/sh\n"
+            f'echo "udevadm $*" >> "{calls_log}"\n'
+            # Deliberately a no-op: does NOT activate the unit.
+            "exit 0\n",
+        )
+        rec_status = runtime_dir / _INVENTED_ID_1 / "status.json"
+        _write_fake_tool(
+            fake_bin,
+            "systemctl",
+            "#!/bin/sh\n"
+            f'echo "systemctl $*" >> "{calls_log}"\n'
+            'case "$1" in\n'
+            "  is-active)\n"
+            f'    if [ -f "{state_file}" ]; then echo active; exit 0; fi\n'
+            "    echo inactive; exit 3 ;;\n"
+            "  start)\n"
+            f'    if [ "$2" = "silvasonic-recorder@{_INVENTED_ID_1}.service" ]; then\n'
+            f'      touch "{state_file}"\n'
+            f'      mkdir -p "{rec_status.parent}"\n'
+            f"""      printf '{{"contract_version":1,"service":"recorder","instance_id":"{_INVENTED_ID_1}","version":"{_RELEASE_A}","timestamp":1700000000.0,"recorder":{{"state":"recording","config_revision":2,"segments_promoted":5}}}}' > "{rec_status}"\n"""
+            "      exit 0\n"
+            "    fi\n"
+            "    exit 1 ;;\n"
+            "  list-units)\n"
+            f'    if [ -f "{state_file}" ]; then echo "silvasonic-recorder@{_INVENTED_ID_1}.service loaded active running R1"; fi\n'
+            "    exit 0 ;;\n"
+            "esac\n",
+        )
+
+        env = {**os.environ, "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}"}
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-c",
+                script,
+                str(runtime_dir),
+                "1.0",
+                str(fake_recorder),
+                str(sound_dir),
+                "0.02",
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=True,
+        )
+        res = json.loads(proc.stdout)
+        assert res["ok"] is True
+        assert res["changed"] is True
+        assert res["failures"] == []
+        assert len(res["cards"]) == 1
+        assert res["cards"][0]["triggered"] is True
+        assert res["cards"][0]["started_directly"] is True
+        assert any(
+            f"silvasonic-recorder@{_INVENTED_ID_1}.service  active  recording "
+            f"(version={_RELEASE_A}, rev=2, segments=5)" in line
+            for line in res["summary_lines"]
+        )
+        logged = calls_log.read_text(encoding="utf-8")
+        assert "udevadm trigger --subsystem-match=sound --sysname-match=card2" in logged
+        assert f"systemctl start silvasonic-recorder@{_INVENTED_ID_1}.service" in logged
+
+        # Second run while already active+recording: changed=False, no trigger or start.
+        calls_log.write_text("", encoding="utf-8")
+        proc2 = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-c",
+                script,
+                str(runtime_dir),
+                "1.0",
+                str(fake_recorder),
+                str(sound_dir),
+                "0.02",
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=True,
+        )
+        res2 = json.loads(proc2.stdout)
+        assert res2["ok"] is True
+        assert res2["changed"] is False
+        logged2 = calls_log.read_text(encoding="utf-8")
+        assert "udevadm trigger" not in logged2
+        assert "systemctl start" not in logged2
+
+        ctx_ok = {
+            "ansible_check_mode": False,
+            "silvasonic_require_recording": True,
+            "silvasonic_recorder_proof_result": res,
+        }
+        assert self._when_matches(fail_task, ctx_ok) is False
+        assert self._when_matches(warn_task, ctx_ok) is False
+        assert proof_task.get("become") is True
+
+    def test_c2_standby_no_config_whole_window_fails_with_per_card_line_and_bench_switch_warns(
+        self, tmp_path: Path
+    ) -> None:
+        script, _proof_task, fail_task, warn_task = self._proof_script_and_tasks()
+        sound_dir = self._make_sysfs_sound_tree(tmp_path, [(1, True, True)])
+        runtime_dir = tmp_path / "run_silvasonic"
+        inst_dir = runtime_dir / _INVENTED_ID_1
+        inst_dir.mkdir(parents=True)
+        (inst_dir / "status.json").write_text(
+            json.dumps(
+                {
+                    "contract_version": 1,
+                    "service": "recorder",
+                    "instance_id": _INVENTED_ID_1,
+                    "version": _RELEASE_A,
+                    "timestamp": 1700000000.0,
+                    "recorder": {"state": "standby", "reason": "no_config"},
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        fake_bin = tmp_path / "bin"
+        fake_bin.mkdir()
+        fake_recorder = _write_fake_tool(
+            fake_bin,
+            "silvasonic-recorder",
+            f"#!/bin/sh\necho 'SILVASONIC_DEVICE_ID={_INVENTED_ID_1}'\n",
+        )
+        _write_fake_tool(fake_bin, "udevadm", "#!/bin/sh\nexit 0\n")
+        _write_fake_tool(
+            fake_bin,
+            "systemctl",
+            "#!/bin/sh\n"
+            'case "$1" in\n'
+            "  is-active) echo active; exit 0 ;;\n"
+            f"  list-units) echo 'silvasonic-recorder@{_INVENTED_ID_1}.service loaded active running R1'; exit 0 ;;\n"
+            "  *) exit 0 ;;\n"
+            "esac\n",
+        )
+        env = {**os.environ, "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}"}
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-c",
+                script,
+                str(runtime_dir),
+                "0.08",
+                str(fake_recorder),
+                str(sound_dir),
+                "0.02",
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=True,
+        )
+        res = json.loads(proc.stdout)
+        assert res["ok"] is False
+        assert len(res["failures"]) == 1
+        line = res["failures"][0]
+        assert "active" in line
+        assert "standby" in line
+        assert "no_config" in line
+        assert f"This station is not recording on {_INVENTED_ID_1}." in line
+
+        # Default (silvasonic_require_recording=True): fail task triggers, warn task skipped.
+        ctx_strict = {
+            "ansible_check_mode": False,
+            "silvasonic_require_recording": True,
+            "silvasonic_recorder_proof_result": res,
+        }
+        assert self._when_matches(fail_task, ctx_strict) is True
+        assert self._when_matches(warn_task, ctx_strict) is False
+        fail_msg = _render_str(str(fail_task["ansible.builtin.fail"]["msg"]), **ctx_strict)
+        assert f"This station is not recording on {_INVENTED_ID_1}." in fail_msg
+
+        # Bench switch off (silvasonic_require_recording=False): green with warning.
+        ctx_bench = {
+            "ansible_check_mode": False,
+            "silvasonic_require_recording": False,
+            "silvasonic_recorder_proof_result": res,
+        }
+        assert self._when_matches(fail_task, ctx_bench) is False
+        assert self._when_matches(warn_task, ctx_bench) is True
+        warn_msg = _eval_expr(str(warn_task["ansible.builtin.debug"]["msg"]), **ctx_bench)
+        assert any("WARNING" in part for part in warn_msg)
+        assert any(f"This station is not recording on {_INVENTED_ID_1}." in part for part in warn_msg)
+
+    def test_c2_refused_usb_capture_card_fails_with_card_number_and_reason(
+        self, tmp_path: Path
+    ) -> None:
+        script, _proof_task, fail_task, _warn_task = self._proof_script_and_tasks()
+        sound_dir = self._make_sysfs_sound_tree(tmp_path, [(3, True, True)])
+        runtime_dir = tmp_path / "run_silvasonic"
+        runtime_dir.mkdir()
+
+        fake_bin = tmp_path / "bin"
+        fake_bin.mkdir()
+        fake_recorder = _write_fake_tool(
+            fake_bin,
+            "silvasonic-recorder",
+            "#!/bin/sh\necho 'missing USB vendor/product IDs' >&2\nexit 2\n",
+        )
+        _write_fake_tool(fake_bin, "udevadm", "#!/bin/sh\nexit 0\n")
+        _write_fake_tool(fake_bin, "systemctl", "#!/bin/sh\nexit 0\n")
+        env = {**os.environ, "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}"}
+
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-c",
+                script,
+                str(runtime_dir),
+                "0.05",
+                str(fake_recorder),
+                str(sound_dir),
+                "0.02",
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=True,
+        )
+        res = json.loads(proc.stdout)
+        assert res["ok"] is False
+        assert len(res["refused"]) == 1
+        assert res["refused"][0]["card"] == "card3"
+        assert "missing USB vendor/product IDs" in res["refused"][0]["reason"]
+        assert len(res["failures"]) == 1
+        assert "card3" in res["failures"][0]
+        assert "missing USB vendor/product IDs" in res["failures"][0]
+
+        ctx = {
+            "ansible_check_mode": False,
+            "silvasonic_require_recording": True,
+            "silvasonic_recorder_proof_result": res,
+        }
+        assert self._when_matches(fail_task, ctx) is True
+
+    def test_c2_no_usb_capture_card_is_green_with_plain_summary_line(
+        self, tmp_path: Path
+    ) -> None:
+        script, _proof_task, fail_task, warn_task = self._proof_script_and_tasks()
+        # Only a non-USB HDMI card and a USB playback-only DAC: zero USB capture microphones.
+        sound_dir = self._make_sysfs_sound_tree(tmp_path, [(0, False, True), (1, True, False)])
+        runtime_dir = tmp_path / "run_silvasonic"
+        runtime_dir.mkdir()
+
+        fake_bin = tmp_path / "bin"
+        fake_bin.mkdir()
+        fake_recorder = _write_fake_tool(fake_bin, "silvasonic-recorder", "#!/bin/sh\nexit 2\n")
+        _write_fake_tool(fake_bin, "udevadm", "#!/bin/sh\nexit 0\n")
+        _write_fake_tool(fake_bin, "systemctl", "#!/bin/sh\nexit 0\n")
+        env = {**os.environ, "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}"}
+
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-c",
+                script,
+                str(runtime_dir),
+                "0.05",
+                str(fake_recorder),
+                str(sound_dir),
+                "0.02",
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=True,
+        )
+        res = json.loads(proc.stdout)
+        assert res["ok"] is True
+        assert res["no_cards"] is True
+        assert res["failures"] == []
+        assert len(res["summary_lines"]) == 1
+        summary_line = res["summary_lines"][0].lower()
+        assert "microphone" in summary_line
+        assert "nothing" in summary_line
+        assert "record" in summary_line
+
+        ctx = {
+            "ansible_check_mode": False,
+            "silvasonic_require_recording": True,
+            "silvasonic_recorder_proof_result": res,
+        }
+        assert self._when_matches(fail_task, ctx) is False
+        assert self._when_matches(warn_task, ctx) is False
+
+
+@pytest.mark.unit
 class TestR12RunbookExecutableCommands:
     """Machine-checkable execution of runbook commands in ``deploy/native/README.md``."""
 
