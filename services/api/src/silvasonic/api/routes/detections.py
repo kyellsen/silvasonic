@@ -31,8 +31,11 @@ from silvasonic.api.export import (
 from silvasonic.api.localization import parse_accept_language, pick
 from silvasonic.api.media import (
     analyzer_workspace,
+    audio_extension,
     audio_media_type,
+    clip_download_name,
     file_response,
+    inline_disposition,
     media_unavailable,
     resolve,
 )
@@ -107,6 +110,7 @@ def statement() -> Select[*tuple[Any, ...]]:
             Detection,
             Recording.microphone_id,
             Recording.started_at.label("recording_started_at"),
+            Recording.raw_path.label("recording_raw_path"),
             Recording.clock_synced,
             Species.scientific_name,
             Species.common_names,
@@ -546,9 +550,18 @@ async def get_detection_clip(
     if path is None:
         raise media_unavailable("clip of this detection")
     media_type = audio_media_type(path)
-    ext = path.suffix.lower() or ".wav"
+    ext = audio_extension(path)
     response = await file_response(
         request, path, media_type, missing=media_unavailable("clip of this detection")
     )
-    response.headers["Content-Disposition"] = f'inline; filename="{detection_id}{ext}"'
+    start_ms = max(
+        0, round((detection.started_at - row.recording_started_at).total_seconds() * 1000)
+    )
+    end_ms = max(
+        start_ms, round((detection.ended_at - row.recording_started_at).total_seconds() * 1000)
+    )
+    response.headers["Content-Disposition"] = inline_disposition(
+        clip_download_name(row.recording_raw_path, start_ms, end_ms, ext),
+        fallback=f"{detection_id}{ext}",
+    )
     return response

@@ -58,7 +58,7 @@ class TestRecordingAudio:
         assert response.headers["accept-ranges"] == "bytes"
         assert "immutable" in response.headers["cache-control"]
         assert response.headers["x-content-type-options"] == "nosniff"
-        assert f"{rec.id}_processed.wav" in response.headers["content-disposition"]
+        assert response.headers["content-disposition"] == f'inline; filename="{rec.id}.wav"'
 
         response = await client.get(f"/api/v1/recordings/{rec.id}/audio", params={"stream": "raw"})
         assert response.content == raw
@@ -95,7 +95,7 @@ class TestRecordingAudio:
         audio_resp = await client.get(f"/api/v1/recordings/{rec.id}/audio")
         assert audio_resp.status_code == 200
         assert audio_resp.headers["content-type"] == "audio/flac"
-        assert f"{rec.id}_processed.flac" in audio_resp.headers["content-disposition"]
+        assert audio_resp.headers["content-disposition"] == 'inline; filename="seg.flac"'
         assert audio_resp.content.startswith(b"fLaC")
 
         ranged = await client.get(
@@ -114,7 +114,9 @@ class TestRecordingAudio:
         clip_resp = await client.get(f"/api/v1/detections/{det.id}/clip")
         assert clip_resp.status_code == 200
         assert clip_resp.headers["content-type"] == "audio/flac"
-        assert f"{det.id}.flac" in clip_resp.headers["content-disposition"]
+        assert (
+            clip_resp.headers["content-disposition"] == 'inline; filename="seg_clip_1000-4000.flac"'
+        )
 
     async def test_ranges(
         self, client: httpx.AsyncClient, station: Station, workspace: Path
@@ -226,6 +228,70 @@ class TestRecordingAudio:
             response = await client.get(f"/api/v1/recordings/{rec.id}/audio?stream={stream}")
             assert response.status_code == 410, stream
 
+    async def test_stored_basename_in_content_disposition(
+        self, client: httpx.AsyncClient, station: Station, workspace: Path
+    ) -> None:
+        """Both raw and processed streams carry only the stored file's basename."""
+        mic = microphone()
+        raw_name = "2026-12-05T17-38-44Z_10s_run1_0001.flac"
+        processed_name = "2026-12-05T17-38-44Z_10s_run1_0001_proc.flac"
+        rec = recording(
+            mic,
+            T0,
+            raw_path=f"mic-north/data/raw/{raw_name}",
+            processed_path=f"mic-north/data/processed/{processed_name}",
+        )
+        await station.add(mic)
+        await station.add(rec)
+        write_wav(workspace / "recorder" / rec.raw_path, rate=384_000)
+        write_wav(workspace / "recorder" / str(rec.processed_path))
+
+        for stream, expected_name in (("raw", raw_name), ("processed", processed_name)):
+            for method in ("GET", "HEAD"):
+                response = await client.request(
+                    method, f"/api/v1/recordings/{rec.id}/audio", params={"stream": stream}
+                )
+                assert response.status_code == 200
+                assert (
+                    response.headers["content-disposition"] == f'inline; filename="{expected_name}"'
+                )
+                for header_name, header_value in response.headers.items():
+                    assert "mic-north" not in header_name
+                    assert "mic-north" not in header_value
+                    assert f"data/{stream}" not in header_value
+
+    @pytest.mark.parametrize(
+        ("case", "bad_name"),
+        [
+            ("quote", 'bad"name.wav'),
+            ("slash", r"bad\name.wav"),
+            ("newline", "bad\nname.wav"),
+            ("non_ascii", "vögel.wav"),
+            ("unsafe_ext_quote", 'seg.w"av'),
+        ],
+    )
+    async def test_unsafe_stored_name_falls_back_to_id(
+        self,
+        client: httpx.AsyncClient,
+        station: Station,
+        workspace: Path,
+        case: str,
+        bad_name: str,
+    ) -> None:
+        """Stored names failing the strict ASCII basename pattern fall back to the ID name."""
+        mic = microphone()
+        rec = recording(mic, T0, raw_path=f"mic-north/data/raw/{bad_name}", processed_path=None)
+        await station.add(mic)
+        await station.add(rec)
+        write_wav(workspace / "recorder" / rec.raw_path, rate=384_000)
+
+        response = await client.get(f"/api/v1/recordings/{rec.id}/audio", params={"stream": "raw"})
+        assert response.status_code == 200, case
+        assert response.headers["content-disposition"] == f'inline; filename="{rec.id}_raw.wav"'
+        for header_name, header_value in response.headers.items():
+            assert bad_name not in header_name, (case, header_name)
+            assert bad_name not in header_value, (case, header_name, header_value)
+
 
 @pytest.mark.integration
 async def test_stream_holds_no_database_connection(
@@ -322,6 +388,74 @@ class TestDetectionClip:
         await station.detect(found)
         response = await client.get(f"/api/v1/detections/{found.id}/clip")
         assert response.status_code == 410
+
+    async def test_clip_stored_name_in_content_disposition(
+        self, client: httpx.AsyncClient, station: Station, workspace: Path
+    ) -> None:
+        """A clip carries ``<recording stem>_clip_<start ms>-<end ms><ext>``, never a directory."""
+        mic = microphone()
+        stem = "2026-12-05T17-38-44Z_10s_run1_0001"
+        rec = recording(
+            mic,
+            T0,
+            raw_path=f"mic-north/data/raw/{stem}.flac",
+            processed_path=f"mic-north/data/processed/{stem}.flac",
+        )
+        bird = species("Turdus merula", {"en": "Common Blackbird"})
+        await station.add(mic, bird)
+        await station.add(rec)
+        found = detection(rec, bird, 1.5, clip_path="clips/opaque-id.wav")
+        await station.detect(found)
+        write_wav(workspace / "birdnet" / "clips" / "opaque-id.wav", seconds=0.5)
+
+        for method in ("GET", "HEAD"):
+            response = await client.request(method, f"/api/v1/detections/{found.id}/clip")
+            assert response.status_code == 200
+            assert (
+                response.headers["content-disposition"]
+                == f'inline; filename="{stem}_clip_1500-4500.wav"'
+            )
+            for header_name, header_value in response.headers.items():
+                assert "mic-north" not in header_name
+                assert "mic-north" not in header_value
+                assert "clips/" not in header_value
+
+    @pytest.mark.parametrize(
+        ("case", "bad_raw_path", "raw_fragment"),
+        [
+            ("quote", 'mic-north/data/raw/bad"name.flac', 'bad"name'),
+            ("backslash", r"mic-north/data/raw/bad\name.flac", r"bad\name"),
+            ("trailing_slash", "mic-north/data/raw/bad/", "bad/"),
+            ("newline", "mic-north/data/raw/bad\nname.flac", "bad\nname"),
+            ("non_ascii", "mic-north/data/raw/vögel.flac", "vögel"),
+        ],
+    )
+    async def test_unsafe_recording_name_falls_back_to_detection_id(
+        self,
+        client: httpx.AsyncClient,
+        station: Station,
+        workspace: Path,
+        case: str,
+        bad_raw_path: str,
+        raw_fragment: str,
+    ) -> None:
+        """An unsafe recording basename falls back to ``{detection_id}{ext}`` with no leak."""
+        mic = microphone()
+        rec = recording(mic, T0, raw_path=bad_raw_path, processed_path=None)
+        bird = species("Turdus merula", {"en": "Common Blackbird"})
+        await station.add(mic, bird)
+        await station.add(rec)
+        found = detection(rec, bird, 1.0, clip_path="clips/c.wav")
+        await station.detect(found)
+        write_wav(workspace / "birdnet" / "clips" / "c.wav", seconds=0.5)
+
+        response = await client.get(f"/api/v1/detections/{found.id}/clip")
+        assert response.status_code == 200, case
+        assert response.headers["content-disposition"] == f'inline; filename="{found.id}.wav"'
+        for header_name, header_value in response.headers.items():
+            assert raw_fragment not in header_name, (case, header_name)
+            assert raw_fragment not in header_value, (case, header_name, header_value)
+            assert bad_raw_path not in header_value, (case, header_name, header_value)
 
 
 @pytest.mark.integration

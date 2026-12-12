@@ -122,6 +122,133 @@ class TestSummary:
         unknown = await _get(client, SUMMARY, category="dragon")
         assert (unknown["detection_count"], unknown["species_count"]) == (0, 0)
 
+    @staticmethod
+    async def _seed_two_analyzers(station: Station) -> str:
+        """Seed two recordings across two days with detections from ``birdnet`` and ``bats``."""
+        (bats_model,) = await _register(
+            station, other_test_model("bats-1").model_copy(update={"analyzer": "bats"})
+        )
+        mic = microphone()
+        blackbird = species("Turdus merula", {"en": "Common Blackbird"}, category="bird")
+        robin = species("Erithacus rubecula", {"en": "European Robin"}, category="bird")
+        pipistrelle = species(
+            "Pipistrellus pipistrellus",
+            {"en": "Common Pipistrelle"},
+            analyzer="bats",
+            category="bat",
+        )
+        noctule = species(
+            "Nyctalus noctula", {"en": "Common Noctule"}, analyzer="bats", category="bat"
+        )
+        day1 = recording(mic, T0, duration_s=10.0)
+        day2 = recording(mic, T0 + timedelta(days=1), duration_s=15.0)
+        await station.add(mic, blackbird, robin, pipistrelle, noctule)
+        await station.add(day1, day2)
+        await station.detect(
+            detection(day1, blackbird, 1.0),
+            detection(day1, blackbird, 4.0),
+            detection(day1, robin, 7.0),
+            detection(day2, blackbird, 2.0),
+            detection(day1, pipistrelle, 3.0, analyzer="bats", model_id=bats_model),
+            detection(day2, noctule, 5.0, analyzer="bats", model_id=bats_model),
+        )
+        return bats_model
+
+    async def test_analyzer_narrows_detection_count(
+        self, client: httpx.AsyncClient, station: Station
+    ) -> None:
+        """``analyzer`` narrows ``detection_count`` while recording figures stay unchanged."""
+        await self._seed_two_analyzers(station)
+        everything = await _get(client, SUMMARY)
+        birdnet = await _get(client, SUMMARY, analyzer="birdnet")
+        bats = await _get(client, SUMMARY, analyzer="bats")
+        both = await _get(client, SUMMARY, analyzer="birdnet,bats")
+
+        assert everything["detection_count"] == 6
+        assert birdnet["detection_count"] == 4
+        assert bats["detection_count"] == 2
+        assert birdnet["detection_count"] != everything["detection_count"]
+        assert bats["detection_count"] != everything["detection_count"]
+        assert both["detection_count"] == everything["detection_count"]
+        for narrowed in (birdnet, bats):
+            assert narrowed["recording_count"] == everything["recording_count"] == 2
+            assert narrowed["recorded_duration_s"] == everything["recorded_duration_s"] == 25.0
+
+    async def test_analyzer_narrows_species_count(
+        self, client: httpx.AsyncClient, station: Station
+    ) -> None:
+        """``analyzer`` narrows ``species_count`` while recording figures stay unchanged."""
+        await self._seed_two_analyzers(station)
+        everything = await _get(client, SUMMARY)
+        birdnet = await _get(client, SUMMARY, analyzer="birdnet")
+        bats = await _get(client, SUMMARY, analyzer="bats")
+
+        assert everything["species_count"] == 4
+        assert birdnet["species_count"] == 2
+        assert bats["species_count"] == 2
+        assert birdnet["species_count"] != everything["species_count"]
+        assert bats["species_count"] != everything["species_count"]
+        for narrowed in (birdnet, bats):
+            assert narrowed["recording_count"] == everything["recording_count"] == 2
+            assert narrowed["recorded_duration_s"] == everything["recorded_duration_s"] == 25.0
+
+    async def test_analyzer_narrows_new_species_count(
+        self, client: httpx.AsyncClient, station: Station
+    ) -> None:
+        """``analyzer`` narrows ``new_species_count`` all-time and inside a window."""
+        await self._seed_two_analyzers(station)
+        everything = await _get(client, SUMMARY)
+        birdnet = await _get(client, SUMMARY, analyzer="birdnet")
+        bats = await _get(client, SUMMARY, analyzer="bats")
+
+        assert everything["new_species_count"] == 4
+        assert birdnet["new_species_count"] == 2
+        assert bats["new_species_count"] == 2
+        assert birdnet["new_species_count"] != everything["new_species_count"]
+        assert bats["new_species_count"] != everything["new_species_count"]
+
+        day2_window = {"from": "2026-11-10T00:00:00Z"}
+        day2_all = await _get(client, SUMMARY, **day2_window)
+        day2_birdnet = await _get(client, SUMMARY, analyzer="birdnet", **day2_window)
+        day2_bats = await _get(client, SUMMARY, analyzer="bats", **day2_window)
+        assert day2_all["new_species_count"] == 1
+        assert day2_birdnet["new_species_count"] == 0
+        assert day2_bats["new_species_count"] == 1
+        assert day2_birdnet["recording_count"] == day2_all["recording_count"] == 1
+        assert day2_birdnet["recorded_duration_s"] == day2_all["recorded_duration_s"] == 15.0
+
+    async def test_unknown_analyzer_returns_zero_counts(
+        self, client: httpx.AsyncClient, station: Station
+    ) -> None:
+        """An unknown analyzer (open enum, matching timeline) matches nothing; recordings stay."""
+        await self._seed_two_analyzers(station)
+        everything = await _get(client, SUMMARY)
+        unknown = await _get(client, SUMMARY, analyzer="dragon")
+
+        assert unknown["detection_count"] == 0
+        assert unknown["species_count"] == 0
+        assert unknown["new_species_count"] == 0
+        assert unknown["recording_count"] == everything["recording_count"] == 2
+        assert unknown["recorded_duration_s"] == everything["recorded_duration_s"] == 25.0
+
+    async def test_analyzer_isolates_mixed_models(
+        self, client: httpx.AsyncClient, station: Station
+    ) -> None:
+        """Choosing an analyzer with one model succeeds even when another analyzer has two."""
+        await self._seed_two_analyzers(station)
+        (newer_birdnet,) = await _register(station, other_test_model("2.0"))
+        mic = microphone()
+        rec = recording(mic, T0 + timedelta(days=2), duration_s=10.0)
+        await station.add(mic)
+        await station.add(rec)
+        blackbird = species("Turdus merula", {"en": "Common Blackbird"}, category="bird")
+        await station.detect(detection(rec, blackbird, 1.0, model_id=newer_birdnet))
+
+        assert (await client.get(SUMMARY)).status_code == 422
+        assert (await client.get(SUMMARY, params={"analyzer": "birdnet"})).status_code == 422
+        bats_only = await _get(client, SUMMARY, analyzer="bats")
+        assert (bats_only["detection_count"], bats_only["species_count"]) == (2, 2)
+
     @pytest.mark.parametrize(
         ("params", "pointer", "code"),
         [

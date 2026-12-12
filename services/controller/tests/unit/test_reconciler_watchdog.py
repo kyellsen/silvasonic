@@ -61,6 +61,7 @@ class _Evaluator(MicrophoneStateEvaluator, SystemWorkerEvaluator):
     def __init__(self, specs: list[Any]) -> None:
         self.specs = specs
         self.failed_hardware_ids = frozenset()
+        self.awaiting_workspace_ids = frozenset()
 
     async def evaluate(self, session: Any) -> list[Any]:
         return list(self.specs)

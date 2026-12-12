@@ -21,11 +21,14 @@ import Panel from "#lib/components/Panel.svelte";
 import QueryView from "#lib/components/QueryView.svelte";
 import SelectField from "#lib/components/SelectField.svelte";
 import { Button } from "#lib/components/ui/button/index.ts";
+import AnalyzerFilter from "#lib/discover/AnalyzerFilter.svelte";
 import ConfidenceSlider from "#lib/discover/ConfidenceSlider.svelte";
 import { discoverCategories } from "#lib/discover/categories.svelte.ts";
 import DiscoverHead from "#lib/discover/DiscoverHead.svelte";
 import ExportMenu from "#lib/discover/ExportMenu.svelte";
+import { discoverListFilter } from "#lib/discover/export.ts";
 import {
+  analyzerParam,
   categoryValidation,
   confidenceFloor,
   type Filters,
@@ -37,7 +40,6 @@ import {
   parseFilters,
   REVIEW_FILTERS,
   type ReviewFilter,
-  reviewStateParam,
   SORT_PARAM,
   SORTS,
   type Sort,
@@ -139,14 +141,15 @@ let selectedCount = $derived(loadedSelectedIds.length);
 let allSelected = $derived(loadedItems.length > 0 && selectedCount === loadedItems.length);
 let someSelected = $derived(selectedCount > 0);
 
-/** The species of the group detected in the range, for the species filter; read once per range and group. */
+/** The species of the group detected in the range, for the species filter; read once per range, group and analyzer. */
 function loadSpecies(
   from: string,
   to: string,
   chosen: Filters,
   category: Schemas["SpeciesCategory"][],
 ): void {
-  const wanted = `${from}/${to}/${chosen.group}/${category.join(",")}`;
+  const analyzer = analyzerParam(chosen.analyzer);
+  const wanted = `${from}/${to}/${chosen.group}/${chosen.analyzer ?? ""}/${category.join(",")}`;
   if (wanted === speciesFor) return;
   speciesFor = wanted;
   const locale = i18n.locale;
@@ -159,6 +162,7 @@ function loadSpecies(
               from,
               to,
               category,
+              analyzer,
               sort: "name",
               limit: SPECIES_LIMIT,
             },
@@ -181,7 +185,7 @@ function load(): void {
   const from = range.window.from.toISOString();
   const to = range.window.to.toISOString();
   const category = categories;
-  const review_state = reviewStateParam(chosen.review);
+  const filter = discoverListFilter(chosen, range.window, discoverCategories.items);
   bulkController?.abort();
   selectedIds.clear();
   bulkNotice = null;
@@ -192,13 +196,7 @@ function load(): void {
       api.GET("/detections", {
         params: {
           query: {
-            from,
-            to,
-            category,
-            species_id: chosen.species ? [chosen.species] : undefined,
-            microphone_id: chosen.microphone ? [chosen.microphone] : undefined,
-            min_confidence: least ?? undefined,
-            review_state,
+            ...filter,
             sort: SORT_PARAM[chosen.sort],
             limit: PAGE_SIZE,
             cursor,
@@ -393,6 +391,8 @@ let sortOptions = $derived(SORTS.map((sort) => ({ value: sort, label: SORT_LABEL
 
 <!-- A species belongs to one group, so another group starts without one. -->
 <DiscoverHead hrefOf={(group) => hrefOf({ group, species: null })} />
+
+<AnalyzerFilter class="mb-4" />
 
 <form
   aria-label={m.discover_filters()}

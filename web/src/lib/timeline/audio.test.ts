@@ -6,7 +6,6 @@ import {
   downloadableStreams,
   downloadMedia,
   MEDIA_HEAD_TIMEOUT_MS,
-  triggerBrowserDownload,
 } from "./audio.ts";
 
 function file(
@@ -122,34 +121,9 @@ describe("downloadableStreams", () => {
   });
 });
 
-describe("triggerBrowserDownload", () => {
-  it("triggers a native link download with an empty download attribute so the server header names the file", () => {
-    const link = {
-      href: "",
-      download: "preset.wav",
-      style: { display: "" },
-      click: vi.fn(),
-      remove: vi.fn(),
-    };
-    const append = vi.fn();
-    vi.stubGlobal("document", {
-      createElement: vi.fn(() => link),
-      body: { append },
-    });
-    try {
-      const url = "/api/v1/recordings/01a24749-990a-7177-9f28-40a4b03d1dd4/audio?stream=raw";
-      triggerBrowserDownload(url);
-      expect(link.href).toBe(url);
-      expect(link.download).toBe("");
-      expect(append).toHaveBeenCalledWith(link);
-      expect(link.click).toHaveBeenCalledTimes(1);
-      expect(link.remove).toHaveBeenCalledTimes(1);
-    } finally {
-      vi.unstubAllGlobals();
-    }
-  });
-});
-
+// Native browser download initiation (`triggerBrowserDownload`) cannot be
+// verified meaningfully against a stubbed DOM in Node; real `<a download="">`
+// behaviour is asserted via Playwright `"download"` events in `web/e2e/downloads.spec.ts`.
 describe("downloadMedia", () => {
   it("probes with HEAD without reading a body and triggers the browser download on 200", async () => {
     const fetchImpl = vi.fn<typeof fetch>(
@@ -158,8 +132,7 @@ describe("downloadMedia", () => {
           status: 200,
           headers: {
             "Content-Type": "audio/flac",
-            "Content-Disposition":
-              'inline; filename="01a24749-990a-7177-9f28-40a4b03d1dd4_raw.flac"',
+            "Content-Disposition": 'inline; filename="2026-12-05T17-38-44Z_10s_run1_0001.flac"',
           },
         }),
     );

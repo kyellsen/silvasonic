@@ -10,7 +10,7 @@ import {
   nyquistOf,
   parseKhzText,
   presetsFor,
-  projectDetectionBoxes,
+  projectDetectionOverlays,
   validateBandInput,
 } from "./band.ts";
 
@@ -158,7 +158,7 @@ describe("frequency band input validation and refusal", () => {
   });
 });
 
-describe("frequency mapping and detection box projection", () => {
+describe("frequency mapping and detection overlay projection", () => {
   it("maps frequencies linearly with maxHz at top (0) and minHz at bottom (1)", () => {
     const band = { minHz: 10_000, maxHz: 110_000 };
     expect(frequencyToYFraction(110_000, band)).toBeCloseTo(0);
@@ -166,7 +166,56 @@ describe("frequency mapping and detection box projection", () => {
     expect(frequencyToYFraction(10_000, band)).toBeCloseTo(1);
   });
 
-  it("projects a detection inside the chosen band to exact time and frequency coordinates", () => {
+  it("projects a detection without frequency bounds as a top-edge time marker across any band", () => {
+    const bird = makeDetection({
+      id: "bird-1",
+      analyzer: "birdnet",
+      offset_s: 3,
+      started_at: "2026-12-05T17:38:47Z",
+      ended_at: "2026-12-05T17:38:50Z",
+      details: {},
+    });
+    const bat = makeDetection({
+      id: "bat-unbounded",
+      analyzer: "bats",
+      offset_s: 6,
+      started_at: "2026-12-05T17:38:50Z",
+      ended_at: "2026-12-05T17:38:52Z",
+      details: { sensitivity: 1.0 },
+    });
+
+    expect(detectionFrequencyBand(bird)).toBeNull();
+    expect(detectionFrequencyBand(bat)).toBeNull();
+    expect(
+      detectionFrequencyBand({ details: { min_frequency_hz: 50_000, max_frequency_hz: 40_000 } }),
+    ).toBeNull();
+    expect(
+      detectionFrequencyBand({ details: { min_frequency_hz: -1, max_frequency_hz: 10_000 } }),
+    ).toBeNull();
+
+    // Unbounded detections become time markers in both audible and ultrasonic bands.
+    for (const band of [
+      { minHz: 0, maxHz: 24_000 },
+      { minHz: 30_000, maxHz: 150_000 },
+    ]) {
+      const overlays = projectDetectionOverlays([bird, bat], RECORDING, band);
+      expect(overlays).toHaveLength(2);
+      expect(overlays[0]).toMatchObject({
+        kind: "marker",
+        id: "bird-1",
+        leftPct: 30,
+        widthPct: 30,
+      });
+      expect(overlays[1]).toMatchObject({
+        kind: "marker",
+        id: "bat-unbounded",
+        leftPct: 60,
+        widthPct: 20,
+      });
+    }
+  });
+
+  it("projects a detection with explicit frequency bounds as a box at exact time and frequency coordinates", () => {
     const batCall = makeDetection({
       id: "bat-1",
       analyzer: "bats",
@@ -175,99 +224,112 @@ describe("frequency mapping and detection box projection", () => {
       ended_at: "2026-12-05T17:38:48Z",
       details: { min_frequency_hz: 40_000, max_frequency_hz: 80_000 },
     });
-    const [box] = projectDetectionBoxes(
-      [batCall],
-      RECORDING,
-      { minHz: 20_000, maxHz: 100_000 },
-      192_000,
-    );
-    expect(box).toBeDefined();
-    expect(box?.leftPct).toBeCloseTo(20);
-    expect(box?.widthPct).toBeCloseTo(20);
-    // 80 kHz in [20, 100] -> top 25%; 40 kHz -> bottom 75% -> height 50%.
-    expect(box?.topPct).toBeCloseTo(25);
-    expect(box?.heightPct).toBeCloseTo(50);
-    expect(box?.clippedTop).toBe(false);
-    expect(box?.clippedBottom).toBe(false);
+    const [overlay] = projectDetectionOverlays([batCall], RECORDING, {
+      minHz: 20_000,
+      maxHz: 100_000,
+    });
+    expect(overlay).toBeDefined();
+    expect(overlay?.kind).toBe("box");
+    if (overlay?.kind === "box") {
+      expect(overlay.leftPct).toBeCloseTo(20);
+      expect(overlay.widthPct).toBeCloseTo(20);
+      // 80 kHz in [20, 100] -> top 25%; 40 kHz -> bottom 75% -> height 50%.
+      expect(overlay.topPct).toBeCloseTo(25);
+      expect(overlay.heightPct).toBeCloseTo(50);
+      expect(overlay.clippedTop).toBe(false);
+      expect(overlay.clippedBottom).toBe(false);
+    }
   });
 
-  it("clips a detection that partially crosses the band edges", () => {
-    const bird = makeDetection({
-      id: "bird-1",
+  it("clips a bounded detection that partially crosses the bottom or top band edge", () => {
+    const lowCall = makeDetection({
+      id: "bird-bounded",
       analyzer: "birdnet",
       offset_s: 3,
       started_at: "2026-12-05T17:38:47Z",
       ended_at: "2026-12-05T17:38:50Z",
+      details: { min_frequency_hz: 2_000, max_frequency_hz: 24_000 },
     });
-    // BirdNET covers 0-24 kHz; in a 10-50 kHz band it is clipped to [10, 24] kHz.
-    const [box] = projectDetectionBoxes(
-      [bird],
-      RECORDING,
-      { minHz: 10_000, maxHz: 50_000 },
-      192_000,
-    );
-    expect(box).toBeDefined();
-    expect(box?.topPct).toBeCloseTo(((50_000 - 24_000) / 40_000) * 100);
-    expect(box?.heightPct).toBeCloseTo((14_000 / 40_000) * 100);
-    expect(box?.clippedTop).toBe(false);
-    expect(box?.clippedBottom).toBe(true);
+    const [clippedBottom] = projectDetectionOverlays([lowCall], RECORDING, {
+      minHz: 10_000,
+      maxHz: 50_000,
+    });
+    expect(clippedBottom?.kind).toBe("box");
+    if (clippedBottom?.kind === "box") {
+      expect(clippedBottom.topPct).toBeCloseTo(((50_000 - 24_000) / 40_000) * 100);
+      expect(clippedBottom.heightPct).toBeCloseTo((14_000 / 40_000) * 100);
+      expect(clippedBottom.clippedTop).toBe(false);
+      expect(clippedBottom.clippedBottom).toBe(true);
+    }
 
-    // Explicit bounds crossing the top edge get clipped at top (0%).
     const highCall = makeDetection({
       id: "bat-high",
       analyzer: "bats",
       details: { low_freq_hz: 60_000, high_freq_hz: 120_000 },
     });
-    const [clippedTop] = projectDetectionBoxes(
-      [highCall],
-      RECORDING,
-      { minHz: 20_000, maxHz: 100_000 },
-      192_000,
-    );
-    expect(clippedTop?.topPct).toBeCloseTo(0);
-    expect(clippedTop?.heightPct).toBeCloseTo(50);
-    expect(clippedTop?.clippedTop).toBe(true);
-    expect(clippedTop?.clippedBottom).toBe(false);
+    const [clippedTop] = projectDetectionOverlays([highCall], RECORDING, {
+      minHz: 20_000,
+      maxHz: 100_000,
+    });
+    expect(clippedTop?.kind).toBe("box");
+    if (clippedTop?.kind === "box") {
+      expect(clippedTop.topPct).toBeCloseTo(0);
+      expect(clippedTop.heightPct).toBeCloseTo(50);
+      expect(clippedTop.clippedTop).toBe(true);
+      expect(clippedTop.clippedBottom).toBe(false);
+    }
   });
 
-  it("hides detections completely outside the chosen band", () => {
-    const bird = makeDetection({ id: "bird-1", analyzer: "birdnet" }); // 0-24 kHz
-    const bat = makeDetection({ id: "bat-1", analyzer: "bats" }); // 9-150 kHz
+  it("hides bounded detections outside the chosen band while keeping unbounded time markers", () => {
+    const unbounded = makeDetection({ id: "unbounded-1", analyzer: "birdnet", details: {} });
+    const lowBounded = makeDetection({
+      id: "bird-bounded",
+      analyzer: "birdnet",
+      details: { min_frequency_hz: 2_000, max_frequency_hz: 24_000 },
+    });
+    const highBounded = makeDetection({
+      id: "bat-bounded",
+      analyzer: "bats",
+      details: { min_frequency_hz: 40_000, max_frequency_hz: 80_000 },
+    });
 
-    // Pure ultrasonic view (30-150 kHz): bird is hidden, bat is shown.
-    const ultrasonicBoxes = projectDetectionBoxes(
-      [bird, bat],
-      RECORDING,
-      { minHz: 30_000, maxHz: 150_000 },
-      192_000,
-    );
-    expect(ultrasonicBoxes.map((b) => b.id)).toEqual(["bat-1"]);
+    // Ultrasonic view (30-150 kHz): low bounded box hidden, high bounded box + unbounded marker kept.
+    const ultrasonic = projectDetectionOverlays([unbounded, lowBounded, highBounded], RECORDING, {
+      minHz: 30_000,
+      maxHz: 150_000,
+    });
+    expect(ultrasonic.map((o) => [o.id, o.kind])).toEqual([
+      ["unbounded-1", "marker"],
+      ["bat-bounded", "box"],
+    ]);
 
-    // Low audible view (0-8 kHz): bat is hidden, bird is shown.
-    const audibleBoxes = projectDetectionBoxes(
-      [bird, bat],
-      RECORDING,
-      { minHz: 0, maxHz: 8_000 },
-      192_000,
-    );
-    expect(audibleBoxes.map((b) => b.id)).toEqual(["bird-1"]);
+    // Audible view (0-24 kHz): high bounded box hidden, low bounded box + unbounded marker kept.
+    const audible = projectDetectionOverlays([unbounded, lowBounded, highBounded], RECORDING, {
+      minHz: 0,
+      maxHz: 24_000,
+    });
+    expect(audible.map((o) => [o.id, o.kind])).toEqual([
+      ["unbounded-1", "marker"],
+      ["bird-bounded", "box"],
+    ]);
 
-    // Touching boundary only (bird ends at 24 kHz, band starts at 24 kHz): hidden.
+    // Touching boundary only (box ends at 24 kHz, band starts at 24 kHz): hidden.
     expect(
-      projectDetectionBoxes([bird], RECORDING, { minHz: 24_000, maxHz: 100_000 }, 192_000),
+      projectDetectionOverlays([lowBounded], RECORDING, { minHz: 24_000, maxHz: 100_000 }),
     ).toEqual([]);
   });
 
-  it("prefers explicit detail frequency bounds over analyzer defaults", () => {
+  it("reads explicit frequency bounds from either details pair and returns null without them", () => {
     expect(
-      detectionFrequencyBand(
-        { analyzer: "birdnet", details: { min_frequency_hz: 2_000, max_frequency_hz: 6_000 } },
-        24_000,
-      ),
+      detectionFrequencyBand({
+        details: { min_frequency_hz: 2_000, max_frequency_hz: 6_000 },
+      }),
     ).toEqual({ minHz: 2_000, maxHz: 6_000 });
-    expect(detectionFrequencyBand({ analyzer: "bats", details: {} }, 192_000)).toEqual({
-      minHz: 9_000,
-      maxHz: 150_000,
-    });
+    expect(
+      detectionFrequencyBand({
+        details: { low_freq_hz: 40_000, high_freq_hz: 80_000 },
+      }),
+    ).toEqual({ minHz: 40_000, maxHz: 80_000 });
+    expect(detectionFrequencyBand({ details: {} })).toBeNull();
   });
 });

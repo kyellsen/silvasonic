@@ -20,6 +20,7 @@ download of a file it has.
 from __future__ import annotations
 
 import os
+import posixpath
 import re
 from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass
@@ -46,6 +47,9 @@ _RANGE = re.compile(r"^bytes=(\d*)-(\d*)$")
 #: An analyzer's name is the directory of its workspace; nothing else is followed.
 _ANALYZER_NAME = re.compile(r"^[a-z0-9_]+$")
 
+#: Stored basenames allowed in ``Content-Disposition`` (ASCII, 1-200 chars, no trailing newline).
+_SAFE_FILENAME = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,199}\Z")
+
 #: Audio types the station stores (ADR-0051), by file extension.
 AUDIO_TYPES: Mapping[str, str] = {
     ".flac": "audio/flac",
@@ -56,6 +60,38 @@ AUDIO_TYPES: Mapping[str, str] = {
 def audio_media_type(path: Path) -> str:
     """Return the HTTP media type for a recording or clip (``audio/flac`` or ``audio/wav``)."""
     return AUDIO_TYPES.get(path.suffix.lower(), "audio/wav")
+
+
+def audio_extension(path: Path) -> str:
+    """Return the canonical audio extension for ``path`` (``.flac`` or ``.wav``)."""
+    suffix = path.suffix.lower()
+    return suffix if suffix in AUDIO_TYPES else ".wav"
+
+
+def stored_basename(relative: str | None) -> str | None:
+    """Return the final component of ``relative``, or ``None`` if empty or ending in ``/``."""
+    if not relative or relative.endswith("/"):
+        return None
+    return posixpath.basename(relative)
+
+
+def clip_download_name(
+    recording_raw_path: str | None, start_ms: int, end_ms: int, ext: str
+) -> str | None:
+    """Build ``<stem>_clip_<start_ms>-<end_ms><ext>`` when the stored recording basename is safe."""
+    name = stored_basename(recording_raw_path)
+    if not name or not _SAFE_FILENAME.match(name):
+        return None
+    stem = Path(name).stem
+    if not stem:
+        return None
+    return f"{stem}_clip_{start_ms}-{end_ms}{ext}"
+
+
+def inline_disposition(filename: str | None, *, fallback: str) -> str:
+    """Return ``inline; filename="..."`` using ``filename`` when safe, else ``fallback``."""
+    chosen = filename if filename and _SAFE_FILENAME.match(filename) else fallback
+    return f'inline; filename="{chosen}"'
 
 
 #: Picture types the station stores (``wiki_enricher``), by file extension.

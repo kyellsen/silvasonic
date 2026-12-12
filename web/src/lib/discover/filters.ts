@@ -376,6 +376,8 @@ export const SORT_PARAM = {
 
 export interface Filters {
   group: Group;
+  /** An analyzer id (`birdnet`, `bats`), or null for every analyzer. */
+  analyzer: Schemas["Analyzer"] | null;
   /** A species id (the contract's `Slug`), or null for every species of the group. */
   species: string | null;
   /** A microphone id, or null for every microphone. */
@@ -389,6 +391,7 @@ export interface Filters {
 
 export const NO_FILTERS: Filters = {
   group: "all",
+  analyzer: null,
   species: null,
   microphone: null,
   confidence: null,
@@ -402,6 +405,7 @@ export function parseFilters(params: Params): Filters {
   const species = params.get("species");
   return {
     group: groupOf(params),
+    analyzer: analyzerOf(params),
     species: species !== null && species.length <= 100 && SLUG.test(species) ? species : null,
     microphone: uuidOf(params.get("microphone")),
     confidence: confidenceOf(params.get("confidence")),
@@ -414,6 +418,7 @@ export function parseFilters(params: Params): Filters {
 export function withFilters(params: Params, filters: Filters): URLSearchParams {
   const next = new URLSearchParams(params.toString());
   put(next, "group", filters.group === NO_FILTERS.group ? null : filters.group);
+  put(next, "analyzer", filters.analyzer);
   put(next, "species", filters.species);
   put(next, "microphone", filters.microphone);
   put(next, "confidence", filters.confidence === null ? null : String(filters.confidence));
@@ -426,6 +431,7 @@ export function withFilters(params: Params, filters: Filters): URLSearchParams {
 export function filtersKey(filters: Filters): string {
   return [
     filters.group,
+    filters.analyzer ?? "",
     filters.species ?? "",
     filters.microphone ?? "",
     filters.confidence ?? "",
@@ -438,6 +444,7 @@ export function filtersKey(filters: Filters): string {
 export function narrows(filters: Filters): boolean {
   return (
     filters.group !== NO_FILTERS.group ||
+    filters.analyzer !== null ||
     filters.species !== null ||
     filters.microphone !== null ||
     filters.confidence !== null ||

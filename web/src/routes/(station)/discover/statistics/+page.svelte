@@ -32,7 +32,6 @@ import {
 } from "#lib/discover/filters.ts";
 import HourProfileCard from "#lib/discover/HourProfileCard.svelte";
 import RarestSpecies from "#lib/discover/RarestSpecies.svelte";
-import { total } from "#lib/discover/stats.ts";
 import UnvalidatedNotice from "#lib/discover/UnvalidatedNotice.svelte";
 import { formatNumber } from "#lib/format/number.ts";
 import { i18n } from "#lib/i18n/locale.svelte.ts";
@@ -94,13 +93,11 @@ function load(how: "anew" | "again"): void {
         }),
       );
   }
-  if (!analyzer) {
-    read(summary, (signal) =>
-      call(api.GET("/stats/summary", { params: { query: { from, to, category } }, signal })),
-    );
-  } else {
-    summary.abort();
-  }
+  read(summary, (signal) =>
+    call(
+      api.GET("/stats/summary", { params: { query: { from, to, category, analyzer } }, signal }),
+    ),
+  );
   // The species lists group the detections themselves, which costs the
   // station more than a chart from the hourly counts: they are read for a
   // new window, group or analyzer only, never as the clock ticks.
@@ -191,37 +188,25 @@ const SUB = "text-sm text-muted-foreground";
 <div class="space-y-7" data-testid="discover-statistics">
   <div class="grid gap-3.5 {isSoundClass ? 'grid-cols-1' : 'grid-cols-2'}">
     <Tile label={m.overview_detections()} follows="range" testid="statistics-detections">
-      {#if chosenAnalyzer !== null}
-        <QueryView state={timeline.state} lines={2}>
-          {#snippet children(data)}
-            <p class={NUMBER}>{formatNumber(total(data.items), i18n.locale)}</p>
+      <QueryView state={summary.state} lines={2}>
+        {#snippet children(data)}
+          <p class={NUMBER}>{formatNumber(data.detection_count, i18n.locale)}</p>
+          {#if chosenAnalyzer !== null}
             <p class={SUB}>{analyzerLabel(chosenAnalyzer)}</p>
-          {/snippet}
-        </QueryView>
-      {:else}
-        <QueryView state={summary.state} lines={2}>
-          {#snippet children(data)}
-            <p class={NUMBER}>{formatNumber(data.detection_count, i18n.locale)}</p>
-          {/snippet}
-        </QueryView>
-      {/if}
+          {/if}
+        {/snippet}
+      </QueryView>
     </Tile>
     {#if !isSoundClass}
       <Tile label={m.overview_species()} follows="range" testid="statistics-species">
-        {#if chosenAnalyzer !== null}
-          <p class={SUB} data-testid="statistics-species-analyzer-note">
-            {m.discover_analyzer_species_note()}
-          </p>
-        {:else}
-          <QueryView state={summary.state} lines={2}>
-            {#snippet children(data)}
-              <p class={NUMBER}>{formatNumber(data.species_count, i18n.locale)}</p>
-              <p class={SUB}>
-                {m.overview_new_species()}: <span class="num">{formatNumber(data.new_species_count, i18n.locale)}</span>
-              </p>
-            {/snippet}
-          </QueryView>
-        {/if}
+        <QueryView state={summary.state} lines={2}>
+          {#snippet children(data)}
+            <p class={NUMBER}>{formatNumber(data.species_count, i18n.locale)}</p>
+            <p class={SUB}>
+              {m.overview_new_species()}: <span class="num">{formatNumber(data.new_species_count, i18n.locale)}</span>
+            </p>
+          {/snippet}
+        </QueryView>
       </Tile>
     {/if}
   </div>

@@ -13,10 +13,13 @@ from pydantic import ValidationError
 from silvasonic.api.deps import MediaSession, Renderer, Session, Settings, recording_audio_url
 from silvasonic.api.media import (
     IMMUTABLE,
+    audio_extension,
     audio_media_type,
     file_response,
+    inline_disposition,
     media_unavailable,
     resolve,
+    stored_basename,
 )
 from silvasonic.api.spectrogram import etag
 from silvasonic.apikit.pagination import SortOrder, fetch_page
@@ -329,11 +332,13 @@ async def get_recording_audio(
     if path is None:
         raise media_unavailable("audio of this recording")
     media_type = audio_media_type(path)
-    ext = path.suffix.lower() or ".wav"
+    ext = audio_extension(path)
     response = await file_response(
         request, path, media_type, missing=media_unavailable("audio of this recording")
     )
-    response.headers["Content-Disposition"] = f'inline; filename="{recording_id}_{stream}{ext}"'
+    response.headers["Content-Disposition"] = inline_disposition(
+        stored_basename(relative), fallback=f"{recording_id}_{stream}{ext}"
+    )
     return response
 
 
