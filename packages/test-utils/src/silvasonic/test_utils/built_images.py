@@ -37,12 +37,22 @@ def image_of(service: str) -> str:
 
 def build_label(image: str) -> str | None:
     """The image's build ID label: ``""`` if it has none, ``None`` if there is no image."""
-    shown = subprocess.run(
-        ["podman", "image", "inspect", "--format", f'{{{{index .Labels "{BUILD_LABEL}"}}}}', image],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        shown = subprocess.run(
+            [
+                "podman",
+                "image",
+                "inspect",
+                "--format",
+                f'{{{{index .Labels "{BUILD_LABEL}"}}}}',
+                image,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return None
     if shown.returncode != 0:
         return None
     label = shown.stdout.strip()
@@ -81,19 +91,24 @@ def stale_images(build_id: str, services: list[str]) -> list[str]:
 
 def image_ages() -> list[str]:
     """Each project image with its age, e.g. ``localhost/silvasonic_api:latest, 3 hours ago``."""
-    listed = subprocess.run(
-        [
-            "podman",
-            "images",
-            "--filter",
-            f"reference=localhost/{PROJECT}_*",
-            "--format",
-            "{{.Repository}}:{{.Tag}}, {{.CreatedSince}}",
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        listed = subprocess.run(
+            [
+                "podman",
+                "images",
+                "--filter",
+                f"reference=localhost/{PROJECT}_*",
+                "--format",
+                "{{.Repository}}:{{.Tag}}, {{.CreatedSince}}",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return []
+    if listed.returncode != 0:
+        return []
     return sorted(line for line in listed.stdout.splitlines() if line.strip())
 
 
