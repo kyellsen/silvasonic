@@ -18,6 +18,8 @@ import Panel from "#lib/components/Panel.svelte";
 import QueryView from "#lib/components/QueryView.svelte";
 import { Button } from "#lib/components/ui/button/index.ts";
 import { discoverCategories } from "#lib/discover/categories.svelte.ts";
+import ExportMenu from "#lib/discover/ExportMenu.svelte";
+import { speciesListFilter } from "#lib/discover/export.ts";
 import {
   categoryValidation,
   isSoundClassCategory,
@@ -48,6 +50,7 @@ const heatmap = new Query<Schemas["DetectionHeatmap"]>();
 const listing = new Listing<Schemas["Detection"]>();
 
 let id = $derived(page.params.id ?? "");
+let listFilter = $derived(speciesListFilter(id, range.window));
 
 $effect(() => {
   const species_id = id;
@@ -62,6 +65,7 @@ $effect(() => {
 });
 
 function loadRange(): void {
+  const filter = speciesListFilter(id, range.window);
   const from = range.window.from.toISOString();
   const to = range.window.to.toISOString();
   const timezone = range.zone;
@@ -83,7 +87,7 @@ function loadRange(): void {
   void listing.load((cursor, signal) =>
     call(
       api.GET("/detections", {
-        params: { query: { from, to, species_id, sort: "-started_at", limit: PAGE_SIZE, cursor } },
+        params: { query: { ...filter, sort: "-started_at", limit: PAGE_SIZE, cursor } },
         signal,
       }),
     ),
@@ -237,6 +241,11 @@ function when(time: string | null | undefined): string | null {
       <Panel title={m.discover_detections()} follows="range" class="lg:col-span-2">
         {#snippet action()}
           <Button variant="outline" size="sm" href={inDiscover}>{m.species_in_discover()}</Button>
+          <ExportMenu
+            query={listFilter}
+            note={m.species_export_note()}
+            testid="species-export"
+          />
         {/snippet}
         <QueryView state={listing.state} lines={6}>
           {#snippet children(shown)}
