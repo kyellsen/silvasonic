@@ -422,6 +422,96 @@ class TestNativeSignalHandlersAndWatchdogHonesty:
 
         assert notifications[-1] == "STOPPING=1"
 
+    async def test_sigterm_during_blocked_scan_stops_promptly_and_emits_stopping(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """L1: SIGTERM during a blocked cycle cancels the cycle and emits STOPPING=1 promptly."""
+        monkeypatch.setenv("SILVASONIC_DATA_ROOT", str(tmp_path / "data"))
+        runtime_dir = tmp_path / "run"
+        runtime_dir.mkdir()
+        monkeypatch.setenv("SILVASONIC_RUNTIME_PATH", str(runtime_dir))
+        monkeypatch.setenv("SILVASONIC_HEALTH_HTTP_ENABLED", "false")
+        monkeypatch.setenv("WATCHDOG_USEC", "200000")
+        monkeypatch.delenv("WATCHDOG_PID", raising=False)
+
+        scan_calls = 0
+        blocked_entered = threading.Event()
+        release_scan = threading.Event()
+
+        class _SlowScanner:
+            def scan(self) -> ScanResult:
+                nonlocal scan_calls
+                scan_calls += 1
+                # Call 1 = load_config() initial scan; Call 2 = main-loop cycle 1 blocks for 5 s.
+                if scan_calls == 2:
+                    blocked_entered.set()
+                    release_scan.wait(timeout=5.0)
+                return ScanResult(devices=[])
+
+        notifications: list[str] = []
+
+        cfg = ControllerSettings(
+            CONTROLLER_MODE="native",
+            RECONCILE_INTERVAL_S=0.05,
+            HEARTBEAT_INTERVAL_S=60.0,
+            CONTROLLER_MONITOR_POLL_INTERVAL_S=60.0,
+        )
+        svc = NativeControllerService(cfg=cfg, device_scanner=_SlowScanner())  # ty: ignore[invalid-argument-type]
+
+        fake_session = AsyncMock()
+        empty_res = MagicMock()
+        empty_res.scalars.return_value.all.return_value = []
+        fake_session.execute = AsyncMock(return_value=empty_res)
+
+        with (
+            patch(
+                "silvasonic.controller.native_service.run_all_seeders",
+                new_callable=AsyncMock,
+                return_value=[],
+            ),
+            patch(
+                "silvasonic.controller.native_service.check_database_connection",
+                new_callable=AsyncMock,
+                return_value=True,
+            ),
+            patch("silvasonic.controller.native_reconciler.get_session") as mock_get_session,
+            patch(
+                "silvasonic.controller.native_service.sd_notify.ready",
+                side_effect=lambda: (notifications.append("READY=1"), True)[1],
+            ),
+            patch(
+                "silvasonic.controller.native_service.sd_notify.watchdog",
+                side_effect=lambda: (notifications.append("WATCHDOG=1"), True)[1],
+            ),
+            patch(
+                "silvasonic.controller.native_service.sd_notify.stopping",
+                side_effect=lambda: (notifications.append("STOPPING=1"), True)[1],
+            ),
+        ):
+            mock_get_session.return_value.__aenter__ = AsyncMock(return_value=fake_session)
+            mock_get_session.return_value.__aexit__ = AsyncMock(return_value=False)
+
+            task = asyncio.create_task(svc._main())
+            try:
+                for _ in range(200):
+                    if blocked_entered.is_set():
+                        break
+                    await asyncio.sleep(0.01)
+                assert blocked_entered.is_set(), "Scanner never reached blocking cycle 1"
+
+                # Signal shutdown while scan() is still blocked on its 5 s wait.
+                svc._record_signal(signal.SIGTERM)
+                await asyncio.wait_for(task, timeout=1.0)
+            finally:
+                release_scan.set()
+                if not task.done():
+                    svc._record_signal(signal.SIGTERM)
+                    await asyncio.wait_for(task, timeout=5.0)
+
+        assert "READY=1" in notifications
+        assert "WATCHDOG=1" not in notifications
+        assert notifications[-1] == "STOPPING=1"
+
     def test_default_mode_dispatches_container_service(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
