@@ -289,7 +289,6 @@ def _collect_env_secrets(root: Path | None) -> list[str]:
                 except OSError:
                     continue
                 is_station_env = entry.name == "station.env"
-                is_gateway_env = entry.name == "gateway.env"
                 for raw_line in raw.splitlines():
                     line = raw_line.strip()
                     if not line or line.startswith("#"):
@@ -306,12 +305,9 @@ def _collect_env_secrets(root: Path | None) -> list[str]:
                         if len(val) < 4 or val.lower() in _NON_SECRET_LITERAL_STOPWORDS:
                             continue
                         is_secret_key = bool(_SECRET_ENV_KEY_RE.search(key))
-                        # Redact bare values ONLY for secret-bearing keys (or gateway.env
-                        # credential fields), never arbitrary non-secret config labels such
-                        # as SILVASONIC_FLEET_STATION_LABEL=recorder (R2 F4, L2).
-                        if not is_secret_key and not is_gateway_env:
-                            continue
-                        if not is_secret_key and val.startswith("/"):
+                        # Redact bare values ONLY for secret-bearing keys, never non-secret
+                        # usernames or labels like SILVASONIC_GATEWAY_USER=silva (RV2 L1, B5).
+                        if not is_secret_key:
                             continue
                         found.add(val)
 
@@ -464,11 +460,19 @@ def _check_no_running_containers(
     if containers_stopped:
         return
 
+    cur_is_stage2 = current_before is not None and is_stage2_release_dir(
+        root / _RELEASES_REL / current_before
+    )
+    native_runtime = under_root(root, env.runtime_path)
+    podman_runtime = under_root(root, f"/run/user/{owner.uid}/silvasonic")
+    # On Stage 2 -> Stage 2 upgrades, env.runtime_path belongs to the native units (which may
+    # be crash-looping/restarting with a fresh status.json during an upgrade to fix them, L4).
+    runtime_dirs = (
+        [podman_runtime]
+        if cur_is_stage2 and podman_runtime != native_runtime
+        else ([] if cur_is_stage2 else [native_runtime, podman_runtime])
+    )
     now = time.time()
-    runtime_dirs = [
-        under_root(root, env.runtime_path),
-        under_root(root, f"/run/user/{owner.uid}/silvasonic"),
-    ]
     seen_dirs: set[Path] = set()
     for base in runtime_dirs:
         if base in seen_dirs:
@@ -497,9 +501,6 @@ def _check_no_running_containers(
                     "and re-run with --containers-stopped",
                 )
 
-    cur_is_stage2 = current_before is not None and is_stage2_release_dir(
-        root / _RELEASES_REL / current_before
-    )
     existing_stage1 = current_before is not None and not cur_is_stage2
     existing_db = (under_root(root, env.data_root) / "database" / "silvasonic.db").is_file()
     if not cur_is_stage2 and (existing_stage1 or existing_db):
@@ -4805,6 +4806,9 @@ def _read_release_manifest_dict(release_dir: Path) -> dict[str, Any] | None:
     return doc if isinstance(doc, dict) else None
 
 
+_DB_MIGRATE_TIMEOUT_S = 900.0  # 600s migrate.py lock wait + 300s backup/migration headroom (L3)
+
+
 def _run_pre_switch_db_migration(
     root: Path,
     env: StationEnv,
@@ -4837,24 +4841,33 @@ def _run_pre_switch_db_migration(
         raise InstallerError(EXIT_VERIFICATION, f"release venv python missing at {venv_python}")
 
     actions.append(f"run pre-switch database migration for {release_id} as {db_owner.user}")
-    proc = _run_tool(
-        [
-            "runuser",
-            "-u",
-            db_owner.user,
-            "--",
-            str(venv_python),
-            "-I",
-            "-B",
-            "-m",
-            "silvasonic.core.database.migrate",
-            "--database",
-            str(db_path),
-        ],
-        check=False,
-        env_extra={"PYTHONDONTWRITEBYTECODE": "1"},
-        timeout=600.0,
-    )
+    try:
+        proc = _run_tool(
+            [
+                "runuser",
+                "-u",
+                db_owner.user,
+                "--",
+                str(venv_python),
+                "-I",
+                "-B",
+                "-m",
+                "silvasonic.core.database.migrate",
+                "--database",
+                str(db_path),
+            ],
+            check=False,
+            env_extra={"PYTHONDONTWRITEBYTECODE": "1"},
+            timeout=_DB_MIGRATE_TIMEOUT_S,
+        )
+    except InstallerError as exc:
+        if "timed out" in str(exc).lower():
+            raise InstallerError(
+                EXIT_ERROR,
+                f"pre-switch database migration timed out for {release_id} after "
+                f"{_DB_MIGRATE_TIMEOUT_S:g}s: {exc}",
+            ) from exc
+        raise
     if proc.returncode != 0:
         detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
         raise InstallerError(
