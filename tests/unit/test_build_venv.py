@@ -808,6 +808,48 @@ class TestReleaseBytecode:
                 python_executable=Path(sys.executable),
             )
 
+    def test_verify_release_bytecode_includes_stderr_tail_on_probe_crash(
+        self, tmp_path: Path
+    ) -> None:
+        release_dir, _stdlib_dir, site_packages = _make_synthetic_release_tree(tmp_path)
+        (site_packages / "crash_with_msg.py").write_text(
+            "import sys\nsys.stderr.write('fatal native init failure\\n')\nraise SystemExit(3)\n",
+            encoding="utf-8",
+        )
+        (site_packages / "crash_silent.py").write_text(
+            "raise SystemExit(3)\n",
+            encoding="utf-8",
+        )
+        build_venv.compile_release_bytecode(
+            release_dir,
+            python_executable=Path(sys.executable),
+            workers=1,
+        )
+
+        with pytest.raises(build_venv.VenvBuildError) as exc_msg:
+            build_venv.verify_release_bytecode(
+                release_dir=release_dir,
+                required_modules=("crash_with_msg",),
+                python_executable=Path(sys.executable),
+                extra_sys_path=(site_packages,),
+            )
+        err_msg = str(exc_msg.value)
+        assert "exit 3" in err_msg
+        assert "fatal native init failure" in err_msg
+        assert "crash_with_msg" in err_msg
+        assert "# destroy " not in err_msg
+
+        with pytest.raises(build_venv.VenvBuildError) as exc_silent:
+            build_venv.verify_release_bytecode(
+                release_dir=release_dir,
+                required_modules=("crash_silent",),
+                python_executable=Path(sys.executable),
+                extra_sys_path=(site_packages,),
+            )
+        err_silent = str(exc_silent.value)
+        assert "exit 3" in err_silent
+        assert "crash_silent" in err_silent
+
     def test_compile_release_bytecode_refuses_missing_dirs_bad_mode_and_syntax_error(
         self, tmp_path: Path
     ) -> None:
