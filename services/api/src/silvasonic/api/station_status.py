@@ -162,7 +162,18 @@ def capture_components(
     # A Recorder for a device the database does not know (yet).
     for beat in heartbeats.of_service(RECORDER_SERVICE):
         if beat.instance_id not in known:
-            result.append(service_component(f"capture:{beat.instance_id}", "capture", beat))
+            if beat.recorder is not None and beat.recorder.state == "stopped":
+                result.append(
+                    v1.ComponentStatus(
+                        id=f"capture:{beat.instance_id}",
+                        kind="capture",
+                        state="stopped",
+                        message=beat.recorder.reason,
+                        updated_at=reported_at(beat),
+                    )
+                )
+            else:
+                result.append(service_component(f"capture:{beat.instance_id}", "capture", beat))
     return result
 
 

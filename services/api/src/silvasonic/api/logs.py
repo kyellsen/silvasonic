@@ -638,16 +638,20 @@ class LogHub:
         if line is None:
             self._reject(len(data))
             return None
+        return self._record_line(line, len(data))
+
+    def _record_line(self, line: v1.LogLine, size: int) -> LogEntry:
+        """Append one parsed ``LogLine`` to the ring buffer and fan out to streams."""
         self._seq += 1
-        entry = LogEntry(self._seq, line, len(data))
+        entry = LogEntry(self._seq, line, size)
         self._keep(entry)
         # Serialised once for every stream that wants it, and only if one does.
-        data: bytes | None = None
+        encoded: bytes | None = None
         for stream in list(self._streams):
             if stream.filter.matches(line):
-                if data is None:
-                    data = sse_message(line)
-                stream.offer(data)
+                if encoded is None:
+                    encoded = sse_message(line)
+                stream.offer(encoded)
         return entry
 
     def _keep(self, entry: LogEntry) -> None:
