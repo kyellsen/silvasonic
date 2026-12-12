@@ -19,10 +19,14 @@ import subprocess
 import sys
 from collections import defaultdict
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from silvasonic.api.auth import middleware as api_middleware
+from silvasonic.api.settings import parse_trusted_proxies
 from silvasonic.core.schemas import network
+from starlette.requests import Request
 
 _ROOT = Path(__file__).resolve().parents[2]
 _NATIVE_DIR = _ROOT / "deploy" / "native"
@@ -1101,6 +1105,7 @@ class TestSystemdAnalyzeVerify:
             "[Unit]\nDescription=Stub Caddy\n"
             "[Service]\nType=notify\nUser=caddy\nGroup=caddy\n"
             "ProtectSystem=full\n"
+            "AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE\n"
             "ExecStart=/usr/bin/caddy run --environ --config /etc/caddy/Caddyfile\n"
             "[Install]\nWantedBy=multi-user.target\n",
             encoding="utf-8",
@@ -1198,14 +1203,59 @@ class TestNativeCaddyfileAndDropin:
         )
         assert any(line.startswith("basic_auth ") for line in site_lines)
 
-        # S3-3 & Addendum #7: /api/* reverse_proxy forwards scheme and host to 127.0.0.1:8000.
+        # S3-3 & Addendum #7: /api/* reverse_proxy forwards scheme and host+port to 127.0.0.1:8000.
         assert "handle /api/* {" in site_lines
         assert any(line.startswith("reverse_proxy 127.0.0.1:8000") for line in site_lines)
         assert "header_up X-Forwarded-Proto {scheme}" in site_lines
-        assert "header_up X-Forwarded-Host {host}" in site_lines
+        assert "header_up X-Forwarded-Host {host}" not in site_lines, (
+            "M1: Caddy's {host} placeholder strips the port and causes 403 csrf_rejected on "
+            "non-default ports; use {hostport}"
+        )
+        assert "header_up X-Forwarded-Host {hostport}" in site_lines
 
         # S3-3: static web root at /opt/silvasonic/current/web.
         assert "root * /opt/silvasonic/current/web" in site_lines
+
+    @pytest.mark.parametrize(
+        ("scheme", "host_with_port", "forwarded_host", "expected"),
+        [
+            ("http", "station.local:8080", "station.local", False),
+            ("http", "station.local:8080", "station.local:8080", True),
+            ("https", "station.local:8443", "station.local", False),
+            ("https", "station.local:8443", "station.local:8443", True),
+        ],
+    )
+    def test_api_origin_check_requires_port_in_forwarded_host(
+        self,
+        scheme: str,
+        host_with_port: str,
+        forwarded_host: str,
+        expected: bool,
+    ) -> None:
+        """M1: API CSRF origin check rejects same-origin POSTs when forwarded host drops port."""
+        origin = f"{scheme}://{host_with_port}"
+        api_env = _service_env(_parse_unit(_SYSTEMD_DIR / "silvasonic-api.service"))
+        trusted = parse_trusted_proxies(api_env["SILVASONIC_API_TRUSTED_PROXIES"])
+        app = SimpleNamespace(
+            state=SimpleNamespace(settings=SimpleNamespace(trusted_proxy_networks=trusted))
+        )
+        scope = {
+            "type": "http",
+            "method": "POST",
+            "path": "/api/v1/auth/login",
+            "headers": [
+                (b"host", host_with_port.encode("ascii")),
+                (b"origin", origin.encode("ascii")),
+                (b"x-forwarded-proto", scheme.encode("ascii")),
+                (b"x-forwarded-host", forwarded_host.encode("ascii")),
+            ],
+            "client": ("127.0.0.1", 41000),
+            "scheme": "http",
+            "server": ("127.0.0.1", 8000),
+            "app": app,
+        }
+        req = Request(scope)
+        assert api_middleware._origin_matches_request(origin, req) is expected
 
     def test_caddyfile_passes_caddy_validate_when_installed(self) -> None:
         caddy_bin = shutil.which("caddy")
@@ -1248,7 +1298,13 @@ class TestNativeCaddyfileAndDropin:
             "L1: caddy drop-in must grant ReadWritePaths=/var/lib/caddy under ProtectSystem=strict"
         )
         assert "/run/dbus/system_bus_socket" in _tokens(dropin, "Service", "InaccessiblePaths")
-        assert "CAP_NET_BIND_SERVICE" in _tokens(dropin, "Service", "AmbientCapabilities")
+        assert service.get("AmbientCapabilities") == ["", "CAP_NET_BIND_SERVICE"], (
+            "L1: caddy drop-in must reset AmbientCapabilities= before granting "
+            "CAP_NET_BIND_SERVICE so upstream CAP_NET_ADMIN is dropped"
+        )
+        assert service.get("CapabilityBoundingSet") == ["", "CAP_NET_BIND_SERVICE"], (
+            "L1: caddy drop-in must bound capabilities strictly to CAP_NET_BIND_SERVICE"
+        )
 
     def test_caddy_dropin_overrides_execstart_without_environ(self) -> None:
         """L2: packaged caddy --environ would print SILVASONIC_GATEWAY_PASSWORD_HASH to journal."""
