@@ -4802,6 +4802,73 @@ class TestAcceptExitHelper:
         t_ok.record_argv(["--root", str(env.root), "--fault", "sigkill", "--fault-timeout", "5"])
         t_ok.assert_within_budget("ok_case")
 
+        # 6. L4: --fault sigkill without --fault-timeout uses RestartUSec + 10 s (12 s for "2s"),
+        #    not the 5 s config-fault default (12 + 30 + 10 = 52 s wait + 10 s headroom = 62 s).
+        t_sigkill_def = tracker_cls(effective_timeout_s=55.0)
+        sigkill_wait = t_sigkill_def.record_argv(["--root", str(env.root), "--fault", "sigkill"])
+        assert sigkill_wait >= 12.0 + 30.0 + 10.0, sigkill_wait
+        with pytest.raises(AssertionError, match=r"55\.0s"):
+            t_sigkill_def.assert_within_budget("sigkill_default_case")
+
+    @pytest.mark.parametrize(
+        ("fault_kind", "expected_op"),
+        [
+            ("config-remove", "rename_file"),
+            ("config-change", "write_file"),
+        ],
+    )
+    @pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT, signal.SIGHUP])
+    def test_r9_signal_right_after_config_mutation_restores_config(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        fault_kind: str,
+        expected_op: str,
+        sig: signal.Signals,
+    ) -> None:
+        """R9 (R3 #1 / L1): _FaultInterrupted right after _data_root_fs_op must still restore."""
+        spec = importlib.util.spec_from_file_location("silvasonic_accept_r9_red", _ACCEPT_SCRIPT)
+        assert spec is not None and spec.loader is not None
+        accept_mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = accept_mod
+        spec.loader.exec_module(accept_mod)
+
+        env = _FakeStationEnv(tmp_path / f"{fault_kind}-{sig.name}", processed_enabled=False)
+        target = accept_mod._load_targets(env.data_root, None)[0]
+        orig_text = target.config_path.read_text(encoding="utf-8")
+
+        orig_fs_op = accept_mod._data_root_fs_op
+        injected = False
+
+        def _interrupt_after_mutation(
+            data_root_dir: Path, op: dict[str, Any], **kwargs: Any
+        ) -> dict[str, Any]:
+            nonlocal injected
+            result = orig_fs_op(data_root_dir, op, **kwargs)
+            if not injected and op.get("op") == expected_op:
+                injected = True
+                raise accept_mod._FaultInterrupted(int(sig))
+            return result
+
+        monkeypatch.setattr(accept_mod, "_data_root_fs_op", _interrupt_after_mutation)
+        monkeypatch.setenv("PATH", f"{env.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+
+        runtime_dir = env.root / "run" / "silvasonic"
+        with pytest.raises(SystemExit) as exc_info:
+            if fault_kind == "config-remove":
+                accept_mod._run_fault_config_remove(runtime_dir, target, timeout_s=5.0)
+            else:
+                accept_mod._run_fault_config_change(runtime_dir, target, timeout_s=5.0)
+
+        assert injected is True
+        assert exc_info.value.code == 128 + int(sig)
+        assert target.config_path.is_file(), f"config missing after {sig.name} on {fault_kind}"
+        assert target.config_path.read_text(encoding="utf-8") == orig_text, (
+            f"config not restored byte-for-byte after {sig.name} on {fault_kind}"
+        )
+        leftovers = [p for p in target.config_path.parent.iterdir() if ".accept-fault." in p.name]
+        assert leftovers == [], f"leftover aside files after {sig.name}: {leftovers}"
+
     def test_config_remove_no_finalise_test_rejects_failure_without_not_finalised_issue(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
