@@ -1102,7 +1102,7 @@ def _setup_stage1_station(
 ) -> Stage1Fixture:
     uid, gid, user, group = _current_user_info()
     root = tmp_path / "root"
-    root.mkdir()
+    root.mkdir(parents=True)
     (root / "proc").mkdir()
     (root / "proc" / "meminfo").write_text(
         "MemTotal:        4194304 kB\nMemFree:          512000 kB\n",
@@ -2075,7 +2075,8 @@ def _rollback_argv(fx: Stage1Fixture, *extra: str) -> list[str]:
 
 
 def _read_db_version_and_tables(db_path: Path) -> tuple[int, list[str]]:
-    conn = sqlite3.connect(db_path)
+    uri = f"file:{db_path}?mode=ro&immutable=1"
+    conn = sqlite3.connect(uri, uri=True)
     try:
         ver = int(conn.execute("PRAGMA user_version").fetchone()[0])
         tables = sorted(
@@ -2210,6 +2211,49 @@ class TestMigrateFailuresAndResume:
         finally:
             fx.close()
 
+    def test_step11_failure_auto_rolls_back_with_schema_restore_and_exits_5(
+        self, tmp_path: Path
+    ) -> None:
+        fx = _setup_stage1_station(
+            tmp_path,
+            db_user_version=1,
+            stage2_target_schema=2,
+            stage2_min_schema=2,
+        )
+        try:
+            # Make the NEXT Recorder start (Step 11 on Stage 2) land in standby;
+            # the subsequent rollback start on Stage 1 will succeed cleanly.
+            st_doc = json.loads(fx.systemctl_state.read_text(encoding="utf-8"))
+            st_doc["fail_modes"][_TEST_RECORDER_UNIT] = "standby"
+            fx.systemctl_state.write_text(json.dumps(st_doc), encoding="utf-8")
+
+            code, out, _ = fx.run_migrate(
+                [
+                    "--root",
+                    str(fx.root),
+                    "--old-repo",
+                    fx.old_repo_host,
+                    "forward",
+                    "--tarball",
+                    str(fx.stage2_tarball),
+                    "--check-timeout",
+                    "0.5",
+                ]
+            )
+            assert code == 5, out
+            assert out["ok"] is False
+            assert out["failed_step"] == "start_and_verify_recorders"
+            assert out["rolled_back"] is True
+            assert out["recording"] is True
+            assert out["rollback"]["database_restored"] is True
+            assert os.readlink(fx.root / "opt" / "silvasonic" / "current") == (
+                f"releases/{fx.stage1_release}"
+            )
+            ver, _ = _read_db_version_and_tables(fx.old_data_dir / "database" / "silvasonic.db")
+            assert ver == 1
+        finally:
+            fx.close()
+
     def test_step12_failure_exits_1_and_rolls_nothing_back(self, tmp_path: Path) -> None:
         fx = _setup_stage1_station(
             tmp_path,
@@ -2320,6 +2364,7 @@ class TestMigrateRollbackRoundTrip:
                 fx.root / "etc",
                 exclude_prefixes=("silvasonic/stage2-migration", "passwd", "group"),
             )
+            before_opt_entries = _list_tree_entries(fx.root / "opt" / "silvasonic")
 
             # Forward to Stage 2 (schema bumps 1 -> 2).
             code_f, out_f, _ = fx.run_migrate(_forward_argv(fx))
@@ -2370,9 +2415,9 @@ class TestMigrateRollbackRoundTrip:
             set_aside_name = Path(out_rb["set_aside_path"]).name
             set_aside_db = fx.old_data_dir / "database" / set_aside_name
             assert set_aside_db.is_file()
-            assert _read_db_version_and_tables(set_aside_db)[0] == 2
             assert (fx.old_data_dir / "database" / (set_aside_name + "-wal")).is_file()
             assert (fx.old_data_dir / "database" / (set_aside_name + "-shm")).is_file()
+            assert _read_db_version_and_tables(set_aside_db)[0] == 2
 
             # Snapshot file itself is kept.
             state_doc = json.loads(
@@ -2401,10 +2446,27 @@ class TestMigrateRollbackRoundTrip:
             )
             assert after_etc_entries == before_etc_entries
 
-            # /opt/silvasonic/current points back to Stage 1 release.
+            # /opt/silvasonic/current points back to Stage 1 release, and every diff under
+            # /opt/silvasonic is strictly within the justified set (stage2 release dir,
+            # previous symlink, last-migration.json, managed-host-files.json, preserved backup).
             assert os.readlink(fx.root / "opt" / "silvasonic" / "current") == (
                 f"releases/{fx.stage1_release}"
             )
+            after_opt_entries = _list_tree_entries(fx.root / "opt" / "silvasonic")
+            opt_diffs = sorted(
+                k
+                for k in (set(before_opt_entries) | set(after_opt_entries))
+                if before_opt_entries.get(k) != after_opt_entries.get(k)
+            )
+            assert "current" not in opt_diffs
+            for diff_rel in opt_diffs:
+                assert (
+                    diff_rel == "previous"
+                    or diff_rel == "last-migration.json"
+                    or diff_rel == "managed-host-files.json"
+                    or diff_rel.startswith(f"releases/{fx.stage2_release}/")
+                    or diff_rel.startswith("preserved-host-files/")
+                ), f"unexpected /opt/silvasonic diff: {diff_rel}"
 
             # User container service was re-enabled via runuser.
             rb_calls = _read_calls(fx.log_file)
@@ -2603,6 +2665,37 @@ class TestMigrateSecretsBoundaryAndDryRun:
             )
         finally:
             fx4.close()
+
+        # 5. step 3 failure -> exit 1
+        fx5 = _setup_stage1_station(tmp_path / "case5", extra_env_lines=fleet_env)
+        parent5 = fx5.old_data_dir.parent
+        orig_mode5 = parent5.stat().st_mode & 0o777
+        try:
+            os.chmod(parent5, 0o555)
+            c5, o5, e5 = fx5.run_migrate(_forward_argv(fx5))
+            assert c5 == 1, o5
+            self._assert_no_secrets_leaked(
+                stdout_obj=o5, stderr=e5, root=fx5.root, log_file=fx5.log_file
+            )
+        finally:
+            os.chmod(parent5, orig_mode5)
+            fx5.close()
+
+        # 6. rollback after green forward -> exit 0
+        fx6 = _setup_stage1_station(tmp_path / "case6", extra_env_lines=fleet_env)
+        try:
+            c6f, o6f, e6f = fx6.run_migrate(_forward_argv(fx6))
+            assert c6f == 0, o6f
+            self._assert_no_secrets_leaked(
+                stdout_obj=o6f, stderr=e6f, root=fx6.root, log_file=fx6.log_file
+            )
+            c6r, o6r, e6r = fx6.run_migrate(_rollback_argv(fx6))
+            assert c6r == 0, o6r
+            self._assert_no_secrets_leaked(
+                stdout_obj=o6r, stderr=e6r, root=fx6.root, log_file=fx6.log_file
+            )
+        finally:
+            fx6.close()
 
     def test_injected_exception_returns_redacted_json_and_stderr_traceback(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

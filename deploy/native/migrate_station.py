@@ -2115,41 +2115,44 @@ def _step_move_data_dir(root: Path, state: dict[str, Any]) -> None:
     old_data_dir = _install.under_root(root, state["old_data_host"])
     target_dir = root / STAGE2_DATA_ROOT.lstrip("/")
     migrating_nh = root / _NETWORK_HELPER_MIGRATING_REL
-    _install._ensure_dir_mode(target_dir.parent, mode=0o755, root=root)
+    try:
+        _install._ensure_dir_mode(target_dir.parent, mode=0o755, root=root)
 
-    had_target_nh = False
-    if target_dir.exists() and not target_dir.is_symlink():
-        nh_src = target_dir / "network-helper"
-        if nh_src.exists() and not nh_src.is_symlink():
-            if migrating_nh.exists():
-                raise MigrateError(
-                    EXIT_ERROR, f"temporary migration path already exists: {migrating_nh}"
-                )
-            os.rename(nh_src, migrating_nh)
-            had_target_nh = True
+        had_target_nh = False
+        if target_dir.exists() and not target_dir.is_symlink():
+            nh_src = target_dir / "network-helper"
+            if nh_src.exists() and not nh_src.is_symlink():
+                if migrating_nh.exists():
+                    raise MigrateError(
+                        EXIT_ERROR, f"temporary migration path already exists: {migrating_nh}"
+                    )
+                os.rename(nh_src, migrating_nh)
+                had_target_nh = True
 
-    os.rename(old_data_dir, target_dir)
+        os.rename(old_data_dir, target_dir)
 
-    if had_target_nh and migrating_nh.exists():
-        os.rename(migrating_nh, target_dir / "network-helper")
+        if had_target_nh and migrating_nh.exists():
+            os.rename(migrating_nh, target_dir / "network-helper")
 
-    old_uid = int(state["old_data_uid"])
-    old_gid = int(state["old_data_gid"])
-    station_uid = int(state["station_uid"])
-    station_gid = int(state["station_gid"])
+        old_uid = int(state["old_data_uid"])
+        old_gid = int(state["old_data_gid"])
+        station_uid = int(state["station_uid"])
+        station_gid = int(state["station_gid"])
 
-    if (old_uid, old_gid) == (station_uid, station_gid):
-        state["ownership_changed"] = False
-    else:
-        _chown_tree_nofollow(
-            target_dir,
-            station_uid,
-            station_gid,
-            skip_top_dirs=frozenset({"network-helper"}),
-        )
-        state["ownership_changed"] = True
+        if (old_uid, old_gid) == (station_uid, station_gid):
+            state["ownership_changed"] = False
+        else:
+            _chown_tree_nofollow(
+                target_dir,
+                station_uid,
+                station_gid,
+                skip_top_dirs=frozenset({"network-helper"}),
+            )
+            state["ownership_changed"] = True
 
-    _tighten_network_helper_dir(target_dir / "network-helper")
+        _tighten_network_helper_dir(target_dir / "network-helper")
+    except OSError as exc:
+        raise MigrateError(EXIT_ERROR, f"failed to move data directory: {exc}") from exc
 
 
 def _step_write_station_env(root: Path, state: dict[str, Any]) -> None:
@@ -2651,6 +2654,53 @@ def cmd_forward(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             if 7 <= step_num <= 11:
                 state["recording"] = False
             _save_state(root, state)
+
+            if 7 <= step_num <= 11 and not args.no_auto_rollback:
+                try:
+                    rb_info = _execute_rollback(
+                        root,
+                        state,
+                        check_timeout=args.check_timeout,
+                        warnings=warnings,
+                    )
+                except Exception as rb_exc:
+                    safe_rb_err = _redact_text(str(rb_exc), root=root)
+                    state["status"] = "rollback_failed"
+                    state["recording"] = False
+                    with contextlib.suppress(OSError, MigrateError):
+                        _save_state(root, state)
+                    with contextlib.suppress(OSError):
+                        sys.stderr.write(
+                            "CRITICAL: station is NOT recording; automatic rollback to Stage 1 "
+                            f"failed: {safe_rb_err}\n"
+                        )
+                    return EXIT_ROLLBACK_FAILED, _forward_result_payload(
+                        ok=False,
+                        dry_run=False,
+                        state=state,
+                        warnings=warnings,
+                        extra={
+                            "exit_code": EXIT_ROLLBACK_FAILED,
+                            "error_type": type(exc).__name__,
+                            "error": str(exc),
+                            "rolled_back": False,
+                            "rollback_error": safe_rb_err,
+                        },
+                    )
+                return EXIT_AUTO_ROLLED_BACK, _forward_result_payload(
+                    ok=False,
+                    dry_run=False,
+                    state=state,
+                    warnings=warnings,
+                    extra={
+                        "exit_code": EXIT_AUTO_ROLLED_BACK,
+                        "error_type": type(exc).__name__,
+                        "error": str(exc),
+                        "rolled_back": True,
+                        "rollback": rb_info,
+                    },
+                )
+
             return EXIT_ERROR, _forward_result_payload(
                 ok=False,
                 dry_run=False,
@@ -2684,10 +2734,560 @@ def cmd_forward(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     )
 
 
+_NETWORK_HELPER_RESTORING_REL = "var/lib/.silvasonic-network-helper.restoring"
+
+
+def _copy_file_atomic(
+    src: Path,
+    dest: Path,
+    *,
+    mode: int,
+    uid: int,
+    gid: int,
+    root: Path | None = None,
+) -> None:
+    """Copy raw bytes from ``src`` to ``dest`` atomically with exact mode and owner."""
+    if src.is_symlink() or not src.is_file():
+        raise MigrateError(EXIT_ERROR, f"snapshot file is missing or not a regular file: {src}")
+    if dest.is_symlink():
+        raise MigrateError(EXIT_ERROR, f"refusing symlink destination: {dest}")
+    _install._ensure_dir_mode(dest.parent, mode=0o755, root=root)
+    clean_mode = mode & 0o777
+    initial_mode = clean_mode & 0o600
+    tmp = dest.parent / f".{dest.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}"
+    fd = os.open(
+        tmp,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+        initial_mode,
+    )
+    try:
+        with os.fdopen(fd, "wb") as out_fh, src.open("rb") as in_fh:
+            shutil.copyfileobj(in_fh, out_fh, length=1024 * 1024)
+            out_fh.flush()
+            os.fsync(out_fh.fileno())
+            if os.geteuid() == 0:
+                os.fchown(out_fh.fileno(), uid, gid)
+            os.fchmod(out_fh.fileno(), clean_mode)
+        os.replace(tmp, dest)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
+
+
+def _check_rollback_way_back_open(
+    root: Path, state: dict[str, Any]
+) -> tuple[str | None, str | None]:
+    """Verify rollback is allowed; refuse with exit 3 if a later Stage 2 release closed it."""
+    stage1_release = state.get("stage1_release")
+    current = _install._read_symlink_release(root, _install._CURRENT_REL)
+    previous = _install._read_symlink_release(root, _install._PREVIOUS_REL)
+    if current != stage1_release and previous != stage1_release:
+        raise MigrateError(
+            EXIT_PRECONDITION,
+            f"cannot roll back: installer previous release {previous!r} is not recorded "
+            f"Stage 1 release {stage1_release!r} (a later Stage 2 release was installed; "
+            "the way back is closed)",
+            extra={"current_release": current, "previous_release": previous},
+        )
+    return current, previous
+
+
+def _build_rollback_plan(root: Path, state: dict[str, Any]) -> list[str]:
+    done = set(state.get("completed_steps", []))
+    failed = state.get("failed_step")
+    touched = done | ({failed} if isinstance(failed, str) and failed else set())
+    plan: list[str] = []
+    plan.append(
+        "1. Stop silvasonic.target, Stage 2 network helper, Caddy (if inactive before), "
+        "and Recorder units"
+    )
+    if "snapshot_database" in touched or "install_stage2_nostart" in touched:
+        plan.append(
+            "2. Inspect database user_version via runuser; if raised, set aside Stage 2 "
+            "DB+WAL+SHM and restore snapshot copy"
+        )
+    if "move_data_dir" in touched:
+        plan.append(
+            f"3. Restore ownership and rename {STAGE2_DATA_ROOT} back to {state['old_data_host']}"
+        )
+    if touched & {"write_station_env", "write_credentials", "move_leftovers"}:
+        plan.append(
+            "4. Restore Stage 1 station.env, move Step 6 credential files into state dir, "
+            "and put Step 4 leftovers back"
+        )
+    plan.append(
+        f"5. Run install.py rollback to {state.get('stage1_release')} (if needed), restore any "
+        "missing Recorder drop-ins, and start/verify Stage 1 Recorders"
+    )
+    if "stop_containers" in touched:
+        plan.append(
+            f"6. Re-enable and start user silvasonic.service as {state.get('container_user')}"
+        )
+    plan.append(f"7. Mark /{STATE_FILE_REL} rolled_back and keep it")
+    _ = root
+    return plan
+
+
+def _restore_missing_recorder_dropins(root: Path, state: dict[str, Any]) -> list[str]:
+    """Restore any pre-Step-10 Recorder drop-in not brought back by ``install.py rollback``."""
+    backup_entries: list[dict[str, Any]] = list(state.get("recorder_dropins_backup", []))
+    if not backup_entries:
+        return []
+    state_dir = root / STATE_DIR_REL
+    backup_dir = state_dir / "recorder-dropins-backup"
+    dropin_dir = root / _install._DROPIN_DIR_REL
+    restored: list[str] = []
+
+    for entry in backup_entries:
+        name = str(entry["name"])
+        dest = dropin_dir / name
+        if entry.get("is_symlink"):
+            target = str(entry["link_target"])
+            if dest.is_symlink() and os.readlink(dest) == target:
+                continue
+            _install._ensure_dir_mode(dropin_dir, mode=0o755, root=root)
+            if dest.exists() or dest.is_symlink():
+                dest.unlink()
+            os.symlink(target, dest)
+            restored.append(name)
+            continue
+
+        backup_file = backup_dir / str(entry["backup"])
+        if not backup_file.is_file():
+            continue
+        expected_bytes = backup_file.read_bytes()
+        expected_mode = int(entry.get("mode", 0o644)) & 0o777
+        already_matches = False
+        if dest.is_file() and not dest.is_symlink():
+            with contextlib.suppress(OSError):
+                if (
+                    dest.read_bytes() == expected_bytes
+                    and (dest.stat().st_mode & 0o777) == expected_mode
+                ):
+                    already_matches = True
+        if already_matches:
+            continue
+        _atomic_write_strict(
+            dest,
+            expected_bytes,
+            mode=expected_mode,
+            uid=int(entry.get("uid", 0)),
+            gid=int(entry.get("gid", 0)),
+            root=root,
+        )
+        restored.append(name)
+
+    if restored:
+        _run_cmd(["systemctl", "daemon-reload"], timeout=30.0)
+    return restored
+
+
+def _execute_rollback(
+    root: Path,
+    state: dict[str, Any],
+    *,
+    check_timeout: float,
+    warnings: list[str],
+    rb_completed_out: list[str] | None = None,
+) -> dict[str, Any]:
+    """Execute M6 rollback steps in reverse for every completed/attempted forward step."""
+    _ = warnings
+    done = set(state.get("completed_steps", []))
+    failed = state.get("failed_step")
+    touched = done | ({failed} if isinstance(failed, str) and failed else set())
+    rb_steps: list[str] = rb_completed_out if rb_completed_out is not None else []
+
+    current_before_rb, previous_before_rb = _check_rollback_way_back_open(root, state)
+    stage1_release = str(state["stage1_release"])
+    old_data_dir = _install.under_root(root, state["old_data_host"])
+    target_dir = root / STAGE2_DATA_ROOT.lstrip("/")
+    state_dir = _ensure_state_dir(root)
+
+    # M6 Step 1: Stop silvasonic.target, Stage 2 network helper, Caddy (if not active before),
+    # and Recorders.
+    if "activate_stage2_services" in touched or _is_unit_active("silvasonic.target"):
+        _run_cmd(["systemctl", "stop", "silvasonic.target"], timeout=60.0)
+        _run_cmd(["systemctl", "disable", "silvasonic.target"], timeout=30.0)
+    if (
+        "install_stage2_nostart" in touched or "activate_stage2_services" in touched
+    ) and _is_unit_active("silvasonic-network-helper.service"):
+        _run_cmd(["systemctl", "stop", "silvasonic-network-helper.service"], timeout=30.0)
+    if not state.get("caddy_active_before", False) and (
+        "activate_stage2_services" in touched or _is_unit_active("caddy.service")
+    ):
+        _run_cmd(["systemctl", "stop", "caddy.service"], timeout=30.0)
+    if not state.get("caddy_enabled_before", False) and "activate_stage2_services" in touched:
+        _run_cmd(["systemctl", "disable", "caddy.service"], timeout=30.0)
+
+    recorder_units: list[str] = list(state.get("active_recorders", []))
+    for unit in recorder_units:
+        if _is_unit_active(unit):
+            _run_cmd(["systemctl", "stop", unit], timeout=60.0)
+    stop_deadline = time.monotonic() + check_timeout
+    for unit in recorder_units:
+        while _is_unit_active(unit):
+            if time.monotonic() >= stop_deadline:
+                raise MigrateError(EXIT_ERROR, f"rollback timed out waiting for {unit} to stop")
+            time.sleep(_POLL_INTERVAL_S)
+    rb_steps.append("stop_stage2_services")
+
+    # M6 Step 2: Database restore if user_version increased; keep snapshot; set Stage 2 DB aside.
+    database_restored = False
+    set_aside_name: str | None = None
+    set_aside_wal_name: str | None = None
+    set_aside_shm_name: str | None = None
+    live_db: Path | None = None
+    if (target_dir / "database" / "silvasonic.db").is_file():
+        live_db = target_dir / "database" / "silvasonic.db"
+    elif (old_data_dir / "database" / "silvasonic.db").is_file():
+        live_db = old_data_dir / "database" / "silvasonic.db"
+
+    if live_db is not None and state.get("user_version") is not None:
+        fallback_owner = _install.OwnerInfo(
+            uid=int(state["old_data_uid"]),
+            gid=int(state["old_data_gid"]),
+            user=str(state["old_data_user"]),
+            group=str(state["old_data_group"]),
+        )
+        try:
+            db_owner = _install._resolve_db_owner(live_db, fallback_owner)
+            cur_uv = int(_install._read_sqlite_user_version(live_db, db_owner))
+        except _install.InstallerError as exc:
+            raise MigrateError(EXIT_ERROR, f"rollback cannot inspect database: {exc}") from exc
+
+        recorded_uv = int(state["user_version"])
+        if cur_uv > recorded_uv:
+            snap_raw = state.get("snapshot_path")
+            if not isinstance(snap_raw, str) or not snap_raw:
+                raise MigrateError(
+                    EXIT_ERROR,
+                    f"database user_version rose ({recorded_uv} -> {cur_uv}) but no snapshot "
+                    "path is recorded in state.json",
+                )
+            snap_path = Path(snap_raw)
+            if not snap_path.is_file() or snap_path.is_symlink():
+                raise MigrateError(EXIT_ERROR, f"database snapshot missing: {snap_path}")
+
+            stamp = _utc_stamp()
+            base_aside = f"{live_db.name}.stage2-set-aside-{stamp}"
+            aside_db = live_db.parent / base_aside
+            counter = 1
+            while aside_db.exists():
+                aside_db = live_db.parent / f"{base_aside}-{counter}"
+                counter += 1
+
+            os.replace(live_db, aside_db)
+            set_aside_name = aside_db.name
+            for suffix in ("-wal", "-shm"):
+                sidecar = live_db.with_name(live_db.name + suffix)
+                if sidecar.exists() or sidecar.is_symlink():
+                    aside_side = aside_db.with_name(aside_db.name + suffix)
+                    os.replace(sidecar, aside_side)
+                    if suffix == "-wal":
+                        set_aside_wal_name = aside_side.name
+                    else:
+                        set_aside_shm_name = aside_side.name
+
+            _copy_file_atomic(
+                snap_path,
+                live_db,
+                mode=int(state.get("db_mode", 0o644)),
+                uid=db_owner.uid,
+                gid=db_owner.gid,
+                root=root,
+            )
+            try:
+                restored_uv = int(_install._read_sqlite_user_version(live_db, db_owner))
+            except _install.InstallerError as exc:
+                raise MigrateError(
+                    EXIT_ERROR, f"restored database failed verification: {exc}"
+                ) from exc
+            if restored_uv != recorded_uv:
+                raise MigrateError(
+                    EXIT_ERROR,
+                    f"restored database user_version {restored_uv} != expected {recorded_uv}",
+                )
+            database_restored = True
+    rb_steps.append("restore_database_if_needed")
+
+    # M6 Step 3: Hand data tree back to recorded uid/gid and rename back to old path.
+    migrating_nh = root / _NETWORK_HELPER_MIGRATING_REL
+    restoring_nh = root / _NETWORK_HELPER_RESTORING_REL
+    if "move_data_dir" in touched and target_dir.is_dir() and not old_data_dir.exists():
+        nh_in_target = target_dir / "network-helper"
+        had_pre_nh = bool(state.get("pre_existing_target_network_helper")) and nh_in_target.is_dir()
+        if had_pre_nh:
+            os.rename(nh_in_target, restoring_nh)
+
+        if state.get("ownership_changed"):
+            _chown_tree_nofollow(
+                target_dir,
+                int(state["old_data_uid"]),
+                int(state["old_data_gid"]),
+                skip_top_dirs=frozenset({"network-helper"}),
+            )
+
+        os.rename(target_dir, old_data_dir)
+
+        if had_pre_nh and restoring_nh.is_dir():
+            _install._ensure_dir_mode(target_dir, mode=0o755, root=root)
+            os.rename(restoring_nh, target_dir / "network-helper")
+            _tighten_network_helper_dir(target_dir / "network-helper")
+        elif state.get("pre_existing_target_dir"):
+            _install._ensure_dir_mode(target_dir, mode=0o755, root=root)
+    elif migrating_nh.is_dir() and not (target_dir / "network-helper").exists():
+        _install._ensure_dir_mode(target_dir, mode=0o755, root=root)
+        os.rename(migrating_nh, target_dir / "network-helper")
+        _tighten_network_helper_dir(target_dir / "network-helper")
+    rb_steps.append("restore_data_dir")
+
+    final_db_dir = old_data_dir / "database" if old_data_dir.is_dir() else target_dir / "database"
+    set_aside_path = str(final_db_dir / set_aside_name) if set_aside_name else None
+    set_aside_wal_path = str(final_db_dir / set_aside_wal_name) if set_aside_wal_name else None
+    set_aside_shm_path = str(final_db_dir / set_aside_shm_name) if set_aside_shm_name else None
+
+    # M6 Step 4: Restore Stage 1 station.env, move Step 6 files into state dir, put leftovers back.
+    stage1_env_backup = state_dir / "stage1-station.env"
+    if "write_station_env" in touched or stage1_env_backup.is_file():
+        env_content = (
+            stage1_env_backup.read_bytes()
+            if stage1_env_backup.is_file()
+            else str(state["stage1_station_env_content"]).encode("utf-8")
+        )
+        _atomic_write_strict(
+            root / _install._STATION_ENV_REL,
+            env_content,
+            mode=int(state.get("stage1_station_env_mode", 0o640)),
+            uid=0,
+            gid=int(state["old_data_gid"]),
+            root=root,
+        )
+
+    if "write_credentials" in touched:
+        aside_dir = state_dir / "rollback-aside"
+        if not aside_dir.exists():
+            os.mkdir(aside_dir, 0o700)
+        os.chmod(aside_dir, 0o700)
+        if os.geteuid() == 0:
+            os.chown(aside_dir, 0, 0)
+        for rel in state.get("written_credential_files", []):
+            src = root / rel
+            if src.exists() or src.is_symlink():
+                dst = aside_dir / rel.replace("/", "__")
+                if dst.exists() or dst.is_symlink():
+                    dst.unlink()
+                os.replace(src, dst)
+                if not dst.is_symlink():
+                    os.chmod(dst, 0o600)
+                    if os.geteuid() == 0:
+                        os.chown(dst, 0, 0)
+        if not state.get("pre_existing_credentials_dir"):
+            cred_dir = root / _install._CREDENTIALS_DIR_REL
+            if cred_dir.is_dir() and not cred_dir.is_symlink():
+                with contextlib.suppress(OSError):
+                    if not any(cred_dir.iterdir()):
+                        cred_dir.rmdir()
+
+    if "move_leftovers" in touched:
+        leftovers_dir = state_dir / "leftovers"
+        for entry in state.get("moved_leftovers", []):
+            rel = str(entry["rel"])
+            src = leftovers_dir / str(entry["backup"])
+            dest = root / rel
+            if not src.exists() and not src.is_symlink():
+                continue
+            _install._ensure_dir_mode(dest.parent, mode=0o755, root=root)
+            if dest.exists() or dest.is_symlink():
+                dest.unlink()
+            os.replace(src, dest)
+            if not entry.get("is_symlink"):
+                os.chmod(dest, int(entry.get("mode", 0o644)) & 0o777)
+                if os.geteuid() == 0:
+                    os.chown(dest, int(entry.get("uid", 0)), int(entry.get("gid", 0)))
+    rb_steps.append("restore_env_and_leftovers")
+
+    # M6 Step 5: install.py rollback, restore missing Recorder drop-ins, restart/verify Recorders.
+    if current_before_rb != stage1_release or (
+        "install_stage2_nostart" in touched and previous_before_rb == stage1_release
+    ):
+        rc, _parsed, detail = _run_installer(
+            root,
+            ["rollback", "--check-timeout", str(check_timeout)],
+        )
+        if rc != 0:
+            raise MigrateError(EXIT_ERROR, f"install.py rollback failed (exit {rc}): {detail}")
+
+    restored_dropins = _restore_missing_recorder_dropins(root, state)
+
+    if state.get("network_helper_enabled_before") and (
+        "activate_stage2_services" in touched or "install_stage2_nostart" in touched
+    ):
+        re_nh = _run_cmd(
+            ["systemctl", "reenable", "silvasonic-network-helper.service"], timeout=30.0
+        )
+        if re_nh.returncode != 0:
+            detail = re_nh.stderr.strip() or re_nh.stdout.strip() or f"exit {re_nh.returncode}"
+            raise MigrateError(EXIT_ERROR, f"failed to reenable Stage 1 network helper: {detail}")
+    if state.get("network_helper_active_before") and (
+        "activate_stage2_services" in touched or "install_stage2_nostart" in touched
+    ):
+        st_nh = _run_cmd(["systemctl", "start", "silvasonic-network-helper.service"], timeout=30.0)
+        if st_nh.returncode != 0:
+            detail = st_nh.stderr.strip() or st_nh.stdout.strip() or f"exit {st_nh.returncode}"
+            raise MigrateError(EXIT_ERROR, f"failed to start Stage 1 network helper: {detail}")
+
+    stage1_runtime = str(state.get("stage1_runtime_path", STAGE2_RUNTIME_PATH))
+    for unit in recorder_units:
+        inst_id = _install._instance_from_unit(unit)
+        status_path = _install.under_root(root, stage1_runtime) / inst_id / "status.json"
+        _, before_st, _ = _install._read_status_file_safe(status_path)
+        before_mtime_ns = before_st.st_mtime_ns if before_st is not None else 0
+        started_wall_s = time.time()
+
+        verb = "restart" if _is_unit_active(unit) else "start"
+        proc = _run_cmd(["systemctl", verb, unit], timeout=60.0)
+        if proc.returncode != 0:
+            detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+            raise MigrateError(EXIT_ERROR, f"failed to {verb} Stage 1 Recorder {unit}: {detail}")
+        ok, reason = _verify_recorder_recording(
+            root,
+            stage1_runtime,
+            unit,
+            stage1_release,
+            before_mtime_ns=before_mtime_ns,
+            started_wall_s=started_wall_s,
+            timeout_s=check_timeout,
+        )
+        if not ok:
+            raise MigrateError(
+                EXIT_ERROR,
+                f"Stage 1 Recorder {unit} failed verification after rollback: {reason}",
+            )
+    state["recording"] = True
+    rb_steps.append("installer_rollback_and_recorders")
+
+    # M6 Step 6: Re-enable and start user container service as container user.
+    if "stop_containers" in touched:
+        c_user = str(state["container_user"])
+        c_uid = int(state["container_uid"])
+        en_before = bool(state.get("container_service_enabled_before"))
+        ac_before = bool(state.get("container_service_active_before"))
+        if en_before and ac_before:
+            user_cmd = ["systemctl", "--user", "enable", "--now", "silvasonic.service"]
+        elif en_before:
+            user_cmd = ["systemctl", "--user", "enable", "silvasonic.service"]
+        elif ac_before:
+            user_cmd = ["systemctl", "--user", "start", "silvasonic.service"]
+        else:
+            user_cmd = []
+        if user_cmd:
+            u_proc = _run_user_session(c_user, c_uid, user_cmd, timeout=120.0)
+            if u_proc.returncode != 0:
+                detail = (
+                    u_proc.stderr.strip() or u_proc.stdout.strip() or f"exit {u_proc.returncode}"
+                )
+                raise MigrateError(
+                    EXIT_ERROR, f"failed to restore user silvasonic.service: {detail}"
+                )
+    rb_steps.append("restore_container_service")
+
+    # M6 Step 7: Mark state.json rolled_back and keep it.
+    state["status"] = "rolled_back"
+    state["rolled_back_at"] = _utc_iso()
+    state["recording"] = True
+    state["database_restored"] = database_restored
+    state["set_aside_path"] = set_aside_path
+    state["restored_recorder_dropins"] = restored_dropins
+    _save_state(root, state)
+    rb_steps.append("mark_rolled_back")
+
+    summary: dict[str, Any] = {
+        "database_restored": database_restored,
+        "set_aside_path": set_aside_path,
+        "restored_recorder_dropins": restored_dropins,
+        "stage1_release": stage1_release,
+    }
+    if set_aside_wal_path is not None:
+        summary["set_aside_wal_path"] = set_aside_wal_path
+    if set_aside_shm_path is not None:
+        summary["set_aside_shm_path"] = set_aside_shm_path
+    return summary
+
+
 def cmd_rollback(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     """Roll a Stage 2 station back to Stage 1 from state.json (M6)."""
-    _ = args
-    raise MigrateError(EXIT_ERROR, "rollback is not yet implemented")
+    root: Path = args.root
+    dry_run: bool = bool(args.dry_run)
+    warnings: list[str] = getattr(args, "_warnings", [])
+    completed_ref: list[str] = getattr(args, "_completed_steps", [])
+
+    state = _load_state(root)
+    if state is None:
+        raise MigrateError(
+            EXIT_PRECONDITION,
+            f"migration state file not found at {root / STATE_FILE_REL}; nothing to roll back",
+        )
+
+    # Register secrets from .env immediately so rollback output can never leak them.
+    old_repo_raw = state.get("old_repo_dir")
+    if isinstance(old_repo_raw, str):
+        env_file = Path(old_repo_raw) / ".env"
+        if env_file.is_file() and not env_file.is_symlink():
+            with contextlib.suppress(OSError, UnicodeDecodeError):
+                parse_dotenv(env_file.read_text(encoding="utf-8"))
+
+    if state.get("status") == "rolled_back":
+        return EXIT_OK, {
+            "ok": True,
+            "command": "rollback",
+            "dry_run": dry_run,
+            "already_rolled_back": True,
+            "completed_steps": [],
+            "failed_step": None,
+            "recording": bool(state.get("recording", True)),
+            "database_restored": False,
+            "set_aside_path": None,
+            "restored_recorder_dropins": [],
+            "warnings": list(warnings),
+        }
+
+    _check_rollback_way_back_open(root, state)
+
+    if dry_run:
+        return EXIT_OK, {
+            "ok": True,
+            "command": "rollback",
+            "dry_run": True,
+            "already_rolled_back": False,
+            "completed_steps": [],
+            "failed_step": None,
+            "recording": bool(state.get("recording", True)),
+            "database_restored": False,
+            "set_aside_path": None,
+            "restored_recorder_dropins": [],
+            "warnings": list(warnings),
+            "plan": _build_rollback_plan(root, state),
+        }
+
+    rb_info = _execute_rollback(
+        root,
+        state,
+        check_timeout=args.check_timeout,
+        warnings=warnings,
+        rb_completed_out=completed_ref,
+    )
+    return EXIT_OK, {
+        "ok": True,
+        "command": "rollback",
+        "dry_run": False,
+        "already_rolled_back": False,
+        "completed_steps": list(completed_ref),
+        "failed_step": None,
+        "recording": True,
+        "warnings": list(warnings),
+        **rb_info,
+    }
 
 
 def _add_common_arguments(parser: argparse.ArgumentParser, *, is_subparser: bool) -> None:
