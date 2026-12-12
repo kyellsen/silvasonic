@@ -420,18 +420,24 @@ class TestUnknownCards:
             devices=[], unknown_cards=[2], errors={2: "card2: USB device went away"}
         )
         loop = _loop([unknown, unknown, ScanResult(devices=[DEVICE])], config_dir)
+        health = HealthMonitor()
+        loop.set_health(health)
 
         with _world(loop, []):
             await loop._run_cycle_once()
             await loop._run_cycle_once()
             assert (config_dir / f"{MIC_ID}.json").is_file()
             assert (config_dir / f"{OTHER_ID}.json").is_file()
+            rec_held = health.get_status()["components"]["recorders"]
+            assert rec_held["healthy"] is False
+            assert "changes held: unidentified card 2" in rec_held["details"]
 
             # Once no card is unknown, the disabled/unlisted mic's config is removed.
             await loop._run_cycle_once()
 
         assert (config_dir / f"{MIC_ID}.json").is_file()
         assert not (config_dir / f"{OTHER_ID}.json").exists()
+        assert "changes held" not in health.get_status()["components"]["recorders"]["details"]
 
     @pytest.mark.parametrize("fault", ["scan_error", "unknown_cards"])
     async def test_scan_fault_never_overwrites_existing_recorder_config(

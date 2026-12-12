@@ -398,6 +398,58 @@ class TestNativeReconciliationLoop:
             assert (config_dir / f"{DEVICE_ID}.json").is_file()
             assert (config_dir / f"{OTHER_ID}.json").is_file()
             assert health.get_status()["components"]["device_scan"]["healthy"] is False
+            rec_comp = health.get_status()["components"]["recorders"]
+            assert rec_comp["healthy"] is False
+            assert "changes held: unidentified card 2" in rec_comp["details"]
+
+    async def test_disabled_mic_held_by_unknown_card_explains_hold_in_recorders_health(
+        self, tmp_path: Path
+    ) -> None:
+        """L1: operator disables all mics during unknown_cards -> recorders names the hold."""
+        config_dir = tmp_path / "config" / "recorder"
+        recorder_dir = tmp_path / "recorder"
+        markers_dir = tmp_path / "config" / "modules"
+        runtime_dir = tmp_path / "runtime"
+        runtime_dir.mkdir()
+
+        store = RecorderConfigStore(config_dir, recorder_dir=recorder_dir)
+        store.sync([_recorder_cfg(DEVICE_ID, "ws-a")])
+
+        scanner = MagicMock()
+        scanner.scan.side_effect = [
+            ScanResult(devices=[], unknown_cards=[2], errors={2: "card2: vanished"}),
+            ScanResult(devices=[]),
+        ]
+
+        health = HealthMonitor()
+        loop = NativeReconciliationLoop(
+            device_scanner=scanner,
+            hardware_evaluator=_StaticRecorders([]),
+            recorder_config_store=store,
+            worker_marker_store=WorkerMarkerStore(markers_dir),
+            runtime_path=runtime_dir,
+            interval=1.0,
+        )
+        loop.set_health(health)
+
+        session = _session_with_modules([])
+        with patch("silvasonic.controller.native_reconciler.get_session") as mock_get_session:
+            mock_get_session.return_value.__aenter__ = AsyncMock(return_value=session)
+            mock_get_session.return_value.__aexit__ = AsyncMock(return_value=False)
+
+            # Cycle 1: unknown card 2 holds removal -> recorders health explains why.
+            await loop._run_cycle_once()
+            assert (config_dir / f"{DEVICE_ID}.json").is_file()
+            rec_held = health.get_status()["components"]["recorders"]
+            assert rec_held["healthy"] is False
+            assert "changes held: unidentified card 2" in rec_held["details"]
+
+            # Cycle 2: card known again -> config removed and recorders recovers.
+            await loop._run_cycle_once()
+            assert not (config_dir / f"{DEVICE_ID}.json").exists()
+            rec_ok = health.get_status()["components"]["recorders"]
+            assert rec_ok["healthy"] is True
+            assert rec_ok["details"] == "no desired recorders"
 
     @pytest.mark.parametrize("fault", ["scan_error", "unknown_cards"])
     async def test_scan_fault_never_overwrites_existing_recorder_config(
