@@ -430,9 +430,10 @@ class TestR2RolloutOrderAndLegacyContainerCleanup:
         ordered_names = [
             "Verify the native release tarball on the control machine before changing the station",
             "Install the packages the quick start asks for",
+            "Install or converge the native Recorder release while the old stack records",
+            "Check whether the station has a database",
             "Migrate the database with the new images while the old stack runs",
             "Stop here if the migration step did not succeed",
-            "Install or converge the native Recorder release while the old stack records",
             "Find legacy FFmpeg Recorder containers before stopping the stack",
             "Stop the running stack before the code under it changes",
             "Ensure no legacy FFmpeg Recorder container survives before the new stack starts",
