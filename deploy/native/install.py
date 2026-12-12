@@ -4,18 +4,24 @@
 Runs as ``root`` on a Silvasonic station with the system Python (3.11+,
 standard library only).  Every filesystem path is scoped under ``--root``
 (default ``/``) and external tools (``systemctl``, ``udevadm``,
-``systemd-tmpfiles``, ``runuser``) are resolved on ``PATH``.
+``systemd-tmpfiles``, ``runuser``, ``caddy``) are resolved on ``PATH``.
 
 Exit codes (also shown in ``--help``):
     0  Success.
-    1  Operational or runtime failure.
+    1  Operational or runtime failure (also outermost JSON error boundary).
     2  CLI usage error.
-    3  Precondition error (missing or root-owned data root, missing station.env,
-       or no previous release to roll back to).
-    4  Verification error (corrupted tarball, manifest/checksum mismatch, wrong
-       architecture, or binary ``--version`` failure / mismatch).
-    5  Rolling Recorder restart check failed (automatic rollback executed when a
-       previous release existed).
+    3  Precondition error (missing or root-owned data root or database,
+       missing station.env, caddy < 2.8, running containers without
+       ``--containers-stopped``, missing ``zstd`` on Python <3.14, or no
+       previous release to roll back to).
+    4  Verification error (corrupted tarball, manifest/checksum/model mismatch,
+       wrong architecture, or binary ``--version`` / Stage 2 venv import check
+       failure).
+    5  Rollback outcome: rolling Recorder restart check failed (automatic
+       rollback executed when a previous release existed), post-migration
+       schema remained below ``min_schema_version`` (database restored), or
+       database rollback failed (code rolled back, Stage 2 services left
+       stopped).
 """
 
 from __future__ import annotations
@@ -38,6 +44,7 @@ import pwd
 import re
 import secrets
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -215,11 +222,13 @@ _HELP_EPILOG = """exit codes:
   0  success
   1  operational or runtime failure (also outermost JSON error boundary)
   2  CLI usage error
-  3  precondition error (missing/root-owned data root, missing station.env, caddy < 2.8,
-     running containers without --containers-stopped, or no previous release)
-  4  verification error (corrupt tarball, manifest/model mismatch, arch mismatch,
+  3  precondition error (missing/root-owned data root or database, missing station.env,
+     caddy < 2.8, running containers without --containers-stopped, missing zstd on
+     Python <3.14, or no previous release)
+  4  verification error (corrupt tarball, manifest/checksum/model mismatch, arch mismatch,
      binary --version or Stage 2 venv import check failed)
-  5  rolling Recorder restart check failed (rolled back if a previous release exists)
+  5  rollback outcome (rolling Recorder restart check failed, post-migration schema
+     below min_schema_version, or database rollback failed with Stage 2 stopped)
 """
 
 
@@ -1183,6 +1192,70 @@ except (OSError, RuntimeError, ValueError) as exc:
 """
 
 
+_MINIMAL_USER_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+
+def _minimal_user_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    """Return an explicit minimal environment for station-user tools via ``runuser`` (F10)."""
+    env: dict[str, str] = {
+        "PATH": _MINIMAL_USER_PATH,
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    if extra:
+        env.update(extra)
+    return env
+
+
+def _pgrp_alive(pgid: int) -> bool:
+    """Return True if any process still exists in process group ``pgid``."""
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return False
+    except OSError:
+        return False
+    return True
+
+
+def _terminate_process_group(proc: subprocess.Popen[str]) -> None:
+    """Terminate and reap the entire process group of ``proc`` before reporting timeout (F10)."""
+    pgid = proc.pid
+    if proc.stdin is not None:
+        with contextlib.suppress(OSError):
+            proc.stdin.close()
+    with contextlib.suppress(ProcessLookupError, OSError):
+        os.killpg(pgid, signal.SIGTERM)
+    deadline = time.monotonic() + 0.5
+    while time.monotonic() < deadline:
+        proc.poll()
+        if proc.poll() is not None and not _pgrp_alive(pgid):
+            break
+        time.sleep(0.02)
+    if proc.poll() is None or _pgrp_alive(pgid):
+        with contextlib.suppress(ProcessLookupError, OSError):
+            os.killpg(pgid, signal.SIGKILL)
+        with contextlib.suppress(OSError):
+            proc.kill()
+        kill_deadline = time.monotonic() + 0.5
+        while time.monotonic() < kill_deadline:
+            proc.poll()
+            if proc.poll() is not None and not _pgrp_alive(pgid):
+                break
+            time.sleep(0.02)
+    with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+        proc.wait(timeout=2.0)
+    if proc.stdout is not None:
+        with contextlib.suppress(OSError):
+            proc.stdout.close()
+    if proc.stderr is not None:
+        with contextlib.suppress(OSError):
+            proc.stderr.close()
+
+
 def _run_tool(
     cmd: list[str],
     *,
@@ -1191,26 +1264,48 @@ def _run_tool(
     env_extra: dict[str, str] | None = None,
     timeout: float | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    """Run an external command resolved via ``PATH``."""
+    """Run an external command resolved via ``PATH`` in its own process group (F10)."""
     exe = shutil.which(cmd[0])
     if exe is None:
         raise InstallerError(EXIT_ERROR, f"required command not found on PATH: {cmd[0]}")
-    env = dict(os.environ)
-    if env_extra:
-        env.update(env_extra)
-    proc = subprocess.run(
-        [exe, *cmd[1:]],
-        input=input_text,
-        capture_output=True,
+    if cmd[0] == "runuser":
+        env = _minimal_user_env(env_extra)
+    else:
+        env = dict(os.environ)
+        if env_extra:
+            env.update(env_extra)
+    full_cmd = [exe, *cmd[1:]]
+    proc = subprocess.Popen(
+        full_cmd,
+        stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
         env=env,
-        timeout=timeout,
-        check=False,
+        start_new_session=True,
     )
-    if check and proc.returncode != 0:
-        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit code {proc.returncode}"
+    try:
+        stdout, stderr = proc.communicate(input=input_text, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        _terminate_process_group(proc)
+        raise InstallerError(
+            EXIT_ERROR, f"command {' '.join(cmd)} timed out after {timeout}s"
+        ) from exc
+    except BaseException:
+        _terminate_process_group(proc)
+        raise
+    completed = subprocess.CompletedProcess(
+        args=full_cmd,
+        returncode=proc.returncode,
+        stdout=stdout,
+        stderr=stderr,
+    )
+    if check and completed.returncode != 0:
+        detail = (
+            completed.stderr.strip() or completed.stdout.strip() or f"exit code {proc.returncode}"
+        )
         raise InstallerError(EXIT_ERROR, f"command {' '.join(cmd)} failed: {detail}")
-    return proc
+    return completed
 
 
 def _ensure_data_root_dir_as_owner(
@@ -1592,7 +1687,11 @@ def _verify_unpacked_binary_version(release_dir: Path, release_id: str, owner: O
     binary = release_dir / "bin" / "silvasonic-recorder"
     if not binary.is_file():
         raise InstallerError(EXIT_VERIFICATION, f"release binary missing at {binary}")
-    proc = _run_tool(["runuser", "-u", owner.user, "--", str(binary), "--version"], check=False)
+    proc = _run_tool(
+        ["runuser", "-u", owner.user, "--", str(binary), "--version"],
+        check=False,
+        timeout=30.0,
+    )
     stdout = proc.stdout.strip()
     stderr = proc.stderr.strip()
     if proc.returncode != 0:
@@ -1612,7 +1711,7 @@ def _verify_unpacked_binary_version(release_dir: Path, release_id: str, owner: O
 
 
 def _verify_unpacked_venv_imports(release_dir: Path, owner: OwnerInfo) -> None:
-    """Verify Stage 2 station packages import cleanly with ``-B`` as ``owner.user`` (S11-2, B4)."""
+    """Verify Stage 2 station packages import cleanly with ``-I -B`` as ``owner.user`` (B4, F10)."""
     venv_python = release_dir / "venv" / "bin" / "python"
     if not venv_python.is_file():
         raise InstallerError(EXIT_VERIFICATION, f"release venv python missing at {venv_python}")
@@ -1623,8 +1722,8 @@ def _verify_unpacked_venv_imports(release_dir: Path, owner: OwnerInfo) -> None:
             owner.user,
             "--",
             str(venv_python),
+            "-I",
             "-B",
-            "-P",
             "-c",
             _STAGE2_IMPORT_CHECK_STMT,
         ],
@@ -4537,8 +4636,8 @@ def _run_pre_switch_db_migration(
             db_owner.user,
             "--",
             str(venv_python),
+            "-I",
             "-B",
-            "-P",
             "-m",
             "silvasonic.core.database.migrate",
             "--database",
@@ -5516,7 +5615,7 @@ def _cmd_install_unlocked(
     )
     if is_stage2:
         actions.append(
-            f"verify {release_dir / 'venv' / 'bin' / 'python'} -B imports as {owner.user}"
+            f"verify {release_dir / 'venv' / 'bin' / 'python'} -I -B imports as {owner.user}"
         )
 
     version_output = ""

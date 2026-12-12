@@ -12,6 +12,7 @@ from __future__ import annotations
 import ast
 import base64
 import contextlib
+import fcntl
 import hashlib
 import importlib
 import importlib.util
@@ -4871,17 +4872,20 @@ class TestStage2IsolationZstdAndDocstring:
         slow_bin = tmp_path / "slow-bin"
         slow_bin.mkdir()
         gc_pid_file = tmp_path / "grandchild.pid"
+        gc_lock_file = tmp_path / "grandchild.lock"
         slow_tool = slow_bin / "slowtool"
+        gc_script = (
+            "import fcntl, os, signal, time\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            f"lock_fh = open({str(gc_lock_file)!r}, 'w', encoding='utf-8')\n"
+            "fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)\n"
+            f"open({str(gc_pid_file)!r}, 'w', encoding='utf-8').write(str(os.getpid()))\n"
+            "time.sleep(60)\n"
+        )
         slow_tool.write_text(
             f"#!{sys.executable}\n"
             "import subprocess, sys, time\n"
-            "gc_code = (\n"
-            "    'import os, signal, time; '\n"
-            "    'signal.signal(signal.SIGTERM, signal.SIG_IGN); '\n"
-            f"    'open({str(gc_pid_file)!r}, \"w\").write(str(os.getpid())); '\n"
-            "    'time.sleep(60)'\n"
-            ")\n"
-            "subprocess.Popen([sys.executable, '-c', gc_code])\n"
+            f"subprocess.Popen([sys.executable, '-c', {gc_script!r}])\n"
             "time.sleep(60)\n",
             encoding="utf-8",
         )
@@ -4896,9 +4900,11 @@ class TestStage2IsolationZstdAndDocstring:
             assert "timed out" in str(exc_info.value).lower()
             assert gc_pid_file.is_file(), "grandchild did not start before timeout"
             gc_pid = int(gc_pid_file.read_text(encoding="utf-8").strip())
-            # Grandchild must ALREADY be dead when _run_tool raises.
-            with pytest.raises(ProcessLookupError):
-                os.kill(gc_pid, 0)
+            # Grandchild must ALREADY be terminated (its exclusive flock released by the kernel)
+            # before _run_tool reports the timeout error.
+            with gc_lock_file.open("r+", encoding="utf-8") as check_fh:
+                fcntl.flock(check_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(check_fh.fileno(), fcntl.LOCK_UN)
         finally:
             if gc_pid is None and gc_pid_file.is_file():
                 raw_pid = gc_pid_file.read_text(encoding="utf-8").strip()
