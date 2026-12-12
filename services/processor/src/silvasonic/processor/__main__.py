@@ -15,6 +15,7 @@ shutdown.
 
 import asyncio
 import contextlib
+import inspect
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -22,6 +23,11 @@ from typing import TYPE_CHECKING, Any
 
 import structlog
 from silvasonic.core.database.session import get_session
+from silvasonic.core.enrichment.enrichment_task import (
+    POLL_INTERVAL_S as DEFAULT_ENRICHMENT_POLL_INTERVAL_S,
+)
+from silvasonic.core.enrichment.enrichment_task import EnrichmentTask
+from silvasonic.core.paths import analyzer_dir
 from silvasonic.core.schemas.settings import StorageSettings, valid_section
 from silvasonic.core.service import SilvaService
 from silvasonic.processor import database_maintenance, indexer, janitor, reconciliation
@@ -62,13 +68,18 @@ class ProcessorService(SilvaService):
         # Runtime config from DB — loaded in load_config(), defaults until then
         self._settings = StorageSettings()
         self._recordings_dir = Path(self._env_config.RECORDINGS_DIR)
+        self._processor_dir = Path(self._env_config.PROCESSOR_DIR)
+        self._birdnet_dir = Path(self._env_config.BIRDNET_DIR)
+        self._bats_dir = Path(self._env_config.BATS_DIR)
+        self._enrichment_poll_interval_s: float = self._env_config.ENRICHMENT_POLL_INTERVAL_S
+        self._enrichment_task: EnrichmentTask | None = None
 
         # Indexer metrics (reported in heartbeat)
         self._total_indexed: int = 0
         self._last_indexed_at: datetime | None = None
         self._reconciled_count: int = 0
         # Known files, directory listings and broken files, kept across cycles
-        self._indexer_state = IndexerState()
+        self._indexer_state = IndexerState(on_progress=self.health.touch)
 
         # Janitor metrics (reported in heartbeat)
         self._disk_usage_percent: float = 0.0
@@ -148,6 +159,13 @@ class ProcessorService(SilvaService):
                 "uploaded_count": uw.uploaded_count,
                 "failed_count": uw.failed_count,
                 "last_upload_at": uw.last_upload_at,
+            }
+
+        enrichment = getattr(self, "_enrichment_task", None)
+        if enrichment is not None:
+            extra["enrichment"] = {
+                "running": enrichment.running,
+                "pending": len(enrichment.pending_items),
             }
 
         return extra
@@ -361,6 +379,18 @@ class ProcessorService(SilvaService):
         # Start Upload Worker in background
         self._upload_task = asyncio.create_task(self._upload_worker.run())
 
+        # Start multi-analyzer species portrait enrichment in background (ADR-0042 §2.10)
+        birdnet_dir = getattr(self, "_birdnet_dir", analyzer_dir("birdnet"))
+        bats_dir = getattr(self, "_bats_dir", analyzer_dir("bats"))
+        poll_interval_s = getattr(
+            self, "_enrichment_poll_interval_s", DEFAULT_ENRICHMENT_POLL_INTERVAL_S
+        )
+        self._enrichment_task = EnrichmentTask.for_analyzers(
+            [("birdnet", birdnet_dir), ("bats", bats_dir)],
+            poll_interval_s=poll_interval_s,
+        )
+        self._enrichment_task.start()
+
         # --- Phase 2: Janitor on its own clock, Indexer polling loop ---
         log.info(
             "processor.indexer_started",
@@ -386,10 +416,20 @@ class ProcessorService(SilvaService):
                 self.health.touch()
                 await asyncio.sleep(self._settings.index_interval_s)
         finally:
+            if self._enrichment_task is not None:
+                await self._enrichment_task.stop()
             if self._maintenance_task is not None:
                 self._maintenance_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await self._maintenance_task
+            if hasattr(self, "_upload_worker"):
+                stop_result = self._upload_worker.stop()
+                if inspect.isawaitable(stop_result):
+                    await stop_result
+            if hasattr(self, "_upload_task") and not self._upload_task.done():
+                self._upload_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await self._upload_task
 
         # Emit final shutdown summaries
         self._indexer_stats.emit_final_summary()
