@@ -183,7 +183,7 @@ _SECRET_ENV_KEY_RE = re.compile(
     r"(?i)(?:PASSWORD|PASSWD|SECRET|TOKEN|HASH|CREDENTIAL|API_KEY|"
     r"ENCRYPTION_KEY|PRIVATE_KEY|PASSPHRASE|AUTH|SALT|COOKIE|SIGNING|KEY$)"
 )
-_STRUCTURED_PATH_JSON_KEYS: frozenset[str] = frozenset(
+_STRUCTURED_INSTALLER_JSON_KEYS: frozenset[str] = frozenset(
     {
         "encryption_key_path",
         "pruned_backups",
@@ -196,6 +196,18 @@ _STRUCTURED_PATH_JSON_KEYS: frozenset[str] = frozenset(
         "runtime_path",
         "removed_host_files",
         "restored_host_files",
+        "restarted_units",
+        "stopped_units",
+        "release_id",
+        "previous_release",
+        "current",
+        "previous",
+        "previous_current",
+        "installed_releases",
+        "command",
+        "error_type",
+        "failed_unit",
+        "station_user",
     }
 )
 
@@ -269,6 +281,7 @@ def _collect_env_secrets(root: Path | None) -> list[str]:
                 except OSError:
                     continue
                 is_station_env = entry.name == "station.env"
+                is_gateway_env = entry.name == "gateway.env"
                 for raw_line in raw.splitlines():
                     line = raw_line.strip()
                     if not line or line.startswith("#"):
@@ -285,9 +298,11 @@ def _collect_env_secrets(root: Path | None) -> list[str]:
                         if len(val) < 4 or val.lower() in _NON_SECRET_LITERAL_STOPWORDS:
                             continue
                         is_secret_key = bool(_SECRET_ENV_KEY_RE.search(key))
-                        # Never treat bare filesystem paths from non-secret keys (e.g.
-                        # SILVASONIC_DATA_ROOT=/var/lib/silvasonic in fleet.env) as bare literals
-                        # to scrub across output paths (L2).
+                        # Redact bare values ONLY for secret-bearing keys (or gateway.env
+                        # credential fields), never arbitrary non-secret config labels such
+                        # as SILVASONIC_FLEET_STATION_LABEL=recorder (R2 F4, L2).
+                        if not is_secret_key and not is_gateway_env:
+                            continue
                         if not is_secret_key and val.startswith("/"):
                             continue
                         found.add(val)
@@ -325,7 +340,7 @@ def _redact_json(obj: Any, *, root: Path | None = None) -> Any:
             return [_walk(item, path_field=path_field) for item in node]
         if isinstance(node, dict):
             return {
-                k: _walk(v, path_field=path_field or (k in _STRUCTURED_PATH_JSON_KEYS))
+                k: _walk(v, path_field=path_field or (k in _STRUCTURED_INSTALLER_JSON_KEYS))
                 for k, v in node.items()
             }
         return node
