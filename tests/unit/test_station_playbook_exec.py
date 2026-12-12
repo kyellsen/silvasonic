@@ -49,6 +49,9 @@ _COMMIT_A = "a" * 40
 _COMMIT_B = "b" * 40
 _RELEASE_A = f"0.9.4+{_COMMIT_A[:8]}"
 _INVENTED_ID_1 = "0869-0389-00000000CAFE"
+_INVENTED_ID_2 = "0869-0389-00000000BEEF"
+_UDEV_REFUSAL_RULE = "/etc/udev/rules.d/90-silvasonic-recorder.rules"
+_UDEV_ASSERT_TASK = "Refuse when udev does not start every plugged native Recorder"
 _INVENTED_TARBALL = f"/invented/releases/silvasonic-{_RELEASE_A}-linux-arm64.tar.zst"
 _INVENTED_ENV_MISMATCH = (
     "/etc/silvasonic/station.env disagrees with the play "
@@ -85,6 +88,7 @@ _NATIVE_TOP_LEVEL_NAMES = frozenset(
         "Activate and prove native Recorder units for plugged USB microphones",
         "Remove retired FFmpeg Recorder images after the new stack is up",
         "Show the native Recorders",
+        _UDEV_ASSERT_TASK,
     }
 )
 
@@ -671,12 +675,33 @@ def _base_canned_vars() -> dict[str, Any]:
                     "changed": True,
                     "ok": True,
                     "no_cards": False,
-                    "cards": [],
+                    "cards": [
+                        {
+                            "card": "card0",
+                            "card_number": 0,
+                            "device_id": _INVENTED_ID_1,
+                            "unit": f"silvasonic-recorder@{_INVENTED_ID_1}.service",
+                            "triggered": True,
+                            "started_directly": False,
+                            "start_path": "udev",
+                            "udev_wants": True,
+                            "udev_wants_error": None,
+                            "unit_state": "active",
+                            "status_state": "recording",
+                            "status_reason": None,
+                            "recording": True,
+                            "summary_line": (
+                                f"silvasonic-recorder@{_INVENTED_ID_1}.service  active  "
+                                f"recording (version={_RELEASE_A}, rev=1, segments=3)  "
+                                "started by udev"
+                            ),
+                        }
+                    ],
                     "refused": [],
                     "failures": [],
                     "summary_lines": [
                         f"silvasonic-recorder@{_INVENTED_ID_1}.service  active  "
-                        f"recording (version={_RELEASE_A}, rev=1, segments=3)"
+                        f"recording (version={_RELEASE_A}, rev=1, segments=3)  started by udev"
                     ],
                 }
             ),
@@ -1230,6 +1255,7 @@ class TestStationPlaybookRealExecution:
         show_ev = by_task["Show the native Recorders"]
         assert show_ev["status"] == "ok"
         assert any(_INVENTED_ID_1 in line for line in show_ev["msg"])
+        assert by_task[_UDEV_ASSERT_TASK]["status"] == "ok"
 
     def test_second_run_converged_station_skips_install_and_stop(
         self, tmp_path: Path, ansible_engine: AnsibleEnginePreflight
@@ -1259,12 +1285,34 @@ class TestStationPlaybookRealExecution:
                             "changed": False,
                             "ok": True,
                             "no_cards": False,
-                            "cards": [],
+                            "cards": [
+                                {
+                                    "card": "card0",
+                                    "card_number": 0,
+                                    "device_id": _INVENTED_ID_1,
+                                    "unit": f"silvasonic-recorder@{_INVENTED_ID_1}.service",
+                                    "triggered": True,
+                                    "started_directly": False,
+                                    "start_path": "already_active",
+                                    "udev_wants": True,
+                                    "udev_wants_error": None,
+                                    "unit_state": "active",
+                                    "status_state": "recording",
+                                    "status_reason": None,
+                                    "recording": True,
+                                    "summary_line": (
+                                        f"silvasonic-recorder@{_INVENTED_ID_1}.service  active  "
+                                        f"recording (version={_RELEASE_A}, rev=1, segments=120)  "
+                                        "already active"
+                                    ),
+                                }
+                            ],
                             "refused": [],
                             "failures": [],
                             "summary_lines": [
                                 f"silvasonic-recorder@{_INVENTED_ID_1}.service  active  "
-                                f"recording (version={_RELEASE_A}, rev=1, segments=120)"
+                                f"recording (version={_RELEASE_A}, rev=1, segments=120)  "
+                                "already active"
                             ],
                         }
                     ),
@@ -1312,6 +1360,7 @@ class TestStationPlaybookRealExecution:
                         "silvasonic_stack_stop is skipped",
                         "silvasonic_recorder_proof_result.changed is false",
                         "silvasonic_recorder_proof_result.ok is true",
+                        "silvasonic_recorder_proof_result.cards[0].triggered is true",
                     ],
                     "fail_msg": "Second-run converged state verification failed",
                 },
@@ -1368,6 +1417,7 @@ class TestStationPlaybookRealExecution:
             == "ok"
         )
         assert by_task["Show the native Recorders"]["status"] == "ok"
+        assert by_task[_UDEV_ASSERT_TASK]["status"] == "ok"
 
     def test_non_native_ref_transition_ref_and_bench_warning_paths(
         self, tmp_path: Path, ansible_engine: AnsibleEnginePreflight
@@ -1401,6 +1451,41 @@ class TestStationPlaybookRealExecution:
                     "Warn when a plugged USB capture microphone is not recording (bench mode)",
                 ),
             ],
+        )
+
+        # 1b) No plugged USB microphones (cards: []) passes the final udev start-path assertion.
+        no_cards_play = _make_play(
+            "udev_assert_no_cards",
+            {
+                "silvasonic_has_native_recorder": True,
+                "silvasonic_recorder_proof_result": {"ok": True, "no_cards": True, "cards": []},
+            },
+            [_build_real_task(indexed, _UDEV_ASSERT_TASK)],
+        )
+
+        # 1c) D1: already-plugged card whose unit was stopped -> direct start with udev_wants=true
+        # must NOT refuse because systemd only acts on Wants= when the device unit first activates.
+        direct_with_want_play = _make_play(
+            "udev_assert_direct_with_want",
+            {
+                "silvasonic_has_native_recorder": True,
+                "silvasonic_recorder_proof_result": {
+                    "ok": True,
+                    "cards": [
+                        {
+                            "card": "card0",
+                            "device_id": _INVENTED_ID_1,
+                            "unit": f"silvasonic-recorder@{_INVENTED_ID_1}.service",
+                            "triggered": True,
+                            "started_directly": True,
+                            "start_path": "direct",
+                            "udev_wants": True,
+                            "udev_wants_error": None,
+                        }
+                    ],
+                },
+            },
+            [_build_real_task(indexed, _UDEV_ASSERT_TASK)],
         )
 
         # 2) Wi-Fi off + local image source preflight good case (no set_fact).
@@ -1501,11 +1586,14 @@ class TestStationPlaybookRealExecution:
             ansible_playbook,
             tmp_path,
             "bench_and_transition",
-            [bench_play, wifi_off_play, transition_play],
+            [bench_play, no_cards_play, direct_with_want_play, wifi_off_play, transition_play],
             tmpdir=ansible_engine.tmpdir,
         )
         assert run_a.returncode == 0, f"STDOUT:\n{run_a.stdout}\nSTDERR:\n{run_a.stderr}"
         _assert_no_engine_warnings(run_a)
+
+        assert run_a.event(_UDEV_ASSERT_TASK, play="udev_assert_no_cards")["status"] == "ok"
+        assert run_a.event(_UDEV_ASSERT_TASK, play="udev_assert_direct_with_want")["status"] == "ok"
 
         assert (
             run_a.event(
@@ -1601,6 +1689,7 @@ class TestStationPlaybookRealExecution:
             "Refuse when existing /etc/silvasonic/station.env disagrees with the play",
             "Activate native Recorder units and prove plugged USB microphones are recording",
             "Show the native Recorders",
+            _UDEV_ASSERT_TASK,
         ):
             assert nn[skipped_name]["status"] == "skipped"
 
@@ -1852,6 +1941,98 @@ class TestStationPlaybookRealExecution:
                     "-e silvasonic_require_recording=false",
                 ],
             ),
+            (
+                "udev_wants_false_already_active",
+                _UDEV_ASSERT_TASK,
+                {
+                    "silvasonic_has_native_recorder": True,
+                    "silvasonic_recorder_proof_result": {
+                        "ok": True,
+                        "cards": [
+                            {
+                                "card": "card0",
+                                "device_id": _INVENTED_ID_1,
+                                "unit": f"silvasonic-recorder@{_INVENTED_ID_1}.service",
+                                "triggered": True,
+                                "start_path": "already_active",
+                                "udev_wants": False,
+                                "udev_wants_error": (
+                                    f"SYSTEMD_WANTS missing silvasonic-recorder@{_INVENTED_ID_1}"
+                                    ".service; systemd tag missing"
+                                ),
+                            }
+                        ],
+                    },
+                },
+                [
+                    f"udev does not start silvasonic-recorder@{_INVENTED_ID_1}.service; "
+                    f"the station records now but would not after a boot. "
+                    f"Rule: {_UDEV_REFUSAL_RULE}",
+                    "systemd tag missing",
+                ],
+            ),
+            (
+                "udev_direct_and_wants_false",
+                _UDEV_ASSERT_TASK,
+                {
+                    "silvasonic_has_native_recorder": True,
+                    "silvasonic_recorder_proof_result": {
+                        "ok": True,
+                        "cards": [
+                            {
+                                "card": "card0",
+                                "device_id": _INVENTED_ID_1,
+                                "unit": f"silvasonic-recorder@{_INVENTED_ID_1}.service",
+                                "triggered": True,
+                                "start_path": "direct",
+                                "udev_wants": False,
+                                "udev_wants_error": "udevadm info exit 4: Unknown device",
+                            }
+                        ],
+                    },
+                },
+                [
+                    f"udev does not start silvasonic-recorder@{_INVENTED_ID_1}.service; "
+                    f"the station records now but would not after a boot. "
+                    f"Rule: {_UDEV_REFUSAL_RULE}",
+                    "udevadm info exit 4: Unknown device",
+                ],
+            ),
+            (
+                "udev_mixed_cards_only_fails_broken",
+                _UDEV_ASSERT_TASK,
+                {
+                    "silvasonic_has_native_recorder": True,
+                    "silvasonic_recorder_proof_result": {
+                        "ok": True,
+                        "cards": [
+                            {
+                                "card": "card0",
+                                "device_id": _INVENTED_ID_1,
+                                "unit": f"silvasonic-recorder@{_INVENTED_ID_1}.service",
+                                "triggered": True,
+                                "start_path": "direct",
+                                "udev_wants": True,
+                                "udev_wants_error": None,
+                            },
+                            {
+                                "card": "card1",
+                                "device_id": _INVENTED_ID_2,
+                                "unit": f"silvasonic-recorder@{_INVENTED_ID_2}.service",
+                                "triggered": True,
+                                "start_path": "already_active",
+                                "udev_wants": False,
+                                "udev_wants_error": None,
+                            },
+                        ],
+                    },
+                },
+                [
+                    f"udev does not start silvasonic-recorder@{_INVENTED_ID_2}.service; "
+                    f"the station records now but would not after a boot. "
+                    f"Rule: {_UDEV_REFUSAL_RULE}"
+                ],
+            ),
         ]
 
         # Confirm every single assert/fail task in scope has at least one refusal case above.
@@ -1908,6 +2089,10 @@ class TestStationPlaybookRealExecution:
             for expected in expected_substrings:
                 assert expected in msg, f"Case {case_id!r} missing {expected!r} in msg={msg!r}"
             assert "InventedSecret_9999" not in msg
+            if case_id == "udev_direct_and_wants_false":
+                assert msg.count(f"silvasonic-recorder@{_INVENTED_ID_1}.service") == 1
+            if case_id == "udev_mixed_cards_only_fails_broken":
+                assert _INVENTED_ID_1 not in msg
 
     def test_conditional_edge_cases_changed_when_and_failed_when(
         self, tmp_path: Path, ansible_engine: AnsibleEnginePreflight
