@@ -2932,6 +2932,161 @@ class TestC2RecordingProof:
         logged = calls_log.read_text(encoding="utf-8")
         assert "systemctl start" not in logged
 
+    def test_l1_failed_change_trigger_sets_udev_wants_false_and_records_exit_code(
+        self, tmp_path: Path
+    ) -> None:
+        """Review L1: non-zero udevadm trigger must not trust stale udevadm info output."""
+        script, _proof_task, _fail_task, _warn_task = self._proof_script_and_tasks()
+        sound_dir = self._make_sysfs_sound_tree(tmp_path, [(0, True, True)])
+        runtime_dir = tmp_path / "run_silvasonic"
+        inst_dir = runtime_dir / _INVENTED_ID_1
+        inst_dir.mkdir(parents=True)
+        rec_payload = json.dumps(
+            {
+                "contract_version": 1,
+                "service": "recorder",
+                "instance_id": _INVENTED_ID_1,
+                "version": _RELEASE_A,
+                "timestamp": 1700000000.0,
+                "recorder": {
+                    "state": "recording",
+                    "config_revision": 1,
+                    "segments_promoted": 7,
+                },
+            },
+            separators=(",", ":"),
+        )
+        (inst_dir / "status.json").write_text(rec_payload, encoding="utf-8")
+
+        fake_bin = tmp_path / "bin"
+        fake_bin.mkdir()
+        fake_recorder = _write_fake_tool(
+            fake_bin,
+            "silvasonic-recorder",
+            f"#!/bin/sh\necho 'SILVASONIC_DEVICE_ID={_INVENTED_ID_1}'\n",
+        )
+        err_prefix = "T" * 300
+        _write_fake_tool(
+            fake_bin,
+            "udevadm",
+            "#!/bin/sh\n"
+            'if [ "$1" = "trigger" ]; then\n'
+            f'  printf "%s" "{err_prefix}EXTRA_TRIGGER_TAIL" >&2\n'
+            "  exit 1\n"
+            "fi\n"
+            # Stale database entry from an earlier working rule — must NOT pass as proof.
+            'if [ "$1" = "info" ]; then\n'
+            "  echo 'SOUND_INITIALIZED=1'\n"
+            f"  echo 'SYSTEMD_WANTS=silvasonic-recorder@{_INVENTED_ID_1}.service'\n"
+            "  echo 'TAGS=:seat:systemd:'\n"
+            "  exit 0\n"
+            "fi\n"
+            "exit 1\n",
+        )
+        unit_line = f"silvasonic-recorder@{_INVENTED_ID_1}.service loaded active running R1"
+        _write_fake_tool(
+            fake_bin,
+            "systemctl",
+            "#!/bin/sh\n"
+            'case "$1" in\n'
+            "  is-active) echo active; exit 0 ;;\n"
+            f"  list-units) echo '{unit_line}'; exit 0 ;;\n"
+            "  *) exit 1 ;;\n"
+            "esac\n",
+        )
+        env = {**os.environ, "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}"}
+
+        # 1. Already-active unit: trigger fails -> triggered=False, udev_wants=False, stderr[:300].
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-c",
+                script,
+                str(runtime_dir),
+                "0.5",
+                str(fake_recorder),
+                str(sound_dir),
+                "0.02",
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=True,
+        )
+        res = json.loads(proc.stdout)
+        assert res["ok"] is True
+        assert res["changed"] is False
+        card = res["cards"][0]
+        assert card["start_path"] == "already_active"
+        assert card["triggered"] is False
+        assert card["udev_wants"] is False
+        assert card["udev_wants_error"] is not None
+        assert "udevadm trigger exit 1" in card["udev_wants_error"]
+        assert err_prefix in card["udev_wants_error"]
+        assert "EXTRA_TRIGGER_TAIL" not in card["udev_wants_error"]
+
+        # 2. Inactive unit: trigger fails with empty stderr -> direct start, udev_wants=False,
+        # and summary must NOT claim the udev database holds the want.
+        state_file = tmp_path / "inactive_started"
+        _write_fake_tool(
+            fake_bin,
+            "udevadm",
+            "#!/bin/sh\n"
+            'if [ "$1" = "trigger" ]; then exit 2; fi\n'
+            'if [ "$1" = "info" ]; then\n'
+            f"  echo 'SYSTEMD_WANTS=silvasonic-recorder@{_INVENTED_ID_1}.service'\n"
+            "  echo 'TAGS=:seat:systemd:'\n"
+            "  exit 0\n"
+            "fi\n"
+            "exit 1\n",
+        )
+        _write_fake_tool(
+            fake_bin,
+            "systemctl",
+            "#!/bin/sh\n"
+            'case "$1" in\n'
+            "  is-active)\n"
+            f'    if [ -f "{state_file}" ]; then echo active; exit 0; fi\n'
+            "    echo inactive; exit 3 ;;\n"
+            "  start)\n"
+            f'    touch "{state_file}"\n'
+            "    exit 0 ;;\n"
+            "  list-units)\n"
+            f'    if [ -f "{state_file}" ]; then echo "{unit_line}"; fi\n'
+            "    exit 0 ;;\n"
+            "  *) exit 1 ;;\n"
+            "esac\n",
+        )
+        proc2 = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-c",
+                script,
+                str(runtime_dir),
+                "0.5",
+                str(fake_recorder),
+                str(sound_dir),
+                "0.02",
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=True,
+        )
+        res2 = json.loads(proc2.stdout)
+        assert res2["ok"] is True
+        assert res2["changed"] is True
+        card2 = res2["cards"][0]
+        assert card2["start_path"] == "direct"
+        assert card2["triggered"] is False
+        assert card2["started_directly"] is True
+        assert card2["udev_wants"] is False
+        assert card2["udev_wants_error"] == "udevadm trigger exit 2"
+        assert "udev database holds the want" not in card2["summary_line"]
+        assert "started directly (systemctl fallback)" in card2["summary_line"]
+
 
 @pytest.mark.unit
 class TestR12RunbookExecutableCommands:
