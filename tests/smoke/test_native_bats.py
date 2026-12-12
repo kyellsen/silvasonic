@@ -104,6 +104,8 @@ class TestNativeBatsWorker:
             timeout=30.0,
             predicate=lambda b: bool(b.meta.get("model")),
         )
+        assert beat.timestamp > 0
+        assert abs(time.time() - beat.timestamp) <= 15.0
         assert beat.service == "bats"
         assert beat.instance_id == "bats"
         assert beat.health["status"] == "ok"

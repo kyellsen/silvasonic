@@ -17,6 +17,7 @@ from pathlib import Path
 import httpx
 import pytest
 from silvasonic.core.database.schema import SCHEMA_VERSION
+from silvasonic.core.schemas.status import HeartbeatPayload
 from silvasonic.test_utils.process_harness import (
     NativeStationHarness,
     listening_tcp_endpoints,
@@ -44,6 +45,13 @@ _DB_ERROR_MARKERS = (
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
+def _assert_fresh_status(beat: HeartbeatPayload, *, max_age_s: float = 15.0) -> None:
+    """Assert *beat* carries a recent epoch timestamp within *max_age_s* of now."""
+    assert beat.timestamp > 0, f"non-positive status timestamp: {beat.timestamp!r}"
+    age = abs(time.time() - beat.timestamp)
+    assert age <= max_age_s, f"stale status.json timestamp: age={age:.2f}s (max {max_age_s}s)"
+
+
 def _assert_pure_json_stdout(stdout: str, *, service: str) -> list[dict[str, object]]:
     """Assert every non-empty stdout line from *service* is a valid JSON object."""
     lines = [line for line in stdout.splitlines() if line.strip()]
@@ -69,6 +77,7 @@ class TestNativePythonServices:
         beat = proc.wait_for_status(timeout=15.0)
 
         assert proc.has_notified("READY=1")
+        _assert_fresh_status(beat)
         assert beat.service == "controller"
         assert beat.instance_id == "controller"
         assert beat.health["status"] == "ok"
@@ -101,6 +110,7 @@ class TestNativePythonServices:
         beat = proc.wait_for_status(timeout=15.0)
 
         assert proc.has_notified("READY=1")
+        _assert_fresh_status(beat)
         assert beat.service == "processor"
         assert beat.instance_id == "processor"
         assert beat.health["status"] == "ok"
@@ -119,6 +129,7 @@ class TestNativePythonServices:
         beat = proc.wait_for_status(timeout=15.0)
 
         assert proc.has_notified("READY=1")
+        _assert_fresh_status(beat)
         assert beat.service == "api"
         assert beat.instance_id == "api"
         assert beat.health["status"] == "ok"
@@ -148,11 +159,22 @@ class TestNativePythonServices:
         beat = proc.wait_for_status(timeout=15.0)
 
         assert proc.has_notified("READY=1")
+        _assert_fresh_status(beat)
         assert beat.service == "birdnet"
         assert beat.instance_id == "birdnet"
         assert beat.health["status"] == "ok"
         assert beat.version == native_station.release_version
         assert "resources" in beat.meta
+        assert "analysis" in beat.meta
+        analysis = beat.meta["analysis"]
+        for key in (
+            "backlog_pending",
+            "total_analyzed",
+            "total_detections",
+            "total_errors",
+            "avg_inference_ms",
+        ):
+            assert key in analysis
         assert listening_tcp_ports(proc.pid) == set()
 
         rc = proc.stop(timeout=5.0)
@@ -167,6 +189,7 @@ class TestNativePythonServices:
         beat = proc.wait_for_status(timeout=15.0)
 
         assert proc.has_notified("READY=1")
+        _assert_fresh_status(beat)
         assert beat.service == "bats"
         assert beat.instance_id == "bats"
         assert beat.health["status"] == "ok"
@@ -185,6 +208,7 @@ class TestNativePythonServices:
         beat = proc.wait_for_status(timeout=15.0)
 
         assert proc.has_notified("READY=1")
+        _assert_fresh_status(beat)
         assert beat.service == "fleet-agent"
         assert beat.instance_id == "fleet-agent"
         assert beat.health["status"] == "ok"
@@ -265,9 +289,11 @@ class TestNativeRecorderHealth:
             predicate=lambda b: b.recorder is not None and b.recorder.state == "recording",
         )
         assert proc.has_notified("READY=1")
+        _assert_fresh_status(beat)
         assert beat.service == "recorder"
         assert beat.instance_id == instance_id
         assert beat.health["status"] == "ok"
+        assert isinstance(beat.version, str) and beat.version.strip()
         assert beat.recorder is not None
         assert beat.recorder.state == "recording"
         assert listening_tcp_ports(proc.pid) == set()
@@ -287,6 +313,7 @@ class TestNativeRecorderHealth:
             timeout=10.0,
             predicate=lambda b: isinstance(b.meta.get("recording"), dict),
         )
+        _assert_fresh_status(latest)
         rec_meta = latest.meta["recording"]
         assert isinstance(rec_meta, dict)
         assert rec_meta["failed_syncs"] == 0

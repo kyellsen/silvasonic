@@ -328,4 +328,13 @@ class TestNativeApi:
         )
         assert export_resp.status_code == 200, export_resp.text
         assert export_resp.headers["content-type"].startswith("text/csv")
-        assert export_resp.content.startswith(",".join(CSV_COLUMNS).encode() + b"\r\n")
+        assert re.fullmatch(
+            r'attachment; filename="silvasonic-detections-\d{8}T\d{6}Z\.csv"',
+            export_resp.headers["content-disposition"],
+        ), export_resp.headers["content-disposition"]
+
+        body = export_resp.content
+        assert body.startswith(",".join(CSV_COLUMNS).encode() + b"\r\n"), body[:200]
+        assert body.endswith(b"\r\n")
+        rows = list(csv.reader(io.StringIO(body.decode(), newline="")))
+        assert all(len(row) == len(CSV_COLUMNS) for row in rows), rows
