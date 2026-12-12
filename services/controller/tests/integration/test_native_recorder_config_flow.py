@@ -209,7 +209,7 @@ class TestNativeRecorderConfigAndMarkerFlow:
     async def test_refused_card_stays_connected_visible_in_health_and_does_not_block_siblings(
         self, tmp_path: Path, runtime_dir: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """M1: refused card stays connected (no new row), shows in device_scan, never holds siblings."""
+        """M1: refused card stays connected, shows in device_scan, never holds siblings."""
         data_root = tmp_path / "data-root"
         monkeypatch.setenv("SILVASONIC_DATA_ROOT", str(data_root))
         monkeypatch.delenv("SILVASONIC_RECORDER_CONFIG_DIR", raising=False)
