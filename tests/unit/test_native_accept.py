@@ -4550,3 +4550,125 @@ class TestAcceptExitHelper:
             )
 
         assert stalled[0] is True, "expected the background worker thread to be stalled"
+
+    @pytest.mark.timeout(120)
+    def test_signal_restore_tests_settle_after_config_mutation_before_signalling(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Review-2 M1: signal tests wait past os.replace before signalling accept_recorder."""
+        real_send_signal = subprocess.Popen.send_signal
+        recorded: list[tuple[str, float]] = []
+
+        def _spy_send_signal(self_proc: subprocess.Popen[Any], sig: int) -> None:
+            if sig in (signal.SIGTERM, signal.SIGHUP):
+                args = self_proc.args
+                assert isinstance(args, list)
+                root_path = Path(str(args[args.index("--root") + 1]))
+                cfg_dir = root_path / "var" / "lib" / "silvasonic" / "config" / "recorder"
+                delta_s = time.time() - cfg_dir.stat().st_mtime
+                recorded.append((signal.Signals(sig).name, delta_s))
+            real_send_signal(self_proc, sig)
+
+        monkeypatch.setattr(subprocess.Popen, "send_signal", _spy_send_signal)
+        suite = TestNativeAcceptRecorder()
+        suite.test_review_f6_fault_config_change_restores_original_config_on_signal(tmp_path / "f6")
+        suite.test_o7_fault_config_remove_moves_aside_on_disk_and_restores_on_signal(
+            tmp_path / "o7", monkeypatch
+        )
+
+        assert len(recorded) == 4, recorded
+        too_early = [(name, d) for name, d in recorded if d < 0.15]
+        assert too_early == [], (
+            f"signals sent too soon after config os.replace (risks M1 flag window): {too_early}"
+        )
+
+    @pytest.mark.timeout(90)
+    def test_sigkill_gap_test_survives_phase1_stall_past_restart_deadline(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Review-2 L1: two-phase sigkill gap test must not fail if Phase 1 stalls 2.6 s."""
+        main_thread = threading.current_thread()
+        stalled = [False]
+        real_write_status = _FakeStationEnv.write_status
+
+        def _slow_write_status(self_env: _FakeStationEnv, *args: Any, **kwargs: Any) -> None:
+            if threading.current_thread() is not main_thread and not stalled[0]:
+                stalled[0] = True
+                time.sleep(2.6)
+            real_write_status(self_env, *args, **kwargs)
+
+        monkeypatch.setattr(_FakeStationEnv, "write_status", _slow_write_status)
+        TestNativeAcceptRecorder().test_fault_sigkill_allows_segment_duration_for_post_restart_gap_line(
+            tmp_path
+        )
+        assert stalled[0] is True, "expected Phase 1 supervisor write_status to be stalled"
+
+    def test_runtime_fault_timeout_budget_guard_catches_variables_loops_and_defaults(
+        self, tmp_path: Path
+    ) -> None:
+        """Review-2 L2: runtime budget tracker sees variable args, loops, and default timeouts."""
+        tracker_cls = getattr(sys.modules[__name__], "_FaultTimeoutBudgetTracker", None)
+        assert tracker_cls is not None, "runtime _FaultTimeoutBudgetTracker guard is missing"
+
+        env = _FakeStationEnv(tmp_path)
+        # 1. Variable-built argv (`fault_arg = "sigkill"`) with short timeout still counts gap_wait.
+        fault_arg = "sigkill"
+        t_var = tracker_cls(effective_timeout_s=30.0)
+        t_var.record_argv(["--root", str(env.root), "--fault", fault_arg, "--fault-timeout", "0.3"])
+        with pytest.raises(AssertionError, match=r"30\.0s"):
+            t_var.assert_within_budget("var_case")
+
+        # 2. Repeated invocations inside a loop accumulate across iterations (3 * 40s = 120s).
+        t_loop = tracker_cls(effective_timeout_s=90.0)
+        for _ in range(3):
+            t_loop.record_argv(
+                ["--root", str(env.root), "--fault", "config-change", "--fault-timeout", "20"]
+            )
+        with pytest.raises(AssertionError, match=r"120\.0s"):
+            t_loop.assert_within_budget("loop_case")
+
+        # 3. Omitted --fault-timeout uses the 5.0 s default (config-change + config-remove = 20 s).
+        t_def = tracker_cls(effective_timeout_s=25.0)
+        t_def.record_argv(
+            ["--root", str(env.root), "--fault", "config-change", "--fault", "config-remove"]
+        )
+        with pytest.raises(AssertionError, match=r"20\.0s"):
+            t_def.assert_within_budget("default_case")
+
+        # 4. Reads custom segment_duration_s (30 s -> gap_wait_s = 40 s) from --root config.
+        env.config_data["stream"]["segment_duration_s"] = 30
+        env.config_file.write_text(json.dumps(env.config_data, indent=2), encoding="utf-8")
+        t_seg = tracker_cls(effective_timeout_s=50.0)
+        t_seg.record_argv(["--root", str(env.root), "--fault", "sigkill", "--fault-timeout", "5"])
+        with pytest.raises(AssertionError, match=r"45\.0s"):
+            t_seg.assert_within_budget("seg_dur_case")
+
+        # 5. Sufficient budget passes cleanly.
+        t_ok = tracker_cls(effective_timeout_s=90.0)
+        t_ok.record_argv(["--root", str(env.root), "--fault", "sigkill", "--fault-timeout", "5"])
+        t_ok.assert_within_budget("ok_case")
+
+    def test_config_remove_no_finalise_test_rejects_failure_without_not_finalised_issue(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Review-2 L4: no-finalise test must reject failures lacking not-finalised."""
+        fake_payload = {
+            "ok": False,
+            "checks": [
+                {
+                    "name": "fault_config_remove",
+                    "ok": False,
+                    "finalised": True,
+                    "issues": [
+                        "recorder did not enter standby(no_config) within 0.5s after removal"
+                    ],
+                }
+            ],
+        }
+        fake_res = _parse_accept_result(1, json.dumps(fake_payload), "")
+        monkeypatch.setattr(_FakeStationEnv, "run_accept", lambda _self, *_a, **_kw: fake_res)
+
+        with pytest.raises(AssertionError):
+            TestNativeAcceptRecorder().test_fault_config_remove_requires_finalised_segment_and_5s_default_timeout(
+                tmp_path
+            )
