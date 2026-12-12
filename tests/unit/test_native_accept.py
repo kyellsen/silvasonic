@@ -50,12 +50,17 @@ _DEFAULT_SIGKILL_RESTART_DELAY_S = 5.0
 _FAULT_BUDGET_HEADROOM_S = 10.0
 
 _MUTATION_HOOK_BOOTSTRAP = """
-import importlib.util, os, sys
+import importlib.util, os, sys, time
 from pathlib import Path
 
 script_path = Path(sys.argv[1])
 hook_op = os.environ["SILVASONIC_TEST_HOOK_OP"]
 marker_path = Path(os.environ["SILVASONIC_TEST_HOOK_MARKER"])
+release_raw = os.environ.get("SILVASONIC_TEST_HOOK_RELEASE", "")
+release_path = Path(release_raw) if release_raw else None
+hold_after_marker = os.environ.get("SILVASONIC_TEST_HOOK_HOLD", "0") == "1"
+wait_limit_s = float(os.environ.get("SILVASONIC_TEST_HOOK_WAIT_S", "30.0"))
+hook_phase = os.environ.get("SILVASONIC_TEST_HOOK_PHASE", "after_mutation")
 
 spec = importlib.util.spec_from_file_location("silvasonic_accept_hooked", script_path)
 assert spec is not None and spec.loader is not None
@@ -63,20 +68,51 @@ mod = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = mod
 spec.loader.exec_module(mod)
 
+
+def _rendezvous(label):
+    tmp = marker_path.with_suffix(".tmp")
+    tmp.write_text(label, encoding="utf-8")
+    os.replace(tmp, marker_path)
+    if not hold_after_marker:
+        return
+    deadline = time.monotonic() + wait_limit_s
+    while time.monotonic() < deadline:
+        if release_path is not None and release_path.exists():
+            break
+        time.sleep(0.01)
+
+
 orig_fs_op = mod._data_root_fs_op
-signalled = False
+mutated = False
+rendezvous_done = False
+
 
 def _hooked_fs_op(data_root_dir, op, **kwargs):
-    global signalled
+    global mutated, rendezvous_done
     res = orig_fs_op(data_root_dir, op, **kwargs)
-    if not signalled and op.get("op") == hook_op:
-        signalled = True
-        tmp = marker_path.with_suffix(".tmp")
-        tmp.write_text(hook_op, encoding="utf-8")
-        os.replace(tmp, marker_path)
+    if not mutated and op.get("op") == hook_op:
+        mutated = True
+        if hook_phase == "after_mutation" and not rendezvous_done:
+            rendezvous_done = True
+            _rendezvous(hook_op)
     return res
 
+
 mod._data_root_fs_op = _hooked_fs_op
+
+if hook_phase == "wait_loop":
+    orig_load_journal = mod._load_journal_entries
+
+    def _hooked_load_journal(workspace_dir):
+        global rendezvous_done
+        res = orig_load_journal(workspace_dir)
+        if mutated and not rendezvous_done:
+            rendezvous_done = True
+            _rendezvous("wait_loop")
+        return res
+
+    mod._load_journal_entries = _hooked_load_journal
+
 sys.exit(mod.main(sys.argv[2:]))
 """.strip()
 
@@ -123,6 +159,10 @@ def _spawn_accept_with_mutation_hook(
     *,
     hook_op: str,
     ready_marker: Path,
+    release_marker: Path | None = None,
+    hold_after_marker: bool = False,
+    wait_limit_s: float = 30.0,
+    hook_phase: str = "after_mutation",
 ) -> subprocess.Popen[str]:
     """Spawn ``accept_recorder.py`` with a deterministic hook firing after ``hook_op`` returns."""
     proc_env = {
@@ -130,6 +170,10 @@ def _spawn_accept_with_mutation_hook(
         "PATH": f"{env.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
         "SILVASONIC_TEST_HOOK_OP": hook_op,
         "SILVASONIC_TEST_HOOK_MARKER": str(ready_marker),
+        "SILVASONIC_TEST_HOOK_RELEASE": str(release_marker) if release_marker is not None else "",
+        "SILVASONIC_TEST_HOOK_HOLD": "1" if hold_after_marker else "0",
+        "SILVASONIC_TEST_HOOK_WAIT_S": str(wait_limit_s),
+        "SILVASONIC_TEST_HOOK_PHASE": hook_phase,
     }
     return subprocess.Popen(
         [
@@ -5145,3 +5189,173 @@ class TestAcceptExitHelper:
             TestNativeAcceptRecorder().test_fault_config_remove_requires_finalised_segment_and_5s_default_timeout(
                 tmp_path
             )
+
+    def test_f1_signal_handlers_in_deploy_native_never_raise(self) -> None:
+        """F1: no function passed to signal.signal in deploy/native/*.py may contain a raise."""
+        native_dir = _ROOT / "deploy" / "native"
+        scripts = sorted(native_dir.glob("*.py"))
+        assert scripts, f"expected scripts under {native_dir}"
+
+        checked: list[str] = []
+        offenders: list[str] = []
+        seen_calls: set[int] = set()
+
+        def _walk_scope(
+            rel: Path,
+            stmts: list[ast.stmt],
+            enclosing: dict[str, tuple[str, ast.FunctionDef | ast.AsyncFunctionDef]],
+            prefix: str,
+        ) -> None:
+            local_funcs = dict(enclosing)
+            for stmt in stmts:
+                if isinstance(stmt, ast.FunctionDef | ast.AsyncFunctionDef):
+                    qual = f"{prefix}.{stmt.name}" if prefix else stmt.name
+                    local_funcs[stmt.name] = (qual, stmt)
+
+            for stmt in stmts:
+                if isinstance(stmt, ast.FunctionDef | ast.AsyncFunctionDef):
+                    qual = f"{prefix}.{stmt.name}" if prefix else stmt.name
+                    _walk_scope(rel, stmt.body, local_funcs, qual)
+                    continue
+                if isinstance(stmt, ast.ClassDef):
+                    qual = f"{prefix}.{stmt.name}" if prefix else stmt.name
+                    _walk_scope(rel, stmt.body, local_funcs, qual)
+                    continue
+                for child_block in (
+                    getattr(stmt, "body", None),
+                    getattr(stmt, "orelse", None),
+                    getattr(stmt, "finalbody", None),
+                ):
+                    if isinstance(child_block, list):
+                        _walk_scope(rel, child_block, local_funcs, prefix)
+                for handler_block in getattr(stmt, "handlers", []):
+                    _walk_scope(rel, handler_block.body, local_funcs, prefix)
+
+                for node in ast.walk(stmt):
+                    if not isinstance(node, ast.Call) or id(node) in seen_calls:
+                        continue
+                    func = node.func
+                    is_signal_call = (
+                        isinstance(func, ast.Attribute)
+                        and func.attr == "signal"
+                        and isinstance(func.value, ast.Name)
+                        and func.value.id == "signal"
+                    )
+                    if not is_signal_call or len(node.args) < 2:
+                        continue
+                    seen_calls.add(id(node))
+                    handler_arg = node.args[1]
+                    if isinstance(handler_arg, ast.Name) and handler_arg.id in local_funcs:
+                        qual, fn_node = local_funcs[handler_arg.id]
+                        checked.append(f"{rel}:{fn_node.lineno} ({qual})")
+                        raises = [n.lineno for n in ast.walk(fn_node) if isinstance(n, ast.Raise)]
+                        if raises:
+                            offenders.append(
+                                f"{rel}:{fn_node.lineno} ({qual}) raises at line(s) {raises}"
+                            )
+
+        for script in scripts:
+            tree = ast.parse(script.read_text(encoding="utf-8"), filename=str(script))
+            _walk_scope(script.relative_to(_ROOT), tree.body, {}, "")
+
+        assert checked, "expected at least one custom signal.signal handler in deploy/native/*.py"
+        assert offenders == [], (
+            "Signal handlers in deploy/native/*.py must record the signal and return, "
+            f"never raise: {offenders}"
+        )
+
+    @pytest.mark.timeout(90)
+    @pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT, signal.SIGHUP])
+    def test_f1_signal_during_large_journal_wait_loop_restores_without_traceback(
+        self, tmp_path: Path, sig: signal.Signals
+    ) -> None:
+        """F1: signal during config-remove wait loop over many journal entries restores cleanly."""
+        env = _FakeStationEnv(tmp_path / f"large-journal-{sig.name}", processed_enabled=False)
+        t0 = dt.datetime(2026, 12, 10, 12, 0, 0, tzinfo=dt.UTC)
+        e0 = _write_segment(env.workspace, start=t0, duration_s=10, seq=0, processed_enabled=False)
+        _init_recordings_db(
+            env.db_path, [f"{env.workspace_name}/data/raw/{e0['files']['raw']['name']}"]
+        )
+
+        # Populate a large prior-day journal (2,000 entries) so the config-remove wait loop
+        # iterates many times across the inlined generator expression while waiting.
+        prev_day_journal = env.workspace / "journal" / "segments-2026-12-09.jsonl"
+        prev_day_journal.parent.mkdir(parents=True, exist_ok=True)
+        prev_lines = [
+            json.dumps(
+                {
+                    "v": 1,
+                    "segment": f"2026-12-09T00-00-00Z_10s_r1_{idx:05d}",
+                    "run_id": "r1",
+                    "sequence": idx,
+                    "started_at": "2026-12-09T00:00:00Z",
+                    "clock_synced": True,
+                    "frames_lost_before": 0,
+                    "files": {
+                        "raw": {
+                            "name": f"2026-12-09T00-00-00Z_10s_r1_{idx:05d}.flac",
+                            "sample_rate_hz": 384000,
+                            "channels": 1,
+                            "frames": 3840000,
+                            "size_bytes": 16,
+                            "sha256": "0" * 64,
+                        }
+                    },
+                },
+                separators=(",", ":"),
+            )
+            + "\n"
+            for idx in range(2000)
+        ]
+        prev_day_journal.write_text("".join(prev_lines), encoding="utf-8")
+
+        orig_text = env.config_file.read_text(encoding="utf-8")
+        ready_marker = tmp_path / f"large-journal-{sig.name}" / "wait-loop-ready.marker"
+        release_marker = tmp_path / f"large-journal-{sig.name}" / "wait-loop-go.marker"
+        proc = _spawn_accept_with_mutation_hook(
+            env,
+            [
+                "--window",
+                "0",
+                "--window-start",
+                "2026-12-10T12:00:00Z",
+                "--window-end",
+                "2026-12-10T12:00:10Z",
+                "--fault",
+                "config-remove",
+                "--fault-timeout",
+                "20",
+            ],
+            hook_op="rename_file",
+            ready_marker=ready_marker,
+            release_marker=release_marker,
+            hold_after_marker=True,
+            hook_phase="wait_loop",
+        )
+        out = ""
+        err = ""
+        try:
+            deadline = time.monotonic() + 30.0
+            while time.monotonic() < deadline and not ready_marker.exists():
+                time.sleep(0.01)
+            assert ready_marker.exists(), "wait-loop hook did not fire for config-remove"
+            assert not env.config_file.exists(), "config was not moved aside in wait loop"
+            release_tmp = release_marker.with_suffix(".tmp")
+            release_tmp.write_text("go", encoding="utf-8")
+            os.replace(release_tmp, release_marker)
+            proc.send_signal(sig)
+            out, err = proc.communicate(timeout=30)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+
+        diag = f"rc={proc.returncode} stdout={out!r} stderr={err!r}"
+        assert proc.returncode == 128 + int(sig), f"unexpected exit code on {sig.name} ({diag})"
+        assert err == "", f"unexpected stderr/traceback on {sig.name} ({diag})"
+        assert env.config_file.is_file(), f"config not restored on {sig.name} ({diag})"
+        assert env.config_file.read_text(encoding="utf-8") == orig_text, (
+            f"config content mismatch on {sig.name} ({diag})"
+        )
+        leftovers = [p for p in env.config_file.parent.iterdir() if ".accept-fault." in p.name]
+        assert leftovers == [], f"leftover aside file after {sig.name}: {leftovers} ({diag})"
