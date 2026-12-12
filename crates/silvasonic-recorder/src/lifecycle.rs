@@ -13,8 +13,8 @@ use crate::contracts::{
 };
 use crate::device::{resolve_device_selector, DeviceError};
 use crate::durable::{
-    fsync_path, generate_run_id, init_workspace, rescue_orphans_for_active_runs_with_failed,
-    FailedSyncSet,
+    generate_run_id, init_workspace, rescue_orphans_for_active_runs_with_failed_and_gate,
+    CacheAdviceWarningGate, FailedSyncSet,
 };
 use crate::exit_codes::{
     EXIT_CAPTURE_FAILED, EXIT_INTERNAL, EXIT_OK, EXIT_STALL, EXIT_USAGE_OR_INSTALL,
@@ -683,6 +683,7 @@ pub fn run_lifecycle_with_hooks(
         //    neither rescue nor journal completion runs.
         let is_same_ws_reload = is_reload && same_ws;
         let session_run_id = generate_run_id();
+        let session_cache_advice_warned = CacheAdviceWarningGate::for_run(&session_run_id);
 
         // 6. Narrow systemd watchdog to 2 * stall_timeout_s before entering Recording (N-8).
         let rec_wd_usec = (doc.stall_timeout_s * 2.0 * 1_000_000.0).round() as u64;
@@ -792,6 +793,7 @@ pub fn run_lifecycle_with_hooks(
             let seg_dur = session_cfg.segment_duration_s;
             let active_runs_bg = Arc::clone(active_ws.as_ref().unwrap().movers.active_runs());
             let failed_syncs_bg = Arc::clone(&failed_syncs);
+            let cache_advice_warned_bg = Arc::clone(&session_cache_advice_warned);
             let rescue_slot_bg = Arc::clone(&active_ws.as_ref().unwrap().rescue_bg);
             let entry_started_bg = Arc::clone(&active_ws.as_ref().unwrap().entry_recovery_started);
             let counts_bg = journal_counts.clone();
@@ -821,13 +823,14 @@ pub fn run_lifecycle_with_hooks(
                         unsafe {
                             let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 10);
                         }
-                        let rescue_outcome = rescue_orphans_for_active_runs_with_failed(
+                        let rescue_outcome = rescue_orphans_for_active_runs_with_failed_and_gate(
                             &ws_j,
                             Some(&run_id_owned),
                             &active_runs_bg,
                             &failed_syncs_bg,
                             Some(seg_dur),
                             Some(&stop_j),
+                            &cache_advice_warned_bg,
                         );
                         st_bg.record_rescue_report(&rescue_outcome.report);
                         if !stop_j.load(Ordering::Acquire) {
@@ -880,7 +883,8 @@ pub fn run_lifecycle_with_hooks(
             match active_ws.as_mut().unwrap().movers.prepare_session(
                 session_cfg.raw_enabled,
                 session_cfg.processed_enabled,
-                Arc::new(fsync_path),
+                None,
+                session_cache_advice_warned,
             ) {
                 Ok(pair) => pair,
                 Err(err) => {
