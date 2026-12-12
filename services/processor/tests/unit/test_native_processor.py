@@ -461,3 +461,101 @@ class TestWatchdogTouchCadence:
 
         assert live_during_progress is True
         assert live_after_hang is False, "hung Janitor must turn HealthMonitor.is_live() False"
+
+    async def test_slow_panic_walk_keeps_process_live(self, tmp_path: Path) -> None:
+        """M1: A slow but steadily progressing Panic walk must not turn liveness red."""
+        import contextlib
+        import os
+        import threading
+        import time
+
+        raw_dir = tmp_path / "mic-01" / "data" / "raw"
+        raw_dir.mkdir(parents=True)
+        for idx in range(30):
+            (raw_dir / f"2026-12-01T00-00-{idx:02d}Z_10s_1a2b3c4d_{idx:08d}.flac").write_bytes(b"x")
+
+        svc = self._make_liveness_service(liveness_timeout=0.25)
+        walk_started = asyncio.Event()
+        walk_done = asyncio.Event()
+        stop_walk = threading.Event()
+        loop = asyncio.get_running_loop()
+        real_scandir = os.scandir
+
+        class _SlowEntry:
+            def __init__(self, inner: os.DirEntry[str]) -> None:
+                self._inner = inner
+                self.name = inner.name
+                self.path = inner.path
+
+            def is_file(self, *, follow_symlinks: bool = True) -> bool:
+                return self._inner.is_file(follow_symlinks=follow_symlinks)
+
+            def stat(self, *, follow_symlinks: bool = True) -> os.stat_result:
+                loop.call_soon_threadsafe(walk_started.set)
+                if not stop_walk.is_set():
+                    time.sleep(0.04)
+                return self._inner.stat(follow_symlinks=follow_symlinks)
+
+        class _SlowScandir:
+            def __init__(self, target: Any) -> None:
+                self._ctx = real_scandir(target)
+
+            def __enter__(self) -> _SlowScandir:
+                self._ctx.__enter__()
+                return self
+
+            def __iter__(self) -> Any:
+                return (_SlowEntry(e) for e in self._ctx)
+
+            def __exit__(self, *exc: Any) -> Any:
+                try:
+                    return self._ctx.__exit__(*exc)
+                finally:
+                    loop.call_soon_threadsafe(walk_done.set)
+
+        def wrapping_scandir(path: Any = ".") -> Any:
+            if Path(path) == raw_dir:
+                return _SlowScandir(path)
+            return real_scandir(path)
+
+        async def panic_cleanup(*_a: Any, on_progress: Any = None, **_k: Any) -> Any:
+            await janitor.filesystem_fallback(
+                tmp_path,
+                5,
+                reason="db_unavailable",
+                stop_below_percent=100.0,
+                on_progress=on_progress,
+            )
+            return janitor.JanitorResult(mode=RetentionMode.PANIC, disk_usage_percent=96.0)
+
+        with (
+            patch("silvasonic.processor.__main__.MAINTENANCE_TICK_S", 0.01),
+            patch("silvasonic.processor.upload_worker.UploadWorker") as worker,
+            patch("silvasonic.processor.__main__.EnrichmentTask") as enrichment,
+            patch("silvasonic.processor.__main__.get_session"),
+            patch(
+                "silvasonic.processor.__main__.indexer.index_recordings",
+                AsyncMock(return_value=indexer.IndexResult()),
+            ),
+            patch("silvasonic.processor.__main__.janitor.run_cleanup_safe", panic_cleanup),
+            patch("silvasonic.processor.janitor.os.scandir", wrapping_scandir),
+        ):
+            worker.return_value.run = AsyncMock()
+            enrichment.for_analyzers.return_value.stop = AsyncMock()
+            task = asyncio.create_task(svc.run())
+            try:
+                await asyncio.wait_for(walk_started.wait(), timeout=2.0)
+                await asyncio.sleep(0.85)  # still walking (1.2 s total, > 3x liveness_timeout)
+                live_mid_walk = svc.health.is_live()
+                still_walking = not walk_done.is_set()
+            finally:
+                stop_walk.set()
+                svc._shutdown_event.set()
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(walk_done.wait(), timeout=2.0)
+
+        assert still_walking is True
+        assert live_mid_walk is True, "a progressing Panic walk must not turn liveness red"
