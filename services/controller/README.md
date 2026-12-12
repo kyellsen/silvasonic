@@ -34,6 +34,16 @@
 *   **Recorder Configs:** Atomic JSON files in `<data_root>/config/recorder/<instance_id>.json` watched by `silvasonic-recorder@<instance_id>.service`.
 *   **Worker Containers:** Spawns and stops Tier 2 analysis worker containers (`birdnet`, `bats`) via Podman API.
 *   **Logs:** Forwards containerized Tier 2 analysis worker logs to Redis (`silvasonic:logs`). Native Recorder logs go directly to `systemd-journald`.
+
+### Native Mode (**TO-BE**, Stage 2 — `SILVASONIC_CONTROLLER_MODE=native`)
+
+> **Status:** Implemented behind `SILVASONIC_CONTROLLER_MODE=native` (`container` remains the default until Stage 2 cutover, [ADR-0042](../../docs/adr/0042-native-units-rust-first.md)).
+
+When run as a native systemd unit (`silvasonic-controller.service`), the Controller uses `NativeControllerService` and `NativeReconciliationLoop` (sharing the device-scan, profile-match, upsert, and Recorder-config core with container mode) and drops all Podman and Redis dependencies:
+
+*   **Inputs:** USB audio hardware via `sysfs` (refusing identities outside `INSTANCE_ID_PATTERN` at scan time), SQLite desired state (`microphones`, `microphone_profiles`, `modules`, `settings`), and read-only status files under `<SILVASONIC_RUNTIME_PATH>/*/status.json`.
+*   **Processing:** Ensures `<data_root>/recorder/<workspace_name>` exists before writing `<data_root>/config/recorder/<instance_id>.json`; reconciles presence-only worker activation markers via `worker_markers.py` instead of Podman containers; observes all service status files read-only (`recorders` and `status_files` optional health components).
+*   **Outputs:** Atomic `recorder-config` JSON files, atomic presence-only worker markers (`<worker_markers_dir>/<worker>.enabled`), its own atomic `<SILVASONIC_RUNTIME_PATH>/controller/status.json` (with `meta.host_resources`), and `sd_notify` lifecycle signals (`READY=1`, progress-driven `WATCHDOG=1`, `STOPPING=1`). Opens zero TCP listening ports by default and executes zero Podman or Redis imports.
 ## 4. Operational Constraints & Rules
 
 | Aspect           | Value / Rule                                                   |
@@ -64,6 +74,18 @@
 | `SILVASONIC_RECORDER_CONFIG_DIR`           | Directory for atomic native Recorder JSON config files | `/data/config/recorder`            |
 | `SILVASONIC_RUNTIME_PATH`                  | Runtime directory for status files (Controller + Recorders + workers) | `/run/silvasonic`     |
 | `SILVASONIC_LOG_FORWARDER_POLL_INTERVAL_S` | Interval for Podman-to-Redis worker log streaming      | `1.0`                              |
+
+### Native Mode Environment (**TO-BE**, Stage 2)
+
+| Environment Variable              | Description                                                                                             | Default / Native Unit Example             |
+| --------------------------------- | ------------------------------------------------------------------------------------------------------- | ----------------------------------------- |
+| `SILVASONIC_CONTROLLER_MODE`      | Operating mode (`container` default under E-5; `native` runs without Podman or Redis)                   | `container` / `native`                    |
+| `SILVASONIC_DATA_ROOT`            | Unified data root for `database/`, `config/recorder/`, `config/modules/`, and `recorder/<workspace>/`   | `/var/lib/silvasonic`                     |
+| `SILVASONIC_CONFIG_DIR`           | Seed directory (`defaults.yml`, `profiles/`) checked before `/app/config` and repo walk-up (Ruling E-2) | `/usr/share/silvasonic/config`            |
+| `SILVASONIC_WORKER_MARKERS_DIR`   | Override for `silvasonic.core.paths.worker_markers_dir()` (presence-only worker `.enabled` markers)     | `<SILVASONIC_DATA_ROOT>/config/modules`   |
+| `SILVASONIC_HEALTH_HTTP_ENABLED`  | Toggle legacy HTTP `/healthy` server; off by default in native mode (zero TCP listening ports)          | `false`                                   |
+| `SILVASONIC_REDIS_URL`            | Ignored in `native` mode (accepted empty `""`; zero Redis modules imported)                             | `""`                                      |
+| `SILVASONIC_RELEASE_VERSION`      | Optional version stamped into `<SILVASONIC_RUNTIME_PATH>/controller/status.json`                        | `0.13.0+<git_sha>`                        |
 
 ### Required Container Mounts & Access
 
@@ -362,8 +384,26 @@ Profiles are bootstrapped from YAML seed files into the database on every Contro
 
 *   **KISS principle:** If a profile with the same `slug` already exists → skip. User profiles are never overwritten.
 *   All profiles are validated against the [`MicrophoneProfile` Pydantic schema](../../packages/core/src/silvasonic/core/schemas/microphones.py) before persistence.
+*   **Seed directory resolution (`SILVASONIC_CONFIG_DIR`, TO-BE / Ruling E-2):** `seeder._get_config_dir()` checks `SILVASONIC_CONFIG_DIR` first (never memoized across environment changes), then falls back to `/app/config` and finally the repository walk-up (`config/` beside `pyproject.toml`), allowing native installations to load seeds from `/usr/share/silvasonic/config`.
 
 See [Microphone Profiles](../../docs/arch/microphone_profiles.md) for the full profile specification.
+
+---
+
+### Native Mode Engine (**TO-BE**, Stage 2 — `SILVASONIC_CONTROLLER_MODE=native`)
+
+> **Status:** Implemented behind `SILVASONIC_CONTROLLER_MODE=native` ([ADR-0042](../../docs/adr/0042-native-units-rust-first.md) §2.4, §2.5, §2.10). Container mode remains the default until Stage 2 cutover (`s2-16`).
+
+*   **Shared reconciliation core (`native_reconciler.py`, `reconciler.py`):** Both modes share `ReconciliationCore` and `MicrophoneStateEvaluator` for USB scanning, profile matching, microphone upserts, offline debouncing, Recorder config synthesis, and `RecorderHealthMonitor` status checks. `workspace_names.py` (`generate_workspace_name`, `_device_suffix`) is extracted from `container_spec.py` so native mode never touches container-spec modules.
+*   **Recorder workspace directory & atomic config lever (`recorder_config.py`):** In native mode, `RecorderConfigStore` receives `recorder_dir = silvasonic.core.paths.recorder_dir()` and ensures `<data_root>/recorder/<workspace_name>` exists (with strict path confinement inside `recorder_dir`) before atomically writing `<data_root>/config/recorder/<instance_id>.json` (`tmp -> fsync -> chmod 0644 -> os.replace -> dir fsync`). Unchanged content is a byte-for-byte no-op without bumping `revision`; `.revisions` persists monotonic revisions across removals and restarts; scan failures (`remove_orphans=False`) and evaluation holds (`preserve_ids`) preserve existing files so active recordings continue (K-01).
+*   **Presence-only worker activation markers (`worker_markers.py`, Ruling E-1):** Instead of starting or stopping Podman containers, `NativeReconciliationLoop` reconciles `modules` rows for `("birdnet", "bats")` into presence-only files inside `silvasonic.core.paths.worker_markers_dir()` (`<worker>.enabled`). Enabling writes one compact JSON line `{"contract_version": 1, "updated_at": "<rfc3339>"}\n` atomically (`tmp -> fsync -> chmod 0644 -> os.replace -> dir fsync`, leaving existing files untouched without rewriting); disabling unlinks `<worker>.enabled`. Workers treat file existence alone as the activation signal and never parse its contents. A failed `modules` database read leaves every existing marker untouched (K-01) while Recorder config sync still proceeds.
+*   **USB serial refusal (`device_scanner.py`):** Every scanned USB device identity is checked against `INSTANCE_ID_PATTERN` (`validate_instance_id`) inside `DeviceScanner.scan()`. Any card whose derived identity violates the contract (control characters, whitespace, path separators, `..`, non-ASCII, or length `> 128`) is refused at scan time, excluded from `scan.devices` and `scan.unknown_cards`, and logged **once per card and state change** (`device_scanner.serial_refused` with the offending character/reason; `device_scanner.refused_card_cleared` when resolved) without blocking sibling microphones.
+*   **Read-only status-file observability (`StatusFilesMonitor`, `RecorderHealthMonitor`):** Alongside `RecorderHealthMonitor`'s per-microphone `recorders` component, `NativeReconciliationLoop` scans `<SILVASONIC_RUNTIME_PATH>/*/status.json` read-only via `silvasonic.core.runtime_status.read_status_files()` and reports service freshness (`fresh`, `stale`, `corrupt`, `missing`) in the optional `status_files` health component without issuing Podman, Redis, or D-Bus calls.
+*   **Native lifecycle, safe signals, and honest watchdog (`native_service.py`, `__main__.py`):**
+    *   `__main__.py` dispatches on `SILVASONIC_CONTROLLER_MODE`: `"native"` instantiates `NativeControllerService` without importing `podman`, `redis`, `SilvaService`, `ServiceContext`, or any container-mode Controller module.
+    *   `NativeControllerService` opens zero TCP ports unless `SILVASONIC_HEALTH_HTTP_ENABLED` is explicitly truthy, writes `<SILVASONIC_RUNTIME_PATH>/controller/status.json` atomically with `meta.resources` and `meta.host_resources`, and emits `READY=1` after seeding and initial scan.
+    *   `SIGTERM` and `SIGINT` handlers only record the signal and set `_shutdown_event` without raising (Python 3.14 safety); the loop exits cleanly and sends `STOPPING=1`.
+    *   `WATCHDOG=1` is sent strictly from `_record_loop_progress()` after a reconciliation cycle returns — never from a side timer — so a hung hardware scan or stalled database query lets systemd's watchdog lapse honestly.
 
 ---
 
