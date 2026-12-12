@@ -313,10 +313,20 @@ class CrossRunGap:
 
 @dataclass
 class _JournalCursor:
-    """Incremental reader state (inode + byte offset) for one daily journal file."""
+    """Incremental reader state (inode, byte offset, and last-seen stat) for one daily journal."""
 
     inode: int
     offset: int
+    last_seen_size: int = 0
+    last_seen_mtime_ns: int = 0
+
+    def is_unchanged(self, st: os.stat_result) -> bool:
+        """Return whether *st* matches the file snapshot already processed."""
+        return (
+            self.inode == st.st_ino
+            and self.last_seen_size == st.st_size
+            and self.last_seen_mtime_ns == st.st_mtime_ns
+        )
 
 
 def _parse_journal_line(
@@ -807,11 +817,7 @@ class IndexerState:
                         if not stat.S_ISREG(st.st_mode):
                             continue
                         cursor = self._journal_cursors.get((workspace, dirent.name))
-                        if (
-                            cursor is None
-                            or cursor.inode != st.st_ino
-                            or st.st_size != cursor.offset
-                        ):
+                        if cursor is None or not cursor.is_unchanged(st):
                             updated.add(workspace)
                             break
             except OSError:
@@ -853,6 +859,8 @@ class IndexerState:
                 cursor_key = (workspace, fname)
                 present_journals.add(cursor_key)
                 cursor = self._journal_cursors.get(cursor_key)
+                if cursor is not None and cursor.is_unchanged(st):
+                    continue
                 is_initial_file_read = cursor is None
                 if cursor is None or cursor.inode != st.st_ino or st.st_size < cursor.offset:
                     offset = 0
@@ -860,13 +868,22 @@ class IndexerState:
                     offset = cursor.offset
 
                 if st.st_size == offset:
-                    self._journal_cursors[cursor_key] = _JournalCursor(st.st_ino, offset)
+                    self._journal_cursors[cursor_key] = _JournalCursor(
+                        st.st_ino, offset, st.st_size, st.st_mtime_ns
+                    )
                     continue
 
                 self._reading_initial_journal = is_initial_file_read
                 try:
                     lines_read = 0
                     with jpath.open("rb") as fh:
+                        st = os.fstat(fh.fileno())
+                        if (
+                            cursor is None
+                            or cursor.inode != st.st_ino
+                            or st.st_size < cursor.offset
+                        ):
+                            offset = 0
                         fh.seek(offset)
                         while True:
                             raw_line = fh.readline(_MAX_JOURNAL_LINE_BYTES + 1)
@@ -916,7 +933,9 @@ class IndexerState:
                 finally:
                     self._reading_initial_journal = False
 
-                self._journal_cursors[cursor_key] = _JournalCursor(st.st_ino, offset)
+                self._journal_cursors[cursor_key] = _JournalCursor(
+                    st.st_ino, offset, max(st.st_size, offset), st.st_mtime_ns
+                )
 
         self._flush_tentative_runs()
         for stale_key in self._journal_cursors.keys() - present_journals:
