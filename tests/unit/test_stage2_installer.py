@@ -5884,6 +5884,191 @@ class TestStage2RollbackAndDataMonotonicity:
         assert "container" in out["error"].lower(), out
         assert _read_db_summary(db_path)[0] == 2
 
+    def test_rev2_m1_interrupted_install_rerun_marks_migration_completed_for_d5(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Review 2 M1: green re-run after an interrupted upgrade marks migration completed."""
+        # Case A: Killed after migration + current flip + host files, before service restart.
+        ca = tmp_path / "case_a"
+        ca.mkdir()
+        root_a, data_a = _setup_station_root(ca)
+        db_a = data_a / "database" / "silvasonic.db"
+        _create_station_sqlite_db(db_a, schema_version=1, station_name="v1-a")
+        bin_a, _, state_a = _install_fake_tools(ca, root=root_a)
+        _init_station_env(bin_a, root_a)
+
+        tb_v1a, _ = _build_stage2_tarball(
+            ca,
+            version="0.13.0",
+            commit="1" * 40,
+            stage=2,
+            min_schema_version=1,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=1),
+        )
+        assert (
+            _run_installer(
+                bin_a,
+                [
+                    "--root",
+                    str(root_a),
+                    "install",
+                    "--skip-models",
+                    "--containers-stopped",
+                    str(tb_v1a),
+                ],
+            )[0]
+            == 0
+        )
+
+        tb_v2a, rel_v2a = _build_stage2_tarball(
+            ca,
+            version="0.14.0",
+            commit="2" * 40,
+            stage=2,
+            min_schema_version=2,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=2),
+        )
+        inst_a = _load_module("silvasonic_install_rev2_m1_a", _INSTALL_SCRIPT)
+
+        def _kill_restart(*_args: Any, **_kwargs: Any) -> Any:
+            raise SystemExit(137)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(inst_a, "_restart_stage2_services", _kill_restart)
+            mp.setenv("PATH", f"{bin_a}{os.pathsep}{os.environ.get('PATH', '')}")
+            with pytest.raises(SystemExit):
+                inst_a.main(["--root", str(root_a), "install", "--skip-models", str(tb_v2a)])
+
+        rec_path_a = root_a / "opt" / "silvasonic" / "last-migration.json"
+        assert (root_a / "opt" / "silvasonic" / "current").resolve().name == rel_v2a
+        assert json.loads(rec_path_a.read_text(encoding="utf-8")).get("completed") is False
+
+        # A1: --dry-run re-run must not flip completed to True.
+        code_dr, out_dr = _run_installer(
+            bin_a, ["--root", str(root_a), "--dry-run", "install", "--skip-models", str(tb_v2a)]
+        )
+        assert code_dr == 0, out_dr
+        assert json.loads(rec_path_a.read_text(encoding="utf-8")).get("completed") is False
+
+        # A2: Failing re-run (D4a) must keep completed False so operator can still roll back.
+        st_a = json.loads(state_a.read_text(encoding="utf-8"))
+        st_a["fail_cmds"]["restart silvasonic.target"] = [1, "simulated restart error"]
+        state_a.write_text(json.dumps(st_a), encoding="utf-8")
+        code_fail, out_fail = _run_installer(
+            bin_a, ["--root", str(root_a), "install", "--skip-models", str(tb_v2a)]
+        )
+        assert code_fail == 1, out_fail
+        assert out_fail["rolled_back"] is False
+        assert json.loads(rec_path_a.read_text(encoding="utf-8")).get("completed") is False
+
+        # A3: Green re-run converges and marks the migration record completed.
+        st_a["fail_cmds"].pop("restart silvasonic.target", None)
+        state_a.write_text(json.dumps(st_a), encoding="utf-8")
+        code_ok, out_ok = _run_installer(
+            bin_a, ["--root", str(root_a), "install", "--skip-models", str(tb_v2a)]
+        )
+        assert code_ok == 0, out_ok
+        rec_after_a = json.loads(rec_path_a.read_text(encoding="utf-8"))
+        assert rec_after_a.get("completed") is True, rec_after_a
+        assert isinstance(rec_after_a.get("completed_at"), str) and rec_after_a["completed_at"]
+
+        conn_a = sqlite3.connect(db_a, isolation_level=None)
+        conn_a.execute("INSERT INTO stations (id, name) VALUES (2, 'written-after-upgrade')")
+        conn_a.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        conn_a.close()
+
+        # Later flag-less rollback must refuse with exit 3 (D5) and keep the live DB untouched.
+        rb_code_a, rb_out_a = _run_installer(bin_a, ["--root", str(root_a), "rollback"])
+        assert rb_code_a == 3, rb_out_a
+        assert rb_out_a.get("requires_choice") is True, rb_out_a
+        assert (root_a / "opt" / "silvasonic" / "current").resolve().name == rel_v2a
+        ver_a, _, rows_a = _read_db_summary(db_a)
+        assert ver_a == 2
+        assert (2, "written-after-upgrade") in rows_a
+        assert not list((data_a / "database").glob("silvasonic.db.rollback-*"))
+
+        # Case B: Killed after pre-switch DB migration but BEFORE current symlink flip.
+        cb = tmp_path / "case_b"
+        cb.mkdir()
+        root_b, data_b = _setup_station_root(cb)
+        db_b = data_b / "database" / "silvasonic.db"
+        _create_station_sqlite_db(db_b, schema_version=1, station_name="v1-b")
+        bin_b, _, _ = _install_fake_tools(cb, root=root_b)
+        _init_station_env(bin_b, root_b)
+
+        tb_v1b, rel_v1b = _build_stage2_tarball(
+            cb,
+            version="0.13.0",
+            commit="3" * 40,
+            stage=2,
+            min_schema_version=1,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=1),
+        )
+        assert (
+            _run_installer(
+                bin_b,
+                [
+                    "--root",
+                    str(root_b),
+                    "install",
+                    "--skip-models",
+                    "--containers-stopped",
+                    str(tb_v1b),
+                ],
+            )[0]
+            == 0
+        )
+
+        tb_v2b, rel_v2b = _build_stage2_tarball(
+            cb,
+            version="0.14.0",
+            commit="4" * 40,
+            stage=2,
+            min_schema_version=2,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=2),
+        )
+        inst_b = _load_module("silvasonic_install_rev2_m1_b", _INSTALL_SCRIPT)
+        orig_symlink = inst_b._atomic_symlink
+
+        def _kill_on_current_flip(
+            link_path: Path, target: str, *, root: Path | None = None
+        ) -> None:
+            if link_path.name == "current" and rel_v2b in target:
+                raise SystemExit(137)
+            orig_symlink(link_path, target, root=root)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(inst_b, "_atomic_symlink", _kill_on_current_flip)
+            mp.setenv("PATH", f"{bin_b}{os.pathsep}{os.environ.get('PATH', '')}")
+            with pytest.raises(SystemExit):
+                inst_b.main(["--root", str(root_b), "install", "--skip-models", str(tb_v2b)])
+
+        rec_path_b = root_b / "opt" / "silvasonic" / "last-migration.json"
+        assert (root_b / "opt" / "silvasonic" / "current").resolve().name == rel_v1b
+        assert json.loads(rec_path_b.read_text(encoding="utf-8")).get("completed") is False
+
+        # Re-run finishes the upgrade (migration is now a no-op since DB is already v2).
+        code_ok_b, out_ok_b = _run_installer(
+            bin_b, ["--root", str(root_b), "install", "--skip-models", str(tb_v2b)]
+        )
+        assert code_ok_b == 0, out_ok_b
+        assert (root_b / "opt" / "silvasonic" / "current").resolve().name == rel_v2b
+        rec_after_b = json.loads(rec_path_b.read_text(encoding="utf-8"))
+        assert rec_after_b.get("completed") is True, rec_after_b
+
+        conn_b = sqlite3.connect(db_b, isolation_level=None)
+        conn_b.execute("INSERT INTO stations (id, name) VALUES (3, 'written-after-pre-flip-kill')")
+        conn_b.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        conn_b.close()
+
+        rb_code_b, rb_out_b = _run_installer(bin_b, ["--root", str(root_b), "rollback"])
+        assert rb_code_b == 3, rb_out_b
+        assert rb_out_b.get("requires_choice") is True, rb_out_b
+        ver_b, _, rows_b = _read_db_summary(db_b)
+        assert ver_b == 2
+        assert (3, "written-after-pre-flip-kill") in rows_b
+        assert not list((data_b / "database").glob("silvasonic.db.rollback-*"))
+
 
 @pytest.mark.unit
 class TestStage2UninstallAndStage1RollbackOwnership:
