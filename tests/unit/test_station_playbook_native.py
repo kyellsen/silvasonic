@@ -105,6 +105,20 @@ def _jinja_env() -> jinja2.Environment:
     env.filters["from_yaml"] = yaml.safe_load
     env.filters["regex_replace"] = lambda val, pat, repl: re.sub(pat, repl, str(val))
     env.tests["match"] = lambda val, pat: bool(re.match(pat, str(val)))
+
+    # Match ansible-core >=2.19 strict undefined semantics: any Jinja test other
+    # than `defined`/`undefined` raises UndefinedError on a missing attribute.
+    for test_name, test_fn in list(env.tests.items()):
+        if test_name in {"defined", "undefined"}:
+            continue
+
+        def _strict_test(value: Any, *args: Any, _fn: Any = test_fn, **kwargs: Any) -> bool:
+            if isinstance(value, jinja2.Undefined):
+                value._fail_with_undefined_error()
+            return bool(_fn(value, *args, **kwargs))
+
+        env.tests[test_name] = _strict_test
+
     return env
 
 
@@ -1063,6 +1077,141 @@ class TestR4RetiredRecorderImagesAndHostPackages:
             )
             is True
         )
+
+    def test_h1_c8_and_new_templates_succeed_under_real_ansible_templar(
+        self, tmp_path: Path
+    ) -> None:
+        """H1: ansible-core Templar evaluates C8 and new play expressions cleanly."""
+        import shutil
+
+        tasks = _load_play()["tasks"]
+        _, fact_task = _find_top_task(
+            tasks,
+            "Record whether this ref retires the FFmpeg Recorder container and image",
+        )
+        fact_expr = str(
+            fact_task["ansible.builtin.set_fact"]["silvasonic_retires_ffmpeg_recorder"]
+        )
+
+        # Verify under strict-undefined Jinja against real HEAD compose.yml (has image-only redis).
+        head_compose = (_ROOT / "compose.yml").read_text(encoding="utf-8")
+        assert (
+            _eval_expr(
+                fact_expr,
+                silvasonic_compose={"stdout": head_compose},
+                silvasonic_controller_uses_ffmpeg_recorder={"rc": 1},
+            )
+            is True
+        )
+
+        # When ansible-playbook is installed, also probe with ansible-core's real Templar.
+        ansible_bin = shutil.which("ansible-playbook")
+        if ansible_bin is None:
+            return
+        shebang = Path(ansible_bin).read_text(encoding="utf-8").splitlines()[0]
+        if not shebang.startswith("#!"):
+            return
+        ansible_py = shebang[2:].strip().split()[0]
+
+        ansible_tmp = tmp_path / "ansible-tmp"
+        ansible_tmp.mkdir()
+        probe = (
+            "import json, sys, yaml\n"
+            "from ansible.template import Templar\n"
+            "try:\n"
+            "    from ansible.template import trust_as_template\n"
+            "except ImportError:\n"
+            "    trust_as_template = lambda s: s\n"
+            "payload = json.loads(sys.stdin.read())\n"
+            "out = {}\n"
+            "for label, item in payload.items():\n"
+            "    t = Templar(variables=item['vars'])\n"
+            "    val = t.template(trust_as_template(item['expr']))\n"
+            "    out[label] = val\n"
+            "print(json.dumps(out))\n"
+        )
+        c6_init_fail = _find_leaf_task(tasks, "Report native Recorder init-env failure")[
+            "ansible.builtin.fail"
+        ]["msg"]
+        c7_start_fail = _find_leaf_task(
+            tasks, "Fail if starting the stack failed (with gateway login masked)"
+        )["ansible.builtin.fail"]["msg"]
+        c9_ws_when = _find_leaf_task(
+            tasks, "Ensure the station workspace exists for the native Recorder installer"
+        )["when"]
+
+        cases: dict[str, dict[str, Any]] = {
+            "c8_head": {
+                "expr": fact_expr,
+                "vars": {
+                    "silvasonic_compose": {"stdout": head_compose},
+                    "silvasonic_controller_uses_ffmpeg_recorder": {"rc": 1},
+                },
+            },
+            "c6_init_fail": {
+                "expr": str(c6_init_fail),
+                "vars": {
+                    "silvasonic_native_init_env": {
+                        "rc": 3,
+                        "stdout": json.dumps({"ok": False, "error": "missing data root"}),
+                    }
+                },
+            },
+            "c7_start_fail": {
+                "expr": str(c7_start_fail),
+                "vars": {
+                    "silvasonic_start": {
+                        "rc": 1,
+                        "stdout": "Gateway login: benchadmin / InventedPass_9f8a\nboom",
+                        "stderr": "",
+                    }
+                },
+            },
+            "c9_ws_skipped_stat": {
+                "expr": f"{{{{ {c9_ws_when} }}}}",
+                "vars": {
+                    "silvasonic_native_state": {"converged": True},
+                    "silvasonic_workspace_for_native": {"skipped": True},
+                },
+            },
+        }
+        v093 = subprocess.run(
+            ["git", "show", "v0.9.3:compose.yml"],
+            cwd=_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if v093.returncode == 0:
+            cases["c8_v093"] = {
+                "expr": fact_expr,
+                "vars": {
+                    "silvasonic_compose": {"stdout": v093.stdout},
+                    "silvasonic_controller_uses_ffmpeg_recorder": {"rc": 0},
+                },
+            }
+
+        proc = subprocess.run(
+            [ansible_py, "-c", probe],
+            input=json.dumps(cases),
+            capture_output=True,
+            text=True,
+            env={
+                **os.environ,
+                "ANSIBLE_HOME": str(ansible_tmp),
+                "ANSIBLE_LOCAL_TEMP": str(ansible_tmp),
+            },
+            check=False,
+        )
+        assert proc.returncode == 0, f"ansible-core Templar failed:\n{proc.stderr}\n{proc.stdout}"
+        results = json.loads(proc.stdout)
+        assert results["c8_head"] is True
+        if "c8_v093" in results:
+            assert results["c8_v093"] is False
+        assert "missing data root" in results["c6_init_fail"]
+        assert "InventedPass_9f8a" not in results["c7_start_fail"]
+        assert "Gateway login: <hidden>" in results["c7_start_fail"]
+        assert results["c9_ws_skipped_stat"] is False
 
     def test_no_task_removes_host_apt_packages(self) -> None:
         play = _load_play()
