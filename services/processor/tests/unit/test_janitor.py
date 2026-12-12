@@ -1672,3 +1672,198 @@ class TestClosedJournalPruning:
         assert result.pruned == 0
         assert jpath.exists()
         assert any(evt.get("event") == "janitor.journal_modified_during_prune" for evt in logs)
+
+
+class TestClosedJournalPruningEfficiency:
+    """F2: Closed-day journal pruning skips audio-present days and memoizes unchanged refusals."""
+
+    @staticmethod
+    def _now() -> Any:
+        from datetime import UTC, datetime
+
+        return datetime(2026, 12, 12, 12, 0, tzinfo=UTC)
+
+    async def test_audio_on_disk_short_circuits_before_pydantic_validation(
+        self, tmp_path: Path
+    ) -> None:
+        """Closed days whose audio is still on disk perform zero Pydantic validations."""
+        from silvasonic.core.schemas.segment_journal import SegmentJournalEntry
+        from silvasonic.processor.janitor import prune_closed_journals
+
+        ws = "mic-01"
+        jdir = tmp_path / ws / "journal"
+        raw_dir = tmp_path / ws / "data" / "raw"
+        proc_dir = tmp_path / ws / "data" / "processed"
+        jdir.mkdir(parents=True)
+        raw_dir.mkdir(parents=True)
+        proc_dir.mkdir(parents=True)
+
+        for day_num, target_dir in [(1, raw_dir), (2, proc_dir), (3, raw_dir)]:
+            day = f"2026-12-0{day_num}"
+            lines: list[str] = []
+            for seq in range(50):
+                stem = f"{day}T06-00-{seq % 60:02d}Z_10s_1a2b3c4d_{seq:08d}"
+                lines.append(
+                    _journal_line(
+                        stem,
+                        sequence=seq,
+                        started_at=f"{day}T06:00:{seq % 60:02d}Z",
+                        include_processed=(target_dir is proc_dir),
+                    )
+                )
+            (jdir / f"segments-{day}.jsonl").write_text("".join(lines), encoding="utf-8")
+            # Keep only the last segment on disk (raw or processed)
+            (target_dir / f"{day}T06-00-49Z_10s_1a2b3c4d_00000049.flac").write_bytes(b"audio")
+
+        session = AsyncMock()
+        with patch.object(
+            SegmentJournalEntry,
+            "model_validate",
+            wraps=SegmentJournalEntry.model_validate,
+        ) as spy_validate:
+            r1 = await prune_closed_journals(session, tmp_path, now=self._now())
+            r2 = await prune_closed_journals(session, tmp_path, now=self._now())
+
+        assert r1.pruned == 0
+        assert r1.kept_audio_on_disk == 3
+        assert r2.pruned == 0
+        assert r2.kept_audio_on_disk == 3
+        assert spy_validate.call_count == 0
+        session.execute.assert_not_awaited()
+
+    async def test_cross_date_audio_short_circuits_streaming_parse(self, tmp_path: Path) -> None:
+        """If audio for a referenced cross-date segment exists, stop parsing on the first hit."""
+        from silvasonic.core.schemas.segment_journal import SegmentJournalEntry
+        from silvasonic.processor.janitor import prune_closed_journals
+
+        ws = "mic-01"
+        jdir = tmp_path / ws / "journal"
+        raw_dir = tmp_path / ws / "data" / "raw"
+        jdir.mkdir(parents=True)
+        raw_dir.mkdir(parents=True)
+
+        # Journal dated 2026-12-01, first line references a 2026-12-02 file still on disk,
+        # followed by 19 more lines.
+        cross_stem = "2026-12-02T00-00-00Z_10s_1a2b3c4d_00000000"
+        lines = [_journal_line(cross_stem, sequence=0, started_at="2026-12-02T00:00:00Z")]
+        for seq in range(1, 20):
+            stem = f"2026-12-01T06-00-{seq:02d}Z_10s_1a2b3c4d_{seq:08d}"
+            lines.append(
+                _journal_line(stem, sequence=seq, started_at=f"2026-12-01T06:00:{seq:02d}Z")
+            )
+        (jdir / "segments-2026-12-01.jsonl").write_text("".join(lines), encoding="utf-8")
+        (raw_dir / f"{cross_stem}.flac").write_bytes(b"cross-date-audio")
+
+        session = AsyncMock()
+        with patch.object(
+            SegmentJournalEntry,
+            "model_validate",
+            wraps=SegmentJournalEntry.model_validate,
+        ) as spy_validate:
+            result = await prune_closed_journals(session, tmp_path, now=self._now())
+
+        assert result.pruned == 0
+        assert result.kept_audio_on_disk == 1
+        assert spy_validate.call_count == 1
+        session.execute.assert_not_awaited()
+
+    async def test_repeated_service_prune_cycles_memoize_unchanged_refusals_and_log_once(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Unchanged refused/unindexed journals are neither re-parsed nor re-warned every 60 s."""
+        from contextlib import asynccontextmanager
+        from datetime import UTC, datetime
+
+        import structlog.testing
+        from silvasonic.core.schemas.segment_journal import SegmentJournalEntry
+        from silvasonic.processor.__main__ import ProcessorService
+
+        ws = "mic-01"
+        jdir = tmp_path / ws / "journal"
+        jdir.mkdir(parents=True)
+
+        # 1. Foreign file
+        (jdir / "notes.txt").write_text("foreign\n", encoding="utf-8")
+        # 2. Truncated journal (missing trailing newline)
+        stem_trunc = "2025-01-01T06-30-00Z_10s_1a2b3c4d_00000000"
+        trunc_path = jdir / "segments-2025-01-01.jsonl"
+        trunc_path.write_text(
+            _journal_line(stem_trunc, started_at="2025-01-01T06:30:00Z").rstrip("\n"),
+            encoding="utf-8",
+        )
+        # 3. Corrupt JSON journal
+        (jdir / "segments-2025-01-02.jsonl").write_text("{corrupt\n", encoding="utf-8")
+        # 4. Unindexed journal (segment absent from recordings table)
+        stem_unidx = "2025-01-03T06-30-00Z_10s_1a2b3c4d_00000000"
+        (jdir / "segments-2025-01-03.jsonl").write_text(
+            _journal_line(stem_unidx, started_at="2025-01-03T06:30:00Z"),
+            encoding="utf-8",
+        )
+
+        db_rows: list[tuple[str, datetime | None]] = []
+        db_calls = 0
+
+        @asynccontextmanager
+        async def fake_get_session() -> Any:
+            session = AsyncMock()
+
+            async def fake_execute(*_args: Any, **_kwargs: Any) -> MagicMock:
+                nonlocal db_calls
+                db_calls += 1
+                res = MagicMock()
+                res.all.return_value = list(db_rows)
+                return res
+
+            session.execute.side_effect = fake_execute
+            yield session
+
+        monkeypatch.setenv("SILVASONIC_RECORDINGS_DIR", str(tmp_path))
+        monkeypatch.setenv("SILVASONIC_DATA_ROOT", str(tmp_path / "data_root"))
+        svc = ProcessorService()
+
+        with (
+            patch("silvasonic.core.database.session.get_session", fake_get_session),
+            patch.object(
+                SegmentJournalEntry,
+                "model_validate",
+                wraps=SegmentJournalEntry.model_validate,
+            ) as spy_validate,
+        ):
+            # Pass 1: logs each refusal once and queries DB for the unindexed journal
+            with structlog.testing.capture_logs() as logs1:
+                await svc._run_journal_pruning()
+
+            pass1_events = {evt.get("event") for evt in logs1 if evt.get("log_level") == "warning"}
+            assert {
+                "janitor.journal_foreign_file",
+                "janitor.journal_truncated",
+                "janitor.journal_unreadable",
+                "janitor.journal_kept_unindexed",
+            }.issubset(pass1_events)
+            assert db_calls == 1
+            assert spy_validate.call_count == 1
+
+            # Pass 2 on unchanged tree: zero warnings, zero Pydantic parses, zero DB queries
+            spy_validate.reset_mock()
+            db_calls = 0
+            with structlog.testing.capture_logs() as logs2:
+                await svc._run_journal_pruning()
+
+            pass2_warnings = [evt for evt in logs2 if evt.get("log_level") == "warning"]
+            assert pass2_warnings == []
+            assert spy_validate.call_count == 0
+            assert db_calls == 0
+
+            # Repair the truncated journal on disk + mark deleted in DB -> invalidated & pruned!
+            trunc_path.write_text(
+                _journal_line(stem_trunc, started_at="2025-01-01T06:30:00Z"),
+                encoding="utf-8",
+            )
+            db_rows.append((f"{ws}/data/raw/{stem_trunc}.flac", datetime(2025, 1, 4, tzinfo=UTC)))
+            with structlog.testing.capture_logs() as logs3:
+                await svc._run_journal_pruning()
+
+            assert not trunc_path.exists()
+            assert any(evt.get("event") == "janitor.journal_pruned" for evt in logs3)
+            # Still zero repeated warnings for the unchanged foreign/corrupt/unindexed files
+            assert [evt for evt in logs3 if evt.get("log_level") == "warning"] == []
