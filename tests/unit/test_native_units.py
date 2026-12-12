@@ -129,6 +129,10 @@ _PROTECT_CLOCK_EXCEPTIONS: dict[str, str] = {
     "silvasonic-recorder@.service": (
         "Calls read-only adjtimex(2) (modes=0) in clock.rs with CapabilityBoundingSet= empty."
     ),
+    "silvasonic-api.service": (
+        "Calls read-only adjtimex(2) (modes=0) in app.py:clock_is_synchronized() for auth "
+        "retention age cutoffs with CapabilityBoundingSet= empty."
+    ),
 }
 
 _NO_WATCHDOG_EXCEPTIONS: dict[str, str] = {
