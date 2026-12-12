@@ -3088,12 +3088,63 @@ def _ensure_root_only_data_subdir(data_root_dir: Path, subdir: str) -> None:
         os.close(root_fd)
 
 
+def _is_stale_stage1_dropin_text(text: str, env: StationEnv) -> bool:
+    """Return True iff drop-in text points ReadWritePaths at a home path outside ``data_root``."""
+    current_data = env.data_root.rstrip("/")
+    svc = _parse_service_section(text)
+    tokens: list[str] = []
+    for entry in svc.get("ReadWritePaths", []):
+        tokens.extend(tok.lstrip("-") for tok in entry.split())
+    for tok in tokens:
+        in_home = any(tok == p or tok.startswith(p + "/") for p in _HOME_PREFIXES)
+        in_current_data = tok == current_data or tok.startswith(current_data + "/")
+        if in_home and not in_current_data:
+            return True
+    return False
+
+
+def _is_preserved_stale_stage1_dropin(
+    root: Path,
+    rel_path: str,
+    entry: dict[str, Any],
+    env: StationEnv,
+) -> bool:
+    """Return True iff preserved ``rel_path`` is a Stage 1 drop-in stale against ``env``."""
+    if (
+        not rel_path.startswith(f"{_DROPIN_DIR_REL}/")
+        or not rel_path.endswith(".conf")
+        or Path(rel_path).name == "10-silvasonic-station.conf"
+    ):
+        return False
+    backup_rel = entry.get("backup")
+    if not isinstance(backup_rel, str) or not _is_safe_relpath(backup_rel):
+        return False
+    backup_path = root / backup_rel
+    try:
+        fd = os.open(backup_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return False
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            os.close(fd)
+            return False
+    except OSError:
+        os.close(fd)
+        return False
+    try:
+        with os.fdopen(fd, "rb") as fh:
+            text = fh.read().decode("utf-8", errors="replace")
+    except OSError:
+        return False
+    return _is_stale_stage1_dropin_text(text, env)
+
+
 def _find_stale_stage1_recorder_dropins(root: Path, env: StationEnv) -> list[Path]:
     """Find Stage 1 Recorder drop-ins pointing at legacy home paths differing from ``data_root``."""
     dropin_dir = root / _DROPIN_DIR_REL
     if not dropin_dir.is_dir() or dropin_dir.is_symlink():
         return []
-    current_data = env.data_root.rstrip("/")
     stale: list[Path] = []
     for candidate in sorted(dropin_dir.glob("*.conf")):
         if candidate.name == "10-silvasonic-station.conf":
@@ -3104,18 +3155,7 @@ def _find_stale_stage1_recorder_dropins(root: Path, env: StationEnv) -> list[Pat
             text = candidate.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        svc = _parse_service_section(text)
-        tokens: list[str] = []
-        for entry in svc.get("ReadWritePaths", []):
-            tokens.extend(tok.lstrip("-") for tok in entry.split())
-        has_legacy_home = False
-        for tok in tokens:
-            in_home = any(tok == p or tok.startswith(p + "/") for p in _HOME_PREFIXES)
-            in_current_data = tok == current_data or tok.startswith(current_data + "/")
-            if in_home and not in_current_data:
-                has_legacy_home = True
-                break
-        if has_legacy_home:
+        if _is_stale_stage1_dropin_text(text, env):
             stale.append(candidate)
     return stale
 
@@ -3857,13 +3897,27 @@ def apply_host_files(
             if target.exists() or target.is_symlink():
                 files_to_remove.append((rel_path, target))
 
-    # On rollback to Stage 1, also restore preserved files that Stage 2 removed without managing
-    # (e.g. stale Stage 1 Recorder drop-ins, F8). Stage 2 -> Stage 2 keeps them preserved.
+    # On rollback to Stage 1, restore preserved files that Stage 2 removed without managing —
+    # EXCEPT preserved Stage 1 Recorder drop-ins that remain stale against the present
+    # station.env: keep those in preserved-host-files and report them in warnings (L1).
+    host_warnings: list[str] = []
     if not is_stage2:
         queued_restore = {rel for rel, _ in files_to_restore}
         for rel_path in sorted(set(updated_preserved) - set(desired)):
-            if rel_path not in queued_restore:
-                files_to_restore.append((rel_path, updated_preserved[rel_path]))
+            if rel_path in queued_restore:
+                continue
+            entry = updated_preserved[rel_path]
+            if _is_preserved_stale_stage1_dropin(root, rel_path, entry, env):
+                warn = (
+                    f"kept preserved stale Stage 1 drop-in {rel_path} "
+                    f"(backup: {entry.get('backup')}) out of /etc because it conflicts "
+                    f"with current SILVASONIC_DATA_ROOT={env.data_root}"
+                )
+                host_warnings.append(warn)
+                if actions is not None:
+                    actions.append(f"warning: {warn}")
+                continue
+            files_to_restore.append((rel_path, entry))
         files_to_restore.sort(key=lambda item: item[0])
 
     # Preserve any unmanaged pre-existing file (e.g. prototype silvasonic-network-helper.service
@@ -4037,6 +4091,8 @@ def apply_host_files(
         if encryption_key_path is not None:
             changes_out["encryption_key_path"] = str(encryption_key_path)
             changes_out["encryption_key_created"] = encryption_key_created
+        if host_warnings:
+            changes_out["warnings"] = host_warnings
 
     return need_reload
 
@@ -5743,6 +5799,9 @@ def _execute_rollback(
     if recorder_failure is not None:
         res_rb["rollback_failed_unit"] = recorder_failure[0]
         res_rb["rollback_failed_check"] = recorder_failure[1]
+    rb_warnings = list(rb_apply_changes.get("warnings", []))
+    if rb_warnings:
+        res_rb["warnings"] = rb_warnings
     return res_rb
 
 
