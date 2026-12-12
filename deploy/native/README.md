@@ -1,6 +1,6 @@
 # Native Station Deployment (`deploy/native/`)
 
-> **Status:** `partial` — **AS-IS:** Recorder systemd unit, slices, udev rule, tmpfiles entry, release packaging (`scripts/build_release.py`), artefact fetcher (`scripts/fetch_release.py`), installer (`install.py`), and acceptance check (`accept_recorder.py`) are implemented and verified in unit tests against fabricated `--root` trees and fakes. **TO-BE:** execution of the CI release job on GitHub Actions and physical station rollout (not yet run on a device).
+> **Status:** `partial` — **AS-IS:** Recorder systemd unit, slices, udev rule, tmpfiles entry, release packaging (`scripts/build_release.py`), artefact fetcher (`scripts/fetch_release.py`), installer (`install.py`), acceptance check (`accept_recorder.py`), and `deploy/prototype/station.yml` rollout integration are implemented and verified in unit tests against fabricated `--root` trees and fakes. **TO-BE:** execution of the CI release job on GitHub Actions and physical station rollout (not yet run on a device).
 > **Authority:** [ADR-0042](../../docs/adr/0042-native-units-rust-first.md)
 
 ## Units, udev Rules, and tmpfiles (AS-IS)
@@ -13,7 +13,7 @@
 | `systemd/silvasonic-recorder@.service` | Hardened, network-isolated systemd template unit for native audio capture using raw `%i`, `Type=notify`, narrowed `WatchdogSec=60s`, `ExecStopPost=` (`record-stop`), and ADR-0020 QoS limits. | Final (Stage 1 drop-in overrides `User=`, `Group=`, `ReadWritePaths=`, `ProtectHome=`) |
 | `systemd/silvasonic-capture.slice` | Capture cgroup slice (`CPUWeight=1000`, `IOWeight=1000`) holding `silvasonic-recorder@.service` instances inside `silvasonic.slice`. | Transitional (Stage 2 revisits slice layout after container exit) |
 | `systemd/silvasonic.slice` | Top-level parent slice under `-.slice` (`CPUWeight=1000`, `IOWeight=1000`) so `silvasonic-capture.slice` competes directly with `user.slice` and `system.slice`. | Transitional (Stage 2 revisits slice weights once all services leave `user.slice`) |
-| `tmpfiles/silvasonic.conf` | Creates `/run/silvasonic` (`0755 silvasonic:silvasonic`) without `RuntimeDirectory=` so stopping one unit never deletes sibling status files. | Final (Stage 1 installer substitutes station user/group) |
+| `tmpfiles/silvasonic.conf` | Creates `/run/silvasonic` (`0755 silvasonic:silvasonic`) and `/run/silvasonic/network-helper` (`0750 root:silvasonic`) without `RuntimeDirectory=` so stopping any unit never deletes sibling status files or sockets. | Final (Stage 1 installer substitutes station user/group while keeping `root` on `network-helper`) |
 
 ### `silvasonic-recorder@.service`
 
@@ -91,7 +91,7 @@ Single-file Python 3.11+ standard-library script run on the station as the stati
 4. `stability_and_memory`: `start_count` and `NRestarts` unchanged during the window, no OOM kill, `MemoryCurrent < MemoryHigh`.
 5. `indexed`: every journal line older than `--index-grace` seconds (default `600`) has a `recordings` row, queried from `<data-root>/database/silvasonic.db` opened strictly read-only as the database file's owner (`?mode=ro` + `PRAGMA query_only = ON`, delegated via `runuser` if the caller is not the owner so a root process never opens the WAL database; optional `--api-url` override available).
 6. `--fault sigkill`: kills `MainPID` once and verifies restart within `RestartUSec + 10 s`, then checks from the journal that (1) the segment open at the kill was rescued with a journal line and verified files (size and SHA-256), (2) the next journal line starts a new `run_id` with `sequence == 0` (keeping `frames_lost_before == 0` per `segment-journal` v1.0.0; no check requires `frames_lost_before > 0` at a run start), and (3) the cross-run audio gap from the end of the killed run's rescued segment (`started_at + frames / sample_rate_hz`) to `started_at` of the new run's first line is strictly positive, reported as `cross_run_gap_s`, and below `RestartUSec + 10 s`.
-7. `--fault config-change` / `--fault config-remove`: exercises in-place config reload (`start_count` unchanged) and removal (open segment finalised to journal and `standby`/`no_config`, then `recording` after atomic restore) within `5 s` (overrideable via `--fault-timeout`), always restoring the original file.
+7. `--fault config-change` / `--fault config-remove`: exercises in-place config reload (`start_count` unchanged) and removal (open segment finalised to journal and `standby`/`no_config`, then `recording` after atomic restore) within `5 s` (overrideable via `--fault-timeout`), always restoring the original file (even on `SIGTERM`/`SIGINT`/`SIGHUP`). If a running Controller rewrites the config file during `--fault config-remove` before `standby` is observed, the script detects the file reappearing immediately, restores the original file, and fails fast with a reason naming the fix (`stop the Controller before running --fault config-remove`).
 8. `--soak HOURS`: repeats checks 1–5 on a 5-minute cadence (subtracting round window time from `--soak-interval` and tracking restarts across inter-round sleeps), emitting per-round results and cumulative `totals` (`segments`, `frames_lost`, `restarts`).
 
 Root-only USB unbind fault testing uses `--fault-usb-unbind <usb-dev>`, which refuses to run without root privileges; when run as `root`, `accept_recorder.py` requires the script itself (and any `--config` outside `<data-root>/config/recorder/`) to be root-only writable, while accepting a live non-symlink `--config` directly inside `<data-root>/config/recorder/` owned by `root` or the data root owner.
@@ -153,3 +153,153 @@ After installation, run the acceptance check as the station user:
 ```bash
 python3 -I /opt/silvasonic/current/deploy/native/accept_recorder.py --soak 2
 ```
+
+---
+
+## First Rollout on a Station (TO-BE)
+
+Runbook for cutting a Raspberry Pi 5 station (Debian 13, arm64, systemd 257) over from the containerized FFmpeg Recorder (`v0.9.3`) to the native Rust Recorder (`silvasonic-recorder@<id>.service`). Examples below use invented identifiers (`station@station-bench-01.local`, `0869-0389-00000000CAFE`, `ultramic-384-evo-cafe`).
+
+> **Never pass `--diff` when running `ansible-playbook` against a station.** Every task in `station.yml` that reads or writes `~/silvasonic/.env` or `/etc/silvasonic/station.env` sets `no_log: true` and `diff: false`; omitting `--diff` ensures no other station configuration leaks into terminal logs.
+
+### 1. Commands in Order
+
+**Step 1 — Control machine: fetch and verify the arm64 release tarball** for the exact commit you are about to roll out (refuses non-`main`, non-`push`, failed, or mismatched-checksum runs):
+
+```bash
+COMMIT=$(git rev-parse <ref>)
+python3 scripts/fetch_release.py "$COMMIT" --arch arm64
+```
+
+Note the printed path under `.tmp/releases/silvasonic-<version>+<sha8>-linux-arm64.tar.zst`.
+
+**Step 2 — Control machine: run `deploy/prototype/station.yml` (never `--diff`)**:
+
+```bash
+ansible-playbook -i deploy/prototype/inventory.yml deploy/prototype/station.yml \
+  -e silvasonic_ref="$COMMIT" \
+  -e silvasonic_release_tarball=.tmp/releases/silvasonic-<version>+<sha8>-linux-arm64.tar.zst \
+  -e silvasonic_image_source=ghcr
+```
+
+Omit `-e silvasonic_image_source=ghcr` to build container images locally under QEMU instead of pulling from GHCR. Before changing anything on the station, the play verifies that the tarball exists, its checksums and `target_arch` match the station, and its manifest `commit` matches `$COMMIT`. It then installs the native release while the old stack still records, stops the old stack, removes and verifies zero surviving legacy Recorder containers, starts the new stack, triggers udev only for plugged USB microphones without an active unit, removes retired FFmpeg Recorder images from Podman, and prints the unit summary.
+
+Optional idempotency check: running the exact same `ansible-playbook` command a second time skips tarball staging, `init-env`, `install`, and udev triggers (`converged: true`), leaves all Recorder units running without restarting them, and rewrites no config file.
+
+**Step 3 — What to read right afterwards** (on the station, e.g. `ssh station@station-bench-01.local`):
+
+1. **End of play output:** check that `Show what runs` lists no `silvasonic-recorder*` container, `Show the native Recorders` prints every plugged microphone as `active  recording (version=..., rev=..., segments=...)`, and note the printed `--audio-loss-since <unix_ts>` command.
+2. **Installer view of `current` and active Recorders:**
+
+   ```bash
+   sudo python3 -I /opt/silvasonic/current/deploy/native/install.py status
+   ```
+
+3. **Units beside Controller config files and zero legacy Recorder containers:**
+
+   ```bash
+   systemctl list-units --all --no-legend --plain 'silvasonic-recorder@*.service'
+   ls -la ~/silvasonic-data/config/recorder/
+   podman ps -a --format '{{.Names}}\t{{.Status}}\t{{.Label "io.silvasonic.service"}}' | grep -i recorder || true
+   ```
+
+4. **Recorder journal logs** (native Recorders log to journald, not Podman; the Station API's container log view does not show them yet):
+
+   ```bash
+   journalctl -u 'silvasonic-recorder@*' -n 50 --no-pager
+   ```
+
+5. **Rollout switch gap** (wait ~60 s after the play finishes so the first post-switch segment has a successor, then run the exact command printed at the end of the play):
+
+   ```bash
+   python3 ~/measure_station.py --workspace ~/silvasonic-data --audio-loss-since <rollout_unix_ts>
+   ```
+
+6. **Read-only baseline acceptance check (no fault injected, 0 s audio cost):**
+
+   ```bash
+   python3 -I /opt/silvasonic/current/deploy/native/accept_recorder.py --window 120
+   ```
+
+---
+
+### 2. What a Good First Hour and First 24 Hours Look Like
+
+#### First Hour Checks (One Command per Risk)
+
+| Check | Good Result | Command on Station |
+| --- | --- | --- |
+| **Switch gap** (last WAV to first FLAC) | `< 60 s` gap at the switch; `frames_lost_before == 0` on steady segments afterwards | `ls -lt ~/silvasonic-data/recorder/<workspace>/data/raw/ \| head -n 10` and `python3 ~/measure_station.py --workspace ~/silvasonic-data --audio-loss-since <rollout_unix_ts>` |
+| **No two owners of one card** (`device_busy`) | Zero legacy Recorder containers; every unit in `recording` (never `standby` / `device_busy`) | `podman ps -a --filter label=io.silvasonic.service=recorder` (must be empty) and `python3 -c 'import glob,json; [print(p, json.load(open(p))["recorder"]["state"], json.load(open(p))["recorder"].get("reason")) for p in sorted(glob.glob("/run/silvasonic/*/status.json"))]'` |
+| **udev vs Controller ID match** | Every `silvasonic-recorder@<id>.service` has a matching `<id>.json` and none sits in `standby (no_config)` | `systemctl list-units --no-legend --plain 'silvasonic-recorder@*.service'` and `ls -1 ~/silvasonic-data/config/recorder/` |
+| **Sandbox & `/home` drop-in** (`ProtectHome`, `ReadWritePaths`) | Zero `226/NAMESPACE` or `EACCES` errors; `NRestarts=0` and `start_count` = `1` | `systemctl show -p ActiveState,SubState,NRestarts,Result 'silvasonic-recorder@*.service'`, `head -n 1 /run/silvasonic/*/start_count`, and `journalctl -u 'silvasonic-recorder@*' --since '1 hour ago' \| grep -E '226/NAMESPACE\|EACCES\|Permission denied' \|\| true` |
+| **Debian 13 runtime ABI** | Binary starts cleanly, matches `current`, and has zero `not found` libraries (`install.py` already checked `--version` before switching `current`) | `/opt/silvasonic/current/bin/silvasonic-recorder --version && ldd /opt/silvasonic/current/bin/silvasonic-recorder` |
+| **SD-card write stalls** | `oldest_awaiting_promotion_s` is `null` or small (`< 10 s`), `failed_syncs == 0`, zero `recorder.inter_run_gap` events after the switch | `python3 -c 'import glob,json; [print(p, {k: json.load(open(p))["meta"]["recording"][k] for k in ("oldest_awaiting_promotion_s","failed_syncs","ring_fill_pct","ring_overruns")}) for p in sorted(glob.glob("/run/silvasonic/*/status.json")) if "recording" in json.load(open(p)).get("meta",{})]'` and `journalctl -u 'silvasonic-recorder@*' --since '1 hour ago' \| grep 'inter_run_gap' \|\| true` |
+| **CPU & memory at 384 kHz** (FLAC + soxr) | `frames_dropped == 0`, `MemoryPeak` well below `MemoryHigh`/`MemoryMax` (`256M`), steady CPU | `systemctl show -p MemoryCurrent,MemoryPeak,MemoryHigh,MemoryMax,CPUUsageNSec 'silvasonic-recorder@*.service'` and `python3 -c 'import glob,json; [print(p, "frames_dropped=", json.load(open(p))["recorder"]["frames_dropped"]) for p in sorted(glob.glob("/run/silvasonic/*/status.json")) if "recorder" in json.load(open(p))]'` |
+| **FLAC indexing & API readers** | `accept_recorder.py` check `indexed.ok == true`; Station API reports `capture` healthy (never `no_heartbeat`) | `python3 -I /opt/silvasonic/current/deploy/native/accept_recorder.py --window 120` and `curl -s http://127.0.0.1:8000/api/v1/station/status \| python3 -c 'import json,sys; [print(c["id"], c["state"], c.get("message")) for c in json.load(sys.stdin)["components"] if c["kind"]=="capture"]'` |
+| **Ops measurement script visibility** | `measure_station.py` counts FLAC segments and reports `0.00 s` lost after the switch | `cd ~/silvasonic && python3 ~/measure_station.py --workspace ~/silvasonic-data --audio-loss-since "$(date -d '1 hour ago' +%s)"` |
+
+#### First 24 Hours Targets (10 s Segments)
+
+Run a 24-hour read-only soak or inspect the station after 24 hours:
+
+```bash
+python3 -I /opt/silvasonic/current/deploy/native/accept_recorder.py --soak 24
+```
+
+| 24 h Target | Command on Station |
+| --- | --- |
+| **8,640 journal lines and FLAC files per full UTC day per enabled stream** | `DAY=$(date -u -d yesterday +%Y-%m-%d); wc -l ~/silvasonic-data/recorder/<workspace>/journal/segments-${DAY}.jsonl && find ~/silvasonic-data/recorder/<workspace>/data/raw -name "${DAY//-/}_*.flac" \| wc -l` |
+| **0 short or missing segments** (except planned restarts) | `python3 ~/measure_station.py --workspace ~/silvasonic-data --audio-loss-since "$(date -d '24 hours ago' +%s)"` |
+| **`.buffer/` and `data/recovered/` empty** | `find ~/silvasonic-data/recorder -path '*/.buffer/*' -o -path '*/data/recovered/*'` (must print nothing) |
+| **`verify --config` exits 0** (pre-cut-over WAV files are reported as `unjournaled_files`, not errors) | `/opt/silvasonic/current/bin/silvasonic-recorder verify --config ~/silvasonic-data/config/recorder/0869-0389-00000000CAFE.json ~/silvasonic-data/recorder/ultramic-384-evo-cafe` |
+| **0 restarts** (`NRestarts=0`, unchanged `start_count`) | `systemctl show -p NRestarts 'silvasonic-recorder@*.service' && head -n 1 /run/silvasonic/*/start_count` |
+| **`recordings` DB rows match journal lines** after the 10-minute index grace | `python3 -I /opt/silvasonic/current/deploy/native/accept_recorder.py --window 120` (`indexed.ok == true`) |
+| **Disk growth well below WAV** (384 kHz 16-bit mono WAV is ~2.76 GB/h, ~66 GB/24 h) | `du -sh ~/silvasonic-data/recorder/*` and `df -h ~/silvasonic-data` |
+
+---
+
+### 3. `accept_recorder.py` Faults on a Recording Station
+
+| Mode / Fault | Safe on a Recording Station? | Audio Cost | Notes |
+| --- | --- | --- | --- |
+| Default (`--window 120`) or `--soak <H>` | **Yes** (read-only) | **0 s** | Never stops or restarts units, never edits configs or deletes recordings. |
+| `--fault config-change` | **Yes** | **~0 s** | Bumps `revision` atomically and restores the original file; Recorder reloads in-process without restarting (`start_count` unchanged). |
+| `--fault config-remove` | **Only on a bench window, with Controller stopped first** | **~2–6 s** (1 short segment finalised cleanly + standby pause until restore) | A running Controller rewrites `<id>.json` within ~1 s, causing `accept_recorder.py` to fail fast with an error telling you to stop the Controller first. Run `podman stop silvasonic-controller`, run `accept_recorder.py --fault config-remove`, then `podman start silvasonic-controller`. |
+| `--fault sigkill` | **Bench only** (planned gap) | **~2–5 s** (`RestartSec=2s` + open segment rescued to journal before restart) | Kills `MainPID` once and verifies rescue + cross-run gap. |
+| `--fault-usb-unbind <usb-dev>` | **Bench only, root only** | **~5–15 s** (full USB device detach and re-enumeration) | Requires `sudo` with root-only staged script; unbinds the USB device at sysfs level and rebinds it. |
+
+---
+
+### 4. Manual Way Back to `v0.9.3` (No Automation)
+
+Use this manual procedure if the first rollout must return to `v0.9.3` (containerized FFmpeg Recorder). Recordings on disk (both older `.wav` and new `.flac` files) are never deleted.
+
+1. **On the station — stop the stack and uninstall the native Recorder host files** (keeps `/opt/silvasonic/releases/` and all audio data):
+
+   ```bash
+   cd ~/silvasonic && just stop
+   sudo python3 -I /opt/silvasonic/current/deploy/native/install.py uninstall
+   rm -rf ~/silvasonic-data/config/recorder
+   ```
+
+2. **Schema caveat (`main` is schema 5, `v0.9.3` is schema 4):** there is no automatic downgrade of SQLite migrations. Before starting `v0.9.3`, set the schema-5 database aside and restore the dated pre-migration backup written during step 3 of the rollout (`silvasonic.db.pre-migration-<YYYYMMDDTHHMMSSZ>`, logged in `migrate.backup_written`), deleting any `-wal` and `-shm` files:
+
+   ```bash
+   ls -lt ~/silvasonic-data/database/silvasonic.db*
+   STAMP=$(date -u +%Y%m%dT%H%M%SZ)
+   mv ~/silvasonic-data/database/silvasonic.db ~/silvasonic-data/database/silvasonic-schema5-${STAMP}.db
+   rm -f ~/silvasonic-data/database/silvasonic.db-wal ~/silvasonic-data/database/silvasonic.db-shm
+   cp -a ~/silvasonic-data/database/silvasonic.db.pre-migration-<YYYYMMDDTHHMMSSZ> ~/silvasonic-data/database/silvasonic.db
+   ```
+
+   *(FLAC files recorded during the test stay safely on disk under `~/silvasonic-data/recorder/<workspace>/data/raw/`; `v0.9.3` simply ignores them and resumes recording WAV.)*
+
+3. **On the control machine — replay `v0.9.3`** (omit `silvasonic_release_tarball`, because `v0.9.3` does not carry `deploy/native/install.py`, and never pass `--diff`):
+
+   ```bash
+   ansible-playbook -i deploy/prototype/inventory.yml deploy/prototype/station.yml \
+     -e silvasonic_ref=v0.9.3 \
+     -e silvasonic_image_source=ghcr \
+     -e silvasonic_ghcr_tag=v0.9.3-arm64
+   ```
