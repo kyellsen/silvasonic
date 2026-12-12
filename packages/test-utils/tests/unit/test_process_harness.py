@@ -23,6 +23,8 @@ from silvasonic.test_utils.process_harness import (
     generate_gateway_credentials,
     listening_tcp_endpoints,
     listening_tcp_ports,
+    process_group_is_alive,
+    process_is_alive,
     require_caddy_binary,
     require_native_tool_or_skip,
 )
@@ -68,7 +70,7 @@ class TestNotifySocket:
 
             stop = False
             def _handle(_signum, _frame):
-                nonlocal stop
+                global stop
                 stop = True
 
             signal.signal(signal.SIGTERM, _handle)
@@ -237,7 +239,7 @@ class TestStatusFileReadiness:
 
             stop = False
             def _handle(_signum, _frame):
-                nonlocal stop
+                global stop
                 stop = True
 
             signal.signal(signal.SIGTERM, _handle)
@@ -349,13 +351,13 @@ class TestTeardownAndLeakPrevention:
         proc.wait_for_notify("READY=1", timeout=5.0)
         grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
         pgid = proc.pgid
+        assert process_is_alive(grandchild_pid)
+        assert process_group_is_alive(pgid)
 
         harness.close(keep_logs=False, print_logs=False, timeout=0.4)
 
-        with pytest.raises(ProcessLookupError):
-            os.killpg(pgid, 0)
-        with pytest.raises(ProcessLookupError):
-            os.kill(grandchild_pid, 0)
+        assert not process_group_is_alive(pgid)
+        assert not process_is_alive(grandchild_pid)
         assert not station_root.exists()
         assert not socket_dir.exists()
 
@@ -575,7 +577,7 @@ class TestListeningTcpPorts:
             import os, signal, socket, time
             stop = False
             def _handle(_s, _f):
-                nonlocal stop
+                global stop
                 stop = True
             signal.signal(signal.SIGTERM, _handle)
             with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
@@ -589,7 +591,7 @@ class TestListeningTcpPorts:
             import os, signal, socket, time
             stop = False
             def _handle(_s, _f):
-                nonlocal stop
+                global stop
                 stop = True
             signal.signal(signal.SIGTERM, _handle)
             srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
