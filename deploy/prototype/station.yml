@@ -938,141 +938,148 @@
         - name: Check whether the native Recorder release is already installed and converged
           become: true
           no_log: true
+          environment:
+            PATH: /usr/sbin:/usr/bin:/sbin:/bin
           ansible.builtin.command:
             argv:
               - /usr/bin/python3
+              - -I
               - -c
               - |
                 import importlib.util, json, os, pathlib, stat, subprocess, sys
-                release_id, expected_commit, expected_arch, exp_data, exp_runtime = sys.argv[1:6]
-                root = pathlib.Path(sys.argv[6]) if len(sys.argv) > 6 else pathlib.Path("/")
-                def _norm(p):
-                    return "/" + "/".join(part for part in p.strip().split("/") if part)
-                exp_data = _norm(exp_data)
-                exp_runtime = _norm(exp_runtime)
-                out = {"converged": False, "env_mismatch": None}
-                env_path = root / "etc/silvasonic/station.env"
-                if env_path.is_file():
-                    parsed = {}
-                    for raw in env_path.read_text(encoding="utf-8").splitlines():
-                        line = raw.strip()
-                        if not line or line.startswith("#") or "=" not in line:
-                            continue
-                        k, _, v = line.partition("=")
-                        parsed[k.strip()] = v.strip()
-                    got_data = _norm(parsed["SILVASONIC_DATA_ROOT"]) if "SILVASONIC_DATA_ROOT" in parsed else None
-                    got_runtime = _norm(parsed["SILVASONIC_RUNTIME_PATH"]) if "SILVASONIC_RUNTIME_PATH" in parsed else None
-                    if got_data != exp_data or got_runtime != exp_runtime:
-                        out["env_mismatch"] = (
-                            f"/etc/silvasonic/station.env disagrees with the play "
-                            f"(data_root={got_data!r} vs {exp_data!r}, "
-                            f"runtime_path={got_runtime!r} vs {exp_runtime!r})"
-                        )
+                try:
+                    release_id, expected_commit, expected_arch, exp_data, exp_runtime = sys.argv[1:6]
+                    root = pathlib.Path(sys.argv[6]) if len(sys.argv) > 6 else pathlib.Path("/")
+                    def _norm(p):
+                        return "/" + "/".join(part for part in p.strip().split("/") if part)
+                    exp_data = _norm(exp_data)
+                    exp_runtime = _norm(exp_runtime)
+                    out = {"converged": False, "env_mismatch": None}
+                    env_path = root / "etc/silvasonic/station.env"
+                    if env_path.is_file():
+                        parsed = {}
+                        for raw in env_path.read_text(encoding="utf-8").splitlines():
+                            line = raw.strip()
+                            if not line or line.startswith("#") or "=" not in line:
+                                continue
+                            k, _, v = line.partition("=")
+                            parsed[k.strip()] = v.strip()
+                        got_data = _norm(parsed["SILVASONIC_DATA_ROOT"]) if "SILVASONIC_DATA_ROOT" in parsed else None
+                        got_runtime = _norm(parsed["SILVASONIC_RUNTIME_PATH"]) if "SILVASONIC_RUNTIME_PATH" in parsed else None
+                        if got_data != exp_data or got_runtime != exp_runtime:
+                            out["env_mismatch"] = (
+                                f"/etc/silvasonic/station.env disagrees with the play "
+                                f"(data_root={got_data!r} vs {exp_data!r}, "
+                                f"runtime_path={got_runtime!r} vs {exp_runtime!r})"
+                            )
+                            print(json.dumps(out))
+                            sys.exit(0)
+                    else:
                         print(json.dumps(out))
                         sys.exit(0)
-                else:
-                    print(json.dumps(out))
-                    sys.exit(0)
-                cur_link = root / "opt/silvasonic/current"
-                if not cur_link.is_symlink() or pathlib.Path(os.readlink(cur_link)).name != release_id:
-                    print(json.dumps(out))
-                    sys.exit(0)
-                release_dir = root / "opt/silvasonic/releases" / release_id
-                mf_path = release_dir / "manifest.json"
-                if not mf_path.is_file():
-                    print(json.dumps(out))
-                    sys.exit(0)
-                try:
-                    mf = json.loads(mf_path.read_text(encoding="utf-8"))
-                except (OSError, json.JSONDecodeError):
-                    print(json.dumps(out))
-                    sys.exit(0)
-                if mf.get("commit") != expected_commit or mf.get("target_arch") != expected_arch:
-                    print(json.dumps(out))
-                    sys.exit(0)
-                state_path = root / "opt/silvasonic/managed-host-files.json"
-                if not state_path.is_file():
-                    print(json.dumps(out))
-                    sys.exit(0)
-                try:
-                    managed = json.loads(state_path.read_text(encoding="utf-8"))
-                except (OSError, json.JSONDecodeError):
-                    print(json.dumps(out))
-                    sys.exit(0)
-                if managed.get("release") != release_id or managed.get("reloads_pending", True):
-                    print(json.dumps(out))
-                    sys.exit(0)
-                files = managed.get("files")
-                if not isinstance(files, list) or not files or not all(isinstance(rel, str) for rel in files):
-                    print(json.dumps(out))
-                    sys.exit(0)
-                installer = release_dir / "deploy" / "native" / "install.py"
-                try:
-                    inst_st = os.lstat(installer)
-                except OSError:
-                    print(json.dumps(out))
-                    sys.exit(0)
-                if not stat.S_ISREG(inst_st.st_mode):
-                    print(json.dumps(out))
-                    sys.exit(0)
-                if os.geteuid() == 0 and (inst_st.st_uid != 0 or (inst_st.st_mode & 0o022) != 0):
-                    print(json.dumps(out))
-                    sys.exit(0)
-                try:
-                    spec = importlib.util.spec_from_file_location("silvasonic_native_install_check", installer)
-                    if spec is None or spec.loader is None:
-                        raise RuntimeError("cannot load installer")
-                    mod = importlib.util.module_from_spec(spec)
-                    sys.modules[spec.name] = mod
-                    spec.loader.exec_module(mod)
-                    env_obj = mod.read_station_env(root)
-                    owner_obj = mod.resolve_data_root_owner(root, env_obj.data_root)
-                    desired = mod._desired_host_files(release_dir, env_obj, owner_obj)
-                except Exception:
-                    print(json.dumps(out))
-                    sys.exit(0)
-                if set(files) != set(desired):
-                    print(json.dumps(out))
-                    sys.exit(0)
-                for rel, expected_bytes in desired.items():
-                    dest = root / rel
+                    cur_link = root / "opt/silvasonic/current"
+                    if not cur_link.is_symlink() or pathlib.Path(os.readlink(cur_link)).name != release_id:
+                        print(json.dumps(out))
+                        sys.exit(0)
+                    release_dir = root / "opt/silvasonic/releases" / release_id
+                    mf_path = release_dir / "manifest.json"
+                    if not mf_path.is_file():
+                        print(json.dumps(out))
+                        sys.exit(0)
                     try:
-                        dst_st = os.lstat(dest)
-                        if not stat.S_ISREG(dst_st.st_mode) or (dst_st.st_mode & 0o777) != 0o644:
-                            print(json.dumps(out))
-                            sys.exit(0)
-                        if dest.read_bytes() != expected_bytes:
-                            print(json.dumps(out))
-                            sys.exit(0)
+                        mf = json.loads(mf_path.read_text(encoding="utf-8"))
+                    except (OSError, json.JSONDecodeError):
+                        print(json.dumps(out))
+                        sys.exit(0)
+                    if mf.get("commit") != expected_commit or mf.get("target_arch") != expected_arch:
+                        print(json.dumps(out))
+                        sys.exit(0)
+                    state_path = root / "opt/silvasonic/managed-host-files.json"
+                    if not state_path.is_file():
+                        print(json.dumps(out))
+                        sys.exit(0)
+                    try:
+                        managed = json.loads(state_path.read_text(encoding="utf-8"))
+                    except (OSError, json.JSONDecodeError):
+                        print(json.dumps(out))
+                        sys.exit(0)
+                    if managed.get("release") != release_id or managed.get("reloads_pending", True):
+                        print(json.dumps(out))
+                        sys.exit(0)
+                    files = managed.get("files")
+                    if not isinstance(files, list) or not files or not all(isinstance(rel, str) for rel in files):
+                        print(json.dumps(out))
+                        sys.exit(0)
+                    installer = release_dir / "deploy" / "native" / "install.py"
+                    try:
+                        inst_st = os.lstat(installer)
                     except OSError:
                         print(json.dumps(out))
                         sys.exit(0)
-                proc = subprocess.run(
-                    ["/usr/bin/python3", "-I", str(installer), "--root", str(root), "status"],
-                    capture_output=True, text=True, check=False,
-                )
-                if proc.returncode != 0:
-                    print(json.dumps(out))
-                    sys.exit(0)
-                try:
-                    st = json.loads(proc.stdout)
-                except json.JSONDecodeError:
-                    print(json.dumps(out))
-                    sys.exit(0)
-                if not st.get("ok") or st.get("current") != release_id:
-                    print(json.dumps(out))
-                    sys.exit(0)
-                for rec in st.get("active_recorders", []):
-                    if (
-                        rec.get("release") != release_id
-                        or rec.get("status_version") != release_id
-                        or rec.get("status_error") is not None
-                        or rec.get("state") == "stopped"
-                    ):
+                    if not stat.S_ISREG(inst_st.st_mode):
                         print(json.dumps(out))
                         sys.exit(0)
-                out["converged"] = True
-                print(json.dumps(out))
+                    if os.geteuid() == 0 and (inst_st.st_uid != 0 or (inst_st.st_mode & 0o022) != 0):
+                        print(json.dumps(out))
+                        sys.exit(0)
+                    try:
+                        spec = importlib.util.spec_from_file_location("silvasonic_native_install_check", installer)
+                        if spec is None or spec.loader is None:
+                            raise RuntimeError("cannot load installer")
+                        mod = importlib.util.module_from_spec(spec)
+                        sys.modules[spec.name] = mod
+                        spec.loader.exec_module(mod)
+                        env_obj = mod.read_station_env(root)
+                        owner_obj = mod.resolve_data_root_owner(root, env_obj.data_root)
+                        desired = mod._desired_host_files(release_dir, env_obj, owner_obj)
+                    except Exception:
+                        print(json.dumps(out))
+                        sys.exit(0)
+                    if set(files) != set(desired):
+                        print(json.dumps(out))
+                        sys.exit(0)
+                    for rel, expected_bytes in desired.items():
+                        dest = root / rel
+                        try:
+                            dst_st = os.lstat(dest)
+                            if not stat.S_ISREG(dst_st.st_mode) or (dst_st.st_mode & 0o777) != 0o644:
+                                print(json.dumps(out))
+                                sys.exit(0)
+                            if dest.read_bytes() != expected_bytes:
+                                print(json.dumps(out))
+                                sys.exit(0)
+                        except OSError:
+                            print(json.dumps(out))
+                            sys.exit(0)
+                    proc = subprocess.run(
+                        ["/usr/bin/python3", "-I", str(installer), "--root", str(root), "status"],
+                        capture_output=True, text=True, check=False,
+                    )
+                    if proc.returncode != 0:
+                        print(json.dumps(out))
+                        sys.exit(0)
+                    try:
+                        st = json.loads(proc.stdout)
+                    except json.JSONDecodeError:
+                        print(json.dumps(out))
+                        sys.exit(0)
+                    if not st.get("ok") or st.get("current") != release_id:
+                        print(json.dumps(out))
+                        sys.exit(0)
+                    for rec in st.get("active_recorders", []):
+                        if (
+                            rec.get("release") != release_id
+                            or rec.get("status_version") != release_id
+                            or rec.get("status_error") is not None
+                            or rec.get("state") == "stopped"
+                        ):
+                            print(json.dumps(out))
+                            sys.exit(0)
+                    out["converged"] = True
+                    print(json.dumps(out))
+                except Exception as exc:
+                    print(json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}))
+                    sys.exit(1)
               - "{{ silvasonic_release_meta.release_id }}"
               - "{{ silvasonic_commit }}"
               - "{{ ansible_facts['architecture'] }}"
@@ -1080,7 +1087,17 @@
               - "{{ silvasonic_runtime_path }}"
           register: silvasonic_native_check
           changed_when: false
+          failed_when: false
           check_mode: false
+
+        - name: Report native Recorder convergence check failure
+          ansible.builtin.fail:
+            msg: >-
+              {%- set raw = silvasonic_native_check.stdout | default('') | trim -%}
+              {%- set parsed = (raw | from_json) if raw.startswith('{') else {} -%}
+              Native Recorder convergence check failed (exit code {{ silvasonic_native_check.rc }}):
+              {{ parsed.error | default('no structured error reported') }}
+          when: silvasonic_native_check.rc != 0
 
         - name: Record native Recorder convergence state
           ansible.builtin.set_fact:
@@ -1125,9 +1142,12 @@
 
         - name: Stage deploy/native/install.py from the verified release tarball
           become: true
+          environment:
+            PATH: /usr/sbin:/usr/bin:/sbin:/bin
           ansible.builtin.command:
             argv:
               - /usr/bin/python3
+              - -I
               - -c
               - |
                 import importlib, io, os, pathlib, shutil, subprocess, sys, tarfile
@@ -1176,6 +1196,8 @@
         - name: Initialise /etc/silvasonic/station.env with the installer
           become: true
           no_log: true
+          environment:
+            PATH: /usr/sbin:/usr/bin:/sbin:/bin
           ansible.builtin.command:
             argv:
               - /usr/bin/python3
@@ -1191,9 +1213,24 @@
           changed_when: >-
             (silvasonic_native_init_env.rc == 0)
             and ((silvasonic_native_init_env.stdout | from_json).changed | default(false) | bool)
+          failed_when: false
+
+        - name: Report native Recorder init-env failure
+          ansible.builtin.fail:
+            msg: >-
+              {%- set raw = silvasonic_native_init_env.stdout | default('') | trim -%}
+              {%- set parsed = (raw | from_json) if raw.startswith('{') else {} -%}
+              install.py init-env failed (exit code {{ silvasonic_native_init_env.rc }}):
+              {{ parsed.error | default('no structured error reported') }}
+          when:
+            - silvasonic_native_init_env is not skipped
+            - silvasonic_native_init_env.rc != 0
 
         - name: Install the native Recorder release with the installer
           become: true
+          no_log: true
+          environment:
+            PATH: /usr/sbin:/usr/bin:/sbin:/bin
           ansible.builtin.command:
             argv:
               - /usr/bin/python3
@@ -1206,6 +1243,18 @@
           changed_when: >-
             (silvasonic_native_install.rc == 0)
             and ((silvasonic_native_install.stdout | from_json).changed | default(false) | bool)
+          failed_when: false
+
+        - name: Report native Recorder install failure
+          ansible.builtin.fail:
+            msg: >-
+              {%- set raw = silvasonic_native_install.stdout | default('') | trim -%}
+              {%- set parsed = (raw | from_json) if raw.startswith('{') else {} -%}
+              install.py install failed (exit code {{ silvasonic_native_install.rc }}):
+              {{ parsed.error | default('no structured error reported') }}
+          when:
+            - silvasonic_native_install is not skipped
+            - silvasonic_native_install.rc != 0
 
         - name: Remove the staged native release tarball after installation
           become: true

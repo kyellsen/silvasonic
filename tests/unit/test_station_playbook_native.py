@@ -381,14 +381,20 @@ class TestR1NativeReleasePreflightAndInstall:
         install_task = _find_leaf_task(
             tasks, "Install the native Recorder release with the installer"
         )
-        for task, subcmd in ((init_task, "init-env"), (install_task, "install")):
+        for task, subcmd, fail_name in (
+            (init_task, "init-env", "Report native Recorder init-env failure"),
+            (install_task, "install", "Report native Recorder install failure"),
+        ):
             assert task.get("become") is True
-            assert "failed_when" not in task
+            assert task.get("no_log") is True
+            assert task.get("failed_when") is False
             assert "ignore_errors" not in task
             argv = task["ansible.builtin.command"]["argv"]
             assert argv[:2] == ["/usr/bin/python3", "-I"]
             assert argv[2].endswith("/install.py")
             assert argv[3] == subcmd
+            fail_task = _find_leaf_task(tasks, fail_name)
+            assert "ansible.builtin.fail" in fail_task
 
         # Guarded changed_when must NOT call from_json when rc != 0 (avoids masking stderr).
         for task, reg in (
@@ -401,9 +407,10 @@ class TestR1NativeReleasePreflightAndInstall:
             assert _eval_expr(cw, **{reg: {"rc": 0, "stdout": '{"changed": true}'}}) is True
 
         # Stage script extracts deploy/native/install.py faithfully (changed, then unchanged).
-        stage_script = _find_leaf_task(
+        stage_argv = _find_leaf_task(
             tasks, "Stage deploy/native/install.py from the verified release tarball"
-        )["ansible.builtin.command"]["argv"][2]
+        )["ansible.builtin.command"]["argv"]
+        stage_script = stage_argv[stage_argv.index("-c") + 1]
         # Avoid os.chown(0, 0) when running unprivileged in unit tests.
         non_root_script = stage_script.replace(
             "os.chown(tmp, 0, 0)", "os.chown(tmp, os.getuid(), os.getgid())"
@@ -1116,7 +1123,8 @@ class TestR5SecondPlayIdempotencyAndUpgrade:
         check_task = _find_leaf_task(
             tasks, "Check whether the native Recorder release is already installed and converged"
         )
-        raw_script = check_task["ansible.builtin.command"]["argv"][2]
+        check_argv = check_task["ansible.builtin.command"]["argv"]
+        raw_script = check_argv[check_argv.index("-c") + 1]
 
         fake_bin = tmp_path / "fake_bin"
         fake_bin.mkdir()
@@ -1365,6 +1373,142 @@ class TestR6NoSecretsInOutput:
                             f"Task {task.get('name')!r} writes .env/station.env without diff: false"
                         )
         assert guarded_count >= 5
+
+    def test_c3_root_tasks_use_fixed_system_path_and_isolated_python(self) -> None:
+        """C3: every root command/shell in rc3 blocks sets fixed system PATH; no root python3 -c lacks -I."""
+        play = _load_play()
+        tasks = play["tasks"]
+        expected_path = "/usr/sbin:/usr/bin:/sbin:/bin"
+
+        # 1. Sweep every rc3 block's become: true command/shell tasks for fixed PATH.
+        rc3_block_names = (
+            "Install or converge the native Recorder release while the old stack records",
+            "Clean up leftover network-helper paths under /run/silvasonic",
+            "Ensure the shared runtime directory exists before starting the stack",
+            "Activate and prove native Recorder units for plugged USB microphones",
+        )
+        checked_root_cmds = 0
+        for block_name in rc3_block_names:
+            _, block_task = _find_top_task(tasks, block_name)
+            for leaf in _iter_leaf_tasks([block_task]):
+                if not leaf.get("become"):
+                    continue
+                if "ansible.builtin.command" not in leaf and "ansible.builtin.shell" not in leaf:
+                    continue
+                checked_root_cmds += 1
+                env = leaf.get("environment")
+                assert env == {"PATH": expected_path}, (
+                    f"Root task {leaf.get('name')!r} must pin environment.PATH to "
+                    f"{expected_path!r}, got {env!r}"
+                )
+        assert checked_root_cmds == 7
+
+        # 2. Global play sweep: no become: true task invoking python3 -c may omit -I.
+        root_inline_python = 0
+        for leaf in _iter_leaf_tasks(tasks):
+            if not leaf.get("become"):
+                continue
+            for mod in ("ansible.builtin.command", "ansible.builtin.shell"):
+                if mod not in leaf:
+                    continue
+                spec = leaf[mod]
+                if isinstance(spec, dict) and isinstance(spec.get("argv"), list):
+                    argv = [str(a) for a in spec["argv"]]
+                    if argv and ("python3" in Path(argv[0]).name) and "-c" in argv:
+                        root_inline_python += 1
+                        c_idx = argv.index("-c")
+                        assert "-I" in argv[1:c_idx], (
+                            f"Root inline python3 task {leaf.get('name')!r} must pass -I before -c"
+                        )
+                else:
+                    cmd = str(spec.get("cmd", spec) if isinstance(spec, dict) else spec)
+                    if "python3" in cmd and " -c " in cmd:
+                        root_inline_python += 1
+                        assert " -I " in cmd, (
+                            f"Root inline python3 task {leaf.get('name')!r} must pass -I"
+                        )
+        assert root_inline_python >= 5
+
+    def test_c6_no_log_installer_refusal_surfaces_error_and_exit_code_without_station_env(
+        self, tmp_path: Path
+    ) -> None:
+        """C6: real install.py init-env refusal surfaces error + exit code without station.env contents."""
+        tasks = _load_play()["tasks"]
+        init_task = _find_leaf_task(
+            tasks, "Initialise /etc/silvasonic/station.env with the installer"
+        )
+        init_fail = _find_leaf_task(tasks, "Report native Recorder init-env failure")
+        install_task = _find_leaf_task(
+            tasks, "Install the native Recorder release with the installer"
+        )
+        install_fail = _find_leaf_task(tasks, "Report native Recorder install failure")
+        check_task = _find_leaf_task(
+            tasks, "Check whether the native Recorder release is already installed and converged"
+        )
+        check_fail = _find_leaf_task(tasks, "Report native Recorder convergence check failure")
+
+        assert init_task.get("no_log") is True
+        assert install_task.get("no_log") is True
+        assert check_task.get("no_log") is True
+
+        # Invoke real deploy/native/install.py init-env on a missing data root.
+        fake_root = tmp_path / "root"
+        fake_root.mkdir()
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                str(_ROOT / "deploy" / "native" / "install.py"),
+                "--root",
+                str(fake_root),
+                "init-env",
+                "--data-root",
+                "/home/station/missing-data-root",
+                "--runtime-path",
+                "/run/silvasonic",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == native_install.EXIT_PRECONDITION
+        payload = json.loads(proc.stdout)
+        assert payload["ok"] is False
+
+        rendered = _render_str(
+            str(init_fail["ansible.builtin.fail"]["msg"]),
+            silvasonic_native_init_env={"rc": proc.returncode, "stdout": proc.stdout},
+        )
+        assert str(proc.returncode) in rendered
+        assert payload["error"] in rendered
+        assert "SILVASONIC_DATA_ROOT=" not in rendered
+        assert "SILVASONIC_RUNTIME_PATH=" not in rendered
+
+        # Same for install refusal and convergence check refusal: only error + exit code, no secrets.
+        fake_install_out = json.dumps(
+            {
+                "ok": False,
+                "error": "binary --version failed (ABI mismatch)",
+                "station_env_raw": "SILVASONIC_DATA_ROOT=/secret/do-not-print",
+            }
+        )
+        rendered_install = _render_str(
+            str(install_fail["ansible.builtin.fail"]["msg"]),
+            silvasonic_native_install={"rc": 4, "stdout": fake_install_out},
+        )
+        assert "4" in rendered_install
+        assert "ABI mismatch" in rendered_install
+        assert "do-not-print" not in rendered_install
+
+        rendered_check = _render_str(
+            str(check_fail["ansible.builtin.fail"]["msg"]),
+            silvasonic_native_check={
+                "rc": 1,
+                "stdout": json.dumps({"ok": False, "error": "PermissionError: /etc/silvasonic"}),
+            },
+        )
+        assert "1" in rendered_check
+        assert "PermissionError" in rendered_check
 
 
 @pytest.mark.unit
