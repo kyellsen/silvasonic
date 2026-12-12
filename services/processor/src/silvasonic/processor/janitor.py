@@ -1339,10 +1339,14 @@ class JournalPruneResult:
     pruned_files: list[str] = field(default_factory=list)
 
 
-#: How often (seconds) an unchanged DB-refused journal (``kept_unindexed`` or
-#: ``kept_not_deleted``) is re-checked against SQLite.  A file modification
-#: invalidates the memo immediately regardless of this interval.
+#: How often (seconds) an unchanged ``kept_not_deleted`` journal is re-checked
+#: against SQLite.  A file modification invalidates the memo immediately.
 JOURNAL_DB_RECHECK_INTERVAL_S = 3600.0
+
+#: How often (seconds) an unchanged ``kept_unindexed`` journal is re-checked
+#: against SQLite (at most once per 24 h; audio is already gone from disk so
+#: unindexed rows will not appear during normal retention).
+JOURNAL_UNINDEXED_RECHECK_INTERVAL_S = 86400.0
 
 #: Maximum age (seconds) of the per-workspace audio-date cache before re-listing
 #: ``data/{raw,processed}`` even if directory ``mtime_ns`` looks unchanged.
@@ -1394,9 +1398,14 @@ class JournalPruneState:
     Janitor cycle.
     """
 
-    def __init__(self, db_recheck_interval_s: float = JOURNAL_DB_RECHECK_INTERVAL_S) -> None:
-        """Initialize an empty prune memo with the given DB re-check interval."""
+    def __init__(
+        self,
+        db_recheck_interval_s: float = JOURNAL_DB_RECHECK_INTERVAL_S,
+        unindexed_recheck_interval_s: float = JOURNAL_UNINDEXED_RECHECK_INTERVAL_S,
+    ) -> None:
+        """Initialize an empty prune memo with the given DB re-check intervals."""
         self.db_recheck_interval_s = db_recheck_interval_s
+        self.unindexed_recheck_interval_s = unindexed_recheck_interval_s
         self._dir_audio_dates: dict[str, _WorkspaceAudioDatesCache] = {}
         self._file_memos: dict[tuple[str, str], _JournalMemoEntry] = {}
 
@@ -1410,8 +1419,13 @@ class JournalPruneState:
         if (memo.inode, memo.size, memo.mtime_ns) != (st.st_ino, st.st_size, st.st_mtime_ns):
             return None
         if (
-            memo.verdict in ("kept_unindexed", "kept_not_deleted")
+            memo.verdict == "kept_not_deleted"
             and now_mono - memo.checked_mono >= self.db_recheck_interval_s
+        ):
+            return None
+        if (
+            memo.verdict == "kept_unindexed"
+            and now_mono - memo.checked_mono >= self.unindexed_recheck_interval_s
         ):
             return None
         return memo
