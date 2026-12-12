@@ -65,6 +65,15 @@ class MarkerSyncResult:
     failed: frozenset[str] = frozenset()
 
 
+@dataclass(frozen=True)
+class WorkerModuleStates:
+    """Resolved database state for managed native worker modules."""
+
+    enabled: frozenset[str]
+    disabled: frozenset[str]
+    missing: frozenset[str]
+
+
 class WorkerMarkerStore:
     """Atomic, directory-confined store for presence-only worker marker files."""
 
@@ -173,16 +182,24 @@ class WorkerMarkerStore:
         log.info("worker_markers.disabled", worker=worker, path=str(target))
         return True
 
-    def sync(self, enabled_workers: Iterable[str]) -> MarkerSyncResult:
+    def sync(
+        self,
+        enabled_workers: Iterable[str],
+        *,
+        preserve_workers: Iterable[str] = (),
+    ) -> MarkerSyncResult:
         """Reconcile presence-only marker files for all managed workers.
 
-        Unknown modules (such as ``cloud_sync``) are ignored.  When no worker is
-        enabled and ``markers_dir`` does not exist yet, nothing is created on
-        disk.  Per-worker I/O or confinement errors are isolated so sibling
-        workers are still synchronized.
+        Unknown modules (such as ``cloud_sync``) are ignored.  Workers listed
+        in *preserve_workers* (e.g. missing rows in ``modules``) are left
+        completely untouched on disk (neither created nor unlinked).  When no
+        worker is enabled and ``markers_dir`` does not exist yet, nothing is
+        created on disk.  Per-worker I/O or confinement errors are isolated so
+        sibling workers are still synchronized.
         """
         managed_set = frozenset(self._managed_workers)
-        enabled_set = frozenset(enabled_workers) & managed_set
+        preserve_set = frozenset(preserve_workers) & managed_set
+        enabled_set = (frozenset(enabled_workers) & managed_set) - preserve_set
 
         if not enabled_set and not self._markers_dir.is_dir():
             return MarkerSyncResult(
@@ -198,6 +215,9 @@ class WorkerMarkerStore:
         failed: set[str] = set()
 
         for worker in self._managed_workers:
+            if worker in preserve_set:
+                unchanged.add(worker)
+                continue
             try:
                 if worker in enabled_set:
                     if self.enable(worker):
@@ -252,17 +272,43 @@ class WorkerMarkerStore:
                 _fsync_dir(self._markers_dir)
 
 
+async def evaluate_worker_module_states(
+    session: AsyncSession,
+    *,
+    managed_workers: Iterable[str] = WORKER_MODULES,
+) -> WorkerModuleStates:
+    """Query enabled/disabled/missing states for managed workers in ``modules``.
+
+    A missing row is treated as "no information" (not disabled) so callers keep
+    any existing marker file untouched.  Database exceptions intentionally
+    propagate so callers preserve all markers on read failures (K-01).
+    """
+    managed_set = frozenset(managed_workers)
+    stmt = select(Module).where(Module.id.in_(managed_set))
+    result = await session.execute(stmt)
+    enabled: set[str] = set()
+    disabled: set[str] = set()
+    for mod in result.scalars().all():
+        mod_id = str(mod.id)
+        if mod_id not in managed_set:
+            continue
+        if mod.enabled:
+            enabled.add(mod_id)
+        else:
+            disabled.add(mod_id)
+    missing = managed_set - enabled - disabled
+    return WorkerModuleStates(
+        enabled=frozenset(enabled),
+        disabled=frozenset(disabled),
+        missing=frozenset(missing),
+    )
+
+
 async def evaluate_enabled_workers(
     session: AsyncSession,
     *,
     managed_workers: Iterable[str] = WORKER_MODULES,
 ) -> frozenset[str]:
-    """Query enabled native worker modules from the ``modules`` table.
-
-    Database exceptions intentionally propagate so callers preserve existing
-    marker files untouched on read failures (K-01).
-    """
-    stmt = select(Module.id).where(Module.enabled.is_(True))
-    result = await session.execute(stmt)
-    enabled_ids = frozenset(str(row) for row in result.scalars().all())
-    return enabled_ids & frozenset(managed_workers)
+    """Query enabled native worker modules from the ``modules`` table."""
+    states = await evaluate_worker_module_states(session, managed_workers=managed_workers)
+    return states.enabled

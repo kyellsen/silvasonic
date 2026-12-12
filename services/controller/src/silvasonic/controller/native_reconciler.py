@@ -47,7 +47,8 @@ from silvasonic.controller.recorder_health import RecorderHealthMonitor
 from silvasonic.controller.worker_markers import (
     MarkerSyncResult,
     WorkerMarkerStore,
-    evaluate_enabled_workers,
+    WorkerModuleStates,
+    evaluate_worker_module_states,
 )
 from silvasonic.core.database.models.profiles import MicrophoneProfile as MicProfileDB
 from silvasonic.core.database.models.system import Microphone
@@ -830,6 +831,7 @@ class NativeReconciliationLoop(ReconciliationCore):
         self._status_files_monitor = status_files_monitor or StatusFilesMonitor(self._runtime_path)
         self._last_desired_recorders: list[str] = []
         self._last_enabled_workers: list[str] = []
+        self._missing_worker_modules: frozenset[str] = frozenset()
 
     @property
     def last_desired_recorders(self) -> list[str]:
@@ -862,7 +864,7 @@ class NativeReconciliationLoop(ReconciliationCore):
 
         # Step 2: Evaluate eligible microphones and enabled worker modules from SQLite.
         desired_recorders: list[RecorderConfig] = []
-        enabled_workers: frozenset[str] | None = None
+        module_states: WorkerModuleStates | None = None
         modules_error: str | None = None
         async with self._get_session() as session:
             try:
@@ -873,7 +875,7 @@ class NativeReconciliationLoop(ReconciliationCore):
                 raise CycleAbortedError from None
 
             try:
-                enabled_workers = await evaluate_enabled_workers(
+                module_states = await evaluate_worker_module_states(
                     session,
                     managed_workers=self._worker_marker_store.managed_workers,
                 )
@@ -892,9 +894,15 @@ class NativeReconciliationLoop(ReconciliationCore):
         )
 
         # Step 4: Atomically sync presence-only worker markers (skip completely on DB error).
-        if enabled_workers is not None:
-            self._last_enabled_workers = sorted(enabled_workers)
-            await self._sync_worker_markers(enabled_workers)
+        if module_states is not None:
+            for missing_worker in sorted(module_states.missing - self._missing_worker_modules):
+                log.warning("worker_markers.module_row_missing", worker=missing_worker)
+            for restored_worker in sorted(self._missing_worker_modules - module_states.missing):
+                log.info("worker_markers.module_row_restored", worker=restored_worker)
+            self._missing_worker_modules = module_states.missing
+
+            self._last_enabled_workers = sorted(module_states.enabled)
+            await self._sync_worker_markers(module_states)
         elif self._health is not None:
             self._health.update_status(
                 "worker_markers",
@@ -911,12 +919,16 @@ class NativeReconciliationLoop(ReconciliationCore):
         if modules_error is not None:
             raise CycleAbortedError from None
 
-    async def _sync_worker_markers(self, enabled_workers: frozenset[str]) -> None:
+    async def _sync_worker_markers(self, module_states: WorkerModuleStates) -> None:
         """Sync presence-only worker activation markers and report optional health."""
         sync_error: str | None = None
         sync_failed: frozenset[str] = frozenset()
         try:
-            result = await self._to_thread(self._worker_marker_store.sync, enabled_workers)
+            result = await self._to_thread(
+                self._worker_marker_store.sync,
+                module_states.enabled,
+                preserve_workers=module_states.missing,
+            )
             if isinstance(result, MarkerSyncResult):
                 sync_failed = result.failed
         except Exception as exc:
@@ -939,10 +951,21 @@ class NativeReconciliationLoop(ReconciliationCore):
                 f"marker sync failed: {', '.join(sorted(sync_failed))}",
                 required=False,
             )
+        elif module_states.missing:
+            parts: list[str] = []
+            if module_states.enabled:
+                parts.append(f"enabled: {', '.join(sorted(module_states.enabled))}")
+            parts.append(f"module row missing: {', '.join(sorted(module_states.missing))}")
+            self._health.update_status(
+                "worker_markers",
+                False,
+                "; ".join(parts),
+                required=False,
+            )
         else:
             details = (
-                f"enabled: {', '.join(sorted(enabled_workers))}"
-                if enabled_workers
+                f"enabled: {', '.join(sorted(module_states.enabled))}"
+                if module_states.enabled
                 else "no workers enabled"
             )
             self._health.update_status("worker_markers", True, details, required=False)

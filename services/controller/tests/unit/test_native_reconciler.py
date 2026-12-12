@@ -27,6 +27,7 @@ from silvasonic.controller.native_reconciler import (
 from silvasonic.controller.recorder_config import RecorderConfigStore
 from silvasonic.controller.recorder_health import RecorderHealthMonitor
 from silvasonic.controller.worker_markers import WORKER_MODULES, WorkerMarkerStore
+from silvasonic.core.database.models.system import Module
 from silvasonic.core.health import HealthMonitor
 from silvasonic.core.runtime_status import STATUS_FILE, Freshness
 from silvasonic.core.schemas.recorder import (
@@ -84,12 +85,18 @@ def _session_with_modules(
     modules_error: Exception | None = None,
 ) -> AsyncMock:
     session = AsyncMock()
+    enabled_set = set(enabled_modules or [])
 
-    async def fake_execute(_stmt: Any) -> MagicMock:
-        if modules_error is not None:
-            raise modules_error
+    async def fake_execute(stmt: Any) -> MagicMock:
         res = MagicMock()
-        res.scalars.return_value.all.return_value = list(enabled_modules or [])
+        if "modules" in str(stmt):
+            if modules_error is not None:
+                raise modules_error
+            res.scalars.return_value.all.return_value = [
+                Module(id=w, enabled=(w in enabled_set)) for w in WORKER_MODULES
+            ]
+        else:
+            res.scalars.return_value.all.return_value = []
         return res
 
     session.execute = AsyncMock(side_effect=fake_execute)

@@ -339,7 +339,7 @@ class TestNativeRecorderConfigAndMarkerFlow:
     async def test_missing_modules_row_preserves_marker_and_logs_once_per_state_change(
         self, tmp_path: Path, runtime_dir: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """L3: missing modules row is 'no information' (keeps marker, logs once); disabled unlinks."""
+        """L3: missing modules row keeps marker and logs once; explicit disabled row unlinks."""
         data_root = tmp_path / "data-root"
         monkeypatch.setenv("SILVASONIC_DATA_ROOT", str(data_root))
         monkeypatch.delenv("SILVASONIC_RECORDER_CONFIG_DIR", raising=False)
@@ -394,7 +394,7 @@ class TestNativeRecorderConfigAndMarkerFlow:
         assert wm_health["healthy"] is False
         assert "birdnet" in wm_health["details"]
 
-        # Re-insert birdnet row explicitly disabled -> marker is removed and restoration logged once.
+        # Re-insert birdnet row explicitly disabled -> marker unlinked, restoration logged once.
         async with get_session() as session:
             session.add(Module(id="birdnet", enabled=False))
             await session.commit()
