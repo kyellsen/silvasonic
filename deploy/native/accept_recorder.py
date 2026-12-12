@@ -1752,6 +1752,24 @@ def _rename_data_root_file(
     return path.parent / dst_name
 
 
+def _unlink_data_root_file(
+    path: Path,
+    *,
+    data_root_dir: Path | None = None,
+    runner: SqliteOwnerRunner | None = None,
+) -> None:
+    base_dir, dir_parts, filename = _resolve_base_and_parts(path, data_root_dir)
+    _data_root_fs_op(
+        base_dir,
+        {
+            "op": "unlink_file",
+            "dir_parts": dir_parts,
+            "filename": filename,
+        },
+        runner=runner,
+    )
+
+
 class _FaultInterrupted(BaseException):
     """Raised by temporary signal handlers so fault cleanup restores station state."""
 
@@ -2261,12 +2279,22 @@ def _run_fault_config_remove(
         try:
             needs_restore = moved_aside or (may_have_moved and os.path.lexists(aside_path))
             if needs_restore and not restored_file:
-                _rename_data_root_file(
-                    aside_path,
-                    target.config_path.name,
-                    data_root_dir=target.data_root_dir,
-                    allow_replace=True,
-                )
+                keep_reappeared = False
+                if config_reappeared and os.path.lexists(target.config_path):
+                    try:
+                        current_doc = json.loads(_read_config_text(target.config_path))
+                        keep_reappeared = isinstance(current_doc, dict)
+                    except (OSError, RuntimeError, ValueError) as _exc:
+                        keep_reappeared = False
+                if keep_reappeared:
+                    _unlink_data_root_file(aside_path, data_root_dir=target.data_root_dir)
+                else:
+                    _rename_data_root_file(
+                        aside_path,
+                        target.config_path.name,
+                        data_root_dir=target.data_root_dir,
+                        allow_replace=True,
+                    )
                 restored_file = True
         finally:
             if is_main_thread:
