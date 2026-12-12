@@ -694,6 +694,7 @@
   "recording_download_processed": "Download processed audio",
   "recording_download_raw": "Download raw audio",
   "recording_export_note": "The detections in this recording, oldest first",
+  "recording_inspector_detections_capped": "Showing the first {limit} detections; open the recording for the full list.",
   "recording_missing": "Audio missing",
   "recording_missing_at": "Found missing on",
   "recording_missing_text": "The entry remains; the station found its audio file gone or empty, as after a power cut.",
