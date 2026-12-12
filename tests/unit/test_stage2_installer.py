@@ -6098,6 +6098,62 @@ class TestStage2UninstallAndStage1RollbackOwnership:
         assert stale3.read_text(encoding="utf-8") == stale_body
         assert (stale3.stat().st_mode & 0o777) == 0o640
 
+    def test_c4_f3_l1_stale_preserved_stage1_dropin_stays_preserved_with_warning_on_rollback(
+        self, tmp_path: Path
+    ) -> None:
+        """C4 F3 / L1: stale preserved Stage 1 drop-in is not restored live on Stage 1 rollback."""
+        stale_rel = "etc/systemd/system/silvasonic-recorder@.service.d/20-legacy-home.conf"
+        stale_body = "[Service]\nReadWritePaths=/home/silvasonic/recordings\n"
+
+        root, _ = _setup_station_root(tmp_path, data_root="/var/lib/custom-station")
+        bin_dir, _, _ = _install_fake_tools(tmp_path, root=root)
+        _init_station_env(bin_dir, root, data_root="/var/lib/custom-station")
+
+        tb_s1, rel_s1 = _build_stage2_tarball(tmp_path, version="0.12.0", commit="1" * 40, stage=1)
+        assert _run_installer(bin_dir, ["--root", str(root), "install", str(tb_s1)])[0] == 0
+
+        stale_path = root / stale_rel
+        stale_path.parent.mkdir(parents=True, exist_ok=True)
+        stale_path.write_text(stale_body, encoding="utf-8")
+        os.chmod(stale_path, 0o640)
+
+        tb_s2, _ = _build_stage2_tarball(tmp_path, version="0.14.0", commit="2" * 40, stage=2)
+        code_up, out_up = _run_installer(
+            bin_dir,
+            ["--root", str(root), "install", "--skip-models", "--containers-stopped", str(tb_s2)],
+        )
+        assert code_up == 0, out_up
+        assert not stale_path.exists()
+
+        # Roll back to Stage 1 while station.env still has /var/lib/custom-station (differs from
+        # /home/silvasonic/recordings): stale drop-in must NOT be restored live, must stay in
+        # preserved files, and must be named in warnings.
+        code_rb, out_rb = _run_installer(bin_dir, ["--root", str(root), "rollback"])
+        assert code_rb == 0, out_rb
+        assert out_rb["ok"] is True
+        assert out_rb["current"] == rel_s1
+        assert not stale_path.exists(), (
+            "stale Stage 1 drop-in must not be restored live when it disagrees with station.env"
+        )
+        warnings = out_rb.get("warnings", [])
+        assert warnings and any(stale_rel in w for w in warnings), out_rb
+        state_after = json.loads(
+            (root / "opt" / "silvasonic" / "managed-host-files.json").read_text(encoding="utf-8")
+        )
+        assert stale_rel in state_after.get("preserved", {}), state_after
+        backup_path = root / state_after["preserved"][stale_rel]["backup"]
+        assert backup_path.is_file()
+        assert backup_path.read_text(encoding="utf-8") == stale_body
+        assert (backup_path.stat().st_mode & 0o777) == 0o640
+
+        # Uninstall still restores the preserved drop-in so nothing is ever lost.
+        code_un, out_un = _run_installer(bin_dir, ["--root", str(root), "uninstall"])
+        assert code_un == 0, out_un
+        assert stale_rel in out_un.get("restored_host_files", []), out_un
+        assert stale_path.is_file()
+        assert stale_path.read_text(encoding="utf-8") == stale_body
+        assert (stale_path.stat().st_mode & 0o777) == 0o640
+
     def test_c3_f9_preserved_dir_is_0700_and_copies_keep_original_mode_and_owner(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
