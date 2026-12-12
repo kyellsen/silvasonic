@@ -2061,3 +2061,620 @@ class TestMigrateForwardAndFleet:
             assert out["recording"] is True
         finally:
             fx.close()
+
+
+def _rollback_argv(fx: Stage1Fixture, *extra: str) -> list[str]:
+    return [
+        "--root",
+        str(fx.root),
+        "rollback",
+        "--check-timeout",
+        "5",
+        *extra,
+    ]
+
+
+def _read_db_version_and_tables(db_path: Path) -> tuple[int, list[str]]:
+    conn = sqlite3.connect(db_path)
+    try:
+        ver = int(conn.execute("PRAGMA user_version").fetchone()[0])
+        tables = sorted(
+            row[0]
+            for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        )
+        return ver, tables
+    finally:
+        conn.close()
+
+
+def _list_tree_entries(base: Path, *, exclude_prefixes: tuple[str, ...] = ()) -> dict[str, str]:
+    """Return relative path -> content/symlink signature for exact tree diffing."""
+    entries: dict[str, str] = {}
+    if not base.exists():
+        return entries
+    for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+        dirnames.sort()
+        filenames.sort()
+        rel_dir = Path(dirpath).relative_to(base).as_posix()
+        if rel_dir != "." and any(
+            rel_dir == p or rel_dir.startswith(p + "/") for p in exclude_prefixes
+        ):
+            dirnames.clear()
+            continue
+        kept: list[str] = []
+        for name in dirnames:
+            rel = name if rel_dir == "." else f"{rel_dir}/{name}"
+            if any(rel == p or rel.startswith(p + "/") for p in exclude_prefixes):
+                continue
+            p = Path(dirpath) / name
+            if p.is_symlink():
+                entries[rel] = f"symlink:{os.readlink(p)}"
+            else:
+                kept.append(name)
+        dirnames[:] = kept
+        for name in filenames:
+            rel = name if rel_dir == "." else f"{rel_dir}/{name}"
+            if any(rel == p or rel.startswith(p + "/") for p in exclude_prefixes):
+                continue
+            p = Path(dirpath) / name
+            if p.is_symlink():
+                entries[rel] = f"symlink:{os.readlink(p)}"
+            else:
+                entries[rel] = f"file:{hashlib.sha256(p.read_bytes()).hexdigest()}"
+    return entries
+
+
+@pytest.mark.unit
+class TestMigrateFailuresAndResume:
+    """R4: M3 failure classes (steps 1-6, 7-11 auto-rollback/exit 5/6/no-auto, 12-13) and resume."""
+
+    def test_step3_failure_leaves_recorders_untouched_and_exits_1(self, tmp_path: Path) -> None:
+        fx = _setup_stage1_station(tmp_path)
+        parent = fx.old_data_dir.parent
+        orig_mode = parent.stat().st_mode & 0o777
+        try:
+            # Make old_data's parent read-only so VACUUM INTO beside old_data fails.
+            os.chmod(parent, 0o555)
+            code, out, _ = fx.run_migrate(_forward_argv(fx))
+            assert code == 1, out
+            assert out["ok"] is False
+            assert out["failed_step"] == "snapshot_database"
+            assert out["recording"] is True
+            assert out["completed_steps"] == ["preflight_check", "stop_containers"]
+            assert fx.old_data_dir.is_dir()
+            calls = _read_calls(fx.log_file)
+            assert not any(
+                c["tool"] == "systemctl" and c["args"] == ["stop", _TEST_RECORDER_UNIT]
+                for c in calls
+            )
+        finally:
+            os.chmod(parent, orig_mode)
+            fx.close()
+
+    def test_step10_failure_auto_rolls_back_to_stage1_and_exits_5(self, tmp_path: Path) -> None:
+        fx = _setup_stage1_station(tmp_path, venv_fail_import=True)
+        try:
+            code, out, _ = fx.run_migrate(_forward_argv(fx))
+            assert code == 5, out
+            assert out["ok"] is False
+            assert out["failed_step"] == "install_stage2_nostart"
+            assert out["rolled_back"] is True
+            assert out["recording"] is True
+            assert fx.old_data_dir.is_dir()
+            assert not (fx.root / "var" / "lib" / "silvasonic").exists()
+            cur = os.readlink(fx.root / "opt" / "silvasonic" / "current")
+            assert cur == f"releases/{fx.stage1_release}"
+            assert (fx.root / _LEFTOVER_JOURNALD_REL).is_file()
+            assert (fx.root / _LEFTOVER_NETHELPER_DROPIN_REL).is_file()
+            st_env = (fx.root / "etc" / "silvasonic" / "station.env").read_text(encoding="utf-8")
+            assert f"SILVASONIC_DATA_ROOT={fx.old_data_host}\n" in st_env
+            rec_status = json.loads(
+                (fx.root / "run" / "silvasonic" / _TEST_INSTANCE_ID / "status.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            assert rec_status["version"] == fx.stage1_release
+            assert rec_status["recorder"]["state"] == "recording"
+        finally:
+            fx.close()
+
+    def test_step10_failure_with_failing_rollback_exits_6_and_warns_stderr(
+        self, tmp_path: Path
+    ) -> None:
+        fx = _setup_stage1_station(
+            tmp_path,
+            venv_fail_import=True,
+            fail_systemctl_cmd={f"start {_TEST_RECORDER_UNIT}": (1, "recorder failed to start")},
+        )
+        try:
+            code, out, stderr = fx.run_migrate(_forward_argv(fx))
+            assert code == 6, out
+            assert out["ok"] is False
+            assert out["recording"] is False
+            assert out["rolled_back"] is False
+            assert any("not recording" in line.lower() for line in stderr.splitlines()), stderr
+        finally:
+            fx.close()
+
+    def test_step10_failure_with_no_auto_rollback_exits_1(self, tmp_path: Path) -> None:
+        fx = _setup_stage1_station(tmp_path, venv_fail_import=True)
+        try:
+            code, out, _ = fx.run_migrate(_forward_argv(fx, "--no-auto-rollback"))
+            assert code == 1, out
+            assert out["ok"] is False
+            assert out["failed_step"] == "install_stage2_nostart"
+            assert out["recording"] is False
+            # Data stayed at Stage 2 path; nothing was rolled back.
+            assert (fx.root / "var" / "lib" / "silvasonic").is_dir()
+            assert not fx.old_data_dir.exists()
+        finally:
+            fx.close()
+
+    def test_step12_failure_exits_1_and_rolls_nothing_back(self, tmp_path: Path) -> None:
+        fx = _setup_stage1_station(
+            tmp_path,
+            fail_systemctl_cmd={"restart silvasonic.target": (1, "target failed")},
+        )
+        try:
+            code, out, _ = fx.run_migrate(_forward_argv(fx))
+            assert code == 1, out
+            assert out["ok"] is False
+            assert out["failed_step"] == "activate_stage2_services"
+            assert out["recording"] is True
+            assert (fx.root / "var" / "lib" / "silvasonic").is_dir()
+            cur = os.readlink(fx.root / "opt" / "silvasonic" / "current")
+            assert cur == f"releases/{fx.stage2_release}"
+        finally:
+            fx.close()
+
+    def test_resume_after_kill_at_step8_completes_without_repeating_steps(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        fx = _setup_stage1_station(tmp_path)
+        try:
+            mod = _load_migrate_module()
+            monkeypatch.setenv("PATH", str(fx.bin_dir))
+            monkeypatch.setenv("SILVASONIC_MIGRATE_API_HEALTH_URL", fx.api_health_url)
+
+            def _simulate_kill(_root: Path, _state: dict[str, Any]) -> None:
+                raise SystemExit(137)
+
+            monkeypatch.setattr(mod, "_step_write_station_env", _simulate_kill)
+            with pytest.raises(SystemExit) as exc_info:
+                mod.main(_forward_argv(fx))
+            assert exc_info.value.code == 137
+
+            state_doc = json.loads(
+                (fx.root / "etc" / "silvasonic" / "stage2-migration" / "state.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            assert state_doc["completed_steps"][-1] == "move_data_dir"
+            assert len(state_doc["completed_steps"]) == 8
+
+            # Clear call log before resuming in a fresh process.
+            fx.log_file.unlink()
+            code, out, _ = fx.run_migrate(_forward_argv(fx))
+            assert code == 0, out
+            assert out["ok"] is True
+            assert out["recording"] is True
+            assert len(out["completed_steps"]) == 13
+            assert len(set(out["completed_steps"])) == 13
+
+            resume_calls = _read_calls(fx.log_file)
+            assert not any(c["tool"] == "podman" for c in resume_calls)
+            assert not any(c["tool"] == "useradd" for c in resume_calls)
+            assert not any(
+                c["tool"] == "runuser" and any("VACUUM INTO" in tok for tok in c["args"])
+                for c in resume_calls
+            )
+            assert not any(
+                c["tool"] == "systemctl" and c["args"] == ["stop", _TEST_RECORDER_UNIT]
+                for c in resume_calls
+            )
+            assert any(
+                c["tool"] == "systemctl" and c["args"] == ["start", _TEST_RECORDER_UNIT]
+                for c in resume_calls
+            )
+        finally:
+            fx.close()
+
+
+@pytest.mark.unit
+class TestMigrateRollbackRoundTrip:
+    """R5: ``forward`` then ``rollback`` against the real ``install.py``."""
+
+    def test_round_trip_with_raised_schema_dropins_and_second_rollback(
+        self, tmp_path: Path
+    ) -> None:
+        fx = _setup_stage1_station(
+            tmp_path,
+            db_user_version=1,
+            stage2_target_schema=2,
+            stage2_min_schema=2,
+            network_helper_enabled=True,
+            network_helper_active=True,
+            pre_existing_target_network_helper=True,
+        )
+        try:
+            # Add two extra Stage 1 Recorder drop-ins to prove real install.py rollback behavior:
+            # 1. pointing inside old_data (install.py rollback restores it once station.env is back)
+            # 2. pointing to another /home path (install.py rollback keeps it out; tool restores it)
+            dropin_dir = fx.root / "etc" / "systemd" / "system" / "silvasonic-recorder@.service.d"
+            home_in_data = dropin_dir / "20-home-in-data.conf"
+            home_in_data.write_text(
+                f"[Service]\nReadWritePaths={fx.old_data_host}/recorder\n",
+                encoding="utf-8",
+            )
+            os.chmod(home_in_data, 0o644)
+            home_outside = dropin_dir / "30-home-outside.conf"
+            home_outside.write_text(
+                f"[Service]\nReadWritePaths=/home/{fx.container_user}/extra-home-dir\n",
+                encoding="utf-8",
+            )
+            os.chmod(home_outside, 0o644)
+
+            before_data_files = _snapshot_tree_files(fx.old_data_dir)
+            before_dropins_digest = _tree_digest(dropin_dir)
+            before_etc_entries = _list_tree_entries(
+                fx.root / "etc",
+                exclude_prefixes=("silvasonic/stage2-migration", "passwd", "group"),
+            )
+
+            # Forward to Stage 2 (schema bumps 1 -> 2).
+            code_f, out_f, _ = fx.run_migrate(_forward_argv(fx))
+            assert code_f == 0, out_f
+            new_data_dir = fx.root / "var" / "lib" / "silvasonic"
+            assert _read_db_version_and_tables(new_data_dir / "database" / "silvasonic.db")[0] == 2
+
+            # Simulate audio recorded during Stage 2 and WAL/SHM sidecars beside the Stage 2 DB.
+            stage2_audio_rel = "recorder/ultramic-384-evo-cafe/data/raw/2026-12-12T10-05-00Z.flac"
+            (new_data_dir / stage2_audio_rel).write_bytes(b"audio-captured-during-stage2")
+            (new_data_dir / "database" / "silvasonic.db-wal").write_bytes(b"synthetic-wal-bytes")
+            (new_data_dir / "database" / "silvasonic.db-shm").write_bytes(b"synthetic-shm-bytes")
+
+            # Clear call log so we can verify rollback calls cleanly.
+            fx.log_file.unlink()
+            code_rb, out_rb, _ = fx.run_migrate(_rollback_argv(fx))
+            assert code_rb == 0, out_rb
+            assert out_rb["ok"] is True
+            assert out_rb["command"] == "rollback"
+            assert out_rb["recording"] is True
+            assert out_rb["database_restored"] is True
+            assert out_rb["set_aside_path"] is not None
+
+            # Data back at old_data_dir: pre-existing non-DB files byte-identical,
+            # Stage 2 audio kept.
+            assert fx.old_data_dir.is_dir()
+            for rel, content in before_data_files.items():
+                if rel == "database/silvasonic.db":
+                    continue
+                assert (fx.old_data_dir / rel).read_bytes() == content, rel
+            assert (fx.old_data_dir / stage2_audio_rel).read_bytes() == (
+                b"audio-captured-during-stage2"
+            )
+
+            # Live DB restored to snapshot (user_version == 1, mode 0644),
+            # Stage 2 DB+WAL+SHM set aside.
+            live_db = fx.old_data_dir / "database" / "silvasonic.db"
+            ver, tables = _read_db_version_and_tables(live_db)
+            assert ver == 1
+            assert "stations" in tables
+            assert "stage2_notes" not in tables
+            assert (live_db.stat().st_mode & 0o777) == 0o644
+            assert not (fx.old_data_dir / "database" / "silvasonic.db-wal").exists()
+            assert not (fx.old_data_dir / "database" / "silvasonic.db-shm").exists()
+
+            # Set-aside path exists inside old_data_dir/database (renamed back with tree)
+            # with WAL+SHM.
+            set_aside_name = Path(out_rb["set_aside_path"]).name
+            set_aside_db = fx.old_data_dir / "database" / set_aside_name
+            assert set_aside_db.is_file()
+            assert _read_db_version_and_tables(set_aside_db)[0] == 2
+            assert (fx.old_data_dir / "database" / (set_aside_name + "-wal")).is_file()
+            assert (fx.old_data_dir / "database" / (set_aside_name + "-shm")).is_file()
+
+            # Snapshot file itself is kept.
+            state_doc = json.loads(
+                (fx.root / "etc" / "silvasonic" / "stage2-migration" / "state.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            assert state_doc["status"] == "rolled_back"
+            assert Path(state_doc["snapshot_path"]).is_file()
+
+            # Pre-existing target network-helper/ restored at /var/lib/silvasonic/network-helper.
+            assert (
+                fx.root / "var" / "lib" / "silvasonic" / "network-helper" / "last_trial.json"
+            ).read_text(encoding="utf-8") == '{"trial": 1}\n'
+
+            # Recorder drop-in directory is identical to before forward; prove 30-home-outside was
+            # restored by migrate_station.py while 20-home-in-data was restored by install.py.
+            assert _tree_digest(dropin_dir) == before_dropins_digest
+            assert "30-home-outside.conf" in out_rb["restored_recorder_dropins"]
+            assert "20-home-in-data.conf" not in out_rb["restored_recorder_dropins"]
+
+            # /etc outside state dir (and passwd/group per M0) matches pre-forward exactly.
+            after_etc_entries = _list_tree_entries(
+                fx.root / "etc",
+                exclude_prefixes=("silvasonic/stage2-migration", "passwd", "group"),
+            )
+            assert after_etc_entries == before_etc_entries
+
+            # /opt/silvasonic/current points back to Stage 1 release.
+            assert os.readlink(fx.root / "opt" / "silvasonic" / "current") == (
+                f"releases/{fx.stage1_release}"
+            )
+
+            # User container service was re-enabled via runuser.
+            rb_calls = _read_calls(fx.log_file)
+            assert any(
+                c["tool"] == "runuser"
+                and c["args"][:2] == ["-u", fx.container_user]
+                and "systemctl" in c["args"]
+                and "--user" in c["args"]
+                and "enable" in c["args"]
+                and "silvasonic.service" in c["args"]
+                for c in rb_calls
+            )
+
+            # Second rollback is a no-op: exits 0 and changes zero bytes.
+            before_second = _tree_digest(fx.root)
+            code_rb2, out_rb2, _ = fx.run_migrate(_rollback_argv(fx))
+            assert code_rb2 == 0, out_rb2
+            assert out_rb2["ok"] is True
+            assert out_rb2["already_rolled_back"] is True
+            assert _tree_digest(fx.root) == before_second
+        finally:
+            fx.close()
+
+    def test_round_trip_with_unchanged_schema_leaves_database_untouched(
+        self, tmp_path: Path
+    ) -> None:
+        fx = _setup_stage1_station(
+            tmp_path, db_user_version=1, stage2_target_schema=1, stage2_min_schema=1
+        )
+        try:
+            code_f, out_f, _ = fx.run_migrate(_forward_argv(fx))
+            assert code_f == 0, out_f
+
+            # Write a row during Stage 2 without raising user_version.
+            stage2_db = fx.root / "var" / "lib" / "silvasonic" / "database" / "silvasonic.db"
+            conn = sqlite3.connect(stage2_db)
+            try:
+                conn.execute("INSERT INTO stations (id, name) VALUES (2, 'kept-during-stage2')")
+                conn.commit()
+            finally:
+                conn.close()
+
+            code_rb, out_rb, _ = fx.run_migrate(_rollback_argv(fx))
+            assert code_rb == 0, out_rb
+            assert out_rb["database_restored"] is False
+            assert out_rb["set_aside_path"] is None
+
+            live_db = fx.old_data_dir / "database" / "silvasonic.db"
+            conn2 = sqlite3.connect(live_db)
+            try:
+                rows = conn2.execute("SELECT name FROM stations ORDER BY id").fetchall()
+            finally:
+                conn2.close()
+            assert rows == [("bench-station-01",), ("kept-during-stage2",)]
+        finally:
+            fx.close()
+
+    def test_rollback_refuses_with_exit_3_after_later_stage2_install(self, tmp_path: Path) -> None:
+        fx = _setup_stage1_station(tmp_path)
+        try:
+            code_f, out_f, _ = fx.run_migrate(_forward_argv(fx))
+            assert code_f == 0, out_f
+
+            # Install a second Stage 2 release so previous != stage1_release.
+            s2_v2_tarball, s2_v2_rel = _build_release_tarball(
+                tmp_path,
+                version="0.13.1",
+                commit="2" * 40,
+                stage=2,
+                min_schema_version=1,
+                target_schema_version=1,
+                models=_default_test_model_manifest(),
+                web_marker="stage2-v2",
+            )
+            inst_env = {**os.environ, "PATH": str(fx.bin_dir)}
+            inst2 = subprocess.run(
+                [
+                    sys.executable,
+                    str(_INSTALL_SCRIPT),
+                    "--root",
+                    str(fx.root),
+                    "install",
+                    str(s2_v2_tarball),
+                    "--check-timeout",
+                    "5",
+                ],
+                capture_output=True,
+                text=True,
+                env=inst_env,
+                check=False,
+            )
+            assert inst2.returncode == 0, inst2.stdout + inst2.stderr
+            assert (
+                os.readlink(fx.root / "opt" / "silvasonic" / "current") == f"releases/{s2_v2_rel}"
+            )
+
+            before = _tree_digest(fx.root)
+            code_rb, out_rb, _ = fx.run_migrate(_rollback_argv(fx))
+            assert code_rb == 3, out_rb
+            assert out_rb["ok"] is False
+            assert _tree_digest(fx.root) == before
+        finally:
+            fx.close()
+
+
+@pytest.mark.unit
+class TestMigrateSecretsBoundaryAndDryRun:
+    """R6: secret redaction across all modes, injected exception boundary, and dry-run."""
+
+    def _assert_no_secrets_leaked(
+        self,
+        *,
+        stdout_obj: dict[str, Any],
+        stderr: str,
+        root: Path,
+        log_file: Path,
+    ) -> None:
+        markers = (
+            _TEST_ENCRYPTION_KEY,
+            _TEST_GATEWAY_HASH,
+            _TEST_CLOUD_PASS,
+            _TEST_FLEET_TOKEN,
+        )
+        stdout_text = json.dumps(stdout_obj)
+        state_path = root / "etc" / "silvasonic" / "stage2-migration" / "state.json"
+        state_text = state_path.read_text(encoding="utf-8") if state_path.is_file() else ""
+        calls_text = log_file.read_text(encoding="utf-8") if log_file.is_file() else ""
+        for marker in markers:
+            assert marker not in stdout_text, f"secret leaked to stdout: {marker[:12]}"
+            assert marker not in stderr, f"secret leaked to stderr: {marker[:12]}"
+            assert marker not in state_text, f"secret leaked to state.json: {marker[:12]}"
+            assert marker not in calls_text, f"secret leaked to child argv: {marker[:12]}"
+
+    def test_no_secret_leaks_in_check_forward_and_failure_classes(self, tmp_path: Path) -> None:
+        fleet_env = [
+            'SILVASONIC_FLEET_URL="https://fleet.example.invalid"',
+            f"SILVASONIC_FLEET_TOKEN='{_TEST_FLEET_TOKEN}'",
+        ]
+
+        # 1. check + green forward
+        fx1 = _setup_stage1_station(tmp_path / "case1", extra_env_lines=fleet_env)
+        try:
+            c_chk, o_chk, e_chk = fx1.run_migrate(_check_argv(fx1))
+            assert c_chk == 0, o_chk
+            self._assert_no_secrets_leaked(
+                stdout_obj=o_chk, stderr=e_chk, root=fx1.root, log_file=fx1.log_file
+            )
+            c_fwd, o_fwd, e_fwd = fx1.run_migrate(_forward_argv(fx1))
+            assert c_fwd == 0, o_fwd
+            self._assert_no_secrets_leaked(
+                stdout_obj=o_fwd, stderr=e_fwd, root=fx1.root, log_file=fx1.log_file
+            )
+        finally:
+            fx1.close()
+
+        # 2. step 10 failure -> exit 5 auto-rollback
+        fx2 = _setup_stage1_station(
+            tmp_path / "case2", extra_env_lines=fleet_env, venv_fail_import=True
+        )
+        try:
+            c2, o2, e2 = fx2.run_migrate(_forward_argv(fx2))
+            assert c2 == 5, o2
+            self._assert_no_secrets_leaked(
+                stdout_obj=o2, stderr=e2, root=fx2.root, log_file=fx2.log_file
+            )
+        finally:
+            fx2.close()
+
+        # 3. step 10 failure + rollback failure -> exit 6
+        fx3 = _setup_stage1_station(
+            tmp_path / "case3",
+            extra_env_lines=fleet_env,
+            venv_fail_import=True,
+            fail_systemctl_cmd={f"start {_TEST_RECORDER_UNIT}": (1, "boom")},
+        )
+        try:
+            c3, o3, e3 = fx3.run_migrate(_forward_argv(fx3))
+            assert c3 == 6, o3
+            self._assert_no_secrets_leaked(
+                stdout_obj=o3, stderr=e3, root=fx3.root, log_file=fx3.log_file
+            )
+        finally:
+            fx3.close()
+
+        # 4. step 12 failure -> exit 1
+        fx4 = _setup_stage1_station(
+            tmp_path / "case4",
+            extra_env_lines=fleet_env,
+            fail_systemctl_cmd={"restart silvasonic.target": (1, "boom")},
+        )
+        try:
+            c4, o4, e4 = fx4.run_migrate(_forward_argv(fx4))
+            assert c4 == 1, o4
+            self._assert_no_secrets_leaked(
+                stdout_obj=o4, stderr=e4, root=fx4.root, log_file=fx4.log_file
+            )
+        finally:
+            fx4.close()
+
+    def test_injected_exception_returns_redacted_json_and_stderr_traceback(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        fx = _setup_stage1_station(
+            tmp_path,
+            extra_env_lines=[
+                'SILVASONIC_FLEET_URL="https://fleet.example.invalid"',
+                f"SILVASONIC_FLEET_TOKEN='{_TEST_FLEET_TOKEN}'",
+            ],
+        )
+        try:
+            mod = _load_migrate_module()
+            monkeypatch.setenv("PATH", str(fx.bin_dir))
+            monkeypatch.setenv("SILVASONIC_MIGRATE_API_HEALTH_URL", fx.api_health_url)
+
+            def _explode(_root: Path, _state: dict[str, Any]) -> None:
+                raise RuntimeError(
+                    f"unexpected failure with {_TEST_ENCRYPTION_KEY} {_TEST_GATEWAY_HASH} "
+                    f"{_TEST_CLOUD_PASS} {_TEST_FLEET_TOKEN}"
+                )
+
+            monkeypatch.setattr(mod, "_step_move_leftovers", _explode)
+            out_buf = io.StringIO()
+            err_buf = io.StringIO()
+            monkeypatch.setattr(sys, "stdout", out_buf)
+            monkeypatch.setattr(sys, "stderr", err_buf)
+
+            code = mod.main(_forward_argv(fx))
+            assert code == 1
+            parsed = json.loads(out_buf.getvalue())
+            assert parsed["ok"] is False
+            assert parsed["error_type"] == "RuntimeError"
+            assert "snapshot_database" in parsed["completed_steps"]
+            assert "Traceback" in err_buf.getvalue()
+            self._assert_no_secrets_leaked(
+                stdout_obj=parsed, stderr=err_buf.getvalue(), root=fx.root, log_file=fx.log_file
+            )
+        finally:
+            fx.close()
+
+    def test_usage_error_exits_2_as_json(self, tmp_path: Path) -> None:
+        fx = _setup_stage1_station(tmp_path)
+        try:
+            code, out, _ = fx.run_migrate(["--root", str(fx.root), "check"])
+            assert code == 2, out
+            assert out["ok"] is False
+            assert out["exit_code"] == 2
+        finally:
+            fx.close()
+
+    def test_dry_run_of_forward_and_rollback_changes_zero_bytes(self, tmp_path: Path) -> None:
+        fx = _setup_stage1_station(tmp_path)
+        try:
+            before_fwd = _tree_digest(fx.root)
+            c_f, o_f, _ = fx.run_migrate(_forward_argv(fx, "--dry-run"))
+            assert c_f == 0, o_f
+            assert o_f["ok"] is True
+            assert o_f["dry_run"] is True
+            assert isinstance(o_f["plan"], list) and len(o_f["plan"]) >= 10
+            assert _tree_digest(fx.root) == before_fwd
+
+            # Now perform a real forward, then test rollback --dry-run.
+            c_real, o_real, _ = fx.run_migrate(_forward_argv(fx))
+            assert c_real == 0, o_real
+
+            before_rb = _tree_digest(fx.root)
+            c_rb, o_rb, _ = fx.run_migrate(_rollback_argv(fx, "--dry-run"))
+            assert c_rb == 0, o_rb
+            assert o_rb["ok"] is True
+            assert o_rb["dry_run"] is True
+            assert isinstance(o_rb["plan"], list) and len(o_rb["plan"]) >= 5
+            assert _tree_digest(fx.root) == before_rb
+        finally:
+            fx.close()
