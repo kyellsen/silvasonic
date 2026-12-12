@@ -762,8 +762,50 @@ class TestStationUserRenderingViaInstaller:
                 assert out[3] == owner.user, f"User column not substituted on {orig[1]}: {out}"
             assert out[4] == owner.group, f"Group column not substituted on {orig[1]}: {out}"
 
-    def test_units_follow_recorder_user_group_convention_and_preserve_paths(self) -> None:
-        """All non-root Stage 2 units declare User=silvasonic / Group=silvasonic like Recorder."""
+    def test_stage2_unit_sources_follow_recorder_user_group_convention(self) -> None:
+        """All non-root Stage 2 source units declare User/Group=silvasonic like Recorder."""
+        install_mod = _load_module_by_path("silvasonic_install_s2_3_dropin", _INSTALL_PY)
+        env = install_mod.StationEnv(
+            data_root="/var/lib/silvasonic",
+            runtime_path="/run/silvasonic",
+        )
+        owner = install_mod.OwnerInfo(
+            uid=2042,
+            gid=2042,
+            user="station_alpha",
+            group="station_alpha_grp",
+        )
+
+        # Verify Recorder drop-in substitutes user/group without changing station paths.
+        dropin_text = install_mod._render_dropin(env, owner).decode("utf-8")
+        dropin = _parse_unit_text(dropin_text)
+        assert dropin["Service"]["User"] == [owner.user]
+        assert dropin["Service"]["Group"] == [owner.group]
+        assert "/var/lib/silvasonic/recorder" in dropin_text
+        assert "/run/silvasonic" in dropin_text
+
+        # Verify raw source files under deploy/native/systemd/ follow the Recorder convention.
+        for unit_path in _discovered_service_units():
+            unit = _parse_unit(unit_path)
+            if unit_path.name in _ROOT_SERVICE_EXCEPTIONS:
+                assert unit["Service"]["User"] == ["root"]
+                assert unit["Service"]["Group"] == ["root"]
+            else:
+                assert unit["Service"]["User"] == ["silvasonic"]
+                assert unit["Service"]["Group"] == ["silvasonic"]
+
+    @pytest.mark.xfail(
+        strict=True,
+        reason=(
+            "M1 / Addendum #3: Stage 1 deploy/native/install.py does not yet substitute "
+            "user/group positions in Stage 2 units (16 positions across 8 services); "
+            "tracked for s2-11 (install.py is not ours in s2-3)"
+        ),
+    )
+    def test_addendum3_installer_substitutes_every_stage2_unit_user_and_group_position(
+        self,
+    ) -> None:
+        """Addendum #3: rendering every Stage 2 unit via install.py substitutes user/group."""
         install_mod = _load_module_by_path("silvasonic_install_s2_3_units", _INSTALL_PY)
         env = install_mod.StationEnv(
             data_root="/var/lib/silvasonic",
@@ -776,7 +818,6 @@ class TestStationUserRenderingViaInstaller:
             group="station_alpha_grp",
         )
 
-        # Feed every real systemd unit and tmpfiles entry through install.py's host-file mapper.
         source_files: dict[str, bytes] = {}
         for unit_path in sorted(_SYSTEMD_DIR.iterdir()):
             if unit_path.is_file():
@@ -784,39 +825,100 @@ class TestStationUserRenderingViaInstaller:
         source_files["deploy/native/tmpfiles/silvasonic.conf"] = _TMPFILES_CONF.read_bytes()
 
         desired = install_mod._desired_host_files_from_mapping(source_files, env, owner)
-        assert "etc/tmpfiles.d/silvasonic.conf" in desired
 
-        # Verify Recorder drop-in substitutes user/group without changing /var/lib/silvasonic.
-        dropin_text = install_mod._render_dropin(env, owner).decode("utf-8")
-        dropin = _parse_unit_text(dropin_text)
-        assert dropin["Service"]["User"] == [owner.user]
-        assert dropin["Service"]["Group"] == [owner.group]
-        assert "/var/lib/silvasonic/recorder" in dropin_text
-        assert "/run/silvasonic" in dropin_text
-
-        # Verify every unit's user/group directives follow the exact Recorder convention so
-        # substituting user/group positions changes every silvasonic user/group while keeping
-        # root, unit names, and /var/lib/silvasonic, /run/silvasonic, /opt/silvasonic,
-        # /etc/silvasonic paths intact.
-        for unit_path in _discovered_service_units():
-            host_rel = f"etc/systemd/system/{unit_path.name}"
+        unchanged: list[str] = []
+        for unit_name in sorted(_STAGE2_PYTHON_SERVICES):
+            host_rel = f"etc/systemd/system/{unit_name}"
             assert host_rel in desired
-            text = desired[host_rel].decode("utf-8")
-            unit = _parse_unit_text(text)
-            if unit_path.name in _ROOT_SERVICE_EXCEPTIONS:
-                assert unit["Service"]["User"] == ["root"]
-                assert unit["Service"]["Group"] == ["root"]
+            rendered_text = desired[host_rel].decode("utf-8")
+            dropin_prefix = f"etc/systemd/system/{unit_name}.d/"
+            dropin_texts = [
+                desired[rel].decode("utf-8")
+                for rel in sorted(desired)
+                if rel.startswith(dropin_prefix) and rel.endswith(".conf")
+            ]
+
+            effective = _parse_unit_text(rendered_text)
+            for dtext in dropin_texts:
+                parsed_dropin = _parse_unit_text(dtext)
+                for section, directives in parsed_dropin.items():
+                    for key, values in directives.items():
+                        effective[section][key].extend(values)
+
+            svc = effective["Service"]
+            if unit_name in _ROOT_SERVICE_EXCEPTIONS:
+                assert svc["User"][-1] == "root", f"{unit_name}: User=root must stay root"
+                assert svc["Group"][-1] == "root", f"{unit_name}: Group=root must stay root"
+                eff_env = _service_env(effective)
+                if eff_env.get("SILVASONIC_NETWORK_HELPER_SOCKET_GROUP") != owner.group:
+                    unchanged.append(
+                        f"{host_rel}: SILVASONIC_NETWORK_HELPER_SOCKET_GROUP="
+                        f"{eff_env.get('SILVASONIC_NETWORK_HELPER_SOCKET_GROUP')}"
+                    )
+                if eff_env.get("SILVASONIC_NETWORK_HELPER_ALLOWED_USERS") != owner.user:
+                    unchanged.append(
+                        f"{host_rel}: SILVASONIC_NETWORK_HELPER_ALLOWED_USERS="
+                        f"{eff_env.get('SILVASONIC_NETWORK_HELPER_ALLOWED_USERS')}"
+                    )
             else:
-                assert unit["Service"]["User"] == ["silvasonic"]
-                assert unit["Service"]["Group"] == ["silvasonic"]
+                if svc["User"][-1] != owner.user:
+                    unchanged.append(f"{host_rel}: User={svc['User'][-1]}")
+                if svc["Group"][-1] != owner.group:
+                    unchanged.append(f"{host_rel}: Group={svc['Group'][-1]}")
+
+            # No system path or unit name may be rewritten when substituting user/group.
+            raw_source = (_SYSTEMD_DIR / unit_name).read_text(encoding="utf-8")
             for prefix in (
                 "/var/lib/silvasonic",
                 "/run/silvasonic",
                 "/opt/silvasonic",
                 "/etc/silvasonic",
             ):
-                if prefix in unit_path.read_text(encoding="utf-8"):
-                    assert prefix in text
+                if prefix in raw_source:
+                    assert prefix in rendered_text
+            for referenced in re.findall(
+                r"silvasonic-[a-z0-9@-]+\.(?:service|target|slice)", raw_source
+            ):
+                assert referenced in rendered_text
+
+        assert not unchanged, "Stage 2 user/group positions not substituted:\n" + "\n".join(
+            unchanged
+        )
+
+    @pytest.mark.xfail(
+        strict=True,
+        reason=(
+            "H1 (blocked outside s2-3): Stage 1 deploy/native/install.py copies every "
+            "deploy/native/systemd/* file verbatim to /etc/systemd/system/, colliding with "
+            "deploy/prototype/station.yml on silvasonic-network-helper.service; needs Chief "
+            "decision / Stage 1 installer filter before next Stage 1 release"
+        ),
+    )
+    def test_stage1_installer_does_not_take_over_prototype_helper_unit_path(self) -> None:
+        """H1: Stage 1 install.py must not claim the prototype play's network-helper unit path."""
+        install_mod = _load_module_by_path("silvasonic_install_s2_3_h1", _INSTALL_PY)
+        env = install_mod.StationEnv(
+            data_root="/var/lib/silvasonic",
+            runtime_path="/run/silvasonic",
+        )
+        owner = install_mod.OwnerInfo(
+            uid=2042,
+            gid=2042,
+            user="station_alpha",
+            group="station_alpha_grp",
+        )
+        source_files: dict[str, bytes] = {}
+        for subdir in ("systemd", "udev", "tmpfiles"):
+            for item in sorted((_NATIVE_DIR / subdir).iterdir()):
+                if item.is_file():
+                    source_files[f"deploy/native/{subdir}/{item.name}"] = item.read_bytes()
+
+        desired = install_mod._desired_host_files_from_mapping(source_files, env, owner)
+        helper_host_path = "etc/systemd/system/silvasonic-network-helper.service"
+        assert helper_host_path not in desired, (
+            f"Stage 1 install.py manages {helper_host_path}, colliding with "
+            "deploy/prototype/station.yml"
+        )
 
 
 @pytest.mark.unit
