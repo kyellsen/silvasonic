@@ -6185,6 +6185,14 @@ class TestStage2RollbackAndDataMonotonicity:
         st_b = json.loads(state_b.read_text(encoding="utf-8"))
         st_b["fail_modes"][rec1] = "wrong_version"
         state_b.write_text(json.dumps(st_b), encoding="utf-8")
+        sc_b = bin_b / "systemctl"
+        sc_b_text = sc_b.read_text(encoding="utf-8")
+        old_pop = 'fail_mode = state["fail_modes"].pop(unit, None)'
+        assert old_pop in sc_b_text
+        sc_b.write_text(
+            sc_b_text.replace(old_pop, 'fail_mode = state["fail_modes"].get(unit)'),
+            encoding="utf-8",
+        )
 
         code_inst, out_inst = _run_installer(
             bin_b, ["--root", str(root_b), "install", "--check-timeout", "0.5", str(tb2_b)]
