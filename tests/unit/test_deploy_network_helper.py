@@ -9,14 +9,26 @@ up any installed unit when disabled or downgraded to a ref without the unit.
 
 from __future__ import annotations
 
+import asyncio
+import importlib.util
+import os
+import shutil
+import stat
+import subprocess
+import sys
 from collections import defaultdict
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 import yaml
-from silvasonic.core.schemas import network
+from silvasonic.network_helper.server import (
+    SocketParentError,
+    UnixSocketServer,
+    _validate_socket_parent,
+)
 
 from tests.unit._station_playbook import (
     REPO_ROOT as _REPO_ROOT,
@@ -35,6 +47,8 @@ from tests.unit._station_playbook import (
 )
 
 _UNIT_PATH = _REPO_ROOT / "deploy" / "network-helper" / "silvasonic-network-helper.service"
+_TMPFILES_PATH = _REPO_ROOT / "deploy" / "native" / "tmpfiles" / "silvasonic.conf"
+_INSTALLER_PATH = _REPO_ROOT / "deploy" / "native" / "install.py"
 
 _HOST_UNIT_PATH = "/etc/systemd/system/silvasonic-network-helper.service"
 _HOST_DROPIN_DIR = "/etc/systemd/system/silvasonic-network-helper.service.d"
@@ -218,14 +232,127 @@ def _assert_full_uninstall_ran(ran: list[_EffectiveTask]) -> None:
 
 @pytest.mark.unit
 class TestNetworkHelperSystemdUnit:
-    def test_socket_path_matches_core_schema(self) -> None:
+    def test_unit_does_not_claim_runtime_directory_and_uses_helper_subdir(self) -> None:
         unit = _parse_systemd_unit(_UNIT_PATH)
+        service = unit["Service"]
         env = _unit_env(unit)
 
-        assert env["SILVASONIC_NETWORK_HELPER_SOCKET"] == str(network.DEFAULT_SOCKET)
-        assert env["SILVASONIC_NETWORK_HELPER_SOCKET"] == "/run/silvasonic/network-helper.sock"
-        assert unit["Service"]["RuntimeDirectory"] == ["silvasonic"]
+        assert "RuntimeDirectory" not in service
+        assert "RuntimeDirectoryMode" not in service
+        assert "RuntimeDirectoryPreserve" not in service
+        assert (
+            env["SILVASONIC_NETWORK_HELPER_SOCKET"]
+            == "/run/silvasonic/network-helper/network-helper.sock"
+        )
         assert env["SILVASONIC_NETWORK_HELPER_SOCKET_MODE"] == "0660"
+
+    def test_tmpfiles_owns_runtime_root_and_root_owned_helper_subdir(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        lines = [
+            line.strip()
+            for line in _TMPFILES_PATH.read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        ]
+        assert "d /run/silvasonic 0755 silvasonic silvasonic -" in lines
+        assert "d /run/silvasonic/network-helper 0750 root silvasonic -" in lines
+
+        spec = importlib.util.spec_from_file_location("silvasonic_install_r8", _INSTALLER_PATH)
+        assert spec is not None and spec.loader is not None
+        install_mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = install_mod
+        spec.loader.exec_module(install_mod)
+
+        station_env = install_mod.StationEnv(
+            data_root="/home/station/silvasonic-data",
+            runtime_path="/run/silvasonic",
+        )
+        owner = install_mod.OwnerInfo(uid=1000, gid=1000, user="station", group="station")
+        rendered = install_mod._render_tmpfiles(
+            _TMPFILES_PATH.read_text(encoding="utf-8"), station_env, owner
+        ).decode("utf-8")
+        rendered_lines = [
+            line.strip()
+            for line in rendered.splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        ]
+        assert "d /run/silvasonic 0755 station station -" in rendered_lines
+        assert "d /run/silvasonic/network-helper 0750 root station -" in rendered_lines
+
+        # Simulate root-daemon socket parent hardening against the tmpfiles layout:
+        # /run/silvasonic belongs to station (uid 1000, 0755), while
+        # /run/silvasonic/network-helper belongs to root (uid 0, 0750).
+        fake_stats = {
+            Path("/run/silvasonic"): os.stat_result(
+                (stat.S_IFDIR | 0o755, 0, 0, 2, 1000, 1000, 0, 0, 0, 0)
+            ),
+            Path("/run/silvasonic/network-helper"): os.stat_result(
+                (stat.S_IFDIR | 0o750, 0, 0, 2, 0, 1000, 0, 0, 0, 0)
+            ),
+        }
+
+        def _fake_lstat(path: Path | str) -> os.stat_result:
+            key = Path(path)
+            if key in fake_stats:
+                return fake_stats[key]
+            raise FileNotFoundError(key)
+
+        monkeypatch.setattr(os, "geteuid", lambda: 0)
+        monkeypatch.setattr(os, "lstat", _fake_lstat)
+
+        # Helper subdir succeeds as root; bare /run/silvasonic is refused because station owns it.
+        _validate_socket_parent(Path("/run/silvasonic/network-helper/network-helper.sock"))
+        with pytest.raises(SocketParentError, match="non-root-owned"):
+            _validate_socket_parent(Path("/run/silvasonic/network-helper.sock"))
+
+    def test_stopping_helper_leaves_recorder_status_files_untouched(self, tmp_path: Path) -> None:
+        runtime_root = tmp_path / "silvasonic"
+        helper_dir = runtime_root / "network-helper"
+        recorder_dir = runtime_root / "0869-0389-00000000CAFE"
+        helper_dir.mkdir(parents=True)
+        recorder_dir.mkdir(parents=True)
+
+        status_file = recorder_dir / "status.json"
+        status_payload = '{"service":"recorder","recorder":{"state":"recording"}}\n'
+        status_file.write_text(status_payload, encoding="utf-8")
+
+        sock_path = helper_dir / "network-helper.sock"
+        sock_path.write_text("", encoding="utf-8")
+
+        fake_service = AsyncMock()
+        server = UnixSocketServer(sock_path, fake_service)
+        asyncio.run(server.stop())
+
+        assert not sock_path.exists()
+        assert helper_dir.is_dir()
+        assert runtime_root.is_dir()
+        assert status_file.is_file()
+        assert status_file.read_text(encoding="utf-8") == status_payload
+
+    def test_unit_passes_systemd_analyze_verify(self, tmp_path: Path) -> None:
+        systemd_analyze = shutil.which("systemd-analyze")
+        if systemd_analyze is None:
+            pytest.skip("systemd-analyze not installed")
+        unit_copy = tmp_path / _UNIT_PATH.name
+        shutil.copy2(_UNIT_PATH, unit_copy)
+        # Provide stub units so offline verification checks our directives without host units.
+        for stub in (
+            "NetworkManager.service",
+            "dbus.service",
+            "systemd-tmpfiles-setup.service",
+            "multi-user.target",
+        ):
+            (tmp_path / stub).write_text(
+                f"[Unit]\nDescription=Stub {stub}\nDefaultDependencies=no\n",
+                encoding="utf-8",
+            )
+        proc = subprocess.run(
+            [systemd_analyze, "verify", "--recursive-errors=no", str(unit_copy)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr or proc.stdout
 
     def test_resource_and_oom_limits_protect_recorders(self) -> None:
         unit = _parse_systemd_unit(_UNIT_PATH)
@@ -239,7 +366,9 @@ class TestNetworkHelperSystemdUnit:
     def test_unit_installs_for_multi_user_and_orders_after_network_manager(self) -> None:
         unit = _parse_systemd_unit(_UNIT_PATH)
 
-        assert "NetworkManager.service" in unit["Unit"]["After"][0].split()
+        after_tokens = unit["Unit"]["After"][0].split()
+        assert "NetworkManager.service" in after_tokens
+        assert "systemd-tmpfiles-setup.service" in after_tokens
         assert "NetworkManager.service" in unit["Unit"]["Wants"][0].split()
         assert unit["Service"]["User"] == ["root"]
         assert any("silvasonic.network_helper" in cmd for cmd in unit["Service"]["ExecStart"])
