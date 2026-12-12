@@ -8,7 +8,8 @@ import AudioLines from "@lucide/svelte/icons/audio-lines";
 import Play from "@lucide/svelte/icons/play";
 import TriangleAlert from "@lucide/svelte/icons/triangle-exclamation-point";
 import { untrack } from "svelte";
-import type { Schemas } from "#lib/api/client.ts";
+import { api, call, type Schemas } from "#lib/api/client.ts";
+import { Query } from "#lib/api/query.svelte.ts";
 import EmptyState from "#lib/components/EmptyState.svelte";
 import Facts from "#lib/components/Facts.svelte";
 import { Button } from "#lib/components/ui/button/index.ts";
@@ -32,12 +33,37 @@ import { MediaDownloader } from "#lib/timeline/download.svelte.ts";
 let { recording }: { recording: Schemas["Recording"] } = $props();
 
 const downloader = new MediaDownloader();
+const detectionsQuery = new Query<Schemas["DetectionPage"]>();
 
 $effect(() => {
-  void recording.id;
-  untrack(() => downloader.reset());
-  return () => downloader.reset();
+  const id = recording.id;
+  const hasDetections = recording.detection_count > 0 && audioOf(recording) !== null;
+  untrack(() => {
+    downloader.reset();
+    if (hasDetections) {
+      void detectionsQuery.load((signal) =>
+        call(
+          api.GET("/detections", {
+            params: { query: { recording_id: id, sort: "started_at", limit: 100 } },
+            signal,
+          }),
+        ),
+      );
+    } else {
+      detectionsQuery.abort();
+    }
+  });
+  return () => {
+    downloader.reset();
+    detectionsQuery.abort();
+  };
 });
+
+let detections = $derived(
+  detectionsQuery.state.kind === "ok" && recording.detection_count > 0
+    ? detectionsQuery.state.data.items
+    : [],
+);
 
 let microphone = $derived(station.microphoneName(recording.microphone_id));
 let when = $derived(formatDateTimeFull(new Date(recording.started_at), i18n.locale, range.zone));
@@ -128,7 +154,7 @@ let analysis = $derived(
   {/if}
 
   {#if audio}
-    {#key recording.id}<Spectrogram {recording} />{/key}
+    {#key recording.id}<Spectrogram {recording} {detections} />{/key}
   {:else}
     <EmptyState
       kind="empty"

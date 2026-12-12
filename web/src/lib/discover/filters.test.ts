@@ -2,7 +2,10 @@ import { describe, expect, it } from "vitest";
 import type { Schemas } from "#lib/api/client.ts";
 import { ANIMAL_CATEGORIES } from "#lib/labels.ts";
 import {
+  analyzerOf,
+  analyzerParam,
   animalCategories,
+  availableAnalyzers,
   CONFIDENCE_MAX,
   CONFIDENCE_STEP,
   categoryOf,
@@ -23,6 +26,7 @@ import {
   soundClassRedirectGroup,
   speciesCategories,
   tabSearch,
+  withAnalyzer,
   withFilters,
   withGroup,
 } from "./filters.ts";
@@ -353,6 +357,78 @@ describe("the group across the tabs (R2 & R3)", () => {
       "?range=7d&group=amphibian",
     );
     expect(tabSearch(new URLSearchParams("species=bubo-bubo"))).toBe("");
+    expect(tabSearch(new URLSearchParams("range=7d&group=bird&analyzer=bats&sort=oldest"))).toBe(
+      "?range=7d&group=bird&analyzer=bats",
+    );
+  });
+});
+
+describe("the analyzer filter", () => {
+  it("reads a valid analyzer slug from the address and treats all or invalid values as null", () => {
+    expect(analyzerOf(new URLSearchParams(""))).toBeNull();
+    expect(analyzerOf(new URLSearchParams("analyzer=all"))).toBeNull();
+    expect(analyzerOf(new URLSearchParams("analyzer="))).toBeNull();
+    expect(analyzerOf(new URLSearchParams("analyzer=Bad%20Value"))).toBeNull();
+    expect(analyzerOf(new URLSearchParams("analyzer=birdnet"))).toBe("birdnet");
+    expect(analyzerOf(new URLSearchParams("analyzer=bats"))).toBe("bats");
+  });
+
+  it("writes or removes analyzer while preserving range and group", () => {
+    const base = new URLSearchParams("range=season&group=bird");
+    expect(withAnalyzer(base, "bats").toString()).toBe("range=season&group=bird&analyzer=bats");
+    expect(withAnalyzer(new URLSearchParams("range=season&analyzer=bats"), null).toString()).toBe(
+      "range=season",
+    );
+  });
+
+  it("maps the chosen analyzer to the API query list or undefined for all", () => {
+    expect(analyzerParam(null)).toBeUndefined();
+    expect(analyzerParam("bats")).toEqual(["bats"]);
+    expect(analyzerParam("birdnet")).toEqual(["birdnet"]);
+  });
+
+  it("lists available analysis modules from /modules and falls back to /info capabilities", () => {
+    const modules: Schemas["Module"][] = [
+      {
+        id: "birdnet",
+        category: "analysis",
+        available: true,
+        enabled: true,
+        state: "running",
+        updated_at: "2026-12-05T08:00:00Z",
+      },
+      {
+        id: "bats",
+        category: "analysis",
+        available: true,
+        enabled: false,
+        state: "disabled",
+        updated_at: "2026-12-05T08:00:00Z",
+      },
+      {
+        id: "cloud_sync",
+        category: "sync",
+        available: true,
+        enabled: true,
+        state: "idle",
+        updated_at: "2026-12-05T08:00:00Z",
+      },
+      {
+        id: "other_net" as Schemas["ModuleId"],
+        category: "analysis",
+        available: false,
+        enabled: false,
+        state: "unavailable",
+        updated_at: "2026-12-05T08:00:00Z",
+      },
+    ];
+    expect(availableAnalyzers(modules, ["birdnet"])).toEqual(["birdnet", "bats"]);
+    expect(availableAnalyzers(null, ["birdnet", "bats", "cloud_sync", "weather"])).toEqual([
+      "birdnet",
+      "bats",
+    ]);
+    expect(availableAnalyzers(null, ["birdnet", "cloud_sync"])).toEqual(["birdnet"]);
+    expect(availableAnalyzers(null, null)).toEqual([]);
   });
 });
 

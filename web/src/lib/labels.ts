@@ -348,6 +348,16 @@ export function analyzerLabel(analyzer: string): string {
   return ANALYZERS[analyzer] ?? analyzer;
 }
 
+/** Whether a string is one of the contract's known `Analyzer` values. */
+export function isAnalyzer(value: string): value is Schemas["Analyzer"] {
+  return Object.hasOwn(ANALYZERS, value);
+}
+
+/** Every analyzer declared by the contract, in contract order. */
+export const CONTRACT_ANALYZERS: readonly Schemas["Analyzer"][] = Object.keys(
+  ANALYZERS,
+) as Schemas["Analyzer"][];
+
 /** How a state is coloured: the state colours of the tokens, only where there is a state. */
 export type Tone = "success" | "warning" | "danger" | "neutral";
 

@@ -25,7 +25,7 @@ let {
 }: {
   heatmap: QueryState<Schemas["DetectionHeatmap"]>;
   /** What the counts cover, for the inspector, where the page narrows them. */
-  scope?: PeriodScope;
+  scope?: PeriodScope | PeriodScope[];
 } = $props();
 
 let grid = $derived<HeatGrid | null>(

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Schemas } from "#lib/api/client.ts";
-import { alertDetail, alertPath, alertRemedy } from "./alerts.ts";
+import { alertDetail, alertPath, alertRemedy, minSeverityParam } from "./alerts.ts";
 
 const MICROPHONE = "01a24748-a3ed-7e11-8048-b9c8d01814e4";
 
@@ -190,5 +190,13 @@ describe("alertPath", () => {
   it("leads nowhere for a cause no page shows yet", () => {
     expect(alertPath("station.location_missing")).toBeNull();
     expect(alertPath("update.available")).toBeNull();
+  });
+});
+
+describe("minSeverityParam", () => {
+  it("omits min_severity for all and maps warning and critical directly", () => {
+    expect(minSeverityParam("all")).toBeUndefined();
+    expect(minSeverityParam("warning")).toBe("warning");
+    expect(minSeverityParam("critical")).toBe("critical");
   });
 });

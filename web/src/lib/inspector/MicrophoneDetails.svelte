@@ -26,7 +26,14 @@ import { range } from "#lib/range/range.svelte.ts";
 import { station } from "#lib/shell/station.svelte.ts";
 import MicrophoneForm from "#lib/station/MicrophoneForm.svelte";
 
-let { microphone: selected }: { microphone: Schemas["Microphone"] } = $props();
+let {
+  microphone: selected,
+  focusEdit,
+}: {
+  microphone: Schemas["Microphone"];
+  /** Non-zero token incremented when opened via the card's Edit action; focuses the inspector form. */
+  focusEdit?: number;
+} = $props();
 
 /** The microphone in the newest list, or null where the list has it no longer. */
 let listed = $derived(
@@ -106,7 +113,7 @@ function time(value: string | null | undefined): string | null {
   />
 
   {#if writable && listed !== null}
-    <MicrophoneForm microphoneId={microphone.id} />
+    <MicrophoneForm microphoneId={microphone.id} focusRequest={focusEdit} />
   {/if}
 
   <section>

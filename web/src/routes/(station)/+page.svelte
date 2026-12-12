@@ -12,8 +12,10 @@ import { api, call, isCalm, isTransient, type Schemas } from "#lib/api/client.ts
 import { Query, type Request } from "#lib/api/query.svelte.ts";
 import PageHead from "#lib/components/PageHead.svelte";
 import StaleLine from "#lib/components/StaleLine.svelte";
+import AnalyzerFilter from "#lib/discover/AnalyzerFilter.svelte";
+import { analyzerOf, analyzerParam } from "#lib/discover/filters.ts";
 import { problemText } from "#lib/i18n/locale.svelte.ts";
-import { ANIMAL_CATEGORIES } from "#lib/labels.ts";
+import { ANIMAL_CATEGORIES, analyzerLabel } from "#lib/labels.ts";
 import AlertsStrip from "#lib/overview/AlertsStrip.svelte";
 import { notifyOverviewRecovered } from "#lib/overview/alerts.ts";
 import Glance from "#lib/overview/Glance.svelte";
@@ -32,8 +34,10 @@ import {
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import { subscribeDetectionUpdates } from "#lib/review/updates.svelte.ts";
+import { type PeriodScope, selection } from "#lib/shell/selection.svelte.ts";
 import { REFRESH_MS, station } from "#lib/shell/station.svelte.ts";
 import { viewport } from "#lib/shell/viewport.svelte.ts";
+import { page } from "$app/state";
 
 const summary = new Query<Schemas["StatsSummary"]>();
 const latest = new Query<Schemas["DetectionPage"]>();
@@ -46,23 +50,25 @@ const alerts = new Query<Schemas["AlertPage"]>({ within: REFRESH_MS });
 
 const QUERIES = [summary, latest, species, timeline, heatmap, coverage, storage, alerts];
 let needsLiveRecheck = false;
+let chosenAnalyzer = $derived(analyzerOf(page.url.searchParams));
 
 /**
- * Reads every card: `anew` for another window (a read still under way is
- * called off), `again` for the same window (a card whose read is still under
- * way is skipped, so a slow answer never piles up requests on the station).
+ * Reads every card: `anew` for another window or analyzer (a read still under
+ * way is called off), `again` for the same window (a card whose read is still
+ * under way is skipped, so a slow answer never piles up requests on the station).
  */
 function load(how: "anew" | "again"): void {
   if (how === "anew") needsLiveRecheck = true;
   const from = range.window.from.toISOString();
   const to = range.window.to.toISOString();
   const timezone = range.zone;
+  const analyzer = analyzerParam(chosenAnalyzer);
   // Detections and species of animal species only: sound classes such as
   // engines or speech are no species (ANIMAL_CATEGORIES), so the charts count
   // what *All* counts on Discover › Statistics. The latest detections stay
-  // unfiltered so sound classes such as engines or voices still show on the
-  // front page (unlike Discover › Detections at *All*, which shows animal
-  // species only); the recording figures do not depend on a species.
+  // unfiltered by category so sound classes such as engines or voices still
+  // show on the front page (unlike Discover › Detections at *All*, which shows
+  // animal species only); the recording figures do not depend on a species.
   const category = [...ANIMAL_CATEGORIES];
   function read<T>(query: Query<T>, request: Request<T>): void {
     void (how === "anew" ? query.load(request) : query.refresh(request));
@@ -73,7 +79,7 @@ function load(how: "anew" | "again"): void {
   read(latest, (signal) =>
     call(
       api.GET("/detections", {
-        params: { query: { from, to, limit: 8, sort: "-started_at" } },
+        params: { query: { from, to, analyzer, limit: 8, sort: "-started_at" } },
         signal,
       }),
     ),
@@ -81,7 +87,7 @@ function load(how: "anew" | "again"): void {
   read(species, (signal) =>
     call(
       api.GET("/species", {
-        params: { query: { from, to, category, limit: 6, sort: "-detection_count" } },
+        params: { query: { from, to, category, analyzer, limit: 6, sort: "-detection_count" } },
         signal,
       }),
     ),
@@ -89,7 +95,7 @@ function load(how: "anew" | "again"): void {
   read(timeline, (signal) =>
     call(
       api.GET("/stats/detections/timeline", {
-        params: { query: { bucket: range.bucket, from, to, timezone, category } },
+        params: { query: { bucket: range.bucket, from, to, timezone, category, analyzer } },
         signal,
       }),
     ),
@@ -97,7 +103,7 @@ function load(how: "anew" | "again"): void {
   read(heatmap, (signal) =>
     call(
       api.GET("/stats/detections/heatmap", {
-        params: { query: { from, to, timezone, category } },
+        params: { query: { from, to, timezone, category, analyzer } },
         signal,
       }),
     ),
@@ -124,12 +130,12 @@ function load(how: "anew" | "again"): void {
 
 const pace = new ReadPace();
 
-// Reads anew when the range changes. As the clock ticks it reads the same
+// Reads anew when the range or analyzer changes. As the clock ticks it reads the same
 // window again once the pause of its bucket has passed (overview/refresh.ts),
 // and only while the page can be seen; the cards keep their last answer on
 // screen meanwhile.
 $effect(() => {
-  const key = range.key;
+  const key = `${range.key}|${chosenAnalyzer ?? ""}`;
   const now = range.now.getTime();
   untrack(() => {
     const how = pace.next(key, range.bucket, now, document.visibilityState === "visible");
@@ -139,6 +145,21 @@ $effect(() => {
         void station.refresh();
       }
     }
+  });
+});
+
+let scope = $derived<PeriodScope | undefined>(
+  chosenAnalyzer !== null
+    ? { term: m.discover_analyzer(), value: analyzerLabel(chosenAnalyzer) }
+    : undefined,
+);
+let shownAnalyzer = untrack(() => chosenAnalyzer);
+$effect(() => {
+  const now = chosenAnalyzer;
+  untrack(() => {
+    if (now === shownAnalyzer) return;
+    shownAnalyzer = now;
+    if (selection.current?.kind === "period") selection.clear();
   });
 });
 
@@ -290,6 +311,7 @@ let today = $derived(range.choice.kind === "preset" && range.choice.preset === "
     </div>
   </section>
 {:else}
+  <AnalyzerFilter class="mb-4" />
   <div class="space-y-4 sm:space-y-7">
     {#if alerts.state.kind === "ok" && alerts.state.data.items.length > 0}
       <AlertsStrip alerts={alerts.state.data.items} stale={alerts.state.stale ?? null} />
@@ -387,12 +409,17 @@ let today = $derived(range.choice.kind === "preset" && range.choice.preset === "
         </a>
       </section>
     {/if}
-    <Glance summary={summary.state} storage={storage.state} />
+    <Glance
+      summary={summary.state}
+      storage={storage.state}
+      analyzer={chosenAnalyzer}
+      timeline={timeline.state}
+    />
     <div class="grid gap-3.5 lg:grid-cols-2">
       <LatestDetections detections={latest.state} />
-      <TopSpecies species={species.state} />
+      <TopSpecies species={species.state} analyzer={chosenAnalyzer} />
     </div>
-    <TimelineCard timeline={timeline.state} coverage={coverage.state} />
-    <HeatmapCard heatmap={heatmap.state} />
+    <TimelineCard timeline={timeline.state} coverage={coverage.state} {scope} />
+    <HeatmapCard heatmap={heatmap.state} {scope} />
   </div>
 {/if}

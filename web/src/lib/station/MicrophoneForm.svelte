@@ -40,7 +40,14 @@ import {
   rebaseMicrophoneDraft,
 } from "./microphone-form.ts";
 
-let { microphoneId }: { microphoneId: string } = $props();
+let {
+  microphoneId,
+  focusRequest,
+}: {
+  microphoneId: string;
+  /** Token incremented when opened via a card's Edit control; focuses the first field once loaded. */
+  focusRequest?: number;
+} = $props();
 
 const INPUT =
   "mt-1 block h-11 w-full rounded-md border border-input bg-background px-3 text-base aria-invalid:border-danger-text disabled:opacity-60";
@@ -133,6 +140,19 @@ $effect(() => {
     read.abort();
     controller.abort();
   };
+});
+
+let lastFocused = 0;
+$effect(() => {
+  const token = focusRequest;
+  const loaded = read.state.kind === "ok";
+  const form = formEl;
+  if (!token || token === lastFocused || !loaded || !form) return;
+  lastFocused = token;
+  void tick().then(() => {
+    form.scrollIntoView({ block: "nearest" });
+    form.querySelector<HTMLElement>('[data-testid="microphone-name"]')?.focus();
+  });
 });
 
 function clearIssue(field: MicrophoneField): void {

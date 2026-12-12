@@ -4,20 +4,25 @@
 // Settings there (§6).
 import ChevronLeft from "@lucide/svelte/icons/chevron-left";
 import Search from "@lucide/svelte/icons/search";
+import { auth } from "#lib/auth/session.svelte.ts";
 import StateDot from "#lib/components/StateDot.svelte";
 import { Button } from "#lib/components/ui/button/index.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import { page } from "$app/state";
 import Notifications from "./Notifications.svelte";
-import { entryOf, TABS } from "./nav.ts";
+import { entryOf, TABS, visible } from "./nav.ts";
 import { overlays } from "./overlays.svelte.ts";
 import { station } from "./station.svelte.ts";
 import { dotLabel, dotTone } from "./status.ts";
 
 let entry = $derived(entryOf(page.url.pathname));
 /** A page that is no tab goes back to *More*, which lists it. */
-let isTab = $derived(TABS.some((tab) => tab.path === entry?.path));
+let isTab = $derived(
+  visible(TABS, (capability) => station.has(capability), auth.role).some(
+    (tab) => tab.path === entry?.path,
+  ),
+);
 let name = $derived(station.identity.data?.name ?? m.shell_station());
 </script>
 

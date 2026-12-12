@@ -22,8 +22,10 @@ let {
   detectionCount: number;
   speciesCount: number | null;
   /** What the counts cover, where the page narrows them. */
-  scope?: PeriodScope;
+  scope?: PeriodScope | PeriodScope[];
 } = $props();
+
+let scopes = $derived(Array.isArray(scope) ? scope : scope ? [scope] : []);
 </script>
 
 <div class="space-y-4" data-testid="period-details">
@@ -35,7 +37,7 @@ let {
   </div>
   <Facts
     rows={[
-      ...(scope ? [scope] : []),
+      ...scopes,
       { term: m.overview_detections(), value: formatNumber(detectionCount, i18n.locale) },
       {
         term: m.overview_species(),

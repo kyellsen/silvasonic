@@ -8,7 +8,7 @@
 import { API_BASE, type Schemas } from "#lib/api/client.ts";
 import type { paths } from "#lib/api/schema.d.ts";
 import type { TimeWindow } from "#lib/range/range.ts";
-import { type Filters, reviewStateParam, speciesCategories } from "./filters.ts";
+import { analyzerParam, type Filters, reviewStateParam, speciesCategories } from "./filters.ts";
 
 export const EXPORT_FORMATS = ["csv", "ndjson"] as const;
 export type ExportFormat = (typeof EXPORT_FORMATS)[number];
@@ -36,13 +36,20 @@ export function discoverListFilter(
   };
 }
 
-/** Filter query of a species page's detection list for `speciesId` in `window`. */
-export function speciesListFilter(speciesId: string, window: TimeWindow): ExportScope {
-  return {
+/** Filter query of a species page's detection list for `speciesId` in `window`, optionally narrowed to one analyzer. */
+export function speciesListFilter(
+  speciesId: string,
+  window: TimeWindow,
+  analyzer: Schemas["Analyzer"] | null = null,
+): ExportScope {
+  const scope: ExportScope = {
     from: window.from.toISOString(),
     to: window.to.toISOString(),
     species_id: [speciesId],
   };
+  const analyzers = analyzerParam(analyzer);
+  if (analyzers) scope.analyzer = analyzers;
+  return scope;
 }
 
 /** Filter query of a recording page's detection list for `recordingId`. */
