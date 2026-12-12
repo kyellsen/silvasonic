@@ -3306,3 +3306,145 @@ class TestStage2UninstallAndStage1RollbackOwnership:
         sys_calls = [c["args"] for c in calls if c["tool"] == "systemctl"]
         assert not any(a and a[0] == "disable" for a in sys_calls), sys_calls
         assert ["restart", rec1] in sys_calls
+
+    def test_r2_f3_byte_identical_foreign_unit_preserved_on_uninstall_and_stage1_rollback(
+        self, tmp_path: Path
+    ) -> None:
+        """R2 F3/B7: byte-identical pre-existing foreign unit is preserved, never deleted."""
+        shipped = (
+            _NATIVE_DIR / "stage2" / "systemd" / "silvasonic-network-helper.service"
+        ).read_bytes()
+
+        # Case 1: uninstall after fresh Stage 2 install.
+        c1 = tmp_path / "case1"
+        c1.mkdir()
+        root1, _ = _setup_station_root(c1)
+        sys_dir1 = root1 / "etc" / "systemd" / "system"
+        sys_dir1.mkdir(parents=True, exist_ok=True)
+        foreign1 = sys_dir1 / "silvasonic-network-helper.service"
+        foreign1.write_bytes(shipped)
+        foreign1.chmod(0o644)
+        bin_dir1, log1, _ = _install_fake_tools(c1, root=root1)
+        _init_station_env(bin_dir1, root1)
+        tb_s2, _ = _build_stage2_tarball(c1, stage=2)
+        assert (
+            _run_installer(
+                bin_dir1, ["--root", str(root1), "install", "--skip-models", str(tb_s2)]
+            )[0]
+            == 0
+        )
+        log1.write_text("", encoding="utf-8")
+        code1, out1 = _run_installer(bin_dir1, ["--root", str(root1), "uninstall"])
+        assert code1 == 0, out1
+        assert foreign1.is_file(), f"identical foreign unit deleted: {out1['removed_host_files']}"
+        assert foreign1.read_bytes() == shipped
+        assert (
+            "etc/systemd/system/silvasonic-network-helper.service" not in out1["removed_host_files"]
+        )
+        calls1 = [c["args"] for c in _read_calls(log1) if c["tool"] == "systemctl"]
+        assert ["disable", "silvasonic-network-helper.service"] not in calls1
+
+        # Case 2: Stage 1 rollback after Stage 1 -> Stage 2 upgrade.
+        c2 = tmp_path / "case2"
+        c2.mkdir()
+        root2, _ = _setup_station_root(c2)
+        sys_dir2 = root2 / "etc" / "systemd" / "system"
+        sys_dir2.mkdir(parents=True, exist_ok=True)
+        foreign2 = sys_dir2 / "silvasonic-network-helper.service"
+        foreign2.write_bytes(shipped)
+        foreign2.chmod(0o644)
+        bin_dir2, log2, _ = _install_fake_tools(c2, root=root2)
+        _init_station_env(bin_dir2, root2)
+        tb_s1, _ = _build_stage2_tarball(c2, version="0.12.0", commit="1" * 40, stage=1)
+        assert _run_installer(bin_dir2, ["--root", str(root2), "install", str(tb_s1)])[0] == 0
+        tb_s2_b, _ = _build_stage2_tarball(c2, version="0.14.0", commit="2" * 40, stage=2)
+        assert (
+            _run_installer(
+                bin_dir2,
+                [
+                    "--root",
+                    str(root2),
+                    "install",
+                    "--skip-models",
+                    "--containers-stopped",
+                    str(tb_s2_b),
+                ],
+            )[0]
+            == 0
+        )
+        log2.write_text("", encoding="utf-8")
+        code2, out2 = _run_installer(bin_dir2, ["--root", str(root2), "rollback"])
+        assert code2 == 0, out2
+        assert foreign2.is_file(), "identical foreign unit deleted on Stage 1 rollback"
+        assert foreign2.read_bytes() == shipped
+        calls2 = [c["args"] for c in _read_calls(log2) if c["tool"] == "systemctl"]
+        assert ["disable", "silvasonic-network-helper.service"] not in calls2
+
+    def test_r2_f7_active_preserved_network_helper_restarted_on_stage1_rollback_and_uninstall(
+        self, tmp_path: Path
+    ) -> None:
+        """R2 F7: active preserved foreign helper stopped via PartOf= is restarted after restore."""
+        proto_unit = (
+            "[Unit]\nDescription=Prototype Network Helper\n[Service]\nExecStart=/usr/bin/true\n"
+        )
+        helper = "silvasonic-network-helper.service"
+
+        # Case 1: Stage 1 -> Stage 2 -> rollback to Stage 1.
+        c1 = tmp_path / "case1"
+        c1.mkdir()
+        root1, _ = _setup_station_root(c1)
+        unit1 = root1 / "etc" / "systemd" / "system" / helper
+        unit1.parent.mkdir(parents=True, exist_ok=True)
+        unit1.write_text(proto_unit, encoding="utf-8")
+        bin_dir1, log1, _ = _install_fake_tools(c1, root=root1, active_units=[helper])
+        _init_station_env(bin_dir1, root1)
+        tb_s1, _ = _build_stage2_tarball(c1, version="0.12.0", commit="1" * 40, stage=1)
+        assert _run_installer(bin_dir1, ["--root", str(root1), "install", str(tb_s1)])[0] == 0
+        tb_s2, _ = _build_stage2_tarball(c1, version="0.14.0", commit="2" * 40, stage=2)
+        assert (
+            _run_installer(
+                bin_dir1,
+                [
+                    "--root",
+                    str(root1),
+                    "install",
+                    "--skip-models",
+                    "--containers-stopped",
+                    str(tb_s2),
+                ],
+            )[0]
+            == 0
+        )
+        log1.write_text("", encoding="utf-8")
+        code1, out1 = _run_installer(bin_dir1, ["--root", str(root1), "rollback"])
+        assert code1 == 0, out1
+        assert unit1.read_text(encoding="utf-8") == proto_unit
+        calls1 = [c["args"] for c in _read_calls(log1) if c["tool"] == "systemctl"]
+        assert ["stop", "silvasonic.target"] in calls1, calls1
+        reload_idx1 = calls1.index(["daemon-reload"])
+        assert ["restart", helper] in calls1[reload_idx1 + 1 :], calls1
+
+        # Case 2: Stage 2 -> uninstall.
+        c2 = tmp_path / "case2"
+        c2.mkdir()
+        root2, _ = _setup_station_root(c2)
+        unit2 = root2 / "etc" / "systemd" / "system" / helper
+        unit2.parent.mkdir(parents=True, exist_ok=True)
+        unit2.write_text(proto_unit, encoding="utf-8")
+        bin_dir2, log2, _ = _install_fake_tools(c2, root=root2, active_units=[helper])
+        _init_station_env(bin_dir2, root2)
+        tb_s2_b, _ = _build_stage2_tarball(c2, stage=2)
+        assert (
+            _run_installer(
+                bin_dir2, ["--root", str(root2), "install", "--skip-models", str(tb_s2_b)]
+            )[0]
+            == 0
+        )
+        log2.write_text("", encoding="utf-8")
+        code2, out2 = _run_installer(bin_dir2, ["--root", str(root2), "uninstall"])
+        assert code2 == 0, out2
+        assert unit2.read_text(encoding="utf-8") == proto_unit
+        calls2 = [c["args"] for c in _read_calls(log2) if c["tool"] == "systemctl"]
+        assert ["stop", "silvasonic.target"] in calls2, calls2
+        reload_idx2 = calls2.index(["daemon-reload"])
+        assert ["restart", helper] in calls2[reload_idx2 + 1 :], calls2
