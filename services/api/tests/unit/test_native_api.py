@@ -237,10 +237,12 @@ class TestUvicornNativeConfigAndSdNotify:
         monkeypatch.setenv("SILVASONIC_API_PORT", "8125")
         app = MagicMock()
         with (
+            patch.object(entry, "configure_uvicorn_logging") as configure_logs,
             patch.object(entry, "StationServer") as server,
             patch.object(entry, "create_app", return_value=app),
         ):
             entry.main()
+        configure_logs.assert_called_once_with()
         config = server.call_args.args[0]
         assert config.host == "127.0.0.1"
         assert config.port == 8125
@@ -256,15 +258,26 @@ class TestUvicornNativeConfigAndSdNotify:
         monkeypatch: pytest.MonkeyPatch,
         capsys: pytest.CaptureFixture[str],
     ) -> None:
-        monkeypatch.setenv("SILVASONIC_DEVELOPMENT_MODE", "false")
-        entry.configure_uvicorn_logging()
+        import structlog
 
-        logging.getLogger("uvicorn").info("uvicorn root message")
-        logging.getLogger("uvicorn.error").info(
-            "Started server process [%d]", 42, extra={"color_message": "Started 42"}
-        )
-        logging.getLogger("uvicorn.asgi").warning("asgi warning")
-        logging.getLogger("uvicorn.access").info("127.0.0.1 - GET /healthy 200")
+        saved_structlog = structlog.get_config()
+        root_logger = logging.getLogger()
+        saved_handlers = list(root_logger.handlers)
+        saved_level = root_logger.level
+        monkeypatch.setenv("SILVASONIC_DEVELOPMENT_MODE", "false")
+        try:
+            entry.configure_uvicorn_logging()
+
+            logging.getLogger("uvicorn").info("uvicorn root message")
+            logging.getLogger("uvicorn.error").info(
+                "Started server process [%d]", 42, extra={"color_message": "Started 42"}
+            )
+            logging.getLogger("uvicorn.asgi").warning("asgi warning")
+            logging.getLogger("uvicorn.access").info("127.0.0.1 - GET /healthy 200")
+        finally:
+            structlog.configure(**saved_structlog)
+            root_logger.handlers[:] = saved_handlers
+            root_logger.setLevel(saved_level)
 
         captured = capsys.readouterr()
         assert captured.err == ""

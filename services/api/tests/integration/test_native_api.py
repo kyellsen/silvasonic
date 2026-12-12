@@ -197,6 +197,7 @@ while True:
             assert data_root == settings.API_ANALYZER_WORKSPACES_PATH
 
             with (
+                patch("silvasonic.core.service_context.configure_logging"),
                 patch(
                     "silvasonic.core.service_context.get_redis_connection",
                     side_effect=_forbid_redis,
