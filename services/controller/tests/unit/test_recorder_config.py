@@ -13,6 +13,7 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
+from jsonschema import Draft202012Validator
 from pydantic import ValidationError
 from silvasonic.controller.device_scanner import DeviceInfo
 from silvasonic.controller.recorder_config import (
@@ -25,6 +26,7 @@ from silvasonic.core.schemas.recorder import RecorderConfig
 from structlog.testing import capture_logs
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
+SCHEMA_PATH = REPO_ROOT / "contracts" / "recorder-config" / "schema.json"
 VECTORS_PATH = (
     REPO_ROOT / "contracts" / "recorder-config" / "examples" / "device_identity_vectors.json"
 )
@@ -781,4 +783,158 @@ class TestRecorderConfigStore:
             e["event"] == "recorder_config.ignoring_unexpected_file"
             and e.get("name") == "bad:name!.json"
             for e in logs
+        )
+
+    @pytest.mark.parametrize(
+        ("label", "mic", "profile"),
+        [
+            (
+                "usb_serial_flac_default",
+                _make_mic(),
+                _make_profile(),
+            ),
+            (
+                "usb_port_flac",
+                _make_mic(
+                    hardware_id="19f7-0003-port1-3.2",
+                    workspace_name="rode-nt-usb-p1d3d2",
+                    profile_slug="rode_nt_usb",
+                    usb_vendor_id="19f7",
+                    usb_product_id="0003",
+                    usb_serial=None,
+                    usb_bus_path="1-3.2",
+                ),
+                _make_profile("rode_nt_usb", sample_rate_hz=48_000, channels=1),
+            ),
+            (
+                "alsa_explicit_wav",
+                _make_mic(
+                    hardware_id="alsa-card3",
+                    workspace_name="generic-usb-c003",
+                    profile_slug="generic_usb",
+                    usb_vendor_id=None,
+                    usb_product_id=None,
+                    usb_serial=None,
+                    usb_bus_path=None,
+                    alsa_device="hw:3,0",
+                ),
+                _make_profile("generic_usb", sample_rate_hz=48_000, output_format="wav"),
+            ),
+        ],
+    )
+    def test_written_json_validates_against_contract_schema(
+        self, tmp_path: Path, label: str, mic: Microphone, profile: MicProfileDB
+    ) -> None:
+        """Written JSON files conform to contracts/recorder-config/schema.json (R1a)."""
+        schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+        validator = Draft202012Validator(schema)
+
+        config_dir = tmp_path / "config" / "recorder"
+        store = RecorderConfigStore(config_dir)
+        cfg = build_recorder_config(mic, profile)
+        assert store.write_if_changed(cfg) is True
+
+        raw = json.loads((config_dir / f"{cfg.instance_id}.json").read_text(encoding="utf-8"))
+        errors = list(validator.iter_errors(raw))
+        assert errors == [], f"{label}: {[e.message for e in errors]}"
+        assert raw["contract_version"] == 1
+        assert raw["instance_id"] == cfg.instance_id
+        assert raw["workspace_name"] == cfg.workspace_name
+        assert raw["output_format"] == cfg.output_format
+        assert "flac_compression_level" in raw
+        assert "heartbeat_interval_s" in raw
+        assert "ring_buffer_s" in raw
+        assert "stall_timeout_s" in raw
+
+    def test_ensures_workspace_dir_exists_before_writing_config_file(self, tmp_path: Path) -> None:
+        """<data_root>/recorder/<workspace_name> is created BEFORE <instance_id>.json (S8-2)."""
+        config_dir = tmp_path / "config" / "recorder"
+        recorder_dir = tmp_path / "recorder"
+        store = RecorderConfigStore(config_dir, recorder_dir=recorder_dir)
+        cfg = build_recorder_config(_make_mic(), _make_profile())
+        expected_ws = recorder_dir / cfg.workspace_name
+
+        ws_existed_at_replace: list[bool] = []
+        real_replace = os.replace
+
+        def spy_replace(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+            if Path(dst).name == f"{cfg.instance_id}.json":
+                ws_existed_at_replace.append(expected_ws.is_dir())
+            real_replace(src, dst)
+
+        with patch("silvasonic.controller.recorder_config.os.replace", side_effect=spy_replace):
+            assert store.write_if_changed(cfg) is True
+
+        assert ws_existed_at_replace == [True]
+        assert expected_ws.is_dir()
+
+        # Unchanged cycle touches neither config file nor workspace dir.
+        with (
+            patch("silvasonic.controller.recorder_config.os.replace") as mock_replace,
+            patch.object(Path, "mkdir") as mock_mkdir,
+        ):
+            assert store.write_if_changed(cfg) is False
+            mock_replace.assert_not_called()
+            mock_mkdir.assert_not_called()
+
+    def test_workspace_dir_symlink_escape_is_refused_without_writing_config(
+        self, tmp_path: Path
+    ) -> None:
+        """A symlinked workspace directory escaping recorder_dir is refused before config write."""
+        config_dir = tmp_path / "config" / "recorder"
+        recorder_dir = tmp_path / "recorder"
+        recorder_dir.mkdir(parents=True)
+        outside = tmp_path / "outside-dir"
+        outside.mkdir()
+
+        cfg = build_recorder_config(_make_mic(), _make_profile())
+        (recorder_dir / cfg.workspace_name).symlink_to(outside)
+
+        store = RecorderConfigStore(config_dir, recorder_dir=recorder_dir)
+        with pytest.raises(ValueError, match="workspace"):
+            store.write_if_changed(cfg)
+
+        assert not (config_dir / f"{cfg.instance_id}.json").exists()
+
+    def test_workspace_dir_failure_on_one_mic_is_isolated_from_sibling(
+        self, tmp_path: Path
+    ) -> None:
+        """A workspace dir failure for mic A does not block writing mic B (K-01)."""
+        config_dir = tmp_path / "config" / "recorder"
+        recorder_dir = tmp_path / "recorder"
+        recorder_dir.mkdir(parents=True)
+
+        cfg_a = build_recorder_config(
+            _make_mic("0869-0389-00000000AAAA", workspace_name="mic-a", usb_serial="00000000AAAA"),
+            _make_profile(),
+        )
+        cfg_b = build_recorder_config(
+            _make_mic("0869-0389-00000000BBBB", workspace_name="mic-b", usb_serial="00000000BBBB"),
+            _make_profile(),
+        )
+        # Put a regular file where mic-a's workspace directory should be.
+        (recorder_dir / cfg_a.workspace_name).write_text("not-a-dir", encoding="utf-8")
+
+        store = RecorderConfigStore(config_dir, recorder_dir=recorder_dir)
+        result = store.sync([cfg_a, cfg_b])
+
+        assert result.failed == {cfg_a.instance_id}
+        assert result.written == {cfg_b.instance_id}
+        assert not (config_dir / f"{cfg_a.instance_id}.json").exists()
+        assert (config_dir / f"{cfg_b.instance_id}.json").is_file()
+        assert (recorder_dir / cfg_b.workspace_name).is_dir()
+
+
+@pytest.mark.unit
+class TestWorkspaceNamesExtraction:
+    """S8-1: workspace_names.py owns naming helpers and container_spec re-exports them."""
+
+    def test_workspace_names_module_and_container_spec_reexport(self) -> None:
+        from silvasonic.controller import container_spec, workspace_names
+
+        assert workspace_names.generate_workspace_name is container_spec.generate_workspace_name
+        assert workspace_names._device_suffix is container_spec._device_suffix
+        mic = _make_mic(workspace_name="")
+        assert workspace_names.generate_workspace_name("ultramic_384_evo", mic) == (
+            "ultramic-384-evo-cafe"
         )
