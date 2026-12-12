@@ -5055,6 +5055,71 @@ class TestAcceptExitHelper:
         leftovers = [p for p in target.config_path.parent.iterdir() if ".accept-fault." in p.name]
         assert leftovers == [], f"leftover aside files after {sig.name}: {leftovers}"
 
+    @pytest.mark.timeout(90)
+    def test_r10_fault_config_remove_fails_fast_when_controller_rewrites_file(
+        self, tmp_path: Path
+    ) -> None:
+        """R10: config reappearing before standby(no_config) fails fast naming the Controller."""
+        env = _FakeStationEnv(tmp_path, processed_enabled=False)
+        t0 = dt.datetime(2026, 12, 10, 12, 0, 0, tzinfo=dt.UTC)
+        entry = _write_segment(env.workspace, start=t0, seq=0, processed_enabled=False)
+        _init_recordings_db(
+            env.db_path, [f"{env.workspace_name}/data/raw/{entry['files']['raw']['name']}"]
+        )
+        original_text = env.config_file.read_text(encoding="utf-8")
+        rewritten_doc = json.loads(original_text)
+        rewritten_doc["revision"] = int(rewritten_doc["revision"]) + 1
+        rewritten_bytes = (json.dumps(rewritten_doc, indent=2) + "\n").encode("utf-8")
+
+        stop_controller = threading.Event()
+        rewrote = threading.Event()
+
+        def _fake_controller() -> None:
+            while not stop_controller.is_set():
+                if not env.config_file.exists():
+                    _atomic_write_bytes(env.config_file, rewritten_bytes)
+                    rewrote.set()
+                    return
+                stop_controller.wait(0.01)
+
+        ctl_thread = threading.Thread(target=_fake_controller)
+        ctl_thread.start()
+        started = time.monotonic()
+        try:
+            res = env.run_accept(
+                [
+                    "--window",
+                    "0",
+                    "--window-start",
+                    "2026-12-10T12:00:00Z",
+                    "--window-end",
+                    "2026-12-10T12:00:10Z",
+                    "--fault",
+                    "config-remove",
+                    "--fault-timeout",
+                    "20",
+                ]
+            )
+            elapsed = time.monotonic() - started
+        finally:
+            stop_controller.set()
+            ctl_thread.join(timeout=5.0)
+
+        assert rewrote.is_set(), "fake Controller never observed the removed config"
+        assert_accept_exit(res, 1)
+        assert elapsed < 10.0, f"expected fast failure, not 20 s timeout (took {elapsed:.2f}s)"
+        chk = _check_map(res.json)["fault_config_remove"]
+        assert chk["ok"] is False
+        assert chk["config_reappeared"] is True
+        joined = "\n".join(chk["issues"])
+        assert "reappeared" in joined
+        assert "Controller" in joined
+        assert "stop the Controller" in joined
+        assert "within 20.0s" not in joined
+        assert env.config_file.read_text(encoding="utf-8") == original_text
+        leftovers = [p for p in env.config_file.parent.iterdir() if ".accept-fault." in p.name]
+        assert leftovers == [], leftovers
+
     def test_config_remove_no_finalise_test_rejects_failure_without_not_finalised_issue(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
