@@ -164,6 +164,48 @@ class TestBuildLabel:
             assert built_images.build_label(image_of("api")) == label
         assert BUILD_LABEL in " ".join(run.call_args.args[0])
 
+    @pytest.mark.parametrize("exc", [FileNotFoundError("podman"), PermissionError("denied")])
+    def test_returns_none_when_podman_cannot_be_executed(self, exc: OSError) -> None:
+        with patch("silvasonic.test_utils.built_images.subprocess.run", side_effect=exc):
+            assert built_images.build_label(image_of("api")) is None
+
+
+@pytest.mark.unit
+class TestMissingPodmanGuard:
+    """Native runs on hosts without ``podman`` on ``PATH`` must not crash with FileNotFoundError."""
+
+    @pytest.mark.parametrize("exc", [FileNotFoundError("podman"), PermissionError("denied")])
+    def test_image_ages_returns_empty_when_podman_cannot_be_executed(self, exc: OSError) -> None:
+        with patch("silvasonic.test_utils.built_images.subprocess.run", side_effect=exc):
+            assert built_images.image_ages() == []
+
+    def test_check_built_images_warns_cleanly_when_podman_is_absent(self) -> None:
+        with (
+            patch(
+                "silvasonic.test_utils.built_images.subprocess.run",
+                side_effect=FileNotFoundError("podman"),
+            ),
+            warnings.catch_warnings(record=True) as caught,
+        ):
+            warnings.simplefilter("always")
+            check_built_images("Smoke tests")
+        assert len(caught) == 1
+        assert "none found" in str(caught[0].message)
+
+    def test_check_built_images_fails_with_missing_when_build_id_set_and_podman_absent(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv(BUILD_ID_VAR, "run-9")
+        monkeypatch.setenv(BUILT_SERVICES_VAR, "api")
+        with (
+            patch(
+                "silvasonic.test_utils.built_images.subprocess.run",
+                side_effect=FileNotFoundError("podman"),
+            ),
+            pytest.raises(pytest.fail.Exception, match="silvasonic_api:latest: missing"),
+        ):
+            check_built_images("Smoke tests")
+
 
 @pytest.mark.unit
 class TestTheRunLabelsItsImages:
