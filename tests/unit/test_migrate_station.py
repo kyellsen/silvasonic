@@ -1,0 +1,1703 @@
+"""Unit tests for Stage 1 -> Stage 2 station migration (``deploy/native/migrate_station.py``).
+
+Runs completely unprivileged and offline against temporary ``--root`` trees,
+real SQLite databases, synthetic Stage 1 and Stage 2 tarballs installed by the
+real ``deploy/native/install.py``, and fake ``systemctl``, ``runuser``,
+``podman``, ``useradd``, ``caddy``, ``ss``, ``udevadm``, and
+``systemd-tmpfiles`` executables on ``PATH``.
+"""
+
+from __future__ import annotations
+
+import base64
+import dataclasses
+import grp
+import hashlib
+import http.server
+import importlib
+import importlib.util
+import io
+import json
+import os
+import platform
+import pwd
+import shutil
+import sqlite3
+import stat
+import subprocess
+import sys
+import tarfile
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+from silvasonic.core.database.schema import STATION_APPLICATION_ID
+from silvasonic.core.schemas.release import ReleaseManifest
+
+_ROOT = Path(__file__).resolve().parents[2]
+_NATIVE_DIR = _ROOT / "deploy" / "native"
+_INSTALL_SCRIPT = _NATIVE_DIR / "install.py"
+_MIGRATE_SCRIPT = _NATIVE_DIR / "migrate_station.py"
+_NETWORK_HELPER_STAGE1_UNIT = (
+    _ROOT / "deploy" / "network-helper" / "silvasonic-network-helper.service"
+)
+
+_ARCH_MAP: dict[str, tuple[str, str]] = {
+    "aarch64": ("arm64", "aarch64"),
+    "arm64": ("arm64", "aarch64"),
+    "x86_64": ("amd64", "x86_64"),
+    "amd64": ("amd64", "x86_64"),
+}
+
+_TEST_INSTANCE_ID = "0869-0389-00000000CAFE"
+_TEST_RECORDER_UNIT = f"silvasonic-recorder@{_TEST_INSTANCE_ID}.service"
+_TEST_ENCRYPTION_KEY = base64.urlsafe_b64encode(b"0123456789abcdef0123456789abcdef").decode("ascii")
+_TEST_GATEWAY_HASH = "$2a$14$syntheticBcryptHashMarkerValue01234567890123456789012"
+_TEST_CLOUD_PASS = "synthetic-cloud-secret-marker-999"
+_TEST_FLEET_TOKEN = "sft_syntheticFleetTokenMarker0123456789"
+_TEST_MODEL_BYTES = b"synthetic-tflite-model-weights-v1\n"
+_TEST_MODEL_SHA256 = hashlib.sha256(_TEST_MODEL_BYTES).hexdigest()
+_TEST_MODEL_REL = "birdnet/model.tflite"
+
+_LEFTOVER_JOURNALD_REL = "etc/systemd/journald.conf.d/60-silvasonic-persistent.conf"
+_LEFTOVER_NETHELPER_DROPIN_REL = (
+    "etc/systemd/system/silvasonic-network-helper.service.d/10-prototype.conf"
+)
+
+
+def _host_arch_pair() -> tuple[str, str]:
+    machine = platform.machine().lower()
+    return _ARCH_MAP[machine]
+
+
+def _current_user_info() -> tuple[int, int, str, str]:
+    uid = os.getuid()
+    gid = os.getgid()
+    try:
+        user = pwd.getpwuid(uid).pw_name
+    except KeyError:
+        user = str(uid)
+    try:
+        group = grp.getgrgid(gid).gr_name
+    except KeyError:
+        group = str(gid)
+    return uid, gid, user, group
+
+
+def _compress_zstd(raw: bytes) -> bytes:
+    try:
+        stdlib_zstd = importlib.import_module("compression.zstd")
+    except ImportError:
+        stdlib_zstd = None
+    if stdlib_zstd is not None:
+        out: bytes = stdlib_zstd.compress(raw)
+        return out
+    zstd_bin = shutil.which("zstd")
+    assert zstd_bin is not None, "zstd required on Python <3.14"
+    proc = subprocess.run([zstd_bin, "-q", "-c"], input=raw, capture_output=True, check=True)
+    return proc.stdout
+
+
+def _tree_digest(root: Path, *, exclude_prefixes: tuple[str, ...] = ()) -> str:
+    """Hash names, contents, modes, and symlink targets beneath ``root``."""
+    h = hashlib.sha256()
+    if not root.exists():
+        return h.hexdigest()
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames.sort()
+        filenames.sort()
+        rel_dir = Path(dirpath).relative_to(root).as_posix()
+        if rel_dir != "." and any(
+            rel_dir == p or rel_dir.startswith(p + "/") for p in exclude_prefixes
+        ):
+            dirnames.clear()
+            continue
+        dir_st = os.lstat(dirpath)
+        h.update(f"D:{rel_dir}:{oct(dir_st.st_mode & 0o7777)}\n".encode())
+        kept_dirs: list[str] = []
+        for name in dirnames:
+            rel = name if rel_dir == "." else f"{rel_dir}/{name}"
+            if any(rel == p or rel.startswith(p + "/") for p in exclude_prefixes):
+                continue
+            p = Path(dirpath) / name
+            if p.is_symlink():
+                h.update(f"SL:{rel}->{os.readlink(p)}\n".encode())
+            else:
+                kept_dirs.append(name)
+        dirnames[:] = kept_dirs
+        for name in filenames:
+            rel = name if rel_dir == "." else f"{rel_dir}/{name}"
+            if any(rel == p or rel.startswith(p + "/") for p in exclude_prefixes):
+                continue
+            p = Path(dirpath) / name
+            st = os.lstat(p)
+            if stat.S_ISLNK(st.st_mode):
+                h.update(f"SL:{rel}->{os.readlink(p)}\n".encode())
+            else:
+                h.update(f"F:{rel}:{oct(st.st_mode & 0o7777)}:".encode())
+                h.update(hashlib.sha256(p.read_bytes()).digest())
+                h.update(b"\n")
+    return h.hexdigest()
+
+
+def _make_fake_recorder_bytes(reported_version: str) -> bytes:
+    script = (
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "if '--version' in sys.argv:\n"
+        f"    sys.stdout.write('silvasonic-recorder {reported_version}\\n')\n"
+        "    sys.exit(0)\n"
+        "sys.exit(0)\n"
+    )
+    return script.encode("utf-8")
+
+
+def _make_migrating_venv_python_bytes(
+    *,
+    target_schema_version: int = 1,
+    fail_import: bool = False,
+    fail_migrate: bool = False,
+) -> bytes:
+    """Create a fake ``venv/bin/python`` supporting imports and real schema migration."""
+    if fail_import:
+        return (
+            f"#!{sys.executable}\n"
+            "import sys\n"
+            "sys.stderr.write('ImportError: broken synthetic venv\\n')\n"
+            "sys.exit(1)\n"
+        ).encode()
+
+    core_src = str(_ROOT / "packages" / "core" / "src")
+    script = (
+        f"#!{sys.executable}\n"
+        "import os, subprocess, sys\n"
+        "from pathlib import Path\n"
+        "args = list(sys.argv[1:])\n"
+        "if '-m' in args:\n"
+        "    m_idx = args.index('-m')\n"
+        "    if m_idx + 1 < len(args) and args[m_idx + 1] == 'silvasonic.core.database.migrate':\n"
+        f"        sys.path.insert(0, {core_src!r})\n"
+        "        from silvasonic.core.database import migrate as db_migrate\n"
+        "        from silvasonic.core.database.schema import Migration\n"
+        "        steps = [\n"
+        "            Migration(\n"
+        "                1, 'init',\n"
+        "                'CREATE TABLE stations (id INTEGER PRIMARY KEY, name TEXT NOT NULL);',\n"
+        "            ),\n"
+        "        ]\n"
+        f"        if {target_schema_version} >= 2:\n"
+        f"            if {fail_migrate!r}:\n"
+        "                steps.append(\n"
+        "                    Migration(2, 'broken', 'INSERT INTO nonexistent_table VALUES (1);')\n"
+        "                )\n"
+        "            else:\n"
+        "                steps.append(\n"
+        "                    Migration(\n"
+        "                        2,\n"
+        "                        'add_stage2_notes',\n"
+        '                        "CREATE TABLE stage2_notes "\n'
+        '                        "(id INTEGER PRIMARY KEY, body TEXT NOT NULL);\\n"\n'
+        '                        "INSERT INTO stage2_notes (id, body) "\n'
+        "                        \"VALUES (1, 'stage2');\\n\",\n"
+        "                    )\n"
+        "                )\n"
+        f"        if {target_schema_version} >= 3:\n"
+        "            steps.append(\n"
+        "                Migration(\n"
+        "                    3,\n"
+        "                    'add_stage2_v3',\n"
+        "                    'CREATE TABLE stage2_v3 (id INTEGER PRIMARY KEY);',\n"
+        "                )\n"
+        "            )\n"
+        "        rc = db_migrate.main(args[m_idx + 2 :], available=steps)\n"
+        "        sys.exit(rc)\n"
+        "site_dir = str(Path(__file__).resolve().parent.parent / 'site-packages')\n"
+        "if '-c' in args:\n"
+        "    c_idx = args.index('-c')\n"
+        "    if c_idx + 1 < len(args):\n"
+        "        prefix = f'import sys; sys.path.append({site_dir!r})\\n'\n"
+        "        args[c_idx + 1] = prefix + args[c_idx + 1]\n"
+        f"proc = subprocess.run([{sys.executable!r}, *args], env=dict(os.environ), check=False)\n"
+        "sys.exit(proc.returncode)\n"
+    )
+    return script.encode("utf-8")
+
+
+def _classify_fixture_kind(rel_path: str) -> str:
+    if rel_path.startswith("bin/"):
+        return "binary"
+    if rel_path.startswith(("venv/", "python/")):
+        return "python_env"
+    if rel_path.startswith("web/"):
+        return "web_bundle"
+    if rel_path.startswith(("deploy/native/systemd/", "deploy/native/stage2/systemd/")):
+        return "systemd_unit"
+    if rel_path.startswith("deploy/native/udev/"):
+        return "udev_rule"
+    if rel_path.startswith("deploy/native/tmpfiles/"):
+        return "tmpfiles_conf"
+    if rel_path.startswith(
+        (
+            "share/config/",
+            "deploy/native/stage2/caddy/",
+            "deploy/native/stage2/journald/",
+            "release.env",
+        )
+    ):
+        return "config"
+    if rel_path.startswith("share/openapi"):
+        return "contract"
+    return "other"
+
+
+def _default_test_model_manifest() -> list[dict[str, Any]]:
+    return [
+        {
+            "id": "birdnet-synth-v1",
+            "path": _TEST_MODEL_REL,
+            "source_url": "https://models.example.invalid/birdnet/model.tflite",
+            "sha256": _TEST_MODEL_SHA256,
+            "size_bytes": len(_TEST_MODEL_BYTES),
+            "license": "MIT",
+        }
+    ]
+
+
+def _build_release_tarball(
+    tmp_path: Path,
+    *,
+    version: str,
+    commit: str,
+    stage: int,
+    min_schema_version: int | None = 1,
+    target_schema_version: int = 1,
+    models: list[dict[str, Any]] | None = None,
+    venv_fail_import: bool = False,
+    fail_migrate: bool = False,
+    web_marker: str = "stage2-v1",
+) -> tuple[Path, str]:
+    """Pack a Stage 1 or Stage 2 release tarball using real repo host files."""
+    arch_token, target_arch = _host_arch_pair()
+    release_id = f"{version}+{commit[:8]}"
+
+    entries: dict[str, tuple[bytes, bool]] = {
+        "bin/silvasonic-recorder": (_make_fake_recorder_bytes(release_id), True),
+        "deploy/native/install.py": (b"#!/usr/bin/env python3\n", True),
+        "deploy/native/accept_recorder.py": (b"#!/usr/bin/env python3\n", True),
+    }
+    for subdir in ("systemd", "udev", "tmpfiles"):
+        for src in sorted((_NATIVE_DIR / subdir).iterdir()):
+            if src.is_file():
+                entries[f"deploy/native/{subdir}/{src.name}"] = (src.read_bytes(), False)
+
+    if stage == 2:
+        for src in sorted((_NATIVE_DIR / "stage2" / "systemd").iterdir()):
+            if src.is_file():
+                entries[f"deploy/native/stage2/systemd/{src.name}"] = (src.read_bytes(), False)
+        entries["deploy/native/stage2/caddy/Caddyfile"] = (
+            (_NATIVE_DIR / "stage2" / "caddy" / "Caddyfile").read_bytes(),
+            False,
+        )
+        entries["deploy/native/stage2/caddy/caddy.service.d/silvasonic.conf"] = (
+            (_NATIVE_DIR / "stage2" / "caddy" / "caddy.service.d" / "silvasonic.conf").read_bytes(),
+            False,
+        )
+        entries["deploy/native/stage2/journald/50-silvasonic.conf"] = (
+            (_NATIVE_DIR / "stage2" / "journald" / "50-silvasonic.conf").read_bytes(),
+            False,
+        )
+        entries["python/bin/python3"] = (b"#!/bin/sh\nexit 0\n", True)
+        entries["venv/pyvenv.cfg"] = (
+            f"home = /opt/silvasonic/releases/{release_id}/python/bin\n".encode(),
+            False,
+        )
+        entries["venv/bin/python"] = (
+            _make_migrating_venv_python_bytes(
+                target_schema_version=target_schema_version,
+                fail_import=venv_fail_import,
+                fail_migrate=fail_migrate,
+            ),
+            True,
+        )
+        entries["venv/site-packages/silvasonic/__init__.py"] = (b"", False)
+        for pkg in ("core", "api", "controller", "processor", "birdnet", "bats"):
+            entries[f"venv/site-packages/silvasonic/{pkg}/__init__.py"] = (
+                f'"""Stub {pkg} for {release_id}."""\n'.encode(),
+                False,
+            )
+        entries["web/index.html"] = (f"<html><body>{web_marker}</body></html>\n".encode(), False)
+        entries["share/openapi.yaml"] = (b"openapi: 3.1.0\n", False)
+        entries["share/config/defaults.yml"] = (b"station: {}\n", False)
+        entries["release.env"] = (f"SILVASONIC_RELEASE_VERSION={release_id}\n".encode(), False)
+
+    artifacts: list[dict[str, Any]] = []
+    tar_payloads: list[tuple[str, bytes, int]] = []
+    for rel in sorted(entries):
+        data, executable = entries[rel]
+        artifacts.append(
+            {
+                "path": rel,
+                "kind": _classify_fixture_kind(rel),
+                "size_bytes": len(data),
+                "sha256": hashlib.sha256(data).hexdigest(),
+                "executable": executable,
+            }
+        )
+        tar_payloads.append((rel, data, 0o755 if executable else 0o644))
+
+    manifest: dict[str, Any] = {
+        "contract_version": 1,
+        "version": version,
+        "commit": commit,
+        "built_at": "2026-12-12T15:00:00Z",
+        "target_arch": target_arch,
+        "target_os": "debian-13",
+        "contracts": {
+            "recorder-config": "1.0.0",
+            "release-manifest": "1.1.0",
+            "segment-journal": "1.0.0",
+            "service-status": "1.0.0",
+        },
+        "artifacts": artifacts,
+    }
+    if stage == 2 and min_schema_version is not None:
+        manifest["min_schema_version"] = min_schema_version
+    if stage == 2 and models is not None:
+        manifest["models"] = models
+
+    ReleaseManifest.model_validate(manifest)
+
+    manifest_bytes = (json.dumps(manifest, indent=2) + "\n").encode("utf-8")
+    tar_payloads.append(("manifest.json", manifest_bytes, 0o644))
+    tar_payloads.sort(key=lambda item: item[0])
+
+    tar_buf = io.BytesIO()
+    with tarfile.open(fileobj=tar_buf, mode="w", format=tarfile.PAX_FORMAT) as tf:
+        for rel, data, mode in tar_payloads:
+            info = tarfile.TarInfo(name=rel)
+            info.size = len(data)
+            info.mode = mode
+            info.uid = 0
+            info.gid = 0
+            info.uname = "root"
+            info.gname = "root"
+            tf.addfile(info, io.BytesIO(data))
+
+    out_dir = tmp_path / "tarballs"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    name = f"silvasonic-{release_id}-linux-{arch_token}.tar.zst"
+    tarball_path = out_dir / name
+    if tarball_path.exists():
+        tarball_path = out_dir / f"{len(list(out_dir.iterdir()))}-{name}"
+    tarball_path.write_bytes(_compress_zstd(tar_buf.getvalue()))
+    return tarball_path, release_id
+
+
+def _create_station_db(db_path: Path, *, user_version: int = 1) -> None:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute(f"PRAGMA application_id = {STATION_APPLICATION_ID}")
+        conn.execute("CREATE TABLE stations (id INTEGER PRIMARY KEY, name TEXT NOT NULL)")
+        conn.execute("INSERT INTO stations (id, name) VALUES (1, 'bench-station-01')")
+        conn.execute(f"PRAGMA user_version = {user_version}")
+        conn.commit()
+    finally:
+        conn.close()
+    os.chmod(db_path, 0o644)
+
+
+def _write_recorder_status(
+    runtime_dir: Path,
+    instance_id: str,
+    *,
+    release_id: str,
+    state: str = "recording",
+    timestamp: float | None = None,
+) -> Path:
+    status_dir = runtime_dir / instance_id
+    status_dir.mkdir(parents=True, exist_ok=True)
+    status_file = status_dir / "status.json"
+    ts = time.time() if timestamp is None else timestamp
+    status_file.write_text(
+        json.dumps(
+            {
+                "contract_version": 1,
+                "service": "recorder",
+                "instance_id": instance_id,
+                "timestamp": ts,
+                "health": {"status": "ok", "live": True, "components": {}},
+                "activity": state,
+                "meta": {},
+                "interval_s": 10.0,
+                "version": release_id,
+                "recorder": {
+                    "state": state,
+                    "start_count": 1,
+                    "frames_dropped": 0,
+                    "segments_promoted": 4,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    return status_file
+
+
+def _install_fake_tools(
+    tmp_path: Path,
+    *,
+    root: Path,
+    runtime_rel: str = "run/silvasonic",
+    active_recorders: list[str] | None = None,
+    caddy_version_output: str | None = "v2.8.4 h1:synthetic",
+    caddy_exit_code: int = 0,
+    include_rclone: bool = True,
+    ss_lines: list[str] | None = None,
+    podman_containers: list[dict[str, Any]] | None = None,
+    user_service_enabled: bool = True,
+    user_service_active: bool = True,
+    network_helper_enabled: bool = False,
+    network_helper_active: bool = False,
+    caddy_enabled: bool = False,
+    caddy_active: bool = False,
+    controller_reconcile_mode: str = "ok",
+    fail_systemctl_cmd: dict[str, tuple[int, str]] | None = None,
+    fail_once_systemctl_cmd: dict[str, tuple[int, str]] | None = None,
+    fail_recorder_modes: dict[str, str] | None = None,
+) -> tuple[Path, Path, Path, Path]:
+    """Install fake host binaries on a private ``PATH`` directory and log every invocation."""
+    bin_dir = tmp_path / "fake-bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    log_file = tmp_path / "tool-calls.jsonl"
+    systemctl_state = tmp_path / "systemctl-state.json"
+    podman_state = tmp_path / "podman-state.json"
+    ss_state = tmp_path / "ss-state.json"
+
+    units: dict[str, dict[str, Any]] = {
+        "caddy.service": {"active": caddy_active, "enabled": caddy_enabled},
+        "silvasonic-network-helper.service": {
+            "active": network_helper_active,
+            "enabled": network_helper_enabled,
+        },
+        "silvasonic.target": {"active": False, "enabled": False},
+    }
+    pid_counter = 7000
+    for unit in active_recorders or []:
+        pid_counter += 1
+        units[unit] = {"active": True, "enabled": False, "pid": pid_counter}
+
+    systemctl_state.write_text(
+        json.dumps(
+            {
+                "units": units,
+                "user_units": {
+                    "silvasonic.service": {
+                        "active": user_service_active,
+                        "enabled": user_service_enabled,
+                    }
+                },
+                "next_pid": pid_counter + 1,
+                "fail_modes": fail_recorder_modes or {},
+                "fail_cmds": fail_systemctl_cmd or {},
+                "fail_once_cmds": fail_once_systemctl_cmd or {},
+                "root": str(root),
+                "runtime_rel": runtime_rel,
+                "controller_reconcile_mode": controller_reconcile_mode,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    if podman_containers is None:
+        podman_containers = [
+            {
+                "name": "silvasonic-gateway",
+                "running": True,
+                "ports": "0.0.0.0:8080->80/tcp",
+            },
+            {"name": "silvasonic-controller", "running": True, "ports": ""},
+            {"name": "silvasonic-api", "running": True, "ports": "127.0.0.1:8000->8000/tcp"},
+        ]
+    podman_state.write_text(
+        json.dumps({"containers": podman_containers, "refuse_stop": []}),
+        encoding="utf-8",
+    )
+
+    if ss_lines is None:
+        ss_lines = [
+            'LISTEN 0 4096 0.0.0.0:8080 0.0.0.0:* users:(("rootlessport",pid=2222,fd=7))',
+            'LISTEN 0 4096 127.0.0.1:8000 0.0.0.0:* users:(("rootlessport",pid=2223,fd=8))',
+        ]
+    ss_state.write_text(json.dumps({"lines": ss_lines, "exit_code": 0}), encoding="utf-8")
+
+    def _write_exec(name: str, body: str) -> None:
+        p = bin_dir / name
+        p.write_text(f"#!{sys.executable}\n" + body, encoding="utf-8")
+        p.chmod(p.stat().st_mode | stat.S_IEXEC)
+
+    # Portable env shim so isolated PATH works without /usr/bin on PATH.
+    _write_exec(
+        "env",
+        """
+import os, subprocess, sys
+args = sys.argv[1:]
+env = dict(os.environ)
+idx = 0
+while idx < len(args) and "=" in args[idx] and not args[idx].startswith("-"):
+    k, v = args[idx].split("=", 1)
+    env[k] = v
+    idx += 1
+cmd = args[idx:]
+if not cmd:
+    for k, v in sorted(env.items()):
+        print(f"{k}={v}")
+    sys.exit(0)
+proc = subprocess.run(cmd, env=env, check=False)
+sys.exit(proc.returncode)
+""",
+    )
+
+    _write_exec(
+        "systemctl",
+        f"""
+import json, os, sys, time
+from pathlib import Path
+
+log_file = Path({str(log_file)!r})
+state_file = Path({str(systemctl_state)!r})
+args = sys.argv[1:]
+is_user = "--user" in args
+clean_args = [a for a in args if a != "--user"]
+with log_file.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{
+        "tool": "systemctl",
+        "args": args,
+        "xdg": os.environ.get("XDG_RUNTIME_DIR"),
+        "dbus": os.environ.get("DBUS_SESSION_BUS_ADDRESS"),
+    }}) + "\\n")
+
+state = json.loads(state_file.read_text(encoding="utf-8"))
+cmd_key = " ".join(args)
+if cmd_key in state.get("fail_once_cmds", {{}}):
+    rc, msg = state["fail_once_cmds"].pop(cmd_key)
+    state_file.write_text(json.dumps(state), encoding="utf-8")
+    sys.stderr.write(msg + "\\n")
+    sys.exit(rc)
+if cmd_key in state.get("fail_cmds", {{}}):
+    rc, msg = state["fail_cmds"][cmd_key]
+    sys.stderr.write(msg + "\\n")
+    sys.exit(rc)
+
+root = Path(state["root"])
+runtime_dir = root / state["runtime_rel"]
+bucket = state["user_units"] if is_user else state["units"]
+
+def _write_controller_status(release_id: str) -> None:
+    mode = state.get("controller_reconcile_mode", "ok")
+    c_dir = runtime_dir / "controller"
+    c_dir.mkdir(parents=True, exist_ok=True)
+    time.sleep(0.02)
+    if mode == "never_reconcile":
+        components = {{
+            "controller": {{"healthy": True, "details": "running", "required": True}},
+            "database": {{"healthy": True, "details": "Connected", "required": True}},
+            "reconciler": {{"healthy": True, "details": "running", "required": False}},
+            "recorders": {{"healthy": True, "details": "no desired recorders", "required": False}},
+            "worker_markers": {{"healthy": True, "details": "ok", "required": False}},
+            "status_files": {{"healthy": True, "details": "ok", "required": False}},
+        }}
+    else:
+        if mode == "delete_config":
+            cfg_dir = root / "var" / "lib" / "silvasonic" / "config" / "recorder"
+            if cfg_dir.is_dir():
+                for cfg in cfg_dir.glob("*.json"):
+                    cfg.unlink()
+        components = {{
+            "controller": {{"healthy": True, "details": "running", "required": True}},
+            "database": {{"healthy": True, "details": "Connected", "required": True}},
+            "reconciler": {{"healthy": True, "details": "running", "required": False}},
+            "recorders": {{"healthy": True, "details": "1 recording", "required": False}},
+            "worker_markers": {{
+                "healthy": True,
+                "details": "no workers enabled",
+                "required": False,
+            }},
+            "status_files": {{"healthy": True, "details": "2 fresh", "required": False}},
+        }}
+    (c_dir / "status.json").write_text(
+        json.dumps({{
+            "contract_version": 1,
+            "service": "controller",
+            "instance_id": "controller",
+            "timestamp": time.time(),
+            "health": {{"status": "ok", "live": True, "components": components}},
+            "activity": "running",
+            "meta": {{}},
+            "interval_s": 10.0,
+            "version": release_id,
+        }}),
+        encoding="utf-8",
+    )
+
+def _start_recorder(unit: str) -> None:
+    current_link = root / "opt" / "silvasonic" / "current"
+    release_dir = current_link.resolve()
+    release_id = release_dir.name
+    instance_id = unit.removeprefix("silvasonic-recorder@").removesuffix(".service")
+    pid = state["next_pid"]
+    state["next_pid"] = pid + 1
+    bucket.setdefault(unit, {{}})["active"] = True
+    bucket[unit]["pid"] = pid
+    fail_mode = state["fail_modes"].pop(unit, None)
+    state_file.write_text(json.dumps(state), encoding="utf-8")
+
+    proc_dir = root / "proc" / str(pid)
+    proc_dir.mkdir(parents=True, exist_ok=True)
+    exe_link = proc_dir / "exe"
+    if exe_link.exists() or exe_link.is_symlink():
+        exe_link.unlink()
+    if fail_mode == "wrong_exe":
+        exe_link.symlink_to("/usr/local/bin/other-binary")
+    else:
+        exe_link.symlink_to(release_dir / "bin" / "silvasonic-recorder")
+
+    if fail_mode != "stale_status":
+        status_dir = runtime_dir / instance_id
+        status_dir.mkdir(parents=True, exist_ok=True)
+        time.sleep(0.02)
+        reported = "0.0.0+wrongver" if fail_mode == "wrong_version" else release_id
+        rec_state = "standby" if fail_mode == "standby" else (
+            "stopped" if fail_mode == "stopped" else "recording"
+        )
+        (status_dir / "status.json").write_text(
+            json.dumps({{
+                "contract_version": 1,
+                "service": "recorder",
+                "instance_id": instance_id,
+                "timestamp": time.time(),
+                "health": {{"status": "ok", "live": True, "components": {{}}}},
+                "activity": rec_state,
+                "meta": {{}},
+                "interval_s": 10.0,
+                "version": reported,
+                "recorder": {{
+                    "state": rec_state,
+                    "start_count": 2,
+                    "frames_dropped": 0,
+                    "segments_promoted": 1,
+                }},
+            }}),
+            encoding="utf-8",
+        )
+
+if not clean_args:
+    sys.exit(0)
+
+verb = clean_args[0]
+
+if verb == "list-units":
+    wanted_states = None
+    for a in clean_args[1:]:
+        if a.startswith("--state="):
+            wanted_states = set(a.split("=", 1)[1].split(","))
+    for name in sorted(bucket):
+        if not name.startswith("silvasonic-recorder@"):
+            continue
+        u_state = "active" if bucket[name].get("active") else "inactive"
+        if wanted_states is None or u_state in wanted_states:
+            print(f"{{name}} loaded {{u_state}} running Silvasonic Recorder")
+    sys.exit(0)
+
+if verb == "is-active":
+    unit = clean_args[-1]
+    if unit in bucket and bucket[unit].get("active"):
+        print("active")
+        sys.exit(0)
+    print("inactive")
+    sys.exit(3)
+
+if verb == "is-enabled":
+    unit = clean_args[-1]
+    if unit in bucket and bucket[unit].get("enabled"):
+        print("enabled")
+        sys.exit(0)
+    print("disabled")
+    sys.exit(1)
+
+if verb == "show":
+    unit = clean_args[-1]
+    pid = bucket.get(unit, {{}}).get("pid", 0)
+    print(str(pid) if ("-p" in clean_args and "MainPID" in clean_args) else f"MainPID={{pid}}")
+    sys.exit(0)
+
+if verb in ("enable", "reenable"):
+    now_flag = "--now" in clean_args
+    unit = clean_args[-1]
+    bucket.setdefault(unit, {{}})["enabled"] = True
+    if now_flag:
+        bucket[unit]["active"] = True
+    state_file.write_text(json.dumps(state), encoding="utf-8")
+    sys.exit(0)
+
+if verb == "disable":
+    now_flag = "--now" in clean_args
+    unit = clean_args[-1]
+    bucket.setdefault(unit, {{}})["enabled"] = False
+    if now_flag:
+        bucket[unit]["active"] = False
+    state_file.write_text(json.dumps(state), encoding="utf-8")
+    sys.exit(0)
+
+if verb in ("start", "restart", "reload-or-restart"):
+    unit = clean_args[-1]
+    if not is_user and unit.startswith("silvasonic-recorder@"):
+        _start_recorder(unit)
+        sys.exit(0)
+    bucket.setdefault(unit, {{}})["active"] = True
+    if not is_user and unit == "silvasonic.target":
+        current_link = root / "opt" / "silvasonic" / "current"
+        release_id = current_link.resolve().name if current_link.exists() else "unknown"
+        for svc in (
+            "silvasonic-controller.service",
+            "silvasonic-processor.service",
+            "silvasonic-api.service",
+            "silvasonic-birdnet.service",
+            "silvasonic-bats.service",
+        ):
+            bucket.setdefault(svc, {{}})["active"] = True
+        _write_controller_status(release_id)
+    state_file.write_text(json.dumps(state), encoding="utf-8")
+    sys.exit(0)
+
+if verb == "stop":
+    for unit in clean_args[1:]:
+        if unit in bucket:
+            bucket[unit]["active"] = False
+        if not is_user and unit == "silvasonic.target":
+            for svc in (
+                "silvasonic-controller.service",
+                "silvasonic-processor.service",
+                "silvasonic-api.service",
+                "silvasonic-birdnet.service",
+                "silvasonic-bats.service",
+            ):
+                if svc in bucket:
+                    bucket[svc]["active"] = False
+    state_file.write_text(json.dumps(state), encoding="utf-8")
+    sys.exit(0)
+
+sys.exit(0)
+""",
+    )
+
+    _write_exec(
+        "runuser",
+        f"""
+import json, subprocess, sys
+from pathlib import Path
+
+log_file = Path({str(log_file)!r})
+args = sys.argv[1:]
+with log_file.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"tool": "runuser", "args": args}}) + "\\n")
+if "--" not in args:
+    sys.exit(2)
+cmd = args[args.index("--") + 1 :]
+proc = subprocess.run(cmd, check=False)
+sys.exit(proc.returncode)
+""",
+    )
+
+    _write_exec(
+        "podman",
+        f"""
+import json, os, sys
+from pathlib import Path
+
+log_file = Path({str(log_file)!r})
+state_file = Path({str(podman_state)!r})
+args = sys.argv[1:]
+with log_file.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{
+        "tool": "podman",
+        "args": args,
+        "xdg": os.environ.get("XDG_RUNTIME_DIR"),
+        "dbus": os.environ.get("DBUS_SESSION_BUS_ADDRESS"),
+    }}) + "\\n")
+
+state = json.loads(state_file.read_text(encoding="utf-8"))
+if args and args[0] == "ps":
+    fmt = "{{{{.Names}}}}"
+    if "--format" in args:
+        fmt = args[args.index("--format") + 1]
+    for c in state["containers"]:
+        if not c.get("running"):
+            continue
+        line = fmt.replace("{{{{.Names}}}}", c["name"])
+        line = line.replace("{{{{.Ports}}}}", c.get("ports", ""))
+        print(line)
+    sys.exit(0)
+
+if args and args[0] == "stop":
+    targets = [a for a in args[1:] if not a.startswith("-")]
+    refuse = set(state.get("refuse_stop", []))
+    for c in state["containers"]:
+        if c["name"] in targets and c["name"] not in refuse:
+            c["running"] = False
+    state_file.write_text(json.dumps(state), encoding="utf-8")
+    sys.exit(0)
+
+sys.exit(0)
+""",
+    )
+
+    _write_exec(
+        "useradd",
+        f"""
+import json, sys
+from pathlib import Path
+
+log_file = Path({str(log_file)!r})
+root = Path({str(root)!r})
+args = sys.argv[1:]
+with log_file.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"tool": "useradd", "args": args}}) + "\\n")
+
+username = args[-1]
+home_dir = "/var/lib/silvasonic"
+shell = "/usr/sbin/nologin"
+if "--home-dir" in args:
+    home_dir = args[args.index("--home-dir") + 1]
+if "--shell" in args:
+    shell = args[args.index("--shell") + 1]
+
+passwd_path = root / "etc" / "passwd"
+group_path = root / "etc" / "group"
+passwd_path.parent.mkdir(parents=True, exist_ok=True)
+existing_pw = passwd_path.read_text(encoding="utf-8") if passwd_path.exists() else ""
+existing_gr = group_path.read_text(encoding="utf-8") if group_path.exists() else ""
+if not any(line.startswith(username + ":") for line in existing_pw.splitlines()):
+    with passwd_path.open("a", encoding="utf-8") as fh:
+        fh.write(f"{{username}}:x:995:995::{{home_dir}}:{{shell}}\\n")
+if "--user-group" in args and not any(
+    line.startswith(username + ":") for line in existing_gr.splitlines()
+):
+    with group_path.open("a", encoding="utf-8") as fh:
+        fh.write(f"{{username}}:x:995:\\n")
+sys.exit(0)
+""",
+    )
+
+    _write_exec(
+        "ss",
+        f"""
+import json, sys
+from pathlib import Path
+
+log_file = Path({str(log_file)!r})
+state_file = Path({str(ss_state)!r})
+args = sys.argv[1:]
+with log_file.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"tool": "ss", "args": args}}) + "\\n")
+
+state = json.loads(state_file.read_text(encoding="utf-8"))
+for line in state.get("lines", []):
+    print(line)
+sys.exit(int(state.get("exit_code", 0)))
+""",
+    )
+
+    for simple_tool in ("udevadm", "systemd-tmpfiles"):
+        _write_exec(
+            simple_tool,
+            f"""
+import json, sys
+from pathlib import Path
+
+log_file = Path({str(log_file)!r})
+with log_file.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"tool": {simple_tool!r}, "args": sys.argv[1:]}}) + "\\n")
+sys.exit(0)
+""",
+        )
+
+    if caddy_version_output is not None:
+        _write_exec(
+            "caddy",
+            f"""
+import json, sys
+from pathlib import Path
+
+log_file = Path({str(log_file)!r})
+with log_file.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"tool": "caddy", "args": sys.argv[1:]}}) + "\\n")
+if {caddy_exit_code} != 0:
+    sys.stderr.write({caddy_version_output!r} + "\\n")
+    sys.exit({caddy_exit_code})
+sys.stdout.write({caddy_version_output!r} + "\\n")
+sys.exit(0)
+""",
+        )
+
+    if include_rclone:
+        _write_exec(
+            "rclone",
+            f"""
+import json, sys
+from pathlib import Path
+
+log_file = Path({str(log_file)!r})
+with log_file.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"tool": "rclone", "args": sys.argv[1:]}}) + "\\n")
+print("rclone v1.68.0")
+sys.exit(0)
+""",
+        )
+
+    return bin_dir, log_file, systemctl_state, ss_state
+
+
+def _read_calls(log_file: Path) -> list[dict[str, Any]]:
+    if not log_file.exists():
+        return []
+    return [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines() if line]
+
+
+@dataclasses.dataclass
+class Stage1Fixture:
+    """Realistic Stage 1 station layout installed by the real ``install.py``."""
+
+    tmp_path: Path
+    root: Path
+    bin_dir: Path
+    log_file: Path
+    systemctl_state: Path
+    ss_state: Path
+    old_repo_host: str
+    old_repo_dir: Path
+    old_data_host: str
+    old_data_dir: Path
+    container_user: str
+    container_uid: int
+    container_gid: int
+    stage1_release: str
+    stage1_tarball: Path
+    stage2_release: str
+    stage2_tarball: Path
+    api_health_url: str
+    _health_server: http.server.ThreadingHTTPServer | None = None
+
+    def close(self) -> None:
+        if self._health_server is not None:
+            self._health_server.shutdown()
+            self._health_server.server_close()
+            self._health_server = None
+
+    def run_migrate(
+        self,
+        argv: list[str],
+        *,
+        isolated_path: bool = True,
+        extra_env: dict[str, str] | None = None,
+    ) -> tuple[int, dict[str, Any], str]:
+        path_val = (
+            str(self.bin_dir)
+            if isolated_path
+            else f"{self.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"
+        )
+        env = {
+            **os.environ,
+            "PATH": path_val,
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "SILVASONIC_MIGRATE_API_HEALTH_URL": self.api_health_url,
+            **(extra_env or {}),
+        }
+        proc = subprocess.run(
+            [sys.executable, str(_MIGRATE_SCRIPT), *argv],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        raw = proc.stdout.strip()
+        assert raw, f"expected JSON on stdout, rc={proc.returncode}, stderr={proc.stderr!r}"
+        return proc.returncode, json.loads(raw), proc.stderr
+
+
+def _start_local_health_server(
+    *, status_code: int = 200
+) -> tuple[http.server.ThreadingHTTPServer, str]:
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.path == "/api/v1/health":
+                body = b'{"status":"ok"}' if status_code == 200 else b'{"status":"error"}'
+                self.send_response(status_code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, f"http://127.0.0.1:{port}/api/v1/health"
+
+
+def _setup_stage1_station(
+    tmp_path: Path,
+    *,
+    db_user_version: int = 1,
+    stage2_target_schema: int = 1,
+    stage2_min_schema: int | None = 1,
+    include_model_in_data: bool = True,
+    stage2_models: list[dict[str, Any]] | None = None,
+    caddy_version_output: str | None = "v2.8.4 h1:synthetic",
+    caddy_exit_code: int = 0,
+    include_rclone: bool = True,
+    include_audio_group: bool = True,
+    include_station_user_in_passwd: bool = False,
+    ss_lines: list[str] | None = None,
+    podman_containers: list[dict[str, Any]] | None = None,
+    recorder_status_state: str = "recording",
+    extra_env_lines: list[str] | None = None,
+    network_helper_enabled: bool = False,
+    network_helper_active: bool = False,
+    pre_existing_target_network_helper: bool = False,
+    api_health_status: int = 200,
+    controller_reconcile_mode: str = "ok",
+    fail_systemctl_cmd: dict[str, tuple[int, str]] | None = None,
+    fail_once_systemctl_cmd: dict[str, tuple[int, str]] | None = None,
+    fail_recorder_modes: dict[str, str] | None = None,
+    venv_fail_import: bool = False,
+) -> Stage1Fixture:
+    uid, gid, user, group = _current_user_info()
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "proc").mkdir()
+    (root / "proc" / "meminfo").write_text(
+        "MemTotal:        4194304 kB\nMemFree:          512000 kB\n",
+        encoding="utf-8",
+    )
+    (root / "var" / "lib").mkdir(parents=True)
+    (root / "etc" / "caddy").mkdir(parents=True)
+    (root / "etc" / "caddy" / "Caddyfile").write_text(':80 {\n\trespond "debian-default"\n}\n')
+
+    passwd_lines = [
+        "root:x:0:0:root:/root:/bin/bash",
+        f"{user}:x:{uid}:{gid}::/home/{user}:/bin/bash",
+    ]
+    group_lines = [
+        "root:x:0:",
+        f"{group}:x:{gid}:{user}",
+    ]
+    if include_audio_group:
+        group_lines.append(f"audio:x:29:{user}")
+    if include_station_user_in_passwd and user != "silvasonic":
+        passwd_lines.append("silvasonic:x:995:995::/var/lib/silvasonic:/usr/sbin/nologin")
+        group_lines.append("silvasonic:x:995:")
+    (root / "etc" / "passwd").write_text("\n".join(passwd_lines) + "\n", encoding="utf-8")
+    (root / "etc" / "group").write_text("\n".join(group_lines) + "\n", encoding="utf-8")
+
+    old_data_host = f"/home/{user}/silvasonic-data"
+    old_repo_host = f"/home/{user}/silvasonic"
+    old_data_dir = root / old_data_host.lstrip("/")
+    old_repo_dir = root / old_repo_host.lstrip("/")
+    old_repo_dir.mkdir(parents=True)
+
+    # Realistic Stage 1 workspace contents.
+    for sub in (
+        "config/recorder",
+        "database",
+        "recorder/ultramic-384-evo-cafe/data/raw",
+        "recorder/ultramic-384-evo-cafe/journal",
+        "controller",
+        "processor",
+        "birdnet",
+        "bats",
+        "models/birdnet",
+    ):
+        (old_data_dir / sub).mkdir(parents=True, exist_ok=True)
+
+    (
+        old_data_dir / "recorder/ultramic-384-evo-cafe/data/raw/2026-12-12T10-00-00Z.flac"
+    ).write_bytes(b"precious-stage1-flac-audio-bytes")
+    (old_data_dir / "recorder/ultramic-384-evo-cafe/journal/segments-2026-12-12.jsonl").write_text(
+        '{"v":1,"segment":"2026-12-12T10-00-00Z"}\n', encoding="utf-8"
+    )
+    (old_data_dir / "config/recorder" / f"{_TEST_INSTANCE_ID}.json").write_text(
+        json.dumps(
+            {
+                "contract_version": 1,
+                "revision": 1,
+                "instance_id": _TEST_INSTANCE_ID,
+                "profile_slug": "ultramic_384_evo",
+                "workspace_name": "ultramic-384-evo-cafe",
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    _create_station_db(old_data_dir / "database" / "silvasonic.db", user_version=db_user_version)
+    if include_model_in_data:
+        (old_data_dir / "models" / _TEST_MODEL_REL).write_bytes(_TEST_MODEL_BYTES)
+
+    if pre_existing_target_network_helper:
+        nh_dir = root / "var" / "lib" / "silvasonic" / "network-helper"
+        nh_dir.mkdir(parents=True, mode=0o700)
+        os.chmod(nh_dir, 0o700)
+        (nh_dir / "last_trial.json").write_text('{"trial": 1}\n', encoding="utf-8")
+
+    # Stage 1 .env with single-quoted hash, double-quoted key, allowlisted and excluded keys.
+    env_lines = [
+        "# Stage 1 station environment",
+        f"SILVASONIC_WORKSPACE_PATH={old_data_host}/",
+        "SILVASONIC_RUNTIME_PATH=/run/silvasonic",
+        "SILVASONIC_GATEWAY_HTTP_PORT=8080",
+        "SILVASONIC_GATEWAY_USER=admin",
+        f"SILVASONIC_GATEWAY_PASSWORD_HASH='{_TEST_GATEWAY_HASH}'",
+        f'SILVASONIC_ENCRYPTION_KEY="{_TEST_ENCRYPTION_KEY}"',
+        "SILVASONIC_API_WRITES_ENABLED=true",
+        "SILVASONIC_ARCHIVE_BUDGET_BYTES=1250000000000",
+        "SILVASONIC_ARCHIVE_BUDGET_START=2027-01-01",
+        "SILVASONIC_ARCHIVE_BUDGET_END=2027-03-31",
+        "SILVASONIC_HW_PRIMARY_PROFILE=ultramic_384_evo",
+        "SILVASONIC_HW_SECONDARY_PROFILE=rode_nt_usb",
+        "SILVASONIC_CLOUD_REMOTE_TYPE=webdav",
+        "SILVASONIC_CLOUD_REMOTE_URL=https://cloud.example.invalid/remote.php/webdav/",
+        "SILVASONIC_CLOUD_REMOTE_USER=station-sync",
+        f'SILVASONIC_CLOUD_REMOTE_PASS="{_TEST_CLOUD_PASS}"',
+        "SILVASONIC_REDIS_URL=redis://localhost:6379/0",
+        "# SILVASONIC_FLEET_URL=https://fleet.example.invalid",
+        f"# SILVASONIC_FLEET_TOKEN={_TEST_FLEET_TOKEN}",
+        *(extra_env_lines or []),
+    ]
+    env_file = old_repo_dir / ".env"
+    env_file.write_text("\n".join(env_lines) + "\n", encoding="utf-8")
+    os.chmod(env_file, 0o600)
+
+    # Stage 1 leftovers from deploy/prototype/station.yml.
+    j_leftover = root / _LEFTOVER_JOURNALD_REL
+    j_leftover.parent.mkdir(parents=True, exist_ok=True)
+    j_leftover.write_text("[Journal]\nStorage=persistent\nSystemMaxUse=500M\n", encoding="utf-8")
+    os.chmod(j_leftover, 0o644)
+
+    nh_leftover = root / _LEFTOVER_NETHELPER_DROPIN_REL
+    nh_leftover.parent.mkdir(parents=True, exist_ok=True)
+    nh_leftover.write_text(
+        "[Service]\nExecStart=\n"
+        "ExecStart=/home/station/silvasonic/.venv/bin/python3 -m silvasonic.network_helper\n",
+        encoding="utf-8",
+    )
+    os.chmod(nh_leftover, 0o644)
+
+    if network_helper_enabled:
+        nh_unit_dst = root / "etc" / "systemd" / "system" / "silvasonic-network-helper.service"
+        nh_unit_dst.parent.mkdir(parents=True, exist_ok=True)
+        nh_unit_dst.write_bytes(_NETWORK_HELPER_STAGE1_UNIT.read_bytes())
+        os.chmod(nh_unit_dst, 0o644)
+
+    bin_dir, log_file, systemctl_state, ss_state = _install_fake_tools(
+        tmp_path,
+        root=root,
+        active_recorders=[_TEST_RECORDER_UNIT],
+        caddy_version_output=caddy_version_output,
+        caddy_exit_code=caddy_exit_code,
+        include_rclone=include_rclone,
+        ss_lines=ss_lines,
+        podman_containers=podman_containers,
+        network_helper_enabled=network_helper_enabled,
+        network_helper_active=network_helper_active,
+        controller_reconcile_mode=controller_reconcile_mode,
+        fail_systemctl_cmd=fail_systemctl_cmd,
+        fail_once_systemctl_cmd=fail_once_systemctl_cmd,
+        fail_recorder_modes=fail_recorder_modes,
+    )
+
+    stage1_tarball, stage1_release = _build_release_tarball(
+        tmp_path,
+        version="0.12.0",
+        commit="a" * 40,
+        stage=1,
+    )
+    models_list = _default_test_model_manifest() if stage2_models is None else stage2_models
+    stage2_tarball, stage2_release = _build_release_tarball(
+        tmp_path,
+        version="0.13.0",
+        commit="1" * 40,
+        stage=2,
+        min_schema_version=stage2_min_schema,
+        target_schema_version=stage2_target_schema,
+        models=models_list,
+        venv_fail_import=venv_fail_import,
+    )
+
+    # Install Stage 1 release using the REAL deploy/native/install.py.
+    install_env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"}
+    init_proc = subprocess.run(
+        [
+            sys.executable,
+            str(_INSTALL_SCRIPT),
+            "--root",
+            str(root),
+            "init-env",
+            "--data-root",
+            old_data_host,
+            "--runtime-path",
+            "/run/silvasonic",
+        ],
+        capture_output=True,
+        text=True,
+        env=install_env,
+        check=False,
+    )
+    assert init_proc.returncode == 0, init_proc.stdout + init_proc.stderr
+
+    inst_proc = subprocess.run(
+        [
+            sys.executable,
+            str(_INSTALL_SCRIPT),
+            "--root",
+            str(root),
+            "install",
+            str(stage1_tarball),
+            "--check-timeout",
+            "5",
+        ],
+        capture_output=True,
+        text=True,
+        env=install_env,
+        check=False,
+    )
+    assert inst_proc.returncode == 0, inst_proc.stdout + inst_proc.stderr
+
+    # Adjust recorder status if a test wants a non-recording Stage 1 state.
+    if recorder_status_state != "recording":
+        _write_recorder_status(
+            root / "run" / "silvasonic",
+            _TEST_INSTANCE_ID,
+            release_id=stage1_release,
+            state=recorder_status_state,
+        )
+
+    # Clear installer setup calls so test assertions see only migrate_station.py calls.
+    if log_file.exists():
+        log_file.unlink()
+
+    server, health_url = _start_local_health_server(status_code=api_health_status)
+
+    return Stage1Fixture(
+        tmp_path=tmp_path,
+        root=root,
+        bin_dir=bin_dir,
+        log_file=log_file,
+        systemctl_state=systemctl_state,
+        ss_state=ss_state,
+        old_repo_host=old_repo_host,
+        old_repo_dir=old_repo_dir,
+        old_data_host=old_data_host,
+        old_data_dir=old_data_dir,
+        container_user=user,
+        container_uid=uid,
+        container_gid=gid,
+        stage1_release=stage1_release,
+        stage1_tarball=stage1_tarball,
+        stage2_release=stage2_release,
+        stage2_tarball=stage2_tarball,
+        api_health_url=health_url,
+        _health_server=server,
+    )
+
+
+def _check_argv(fx: Stage1Fixture, *extra: str) -> list[str]:
+    return [
+        "--root",
+        str(fx.root),
+        "--old-repo",
+        fx.old_repo_host,
+        "check",
+        "--tarball",
+        str(fx.stage2_tarball),
+        *extra,
+    ]
+
+
+@pytest.mark.unit
+class TestMigrateCheck:
+    """R1: ``check`` preconditions, multi-failure reporting, and zero-byte read-only guarantee."""
+
+    def test_healthy_fixture_passes_and_writes_zero_bytes(self, tmp_path: Path) -> None:
+        fx = _setup_stage1_station(tmp_path, include_rclone=False)
+        try:
+            before = _tree_digest(fx.root)
+            code, out, _stderr = fx.run_migrate(_check_argv(fx))
+            after = _tree_digest(fx.root)
+
+            assert code == 0, out
+            assert out["ok"] is True
+            assert out["command"] == "check"
+            assert out["dry_run"] is False
+            assert out["already_migrated"] is False
+            assert out["failed_preconditions"] == []
+            assert out["current_release"] == fx.stage1_release
+            assert out["target_release"] == fx.stage2_release
+            assert out["user_version"] == 1
+            assert out["recorder_instances"] == [_TEST_INSTANCE_ID]
+            assert out["missing_models"] == []
+            assert out["station_user"]["name"] == "silvasonic"
+            assert out["station_user"]["exists"] is False
+            assert out["station_user"]["will_create"] is True
+            assert out["container_service"]["enabled"] is True
+            assert out["container_service"]["active"] is True
+            assert sorted(out["leftovers"]) == sorted(
+                [f"/{_LEFTOVER_JOURNALD_REL}", f"/{_LEFTOVER_NETHELPER_DROPIN_REL}"]
+            )
+            assert out["rclone_available"] is False
+            assert any("rclone" in w.lower() for w in out["warnings"])
+            assert isinstance(out["plan"], list) and len(out["plan"]) >= 10
+            assert before == after
+            # Verify no -wal or -shm files were created beside sqlite DB.
+            db_dir = fx.old_data_dir / "database"
+            assert not (db_dir / "silvasonic.db-wal").exists()
+            assert not (db_dir / "silvasonic.db-shm").exists()
+        finally:
+            fx.close()
+
+    def test_already_migrated_returns_zero(self, tmp_path: Path) -> None:
+        fx = _setup_stage1_station(tmp_path)
+        try:
+            # Simulate a completed Stage 2 release + state.json.
+            s2_dir = fx.root / "opt" / "silvasonic" / "releases" / fx.stage2_release
+            s2_dir.mkdir(parents=True)
+            (s2_dir / "manifest.json").write_text(
+                json.dumps({"artifacts": [{"path": "venv/bin/python", "kind": "python_env"}]}),
+                encoding="utf-8",
+            )
+            cur_link = fx.root / "opt" / "silvasonic" / "current"
+            cur_link.unlink()
+            cur_link.symlink_to(f"releases/{fx.stage2_release}")
+            state_dir = fx.root / "etc" / "silvasonic" / "stage2-migration"
+            state_dir.mkdir(parents=True, mode=0o700)
+            (state_dir / "state.json").write_text(
+                json.dumps(
+                    {
+                        "status": "completed",
+                        "target_release": fx.stage2_release,
+                        "completed_steps": ["preflight_check", "verify_stage2"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            before = _tree_digest(fx.root)
+            code, out, _ = fx.run_migrate(_check_argv(fx))
+            assert code == 0, out
+            assert out["ok"] is True
+            assert out["already_migrated"] is True
+            assert _tree_digest(fx.root) == before
+        finally:
+            fx.close()
+
+    def test_precondition_1_fails_when_old_data_mismatches_station_env(
+        self, tmp_path: Path
+    ) -> None:
+        fx = _setup_stage1_station(tmp_path)
+        try:
+            other = fx.root / "home" / fx.container_user / "other-data"
+            other.mkdir(parents=True)
+            before = _tree_digest(fx.root)
+            code, out, _ = fx.run_migrate(
+                _check_argv(fx, "--old-data", f"/home/{fx.container_user}/other-data")
+            )
+            assert code == 3, out
+            assert out["ok"] is False
+            names = [p["name"] for p in out["failed_preconditions"]]
+            assert "current_stage1_and_station_env" in names
+            assert _tree_digest(fx.root) == before
+        finally:
+            fx.close()
+
+    def test_precondition_2_fails_for_stage1_tarball(self, tmp_path: Path) -> None:
+        fx = _setup_stage1_station(tmp_path)
+        try:
+            other_s1, _ = _build_release_tarball(
+                tmp_path, version="0.12.1", commit="b" * 40, stage=1
+            )
+            before = _tree_digest(fx.root)
+            code, out, _ = fx.run_migrate(
+                [
+                    "--root",
+                    str(fx.root),
+                    "--old-repo",
+                    fx.old_repo_host,
+                    "check",
+                    "--tarball",
+                    str(other_s1),
+                ]
+            )
+            assert code == 3, out
+            names = [p["name"] for p in out["failed_preconditions"]]
+            assert "tarball_stage2" in names
+            assert _tree_digest(fx.root) == before
+        finally:
+            fx.close()
+
+    def test_precondition_3_fails_on_old_caddy_version(self, tmp_path: Path) -> None:
+        fx = _setup_stage1_station(tmp_path, caddy_version_output="v2.6.2 h1:old")
+        try:
+            before = _tree_digest(fx.root)
+            code, out, _ = fx.run_migrate(_check_argv(fx))
+            assert code == 3, out
+            names = [p["name"] for p in out["failed_preconditions"]]
+            assert "caddy_and_address" in names
+            assert _tree_digest(fx.root) == before
+        finally:
+            fx.close()
+
+    def test_precondition_3_fails_when_other_process_listens_on_gateway_port(
+        self, tmp_path: Path
+    ) -> None:
+        fx = _setup_stage1_station(
+            tmp_path,
+            ss_lines=['LISTEN 0 4096 0.0.0.0:80 0.0.0.0:* users:(("nginx",pid=999,fd=6))'],
+        )
+        try:
+            before = _tree_digest(fx.root)
+            code, out, _ = fx.run_migrate(_check_argv(fx))
+            assert code == 3, out
+            names = [p["name"] for p in out["failed_preconditions"]]
+            assert "caddy_and_address" in names
+            assert _tree_digest(fx.root) == before
+        finally:
+            fx.close()
+
+    def test_precondition_3_allows_old_gateway_on_target_port(self, tmp_path: Path) -> None:
+        fx = _setup_stage1_station(
+            tmp_path,
+            ss_lines=[
+                'LISTEN 0 4096 0.0.0.0:8080 0.0.0.0:* users:(("rootlessport",pid=2222,fd=7))'
+            ],
+        )
+        try:
+            before = _tree_digest(fx.root)
+            code, out, _ = fx.run_migrate(_check_argv(fx, "--gateway-address", ":8080"))
+            assert code == 0, out
+            assert _tree_digest(fx.root) == before
+        finally:
+            fx.close()
+
+    def test_precondition_4_fails_when_target_dir_has_unexpected_files(
+        self, tmp_path: Path
+    ) -> None:
+        fx = _setup_stage1_station(tmp_path)
+        try:
+            target = fx.root / "var" / "lib" / "silvasonic"
+            target.mkdir(parents=True)
+            (target / "stray.txt").write_text("stray", encoding="utf-8")
+            before = _tree_digest(fx.root)
+            code, out, _ = fx.run_migrate(_check_argv(fx))
+            assert code == 3, out
+            names = [p["name"] for p in out["failed_preconditions"]]
+            assert "data_filesystem_and_target" in names
+            assert _tree_digest(fx.root) == before
+        finally:
+            fx.close()
+
+    def test_precondition_4_allows_only_network_helper_in_target_dir(self, tmp_path: Path) -> None:
+        fx = _setup_stage1_station(tmp_path, pre_existing_target_network_helper=True)
+        try:
+            before = _tree_digest(fx.root)
+            code, out, _ = fx.run_migrate(_check_argv(fx))
+            assert code == 0, out
+            assert _tree_digest(fx.root) == before
+        finally:
+            fx.close()
+
+    def test_precondition_4_fails_on_cross_filesystem_move(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        fx = _setup_stage1_station(tmp_path)
+        try:
+            spec = importlib.util.spec_from_file_location("migrate_station", _MIGRATE_SCRIPT)
+            assert spec is not None and spec.loader is not None
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            monkeypatch.setenv("PATH", str(fx.bin_dir))
+            monkeypatch.setattr(
+                mod,
+                "_path_st_dev",
+                lambda p: 101 if "silvasonic-data" in str(p) else 202,
+            )
+
+            before = _tree_digest(fx.root)
+            buf = io.StringIO()
+            monkeypatch.setattr(sys, "stdout", buf)
+            code = mod.main(_check_argv(fx))
+            out = json.loads(buf.getvalue())
+            assert code == 3, out
+            names = [p["name"] for p in out["failed_preconditions"]]
+            assert "data_filesystem_and_target" in names
+            assert _tree_digest(fx.root) == before
+        finally:
+            fx.close()
+
+    def test_precondition_5_fails_on_insufficient_free_space(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        fx = _setup_stage1_station(tmp_path)
+        try:
+            spec = importlib.util.spec_from_file_location("migrate_station", _MIGRATE_SCRIPT)
+            assert spec is not None and spec.loader is not None
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            monkeypatch.setenv("PATH", str(fx.bin_dir))
+            monkeypatch.setattr(mod, "_disk_free_bytes", lambda _p: 512 * 1024 * 1024)
+
+            before = _tree_digest(fx.root)
+            buf = io.StringIO()
+            monkeypatch.setattr(sys, "stdout", buf)
+            code = mod.main(_check_argv(fx))
+            out = json.loads(buf.getvalue())
+            assert code == 3, out
+            names = [p["name"] for p in out["failed_preconditions"]]
+            assert "free_space" in names
+            assert _tree_digest(fx.root) == before
+        finally:
+            fx.close()
+
+    def test_precondition_6_fails_on_bad_encryption_key_or_conflict(self, tmp_path: Path) -> None:
+        fx = _setup_stage1_station(tmp_path)
+        try:
+            # Existing encryption-key with different content fails precondition 6.
+            cred_dir = fx.root / "etc" / "silvasonic" / "credentials"
+            cred_dir.mkdir(parents=True, mode=0o700)
+            other_key = base64.urlsafe_b64encode(b"fedcba9876543210fedcba9876543210").decode(
+                "ascii"
+            )
+            (cred_dir / "encryption-key").write_text(other_key, encoding="utf-8")
+            before = _tree_digest(fx.root)
+            code, out, _ = fx.run_migrate(_check_argv(fx))
+            assert code == 3, out
+            names = [p["name"] for p in out["failed_preconditions"]]
+            assert "old_env_and_encryption_key" in names
+            assert other_key not in json.dumps(out)
+            assert _TEST_ENCRYPTION_KEY not in json.dumps(out)
+            assert _tree_digest(fx.root) == before
+
+            # Invalid encryption key shape and missing gateway hash also fail precondition 6.
+            (cred_dir / "encryption-key").unlink()
+            cred_dir.rmdir()
+            (fx.old_repo_dir / ".env").write_text(
+                'SILVASONIC_ENCRYPTION_KEY="not-a-valid-fernet-key"\n',
+                encoding="utf-8",
+            )
+            before2 = _tree_digest(fx.root)
+            code2, out2, _ = fx.run_migrate(_check_argv(fx))
+            assert code2 == 3, out2
+            names2 = [p["name"] for p in out2["failed_preconditions"]]
+            assert "old_env_and_encryption_key" in names2
+            assert _tree_digest(fx.root) == before2
+        finally:
+            fx.close()
+
+    def test_precondition_7_fails_on_missing_model_and_passes_with_cache_or_allow_flag(
+        self, tmp_path: Path
+    ) -> None:
+        fx = _setup_stage1_station(tmp_path, include_model_in_data=False)
+        try:
+            before = _tree_digest(fx.root)
+            code, out, _ = fx.run_migrate(_check_argv(fx))
+            assert code == 3, out
+            names = [p["name"] for p in out["failed_preconditions"]]
+            assert "models_available" in names
+            assert len(out["missing_models"]) == 1
+            assert out["missing_models"][0]["id"] == "birdnet-synth-v1"
+            assert _tree_digest(fx.root) == before
+
+            # With --allow-model-download: passes with missing_models still listed.
+            code2, out2, _ = fx.run_migrate(_check_argv(fx, "--allow-model-download"))
+            assert code2 == 0, out2
+            assert len(out2["missing_models"]) == 1
+            assert _tree_digest(fx.root) == before
+
+            # With --models-cache holding the hash-verified model: passes with 0 missing.
+            cache_dir = tmp_path / "models-cache"
+            (cache_dir / "birdnet").mkdir(parents=True)
+            (cache_dir / _TEST_MODEL_REL).write_bytes(_TEST_MODEL_BYTES)
+            code3, out3, _ = fx.run_migrate(_check_argv(fx, "--models-cache", str(cache_dir)))
+            assert code3 == 0, out3
+            assert out3["missing_models"] == []
+            assert _tree_digest(fx.root) == before
+        finally:
+            fx.close()
+
+    def test_precondition_8_fails_when_database_missing_or_corrupt(self, tmp_path: Path) -> None:
+        fx = _setup_stage1_station(tmp_path)
+        try:
+            (fx.old_data_dir / "database" / "silvasonic.db").write_bytes(b"not-a-sqlite-file")
+            before = _tree_digest(fx.root)
+            code, out, _ = fx.run_migrate(_check_argv(fx))
+            assert code == 3, out
+            names = [p["name"] for p in out["failed_preconditions"]]
+            assert "database_readable" in names
+            assert _tree_digest(fx.root) == before
+        finally:
+            fx.close()
+
+    def test_precondition_9_fails_when_recorder_not_recording(self, tmp_path: Path) -> None:
+        fx = _setup_stage1_station(tmp_path, recorder_status_state="standby")
+        try:
+            before = _tree_digest(fx.root)
+            code, out, _ = fx.run_migrate(_check_argv(fx))
+            assert code == 3, out
+            names = [p["name"] for p in out["failed_preconditions"]]
+            assert "recorders_recording" in names
+            assert _tree_digest(fx.root) == before
+        finally:
+            fx.close()
+
+    def test_precondition_10_fails_when_audio_group_missing(self, tmp_path: Path) -> None:
+        fx = _setup_stage1_station(tmp_path, include_audio_group=False)
+        try:
+            before = _tree_digest(fx.root)
+            code, out, _ = fx.run_migrate(_check_argv(fx))
+            assert code == 3, out
+            names = [p["name"] for p in out["failed_preconditions"]]
+            assert "station_user_and_audio_group" in names
+            assert _tree_digest(fx.root) == before
+        finally:
+            fx.close()
+
+    def test_multiple_failing_preconditions_are_all_listed_together(self, tmp_path: Path) -> None:
+        fx = _setup_stage1_station(
+            tmp_path,
+            caddy_version_output="v2.6.2 h1:old",
+            include_model_in_data=False,
+            recorder_status_state="standby",
+            include_audio_group=False,
+        )
+        try:
+            before = _tree_digest(fx.root)
+            code, out, _ = fx.run_migrate(_check_argv(fx))
+            assert code == 3, out
+            names = {p["name"] for p in out["failed_preconditions"]}
+            assert {
+                "caddy_and_address",
+                "models_available",
+                "recorders_recording",
+                "station_user_and_audio_group",
+            }.issubset(names)
+            assert _tree_digest(fx.root) == before
+        finally:
+            fx.close()
