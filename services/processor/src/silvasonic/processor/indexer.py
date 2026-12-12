@@ -1534,6 +1534,15 @@ async def index_recordings(
         if state.journal_entry(seg.workspace, seg.name) is None and len(seg.name) >= 10:
             uncached_by_day.setdefault((seg.workspace, seg.name[:10]), set()).add(seg.name)
 
+    if uncached_by_day:
+        # Process backlog segments grouped by (UTC day, workspace) so every
+        # (workspace, day) journal is loaded at most once per cycle while
+        # keeping at most one day's on-demand lookup dict in memory at a time.
+        segments = sorted(
+            segments,
+            key=lambda seg: (seg.name[:10], seg.workspace, seg.name),
+        )
+
     for segment in segments:
         if state.on_progress is not None:
             state.on_progress()
