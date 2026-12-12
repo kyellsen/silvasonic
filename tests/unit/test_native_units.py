@@ -32,16 +32,58 @@ from starlette.requests import Request
 _ROOT = Path(__file__).resolve().parents[2]
 _NATIVE_DIR = _ROOT / "deploy" / "native"
 _SYSTEMD_DIR = _NATIVE_DIR / "systemd"
-_CADDY_DIR = _NATIVE_DIR / "caddy"
+_STAGE2_DIR = _NATIVE_DIR / "stage2"
+_STAGE2_SYSTEMD_DIR = _STAGE2_DIR / "systemd"
+_CADDY_DIR = _STAGE2_DIR / "caddy"
 _CADDYFILE = _CADDY_DIR / "Caddyfile"
 _CADDY_DROPIN = _CADDY_DIR / "caddy.service.d" / "silvasonic.conf"
-_JOURNALD_CONF = _NATIVE_DIR / "journald" / "50-silvasonic.conf"
+_JOURNALD_CONF = _STAGE2_DIR / "journald" / "50-silvasonic.conf"
 _TMPFILES_CONF = _NATIVE_DIR / "tmpfiles" / "silvasonic.conf"
 _RAM_DROPIN_PY = _NATIVE_DIR / "ram_dropin.py"
 _INSTALL_PY = _NATIVE_DIR / "install.py"
+_BUILD_RELEASE_PY = _ROOT / "scripts" / "build_release.py"
 _PROTOTYPE_HELPER_UNIT = _ROOT / "deploy" / "network-helper" / "silvasonic-network-helper.service"
 _API_APP_PY = _ROOT / "services" / "api" / "src" / "silvasonic" / "api" / "app.py"
 _ADR_0042 = _ROOT / "docs" / "adr" / "0042-native-units-rust-first.md"
+
+_EXPECTED_STAGE1_SYSTEMD_FILES: frozenset[str] = frozenset(
+    {
+        "silvasonic-recorder@.service",
+        "silvasonic-capture.slice",
+        "silvasonic.slice",
+    }
+)
+
+_VERIFY_FATAL_WARNING_MARKERS: tuple[str, ...] = (
+    "Unknown key name",
+    "Unknown key ",
+    "Failed to parse",
+    "ignoring",
+)
+
+_VERIFY_EXTERNAL_HOST_UNITS: frozenset[str] = frozenset(
+    {
+        "multi-user.target",
+        "local-fs.target",
+        "sound.target",
+        "slices.target",
+        "network-online.target",
+        "systemd-tmpfiles-setup.service",
+        "NetworkManager.service",
+        "dbus.service",
+        "system.slice",
+        "sysinit.target",
+        "basic.target",
+        "shutdown.target",
+    }
+)
+
+_VERIFY_MISSING_UNIT_MARKERS: tuple[str, ...] = (
+    "not found",
+    "does not exist",
+    "No such file or directory",
+    "is not loaded",
+)
 
 _EXPECTED_STAGE2_UNITS: frozenset[str] = frozenset(
     {
@@ -229,10 +271,42 @@ def _mib(raw: str) -> int:
 
 
 def _discovered_service_units() -> list[Path]:
-    """Enumerate every ``*.service`` file present in ``deploy/native/systemd/``."""
-    units = sorted(_SYSTEMD_DIR.glob("*.service"))
-    assert units, f"No .service files found in {_SYSTEMD_DIR}"
+    """Enumerate every ``*.service`` file across Stage 1 and Stage 2 systemd directories."""
+    stage1_units = sorted(_SYSTEMD_DIR.glob("*.service")) if _SYSTEMD_DIR.is_dir() else []
+    stage2_units = (
+        sorted(_STAGE2_SYSTEMD_DIR.glob("*.service")) if _STAGE2_SYSTEMD_DIR.is_dir() else []
+    )
+    overlap = {p.name for p in stage1_units} & {p.name for p in stage2_units}
+    assert not overlap, f"Duplicate .service units across Stage 1 and stage2: {sorted(overlap)}"
+    units = sorted([*stage1_units, *stage2_units], key=lambda p: p.name)
+    assert units, f"No .service files found in {_SYSTEMD_DIR} or {_STAGE2_SYSTEMD_DIR}"
     return units
+
+
+def _unexpected_systemd_verify_warnings(output: str) -> list[str]:
+    """Return warning lines from ``systemd-analyze verify`` outside named missing host units.
+
+    Always flags ``Unknown key name``, ``Unknown key``, ``Failed to parse``, and ``ignoring``
+    lines even when ``systemd-analyze verify`` returns exit code 0, and filters lines about
+    absent non-Silvasonic host units strictly by explicit unit name (never wholesale).
+    """
+    unexpected: list[str] = []
+    for raw_line in output.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if any(marker in line for marker in _VERIFY_FATAL_WARNING_MARKERS):
+            unexpected.append(line)
+            continue
+        mentions_our_unit = "silvasonic" in line or "caddy.service.d/silvasonic.conf" in line
+        is_named_missing_external = (
+            not mentions_our_unit
+            and any(ext in line for ext in _VERIFY_EXTERNAL_HOST_UNITS)
+            and any(marker in line for marker in _VERIFY_MISSING_UNIT_MARKERS)
+        )
+        if not is_named_missing_external:
+            unexpected.append(line)
+    return unexpected
 
 
 def _strip_caddy_comments(text: str) -> list[str]:
@@ -304,12 +378,28 @@ class TestStage2UnitSetAndDirectives:
     """R1: Complete Stage 2 unit set, ordering, credentials, and environment isolation."""
 
     def test_all_nine_stage2_units_exist(self) -> None:
-        present = {p.name for p in _SYSTEMD_DIR.iterdir() if p.is_file()}
-        missing = sorted(_EXPECTED_STAGE2_UNITS - present)
-        assert not missing, f"Missing Stage 2 unit files under {_SYSTEMD_DIR}: {missing}"
+        stage1_present = {p.name for p in _SYSTEMD_DIR.iterdir() if p.is_file()}
+        assert stage1_present == _EXPECTED_STAGE1_SYSTEMD_FILES, (
+            f"D1: deploy/native/systemd/ must hold only Stage 1 files "
+            f"{sorted(_EXPECTED_STAGE1_SYSTEMD_FILES)}, found {sorted(stage1_present)}"
+        )
+        assert not (_NATIVE_DIR / "caddy").exists(), (
+            "D1: Caddy files must live under deploy/native/stage2/caddy/, not deploy/native/caddy/"
+        )
+        assert not (_NATIVE_DIR / "journald").exists(), (
+            "D1: journald drop-in must live under deploy/native/stage2/journald/, "
+            "not deploy/native/journald/"
+        )
+        assert _STAGE2_SYSTEMD_DIR.is_dir(), f"D1: missing {_STAGE2_SYSTEMD_DIR}"
+        present = {p.name for p in _STAGE2_SYSTEMD_DIR.iterdir() if p.is_file()}
+        assert present == _EXPECTED_STAGE2_UNITS, (
+            f"Stage 2 units mismatch under {_STAGE2_SYSTEMD_DIR}: "
+            f"missing={sorted(_EXPECTED_STAGE2_UNITS - present)}, "
+            f"unexpected={sorted(present - _EXPECTED_STAGE2_UNITS)}"
+        )
 
     def test_target_wants_tier1_and_workers_and_never_references_recorder(self) -> None:
-        target_path = _SYSTEMD_DIR / "silvasonic.target"
+        target_path = _STAGE2_SYSTEMD_DIR / "silvasonic.target"
         raw = target_path.read_text(encoding="utf-8")
         assert "silvasonic-recorder" not in raw, (
             "silvasonic.target must never reference or block silvasonic-recorder@*"
@@ -329,8 +419,8 @@ class TestStage2UnitSetAndDirectives:
 
     def test_optional_root_network_helper_is_not_unconditionally_started_by_target(self) -> None:
         """L1: root network-helper must remain opt-in (disable-able via systemctl disable)."""
-        target = _parse_unit(_SYSTEMD_DIR / "silvasonic.target")
-        helper = _parse_unit(_SYSTEMD_DIR / "silvasonic-network-helper.service")
+        target = _parse_unit(_STAGE2_SYSTEMD_DIR / "silvasonic.target")
+        helper = _parse_unit(_STAGE2_SYSTEMD_DIR / "silvasonic-network-helper.service")
         wants = set(_tokens(target, "Unit", "Wants"))
         helper_conditions = [k for k in helper["Unit"] if k.startswith("Condition")]
 
@@ -348,7 +438,7 @@ class TestStage2UnitSetAndDirectives:
 
     @pytest.mark.parametrize("unit_name", sorted(_STAGE2_PYTHON_SERVICES))
     def test_stage2_python_unit_common_env_and_release_env(self, unit_name: str) -> None:
-        unit = _parse_unit(_SYSTEMD_DIR / unit_name)
+        unit = _parse_unit(_STAGE2_SYSTEMD_DIR / unit_name)
         service = unit["Service"]
         env = _service_env(unit)
 
@@ -384,7 +474,7 @@ class TestStage2UnitSetAndDirectives:
     def test_service_context_units_notify_watchdog_and_disable_redis(
         self, unit_name: str, watchdog: str, expect_health_disabled: bool
     ) -> None:
-        unit = _parse_unit(_SYSTEMD_DIR / unit_name)
+        unit = _parse_unit(_STAGE2_SYSTEMD_DIR / unit_name)
         service = unit["Service"]
         env = _service_env(unit)
 
@@ -398,7 +488,7 @@ class TestStage2UnitSetAndDirectives:
             assert env.get("SILVASONIC_HEALTH_HTTP_ENABLED") == "false"
 
     def test_database_migrate_unit_directives(self) -> None:
-        unit = _parse_unit(_SYSTEMD_DIR / "silvasonic-database-migrate.service")
+        unit = _parse_unit(_STAGE2_SYSTEMD_DIR / "silvasonic-database-migrate.service")
         service = unit["Service"]
 
         assert service.get("Type") == ["oneshot"]
@@ -417,7 +507,7 @@ class TestStage2UnitSetAndDirectives:
         assert "WatchdogSec" not in service
 
     def test_controller_unit_directives(self) -> None:
-        unit = _parse_unit(_SYSTEMD_DIR / "silvasonic-controller.service")
+        unit = _parse_unit(_STAGE2_SYSTEMD_DIR / "silvasonic-controller.service")
         service = unit["Service"]
         env = _service_env(unit)
 
@@ -434,7 +524,7 @@ class TestStage2UnitSetAndDirectives:
         ]
 
     def test_processor_unit_directives(self) -> None:
-        path = _SYSTEMD_DIR / "silvasonic-processor.service"
+        path = _STAGE2_SYSTEMD_DIR / "silvasonic-processor.service"
         raw = path.read_text(encoding="utf-8")
         unit = _parse_unit(path)
         service = unit["Service"]
@@ -456,7 +546,7 @@ class TestStage2UnitSetAndDirectives:
         ]
 
     def test_api_unit_directives_follow_addendum_1(self) -> None:
-        unit = _parse_unit(_SYSTEMD_DIR / "silvasonic-api.service")
+        unit = _parse_unit(_STAGE2_SYSTEMD_DIR / "silvasonic-api.service")
         service = unit["Service"]
         env = _service_env(unit)
 
@@ -487,10 +577,10 @@ class TestStage2UnitSetAndDirectives:
         assert service["ExecStart"] == ["/opt/silvasonic/current/venv/bin/python -m silvasonic.api"]
 
     def test_api_unit_allows_readonly_adjtimex_for_auth_retention(self) -> None:
-        """M2: API calls read-only adjtimex(2) for auth retention; ProtectClock=yes blocks it."""
+        """L4: API calls read-only adjtimex(2) for auth retention; ProtectClock=yes blocks it."""
         api_src = _API_APP_PY.read_text(encoding="utf-8")
         assert "adjtimex" in api_src, "Expected clock_is_synchronized() to use adjtimex(2)"
-        unit = _parse_unit(_SYSTEMD_DIR / "silvasonic-api.service")
+        unit = _parse_unit(_STAGE2_SYSTEMD_DIR / "silvasonic-api.service")
         service = unit["Service"]
         assert "silvasonic-api.service" in _PROTECT_CLOCK_EXCEPTIONS
         assert service.get("ProtectClock") == ["no"], (
@@ -509,7 +599,7 @@ class TestStage2UnitSetAndDirectives:
     def test_analysis_worker_units_directives(
         self, unit_name: str, module: str, extra_env: dict[str, str]
     ) -> None:
-        unit = _parse_unit(_SYSTEMD_DIR / unit_name)
+        unit = _parse_unit(_STAGE2_SYSTEMD_DIR / unit_name)
         service = unit["Service"]
         env = _service_env(unit)
 
@@ -531,7 +621,7 @@ class TestStage2UnitSetAndDirectives:
         assert service["ExecStart"] == [f"/opt/silvasonic/current/venv/bin/python -m {module}"]
 
     def test_fleet_agent_unit_directives(self) -> None:
-        unit = _parse_unit(_SYSTEMD_DIR / "silvasonic-fleet-agent.service")
+        unit = _parse_unit(_STAGE2_SYSTEMD_DIR / "silvasonic-fleet-agent.service")
         service = unit["Service"]
         env = _service_env(unit)
 
@@ -554,7 +644,7 @@ class TestStage2UnitSetAndDirectives:
         ]
 
     def test_network_helper_unit_directives_and_prototype_parity(self) -> None:
-        native = _parse_unit(_SYSTEMD_DIR / "silvasonic-network-helper.service")
+        native = _parse_unit(_STAGE2_SYSTEMD_DIR / "silvasonic-network-helper.service")
         proto = _parse_unit(_PROTOTYPE_HELPER_UNIT)
         service = native["Service"]
         native_env = _service_env(native)
@@ -727,7 +817,7 @@ class TestPerUnitHardeningAndSlices:
                 assert service.get("WatchdogSec"), f"{name} must set WatchdogSec="
 
     def test_only_recorder_is_in_capture_slice(self) -> None:
-        """Addendum #4 & L3: only Recorder in capture slice; Stage 2 units stay in system.slice."""
+        """Addendum #4 (design choice): only Recorder in capture slice; Stage 2 in system.slice."""
         capture_members: set[str] = set()
         for unit_path in _discovered_service_units():
             unit = _parse_unit(unit_path)
@@ -751,11 +841,13 @@ class TestPerUnitHardeningAndSlices:
 class TestStationUserRenderingViaInstaller:
     """Addendum #3: verify station user/group convention against deploy/native/install.py."""
 
-    def test_tmpfiles_renders_invented_station_user_via_install_py(self) -> None:
+    @pytest.mark.parametrize("runtime_path", ["/run/silvasonic", "/run/user/2042/silvasonic"])
+    def test_tmpfiles_renders_invented_station_user_via_install_py(self, runtime_path: str) -> None:
+        """Addendum #3 & D1: added tmpfiles entries render harmlessly on Stage 1 stations."""
         install_mod = _load_module_by_path("silvasonic_install_s2_3", _INSTALL_PY)
         env = install_mod.StationEnv(
             data_root="/var/lib/silvasonic",
-            runtime_path="/run/silvasonic",
+            runtime_path=runtime_path,
         )
         owner = install_mod.OwnerInfo(
             uid=2042,
@@ -778,15 +870,28 @@ class TestStationUserRenderingViaInstaller:
         ]
         assert len(rendered_entries) == len(orig_entries) >= 8
 
-        for orig, out in zip(orig_entries, rendered_entries, strict=True):
-            assert out[0] == orig[0]
-            assert out[1] == orig[1], f"Path changed unexpectedly: {orig[1]} -> {out[1]}"
-            assert out[2] == orig[2]
-            if orig[3] == "root":
-                assert out[3] == "root", f"root owner must stay root on {orig[1]}"
-            else:
-                assert out[3] == owner.user, f"User column not substituted on {orig[1]}: {out}"
-            assert out[4] == owner.group, f"Group column not substituted on {orig[1]}: {out}"
+        # D1: Stage 1's two existing lines remain lines 0 and 1 with identical semantics.
+        assert rendered_entries[0] == ["d", runtime_path, "0755", owner.user, owner.group, "-"]
+        assert rendered_entries[1] == [
+            "d",
+            "/run/silvasonic-network-helper",
+            "0750",
+            "root",
+            owner.group,
+            "-",
+        ]
+
+        # Every added singleton line is create-only (`d`, never removing anything), sits strictly
+        # under the station's runtime_path, and is owned by the station user/group.
+        for orig, out in zip(orig_entries[2:], rendered_entries[2:], strict=True):
+            assert out[0] == "d", f"Added tmpfiles line must be create-only 'd', got {out}"
+            assert out[1].startswith(f"{runtime_path}/"), (
+                f"Added tmpfiles path must live under {runtime_path}/: {orig[1]} -> {out[1]}"
+            )
+            assert out[2] == "0755"
+            assert out[3] == owner.user
+            assert out[4] == owner.group
+            assert out[5] == "-"
 
     def _render_stage2_via_installer(self, module_suffix: str) -> tuple[Any, dict[str, bytes]]:
         install_mod = _load_module_by_path(f"silvasonic_install_s2_3_{module_suffix}", _INSTALL_PY)
@@ -801,9 +906,13 @@ class TestStationUserRenderingViaInstaller:
             group="station_alpha_grp",
         )
         source_files: dict[str, bytes] = {}
-        for unit_path in sorted(_SYSTEMD_DIR.iterdir()):
-            if unit_path.is_file():
-                source_files[f"deploy/native/systemd/{unit_path.name}"] = unit_path.read_bytes()
+        for directory in (_SYSTEMD_DIR, _STAGE2_SYSTEMD_DIR):
+            if directory.is_dir():
+                for unit_path in sorted(directory.iterdir()):
+                    if unit_path.is_file():
+                        source_files[f"deploy/native/systemd/{unit_path.name}"] = (
+                            unit_path.read_bytes()
+                        )
         source_files["deploy/native/tmpfiles/silvasonic.conf"] = _TMPFILES_CONF.read_bytes()
         desired = install_mod._desired_host_files_from_mapping(source_files, env, owner)
         return owner, desired
@@ -816,7 +925,7 @@ class TestStationUserRenderingViaInstaller:
             host_rel = f"etc/systemd/system/{unit_name}"
             assert host_rel in desired
             rendered_text = desired[host_rel].decode("utf-8")
-            raw_source = (_SYSTEMD_DIR / unit_name).read_text(encoding="utf-8")
+            raw_source = (_STAGE2_SYSTEMD_DIR / unit_name).read_text(encoding="utf-8")
 
             for prefix in (
                 "/var/lib/silvasonic",
@@ -854,7 +963,7 @@ class TestStationUserRenderingViaInstaller:
     @pytest.mark.xfail(
         strict=True,
         reason=(
-            "M1 / Addendum #3: Stage 1 deploy/native/install.py does not yet substitute "
+            "Addendum #3: Stage 1 deploy/native/install.py does not yet substitute "
             "user/group positions in Stage 2 units (16 positions across 8 services); "
             "tracked for s2-11 (install.py is not ours in s2-3)"
         ),
@@ -907,18 +1016,10 @@ class TestStationUserRenderingViaInstaller:
             unchanged
         )
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason=(
-            "H1 (blocked outside s2-3): Stage 1 deploy/native/install.py copies every "
-            "deploy/native/systemd/* file verbatim to /etc/systemd/system/, colliding with "
-            "deploy/prototype/station.yml on silvasonic-network-helper.service; needs Chief "
-            "decision / Stage 1 installer filter before next Stage 1 release"
-        ),
-    )
-    def test_stage1_installer_does_not_take_over_prototype_helper_unit_path(self) -> None:
-        """H1: Stage 1 install.py must not claim the prototype play's network-helper unit path."""
-        install_mod = _load_module_by_path("silvasonic_install_s2_3_h1", _INSTALL_PY)
+    def test_stage1_installer_ignores_stage2_and_matches_base_unit_set(self) -> None:
+        """D1: Stage 1 build_release + install.py writes only Recorder/slices, zero stage2/."""
+        install_mod = _load_module_by_path("silvasonic_install_s2_3_d1", _INSTALL_PY)
+        build_mod = _load_module_by_path("silvasonic_build_release_s2_3_d1", _BUILD_RELEASE_PY)
         env = install_mod.StationEnv(
             data_root="/var/lib/silvasonic",
             runtime_path="/run/silvasonic",
@@ -929,31 +1030,42 @@ class TestStationUserRenderingViaInstaller:
             user="station_alpha",
             group="station_alpha_grp",
         )
-        source_files: dict[str, bytes] = {}
-        for subdir in ("systemd", "udev", "tmpfiles"):
-            for item in sorted((_NATIVE_DIR / subdir).iterdir()):
-                if item.is_file():
-                    source_files[f"deploy/native/{subdir}/{item.name}"] = item.read_bytes()
+        collected = build_mod._collect_native_files(_ROOT)
+        collected_map = {rel: path.read_bytes() for rel, path in collected}
 
-        desired = install_mod._desired_host_files_from_mapping(source_files, env, owner)
+        desired_from_mapping = install_mod._desired_host_files_from_mapping(
+            collected_map, env, owner
+        )
+        desired_from_dir = install_mod._desired_host_files(_ROOT, env, owner)
+        assert desired_from_mapping == desired_from_dir
+
+        assert not any("stage2" in rel for rel in desired_from_mapping), (
+            f"D1: install.py must not write any stage2/ file to /etc: "
+            f"{sorted(desired_from_mapping)}"
+        )
         helper_host_path = "etc/systemd/system/silvasonic-network-helper.service"
-        assert helper_host_path not in desired, (
-            f"Stage 1 install.py manages {helper_host_path}, colliding with "
-            "deploy/prototype/station.yml"
+        assert helper_host_path not in desired_from_mapping, (
+            f"D1: Stage 1 install.py must not claim {helper_host_path}"
         )
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason=(
-            "H1 rollback (blocked outside s2-3): rolling back from a HEAD release to a "
-            "Stage 1 base release treats /etc/systemd/system/silvasonic-network-helper.service "
-            "as obsolete and deletes the prototype-installed helper unit; needs Chief decision / "
-            "Stage 1 installer filter"
-        ),
-    )
+        systemd_targets = {
+            rel for rel in desired_from_mapping if rel.startswith("etc/systemd/system/")
+        }
+        expected_base_systemd = {
+            "etc/systemd/system/silvasonic-capture.slice",
+            "etc/systemd/system/silvasonic-recorder@.service",
+            "etc/systemd/system/silvasonic-recorder@.service.d/10-silvasonic-station.conf",
+            "etc/systemd/system/silvasonic.slice",
+        }
+        assert systemd_targets == expected_base_systemd, (
+            f"D1: Stage 1 managed unit set drifted from base: "
+            f"got={sorted(systemd_targets)} vs expected={sorted(expected_base_systemd)}"
+        )
+
     def test_stage1_rollback_does_not_delete_prototype_helper_unit(self, tmp_path: Path) -> None:
-        """H1: rolling back from HEAD to a Stage 1 base release must not delete the helper unit."""
-        install_mod = _load_module_by_path("silvasonic_install_s2_3_h1_rb", _INSTALL_PY)
+        """D1: rolling back from HEAD release to Stage 1 base leaves prototype helper untouched."""
+        install_mod = _load_module_by_path("silvasonic_install_s2_3_d1_rb", _INSTALL_PY)
+        build_mod = _load_module_by_path("silvasonic_build_release_s2_3_d1_rb", _BUILD_RELEASE_PY)
         env = install_mod.StationEnv(
             data_root="/var/lib/silvasonic",
             runtime_path="/run/silvasonic",
@@ -964,16 +1076,14 @@ class TestStationUserRenderingViaInstaller:
             user="station_alpha",
             group="station_alpha_grp",
         )
-        head_files: dict[str, bytes] = {}
-        for subdir in ("systemd", "udev", "tmpfiles"):
-            for item in sorted((_NATIVE_DIR / subdir).iterdir()):
-                if item.is_file():
-                    head_files[f"deploy/native/{subdir}/{item.name}"] = item.read_bytes()
-
-        stage1_only_files = {
+        head_files = {
+            rel: path.read_bytes() for rel, path in build_mod._collect_native_files(_ROOT)
+        }
+        stage1_base_files = {
             rel: data
             for rel, data in head_files.items()
-            if not (
+            if not rel.startswith("deploy/native/stage2/")
+            and not (
                 rel.startswith("deploy/native/systemd/")
                 and Path(rel).name in _EXPECTED_STAGE2_UNITS
             )
@@ -985,6 +1095,12 @@ class TestStationUserRenderingViaInstaller:
             target = root / rel
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(content)
+
+        # Simulate the prototype playbook's own network-helper unit already present on disk.
+        helper_target = root / "etc/systemd/system/silvasonic-network-helper.service"
+        helper_target.parent.mkdir(parents=True, exist_ok=True)
+        helper_target.write_bytes(_PROTOTYPE_HELPER_UNIT.read_bytes())
+
         (root / "var/lib/silvasonic/recorder").mkdir(parents=True)
         state = root / "opt/silvasonic/managed-host-files.json"
         state.parent.mkdir(parents=True, exist_ok=True)
@@ -1003,12 +1119,12 @@ class TestStationUserRenderingViaInstaller:
             dry_run=True,
             actions=actions,
             release_id_override="base",
-            source_files=stage1_only_files,
+            source_files=stage1_base_files,
         )
-        helper_target = root / "etc/systemd/system/silvasonic-network-helper.service"
         assert f"remove {helper_target}" not in actions, (
-            f"Rollback to Stage 1 base release deletes prototype helper unit: {actions}"
+            f"D1: rollback to Stage 1 base release must not delete prototype helper unit: {actions}"
         )
+        assert helper_target.read_bytes() == _PROTOTYPE_HELPER_UNIT.read_bytes()
 
 
 @pytest.mark.unit
@@ -1018,30 +1134,38 @@ class TestNativeMemoryBudgetAndQos:
     def test_four_gb_memory_budget_sum_fits_adr_0020_cap(self) -> None:
         caddy_max = _mib(_parse_unit(_CADDY_DROPIN)["Service"]["MemoryMax"][-1])
         controller_max = _mib(
-            _parse_unit(_SYSTEMD_DIR / "silvasonic-controller.service")["Service"]["MemoryMax"][-1]
+            _parse_unit(_STAGE2_SYSTEMD_DIR / "silvasonic-controller.service")["Service"][
+                "MemoryMax"
+            ][-1]
         )
         processor_max = _mib(
-            _parse_unit(_SYSTEMD_DIR / "silvasonic-processor.service")["Service"]["MemoryMax"][-1]
+            _parse_unit(_STAGE2_SYSTEMD_DIR / "silvasonic-processor.service")["Service"][
+                "MemoryMax"
+            ][-1]
         )
         api_max = _mib(
-            _parse_unit(_SYSTEMD_DIR / "silvasonic-api.service")["Service"]["MemoryMax"][-1]
+            _parse_unit(_STAGE2_SYSTEMD_DIR / "silvasonic-api.service")["Service"]["MemoryMax"][-1]
         )
         fleet_max = _mib(
-            _parse_unit(_SYSTEMD_DIR / "silvasonic-fleet-agent.service")["Service"]["MemoryMax"][-1]
+            _parse_unit(_STAGE2_SYSTEMD_DIR / "silvasonic-fleet-agent.service")["Service"][
+                "MemoryMax"
+            ][-1]
         )
         helper_max = _mib(
-            _parse_unit(_SYSTEMD_DIR / "silvasonic-network-helper.service")["Service"]["MemoryMax"][
-                -1
-            ]
+            _parse_unit(_STAGE2_SYSTEMD_DIR / "silvasonic-network-helper.service")["Service"][
+                "MemoryMax"
+            ][-1]
         )
         recorder_max = _mib(
             _parse_unit(_SYSTEMD_DIR / "silvasonic-recorder@.service")["Service"]["MemoryMax"][-1]
         )
         birdnet_max = _mib(
-            _parse_unit(_SYSTEMD_DIR / "silvasonic-birdnet.service")["Service"]["MemoryMax"][-1]
+            _parse_unit(_STAGE2_SYSTEMD_DIR / "silvasonic-birdnet.service")["Service"]["MemoryMax"][
+                -1
+            ]
         )
         bats_max = _mib(
-            _parse_unit(_SYSTEMD_DIR / "silvasonic-bats.service")["Service"]["MemoryMax"][-1]
+            _parse_unit(_STAGE2_SYSTEMD_DIR / "silvasonic-bats.service")["Service"]["MemoryMax"][-1]
         )
 
         breakdown = {
@@ -1090,7 +1214,12 @@ class TestNativeMemoryBudgetAndQos:
             "silvasonic-recorder@.service": (192, 256, "1000", None, "1000", -999, -10),
         }
         for label, (high, max_, cpu_w, cpu_q, io_w, oom, nice) in expected_limits.items():
-            path = _CADDY_DROPIN if label.startswith("caddy.") else _SYSTEMD_DIR / label
+            if label.startswith("caddy."):
+                path = _CADDY_DROPIN
+            elif label == "silvasonic-recorder@.service":
+                path = _SYSTEMD_DIR / label
+            else:
+                path = _STAGE2_SYSTEMD_DIR / label
             service = _parse_unit(path)["Service"]
             actual_high = _mib(service["MemoryHigh"][-1])
             actual_max = _mib(service["MemoryMax"][-1])
@@ -1112,17 +1241,17 @@ class TestNativeMemoryBudgetAndQos:
         recorder = _oom(_SYSTEMD_DIR / "silvasonic-recorder@.service")
         infra = {
             "caddy": _oom(_CADDY_DROPIN),
-            "database-migrate": _oom(_SYSTEMD_DIR / "silvasonic-database-migrate.service"),
-            "controller": _oom(_SYSTEMD_DIR / "silvasonic-controller.service"),
-            "processor": _oom(_SYSTEMD_DIR / "silvasonic-processor.service"),
-            "api": _oom(_SYSTEMD_DIR / "silvasonic-api.service"),
-            "fleet-agent": _oom(_SYSTEMD_DIR / "silvasonic-fleet-agent.service"),
+            "database-migrate": _oom(_STAGE2_SYSTEMD_DIR / "silvasonic-database-migrate.service"),
+            "controller": _oom(_STAGE2_SYSTEMD_DIR / "silvasonic-controller.service"),
+            "processor": _oom(_STAGE2_SYSTEMD_DIR / "silvasonic-processor.service"),
+            "api": _oom(_STAGE2_SYSTEMD_DIR / "silvasonic-api.service"),
+            "fleet-agent": _oom(_STAGE2_SYSTEMD_DIR / "silvasonic-fleet-agent.service"),
         }
         workers = {
-            "birdnet": _oom(_SYSTEMD_DIR / "silvasonic-birdnet.service"),
-            "bats": _oom(_SYSTEMD_DIR / "silvasonic-bats.service"),
+            "birdnet": _oom(_STAGE2_SYSTEMD_DIR / "silvasonic-birdnet.service"),
+            "bats": _oom(_STAGE2_SYSTEMD_DIR / "silvasonic-bats.service"),
         }
-        helper = _oom(_SYSTEMD_DIR / "silvasonic-network-helper.service")
+        helper = _oom(_STAGE2_SYSTEMD_DIR / "silvasonic-network-helper.service")
 
         assert recorder == -999
         assert set(infra.values()) == {300}
@@ -1177,17 +1306,20 @@ class TestSystemdAnalyzeVerify:
             "NetworkManager.service",
             "dbus.service",
         ):
-            (unit_dir / stub).write_text(
+            stub_path = unit_dir / stub
+            stub_path.write_text(
                 f"[Unit]\nDescription=Stub {stub}\nDefaultDependencies=no\n",
                 encoding="utf-8",
             )
+            stub_path.chmod(0o644)
 
         # Stub Debian packaged caddy.service + our real silvasonic.conf drop-in.
         caddy_bin = root / "usr" / "bin" / "caddy"
         caddy_bin.parent.mkdir(parents=True, exist_ok=True)
         caddy_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         caddy_bin.chmod(0o755)
-        (unit_dir / "caddy.service").write_text(
+        caddy_unit = unit_dir / "caddy.service"
+        caddy_unit.write_text(
             "[Unit]\nDescription=Stub Caddy\n"
             "[Service]\nType=notify\nUser=caddy\nGroup=caddy\n"
             "ProtectSystem=full\n"
@@ -1197,23 +1329,29 @@ class TestSystemdAnalyzeVerify:
             "[Install]\nWantedBy=multi-user.target\n",
             encoding="utf-8",
         )
+        caddy_unit.chmod(0o644)
         caddy_dropin_dir = unit_dir / "caddy.service.d"
         caddy_dropin_dir.mkdir(parents=True)
-        shutil.copy2(_CADDY_DROPIN, caddy_dropin_dir / "silvasonic.conf")
+        caddy_dropin_dst = caddy_dropin_dir / "silvasonic.conf"
+        shutil.copy2(_CADDY_DROPIN, caddy_dropin_dst)
+        caddy_dropin_dst.chmod(0o644)
 
-        # Copy all real units from deploy/native/systemd/.
+        # Copy all real Stage 1 and Stage 2 units into the synthetic sysroot.
         verify_targets: list[str] = []
-        for src in sorted(_SYSTEMD_DIR.iterdir()):
-            if not src.is_file():
-                continue
-            dst = unit_dir / src.name
-            shutil.copy2(src, dst)
-            if src.name.endswith("@.service"):
-                verify_targets.append(
-                    f"/etc/systemd/system/{src.name.replace('@.service', '@test_instance.service')}"
-                )
-            else:
-                verify_targets.append(f"/etc/systemd/system/{src.name}")
+        for directory in (_SYSTEMD_DIR, _STAGE2_SYSTEMD_DIR):
+            for src in sorted(directory.iterdir()):
+                if not src.is_file():
+                    continue
+                dst = unit_dir / src.name
+                shutil.copy2(src, dst)
+                dst.chmod(0o644)
+                if src.name.endswith("@.service"):
+                    verify_targets.append(
+                        f"/etc/systemd/system/"
+                        f"{src.name.replace('@.service', '@test_instance.service')}"
+                    )
+                else:
+                    verify_targets.append(f"/etc/systemd/system/{src.name}")
         verify_targets.append("/etc/systemd/system/caddy.service")
 
         # Also install rendered 8 GB worker drop-ins to prove systemd accepts them too.
@@ -1222,6 +1360,7 @@ class TestSystemdAnalyzeVerify:
             target = root / rel_path
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(content)
+            target.chmod(0o644)
 
         proc = subprocess.run(
             [
@@ -1236,16 +1375,46 @@ class TestSystemdAnalyzeVerify:
             text=True,
             check=False,
         )
-        detail = (proc.stderr or proc.stdout).strip()
+        combined = "\n".join(part for part in (proc.stdout, proc.stderr) if part).strip()
         # systemd-analyze hardcodes /tmp/systemd-analyze-XXXXXX in analyze-verify.c regardless
         # of TMPDIR/XDG_RUNTIME_DIR; skip ONLY on that exact read-only-/tmp sandbox init failure
         # (matching tests/unit/test_deploy_network_helper.py) and never mask unit verify errors.
         if (
             proc.returncode != 0
-            and "Failed to setup working directory: Read-only file system" in detail
+            and "Failed to setup working directory: Read-only file system" in combined
         ):
-            pytest.skip(f"systemd-analyze cannot initialize in read-only-/tmp sandbox: {detail}")
-        assert proc.returncode == 0, f"systemd-analyze verify failed:\n{detail}"
+            pytest.skip(f"systemd-analyze cannot initialize in read-only-/tmp sandbox: {combined}")
+        assert proc.returncode == 0, f"systemd-analyze verify failed:\n{combined}"
+        warnings = _unexpected_systemd_verify_warnings(combined)
+        assert not warnings, (
+            "L1: systemd-analyze verify emitted warnings about our units:\n" + "\n".join(warnings)
+        )
+
+    def test_verify_warning_filter_catches_unit_warnings_and_filters_only_named_external_units(
+        self,
+    ) -> None:
+        """L1: warning check catches parse/unknown/ignoring lines and never filters wholesale."""
+        bad_key_line = (
+            "silvasonic-api.service:12: Unknown key name 'BadKey' in section 'Service', ignoring."
+        )
+        sample = "\n".join(
+            [
+                "Unit NetworkManager.service not found.",
+                bad_key_line,
+                "silvasonic-api.service:14: Failed to parse memory value 'nope', ignoring.",
+                "caddy.service.d/silvasonic.conf:9: Invalid setting, ignoring: Invalid argument",
+                "Unit silvasonic-database-migrate.service not found.",
+                "Unit unstubbed-mystery.service not found.",
+            ]
+        )
+        warnings = _unexpected_systemd_verify_warnings(sample)
+        assert warnings == [
+            bad_key_line,
+            "silvasonic-api.service:14: Failed to parse memory value 'nope', ignoring.",
+            "caddy.service.d/silvasonic.conf:9: Invalid setting, ignoring: Invalid argument",
+            "Unit silvasonic-database-migrate.service not found.",
+            "Unit unstubbed-mystery.service not found.",
+        ]
 
 
 @pytest.mark.unit
@@ -1395,7 +1564,7 @@ class TestNativeCaddyfileAndDropin:
         forwarded_host = _eval_caddy_expr(header_up["x-forwarded-host"])
 
         origin = f"{scheme}://{host_header}"
-        api_env = _service_env(_parse_unit(_SYSTEMD_DIR / "silvasonic-api.service"))
+        api_env = _service_env(_parse_unit(_STAGE2_SYSTEMD_DIR / "silvasonic-api.service"))
         trusted = parse_trusted_proxies(api_env["SILVASONIC_API_TRUSTED_PROXIES"])
         app = SimpleNamespace(
             state=SimpleNamespace(settings=SimpleNamespace(trusted_proxy_networks=trusted))
@@ -1540,7 +1709,7 @@ class TestTmpfilesJournaldAndReadWritePathsParity:
         adr_rw = _adr_0042_var_lib_rw_paths()
         for unit_name in sorted(_STAGE2_PYTHON_SERVICES):
             assert unit_name in adr_rw, f"{unit_name} missing from ADR-0042 §2.10 table"
-            unit = _parse_unit(_SYSTEMD_DIR / unit_name)
+            unit = _parse_unit(_STAGE2_SYSTEMD_DIR / unit_name)
             unit_var_lib = {
                 token.lstrip("-")
                 for token in _tokens(unit, "Service", "ReadWritePaths")
