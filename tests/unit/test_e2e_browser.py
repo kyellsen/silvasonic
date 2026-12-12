@@ -187,11 +187,12 @@ class TestRunRecordedPlaywright:
         with patch.object(_browser, "DockerContainer", return_value=container) as docker_cls:
             run = _browser.run_recorded_playwright(results, timeout_s=300, web_dir=web_dir)
 
+        assert _browser.MEMORY_LIMIT == "6g"
         assert run == _browser.BrowserRun(exit_code=0, output="362 passed (40.0s)\n")
         docker_cls.assert_called_once_with(_browser.playwright_image())
         container.with_kwargs.assert_called_once_with(
             log_config={"type": "k8s-file"},
-            mem_limit=_browser.MEMORY_LIMIT,
+            mem_limit="6g",
             shm_size="1g",
             network_mode="none",
             security_opt=["label=disable"],
@@ -252,3 +253,114 @@ class TestRunRecordedPlaywright:
         assert "SILVASONIC_E2E_RESULTS" in config
         assert 'name: "desktop"' in config
         assert 'name: "phone"' in config
+
+
+@pytest.mark.unit
+class TestRunPlaywright:
+    """``run_playwright`` supports container networks and host-network native stacks."""
+
+    def test_joins_container_network_with_6g_memory_limit(self, tmp_path: Path) -> None:
+        results = tmp_path / "results"
+        results.mkdir()
+        network = MagicMock()
+
+        wrapped = MagicMock()
+        wrapped.wait.return_value = {"StatusCode": 0}
+        wrapped.logs.return_value = b"passed\n"
+
+        container = MagicMock()
+        container.with_kwargs.return_value = container
+        container.with_volume_mapping.return_value = container
+        container.with_env.return_value = container
+        container.with_network.return_value = container
+        container.with_command.return_value = container
+        container.get_wrapped_container.return_value = wrapped
+
+        with patch.object(_browser, "DockerContainer", return_value=container):
+            run = _browser.run_playwright(
+                network,
+                "http://test-gateway",
+                ("user", "pass"),
+                {"recording": "r1"},
+                results,
+                timeout_s=120,
+                extra_hosts={"test-gateway": "10.89.0.2"},
+            )
+
+        assert run == _browser.BrowserRun(exit_code=0, output="passed\n")
+        container.with_network.assert_called_once_with(network)
+        container.with_kwargs.assert_called_once_with(
+            log_config={"type": "k8s-file"},
+            mem_limit="6g",
+            shm_size="1g",
+            security_opt=["label=disable"],
+            working_dir="/work",
+            extra_hosts={"test-gateway": "10.89.0.2"},
+        )
+        container.start.assert_called_once()
+        container.stop.assert_called_once()
+
+    def test_host_network_mode_skips_with_network(self, tmp_path: Path) -> None:
+        results = tmp_path / "results"
+        results.mkdir()
+
+        wrapped = MagicMock()
+        wrapped.wait.return_value = {"StatusCode": 0}
+        wrapped.logs.return_value = b"native passed\n"
+
+        container = MagicMock()
+        container.with_kwargs.return_value = container
+        container.with_volume_mapping.return_value = container
+        container.with_env.return_value = container
+        container.with_network.return_value = container
+        container.with_command.return_value = container
+        container.get_wrapped_container.return_value = wrapped
+
+        with patch.object(_browser, "DockerContainer", return_value=container):
+            run = _browser.run_playwright(
+                None,
+                "http://127.0.0.1:18443",
+                ("user", "pass"),
+                {"recording": "r1"},
+                results,
+                timeout_s=120,
+                network_mode="host",
+            )
+
+        assert run == _browser.BrowserRun(exit_code=0, output="native passed\n")
+        container.with_network.assert_not_called()
+        container.with_kwargs.assert_called_once_with(
+            log_config={"type": "k8s-file"},
+            mem_limit="6g",
+            shm_size="1g",
+            network_mode="host",
+            security_opt=["label=disable"],
+            working_dir="/work",
+        )
+        container.start.assert_called_once()
+        container.stop.assert_called_once()
+
+    def test_rejects_missing_or_ambiguous_network_configuration(self, tmp_path: Path) -> None:
+        results = tmp_path / "results"
+        results.mkdir()
+
+        with pytest.raises(ValueError, match="network"):
+            _browser.run_playwright(
+                None,
+                "http://127.0.0.1:18443",
+                ("user", "pass"),
+                {},
+                results,
+                timeout_s=10,
+            )
+
+        with pytest.raises(ValueError, match="network"):
+            _browser.run_playwright(
+                MagicMock(),
+                "http://127.0.0.1:18443",
+                ("user", "pass"),
+                {},
+                results,
+                timeout_s=10,
+                network_mode="host",
+            )
