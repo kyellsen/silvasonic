@@ -2,8 +2,10 @@
 
 Runs the actual ``ansible-playbook`` engine on generated harness plays against
 ``localhost`` with ``connection: local``, ``become: false``, and no network, keeping
-``ANSIBLE_HOME``, ``ANSIBLE_LOCAL_TEMP``, ``ANSIBLE_REMOTE_TEMP``, and ``TMPDIR`` inside
-each test's ``tmp_path``.
+``ANSIBLE_HOME``, ``ANSIBLE_LOCAL_TEMP``, ``ANSIBLE_REMOTE_TEMP``, ``ANSIBLE_CONFIG``,
+and ``ANSIBLE_CALLBACK_PLUGINS`` inside each test's ``tmp_path`` (without overriding
+``TMPDIR`` so Python's multiprocessing ``AF_UNIX`` RPC socket never exceeds Linux's
+108-byte ``sun_path`` limit on Python <3.14).
 
 Every tested task and conditional is taken directly from the parsed
 ``deploy/prototype/station.yml`` by task name (never copied text), covering:
@@ -24,6 +26,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -183,15 +186,199 @@ class HarnessRun:
         return {ev["task"]: ev for ev in filtered}
 
 
-def _require_ansible_playbook() -> str:
-    """Locate ``ansible-playbook`` on ``PATH``, skipping or failing per policy."""
-    binary = shutil.which("ansible-playbook")
-    if binary is not None:
-        return binary
-    reason = "ansible-playbook is not on PATH; cannot execute station.yml harness plays"
+@dataclass(frozen=True)
+class AnsibleEnginePreflight:
+    """Result of the once-per-session ``ansible-playbook`` startup preflight."""
+
+    binary: str | None
+    version: str
+    ok: bool
+    reason: str | None
+    attempts: int
+
+
+def _last_error_line(stderr: str, stdout: str) -> str:
+    """Return the last non-empty stderr line (falling back to stdout if stderr is empty)."""
+    stderr_lines = [line.strip() for line in stderr.splitlines() if line.strip()]
+    if stderr_lines:
+        return stderr_lines[-1]
+    stdout_lines = [line.strip() for line in stdout.splitlines() if line.strip()]
+    if stdout_lines:
+        return stdout_lines[-1]
+    return "no output"
+
+
+def _build_ansible_env(
+    work: Path,
+    *,
+    cb_dir: Path | None = None,
+    results_path: Path | None = None,
+) -> dict[str, str]:
+    """Build a minimal, deterministic environment for ``ansible-playbook``.
+
+    Drops ``TMPDIR`` (avoiding Linux's 108-byte ``AF_UNIX`` socket path limit on
+    Python 3.12's ``multiprocessing`` RPC host), ``XDG_CACHE_HOME``, pytest/xdist
+    internals, workspace ``PYTHONPATH``/``VIRTUAL_ENV``, and ambient ``ANSIBLE_*``
+    settings. Every Ansible-managed directory stays strictly inside ``work`` (a
+    subdirectory of ``tmp_path``) with short names.
+    """
+    home = work / "h"
+    local_tmp = work / "l"
+    remote_tmp = work / "r"
+    dirs = [home, local_tmp, remote_tmp]
+    if cb_dir is not None:
+        dirs.append(cb_dir)
+    for directory in dirs:
+        directory.mkdir(parents=True, exist_ok=True)
+
+    cfg_path = work / "ansible.cfg"
+    cfg_path.write_text("[defaults]\n", encoding="utf-8")
+
+    env: dict[str, str] = {
+        "PATH": os.environ.get("PATH", ""),
+        "HOME": str(home),
+        "LC_ALL": os.environ.get("LC_ALL") or os.environ.get("LANG") or "C.UTF-8",
+        "ANSIBLE_CONFIG": str(cfg_path),
+        "ANSIBLE_HOME": str(home),
+        "ANSIBLE_LOCAL_TEMP": str(local_tmp),
+        "ANSIBLE_REMOTE_TEMP": str(remote_tmp),
+        "ANSIBLE_INVENTORY_UNPARSED_WARNING": "false",
+        "ANSIBLE_LOCALHOST_WARNING": "false",
+        "ANSIBLE_DEPRECATION_WARNINGS": "true",
+        "ANSIBLE_RETRY_FILES_ENABLED": "false",
+    }
+    for key in ("USER", "LOGNAME"):
+        val = os.environ.get(key)
+        if val:
+            env[key] = val
+    if cb_dir is not None:
+        env["ANSIBLE_CALLBACK_PLUGINS"] = str(cb_dir)
+        env["ANSIBLE_CALLBACKS_ENABLED"] = "harness_recorder"
+    if results_path is not None:
+        env["SILVASONIC_HARNESS_RESULTS"] = str(results_path)
+    return env
+
+
+def _probe_engine_version(binary: str, work_dir: Path) -> str:
+    """Return a one-line version string for ``binary`` using the clean harness environment."""
+    env = _build_ansible_env(work_dir)
+    try:
+        proc = subprocess.run(
+            [binary, "--version"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return f"unknown version ({exc})"
+
+    stdout_lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+    if proc.returncode != 0 or not stdout_lines:
+        detail = _last_error_line(proc.stderr, proc.stdout)
+        return f"unknown version (exit {proc.returncode}: {detail})"
+
+    banner = stdout_lines[0]
+    py_ver = next(
+        (
+            line.split("=", 1)[1].strip().split()[0]
+            for line in stdout_lines[1:]
+            if line.lower().startswith("python version") and "=" in line
+        ),
+        None,
+    )
+    if py_ver:
+        return f"{banner} (Python {py_ver})"
+    return banner
+
+
+def _run_engine_preflight(
+    base_dir: Path,
+    *,
+    binary: str | None = None,
+    max_attempts: int = 2,
+) -> AnsibleEnginePreflight:
+    """Verify ``ansible-playbook`` can start and execute a trivial ``debug`` task.
+
+    Runs the trivial play with the exact environment used by real harness runs and
+    retries once on startup failure before any task event is recorded.
+    """
+    resolved = binary if binary is not None else shutil.which("ansible-playbook")
+    if resolved is None:
+        return AnsibleEnginePreflight(
+            binary=None,
+            version="not installed",
+            ok=False,
+            reason="ansible-playbook is not on PATH; cannot execute station.yml harness plays",
+            attempts=0,
+        )
+
+    version = _probe_engine_version(resolved, base_dir / "ver")
+    trivial_play = _make_play(
+        "engine_preflight",
+        {},
+        [{"name": "preflight_ok", "ansible.builtin.debug": {"msg": "ok"}}],
+    )
+
+    last_run: HarnessRun | None = None
+    attempts = 0
+    for attempt in range(1, max_attempts + 1):
+        attempts = attempt
+        run = _run_harness_playbook(
+            resolved,
+            base_dir,
+            f"try-{attempt}",
+            [trivial_play],
+        )
+        last_run = run
+        if (
+            run.returncode == 0
+            and len(run.events) == 1
+            and run.events[0].get("task") == "preflight_ok"
+            and run.events[0].get("status") == "ok"
+        ):
+            return AnsibleEnginePreflight(
+                binary=resolved,
+                version=version,
+                ok=True,
+                reason=None,
+                attempts=attempts,
+            )
+        if run.returncode != 0 and not run.events:
+            # Engine failed before executing any task: retry once.
+            continue
+        break
+
+    assert last_run is not None
+    detail = _last_error_line(last_run.stderr, last_run.stdout)
+    reason = (
+        f"ansible-playbook preflight failed before any task ran "
+        f"({version}, exit {last_run.returncode}, attempts={attempts}): {detail}"
+    )
+    return AnsibleEnginePreflight(
+        binary=resolved,
+        version=version,
+        ok=False,
+        reason=reason,
+        attempts=attempts,
+    )
+
+
+def _require_ansible_engine(preflight: AnsibleEnginePreflight) -> str:
+    """Return the preflighted ``ansible-playbook`` path, or skip/fail per policy."""
+    if preflight.ok and preflight.binary is not None:
+        return preflight.binary
+    reason = preflight.reason or f"ansible-playbook preflight failed ({preflight.version})"
     if os.environ.get("SILVASONIC_REQUIRE_NATIVE_TOOLS") == "1":
         pytest.fail(f"SILVASONIC_REQUIRE_NATIVE_TOOLS=1 but {reason}")
     pytest.skip(reason)
+
+
+@pytest.fixture(scope="session")
+def ansible_engine(tmp_path_factory: pytest.TempPathFactory) -> AnsibleEnginePreflight:
+    """Run the ``ansible-playbook`` startup preflight once per session / xdist worker."""
+    return _run_engine_preflight(tmp_path_factory.mktemp("ap-pre"))
 
 
 def _index_effective_tasks() -> dict[str, EffectiveTask]:
@@ -308,35 +495,14 @@ def _run_harness_playbook(
 ) -> HarnessRun:
     """Write and run a harness playbook strictly inside ``tmp_path``."""
     work = tmp_path / run_name
-    ansible_home = work / "ansible-home"
-    local_tmp = work / "ansible-local-tmp"
-    remote_tmp = work / "ansible-remote-tmp"
-    proc_tmp = work / "tmp"
-    xdg_cache = work / "xdg-cache"
-    cb_dir = work / "callback_plugins"
-    for directory in (ansible_home, local_tmp, remote_tmp, proc_tmp, xdg_cache, cb_dir):
-        directory.mkdir(parents=True, exist_ok=True)
+    cb_dir = work / "cb"
+    results_path = work / "results.json"
+    env = _build_ansible_env(work, cb_dir=cb_dir, results_path=results_path)
 
     (cb_dir / "harness_recorder.py").write_text(_CALLBACK_PLUGIN_SOURCE, encoding="utf-8")
-    results_path = work / "results.json"
     playbook_path = work / "harness.yml"
     playbook_path.write_text(yaml.safe_dump(plays, sort_keys=False), encoding="utf-8")
 
-    env = {
-        **os.environ,
-        "ANSIBLE_HOME": str(ansible_home),
-        "ANSIBLE_LOCAL_TEMP": str(local_tmp),
-        "ANSIBLE_REMOTE_TEMP": str(remote_tmp),
-        "TMPDIR": str(proc_tmp),
-        "XDG_CACHE_HOME": str(xdg_cache),
-        "ANSIBLE_CALLBACK_PLUGINS": str(cb_dir),
-        "ANSIBLE_CALLBACKS_ENABLED": "harness_recorder",
-        "ANSIBLE_INVENTORY_UNPARSED_WARNING": "false",
-        "ANSIBLE_LOCALHOST_WARNING": "false",
-        "ANSIBLE_DEPRECATION_WARNINGS": "true",
-        "ANSIBLE_RETRY_FILES_ENABLED": "false",
-        "SILVASONIC_HARNESS_RESULTS": str(results_path),
-    }
     proc = subprocess.run(
         [
             ansible_playbook,
@@ -483,21 +649,229 @@ def _make_play(name: str, vars_dict: dict[str, Any], tasks: list[dict[str, Any]]
     }
 
 
+def _write_fake_ansible(path: Path, body: str) -> str:
+    """Create an executable fake ``ansible-playbook`` script using the current Python."""
+    path.write_text(f"#!{sys.executable}\n{body}", encoding="utf-8")
+    path.chmod(0o755)
+    return str(path)
+
+
 @pytest.mark.unit
 class TestHarnessPolicyAndScope:
-    """Pin skip/fail guard and ensure every in-scope task is accounted for."""
+    """Pin preflight/skip/fail policy, clean harness env, and in-scope task coverage."""
 
     def test_missing_ansible_playbook_skips_by_default_and_fails_when_required(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setattr(shutil, "which", lambda _cmd: None)
+        preflight = _run_engine_preflight(tmp_path / "missing")
+        assert preflight.ok is False
+        assert preflight.binary is None
+        assert preflight.attempts == 0
+
         monkeypatch.delenv("SILVASONIC_REQUIRE_NATIVE_TOOLS", raising=False)
         with pytest.raises(pytest.skip.Exception, match="ansible-playbook is not on PATH"):
-            _require_ansible_playbook()
+            _require_ansible_engine(preflight)
 
         monkeypatch.setenv("SILVASONIC_REQUIRE_NATIVE_TOOLS", "1")
         with pytest.raises(pytest.fail.Exception, match="SILVASONIC_REQUIRE_NATIVE_TOOLS=1"):
-            _require_ansible_playbook()
+            _require_ansible_engine(preflight)
+
+    def test_preflight_retries_and_skips_or_fails_when_fake_engine_exits_before_any_task(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        counter_file = tmp_path / "calls.txt"
+        fake_bin = _write_fake_ansible(
+            tmp_path / "fake-ansible-broken",
+            "import pathlib, sys\n"
+            "if '--version' in sys.argv:\n"
+            "    print('ansible-playbook [core 2.22.1-fake]')\n"
+            "    print('  python version = 3.12.9 (/opt/pipx/venvs/ansible-core/bin/python)')\n"
+            "    sys.exit(0)\n"
+            f"p = pathlib.Path({str(counter_file)!r})\n"
+            "p.write_text((p.read_text() if p.exists() else '') + 'call\\n')\n"
+            "sys.stderr.write('[ERROR]: Unexpected Exception\\n')\n"
+            "sys.stderr.write('TimeoutError: Local RPC server did not start.\\n')\n"
+            "sys.exit(1)\n",
+        )
+
+        preflight = _run_engine_preflight(tmp_path / "pre", binary=fake_bin)
+        assert preflight.ok is False
+        assert preflight.attempts == 2
+        assert len(counter_file.read_text(encoding="utf-8").splitlines()) == 2
+        assert "2.22.1-fake" in preflight.version
+        assert "Python 3.12.9" in preflight.version
+        assert preflight.reason is not None
+        assert "2.22.1-fake" in preflight.reason
+        assert "Python 3.12.9" in preflight.reason
+        assert "TimeoutError: Local RPC server did not start." in preflight.reason
+
+        monkeypatch.delenv("SILVASONIC_REQUIRE_NATIVE_TOOLS", raising=False)
+        with pytest.raises(
+            pytest.skip.Exception,
+            match=r"2\.22\.1-fake.*TimeoutError: Local RPC server did not start\.",
+        ):
+            _require_ansible_engine(preflight)
+
+        monkeypatch.setenv("SILVASONIC_REQUIRE_NATIVE_TOOLS", "1")
+        with pytest.raises(
+            pytest.fail.Exception,
+            match=r"SILVASONIC_REQUIRE_NATIVE_TOOLS=1.*2\.22\.1-fake.*Local RPC server",
+        ):
+            _require_ansible_engine(preflight)
+
+    def test_preflight_recovers_when_fake_engine_succeeds_on_second_attempt(
+        self, tmp_path: Path
+    ) -> None:
+        counter_file = tmp_path / "calls.txt"
+        fake_bin = _write_fake_ansible(
+            tmp_path / "fake-ansible-flaky",
+            "import json, os, pathlib, sys\n"
+            "if '--version' in sys.argv:\n"
+            "    print('ansible-playbook [core 2.22.1-flaky]')\n"
+            "    sys.exit(0)\n"
+            f"p = pathlib.Path({str(counter_file)!r})\n"
+            "n = len(p.read_text().splitlines()) if p.exists() else 0\n"
+            "p.write_text((p.read_text() if p.exists() else '') + f'{n + 1}\\n')\n"
+            "if n == 0:\n"
+            "    sys.stderr.write('TimeoutError: Local RPC server did not start.\\n')\n"
+            "    sys.exit(1)\n"
+            "out = pathlib.Path(os.environ['SILVASONIC_HARNESS_RESULTS'])\n"
+            "out.write_text(json.dumps([{'play': 'engine_preflight', 'task': 'preflight_ok', "
+            "'status': 'ok', 'changed': False, 'censored': False, 'msg': 'ok', "
+            "'failed_when_result': None, 'warnings': [], 'deprecations': []}]))\n"
+            "sys.exit(0)\n",
+        )
+
+        preflight = _run_engine_preflight(tmp_path / "pre", binary=fake_bin)
+        assert preflight.ok is True
+        assert preflight.attempts == 2
+        assert preflight.reason is None
+        assert _require_ansible_engine(preflight) == fake_bin
+
+    def test_preflight_passes_with_working_fake_engine_and_play_failure_never_skips(
+        self, tmp_path: Path
+    ) -> None:
+        fake_bin = _write_fake_ansible(
+            tmp_path / "fake-ansible-ok",
+            "import json, os, pathlib, sys\n"
+            "if '--version' in sys.argv:\n"
+            "    print('ansible-playbook [core 2.22.1-ok]')\n"
+            "    print('  python version = 3.12.9 (/opt/pipx/venvs/ansible-core/bin/python)')\n"
+            "    sys.exit(0)\n"
+            "play_text = pathlib.Path(sys.argv[-1]).read_text(encoding='utf-8')\n"
+            "out = pathlib.Path(os.environ['SILVASONIC_HARNESS_RESULTS'])\n"
+            "if 'preflight_ok' in play_text:\n"
+            "    out.write_text(json.dumps([{'play': 'engine_preflight', 'task': 'preflight_ok', "
+            "'status': 'ok', 'changed': False, 'censored': False, 'msg': 'ok', "
+            "'failed_when_result': None, 'warnings': [], 'deprecations': []}]))\n"
+            "    sys.exit(0)\n"
+            "out.write_text(json.dumps([{'play': 'real', 'task': 'broken_task', "
+            "'status': 'failed', 'changed': False, 'censored': False, 'msg': 'boom', "
+            "'failed_when_result': None, 'warnings': [], 'deprecations': []}]))\n"
+            "sys.exit(2)\n",
+        )
+
+        preflight = _run_engine_preflight(tmp_path / "pre", binary=fake_bin)
+        assert preflight.ok is True
+        assert preflight.attempts == 1
+        assert "2.22.1-ok" in preflight.version
+        assert _require_ansible_engine(preflight) == fake_bin
+
+        # A play-level failure in a real harness run is returned as rc != 0, never skipped.
+        real_run = _run_harness_playbook(
+            fake_bin,
+            tmp_path,
+            "real_fail",
+            [
+                _make_play(
+                    "real", {}, [{"name": "broken_task", "ansible.builtin.fail": {"msg": "boom"}}]
+                )
+            ],
+        )
+        assert real_run.returncode == 2
+        assert real_run.event("broken_task", play="real")["status"] == "failed"
+
+    def test_harness_env_drops_tmpdir_xdg_and_xdist_leaks_and_stays_in_tmp_path(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        env_dump = tmp_path / "child_env.json"
+        fake_bin = _write_fake_ansible(
+            tmp_path / "fake-ansible-env",
+            "import json, os, pathlib, sys\n"
+            f"pathlib.Path({str(env_dump)!r}).write_text(json.dumps(dict(os.environ)))\n"
+            "out = pathlib.Path(os.environ['SILVASONIC_HARNESS_RESULTS'])\n"
+            "out.write_text('[]')\n"
+            "sys.exit(0)\n",
+        )
+        monkeypatch.setenv("TMPDIR", "/invented/" + "x" * 100)
+        monkeypatch.setenv("XDG_CACHE_HOME", "/invented/xdg-cache")
+        monkeypatch.setenv("PYTHONPATH", "/invented/workspace/packages")
+        monkeypatch.setenv("VIRTUAL_ENV", "/invented/venv")
+        monkeypatch.setenv("PYTHONHOME", "/invented/pyhome")
+        monkeypatch.setenv("PYTEST_XDIST_WORKER", "gw3")
+        monkeypatch.setenv("ANSIBLE_STDOUT_CALLBACK", "ambient_custom")
+
+        run = _run_harness_playbook(
+            fake_bin,
+            tmp_path,
+            "env_check",
+            [_make_play("p", {}, [{"name": "t", "ansible.builtin.debug": {"msg": "ok"}}])],
+        )
+        assert run.returncode == 0
+        child_env: dict[str, str] = json.loads(env_dump.read_text(encoding="utf-8"))
+        for dropped in (
+            "TMPDIR",
+            "XDG_CACHE_HOME",
+            "PYTHONPATH",
+            "VIRTUAL_ENV",
+            "PYTHONHOME",
+            "PYTEST_XDIST_WORKER",
+            "ANSIBLE_STDOUT_CALLBACK",
+        ):
+            assert dropped not in child_env, f"{dropped} must not leak into ansible-playbook env"
+
+        for key in (
+            "HOME",
+            "ANSIBLE_HOME",
+            "ANSIBLE_LOCAL_TEMP",
+            "ANSIBLE_REMOTE_TEMP",
+            "ANSIBLE_CONFIG",
+            "ANSIBLE_CALLBACK_PLUGINS",
+            "SILVASONIC_HARNESS_RESULTS",
+        ):
+            assert Path(child_env[key]).is_relative_to(tmp_path), (
+                f"{key}={child_env[key]!r} must stay inside tmp_path={tmp_path!r}"
+            )
+
+    def test_session_header_reports_engine_version_or_missing(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        request: pytest.FixtureRequest,
+    ) -> None:
+        import conftest
+
+        monkeypatch.setattr(shutil, "which", lambda _cmd: None)
+        assert conftest._probe_ansible_playbook_header(request.config) == (
+            "ansible-playbook: not on PATH"
+        )
+
+        fake_bin = _write_fake_ansible(
+            tmp_path / "fake-ansible-hdr",
+            "import sys\n"
+            "print('ansible-playbook [core 2.22.1-hdr]')\n"
+            "print('  python version = 3.12.9 (/opt/pipx/venvs/ansible-core/bin/python)')\n"
+            "sys.exit(0)\n",
+        )
+        monkeypatch.setattr(shutil, "which", lambda _cmd: fake_bin)
+        assert conftest._probe_ansible_playbook_header(request.config) == (
+            "ansible-playbook: ansible-playbook [core 2.22.1-hdr] (Python 3.12.9)"
+        )
+        if not hasattr(request.config, "workerinput"):
+            assert conftest.pytest_report_header(request.config) == [
+                "ansible-playbook: ansible-playbook [core 2.22.1-hdr] (Python 3.12.9)"
+            ]
 
     def test_scope_covers_every_preflight_and_native_task_and_preserves_no_log(self) -> None:
         indexed = _index_effective_tasks()
@@ -516,10 +890,10 @@ class TestStationPlaybookRealExecution:
     """Execute parsed ``station.yml`` tasks and conditionals with real ``ansible-playbook``."""
 
     def test_r1_station_env_mismatch_assert_passes_on_none_and_fails_with_exact_text(
-        self, tmp_path: Path
+        self, tmp_path: Path, ansible_engine: AnsibleEnginePreflight
     ) -> None:
         """R1: assert passes when env_mismatch is None and fails with mismatch text otherwise."""
-        ansible_playbook = _require_ansible_playbook()
+        ansible_playbook = _require_ansible_engine(ansible_engine)
         indexed = _index_effective_tasks()
         r1_name = "Refuse when existing /etc/silvasonic/station.env disagrees with the play"
 
@@ -616,9 +990,11 @@ class TestStationPlaybookRealExecution:
         assert "disagrees with the play" in str(empty_ev["msg"])
         assert all(ev["task"] != "sentinel_r1_empty_should_have_failed" for ev in run.events)
 
-    def test_first_run_preflight_and_native_rollout_logic(self, tmp_path: Path) -> None:
+    def test_first_run_preflight_and_native_rollout_logic(
+        self, tmp_path: Path, ansible_engine: AnsibleEnginePreflight
+    ) -> None:
         """R2: execute all in-scope pure tasks and conditionals for a first cut-over run."""
-        ansible_playbook = _require_ansible_playbook()
+        ansible_playbook = _require_ansible_engine(ansible_engine)
         indexed = _index_effective_tasks()
         in_scope = _in_scope_effective_tasks()
 
@@ -760,9 +1136,11 @@ class TestStationPlaybookRealExecution:
         assert show_ev["status"] == "ok"
         assert any(_INVENTED_ID_1 in line for line in show_ev["msg"])
 
-    def test_second_run_converged_station_skips_install_and_stop(self, tmp_path: Path) -> None:
+    def test_second_run_converged_station_skips_install_and_stop(
+        self, tmp_path: Path, ansible_engine: AnsibleEnginePreflight
+    ) -> None:
         """R2: execute all in-scope pure tasks and conditionals for a converged second run."""
-        ansible_playbook = _require_ansible_playbook()
+        ansible_playbook = _require_ansible_engine(ansible_engine)
         indexed = _index_effective_tasks()
         in_scope = _in_scope_effective_tasks()
 
@@ -895,9 +1273,11 @@ class TestStationPlaybookRealExecution:
         )
         assert by_task["Show the native Recorders"]["status"] == "ok"
 
-    def test_non_native_ref_transition_ref_and_bench_warning_paths(self, tmp_path: Path) -> None:
+    def test_non_native_ref_transition_ref_and_bench_warning_paths(
+        self, tmp_path: Path, ansible_engine: AnsibleEnginePreflight
+    ) -> None:
         """R2: cover non-native ref skipping, transition ref (retires=false), and bench debug."""
-        ansible_playbook = _require_ansible_playbook()
+        ansible_playbook = _require_ansible_engine(ansible_engine)
         indexed = _index_effective_tasks()
         in_scope = _in_scope_effective_tasks()
 
@@ -1127,10 +1507,10 @@ class TestStationPlaybookRealExecution:
             assert nn[skipped_name]["status"] == "skipped"
 
     def test_all_preflight_and_native_refusals_fail_with_intended_messages(
-        self, tmp_path: Path
+        self, tmp_path: Path, ansible_engine: AnsibleEnginePreflight
     ) -> None:
         """R2: every in-scope assert and fail task fails with its intended message on refusal."""
-        ansible_playbook = _require_ansible_playbook()
+        ansible_playbook = _require_ansible_engine(ansible_engine)
         indexed = _index_effective_tasks()
 
         refusal_cases: list[tuple[str, str, dict[str, Any], list[str]]] = [
@@ -1430,9 +1810,11 @@ class TestStationPlaybookRealExecution:
                 assert expected in msg, f"Case {case_id!r} missing {expected!r} in msg={msg!r}"
             assert "InventedSecret_9999" not in msg
 
-    def test_conditional_edge_cases_changed_when_and_failed_when(self, tmp_path: Path) -> None:
+    def test_conditional_edge_cases_changed_when_and_failed_when(
+        self, tmp_path: Path, ansible_engine: AnsibleEnginePreflight
+    ) -> None:
         """R2: exercise short-circuit, changed_when, and failed_when edge cases in Ansible."""
-        ansible_playbook = _require_ansible_playbook()
+        ansible_playbook = _require_ansible_engine(ansible_engine)
         indexed = _index_effective_tasks()
 
         non_failing_cases: list[tuple[str, str, dict[str, Any], str]] = [
