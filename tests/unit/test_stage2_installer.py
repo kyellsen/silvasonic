@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import ast
 import base64
+import contextlib
 import hashlib
 import importlib
 import importlib.util
@@ -178,8 +179,11 @@ def _make_fake_venv_python_bytes(
 
     site_hook = (
         "site_dir = str(Path(__file__).resolve().parent.parent / 'site-packages')\n"
-        "cur_pp = env.get('PYTHONPATH', '')\n"
-        "env['PYTHONPATH'] = site_dir + (os.pathsep + cur_pp if cur_pp else '')\n"
+        "if '-c' in args:\n"
+        "    c_idx = args.index('-c')\n"
+        "    if c_idx + 1 < len(args):\n"
+        "        prefix = f'import sys; sys.path.append({site_dir!r})\\n'\n"
+        "        args[c_idx + 1] = prefix + args[c_idx + 1]\n"
         if real_site_packages
         else ""
     )
@@ -187,9 +191,9 @@ def _make_fake_venv_python_bytes(
         f"#!{sys.executable}\n"
         "import os, subprocess, sys\n"
         "from pathlib import Path\n"
-        "env = dict(os.environ)\n"
+        "args = list(sys.argv[1:])\n"
         f"{site_hook}"
-        f"proc = subprocess.run([{sys.executable!r}, *sys.argv[1:]], env=env, check=False)\n"
+        f"proc = subprocess.run([{sys.executable!r}, *args], env=dict(os.environ), check=False)\n"
         "sys.exit(proc.returncode)\n"
     ).encode()
 
@@ -2541,11 +2545,13 @@ def _make_migrating_venv_python_bytes(
         "                )\n"
         "            )\n"
         f"{run_block}"
-        "env = dict(os.environ)\n"
         "site_dir = str(Path(__file__).resolve().parent.parent / 'site-packages')\n"
-        "cur_pp = env.get('PYTHONPATH', '')\n"
-        "env['PYTHONPATH'] = site_dir + (os.pathsep + cur_pp if cur_pp else '')\n"
-        f"proc = subprocess.run([{sys.executable!r}, *args], env=env, check=False)\n"
+        "if '-c' in args:\n"
+        "    c_idx = args.index('-c')\n"
+        "    if c_idx + 1 < len(args):\n"
+        "        prefix = f'import sys; sys.path.append({site_dir!r})\\n'\n"
+        "        args[c_idx + 1] = prefix + args[c_idx + 1]\n"
+        f"proc = subprocess.run([{sys.executable!r}, *args], env=dict(os.environ), check=False)\n"
         "sys.exit(proc.returncode)\n"
     )
     return script.encode("utf-8")
@@ -4725,3 +4731,300 @@ class TestStage2UninstallAndStage1RollbackOwnership:
         assert ("fchown", (112, 119)) in events, events
         assert ("fchmod", 0o640) in events, events
         assert events.index(("fchown", (112, 119))) < events.index(("fchmod", 0o640)), events
+
+
+@pytest.mark.unit
+class TestStage2IsolationZstdAndDocstring:
+    """Chief findings 10-12: station-user isolation, zstd -dc fallback, docstring exit codes."""
+
+    def test_c3_f10_station_user_tools_run_isolated_minimal_env_and_kill_pgrp_on_timeout(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """C3 F10: venv Python uses -I, runuser gets minimal env, timeout kills process group."""
+        # Part A & B: End-to-end Stage 2 install with DB migration under polluted root env
+        # (PYTHONPATH decoy + cwd decoy + leaked secret env var).
+        e2e = tmp_path / "e2e"
+        e2e.mkdir()
+        root, data_dir = _setup_station_root(e2e)
+        db_path = data_dir / "database" / "silvasonic.db"
+        _create_station_sqlite_db(db_path, schema_version=1)
+
+        bin_dir, log_file, _ = _install_fake_tools(e2e, root=root)
+        env_log = e2e / "runuser-envs.jsonl"
+        # Replace fake runuser with one that also records the exact environment it inherited.
+        runuser_path = bin_dir / "runuser"
+        runuser_path.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, subprocess, sys\n"
+            "from pathlib import Path\n"
+            f"log_file = Path({str(log_file)!r})\n"
+            f"env_log = Path({str(env_log)!r})\n"
+            "args = sys.argv[1:]\n"
+            "with log_file.open('a', encoding='utf-8') as fh:\n"
+            "    fh.write(json.dumps({'tool': 'runuser', 'args': args}) + '\\n')\n"
+            "with env_log.open('a', encoding='utf-8') as fh:\n"
+            "    fh.write(json.dumps({'args': args, 'env': dict(os.environ)}) + '\\n')\n"
+            "if '--' not in args:\n"
+            "    sys.exit(2)\n"
+            "cmd = args[args.index('--') + 1 :]\n"
+            "proc = subprocess.run(cmd, check=False)\n"
+            "sys.exit(proc.returncode)\n",
+            encoding="utf-8",
+        )
+        runuser_path.chmod(0o755)
+        _init_station_env(bin_dir, root)
+
+        # Plant decoy silvasonic package in BOTH a PYTHONPATH dir and a working dir.
+        decoy_pp = e2e / "decoy_pp"
+        (decoy_pp / "silvasonic").mkdir(parents=True)
+        (decoy_pp / "silvasonic" / "__init__.py").write_text(
+            "raise RuntimeError('POISONED BY PYTHONPATH')\n", encoding="utf-8"
+        )
+        decoy_cwd = e2e / "decoy_cwd"
+        (decoy_cwd / "silvasonic").mkdir(parents=True)
+        (decoy_cwd / "silvasonic" / "__init__.py").write_text(
+            "raise RuntimeError('POISONED BY CWD')\n", encoding="utf-8"
+        )
+
+        tb, _ = _build_stage2_tarball(
+            e2e,
+            version="0.14.0",
+            commit="a" * 40,
+            stage=2,
+            min_schema_version=2,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=2),
+        )
+        polluted_env = {
+            **os.environ,
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+            "PYTHONPATH": str(decoy_pp),
+            "ROOT_LEAK_SECRET_TEST": "super-secret-root-value",
+            "SUDO_USER": "root-operator",
+        }
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(_INSTALL_SCRIPT),
+                "--root",
+                str(root),
+                "install",
+                "--skip-models",
+                "--containers-stopped",
+                str(tb),
+            ],
+            cwd=str(decoy_cwd),
+            capture_output=True,
+            text=True,
+            env=polluted_env,
+            check=False,
+        )
+        out = json.loads(proc.stdout.strip())
+        assert proc.returncode == 0, out
+        assert out["ok"] is True, out
+
+        # Verify -I and -B were passed to BOTH venv import check and venv DB migration.
+        env_records = [
+            json.loads(line) for line in env_log.read_text(encoding="utf-8").splitlines() if line
+        ]
+        assert env_records, "expected runuser invocations"
+        venv_import_recs = [
+            r
+            for r in env_records
+            if any("venv/bin/python" in a for a in r["args"]) and "-c" in r["args"]
+        ]
+        venv_migrate_recs = [
+            r
+            for r in env_records
+            if any("venv/bin/python" in a for a in r["args"])
+            and "silvasonic.core.database.migrate" in r["args"]
+        ]
+        assert venv_import_recs, env_records
+        assert venv_migrate_recs, env_records
+        for rec in venv_import_recs + venv_migrate_recs:
+            assert "-I" in rec["args"], f"venv python must run with -I: {rec['args']}"
+            assert "-B" in rec["args"], f"venv python must run with -B: {rec['args']}"
+
+        # Verify EVERY runuser invocation received an explicit minimal env (nothing from root).
+        allowed_keys = {
+            "PATH",
+            "LANG",
+            "LC_ALL",
+            "PYTHONDONTWRITEBYTECODE",
+            "XDG_RUNTIME_DIR",
+            "DBUS_SESSION_BUS_ADDRESS",
+        }
+        for rec in env_records:
+            seen_env = rec["env"]
+            assert "ROOT_LEAK_SECRET_TEST" not in seen_env, (
+                f"root secret env leaked to runuser {rec['args']}"
+            )
+            assert "SUDO_USER" not in seen_env, f"SUDO_USER leaked to runuser {rec['args']}"
+            assert "PYTHONPATH" not in seen_env, f"PYTHONPATH leaked to runuser {rec['args']}"
+            assert set(seen_env.keys()) <= allowed_keys, (
+                f"unexpected env keys inherited by runuser: {set(seen_env.keys()) - allowed_keys}"
+            )
+            assert seen_env.get("PYTHONDONTWRITEBYTECODE") == "1"
+
+        # Part C: Timeout kills the ENTIRE process group (including a SIGTERM-ignoring grandchild)
+        # BEFORE _run_tool reports InstallerError(EXIT_ERROR).
+        inst = _load_module("silvasonic_install_f10", _INSTALL_SCRIPT)
+        slow_bin = tmp_path / "slow-bin"
+        slow_bin.mkdir()
+        gc_pid_file = tmp_path / "grandchild.pid"
+        slow_tool = slow_bin / "slowtool"
+        slow_tool.write_text(
+            f"#!{sys.executable}\n"
+            "import subprocess, sys, time\n"
+            "gc_code = (\n"
+            "    'import os, signal, time; '\n"
+            "    'signal.signal(signal.SIGTERM, signal.SIG_IGN); '\n"
+            f"    'open({str(gc_pid_file)!r}, \"w\").write(str(os.getpid())); '\n"
+            "    'time.sleep(60)'\n"
+            ")\n"
+            "subprocess.Popen([sys.executable, '-c', gc_code])\n"
+            "time.sleep(60)\n",
+            encoding="utf-8",
+        )
+        slow_tool.chmod(0o755)
+        monkeypatch.setenv("PATH", f"{slow_bin}{os.pathsep}{os.environ.get('PATH', '')}")
+
+        gc_pid: int | None = None
+        try:
+            with pytest.raises(inst.InstallerError) as exc_info:
+                inst._run_tool(["slowtool"], timeout=0.6)
+            assert exc_info.value.code == inst.EXIT_ERROR
+            assert "timed out" in str(exc_info.value).lower()
+            assert gc_pid_file.is_file(), "grandchild did not start before timeout"
+            gc_pid = int(gc_pid_file.read_text(encoding="utf-8").strip())
+            # Grandchild must ALREADY be dead when _run_tool raises.
+            with pytest.raises(ProcessLookupError):
+                os.kill(gc_pid, 0)
+        finally:
+            if gc_pid is None and gc_pid_file.is_file():
+                raw_pid = gc_pid_file.read_text(encoding="utf-8").strip()
+                if raw_pid.isdigit():
+                    gc_pid = int(raw_pid)
+            if gc_pid is not None:
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(gc_pid, 9)
+
+    def test_c3_f11_real_install_via_zstd_cli_fallback_and_truncated_tarball_refusal(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """C3 F11: real install uses zstd -dc when compression.zstd is absent + truncated."""
+        real_zstd = shutil.which("zstd")
+        assert real_zstd is not None, "zstd binary required to test Python 3.13 fallback path"
+
+        inst = _load_module("silvasonic_install_f11", _INSTALL_SCRIPT)
+        orig_import_module = inst.importlib.import_module
+
+        def _block_stdlib_zstd(name: str, package: str | None = None) -> Any:
+            if name == "compression.zstd":
+                raise ModuleNotFoundError("No module named 'compression.zstd'")
+            return orig_import_module(name, package)
+
+        monkeypatch.setattr(inst.importlib, "import_module", _block_stdlib_zstd)
+
+        # Case 1: Real Stage 2 install succeeds through the zstd -dc CLI pipeline.
+        c1 = tmp_path / "ok_case"
+        c1.mkdir()
+        root1, _ = _setup_station_root(c1)
+        bin_dir1, log1, _ = _install_fake_tools(c1, root=root1)
+        zstd_wrap = bin_dir1 / "zstd"
+        zstd_wrap.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, sys\n"
+            "from pathlib import Path\n"
+            f"with Path({str(log1)!r}).open('a', encoding='utf-8') as fh:\n"
+            "    fh.write(json.dumps({'tool': 'zstd', 'args': sys.argv[1:]}) + '\\n')\n"
+            f"os.execv({real_zstd!r}, [{real_zstd!r}, *sys.argv[1:]])\n",
+            encoding="utf-8",
+        )
+        zstd_wrap.chmod(0o755)
+        monkeypatch.setenv("PATH", f"{bin_dir1}{os.pathsep}{os.environ.get('PATH', '')}")
+
+        _init_station_env(bin_dir1, root1)
+        tb, rel_id = _build_stage2_tarball(c1, version="0.14.0", commit="b" * 40, stage=2)
+        log1.write_text("", encoding="utf-8")
+        capsys.readouterr()
+        rc = inst.main(["--root", str(root1), "install", "--skip-models", str(tb)])
+        out = json.loads(capsys.readouterr().out.strip())
+        assert rc == 0, out
+        assert out["ok"] is True, out
+        assert out["release_id"] == rel_id
+        assert (root1 / "opt" / "silvasonic" / "current").resolve() == (
+            root1 / "opt" / "silvasonic" / "releases" / rel_id
+        ).resolve()
+        zstd_calls = [c["args"] for c in _read_calls(log1) if c["tool"] == "zstd"]
+        assert len(zstd_calls) >= 2, f"expected zstd -dc for verify + unpack, got {zstd_calls}"
+        assert all(a == ["-dc", str(tb)] for a in zstd_calls), zstd_calls
+
+        # Case 2: Truncated tarballs (mid-archive AND missing zstd trailer) fail EXIT_VERIFICATION
+        # cleanly with zero changes to --root.
+        raw_tb = tb.read_bytes()
+        for label, cut_bytes in (
+            ("mid_archive", raw_tb[: max(16, len(raw_tb) // 2)]),
+            ("missing_trailer", raw_tb[:-4]),
+        ):
+            case_dir = tmp_path / f"trunc_{label}"
+            case_dir.mkdir()
+            root_t, _ = _setup_station_root(case_dir)
+            bin_t, log_t, _ = _install_fake_tools(case_dir, root=root_t)
+            zstd_wrap_t = bin_t / "zstd"
+            zstd_wrap_t.write_text(
+                f"#!{sys.executable}\n"
+                "import json, os, sys\n"
+                "from pathlib import Path\n"
+                f"with Path({str(log_t)!r}).open('a', encoding='utf-8') as fh:\n"
+                "    fh.write(json.dumps({'tool': 'zstd', 'args': sys.argv[1:]}) + '\\n')\n"
+                f"os.execv({real_zstd!r}, [{real_zstd!r}, *sys.argv[1:]])\n",
+                encoding="utf-8",
+            )
+            zstd_wrap_t.chmod(0o755)
+            monkeypatch.setenv("PATH", f"{bin_t}{os.pathsep}{os.environ.get('PATH', '')}")
+            _init_station_env(bin_t, root_t)
+
+            trunc_tb = case_dir / f"truncated-{label}.tar.zst"
+            trunc_tb.write_bytes(cut_bytes)
+            before_digest = _tree_digest(root_t)
+            capsys.readouterr()
+            rc_t = inst.main(["--root", str(root_t), "install", "--skip-models", str(trunc_tb)])
+            out_t = json.loads(capsys.readouterr().out.strip())
+            assert rc_t == inst.EXIT_VERIFICATION, f"{label}: {out_t}"
+            assert out_t["ok"] is False
+            assert "zstd" in out_t["error"].lower() or "corrupt" in out_t["error"].lower(), out_t
+            assert _tree_digest(root_t) == before_digest, f"{label} mutated root!"
+            zstd_calls_t = [c["args"] for c in _read_calls(log_t) if c["tool"] == "zstd"]
+            assert any(a == ["-dc", str(trunc_tb)] for a in zstd_calls_t), zstd_calls_t
+
+    def test_c3_f12_module_docstring_exit_codes_match_constants_and_help_epilog(self) -> None:
+        """C3 F12: module docstring and --help epilog document every EXIT_* code accurately."""
+        inst = _load_module("silvasonic_install_f12", _INSTALL_SCRIPT)
+        doc = inst.__doc__ or ""
+        epilog = inst._HELP_EPILOG
+        exit_codes = {
+            inst.EXIT_OK,
+            inst.EXIT_ERROR,
+            inst.EXIT_USAGE,
+            inst.EXIT_PRECONDITION,
+            inst.EXIT_VERIFICATION,
+            inst.EXIT_ROLLBACK,
+        }
+        for code in sorted(exit_codes):
+            assert f"    {code}  " in doc, f"exit code {code} missing from module docstring"
+            assert f"  {code}  " in epilog, f"exit code {code} missing from _HELP_EPILOG"
+
+        # Module docstring must cover Stage 2 preconditions, verification, and D1 DB rollback (5).
+        doc_lower = doc.lower()
+        assert "caddy" in doc_lower, "module docstring missing Stage 2 caddy precondition"
+        assert "--containers-stopped" in doc_lower, "module docstring missing --containers-stopped"
+        assert "venv" in doc_lower and "model" in doc_lower, (
+            "module docstring missing Stage 2 venv/model verification under exit code 4"
+        )
+        assert "database" in doc_lower and "rollback" in doc_lower, (
+            "module docstring missing D1 database rollback outcome under exit code 5"
+        )
+        epilog_lower = epilog.lower()
+        assert "database" in epilog_lower and "stopped" in epilog_lower, (
+            "_HELP_EPILOG missing D1 database rollback outcome under exit code 5"
+        )
