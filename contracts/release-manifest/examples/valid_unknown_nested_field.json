@@ -7,7 +7,7 @@
   "min_schema_version": 2,
   "contracts": {
     "recorder-config": "1.0.0",
-    "release-manifest": "1.0.0"
+    "release-manifest": "1.1.0"
   },
   "artifacts": [
     {
