@@ -4910,6 +4910,17 @@ def _mark_migration_record_completed(root: Path, record: dict[str, Any]) -> None
     _save_last_migration_record(root, completed)
 
 
+def _mark_matching_migration_record_completed(root: Path, release_id: str) -> None:
+    """Mark an incomplete on-disk record for ``release_id`` completed after convergence (D4/D5)."""
+    record = _load_last_migration_record(root)
+    if (
+        record is not None
+        and record.get("to_release") == release_id
+        and record.get("completed") is not True
+    ):
+        _mark_migration_record_completed(root, record)
+
+
 def _clear_last_migration_record(root: Path) -> None:
     path = root / _LAST_MIGRATION_REL
     if path.exists() or path.is_symlink():
@@ -6304,6 +6315,8 @@ def _cmd_install_unlocked(
                         "actions": actions,
                     },
                 )
+            if is_stage2 and not dry_run:
+                _mark_matching_migration_record_completed(root, release_id)
             res: dict[str, Any] = {
                 "ok": True,
                 "command": "install",
@@ -6323,6 +6336,8 @@ def _cmd_install_unlocked(
                 if "encryption_key_path" in apply_changes:
                     res["encryption_key_path"] = apply_changes["encryption_key_path"]
             return res
+        if is_stage2 and not dry_run:
+            _mark_matching_migration_record_completed(root, release_id)
         res_cur: dict[str, Any] = {
             "ok": True,
             "command": "install",
@@ -6489,6 +6504,8 @@ def _cmd_install_unlocked(
         if is_stage2 and no_start_target:
             if migration_record is not None:
                 _mark_migration_record_completed(root, migration_record)
+            else:
+                _mark_matching_migration_record_completed(root, release_id)
             return {
                 "ok": True,
                 "command": "install",
@@ -6719,6 +6736,8 @@ def _cmd_install_unlocked(
 
     if migration_record is not None:
         _mark_migration_record_completed(root, migration_record)
+    elif is_stage2:
+        _mark_matching_migration_record_completed(root, release_id)
 
     final_res: dict[str, Any] = {
         "ok": True,
