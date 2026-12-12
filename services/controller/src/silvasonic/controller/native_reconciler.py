@@ -661,6 +661,7 @@ class ReconciliationCore:
                 awaiting_workspace_ids=awaiting_ws,
                 sync_failed_ids=sync_failed_ids,
                 sync_error=sync_error,
+                held_unknown_cards=self._unknown_cards,
             )
             self._health.update_status("recorders", rec_healthy, rec_details, required=False)
 

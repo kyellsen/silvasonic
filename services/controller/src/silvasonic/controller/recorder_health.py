@@ -352,17 +352,20 @@ class RecorderHealthMonitor:
         awaiting_workspace_ids: Iterable[str] = (),
         sync_failed_ids: Iterable[str] = (),
         sync_error: str | None = None,
+        held_unknown_cards: Iterable[int] = (),
     ) -> tuple[bool, str]:
         """Format observations and config/sync faults for the ``recorders`` component."""
         awaiting_ws = sorted(set(awaiting_workspace_ids))
         failed_cfg = sorted(set(failed_config_ids) - set(awaiting_ws))
         failed_sync = sorted(set(sync_failed_ids))
+        unknown_cards = sorted(set(held_unknown_cards))
         if (
             not observations
             and not awaiting_ws
             and not failed_cfg
             and not failed_sync
             and sync_error is None
+            and not unknown_cards
         ):
             return True, "no desired recorders"
 
@@ -374,12 +377,19 @@ class RecorderHealthMonitor:
             and not failed_cfg
             and not failed_sync
             and sync_error is None
+            and not unknown_cards
         ):
             return True, f"{recording} recording"
 
         parts: list[str] = []
         if recording:
             parts.append(f"{recording} recording")
+        if unknown_cards:
+            if len(unknown_cards) == 1:
+                parts.append(f"changes held: unidentified card {unknown_cards[0]}")
+            else:
+                card_list = ", ".join(str(c) for c in unknown_cards)
+                parts.append(f"changes held: unidentified cards {card_list}")
         if sync_error is not None:
             parts.append(f"config sync failed: {sync_error}")
         for inst_id in awaiting_ws:
