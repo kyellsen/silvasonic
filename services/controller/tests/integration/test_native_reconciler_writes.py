@@ -70,6 +70,7 @@ class NativeStation:
     """Real SQLite station driven exclusively by NativeReconciliationLoop."""
 
     def __init__(self, data_root: Path, runtime_dir: Path) -> None:
+        """Initialize paths and native reconciler."""
         self.data_root = data_root
         self.config_dir = data_root / "config" / "recorder"
         self.recorder_dir = data_root / "recorder"

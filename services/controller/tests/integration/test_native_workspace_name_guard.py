@@ -59,6 +59,7 @@ class NativeGuardStation:
     """Real SQLite station testing unique workspace_name assignment under native mode."""
 
     def __init__(self, data_root: Path, runtime_dir: Path) -> None:
+        """Initialize paths, fake scanner, and native reconciler."""
         self.config_dir = data_root / "config" / "recorder"
         self.recorder_dir = data_root / "recorder"
         self.scanner = MagicMock()
