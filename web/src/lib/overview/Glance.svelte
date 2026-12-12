@@ -5,12 +5,13 @@
 import type { Schemas } from "#lib/api/client.ts";
 import type { QueryState } from "#lib/api/query.svelte.ts";
 import QueryView from "#lib/components/QueryView.svelte";
+import { total } from "#lib/discover/stats.ts";
 import { formatBytes } from "#lib/format/bytes.ts";
 import { formatDuration } from "#lib/format/duration.ts";
 import { formatNumber, formatPercent } from "#lib/format/number.ts";
 import { formatRelative } from "#lib/format/time.ts";
 import { i18n } from "#lib/i18n/locale.svelte.ts";
-import { reportedLabel, retentionLabel } from "#lib/labels.ts";
+import { analyzerLabel, reportedLabel, retentionLabel } from "#lib/labels.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import { station } from "#lib/shell/station.svelte.ts";
@@ -27,10 +28,16 @@ import { uploadTileText } from "./upload.ts";
 let {
   summary,
   storage,
+  analyzer = null,
+  timeline,
 }: {
   /** The headline numbers; detections and species of animal species only. */
   summary: QueryState<Schemas["StatsSummary"]>;
   storage: QueryState<Schemas["Storage"]>;
+  /** Chosen analyzer when narrowed; null for all analyzers. */
+  analyzer?: Schemas["Analyzer"] | null;
+  /** Filtered detection timeline used for the exact detection count when narrowed by analyzer. */
+  timeline?: QueryState<Schemas["DetectionTimeline"]>;
 } = $props();
 
 const NUMBER = "num text-[1.75rem] leading-none font-semibold";
@@ -207,25 +214,40 @@ let uploadStatus = $derived(uploadBadge(station.sync.state));
     </Tile>
 
     <Tile label={m.overview_detections()} follows="range" testid="tile-detections">
-      <QueryView state={summary} lines={2}>
-        {#snippet children(data)}
-          <p class={NUMBER}>{formatNumber(data.detection_count, i18n.locale)}</p>
-          <p class={SUB}>
-            {m.overview_species()}: <span class="num">{formatNumber(data.species_count, i18n.locale)}</span>
-          </p>
-        {/snippet}
-      </QueryView>
+      {#if analyzer !== null && timeline}
+        <QueryView state={timeline} lines={2}>
+          {#snippet children(data)}
+            <p class={NUMBER}>{formatNumber(total(data.items), i18n.locale)}</p>
+            <p class={SUB}>{analyzerLabel(analyzer)}</p>
+          {/snippet}
+        </QueryView>
+      {:else}
+        <QueryView state={summary} lines={2}>
+          {#snippet children(data)}
+            <p class={NUMBER}>{formatNumber(data.detection_count, i18n.locale)}</p>
+            <p class={SUB}>
+              {m.overview_species()}: <span class="num">{formatNumber(data.species_count, i18n.locale)}</span>
+            </p>
+          {/snippet}
+        </QueryView>
+      {/if}
     </Tile>
 
     <Tile label={m.overview_species()} follows="range" testid="tile-species">
-      <QueryView state={summary} lines={2}>
-        {#snippet children(data)}
-          <p class={NUMBER}>{formatNumber(data.species_count, i18n.locale)}</p>
-          <p class={SUB}>
-            {m.overview_new_species()}: <span class="num">{formatNumber(data.new_species_count, i18n.locale)}</span>
-          </p>
-        {/snippet}
-      </QueryView>
+      {#if analyzer !== null}
+        <p class={SUB} data-testid="tile-species-analyzer-note">
+          {m.discover_analyzer_species_note()}
+        </p>
+      {:else}
+        <QueryView state={summary} lines={2}>
+          {#snippet children(data)}
+            <p class={NUMBER}>{formatNumber(data.species_count, i18n.locale)}</p>
+            <p class={SUB}>
+              {m.overview_new_species()}: <span class="num">{formatNumber(data.new_species_count, i18n.locale)}</span>
+            </p>
+          {/snippet}
+        </QueryView>
+      {/if}
     </Tile>
 
     <Tile label={m.overview_recorded()} follows="range" wide testid="tile-recorded">

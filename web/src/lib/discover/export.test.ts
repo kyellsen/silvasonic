@@ -1,6 +1,13 @@
 import { describe, expect, it } from "vitest";
 import { ANIMAL_CATEGORIES } from "#lib/labels.ts";
-import { exportHref, exportQuery } from "./export.ts";
+import {
+  discoverListFilter,
+  exportHref,
+  exportQuery,
+  exportQueryFor,
+  recordingListFilter,
+  speciesListFilter,
+} from "./export.ts";
 import { type Filters, NO_FILTERS } from "./filters.ts";
 
 const MICROPHONE = "01a24748-6e56-724d-ba76-b61faa8110ca";
@@ -96,5 +103,66 @@ describe("exportHref", () => {
   it("encodes the time range for the address", () => {
     const href = exportHref(exportQuery("csv", NO_FILTERS, WINDOW, "en"));
     expect(href).toContain("from=2026-12-01T00%3A00%3A00.000Z");
+  });
+});
+
+// Unit checks for the shared page filter builders and URL serialization.
+// End-to-end parity between each page's live `GET /detections` request and its
+// export link is proven behaviourally in `web/e2e/export.spec.ts`.
+describe("page-scoped export filter helpers", () => {
+  it("speciesListFilter sets only time range and species_id (omitting category and review_state)", () => {
+    const filter = speciesListFilter("power-tools", WINDOW);
+    expect(filter).toEqual({
+      from: "2026-12-01T00:00:00.000Z",
+      to: "2026-12-08T00:00:00.000Z",
+      species_id: ["power-tools"],
+    });
+    const params = paramsOf(exportHref(exportQueryFor("csv", filter, "en")));
+    expect(Object.fromEntries(params)).toEqual({
+      format: "csv",
+      lang: "en",
+      from: "2026-12-01T00:00:00.000Z",
+      to: "2026-12-08T00:00:00.000Z",
+      species_id: "power-tools",
+    });
+    expect(params.has("category")).toBe(false);
+    expect(params.has("review_state")).toBe(false);
+    expect(params.has("analyzer")).toBe(false);
+
+    const narrowed = speciesListFilter("pipistrellus-pipistrellus", WINDOW, "bats");
+    expect(narrowed.analyzer).toEqual(["bats"]);
+    expect(paramsOf(exportHref(exportQueryFor("csv", narrowed, "en"))).get("analyzer")).toBe(
+      "bats",
+    );
+  });
+
+  it("recordingListFilter sets only recording_id (omitting range, category, and review_state)", () => {
+    const recordingId = "01a24749-990a-7177-9f28-40a4b03d1dd4";
+    const filter = recordingListFilter(recordingId);
+    expect(filter).toEqual({ recording_id: recordingId });
+    const params = paramsOf(exportHref(exportQueryFor("ndjson", filter, "de")));
+    expect(Object.fromEntries(params)).toEqual({
+      format: "ndjson",
+      lang: "de",
+      recording_id: recordingId,
+    });
+    expect(params.has("from")).toBe(false);
+    expect(params.has("to")).toBe(false);
+    expect(params.has("category")).toBe(false);
+    expect(params.has("review_state")).toBe(false);
+    expect(params.has("analyzer")).toBe(false);
+
+    const narrowed = speciesListFilter("pipistrellus-pipistrellus", WINDOW, "bats");
+    expect(narrowed.analyzer).toEqual(["bats"]);
+    expect(paramsOf(exportHref(exportQueryFor("csv", narrowed, "en"))).get("analyzer")).toBe(
+      "bats",
+    );
+  });
+
+  it("discoverListFilter feeds exportQuery without duplicating filter mapping", () => {
+    const filter = discoverListFilter(NO_FILTERS, WINDOW);
+    expect(exportQueryFor("csv", filter, "en")).toEqual(
+      exportQuery("csv", NO_FILTERS, WINDOW, "en"),
+    );
   });
 });

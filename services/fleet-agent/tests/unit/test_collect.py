@@ -8,7 +8,9 @@ from typing import Any
 
 import httpx
 import pytest
-from silvasonic.fleet_agent.collect import Collector, coarse, timeline_start
+from silvasonic.api.auth.crypto import generate_api_token
+from silvasonic.api.auth.tokens import _stage_secret_file
+from silvasonic.fleet_agent.collect import Collector, coarse, read_station_token, timeline_start
 from structlog.testing import capture_logs
 
 from ..conftest import PATHS, StationApi
@@ -453,6 +455,38 @@ class TestStationTokenAuth:
 
         assert parts is not None
         assert api.asked("station")[0].headers["Authorization"] == f"Bearer {exact}"
+
+    async def test_reads_and_rotates_token_produced_by_api_secret_file_writer(
+        self, example: dict[str, Any], tmp_path: Path
+    ) -> None:
+        """Accepts the exact mode-0600 ``sst_`` file written by the Station API writer."""
+        token_file = tmp_path / "fleet-agent.token"
+        first_secret, _, _ = generate_api_token()
+        staged_first = _stage_secret_file(token_file, first_secret)
+        os.replace(staged_first, token_file)
+
+        assert read_station_token(token_file) == first_secret
+        api = _AuthStationApi(example, accepted_tokens={first_secret})
+
+        async with api.client() as client:
+            collector = Collector(client, token_path=token_file)
+            first = await collector.collect(NOW)
+            assert first is not None
+            assert api.asked("station")[0].headers["Authorization"] == f"Bearer {first_secret}"
+
+            second_secret, _, _ = generate_api_token()
+            staged_second = _stage_secret_file(token_file, second_secret)
+            os.replace(staged_second, token_file)
+            api.accepted_tokens = {second_secret}
+            api.requests.clear()
+
+            second = await collector.collect(NOW + timedelta(minutes=1))
+
+        assert second is not None
+        station_reqs = api.asked("station")
+        assert len(station_reqs) == 2
+        assert station_reqs[0].headers["Authorization"] == f"Bearer {first_secret}"
+        assert station_reqs[1].headers["Authorization"] == f"Bearer {second_secret}"
 
 
 @pytest.mark.unit
