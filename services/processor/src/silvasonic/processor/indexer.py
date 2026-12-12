@@ -178,12 +178,46 @@ class _JournalRecord(NamedTuple):
         )
 
 
-class _JournalTailRef(NamedTuple):
-    """Lightweight previous-segment pointer kept per workspace for cross-run gaps."""
+#: Maximum number of superseded ``run_id`` values tracked per workspace so late
+#: rescue backfills for older runs never emit spurious cross-run gaps.
+_MAX_PRIOR_RUN_IDS = 64
+
+
+@dataclass(slots=True)
+class _RunWatermark:
+    """High-water mark of the active run plus bounded superseded run IDs.
+
+    Prevents out-of-order middle-hole completion lines (``A0, A2, A1, B0``)
+    from pulling a run's end timestamp backwards, and prevents late rescue
+    backfills for already-superseded runs from emitting spurious gaps.
+    """
 
     run_id: str
-    segment: str
-    end_at: datetime
+    max_sequence: int
+    max_end_at: datetime
+    latest_segment: str
+    prior_runs: OrderedDict[str, None] = field(default_factory=OrderedDict)
+
+
+class _PendingCrossRunGap(NamedTuple):
+    """Cross-run gap queued during ``refresh()`` for emission in ``index_recordings()``."""
+
+    gap: CrossRunGap
+    curr_raw_path: str
+    check_db_replay: bool
+
+
+def _log_cross_run_gap(gap: CrossRunGap) -> None:
+    """Emit the structured warning for a genuinely new cross-run gap."""
+    log.warning(
+        "indexer.cross_run_gap",
+        workspace=gap.workspace,
+        prev_run_id=gap.prev_run_id,
+        run_id=gap.run_id,
+        prev_segment=gap.prev_segment,
+        segment=gap.segment,
+        gap_s=gap.gap_s,
+    )
 
 
 def parse_journal_date(filename: str) -> date | None:
@@ -459,10 +493,12 @@ class IndexerState:
         self._journal_cursors: dict[tuple[str, str], _JournalCursor] = {}
         #: Per workspace bounded cache of compact journal metadata keyed by ``raw_name``.
         self._journal_entries: dict[str, OrderedDict[str, _JournalRecord]] = {}
-        #: Lightweight last-segment reference per workspace, for cross-run gap calculation.
-        self._last_journal_entry: dict[str, _JournalTailRef] = {}
-        #: Cross-run gaps observed during the most recent refresh(es).
-        self._pending_cross_run_gaps: list[CrossRunGap] = []
+        #: Per-workspace active-run high-water mark for cross-run gap calculation.
+        self._run_watermarks: dict[str, _RunWatermark] = {}
+        #: Cross-run gaps observed during the most recent refresh(es), awaiting emission.
+        self._pending_cross_run_gaps: list[_PendingCrossRunGap] = []
+        #: True while streaming a journal file with no prior cursor (initial cold scan).
+        self._reading_initial_journal: bool = False
 
     def _is_entry_cacheable(self, workspace: str, raw_name: str) -> bool:
         """Return whether *raw_name* should enter the bounded in-memory journal cache.
@@ -488,32 +524,48 @@ class IndexerState:
         """Process a parsed journal entry: update cross-run gap state and bounded cache."""
         record = entry if isinstance(entry, _JournalRecord) else _JournalRecord.from_entry(entry)
         entry_end = record.started_at + timedelta(seconds=record.raw_frames / record.raw_rate_hz)
-        prev = self._last_journal_entry.get(workspace)
-        if prev is not None and prev.run_id != record.run_id:
-            gap_s = (record.started_at - prev.end_at).total_seconds()
+        wm = self._run_watermarks.get(workspace)
+        if wm is None:
+            self._run_watermarks[workspace] = _RunWatermark(
+                run_id=record.run_id,
+                max_sequence=record.sequence,
+                max_end_at=entry_end,
+                latest_segment=record.segment,
+            )
+        elif record.run_id == wm.run_id:
+            if (record.sequence, entry_end) > (wm.max_sequence, wm.max_end_at):
+                wm.max_sequence = record.sequence
+                wm.max_end_at = entry_end
+                wm.latest_segment = record.segment
+        elif record.run_id in wm.prior_runs:
+            # Late rescue backfill for an already-superseded run: keep the active
+            # run's high-water mark intact and emit no spurious cross-run gap.
+            pass
+        else:
+            gap_s = (record.started_at - wm.max_end_at).total_seconds()
             gap = CrossRunGap(
                 workspace=workspace,
-                prev_run_id=prev.run_id,
+                prev_run_id=wm.run_id,
                 run_id=record.run_id,
-                prev_segment=prev.segment,
+                prev_segment=wm.latest_segment,
                 segment=record.segment,
                 gap_s=gap_s,
             )
-            self._pending_cross_run_gaps.append(gap)
-            log.warning(
-                "indexer.cross_run_gap",
-                workspace=gap.workspace,
-                prev_run_id=gap.prev_run_id,
-                run_id=gap.run_id,
-                prev_segment=gap.prev_segment,
-                segment=gap.segment,
-                gap_s=gap.gap_s,
+            self._pending_cross_run_gaps.append(
+                _PendingCrossRunGap(
+                    gap=gap,
+                    curr_raw_path=Candidate(workspace, RAW, record.raw_name).rel_path,
+                    check_db_replay=self._reading_initial_journal,
+                )
             )
-        self._last_journal_entry[workspace] = _JournalTailRef(
-            run_id=record.run_id,
-            segment=record.segment,
-            end_at=entry_end,
-        )
+            wm.prior_runs[wm.run_id] = None
+            wm.prior_runs.move_to_end(wm.run_id)
+            while len(wm.prior_runs) > _MAX_PRIOR_RUN_IDS:
+                wm.prior_runs.popitem(last=False)
+            wm.run_id = record.run_id
+            wm.max_sequence = record.sequence
+            wm.max_end_at = entry_end
+            wm.latest_segment = record.segment
 
         if record.frames_lost_before > 0:
             log.warning(
@@ -600,6 +652,7 @@ class IndexerState:
                 cursor_key = (workspace, fname)
                 present_journals.add(cursor_key)
                 cursor = self._journal_cursors.get(cursor_key)
+                is_initial_file_read = cursor is None
                 if cursor is None or cursor.inode != st.st_ino or st.st_size < cursor.offset:
                     offset = 0
                 else:
@@ -609,6 +662,7 @@ class IndexerState:
                     self._journal_cursors[cursor_key] = _JournalCursor(st.st_ino, offset)
                     continue
 
+                self._reading_initial_journal = is_initial_file_read
                 try:
                     lines_read = 0
                     with jpath.open("rb") as fh:
@@ -658,6 +712,8 @@ class IndexerState:
                         error=repr(exc),
                     )
                     continue
+                finally:
+                    self._reading_initial_journal = False
 
                 self._journal_cursors[cursor_key] = _JournalCursor(st.st_ino, offset)
 
@@ -668,7 +724,8 @@ class IndexerState:
         """Drop stale workspaces and already-known entries from the journal cache."""
         for stale_ws in list(self._journal_entries.keys() - workspaces):
             del self._journal_entries[stale_ws]
-            self._last_journal_entry.pop(stale_ws, None)
+        for stale_ws in list(self._run_watermarks.keys() - workspaces):
+            del self._run_watermarks[stale_ws]
 
         for workspace, bucket in list(self._journal_entries.items()):
             raw_dir = self._directories.get((workspace, RAW))
@@ -746,11 +803,15 @@ class IndexerState:
         cursor = self._journal_cursors.get((workspace, journal_filename))
         return (cursor.inode, cursor.offset) if cursor is not None else None
 
+    def _drain_pending_cross_run_gaps(self) -> list[_PendingCrossRunGap]:
+        """Return and clear pending cross-run gap records (with DB-replay flags)."""
+        pending = self._pending_cross_run_gaps
+        self._pending_cross_run_gaps = []
+        return pending
+
     def drain_cross_run_gaps(self) -> list[CrossRunGap]:
         """Return and clear cross-run gaps detected since the last drain."""
-        gaps = self._pending_cross_run_gaps
-        self._pending_cross_run_gaps = []
-        return gaps
+        return [item.gap for item in self._drain_pending_cross_run_gaps()]
 
     def segments(self, now: float | None = None) -> list[Segment]:
         """Return the segments with a file to register, oldest name first.
@@ -1159,17 +1220,47 @@ async def index_recordings(
     result = IndexResult()
     state = state if state is not None else IndexerState()
     await asyncio.to_thread(state.refresh, recordings_dir)
-    result.cross_run_gaps = state.drain_cross_run_gaps()
+    pending_gaps = state._drain_pending_cross_run_gaps()
     if state.on_progress is not None:
         state.on_progress()
     segments = state.segments()
-    if not segments:
+    replay_gap_paths = [item.curr_raw_path for item in pending_gaps if item.check_db_replay]
+    if not segments and not replay_gap_paths:
+        for item in pending_gaps:
+            _log_cross_run_gap(item.gap)
+            result.cross_run_gaps.append(item.gap)
         return result
 
-    existing = await _existing_rows(session, [segment.raw_path for segment in segments])
+    lookup_paths = [segment.raw_path for segment in segments]
+    if replay_gap_paths:
+        seen_lookup = set(lookup_paths)
+        for path in replay_gap_paths:
+            if path not in seen_lookup:
+                lookup_paths.append(path)
+                seen_lookup.add(path)
+
+    existing = await _existing_rows(session, lookup_paths)
     # Release the read transaction: metadata extraction below must not hold the database write
     # lock (ADR-0037).  Nothing was written.
     await session.rollback()
+
+    for item in pending_gaps:
+        if item.check_db_replay and item.curr_raw_path in existing:
+            log.debug(
+                "indexer.cross_run_gap_replayed",
+                workspace=item.gap.workspace,
+                prev_run_id=item.gap.prev_run_id,
+                run_id=item.gap.run_id,
+                prev_segment=item.gap.prev_segment,
+                segment=item.gap.segment,
+                gap_s=item.gap.gap_s,
+            )
+            continue
+        _log_cross_run_gap(item.gap)
+        result.cross_run_gaps.append(item.gap)
+
+    if not segments:
+        return result
     microphone_ids: dict[str, uuid.UUID | None] = {}
     on_demand_day_cache: dict[tuple[str, str], dict[str, _JournalRecord]] = {}
     # Pre-index uncached segments that actually need DB work by (workspace, YYYY-MM-DD)

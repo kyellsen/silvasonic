@@ -527,6 +527,9 @@ class TestSegmentJournalIngestion:
 
         state = indexer.IndexerState()
         session = AsyncMock()
+        empty_result = MagicMock()
+        empty_result.all.return_value = []
+        session.execute.return_value = empty_result
         with structlog.testing.capture_logs() as logs:
             r1 = await indexer.index_recordings(session, tmp_path, state=state)
 
@@ -769,6 +772,9 @@ class TestCrossRunGapEdgeCases:
 
         state = indexer.IndexerState()
         session = AsyncMock()
+        empty_result = MagicMock()
+        empty_result.all.return_value = []
+        session.execute.return_value = empty_result
         result = await indexer.index_recordings(session, tmp_path, state=state)
 
         assert len(result.cross_run_gaps) == 1
@@ -812,6 +818,9 @@ class TestCrossRunGapEdgeCases:
 
         state = indexer.IndexerState()
         session = AsyncMock()
+        empty_result = MagicMock()
+        empty_result.all.return_value = []
+        session.execute.return_value = empty_result
         r1 = await indexer.index_recordings(session, tmp_path, state=state)
         assert len(r1.cross_run_gaps) == 1
         assert r1.cross_run_gaps[0].gap_s == pytest.approx(5.0)
