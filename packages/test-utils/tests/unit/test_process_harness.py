@@ -2,11 +2,38 @@
 
 from __future__ import annotations
 
+import json
+import os
+import signal
+import sqlite3
+import subprocess
+import sys
+import textwrap
+import time
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-import httpx
 import pytest
+from silvasonic.core.database.schema import SCHEMA_VERSION
 from silvasonic.test_utils import helpers
+from silvasonic.test_utils.process_harness import (
+    MAX_UNIX_SOCKET_PATH_BYTES,
+    REQUIRE_NATIVE_TOOLS_ENV,
+    NativeStationHarness,
+    generate_gateway_credentials,
+    listening_tcp_endpoints,
+    listening_tcp_ports,
+    require_caddy_binary,
+    require_native_tool_or_skip,
+)
+from silvasonic.test_utils.process_harness import (
+    native_station as native_station,
+)
+
+
+def _child_env_minimal() -> dict[str, str]:
+    """Minimal environment matching ``silvasonic.api.logs_journald.CHILD_ENV``."""
+    return {"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8"}
 
 
 @pytest.mark.unit
@@ -14,6 +41,8 @@ class TestWaitForHttpPolling:
     """``wait_for_http`` polls every 0.25 s by default instead of sleeping 2 s."""
 
     def test_default_poll_interval_is_quarter_second(self) -> None:
+        import httpx
+
         ok = MagicMock(status_code=200)
         sleeps: list[float] = []
 
@@ -24,3 +53,584 @@ class TestWaitForHttpPolling:
             helpers.wait_for_http("127.0.0.1", 18080, path="/api/v1/health", timeout=5.0)
 
         assert sleeps == [0.25]
+
+
+@pytest.mark.unit
+class TestNotifySocket:
+    """Per-process fake ``NOTIFY_SOCKET`` receives READY, WATCHDOG, and STOPPING."""
+
+    def test_receives_ready_watchdog_and_stopping_from_subprocess(
+        self, tmp_path: Path, tmp_path_factory: pytest.TempPathFactory
+    ) -> None:
+        script = textwrap.dedent(
+            """
+            import os, signal, socket, time
+
+            stop = False
+            def _handle(_signum, _frame):
+                nonlocal stop
+                stop = True
+
+            signal.signal(signal.SIGTERM, _handle)
+            addr = os.environ["NOTIFY_SOCKET"]
+            def send(msg):
+                with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+                    s.sendto(msg.encode("utf-8"), addr)
+
+            send("READY=1")
+            send("WATCHDOG=1")
+            while not stop:
+                time.sleep(0.02)
+            send("STOPPING=1")
+            """
+        )
+        with NativeStationHarness(
+            tmp_path / "station", basetemp=tmp_path_factory.getbasetemp()
+        ) as harness:
+            proc = harness.start_command(
+                "controller",
+                [sys.executable, "-c", script],
+                service="controller",
+            )
+            proc.wait_for_notify("READY=1", timeout=5.0)
+            proc.wait_for_notify("WATCHDOG=1", timeout=5.0)
+            rc = proc.stop(timeout=5.0)
+            assert rc == 0
+            assert proc.has_notified("READY=1")
+            assert proc.has_notified("WATCHDOG=1")
+            assert proc.has_notified("STOPPING=1")
+
+
+@pytest.mark.unit
+class TestFakeJournalctl:
+    """Generated ``fake-journalctl`` streams JSON logs under minimal ``CHILD_ENV``."""
+
+    def test_probe_follow_unit_filtering_and_after_cursor_resume(
+        self, tmp_path: Path, tmp_path_factory: pytest.TempPathFactory
+    ) -> None:
+        with NativeStationHarness(
+            tmp_path / "station", basetemp=tmp_path_factory.getbasetemp()
+        ) as harness:
+            jctl = str(harness.fake_journalctl_path)
+
+            # Non-following probe exits 0 immediately even with no log files yet.
+            probe = subprocess.run(
+                [
+                    jctl,
+                    "--output=json",
+                    "-n",
+                    "1",
+                    "--no-pager",
+                    "-u",
+                    "silvasonic-controller.service",
+                ],
+                env=_child_env_minimal(),
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                check=False,
+            )
+            assert probe.returncode == 0, probe.stderr
+            assert probe.stdout == ""
+
+            ctrl_log = harness.logs_dir / "silvasonic-controller.service.stdout.log"
+            rec_log = harness.logs_dir / "silvasonic-recorder@usb-0001.service.stdout.log"
+            caddy_log = harness.logs_dir / "caddy.service.stdout.log"
+
+            ctrl_log.write_text(
+                json.dumps({"event": "controller.started", "level": "info"}) + "\n",
+                encoding="utf-8",
+            )
+            rec_log.write_text(
+                json.dumps({"event": "recorder.segment_written", "level": "info"}) + "\n",
+                encoding="utf-8",
+            )
+            caddy_log.write_text('{"msg":"caddy access"}\n', encoding="utf-8")
+
+            follower = subprocess.Popen(
+                [
+                    jctl,
+                    "--output=json",
+                    "--follow",
+                    "-n",
+                    "10",
+                    "--no-pager",
+                    "-u",
+                    "silvasonic-controller.service",
+                    "-u",
+                    "silvasonic-recorder@*.service",
+                ],
+                env=_child_env_minimal(),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                assert follower.stdout is not None
+                first_two = [
+                    json.loads(follower.stdout.readline()),
+                    json.loads(follower.stdout.readline()),
+                ]
+                units = {entry["_SYSTEMD_UNIT"] for entry in first_two}
+                assert units == {
+                    "silvasonic-controller.service",
+                    "silvasonic-recorder@usb-0001.service",
+                }
+                for entry in first_two:
+                    assert entry["PRIORITY"] == "6"
+                    assert int(entry["__REALTIME_TIMESTAMP"]) > 0
+                    cursor = entry["__CURSOR"]
+                    assert isinstance(cursor, str)
+                    assert 1 <= len(cursor) <= 1024
+                    assert all(0x21 <= ord(ch) <= 0x7E for ch in cursor)
+
+                # Append a live line and verify it streams through without caddy noise.
+                with ctrl_log.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"event": "controller.live_line", "level": "info"}) + "\n")
+                third = json.loads(follower.stdout.readline())
+                assert third["_SYSTEMD_UNIT"] == "silvasonic-controller.service"
+                assert "controller.live_line" in third["MESSAGE"]
+                last_cursor = third["__CURSOR"]
+            finally:
+                follower.send_signal(signal.SIGTERM)
+                follower.wait(timeout=5.0)
+            assert follower.returncode == 0
+
+            # Append a fourth line and verify --after-cursor skips the earlier three.
+            with ctrl_log.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"event": "controller.after_cursor", "level": "info"}) + "\n")
+
+            resumed = subprocess.run(
+                [
+                    jctl,
+                    "--output=json",
+                    f"--after-cursor={last_cursor}",
+                    "--no-pager",
+                    "-u",
+                    "silvasonic-controller.service",
+                    "-u",
+                    "silvasonic-recorder@*.service",
+                ],
+                env=_child_env_minimal(),
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                check=False,
+            )
+            assert resumed.returncode == 0, resumed.stderr
+            resumed_lines = [json.loads(line) for line in resumed.stdout.splitlines() if line]
+            assert len(resumed_lines) == 1
+            assert "controller.after_cursor" in resumed_lines[0]["MESSAGE"]
+
+
+@pytest.mark.unit
+class TestStatusFileReadiness:
+    """Status-file readiness polls at 0.1 s and returns well under 1 s."""
+
+    def test_status_file_wait_succeeds_under_one_second(
+        self, tmp_path: Path, tmp_path_factory: pytest.TempPathFactory
+    ) -> None:
+        script = textwrap.dedent(
+            """
+            import json, os, signal, time
+            from pathlib import Path
+
+            stop = False
+            def _handle(_signum, _frame):
+                nonlocal stop
+                stop = True
+
+            signal.signal(signal.SIGTERM, _handle)
+            time.sleep(0.05)
+            target = Path(os.environ["SILVASONIC_RUNTIME_PATH"]) / "processor" / "status.json"
+            payload = {
+                "service": "processor",
+                "instance_id": "processor",
+                "timestamp": time.time(),
+                "health": {"status": "ok", "components": {}},
+                "activity": "running",
+                "meta": {"resources": {}},
+                "interval_s": 2.0,
+                "version": os.environ["SILVASONIC_RELEASE_VERSION"],
+            }
+            tmp = target.with_name(".status.json.tmp")
+            tmp.write_text(json.dumps(payload), encoding="utf-8")
+            os.replace(tmp, target)
+            while not stop:
+                time.sleep(0.02)
+            """
+        )
+        with NativeStationHarness(
+            tmp_path / "station", basetemp=tmp_path_factory.getbasetemp()
+        ) as harness:
+            proc = harness.start_command(
+                "processor",
+                [sys.executable, "-c", script],
+                service="processor",
+            )
+            started = time.monotonic()
+            beat = proc.wait_for_status(timeout=5.0)
+            elapsed = time.monotonic() - started
+
+            assert elapsed < 1.0, f"status.json readiness took {elapsed:.3f}s (expected < 1.0s)"
+            assert beat.service == "processor"
+            assert beat.instance_id == "processor"
+            assert beat.version == harness.release_version
+
+
+@pytest.mark.unit
+class TestConcurrentHarnesses:
+    """Two concurrent harnesses isolate ports, data roots, runtime paths, and databases."""
+
+    def test_two_concurrent_harnesses_are_disjoint(
+        self, tmp_path: Path, tmp_path_factory: pytest.TempPathFactory
+    ) -> None:
+        basetemp = tmp_path_factory.getbasetemp()
+        with (
+            NativeStationHarness(tmp_path / "a", basetemp=basetemp) as first,
+            NativeStationHarness(tmp_path / "b", basetemp=basetemp) as second,
+        ):
+            ports = {first.api_port, first.caddy_port, second.api_port, second.caddy_port}
+            assert len(ports) == 4
+            assert first.data_root != second.data_root
+            assert first.runtime_path != second.runtime_path
+            assert first.socket_dir != second.socket_dir
+
+            first.migrate_database()
+            second.migrate_database()
+            for db_path in (first.database_path, second.database_path):
+                assert db_path.is_file()
+                con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+                try:
+                    version = con.execute("PRAGMA user_version").fetchone()[0]
+                finally:
+                    con.close()
+                assert version == SCHEMA_VERSION
+
+
+@pytest.mark.unit
+class TestTeardownAndLeakPrevention:
+    """Teardown escalates to SIGKILL, leaves zero orphans, and cleans up files on success."""
+
+    def test_teardown_kills_sigterm_ignoring_process_and_grandchild_and_removes_files(
+        self, tmp_path: Path, tmp_path_factory: pytest.TempPathFactory
+    ) -> None:
+        grandchild_script = textwrap.dedent(
+            """
+            import signal, time
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            while True:
+                time.sleep(1.0)
+            """
+        )
+        parent_script = textwrap.dedent(
+            f"""
+            import os, signal, socket, subprocess, sys, time
+            from pathlib import Path
+
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            child = subprocess.Popen([sys.executable, "-c", {grandchild_script!r}])
+            Path(os.environ["GRANDCHILD_PID_FILE"]).write_text(str(child.pid), encoding="utf-8")
+            with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+                s.sendto(b"READY=1", os.environ["NOTIFY_SOCKET"])
+            while True:
+                time.sleep(1.0)
+            """
+        )
+        pid_file = tmp_path / "grandchild.pid"
+        station_root = tmp_path / "station"
+        harness = NativeStationHarness(station_root, basetemp=tmp_path_factory.getbasetemp())
+        socket_dir = harness.socket_dir
+        proc = harness.start_command(
+            "stubborn",
+            [sys.executable, "-c", parent_script],
+            extra_env={"GRANDCHILD_PID_FILE": str(pid_file)},
+        )
+        proc.wait_for_notify("READY=1", timeout=5.0)
+        grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        pgid = proc.pgid
+
+        harness.close(keep_logs=False, print_logs=False, timeout=0.4)
+
+        with pytest.raises(ProcessLookupError):
+            os.killpg(pgid, 0)
+        with pytest.raises(ProcessLookupError):
+            os.kill(grandchild_pid, 0)
+        assert not station_root.exists()
+        assert not socket_dir.exists()
+
+    def test_teardown_keeps_and_prints_redacted_logs_on_failure(
+        self,
+        tmp_path: Path,
+        tmp_path_factory: pytest.TempPathFactory,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        station_root = tmp_path / "station-fail"
+        harness = NativeStationHarness(station_root, basetemp=tmp_path_factory.getbasetemp())
+        socket_dir = harness.socket_dir
+        secret_token = "sft_unit_test_secret_token_never_printed"
+        harness.write_credential("fleet-token", secret_token)
+        creds = harness.gateway_credentials
+
+        assert creds.username not in repr(creds)
+        assert creds.password not in repr(creds)
+        assert creds.username not in str(creds)
+        assert creds.password not in str(creds)
+
+        script = textwrap.dedent(
+            """
+            import os, socket, sys
+            print("SENTINEL_DIAGNOSTIC_LINE", flush=True)
+            print(
+                f"leaked {os.environ['TEST_U']} {os.environ['TEST_P']} {os.environ['TEST_T']}",
+                flush=True,
+            )
+            with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+                s.sendto(b"READY=1", os.environ["NOTIFY_SOCKET"])
+            """
+        )
+        proc = harness.start_command(
+            "api",
+            [sys.executable, "-c", script],
+            service="api",
+            extra_env={
+                "TEST_U": creds.username,
+                "TEST_P": creds.password,
+                "TEST_T": secret_token,
+            },
+        )
+        proc.wait_for_notify("READY=1", timeout=5.0)
+        harness.close(keep_logs=True, print_logs=True, timeout=2.0)
+
+        captured = capsys.readouterr()
+        assert station_root.exists()
+        assert not socket_dir.exists()
+        assert "SENTINEL_DIAGNOSTIC_LINE" in captured.err
+        assert creds.username not in captured.err
+        assert creds.password not in captured.err
+        assert secret_token not in captured.err
+
+
+@pytest.mark.unit
+class TestUnixSocketPathLimit:
+    """All harness Unix sockets stay ``<= 107`` bytes even under a 200-byte root (A4)."""
+
+    def test_200_byte_root_and_basetemp_keep_sockets_within_107_bytes(self, tmp_path: Path) -> None:
+        deep_basetemp = tmp_path
+        while len(str(deep_basetemp).encode("utf-8")) < 200:
+            deep_basetemp = deep_basetemp / ("segment_" + "x" * 24)
+        deep_root = deep_basetemp / "station"
+        assert len(str(deep_root).encode("utf-8")) >= 200
+
+        harness = NativeStationHarness(deep_root, basetemp=deep_basetemp)
+        socket_dir = harness.socket_dir
+        try:
+            proc = harness.start_command(
+                "controller",
+                [
+                    sys.executable,
+                    "-c",
+                    (
+                        "import os, socket; "
+                        "s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM); "
+                        "s.sendto(b'READY=1', os.environ['NOTIFY_SOCKET']); s.close()"
+                    ),
+                ],
+                service="controller",
+            )
+            assert proc.notify is not None
+            assert len(str(proc.notify.path).encode("utf-8")) <= MAX_UNIX_SOCKET_PATH_BYTES
+            proc.wait_for_notify("READY=1", timeout=5.0)
+
+            caddyfile = harness.render_caddyfile(web_root=deep_root / "web")
+            content = caddyfile.read_text(encoding="utf-8")
+            admin_lines = [
+                line.strip() for line in content.splitlines() if line.strip().startswith("admin ")
+            ]
+            assert len(admin_lines) == 1
+            assert admin_lines[0].startswith("admin unix/")
+            admin_sock = admin_lines[0].removeprefix("admin unix/")
+            assert len(admin_sock.encode("utf-8")) <= MAX_UNIX_SOCKET_PATH_BYTES
+        finally:
+            harness.close(keep_logs=False, print_logs=False)
+
+        assert not socket_dir.exists()
+        assert not deep_root.exists()
+
+
+@pytest.mark.unit
+class TestBytecodeCacheAndBaseEnv:
+    """Session-wide ``PYTHONPYCACHEPREFIX`` below basetemp and Stage 2 env defaults (A7)."""
+
+    def test_base_env_sets_pycache_below_basetemp_and_unsets_dontwritebytecode(
+        self,
+        tmp_path: Path,
+        tmp_path_factory: pytest.TempPathFactory,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
+        basetemp = tmp_path_factory.getbasetemp()
+
+        with NativeStationHarness(tmp_path / "station", basetemp=basetemp) as harness:
+            env = harness.base_env()
+            assert "PYTHONDONTWRITEBYTECODE" not in env
+            pycache = Path(env["PYTHONPYCACHEPREFIX"])
+            assert pycache.is_relative_to(basetemp)
+            assert not pycache.is_relative_to(harness.repo_root / "packages")
+            assert not pycache.is_relative_to(harness.repo_root / "services")
+
+            assert env["SILVASONIC_DATA_ROOT"] == str(harness.data_root)
+            assert env["SILVASONIC_RUNTIME_PATH"] == str(harness.runtime_path)
+            assert env["SILVASONIC_CONTROLLER_MODE"] == "native"
+            assert env["SILVASONIC_HEALTH_HTTP_ENABLED"] == "false"
+            assert env["SILVASONIC_REDIS_URL"] == ""
+            assert env["SILVASONIC_DEVELOPMENT_MODE"] == "false"
+            assert env["SILVASONIC_LOG_SOURCE"] == "journald"
+            assert env["SILVASONIC_JOURNALCTL_BIN"] == str(harness.fake_journalctl_path)
+            assert env["SILVASONIC_WORKER_MARKER_REQUIRED"] == "true"
+            assert env["OPENBLAS_NUM_THREADS"] == "1"
+            assert env["SILVASONIC_RELEASE_VERSION"] == harness.release_version
+
+
+@pytest.mark.unit
+class TestCaddyfileRenderingAndToolSwitch:
+    """Caddyfile renderer rewrites upstream/web/admin cleanly and enforces native-tool switch."""
+
+    def test_rendered_caddyfile_points_strictly_to_loopback_api(
+        self, tmp_path: Path, tmp_path_factory: pytest.TempPathFactory
+    ) -> None:
+        web_dir = tmp_path / "web-build"
+        web_dir.mkdir()
+        with NativeStationHarness(
+            tmp_path / "station", basetemp=tmp_path_factory.getbasetemp()
+        ) as harness:
+            rendered = harness.render_caddyfile(web_root=web_dir).read_text(encoding="utf-8")
+            assert f"reverse_proxy 127.0.0.1:{harness.api_port}" in rendered
+            assert "127.0.0.1:8000" not in rendered
+            assert "/run/caddy/admin.sock" not in rendered
+            assert "/opt/silvasonic/current/web" not in rendered
+            assert f"root * {web_dir}" in rendered
+            assert "bind 127.0.0.1" in rendered
+            assert "{$SILVASONIC_GATEWAY_USER:admin}" in rendered
+            assert "{$SILVASONIC_GATEWAY_PASSWORD_HASH}" in rendered
+            assert harness.gateway_credentials.password not in rendered
+
+            rendered_off = harness.render_caddyfile(
+                web_root=web_dir,
+                admin_off=True,
+                output_path=harness.root / "Caddyfile.admin_off",
+            ).read_text(encoding="utf-8")
+            assert "admin off" in rendered_off
+            assert "admin unix/" not in rendered_off
+
+    def test_rendered_caddyfile_passes_caddy_validate_when_installed(
+        self, tmp_path: Path, tmp_path_factory: pytest.TempPathFactory
+    ) -> None:
+        caddy_bin = require_caddy_binary()
+        web_dir = tmp_path / "web-build"
+        web_dir.mkdir()
+        with NativeStationHarness(
+            tmp_path / "station", basetemp=tmp_path_factory.getbasetemp()
+        ) as harness:
+            caddyfile = harness.render_caddyfile(web_root=web_dir)
+            creds = generate_gateway_credentials(caddy_bin=caddy_bin)
+            assert creds.password_hash is not None
+            env = {
+                **os.environ,
+                "SILVASONIC_GATEWAY_ADDRESS": f":{harness.caddy_port}",
+                "SILVASONIC_GATEWAY_USER": creds.username,
+                "SILVASONIC_GATEWAY_PASSWORD_HASH": creds.password_hash,
+            }
+            validated = subprocess.run(
+                [str(caddy_bin), "validate", "--config", str(caddyfile), "--adapter", "caddyfile"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15.0,
+                check=False,
+            )
+            assert validated.returncode == 0, validated.stderr
+
+    def test_require_native_tool_respects_require_env_switch(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv(REQUIRE_NATIVE_TOOLS_ENV, raising=False)
+        with pytest.raises(pytest.skip.Exception):
+            require_native_tool_or_skip("tool missing")
+
+        monkeypatch.setenv(REQUIRE_NATIVE_TOOLS_ENV, "1")
+        with pytest.raises(pytest.fail.Exception):
+            require_native_tool_or_skip("tool missing")
+
+
+@pytest.mark.unit
+class TestListeningTcpPorts:
+    """``listening_tcp_ports`` distinguishes zero-port workers from loopback servers."""
+
+    def test_detects_zero_ports_and_loopback_listener(
+        self, tmp_path: Path, tmp_path_factory: pytest.TempPathFactory
+    ) -> None:
+        idle_script = textwrap.dedent(
+            """
+            import os, signal, socket, time
+            stop = False
+            def _handle(_s, _f):
+                nonlocal stop
+                stop = True
+            signal.signal(signal.SIGTERM, _handle)
+            with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+                s.sendto(b"READY=1", os.environ["NOTIFY_SOCKET"])
+            while not stop:
+                time.sleep(0.02)
+            """
+        )
+        listen_script = textwrap.dedent(
+            """
+            import os, signal, socket, time
+            stop = False
+            def _handle(_s, _f):
+                nonlocal stop
+                stop = True
+            signal.signal(signal.SIGTERM, _handle)
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv.bind(("127.0.0.1", int(os.environ["LISTEN_PORT"])))
+            srv.listen(4)
+            with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+                s.sendto(b"READY=1", os.environ["NOTIFY_SOCKET"])
+            try:
+                while not stop:
+                    time.sleep(0.02)
+            finally:
+                srv.close()
+            """
+        )
+        with NativeStationHarness(
+            tmp_path / "station", basetemp=tmp_path_factory.getbasetemp()
+        ) as harness:
+            idle_proc = harness.start_command("idle", [sys.executable, "-c", idle_script])
+            idle_proc.wait_for_notify("READY=1", timeout=5.0)
+            assert listening_tcp_ports(idle_proc.pid) == set()
+
+            srv_proc = harness.start_command(
+                "listener",
+                [sys.executable, "-c", listen_script],
+                extra_env={"LISTEN_PORT": str(harness.api_port)},
+            )
+            srv_proc.wait_for_notify("READY=1", timeout=5.0)
+            assert listening_tcp_ports(srv_proc.pid) == {harness.api_port}
+            assert listening_tcp_endpoints(srv_proc.pid) == {("127.0.0.1", harness.api_port)}
+
+
+@pytest.mark.unit
+class TestNativeStationFixture:
+    """The ``native_station`` fixture exposes an isolated harness with Stage 2 directories."""
+
+    def test_native_station_fixture_yields_ready_harness(
+        self, native_station: NativeStationHarness
+    ) -> None:
+        assert native_station.data_root.is_dir()
+        assert native_station.runtime_path.is_dir()
+        for svc in ("controller", "processor", "api", "birdnet", "bats", "fleet-agent"):
+            assert (native_station.runtime_path / svc).is_dir()
+        assert native_station.fake_journalctl_path.is_file()
