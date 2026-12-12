@@ -189,6 +189,13 @@ class ReleaseBuildError(RuntimeError):
     """Raised when building, verifying, or packaging a release fails."""
 
 
+class _DefaultRequiredSentinel:
+    """Sentinel selecting the stage's default required-files tuple."""
+
+
+_DEFAULT_REQUIRED_FILES = _DefaultRequiredSentinel()
+
+
 @dataclasses.dataclass(frozen=True)
 class PackageResult:
     """Metadata of a built release tarball."""
@@ -957,8 +964,8 @@ def _collect_share_files(repo_root: Path) -> list[tuple[str, Path]]:
     return sorted(collected, key=lambda item: item[0])
 
 
-def _validate_pyvenv_cfg_home(venv_dir: Path, python_dir: Path, release_id: str) -> None:
-    """Verify ``venv/pyvenv.cfg`` ``home`` stays within ``python_dir`` or the canonical release."""
+def _validate_pyvenv_cfg_home(venv_dir: Path, release_id: str) -> None:
+    """Verify ``venv/pyvenv.cfg`` ``home`` equals the canonical station release path."""
     cfg_path = venv_dir / "pyvenv.cfg"
     if not cfg_path.is_file():
         raise ReleaseBuildError(f"missing required release file(s): venv/pyvenv.cfg ({cfg_path})")
@@ -975,15 +982,12 @@ def _validate_pyvenv_cfg_home(venv_dir: Path, python_dir: Path, release_id: str)
         raise ReleaseBuildError(
             f"venv/pyvenv.cfg home={home_val!r} must be an absolute path: {cfg_path}"
         )
-    allowed_python_roots = (
-        python_dir.resolve(),
-        (DEFAULT_RELEASE_ROOT / release_id / "python"),
-    )
-    resolved_home = home_path.resolve() if home_path.exists() else Path(os.path.normpath(home_val))
-    if not any(_is_within(resolved_home, root) for root in allowed_python_roots):
+    canonical_home = DEFAULT_RELEASE_ROOT / release_id / "python" / "bin"
+    normalized_home = Path(os.path.normpath(home_val))
+    if normalized_home != canonical_home:
         raise ReleaseBuildError(
-            f"venv/pyvenv.cfg home={home_val!r} points outside {python_dir} "
-            f"and {DEFAULT_RELEASE_ROOT / release_id / 'python'}"
+            f"venv/pyvenv.cfg home={home_val!r} must equal canonical station path "
+            f"{str(canonical_home)!r}"
         )
 
 
@@ -1187,7 +1191,7 @@ def package_release(
     output_dir: Path,
     built_at: str | None = None,
     target_os: str = "debian-13",
-    required_files: tuple[str, ...] | None = None,
+    required_files: tuple[str, ...] | _DefaultRequiredSentinel | None = _DEFAULT_REQUIRED_FILES,
     stage: int = 1,
     python_dir: Path | None = None,
     venv_dir: Path | None = None,
@@ -1225,7 +1229,11 @@ def package_release(
     mtime = _parse_iso_epoch(built_at_str)
 
     if stage == 1:
-        effective_required = REQUIRED_NATIVE_FILES if required_files is None else required_files
+        effective_required = (
+            REQUIRED_NATIVE_FILES
+            if isinstance(required_files, _DefaultRequiredSentinel)
+            else required_files
+        )
         contracts = read_contract_versions(repo_root, contract_names=STAGE1_CONTRACTS)
 
         # Assemble all packaged files: binary + deploy/native/**
@@ -1233,9 +1241,10 @@ def package_release(
         for rel_path, src_path in _collect_native_files(repo_root):
             entries[rel_path] = src_path
 
-        missing = [req for req in effective_required if req not in entries]
-        if missing:
-            raise ReleaseBuildError(f"missing required release file(s): {', '.join(missing)}")
+        if effective_required is not None:
+            missing = [req for req in effective_required if req not in entries]
+            if missing:
+                raise ReleaseBuildError(f"missing required release file(s): {', '.join(missing)}")
 
         # Compute manifest artifacts in deterministic sorted path order.
         artifacts: list[dict[str, Any]] = []
@@ -1344,12 +1353,17 @@ def package_release(
     inline_artifacts: dict[str, bytes] = {"release.env": release_env_bytes}
 
     all_artifact_paths = set(stage2_entries) | set(inline_artifacts)
-    effective_required = REQUIRED_STAGE2_FILES if required_files is None else required_files
-    missing = [req for req in effective_required if req not in all_artifact_paths]
-    if missing:
-        raise ReleaseBuildError(f"missing required release file(s): {', '.join(missing)}")
+    effective_required = (
+        REQUIRED_STAGE2_FILES
+        if isinstance(required_files, _DefaultRequiredSentinel)
+        else required_files
+    )
+    if effective_required is not None:
+        missing = [req for req in effective_required if req not in all_artifact_paths]
+        if missing:
+            raise ReleaseBuildError(f"missing required release file(s): {', '.join(missing)}")
 
-    _validate_pyvenv_cfg_home(resolved_venv_dir, resolved_python_dir, release_id)
+    _validate_pyvenv_cfg_home(resolved_venv_dir, release_id)
     venv_python_src = stage2_entries.get("venv/bin/python")
     if venv_python_src is not None and not os.access(venv_python_src, os.X_OK):
         raise ReleaseBuildError(f"venv/bin/python is not executable: {venv_python_src}")
