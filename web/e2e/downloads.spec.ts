@@ -81,8 +81,8 @@ test("recording page probes HEAD, shows busy state, and downloads each available
     [`/recordings/${DUAL_STREAM.id}`]: DUAL_STREAM,
     "/detections": { items: [DETECTION], next_cursor: null },
   });
-  // Mirrors the Station API's real Content-Disposition headers (recordings.py):
-  // `inline; filename="{recording_id}_{stream}{ext}"`. Browser downloads bypass
+  // Mirrors the Station API's Content-Disposition headers (recordings.py):
+  // `inline; filename="<stored basename>"`. Browser downloads bypass
   // `page.route` against `vite preview` (as in export.spec.ts), so the spec
   // asserts the HEAD probe, busy state, empty `download` attribute, and URL.
   await page.route(`**/api/v1/recordings/${DUAL_STREAM.id}/audio*`, async (route) => {
@@ -92,7 +92,7 @@ test("recording page probes HEAD, shows busy state, and downloads each available
     const ext = isRaw ? ".flac" : ".wav";
     const contentType = isRaw ? "audio/flac" : "audio/wav";
     const headers = {
-      "Content-Disposition": `inline; filename="${DUAL_STREAM.id}_${stream}${ext}"`,
+      "Content-Disposition": `inline; filename="2026-12-05T17-38-44Z_10s_run1_0001${ext}"`,
     };
     if (route.request().method() === "HEAD") {
       headStreams.push(stream);
@@ -108,8 +108,6 @@ test("recording page probes HEAD, shows busy state, and downloads each available
   const processedLink = page.getByRole("link", { name: "Download processed audio" });
   await expect(rawLink).toBeVisible();
   await expect(processedLink).toBeVisible();
-  await expect(rawLink).toHaveAttribute("download", "");
-  await expect(processedLink).toHaveAttribute("download", "");
   // Empty download attribute: the station's Content-Disposition names the file
   // (never a client-guessed `.wav` extension on a `.flac` stream).
   await expect(rawLink).toHaveAttribute("download", "");
@@ -205,13 +203,12 @@ test("recording inspector offers available stream downloads and is keyboard reac
   const phone = onPhone(testInfo.project.name);
   await playBack(page);
   await page.route("**/api/v1/recordings/*/audio*", async (route) => {
-    const url = new URL(route.request().url());
-    const id = url.pathname.split("/")[4] ?? "recording";
-    const stream = url.searchParams.get("stream") ?? "processed";
     await route.fulfill({
       status: 200,
       contentType: "audio/wav",
-      headers: { "Content-Disposition": `inline; filename="${id}_${stream}.wav"` },
+      headers: {
+        "Content-Disposition": 'inline; filename="2026-12-05T17-38-44Z_10s_run1_0001.wav"',
+      },
       body: route.request().method() === "HEAD" ? undefined : TINY_WAV,
     });
   });
@@ -270,7 +267,10 @@ test("detection inspector downloads the clip, omits absent clips, and shows erro
     await route.fulfill({
       status: 200,
       contentType: "audio/flac",
-      headers: { "Content-Disposition": `inline; filename="${DETECTION.id}.flac"` },
+      headers: {
+        "Content-Disposition":
+          'inline; filename="2026-12-05T17-38-44Z_10s_run1_0001_clip_1000-4000.flac"',
+      },
       body: route.request().method() === "HEAD" ? undefined : TINY_WAV,
     });
   });
