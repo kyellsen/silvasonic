@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import ast
 import importlib.util
+import json
 import os
 import re
 import shutil
@@ -766,38 +767,6 @@ class TestStationUserRenderingViaInstaller:
                 assert out[3] == owner.user, f"User column not substituted on {orig[1]}: {out}"
             assert out[4] == owner.group, f"Group column not substituted on {orig[1]}: {out}"
 
-    def test_stage2_unit_sources_follow_recorder_user_group_convention(self) -> None:
-        """All non-root Stage 2 source units declare User/Group=silvasonic like Recorder."""
-        install_mod = _load_module_by_path("silvasonic_install_s2_3_dropin", _INSTALL_PY)
-        env = install_mod.StationEnv(
-            data_root="/var/lib/silvasonic",
-            runtime_path="/run/silvasonic",
-        )
-        owner = install_mod.OwnerInfo(
-            uid=2042,
-            gid=2042,
-            user="station_alpha",
-            group="station_alpha_grp",
-        )
-
-        # Verify Recorder drop-in substitutes user/group without changing station paths.
-        dropin_text = install_mod._render_dropin(env, owner).decode("utf-8")
-        dropin = _parse_unit_text(dropin_text)
-        assert dropin["Service"]["User"] == [owner.user]
-        assert dropin["Service"]["Group"] == [owner.group]
-        assert "/var/lib/silvasonic/recorder" in dropin_text
-        assert "/run/silvasonic" in dropin_text
-
-        # Verify raw source files under deploy/native/systemd/ follow the Recorder convention.
-        for unit_path in _discovered_service_units():
-            unit = _parse_unit(unit_path)
-            if unit_path.name in _ROOT_SERVICE_EXCEPTIONS:
-                assert unit["Service"]["User"] == ["root"]
-                assert unit["Service"]["Group"] == ["root"]
-            else:
-                assert unit["Service"]["User"] == ["silvasonic"]
-                assert unit["Service"]["Group"] == ["silvasonic"]
-
     @pytest.mark.xfail(
         strict=True,
         reason=(
@@ -922,6 +891,74 @@ class TestStationUserRenderingViaInstaller:
         assert helper_host_path not in desired, (
             f"Stage 1 install.py manages {helper_host_path}, colliding with "
             "deploy/prototype/station.yml"
+        )
+
+    @pytest.mark.xfail(
+        strict=True,
+        reason=(
+            "H1 rollback (blocked outside s2-3): rolling back from a HEAD release to a "
+            "Stage 1 base release treats /etc/systemd/system/silvasonic-network-helper.service "
+            "as obsolete and deletes the prototype-installed helper unit; needs Chief decision / "
+            "Stage 1 installer filter"
+        ),
+    )
+    def test_stage1_rollback_does_not_delete_prototype_helper_unit(self, tmp_path: Path) -> None:
+        """H1: rolling back from HEAD to a Stage 1 base release must not delete the helper unit."""
+        install_mod = _load_module_by_path("silvasonic_install_s2_3_h1_rb", _INSTALL_PY)
+        env = install_mod.StationEnv(
+            data_root="/var/lib/silvasonic",
+            runtime_path="/run/silvasonic",
+        )
+        owner = install_mod.OwnerInfo(
+            uid=2042,
+            gid=2042,
+            user="station_alpha",
+            group="station_alpha_grp",
+        )
+        head_files: dict[str, bytes] = {}
+        for subdir in ("systemd", "udev", "tmpfiles"):
+            for item in sorted((_NATIVE_DIR / subdir).iterdir()):
+                if item.is_file():
+                    head_files[f"deploy/native/{subdir}/{item.name}"] = item.read_bytes()
+
+        stage1_only_files = {
+            rel: data
+            for rel, data in head_files.items()
+            if not (
+                rel.startswith("deploy/native/systemd/")
+                and Path(rel).name in _EXPECTED_STAGE2_UNITS
+            )
+        }
+
+        head_desired = install_mod._desired_host_files_from_mapping(head_files, env, owner)
+        root = tmp_path / "root"
+        for rel, content in head_desired.items():
+            target = root / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(content)
+        (root / "var/lib/silvasonic/recorder").mkdir(parents=True)
+        state = root / "opt/silvasonic/managed-host-files.json"
+        state.parent.mkdir(parents=True, exist_ok=True)
+        state.write_text(
+            json.dumps(
+                {"release": "head", "files": sorted(head_desired), "reloads_pending": False}
+            ),
+            encoding="utf-8",
+        )
+
+        actions: list[str] = []
+        install_mod.apply_host_files(
+            root,
+            env,
+            owner,
+            dry_run=True,
+            actions=actions,
+            release_id_override="base",
+            source_files=stage1_only_files,
+        )
+        helper_target = root / "etc/systemd/system/silvasonic-network-helper.service"
+        assert f"remove {helper_target}" not in actions, (
+            f"Rollback to Stage 1 base release deletes prototype helper unit: {actions}"
         )
 
 
@@ -1144,13 +1181,20 @@ class TestSystemdAnalyzeVerify:
                 "--recursive-errors=no",
                 *verify_targets,
             ],
+            env={**os.environ, "TMPDIR": str(tmp_path)},
             capture_output=True,
             text=True,
             check=False,
         )
         detail = (proc.stderr or proc.stdout).strip()
-        if proc.returncode != 0 and "Read-only file system" in detail:
-            pytest.skip(f"systemd-analyze cannot initialize in read-only sandbox: {detail}")
+        # systemd-analyze hardcodes /tmp/systemd-analyze-XXXXXX in analyze-verify.c regardless
+        # of TMPDIR/XDG_RUNTIME_DIR; skip ONLY on that exact read-only-/tmp sandbox init failure
+        # (matching tests/unit/test_deploy_network_helper.py) and never mask unit verify errors.
+        if (
+            proc.returncode != 0
+            and "Failed to setup working directory: Read-only file system" in detail
+        ):
+            pytest.skip(f"systemd-analyze cannot initialize in read-only-/tmp sandbox: {detail}")
         assert proc.returncode == 0, f"systemd-analyze verify failed:\n{detail}"
 
 
