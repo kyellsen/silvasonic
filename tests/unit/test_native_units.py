@@ -35,6 +35,7 @@ _TMPFILES_CONF = _NATIVE_DIR / "tmpfiles" / "silvasonic.conf"
 _RAM_DROPIN_PY = _NATIVE_DIR / "ram_dropin.py"
 _INSTALL_PY = _NATIVE_DIR / "install.py"
 _PROTOTYPE_HELPER_UNIT = _ROOT / "deploy" / "network-helper" / "silvasonic-network-helper.service"
+_API_APP_PY = _ROOT / "services" / "api" / "src" / "silvasonic" / "api" / "app.py"
 _ADR_0042 = _ROOT / "docs" / "adr" / "0042-native-units-rust-first.md"
 
 _EXPECTED_STAGE2_UNITS: frozenset[str] = frozenset(
@@ -457,6 +458,19 @@ class TestStage2UnitSetAndDirectives:
             "API unit must not set SILVASONIC_NETWORK_HELPER_SOCKET (uses DEFAULT_SOCKET)"
         )
         assert service["ExecStart"] == ["/opt/silvasonic/current/venv/bin/python -m silvasonic.api"]
+
+    def test_api_unit_allows_readonly_adjtimex_for_auth_retention(self) -> None:
+        """M2: API calls read-only adjtimex(2) for auth retention; ProtectClock=yes blocks it."""
+        api_src = _API_APP_PY.read_text(encoding="utf-8")
+        assert "adjtimex" in api_src, "Expected clock_is_synchronized() to use adjtimex(2)"
+        unit = _parse_unit(_SYSTEMD_DIR / "silvasonic-api.service")
+        service = unit["Service"]
+        assert "silvasonic-api.service" in _PROTECT_CLOCK_EXCEPTIONS
+        assert service.get("ProtectClock") == ["no"], (
+            "silvasonic-api.service must set ProtectClock=no so read-only adjtimex(2) succeeds "
+            "for auth retention age cutoffs (CapabilityBoundingSet= prevents clock writes)"
+        )
+        assert service.get("CapabilityBoundingSet") == [""]
 
     @pytest.mark.parametrize(
         ("unit_name", "module", "extra_env"),
@@ -980,7 +994,8 @@ class TestSystemdAnalyzeVerify:
         (unit_dir / "caddy.service").write_text(
             "[Unit]\nDescription=Stub Caddy\n"
             "[Service]\nType=notify\nUser=caddy\nGroup=caddy\n"
-            "ExecStart=/usr/bin/caddy run --config /etc/caddy/Caddyfile\n"
+            "ProtectSystem=full\n"
+            "ExecStart=/usr/bin/caddy run --environ --config /etc/caddy/Caddyfile\n"
             "[Install]\nWantedBy=multi-user.target\n",
             encoding="utf-8",
         )
@@ -1123,8 +1138,24 @@ class TestNativeCaddyfileAndDropin:
         assert service.get("Slice") == ["silvasonic.slice"]
         assert service.get("ProtectSystem") == ["strict"]
         assert service.get("ProtectHome") == ["yes"]
+        assert "/var/lib/caddy" in _tokens(dropin, "Service", "ReadWritePaths"), (
+            "L1: caddy drop-in must grant ReadWritePaths=/var/lib/caddy under ProtectSystem=strict"
+        )
         assert "/run/dbus/system_bus_socket" in _tokens(dropin, "Service", "InaccessiblePaths")
         assert "CAP_NET_BIND_SERVICE" in _tokens(dropin, "Service", "AmbientCapabilities")
+
+    def test_caddy_dropin_overrides_execstart_without_environ(self) -> None:
+        """L2: packaged caddy --environ would print SILVASONIC_GATEWAY_PASSWORD_HASH to journal."""
+        dropin = _parse_unit(_CADDY_DROPIN)
+        service = dropin["Service"]
+        assert service.get("ExecStart") == [
+            "",
+            "/usr/bin/caddy run --config /etc/caddy/Caddyfile",
+        ], (
+            "L2: caddy drop-in must clear upstream ExecStart= and run without --environ so "
+            "SILVASONIC_GATEWAY_PASSWORD_HASH is never printed to systemd-journald"
+        )
+        assert "--environ" not in " ".join(service.get("ExecStart", []))
 
 
 @pytest.mark.unit
