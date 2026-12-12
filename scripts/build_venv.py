@@ -162,6 +162,7 @@ _CHECK_HASH_BASED_PYCS_MODES: frozenset[str] = frozenset({"default", "always", "
 _BYTECODE_PROBE_MARKER = "__SILVASONIC_BYTECODE_PROBE__:"
 _TRACE_MATCHES_RE = re.compile(r"^# (.+\.pyc) matches (.+)$")
 _TRACE_CODE_OBJECT_RE = re.compile(r"^# code object from (.+)$")
+_VERBOSE_SHUTDOWN_PREFIXES: tuple[str, ...] = ("# clear ", "# cleanup[", "# destroy ")
 
 
 class VenvBuildError(RuntimeError):
@@ -811,6 +812,18 @@ def _parse_verbose_import_trace(
     return matched_by_source, compiled_from_source
 
 
+def _stderr_tail(stderr: str, *, max_lines: int = 20) -> str:
+    """Return the last meaningful stderr lines, skipping ``python -v`` shutdown chatter."""
+    lines = [
+        line
+        for line in stderr.splitlines()
+        if line and not line.startswith(_VERBOSE_SHUTDOWN_PREFIXES)
+    ]
+    if not lines:
+        lines = [line for line in stderr.splitlines() if line]
+    return "\n".join(lines[-max_lines:])
+
+
 def verify_release_bytecode(
     *,
     release_dir: Path,
@@ -877,17 +890,20 @@ def verify_release_bytecode(
             try:
                 parsed = json.loads(raw_json)
             except json.JSONDecodeError as exc:
+                stderr_tail = _stderr_tail(proc.stderr)
                 raise VenvBuildError(
-                    f"bytecode probe emitted invalid JSON (exit {proc.returncode}): {exc}"
+                    f"bytecode probe emitted invalid JSON (exit {proc.returncode}): {exc}; "
+                    f"stderr_tail={stderr_tail!r}"
                 ) from exc
             if isinstance(parsed, dict):
                 payload = parsed
             break
 
     if payload is None:
+        stderr_tail = _stderr_tail(proc.stderr)
         raise VenvBuildError(
             f"bytecode probe produced no structured result (exit {proc.returncode}): "
-            f"stdout={proc.stdout.strip()!r}"
+            f"stdout={proc.stdout.strip()!r}, stderr_tail={stderr_tail!r}"
         )
 
     import_errors = payload.get("import_errors", [])
