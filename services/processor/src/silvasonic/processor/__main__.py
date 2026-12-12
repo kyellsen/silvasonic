@@ -15,6 +15,7 @@ shutdown.
 
 import asyncio
 import contextlib
+import inspect
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -22,6 +23,11 @@ from typing import TYPE_CHECKING, Any
 
 import structlog
 from silvasonic.core.database.session import get_session
+from silvasonic.core.enrichment.enrichment_task import (
+    POLL_INTERVAL_S as DEFAULT_ENRICHMENT_POLL_INTERVAL_S,
+)
+from silvasonic.core.enrichment.enrichment_task import EnrichmentTask
+from silvasonic.core.paths import analyzer_dir
 from silvasonic.core.schemas.settings import StorageSettings, valid_section
 from silvasonic.core.service import SilvaService
 from silvasonic.processor import database_maintenance, indexer, janitor, reconciliation
@@ -37,6 +43,11 @@ log = structlog.get_logger()
 
 #: How often (seconds) the Janitor's loop looks at what is due.
 MAINTENANCE_TICK_S = 1.0
+
+#: Longest wait between two liveness watchdog touches inside sleep intervals.
+#: Keeps ``HealthMonitor.is_live()`` (60 s) and systemd ``WatchdogSec=120s``
+#: well inside their windows even if ``index_interval_s`` is raised.
+WATCHDOG_TOUCH_INTERVAL_S = 15.0
 
 
 class ProcessorService(SilvaService):
@@ -62,13 +73,23 @@ class ProcessorService(SilvaService):
         # Runtime config from DB — loaded in load_config(), defaults until then
         self._settings = StorageSettings()
         self._recordings_dir = Path(self._env_config.RECORDINGS_DIR)
+        self._processor_dir = Path(self._env_config.PROCESSOR_DIR)
+        self._birdnet_dir = Path(self._env_config.BIRDNET_DIR)
+        self._bats_dir = Path(self._env_config.BATS_DIR)
+        self._enrichment_poll_interval_s: float = self._env_config.ENRICHMENT_POLL_INTERVAL_S
+        self._enrichment_task: EnrichmentTask | None = None
 
         # Indexer metrics (reported in heartbeat)
         self._total_indexed: int = 0
         self._last_indexed_at: datetime | None = None
         self._reconciled_count: int = 0
         # Known files, directory listings and broken files, kept across cycles
-        self._indexer_state = IndexerState()
+        self._indexer_state = IndexerState(on_progress=self._touch_main_loop)
+
+        # Per-loop liveness timestamps (M2): only the main loop advances
+        # HealthMonitor.touch(), gated on background maintenance progress.
+        self._maintenance_progress_at: float | None = None
+        self._maintenance_stalled: bool = False
 
         # Janitor metrics (reported in heartbeat)
         self._disk_usage_percent: float = 0.0
@@ -77,6 +98,8 @@ class ProcessorService(SilvaService):
         self._files_deleted_total: int = 0
         # Monotonic time of the last Janitor cycle's start
         self._last_cleanup_at: float | None = None
+        # Process-lifetime memo for E-3 closed-day journal pruning
+        self._journal_prune_state = janitor.JournalPruneState()
         # Monotonic time of the last WAL checkpoint attempt (ADR-0037)
         self._last_wal_checkpoint_at: float | None = None
         self._maintenance_task: asyncio.Task[None] | None = None
@@ -150,19 +173,61 @@ class ProcessorService(SilvaService):
                 "last_upload_at": uw.last_upload_at,
             }
 
+        enrichment = getattr(self, "_enrichment_task", None)
+        if enrichment is not None:
+            extra["enrichment"] = {
+                "running": enrichment.running,
+                "pending": len(enrichment.pending_items),
+            }
+
         return extra
+
+    def _touch_maintenance(self) -> None:
+        """Record forward progress in the background Janitor/maintenance loop."""
+        self._maintenance_progress_at = time.monotonic()
+        if getattr(self, "_maintenance_stalled", False):
+            self._maintenance_stalled = False
+            log.info("processor.maintenance_resumed")
+
+    def _touch_main_loop(self) -> None:
+        """Advance the process liveness watchdog from the main loop only.
+
+        Refuses to refresh ``HealthMonitor`` if the background maintenance task
+        has started and stalled beyond ``liveness_timeout`` without reporting
+        progress, so neither a hung Indexer nor a hung Janitor can keep
+        ``WATCHDOG=1`` alive.
+        """
+        maint_at = getattr(self, "_maintenance_progress_at", None)
+        if maint_at is not None:
+            raw_timeout = getattr(self.health, "_liveness_timeout", 60.0)
+            timeout_s = float(raw_timeout) if isinstance(raw_timeout, int | float) else 60.0
+            elapsed = time.monotonic() - maint_at
+            if elapsed >= timeout_s:
+                if not getattr(self, "_maintenance_stalled", False):
+                    self._maintenance_stalled = True
+                    log.error(
+                        "processor.maintenance_stalled",
+                        stalled_s=round(elapsed, 2),
+                        liveness_timeout_s=timeout_s,
+                    )
+                return
+        self.health.touch()
 
     async def _run_reconciliation_audit_once(self) -> None:
         """Run Reconciliation Audit once on startup (Split-Brain healing)."""
+        self._touch_main_loop()
         try:
             async with get_session() as session:
                 self._reconciled_count = await reconciliation.run_audit(
-                    session, self._recordings_dir
+                    session,
+                    self._recordings_dir,
+                    on_progress=self._touch_main_loop,
                 )
             self.health.update_status("indexer", True, "reconciliation_complete")
         except Exception:
             log.exception("processor.reconciliation_failed")
             self.health.update_status("indexer", False, "reconciliation_failed")
+        self._touch_main_loop()
 
     async def _run_indexer_cycle(self, stats: IndexerStats) -> None:
         """Run one cycle of the Indexer."""
@@ -197,10 +262,27 @@ class ProcessorService(SilvaService):
             log.exception("processor.indexer_error")
             self.health.update_status("indexer", False, "error")
 
-    async def _run_janitor_cycle(self, stats: JanitorStats) -> None:
-        """Run one Janitor cycle: file retention, then detection retention."""
+    async def _run_journal_pruning(self) -> None:
+        """Prune closed past-day segment journals past the 7-day forensic buffer (E-3)."""
         try:
-            jr = await janitor.run_cleanup_safe(self._recordings_dir, self._settings, stats=stats)
+            await janitor.prune_closed_journals_safe(
+                self._recordings_dir,
+                on_progress=self._touch_maintenance,
+                state=getattr(self, "_journal_prune_state", None),
+            )
+        except Exception:
+            log.exception("processor.journal_pruning_error")
+
+    async def _run_janitor_cycle(self, stats: JanitorStats) -> None:
+        """Run one Janitor cycle: file retention, journal pruning, then detection retention."""
+        self._touch_maintenance()
+        try:
+            jr = await janitor.run_cleanup_safe(
+                self._recordings_dir,
+                self._settings,
+                stats=stats,
+                on_progress=self._touch_maintenance,
+            )
             self._disk_usage_percent = jr.disk_usage_percent
             self._janitor_mode = jr.mode.value
             self._cloud_sync_fallback = jr.cloud_sync_fallback
@@ -218,6 +300,7 @@ class ProcessorService(SilvaService):
         except Exception:
             log.exception("processor.janitor_error")
             self.health.update_status("janitor", False, "error")
+        await self._run_journal_pruning()
         await self._run_detection_retention(stats)
 
     async def _run_maintenance_once(self, now: float) -> None:
@@ -235,6 +318,7 @@ class ProcessorService(SilvaService):
             self._last_cleanup_at = now
             await self._run_janitor_cycle(self._janitor_stats)
         await self._run_wal_checkpoint()
+        self._touch_maintenance()
         self._janitor_stats.maybe_emit_summary(
             mode=self._janitor_mode,
             disk_usage_percent=self._disk_usage_percent,
@@ -259,6 +343,17 @@ class ProcessorService(SilvaService):
         with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(self._shutdown_event.wait(), timeout=seconds)
 
+    async def _wait_for_shutdown_touching(self, seconds: float) -> None:
+        """Sleep ``seconds`` or until shutdown, touching the liveness watchdog meanwhile."""
+        loop = asyncio.get_running_loop()
+        until = loop.time() + seconds
+        while not self._shutdown_event.is_set():
+            self._touch_main_loop()
+            remaining = until - loop.time()
+            if remaining <= 0:
+                return
+            await self._wait_for_shutdown(min(remaining, WATCHDOG_TOUCH_INTERVAL_S))
+
     def _ensure_maintenance_task(self) -> None:
         """Start the Janitor's loop, or start it again if it ended unexpectedly."""
         task = self._maintenance_task
@@ -266,6 +361,7 @@ class ProcessorService(SilvaService):
             return
         if task is not None and not task.cancelled() and task.exception() is not None:
             log.error("processor.maintenance_task_died", error=repr(task.exception()))
+        self._touch_maintenance()
         self._maintenance_task = asyncio.create_task(self._run_maintenance())
 
     async def _run_detection_retention(self, stats: JanitorStats) -> None:
@@ -285,6 +381,7 @@ class ProcessorService(SilvaService):
                 self._recordings_dir.parent,
                 cutoff=cutoff,
                 batch_rows=self._settings.detection_cleanup_batch_rows,
+                on_progress=self._touch_maintenance,
             )
         except Exception:
             log.exception("processor.detection_retention_error")
@@ -304,10 +401,12 @@ class ProcessorService(SilvaService):
         ):
             return
         self._last_wal_checkpoint_at = now
+        self._touch_maintenance()
         try:
             await database_maintenance.run_wal_checkpoint()
         except Exception:
             log.exception("processor.wal_checkpoint_error")
+        self._touch_maintenance()
 
     async def run(self) -> None:
         """Main service loop — Reconciliation Audit + Indexer polling.
@@ -317,7 +416,12 @@ class ProcessorService(SilvaService):
         3. Start the Janitor's own loop (:meth:`_run_maintenance`).
         4. Periodic Indexer loop: scan workspace, register new recordings.
         """
+        self._maintenance_progress_at = None
+        self._maintenance_stalled = False
+        if self._indexer_state.on_progress is None:
+            self._indexer_state.on_progress = self._touch_main_loop
         self.health.update_status("processor", True, "running")
+        self._touch_main_loop()
 
         # Initialize Upload Worker
         from silvasonic.processor.modules.indexer_stats import IndexerStats
@@ -342,6 +446,7 @@ class ProcessorService(SilvaService):
             self.health,
             self._recordings_dir,
             stats=upload_stats,
+            on_progress=lambda: None,
         )
 
         # --- Phase 1: Reconciliation Audit (once on startup) ---
@@ -349,6 +454,18 @@ class ProcessorService(SilvaService):
 
         # Start Upload Worker in background
         self._upload_task = asyncio.create_task(self._upload_worker.run())
+
+        # Start multi-analyzer species portrait enrichment in background (ADR-0042 §2.10)
+        birdnet_dir = getattr(self, "_birdnet_dir", analyzer_dir("birdnet"))
+        bats_dir = getattr(self, "_bats_dir", analyzer_dir("bats"))
+        poll_interval_s = getattr(
+            self, "_enrichment_poll_interval_s", DEFAULT_ENRICHMENT_POLL_INTERVAL_S
+        )
+        self._enrichment_task = EnrichmentTask.for_analyzers(
+            [("birdnet", birdnet_dir), ("bats", bats_dir)],
+            poll_interval_s=poll_interval_s,
+        )
+        self._enrichment_task.start()
 
         # --- Phase 2: Janitor on its own clock, Indexer polling loop ---
         log.info(
@@ -372,13 +489,23 @@ class ProcessorService(SilvaService):
                 await self._run_indexer_cycle(self._indexer_stats)
                 self._indexer_stats.maybe_emit_summary()
 
-                self.health.touch()
-                await asyncio.sleep(self._settings.index_interval_s)
+                self._touch_main_loop()
+                await self._wait_for_shutdown_touching(self._settings.index_interval_s)
         finally:
+            if self._enrichment_task is not None:
+                await self._enrichment_task.stop()
             if self._maintenance_task is not None:
                 self._maintenance_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await self._maintenance_task
+            if hasattr(self, "_upload_worker"):
+                stop_result = self._upload_worker.stop()
+                if inspect.isawaitable(stop_result):
+                    await stop_result
+            if hasattr(self, "_upload_task") and not self._upload_task.done():
+                self._upload_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await self._upload_task
 
         # Emit final shutdown summaries
         self._indexer_stats.emit_final_summary()

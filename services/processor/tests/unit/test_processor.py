@@ -475,11 +475,13 @@ class TestProcessorDatabaseMaintenance:
         with (
             patch("silvasonic.processor.__main__.MAINTENANCE_TICK_S", 0.01),
             patch("silvasonic.processor.upload_worker.UploadWorker") as worker,
+            patch("silvasonic.processor.__main__.EnrichmentTask") as enrichment,
             patch("silvasonic.processor.__main__.get_session"),
             patch("silvasonic.processor.__main__.indexer.index_recordings", hanging_index),
             patch("silvasonic.processor.__main__.janitor.run_cleanup_safe", cleanup),
         ):
             worker.return_value.run = AsyncMock()
+            enrichment.for_analyzers.return_value.stop = AsyncMock()
             task = asyncio.create_task(svc.run())
             try:
                 await asyncio.wait_for(index_started.wait(), timeout=2.0)
