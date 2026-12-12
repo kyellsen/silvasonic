@@ -987,6 +987,91 @@ class TestStage2DetectionAndPreflightRefusals:
         assert out2["ok"] is True
         assert (root / "opt" / "silvasonic" / "current").resolve().name == rel_v2
 
+    def test_rv3_m1_stage1_install_over_stage2_current_refuses_cleanly_preserving_b1(
+        self, tmp_path: Path
+    ) -> None:
+        """RV3 M1 / B1: Stage 1 install over an active Stage 2 station refuses with exit 3."""
+        root, data_dir = _setup_station_root(tmp_path)
+        db_path = data_dir / "database" / "silvasonic.db"
+        _create_station_sqlite_db(db_path, schema_version=1, station_name="s2")
+        rec = "silvasonic-recorder@0869-0389-00000001.service"
+        bin_dir, log_file, state_file = _install_fake_tools(tmp_path, root=root, active_units=[rec])
+        _init_station_env(bin_dir, root)
+
+        tb2, rel2 = _build_stage2_tarball(
+            tmp_path,
+            version="0.13.0",
+            commit="1" * 40,
+            stage=2,
+            min_schema_version=2,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=2),
+        )
+        code2, out2 = _run_installer(
+            bin_dir,
+            [
+                "--root",
+                str(root),
+                "install",
+                "--containers-stopped",
+                "--check-timeout",
+                "3",
+                str(tb2),
+            ],
+        )
+        assert code2 == 0, out2
+        st_before = json.loads(state_file.read_text(encoding="utf-8"))
+        assert st_before["units"]["silvasonic.target"]["active"] is True
+
+        tb1, _ = _build_stage2_tarball(tmp_path, version="0.13.1", commit="3" * 40, stage=1)
+
+        # Case A: Live Stage 1 install over active Stage 2 current refuses cleanly (exit 3).
+        digest_before = _tree_digest(root)
+        log_file.write_text("", encoding="utf-8")
+        code_live, out_live = _run_installer(
+            bin_dir, ["--root", str(root), "install", "--check-timeout", "3", str(tb1)]
+        )
+        assert code_live == 3, out_live
+        assert out_live["ok"] is False
+        assert rel2 in out_live["error"]
+        assert "rollback" in out_live["error"].lower()
+        assert _tree_digest(root) == digest_before
+        assert (root / "opt" / "silvasonic" / "current").resolve().name == rel2
+        assert (root / "etc" / "systemd" / "system" / "silvasonic.target").is_file()
+        assert (root / "etc" / "systemd" / "system" / "silvasonic-api.service").is_file()
+        assert (root / "etc" / "caddy" / "Caddyfile").is_file()
+        assert _read_db_summary(db_path)[0] == 2
+        st_after = json.loads(state_file.read_text(encoding="utf-8"))
+        assert st_after["units"]["silvasonic.target"]["active"] is True
+        assert st_after["units"]["silvasonic-api.service"]["active"] is True
+        systemctl_calls = [c["args"] for c in _read_calls(log_file) if c["tool"] == "systemctl"]
+        assert not systemctl_calls, (
+            f"Stage 1 refusal must not touch systemd/Caddy: {systemctl_calls}"
+        )
+
+        # Case B: --dry-run refuses with exit 3 too and makes zero systemctl calls.
+        log_file.write_text("", encoding="utf-8")
+        code_dry, out_dry = _run_installer(
+            bin_dir, ["--root", str(root), "--dry-run", "install", str(tb1)]
+        )
+        assert code_dry == 3, out_dry
+        assert out_dry["ok"] is False
+        assert _tree_digest(root) == digest_before
+        assert not [c for c in _read_calls(log_file) if c["tool"] == "systemctl"]
+
+        # Case C: Even when .install.lock is absent, refusal happens before creating a lock file.
+        lock_file = root / "opt" / "silvasonic" / ".install.lock"
+        if lock_file.exists():
+            lock_file.unlink()
+        digest_nolock = _tree_digest(root)
+        log_file.write_text("", encoding="utf-8")
+        code_nolock, out_nolock = _run_installer(
+            bin_dir, ["--root", str(root), "install", "--check-timeout", "3", str(tb1)]
+        )
+        assert code_nolock == 3, out_nolock
+        assert not lock_file.exists(), "refusal must happen before creating .install.lock"
+        assert _tree_digest(root) == digest_nolock
+        assert not [c for c in _read_calls(log_file) if c["tool"] == "systemctl"]
+
 
 @pytest.mark.unit
 class TestStage2InstallHostFilesDropinsAndBoundary:
