@@ -6772,42 +6772,54 @@ def main(argv: list[str] | None = None) -> int:
     args: argparse.Namespace | None = None
     root: Path | None = None
     try:
-        parser = build_parser()
-        args = parser.parse_args(argv)
-        root = getattr(args, "root", None)
-        args._completed_steps = completed_steps
-        _verify_root_only_writable(Path(__file__), label="install.py")
-        result = args.func(args)
-    except InstallerError as exc:
-        payload: dict[str, Any] = {
-            "ok": False,
-            "command": getattr(args, "command", None),
-            "exit_code": exc.code,
-            "error_type": type(exc).__name__,
-            "error": str(exc),
-            **exc.extra,
-        }
-        if "completed_steps" not in payload and completed_steps:
-            payload["completed_steps"] = list(completed_steps)
-        print(json.dumps(_redact_json(payload, root=root), indent=2))
-        return exc.code
+        try:
+            parser = build_parser()
+            args = parser.parse_args(argv)
+            raw_root = getattr(args, "root", None)
+            root = raw_root if isinstance(raw_root, Path) else None
+            args._completed_steps = completed_steps
+            _verify_root_only_writable(Path(__file__), label="install.py")
+            result = args.func(args)
+            rendered = json.dumps(_redact_json(result, root=root), indent=2)
+        except InstallerError as exc:
+            payload: dict[str, Any] = {
+                "ok": False,
+                "command": getattr(args, "command", None),
+                "exit_code": exc.code,
+                "error_type": type(exc).__name__,
+                "error": str(exc),
+                **exc.extra,
+            }
+            if "completed_steps" not in payload and completed_steps:
+                payload["completed_steps"] = list(completed_steps)
+            rendered_err = json.dumps(_redact_json(payload, root=root), indent=2)
+            print(rendered_err)
+            return exc.code
+        print(rendered)
+        return EXIT_OK
     except Exception as exc:
         safe_msg = _redact_secrets(str(exc), root=root)
         safe_tb = _redact_secrets(traceback.format_exc(), root=root)
-        sys.stderr.write(f"{type(exc).__name__}: {safe_msg}\n")
+        with contextlib.suppress(OSError):
+            sys.stderr.write(f"{type(exc).__name__}: {safe_msg}\n")
+        cmd_raw = getattr(args, "command", None)
+        cmd_str = cmd_raw if isinstance(cmd_raw, str) else None
         err_payload: dict[str, Any] = {
             "ok": False,
-            "command": getattr(args, "command", None),
+            "command": cmd_str,
             "exit_code": EXIT_ERROR,
             "error_type": type(exc).__name__,
             "error": safe_msg,
-            "completed_steps": [_redact_secrets(step, root=root) for step in completed_steps],
+            "completed_steps": [_redact_secrets(str(step), root=root) for step in completed_steps],
             "traceback": safe_tb,
         }
-        print(json.dumps(_redact_json(err_payload, root=root), indent=2))
+        try:
+            rendered_unhandled = json.dumps(_redact_json(err_payload, root=root), indent=2)
+        except Exception:
+            rendered_unhandled = json.dumps(err_payload, indent=2, default=str)
+        with contextlib.suppress(OSError):
+            print(rendered_unhandled)
         return EXIT_ERROR
-    print(json.dumps(_redact_json(result, root=root), indent=2))
-    return EXIT_OK
 
 
 if __name__ == "__main__":
