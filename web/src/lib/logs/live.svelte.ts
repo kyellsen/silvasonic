@@ -1,5 +1,7 @@
-// The station's log lines as the Diagnostics page follows them: the recent
-// lines from `GET /logs`, then each new one from `GET /logs/stream` (SSE).
+// The station's log lines as the Diagnostics page follows them: in live mode
+// the recent lines from `GET /logs` then each new one from `GET /logs/stream`
+// (SSE); when looking back at a past window (`from`/`to`), a single `GET /logs`
+// read with no stream opened.
 //
 // The lines sit in a ring buffer of fixed size, so a tab left open holds as
 // many lines after a week as after a minute. Each line gets an id of its own,
@@ -12,8 +14,8 @@
 // once and not asked again.
 //
 // `stop` ends everything: it calls the request off (which closes the
-// connection) and the wait for the next attempt. The page stops when it is
-// left or its tab is hidden, and starts again when it is shown.
+// connection) and the wait for the next attempt. The page stops live following
+// when it is left or its tab is hidden, and starts again when it is shown.
 import type { Client } from "openapi-fetch";
 import {
   type ApiResult,
@@ -40,10 +42,24 @@ export interface LiveLine {
   service: string;
 }
 
-/** The filters of both reads, as the contract names them. */
+/** The filters of `GET /logs` (live tail forwards `component_id` and `min_level` to `/logs/stream`). */
 export interface LogQuery {
   component_id?: string[];
   min_level?: LogLevel;
+  q?: string;
+  from?: string;
+  to?: string;
+}
+
+/** Whether `query` asks for a past time window rather than the live tail. */
+export function isWindowQuery(query: LogQuery): boolean {
+  return Boolean(query.from || query.to);
+}
+
+/** Case-insensitive substring check matching `GET /logs`'s `q` filter for live stream lines. */
+export function matchesLogSearch(line: LogLine, needle: string | undefined): boolean {
+  if (!needle) return true;
+  return line.message.toLowerCase().includes(needle.toLowerCase());
 }
 
 /** Lines the panel keeps. */
@@ -62,7 +78,13 @@ export type LiveState =
   | { kind: "live" }
   /** Connects again in `seconds`; `problem` is the station's answer, null when none came. */
   | { kind: "waiting"; seconds: number; problem: Problem | null }
-  | { kind: "unavailable" };
+  | { kind: "unavailable" }
+  /** Reading a past window (`GET /logs` with `from`/`to`); no stream is open. */
+  | { kind: "loading" }
+  /** Showing a past window (`GET /logs` with `from`/`to`); live tail is stopped. */
+  | { kind: "window" }
+  /** Reading a past window failed; `problem` is the station's answer, null when unreachable. */
+  | { kind: "error"; problem: Problem | null };
 
 /** The two reads, so a test can answer them. */
 export interface LogSource {
@@ -71,6 +93,13 @@ export interface LogSource {
     query: LogQuery,
     signal: AbortSignal,
   ): Promise<ApiResult<ReadableStream<Uint8Array> | null>>;
+}
+
+function streamQueryOf(query: LogQuery): LogQuery {
+  return {
+    ...(query.component_id ? { component_id: query.component_id } : {}),
+    ...(query.min_level ? { min_level: query.min_level } : {}),
+  };
 }
 
 /**
@@ -83,7 +112,13 @@ export function logsOf(client: Client<paths>): LogSource {
     recent: (query, signal) =>
       call(client.GET("/logs", { params: { query: { ...query, limit: RECENT_LINES } }, signal })),
     stream: (query, signal) =>
-      call(client.GET("/logs/stream", { params: { query }, parseAs: "stream", signal })),
+      call(
+        client.GET("/logs/stream", {
+          params: { query: streamQueryOf(query) },
+          parseAs: "stream",
+          signal,
+        }),
+      ),
   };
 }
 
@@ -155,12 +190,22 @@ export class LiveLogs {
     this.#buffer = new RingBuffer<LiveLine>(capacity);
   }
 
-  /** Follows the lines that match `query`; a running follow is called off first. */
+  /**
+   * Reads the lines that match `query`; a running follow or read is called off
+   * first. When `from` or `to` is set, runs a single `GET /logs` snapshot with
+   * no live stream; otherwise reads recent lines and follows `GET /logs/stream`.
+   */
   start(query: LogQuery): void {
     this.#end();
     this.#query = query;
     this.#attempt = 0;
-    void this.#connect(++this.#run);
+    if (isWindowQuery(query)) {
+      this.paused = false;
+      this.missed = 0;
+      void this.#loadWindow(++this.#run);
+    } else {
+      void this.#connect(++this.#run);
+    }
   }
 
   /** Calls the request and the next attempt off; the lines stay on screen. */
@@ -187,6 +232,32 @@ export class LiveLogs {
     this.#timer = null;
   }
 
+  async #loadWindow(run: number): Promise<void> {
+    this.state = { kind: "loading" };
+    const controller = new AbortController();
+    this.#controller = controller;
+    const recent = await this.#source.recent(this.#query, controller.signal);
+    if (run !== this.#run) return;
+    this.#controller = null;
+    if (recent.kind !== "ok") {
+      if (recent.kind === "problem" && isUnavailable(recent.problem)) {
+        this.state = { kind: "unavailable" };
+      } else {
+        this.state = {
+          kind: "error",
+          problem: recent.kind === "problem" ? recent.problem : null,
+        };
+      }
+      return;
+    }
+    this.#buffer.clear();
+    for (const line of [...recent.data.items].reverse()) {
+      if (isLogLine(line)) this.#push(line);
+    }
+    this.lines = this.#buffer.toArray();
+    this.state = { kind: "window" };
+  }
+
   async #connect(run: number): Promise<void> {
     this.state = { kind: "connecting" };
     const controller = new AbortController();
@@ -204,7 +275,7 @@ export class LiveLogs {
       if (isLogLine(line)) this.#push(line);
     }
     this.#show();
-    const opened = await this.#source.stream(this.#query, controller.signal);
+    const opened = await this.#source.stream(streamQueryOf(this.#query), controller.signal);
     if (run !== this.#run) return;
     if (opened.kind !== "ok" || opened.data === null) {
       this.#retry(run, opened.kind === "ok" ? { kind: "unreachable" } : opened);
@@ -230,7 +301,7 @@ export class LiveLogs {
         let added = 0;
         for (const data of parser.push(decoder.decode(value, { stream: true }))) {
           const line = parseLine(data);
-          if (line === null) continue;
+          if (line === null || !matchesLogSearch(line, this.#query.q)) continue;
           this.#push(line);
           added += 1;
         }

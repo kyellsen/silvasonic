@@ -315,6 +315,79 @@ describe("LiveLogs", () => {
     expect(source.pipes).toHaveLength(2);
     expect(logs.state).toEqual({ kind: "live" });
   });
+
+  it("stops the live tail and does not open a stream while a past window is set", async () => {
+    logs.start({});
+    await settle();
+    const openPipe = source.pipe;
+    expect(source.streamCalls).toHaveLength(1);
+
+    source.recentAnswers.push({
+      kind: "ok",
+      data: { items: [line(10), line(9)] },
+      response: new Response(null),
+    });
+    const windowQuery: LogQuery = {
+      component_id: ["birdnet"],
+      min_level: "warning",
+      q: "timeout",
+      from: "2026-12-05T17:50:00.000Z",
+      to: "2026-12-05T18:50:00.000Z",
+    };
+    logs.start(windowQuery);
+    await settle();
+
+    expect(openPipe.aborted).toBe(true);
+    expect(logs.state).toEqual({ kind: "window" });
+    expect(source.recentCalls.at(-1)).toEqual(windowQuery);
+    // Stream must NOT be called again while looking back.
+    expect(source.streamCalls).toHaveLength(1);
+    expect(messages(logs)).toEqual(["line 9", "line 10"]);
+
+    // Even after timers advance, no reconnect or stream happens in window mode.
+    await vi.advanceTimersByTimeAsync(120_000);
+    await settle();
+    expect(source.streamCalls).toHaveLength(1);
+
+    // Returning to live (no from/to) restarts the stream.
+    logs.start({ component_id: ["birdnet"], min_level: "warning" });
+    await settle();
+    expect(logs.state).toEqual({ kind: "live" });
+    expect(source.streamCalls).toHaveLength(2);
+    expect(source.streamCalls.at(-1)).toEqual({ component_id: ["birdnet"], min_level: "warning" });
+  });
+
+  it("passes q to /logs, omits q from /logs/stream, and filters live SSE lines case-insensitively", async () => {
+    const matchLine = { ...line(1), message: "Connection TIMEOUT occurred" };
+    const otherLine = { ...line(2), message: "Routine heartbeat" };
+    const liveMatch = { ...line(3), message: "another timeout warning" };
+    source.recentAnswers.push({
+      kind: "ok",
+      data: { items: [matchLine] },
+      response: new Response(null),
+    });
+    logs.start({ component_id: ["birdnet"], q: "timeout" });
+    await settle();
+
+    expect(source.recentCalls.at(-1)).toEqual({ component_id: ["birdnet"], q: "timeout" });
+    expect(source.streamCalls.at(-1)).toEqual({ component_id: ["birdnet"] });
+    expect(messages(logs)).toEqual(["Connection TIMEOUT occurred"]);
+
+    source.pipe.send(sse(otherLine, liveMatch));
+    await settle();
+    expect(messages(logs)).toEqual(["Connection TIMEOUT occurred", "another timeout warning"]);
+  });
+
+  it("reports a window read error without opening a stream or reconnecting", async () => {
+    source.recentAnswers.push(problem("log_source_unavailable", 503, "5"));
+    logs.start({ from: "2026-12-05T17:00:00.000Z", to: "2026-12-05T18:00:00.000Z" });
+    await settle();
+    expect(logs.state).toMatchObject({ kind: "error" });
+    expect(source.streamCalls).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(60_000);
+    await settle();
+    expect(source.recentCalls).toHaveLength(1);
+  });
 });
 
 /** A problem document as the station answers with it. */
@@ -395,5 +468,33 @@ describe("LiveLogs through the contract's client", () => {
     logs.start({});
     await settle();
     expect(logs.state).toEqual({ kind: "waiting", seconds: 1, problem: null });
+  });
+
+  it("sends q, from, to, component_id and min_level to /logs over HTTP without touching /logs/stream", async () => {
+    const requestedUrls: URL[] = [];
+    const fetch = async (request: Request): Promise<Response> => {
+      requestedUrls.push(new URL(request.url));
+      return Response.json({ items: [line(1)], next_cursor: null });
+    };
+    const client = createClient<paths>({ baseUrl: "http://station.test/api/v1", fetch });
+    const windowLogs = new LiveLogs(logsOf(client), { capacity: 5, schedule: atOnce });
+    windowLogs.start({
+      component_id: ["birdnet"],
+      min_level: "warning",
+      q: "retry",
+      from: "2026-12-05T17:00:00.000Z",
+      to: "2026-12-05T18:00:00.000Z",
+    });
+    await settle();
+    expect(requestedUrls).toHaveLength(1);
+    const url = requestedUrls[0];
+    expect(url?.pathname).toBe("/api/v1/logs");
+    expect(url?.searchParams.get("component_id")).toBe("birdnet");
+    expect(url?.searchParams.get("min_level")).toBe("warning");
+    expect(url?.searchParams.get("q")).toBe("retry");
+    expect(url?.searchParams.get("from")).toBe("2026-12-05T17:00:00.000Z");
+    expect(url?.searchParams.get("to")).toBe("2026-12-05T18:00:00.000Z");
+    expect(windowLogs.state).toEqual({ kind: "window" });
+    windowLogs.stop();
   });
 });

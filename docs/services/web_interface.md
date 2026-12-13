@@ -89,6 +89,8 @@ Bento-Grid of system function cards: Orchestration (Controller status), Data Pip
 
 Grid of Recorder Cards: live level bar, sample rate, channels, segment, gain, status. Detail view via click. Inspector shows Wavesurfer.js audio preview (TO-BE).
 
+**AS-IS:** Built as *Station › Microphones* (`/station`). Clicking a microphone opens the inspector, which resolves its assigned profile against `GET /microphone-profiles` and displays the profile's description, origin (built-in vs. custom), usage, and audio, processing, and stream settings with units (or the slug with an unknown-profile notice when deleted since); operators also have a collapsible profile browser beside `MicrophoneForm` to inspect any profile in the list. When any microphone is not enrolled, an enrollment filter (`?enrollment=pending|enrolled|ignored`, `GET /microphones?enrollment_state=…`) appears beside the connection filter and stays hidden when every microphone is enrolled.
+
 ### 4.3 Processor
 
 Single page (no tabs): Indexer file table + Retention event log. Storage & Retention configuration is managed in **Settings → Storage & Retention**.
@@ -97,11 +99,13 @@ Single page (no tabs): Indexer file table + Retention event log. Storage & Reten
 
 Single-page view: upload queue size, throughput, last sync, status, configured remote target. Replaces the former multi-target "Uploaders" Bento-Grid (KISS refactoring, v0.6.0).
 
+**AS-IS:** Built under *Station › Storage and Sync* (`/station/storage`). *Upload attempts* (`GET /sync/uploads`) can be narrowed by outcome (`?uploads=failed|succeeded`) and period (`from`/`to` via *Last hour*, *Last 24 hours*, or custom wall-clock bounds in `?uploads_period=…` / `?uploads_from=…&uploads_to=…`).
+
 ### 4.5 Birds / Bats (Tabs)
 
 `[ Discovery ] [ Analyzer ] [ Statistics ]`
 
-**AS-IS:** Built as *Discover* with the group switch (*All* plus the animal groups and sound classes the station has heard, from `GET /stats/categories`) and the tabs *Detections*, *Species* and *Statistics*: the detections as a list with filters, a row opening in the inspector with its clip; the species as cards with picture; ECharts statistics. What each tab shows: [web/README.md](https://github.com/kyellsen/silvasonic/blob/main/web/README.md).
+**AS-IS:** Built as *Discover* with the group switch (*All* plus the animal groups and sound classes the station has heard, from `GET /stats/categories`) and the tabs *Detections*, *Species* and *Statistics*: the detections as a list with filters, a row opening in the inspector with its clip and its `Detection.details` (BirdNET sensitivity, window overlap, minimum confidence, location filter and range/coordinate metadata; BatDetect pass windows, mean/minimum confidence, and clip window; any unknown field shown under its raw key; nothing extra when absent); the species as cards with picture; ECharts statistics. What each tab shows: [web/README.md](https://github.com/kyellsen/silvasonic/blob/main/web/README.md).
 
 **TO-BE:** Wavesurfer.js spectrogram with annotation regions in the inspector, and review by keyboard.
 
@@ -126,6 +130,8 @@ ECharts time-series for temperature, precipitation, humidity, pressure, wind. Co
 
 Per-service CPU/RAM/disk I/O charts (ECharts). Human-readable audit trail. Logs exclusively in Footer Console.
 
+**AS-IS (Logs):** Built under *Station › Diagnostics* (`/station/diagnostics`). The *Logs* card combines service (`component_id`), lowest level (`min_level`), text search (`q`), and time window (`from`/`to` via *Last hour*, *Last 24 hours*, or custom wall-clock bounds), all kept in the URL (`?log_service=…&log_level=…&log_q=…&log_window=…` / `log_from` / `log_to`). Looking back at a past window stops the live SSE tail (`GET /logs/stream`) and announces that it is stopped; returning to *Live* starts it again. Each line carrying structured `fields` expands in place to show them as plain text, and an empty filtered result names the active filters that produced it.
+
 ### 4.9 Maintenance (TO-BE)
 
 `[ Updates ] [ Backup & Export ]`
@@ -144,7 +150,7 @@ Updates require REC = IDLE.
 
 - **Analyzer filter (`?analyzer=<id>`):** Offered on *Overview* (`/`), *Discover › Detections* (`/discover`), *Discover › Species* (`/discover/species`), *Discover › Statistics* (`/discover/statistics`), and each species page (`/discover/species/<id>`), whenever the station reports more than one available analysis module (`GET /modules` with `category: "analysis"`, falling back to `GET /info` `capabilities`); hidden on single-analyzer stations. Defaults to all analyzers (omitting the query parameter) and passes `analyzer` to every analyzer-aware endpoint on those pages (`/stats/summary`, `/stats/detections/timeline`, `/stats/detections/heatmap`, `/stats/detections/confidence`, `/species`, `/detections`, and Discover/species exports). Follows the station shell's read access.
 - **Spectrogram frequency band (`min_frequency_hz`, `max_frequency_hz`):** Offered on every recording page (`/timeline/recordings/<id>`) and in the recording inspector panel. Presets adapt to the displayed stream's sample rate: *Full band* (`0` to Nyquist) always, plus *Ultrasonic* (`9 kHz` to `min(Nyquist, 150 kHz)`) and *Audible* (`0` to `24 kHz`) for recordings above 96 kHz. Free lower/upper kHz inputs validate within `0` and Nyquist (`lower < upper`), refusing invalid bounds inline without sending a request. The frequency axis labels, detection overlays, and playback cursor follow the chosen band: detections carrying explicit frequency bounds render as clipped/hidden boxes, while detections without bounds (every current analyzer) render as time-span markers along the top edge of the plot. The recording inspector pages a recording's detections up to 1,000 and notes in one line when more exist. Follows the station shell's read access.
-- **Station microphones (`/station`):** Each microphone card offers an *Edit* action when `auth.can("operator")` allows writes (`operator`/`admin` while signed in and `writes_enabled` is not `false`, or `writes_enabled === true` while unauthenticated); activating it opens and focuses the existing inspector `MicrophoneForm` (no second form). When the station knows more than one microphone, a connection filter (`?connection=connected|disconnected`) narrows the list through `GET /microphones?connection_state=…` (read access).
+- **Station microphones (`/station`):** Each microphone card offers an *Edit* action when `auth.can("operator")` allows writes (`operator`/`admin` while signed in and `writes_enabled` is not `false`, or `writes_enabled === true` while unauthenticated); activating it opens and focuses the existing inspector `MicrophoneForm` (no second form). When the station knows more than one microphone, a connection filter (`?connection=connected|disconnected`) narrows the list through `GET /microphones?connection_state=…` (read access); whenever any microphone is not enrolled, an enrollment filter (`?enrollment=pending|enrolled|ignored`) appears beside it (`GET /microphones?enrollment_state=…`) and hides automatically when every microphone is enrolled. Inside the microphone inspector, `ProfileFacts` renders the assigned profile's facts from `GET /microphone-profiles` (or its slug with an unknown-profile notice if deleted), and operators can inspect available profiles beside `MicrophoneForm`.
 - **Capability-gated `/live` and header notifications severity (`min_severity`):** `/live` appears in the wide sidebar menu, the phone tab bar, and the command palette only when `GET /info` reports the `live_audio` capability (matching `/environment` and `weather`). Inside the header notifications popover, open alerts can be narrowed by `min_severity` (*All*, *Warning+*, *Critical*) through `GET /alerts?state=active&min_severity=…`, while the bell badge continues to report all open alerts.
 
 ---
