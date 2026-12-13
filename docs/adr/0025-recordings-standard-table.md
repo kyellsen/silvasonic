@@ -27,7 +27,7 @@ A single microphone at 30-second segments produces ~2,880 rows/day. With 2 micro
 
 ### Catalog, Not Time-Series
 
-Unlike `weather_observations` and `detections` (which are true time-series with high insert rates and range-scan queries), `recordings` is a **status-tracking catalog**. Its primary query patterns are:
+Unlike `environment_observations` ([ADR-0053](0053-environmental-data-model-and-sources.md)) and `detections` (which are true time-series with high insert rates and range-scan queries), `recordings` is a **status-tracking catalog**. Its primary query patterns are:
 
 *   Worker Pull: `SELECT ... WHERE NOT analysis_state ? '<analyzer>' AND deleted_at IS NULL ... FOR UPDATE SKIP LOCKED` (ADR-0018)
 *   Janitor: `SELECT ... WHERE uploaded_at IS NOT NULL AND deleted_at IS NULL ORDER BY started_at ASC`
