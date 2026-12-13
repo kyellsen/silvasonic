@@ -32,17 +32,21 @@ import {
   withGroup,
 } from "#lib/discover/filters.ts";
 import {
+  collectNewSpeciesPage,
   type GridChoice,
+  isNewInPeriod,
   ORDER_PARAM,
   ORDERS,
   type Order,
   oncePerSpecies,
   parseGrid,
   SEARCH_MAX,
+  sortNewSpecies,
   withGrid,
 } from "#lib/discover/grid.ts";
 import SpeciesCard from "#lib/discover/SpeciesCard.svelte";
 import UnvalidatedNotice from "#lib/discover/UnvalidatedNotice.svelte";
+import { i18n } from "#lib/i18n/locale.svelte.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import { speciesPath } from "#lib/shell/nav.ts";
@@ -57,6 +61,7 @@ const SEARCH_PAUSE_MS = 300;
 const ORDER_LABELS: Record<Order, () => string> = {
   count: () => m.discover_order_count(),
   recent: () => m.discover_order_recent(),
+  first: () => m.ov_order_first(),
   name: () => m.discover_order_name(),
 };
 
@@ -70,16 +75,47 @@ let unvalidated = $derived(
   isUnvalidated(categoryValidation(discoverCategories.items, group === "all" ? null : group)),
 );
 let choice = $derived(parseGrid(page.url.searchParams));
+let requestOrder = $derived<Order>(choice.newOnly ? "first" : choice.order);
 let key = $derived(
-  `${group}|${categoriesKey}|${chosenAnalyzer ?? ""}|${choice.order}|${choice.search}`,
+  `${group}|${categoriesKey}|${chosenAnalyzer ?? ""}|${choice.newOnly ? "1" : "0"}|${requestOrder}|${choice.search}`,
 );
 
 function load(): void {
-  const from = range.window.from.toISOString();
-  const to = range.window.to.toISOString();
+  const window = range.window;
+  const from = window.from.toISOString();
+  const to = window.to.toISOString();
   const category = categories;
   const analyzer = analyzerParam(chosenAnalyzer);
-  const { order, search } = choice;
+  const { order, search, newOnly } = choice;
+  const q = search === "" ? undefined : search;
+  if (newOnly) {
+    // Omitting from/to makes `-first_detected_at` order strictly by
+    // `first_ever_detected_at` descending on the Station API, so paging stops
+    // at the first species older than the chosen period.
+    void listing.load((cursor, signal) =>
+      collectNewSpeciesPage(
+        (pageCursor, pageSignal) =>
+          call(
+            api.GET("/species", {
+              params: {
+                query: {
+                  category,
+                  analyzer,
+                  q,
+                  sort: ORDER_PARAM.first,
+                  limit: PAGE_SIZE,
+                  cursor: pageCursor,
+                },
+              },
+              signal: pageSignal,
+            }),
+          ),
+        window,
+        { cursor, signal },
+      ),
+    );
+    return;
+  }
   void listing.load((cursor, signal) =>
     call(
       api.GET("/species", {
@@ -89,7 +125,7 @@ function load(): void {
             to,
             category,
             analyzer,
-            q: search === "" ? undefined : search,
+            q,
             sort: ORDER_PARAM[order],
             limit: PAGE_SIZE,
             cursor,
@@ -198,6 +234,16 @@ let orderOptions = $derived(
       testid="species-order"
     />
   </div>
+  <label class="col-span-2 flex min-h-11 items-center gap-2.5 text-base">
+    <input
+      type="checkbox"
+      class="size-5 accent-primary"
+      checked={choice.newOnly}
+      onchange={(event) => set({ newOnly: event.currentTarget.checked })}
+      data-testid="species-new-only"
+    />
+    {m.ov_species_new_only()}
+  </label>
 </form>
 
 <UnvalidatedNotice show={unvalidated} />
@@ -205,11 +251,17 @@ let orderOptions = $derived(
 <Panel title={m.discover_species_title()} follows="range">
   <QueryView state={listing.state} lines={8}>
     {#snippet children(answer)}
-      {@const shown = { ...answer, items: oncePerSpecies(answer.items) }}
+      {@const deduped = oncePerSpecies(answer.items)}
+      {@const items = choice.newOnly ? sortNewSpecies(deduped, choice.order, i18n.locale) : deduped}
+      {@const shown = { ...answer, items }}
       <!-- Counts can change between two pages: a species comes once (grid.ts). -->
       {#if shown.items.length === 0}
         <p class="text-sm text-muted-foreground" data-testid="species-none">
-          {choice.search === "" ? m.overview_top_species_none() : m.discover_species_none_search()}
+          {#if choice.newOnly}
+            {choice.search === "" ? m.ov_species_none_new() : m.ov_species_none_new_search()}
+          {:else}
+            {choice.search === "" ? m.overview_top_species_none() : m.discover_species_none_search()}
+          {/if}
         </p>
       {:else}
         <ul
@@ -218,7 +270,13 @@ let orderOptions = $derived(
           data-testid="species-grid"
         >
           {#each shown.items as species (species.id)}
-            <li><SpeciesCard {species} href={speciesHref(species.id)} /></li>
+            <li>
+              <SpeciesCard
+                {species}
+                href={speciesHref(species.id)}
+                isNew={isNewInPeriod(species, range.window)}
+              />
+            </li>
           {/each}
         </ul>
         <ListFooter {listing} {shown} failed={m.discover_species_more_failed()} />
