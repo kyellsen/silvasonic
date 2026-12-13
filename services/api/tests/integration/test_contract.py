@@ -32,9 +32,17 @@ from silvasonic.api.auth.throttle import ACCOUNT_LIMIT
 from silvasonic.api.auth.tokens import create_personal_token, issue_fleet_agent_token
 from silvasonic.api.settings import ApiSettings
 from silvasonic.api.writes import write
+from silvasonic.core.database.environment import write_observation_batch
 from silvasonic.core.database.models import SettingsSection
 from silvasonic.core.database.models.system import User
 from silvasonic.core.database.session import create_station_engine
+from silvasonic.core.schemas.environment import (
+    FetchRecord,
+    ObservationBatch,
+    ObservationSeries,
+    ObservationSource,
+    ObservationValue,
+)
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ._factories import (
@@ -864,3 +872,124 @@ class TestContract:
         finally:
             await reader.dispose()
             await writer.dispose()
+
+    async def test_environment_operations_conform(
+        self, client: httpx.AsyncClient, station: Station, contract: dict[str, Any]
+    ) -> None:
+        """Both /environment read operations conform when switched off (404) and on (200/422)."""
+        statuses: set[int] = set()
+        for path, params in (
+            ("/environment/current", {}),
+            (
+                "/environment/observations",
+                {"from": "2026-06-01T12:00:00Z", "to": "2026-06-01T13:00:00Z"},
+            ),
+        ):
+            r_off = await client.get(PREFIX + path, params=params)
+            assert (r_off.status_code, r_off.json()["code"]) == (404, "module_unavailable")
+            assert_conforms(contract, r_off)
+            statuses.add(r_off.status_code)
+
+        await station.modules(weather=True)
+        r_empty = await client.get(f"{PREFIX}/environment/current")
+        assert r_empty.status_code == 200
+        assert_conforms(contract, r_empty)
+
+        sf = async_sessionmaker(station.engine, class_=AsyncSession, expire_on_commit=False)
+        res = await write_observation_batch(
+            sf,
+            ObservationBatch(
+                source=ObservationSource(
+                    kind="provider_station",
+                    provider="fixture_weather",
+                    provider_id="FX-0001",
+                    name="North Sea Buoy",
+                    latitude=54.5,
+                    longitude=4.5,
+                    elevation_m=3.0,
+                    distance_m=4200.0,
+                    attribution="Fixture Weather Service (CC BY 4.0)",
+                ),
+                series=[
+                    ObservationSeries(
+                        quantity="air_temperature",
+                        unit="Cel",
+                        aggregation="mean",
+                        interval_s=600,
+                        height_m=2.0,
+                        observations=[
+                            ObservationValue(
+                                observed_at=datetime(2026, 6, 1, 12, 10, tzinfo=UTC),
+                                value=18.5,
+                                quality="checked",
+                            ),
+                            ObservationValue(
+                                observed_at=datetime(2026, 6, 1, 12, 20, tzinfo=UTC),
+                                value=19.5,
+                                quality="unchecked",
+                            ),
+                        ],
+                    )
+                ],
+                fetch=FetchRecord(
+                    window_from_at=datetime(2026, 6, 1, 12, 0, tzinfo=UTC),
+                    window_to_at=datetime(2026, 6, 1, 13, 0, tzinfo=UTC),
+                    fetched_at=datetime(2026, 6, 1, 13, 5, tzinfo=UTC),
+                    adapter="fixture_adapter",
+                    adapter_version="0.1.0",
+                    library="fixture_lib",
+                    library_version="1.0.0",
+                    options={},
+                    row_count=2,
+                    outcome="success",
+                ),
+            ),
+            pause_s=0.0,
+        )
+
+        for path, params in (
+            ("/environment/current", {}),
+            (
+                "/environment/observations",
+                {"from": "2026-06-01T12:00:00Z", "to": "2026-06-01T13:00:00Z"},
+            ),
+            (
+                "/environment/observations",
+                {
+                    "from": "2026-06-01T12:00:00Z",
+                    "to": "2026-06-01T13:00:00Z",
+                    "bucket": "hour",
+                    "timezone": "Europe/Berlin",
+                    "quantity": "air_temperature",
+                    "source_id": str(res.source_id),
+                },
+            ),
+            (
+                "/environment/observations",
+                {
+                    "from": "2026-06-01T12:00:00Z",
+                    "to": "2026-06-01T13:00:00Z",
+                    "bucket": "day",
+                },
+            ),
+            (
+                "/environment/observations",
+                {
+                    "from": "2026-06-01T12:00:00Z",
+                    "to": "2026-06-01T12:00:00Z",
+                },
+            ),
+            (
+                "/environment/observations",
+                {
+                    "from": "2026-06-01T12:00:00Z",
+                    "to": "2026-06-01T13:00:00Z",
+                    "quantity": "unknown_qty",
+                },
+            ),
+        ):
+            response = await client.get(PREFIX + path, params=params)
+            assert_conforms(contract, response)
+            statuses.add(response.status_code)
+
+        assert statuses == {200, 404, 422}
