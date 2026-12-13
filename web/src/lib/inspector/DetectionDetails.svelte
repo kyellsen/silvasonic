@@ -29,6 +29,7 @@ import { speciesDisplayName } from "#lib/species/name.ts";
 import DownloadLink from "#lib/timeline/DownloadLink.svelte";
 import { MediaDownloader } from "#lib/timeline/download.svelte.ts";
 import { page } from "$app/state";
+import { detectionDetailRows } from "./detection-details.ts";
 
 let { detection }: { detection: Schemas["Detection"] } = $props();
 
@@ -44,6 +45,7 @@ let started = $derived(new Date(detection.started_at));
 let seconds = $derived((new Date(detection.ended_at).getTime() - started.getTime()) / 1000);
 let microphone = $derived(station.microphoneName(detection.microphone_id));
 let when = $derived(formatDateTimeFull(started, i18n.locale, range.zone));
+let analysisDetails = $derived(detectionDetailRows(detection, i18n.locale));
 let name = $derived(
   speciesDisplayName({
     ...detection,
@@ -151,6 +153,13 @@ function play(): void {
       },
     ]}
   />
+
+  {#if analysisDetails.length > 0}
+    <section data-testid="detection-analysis-details">
+      <h4 class="mb-1 text-sm font-medium">{m.sd_detection_details_heading()}</h4>
+      <Facts rows={analysisDetails} />
+    </section>
+  {/if}
 
   <!-- A species is a place: its page; not offered on that page itself. -->
   {#if !page.url.pathname.startsWith(`${SPECIES_PATH}/`)}

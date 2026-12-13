@@ -194,3 +194,269 @@ export const reported = {
   "/stats/recordings/coverage": coverage,
   "/microphones": microphones,
 };
+
+// gw3 — Station details and diagnostics
+/** Microphone profiles for R2: one built-in in use, one custom unused. */
+export const microphoneProfiles: Schemas["MicrophoneProfile"][] = [
+  {
+    slug: "ultramic_384_evo",
+    name: "UltraMic 384K EVO",
+    description: "Ultrasonic USB microphone for full-spectrum bat and bird capture.",
+    manufacturer: "Dodotronic",
+    model: "UltraMic 384K EVO",
+    built_in: true,
+    in_use: true,
+    audio: {
+      sample_rate_hz: 384_000,
+      channels: 1,
+      capture_channels: null,
+      sample_format: "S16LE",
+      match: {
+        usb_vendor_id: "0869",
+        usb_product_id: "0389",
+        alsa_name_contains: "UltraMic384K",
+      },
+    },
+    processing: {
+      gain_db: 6,
+      chunk_frames: 4096,
+      highpass_filter_hz: 200,
+    },
+    stream: {
+      raw_enabled: true,
+      processed_enabled: true,
+      live_stream_enabled: false,
+      segment_duration_s: 15,
+      format: "flac",
+    },
+  },
+  {
+    slug: "meadow_custom",
+    name: "Meadow Custom",
+    description: "Custom audible profile for open-meadow dawn recording.",
+    manufacturer: null,
+    model: null,
+    built_in: false,
+    in_use: false,
+    audio: {
+      sample_rate_hz: 48_000,
+      channels: 1,
+      capture_channels: 2,
+      sample_format: "S24LE",
+      match: null,
+    },
+    processing: {
+      gain_db: 0,
+      chunk_frames: 2048,
+      highpass_filter_hz: null,
+    },
+    stream: {
+      raw_enabled: true,
+      processed_enabled: false,
+      live_stream_enabled: false,
+      segment_duration_s: 60,
+      format: "wav",
+    },
+  },
+];
+
+/** Detections for R1: bird with settings + unknown field, bat with pass/clip window, and empty details. */
+export const stationDetailDetections: Schemas["Detection"][] = [
+  {
+    id: "00000000-0000-4000-8000-000000000301",
+    recording_id: uploadedId || "00000000-0000-4000-8000-000000000399",
+    microphone_id: firstId,
+    analyzer: "birdnet",
+    species_id: "turdus-merula",
+    scientific_name: "Turdus merula",
+    common_name: "Eurasian Blackbird",
+    started_at: "2026-12-05T18:10:00Z",
+    ended_at: "2026-12-05T18:10:03Z",
+    offset_s: 3,
+    confidence: 0.91,
+    clock_synced: true,
+    clip_url: null,
+    model_version: "v2.4",
+    details: {
+      model_version: "v2.4",
+      sensitivity: 1.25,
+      overlap_s: 1.5,
+      min_confidence: 0.65,
+      location_filter_active: true,
+      geo_model_id: "birdnet-meta-2.4",
+      lat: 52.52,
+      lon: 13.405,
+      week: 20,
+      custom_band_hz: 4500,
+    },
+    review: {
+      state: "unreviewed",
+      corrected_species_id: null,
+      note: null,
+      reviewed_at: null,
+      reviewed_by: null,
+    },
+  },
+  {
+    id: "00000000-0000-4000-8000-000000000302",
+    recording_id: uploadedId || "00000000-0000-4000-8000-000000000399",
+    microphone_id: firstId,
+    analyzer: "bats",
+    species_id: "pipistrellus-pipistrellus",
+    scientific_name: "Pipistrellus pipistrellus",
+    common_name: "Common Pipistrelle",
+    started_at: "2026-12-05T18:05:00Z",
+    ended_at: "2026-12-05T18:05:04Z",
+    offset_s: 1.25,
+    confidence: 0.86,
+    clock_synced: true,
+    clip_url: null,
+    model_version: "0.21",
+    details: {
+      min_confidence: 0.5,
+      window_count: 5,
+      mean_confidence: 0.78,
+      clip_start_s: 1.25,
+      clip_end_s: 2.75,
+    },
+    review: {
+      state: "unreviewed",
+      corrected_species_id: null,
+      note: null,
+      reviewed_at: null,
+      reviewed_by: null,
+    },
+  },
+  {
+    id: "00000000-0000-4000-8000-000000000303",
+    recording_id: uploadedId || "00000000-0000-4000-8000-000000000399",
+    microphone_id: firstId,
+    analyzer: "birdnet",
+    species_id: "erithacus-rubecula",
+    scientific_name: "Erithacus rubecula",
+    common_name: "European Robin",
+    started_at: "2026-12-05T18:01:00Z",
+    ended_at: "2026-12-05T18:01:03Z",
+    offset_s: 0,
+    confidence: 0.77,
+    clock_synced: true,
+    clip_url: null,
+    model_version: "v2.4",
+    details: {},
+    review: {
+      state: "unreviewed",
+      corrected_species_id: null,
+      note: null,
+      reviewed_at: null,
+      reviewed_by: null,
+    },
+  },
+];
+
+/** Microphones for R3: enrolled connected, enrolled disconnected, and one pending enrollment. */
+export const microphonesWithPending: Schemas["Microphone"][] = [
+  ...(first
+    ? [{ ...first, connection_state: "connected" as const, enrollment_state: "enrolled" as const }]
+    : []),
+  ...(second
+    ? [
+        {
+          ...second,
+          connection_state: "disconnected" as const,
+          enrollment_state: "enrolled" as const,
+        },
+      ]
+    : []),
+  {
+    id: "00000000-0000-4000-8000-000000000310",
+    hardware_id: "1209-0001-north-1",
+    name: "North Ridge USB",
+    model: "North Ridge USB",
+    serial_number: "NR-0001",
+    connection_state: "connected",
+    first_seen_at: "2026-12-05T18:30:00Z",
+    last_seen_at: "2026-12-05T18:49:00Z",
+    enrollment_state: "pending",
+    enabled: false,
+    profile_slug: null,
+    capture: null,
+    recording: { state: "stopped", last_segment_at: null, failure_reason: null },
+    hardware: {},
+  },
+];
+
+/** Log lines for R4, newest first, spanning within 1h and within 24h with structured fields. */
+export const structuredLogs: Schemas["LogLine"][] = [
+  {
+    time: "2026-12-05T18:45:00Z",
+    component_id: "birdnet",
+    level: "warning",
+    message: "Analysis timeout on segment",
+    fields: {
+      service: "birdnet",
+      container_name: "silvasonic-birdnet",
+      segment: "20261205_184500.flac",
+      retries: 2,
+    },
+  },
+  {
+    time: "2026-12-05T18:10:00Z",
+    component_id: "bats",
+    level: "error",
+    message: "Bat trigger overflow",
+    fields: {
+      service: "bats",
+      truncated: true,
+    },
+  },
+  {
+    time: "2026-12-05T15:30:00Z",
+    component_id: "recorder:usb-1",
+    level: "info",
+    message: "Recorder segment rotated",
+    fields: {
+      service: "recorder",
+      instance_id: "usb-1",
+    },
+  },
+];
+
+/** Upload attempts for R5, newest first, spanning 1h, 24h and older than 24h relative to clock.now. */
+export const periodUploads: Schemas["Upload"][] = [
+  {
+    id: "00000000-0000-4000-8000-000000000321",
+    recording_id: retriedId,
+    attempted_at: "2026-12-05T18:20:00Z",
+    remote_path: "stations/meadow/2026-12-05/recent-ok.flac",
+    size_bytes: 7_681_638,
+    success: true,
+    error_message: null,
+  },
+  {
+    id: "00000000-0000-4000-8000-000000000322",
+    recording_id: retriedId,
+    attempted_at: "2026-12-05T18:05:00Z",
+    remote_path: null,
+    size_bytes: 7_681_638,
+    success: false,
+    error_message: "connection timed out",
+  },
+  {
+    id: "00000000-0000-4000-8000-000000000323",
+    recording_id: uploadedId,
+    attempted_at: "2026-12-05T10:15:00Z",
+    remote_path: null,
+    size_bytes: 1_018_286,
+    success: false,
+    error_message: "remote busy",
+  },
+  {
+    id: "00000000-0000-4000-8000-000000000324",
+    recording_id: uploadedId,
+    attempted_at: "2026-12-03T09:00:00Z",
+    remote_path: "stations/meadow/2026-12-03/archive.flac",
+    size_bytes: 1_018_286,
+    success: true,
+    error_message: null,
+  },
+];
