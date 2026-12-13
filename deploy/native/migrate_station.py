@@ -1140,6 +1140,8 @@ class _CheckContext:
     old_data_host: str | None = None
     old_data_dir: Path | None = None
     old_data_owner: Any | None = None
+    old_data_dev: int | None = None
+    old_data_ino: int | None = None
     old_repo_host: str | None = None
     old_repo_dir: Path | None = None
     container_user: str | None = None
@@ -1424,9 +1426,12 @@ def _evaluate_check(
             )
         else:
             try:
+                old_st = os.lstat(old_data_dir)
+                ctx.old_data_dev = old_st.st_dev
+                ctx.old_data_ino = old_st.st_ino
                 owner = _install.resolve_data_root_owner(root, old_data_host)
                 ctx.old_data_owner = owner
-            except _install.InstallerError as exc:
+            except (_install.InstallerError, OSError) as exc:
                 _fail("current_stage1_and_station_env", str(exc))
 
     # Resolve container user/uid (defaults to owner of --old-data).
@@ -2108,6 +2113,35 @@ def _ensure_credentials_dir(root: Path) -> Path:
     return cred_dir
 
 
+def _verify_dir_identity(
+    path: Path,
+    *,
+    expected_dev: int | None,
+    expected_ino: int | None,
+    label: str,
+) -> os.stat_result:
+    """Verify ``path`` is a real directory (not a symlink) matching recorded ``(dev, ino)``."""
+    try:
+        st = os.lstat(path)
+    except OSError as exc:
+        raise MigrateError(EXIT_ERROR, f"cannot lstat {label} {path}: {exc}") from exc
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise MigrateError(EXIT_ERROR, f"refusing symlink or non-directory {label}: {path}")
+    if expected_dev is not None and st.st_dev != int(expected_dev):
+        raise MigrateError(
+            EXIT_ERROR,
+            f"{label} device changed since preflight "
+            f"(expected dev={expected_dev}, got dev={st.st_dev}): {path}",
+        )
+    if expected_ino is not None and st.st_ino != int(expected_ino):
+        raise MigrateError(
+            EXIT_ERROR,
+            f"{label} inode changed since preflight "
+            f"(expected ino={expected_ino}, got ino={st.st_ino}): {path}",
+        )
+    return st
+
+
 def _chown_tree_nofollow(
     tree_root: Path,
     uid: int,
@@ -2115,33 +2149,64 @@ def _chown_tree_nofollow(
     *,
     skip_top_dirs: frozenset[str] = frozenset(),
 ) -> None:
-    """Recursively ``lchown`` ``tree_root`` without following symlinks (root only)."""
+    """Recursively change ownership via fd-relative ``O_NOFOLLOW`` calls (never leaves tree)."""
+    top_st = _verify_dir_identity(
+        tree_root, expected_dev=None, expected_ino=None, label="chown root"
+    )
     if os.geteuid() != 0:
         return
-    os.lchown(tree_root, uid, gid)
-    for dirpath, dirnames, filenames in os.walk(tree_root, followlinks=False):
-        current = Path(dirpath)
-        if current == tree_root and skip_top_dirs:
-            dirnames[:] = [d for d in dirnames if d not in skip_top_dirs]
-        for name in dirnames:
-            os.lchown(current / name, uid, gid)
-        for name in filenames:
-            os.lchown(current / name, uid, gid)
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    root_dev = top_st.st_dev
+
+    def _walk_fd(dir_fd: int, *, is_top: bool) -> None:
+        os.fchown(dir_fd, uid, gid)
+        for name in os.listdir(dir_fd):
+            if is_top and name in skip_top_dirs:
+                continue
+            est = os.lstat(name, dir_fd=dir_fd)
+            if stat.S_ISDIR(est.st_mode):
+                if est.st_dev != root_dev:
+                    continue
+                child_fd = os.open(name, dir_flags, dir_fd=dir_fd)
+                try:
+                    cst = os.fstat(child_fd)
+                    if cst.st_dev != root_dev:
+                        continue
+                    _walk_fd(child_fd, is_top=False)
+                finally:
+                    os.close(child_fd)
+            else:
+                os.chown(name, uid, gid, dir_fd=dir_fd, follow_symlinks=False)
+
+    try:
+        top_fd = os.open(tree_root, dir_flags)
+    except OSError as exc:
+        raise MigrateError(EXIT_ERROR, f"cannot open chown root {tree_root}: {exc}") from exc
+    try:
+        fst = os.fstat(top_fd)
+        if fst.st_dev != top_st.st_dev or fst.st_ino != top_st.st_ino:
+            raise MigrateError(EXIT_ERROR, f"chown root changed while opening: {tree_root}")
+        _walk_fd(top_fd, is_top=True)
+    finally:
+        os.close(top_fd)
 
 
 def _tighten_network_helper_dir(nh_dir: Path) -> None:
-    """Keep ``network-helper/`` at ``0700 root:root`` without following symlinks."""
-    if not nh_dir.exists() or nh_dir.is_symlink() or not nh_dir.is_dir():
+    """Keep ``network-helper/`` at ``0700 root:root`` via fd-relative ``O_NOFOLLOW`` calls."""
+    try:
+        st = os.lstat(nh_dir)
+    except FileNotFoundError:
         return
-    os.chmod(nh_dir, 0o700)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        return
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd = os.open(nh_dir, dir_flags)
+    try:
+        os.fchmod(fd, 0o700)
+    finally:
+        os.close(fd)
     if os.geteuid() == 0:
-        os.lchown(nh_dir, 0, 0)
-        for dirpath, dirnames, filenames in os.walk(nh_dir, followlinks=False):
-            current = Path(dirpath)
-            for name in dirnames:
-                os.lchown(current / name, 0, 0)
-            for name in filenames:
-                os.lchown(current / name, 0, 0)
+        _chown_tree_nofollow(nh_dir, 0, 0)
 
 
 def _backup_recorder_dropins(root: Path, state: dict[str, Any]) -> None:
@@ -2482,6 +2547,12 @@ def _step_stop_containers(state: dict[str, Any]) -> None:
 def _step_snapshot_database(root: Path, state: dict[str, Any]) -> None:
     """M5 Step 3: VACUUM INTO snapshot as database owner beside (not inside) old data dir."""
     old_data_dir = _install.under_root(root, state["old_data_host"])
+    _verify_dir_identity(
+        old_data_dir,
+        expected_dev=state.get("old_data_dev"),
+        expected_ino=state.get("old_data_ino"),
+        label="old data directory",
+    )
     db_path = old_data_dir / "database" / "silvasonic.db"
     fallback_owner = _install.OwnerInfo(
         uid=int(state["old_data_uid"]),
@@ -2523,9 +2594,14 @@ def _step_snapshot_database(root: Path, state: dict[str, Any]) -> None:
     if proc.returncode != 0:
         detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
         raise MigrateError(EXIT_ERROR, f"SQLite VACUUM INTO snapshot failed: {detail}")
-    if not snap_path.is_file() or snap_path.stat().st_size == 0:
+    if not snap_path.is_file() or snap_path.is_symlink():
+        raise MigrateError(EXIT_ERROR, f"snapshot file missing or not regular at {snap_path}")
+    snap_st = os.lstat(snap_path)
+    if stat.S_ISLNK(snap_st.st_mode) or not stat.S_ISREG(snap_st.st_mode) or snap_st.st_size == 0:
         raise MigrateError(EXIT_ERROR, f"snapshot file missing or empty at {snap_path}")
     state["snapshot_path"] = str(snap_path)
+    state["snapshot_dev"] = snap_st.st_dev
+    state["snapshot_ino"] = snap_st.st_ino
     state["snapshot_created_at"] = _utc_iso()
 
 
@@ -2962,7 +3038,15 @@ def _step_move_data_dir(root: Path, state: dict[str, Any]) -> None:
         _install._ensure_dir_mode(target_dir.parent, mode=0o755, root=root)
 
         had_target_nh = bool(state.get("had_target_network_helper_migrating", False))
-        if old_data_dir.exists():
+        old_present = old_data_dir.exists() or old_data_dir.is_symlink()
+        if old_present:
+            # Verify real directory + recorded (dev, ino) immediately before any move (M1).
+            _verify_dir_identity(
+                old_data_dir,
+                expected_dev=state.get("old_data_dev"),
+                expected_ino=state.get("old_data_ino"),
+                label="old data directory",
+            )
             if not state.get("move_data_started"):
                 state["move_data_started"] = True
                 _save_state(root, state)
@@ -2979,13 +3063,27 @@ def _step_move_data_dir(root: Path, state: dict[str, Any]) -> None:
                     state["had_target_network_helper_migrating"] = True
                     _save_state(root, state)
 
+            _verify_dir_identity(
+                old_data_dir,
+                expected_dev=state.get("old_data_dev"),
+                expected_ino=state.get("old_data_ino"),
+                label="old data directory",
+            )
             os.rename(old_data_dir, target_dir)
             state["data_dir_renamed"] = True
             _save_state(root, state)
-        elif target_dir.is_dir() and (
-            state.get("move_data_started") or state.get("data_dir_renamed")
+        elif (
+            target_dir.is_dir()
+            and not target_dir.is_symlink()
+            and (state.get("move_data_started") or state.get("data_dir_renamed"))
         ):
             # Resuming after a crash between os.rename and Step 8 completion.
+            _verify_dir_identity(
+                target_dir,
+                expected_dev=state.get("old_data_dev"),
+                expected_ino=state.get("old_data_ino"),
+                label="Stage 2 data directory",
+            )
             if not state.get("data_dir_renamed"):
                 state["data_dir_renamed"] = True
                 _save_state(root, state)
@@ -3009,6 +3107,13 @@ def _step_move_data_dir(root: Path, state: dict[str, Any]) -> None:
         if (old_uid, old_gid) == (station_uid, station_gid):
             state["ownership_changed"] = False
         else:
+            # Verify target_dir identity immediately before recursive chown (M1).
+            _verify_dir_identity(
+                target_dir,
+                expected_dev=state.get("old_data_dev"),
+                expected_ino=state.get("old_data_ino"),
+                label="Stage 2 data directory",
+            )
             # Persist before chown so a crash mid-chown still tells rollback to chown back.
             state["ownership_changed"] = True
             _save_state(root, state)
@@ -3398,6 +3503,8 @@ def _build_initial_state(
         "old_data_gid": ctx.old_data_owner.gid,
         "old_data_user": ctx.old_data_owner.user,
         "old_data_group": ctx.old_data_owner.group,
+        "old_data_dev": ctx.old_data_dev,
+        "old_data_ino": ctx.old_data_ino,
         "old_repo_host": ctx.old_repo_host,
         "container_user": ctx.container_user,
         "container_uid": ctx.container_uid,
@@ -3869,12 +3976,38 @@ def _copy_file_atomic(
     uid: int,
     gid: int,
     root: Path | None = None,
+    expected_src_dev: int | None = None,
+    expected_src_ino: int | None = None,
 ) -> None:
-    """Copy raw bytes from ``src`` to ``dest`` atomically with exact mode and owner."""
-    if src.is_symlink() or not src.is_file():
-        raise MigrateError(EXIT_ERROR, f"snapshot file is missing or not a regular file: {src}")
+    """Copy raw bytes from ``src`` to ``dest`` atomically via ``O_NOFOLLOW`` open."""
     if dest.is_symlink():
         raise MigrateError(EXIT_ERROR, f"refusing symlink destination: {dest}")
+    try:
+        in_fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as exc:
+        raise MigrateError(
+            EXIT_ERROR, f"snapshot file is missing, symlinked, or unreadable: {src} ({exc})"
+        ) from exc
+    try:
+        src_st = os.fstat(in_fd)
+        if not stat.S_ISREG(src_st.st_mode):
+            raise MigrateError(EXIT_ERROR, f"snapshot file is not a regular file: {src}")
+        if expected_src_dev is not None and src_st.st_dev != int(expected_src_dev):
+            raise MigrateError(
+                EXIT_ERROR,
+                f"snapshot file device changed since Step 3 "
+                f"(expected dev={expected_src_dev}, got dev={src_st.st_dev}): {src}",
+            )
+        if expected_src_ino is not None and src_st.st_ino != int(expected_src_ino):
+            raise MigrateError(
+                EXIT_ERROR,
+                f"snapshot file inode changed since Step 3 "
+                f"(expected ino={expected_src_ino}, got ino={src_st.st_ino}): {src}",
+            )
+    except BaseException:
+        os.close(in_fd)
+        raise
+
     _install._ensure_dir_mode(dest.parent, mode=0o755, root=root)
     clean_mode = mode & 0o777
     initial_mode = clean_mode & 0o600
@@ -3885,7 +4018,7 @@ def _copy_file_atomic(
         initial_mode,
     )
     try:
-        with os.fdopen(fd, "wb") as out_fh, src.open("rb") as in_fh:
+        with os.fdopen(fd, "wb") as out_fh, os.fdopen(in_fd, "rb") as in_fh:
             shutil.copyfileobj(in_fh, out_fh, length=1024 * 1024)
             out_fh.flush()
             os.fsync(out_fh.fileno())
@@ -4360,9 +4493,16 @@ def _execute_rollback(
                         "database restore pending but no snapshot path is recorded in state.json",
                     )
                 snap_path = Path(snap_raw)
-                if not snap_path.is_file() or snap_path.is_symlink():
-                    raise MigrateError(EXIT_ERROR, f"database snapshot missing: {snap_path}")
-
+                # Verify top data tree identity and real database directory before copy (M1).
+                _verify_dir_identity(
+                    db_dir.parent,
+                    expected_dev=state.get("old_data_dev"),
+                    expected_ino=state.get("old_data_ino"),
+                    label="data directory",
+                )
+                _verify_dir_identity(
+                    db_dir, expected_dev=None, expected_ino=None, label="database directory"
+                )
                 _copy_file_atomic(
                     snap_path,
                     live_db,
@@ -4370,6 +4510,8 @@ def _execute_rollback(
                     uid=db_owner.uid,
                     gid=db_owner.gid,
                     root=root,
+                    expected_src_dev=state.get("snapshot_dev"),
+                    expected_src_ino=state.get("snapshot_ino"),
                 )
                 try:
                     restored_uv = int(_install._read_sqlite_user_version(live_db, db_owner))
@@ -4407,6 +4549,12 @@ def _execute_rollback(
                 os.rename(nh_in_target, restoring_nh)
 
             if state.get("ownership_changed"):
+                _verify_dir_identity(
+                    target_dir,
+                    expected_dev=state.get("old_data_dev"),
+                    expected_ino=state.get("old_data_ino"),
+                    label="Stage 2 data directory",
+                )
                 _chown_tree_nofollow(
                     target_dir,
                     int(state["old_data_uid"]),
@@ -4414,6 +4562,12 @@ def _execute_rollback(
                     skip_top_dirs=frozenset({"network-helper"}),
                 )
 
+            _verify_dir_identity(
+                target_dir,
+                expected_dev=state.get("old_data_dev"),
+                expected_ino=state.get("old_data_ino"),
+                label="Stage 2 data directory",
+            )
             os.rename(target_dir, old_data_dir)
             state["data_dir_renamed"] = False
             state["move_data_started"] = False
