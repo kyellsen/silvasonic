@@ -5601,3 +5601,141 @@ class TestMigrateSecretsBoundaryAndDryRun:
             assert o_rb["recording"] is True
         finally:
             fx.close()
+
+    def test_step8_refuses_swapped_symlink_or_changed_inode_and_chown_stays_in_tree(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """M1: Step 8 refuses symlink/inode swap; _chown_tree_nofollow never leaves its tree."""
+        mod = _load_migrate_module()
+        root = tmp_path / "root"
+        victim = tmp_path / "victim-etc"
+        (victim / "sub").mkdir(parents=True)
+        (victim / "passwd").write_text("x", encoding="utf-8")
+        (victim / "sub" / "shadow").write_text("y", encoding="utf-8")
+        home = root / "home" / "login"
+        home.mkdir(parents=True)
+        (root / "var" / "lib").mkdir(parents=True)
+
+        # Subcase A: login user swaps old_data_dir for a symlink before Step 8.
+        old_link = home / "silvasonic-data"
+        old_link.symlink_to(victim)
+        state = {
+            "old_data_host": "/home/login/silvasonic-data",
+            "old_data_uid": 1000,
+            "old_data_gid": 1000,
+            "station_uid": 995,
+            "station_gid": 995,
+        }
+        monkeypatch.setattr(mod, "_save_state", lambda *_a, **_k: None)
+        with pytest.raises(mod.MigrateError):
+            mod._step_move_data_dir(root, state)
+        tgt = root / "var" / "lib" / "silvasonic"
+        assert not tgt.exists() and not tgt.is_symlink(), "symlink was renamed into target"
+
+        # Subcase B: real dir swapped with a different inode than recorded at preflight.
+        old_link.unlink()
+        orig_dir = home / "silvasonic-data"
+        orig_dir.mkdir()
+        orig_st = os.lstat(orig_dir)
+        orig_dir.rmdir()
+        swapped_dir = home / "silvasonic-data"
+        swapped_dir.mkdir()
+        # Ensure swapped dir genuinely differs in inode by creating a sibling placeholder first.
+        if os.lstat(swapped_dir).st_ino == orig_st.st_ino:
+            holder = home / "inode-holder"
+            swapped_dir.rename(holder)
+            swapped_dir.mkdir()
+        assert os.lstat(swapped_dir).st_ino != orig_st.st_ino
+        state_ino = {
+            **state,
+            "old_data_dev": orig_st.st_dev,
+            "old_data_ino": orig_st.st_ino,
+        }
+        with pytest.raises(mod.MigrateError):
+            mod._step_move_data_dir(root, state_ino)
+        assert not tgt.exists(), "swapped directory with different inode was renamed"
+
+        # Subcase C: _chown_tree_nofollow refuses a top-level symlink outright.
+        top_sym = tmp_path / "top-sym"
+        top_sym.symlink_to(victim)
+        touched_paths: list[str] = []
+        monkeypatch.setattr(mod.os, "geteuid", lambda: 0)
+        monkeypatch.setattr(
+            mod.os, "lchown", lambda p, u, g: touched_paths.append(str(Path(p).resolve()))
+        )
+        monkeypatch.setattr(mod.os, "fchown", lambda fd, u, g: touched_paths.append(f"fd:{fd}"))
+        monkeypatch.setattr(
+            mod.os,
+            "chown",
+            lambda p, u, g, **kw: touched_paths.append(f"{p}:{kw}"),
+        )
+        with pytest.raises(mod.MigrateError):
+            mod._chown_tree_nofollow(top_sym, 995, 995)
+        assert touched_paths == [], touched_paths
+
+        # Subcase D: interior symlink to victim inside a real dir is never followed.
+        real_tree = tmp_path / "real-tree"
+        real_tree.mkdir()
+        (real_tree / "audio.flac").write_bytes(b"flac")
+        (real_tree / "escape").symlink_to(victim)
+        fchown_inos: list[int] = []
+        chown_entries: list[tuple[str, bool]] = []
+        monkeypatch.setattr(
+            mod.os,
+            "fchown",
+            lambda fd, u, g: fchown_inos.append(os.fstat(fd).st_ino),
+        )
+        monkeypatch.setattr(
+            mod.os,
+            "chown",
+            lambda name, u, g, **kw: chown_entries.append(
+                (str(name), bool(kw.get("follow_symlinks", True)))
+            ),
+        )
+        mod._chown_tree_nofollow(real_tree, 995, 995)
+        victim_inos = {
+            os.lstat(victim).st_ino,
+            os.lstat(victim / "sub").st_ino,
+            os.lstat(victim / "passwd").st_ino,
+        }
+        assert not (set(fchown_inos) & victim_inos), fchown_inos
+        assert os.lstat(real_tree).st_ino in fchown_inos
+        assert all(follow is False for _name, follow in chown_entries), chown_entries
+        assert any(name == "audio.flac" for name, _ in chown_entries), chown_entries
+
+    def test_rollback_refuses_swapped_data_dir_or_symlinked_snapshot(self, tmp_path: Path) -> None:
+        """M1: rollback refuses swapped target dir inode and symlinked snapshot before copy."""
+        fx = _setup_stage1_station(
+            tmp_path, db_user_version=1, stage2_target_schema=2, stage2_min_schema=2
+        )
+        try:
+            c_f, o_f, _ = fx.run_migrate(_forward_argv(fx))
+            assert c_f == 0, o_f
+            state_path = fx.root / "etc" / "silvasonic" / "stage2-migration" / "state.json"
+            st = json.loads(state_path.read_text(encoding="utf-8"))
+            assert isinstance(st.get("old_data_dev"), int), st
+            assert isinstance(st.get("old_data_ino"), int), st
+            assert isinstance(st.get("snapshot_dev"), int), st
+            assert isinstance(st.get("snapshot_ino"), int), st
+
+            # Swap snapshot for a symlink pointing elsewhere: RB Step 2 must refuse.
+            snap_path = Path(st["snapshot_path"])
+            real_copy = tmp_path / "other-snap.db"
+            real_copy.write_bytes(snap_path.read_bytes())
+            snap_path.unlink()
+            snap_path.symlink_to(real_copy)
+            c_rb, o_rb, _ = fx.run_migrate(_rollback_argv(fx))
+            assert c_rb != 0, o_rb
+
+            # Restore real snapshot (still different inode from recorded snapshot_ino -> refuse).
+            snap_path.unlink()
+            snap_path.write_bytes(real_copy.read_bytes())
+            if os.lstat(snap_path).st_ino == st["snapshot_ino"]:
+                alt = tmp_path / "alt-snap.db"
+                alt.write_bytes(real_copy.read_bytes())
+                snap_path.unlink()
+                alt.rename(snap_path)
+            c_rb2, o_rb2, _ = fx.run_migrate(_rollback_argv(fx))
+            assert c_rb2 != 0, o_rb2
+        finally:
+            fx.close()
