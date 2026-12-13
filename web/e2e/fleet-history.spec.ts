@@ -675,8 +675,8 @@ test("R4: removing a station shows the server refusal reason for 403, 404, and 4
     await expect(page).toHaveURL(new RegExp(`/stations/${silent.id}$`));
     const alert = page.getByTestId("fleet-remove-error");
     await expect(alert).toBeVisible();
-    await expect(alert).toContainText(refusal.expected);
-    await expect(alert).toContainText(refusal.detail);
+    await expect(alert).toHaveText(refusal.expected);
+    await expect(alert).not.toContainText(refusal.detail);
   }
 });
 
@@ -759,6 +759,27 @@ test.describe("in German", () => {
       "3 nicht zugestellte Berichte",
     );
 
+    await page.route(
+      (url) => url.pathname === `/api/v1/stations/${degraded.id}`,
+      async (route) => {
+        if (route.request().method() === "DELETE") {
+          await route.fulfill({
+            status: 404,
+            contentType: "application/problem+json",
+            body: JSON.stringify({
+              type: "https://docs.silvasonic.de/api/problems#not_found",
+              title: "Not Found",
+              status: 404,
+              code: "not_found",
+              detail: "Station was already deleted.",
+            }),
+          });
+          return;
+        }
+        await route.fallback();
+      },
+    );
+
     await page.goto(`/stations/${degraded.id}`);
     await expect(page.getByTestId("fleet-detail-dropped")).toContainText(
       "Nicht zugestellte Berichte",
@@ -769,5 +790,14 @@ test.describe("in German", () => {
     await expect(dialog).toContainText(
       "Auf der Station selbst wird nichts verändert oder gelöscht",
     );
+
+    // Server refusal stays strictly German: the raw English `detail` is not shown.
+    await dialog.getByTestId("fleet-remove-confirm-input").fill(degraded.name);
+    await dialog.getByTestId("fleet-remove-confirm").click();
+    const removeError = page.getByTestId("fleet-remove-error");
+    await expect(removeError).toBeVisible();
+    await expect(removeError).toHaveText("Diese Station ist nicht mehr auf dem Flottenserver.");
+    await expect(removeError).not.toContainText("Station was already deleted");
+    await expect(removeError).not.toContainText("Not Found");
   });
 });
