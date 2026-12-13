@@ -194,3 +194,202 @@ export const reported = {
   "/stats/recordings/coverage": coverage,
   "/microphones": microphones,
 };
+
+// gw1: Overview new species & analysis backlog
+const GW1_ANIMAL_CATEGORIES = new Set<string>([
+  "bird",
+  "bat",
+  "mammal",
+  "amphibian",
+  "reptile",
+  "fish",
+  "insect",
+  "arachnid",
+]);
+
+const gw1RecordedAnimals: Schemas["Species"][] = recorded.species.season.items
+  .filter((item) => GW1_ANIMAL_CATEGORIES.has(item.category))
+  .sort(
+    (a, b) =>
+      Date.parse(b.stats?.first_ever_detected_at ?? "") -
+      Date.parse(a.stats?.first_ever_detected_at ?? ""),
+  );
+
+/**
+ * Recorded animal species split into three pages of two (newest first by
+ * `first_ever_detected_at`): the first three are new in the 2026 season, the
+ * remaining three returned from 2025.
+ */
+const gw1MixedSpecies: Schemas["Species"][] = gw1RecordedAnimals.map((item, index) => {
+  if (index < 3) return item;
+  const prior =
+    index === 3
+      ? "2025-04-12T07:15:00Z"
+      : index === 4
+        ? "2025-04-10T06:00:00Z"
+        : "2025-03-01T05:30:00Z";
+  return {
+    ...item,
+    stats: {
+      detection_count: item.stats?.detection_count ?? 1,
+      first_detected_at: item.stats?.first_detected_at ?? null,
+      last_detected_at: item.stats?.last_detected_at ?? null,
+      max_confidence: item.stats?.max_confidence ?? null,
+      first_ever_detected_at: prior,
+    },
+  };
+});
+
+export const gw1SeasonMixedSpecies: Schemas["Species"][] = gw1MixedSpecies;
+
+export const gw1SeasonNewSpeciesPages: Record<string, Schemas["SpeciesPage"]> = {
+  first: { items: gw1MixedSpecies.slice(0, 2), next_cursor: "gw1-p2" },
+  "gw1-p2": { items: gw1MixedSpecies.slice(2, 4), next_cursor: "gw1-p3" },
+  "gw1-p3": { items: gw1MixedSpecies.slice(4), next_cursor: null },
+};
+
+export const gw1SeasonNewSpeciesSummary: Schemas["StatsSummary"] = {
+  ...recorded.summary.season,
+  species_count: gw1MixedSpecies.length,
+  new_species_count: 3,
+};
+
+export const gw1AnalysisModules: Schemas["ModulePage"] = {
+  items: [
+    {
+      id: "birdnet",
+      category: "analysis",
+      available: true,
+      enabled: true,
+      state: "running",
+      message: null,
+      activity: { pending_count: 3, processed_count: 140, error_count: 0 },
+      updated_at: "2026-12-05T18:40:00Z",
+    },
+    {
+      id: "bats",
+      category: "analysis",
+      available: true,
+      enabled: false,
+      state: "disabled",
+      message: null,
+      activity: { pending_count: 0 },
+      updated_at: "2026-12-05T08:00:00Z",
+    },
+    {
+      id: "cloud_sync",
+      category: "sync",
+      available: true,
+      enabled: true,
+      state: "running",
+      message: null,
+      activity: { pending_count: 12 },
+      updated_at: "2026-12-05T18:40:00Z",
+    },
+  ],
+  next_cursor: null,
+};
+
+export const gw1AnalysisModulesAllOff: Schemas["ModulePage"] = {
+  items: [
+    {
+      id: "birdnet",
+      category: "analysis",
+      available: true,
+      enabled: false,
+      state: "disabled",
+      message: null,
+      activity: {},
+      updated_at: "2026-12-05T08:00:00Z",
+    },
+    {
+      id: "bats",
+      category: "analysis",
+      available: true,
+      enabled: false,
+      state: "disabled",
+      message: null,
+      activity: {},
+      updated_at: "2026-12-05T08:00:00Z",
+    },
+  ],
+  next_cursor: null,
+};
+
+export const gw1AnalysisStatusIdle: Schemas["StationStatus"] = {
+  ...status,
+  state: "ok",
+  analysis: { pending_count: 0 },
+  alerts: { critical_count: 0, warning_count: 0 },
+};
+
+export const gw1AnalysisStatusAllOff: Schemas["StationStatus"] = {
+  ...status,
+  state: "ok",
+  analysis: { pending_count: 0 },
+  alerts: { critical_count: 0, warning_count: 0 },
+  components: [
+    ...status.components.filter((component) => component.kind !== "analysis"),
+    {
+      id: "birdnet",
+      kind: "analysis",
+      state: "stopped",
+      updated_at: "2026-12-05T18:49:50Z",
+    },
+    {
+      id: "bats",
+      kind: "analysis",
+      state: "stopped",
+      updated_at: "2026-12-05T18:49:50Z",
+    },
+  ],
+};
+
+export const gw1AnalysisStatusFailed: Schemas["StationStatus"] = {
+  ...status,
+  state: "degraded",
+  analysis: { pending_count: 14 },
+  components: [
+    ...status.components.filter((component) => component.kind !== "analysis"),
+    {
+      id: "birdnet",
+      kind: "analysis",
+      state: "failed",
+      message: "no_heartbeat",
+      updated_at: "2026-12-05T18:49:50Z",
+    },
+  ],
+};
+
+export const gw1AnalysisLaggingAlerts: Schemas["AlertPage"] = {
+  items: [
+    {
+      id: "270c9a53-e930-52cb-b2eb-994272c73c01",
+      code: "analysis.lagging",
+      severity: "warning",
+      state: "active",
+      subject: { type: "module", id: "birdnet" },
+      params: { oldest_waiting_at: "2026-12-05T06:00:00Z", lagging_count: 9 },
+      raised_at: "2026-12-05T18:00:00Z",
+    },
+  ],
+  next_cursor: null,
+};
+
+export const gw1AnalysisStalledAlerts: Schemas["AlertPage"] = {
+  items: [
+    {
+      id: "270c9a53-e930-52cb-b2eb-994272c73c02",
+      code: "analysis.stalled",
+      severity: "warning",
+      state: "active",
+      subject: { type: "module", id: "birdnet" },
+      params: {
+        oldest_waiting_at: "2026-12-05T18:00:00Z",
+        last_finished_at: "2026-12-05T17:45:00Z",
+      },
+      raised_at: "2026-12-05T18:15:00Z",
+    },
+  ],
+  next_cursor: null,
+};
