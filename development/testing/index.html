@@ -3972,6 +3972,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#work-package-gate-as-is" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Work Package Gate (AS-IS)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#memory-and-runtime-cap" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -4941,6 +4952,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#work-package-gate-as-is" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Work Package Gate (AS-IS)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#memory-and-runtime-cap" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -5524,6 +5546,25 @@ The versioned Git hooks in <code>scripts/git-hooks/</code> (configured via <code
 </tr>
 </tbody>
 </table>
+<h3 id="work-package-gate-as-is">Work Package Gate (AS-IS)<a class="headerlink" href="#work-package-gate-as-is" title="Permanent link">&para;</a></h3>
+<p>Headless work packages (<code>workpack.toml</code>, <code>scripts/workpack_gate.sh</code>) run a clone
+gate before blind review using the parent checkout's <code>.venv</code> (<code>ruff</code>, <code>ty</code>,
+<code>pytest</code>) with the clone's sources first on <code>PYTHONPATH</code> and pytest's
+<code>--basetemp</code> outside the clone. Every commit passes Ruff on changed Python
+files, the type-ignore rule, <code>ty check</code>, and the repo-wide unit suite invoked
+via the environment's <code>pytest</code> script (not <code>python -m pytest</code>) with arguments
+derived from <code>scripts/test.py</code> (<code>cmd_unit</code>). When the package changed Python
+under <code>packages/</code> or <code>services/</code>, a file under <code>tests/integration/</code>, a
+migration, or a file under <code>fixtures/</code>, the gate also runs the integration
+suite (<code>cmd_integration</code> from <code>scripts/test.py</code>) with the user's Podman socket
+(or skips it with one line when no socket exists); <code>web/</code>-, <code>docs/</code>-, and
+<code>deploy/</code>-only changes do not run the integration tier. Rust changes run
+<code>cargo fmt</code>, <code>clippy</code>, and <code>test</code>, and <code>web/</code> changes run the web gate plus the
+recorded browser specs via the <code>pytest</code> script. Because a work-package clone
+builds no container images, the system and smoke tiers never run here; when a
+migration or database fixture changed, the gate prints a <code>gate: not run here:</code>
+block naming the matching tests under <code>tests/system/</code> and <code>tests/smoke/</code> found
+by search.</p>
 <h3 id="memory-and-runtime-cap">Memory and Runtime Cap<a class="headerlink" href="#memory-and-runtime-cap" title="Permanent link">&para;</a></h3>
 <p>Every pytest stage of <code>just test-*</code>, <code>just c</code>, <code>just v</code> and <code>just ci</code> runs in
 its own systemd user scope (<code>scripts/memory_cap.py</code>): <code>MemoryMax</code>
