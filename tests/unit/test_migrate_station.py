@@ -700,6 +700,39 @@ def _start_recorder(unit: str) -> None:
     else:
         exe_link.symlink_to(release_dir / "bin" / "silvasonic-recorder")
 
+    rec_uid = 9999 if fail_mode == "wrong_uid" else os.getuid()
+    if fail_mode != "wrong_uid":
+        user_name = None
+        for cfg in (
+            root
+            / "etc"
+            / "systemd"
+            / "system"
+            / "silvasonic-recorder@.service.d"
+            / "10-silvasonic-station.conf",
+            root / "etc" / "systemd" / "system" / "silvasonic-recorder@.service",
+        ):
+            if cfg.is_file():
+                for ln in cfg.read_text(encoding="utf-8").splitlines():
+                    s = ln.strip()
+                    if s.startswith("User="):
+                        user_name = s.split("=", 1)[1].strip()
+                        break
+            if user_name:
+                break
+        if user_name:
+            pw_file = root / "etc" / "passwd"
+            if pw_file.is_file():
+                for ln in pw_file.read_text(encoding="utf-8").splitlines():
+                    parts = ln.split(":")
+                    if len(parts) >= 3 and parts[0] == user_name:
+                        rec_uid = int(parts[2])
+                        break
+    (proc_dir / "status").write_text(
+        f"Name:\\tsilvasonic-recorder\\nUid:\\t{{rec_uid}}\\t{{rec_uid}}\\t{{rec_uid}}\\t{{rec_uid}}\\n",
+        encoding="utf-8",
+    )
+
     if fail_mode != "stale_status":
         status_dir = runtime_dir / instance_id
         status_dir.mkdir(parents=True, exist_ok=True)
@@ -751,7 +784,8 @@ if verb == "list-units":
     for name in sorted(bucket):
         if not name.startswith("silvasonic-recorder@"):
             continue
-        u_state = "active" if bucket[name].get("active") else "inactive"
+        default_st = "active" if bucket[name].get("active") else "inactive"
+        u_state = str(bucket[name].get("state") or default_st)
         if wanted_states is None or u_state in wanted_states:
             print(f"{{name}} loaded {{u_state}} running Silvasonic Recorder")
     sys.exit(0)
@@ -2447,6 +2481,11 @@ class TestMigrateForwardAndFleet:
 
             proc2 = fx.root / "proc" / str(pid2)
             proc2.mkdir(parents=True, exist_ok=True)
+            (proc2 / "status").write_text(
+                f"Name:\tsilvasonic-recorder\n"
+                f"Uid:\t{fx.container_uid}\t{fx.container_uid}\t{fx.container_uid}\t{fx.container_uid}\n",
+                encoding="utf-8",
+            )
             (proc2 / "exe").symlink_to(
                 fx.root
                 / "opt"
@@ -4991,5 +5030,79 @@ class TestMigrateSecretsBoundaryAndDryRun:
                     assert c_rb_dry == 0, o_rb_dry
                 finally:
                     fcntl.flock(lock_fh2.fileno(), fcntl.LOCK_UN)
+        finally:
+            fx.close()
+
+    def test_rollback_moves_recreated_leftover_and_preserves_prior_backups(
+        self, tmp_path: Path
+    ) -> None:
+        """F7: M0 move-not-delete moves replaced live files aside and keeps earlier backups."""
+        fx = _setup_stage1_station(tmp_path)
+        try:
+            orig_leftover = (fx.root / _LEFTOVER_JOURNALD_REL).read_bytes()
+            c1, o1, _ = fx.run_migrate(_forward_argv(fx))
+            assert c1 == 0, o1
+
+            # Recreate the leftover path during Stage 2 with distinct content.
+            recreated_bytes = b"[Journal]\n# recreated-during-stage2\n"
+            live_leftover = fx.root / _LEFTOVER_JOURNALD_REL
+            live_leftover.parent.mkdir(parents=True, exist_ok=True)
+            live_leftover.write_bytes(recreated_bytes)
+
+            cr1, or1, _ = fx.run_migrate(_rollback_argv(fx))
+            assert cr1 == 0, or1
+            assert live_leftover.read_bytes() == orig_leftover
+
+            aside_dir = fx.root / "etc" / "silvasonic" / "stage2-migration" / "rollback-aside"
+            aside_blobs = [p.read_bytes() for p in aside_dir.rglob("*") if p.is_file()]
+            assert recreated_bytes in aside_blobs, "recreated live leftover was deleted, not moved"
+
+            # Round 2 with edited leftover must keep prior backups inside state_dir/leftovers/.
+            round2_bytes = b"[Journal]\nStorage=persistent\n# round-2\n"
+            live_leftover.write_bytes(round2_bytes)
+            c2, o2, _ = fx.run_migrate(_forward_argv(fx))
+            assert c2 == 0, o2
+            # Second rollback restores round-2 leftover cleanly.
+            cr2, or2, _ = fx.run_migrate(_rollback_argv(fx))
+            assert cr2 == 0, or2
+            assert live_leftover.read_bytes() == round2_bytes
+        finally:
+            fx.close()
+
+    def test_activating_recorder_fails_precondition_9_and_wrong_uid_fails_rollback(
+        self, tmp_path: Path
+    ) -> None:
+        """F8: activating Recorder fails check; wrong Stage 1 Recorder UID fails rollback."""
+        fx = _setup_stage1_station(tmp_path)
+        try:
+            # Subcase A: Recorder in 'activating' back-off must fail precondition 9, not warn 0.
+            s_doc = json.loads(fx.systemctl_state.read_text(encoding="utf-8"))
+            s_doc["units"][_TEST_RECORDER_UNIT]["active"] = False
+            s_doc["units"][_TEST_RECORDER_UNIT]["state"] = "activating"
+            fx.systemctl_state.write_text(json.dumps(s_doc), encoding="utf-8")
+
+            c_chk, o_chk, _ = fx.run_migrate(_check_argv(fx))
+            assert c_chk == 3, o_chk
+            assert [p["name"] for p in o_chk["failed_preconditions"]] == ["recorders_recording"], (
+                o_chk
+            )
+
+            # Restore active Recorder, complete forward, then inject wrong UID on rollback restart.
+            s_doc["units"][_TEST_RECORDER_UNIT]["active"] = True
+            s_doc["units"][_TEST_RECORDER_UNIT].pop("state", None)
+            fx.systemctl_state.write_text(json.dumps(s_doc), encoding="utf-8")
+
+            c_fwd, o_fwd, _ = fx.run_migrate(_forward_argv(fx))
+            assert c_fwd == 0, o_fwd
+
+            s_doc2 = json.loads(fx.systemctl_state.read_text(encoding="utf-8"))
+            s_doc2["fail_modes"][_TEST_RECORDER_UNIT] = "wrong_uid"
+            fx.systemctl_state.write_text(json.dumps(s_doc2), encoding="utf-8")
+
+            c_rb, o_rb, _ = fx.run_migrate(_rollback_argv(fx))
+            assert c_rb == 1, o_rb
+            assert o_rb["ok"] is False
+            assert o_rb.get("failed_step") == "installer_rollback_and_recorders", o_rb
+            assert "uid" in o_rb["error"].lower(), o_rb["error"]
         finally:
             fx.close()
