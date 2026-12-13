@@ -30,6 +30,7 @@ let {
   place,
   href,
   busy = false,
+  past = false,
 }: {
   alerts: FleetAlert[];
   /** Present instant for relative timestamps on active alerts. */
@@ -44,6 +45,8 @@ let {
   href?: (alert: FleetAlert) => string | null;
   /** Whether a reload for a new filter is in flight. */
   busy?: boolean;
+  /** Whether the list is stale data kept after a failed refresh. */
+  past?: boolean;
 } = $props();
 </script>
 
@@ -64,7 +67,7 @@ let {
     {@const dropped = resolved ? alertDroppedCount(alert) : null}
     {@const remedy = resolved ? null : alertRemedy(alert.code)}
     {#snippet body()}
-      <StateDot tone={alertTone(alert)} class="mt-1.5" />
+      <StateDot tone={past && !resolved ? "unknown" : alertTone(alert)} class="mt-1.5" />
       <span class="min-w-0 flex-1 space-y-0.5">
         <span class="flex flex-wrap items-center gap-x-2 gap-y-0.5">
           <span class="font-medium">{alertTitle(alert.code)}</span>

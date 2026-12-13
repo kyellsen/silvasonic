@@ -7,7 +7,6 @@
 import { untrack } from "svelte";
 import { call } from "#lib/api/client.ts";
 import { type FleetSchemas, fleetApi } from "#lib/api/fleet.ts";
-import { Listing } from "#lib/api/listing.svelte.ts";
 import ListFooter from "#lib/components/ListFooter.svelte";
 import Panel from "#lib/components/Panel.svelte";
 import QueryView from "#lib/components/QueryView.svelte";
@@ -26,6 +25,7 @@ import {
   fleetAlertFilterLabel,
   withAlertFilter,
 } from "./alerts.ts";
+import { FleetAlertListing } from "./alerts-listing.svelte.ts";
 import FleetAlertList from "./FleetAlertList.svelte";
 import { fleetWords } from "./words.ts";
 
@@ -58,19 +58,16 @@ let {
   radioName?: string;
 } = $props();
 
-const listing = new Listing<FleetAlert>();
+const listing = new FleetAlertListing({ within: REFRESH_MS });
 const words = fleetWords();
-let paged = false;
 
 let filter = $derived(alertFilterOf(page.url.searchParams));
 
 function loadAlerts(activeFilter: FleetAlertFilter, targetStation: string | null): void {
-  paged = false;
   const state = alertStateParam(activeFilter);
   const station_id = targetStation ? [targetStation] : undefined;
-  void listing.load((cursor, signal) => {
-    if (cursor !== undefined) paged = true;
-    return call(
+  void listing.load((cursor, signal) =>
+    call(
       fleetApi.GET("/alerts", {
         params: {
           query: {
@@ -82,8 +79,8 @@ function loadAlerts(activeFilter: FleetAlertFilter, targetStation: string | null
         },
         signal,
       }),
-    );
-  });
+    ),
+  );
 }
 
 $effect(() => {
@@ -92,14 +89,8 @@ $effect(() => {
   untrack(() => loadAlerts(activeFilter, targetStation));
 
   const reread = (): void => {
-    if (
-      document.visibilityState === "visible" &&
-      activeFilter === "active" &&
-      !paged &&
-      !listing.busy &&
-      listing.adding !== "loading"
-    ) {
-      loadAlerts(activeFilter, targetStation);
+    if (document.visibilityState === "visible" && activeFilter === "active") {
+      void listing.refresh();
     }
   };
   const timer = setInterval(reread, REFRESH_MS);
@@ -129,7 +120,7 @@ let emptyMessage = $derived.by(() => {
 });
 </script>
 
-<Panel {title} follows={filter === "active" ? "now" : undefined}>
+<Panel {title} follows={filter === "active" && !listing.paged ? "now" : undefined}>
   <div data-testid={containerTestId}>
     <fieldset class="mb-3">
       <legend class="sr-only">{m.fc_alerts_filter_label()}</legend>
@@ -156,7 +147,7 @@ let emptyMessage = $derived.by(() => {
     </fieldset>
 
     <QueryView state={listing.state} lines={2} {...words}>
-      {#snippet children(shown)}
+      {#snippet children(shown, stale)}
         {#if shown.items.length === 0}
           <p class="text-sm text-muted-foreground" data-testid={emptyTestId}>
             {emptyMessage}
@@ -170,6 +161,7 @@ let emptyMessage = $derived.by(() => {
             {place}
             {href}
             busy={listing.busy}
+            past={stale !== null}
           />
           {#if shown.next !== null && cutTestId}
             <p class="mt-2 text-sm text-muted-foreground" data-testid={cutTestId}>
