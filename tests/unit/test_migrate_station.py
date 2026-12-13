@@ -3875,6 +3875,91 @@ class TestMigrateRollbackRoundTrip:
         finally:
             fx.close()
 
+    @pytest.mark.parametrize("preexisting_target", [False, True])
+    def test_rollback_after_failed_auto_rollback_recovers_station(
+        self, tmp_path: Path, preexisting_target: bool
+    ) -> None:
+        """H1: manual rollback after exit 6 persists rollback progress and recovers station."""
+        fx = _setup_stage1_station(
+            tmp_path,
+            venv_fail_import=True,
+            pre_existing_target_network_helper=preexisting_target,
+            fail_systemctl_cmd={f"start {_TEST_RECORDER_UNIT}": (1, "usb glitch")},
+        )
+        try:
+            code, out, _ = fx.run_migrate(_forward_argv(fx))
+            assert code == 6, out
+            assert fx.old_data_dir.is_dir(), "auto-rollback already moved data back"
+
+            state_path = fx.root / "etc" / "silvasonic" / "stage2-migration" / "state.json"
+            state_after_6 = json.loads(state_path.read_text(encoding="utf-8"))
+            rb_done_after_6 = state_after_6.get("rollback_completed_steps", [])
+            assert "restore_data_dir" in rb_done_after_6, state_after_6
+            assert "restore_env_and_leftovers" in rb_done_after_6, state_after_6
+
+            # Operator fixed the USB glitch: clear fake systemctl failure.
+            s_doc = json.loads(fx.systemctl_state.read_text(encoding="utf-8"))
+            s_doc["fail_cmds"] = {}
+            s_doc["fail_once_cmds"] = {}
+            fx.systemctl_state.write_text(json.dumps(s_doc), encoding="utf-8")
+
+            c_dry, o_dry, _ = fx.run_migrate(_rollback_argv(fx, "--dry-run"))
+            assert c_dry == 0, o_dry
+            assert not any("rename /var/lib/silvasonic back" in step for step in o_dry["plan"]), (
+                o_dry["plan"]
+            )
+
+            code2, out2, _ = fx.run_migrate(_rollback_argv(fx))
+            assert code2 == 0, out2
+            assert out2["recording"] is True, out2
+            assert (
+                fx.old_data_dir
+                / "recorder/ultramic-384-evo-cafe/data/raw/2026-12-12T10-00-00Z.flac"
+            ).read_bytes() == b"precious-stage1-flac-audio-bytes"
+            if preexisting_target:
+                assert (
+                    fx.root / "var" / "lib" / "silvasonic" / "network-helper" / "last_trial.json"
+                ).is_file()
+        finally:
+            fx.close()
+
+    def test_forward_rollback_forward_rollback_again(self, tmp_path: Path) -> None:
+        """H1: try forward, roll back, try forward again, roll back again."""
+        fx = _setup_stage1_station(tmp_path)
+        try:
+            for round_no in (1, 2):
+                c_f, o_f, _ = fx.run_migrate(_forward_argv(fx))
+                assert c_f == 0, (round_no, o_f)
+                c_r, o_r, _ = fx.run_migrate(_rollback_argv(fx))
+                assert c_r == 0, (round_no, o_r)
+                assert o_r["recording"] is True
+                assert (fx.root / _LEFTOVER_JOURNALD_REL).is_file()
+        finally:
+            fx.close()
+
+    def test_manual_rollback_after_step12_failure(self, tmp_path: Path) -> None:
+        """H1: manual rollback recovers station after Step 12 failure."""
+        fx = _setup_stage1_station(
+            tmp_path, fail_systemctl_cmd={"restart silvasonic.target": (1, "target failed")}
+        )
+        try:
+            c_f, o_f, _ = fx.run_migrate(_forward_argv(fx))
+            assert c_f == 1 and o_f["failed_step"] == "activate_stage2_services", o_f
+            s_doc = json.loads(fx.systemctl_state.read_text(encoding="utf-8"))
+            s_doc["fail_cmds"] = {}
+            s_doc["fail_once_cmds"] = {}
+            fx.systemctl_state.write_text(json.dumps(s_doc), encoding="utf-8")
+
+            c_r, o_r, _ = fx.run_migrate(_rollback_argv(fx))
+            assert c_r == 0, o_r
+            assert o_r["recording"] is True
+            assert fx.old_data_dir.is_dir()
+            assert os.readlink(fx.root / "opt" / "silvasonic" / "current") == (
+                f"releases/{fx.stage1_release}"
+            )
+        finally:
+            fx.close()
+
 
 @pytest.mark.unit
 class TestMigrateSecretsBoundaryAndDryRun:
@@ -4158,6 +4243,9 @@ class TestMigrateSecretsBoundaryAndDryRun:
                 assert c_rb == 3, o_rb
                 assert o_rb["ok"] is False
                 assert o_rb["exit_code"] == 3
+                err_low = o_rb["error"].lower()
+                assert "move or remove" not in err_low, o_rb["error"]
+                assert f"remove {fx.old_data_host.lower()}" not in err_low, o_rb["error"]
                 assert _tree_digest(fx.root) == before_rb
                 rb_calls = _read_calls(fx.log_file)
                 assert not any(
