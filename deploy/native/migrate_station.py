@@ -1267,6 +1267,20 @@ def _evaluate_check(
                 f"pre-existing /{existing_cred_rel} will be moved into "
                 f"/{STATE_DIR_REL}/preexisting-credentials/ before writing the Stage 2 file"
             )
+    legacy_rec_dir = root / "etc" / "silvasonic" / "recorder"
+    if legacy_rec_dir.exists() or legacy_rec_dir.is_symlink():
+        if legacy_rec_dir.is_dir() and not legacy_rec_dir.is_symlink():
+            legacy_names = sorted(p.name for p in legacy_rec_dir.iterdir())
+            if legacy_names:
+                warnings.append(
+                    "leaving pre-existing /etc/silvasonic/recorder/ untouched ("
+                    + ", ".join(legacy_names)
+                    + ")"
+                )
+            else:
+                warnings.append("leaving pre-existing /etc/silvasonic/recorder/ untouched (empty)")
+        else:
+            warnings.append("leaving pre-existing /etc/silvasonic/recorder untouched")
     ctx.rclone_available = shutil.which("rclone") is not None
     if not ctx.rclone_available:
         warnings.append(
@@ -1634,6 +1648,33 @@ def _backup_recorder_dropins(root: Path, state: dict[str, Any]) -> None:
     _save_state(root, state)
 
 
+def _parse_iso_utc_epoch(raw: Any) -> float | None:
+    """Parse an ISO-8601 timestamp with timezone into Unix epoch seconds, or None."""
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = dt.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.timestamp()
+
+
+def _extract_recorder_recording_wall_s(doc: dict[str, Any], *, stopped_wall_s: float) -> float:
+    """Return the Recorder's own wall-clock timestamp for its first new segment/recording."""
+    ts_val = float(doc["timestamp"])
+    rec = doc.get("recorder")
+    if isinstance(rec, dict):
+        seg_ts = _parse_iso_utc_epoch(rec.get("last_segment_at"))
+        if seg_ts is not None and seg_ts >= stopped_wall_s:
+            return min(seg_ts, ts_val)
+    return ts_val
+
+
 def _verify_recorder_recording(
     root: Path,
     runtime_path: str,
@@ -1643,7 +1684,8 @@ def _verify_recorder_recording(
     before_mtime_ns: int,
     started_wall_s: float,
     timeout_s: float,
-) -> tuple[bool, str]:
+    stopped_wall_s: float = 0.0,
+) -> tuple[bool, str, float | None]:
     """Wait until ``unit`` is active on ``expected_release`` and reporting ``recording``."""
     instance_id = _install._instance_from_unit(unit)
     status_path = _install.under_root(root, runtime_path) / instance_id / "status.json"
@@ -1684,10 +1726,13 @@ def _verify_recorder_recording(
                         if rec_state != "recording":
                             last_reason = f"recorder_state={rec_state!r} (expected 'recording')"
                         else:
-                            return True, "ok"
+                            rec_ts = _extract_recorder_recording_wall_s(
+                                doc, stopped_wall_s=stopped_wall_s
+                            )
+                            return True, "ok", rec_ts
 
         if time.monotonic() >= deadline:
-            return False, last_reason
+            return False, last_reason, None
         time.sleep(_POLL_INTERVAL_S)
 
 
@@ -2326,6 +2371,9 @@ def _step_start_and_verify_recorders(
     """M5 Step 11: start every recorded Recorder and verify recording on the Stage 2 release."""
     units: list[str] = list(state.get("active_recorders", []))
     target_release = str(state["target_release"])
+    stopped_wall = float(state.get("recorders_stopped_wall_s", time.time()))
+
+    launch_meta: list[tuple[str, int, float]] = []
     for unit in units:
         inst_id = _install._instance_from_unit(unit)
         status_path = _install.under_root(root, STAGE2_RUNTIME_PATH) / inst_id / "status.json"
@@ -2337,8 +2385,11 @@ def _step_start_and_verify_recorders(
         if proc.returncode != 0:
             detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
             raise MigrateError(EXIT_ERROR, f"failed to start {unit}: {detail}")
+        launch_meta.append((unit, before_mtime_ns, started_wall_s))
 
-        ok, reason = _verify_recorder_recording(
+    verified_times: list[float] = []
+    for unit, before_mtime_ns, started_wall_s in launch_meta:
+        ok, reason, rec_wall_s = _verify_recorder_recording(
             root,
             STAGE2_RUNTIME_PATH,
             unit,
@@ -2346,12 +2397,13 @@ def _step_start_and_verify_recorders(
             before_mtime_ns=before_mtime_ns,
             started_wall_s=started_wall_s,
             timeout_s=timeout_s,
+            stopped_wall_s=stopped_wall,
         )
-        if not ok:
+        if not ok or rec_wall_s is None:
             raise MigrateError(EXIT_ERROR, f"Recorder {unit} failed Stage 2 verification: {reason}")
+        verified_times.append(rec_wall_s)
 
-    resumed_wall = time.time()
-    stopped_wall = float(state.get("recorders_stopped_wall_s", resumed_wall))
+    resumed_wall = min(verified_times) if verified_times else stopped_wall
     gap_s = max(0.0, round(resumed_wall - stopped_wall, 3))
     state["recorders_resumed_wall_s"] = resumed_wall
     state["recording_gap_s"] = gap_s
@@ -3276,7 +3328,7 @@ def _execute_rollback(
         if proc.returncode != 0:
             detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
             raise MigrateError(EXIT_ERROR, f"failed to {verb} Stage 1 Recorder {unit}: {detail}")
-        ok, reason = _verify_recorder_recording(
+        ok, reason, _rec_ts = _verify_recorder_recording(
             root,
             stage1_runtime,
             unit,
