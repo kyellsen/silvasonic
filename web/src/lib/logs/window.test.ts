@@ -13,6 +13,7 @@ import {
   parsePeriod,
   parseWallMinute,
   resolvePeriod,
+  shouldShowLogEmpty,
   wallMinuteOf,
   withLogFilters,
   withPeriod,
@@ -281,13 +282,7 @@ describe("minute-precision wall time and period helpers", () => {
     ]);
   });
 
-  it("hides the empty-log notice before a read succeeds and while loading, waiting, errored or stopped", async () => {
-    const mod = (await import("./window.ts")) as Record<string, unknown>;
-    const shouldShowLogEmpty = mod.shouldShowLogEmpty as
-      | ((count: number, loaded: boolean, stateKind: string) => boolean)
-      | undefined;
-    expect(shouldShowLogEmpty).toBeTypeOf("function");
-    if (!shouldShowLogEmpty) return;
+  it("hides the empty-log notice before a read succeeds and while loading, waiting, errored or stopped", () => {
     expect(shouldShowLogEmpty(0, false, "connecting")).toBe(false);
     expect(shouldShowLogEmpty(0, false, "waiting")).toBe(false);
     expect(shouldShowLogEmpty(0, true, "waiting")).toBe(false);
