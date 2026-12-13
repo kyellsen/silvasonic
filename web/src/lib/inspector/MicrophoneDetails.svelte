@@ -5,9 +5,13 @@
 // microphone as the newest list has it, and its state as last reported while
 // the list could not be read again (under the list's quiet line), or while
 // the list has it no longer (with a note): an old green is never shown.
-import type { Schemas } from "#lib/api/client.ts";
+import ChevronRight from "@lucide/svelte/icons/chevron-right";
+import { untrack } from "svelte";
+import { api, call, type Schemas } from "#lib/api/client.ts";
+import { Query } from "#lib/api/query.svelte.ts";
 import { auth } from "#lib/auth/session.svelte.ts";
 import Facts from "#lib/components/Facts.svelte";
+import SelectField from "#lib/components/SelectField.svelte";
 import StaleLine from "#lib/components/StaleLine.svelte";
 import StateDot from "#lib/components/StateDot.svelte";
 import { formatDuration, formatSampleRate } from "#lib/format/duration.ts";
@@ -25,6 +29,8 @@ import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import { station } from "#lib/shell/station.svelte.ts";
 import MicrophoneForm from "#lib/station/MicrophoneForm.svelte";
+import ProfileFacts from "#lib/station/ProfileFacts.svelte";
+import { findProfile } from "#lib/station/profile-facts.ts";
 
 let {
   microphone: selected,
@@ -52,6 +58,60 @@ let past = $derived(stale !== null || listed === null);
 let activity = $derived(microphone.recording);
 let capture = $derived(microphone.capture ?? null);
 let writable = $derived(auth.can("operator"));
+
+const profilesQuery = new Query<Schemas["MicrophoneProfilePage"]>();
+let browseProfiles = $state(false);
+let inspectedSlug = $state("");
+
+// Read the profiles list for the selected microphone, and refresh when its
+// assigned profile changes so `in_use` reflects saved edits.
+$effect(() => {
+  void selected.id;
+  untrack(() => {
+    browseProfiles = false;
+    inspectedSlug = "";
+  });
+});
+
+$effect(() => {
+  void microphone.id;
+  void microphone.profile_slug;
+  untrack(() => {
+    void profilesQuery.load((signal) => call(api.GET("/microphone-profiles", { signal })));
+  });
+  return () => profilesQuery.abort();
+});
+
+let profiles = $derived(profilesQuery.state.kind === "ok" ? profilesQuery.state.data.items : null);
+let assignedProfile = $derived(
+  profiles !== null && microphone.profile_slug
+    ? findProfile(profiles, microphone.profile_slug)
+    : null,
+);
+let profileBrowserOptions = $derived(
+  (profiles ?? []).map((p) => ({
+    value: p.slug,
+    label: p.name === p.slug ? p.slug : `${p.name} (${p.slug})`,
+  })),
+);
+
+$effect(() => {
+  const list = profiles;
+  const current = microphone.profile_slug;
+  if (!list || list.length === 0) return;
+  untrack(() => {
+    if (inspectedSlug && list.some((p) => p.slug === inspectedSlug)) return;
+    if (current && list.some((p) => p.slug === current)) {
+      inspectedSlug = current;
+      return;
+    }
+    inspectedSlug = list[0]?.slug ?? "";
+  });
+});
+
+let inspectedProfile = $derived(
+  profiles !== null && inspectedSlug ? findProfile(profiles, inspectedSlug) : null,
+);
 
 function time(value: string | null | undefined): string | null {
   return value ? formatDateTime(new Date(value), i18n.locale, range.zone) : null;
@@ -114,32 +174,97 @@ function time(value: string | null | undefined): string | null {
 
   {#if writable && listed !== null}
     <MicrophoneForm microphoneId={microphone.id} focusRequest={focusEdit} />
+    {#if profiles !== null && profiles.length > 0}
+      <div>
+        <button
+          type="button"
+          class="flex min-h-9 w-full items-center gap-1.5 rounded-md px-1 text-left text-sm text-muted-foreground hover:text-foreground"
+          aria-expanded={browseProfiles}
+          aria-controls="profile-browser-panel"
+          onclick={() => (browseProfiles = !browseProfiles)}
+          data-testid="profile-browser-toggle"
+        >
+          <ChevronRight
+            class="size-4 shrink-0 transition-transform {browseProfiles ? 'rotate-90' : ''}"
+            aria-hidden="true"
+          />
+          <span>{m.sd_profile_browse_toggle()}</span>
+        </button>
+        {#if browseProfiles}
+          <div
+            id="profile-browser-panel"
+            class="mt-2 space-y-3 rounded-lg border border-border bg-muted/20 p-3.5"
+            data-testid="profile-browser"
+          >
+            <SelectField
+              label={m.sd_profile_browse_label()}
+              value={inspectedSlug}
+              options={profileBrowserOptions}
+              onchange={(value) => (inspectedSlug = value)}
+              testid="profile-browser-select"
+            />
+            {#if inspectedSlug}
+              <ProfileFacts slug={inspectedSlug} profile={inspectedProfile} />
+            {/if}
+          </div>
+        {/if}
+      </div>
+    {/if}
   {/if}
 
-  <section>
+  <section data-testid="microphone-capture-section">
     <h4 class="mb-1 text-sm font-medium">{m.microphone_capture()}</h4>
-    <Facts
-      rows={[
-        { term: m.microphone_profile(), value: microphone.profile_slug, mono: true },
-        {
-          term: m.microphone_sample_rate(),
-          value: capture ? formatSampleRate(capture.sample_rate_hz, i18n.locale) : null,
-        },
-        { term: m.microphone_channels(), value: capture ? String(capture.channels) : null },
-        { term: m.microphone_format(), value: capture?.sample_format, mono: true },
-        {
-          term: m.microphone_segment(),
-          value: capture ? formatDuration(capture.segment_duration_s, i18n.locale) : null,
-        },
-        {
-          term: m.microphone_gain(),
-          value:
-            capture?.gain_db === undefined
-              ? null
-              : `${formatNumber(capture.gain_db, i18n.locale, 1)} dB`,
-        },
-      ]}
-    />
+    {#if microphone.profile_slug && profiles !== null}
+      <ProfileFacts slug={microphone.profile_slug} profile={assignedProfile} />
+      {#if assignedProfile === null && capture !== null}
+        <div class="mt-2">
+          <Facts
+            rows={[
+              {
+                term: m.microphone_sample_rate(),
+                value: formatSampleRate(capture.sample_rate_hz, i18n.locale),
+              },
+              { term: m.microphone_channels(), value: String(capture.channels) },
+              { term: m.microphone_format(), value: capture.sample_format, mono: true },
+              {
+                term: m.microphone_segment(),
+                value: formatDuration(capture.segment_duration_s, i18n.locale),
+              },
+              {
+                term: m.microphone_gain(),
+                value:
+                  capture.gain_db === undefined
+                    ? null
+                    : `${formatNumber(capture.gain_db, i18n.locale, 1)}\u00a0dB`,
+              },
+            ]}
+          />
+        </div>
+      {/if}
+    {:else}
+      <Facts
+        rows={[
+          { term: m.microphone_profile(), value: microphone.profile_slug, mono: true },
+          {
+            term: m.microphone_sample_rate(),
+            value: capture ? formatSampleRate(capture.sample_rate_hz, i18n.locale) : null,
+          },
+          { term: m.microphone_channels(), value: capture ? String(capture.channels) : null },
+          { term: m.microphone_format(), value: capture?.sample_format, mono: true },
+          {
+            term: m.microphone_segment(),
+            value: capture ? formatDuration(capture.segment_duration_s, i18n.locale) : null,
+          },
+          {
+            term: m.microphone_gain(),
+            value:
+              capture?.gain_db === undefined
+                ? null
+                : `${formatNumber(capture.gain_db, i18n.locale, 1)}\u00a0dB`,
+          },
+        ]}
+      />
+    {/if}
   </section>
 
   <section>

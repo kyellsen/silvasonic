@@ -1,5 +1,7 @@
-// The station's log lines as the Diagnostics page follows them: the recent
-// lines from `GET /logs`, then each new one from `GET /logs/stream` (SSE).
+// The station's log lines as the Diagnostics page follows them: in live mode
+// the recent lines from `GET /logs` then each new one from `GET /logs/stream`
+// (SSE); when looking back at a past window (`from`/`to`), a single `GET /logs`
+// read with no stream opened.
 //
 // The lines sit in a ring buffer of fixed size, so a tab left open holds as
 // many lines after a week as after a minute. Each line gets an id of its own,
@@ -12,8 +14,8 @@
 // once and not asked again.
 //
 // `stop` ends everything: it calls the request off (which closes the
-// connection) and the wait for the next attempt. The page stops when it is
-// left or its tab is hidden, and starts again when it is shown.
+// connection) and the wait for the next attempt. The page stops live following
+// when it is left or its tab is hidden, and starts again when it is shown.
 import type { Client } from "openapi-fetch";
 import {
   type ApiResult,
@@ -40,10 +42,34 @@ export interface LiveLine {
   service: string;
 }
 
-/** The filters of both reads, as the contract names them. */
+/** The filters of `GET /logs` (live tail forwards `component_id` and `min_level` to `/logs/stream`). */
 export interface LogQuery {
   component_id?: string[];
   min_level?: LogLevel;
+  q?: string;
+  from?: string;
+  to?: string;
+  cursor?: string;
+}
+
+/** Whether `query` asks for a past time window rather than the live tail. */
+export function isWindowQuery(query: LogQuery): boolean {
+  return Boolean(query.from || query.to);
+}
+
+/**
+ * Unicode case folding matching Python's `str.casefold()` (used by `GET /logs`):
+ * lowering, uppercasing, and lowering again folds `ß` and `ẞ` to `ss` and
+ * expands Unicode ligatures; final sigma folds to medial sigma.
+ */
+function foldCase(text: string): string {
+  return text.toLowerCase().toUpperCase().toLowerCase().replaceAll("\u03c2", "\u03c3");
+}
+
+/** Case-insensitive substring check matching `GET /logs`'s `q` filter for live stream lines. */
+export function matchesLogSearch(line: LogLine, needle: string | undefined): boolean {
+  if (!needle) return true;
+  return foldCase(line.message).includes(foldCase(needle));
 }
 
 /** Lines the panel keeps. */
@@ -62,15 +88,31 @@ export type LiveState =
   | { kind: "live" }
   /** Connects again in `seconds`; `problem` is the station's answer, null when none came. */
   | { kind: "waiting"; seconds: number; problem: Problem | null }
-  | { kind: "unavailable" };
+  | { kind: "unavailable" }
+  /** Reading a past window (`GET /logs` with `from`/`to`); no stream is open. */
+  | { kind: "loading" }
+  /** Showing a past window (`GET /logs` with `from`/`to`); live tail is stopped. */
+  | { kind: "window" }
+  /** Reading a past window failed; `problem` is the station's answer, null when unreachable. */
+  | { kind: "error"; problem: Problem | null };
 
 /** The two reads, so a test can answer them. */
 export interface LogSource {
-  recent(query: LogQuery, signal: AbortSignal): Promise<ApiResult<{ items: LogLine[] }>>;
+  recent(
+    query: LogQuery,
+    signal: AbortSignal,
+  ): Promise<ApiResult<{ items: LogLine[]; next_cursor?: string | null }>>;
   stream(
     query: LogQuery,
     signal: AbortSignal,
   ): Promise<ApiResult<ReadableStream<Uint8Array> | null>>;
+}
+
+function streamQueryOf(query: LogQuery): LogQuery {
+  return {
+    ...(query.component_id ? { component_id: query.component_id } : {}),
+    ...(query.min_level ? { min_level: query.min_level } : {}),
+  };
 }
 
 /**
@@ -83,7 +125,13 @@ export function logsOf(client: Client<paths>): LogSource {
     recent: (query, signal) =>
       call(client.GET("/logs", { params: { query: { ...query, limit: RECENT_LINES } }, signal })),
     stream: (query, signal) =>
-      call(client.GET("/logs/stream", { params: { query }, parseAs: "stream", signal })),
+      call(
+        client.GET("/logs/stream", {
+          params: { query: streamQueryOf(query) },
+          parseAs: "stream",
+          signal,
+        }),
+      ),
   };
 }
 
@@ -131,16 +179,26 @@ export class LiveLogs {
   paused = $state(false);
   /** Lines that arrived since the pause, at most the size of the buffer. */
   missed = $state(0);
+  /** Whether a past window has older matching lines behind `next_cursor`. */
+  hasMore = $state(false);
+  /** Whether an older page of the current past window is being read. */
+  loadingMore = $state(false);
+  /** Whether the latest request for older lines failed (lines kept; retryable). */
+  moreFailed = $state(false);
+  /** Whether at least one `GET /logs` read for the current query has succeeded. */
+  loaded = $state(false);
 
   readonly #source: LogSource;
   readonly #schedule: Schedule;
   readonly #buffer: RingBuffer<LiveLine>;
   #query: LogQuery = {};
+  #cursor: string | null = null;
   #run = 0;
   #attempt = 0;
   #nextId = 0;
   #shown = true;
   #controller: AbortController | null = null;
+  #moreController: AbortController | null = null;
   #timer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(
@@ -155,12 +213,23 @@ export class LiveLogs {
     this.#buffer = new RingBuffer<LiveLine>(capacity);
   }
 
-  /** Follows the lines that match `query`; a running follow is called off first. */
+  /**
+   * Reads the lines that match `query`; a running follow or read is called off
+   * first. When `from` or `to` is set, runs a single `GET /logs` snapshot with
+   * no live stream; otherwise reads recent lines and follows `GET /logs/stream`.
+   */
   start(query: LogQuery): void {
     this.#end();
     this.#query = query;
     this.#attempt = 0;
-    void this.#connect(++this.#run);
+    this.loaded = false;
+    if (isWindowQuery(query)) {
+      this.paused = false;
+      this.missed = 0;
+      void this.#loadWindow(++this.#run);
+    } else {
+      void this.#connect(++this.#run);
+    }
   }
 
   /** Calls the request and the next attempt off; the lines stay on screen. */
@@ -179,12 +248,76 @@ export class LiveLogs {
     this.#show();
   }
 
+  /** Loads the next older page of the current past window and prepends it chronologically. */
+  async loadMore(): Promise<void> {
+    if (this.state.kind !== "window" || this.#cursor === null || this.loadingMore) return;
+    const run = this.#run;
+    const cursor = this.#cursor;
+    this.loadingMore = true;
+    this.moreFailed = false;
+    const controller = new AbortController();
+    this.#moreController = controller;
+    const page = await this.#source.recent({ ...this.#query, cursor }, controller.signal);
+    if (run !== this.#run) return;
+    this.#moreController = null;
+    this.loadingMore = false;
+    if (page.kind !== "ok") {
+      this.moreFailed = true;
+      return;
+    }
+    const older: LiveLine[] = [];
+    for (const line of [...page.data.items].reverse()) {
+      if (isLogLine(line)) older.push(this.#makeLine(line));
+    }
+    this.lines = [...older, ...this.lines];
+    const next = page.data.next_cursor ?? null;
+    this.#cursor = next && next !== cursor ? next : null;
+    this.hasMore = this.#cursor !== null;
+  }
+
   #end(): void {
     this.#run += 1;
+    this.#shown = true;
     this.#controller?.abort();
     this.#controller = null;
+    this.#moreController?.abort();
+    this.#moreController = null;
+    this.#cursor = null;
+    this.hasMore = false;
+    this.loadingMore = false;
+    this.moreFailed = false;
     if (this.#timer !== null) clearTimeout(this.#timer);
     this.#timer = null;
+  }
+
+  async #loadWindow(run: number): Promise<void> {
+    this.state = { kind: "loading" };
+    const controller = new AbortController();
+    this.#controller = controller;
+    const recent = await this.#source.recent(this.#query, controller.signal);
+    if (run !== this.#run) return;
+    this.#controller = null;
+    if (recent.kind !== "ok") {
+      if (recent.kind === "problem" && isUnavailable(recent.problem)) {
+        this.state = { kind: "unavailable" };
+      } else {
+        this.state = {
+          kind: "error",
+          problem: recent.kind === "problem" ? recent.problem : null,
+        };
+      }
+      return;
+    }
+    this.#buffer.clear();
+    const entries: LiveLine[] = [];
+    for (const line of [...recent.data.items].reverse()) {
+      if (isLogLine(line)) entries.push(this.#makeLine(line));
+    }
+    this.lines = entries;
+    this.#cursor = recent.data.next_cursor ?? null;
+    this.hasMore = this.#cursor !== null;
+    this.loaded = true;
+    this.state = { kind: "window" };
   }
 
   async #connect(run: number): Promise<void> {
@@ -203,8 +336,9 @@ export class LiveLogs {
     for (const line of [...recent.data.items].reverse()) {
       if (isLogLine(line)) this.#push(line);
     }
+    this.loaded = true;
     this.#show();
-    const opened = await this.#source.stream(this.#query, controller.signal);
+    const opened = await this.#source.stream(streamQueryOf(this.#query), controller.signal);
     if (run !== this.#run) return;
     if (opened.kind !== "ok" || opened.data === null) {
       this.#retry(run, opened.kind === "ok" ? { kind: "unreachable" } : opened);
@@ -230,7 +364,7 @@ export class LiveLogs {
         let added = 0;
         for (const data of parser.push(decoder.decode(value, { stream: true }))) {
           const line = parseLine(data);
-          if (line === null) continue;
+          if (line === null || !matchesLogSearch(line, this.#query.q)) continue;
           this.#push(line);
           added += 1;
         }
@@ -243,11 +377,15 @@ export class LiveLogs {
     }
   }
 
-  #push(line: LogLine): void {
+  #makeLine(line: LogLine): LiveLine {
     const service = line.component_id.split(":", 1)[0] ?? line.component_id;
     this.#nextId += 1;
-    this.#buffer.push({ id: this.#nextId, line, service });
     if (!this.services.includes(service)) this.services = [...this.services, service];
+    return { id: this.#nextId, line, service };
+  }
+
+  #push(line: LogLine): void {
+    this.#buffer.push(this.#makeLine(line));
   }
 
   #add(count: number): void {
@@ -261,8 +399,10 @@ export class LiveLogs {
   /** Shows the buffer before the next frame; more lines until then join the same update. */
   #show(): void {
     if (!this.#shown) return;
+    const run = this.#run;
     this.#shown = false;
     this.#schedule(() => {
+      if (run !== this.#run) return;
       this.#shown = true;
       if (!this.paused) this.lines = this.#buffer.toArray();
     });

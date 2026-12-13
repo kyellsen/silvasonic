@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import type { Schemas } from "#lib/api/client.ts";
 import type { QueryState, Stale } from "#lib/api/query.svelte.ts";
 import {
+  activeAnalysisAlerts,
+  analysisTileState,
   recordingTileState,
   storageTileState,
   tileStateTone,
@@ -144,5 +146,174 @@ describe("uploadTileState", () => {
     expect(uploadTileState({ kind: "ok", data: syncOf("idle", 0, "set"), stale: STALE })).toBe(
       "unknown",
     );
+  });
+});
+
+function analysisStatusOf(
+  pendingCount: number,
+  components: { id: string; kind: string; state: string }[],
+): Schemas["StationStatus"] {
+  return {
+    analysis: { pending_count: pendingCount },
+    components: components.map((component) => ({
+      ...component,
+      updated_at: "2026-12-05T18:49:50Z",
+    })),
+  } as unknown as Schemas["StationStatus"];
+}
+
+function alertOf(
+  code: string,
+  severity: Schemas["Alert"]["severity"],
+  state: Schemas["Alert"]["state"] = "active",
+): Schemas["Alert"] {
+  return {
+    id: `00000000-0000-4000-8000-000000000001`,
+    code,
+    severity,
+    state,
+    subject: { type: "module", id: "birdnet" },
+    params: {},
+    raised_at: "2026-12-05T18:20:00Z",
+  };
+}
+
+function moduleOf(id: string, overrides: Partial<Schemas["Module"]> = {}): Schemas["Module"] {
+  return {
+    id,
+    category: "analysis",
+    available: true,
+    enabled: true,
+    state: "running",
+    message: null,
+    activity: { pending_count: 0 },
+    updated_at: "2026-12-05T18:00:00Z",
+    ...overrides,
+  } as Schemas["Module"];
+}
+
+describe("activeAnalysisAlerts", () => {
+  it("returns only fresh active alerts with an analysis.* code", () => {
+    const items = [
+      alertOf("analysis.lagging", "warning", "active"),
+      alertOf("analysis.stalled", "warning", "resolved"),
+      alertOf("storage.warning", "warning", "active"),
+      alertOf("station.location_missing", "warning", "active"),
+    ];
+    expect(activeAnalysisAlerts({ kind: "ok", data: { items, next_cursor: null } })).toEqual([
+      items[0],
+    ]);
+    expect(
+      activeAnalysisAlerts({ kind: "ok", data: { items, next_cursor: null }, stale: STALE }),
+    ).toEqual([]);
+    expect(activeAnalysisAlerts({ kind: "unavailable" })).toEqual([]);
+  });
+});
+
+describe("analysisTileState", () => {
+  it("is ok when at least one analyzer runs or idles and invents no pending_count threshold", () => {
+    const running = analysisStatusOf(0, [
+      { id: "birdnet", kind: "analysis", state: "running" },
+      { id: "bats", kind: "analysis", state: "stopped" },
+    ]);
+    expect(analysisTileState({ kind: "ok", data: running })).toBe("ok");
+
+    // High pending_count alone never degrades the tile without an API alert or failed component.
+    const busy = analysisStatusOf(5000, [
+      { id: "birdnet", kind: "analysis", state: "running" },
+      { id: "bats", kind: "analysis", state: "idle" },
+    ]);
+    expect(
+      analysisTileState(
+        { kind: "ok", data: busy },
+        {
+          kind: "ok",
+          data: { items: [alertOf("storage.critical", "critical")], next_cursor: null },
+        },
+      ),
+    ).toBe("ok");
+  });
+
+  it("is warning on active warning analysis alerts or a starting analyzer component", () => {
+    const running = analysisStatusOf(12, [{ id: "birdnet", kind: "analysis", state: "running" }]);
+    for (const code of ["analysis.lagging", "analysis.stalled", "analysis.failing"]) {
+      expect(
+        analysisTileState(
+          { kind: "ok", data: running },
+          { kind: "ok", data: { items: [alertOf(code, "warning")], next_cursor: null } },
+        ),
+      ).toBe("warning");
+    }
+
+    const starting = analysisStatusOf(4, [{ id: "birdnet", kind: "analysis", state: "starting" }]);
+    expect(analysisTileState({ kind: "ok", data: starting })).toBe("warning");
+  });
+
+  it("is critical when an analysis component failed or an active analysis alert is critical", () => {
+    const failed = analysisStatusOf(5, [
+      { id: "birdnet", kind: "analysis", state: "running" },
+      { id: "bats", kind: "analysis", state: "failed" },
+    ]);
+    expect(analysisTileState({ kind: "ok", data: failed })).toBe("critical");
+
+    // Non-analysis component failures do not turn the Analysis tile critical.
+    const otherFailed = analysisStatusOf(0, [
+      { id: "capture:mic-1", kind: "capture", state: "failed" },
+      { id: "birdnet", kind: "analysis", state: "running" },
+    ]);
+    expect(analysisTileState({ kind: "ok", data: otherFailed })).toBe("ok");
+
+    const running = analysisStatusOf(2, [{ id: "birdnet", kind: "analysis", state: "running" }]);
+    expect(
+      analysisTileState(
+        { kind: "ok", data: running },
+        {
+          kind: "ok",
+          data: { items: [alertOf("analysis.future", "critical")], next_cursor: null },
+        },
+      ),
+    ).toBe("critical");
+  });
+
+  it("is neutral when every analyzer is switched off", () => {
+    const allStopped = analysisStatusOf(0, [
+      { id: "birdnet", kind: "analysis", state: "stopped" },
+      { id: "bats", kind: "analysis", state: "stopped" },
+    ]);
+    expect(analysisTileState({ kind: "ok", data: allStopped })).toBe("neutral");
+
+    // Falls back to /modules when status.components lists no analysis components.
+    const noComponents = analysisStatusOf(0, [
+      { id: "indexing", kind: "indexing", state: "running" },
+    ]);
+    expect(
+      analysisTileState({ kind: "ok", data: noComponents }, undefined, {
+        kind: "ok",
+        data: {
+          items: [moduleOf("birdnet", { enabled: false, state: "disabled", activity: {} })],
+          next_cursor: null,
+        },
+      }),
+    ).toBe("neutral");
+  });
+
+  it("is unknown for non-ok/stale status, unknown/unrecognized component states, or missing components", () => {
+    const running = analysisStatusOf(0, [{ id: "birdnet", kind: "analysis", state: "running" }]);
+    expect(analysisTileState({ kind: "loading" })).toBe("unknown");
+    expect(analysisTileState({ kind: "unavailable" })).toBe("unknown");
+    expect(analysisTileState({ kind: "unreachable" })).toBe("unknown");
+    expect(analysisTileState(PROBLEM)).toBe("unknown");
+    expect(analysisTileState({ kind: "ok", data: running, stale: STALE })).toBe("unknown");
+
+    const unknownComp = analysisStatusOf(0, [
+      { id: "birdnet", kind: "analysis", state: "unknown" },
+    ]);
+    expect(analysisTileState({ kind: "ok", data: unknownComp })).toBe("unknown");
+
+    const futureState = analysisStatusOf(0, [{ id: "birdnet", kind: "analysis", state: "paused" }]);
+    expect(analysisTileState({ kind: "ok", data: futureState })).toBe("unknown");
+
+    const noComponents = analysisStatusOf(0, [{ id: "api", kind: "api", state: "running" }]);
+    expect(analysisTileState({ kind: "ok", data: noComponents })).toBe("unknown");
   });
 });

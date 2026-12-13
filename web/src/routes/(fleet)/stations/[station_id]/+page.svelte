@@ -1,25 +1,42 @@
 <script lang="ts">
-// Console › Station detail (ADR-0047 §2.7, Phase 6): full status, microphones,
-// storage, daily detection timeline, station alerts, and station tokens.
+// Console › Station detail (ADR-0047 §2.7, Phase 6): full status (including
+// software version and dropped reports), microphones, storage, detection
+// timeline, paginated alert history, station tokens, and admin station removal.
 import { untrack } from "svelte";
 import { call } from "#lib/api/client.ts";
 import { type FleetSchemas, fleetApi } from "#lib/api/fleet.ts";
 import { Query, type QueryState } from "#lib/api/query.svelte.ts";
+import { auth } from "#lib/auth/session.svelte.ts";
 import Chart from "#lib/charts/Chart.svelte";
 import type { ChartOption } from "#lib/charts/echarts.ts";
 import EmptyState from "#lib/components/EmptyState.svelte";
 import Facts from "#lib/components/Facts.svelte";
 import Panel from "#lib/components/Panel.svelte";
 import QueryView from "#lib/components/QueryView.svelte";
+import SelectField from "#lib/components/SelectField.svelte";
 import StateDot from "#lib/components/StateDot.svelte";
+import FleetAlertsPanel from "#lib/fleet/FleetAlertsPanel.svelte";
+import RemoveStationPanel from "#lib/fleet/RemoveStationPanel.svelte";
+import { canRemoveStation } from "#lib/fleet/remove.ts";
 import {
   detectionsToday,
+  droppedReportsCount,
+  droppedReportsTone,
   formatClockSummary,
   microphoneNameIn,
+  softwareVersionOf,
   stateTone,
   zoneOf,
 } from "#lib/fleet/stations.ts";
 import TokensPanel from "#lib/fleet/TokensPanel.svelte";
+import {
+  FLEET_TIMELINE_BUCKETS,
+  type FleetTimelineBucket,
+  shouldShowBucketPicker,
+  timelineBucketLabel,
+  timelineBucketOf,
+  withTimelineBucket,
+} from "#lib/fleet/timeline.ts";
 import { fetchAllStationTokens, TOKEN_PAGE_LIMIT } from "#lib/fleet/tokens.ts";
 import { fleetWords } from "#lib/fleet/words.ts";
 import { formatBytes } from "#lib/format/bytes.ts";
@@ -34,19 +51,21 @@ import {
   stationStateLabel,
 } from "#lib/labels.ts";
 import { m } from "#lib/paraglide/messages.js";
-import AlertList from "#lib/shell/AlertList.svelte";
-import { REFRESH_MS } from "#lib/shell/station.svelte.ts";
+import { station as appStation, REFRESH_MS } from "#lib/shell/station.svelte.ts";
 import { cleanupForecast } from "#lib/station/forecast.ts";
 import StorageCard from "#lib/station/StorageCard.svelte";
+import { goto } from "$app/navigation";
 import { page } from "$app/state";
 
-const ALERT_LIMIT = 100;
-
 let stationId = $derived(page.params.station_id ?? "");
+let bucket = $derived(timelineBucketOf(page.url.searchParams));
+let canRemove = $derived(canRemoveStation(auth.session, appStation.info.data));
+let bucketOptions = $derived(
+  FLEET_TIMELINE_BUCKETS.map((value) => ({ value, label: timelineBucketLabel(value) })),
+);
 
 const stationQuery = new Query<FleetSchemas["FleetStation"]>({ within: REFRESH_MS });
 const timelineQuery = new Query<FleetSchemas["DetectionTimeline"]>({ within: REFRESH_MS });
-const alertsQuery = new Query<FleetSchemas["FleetAlertPage"]>({ within: REFRESH_MS });
 const tokensQuery = new Query<FleetSchemas["StationTokenPage"]>({ within: REFRESH_MS });
 
 let now = $state(new Date());
@@ -69,7 +88,7 @@ function loadTokens(id: string, how: "refresh" | "load" = "refresh"): void {
   void (how === "load" ? tokensQuery.load(request) : tokensQuery.refresh(request));
 }
 
-function load(id: string): void {
+function load(id: string, currentBucket: FleetTimelineBucket): void {
   if (!id) return;
   now = new Date();
   void stationQuery.refresh(async (signal) => {
@@ -87,15 +106,7 @@ function load(id: string): void {
   void timelineQuery.refresh((signal) =>
     call(
       fleetApi.GET("/stations/{station_id}/stats/detections/timeline", {
-        params: { path: { station_id: id }, query: { bucket: "day" } },
-        signal,
-      }),
-    ),
-  );
-  void alertsQuery.refresh((signal) =>
-    call(
-      fleetApi.GET("/alerts", {
-        params: { query: { state: ["active"], station_id: [id], limit: ALERT_LIMIT } },
+        params: { path: { station_id: id }, query: { bucket: currentBucket } },
         signal,
       }),
     ),
@@ -105,11 +116,12 @@ function load(id: string): void {
 
 $effect(() => {
   const id = stationId;
+  const currentBucket = bucket;
   if (!id) return;
   stationNotFound = false;
-  untrack(() => load(id));
+  untrack(() => load(id, currentBucket));
   const reread = (): void => {
-    if (document.visibilityState === "visible") load(id);
+    if (document.visibilityState === "visible") load(id, currentBucket);
   };
   const timer = setInterval(reread, REFRESH_MS);
   document.addEventListener("visibilitychange", reread);
@@ -118,10 +130,14 @@ $effect(() => {
     document.removeEventListener("visibilitychange", reread);
     stationQuery.abort();
     timelineQuery.abort();
-    alertsQuery.abort();
     tokensQuery.abort();
   };
 });
+
+function setBucket(value: string): void {
+  const search = withTimelineBucket(page.url.searchParams, value).toString();
+  void goto(`${page.url.pathname}${search === "" ? "" : `?${search}`}`, { reset: false });
+}
 
 let currentStation = $derived(stationQuery.data);
 let zone = $derived(currentStation ? (zoneOf(currentStation) ?? "UTC") : "UTC");
@@ -189,6 +205,8 @@ function storageState(storage: FleetSchemas["Storage"]): QueryState<FleetSchemas
       {@const knownStationZone = zoneOf(station)}
       {@const clockText = formatClockSummary(station, i18n.locale)}
       {@const today = detectionsToday(station, now)}
+      {@const dropped = droppedReportsCount(station)}
+      {@const droppedTone = droppedReportsTone(dropped, past)}
       {@const forecast =
         report.storage?.retention_level === "normal" &&
         report.storage.days_until_cleanup !== null &&
@@ -312,11 +330,37 @@ function storageState(storage: FleetSchemas["Storage"]): QueryState<FleetSchemas
                         ? `${formatNumber(resources.temperature_c, i18n.locale, 1)} °C`
                         : null,
                   },
-                  { term: m.identity_software(), value: report.station.software.version },
+                  { term: m.identity_software(), value: softwareVersionOf(station) },
                   { term: m.identity_hardware(), value: report.station.hardware?.model ?? null },
                   { term: m.identity_timezone(), value: report.station.timezone },
                 ]}
               />
+              <dl class="border-t text-sm">
+                <div
+                  class="flex items-baseline justify-between gap-4 py-2"
+                  data-testid="fleet-detail-dropped"
+                  data-tone={droppedTone ?? "none"}
+                >
+                  <dt class="shrink-0 text-muted-foreground">{m.fc_dropped_reports()}</dt>
+                  <dd class="num min-w-0 text-right">
+                    {#if droppedTone}
+                      <span
+                        class="inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-xs font-medium {past
+                          ? 'bg-muted text-muted-foreground'
+                          : 'bg-warning-soft text-warning-text'}"
+                      >
+                        <StateDot tone={droppedTone} />
+                        {formatNumber(dropped, i18n.locale)}
+                      </span>
+                    {:else}
+                      {formatNumber(dropped, i18n.locale)}
+                    {/if}
+                  </dd>
+                </div>
+              </dl>
+              {#if dropped > 0}
+                <p class="text-xs text-muted-foreground">{m.fc_dropped_reports_hint()}</p>
+              {/if}
             </div>
           </Panel>
 
@@ -378,6 +422,17 @@ function storageState(storage: FleetSchemas["Storage"]): QueryState<FleetSchemas
 
           <Panel title={m.fleet_timeline_title()} follows="now">
             <div data-testid="fleet-detail-timeline">
+              {#if shouldShowBucketPicker()}
+                <div class="mb-3 max-w-xs">
+                  <SelectField
+                    label={m.fc_timeline_bucket_label()}
+                    value={bucket}
+                    options={bucketOptions}
+                    onchange={setBucket}
+                    testid="filter-timeline-bucket"
+                  />
+                </div>
+              {/if}
               <QueryView state={timelineQuery.state} lines={4} {...words}>
                 {#snippet children(timeline)}
                   {#if timeline.items.length === 0}
@@ -411,30 +466,16 @@ function storageState(storage: FleetSchemas["Storage"]): QueryState<FleetSchemas
           </Panel>
         </div>
 
-        <Panel title={m.fleet_station_alerts_title()} follows="now">
-          <div data-testid="fleet-detail-alerts">
-            <QueryView state={alertsQuery.state} lines={2} {...words}>
-              {#snippet children(page)}
-                {#if page.items.length === 0}
-                  <p class="text-sm text-muted-foreground" data-testid="fleet-detail-alerts-none">
-                    {m.notifications_none()}
-                  </p>
-                {:else}
-                  <AlertList
-                    alerts={page.items}
-                    {now}
-                    microphoneName={(id) => microphoneNameIn([station], id)}
-                  />
-                  {#if page.next_cursor !== null}
-                    <p class="mt-2 text-sm text-muted-foreground" data-testid="fleet-detail-alerts-cut">
-                      {m.fleet_alerts_cut({ count: formatNumber(page.items.length, i18n.locale) })}
-                    </p>
-                  {/if}
-                {/if}
-              {/snippet}
-            </QueryView>
-          </div>
-        </Panel>
+        <FleetAlertsPanel
+          title={m.fleet_station_alerts_title()}
+          stationId={station.id}
+          {now}
+          microphoneName={(id) => microphoneNameIn([station], id)}
+          zoneFor={() => zone}
+          containerTestId="fleet-detail-alerts"
+          emptyTestId="fleet-detail-alerts-none"
+          radioName="fleet-station-alerts-filter"
+        />
 
         <TokensPanel
           stationId={station.id}
@@ -443,6 +484,10 @@ function storageState(storage: FleetSchemas["Storage"]): QueryState<FleetSchemas
           {now}
           onchange={() => loadTokens(station.id, "load")}
         />
+
+        {#if canRemove}
+          <RemoveStationPanel stationId={station.id} stationName={station.name} />
+        {/if}
       </div>
     {/snippet}
   </QueryView>
