@@ -139,7 +139,7 @@ let emptyMessage = $derived.by(() => {
       >
         {#each FLEET_ALERT_FILTERS as option (option)}
           <label
-            class="flex min-h-11 cursor-pointer items-center justify-center rounded-md px-3 text-sm whitespace-nowrap text-muted-foreground has-checked:bg-card has-checked:font-medium has-checked:text-foreground has-checked:shadow-sm has-focus-visible:outline-(length:--arbo-focus-width) has-focus-visible:outline-ring"
+            class="flex min-h-11 min-w-11 cursor-pointer items-center justify-center rounded-md px-3 text-sm whitespace-nowrap text-muted-foreground has-checked:bg-card has-checked:font-medium has-checked:text-foreground has-checked:shadow-sm has-focus-visible:outline-(length:--arbo-focus-width) has-focus-visible:outline-ring"
           >
             <input
               type="radio"
