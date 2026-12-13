@@ -3764,6 +3764,99 @@ class TestMigrateFailuresAndResume:
         finally:
             fx.close()
 
+    def test_forward_after_exit6_refuses_and_preserves_state_for_rollback(
+        self, tmp_path: Path
+    ) -> None:
+        """F1: forward after exit 6 (rollback_failed) must refuse with exit 3, never start over."""
+        fx = _setup_stage1_station(
+            tmp_path,
+            venv_fail_import=True,
+            fail_systemctl_cmd={f"start {_TEST_RECORDER_UNIT}": (1, "usb glitch")},
+        )
+        try:
+            code, out, _ = fx.run_migrate(_forward_argv(fx))
+            assert code == 6, out
+            state_path = fx.root / "etc" / "silvasonic" / "stage2-migration" / "state.json"
+            st6 = json.loads(state_path.read_text(encoding="utf-8"))
+            assert st6["status"] == "rollback_failed"
+            assert st6["active_recorders"] == [_TEST_RECORDER_UNIT]
+            assert st6["container_service_enabled_before"] is True
+
+            # Operator clears the glitch and tries re-running forward with a good Stage 2 tarball.
+            s_doc = json.loads(fx.systemctl_state.read_text(encoding="utf-8"))
+            s_doc["fail_cmds"] = {}
+            fx.systemctl_state.write_text(json.dumps(s_doc), encoding="utf-8")
+            good_tar, _good_rel = _build_release_tarball(
+                tmp_path,
+                version="0.13.2",
+                commit="3" * 40,
+                stage=2,
+                models=_default_test_model_manifest(),
+            )
+            for extra in (("--dry-run",), ()):
+                argv = _forward_argv(fx, *extra)
+                argv[argv.index(str(fx.stage2_tarball))] = str(good_tar)
+                code2, out2, _ = fx.run_migrate(argv)
+                assert code2 == 3, (extra, out2)
+                assert out2["ok"] is False
+                assert out2["recording"] is False
+                assert out2.get("failed_step") == "rollback_incomplete_guard", out2
+
+            # Original state.json was preserved intact so rollback still recovers Stage 1 fully.
+            st_after_refusal = json.loads(state_path.read_text(encoding="utf-8"))
+            assert st_after_refusal["status"] == "rollback_failed"
+            assert st_after_refusal["active_recorders"] == [_TEST_RECORDER_UNIT]
+            assert st_after_refusal["container_service_enabled_before"] is True
+
+            c_rb, o_rb, _ = fx.run_migrate(_rollback_argv(fx))
+            assert c_rb == 0, o_rb
+            assert o_rb["recording"] is True
+        finally:
+            fx.close()
+
+    def test_crash_in_rollback_step2_after_set_aside_still_restores_database(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """F2: power loss between moving Stage 2 DB aside and copying snapshot still restores DB."""
+        fx = _setup_stage1_station(
+            tmp_path, db_user_version=1, stage2_target_schema=2, stage2_min_schema=2
+        )
+        try:
+            c_f, o_f, _ = fx.run_migrate(_forward_argv(fx))
+            assert c_f == 0, o_f
+
+            mod = _load_migrate_module()
+            monkeypatch.setenv("PATH", f"{fx.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+            monkeypatch.setenv("SILVASONIC_MIGRATE_API_HEALTH_URL", fx.api_health_url)
+
+            def _power_loss(*_a: Any, **_k: Any) -> None:
+                raise SystemExit(137)
+
+            monkeypatch.setattr(mod, "_copy_file_atomic", _power_loss)
+            with (
+                pytest.raises(SystemExit) as exc_info,
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                mod.main(_rollback_argv(fx))
+            assert exc_info.value.code == 137
+            monkeypatch.undo()
+
+            # Re-running rollback must finish copying the snapshot and report set_aside_path.
+            c_rb, o_rb, _ = fx.run_migrate(_rollback_argv(fx))
+            assert c_rb == 0, o_rb
+            assert o_rb["database_restored"] is True, o_rb
+            assert isinstance(o_rb.get("set_aside_path"), str) and o_rb["set_aside_path"], o_rb
+
+            live_db = fx.old_data_dir / "database" / "silvasonic.db"
+            assert live_db.is_file(), o_rb
+            ver, tables = _read_db_version_and_tables(live_db)
+            assert ver == 1
+            assert "stations" in tables
+            assert "stage2_notes" not in tables
+            assert Path(o_rb["set_aside_path"]).is_file()
+        finally:
+            fx.close()
+
 
 @pytest.mark.unit
 class TestMigrateRollbackRoundTrip:
