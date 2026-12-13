@@ -69,7 +69,7 @@ function selectConfidence(value: number | null): void {
 }
 </script>
 
-<div class="mb-5 space-y-3 {className}">
+<div class="mb-5 min-w-0 space-y-3 {className}">
   <form
     aria-label={m.discover_filters()}
     class="grid grid-cols-1 items-end gap-3 sm:grid-cols-2 lg:grid-cols-3"
@@ -99,10 +99,10 @@ function selectConfidence(value: number | null): void {
   {#if microphoneChoice.kind === "unknown"}
     <div
       role="status"
-      class="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-warning-soft px-3.5 py-2 text-sm text-warning-text"
+      class="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-lg bg-warning-soft px-3.5 py-2 text-sm text-warning-text"
       data-testid="stats-unknown-microphone"
     >
-      <span class="flex items-start gap-2">
+      <span class="flex min-w-0 items-start gap-2">
         <TriangleAlert class="mt-0.5 size-4 shrink-0" aria-hidden="true" />
         <span>{m.sf_microphone_unknown_note()}</span>
       </span>
