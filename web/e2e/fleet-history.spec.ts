@@ -431,6 +431,90 @@ test("L3: active alerts panel drops its live badge once paged past the first pag
   await expect(alertsCard.locator('[data-follows="now"]')).toHaveCount(0);
 });
 
+test("R2: resolved and all-alerts history views recover automatically after the fleet server was unreachable", async ({
+  page,
+}) => {
+  const { alertRequests } = await mountHistoryRoutes(page, {
+    stations: [healthy, silent, degraded],
+    alerts: [silentAlert, resolvedSilentAlert, resolvedStalledAlert],
+    pageSize: 10,
+  });
+
+  // 1. Resolved history on /stations: first request aborts, recovery on visibilitychange loads rows,
+  //    then polling stops once rows are on screen.
+  const alertsUrl = (url: URL) => url.pathname === "/api/v1/alerts";
+  let failOnce = true;
+  const failFirst = async (route: {
+    abort: () => Promise<void>;
+    fallback: () => Promise<void>;
+  }) => {
+    if (failOnce) {
+      failOnce = false;
+      await route.abort();
+      return;
+    }
+    await route.fallback();
+  };
+  await page.route(alertsUrl, failFirst);
+
+  await page.goto("/stations?alerts=resolved");
+  await expect(page.getByRole("alert")).toContainText(
+    "The fleet server does not answer. The page tries again by itself.",
+  );
+
+  await page.unroute(alertsUrl, failFirst);
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await expect(page.getByTestId("fleet-alert")).toHaveCount(2);
+  await expect(page.getByTestId("fleet-alert").first()).toHaveAttribute(
+    "data-alert-state",
+    "resolved",
+  );
+  const resolvedCountAfterOk = alertRequests.length;
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await page.waitForTimeout(250);
+  expect(alertRequests.length).toBe(resolvedCountAfterOk);
+
+  // 2. All-alerts view on a station page recovers automatically on the 30 s timer too.
+  await page.unrouteAll();
+  await playBack(
+    page,
+    {
+      ...fleet,
+      [`/stations/${silent.id}`]: silent,
+      [`/stations/${silent.id}/stats/detections/timeline`]: silent.report.detection_timeline,
+    },
+    { ticking: true },
+  );
+  let stationAlertCalls = 0;
+  await page.route(alertsUrl, async (route) => {
+    stationAlertCalls += 1;
+    if (stationAlertCalls === 1) {
+      await route.abort();
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ items: [silentAlert, resolvedStalledAlert], next_cursor: null }),
+    });
+  });
+
+  await page.goto(`/stations/${silent.id}?alerts=all`);
+  const detailAlerts = page.getByTestId("fleet-detail-alerts");
+  await expect(detailAlerts.getByRole("alert")).toContainText(
+    "The fleet server does not answer. The page tries again by itself.",
+  );
+
+  await page.clock.runFor(30_000);
+  await expect(detailAlerts.getByTestId("fleet-alert")).toHaveCount(2);
+  expect(stationAlertCalls).toBe(2);
+
+  // Once loaded, history stops polling so rows do not move under the reader.
+  await page.clock.runFor(30_000);
+  await page.waitForTimeout(200);
+  expect(stationAlertCalls).toBe(2);
+});
+
 test("R4: removing a station requires typed confirmation, sends nothing on cancel, and removes it from the list on success", async ({
   page,
 }) => {
