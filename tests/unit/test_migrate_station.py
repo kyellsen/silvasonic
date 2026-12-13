@@ -5739,3 +5739,214 @@ class TestMigrateSecretsBoundaryAndDryRun:
             assert c_rb2 != 0, o_rb2
         finally:
             fx.close()
+
+    def test_step3_verifies_snapshot_integrity_and_user_version(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """IndRev L1: Step 3 fails before moving data if snapshot is corrupt or wrong uv."""
+        fx = _setup_stage1_station(tmp_path, db_user_version=1)
+        try:
+            mod = _load_migrate_module()
+            monkeypatch.setenv("PATH", f"{fx.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+            monkeypatch.setenv("SILVASONIC_MIGRATE_API_HEALTH_URL", fx.api_health_url)
+
+            # Subcase A: corrupt snapshot file written by helper must fail Step 3.
+            bad_helper = (
+                "import json, sys\n"
+                "req = json.loads(sys.stdin.read())\n"
+                "open(req['snapshot_path'], 'wb').write(b'not-a-valid-sqlite-database')\n"
+                "print(json.dumps({'snapshot_path': req['snapshot_path'], 'size_bytes': 27}))\n"
+            )
+            monkeypatch.setattr(mod, "_SQLITE_SNAPSHOT_HELPER", bad_helper)
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = mod.main(_forward_argv(fx))
+            out = json.loads(buf.getvalue())
+            assert rc == 1, out
+            assert out["failed_step"] == "snapshot_database", out
+            assert fx.old_data_dir.is_dir(), "data moved despite corrupt snapshot"
+            assert not (fx.root / "var" / "lib" / "silvasonic").exists()
+
+            # Subcase B: valid SQLite snapshot with mismatched user_version (99 != 1) fails Step 3.
+            wrong_uv_helper = (
+                "import json, sqlite3, sys\n"
+                "req = json.loads(sys.stdin.read())\n"
+                "c = sqlite3.connect(req['snapshot_path'])\n"
+                "c.execute('PRAGMA user_version = 99')\n"
+                "c.commit(); c.close()\n"
+                "print(json.dumps({'snapshot_path': req['snapshot_path'], 'size_bytes': 4096}))\n"
+            )
+            monkeypatch.setattr(mod, "_SQLITE_SNAPSHOT_HELPER", wrong_uv_helper)
+            buf2 = io.StringIO()
+            with contextlib.redirect_stdout(buf2):
+                rc2 = mod.main(_forward_argv(fx))
+            out2 = json.loads(buf2.getvalue())
+            assert rc2 == 1, out2
+            assert out2["failed_step"] == "snapshot_database", out2
+        finally:
+            fx.close()
+
+    def test_measure_recording_now_checks_all_recorded_recorders(self, tmp_path: Path) -> None:
+        """IndRev L3: with 2 recorded Recorders and 1 stopped, refusal JSON says recording=False."""
+        fx = _setup_stage1_station(tmp_path)
+        try:
+            inst2 = "0869-0389-00000000BEEF"
+            unit2 = f"silvasonic-recorder@{inst2}.service"
+            s_doc = json.loads(fx.systemctl_state.read_text(encoding="utf-8"))
+            s_doc["units"][unit2] = {"active": True, "enabled": True, "pid": 43002}
+            fx.systemctl_state.write_text(json.dumps(s_doc), encoding="utf-8")
+            _write_recorder_status(
+                fx.root / "run" / "silvasonic",
+                inst2,
+                release_id=fx.stage1_release,
+                state="recording",
+            )
+            proc2 = fx.root / "proc" / "43002"
+            proc2.mkdir(parents=True, exist_ok=True)
+            (proc2 / "exe").symlink_to(
+                fx.root / "opt" / "silvasonic" / "current" / "bin" / "silvasonic-recorder"
+            )
+            (proc2 / "status").write_text(
+                f"Name:\tsilvasonic-recorder\nUid:\t{fx.container_uid}\t{fx.container_uid}\t"
+                f"{fx.container_uid}\t{fx.container_uid}\n",
+                encoding="utf-8",
+            )
+
+            # Fail Step 12 so both Recorders are recorded in state.json.
+            s_doc["fail_cmds"] = {"restart silvasonic.target": [1, "target failed"]}
+            fx.systemctl_state.write_text(json.dumps(s_doc), encoding="utf-8")
+            c1, o1, _ = fx.run_migrate(_forward_argv(fx))
+            assert c1 == 1, o1
+
+            # Stop Recorder 2 while Recorder 1 remains active+recording; trigger a refusal (exit 3)
+            # via mismatched tarball -> recording MUST be False (not all recorded Recorders run).
+            s_doc2 = json.loads(fx.systemctl_state.read_text(encoding="utf-8"))
+            s_doc2["units"][unit2]["active"] = False
+            fx.systemctl_state.write_text(json.dumps(s_doc2), encoding="utf-8")
+
+            other_tar, _ = _build_release_tarball(
+                tmp_path,
+                version="0.14.0",
+                commit="4" * 40,
+                stage=2,
+                models=_default_test_model_manifest(),
+            )
+            argv = _forward_argv(fx)
+            argv[argv.index(str(fx.stage2_tarball))] = str(other_tar)
+            c2, o2, _ = fx.run_migrate(argv)
+            assert c2 == 3, o2
+            assert o2["recording"] is False, o2
+        finally:
+            fx.close()
+
+    def test_rollback_step1_checks_unit_stop_before_db_restore(self, tmp_path: Path) -> None:
+        """IndRev L4: failing systemctl stop silvasonic.target aborts rollback before DB restore."""
+        fx = _setup_stage1_station(
+            tmp_path, db_user_version=1, stage2_target_schema=2, stage2_min_schema=2
+        )
+        try:
+            c_f, o_f, _ = fx.run_migrate(_forward_argv(fx))
+            assert c_f == 0, o_f
+
+            s_doc = json.loads(fx.systemctl_state.read_text(encoding="utf-8"))
+            s_doc["fail_cmds"] = {"stop silvasonic.target": [1, "stop refused"]}
+            fx.systemctl_state.write_text(json.dumps(s_doc), encoding="utf-8")
+
+            c_rb, o_rb, _ = fx.run_migrate(_rollback_argv(fx))
+            assert c_rb == 1, o_rb
+            assert o_rb["failed_step"] == "stop_stage2_services", o_rb
+            # Database must not have been restored or set aside while target stop failed.
+            db_dir = fx.root / "var" / "lib" / "silvasonic" / "database"
+            assert _read_db_version_and_tables(db_dir / "silvasonic.db")[0] == 2
+            assert not any("set-aside" in p.name for p in db_dir.iterdir())
+        finally:
+            fx.close()
+
+    def test_save_state_fsyncs_parent_directory_after_replace(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """IndRev L6: _save_state fsyncs the state directory fd after os.replace."""
+        mod = _load_migrate_module()
+        root = tmp_path / "root"
+        (root / "etc" / "silvasonic").mkdir(parents=True)
+        events: list[tuple[str, int]] = []
+        orig_replace = mod.os.replace
+        orig_fsync = mod.os.fsync
+
+        def _spy_replace(src: Any, dst: Any) -> None:
+            orig_replace(src, dst)
+            if str(dst).endswith("state.json"):
+                events.append(("replace", os.lstat(Path(dst).parent).st_ino))
+
+        def _spy_fsync(fd: int) -> None:
+            st = os.fstat(fd)
+            events.append(("fsync", st.st_ino))
+            orig_fsync(fd)
+
+        monkeypatch.setattr(mod.os, "replace", _spy_replace)
+        monkeypatch.setattr(mod.os, "fsync", _spy_fsync)
+        mod._save_state(root, {"schema_version": 1, "status": "in_progress"})
+
+        state_dir_ino = os.lstat(root / mod.STATE_DIR_REL).st_ino
+        replace_idx = next(i for i, (ev, _) in enumerate(events) if ev == "replace")
+        post_dir_fsyncs = [
+            ino for ev, ino in events[replace_idx + 1 :] if ev == "fsync" and ino == state_dir_ino
+        ]
+        assert post_dir_fsyncs, f"expected directory fsync after os.replace, got {events}"
+
+    def test_exit6_after_recorders_verified_reports_live_recording_truthfully(
+        self, tmp_path: Path
+    ) -> None:
+        """R2-L2: exit 6 reports recording=True when RB Step 5 verified Stage 1 Recorders."""
+        fx = _setup_stage1_station(
+            tmp_path,
+            venv_fail_import=True,
+            fail_systemctl_cmd={"--user enable --now silvasonic.service": (1, "user bus gone")},
+        )
+        try:
+            code, out, stderr = fx.run_migrate(_forward_argv(fx))
+            assert code == 6, out
+            rec_status = json.loads(
+                (fx.root / "run" / "silvasonic" / _TEST_INSTANCE_ID / "status.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            assert rec_status["version"] == fx.stage1_release
+            assert rec_status["recorder"]["state"] == "recording"
+            assert out["recording"] is True, (out["recording"], stderr)
+            assert "station is NOT recording" not in stderr
+        finally:
+            fx.close()
+
+    def test_rollback_moves_replaced_recorder_dropin_aside_instead_of_overwriting(
+        self, tmp_path: Path
+    ) -> None:
+        """R2-L3: differing Stage 1 Recorder drop-in is moved aside before restoring backup."""
+        fx = _setup_stage1_station(tmp_path)
+        try:
+            dropin = (
+                fx.root
+                / "etc"
+                / "systemd"
+                / "system"
+                / "silvasonic-recorder@.service.d"
+                / "10-silvasonic-station.conf"
+            )
+            old_bytes = dropin.read_bytes().replace(
+                b"# Managed by silvasonic deploy/native/install.py",
+                b"# written by an older installer",
+            )
+            assert old_bytes != dropin.read_bytes()
+            dropin.write_bytes(old_bytes)
+
+            c_f, o_f, _ = fx.run_migrate(_forward_argv(fx))
+            assert c_f == 0, o_f
+            c_rb, o_rb, _ = fx.run_migrate(_rollback_argv(fx))
+            assert c_rb == 0, o_rb
+            assert dropin.read_bytes() == old_bytes
+            assert "10-silvasonic-station.conf" in o_rb["restored_recorder_dropins"], o_rb
+            aside = fx.root / "etc" / "silvasonic" / "stage2-migration" / "rollback-aside"
+            names = sorted(p.name for p in aside.iterdir()) if aside.is_dir() else []
+            assert any("10-silvasonic-station.conf" in n for n in names), names
+        finally:
+            fx.close()
