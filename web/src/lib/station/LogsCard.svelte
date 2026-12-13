@@ -21,6 +21,8 @@ import { LiveLogs, type LogLevel } from "#lib/logs/live.svelte.ts";
 import {
   buildLogQuery,
   type CustomDraft,
+  type CustomPeriodError,
+  customPeriodError,
   defaultCustomBounds,
   describeLogFilters,
   describePeriod,
@@ -32,6 +34,7 @@ import {
   type PeriodChoice,
   parseCustomInputs,
   parseLogFilters,
+  periodErrorText,
   periodKey,
   type ResolvedPeriod,
   shouldShowLogEmpty,
@@ -41,6 +44,7 @@ import {
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import ZoneNote from "#lib/range/ZoneNote.svelte";
+import { station } from "#lib/shell/station.svelte.ts";
 import { goto } from "$app/navigation";
 import { page } from "$app/state";
 
@@ -65,6 +69,7 @@ let expanded = $state<Set<number>>(new Set());
 let lastResolved = $state<ResolvedPeriod>({});
 let customOpen = $state(false);
 let customDraft = $state<CustomDraft>({ from: "", to: "", invalid: false, syncedKey: "" });
+let customError = $state<CustomPeriodError | null>(null);
 
 let filters = $derived(parseLogFilters(page.url.searchParams));
 let lookingBack = $derived(filters.period.kind !== "none");
@@ -72,7 +77,16 @@ let appliedPeriodKey = $derived(periodKey(filters.period));
 // Only custom local wall times depend on the station time zone; presets and
 // live mode are zone-independent so resolving `GET /station` never re-fetches.
 let effectiveZone = $derived(filters.period.kind === "custom" ? range.zone : "UTC");
-let filterKey = $derived(`${logFiltersKey(filters)}|${effectiveZone}`);
+let zonePending = $derived(
+  filters.period.kind === "custom" && station.identity.state.kind === "loading",
+);
+let periodError = $derived(zonePending ? null : customPeriodError(filters.period, effectiveZone));
+let shownPeriodError = $derived<CustomPeriodError | null>(
+  customDraft.invalid ? (customError ?? "invalid") : periodError,
+);
+let filterKey = $derived(
+  `${logFiltersKey(filters)}|${effectiveZone}|${zonePending ? "pending" : "ready"}`,
+);
 
 let typedSearch = $state(untrack(() => filters.search));
 let searchTimer: ReturnType<typeof setTimeout> | null = null;
@@ -131,13 +145,24 @@ $effect(() => {
   void appliedPeriodKey;
   untrack(() => {
     const next = syncCustomDraft(customDraft, filters.period);
-    if (next !== customDraft) customDraft = next;
+    if (next !== customDraft) {
+      customDraft = next;
+      customError = null;
+    }
   });
 });
 
 function runCurrentQuery(): void {
   // A station that does not serve its logs is not asked again on every return to the tab.
   if (logs.state.kind === "unavailable") return;
+  // Wait for `GET /station` before judging custom local bounds so a browser in
+  // another time zone never fires a live or shifted request first.
+  if (zonePending) return;
+  if (periodError !== null) {
+    lastResolved = { invalid: periodError };
+    logs.stop();
+    return;
+  }
   const { query, resolved } = buildLogQuery(filters, new Date(), effectiveZone);
   lastResolved = resolved;
   if (lookingBack) {
@@ -196,6 +221,7 @@ function choosePeriod(period: PeriodChoice): void {
     filters.period.preset === period.preset;
   customOpen = false;
   customDraft.invalid = false;
+  customError = null;
   if (samePreset) {
     runCurrentQuery();
     return;
@@ -207,6 +233,7 @@ function openCustom(): void {
   if (customOpen || filters.period.kind === "custom") return;
   customOpen = true;
   customDraft.invalid = false;
+  customError = null;
   if (customDraft.from === "" && customDraft.to === "") {
     const defaults = defaultCustomBounds(new Date(), range.zone);
     customDraft.from = defaults.from;
@@ -216,12 +243,14 @@ function openCustom(): void {
 
 function applyCustomWindow(event: SubmitEvent): void {
   event.preventDefault();
-  const parsed = parseCustomInputs(customDraft.from, customDraft.to);
+  const parsed = parseCustomInputs(customDraft.from, customDraft.to, range.zone);
   if (!parsed.ok) {
     customDraft.invalid = true;
+    customError = parsed.reason;
     return;
   }
   customDraft.invalid = false;
+  customError = null;
   customOpen = false;
   updateFilters({ period: parsed.choice });
 }
@@ -238,6 +267,7 @@ function clearAllFilters(): void {
   typedSearch = "";
   customOpen = false;
   customDraft.invalid = false;
+  customError = null;
   updateFilters({ service: "", level: "", search: "", period: { kind: "none" } });
 }
 
@@ -452,6 +482,8 @@ onMount(() => {
               <input
                 type="datetime-local"
                 bind:value={customDraft.from}
+                aria-invalid={shownPeriodError !== null ? "true" : undefined}
+                aria-describedby={shownPeriodError !== null ? "logs-window-invalid" : undefined}
                 class={INPUT}
                 data-testid="logs-from"
               />
@@ -461,6 +493,8 @@ onMount(() => {
               <input
                 type="datetime-local"
                 bind:value={customDraft.to}
+                aria-invalid={shownPeriodError !== null ? "true" : undefined}
+                aria-describedby={shownPeriodError !== null ? "logs-window-invalid" : undefined}
                 class={INPUT}
                 data-testid="logs-to"
               />
@@ -469,9 +503,14 @@ onMount(() => {
               {m.sd_period_apply()}
             </Button>
           </div>
-          {#if customDraft.invalid}
-            <p class="text-sm text-danger-text" role="alert" data-testid="logs-window-invalid">
-              {m.sd_period_invalid()}
+          {#if shownPeriodError !== null}
+            <p
+              id="logs-window-invalid"
+              class="text-sm text-danger-text"
+              role="alert"
+              data-testid="logs-window-invalid"
+            >
+              {periodErrorText(shownPeriodError, range.zone)}
             </p>
           {/if}
           <ZoneNote />
@@ -479,6 +518,7 @@ onMount(() => {
       {/if}
     </div>
 
+    {#if periodError === null}
     <div class="mt-3 flex flex-wrap items-center gap-2 text-sm">
       <p class="flex items-center gap-2" role="status" data-testid="logs-status">
         <StateDot tone={status.tone} />
@@ -596,6 +636,7 @@ onMount(() => {
           </li>
         {/each}
       </ol>
+    {/if}
     {/if}
     <p class="mt-3 text-sm text-muted-foreground" data-testid="logs-coverage">{m.logs_coverage()}</p>
     <!-- Under HTTP/1.1 a browser keeps six connections per station; each
