@@ -10,6 +10,7 @@ real ``deploy/native/install.py``, and fake ``systemctl``, ``runuser``,
 from __future__ import annotations
 
 import base64
+import contextlib
 import dataclasses
 import datetime as dt
 import grp
@@ -4114,5 +4115,60 @@ class TestMigrateSecretsBoundaryAndDryRun:
             assert (fleet_path.stat().st_mode & 0o777) == 0o640
             assert tok_path.read_bytes() == orig_tok
             assert (tok_path.stat().st_mode & 0o777) == 0o600
+        finally:
+            fx.close()
+
+    def test_install_timeout_flag_threads_to_installer_and_validates(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """L7: --install-timeout validates positive floats and threads to install.py."""
+        fx = _setup_stage1_station(tmp_path)
+        try:
+            for bad in ("0", "-10", "nan", "inf"):
+                c_bad, o_bad, _ = fx.run_migrate(_forward_argv(fx, "--install-timeout", bad))
+                assert c_bad == 2, (bad, o_bad)
+                assert o_bad["ok"] is False
+                assert o_bad["exit_code"] == 2
+                assert "positive" in o_bad["error"].lower(), o_bad
+                c_rb_bad, o_rb_bad, _ = fx.run_migrate(_rollback_argv(fx, "--install-timeout", bad))
+                assert c_rb_bad == 2, (bad, o_rb_bad)
+                assert o_rb_bad["ok"] is False
+                assert o_rb_bad["exit_code"] == 2
+                assert "positive" in o_rb_bad["error"].lower(), o_rb_bad
+
+            mod = _load_migrate_module()
+            monkeypatch.setenv("PATH", f"{fx.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+            monkeypatch.setenv("SILVASONIC_MIGRATE_API_HEALTH_URL", fx.api_health_url)
+
+            recorded: list[tuple[str, float]] = []
+            real_run_installer = mod._run_installer
+
+            def _spy_run_installer(
+                root: Path,
+                sub_argv: list[str],
+                *,
+                timeout: float = 900.0,
+            ) -> tuple[int, dict[str, Any] | None, str]:
+                recorded.append((sub_argv[0], timeout))
+                return real_run_installer(root, sub_argv, timeout=timeout)
+
+            monkeypatch.setattr(mod, "_run_installer", _spy_run_installer)
+
+            buf_fwd = io.StringIO()
+            with contextlib.redirect_stdout(buf_fwd):
+                c_fwd = mod.main(_forward_argv(fx, "--install-timeout", "1800"))
+            o_fwd = json.loads(buf_fwd.getvalue())
+            assert c_fwd == 0, o_fwd
+            install_timeouts = [t for cmd, t in recorded if cmd == "install"]
+            assert install_timeouts == [1800.0, 1800.0], recorded
+
+            recorded.clear()
+            buf_rb = io.StringIO()
+            with contextlib.redirect_stdout(buf_rb):
+                c_rb = mod.main(_rollback_argv(fx, "--install-timeout", "1200"))
+            o_rb = json.loads(buf_rb.getvalue())
+            assert c_rb == 0, o_rb
+            rb_timeouts = [t for cmd, t in recorded if cmd == "rollback"]
+            assert rb_timeouts == [1200.0], recorded
         finally:
             fx.close()
