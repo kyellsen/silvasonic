@@ -4624,7 +4624,7 @@
 </tr>
 <tr>
 <td>A quantity carries its unit</td>
-<td><code>duration_s</code>, <code>sample_rate_hz</code>, <code>size_bytes</code>, <code>used_percent</code></td>
+<td><code>duration_s</code>, <code>sample_rate_hz</code>, <code>size_bytes</code>, <code>used_percent</code> <em>(exception for long-form observation tables: <code>environment_observations.value</code> holds values of different quantities across rows, so its UCUM storage unit lives in <code>environment_series.unit</code> while every other column keeps the rule — <code>interval_s</code>, <code>height_m</code>, <code>distance_m</code>, <code>elevation_m</code>, <a href="../0053-environmental-data-model-and-sources/">ADR-0053</a>)</em></td>
 </tr>
 <tr>
 <td>A reference ends in <code>_id</code> and names its target</td>
@@ -4845,8 +4845,8 @@
 </tr>
 <tr>
 <td>table <code>weather</code>, <code>time</code>, <code>temp_c</code>, <code>humidity</code>, <code>cloud_cover</code>, <code>sunshine_duration</code>, <code>is_forecast</code></td>
-<td><code>weather_observations</code>, <code>observed_at</code>, <code>temperature_c</code>, <code>humidity_percent</code>, <code>cloud_cover_percent</code>, <code>sunshine_duration_s</code>, <code>forecast</code></td>
-<td>glossary term; rules above</td>
+<td><code>weather_observations</code>, <code>observed_at</code>, <code>temperature_c</code>, <code>humidity_percent</code>, <code>cloud_cover_percent</code>, <code>sunshine_duration_s</code>, <code>forecast</code> <em>(replaced in schema v6 by <code>environment_sources</code>, <code>environment_series</code>, <code>environment_observations</code>, <code>environment_fetches</code>, <a href="../0053-environmental-data-model-and-sources/">ADR-0053</a>)</em></td>
+<td>glossary term; rules above (long-table unit exception in <code>environment_series.unit</code>)</td>
 </tr>
 <tr>
 <td>—</td>

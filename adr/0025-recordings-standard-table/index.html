@@ -4673,7 +4673,7 @@
 <h3 id="low-data-volume">Low Data Volume<a class="headerlink" href="#low-data-volume" title="Permanent link">&para;</a></h3>
 <p>A single microphone at 30-second segments produces ~2,880 rows/day. With 2 microphones: ~6,000 rows/day, ~2 million rows/year. At ~300 bytes per row, the table grows by ~600 MB/year. PostgreSQL handles this trivially without partitioning.</p>
 <h3 id="catalog-not-time-series">Catalog, Not Time-Series<a class="headerlink" href="#catalog-not-time-series" title="Permanent link">&para;</a></h3>
-<p>Unlike <code>weather_observations</code> and <code>detections</code> (which are true time-series with high insert rates and range-scan queries), <code>recordings</code> is a <strong>status-tracking catalog</strong>. Its primary query patterns are:</p>
+<p>Unlike <code>environment_observations</code> (<a href="../0053-environmental-data-model-and-sources/">ADR-0053</a>) and <code>detections</code> (which are true time-series with high insert rates and range-scan queries), <code>recordings</code> is a <strong>status-tracking catalog</strong>. Its primary query patterns are:</p>
 <ul>
 <li>Worker Pull: <code>SELECT ... WHERE NOT analysis_state ? '&lt;analyzer&gt;' AND deleted_at IS NULL ... FOR UPDATE SKIP LOCKED</code> (ADR-0018)</li>
 <li>Janitor: <code>SELECT ... WHERE uploaded_at IS NOT NULL AND deleted_at IS NULL ORDER BY started_at ASC</code></li>

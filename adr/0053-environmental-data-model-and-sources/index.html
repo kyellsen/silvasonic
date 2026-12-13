@@ -3228,10 +3228,10 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#open-kyell-decides" class="md-nav__link">
+  <a href="#decided" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Open: Kyell decides
+        Decided
       
     </span>
   </a>
@@ -3239,10 +3239,10 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#these-documents-change-when-the-adr-is-accepted-and-built" class="md-nav__link">
+  <a href="#these-documents-change-as-the-adr-is-built" class="md-nav__link">
     <span class="md-ellipsis">
       
-        These documents change when the ADR is accepted and built
+        These documents change as the ADR is built
       
     </span>
   </a>
@@ -4796,10 +4796,10 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#open-kyell-decides" class="md-nav__link">
+  <a href="#decided" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Open: Kyell decides
+        Decided
       
     </span>
   </a>
@@ -4807,10 +4807,10 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#these-documents-change-when-the-adr-is-accepted-and-built" class="md-nav__link">
+  <a href="#these-documents-change-as-the-adr-is-built" class="md-nav__link">
     <span class="md-ellipsis">
       
-        These documents change when the ADR is accepted and built
+        These documents change as the ADR is built
       
     </span>
   </a>
@@ -4844,7 +4844,7 @@
 
 <h1 id="adr-0053-environmental-data-one-model-for-sensors-weather-stations-and-weather-models">ADR-0053: Environmental Data — One Model for Sensors, Weather Stations and Weather Models<a class="headerlink" href="#adr-0053-environmental-data-one-model-for-sensors-weather-stations-and-weather-models" title="Permanent link">&para;</a></h1>
 <blockquote>
-<p><strong>Status:</strong> Proposed • <strong>Date:</strong> 2026-12-10 • <strong>Would amend:</strong> <a href="../0033-unified-naming-and-global-identifiers/">ADR-0033</a> (the names of the weather table), <a href="../0032-api-first-station-contract/">ADR-0032</a> (the reserved weather shapes), <a href="../0034-authentication-and-authorization/">ADR-0034</a> (a role for sensors) • <strong>Plan:</strong> <a href="../../development/milestones/milestone_1_2_0/">Milestone v1.2.0</a></p>
+<p><strong>Status:</strong> Accepted (2026-12-13) • <strong>Date:</strong> 2026-12-10 • <strong>Amends:</strong> <a href="../0033-unified-naming-and-global-identifiers/">ADR-0033</a> (the names of the weather table), <a href="../0032-api-first-station-contract/">ADR-0032</a> (the reserved weather shapes), <a href="../0034-authentication-and-authorization/">ADR-0034</a> (a role for sensors) • <strong>Plan:</strong> <a href="../../development/milestones/milestone_1_2_0/">Milestone v1.2.0</a></p>
 </blockquote>
 <h2 id="1-context-problem">1. Context &amp; Problem<a class="headerlink" href="#1-context-problem" title="Permanent link">&para;</a></h2>
 <p>The roadmap plans weather as v1.2.0. Of it the tree holds one table that nothing writes, two reserved API operations and a planned service that polls Open-Meteo. On 2026-12-10 Kyell asked how to build it: for Germany and the EU first, extensible to other countries without a rebuild, and with an interface for local data from an own weather station or from sensors at the station. He named the data structure and the API as what decides. This ADR agrees: a fetcher can be replaced in a day, while the stored shape goes into a year of data, into exports and into the fleet.</p>
@@ -5158,64 +5158,54 @@
 <li><strong>Not confirmed:</strong> the finest resolution of each service inside wetterdienst (its coverage page could not be read); the licences of KNMI, Météo-France and the UK Met Office; the text of the annex of Regulation (EU) 2023/138 on high-value datasets.</li>
 <li><strong>Not done:</strong> no call to a weather service, here or in Arbosphere, whose first live fetch still waits; no measurement on a Raspberry Pi; no measurement of the database's growth.</li>
 </ul>
-<h3 id="open-kyell-decides">Open: Kyell decides<a class="headerlink" href="#open-kyell-decides" title="Permanent link">&para;</a></h3>
+<h3 id="decided">Decided<a class="headerlink" href="#decided" title="Permanent link">&para;</a></h3>
 <table>
 <thead>
 <tr>
 <th>Question</th>
-<th>Recommended</th>
-<th>Alternatives</th>
+<th>Decision</th>
 </tr>
 </thead>
 <tbody>
 <tr>
 <td>This ADR</td>
-<td>accept</td>
-<td>—</td>
+<td>accepted (2026-12-13)</td>
 </tr>
 <tr>
 <td>The model's name</td>
 <td><code>environment_*</code> for the tables and <code>/environment</code> in the API, because light and particulate matter are no weather; the module the user switches stays <code>weather</code></td>
-<td><code>weather_*</code> everywhere</td>
 </tr>
 <tr>
 <td>When it is built</td>
 <td>the model, the contract and the write operation now, switched off; the rest as v1.2.0</td>
-<td>everything at v1.2.0; or all of it before 2027-01-01, if a sensor shall record from the first day</td>
 </tr>
 <tr>
 <td>The first live fetch from the DWD</td>
 <td>yes, for the two stations' coordinates, as the first task of the milestone</td>
-<td>—</td>
 </tr>
 <tr>
 <td>One weather station for every dataset, or one per dataset</td>
 <td>per dataset (§2.5)</td>
-<td>Arbosphere's rule: the wind station serves all</td>
 </tr>
 <tr>
 <td>Datasets</td>
 <td>Arbosphere's four and <code>solar</code></td>
-<td>the four</td>
 </tr>
 <tr>
 <td>The source where no weather service is in reach</td>
 <td>Open-Meteo, marked as a model, off unless chosen</td>
-<td>none; MET Norway's forecast, which has no history</td>
 </tr>
 <tr>
 <td>Who may post observations</td>
 <td>a role <code>sensor</code> for that one operation</td>
-<td>an <code>operator</code> token</td>
 </tr>
 <tr>
 <td>The first sensor at a station</td>
 <td>one for temperature and humidity (SHT4x), or with pressure (BME280)</td>
-<td>none before v1.2.0</td>
 </tr>
 </tbody>
 </table>
-<h3 id="these-documents-change-when-the-adr-is-accepted-and-built">These documents change when the ADR is accepted and built<a class="headerlink" href="#these-documents-change-when-the-adr-is-accepted-and-built" title="Permanent link">&para;</a></h3>
+<h3 id="these-documents-change-as-the-adr-is-built">These documents change as the ADR is built<a class="headerlink" href="#these-documents-change-as-the-adr-is-built" title="Permanent link">&para;</a></h3>
 <ul>
 <li><code>docs/glossary.md</code>: Weather Observation becomes the terms of §2.1 and §2.2.</li>
 <li><a href="../0033-unified-naming-and-global-identifiers/">ADR-0033</a>: its row for the weather table, and the unit rule's exception for a long table.</li>

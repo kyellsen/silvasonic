@@ -4883,7 +4883,7 @@
 <h1 id="milestone-v120-weather">Milestone v1.2.0 — Weather<a class="headerlink" href="#milestone-v120-weather" title="Permanent link">&para;</a></h1>
 <blockquote>
 <p><strong>Target:</strong> v1.2.0 — Environmental data: the measurements of weather services and of sensors at the station, beside the detections</p>
-<p><strong>Status:</strong> ⏳ Planned (a proposal of 2026-12-10, written with <a href="../../../adr/0053-environmental-data-model-and-sources/">ADR-0053</a>, which is <em>Proposed</em>. Nothing is built. <code>ROADMAP.md</code> does not link this plan yet; whether parts of it are built before v1.2.0 is the chief session's and Kyell's to decide)</p>
+<p><strong>Status:</strong> 🧩 Begun (<a href="../../../adr/0053-environmental-data-model-and-sources/">ADR-0053</a> accepted on 2026-12-13 with its recommended answers; Phase 2 data contract built and switched off; Phase 1 measurements and Phases 3–6 pending)</p>
 <p><strong>References:</strong> <a href="../../../adr/0053-environmental-data-model-and-sources/">ADR-0053</a>, <a href="../../../adr/0020-resource-limits-qos/">ADR-0020</a>, <a href="../../../adr/0032-api-first-station-contract/">ADR-0032</a>, <a href="../../../adr/0034-authentication-and-authorization/">ADR-0034</a>, <a href="../../../adr/0039-schema-migrations/">ADR-0039</a>, <a href="../../../adr/0041-service-status-and-logs-without-redis/">ADR-0041</a>, <a href="../../../adr/0045-rust-signal-kernels/">ADR-0045</a>, <a href="../../../services/weather/">Weather service spec</a>, <a href="https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md">ROADMAP.md</a></p>
 <p><strong>User Stories:</strong> n/a (none written yet; <a href="../../../user_stories/web_interface/">Web-Interface</a> and <a href="../../../user_stories/dashboard/">Dashboard</a> name weather as a module)</p>
 </blockquote>
@@ -4957,7 +4957,7 @@
 <p><strong>Goal:</strong> The open questions of ADR-0053 are answered and the cost on the reference station is known before anything is built on an estimate.</p>
 <h3 id="tasks">Tasks<a class="headerlink" href="#tasks" title="Permanent link">&para;</a></h3>
 <ul>
-<li>[ ] Kyell decides the questions of <a href="../../../adr/0053-environmental-data-model-and-sources/">ADR-0053</a> §4, the ADR is accepted, and the documents it names are changed</li>
+<li>[x] Kyell decides the questions of <a href="../../../adr/0053-environmental-data-model-and-sources/">ADR-0053</a> §4, the ADR is accepted, and the documents it names are changed <em>(questions decided and ADR accepted on 2026-12-13; <code>docs/glossary.md</code>, ADR-0033, ADR-0032, <code>docs/api/openapi.yaml</code> and <code>ROADMAP.md</code> updated in Phase 2; ADR-0034, ADR-0020, <code>AGENTS.md</code> §5, <code>VISION.md</code> and <code>docs/arch/frontend_features.md</code> follow with their phases)</em></li>
 <li>[ ] The first live fetch from the DWD through wetterdienst, for the coordinates of both stations: the five datasets of ADR-0053 §2.5 over three days. Record which weather station serves which dataset and at what distance, how old the newest value is, and keep the answer as the recorded source of the tests</li>
 <li>[ ] On the Raspberry Pi 5 with 4 GB, beside a running Recorder: wheels of PyArrow and Polars for the station's Python on aarch64; the time and peak memory of the import and of one hourly run; what the library writes to disk and how its cache is kept off the storage medium</li>
 <li>[ ] Set the job's memory limit and its place in the out-of-memory order from that measurement (<a href="../../../adr/0020-resource-limits-qos/">ADR-0020</a>)</li>
@@ -4969,13 +4969,13 @@
 <p><strong>Goal:</strong> Every environmental value has one shape and one way into the database, before any source exists.</p>
 <h3 id="tasks_1">Tasks<a class="headerlink" href="#tasks_1" title="Permanent link">&para;</a></h3>
 <ul>
-<li>[ ] The quantity catalogue in <code>silvasonic.core.schemas</code>: key, storage unit, CF standard name, labels; keys and units as Arbosphere's catalogue has them</li>
-<li>[ ] <code>ObservationBatch</code> and the record of a fetch as schemas of core</li>
-<li>[ ] A migration that drops <code>weather_observations</code> and creates the four tables of ADR-0053 §2.2; the ORM models; the fixture of the new schema version</li>
-<li>[ ] The writer module in core: a sensor's batch adds and ignores what exists, a provider's batch replaces its window, a unit that is not the catalogue's is refused, every batch in short transactions</li>
-<li>[ ] The gate: the writer as the only entry of the four tables in <code>TABLE_WRITERS</code>; the models against the schema the migrations build</li>
-<li>[ ] <code>docs/api/openapi.yaml</code>: the <code>/environment</code> operations in place of the reserved <code>/weather</code> ones, still <code>planned</code>; the schemas in core; <code>pnpm run gen:api</code> in the same change</li>
-<li>[ ] The glossary and <a href="../../../adr/0033-unified-naming-and-global-identifiers/">ADR-0033</a> name the new terms</li>
+<li>[x] The quantity catalogue in <code>silvasonic.core.schemas</code>: key, storage unit, CF standard name, labels; keys and units as Arbosphere's catalogue has them</li>
+<li>[x] <code>ObservationBatch</code> and the record of a fetch as schemas of core</li>
+<li>[x] A migration that drops <code>weather_observations</code> and creates the four tables of ADR-0053 §2.2; the ORM models; the fixture of the new schema version</li>
+<li>[x] The writer module in core: a sensor's batch adds and ignores what exists, a provider's batch replaces its window, a unit that is not the catalogue's is refused, every batch in short transactions</li>
+<li>[x] The gate: the writer as the only entry of the four tables in <code>TABLE_WRITERS</code>; the models against the schema the migrations build</li>
+<li>[x] <code>docs/api/openapi.yaml</code>: the <code>/environment</code> operations in place of the reserved <code>/weather</code> ones, still <code>planned</code>; the schemas in core; <code>pnpm run gen:api</code> in the same change</li>
+<li>[x] The glossary and <a href="../../../adr/0033-unified-naming-and-global-identifiers/">ADR-0033</a> name the new terms</li>
 </ul>
 <hr />
 <h2 id="phase-3-dwd-adapter-and-fetch-job">Phase 3: DWD Adapter and Fetch Job<a class="headerlink" href="#phase-3-dwd-adapter-and-fetch-job" title="Permanent link">&para;</a></h2>
