@@ -685,3 +685,33 @@ test("custom windows inside a clock change are refused at the control and from a
   await page.waitForTimeout(300);
   expect(uploadCalls).toBe(0);
 });
+
+test("logs search field keeps its exact accessible name with and without text", async ({
+  page,
+}) => {
+  await playBack(page, reported);
+  await page.route("**/api/v1/logs?*", (route) =>
+    route.fulfill({ json: { items: structuredLogs, next_cursor: null } }),
+  );
+  await page.route("**/api/v1/logs/stream*", () => undefined);
+
+  await page.goto("/station/diagnostics");
+
+  // Empty state: searchbox is found by role and exact name.
+  const searchbox = page.getByRole("searchbox", { name: "Search messages", exact: true });
+  await expect(searchbox).toBeVisible();
+  await expect(searchbox).toHaveValue("");
+
+  // With text typed and clear button shown: searchbox keeps the exact same accessible name.
+  await searchbox.fill("timeout");
+  const clearButton = page.getByRole("button", { name: "Clear search", exact: true });
+  await expect(clearButton).toBeVisible();
+  await expect(searchbox).toBeVisible();
+  await expect(searchbox).toHaveValue("timeout");
+
+  // Clearing returns to empty with the same accessible name.
+  await clearButton.click();
+  await expect(clearButton).toHaveCount(0);
+  await expect(searchbox).toBeVisible();
+  await expect(searchbox).toHaveValue("");
+});
