@@ -1,6 +1,6 @@
 # ADR-0053: Environmental Data — One Model for Sensors, Weather Stations and Weather Models
 
-> **Status:** Proposed • **Date:** 2026-12-10 • **Would amend:** [ADR-0033](0033-unified-naming-and-global-identifiers.md) (the names of the weather table), [ADR-0032](0032-api-first-station-contract.md) (the reserved weather shapes), [ADR-0034](0034-authentication-and-authorization.md) (a role for sensors) • **Plan:** [Milestone v1.2.0](../development/milestones/milestone_1_2_0.md)
+> **Status:** Accepted (2026-12-13) • **Date:** 2026-12-10 • **Amends:** [ADR-0033](0033-unified-naming-and-global-identifiers.md) (the names of the weather table), [ADR-0032](0032-api-first-station-contract.md) (the reserved weather shapes), [ADR-0034](0034-authentication-and-authorization.md) (a role for sensors) • **Plan:** [Milestone v1.2.0](../development/milestones/milestone_1_2_0.md)
 
 ## 1. Context & Problem
 
@@ -188,21 +188,21 @@ Everything else, the adapters, the job, the catalogue, the writer and the read o
 *   **Not confirmed:** the finest resolution of each service inside wetterdienst (its coverage page could not be read); the licences of KNMI, Météo-France and the UK Met Office; the text of the annex of Regulation (EU) 2023/138 on high-value datasets.
 *   **Not done:** no call to a weather service, here or in Arbosphere, whose first live fetch still waits; no measurement on a Raspberry Pi; no measurement of the database's growth.
 
-### Open: Kyell decides
+### Decided
 
-| Question | Recommended | Alternatives |
-| --- | --- | --- |
-| This ADR | accept | — |
-| The model's name | `environment_*` for the tables and `/environment` in the API, because light and particulate matter are no weather; the module the user switches stays `weather` | `weather_*` everywhere |
-| When it is built | the model, the contract and the write operation now, switched off; the rest as v1.2.0 | everything at v1.2.0; or all of it before 2027-01-01, if a sensor shall record from the first day |
-| The first live fetch from the DWD | yes, for the two stations' coordinates, as the first task of the milestone | — |
-| One weather station for every dataset, or one per dataset | per dataset (§2.5) | Arbosphere's rule: the wind station serves all |
-| Datasets | Arbosphere's four and `solar` | the four |
-| The source where no weather service is in reach | Open-Meteo, marked as a model, off unless chosen | none; MET Norway's forecast, which has no history |
-| Who may post observations | a role `sensor` for that one operation | an `operator` token |
-| The first sensor at a station | one for temperature and humidity (SHT4x), or with pressure (BME280) | none before v1.2.0 |
+| Question | Decision |
+| --- | --- |
+| This ADR | accepted (2026-12-13) |
+| The model's name | `environment_*` for the tables and `/environment` in the API, because light and particulate matter are no weather; the module the user switches stays `weather` |
+| When it is built | the model, the contract and the write operation now, switched off; the rest as v1.2.0 |
+| The first live fetch from the DWD | yes, for the two stations' coordinates, as the first task of the milestone |
+| One weather station for every dataset, or one per dataset | per dataset (§2.5) |
+| Datasets | Arbosphere's four and `solar` |
+| The source where no weather service is in reach | Open-Meteo, marked as a model, off unless chosen |
+| Who may post observations | a role `sensor` for that one operation |
+| The first sensor at a station | one for temperature and humidity (SHT4x), or with pressure (BME280) |
 
-### These documents change when the ADR is accepted and built
+### These documents change as the ADR is built
 
 *   `docs/glossary.md`: Weather Observation becomes the terms of §2.1 and §2.2.
 *   [ADR-0033](0033-unified-naming-and-global-identifiers.md): its row for the weather table, and the unit rule's exception for a long table.

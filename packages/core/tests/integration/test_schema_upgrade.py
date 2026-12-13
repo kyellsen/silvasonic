@@ -28,7 +28,13 @@ from pydantic import BaseModel
 from silvasonic.core.database import migrate as step
 from silvasonic.core.database import schema, session
 from silvasonic.core.database.models.base import Base
-from silvasonic.core.database.schema import SCHEMA_VERSION, Migration, migrate, migrations
+from silvasonic.core.database.schema import (
+    SCHEMA_VERSION,
+    Migration,
+    MigrationError,
+    migrate,
+    migrations,
+)
 from silvasonic.core.database.session import create_station_engine
 from silvasonic.core.schemas.settings import SETTINGS_SECTIONS
 from silvasonic.test_utils.schema import (
@@ -66,7 +72,11 @@ def expected_at_head(rows: Rows, version: int) -> Rows:
     values 18 dB and 12 kHz, so it changes none of them).  0004 adds auth
     columns and tables and removes legacy ``users`` rows whose password hash
     is not Argon2id (clearing ``detections.reviewed_by`` where it referenced
-    a removed row so foreign keys stay intact).
+    a removed row so foreign keys stay intact).  0005 adds ``trusted_devices``,
+    refines ``auth_throttle`` scopes and repeats the non-Argon2id cleanup.
+    0006 replaces the empty ``weather_observations`` table with the four
+    ``environment_*`` tables (refusing to run when ``weather_observations``
+    holds a row).
     """
     if version < 2:
         for row in rows["settings"]:
@@ -149,7 +159,35 @@ def expected_at_head(rows: Rows, version: int) -> Rows:
             row for row in rows["auth_throttle"] if row["scope"] != "account_device"
         ]
         rows.setdefault("trusted_devices", [])
+    if version < 6:
+        rows.pop("weather_observations", None)
+        for table in (
+            "environment_sources",
+            "environment_series",
+            "environment_fetches",
+            "environment_observations",
+        ):
+            rows.setdefault(table, [])
     return rows
+
+
+def clear_weather_observations(path: Path) -> Rows:
+    """Empty ``weather_observations`` on a pre-v6 fixture database; return the rows.
+
+    Frozen fixtures v0001..v0005 put one row into every table so each table
+    is exercised at its own version, whereas every real station in the field
+    holds zero rows in ``weather_observations`` (no service ever wrote it).
+    Migration 0006 refuses to drop a non-empty table, so upgrade tests that
+    exercise the normal field upgrade path empty it first; the refusal on a
+    non-empty table is tested explicitly.
+    """
+    connection = connect(path)
+    try:
+        connection.execute("DELETE FROM weather_observations")
+        connection.commit()
+        return table_rows(connection)
+    finally:
+        connection.close()
 
 
 def set_bats_settings(path: Path, value: dict[str, Any] | None) -> Rows:
@@ -347,6 +385,8 @@ class TestUpgrade:
         """The step brings the fixture of every version to this code's schema."""
         path = tmp_path / "silvasonic.db"
         before = build(path, version)
+        if version < 6:
+            before = clear_weather_observations(path)
 
         result = step.run(path, lock_timeout_s=5)
 
@@ -359,6 +399,7 @@ class TestUpgrade:
         """8 and 12.0 become 4, each row's revision counts the change; the rest stays."""
         path = tmp_path / "silvasonic.db"
         build(path, 1)
+        clear_weather_observations(path)
         before = set_thread_counts(path, {"birdnet": 8, "bats": 12.0})
 
         step.run(path, lock_timeout_s=5)
@@ -371,6 +412,7 @@ class TestUpgrade:
     ) -> None:
         path = tmp_path / "silvasonic.db"
         build(path, 1)
+        clear_weather_observations(path)
         before = set_thread_counts(path, {"birdnet": 4, "bats": "8"})
 
         step.run(path, lock_timeout_s=5)
@@ -402,6 +444,7 @@ class TestUpgrade:
         """0003 updates each old default on its own and bumps revision exactly once."""
         path = tmp_path / "silvasonic.db"
         build(path, 2)
+        clear_weather_observations(path)
         base_value, _ = bats_settings_row(path)
         before = set_bats_settings(
             path,
@@ -440,6 +483,7 @@ class TestUpgrade:
         """0003 leaves operator values alone and does not bump revision."""
         path = tmp_path / "silvasonic.db"
         build(path, 2)
+        clear_weather_observations(path)
         base_value, _ = bats_settings_row(path)
         before = set_bats_settings(
             path,
@@ -468,6 +512,7 @@ class TestUpgrade:
         """A partial bats row with only one old default keeps the other key absent."""
         path = tmp_path / "silvasonic.db"
         build(path, 2)
+        clear_weather_observations(path)
         set_bats_settings(path, {"min_confidence": 0.6, "trigger_threshold_db": 16.0})
         _, revision_before = bats_settings_row(path)
 
@@ -482,6 +527,7 @@ class TestUpgrade:
         """Running the step again, or re-applying 0003 SQL, changes neither values nor revision."""
         path = tmp_path / "silvasonic.db"
         build(path, 2)
+        clear_weather_observations(path)
         base_value, _ = bats_settings_row(path)
         set_bats_settings(
             path,
@@ -529,6 +575,7 @@ class TestUpgrade:
         """A station whose settings table has no ``bats`` row migrates without error."""
         path = tmp_path / "silvasonic.db"
         build(path, 2)
+        clear_weather_observations(path)
         before = set_bats_settings(path, None)
 
         result = step.run(path, lock_timeout_s=5)
@@ -648,7 +695,8 @@ class TestUpgrade:
         try:
             connection.execute("PRAGMA foreign_keys = ON")
             # Simulate a real v0.9.2 station: detections have no reviewer yet,
-            # and users holds the AuthSeeder-seeded bcrypt admin row.
+            # weather_observations is empty, and users holds the AuthSeeder bcrypt admin row.
+            connection.execute("DELETE FROM weather_observations")
             connection.execute("UPDATE detections SET reviewed_by = NULL")
             connection.execute("DELETE FROM users")
             connection.execute(
@@ -679,14 +727,13 @@ class TestUpgrade:
 
         # Legacy bcrypt admin is removed so setup_required becomes True; no locked-out user remains.
         assert after["users"] == []
-        # Every non-auth, non-settings table is untouched byte-for-byte.
+        # Every non-auth, non-settings, non-environment table is untouched byte-for-byte.
         for table in (
             "microphone_profiles",
             "microphones",
             "modules",
             "analysis_models",
             "species",
-            "weather_observations",
             "recordings",
             "detections",
             "detection_rollups",
@@ -694,6 +741,14 @@ class TestUpgrade:
             "switches",
         ):
             assert after[table] == before[table], f"{table} changed during upgrade"
+        assert "weather_observations" not in after
+        for table in (
+            "environment_sources",
+            "environment_series",
+            "environment_fetches",
+            "environment_observations",
+        ):
+            assert after[table] == []
         assert await problems_at_head(path, expected_at_head(before, 2)) == []
 
     async def test_0004_preserves_argon2id_users_while_removing_legacy_hashes(
@@ -702,6 +757,7 @@ class TestUpgrade:
         """0004 deletes non-Argon2id users (bcrypt/plain) and preserves Argon2id rows."""
         path = tmp_path / "mixed_users.db"
         build(path, 3)
+        clear_weather_observations(path)
         argon2_hash = (
             "$argon2id$v=19$m=65536,t=3,p=4$Zml4dHVyZS1zYWx0LW5vdC1yZWFs"
             "$Zml4dHVyZS1oYXNoLW5vdC1hLXBhc3N3b3Jk"
@@ -747,6 +803,7 @@ class TestUpgrade:
         """Upgrading schema 4 -> 5 removes re-seeded non-Argon2id rows and nulls reviewed_by."""
         path = tmp_path / "schema4_reseeded.db"
         build(path, 4)
+        clear_weather_observations(path)
         legacy_admin_id = "019ad5c00000700080000000000000cc"
         legacy_argon2i_id = "019ad5c00000700080000000000000cd"
         connection = connect(path)
@@ -823,3 +880,34 @@ class TestUpgrade:
         assert all(row["reviewed_by"] is None for row in after["detections"])
         assert after["trusted_devices"] == []
         assert await problems_at_head(path, expected_at_head(before, 4)) == []
+
+    @pytest.mark.parametrize("version", [1, 2, 3, 4, 5])
+    def test_0006_refuses_when_weather_observations_holds_a_row(
+        self, tmp_path: Path, version: int, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """0006 refuses to drop weather_observations while it still holds data (ADR-0053, R3).
+
+        Every frozen fixture up to v0005 puts one row into ``weather_observations``.
+        A station where that table is unexpectedly non-empty must be inspected
+        rather than silently emptied, so migration 0006 must abort with a message
+        naming ``weather_observations`` and leave the database untouched.
+        """
+        path = tmp_path / "non_empty_weather.db"
+        before = build(path, version)
+        assert len(before["weather_observations"]) >= 1
+
+        with pytest.raises(MigrationError, match="weather_observations is not empty"):
+            step.run(path, lock_timeout_s=5)
+
+        assert schema_version(path) == version
+        connection = connect(path)
+        try:
+            assert table_rows(connection) == before
+        finally:
+            connection.close()
+
+        capsys.readouterr()
+        assert step.main(["--database", str(path), "--lock-timeout", "5"]) == step.EXIT_FAILED
+        output = capsys.readouterr().out
+        assert "weather_observations is not empty" in output
+        assert schema_version(path) == version

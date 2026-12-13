@@ -9,6 +9,12 @@ from silvasonic.core.database.models.auth import (
 )
 from silvasonic.core.database.models.base import Base
 from silvasonic.core.database.models.detections import Detection, DetectionRollup
+from silvasonic.core.database.models.environment import (
+    EnvironmentFetch,
+    EnvironmentObservation,
+    EnvironmentSeries,
+    EnvironmentSource,
+)
 from silvasonic.core.database.models.profiles import MicrophoneProfile
 from silvasonic.core.database.models.recordings import Recording, Upload
 from silvasonic.core.database.models.species import Species
@@ -19,7 +25,6 @@ from silvasonic.core.database.models.system import (
     Switch,
     User,
 )
-from silvasonic.core.database.models.weather import WeatherObservation
 
 __all__ = [
     "AnalysisModel",
@@ -30,6 +35,10 @@ __all__ = [
     "Base",
     "Detection",
     "DetectionRollup",
+    "EnvironmentFetch",
+    "EnvironmentObservation",
+    "EnvironmentSeries",
+    "EnvironmentSource",
     "Microphone",
     "MicrophoneProfile",
     "Module",
@@ -41,5 +50,4 @@ __all__ = [
     "TrustedDevice",
     "Upload",
     "User",
-    "WeatherObservation",
 ]

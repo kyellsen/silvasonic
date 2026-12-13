@@ -465,6 +465,9 @@ class TestStationClaimAndRace:
             con.execute("PRAGMA foreign_keys = ON")
             con.executescript(CORE_V2_FIXTURE.read_text(encoding="utf-8"))
             con.execute("UPDATE detections SET reviewed_by = NULL")
+            # No service ever wrote weather_observations, so a real station holds no
+            # row there; migration 0006 refuses a table that does (ADR-0053).
+            con.execute("DELETE FROM weather_observations")
             con.execute("DELETE FROM users")
             con.execute(
                 "INSERT INTO users (id, username, password_hash, active, created_at, updated_at) "
