@@ -4551,3 +4551,61 @@ class TestMigrateSecretsBoundaryAndDryRun:
             assert rb_timeouts == [1200.0], recorded
         finally:
             fx.close()
+
+    def test_check_and_dry_run_write_no_bytecode_next_to_the_tool(self, tmp_path: Path) -> None:
+        """L2: check and --dry-run write zero bytes anywhere, including __pycache__ under -I."""
+        fx = _setup_stage1_station(tmp_path)
+        try:
+            stage = tmp_path / "staging"
+            stage.mkdir()
+            for name in ("migrate_station.py", "install.py"):
+                shutil.copy2(_NATIVE_DIR / name, stage / name)
+            stage_before = _tree_digest(stage)
+
+            clean_env = {
+                k: v
+                for k, v in os.environ.items()
+                if k not in {"PYTHONDONTWRITEBYTECODE", "PYTHONPYCACHEPREFIX"}
+            }
+            clean_env["PATH"] = str(fx.bin_dir)
+
+            for argv in (_check_argv(fx), _forward_argv(fx, "--dry-run")):
+                root_before = _tree_digest(fx.root)
+                proc = subprocess.run(
+                    [sys.executable, "-I", str(stage / "migrate_station.py"), *argv],
+                    capture_output=True,
+                    text=True,
+                    env=clean_env,
+                    check=False,
+                )
+                assert proc.returncode == 0, proc.stdout + proc.stderr
+                assert not (stage / "__pycache__").exists(), sorted(
+                    p.name for p in (stage / "__pycache__").iterdir()
+                )
+                assert _tree_digest(stage) == stage_before
+                assert _tree_digest(fx.root) == root_before
+
+            # Also verify rollback --dry-run writes no bytecode next to the staged tool.
+            c_fwd, o_fwd, _ = fx.run_migrate(_forward_argv(fx))
+            assert c_fwd == 0, o_fwd
+            root_before_rb = _tree_digest(fx.root)
+            proc_rb = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    str(stage / "migrate_station.py"),
+                    *_rollback_argv(fx, "--dry-run"),
+                ],
+                capture_output=True,
+                text=True,
+                env=clean_env,
+                check=False,
+            )
+            assert proc_rb.returncode == 0, proc_rb.stdout + proc_rb.stderr
+            assert not (stage / "__pycache__").exists(), sorted(
+                p.name for p in (stage / "__pycache__").iterdir()
+            )
+            assert _tree_digest(stage) == stage_before
+            assert _tree_digest(fx.root) == root_before_rb
+        finally:
+            fx.close()
