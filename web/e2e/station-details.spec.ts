@@ -585,3 +585,85 @@ test("upload attempts narrow by 1h, 24h and custom periods combined with outcome
   await expect(page.getByTestId("uploads-period-window")).toHaveCount(0);
   await expect(rows).toHaveCount(4);
 });
+
+test("custom windows inside a clock change are refused at the control and from a URL without sending requests", async ({
+  page,
+}) => {
+  let logCalls = 0;
+  let streamCalls = 0;
+  let uploadCalls = 0;
+  page.on("request", (request) => {
+    const pathname = new URL(request.url()).pathname;
+    if (pathname === "/api/v1/logs") logCalls += 1;
+    if (pathname === "/api/v1/logs/stream") streamCalls += 1;
+    if (pathname === "/api/v1/sync/uploads") uploadCalls += 1;
+  });
+
+  await playBack(page, reported);
+  await page.route("**/api/v1/logs?*", (route) =>
+    route.fulfill({ json: { items: structuredLogs, next_cursor: null } }),
+  );
+  await page.route("**/api/v1/logs/stream*", () => undefined);
+  await page.route("**/api/v1/sync/uploads?*", (route) =>
+    route.fulfill({ json: { items: periodUploads, next_cursor: null } }),
+  );
+
+  // 1. LogsCard control refusal: typing bounds across Europe/Berlin spring-forward sends no request.
+  const firstStream = asked(page, "/logs/stream", {});
+  await page.goto("/station/diagnostics");
+  await firstStream;
+  const logsBeforeApply = logCalls;
+  const streamsBeforeApply = streamCalls;
+
+  await page.getByTestId("logs-window-custom").click();
+  await page.getByTestId("logs-from").fill("2026-03-29T02:30");
+  await page.getByTestId("logs-to").fill("2026-03-29T03:00");
+  await page.getByTestId("logs-window-apply").click();
+
+  const logInvalid = page.getByTestId("logs-window-invalid");
+  await expect(logInvalid).toBeVisible();
+  await expect(logInvalid).toHaveAttribute("role", "alert");
+  await expect(logInvalid).toContainText("Europe/Berlin");
+  await page.waitForTimeout(250);
+  expect(logCalls).toBe(logsBeforeApply);
+  expect(streamCalls).toBe(streamsBeforeApply);
+
+  // 2. LogsCard direct URL refusal: shows the same refusal instead of starting live tail.
+  logCalls = 0;
+  streamCalls = 0;
+  await page.goto("/station/diagnostics?log_from=2026-03-29T02:30&log_to=2026-03-29T03:00");
+  await expect(page.getByTestId("logs-window-invalid")).toBeVisible();
+  await expect(page.getByTestId("logs-window-invalid")).toContainText("Europe/Berlin");
+  await expect(page.getByTestId("logs-from")).toHaveValue("2026-03-29T02:30");
+  await expect(page.getByTestId("logs-to")).toHaveValue("2026-03-29T03:00");
+  await page.waitForTimeout(300);
+  expect(logCalls).toBe(0);
+  expect(streamCalls).toBe(0);
+
+  // 3. UploadsCard control refusal: typing DST-gap bounds sends no request.
+  await page.goto("/station/storage");
+  await expect(page.getByTestId("uploads").getByRole("button")).toHaveCount(4);
+  const uploadsBeforeApply = uploadCalls;
+
+  await page.getByTestId("uploads-period-custom").click();
+  await page.getByTestId("uploads-from").fill("2026-03-29T02:30");
+  await page.getByTestId("uploads-to").fill("2026-03-29T03:00");
+  await page.getByTestId("uploads-period-apply").click();
+
+  const uploadInvalid = page.getByTestId("uploads-period-invalid");
+  await expect(uploadInvalid).toBeVisible();
+  await expect(uploadInvalid).toHaveAttribute("role", "alert");
+  await expect(uploadInvalid).toContainText("Europe/Berlin");
+  await page.waitForTimeout(250);
+  expect(uploadCalls).toBe(uploadsBeforeApply);
+
+  // 4. UploadsCard direct URL refusal: shows the same refusal instead of loading all uploads.
+  uploadCalls = 0;
+  await page.goto("/station/storage?uploads_from=2026-03-29T02:30&uploads_to=2026-03-29T03:00");
+  await expect(page.getByTestId("uploads-period-invalid")).toBeVisible();
+  await expect(page.getByTestId("uploads-period-invalid")).toContainText("Europe/Berlin");
+  await expect(page.getByTestId("uploads-from")).toHaveValue("2026-03-29T02:30");
+  await expect(page.getByTestId("uploads-to")).toHaveValue("2026-03-29T03:00");
+  await page.waitForTimeout(300);
+  expect(uploadCalls).toBe(0);
+});
