@@ -63,6 +63,7 @@ let {
 const listing = new FleetAlertListing({ within: REFRESH_MS });
 
 let filter = $derived(alertFilterOf(page.url.searchParams));
+let targetStation = $derived(stationId);
 let polling = $derived(shouldPollAlerts(filter, listing.state.kind, listing.paged));
 let words = $derived(fleetWords({ polling }));
 
@@ -88,8 +89,8 @@ function loadAlerts(activeFilter: FleetAlertFilter, targetStation: string | null
 
 $effect(() => {
   const activeFilter = filter;
-  const targetStation = stationId;
-  untrack(() => loadAlerts(activeFilter, targetStation));
+  const activeStation = targetStation;
+  untrack(() => loadAlerts(activeFilter, activeStation));
 
   const reread = (): void => {
     if (

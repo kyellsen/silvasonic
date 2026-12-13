@@ -29,10 +29,11 @@ let removing = $state(false);
 let error = $state<string | null>(null);
 
 let nameMatches = $derived(matchesStationName(typedName, stationName));
+let targetStation = $derived(stationId);
 
 $effect(() => {
   // Reset transient state when switching stations so nothing leaks across routes.
-  stationId;
+  void targetStation;
   dialogOpen = false;
   typedName = "";
   removing = false;
