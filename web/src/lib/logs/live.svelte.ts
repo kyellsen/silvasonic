@@ -49,6 +49,7 @@ export interface LogQuery {
   q?: string;
   from?: string;
   to?: string;
+  cursor?: string;
 }
 
 /** Whether `query` asks for a past time window rather than the live tail. */
@@ -88,7 +89,10 @@ export type LiveState =
 
 /** The two reads, so a test can answer them. */
 export interface LogSource {
-  recent(query: LogQuery, signal: AbortSignal): Promise<ApiResult<{ items: LogLine[] }>>;
+  recent(
+    query: LogQuery,
+    signal: AbortSignal,
+  ): Promise<ApiResult<{ items: LogLine[]; next_cursor?: string | null }>>;
   stream(
     query: LogQuery,
     signal: AbortSignal,
@@ -166,16 +170,24 @@ export class LiveLogs {
   paused = $state(false);
   /** Lines that arrived since the pause, at most the size of the buffer. */
   missed = $state(0);
+  /** Whether a past window has older matching lines behind `next_cursor`. */
+  hasMore = $state(false);
+  /** Whether an older page of the current past window is being read. */
+  loadingMore = $state(false);
+  /** Whether the latest request for older lines failed (lines kept; retryable). */
+  moreFailed = $state(false);
 
   readonly #source: LogSource;
   readonly #schedule: Schedule;
   readonly #buffer: RingBuffer<LiveLine>;
   #query: LogQuery = {};
+  #cursor: string | null = null;
   #run = 0;
   #attempt = 0;
   #nextId = 0;
   #shown = true;
   #controller: AbortController | null = null;
+  #moreController: AbortController | null = null;
   #timer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(
@@ -224,10 +236,43 @@ export class LiveLogs {
     this.#show();
   }
 
+  /** Loads the next older page of the current past window and prepends it chronologically. */
+  async loadMore(): Promise<void> {
+    if (this.state.kind !== "window" || this.#cursor === null || this.loadingMore) return;
+    const run = this.#run;
+    const cursor = this.#cursor;
+    this.loadingMore = true;
+    this.moreFailed = false;
+    const controller = new AbortController();
+    this.#moreController = controller;
+    const page = await this.#source.recent({ ...this.#query, cursor }, controller.signal);
+    if (run !== this.#run) return;
+    this.#moreController = null;
+    this.loadingMore = false;
+    if (page.kind !== "ok") {
+      this.moreFailed = true;
+      return;
+    }
+    const older: LiveLine[] = [];
+    for (const line of [...page.data.items].reverse()) {
+      if (isLogLine(line)) older.push(this.#makeLine(line));
+    }
+    this.lines = [...older, ...this.lines];
+    const next = page.data.next_cursor ?? null;
+    this.#cursor = next && next !== cursor ? next : null;
+    this.hasMore = this.#cursor !== null;
+  }
+
   #end(): void {
     this.#run += 1;
     this.#controller?.abort();
     this.#controller = null;
+    this.#moreController?.abort();
+    this.#moreController = null;
+    this.#cursor = null;
+    this.hasMore = false;
+    this.loadingMore = false;
+    this.moreFailed = false;
     if (this.#timer !== null) clearTimeout(this.#timer);
     this.#timer = null;
   }
@@ -251,10 +296,13 @@ export class LiveLogs {
       return;
     }
     this.#buffer.clear();
+    const entries: LiveLine[] = [];
     for (const line of [...recent.data.items].reverse()) {
-      if (isLogLine(line)) this.#push(line);
+      if (isLogLine(line)) entries.push(this.#makeLine(line));
     }
-    this.lines = this.#buffer.toArray();
+    this.lines = entries;
+    this.#cursor = recent.data.next_cursor ?? null;
+    this.hasMore = this.#cursor !== null;
     this.state = { kind: "window" };
   }
 
@@ -314,11 +362,15 @@ export class LiveLogs {
     }
   }
 
-  #push(line: LogLine): void {
+  #makeLine(line: LogLine): LiveLine {
     const service = line.component_id.split(":", 1)[0] ?? line.component_id;
     this.#nextId += 1;
-    this.#buffer.push({ id: this.#nextId, line, service });
     if (!this.services.includes(service)) this.services = [...this.services, service];
+    return { id: this.#nextId, line, service };
+  }
+
+  #push(line: LogLine): void {
+    this.#buffer.push(this.#makeLine(line));
   }
 
   #add(count: number): void {

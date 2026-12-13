@@ -404,6 +404,44 @@ test("logs search, look back without live tail, open structured fields, and name
   await expect(page.getByTestId("logs-back-to-live")).toHaveCount(0);
 });
 
+test("past log windows announce older pages behind next_cursor and prepend them on demand", async ({
+  page,
+}) => {
+  let streamCalls = 0;
+  page.on("request", (request) => {
+    if (new URL(request.url()).pathname === "/api/v1/logs/stream") {
+      streamCalls += 1;
+    }
+  });
+  await playBack(page);
+  await page.route("**/api/v1/logs?*", (route) => {
+    const params = new URL(route.request().url()).searchParams;
+    const cursor = params.get("cursor");
+    if (cursor === "older-page-2") {
+      return route.fulfill({
+        json: { items: [structuredLogs[2]], next_cursor: null },
+      });
+    }
+    return route.fulfill({
+      json: { items: structuredLogs.slice(0, 2), next_cursor: "older-page-2" },
+    });
+  });
+  await page.route("**/api/v1/logs/stream*", () => undefined);
+
+  await page.goto("/station/diagnostics?log_window=24h");
+  const rows = page.getByTestId("logs-lines").getByRole("listitem");
+  await expect(rows).toHaveCount(2);
+  await expect(page.getByTestId("logs-more-banner")).toContainText("Older matching lines exist");
+
+  const olderReq = asked(page, "/logs", { cursor: "older-page-2" });
+  await page.getByTestId("logs-load-more").click();
+  await olderReq;
+  await expect(rows).toHaveCount(3);
+  await expect(rows.first()).toContainText("Recorder segment rotated");
+  await expect(page.getByTestId("logs-more-banner")).toHaveCount(0);
+  expect(streamCalls).toBe(0);
+});
+
 test("upload attempts narrow by 1h, 24h and custom periods combined with outcome in the URL", async ({
   page,
 }) => {

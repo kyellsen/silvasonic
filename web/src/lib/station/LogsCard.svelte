@@ -511,6 +511,28 @@ onMount(() => {
         <p class="mt-3 text-sm text-muted-foreground" data-testid="logs-empty">{m.logs_empty()}</p>
       {/if}
     {:else if logs.lines.length > 0}
+      {#if lookingBack && logs.hasMore}
+        <div
+          class="mt-3 flex flex-wrap items-center gap-2 rounded-md border border-border bg-muted/30 px-3 py-2 text-sm"
+          data-testid="logs-more-banner"
+        >
+          <span class="text-muted-foreground">{m.sd_logs_more_notice()}</span>
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={logs.loadingMore}
+            onclick={() => void logs.loadMore()}
+            data-testid="logs-load-more"
+          >
+            {logs.loadingMore ? m.sd_logs_loading_more() : m.sd_logs_load_more()}
+          </Button>
+          {#if logs.moreFailed}
+            <span class="text-danger-text" role="alert" data-testid="logs-more-failed">
+              {m.sd_logs_more_failed()}
+            </span>
+          {/if}
+        </div>
+      {/if}
       <ol
         bind:this={list}
         onscroll={scrolled}
