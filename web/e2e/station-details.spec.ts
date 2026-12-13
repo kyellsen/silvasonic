@@ -327,7 +327,9 @@ test("logs search, look back without live tail, open structured fields, and name
   await hourReq;
   await expect(page).toHaveURL(/[?&]log_window=1h\b/);
   await expect(page.getByTestId("logs-status")).toContainText("Live tail stopped");
-  await expect(page.getByTestId("logs-status")).toContainText("Last hour");
+  await expect(page.getByTestId("logs-status")).toContainText(
+    /Last hour \(.*Dec 5.*0?6:50.*0?7:50\s*PM\)/,
+  );
   await expect(page.getByTestId("logs-back-to-live")).toBeVisible();
   await expect(page.getByTestId("logs-pause")).toHaveCount(0);
   await expect(rows).toHaveCount(2);
@@ -360,7 +362,7 @@ test("logs search, look back without live tail, open structured fields, and name
   await expect(empty).toContainText("Service: BirdNET");
   await expect(empty).toContainText("Lowest level: Warning");
   await expect(empty).toContainText('Search: "no-such-phrase"');
-  await expect(empty).toContainText("Window: Last hour");
+  await expect(empty).toContainText(/Window: Last hour \(.*Dec 5.*0?6:50.*0?7:50\s*PM\)/);
 
   // Custom free times reject invalid inverted bounds, then send UTC bounds for Europe/Berlin.
   await page.getByTestId("logs-search-clear").click();
@@ -505,6 +507,9 @@ test("upload attempts narrow by 1h, 24h and custom periods combined with outcome
   await page.getByTestId("uploads-period-1h").click();
   await hourReq;
   await expect(page).toHaveURL(/[?&]uploads_period=1h\b/);
+  await expect(page.getByTestId("uploads-period-window")).toContainText(
+    /Last hour \(.*Dec 5.*0?6:50.*0?7:50\s*PM\)/,
+  );
   await expect(rows).toHaveCount(2);
 
   // Combines with failed outcome filter.
@@ -527,6 +532,9 @@ test("upload attempts narrow by 1h, 24h and custom periods combined with outcome
   await page.getByTestId("uploads-period-24h").click();
   await dayReq;
   await expect(page).toHaveURL(/[?&]uploads_period=24h\b/);
+  await expect(page.getByTestId("uploads-period-window")).toContainText(
+    /Last 24 hours \(.*Dec 4.*0?7:50\s*PM.*Dec 5.*0?7:50\s*PM\)/,
+  );
   await expect(rows).toHaveCount(2);
 
   await page.reload();
@@ -574,5 +582,6 @@ test("upload attempts narrow by 1h, 24h and custom periods combined with outcome
   // Returning to all time clears period URL params and shows all four attempts.
   await page.getByTestId("uploads-period-all").click();
   await expect(page).not.toHaveURL(/[?&]uploads_(period|from|to)=/);
+  await expect(page.getByTestId("uploads-period-window")).toHaveCount(0);
   await expect(rows).toHaveCount(4);
 });

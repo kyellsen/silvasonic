@@ -286,7 +286,7 @@ export function syncCustomDraft(draft: CustomDraft, period: PeriodChoice): Custo
   return { ...draft, syncedKey: nextKey };
 }
 
-/** Human-readable localized label for an active period choice. */
+/** Human-readable localized label for an active period choice, including resolved preset bounds. */
 export function describePeriod(
   choice: PeriodChoice,
   resolved: ResolvedPeriod,
@@ -295,7 +295,14 @@ export function describePeriod(
 ): string | null {
   if (choice.kind === "none") return null;
   if (choice.kind === "preset") {
-    return choice.preset === "1h" ? m.sd_period_1h() : m.sd_period_24h();
+    const preset = choice.preset === "1h" ? m.sd_period_1h() : m.sd_period_24h();
+    if (resolved.fromDate && resolved.toDate) {
+      return m.sd_period_preset_window({
+        preset,
+        bounds: formatWindow(resolved.fromDate, resolved.toDate, locale, zone),
+      });
+    }
+    return preset;
   }
   if (resolved.fromDate && resolved.toDate) {
     return formatWindow(resolved.fromDate, resolved.toDate, locale, zone);
