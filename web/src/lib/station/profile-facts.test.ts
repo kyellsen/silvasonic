@@ -1,6 +1,8 @@
+import { render } from "svelte/server";
 import { afterEach, describe, expect, it } from "vitest";
 import type { Schemas } from "#lib/api/client.ts";
 import { i18n } from "#lib/i18n/locale.svelte.ts";
+import ProfileFacts from "./ProfileFacts.svelte";
 import { findProfile, profileFactSections } from "./profile-facts.ts";
 
 const ULTRASONIC_PROFILE: Schemas["MicrophoneProfile"] = {
@@ -134,5 +136,38 @@ describe("microphone profile facts", () => {
       { key: "processed_enabled", term: "Aufbereiteter Stream (48 kHz)", value: "Aus" },
       { key: "live_stream_enabled", term: "Livestream", value: "Ein" },
     ]);
+  });
+
+  it("renders a missing profile's slug and unknown-profile notice in English and German", () => {
+    i18n.locale = "en";
+    const enHtml = render(ProfileFacts, {
+      props: { slug: "removed_profile", profile: null },
+    }).body;
+    expect(enHtml).toContain('data-testid="profile-facts"');
+    expect(enHtml).toContain('data-profile-state="unknown"');
+    expect(enHtml).toContain("removed_profile");
+    expect(enHtml).toContain('data-testid="profile-unknown"');
+    expect(enHtml).toContain('role="status"');
+    expect(enHtml).toContain("Unknown profile");
+
+    i18n.locale = "de";
+    const deHtml = render(ProfileFacts, {
+      props: { slug: "removed_profile", profile: null },
+    }).body;
+    expect(deHtml).toContain('data-profile-state="unknown"');
+    expect(deHtml).toContain("removed_profile");
+    expect(deHtml).toContain("Unbekanntes Profil");
+  });
+
+  it("renders a known profile's name, description and fact sections", () => {
+    i18n.locale = "en";
+    const html = render(ProfileFacts, {
+      props: { slug: ULTRASONIC_PROFILE.slug, profile: ULTRASONIC_PROFILE },
+    }).body;
+    expect(html).toContain('data-profile-state="known"');
+    expect(html).toContain("UltraMic 384K EVO");
+    expect(html).toContain("Full-spectrum ultrasonic USB microphone");
+    expect(html).toContain("384\u00a0kHz");
+    expect(html).toContain("FLAC");
   });
 });

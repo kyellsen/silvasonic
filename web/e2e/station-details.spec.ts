@@ -130,7 +130,7 @@ test("detection inspector shows bird settings, bat pass and clip window, unknown
   await expect(det.getByTestId("detection-analysis-details")).toHaveCount(0);
 });
 
-test("microphone inspector shows profile facts, marks unknown profiles, and lets operators inspect available profiles", async ({
+test("microphone inspector shows profile facts following the form's profile choice and marks unknown profiles", async ({
   page,
 }, testInfo) => {
   const phone = onPhone(testInfo.project.name);
@@ -163,7 +163,7 @@ test("microphone inspector shows profile facts, marks unknown profiles, and lets
   const cards = page.getByTestId("microphone-card");
   await expect(cards).toHaveCount(2);
 
-  // Known built-in profile in use.
+  // Known built-in profile in use; no second profile selector beside the form.
   await cards.nth(0).getByRole("button").first().click();
   const shown = inspector(page, phone).getByTestId("microphone-details");
   const captureSection = shown.getByTestId("microphone-capture-section");
@@ -181,21 +181,29 @@ test("microphone inspector shows profile facts, marks unknown profiles, and lets
   await expect(factValue(knownFacts, "High-pass filter")).toHaveText("200\u00a0Hz");
   await expect(factValue(knownFacts, "Segment length")).toHaveText("15 sec");
   await expect(factValue(knownFacts, "File format")).toHaveText("FLAC");
+  await expect(shown.getByTestId("profile-browser-toggle")).toHaveCount(0);
+  await expect(shown.getByTestId("profile-browser-select")).toHaveCount(0);
+  await expect(captureSection.getByTestId("profile-preview-note")).toHaveCount(0);
 
-  // Operator can expand the available-profiles inspector beside MicrophoneForm to compare another profile.
-  await shown.getByTestId("profile-browser-toggle").click();
-  const browser = shown.getByTestId("profile-browser");
-  await expect(browser).toBeVisible();
-  await browser.getByTestId("profile-browser-select").selectOption("meadow_custom");
-  const browsedFacts = browser.getByTestId("profile-facts");
-  await expect(factValue(browsedFacts, "Origin")).toHaveText("Custom");
-  await expect(factValue(browsedFacts, "Usage")).toHaveText("Not in use");
-  await expect(factValue(browsedFacts, "Sample rate")).toHaveText("48\u00a0kHz");
-  await expect(factValue(browsedFacts, "Capture channels")).toHaveText("2");
-  await expect(factValue(browsedFacts, "High-pass filter")).toHaveText("Off");
-  await expect(factValue(browsedFacts, "File format")).toHaveText("WAV");
+  // Picking another profile in MicrophoneForm updates the facts beside it directly.
+  const formProfile = shown.getByTestId("microphone-profile");
+  await formProfile.selectOption("meadow_custom");
+  await expect(captureSection.getByTestId("profile-preview-note")).toBeVisible();
+  await expect(factValue(knownFacts, "Origin")).toHaveText("Custom");
+  await expect(factValue(knownFacts, "Usage")).toHaveText("Not in use");
+  await expect(factValue(knownFacts, "Sample rate")).toHaveText("48\u00a0kHz");
+  await expect(factValue(knownFacts, "Capture channels")).toHaveText("2");
+  await expect(factValue(knownFacts, "High-pass filter")).toHaveText("Off");
+  await expect(factValue(knownFacts, "File format")).toHaveText("WAV");
 
-  // Unknown (deleted) profile displays its slug and says the profile is unknown.
+  // Discarding the form returns the facts to the saved profile.
+  await shown.getByTestId("microphone-discard").click();
+  await expect(captureSection.getByTestId("profile-preview-note")).toHaveCount(0);
+  await expect(factValue(knownFacts, "Origin")).toHaveText("Built-in");
+  await expect(factValue(knownFacts, "Sample rate")).toHaveText("384\u00a0kHz");
+
+  // Unknown (deleted) profile displays its slug and says the profile is unknown,
+  // and follows the form when an operator picks a known replacement or discards.
   await closeSheetIfPhone(page, phone);
   await cards.nth(1).getByRole("button").first().click();
   const unknownFacts = shown.getByTestId("microphone-capture-section").getByTestId("profile-facts");
@@ -203,7 +211,14 @@ test("microphone inspector shows profile facts, marks unknown profiles, and lets
   await expect(unknownFacts).toContainText("removed_profile");
   await expect(unknownFacts.getByTestId("profile-unknown")).toContainText("Unknown profile");
 
-  // On a read-only station, assigned profile facts still show while the edit-time profile browser stays hidden.
+  await shown.getByTestId("microphone-profile").selectOption("meadow_custom");
+  await expect(unknownFacts).toHaveAttribute("data-profile-state", "known");
+  await expect(factValue(unknownFacts, "Sample rate")).toHaveText("48\u00a0kHz");
+  await shown.getByTestId("microphone-discard").click();
+  await expect(unknownFacts).toHaveAttribute("data-profile-state", "unknown");
+  await expect(unknownFacts).toContainText("removed_profile");
+
+  // On a read-only station, assigned profile facts still show while the form stays hidden.
   await page.unrouteAll();
   await playBack(page, {
     "/info": { ...recorded.info, writes_enabled: false },
@@ -218,6 +233,9 @@ test("microphone inspector shows profile facts, marks unknown profiles, and lets
       .getByTestId("microphone-capture-section")
       .getByTestId("profile-facts"),
   ).toHaveAttribute("data-profile-state", "known");
+  await expect(
+    inspector(page, phone).getByTestId("microphone-details").getByTestId("microphone-form"),
+  ).toHaveCount(0);
   await expect(
     inspector(page, phone).getByTestId("microphone-details").getByTestId("profile-browser-toggle"),
   ).toHaveCount(0);
