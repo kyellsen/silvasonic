@@ -111,8 +111,21 @@ describe("Glance", () => {
     expect(body).toContain(
       'href="/discover/species?range=season&amp;analyzer=birdnet&amp;order=first&amp;new=1"',
     );
-    expect(body).toContain('data-testid="tile-new-species-link"');
+    expect(body).toContain('data-testid="new-species-link"');
     expect(body).toContain("New:");
+
+    // Preserves the six existing `tile-*` testids expected by overview.spec.ts.
+    const tileTestIds = [...body.matchAll(/data-testid="(tile-[^"]+)"/g)]
+      .map((match) => match[1])
+      .filter((id) => !id?.endsWith("-label"));
+    expect(tileTestIds).toEqual([
+      "tile-recording",
+      "tile-storage",
+      "tile-upload",
+      "tile-detections",
+      "tile-species",
+      "tile-recorded",
+    ]);
   });
 
   it("renders the Analysis tile with total, per-analyzer counts, off state and link to Modules", () => {
@@ -173,7 +186,7 @@ describe("Glance", () => {
       },
     });
 
-    expect(body).toContain('data-testid="tile-analysis"');
+    expect(body).toContain('data-testid="analysis-tile"');
     expect(body).toContain('href="/station/modules?range=7d"');
     expect(body).toContain('data-tile-state="ok"');
     expect(body).toContain("Recordings waiting");
