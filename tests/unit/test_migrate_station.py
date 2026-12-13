@@ -22,6 +22,7 @@ import os
 import platform
 import pwd
 import shutil
+import signal
 import sqlite3
 import stat
 import subprocess
@@ -2879,6 +2880,215 @@ class TestMigrateFailuresAndResume:
                 uid == int(state_mid["old_data_uid"]) and gid == int(state_mid["old_data_gid"])
                 for _, uid, gid in chown_calls
             ), f"expected chown back to old owner, got {chown_calls}"
+        finally:
+            fx.close()
+
+    @pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM], ids=["sigint", "sigterm"])
+    def test_signal_during_step10_auto_rolls_back_with_json(
+        self, tmp_path: Path, sig: signal.Signals
+    ) -> None:
+        """F1: SIGINT/SIGTERM during Step 10 triggers auto-rollback (exit 5) with one JSON."""
+        fx = _setup_stage1_station(tmp_path)
+        try:
+            marker = tmp_path / "step10_entered.marker"
+            once_flag = tmp_path / "udevadm_slept.flag"
+            udevadm_path = fx.bin_dir / "udevadm"
+            udevadm_path.write_text(
+                f"#!{sys.executable}\n"
+                "import os, sys, time\n"
+                "from pathlib import Path\n"
+                f"marker = Path({str(marker)!r})\n"
+                f"once = Path({str(once_flag)!r})\n"
+                "if not once.exists():\n"
+                "    once.write_text('1', encoding='utf-8')\n"
+                "    marker.write_text('entered', encoding='utf-8')\n"
+                "    deadline = time.monotonic() + 8.0\n"
+                "    while time.monotonic() < deadline:\n"
+                "        if os.getppid() == 1:\n"
+                "            break\n"
+                "        time.sleep(0.05)\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            udevadm_path.chmod(udevadm_path.stat().st_mode | stat.S_IEXEC)
+
+            env = {
+                k: v
+                for k, v in os.environ.items()
+                if k
+                not in {
+                    "SILVASONIC_TEST_VIA_RUNUSER",
+                    "XDG_RUNTIME_DIR",
+                    "DBUS_SESSION_BUS_ADDRESS",
+                }
+            }
+            env.update(
+                {
+                    "PATH": str(fx.bin_dir),
+                    "PYTHONDONTWRITEBYTECODE": "1",
+                    "SILVASONIC_MIGRATE_API_HEALTH_URL": fx.api_health_url,
+                }
+            )
+
+            def _reset_signals() -> None:
+                os.setsid()
+                signal.signal(signal.SIGINT, signal.SIG_DFL)
+                signal.signal(signal.SIGTERM, signal.SIG_DFL)
+                signal.signal(signal.SIGHUP, signal.SIG_DFL)
+
+            proc = subprocess.Popen(
+                [sys.executable, str(_MIGRATE_SCRIPT), *_forward_argv(fx)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env,
+                preexec_fn=_reset_signals,
+            )
+            try:
+                wait_deadline = time.monotonic() + 15.0
+                while not marker.exists() and time.monotonic() < wait_deadline:
+                    assert proc.poll() is None, (
+                        f"process exited before Step 10 marker: rc={proc.returncode}"
+                    )
+                    time.sleep(0.05)
+                assert marker.exists(), "Step 10 udevadm marker was never created"
+                proc.send_signal(sig)
+                stdout_text, stderr_text = proc.communicate(timeout=20.0)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+
+            assert proc.returncode == 5, (
+                f"expected exit 5 on {sig.name}, got rc={proc.returncode}, "
+                f"stdout={stdout_text!r}, stderr={stderr_text!r}"
+            )
+            parsed = json.loads(stdout_text.strip())
+            assert parsed["ok"] is False
+            assert parsed["exit_code"] == 5
+            assert parsed["failed_step"] == "install_stage2_nostart"
+            assert parsed["recording"] is True
+            assert parsed["rolled_back"] is True
+            assert fx.old_data_dir.is_dir()
+            assert not (fx.root / "var" / "lib" / "silvasonic").exists()
+            assert os.readlink(fx.root / "opt" / "silvasonic" / "current") == (
+                f"releases/{fx.stage1_release}"
+            )
+            state_doc = json.loads(
+                (fx.root / "etc" / "silvasonic" / "stage2-migration" / "state.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            assert state_doc["status"] == "rolled_back"
+        finally:
+            fx.close()
+
+    def test_sighup_during_step10_is_ignored_and_forward_completes(self, tmp_path: Path) -> None:
+        """F1: SIGHUP (SSH drop) to process group during Step 10 is ignored; forward finishes."""
+        fx = _setup_stage1_station(tmp_path)
+        try:
+            marker = tmp_path / "step10_sighup.marker"
+            once_flag = tmp_path / "udevadm_sighup.flag"
+            udevadm_path = fx.bin_dir / "udevadm"
+            udevadm_path.write_text(
+                f"#!{sys.executable}\n"
+                "import sys, time\n"
+                "from pathlib import Path\n"
+                f"marker = Path({str(marker)!r})\n"
+                f"once = Path({str(once_flag)!r})\n"
+                "if not once.exists():\n"
+                "    once.write_text('1', encoding='utf-8')\n"
+                "    marker.write_text('entered', encoding='utf-8')\n"
+                "    time.sleep(0.8)\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            udevadm_path.chmod(udevadm_path.stat().st_mode | stat.S_IEXEC)
+
+            env = {
+                k: v
+                for k, v in os.environ.items()
+                if k
+                not in {
+                    "SILVASONIC_TEST_VIA_RUNUSER",
+                    "XDG_RUNTIME_DIR",
+                    "DBUS_SESSION_BUS_ADDRESS",
+                }
+            }
+            env.update(
+                {
+                    "PATH": str(fx.bin_dir),
+                    "PYTHONDONTWRITEBYTECODE": "1",
+                    "SILVASONIC_MIGRATE_API_HEALTH_URL": fx.api_health_url,
+                }
+            )
+
+            def _reset_signals() -> None:
+                os.setsid()
+                signal.signal(signal.SIGINT, signal.SIG_DFL)
+                signal.signal(signal.SIGTERM, signal.SIG_DFL)
+                signal.signal(signal.SIGHUP, signal.SIG_DFL)
+
+            proc = subprocess.Popen(
+                [sys.executable, str(_MIGRATE_SCRIPT), *_forward_argv(fx)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env,
+                preexec_fn=_reset_signals,
+            )
+            try:
+                wait_deadline = time.monotonic() + 15.0
+                while not marker.exists() and time.monotonic() < wait_deadline:
+                    assert proc.poll() is None, (
+                        f"process exited before Step 10 marker: rc={proc.returncode}"
+                    )
+                    time.sleep(0.05)
+                assert marker.exists(), "Step 10 udevadm marker was never created"
+                os.killpg(proc.pid, signal.SIGHUP)
+                stdout_text, stderr_text = proc.communicate(timeout=20.0)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+
+            assert proc.returncode == 0, (
+                f"expected exit 0 after SIGHUP, got rc={proc.returncode}, "
+                f"stdout={stdout_text!r}, stderr={stderr_text!r}"
+            )
+            parsed = json.loads(stdout_text.strip())
+            assert parsed["ok"] is True
+            assert parsed["recording"] is True
+            assert len(parsed["completed_steps"]) == 13
+        finally:
+            fx.close()
+
+    def test_keyboard_interrupt_outside_steps_returns_json_and_exits_1(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """F1 / M0: KeyboardInterrupt outside steps 7-11 still emits one redacted JSON object."""
+        fx = _setup_stage1_station(tmp_path)
+        try:
+            mod = _load_migrate_module()
+            monkeypatch.setenv("PATH", str(fx.bin_dir))
+            monkeypatch.setenv("SILVASONIC_MIGRATE_API_HEALTH_URL", fx.api_health_url)
+
+            def _interrupt(*_args: Any, **_kwargs: Any) -> Any:
+                raise KeyboardInterrupt("user pressed Ctrl-C")
+
+            monkeypatch.setattr(mod, "_evaluate_check", _interrupt)
+            out_buf = io.StringIO()
+            err_buf = io.StringIO()
+            monkeypatch.setattr(sys, "stdout", out_buf)
+            monkeypatch.setattr(sys, "stderr", err_buf)
+
+            code = mod.main(_check_argv(fx))
+            assert code == 1
+            parsed = json.loads(out_buf.getvalue())
+            assert parsed["ok"] is False
+            assert parsed["exit_code"] == 1
+            assert parsed["error_type"] == "KeyboardInterrupt"
+            assert "KeyboardInterrupt" in err_buf.getvalue()
         finally:
             fx.close()
 
