@@ -393,3 +393,28 @@ export const gw1AnalysisStalledAlerts: Schemas["AlertPage"] = {
   ],
   next_cursor: null,
 };
+
+// gw2 — Statistics by microphone and by confidence
+/** Ten confidence bands (0.0..1.0) in contract shape for `/stats/detections/confidence`. */
+export const statsConfidence: Schemas["DetectionConfidence"] = {
+  items: Array.from({ length: 10 }, (_, band) => ({
+    confidence_from: band / 10,
+    confidence_to: (band + 1) / 10,
+    detection_count: band >= 6 ? (10 - band) * 5 : 0,
+  })),
+};
+
+/** Two microphones with invented names for statistics filter specs (ids match recorded data). */
+export const statsMicrophones: Schemas["MicrophonePage"] = {
+  items: [
+    {
+      ...(recorded.microphones.items[0] as Schemas["Microphone"]),
+      name: "Meadow North",
+    },
+    {
+      ...(recorded.microphones.items[1] as Schemas["Microphone"]),
+      name: "Ridge South",
+    },
+  ],
+  next_cursor: null,
+};
