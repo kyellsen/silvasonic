@@ -168,6 +168,106 @@ _install = _load_install_module()
 
 #: Process-local set of secret literals seen in this run so none can leak.
 _RUNTIME_SECRETS: set[str] = set()
+#: Active Stage 2 credential values (encryption key, gateway hash, fleet token) — always blocked.
+_ACTIVE_CREDENTIAL_SECRETS: set[str] = set()
+#: Known structural host values (paths, OS users, unit names, release ids) allowed on argv.
+_STRUCTURAL_ARGV_VALUES: set[str] = set()
+
+_ACTIVE_CREDENTIAL_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "SILVASONIC_ENCRYPTION_KEY",
+        "SILVASONIC_GATEWAY_PASSWORD_HASH",
+        "SILVASONIC_FLEET_TOKEN",
+    }
+)
+
+#: Exhaustive allowlist of structural fields permitted in state.json (zero secrets by construction).
+#: Only ``last_error`` carries free text, and callers redact it before storing.
+_STATE_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "direction",
+        "status",
+        "started_at",
+        "completed_at",
+        "rolled_back_at",
+        "begun_steps",
+        "completed_steps",
+        "rollback_begun_steps",
+        "rollback_completed_steps",
+        "failed_step",
+        "last_error",
+        "recording",
+        "recording_gap_s",
+        "recorders_stopped_wall_s",
+        "recorders_resumed_wall_s",
+        "old_data_host",
+        "old_data_uid",
+        "old_data_gid",
+        "old_data_user",
+        "old_data_group",
+        "old_data_dev",
+        "old_data_ino",
+        "old_repo_host",
+        "container_user",
+        "container_uid",
+        "station_user",
+        "station_uid",
+        "station_gid",
+        "station_group",
+        "created_station_user",
+        "created_station_group",
+        "stage1_release",
+        "target_release",
+        "stage1_runtime_path",
+        "stage1_station_env_content",
+        "stage1_station_env_mode",
+        "stage1_env_backup_name",
+        "carried_over_env_keys",
+        "gateway_address",
+        "gateway_address_arg",
+        "user_version",
+        "db_mode",
+        "active_recorders",
+        "recorder_instances",
+        "existing_recorder_configs",
+        "network_helper_enabled_before",
+        "network_helper_active_before",
+        "caddy_enabled_before",
+        "caddy_active_before",
+        "container_service_enabled_before",
+        "container_service_active_before",
+        "pre_existing_target_dir",
+        "pre_existing_target_network_helper",
+        "pre_existing_credentials_dir",
+        "pre_existing_encryption_key",
+        "encryption_key_sha256",
+        "snapshot_path",
+        "snapshot_created_at",
+        "snapshot_dev",
+        "snapshot_ino",
+        "moved_leftovers",
+        "written_credential_files",
+        "preexisting_credential_backups",
+        "move_data_started",
+        "data_dir_renamed",
+        "had_target_network_helper_migrating",
+        "ownership_changed",
+        "recorder_dropins_dir_existed",
+        "recorder_dropins_backup",
+        "restored_recorder_dropins",
+        "controller_status_before_mtime_ns",
+        "step12_started_wall_s",
+        "installer_rolled_back",
+        "database_restored",
+        "db_restore_pending",
+        "db_restore_owner",
+        "set_aside_name",
+        "set_aside_wal_name",
+        "set_aside_shm_name",
+        "set_aside_path",
+    }
+)
 
 _HELP_EPILOG = """exit codes:
   0  ok (or already migrated / already rolled back)
@@ -272,24 +372,59 @@ def _is_secret_env_key(key: str) -> bool:
     return bool(_install._SECRET_ENV_KEY_RE.search(key))
 
 
-def _register_secret(value: str) -> None:
+def _register_secret(value: str, *, active_credential: bool = False) -> None:
     cleaned = value.strip()
     if len(cleaned) < 4:
         return
     if cleaned.lower() in _install._NON_SECRET_LITERAL_STOPWORDS:
         return
     _RUNTIME_SECRETS.add(cleaned)
+    if active_credential:
+        _ACTIVE_CREDENTIAL_SECRETS.add(cleaned)
+
+
+def _register_structural_argv(value: Any) -> None:
+    """Register a known structural host token (path, OS username, unit name, release id)."""
+    if isinstance(value, (list, tuple, set, frozenset)):
+        for item in value:
+            _register_structural_argv(item)
+        return
+    if isinstance(value, Path):
+        text = str(value).strip()
+    elif isinstance(value, str):
+        text = value.strip()
+    else:
+        return
+    if text:
+        _STRUCTURAL_ARGV_VALUES.add(text)
+
+
+def _register_structural_state(state: dict[str, Any]) -> None:
+    for key in (
+        "old_data_host",
+        "old_repo_host",
+        "container_user",
+        "old_data_user",
+        "station_user",
+        "stage1_release",
+        "target_release",
+        "snapshot_path",
+        "active_recorders",
+        "recorder_instances",
+    ):
+        _register_structural_argv(state.get(key))
 
 
 def _collect_all_secrets(root: Path | None) -> list[str]:
     found: set[str] = set(_RUNTIME_SECRETS)
+    found.update(_ACTIVE_CREDENTIAL_SECRETS)
     found.update(_install._collect_env_secrets(root))
     found.update(_install._collect_credential_secrets(root))
     return sorted((s for s in found if s), key=len, reverse=True)
 
 
-def _collect_cred_and_runtime_secrets(root: Path | None) -> list[str]:
-    found: set[str] = set(_RUNTIME_SECRETS)
+def _collect_active_credential_secrets(root: Path | None) -> list[str]:
+    found: set[str] = set(_ACTIVE_CREDENTIAL_SECRETS)
     found.update(_install._collect_credential_secrets(root))
     return sorted((s for s in found if s), key=len, reverse=True)
 
@@ -300,34 +435,72 @@ def _redact_text(text: str, *, root: Path | None = None) -> str:
 
 
 def _redact_json(obj: Any, *, root: Path | None = None) -> Any:
-    """Recursively scrub secrets from a JSON-serializable structure."""
+    """Recursively scrub secrets from an output JSON structure (never used on ``state.json``)."""
     full_literals = _collect_all_secrets(root)
-    cred_literals = _collect_cred_and_runtime_secrets(root)
-    path_keys = set(_install._STRUCTURED_INSTALLER_JSON_KEYS) | {
+    cred_literals = _collect_active_credential_secrets(root)
+    structural_keys = set(_install._STRUCTURED_INSTALLER_JSON_KEYS) | {
         "snapshot_path",
+        "set_aside_path",
+        "set_aside_wal_path",
+        "set_aside_shm_path",
         "old_data",
+        "old_data_host",
         "old_repo",
+        "old_repo_host",
         "leftovers",
         "state_file",
+        "active_recorders",
+        "recorder_instances",
+        "current_release",
+        "target_release",
+        "stage1_release",
+        "previous_release",
+        "restored_recorder_dropins",
+        "station_user",
+        "container_user",
+        "old_data_user",
+        "user",
+        "name",
+        "group",
     }
 
-    def _walk(node: Any, *, path_field: bool = False) -> Any:
+    def _walk(node: Any, *, structural: bool = False) -> Any:
         if isinstance(node, str):
-            literals = cred_literals if path_field else full_literals
+            literals = cred_literals if structural else full_literals
             return _install._redact_text_with_literals(node, literals)
         if isinstance(node, list):
-            return [_walk(item, path_field=path_field) for item in node]
+            return [_walk(item, structural=structural) for item in node]
         if isinstance(node, tuple):
-            return [_walk(item, path_field=path_field) for item in node]
+            return [_walk(item, structural=structural) for item in node]
         if isinstance(node, dict):
-            return {k: _walk(v, path_field=path_field or (k in path_keys)) for k, v in node.items()}
+            return {
+                k: _walk(v, structural=structural or (k in structural_keys))
+                for k, v in node.items()
+            }
         return node
 
     return _walk(obj)
 
 
+def _is_structural_arg(arg: str) -> bool:
+    if arg in _STRUCTURAL_ARGV_VALUES:
+        return True
+    for base in _STRUCTURAL_ARGV_VALUES:
+        if base.startswith("/") and arg.startswith(base.rstrip("/") + "/"):
+            return True
+    return False
+
+
 def _assert_no_secret_in_argv(argv: list[str]) -> None:
     for arg in argv:
+        for secret in _ACTIVE_CREDENTIAL_SECRETS:
+            if secret and secret in arg:
+                raise MigrateError(
+                    EXIT_ERROR,
+                    "internal guard refused to pass a secret value in child command arguments",
+                )
+        if _is_structural_arg(arg):
+            continue
         for secret in _RUNTIME_SECRETS:
             if secret and secret in arg:
                 raise MigrateError(
@@ -415,6 +588,7 @@ def _run_user_session(
     timeout: float = 60.0,
 ) -> subprocess.CompletedProcess[str]:
     """Run a user-session command (``systemctl --user``, ``podman``) strictly via ``runuser``."""
+    _register_structural_argv(user)
     full = [
         "runuser",
         "-u",
@@ -474,8 +648,9 @@ def parse_dotenv(text: str) -> dict[str, str]:
         else:
             unwrapped = val_stripped
         if _is_secret_env_key(key):
-            _register_secret(val_stripped)
-            _register_secret(unwrapped)
+            is_active_cred = key.upper() in _ACTIVE_CREDENTIAL_ENV_KEYS
+            _register_secret(val_stripped, active_credential=is_active_cred)
+            _register_secret(unwrapped, active_credential=is_active_cred)
         parsed[key] = unwrapped
     return parsed
 
@@ -842,6 +1017,7 @@ def _load_state(root: Path) -> dict[str, Any] | None:
             f"migration state file {state_path} is not a JSON object",
             extra={"failed_step": "load_state"},
         )
+    _register_structural_state(doc)
     return doc
 
 
@@ -1455,7 +1631,7 @@ def _evaluate_check(
                 else:
                     try:
                         existing_key = enc_key_path.read_text(encoding="utf-8").strip()
-                        _register_secret(existing_key)
+                        _register_secret(existing_key, active_credential=True)
                         if not hmac.compare_digest(existing_key, enc_key):
                             env_issues.append(
                                 f"existing {enc_key_path} has different content from .env "
@@ -1532,6 +1708,7 @@ def _evaluate_check(
     try:
         active_units = list(_install._list_active_recorder_units())
         non_active_units = _list_non_active_recorder_units()
+        _register_structural_argv(active_units)
         ctx.active_recorder_units = active_units
         ctx.recorder_instances = [_install._instance_from_unit(u) for u in active_units]
         runtime_path = station_env.runtime_path if station_env is not None else STAGE2_RUNTIME_PATH
@@ -1845,11 +2022,20 @@ def _atomic_write_strict(
 
 
 def _save_state(root: Path, state: dict[str, Any]) -> Path:
-    """Persist ``state.json`` atomically (0600 root:root) with zero secrets."""
+    """Persist structural ``state.json`` atomically (0600 root:root) without redaction.
+
+    ``state.json`` holds a fixed set of structural fields and never stores secrets by
+    construction; ``last_error`` is redacted by callers before it is placed in ``state``.
+    """
+    unknown = sorted(set(state.keys()) - _STATE_ALLOWED_KEYS)
+    if unknown:
+        raise MigrateError(
+            EXIT_ERROR,
+            f"refusing to persist unexpected non-structural state key(s): {', '.join(unknown)}",
+        )
     state_dir = _ensure_state_dir(root)
     state_path = state_dir / "state.json"
-    safe_state = _redact_json(state, root=root)
-    payload = (json.dumps(safe_state, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    payload = (json.dumps(state, indent=2, sort_keys=True) + "\n").encode("utf-8")
     _atomic_write_strict(state_path, payload, mode=0o600, uid=0, gid=0, root=root)
     return state_path
 
@@ -1874,6 +2060,7 @@ def _run_installer(
     timeout: float = DEFAULT_INSTALL_TIMEOUT_S,
 ) -> tuple[int, dict[str, Any] | None, str]:
     """Run ``deploy/native/install.py`` as a child process and return redacted outcome."""
+    _register_structural_argv([sys.executable, str(_INSTALL_SCRIPT), str(root)])
     argv = [sys.executable, "-I", str(_INSTALL_SCRIPT), "--root", str(root), *sub_argv]
     proc = _run_cmd(argv, timeout=timeout, env_extra={"PYTHONDONTWRITEBYTECODE": "1"})
     safe_stdout = _redact_text(proc.stdout.strip(), root=root)
@@ -2316,6 +2503,7 @@ def _step_snapshot_database(root: Path, state: dict[str, Any]) -> None:
         counter += 1
 
     payload = json.dumps({"db_path": str(db_path), "snapshot_path": str(snap_path)})
+    _register_structural_argv([db_owner.user, sys.executable])
     proc = _run_cmd(
         [
             "runuser",
@@ -2515,7 +2703,7 @@ def _step_write_credentials(
     enc_path = root / _install._ENCRYPTION_KEY_REL
     if enc_path.exists():
         existing_key = enc_path.read_text(encoding="utf-8").strip()
-        _register_secret(existing_key)
+        _register_secret(existing_key, active_credential=True)
         if not hmac.compare_digest(existing_key, enc_key):
             raise MigrateError(
                 EXIT_ERROR,
@@ -2603,7 +2791,7 @@ def _read_env_encryption_key(root: Path, state: dict[str, Any]) -> str | None:
         return None
     val = parsed.get("SILVASONIC_ENCRYPTION_KEY", "").strip()
     if val:
-        _register_secret(val)
+        _register_secret(val, active_credential=True)
     return val or None
 
 
@@ -2628,7 +2816,7 @@ def _verify_stage2_key_before_installer(
             raise MigrateError(
                 EXIT_ERROR, f"refusing to invoke install.py: cannot read {key_path}: {exc}"
             ) from exc
-        _register_secret(raw)
+        _register_secret(raw, active_credential=True)
         if not hmac.compare_digest(_key_sha256(raw), expected_hash):
             raise MigrateError(
                 EXIT_ERROR,
@@ -2664,7 +2852,7 @@ def _restore_and_verify_stage1_encryption_key(root: Path, state: dict[str, Any])
         if enc_path.is_file() and not enc_path.is_symlink():
             with contextlib.suppress(OSError, UnicodeDecodeError):
                 cur = enc_path.read_text(encoding="utf-8").strip()
-                _register_secret(cur)
+                _register_secret(cur, active_credential=True)
                 key_ok = hmac.compare_digest(_key_sha256(cur), expected_hash)
         if not key_ok:
             if enc_path.exists() or enc_path.is_symlink():
@@ -2684,7 +2872,7 @@ def _restore_and_verify_stage1_encryption_key(root: Path, state: dict[str, Any])
                         cand_raw = cand.read_text(encoding="utf-8").strip()
                     except (OSError, UnicodeDecodeError) as _exc:
                         continue
-                    _register_secret(cand_raw)
+                    _register_secret(cand_raw, active_credential=True)
                     if hmac.compare_digest(_key_sha256(cand_raw), expected_hash):
                         os.replace(cand, enc_path)
                         os.chmod(enc_path, 0o600)
@@ -2714,7 +2902,7 @@ def _restore_and_verify_stage1_encryption_key(root: Path, state: dict[str, Any])
         if enc_path.is_symlink() or not enc_path.is_file():
             raise MigrateError(EXIT_ERROR, f"rollback failed: {enc_path} is missing after restore")
         final_raw = enc_path.read_text(encoding="utf-8").strip()
-        _register_secret(final_raw)
+        _register_secret(final_raw, active_credential=True)
         if not hmac.compare_digest(_key_sha256(final_raw), expected_hash):
             raise MigrateError(
                 EXIT_ERROR, f"rollback failed: {enc_path} hash mismatch after restore"
@@ -3193,7 +3381,7 @@ def _build_initial_state(
     )
     st_env_path = root / _install._STATION_ENV_REL
     st_env_stat = os.lstat(st_env_path)
-    return {
+    state = {
         "schema_version": 1,
         "direction": "forward",
         "status": "in_progress",
@@ -3239,6 +3427,8 @@ def _build_initial_state(
         "pre_existing_encryption_key": ctx.pre_existing_encryption_key,
         "encryption_key_sha256": ctx.encryption_key_sha256,
     }
+    _register_structural_state(state)
+    return state
 
 
 def _forward_result_payload(
@@ -4926,6 +5116,9 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint wrapped in one outermost JSON + secret-redaction boundary (M0)."""
     _RUNTIME_SECRETS.clear()
+    _ACTIVE_CREDENTIAL_SECRETS.clear()
+    _STRUCTURAL_ARGV_VALUES.clear()
+    _register_structural_argv([sys.executable, str(_INSTALL_SCRIPT)])
     completed_steps: list[str] = []
     warnings: list[str] = []
     failed_step_ref: list[str | None] = [None]
@@ -4937,6 +5130,17 @@ def main(argv: list[str] | None = None) -> int:
             args = parser.parse_args(argv)
             raw_root = getattr(args, "root", None)
             root = raw_root if isinstance(raw_root, Path) else None
+            _register_structural_argv(
+                [
+                    raw_root,
+                    getattr(args, "old_repo", None),
+                    getattr(args, "old_data", None),
+                    getattr(args, "tarball", None),
+                    getattr(args, "models_cache", None),
+                    getattr(args, "station_user", None),
+                    getattr(args, "container_user", None),
+                ]
+            )
             if hasattr(args, "check_timeout") and (
                 not isinstance(args.check_timeout, (int, float))
                 or not math.isfinite(args.check_timeout)
