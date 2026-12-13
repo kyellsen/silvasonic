@@ -48,9 +48,11 @@ function clearCopyTimer(): void {
   }
 }
 
+let targetStation = $derived(stationId);
+
 $effect(() => {
   // Reset transient state when switching stations so a secret is never shown on another station.
-  stationId;
+  void targetStation;
   newName = "";
   created = null;
   copied = false;
