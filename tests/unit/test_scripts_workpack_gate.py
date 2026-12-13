@@ -392,7 +392,7 @@ class TestR1PipelineInvocation:
     """R1: gate runs pytest via the environment's script, never ``python -m pytest``."""
 
     def test_unit_suite_uses_venv_pytest_script_with_clone_pythonpath_and_external_basetemp(
-        self, tmp_path: Path
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         harness = _build_harness(tmp_path)
         harness.commit({"docs/index.md": "# Docs updated\n"})
@@ -407,11 +407,8 @@ class TestR1PipelineInvocation:
         assert len(unit_calls) == 1, calls
         call = unit_calls[0]
 
-        expected_unit_cmd = test_runner.cmd_unit()
-        expected_prefix = [
-            *test_runner.tier_dirs("unit", root=harness.clone),
-            *expected_unit_cmd[expected_unit_cmd.index("-m") :],
-        ]
+        monkeypatch.setattr(test_runner, "PROJECT_ROOT", harness.clone)
+        expected_prefix = test_runner.cmd_unit()[3:]
         assert call["argv"][: len(expected_prefix)] == expected_prefix
         assert "-p" in call["argv"]
         assert "no:cacheprovider" in call["argv"]
@@ -449,6 +446,9 @@ class TestR1PipelineInvocation:
         assert len(e2e_calls) == 1, calls
         call = e2e_calls[0]
         assert "tests/e2e/test_app_recorded.py" in call["argv"]
+        assert "no:cov" in call["argv"]
+        assert "--override-ini" in call["argv"]
+        assert 'addopts="--import-mode=importlib"' in call["argv"]
         assert "no:cacheprovider" in call["argv"]
         assert not _basetemp_of(call["argv"]).is_relative_to(harness.clone)
         assert call["env"]["DOCKER_HOST"] == f"unix://{socket_path}"
@@ -488,7 +488,7 @@ class TestR2IntegrationTier:
         ],
     )
     def test_each_trigger_alone_runs_integration_tier(
-        self, tmp_path: Path, changed_path: str
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, changed_path: str
     ) -> None:
         harness = _build_harness(tmp_path)
         harness.commit({changed_path: "# changed\n"})
@@ -503,11 +503,8 @@ class TestR2IntegrationTier:
         assert len(int_calls) == 1, calls
         call = int_calls[0]
 
-        expected_int_cmd = test_runner.cmd_integration()
-        expected_prefix = [
-            *test_runner.tier_dirs("integration", root=harness.clone),
-            *expected_int_cmd[expected_int_cmd.index("-m") :],
-        ]
+        monkeypatch.setattr(test_runner, "PROJECT_ROOT", harness.clone)
+        expected_prefix = test_runner.cmd_integration()[3:]
         assert call["argv"][: len(expected_prefix)] == expected_prefix
         assert "no:cacheprovider" in call["argv"]
         assert not _basetemp_of(call["argv"]).is_relative_to(harness.clone)
