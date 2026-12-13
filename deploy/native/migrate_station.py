@@ -2658,6 +2658,17 @@ def _step_verify_stage2(root: Path, state: dict[str, Any], *, timeout_s: float) 
             EXIT_ERROR, f"Controller first reconcile verification failed: {ctrl_err}"
         )
 
+    # Re-check active Recorders before checking surviving configs so state["recording"]
+    # accurately reflects any Recorder that already dropped out of recording (e.g. no_config).
+    recorder_failures: list[str] = []
+    for unit in state.get("active_recorders", []):
+        rec_ok, rec_err = _check_recorder_still_recording(
+            root, STAGE2_RUNTIME_PATH, unit, target_release
+        )
+        if not rec_ok:
+            recorder_failures.append(f"{unit}: {rec_err}")
+    state["recording"] = len(recorder_failures) == 0
+
     # Confirm every pre-existing config/recorder/<id>.json survived Controller's first reconcile.
     cfg_dir = root / STAGE2_DATA_ROOT.lstrip("/") / "config" / "recorder"
     missing_cfgs = [
@@ -2671,15 +2682,11 @@ def _step_verify_stage2(root: Path, state: dict[str, Any], *, timeout_s: float) 
             "Recorder config file(s) missing after Controller first reconcile: "
             + ", ".join(missing_cfgs),
         )
-
-    for unit in state.get("active_recorders", []):
-        rec_ok, rec_err = _check_recorder_still_recording(
-            root, STAGE2_RUNTIME_PATH, unit, target_release
+    if recorder_failures:
+        raise MigrateError(
+            EXIT_ERROR,
+            "Recorder(s) no longer recording: " + "; ".join(recorder_failures),
         )
-        if not rec_ok:
-            state["recording"] = False
-            raise MigrateError(EXIT_ERROR, f"Recorder {unit} is no longer recording: {rec_err}")
-    state["recording"] = True
 
 
 def _build_initial_state(
