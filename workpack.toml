@@ -7,7 +7,14 @@
 briefs = ".tmp/work"
 base = "origin/main"
 fix_rounds = 2
-# The gate runs in the package's clone, on the commit, before a review is spent.
+# The gate runs in the package's clone, on the commit, before a review is spent:
+# Ruff on changed Python, the type-ignore rule, ty check, the unit suite via
+# the environment's pytest script (derived from scripts/test.py), the
+# integration suite when Python under packages/ or services/, tests/integration/,
+# migrations/ or fixtures/ changed (skipped without a Podman socket), plus Rust
+# and web/browser gates on touch. Migration and database-fixture changes also
+# print a `gate: not run here:` notice naming matching system and smoke tests
+# that need built images.
 # SILVASONIC_HEAVY names this workstation's wrapper that keeps heavy runs of
 # parallel sessions in turn; the script ignores it where it does not exist.
 gate = "env SILVASONIC_HEAVY=/var/tmp/silvasonic-heavy bash scripts/workpack_gate.sh"
