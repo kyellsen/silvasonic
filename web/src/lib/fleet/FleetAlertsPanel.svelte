@@ -163,7 +163,7 @@ let emptyMessage = $derived.by(() => {
             busy={listing.busy}
             past={stale !== null}
           />
-          {#if shown.next !== null && cutTestId}
+          {#if filter === "active" && shown.next !== null && cutTestId}
             <p class="mt-2 text-sm text-muted-foreground" data-testid={cutTestId}>
               {m.fleet_alerts_cut({ count: formatNumber(shown.items.length, i18n.locale) })}
             </p>
