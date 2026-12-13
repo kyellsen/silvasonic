@@ -493,6 +493,91 @@ describe("LiveLogs", () => {
     await settle();
     expect(messages(logs)).toEqual(["Ahornstraße sensor ready"]);
   });
+
+  it("ignores a frame scheduled by live mode once a past window has replaced the run", async () => {
+    const pendingFrames: (() => void)[] = [];
+    const raced = new LiveLogs(source, {
+      capacity: 10,
+      schedule: (show) => pendingFrames.push(show),
+    });
+    source.recentAnswers.push(
+      { kind: "ok", data: { items: [line(1)], next_cursor: null }, response: new Response(null) },
+      {
+        kind: "ok",
+        data: { items: [line(11), line(10)], next_cursor: null },
+        response: new Response(null),
+      },
+    );
+
+    raced.start({});
+    await settle();
+    pendingFrames.splice(0).forEach((show) => {
+      show();
+    });
+
+    // A live line arrives and queues a frame; before it paints, the user opens a past window.
+    source.pipe.send(sse(line(2)));
+    await settle();
+    expect(pendingFrames).toHaveLength(1);
+
+    raced.start({ from: "2026-12-06T07:00:00Z", to: "2026-12-06T09:00:00Z" });
+    await settle();
+    expect(raced.state).toEqual({ kind: "window" });
+    expect(messages(raced)).toEqual(["line 10", "line 11"]);
+
+    // When the stale live frame finally fires, it must not overwrite the past window's lines.
+    pendingFrames.splice(0).forEach((show) => {
+      show();
+    });
+    expect(messages(raced)).toEqual(["line 10", "line 11"]);
+    raced.stop();
+  });
+
+  it("ignores a frame scheduled by an earlier live run and still schedules the new run's frame", async () => {
+    const pendingFrames: (() => void)[] = [];
+    const raced = new LiveLogs(source, {
+      capacity: 10,
+      schedule: (show) => pendingFrames.push(show),
+    });
+    source.recentAnswers.push(
+      { kind: "ok", data: { items: [line(1)], next_cursor: null }, response: new Response(null) },
+      { kind: "ok", data: { items: [line(20)], next_cursor: null }, response: new Response(null) },
+    );
+
+    raced.start({ min_level: "info" });
+    await settle();
+    pendingFrames.splice(0).forEach((show) => {
+      show();
+    });
+
+    // Queue a live frame from run 1, then switch filters to start run 2 before run 1 paints.
+    source.pipe.send(sse(line(2)));
+    await settle();
+    expect(pendingFrames).toHaveLength(1);
+    const staleFrame = pendingFrames.shift();
+
+    raced.start({ min_level: "error" });
+    await settle();
+    expect(pendingFrames).toHaveLength(1);
+
+    // Run 2's frame paints line 20; run 1's stale frame must not clobber it or break later frames.
+    pendingFrames.splice(0).forEach((show) => {
+      show();
+    });
+    expect(messages(raced)).toEqual(["line 20"]);
+
+    staleFrame?.();
+    expect(messages(raced)).toEqual(["line 20"]);
+
+    source.pipe.send(sse(line(21)));
+    await settle();
+    expect(pendingFrames).toHaveLength(1);
+    pendingFrames.splice(0).forEach((show) => {
+      show();
+    });
+    expect(messages(raced)).toEqual(["line 20", "line 21"]);
+    raced.stop();
+  });
 });
 
 /** A problem document as the station answers with it. */
