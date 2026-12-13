@@ -11,7 +11,9 @@ Exit codes:
     0  Success (or already migrated / already rolled back).
     1  A step failed and nothing was rolled back (also unhandled exception).
     2  CLI usage error (JSON on stdout).
-    3  Precondition failed; nothing changed.
+    3  Precondition or refusal check failed (this run changed nothing; on a
+       refused ``forward`` resume, earlier steps from the interrupted run
+       remain on disk and ``recording`` reports the current live state).
     5  ``forward`` failed in steps 7-11 and rolled back to Stage 1 by itself.
     6  ``forward`` failed in steps 7-11 and automatic rollback failed too
        (``recording: false`` in JSON and one plain line on stderr).
@@ -818,10 +820,16 @@ def _load_state(root: Path) -> dict[str, Any] | None:
         doc = json.loads(state_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise MigrateError(
-            EXIT_ERROR, f"unreadable migration state file {state_path}: {exc}"
+            EXIT_ERROR,
+            f"unreadable migration state file {state_path}: {exc}",
+            extra={"failed_step": "load_state"},
         ) from exc
     if not isinstance(doc, dict):
-        raise MigrateError(EXIT_ERROR, f"migration state file {state_path} is not a JSON object")
+        raise MigrateError(
+            EXIT_ERROR,
+            f"migration state file {state_path} is not a JSON object",
+            extra={"failed_step": "load_state"},
+        )
     return doc
 
 
@@ -1018,6 +1026,56 @@ def _verified_recording_from_check(ctx: _CheckContext) -> bool:
     return len(ctx.active_recorder_units) > 0
 
 
+def _measure_recording_now(root: Path | None, state: dict[str, Any] | None = None) -> bool:
+    """Measure live whether active Recorder(s) currently report fresh ``recording``."""
+    if root is None:
+        return False
+    try:
+        active_units = list(_install._list_active_recorder_units())
+    except _install.InstallerError, MigrateError, OSError:
+        return False
+    if not active_units:
+        return False
+
+    candidate_runtimes: list[str] = []
+    try:
+        st_env = _install.read_station_env(root)
+        candidate_runtimes.append(st_env.runtime_path)
+    except _install.InstallerError, OSError:
+        pass
+    if state is not None:
+        s1_rt = state.get("stage1_runtime_path")
+        if isinstance(s1_rt, str) and s1_rt and s1_rt not in candidate_runtimes:
+            candidate_runtimes.append(s1_rt)
+    if STAGE2_RUNTIME_PATH not in candidate_runtimes:
+        candidate_runtimes.append(STAGE2_RUNTIME_PATH)
+
+    now = time.time()
+    for unit in active_units:
+        inst_id = _install._instance_from_unit(unit)
+        unit_ok = False
+        for runtime_path in candidate_runtimes:
+            status_path = _install.under_root(root, runtime_path) / inst_id / "status.json"
+            doc, _st, _err = _install.read_and_validate_status(
+                status_path, expected_instance_id=inst_id
+            )
+            if doc is None:
+                continue
+            rec = doc.get("recorder")
+            rec_state = rec.get("state") if isinstance(rec, dict) else None
+            if rec_state != "recording":
+                continue
+            interval_raw = doc.get("interval_s")
+            interval_s = float(interval_raw) if isinstance(interval_raw, (int, float)) else 10.0
+            max_age_s = max(3.0 * interval_s, 60.0)
+            if now - float(doc["timestamp"]) <= max_age_s:
+                unit_ok = True
+                break
+        if not unit_ok:
+            return False
+    return True
+
+
 def _validate_resume_tarball(root: Path, tarball: Path, state: dict[str, Any]) -> None:
     """Refuse resuming ``forward`` unless ``tarball`` matches ``state['target_release']``."""
     _ = root
@@ -1026,6 +1084,7 @@ def _validate_resume_tarball(root: Path, tarball: Path, state: dict[str, Any]) -
         raise MigrateError(
             EXIT_PRECONDITION,
             "migration state.json is missing target_release; cannot safely resume",
+            extra={"failed_step": "resume_tarball_check"},
         )
     try:
         if os.geteuid() == 0:
@@ -1033,19 +1092,23 @@ def _validate_resume_tarball(root: Path, tarball: Path, state: dict[str, Any]) -
         manifest, _files, actual = _install._read_and_verify_tarball(tarball)
     except _install.InstallerError as exc:
         raise MigrateError(
-            EXIT_PRECONDITION, f"cannot resume with invalid tarball {tarball}: {exc}"
+            EXIT_PRECONDITION,
+            f"cannot resume with invalid tarball {tarball}: {exc}",
+            extra={"failed_step": "resume_tarball_check"},
         ) from exc
     if not _install.is_stage2_manifest(manifest):
         raise MigrateError(
             EXIT_PRECONDITION,
             f"tarball {tarball} ({actual}) is not a Stage 2 release; "
             f"resumed forward requires {expected}",
+            extra={"failed_step": "resume_tarball_check"},
         )
     if actual != expected:
         raise MigrateError(
             EXIT_PRECONDITION,
             f"tarball release {actual} does not match in-progress migration target "
             f"{expected}; pass the original tarball or run 'rollback' first",
+            extra={"failed_step": "resume_tarball_check"},
         )
 
 
@@ -2878,7 +2941,11 @@ def cmd_forward(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             dry_run=dry_run,
             state=existing_state,
             warnings=warnings,
-            extra={"already_migrated": True, "current_release": current},
+            extra={
+                "already_migrated": True,
+                "current_release": current,
+                "recording": _measure_recording_now(root, existing_state),
+            },
         )
 
     state = _load_state(root)
@@ -2900,7 +2967,7 @@ def cmd_forward(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 "resuming": True,
                 "completed_steps": list(state.get("completed_steps", [])),
                 "failed_step": state.get("failed_step"),
-                "recording": bool(state.get("recording", False)),
+                "recording": _measure_recording_now(root, state),
                 "warnings": list(warnings),
                 "plan": _build_resume_plan(state, args.tarball, args.gateway_address),
             }
@@ -3211,7 +3278,11 @@ def _check_rollback_way_back_open(
             f"cannot roll back: installer previous release {previous!r} is not recorded "
             f"Stage 1 release {stage1_release!r} (a later Stage 2 release was installed; "
             "the way back is closed)",
-            extra={"current_release": current, "previous_release": previous},
+            extra={
+                "failed_step": "rollback_way_back_open",
+                "current_release": current,
+                "previous_release": previous,
+            },
         )
     return current, previous
 
@@ -3418,6 +3489,7 @@ def _execute_rollback(
     warnings: list[str],
     install_timeout: float = DEFAULT_INSTALL_TIMEOUT_S,
     rb_completed_out: list[str] | None = None,
+    active_step_out: list[str | None] | None = None,
 ) -> dict[str, Any]:
     """Execute M6 rollback steps in reverse for every completed/attempted forward step."""
     _ = warnings
@@ -3427,6 +3499,10 @@ def _execute_rollback(
     rb_done: list[str] = list(state.get("rollback_completed_steps", []))
     rb_steps: list[str] = rb_completed_out if rb_completed_out is not None else []
     rb_steps[:] = rb_done
+
+    def _set_active_step(step_name: str | None) -> None:
+        if active_step_out is not None:
+            active_step_out[0] = step_name
 
     def _record_rb_step(step_name: str, *, strict_save: bool = False) -> None:
         if step_name not in rb_done:
@@ -3453,6 +3529,7 @@ def _execute_rollback(
     # M6 Step 1: Stop silvasonic.target, Stage 2 network helper, Caddy (if not active before),
     # and Recorders (only when forward reached Step 7+ or altered release/data).
     if "stop_stage2_services" not in rb_done:
+        _set_active_step("stop_stage2_services")
         if "activate_stage2_services" in touched or _is_unit_active("silvasonic.target"):
             _run_cmd(["systemctl", "stop", "silvasonic.target"], timeout=60.0)
             _run_cmd(["systemctl", "disable", "silvasonic.target"], timeout=30.0)
@@ -3497,6 +3574,7 @@ def _execute_rollback(
         else None
     )
     if "restore_database_if_needed" not in rb_done:
+        _set_active_step("restore_database_if_needed")
         live_db: Path | None = None
         if (
             _target_dir_has_data(target_dir)
@@ -3581,6 +3659,7 @@ def _execute_rollback(
     # M6 Step 3: Decide from what is on disk now; hand data tree back to recorded uid/gid and
     # rename back to old path when Stage 2 data still resides at /var/lib/silvasonic.
     if "restore_data_dir" not in rb_done:
+        _set_active_step("restore_data_dir")
         migrating_nh = root / _NETWORK_HELPER_MIGRATING_REL
         restoring_nh = root / _NETWORK_HELPER_RESTORING_REL
         target_has_data = _target_dir_has_data(target_dir)
@@ -3639,6 +3718,7 @@ def _execute_rollback(
 
     # M6 Step 4: Restore Stage 1 station.env, move Step 6 files into state dir, put leftovers back.
     if "restore_env_and_leftovers" not in rb_done:
+        _set_active_step("restore_env_and_leftovers")
         stage1_env_backup = state_dir / "stage1-station.env"
         if "write_station_env" in touched or stage1_env_backup.is_file():
             env_content = (
@@ -3725,6 +3805,7 @@ def _execute_rollback(
     # M6 Step 5: install.py rollback, restore missing Recorder drop-ins, restart/verify Recorders.
     restored_dropins: list[str] = list(state.get("restored_recorder_dropins", []))
     if "installer_rollback_and_recorders" not in rb_done:
+        _set_active_step("installer_rollback_and_recorders")
         if current_before_rb != stage1_release or (
             "install_stage2_nostart" in touched
             and previous_before_rb == stage1_release
@@ -3836,6 +3917,7 @@ def _execute_rollback(
 
     # M6 Step 6: Re-enable and start user container service as container user.
     if "restore_container_service" not in rb_done:
+        _set_active_step("restore_container_service")
         if "stop_containers" in touched:
             c_user = str(state["container_user"])
             c_uid = int(state["container_uid"])
@@ -3863,6 +3945,7 @@ def _execute_rollback(
         _record_rb_step("restore_container_service")
 
     # M6 Step 7: Mark state.json rolled_back and keep it.
+    _set_active_step("mark_rolled_back")
     state["status"] = "rolled_back"
     state["rolled_back_at"] = _utc_iso()
     state["recording"] = recording_verified
@@ -3870,6 +3953,7 @@ def _execute_rollback(
     state["set_aside_path"] = set_aside_path
     state["restored_recorder_dropins"] = restored_dropins
     _record_rb_step("mark_rolled_back", strict_save=True)
+    _set_active_step(None)
 
     summary: dict[str, Any] = {
         "database_restored": database_restored,
@@ -3890,12 +3974,14 @@ def cmd_rollback(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     dry_run: bool = bool(args.dry_run)
     warnings: list[str] = getattr(args, "_warnings", [])
     completed_ref: list[str] = getattr(args, "_completed_steps", [])
+    failed_step_ref: list[str | None] | None = getattr(args, "_failed_step_ref", None)
 
     state = _load_state(root)
     if state is None:
         raise MigrateError(
             EXIT_PRECONDITION,
             f"migration state file not found at {root / STATE_FILE_REL}; nothing to roll back",
+            extra={"failed_step": "rollback_state_missing"},
         )
 
     # Register secrets from .env immediately so rollback output can never leak them.
@@ -3914,7 +4000,7 @@ def cmd_rollback(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             "already_rolled_back": True,
             "completed_steps": [],
             "failed_step": None,
-            "recording": bool(state.get("recording", False)),
+            "recording": _measure_recording_now(root, state),
             "database_restored": False,
             "set_aside_path": None,
             "restored_recorder_dropins": [],
@@ -3930,9 +4016,9 @@ def cmd_rollback(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             "command": "rollback",
             "dry_run": True,
             "already_rolled_back": False,
-            "completed_steps": [],
+            "completed_steps": list(state.get("rollback_completed_steps", [])),
             "failed_step": None,
-            "recording": bool(state.get("recording", False)),
+            "recording": _measure_recording_now(root, state),
             "database_restored": False,
             "set_aside_path": None,
             "restored_recorder_dropins": [],
@@ -3947,6 +4033,7 @@ def cmd_rollback(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         install_timeout=args.install_timeout,
         warnings=warnings,
         rb_completed_out=completed_ref,
+        active_step_out=failed_step_ref,
     )
     return EXIT_OK, {
         "ok": True,
@@ -4102,6 +4189,7 @@ def main(argv: list[str] | None = None) -> int:
     _RUNTIME_SECRETS.clear()
     completed_steps: list[str] = []
     warnings: list[str] = []
+    failed_step_ref: list[str | None] = [None]
     args: argparse.Namespace | None = None
     root: Path | None = None
     try:
@@ -4124,6 +4212,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise MigrateError(EXIT_USAGE, "--install-timeout must be a positive number")
             args._completed_steps = completed_steps
             args._warnings = warnings
+            args._failed_step_ref = failed_step_ref
             code, result = args.func(args)
             rendered = json.dumps(_redact_json(result, root=root), indent=2)
             print(rendered)
@@ -4142,6 +4231,13 @@ def main(argv: list[str] | None = None) -> int:
                 "error": str(exc),
                 **exc.extra,
             }
+            if cmd_raw in ("forward", "rollback"):
+                if "recording" not in payload:
+                    payload["recording"] = _measure_recording_now(root)
+                if "failed_step" not in payload:
+                    payload["failed_step"] = failed_step_ref[0] or (
+                        "cli_usage" if exc.code == EXIT_USAGE else "error"
+                    )
             rendered_err = json.dumps(_redact_json(payload, root=root), indent=2)
             print(rendered_err)
             return exc.code
@@ -4162,6 +4258,9 @@ def main(argv: list[str] | None = None) -> int:
             "error_type": type(exc).__name__,
             "error": safe_msg,
         }
+        if cmd_raw in ("forward", "rollback"):
+            err_payload["recording"] = _measure_recording_now(root)
+            err_payload["failed_step"] = failed_step_ref[0] or "unhandled_error"
         try:
             rendered_unhandled = json.dumps(_redact_json(err_payload, root=root), indent=2)
         except Exception as _ser_exc:

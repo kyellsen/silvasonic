@@ -3399,8 +3399,15 @@ class TestMigrateFailuresAndResume:
                 assert c_mis == 3, o_mis
                 assert o_mis["ok"] is False
                 assert o_mis["exit_code"] == 3
+                assert o_mis["recording"] is False
+                assert o_mis["failed_step"] == "resume_tarball_check"
                 assert _tree_digest(fx.root) == before_resume
-                assert not fx.log_file.exists() or _read_calls(fx.log_file) == []
+                # Only read-only systemctl list-units (live recording check) may run on refusal.
+                refusal_calls = _read_calls(fx.log_file)
+                assert all(
+                    c["tool"] == "systemctl" and c["args"][:1] == ["list-units"]
+                    for c in refusal_calls
+                ), refusal_calls
         finally:
             fx.close()
 

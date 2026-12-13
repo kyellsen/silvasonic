@@ -429,7 +429,7 @@ sudo python3 -I /root/silvasonic-release/migrate_station.py rollback
 | `0` | Success (including `check` when already migrated, or repeated `rollback`). |
 | `1` | A step failed and nothing was rolled back (steps 2–6 while Stage 1 Recorders still run, steps 12–13 while Stage 2 Recorders run, steps 7–11 with `--no-auto-rollback`, or an unhandled exception at the JSON boundary). |
 | `2` | CLI usage error (printed as JSON on stdout). |
-| `3` | Precondition failed; nothing changed (`check` or `forward` Step 1 failure, missing `state.json`, or `rollback` refused because the way back is closed or the Stage 1 data path reappeared). |
+| `3` | Precondition or refusal check failed; this run made no new changes (`check` or fresh `forward` Step 1 failure leaves the host unchanged; on a refused `forward` resume — e.g. mismatched `--tarball` — earlier steps from the interrupted run remain on disk and `"recording"` reports the live Recorder state; `rollback` refuses on missing `state.json`, closed fallback window, or conflicting data directories). |
 | `5` | `forward` failed during steps 7–11 (while no Recorder was running) and rolled back automatically to Stage 1 with Recorders recording again. |
 | `6` | `forward` failed during steps 7–11 and automatic rollback failed too (`"recording": false` in JSON and one plain warning line on stderr stating that the station is not recording). |
 
