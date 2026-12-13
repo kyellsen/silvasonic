@@ -157,7 +157,7 @@ export const healthyToken: FleetSchemas["StationToken"] = {
 
 /** The answers by path, for `playBack(page, fleet)`. */
 export const fleet = {
-  "/info": { ...recorded.info, capabilities: ["fleet"] },
+  "/info": { ...recorded.info, capabilities: ["fleet"], writes_enabled: true },
   "/stations": { items: [healthy, silent], next_cursor: null },
   [`/stations/${healthy.id}`]: healthy,
   [`/stations/${silent.id}`]: silent,
@@ -170,3 +170,131 @@ export const fleet = {
   "/alerts": { items: [silentAlert], next_cursor: null },
   "/station-tokens": { items: [healthyToken], next_cursor: null },
 };
+
+const degradedId = "01a24770-6c3f-7d52-8f1b-4a7e3d9c2b21";
+const degradedAt = before(90);
+
+/** A degraded station whose last report carried dropped reports and an explicit software version. */
+export const degraded: FleetSchemas["FleetStation"] = {
+  id: degradedId,
+  name: "Wiese West",
+  state: "degraded",
+  first_report_at: "2026-11-15T07:00:00Z",
+  last_report_at: degradedAt,
+  silent_since: null,
+  clock_offset_s: 45.0,
+  alerts: { critical_count: 0, warning_count: 1 },
+  report: {
+    id: "01a24795-3e5f-7071-8cbd-2e3f4a5b6c88",
+    sent_at: degradedAt,
+    station: {
+      ...recorded.station,
+      id: degradedId,
+      name: "Wiese West",
+      timezone: "Europe/Berlin",
+      software: { version: "0.11.2", api_version: "1.0.0-draft.1" },
+      created_at: "2026-11-15T06:30:00Z",
+    },
+    status: status(1, 1, degradedAt, { critical_count: 0, warning_count: 1 }),
+    microphones: [
+      {
+        ...(recorded.microphones.items[0] as Schemas["Microphone"]),
+        id: "01a24771-7d40-7e63-902c-5b8f4e0d3c29",
+        name: "Hecke Ost",
+        recording: {
+          state: "recording",
+          last_segment_at: before(110),
+          failure_reason: null,
+        },
+      },
+    ],
+    storage: recorded.storage,
+    detection_timeline: {
+      bucket: "day",
+      timezone: "Europe/Berlin",
+      items: [{ start: clock.now, detection_count: 19, species_count: 4 }],
+    },
+    alerts: [],
+    dropped_count: 3,
+  },
+};
+
+/** Resolved silence alert: station reported again with 3 dropped reports. */
+export const resolvedSilentAlert: FleetSchemas["FleetAlert"] = {
+  id: "01a24796-4f60-7182-9dce-3f4a5b6c7d90",
+  station_id: degradedId,
+  code: "station.silent",
+  severity: "critical",
+  state: "resolved",
+  subject: null,
+  params: {
+    last_report_at: before(6 * 3600),
+    resolution: "reported",
+    duration_s: 2700,
+    uptime_s: 93_600,
+    dropped_count: 3,
+  },
+  raised_at: before(5 * 3600 + 30 * 60),
+  resolved_at: before(4 * 3600 + 45 * 60),
+};
+
+/** Resolved microphone stall: microphone started recording again. */
+export const resolvedStalledAlert: FleetSchemas["FleetAlert"] = {
+  id: "01a24797-5071-7293-aedf-4a5b6c7d8e91",
+  station_id: silentId,
+  code: "recording.stalled",
+  severity: "critical",
+  state: "resolved",
+  subject: { type: "microphone", id: "01a24761-6c3f-7d52-8f1b-4a7e3d9c2b18" },
+  params: {
+    microphone_name: "AudioMoth USB",
+    last_segment_at: before(12 * 3600),
+    resolution: "recording",
+    duration_s: 1200,
+  },
+  raised_at: before(11 * 3600 + 45 * 60),
+  resolved_at: before(11 * 3600 + 25 * 60),
+};
+
+/** Resolved microphone stall: microphone was disabled / no longer expected. */
+export const resolvedNotExpectedAlert: FleetSchemas["FleetAlert"] = {
+  id: "01a24798-6182-73a4-bfe0-5b6c7d8e9f92",
+  station_id: degradedId,
+  code: "recording.stalled",
+  severity: "critical",
+  state: "resolved",
+  subject: { type: "microphone", id: "01a24771-7d40-7e63-902c-5b8f4e0d3c29" },
+  params: {
+    microphone_name: "Hecke Ost",
+    resolution: "not_expected",
+  },
+  raised_at: before(26 * 3600),
+  resolved_at: before(25 * 3600),
+};
+
+/** Resolved forwarded station critical alert: condition cleared. */
+export const resolvedClearedAlert: FleetSchemas["FleetAlert"] = {
+  id: "01a24799-7293-74b5-c0f1-6c7d8e9fa093",
+  station_id: healthy.id,
+  code: "storage.critical",
+  severity: "critical",
+  state: "resolved",
+  subject: null,
+  params: {
+    used_percent: 84.5,
+    retention_level: "critical",
+    resolution: "cleared",
+    duration_s: 900,
+  },
+  raised_at: before(30 * 3600),
+  resolved_at: before(29 * 3600 + 45 * 60),
+};
+
+/** All alerts newest first, mixing active and resolved across stations. */
+export const fleetAlertHistory: FleetSchemas["FleetAlert"][] = [
+  silentAlert,
+  resolvedSilentAlert,
+  resolvedStalledAlert,
+  resolvedNotExpectedAlert,
+  resolvedClearedAlert,
+];

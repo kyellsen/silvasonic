@@ -4,8 +4,11 @@ import {
   byConcern,
   clockInfo,
   detectionsToday,
+  droppedReportsCount,
+  droppedReportsTone,
   formatClockSummary,
   microphoneNameIn,
+  softwareVersionOf,
   stateTone,
   zoneOf,
 } from "./stations.ts";
@@ -127,5 +130,32 @@ describe("the Console's stations", () => {
         now,
       ),
     ).toEqual({ detections: 0, species: 0 });
+  });
+
+  it("reads the station software version and dropped report count with warning tone on trouble", () => {
+    const clean = station("A", "ok", {
+      station: { timezone: "Europe/Berlin", software: { version: "0.11.0", api_version: "1.0.0" } },
+      dropped_count: 0,
+    } as never);
+    expect(softwareVersionOf(clean)).toBe("0.11.0");
+    expect(droppedReportsCount(clean)).toBe(0);
+    expect(droppedReportsTone(0)).toBeNull();
+    expect(droppedReportsTone(0, true)).toBeNull();
+
+    const troubled = station("B", "degraded", {
+      station: { timezone: "Europe/Berlin", software: { version: "0.10.2", api_version: "1.0.0" } },
+      dropped_count: 4,
+    } as never);
+    expect(softwareVersionOf(troubled)).toBe("0.10.2");
+    expect(droppedReportsCount(troubled)).toBe(4);
+    expect(droppedReportsTone(4)).toBe("warning");
+    expect(droppedReportsTone(4, true)).toBe("unknown");
+
+    const missing = station("C", "ok", {
+      station: { timezone: "Europe/Berlin", software: { version: "", api_version: "1.0.0" } },
+      dropped_count: -2,
+    } as never);
+    expect(softwareVersionOf(missing)).toBeNull();
+    expect(droppedReportsCount(missing)).toBe(0);
   });
 });
