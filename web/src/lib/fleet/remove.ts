@@ -30,41 +30,24 @@ export function matchesStationName(typed: string, stationName: string): boolean 
   return typed.trim() === expected;
 }
 
-export interface RemoveError {
-  message: string;
-  detail: string | null;
-}
-
 /**
- * Maps a failed `DELETE /stations/{station_id}` result into a calm, specific
- * refusal message (branching strictly on `problem.code` and `problem.status`,
- * never parsing `problem.detail`). Returns null for a successful response.
+ * Maps a failed `DELETE /stations/{station_id}` result into the Console's
+ * localized refusal wording (branching strictly on `problem.code` and
+ * `problem.status`, falling back to `fleetProblemText`, and never exposing raw
+ * server `problem.detail`). Returns null for a successful response.
  */
-export function removeStationError(result: ApiResult<unknown>): RemoveError | null {
+export function removeStationError(result: ApiResult<unknown>): string | null {
   if (result.kind === "ok") return null;
   if (result.kind === "unreachable") {
-    return { message: m.fleet_unreachable(), detail: null };
+    return m.fu_fleet_unreachable_no_retry();
   }
   const { problem } = result;
-  const rawDetail = problem.detail?.trim() ?? "";
-  const detail = rawDetail !== "" && rawDetail !== problem.title ? rawDetail : null;
-
-  if (problem.code === "csrf_rejected") {
-    return { message: m.fleet_error_csrf_rejected(), detail };
-  }
-  if (problem.code === "writes_disabled") {
-    return { message: m.fc_remove_error_writes_disabled(), detail };
-  }
-  if (problem.code === "forbidden" || problem.status === 403) {
-    return { message: m.fleet_error_forbidden(), detail };
-  }
-  if (problem.code === "not_found" || problem.status === 404) {
-    return { message: m.fc_remove_error_not_found(), detail };
-  }
-  if (problem.code === "conflict" || problem.status === 409) {
-    return { message: m.fc_remove_error_conflict(), detail };
-  }
-  return { message: fleetProblemText(problem), detail };
+  if (problem.code === "csrf_rejected") return m.fleet_error_csrf_rejected();
+  if (problem.code === "writes_disabled") return m.fc_remove_error_writes_disabled();
+  if (problem.code === "forbidden" || problem.status === 403) return m.fleet_error_forbidden();
+  if (problem.code === "not_found" || problem.status === 404) return m.fc_remove_error_not_found();
+  if (problem.code === "conflict" || problem.status === 409) return m.fc_remove_error_conflict();
+  return fleetProblemText(problem);
 }
 
 /** Calls `DELETE /stations/{station_id}` through the Fleet API client. */
