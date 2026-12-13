@@ -200,6 +200,7 @@ RELEASED_SCHEMA_VERSIONS = {
     "v0.9.1": 2,
     "v0.9.2": 2,
     "v0.9.3": 4,
+    "v0.9.4": 6,
 }
 
 # Runs inside the image: a database at one version, built from the shipped
