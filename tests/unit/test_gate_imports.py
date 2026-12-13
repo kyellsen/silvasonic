@@ -60,6 +60,7 @@ SERVICES = frozenset(
         "fleet_agent",
         "network_helper",
         "processor",
+        "weather",
     }
 )
 
