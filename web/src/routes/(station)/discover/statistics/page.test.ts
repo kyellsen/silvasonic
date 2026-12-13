@@ -75,9 +75,9 @@ describe("Discover › Statistics new-species link", () => {
       'href="/discover/species?range=7d&amp;analyzer=birdnet&amp;order=first&amp;new=1"',
     );
 
-    const groupHtml = renderWithUrl("http://localhost/discover/statistics?range=season&group=bats");
+    const groupHtml = renderWithUrl("http://localhost/discover/statistics?range=season&group=bat");
     expect(groupHtml).toContain(
-      'href="/discover/species?range=season&amp;order=first&amp;new=1&amp;group=bats"',
+      'href="/discover/species?range=season&amp;order=first&amp;new=1&amp;group=bat"',
     );
 
     const customHtml = renderWithUrl(
