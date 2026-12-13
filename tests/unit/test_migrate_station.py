@@ -2468,6 +2468,110 @@ class TestMigrateFailuresAndResume:
         finally:
             fx_b.close()
 
+    def test_resume_after_kill_inside_step8_after_rename(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """F3: a kill inside Step 8 after os.rename still resumes to exit 0."""
+        fx = _setup_stage1_station(tmp_path)
+        try:
+            # Pre-populate /var/lib/silvasonic/network-helper to exercise full Step 8 dance.
+            target_nh = fx.root / "var" / "lib" / "silvasonic" / "network-helper"
+            target_nh.mkdir(parents=True, mode=0o700)
+            (target_nh / "last_trial.json").write_text('{"trial": 7}\n', encoding="utf-8")
+
+            mod = _load_migrate_module()
+            monkeypatch.setenv("PATH", str(fx.bin_dir))
+            monkeypatch.setenv("SILVASONIC_MIGRATE_API_HEALTH_URL", fx.api_health_url)
+
+            def _kill_during_chown(*_args: Any, **_kwargs: Any) -> None:
+                raise SystemExit(137)
+
+            monkeypatch.setattr(mod, "_chown_tree_nofollow", _kill_during_chown)
+            with pytest.raises(SystemExit) as exc_info:
+                mod.main(_forward_argv(fx))
+            assert exc_info.value.code == 137
+
+            # Rename already happened, but move_data_dir was not yet marked complete.
+            assert (fx.root / "var" / "lib" / "silvasonic").is_dir()
+            assert not fx.old_data_dir.exists()
+            state_mid = json.loads(
+                (fx.root / "etc" / "silvasonic" / "stage2-migration" / "state.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            assert "move_data_dir" not in state_mid["completed_steps"]
+
+            # Resuming in a fresh process must finish Step 8 and reach exit 0.
+            code, out, _ = fx.run_migrate(_forward_argv(fx))
+            assert code == 0, out
+            assert out["ok"] is True
+            assert out["recording"] is True
+            assert len(out["completed_steps"]) == 13
+            assert (
+                fx.root / "var" / "lib" / "silvasonic" / "network-helper" / "last_trial.json"
+            ).read_text(encoding="utf-8") == '{"trial": 7}\n'
+        finally:
+            fx.close()
+
+    def test_rollback_after_kill_inside_step8_during_chown_chowns_back_and_renames(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """F3: kill mid-chown persists ownership_changed so rollback chowns and renames back."""
+        fx = _setup_stage1_station(tmp_path)
+        try:
+            mod = _load_migrate_module()
+            monkeypatch.setenv("PATH", str(fx.bin_dir))
+            monkeypatch.setenv("SILVASONIC_MIGRATE_API_HEALTH_URL", fx.api_health_url)
+
+            def _kill_during_chown(*_args: Any, **_kwargs: Any) -> None:
+                raise SystemExit(137)
+
+            monkeypatch.setattr(mod, "_chown_tree_nofollow", _kill_during_chown)
+            with pytest.raises(SystemExit) as exc_info:
+                mod.main(_forward_argv(fx))
+            assert exc_info.value.code == 137
+
+            state_mid = json.loads(
+                (fx.root / "etc" / "silvasonic" / "stage2-migration" / "state.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            assert state_mid.get("ownership_changed") is True
+            assert state_mid.get("data_dir_renamed") is True
+
+            chown_calls: list[tuple[Path, int, int]] = []
+            orig_chown = mod._chown_tree_nofollow
+
+            def _spy_chown(
+                root_dir: Path,
+                uid: int,
+                gid: int,
+                *,
+                skip_top_dirs: frozenset[str] = frozenset(),
+            ) -> None:
+                chown_calls.append((root_dir, uid, gid))
+                orig_chown(root_dir, uid, gid, skip_top_dirs=skip_top_dirs)
+
+            monkeypatch.setattr(mod, "_chown_tree_nofollow", _spy_chown)
+            out_rb = io.StringIO()
+            err_rb = io.StringIO()
+            monkeypatch.setattr(sys, "stdout", out_rb)
+            monkeypatch.setattr(sys, "stderr", err_rb)
+
+            code_rb = mod.main(_rollback_argv(fx))
+            parsed_rb = json.loads(out_rb.getvalue())
+            assert code_rb == 0, parsed_rb
+            assert parsed_rb["ok"] is True
+            assert parsed_rb["recording"] is True
+            assert fx.old_data_dir.is_dir()
+            assert not (fx.root / "var" / "lib" / "silvasonic").exists()
+            assert any(
+                uid == int(state_mid["old_data_uid"]) and gid == int(state_mid["old_data_gid"])
+                for _, uid, gid in chown_calls
+            ), f"expected chown back to old owner, got {chown_calls}"
+        finally:
+            fx.close()
+
 
 @pytest.mark.unit
 class TestMigrateRollbackRoundTrip:
@@ -2970,5 +3074,71 @@ class TestMigrateSecretsBoundaryAndDryRun:
             assert o_rb["dry_run"] is True
             assert isinstance(o_rb["plan"], list) and len(o_rb["plan"]) >= 5
             assert _tree_digest(fx.root) == before_rb
+        finally:
+            fx.close()
+
+    def test_preexisting_gateway_and_fleet_files_preserved_and_restored_on_rollback(
+        self, tmp_path: Path
+    ) -> None:
+        """F5: pre-existing gateway.env/fleet.env/fleet-token move to state dir and restore."""
+        fleet_env = [
+            'SILVASONIC_FLEET_URL="https://fleet.example.invalid"',
+            f"SILVASONIC_FLEET_TOKEN='{_TEST_FLEET_TOKEN}'",
+            "SILVASONIC_FLEET_REPORT_INTERVAL_S=120",
+        ]
+        fx = _setup_stage1_station(tmp_path, extra_env_lines=fleet_env)
+        try:
+            orig_gw = b"# prior gateway config\nSILVASONIC_GATEWAY_USER=prior_admin\n"
+            orig_fleet = (
+                b"# prior fleet config\nSILVASONIC_FLEET_URL=https://prior.example.invalid\n"
+            )
+            orig_tok = b"sft_prior_existing_token_001"
+
+            gw_path = fx.root / "etc" / "silvasonic" / "gateway.env"
+            fleet_path = fx.root / "etc" / "silvasonic" / "fleet.env"
+            cred_dir = fx.root / "etc" / "silvasonic" / "credentials"
+            cred_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            tok_path = cred_dir / "fleet-token"
+
+            gw_path.write_bytes(orig_gw)
+            os.chmod(gw_path, 0o600)
+            fleet_path.write_bytes(orig_fleet)
+            os.chmod(fleet_path, 0o640)
+            tok_path.write_bytes(orig_tok)
+            os.chmod(tok_path, 0o600)
+
+            code_chk, out_chk, _ = fx.run_migrate(_check_argv(fx))
+            assert code_chk == 0, out_chk
+            warnings_blob = "\n".join(out_chk["warnings"])
+            assert "gateway.env" in warnings_blob
+            assert "fleet.env" in warnings_blob
+            assert "fleet-token" in warnings_blob
+            assert "sft_prior_existing_token_001" not in json.dumps(out_chk)
+
+            code_fwd, out_fwd, _ = fx.run_migrate(_forward_argv(fx))
+            assert code_fwd == 0, out_fwd
+            assert _TEST_GATEWAY_HASH in gw_path.read_text(encoding="utf-8")
+            assert "https://fleet.example.invalid" in fleet_path.read_text(encoding="utf-8")
+            assert tok_path.read_text(encoding="utf-8") == _TEST_FLEET_TOKEN
+
+            # Original files must have been preserved inside the state directory, not deleted.
+            state_dir = fx.root / "etc" / "silvasonic" / "stage2-migration"
+            preserved_blobs = [
+                p.read_bytes()
+                for p in state_dir.rglob("*")
+                if p.is_file() and p.name != "state.json"
+            ]
+            assert orig_gw in preserved_blobs
+            assert orig_fleet in preserved_blobs
+            assert orig_tok in preserved_blobs
+
+            code_rb, out_rb, _ = fx.run_migrate(_rollback_argv(fx))
+            assert code_rb == 0, out_rb
+            assert gw_path.read_bytes() == orig_gw
+            assert (gw_path.stat().st_mode & 0o777) == 0o600
+            assert fleet_path.read_bytes() == orig_fleet
+            assert (fleet_path.stat().st_mode & 0o777) == 0o640
+            assert tok_path.read_bytes() == orig_tok
+            assert (tok_path.stat().st_mode & 0o777) == 0o600
         finally:
             fx.close()
