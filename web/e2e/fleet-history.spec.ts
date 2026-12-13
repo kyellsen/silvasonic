@@ -140,6 +140,11 @@ test("R1: stations list defaults to active alerts, switches to all/resolved in t
   await expect(page).not.toHaveURL(/[?&]alerts=/);
   const filterGroup = page.getByTestId("fleet-alerts-filter");
   await expect(filterGroup.getByRole("radio", { name: "Active" })).toBeChecked();
+  for (const label of await filterGroup.locator("label").all()) {
+    const box = await label.boundingBox();
+    expect(box?.width ?? 0).toBeGreaterThanOrEqual(44);
+    expect(box?.height ?? 0).toBeGreaterThanOrEqual(44);
+  }
   await expect(page.getByTestId("fleet-alert")).toHaveCount(1);
   await expect(page.getByTestId("fleet-alert").first()).toContainText(
     "A station has stopped reporting",
