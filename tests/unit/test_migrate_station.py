@@ -14,6 +14,7 @@ import base64
 import contextlib
 import dataclasses
 import datetime as dt
+import fcntl
 import grp
 import hashlib
 import http.server
@@ -4918,5 +4919,68 @@ class TestMigrateSecretsBoundaryAndDryRun:
                 )
             )
             assert state_doc.get("old_repo_host") == fx.old_repo_host, state_doc
+        finally:
+            fx.close()
+
+    def test_useradd_receives_root_flag_when_root_is_not_slash(self, tmp_path: Path) -> None:
+        """F4: useradd passes --root <root> whenever --root != / so it never mutates host /etc."""
+        fx = _setup_stage1_station(tmp_path)
+        try:
+            c_fwd, o_fwd, _ = fx.run_migrate(_forward_argv(fx))
+            assert c_fwd == 0, o_fwd
+            ua_calls = [c for c in _read_calls(fx.log_file) if c["tool"] == "useradd"]
+            assert len(ua_calls) == 1, ua_calls
+            ua_args = ua_calls[0]["args"]
+            assert "--root" in ua_args, ua_args
+            assert ua_args[ua_args.index("--root") + 1] == str(fx.root), ua_args
+        finally:
+            fx.close()
+
+    def test_concurrent_forward_and_rollback_refuse_when_migration_lock_held(
+        self, tmp_path: Path
+    ) -> None:
+        """F5: exclusive flock on <root>/run/silvasonic-migrate.lock blocks concurrent mutators."""
+        fx = _setup_stage1_station(tmp_path)
+        try:
+            lock_path = fx.root / "run" / "silvasonic-migrate.lock"
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+            with lock_path.open("a+", encoding="utf-8") as lock_fh:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                try:
+                    before = _tree_digest(fx.root)
+                    c_fwd, o_fwd, _ = fx.run_migrate(_forward_argv(fx))
+                    assert c_fwd == 3, o_fwd
+                    assert o_fwd["ok"] is False
+                    assert o_fwd.get("failed_step") == "migration_lock", o_fwd
+                    assert o_fwd.get("recording") is True, o_fwd
+                    assert _tree_digest(fx.root) == before
+
+                    # Read-only check and --dry-run still succeed while lock is held.
+                    c_chk, o_chk, _ = fx.run_migrate(_check_argv(fx))
+                    assert c_chk == 0, o_chk
+                    c_dry, o_dry, _ = fx.run_migrate(_forward_argv(fx, "--dry-run"))
+                    assert c_dry == 0, o_dry
+                finally:
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+            # Lock released: forward succeeds cleanly.
+            c_ok, o_ok, _ = fx.run_migrate(_forward_argv(fx))
+            assert c_ok == 0, o_ok
+
+            with lock_path.open("a+", encoding="utf-8") as lock_fh2:
+                fcntl.flock(lock_fh2.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                try:
+                    before_rb = _tree_digest(fx.root)
+                    c_rb, o_rb, _ = fx.run_migrate(_rollback_argv(fx))
+                    assert c_rb == 3, o_rb
+                    assert o_rb["ok"] is False
+                    assert o_rb.get("failed_step") == "migration_lock", o_rb
+                    assert o_rb.get("recording") is True, o_rb
+                    assert _tree_digest(fx.root) == before_rb
+
+                    c_rb_dry, o_rb_dry, _ = fx.run_migrate(_rollback_argv(fx, "--dry-run"))
+                    assert c_rb_dry == 0, o_rb_dry
+                finally:
+                    fcntl.flock(lock_fh2.fileno(), fcntl.LOCK_UN)
         finally:
             fx.close()
