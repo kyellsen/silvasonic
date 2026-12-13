@@ -95,7 +95,7 @@ describe("fleet alert formatting and resolution labels", () => {
     expect(alertTone(resolved)).toBe("neutral");
   });
 
-  it("prefers params.duration_s and falls back to resolved_at minus raised_at", () => {
+  it("uses only the server-reported params.duration_s and returns null when omitted", () => {
     expect(
       alertDurationSeconds(
         makeAlert({
@@ -107,6 +107,19 @@ describe("fleet alert formatting and resolution labels", () => {
       ),
     ).toBe(3600);
 
+    // The server omits duration_s deliberately for not_expected (and wherever unmeasurable).
+    expect(
+      alertDurationSeconds(
+        makeAlert({
+          code: "recording.stalled",
+          state: "resolved",
+          raised_at: "2026-12-05T16:00:00Z",
+          resolved_at: "2026-12-05T17:00:00Z",
+          params: { resolution: "not_expected" },
+        }),
+      ),
+    ).toBeNull();
+
     expect(
       alertDurationSeconds(
         makeAlert({
@@ -116,7 +129,7 @@ describe("fleet alert formatting and resolution labels", () => {
           params: { resolution: "cleared" },
         }),
       ),
-    ).toBe(2700);
+    ).toBeNull();
 
     expect(
       alertDurationSeconds(makeAlert({ state: "active", resolved_at: null, params: {} })),

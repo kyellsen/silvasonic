@@ -189,6 +189,9 @@ test("R1: stations list defaults to active alerts, switches to all/resolved in t
   await expect(
     page.getByTestId("fleet-alert").nth(3).getByTestId("fleet-alert-resolution"),
   ).toHaveText("Microphone no longer expected to record");
+  await expect(
+    page.getByTestId("fleet-alert").nth(3).getByTestId("fleet-alert-times"),
+  ).not.toContainText("(");
 
   // Load final page to reach cleared resolution.
   const page3Req = asked(page, "/alerts", { cursor: "offset:4" });
