@@ -1589,28 +1589,36 @@ class TestSourceAndSeriesLookupAndValidation:
             )
 
             tx_count = 0
-            ran_hourly = False
+            hourly_result: env_writer.WriteResult | None = None
 
             @asynccontextmanager
             async def interleaved_a() -> AsyncGenerator[AsyncSession]:
-                nonlocal tx_count, ran_hourly
+                nonlocal tx_count, hourly_result
                 async with factory_a() as session:
                     yield session
                 tx_count += 1
                 # After tx 3 (metadata + 2 upsert chunks of 6 = all 12 wind_speed rows),
                 # before air_temperature is upserted and before A's stale scan runs,
                 # execute the newer hourly job B to completion.
-                if tx_count == 3 and not ran_hourly:
-                    ran_hourly = True
-                    await write_observation_batch(factory_b, hourly, chunk_size=6, pause_s=0.0)
+                if tx_count == 3 and hourly_result is None:
+                    hourly_result = await write_observation_batch(
+                        factory_b, hourly, chunk_size=6, pause_s=0.0
+                    )
 
-            await write_observation_batch(
+            backfill_result = await write_observation_batch(
                 cast(async_sessionmaker[AsyncSession], interleaved_a),
                 backfill,
                 chunk_size=6,
                 pause_s=0.0,
             )
-            assert ran_hourly
+            assert hourly_result is not None
+            assert backfill_result.fetch_id is not None
+            assert hourly_result.fetch_id is not None
+            # Under P3, once hourly B overlaps A's window, A writes nothing more and ends
+            # superseded with the 12 wind_speed rows it had already written (0 air_temperature).
+            assert backfill_result.outcome == "superseded"
+            assert backfill_result.rows_inserted == 12
+            assert backfill_result.rows_deleted == 0
 
             conn = connect(path)
             try:
@@ -1621,7 +1629,7 @@ class TestSourceAndSeriesLookupAndValidation:
                         "GROUP BY s.quantity"
                     ).fetchall()
                 )
-                assert counts == {"wind_speed": 12, "air_temperature": 12}
+                assert counts == {"wind_speed": 12, "air_temperature": 3}
 
                 # Both series must keep newer hourly B's values (2.0 / 20.0, checked) for k=10..12.
                 recent_wind = conn.execute(
@@ -1641,6 +1649,15 @@ class TestSourceAndSeriesLookupAndValidation:
                     (to_epoch_us(t0 + timedelta(minutes=100)),),
                 ).fetchall()
                 assert recent_temp == [(20.0, "checked")] * 3
+
+                fetches = {
+                    row[0]: (row[1], row[2], row[3])
+                    for row in conn.execute(
+                        "SELECT id, outcome, row_count, error_message FROM environment_fetches"
+                    ).fetchall()
+                }
+                assert fetches[backfill_result.fetch_id.hex] == ("superseded", 12, None)
+                assert fetches[hourly_result.fetch_id.hex] == ("success", 6, None)
             finally:
                 conn.close()
         finally:
@@ -2683,3 +2700,252 @@ class TestFetchOrderingAndSuperseding:
             f2_hex: ("success", 1),
             f3_hex: ("success", 2),
         }
+
+    async def test_superseded_mid_chunk_and_before_stale_delete_records_rows_written(
+        self, tmp_path: Path
+    ) -> None:
+        """An older fetch overtaken after writing some rows stops and records the exact count."""
+        path = tmp_path / "superseded_mid.db"
+        engine_a = create_station_engine(path)
+        engine_b = create_station_engine(path)
+        factory_a = async_sessionmaker(engine_a, class_=AsyncSession, expire_on_commit=False)
+        factory_b = async_sessionmaker(engine_b, class_=AsyncSession, expire_on_commit=False)
+        try:
+            t0 = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+            t10, t20, t30 = (t0 + timedelta(minutes=m) for m in (10, 20, 30))
+            source = _provider_source(provider_id="FX-MID-SUPER")
+
+            # Seed an old observation at 12:30 that older A would retract if not superseded.
+            await write_observation_batch(
+                factory_b,
+                ObservationBatch(
+                    source=source,
+                    series=[
+                        ObservationSeries(
+                            quantity="wind_speed",
+                            unit="m/s",
+                            aggregation="mean",
+                            interval_s=600,
+                            observations=[
+                                ObservationValue(observed_at=t30, value=0.5, quality="unchecked")
+                            ],
+                        )
+                    ],
+                    fetch=_fetch(t0, t30, row_count=1),
+                ),
+                pause_s=0.0,
+            )
+
+            older = ObservationBatch(
+                source=source,
+                series=[
+                    ObservationSeries(
+                        quantity="wind_speed",
+                        unit="m/s",
+                        aggregation="mean",
+                        interval_s=600,
+                        observations=[
+                            ObservationValue(observed_at=t10, value=1.0, quality="unchecked"),
+                            ObservationValue(observed_at=t20, value=1.0, quality="unchecked"),
+                        ],
+                    )
+                ],
+                fetch=_fetch(t0, t30, row_count=2),
+            )
+            newer = ObservationBatch(
+                source=source,
+                series=[
+                    ObservationSeries(
+                        quantity="wind_speed",
+                        unit="m/s",
+                        aggregation="mean",
+                        interval_s=600,
+                        observations=[
+                            ObservationValue(observed_at=t10, value=2.0, quality="checked"),
+                            ObservationValue(observed_at=t30, value=3.0, quality="checked"),
+                        ],
+                    )
+                ],
+                fetch=_fetch(t0, t30, row_count=2),
+            )
+
+            # Case 1: overtaken after chunk 1 (1 row), before chunk 2 (12:20) and stale delete.
+            tx_count = 0
+            newer_res: env_writer.WriteResult | None = None
+
+            @asynccontextmanager
+            async def interleave_after_chunk1() -> AsyncGenerator[AsyncSession]:
+                nonlocal tx_count, newer_res
+                async with factory_a() as session:
+                    yield session
+                tx_count += 1
+                if tx_count == 2 and newer_res is None:
+                    newer_res = await write_observation_batch(factory_b, newer, pause_s=0.0)
+
+            older_res = await write_observation_batch(
+                cast(async_sessionmaker[AsyncSession], interleave_after_chunk1),
+                older,
+                chunk_size=1,
+                pause_s=0.0,
+            )
+            assert newer_res is not None
+            assert older_res.fetch_id is not None
+            assert newer_res.fetch_id is not None
+            assert older_res.outcome == "superseded"
+            assert older_res.rows_inserted == 1
+            assert older_res.rows_deleted == 0
+
+            obs = [
+                (r["observed_at"], r["value"]) for r in _snapshot(path)["environment_observations"]
+            ]
+            assert obs == [(to_epoch_us(t10), 2.0), (to_epoch_us(t30), 3.0)]
+            fetches = {
+                r["id"]: (r["outcome"], r["row_count"], r["error_message"])
+                for r in _snapshot(path)["environment_fetches"]
+            }
+            assert fetches[older_res.fetch_id.hex] == ("superseded", 1, None)
+
+            # Case 2: overtaken right before the stale-delete/finalise transaction.
+            tx_count2 = 0
+            newer_res2: env_writer.WriteResult | None = None
+
+            @asynccontextmanager
+            async def interleave_before_stale_scan() -> AsyncGenerator[AsyncSession]:
+                nonlocal tx_count2, newer_res2
+                async with factory_a() as session:
+                    yield session
+                tx_count2 += 1
+                # tx 1 = metadata, tx 2 = single upsert chunk (2 rows); newer runs before tx 3.
+                if tx_count2 == 2 and newer_res2 is None:
+                    newer_res2 = await write_observation_batch(factory_b, newer, pause_s=0.0)
+
+            older_res2 = await write_observation_batch(
+                cast(async_sessionmaker[AsyncSession], interleave_before_stale_scan),
+                older,
+                chunk_size=10,
+                pause_s=0.0,
+            )
+            assert newer_res2 is not None
+            assert older_res2.fetch_id is not None
+            assert older_res2.outcome == "superseded"
+            assert older_res2.rows_inserted == 2
+            assert older_res2.rows_deleted == 0
+            fetches2 = {
+                r["id"]: (r["outcome"], r["row_count"], r["error_message"])
+                for r in _snapshot(path)["environment_fetches"]
+            }
+            assert fetches2[older_res2.fetch_id.hex] == ("superseded", 2, None)
+        finally:
+            await engine_a.dispose()
+            await engine_b.dispose()
+
+    async def test_disjoint_window_and_other_source_do_not_supersede_inflight_fetch(
+        self, tmp_path: Path
+    ) -> None:
+        """Adjacent disjoint windows and other sources' overlapping windows do not supersede."""
+        path = tmp_path / "non_overlapping.db"
+        engine_a = create_station_engine(path)
+        engine_b = create_station_engine(path)
+        factory_a = async_sessionmaker(engine_a, class_=AsyncSession, expire_on_commit=False)
+        factory_b = async_sessionmaker(engine_b, class_=AsyncSession, expire_on_commit=False)
+        try:
+            t0 = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+            t10, t20, t30, t40 = (t0 + timedelta(minutes=m) for m in (10, 20, 30, 40))
+            source_a = _provider_source(provider_id="FX-SRC-A")
+            source_other = _provider_source(provider_id="FX-SRC-B")
+
+            batch_a = ObservationBatch(
+                source=source_a,
+                series=[
+                    ObservationSeries(
+                        quantity="wind_speed",
+                        unit="m/s",
+                        aggregation="mean",
+                        interval_s=600,
+                        observations=[
+                            ObservationValue(observed_at=t10, value=1.5, quality="checked"),
+                            ObservationValue(observed_at=t20, value=2.5, quality="checked"),
+                        ],
+                    )
+                ],
+                fetch=_fetch(t0, t20, row_count=2),
+            )
+            # Same source, adjacent non-overlapping window (t20, t40].
+            batch_disjoint = ObservationBatch(
+                source=source_a,
+                series=[
+                    ObservationSeries(
+                        quantity="wind_speed",
+                        unit="m/s",
+                        aggregation="mean",
+                        interval_s=600,
+                        observations=[
+                            ObservationValue(observed_at=t30, value=3.5, quality="checked"),
+                            ObservationValue(observed_at=t40, value=4.5, quality="checked"),
+                        ],
+                    )
+                ],
+                fetch=_fetch(t20, t40, row_count=2),
+            )
+            # Different source, identical overlapping window (t0, t20].
+            batch_other_source = ObservationBatch(
+                source=source_other,
+                series=[
+                    ObservationSeries(
+                        quantity="wind_speed",
+                        unit="m/s",
+                        aggregation="mean",
+                        interval_s=600,
+                        observations=[
+                            ObservationValue(observed_at=t10, value=9.0, quality="checked"),
+                        ],
+                    )
+                ],
+                fetch=_fetch(t0, t20, row_count=1),
+            )
+
+            tx_count = 0
+
+            @asynccontextmanager
+            async def interleave_non_superseding() -> AsyncGenerator[AsyncSession]:
+                nonlocal tx_count
+                async with factory_a() as session:
+                    yield session
+                tx_count += 1
+                if tx_count == 1:
+                    await write_observation_batch(factory_b, batch_disjoint, pause_s=0.0)
+                    await write_observation_batch(factory_b, batch_other_source, pause_s=0.0)
+
+            res_a = await write_observation_batch(
+                cast(async_sessionmaker[AsyncSession], interleave_non_superseding),
+                batch_a,
+                chunk_size=1,
+                pause_s=0.0,
+            )
+            assert res_a.outcome == "success"
+            assert res_a.rows_inserted == 2
+            assert res_a.fetch_id is not None
+            fetches = {
+                r["id"]: (r["outcome"], r["row_count"])
+                for r in _snapshot(path)["environment_fetches"]
+            }
+            assert fetches[res_a.fetch_id.hex] == ("success", 2)
+        finally:
+            await engine_a.dispose()
+            await engine_b.dispose()
+
+    async def test_bypassed_superseded_input_batch_is_refused(
+        self, writer_db: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]]
+    ) -> None:
+        """A model_construct batch carrying outcome='superseded' is refused before opening a tx."""
+        path, _, factory = writer_db
+        t0 = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+        t10 = t0 + timedelta(minutes=10)
+        bypassed = ObservationBatch.model_construct(
+            source=_provider_source(provider_id="FX-BYPASS-SUP"),
+            series=[],
+            fetch=_fetch(t0, t10, row_count=0, outcome="superseded"),
+        )
+        with pytest.raises(ValueError, match="superseded"):
+            await write_observation_batch(factory, bypassed, pause_s=0.0)
+        assert _snapshot(path)["environment_fetches"] == []

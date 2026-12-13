@@ -484,6 +484,40 @@ class TestBaseline:
         assert "SEARCH environment_observations USING PRIMARY KEY" in range_plan
         assert "TEMP B-TREE" not in range_plan
 
+        latest_fetch_plan = " ".join(
+            row[3]
+            for row in connection.execute(
+                "EXPLAIN QUERY PLAN "
+                "SELECT id FROM environment_fetches "
+                "WHERE source_id = 'src1' ORDER BY id DESC LIMIT 1"
+            )
+        )
+        assert "ix_environment_fetches_source_id" in latest_fetch_plan
+        assert "TEMP B-TREE" not in latest_fetch_plan
+
+        superseding_plan = " ".join(
+            row[3]
+            for row in connection.execute(
+                "EXPLAIN QUERY PLAN "
+                "SELECT id FROM environment_fetches "
+                "WHERE source_id = 'src1' AND id > 'a' "
+                "AND window_from_at < 200 AND window_to_at > 100 LIMIT 1"
+            )
+        )
+        assert "ix_environment_fetches_source_id" in superseding_plan
+
+        connection.execute("PRAGMA foreign_keys = ON")
+        connection.execute(
+            "INSERT INTO environment_sources (id, kind, provider, provider_id, name) "
+            "VALUES ('src-sup', 'provider_station', 'fx', 'FX-SUP', 'Superseded Source')"
+        )
+        connection.execute(
+            "INSERT INTO environment_fetches "
+            "(id, source_id, window_from_at, window_to_at, adapter, adapter_version, "
+            "library, library_version, row_count, outcome) "
+            "VALUES ('f-sup', 'src-sup', 100, 200, 'a', '1', 'l', '1', 0, 'superseded')"
+        )
+
     def test_every_table_is_strict(self, connection: sqlite3.Connection) -> None:
         """SQLite rejects a value of the wrong type in every table."""
         strict = {
