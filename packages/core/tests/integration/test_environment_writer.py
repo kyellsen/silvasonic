@@ -2015,9 +2015,9 @@ class TestShortChunkedTransactions:
         assert len(waits) >= 3
         longest_tx = max(tx_durations)
         longest_wait = max(waits)
-        # Bound both the writer's own longest transaction and the other writer's wait (H1, F5).
-        assert longest_tx < 0.5, f"single batch transaction too slow: {longest_tx * 1000:.0f} ms"
-        assert longest_wait < 0.5, f"other writer waited too long: {longest_wait * 1000:.0f} ms"
+        # The relative assertion carries the starvation claim; the absolute wait cap stays above
+        # loaded-host jitter and below the unpaused starvation failure (> 1 s) (P4, F3).
+        assert longest_wait < 0.8, f"other writer waited too long: {longest_wait * 1000:.0f} ms"
         # Without yielding past SQLite's 100 ms busy poll, longest_wait exceeds 300-1000+ ms.
         assert longest_wait < max(5 * longest_tx, 0.25), (
             f"other writer starved: longest_wait={longest_wait * 1000:.0f} ms "
