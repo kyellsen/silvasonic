@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
+import { formatWindow } from "#lib/format/time.ts";
 import { i18n } from "#lib/i18n/locale.svelte.ts";
 import {
   buildLogQuery,
@@ -187,6 +188,15 @@ describe("minute-precision wall time and period helpers", () => {
     });
 
     i18n.locale = "en";
+    const enBounds = formatWindow(
+      resolved.fromDate as Date,
+      resolved.toDate as Date,
+      "en",
+      "Europe/Berlin",
+    );
+    expect(describePeriod({ kind: "preset", preset: "1h" }, resolved, "en", "Europe/Berlin")).toBe(
+      `Last hour (${enBounds})`,
+    );
     expect(
       describeLogFilters(
         parsed,
@@ -199,10 +209,19 @@ describe("minute-precision wall time and period helpers", () => {
       "Service: BirdNET",
       "Lowest level: Warning",
       'Search: "timeout"',
-      "Window: Last hour",
+      `Window: Last hour (${enBounds})`,
     ]);
 
     i18n.locale = "de";
+    const deBounds = formatWindow(
+      resolved.fromDate as Date,
+      resolved.toDate as Date,
+      "de",
+      "Europe/Berlin",
+    );
+    expect(describePeriod({ kind: "preset", preset: "1h" }, resolved, "de", "Europe/Berlin")).toBe(
+      `Letzte Stunde (${deBounds})`,
+    );
     expect(
       describeLogFilters(
         parsed,
@@ -215,10 +234,23 @@ describe("minute-precision wall time and period helpers", () => {
       "Dienst: BirdNET",
       "Ab Stufe: Warnung",
       "Suche: „timeout“",
-      "Zeitraum: Letzte Stunde",
+      `Zeitraum: Letzte Stunde (${deBounds})`,
     ]);
 
     i18n.locale = "en";
+    const dayResolved = resolvePeriod({ kind: "preset", preset: "24h" }, now, "Europe/Berlin");
+    const dayBounds = formatWindow(
+      dayResolved.fromDate as Date,
+      dayResolved.toDate as Date,
+      "en",
+      "Europe/Berlin",
+    );
+    expect(
+      describePeriod({ kind: "preset", preset: "24h" }, dayResolved, "en", "Europe/Berlin"),
+    ).toBe(`Last 24 hours (${dayBounds})`);
+    expect(describePeriod({ kind: "preset", preset: "1h" }, {}, "en", "Europe/Berlin")).toBe(
+      "Last hour",
+    );
     const openEnd = resolvePeriod(
       {
         kind: "custom",
