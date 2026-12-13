@@ -1264,29 +1264,55 @@ def _verified_recording_from_check(ctx: _CheckContext) -> bool:
 
 
 def _measure_recording_now(root: Path | None, state: dict[str, Any] | None = None) -> bool:
-    """Measure live whether active Recorder(s) currently report fresh ``recording``."""
+    """Measure live whether recorded (or active) Recorders currently report fresh ``recording``."""
     if root is None:
         return False
+    recorded_units: list[str] | None = None
+    effective_state = state
+    if effective_state is None:
+        state_path = root / STATE_FILE_REL
+        if state_path.is_file() and not state_path.is_symlink():
+            with contextlib.suppress(OSError, UnicodeDecodeError, json.JSONDecodeError):
+                loaded = json.loads(state_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    effective_state = loaded
+    if effective_state is not None and isinstance(effective_state.get("active_recorders"), list):
+        recorded_units = [
+            str(u) for u in effective_state["active_recorders"] if isinstance(u, str) and u
+        ]
+
     try:
         active_units = list(_install._list_active_recorder_units())
     except (_install.InstallerError, MigrateError, OSError) as _exc:
         return False
-    if not active_units:
-        return False
+    active_set = set(active_units)
+
+    if recorded_units is not None:
+        if not recorded_units:
+            return False
+        if not set(recorded_units).issubset(active_set):
+            return False
+        units_to_check = recorded_units
+    else:
+        if not active_units:
+            return False
+        if _list_non_active_recorder_units():
+            return False
+        units_to_check = active_units
 
     candidate_runtimes: list[str] = []
     with contextlib.suppress(_install.InstallerError, OSError):
         st_env = _install.read_station_env(root)
         candidate_runtimes.append(st_env.runtime_path)
-    if state is not None:
-        s1_rt = state.get("stage1_runtime_path")
+    if effective_state is not None:
+        s1_rt = effective_state.get("stage1_runtime_path")
         if isinstance(s1_rt, str) and s1_rt and s1_rt not in candidate_runtimes:
             candidate_runtimes.append(s1_rt)
     if STAGE2_RUNTIME_PATH not in candidate_runtimes:
         candidate_runtimes.append(STAGE2_RUNTIME_PATH)
 
     now = time.time()
-    for unit in active_units:
+    for unit in units_to_check:
         inst_id = _install._instance_from_unit(unit)
         unit_ok = False
         for runtime_path in candidate_runtimes:
@@ -1962,6 +1988,42 @@ except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
     sys.exit(1)
 """
 
+_SQLITE_SNAPSHOT_VERIFY_HELPER = """
+import json, os, sqlite3, stat, sys, urllib.parse
+
+def _main():
+    req = json.loads(sys.stdin.read())
+    snap_path = req["snapshot_path"]
+    st = os.lstat(snap_path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size == 0:
+        raise RuntimeError(f"snapshot path is not a non-empty regular file: {snap_path}")
+    uri = "file:" + urllib.parse.quote(snap_path, safe="/") + "?mode=ro&immutable=1"
+    conn = sqlite3.connect(uri, uri=True, timeout=30.0)
+    try:
+        rows = conn.execute("PRAGMA integrity_check").fetchall()
+        integrity = [str(r[0]) for r in rows]
+        uv_row = conn.execute("PRAGMA user_version").fetchone()
+        user_version = int(uv_row[0]) if uv_row is not None else -1
+    finally:
+        conn.close()
+    print(json.dumps({"integrity_check": integrity, "user_version": user_version}))
+
+try:
+    _main()
+except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
+    sys.stderr.write(f"{exc}\\n")
+    sys.exit(1)
+"""
+
+
+def _fsync_dir(directory: Path) -> None:
+    """Flush directory metadata to disk after an atomic rename."""
+    dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
 
 def _utc_stamp() -> str:
     return dt.datetime.now(dt.UTC).strftime("%Y%m%dT%H%M%SZ")
@@ -2020,6 +2082,7 @@ def _atomic_write_strict(
                 os.fchown(fh.fileno(), uid, gid)
             os.fchmod(fh.fileno(), clean_mode)
         os.replace(tmp, dest)
+        _fsync_dir(dest.parent)
     except BaseException:
         with contextlib.suppress(OSError):
             tmp.unlink()
@@ -2544,6 +2607,49 @@ def _step_stop_containers(state: dict[str, Any]) -> None:
         )
 
 
+def _verify_snapshot_via_runuser(
+    snap_path: Path, db_owner: Any, *, expected_uv: int | None
+) -> None:
+    """Verify snapshot passes ``PRAGMA integrity_check`` and matches recorded ``user_version``."""
+    payload = json.dumps({"snapshot_path": str(snap_path)})
+    _register_structural_argv([db_owner.user, sys.executable])
+    proc = _run_cmd(
+        [
+            "runuser",
+            "-u",
+            db_owner.user,
+            "--",
+            sys.executable,
+            "-I",
+            "-B",
+            "-c",
+            _SQLITE_SNAPSHOT_VERIFY_HELPER,
+        ],
+        timeout=120.0,
+        input_text=payload,
+        env_extra={"PYTHONDONTWRITEBYTECODE": "1"},
+    )
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+        raise MigrateError(EXIT_ERROR, f"snapshot verification failed: {detail}")
+    try:
+        info = json.loads(proc.stdout.strip())
+    except json.JSONDecodeError as exc:
+        raise MigrateError(
+            EXIT_ERROR, f"snapshot verification returned invalid JSON: {exc}"
+        ) from exc
+    integrity = info.get("integrity_check")
+    if integrity != ["ok"]:
+        raise MigrateError(EXIT_ERROR, f"snapshot failed SQLite integrity_check: {integrity!r}")
+    actual_uv = info.get("user_version")
+    if expected_uv is not None and actual_uv != int(expected_uv):
+        raise MigrateError(
+            EXIT_ERROR,
+            f"snapshot user_version {actual_uv!r} does not match source user_version "
+            f"{int(expected_uv)}",
+        )
+
+
 def _step_snapshot_database(root: Path, state: dict[str, Any]) -> None:
     """M5 Step 3: VACUUM INTO snapshot as database owner beside (not inside) old data dir."""
     old_data_dir = _install.under_root(root, state["old_data_host"])
@@ -2564,6 +2670,20 @@ def _step_snapshot_database(root: Path, state: dict[str, Any]) -> None:
         db_owner = _install._resolve_db_owner(db_path, fallback_owner)
     except _install.InstallerError as exc:
         raise MigrateError(EXIT_ERROR, str(exc)) from exc
+
+    expected_uv = int(state["user_version"]) if state.get("user_version") is not None else None
+    existing_snap = state.get("snapshot_path")
+    if isinstance(existing_snap, str) and existing_snap:
+        existing_path = Path(existing_snap)
+        if existing_path.is_file() and not existing_path.is_symlink():
+            try:
+                _verify_snapshot_via_runuser(existing_path, db_owner, expected_uv=expected_uv)
+                snap_st = os.lstat(existing_path)
+                state["snapshot_dev"] = snap_st.st_dev
+                state["snapshot_ino"] = snap_st.st_ino
+                return
+            except (MigrateError, OSError) as _exc:
+                pass
 
     stamp = _utc_stamp()
     base_name = f"silvasonic-stage1-snapshot-{stamp}.db"
@@ -2599,6 +2719,7 @@ def _step_snapshot_database(root: Path, state: dict[str, Any]) -> None:
     snap_st = os.lstat(snap_path)
     if stat.S_ISLNK(snap_st.st_mode) or not stat.S_ISREG(snap_st.st_mode) or snap_st.st_size == 0:
         raise MigrateError(EXIT_ERROR, f"snapshot file missing or empty at {snap_path}")
+    _verify_snapshot_via_runuser(snap_path, db_owner, expected_uv=expected_uv)
     state["snapshot_path"] = str(snap_path)
     state["snapshot_dev"] = snap_st.st_dev
     state["snapshot_ino"] = snap_st.st_ino
@@ -3898,17 +4019,24 @@ def _cmd_forward_locked(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                             with contextlib.suppress(OSError):
                                 sys.stderr.write(safe_rb_tb)
                         safe_rb_err = _redact_text(str(rb_exc), root=root) or type(rb_exc).__name__
+                        rec_now = _measure_recording_now(root, state)
                         state["direction"] = "rollback"
                         state["status"] = "rollback_failed"
                         state["last_error"] = safe_rb_err
-                        state["recording"] = False
+                        state["recording"] = rec_now
                         with contextlib.suppress(OSError, MigrateError):
                             _save_state(root, state)
                         with contextlib.suppress(OSError):
-                            sys.stderr.write(
-                                "CRITICAL: station is NOT recording; automatic rollback to Stage 1 "
-                                f"failed: {safe_rb_err}\n"
-                            )
+                            if rec_now:
+                                sys.stderr.write(
+                                    "WARNING: automatic rollback to Stage 1 failed after "
+                                    f"Recorders resumed recording: {safe_rb_err}\n"
+                                )
+                            else:
+                                sys.stderr.write(
+                                    "CRITICAL: station is NOT recording; automatic rollback to "
+                                    f"Stage 1 failed: {safe_rb_err}\n"
+                                )
                         return EXIT_ROLLBACK_FAILED, _forward_result_payload(
                             ok=False,
                             dry_run=False,
@@ -4026,6 +4154,7 @@ def _copy_file_atomic(
                 os.fchown(out_fh.fileno(), uid, gid)
             os.fchmod(out_fh.fileno(), clean_mode)
         os.replace(tmp, dest)
+        _fsync_dir(dest.parent)
     except BaseException:
         with contextlib.suppress(OSError):
             tmp.unlink()
@@ -4241,6 +4370,8 @@ def _restore_missing_recorder_dropins(root: Path, state: dict[str, Any]) -> list
                     already_matches = True
         if already_matches:
             continue
+        if dest.exists() or dest.is_symlink():
+            _move_live_file_aside(dest, state_dir, f"dropin__{name}__replaced")
         _atomic_write_strict(
             dest,
             expected_bytes,
@@ -4320,24 +4451,46 @@ def _execute_rollback(
     # and Recorders (only when forward reached Step 7+ or altered release/data).
     if "stop_stage2_services" not in rb_done:
         _begin_rb_step("stop_stage2_services")
+
+        def _stop_unit_checked(unit: str, *, timeout: float = 60.0) -> None:
+            proc = _run_cmd(["systemctl", "stop", unit], timeout=timeout)
+            if proc.returncode != 0:
+                detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+                raise MigrateError(EXIT_ERROR, f"rollback failed to stop {unit}: {detail}")
+            if _is_unit_active(unit):
+                raise MigrateError(EXIT_ERROR, f"rollback stopped {unit} but unit is still active")
+
+        def _disable_unit_checked(unit: str, *, timeout: float = 30.0) -> None:
+            proc = _run_cmd(["systemctl", "disable", unit], timeout=timeout)
+            if proc.returncode != 0:
+                detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+                raise MigrateError(EXIT_ERROR, f"rollback failed to disable {unit}: {detail}")
+
         if "activate_stage2_services" in touched or _is_unit_active("silvasonic.target"):
-            _run_cmd(["systemctl", "stop", "silvasonic.target"], timeout=60.0)
-            _run_cmd(["systemctl", "disable", "silvasonic.target"], timeout=30.0)
+            _stop_unit_checked("silvasonic.target", timeout=60.0)
+            _disable_unit_checked("silvasonic.target", timeout=30.0)
         if (
             "install_stage2_nostart" in touched or "activate_stage2_services" in touched
         ) and _is_unit_active("silvasonic-network-helper.service"):
-            _run_cmd(["systemctl", "stop", "silvasonic-network-helper.service"], timeout=30.0)
+            _stop_unit_checked("silvasonic-network-helper.service", timeout=30.0)
         if not state.get("caddy_active_before", False) and (
             "activate_stage2_services" in touched or _is_unit_active("caddy.service")
         ):
-            _run_cmd(["systemctl", "stop", "caddy.service"], timeout=30.0)
-        if not state.get("caddy_enabled_before", False) and "activate_stage2_services" in touched:
-            _run_cmd(["systemctl", "disable", "caddy.service"], timeout=30.0)
+            _stop_unit_checked("caddy.service", timeout=30.0)
+        if not state.get("caddy_enabled_before", False) and (
+            "activate_stage2_services" in touched or _is_unit_enabled("caddy.service")
+        ):
+            _disable_unit_checked("caddy.service", timeout=30.0)
 
         if recorders_touched:
             for unit in recorder_units:
                 if _is_unit_active(unit):
-                    _run_cmd(["systemctl", "stop", unit], timeout=60.0)
+                    proc = _run_cmd(["systemctl", "stop", unit], timeout=60.0)
+                    if proc.returncode != 0:
+                        detail = (
+                            proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+                        )
+                        raise MigrateError(EXIT_ERROR, f"rollback failed to stop {unit}: {detail}")
             stop_deadline = time.monotonic() + check_timeout
             for unit in recorder_units:
                 while _is_unit_active(unit):
