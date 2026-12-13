@@ -13,6 +13,7 @@ import EmptyState from "#lib/components/EmptyState.svelte";
 import QueryView from "#lib/components/QueryView.svelte";
 import SelectField from "#lib/components/SelectField.svelte";
 import { Button } from "#lib/components/ui/button/index.ts";
+import { StationDirectory } from "#lib/fleet/directory.svelte.ts";
 import FleetAlertsPanel from "#lib/fleet/FleetAlertsPanel.svelte";
 import {
   STATION_STATE_FILTERS,
@@ -24,7 +25,7 @@ import {
 } from "#lib/fleet/filters.ts";
 import { consumeRemovedStation } from "#lib/fleet/remove.ts";
 import StationCard from "#lib/fleet/StationCard.svelte";
-import { byConcern, microphoneNameIn, zoneOf } from "#lib/fleet/stations.ts";
+import { byConcern, microphoneNameIn } from "#lib/fleet/stations.ts";
 import { fleetWords } from "#lib/fleet/words.ts";
 import { formatNumber } from "#lib/format/number.ts";
 import { i18n } from "#lib/i18n/locale.svelte.ts";
@@ -37,9 +38,9 @@ import { page } from "$app/state";
 const STATION_LIMIT = 100;
 
 const stations = new Query<FleetSchemas["FleetStationPage"]>({ within: REFRESH_MS });
+const directory = new StationDirectory();
 let now = $state(new Date());
 let removedStation = $state<string | null>(null);
-let seen = $state<Record<string, FleetSchemas["FleetStation"]>>({});
 
 const words = fleetWords();
 
@@ -51,13 +52,6 @@ let stateOptions = $derived(
   })),
 );
 
-function remember(items: FleetSchemas["FleetStation"][]): void {
-  if (items.length === 0) return;
-  const next = { ...seen };
-  for (const item of items) next[item.id] = item;
-  seen = next;
-}
-
 function fetchStations(filter: StationStateFilter, how: "load" | "refresh"): void {
   now = new Date();
   const state = stationStateParam(filter);
@@ -65,14 +59,22 @@ function fetchStations(filter: StationStateFilter, how: "load" | "refresh"): voi
     const result = await call(
       fleetApi.GET("/stations", { params: { query: { state, limit: STATION_LIMIT } }, signal }),
     );
-    if (result.kind === "ok" && !signal.aborted) remember(result.data.items);
+    if (result.kind === "ok" && !signal.aborted) {
+      directory.record(result.data.items, filter === "all");
+    }
     return result;
   };
   void (how === "load" ? stations.load(request) : stations.refresh(request));
+  if (filter !== "all") {
+    void directory.ensure((signal) =>
+      call(fleetApi.GET("/stations", { params: { query: { limit: STATION_LIMIT } }, signal })),
+    );
+  }
 }
 
 onMount(() => {
   removedStation = consumeRemovedStation();
+  return () => directory.abort();
 });
 
 $effect(() => {
@@ -98,24 +100,15 @@ function setStateFilter(value: string): void {
 }
 
 let known = $derived(stations.data?.items ?? []);
-let allKnown = $derived.by(() => {
-  const map = new Map<string, FleetSchemas["FleetStation"]>(Object.entries(seen));
-  for (const item of known) map.set(item.id, item);
-  return [...map.values()];
-});
+let allKnown = $derived(directory.all(known));
 let showStateFilter = $derived(stateFilter !== "all" || known.length > 0);
 
-function stationOf(id: string): FleetSchemas["FleetStation"] | undefined {
-  return known.find((station) => station.id === id) ?? seen[id];
-}
-
 function stationName(alert: FleetSchemas["FleetAlert"]): string | null {
-  return stationOf(alert.station_id)?.name ?? null;
+  return directory.nameOf(alert.station_id, known);
 }
 
 function stationZone(alert: FleetSchemas["FleetAlert"]): string {
-  const found = stationOf(alert.station_id);
-  return found ? (zoneOf(found) ?? "UTC") : "UTC";
+  return directory.zoneOf(alert.station_id, known);
 }
 </script>
 
