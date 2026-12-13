@@ -2,7 +2,7 @@
 // *At a glance*: the headline numbers of the range and the present state of
 // recording, storage, upload and analysis. Live status and the upload state
 // come from operations that may be absent on older stations; their tiles say so.
-import { onMount, untrack } from "svelte";
+import { onMount } from "svelte";
 import { api, call, type Schemas } from "#lib/api/client.ts";
 import { Query, type QueryState } from "#lib/api/query.svelte.ts";
 import QueryView from "#lib/components/QueryView.svelte";
@@ -41,51 +41,26 @@ let {
   storage: QueryState<Schemas["Storage"]>;
   /** Optional override for unit tests; otherwise read from `GET /modules`. */
   analysisModules?: QueryState<Schemas["ModulePage"]>;
-  /** Optional override for unit tests; otherwise read from `GET /alerts`. */
+  /** Optional override for unit tests; otherwise read from `station.alerts`. */
   analysisAlerts?: QueryState<Schemas["AlertPage"]>;
 } = $props();
 
 const modules = new Query<Schemas["ModulePage"]>({ within: REFRESH_MS });
-const alerts = new Query<Schemas["AlertPage"]>({ within: REFRESH_MS });
 
-let destroyed = false;
-let initialAnalysisLoaded = false;
-
-async function refreshAnalysisContext(): Promise<void> {
+function refreshModules(): void {
   if (analysisModules === undefined && modules.state.kind !== "unavailable") {
-    await modules.refresh((signal) => call(api.GET("/modules", { signal })));
-  }
-  if (destroyed) return;
-  if (analysisAlerts === undefined && alerts.state.kind !== "unavailable") {
-    await alerts.refresh((signal) =>
-      call(api.GET("/alerts", { params: { query: { state: ["active"] } }, signal })),
-    );
+    void modules.refresh((signal) => call(api.GET("/modules", { signal })));
   }
 }
 
-// Wait until live status and Overview's storage read have resolved (and read
-// /modules before /alerts) so Glance's supplementary /alerts check never races
-// ahead of the header bell and Overview's own initial /alerts load.
-$effect(() => {
-  const ready = station.status.state.kind === "ok" && storage.kind !== "loading";
-  if (!ready || initialAnalysisLoaded) return;
-  initialAnalysisLoaded = true;
-  untrack(() => {
-    void refreshAnalysisContext();
-  });
-});
-
 onMount(() => {
+  refreshModules();
   const timer = setInterval(() => {
-    if (document.visibilityState === "visible" && station.status.state.kind === "ok") {
-      void refreshAnalysisContext();
-    }
+    if (document.visibilityState === "visible") refreshModules();
   }, REFRESH_MS);
   return () => {
-    destroyed = true;
     clearInterval(timer);
     modules.abort();
-    alerts.abort();
   };
 });
 
@@ -104,7 +79,7 @@ let switchedOn = $derived(
 );
 
 let modulesState = $derived(analysisModules ?? modules.state);
-let alertsState = $derived(analysisAlerts ?? alerts.state);
+let alertsState = $derived(analysisAlerts ?? station.alerts.state);
 let speciesNewHref = $derived(newSpeciesHref(page.url.searchParams));
 
 function recordingBadge(
@@ -297,7 +272,7 @@ let analysisStatus = $derived(analysisBadge(station.status.state, alertsState, m
           follows="now"
           href={range.href("/station/modules")}
           status={analysisStatus}
-          testid="analysis-tile"
+          testid="tile-analysis"
         >
           <QueryView
             state={station.status.state}

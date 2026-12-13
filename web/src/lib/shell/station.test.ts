@@ -44,8 +44,7 @@ afterEach(() => {
   station.microphones.state = { kind: "loading" };
   station.status.state = { kind: "loading" };
   station.sync.state = { kind: "loading" };
-  const withAlerts = station as unknown as { alerts?: { state: unknown } };
-  if (withAlerts.alerts) withAlerts.alerts.state = { kind: "loading" };
+  station.alerts.state = { kind: "loading" };
 });
 
 describe("station shared active alerts refresh", () => {
@@ -68,10 +67,7 @@ describe("station shared active alerts refresh", () => {
       signal: expect.any(AbortSignal),
     });
 
-    const withAlerts = station as unknown as {
-      alerts?: { state: { kind: string; data?: Schemas["AlertPage"] } };
-    };
-    expect(withAlerts.alerts?.state).toEqual({
+    expect(station.alerts.state).toEqual({
       kind: "ok",
       data: { items: [ACTIVE_ALERT], next_cursor: null },
     });
@@ -90,8 +86,7 @@ describe("station shared active alerts refresh", () => {
 
     await station.refresh();
     expect(alertCalls).toBe(1);
-    const withAlerts = station as unknown as { alerts?: { state: { kind: string } } };
-    expect(withAlerts.alerts?.state).toEqual({ kind: "unavailable" });
+    expect(station.alerts.state).toEqual({ kind: "unavailable" });
 
     await station.refresh();
     expect(alertCalls).toBe(1);
