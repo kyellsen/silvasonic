@@ -3629,6 +3629,38 @@ class TestMigrateFailuresAndResume:
         finally:
             fx.close()
 
+    def test_kill_inside_step4_preserves_moved_leftover_record_for_rollback(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """L1: a leftover moved right before a kill is recorded in state.json before os.replace."""
+        fx = _setup_stage1_station(tmp_path)
+        try:
+            mod = _load_migrate_module()
+            monkeypatch.setenv("PATH", str(fx.bin_dir))
+            monkeypatch.setenv("SILVASONIC_MIGRATE_API_HEALTH_URL", fx.api_health_url)
+            real_replace = os.replace
+
+            def _replace_then_kill(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
+                real_replace(src, dst, *args, **kwargs)
+                if "/stage2-migration/leftovers/" in str(dst):
+                    raise SystemExit(137)
+
+            monkeypatch.setattr(os, "replace", _replace_then_kill)
+            with pytest.raises(SystemExit):
+                mod.main(_forward_argv(fx))
+            monkeypatch.setattr(os, "replace", real_replace)
+
+            c_f, o_f, _ = fx.run_migrate(_forward_argv(fx))
+            assert c_f == 0, o_f
+            c_r, o_r, _ = fx.run_migrate(_rollback_argv(fx))
+            assert c_r == 0, o_r
+            assert (fx.root / _LEFTOVER_JOURNALD_REL).is_file(), (
+                "journald leftover stayed in the state dir after rollback"
+            )
+            assert (fx.root / _LEFTOVER_NETHELPER_DROPIN_REL).is_file()
+        finally:
+            fx.close()
+
 
 @pytest.mark.unit
 class TestMigrateRollbackRoundTrip:
