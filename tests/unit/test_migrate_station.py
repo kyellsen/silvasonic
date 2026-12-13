@@ -3857,6 +3857,67 @@ class TestMigrateFailuresAndResume:
         finally:
             fx.close()
 
+    def test_stage1_station_env_backup_from_earlier_round_is_not_restored(
+        self, tmp_path: Path
+    ) -> None:
+        """F3: round 2 rollback restores round 2's Stage 1 station.env, not round 1's backup."""
+        fx = _setup_stage1_station(tmp_path)
+        try:
+            c1, o1, _ = fx.run_migrate(_forward_argv(fx))
+            assert c1 == 0, o1
+            cr1, or1, _ = fx.run_migrate(_rollback_argv(fx))
+            assert cr1 == 0, or1
+
+            env_path = fx.root / "etc" / "silvasonic" / "station.env"
+            env_path.write_text(
+                env_path.read_text(encoding="utf-8") + "# round-2 operator note\n",
+                encoding="utf-8",
+            )
+            round2_content = env_path.read_text(encoding="utf-8")
+
+            c2, o2, _ = fx.run_migrate(_forward_argv(fx))
+            assert c2 == 0, o2
+            cr2, or2, _ = fx.run_migrate(_rollback_argv(fx))
+            assert cr2 == 0, or2
+            assert env_path.read_text(encoding="utf-8") == round2_content
+        finally:
+            fx.close()
+
+    def test_resume_before_step6_preserves_recorded_gateway_address(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """F6: --gateway-address from Step 1 is persisted and honored when resuming Step 6."""
+        fx = _setup_stage1_station(tmp_path)
+        try:
+            mod = _load_migrate_module()
+            monkeypatch.setenv("PATH", f"{fx.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+            monkeypatch.setenv("SILVASONIC_MIGRATE_API_HEALTH_URL", fx.api_health_url)
+
+            def _kill_at_step6(*_a: Any, **_k: Any) -> None:
+                raise SystemExit(137)
+
+            monkeypatch.setattr(mod, "_step_write_credentials", _kill_at_step6)
+            with (
+                pytest.raises(SystemExit) as exc_info,
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                mod.main(_forward_argv(fx, "--gateway-address", ":8443"))
+            assert exc_info.value.code == 137
+            monkeypatch.undo()
+
+            # Resume WITHOUT passing --gateway-address again: --dry-run plan and gateway.env
+            # must both keep the preflight-checked :8443 address recorded in state.json.
+            c_dry, o_dry, _ = fx.run_migrate(_forward_argv(fx, "--dry-run"))
+            assert c_dry == 0, o_dry
+            assert any(":8443" in step for step in o_dry["plan"]), o_dry["plan"]
+
+            c_res, o_res, _ = fx.run_migrate(_forward_argv(fx))
+            assert c_res == 0, o_res
+            gw_text = (fx.root / "etc" / "silvasonic" / "gateway.env").read_text(encoding="utf-8")
+            assert "SILVASONIC_GATEWAY_ADDRESS=:8443\n" in gw_text, gw_text
+        finally:
+            fx.close()
+
 
 @pytest.mark.unit
 class TestMigrateRollbackRoundTrip:
