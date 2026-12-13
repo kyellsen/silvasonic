@@ -130,7 +130,7 @@ test("detection inspector shows bird settings, bat pass and clip window, unknown
   await expect(det.getByTestId("detection-analysis-details")).toHaveCount(0);
 });
 
-test("microphone inspector shows profile facts, marks unknown profiles, and lets operators inspect available profiles", async ({
+test("microphone inspector shows profile facts following the form's profile choice and marks unknown profiles", async ({
   page,
 }, testInfo) => {
   const phone = onPhone(testInfo.project.name);
@@ -163,7 +163,7 @@ test("microphone inspector shows profile facts, marks unknown profiles, and lets
   const cards = page.getByTestId("microphone-card");
   await expect(cards).toHaveCount(2);
 
-  // Known built-in profile in use.
+  // Known built-in profile in use; no second profile selector beside the form.
   await cards.nth(0).getByRole("button").first().click();
   const shown = inspector(page, phone).getByTestId("microphone-details");
   const captureSection = shown.getByTestId("microphone-capture-section");
@@ -181,21 +181,29 @@ test("microphone inspector shows profile facts, marks unknown profiles, and lets
   await expect(factValue(knownFacts, "High-pass filter")).toHaveText("200\u00a0Hz");
   await expect(factValue(knownFacts, "Segment length")).toHaveText("15 sec");
   await expect(factValue(knownFacts, "File format")).toHaveText("FLAC");
+  await expect(shown.getByTestId("profile-browser-toggle")).toHaveCount(0);
+  await expect(shown.getByTestId("profile-browser-select")).toHaveCount(0);
+  await expect(captureSection.getByTestId("profile-preview-note")).toHaveCount(0);
 
-  // Operator can expand the available-profiles inspector beside MicrophoneForm to compare another profile.
-  await shown.getByTestId("profile-browser-toggle").click();
-  const browser = shown.getByTestId("profile-browser");
-  await expect(browser).toBeVisible();
-  await browser.getByTestId("profile-browser-select").selectOption("meadow_custom");
-  const browsedFacts = browser.getByTestId("profile-facts");
-  await expect(factValue(browsedFacts, "Origin")).toHaveText("Custom");
-  await expect(factValue(browsedFacts, "Usage")).toHaveText("Not in use");
-  await expect(factValue(browsedFacts, "Sample rate")).toHaveText("48\u00a0kHz");
-  await expect(factValue(browsedFacts, "Capture channels")).toHaveText("2");
-  await expect(factValue(browsedFacts, "High-pass filter")).toHaveText("Off");
-  await expect(factValue(browsedFacts, "File format")).toHaveText("WAV");
+  // Picking another profile in MicrophoneForm updates the facts beside it directly.
+  const formProfile = shown.getByTestId("microphone-profile");
+  await formProfile.selectOption("meadow_custom");
+  await expect(captureSection.getByTestId("profile-preview-note")).toBeVisible();
+  await expect(factValue(knownFacts, "Origin")).toHaveText("Custom");
+  await expect(factValue(knownFacts, "Usage")).toHaveText("Not in use");
+  await expect(factValue(knownFacts, "Sample rate")).toHaveText("48\u00a0kHz");
+  await expect(factValue(knownFacts, "Capture channels")).toHaveText("2");
+  await expect(factValue(knownFacts, "High-pass filter")).toHaveText("Off");
+  await expect(factValue(knownFacts, "File format")).toHaveText("WAV");
 
-  // Unknown (deleted) profile displays its slug and says the profile is unknown.
+  // Discarding the form returns the facts to the saved profile.
+  await shown.getByTestId("microphone-discard").click();
+  await expect(captureSection.getByTestId("profile-preview-note")).toHaveCount(0);
+  await expect(factValue(knownFacts, "Origin")).toHaveText("Built-in");
+  await expect(factValue(knownFacts, "Sample rate")).toHaveText("384\u00a0kHz");
+
+  // Unknown (deleted) profile displays its slug and says the profile is unknown,
+  // and follows the form when an operator picks a known replacement or discards.
   await closeSheetIfPhone(page, phone);
   await cards.nth(1).getByRole("button").first().click();
   const unknownFacts = shown.getByTestId("microphone-capture-section").getByTestId("profile-facts");
@@ -203,7 +211,14 @@ test("microphone inspector shows profile facts, marks unknown profiles, and lets
   await expect(unknownFacts).toContainText("removed_profile");
   await expect(unknownFacts.getByTestId("profile-unknown")).toContainText("Unknown profile");
 
-  // On a read-only station, assigned profile facts still show while the edit-time profile browser stays hidden.
+  await shown.getByTestId("microphone-profile").selectOption("meadow_custom");
+  await expect(unknownFacts).toHaveAttribute("data-profile-state", "known");
+  await expect(factValue(unknownFacts, "Sample rate")).toHaveText("48\u00a0kHz");
+  await shown.getByTestId("microphone-discard").click();
+  await expect(unknownFacts).toHaveAttribute("data-profile-state", "unknown");
+  await expect(unknownFacts).toContainText("removed_profile");
+
+  // On a read-only station, assigned profile facts still show while the form stays hidden.
   await page.unrouteAll();
   await playBack(page, {
     "/info": { ...recorded.info, writes_enabled: false },
@@ -218,6 +233,9 @@ test("microphone inspector shows profile facts, marks unknown profiles, and lets
       .getByTestId("microphone-capture-section")
       .getByTestId("profile-facts"),
   ).toHaveAttribute("data-profile-state", "known");
+  await expect(
+    inspector(page, phone).getByTestId("microphone-details").getByTestId("microphone-form"),
+  ).toHaveCount(0);
   await expect(
     inspector(page, phone).getByTestId("microphone-details").getByTestId("profile-browser-toggle"),
   ).toHaveCount(0);
@@ -584,4 +602,116 @@ test("upload attempts narrow by 1h, 24h and custom periods combined with outcome
   await expect(page).not.toHaveURL(/[?&]uploads_(period|from|to)=/);
   await expect(page.getByTestId("uploads-period-window")).toHaveCount(0);
   await expect(rows).toHaveCount(4);
+});
+
+test("custom windows inside a clock change are refused at the control and from a URL without sending requests", async ({
+  page,
+}) => {
+  let logCalls = 0;
+  let streamCalls = 0;
+  let uploadCalls = 0;
+  page.on("request", (request) => {
+    const pathname = new URL(request.url()).pathname;
+    if (pathname === "/api/v1/logs") logCalls += 1;
+    if (pathname === "/api/v1/logs/stream") streamCalls += 1;
+    if (pathname === "/api/v1/sync/uploads") uploadCalls += 1;
+  });
+
+  await playBack(page, reported);
+  await page.route("**/api/v1/logs?*", (route) =>
+    route.fulfill({ json: { items: structuredLogs, next_cursor: null } }),
+  );
+  await page.route("**/api/v1/logs/stream*", () => undefined);
+  await page.route("**/api/v1/sync/uploads?*", (route) =>
+    route.fulfill({ json: { items: periodUploads, next_cursor: null } }),
+  );
+
+  // 1. LogsCard control refusal: typing bounds across Europe/Berlin spring-forward sends no request.
+  const firstStream = asked(page, "/logs/stream", {});
+  await page.goto("/station/diagnostics");
+  await firstStream;
+  const logsBeforeApply = logCalls;
+  const streamsBeforeApply = streamCalls;
+
+  await page.getByTestId("logs-window-custom").click();
+  await page.getByTestId("logs-from").fill("2026-03-29T02:30");
+  await page.getByTestId("logs-to").fill("2026-03-29T03:00");
+  await page.getByTestId("logs-window-apply").click();
+
+  const logInvalid = page.getByTestId("logs-window-invalid");
+  await expect(logInvalid).toBeVisible();
+  await expect(logInvalid).toHaveAttribute("role", "alert");
+  await expect(logInvalid).toContainText("Europe/Berlin");
+  await page.waitForTimeout(250);
+  expect(logCalls).toBe(logsBeforeApply);
+  expect(streamCalls).toBe(streamsBeforeApply);
+
+  // 2. LogsCard direct URL refusal: shows the same refusal instead of starting live tail.
+  logCalls = 0;
+  streamCalls = 0;
+  await page.goto("/station/diagnostics?log_from=2026-03-29T02:30&log_to=2026-03-29T03:00");
+  await expect(page.getByTestId("logs-window-invalid")).toBeVisible();
+  await expect(page.getByTestId("logs-window-invalid")).toContainText("Europe/Berlin");
+  await expect(page.getByTestId("logs-from")).toHaveValue("2026-03-29T02:30");
+  await expect(page.getByTestId("logs-to")).toHaveValue("2026-03-29T03:00");
+  await page.waitForTimeout(300);
+  expect(logCalls).toBe(0);
+  expect(streamCalls).toBe(0);
+
+  // 3. UploadsCard control refusal: typing DST-gap bounds sends no request.
+  await page.goto("/station/storage");
+  await expect(page.getByTestId("uploads").getByRole("button")).toHaveCount(4);
+  const uploadsBeforeApply = uploadCalls;
+
+  await page.getByTestId("uploads-period-custom").click();
+  await page.getByTestId("uploads-from").fill("2026-03-29T02:30");
+  await page.getByTestId("uploads-to").fill("2026-03-29T03:00");
+  await page.getByTestId("uploads-period-apply").click();
+
+  const uploadInvalid = page.getByTestId("uploads-period-invalid");
+  await expect(uploadInvalid).toBeVisible();
+  await expect(uploadInvalid).toHaveAttribute("role", "alert");
+  await expect(uploadInvalid).toContainText("Europe/Berlin");
+  await page.waitForTimeout(250);
+  expect(uploadCalls).toBe(uploadsBeforeApply);
+
+  // 4. UploadsCard direct URL refusal: shows the same refusal instead of loading all uploads.
+  uploadCalls = 0;
+  await page.goto("/station/storage?uploads_from=2026-03-29T02:30&uploads_to=2026-03-29T03:00");
+  await expect(page.getByTestId("uploads-period-invalid")).toBeVisible();
+  await expect(page.getByTestId("uploads-period-invalid")).toContainText("Europe/Berlin");
+  await expect(page.getByTestId("uploads-from")).toHaveValue("2026-03-29T02:30");
+  await expect(page.getByTestId("uploads-to")).toHaveValue("2026-03-29T03:00");
+  await page.waitForTimeout(300);
+  expect(uploadCalls).toBe(0);
+});
+
+test("logs search field keeps its exact accessible name with and without text", async ({
+  page,
+}) => {
+  await playBack(page, reported);
+  await page.route("**/api/v1/logs?*", (route) =>
+    route.fulfill({ json: { items: structuredLogs, next_cursor: null } }),
+  );
+  await page.route("**/api/v1/logs/stream*", () => undefined);
+
+  await page.goto("/station/diagnostics");
+
+  // Empty state: searchbox is found by role and exact name.
+  const searchbox = page.getByRole("searchbox", { name: "Search messages", exact: true });
+  await expect(searchbox).toBeVisible();
+  await expect(searchbox).toHaveValue("");
+
+  // With text typed and clear button shown: searchbox keeps the exact same accessible name.
+  await searchbox.fill("timeout");
+  const clearButton = page.getByRole("button", { name: "Clear search", exact: true });
+  await expect(clearButton).toBeVisible();
+  await expect(searchbox).toBeVisible();
+  await expect(searchbox).toHaveValue("timeout");
+
+  // Clearing returns to empty with the same accessible name.
+  await clearButton.click();
+  await expect(clearButton).toHaveCount(0);
+  await expect(searchbox).toBeVisible();
+  await expect(searchbox).toHaveValue("");
 });

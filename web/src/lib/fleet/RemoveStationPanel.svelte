@@ -11,7 +11,6 @@ import { goto } from "$app/navigation";
 import {
   deleteFleetStation,
   matchesStationName,
-  type RemoveError,
   recordRemovedStation,
   removeStationError,
 } from "./remove.ts";
@@ -27,13 +26,14 @@ let {
 let dialogOpen = $state(false);
 let typedName = $state("");
 let removing = $state(false);
-let error = $state<RemoveError | null>(null);
+let error = $state<string | null>(null);
 
 let nameMatches = $derived(matchesStationName(typedName, stationName));
+let targetStation = $derived(stationId);
 
 $effect(() => {
   // Reset transient state when switching stations so nothing leaks across routes.
-  stationId;
+  void targetStation;
   dialogOpen = false;
   typedName = "";
   removing = false;
@@ -79,16 +79,13 @@ async function confirmRemove(event: SubmitEvent): Promise<void> {
     <p class="text-sm text-muted-foreground">{m.fc_remove_station_intro()}</p>
 
     {#if error}
-      <div
-        class="rounded-lg bg-danger-soft px-3.5 py-2.5 text-sm text-danger-text"
+      <p
+        class="rounded-lg bg-danger-soft px-3.5 py-2.5 text-sm font-medium text-danger-text"
         role="alert"
         data-testid="fleet-remove-error"
       >
-        <p class="font-medium">{error.message}</p>
-        {#if error.detail && error.detail !== error.message}
-          <p class="mt-0.5 text-xs text-muted-foreground">{error.detail}</p>
-        {/if}
-      </div>
+        {error}
+      </p>
     {/if}
 
     <div>

@@ -48,9 +48,11 @@ function clearCopyTimer(): void {
   }
 }
 
+let targetStation = $derived(stationId);
+
 $effect(() => {
   // Reset transient state when switching stations so a secret is never shown on another station.
-  stationId;
+  void targetStation;
   newName = "";
   created = null;
   copied = false;
@@ -97,7 +99,7 @@ async function createToken(event: SubmitEvent): Promise<void> {
   } else if (result.kind === "problem") {
     actionError = fleetProblemText(result.problem);
   } else {
-    actionError = m.fleet_unreachable();
+    actionError = m.fu_fleet_unreachable_no_retry();
   }
 }
 
@@ -127,7 +129,7 @@ async function revokeToken(tokenId: string): Promise<void> {
   } else if (result.kind === "problem") {
     actionError = fleetProblemText(result.problem);
   } else {
-    actionError = m.fleet_unreachable();
+    actionError = m.fu_fleet_unreachable_no_retry();
   }
 }
 </script>

@@ -21,6 +21,31 @@ export interface ProfileFactSections {
   stream: ProfileFactRow[];
 }
 
+/** Which profile slug the microphone inspector currently displays. */
+export interface InspectedProfileChoice {
+  /** Active profile slug to display, or empty string when none is chosen. */
+  slug: string;
+  /** True when the form's current selection differs from the microphone's saved profile. */
+  previewing: boolean;
+}
+
+/**
+ * Resolves which profile slug the microphone inspector displays: when the form
+ * is shown and has reported a selection, follow it; otherwise show the
+ * microphone's saved `profile_slug`.
+ */
+export function inspectedProfileChoice(
+  assignedSlug: string | null | undefined,
+  formSlug: string | null,
+  editable: boolean,
+): InspectedProfileChoice {
+  const saved = assignedSlug ?? "";
+  if (!editable || formSlug === null) {
+    return { slug: saved, previewing: false };
+  }
+  return { slug: formSlug, previewing: formSlug !== saved };
+}
+
 /** Finds a profile by slug in the list returned by `GET /microphone-profiles`. */
 export function findProfile(
   profiles: readonly Schemas["MicrophoneProfile"][],

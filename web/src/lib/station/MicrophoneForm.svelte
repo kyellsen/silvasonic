@@ -43,10 +43,13 @@ import {
 let {
   microphoneId,
   focusRequest,
+  onProfileChange,
 }: {
   microphoneId: string;
   /** Token incremented when opened via a card's Edit control; focuses the first field once loaded. */
   focusRequest?: number;
+  /** Notifies the enclosing inspector whenever the form's current profile choice changes. */
+  onProfileChange?: (slug: string) => void;
 } = $props();
 
 const INPUT =
@@ -153,6 +156,14 @@ $effect(() => {
     form.scrollIntoView({ block: "nearest" });
     form.querySelector<HTMLElement>('[data-testid="microphone-name"]')?.focus();
   });
+});
+
+// Let the enclosing inspector follow the profile chosen in the form once loaded
+// (covers initial load, selection changes, discard, rebase, and saved updates).
+$effect(() => {
+  if (base === null) return;
+  const slug = draft.profile_slug;
+  untrack(() => onProfileChange?.(slug));
 });
 
 function clearIssue(field: MicrophoneField): void {

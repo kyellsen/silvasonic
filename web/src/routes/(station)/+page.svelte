@@ -46,9 +46,8 @@ const timeline = new Query<Schemas["DetectionTimeline"]>();
 const heatmap = new Query<Schemas["DetectionHeatmap"]>();
 const coverage = new Query<Schemas["RecordingCoverage"]>();
 const storage = new Query<Schemas["Storage"]>({ within: REFRESH_MS });
-const alerts = new Query<Schemas["AlertPage"]>({ within: REFRESH_MS });
 
-const QUERIES = [summary, latest, species, timeline, heatmap, coverage, storage, alerts];
+const QUERIES = [summary, latest, species, timeline, heatmap, coverage, storage];
 let needsLiveRecheck = false;
 let chosenAnalyzer = $derived(analyzerOf(page.url.searchParams));
 
@@ -123,11 +122,6 @@ function load(how: "anew" | "again"): void {
     );
   }
   read(storage, (signal) => call(api.GET("/storage", { signal })));
-  if (alerts.state.kind !== "unavailable") {
-    read(alerts, (signal) =>
-      call(api.GET("/alerts", { params: { query: { state: ["active"] } }, signal })),
-    );
-  }
 }
 
 const pace = new ReadPace();
@@ -143,7 +137,10 @@ $effect(() => {
     const how = pace.next(key, range.bucket, now, document.visibilityState === "visible");
     if (how) {
       load(how);
-      if (showUnreachable && hasStuckLiveState([station.status.state, station.sync.state])) {
+      if (
+        showUnreachable &&
+        hasStuckLiveState([station.status.state, station.sync.state, station.alerts.state])
+      ) {
         void station.refresh();
       }
     }
@@ -183,9 +180,8 @@ let pageStates = $derived([
   heatmap.state,
   coverage.state,
   storage.state,
-  alerts.state,
 ]);
-let liveStates = $derived([station.status.state, station.sync.state]);
+let liveStates = $derived([station.status.state, station.sync.state, station.alerts.state]);
 let pageUnreachable = $derived(isOverviewUnreachable(pageStates));
 let allUnreachable = $derived(isOverviewUnreachable(pageStates, liveStates));
 let anyResolved = $derived(hasResolvedOverviewState(pageStates));
@@ -210,7 +206,8 @@ $effect(() => {
   untrack(() => {
     const hasUnverifiedLive =
       (station.status.state.kind === "ok" && station.status.state.stale === undefined) ||
-      (station.sync.state.kind === "ok" && station.sync.state.stale === undefined);
+      (station.sync.state.kind === "ok" && station.sync.state.stale === undefined) ||
+      (station.alerts.state.kind === "ok" && station.alerts.state.stale === undefined);
     if (
       !liveRecheck.trigger(
         active,
@@ -253,7 +250,8 @@ $effect(() => {
     const stuckLive =
       !station.status.pending &&
       !station.sync.pending &&
-      hasStuckLiveState([station.status.state, station.sync.state]);
+      !station.alerts.pending &&
+      hasStuckLiveState([station.status.state, station.sync.state, station.alerts.state]);
     const refreshLive = liveAfterRecovery.trigger(!unreachable, Date.now(), exited && stuckLive);
     if (!exited) return;
     notifyOverviewRecovered();
@@ -261,26 +259,21 @@ $effect(() => {
   });
 });
 
-// Keep storage and open alerts refreshed alongside live status so stale
-// detection never leaves an old green state mark on screen when the station
-// stops answering; while the whole page is unreachable, retry every overview
-// query so it recovers by itself on any range.
+// Keep storage refreshed alongside live status so stale detection never leaves
+// an old green state mark on screen when the station stops answering; while
+// the whole page is unreachable, retry every overview query so it recovers by
+// itself on any range. Active alerts are refreshed once by `station.start()`.
 $effect(() => {
   const timer = setInterval(() => {
     if (document.visibilityState !== "visible") return;
     if (showUnreachable) {
       load("again");
-      if (hasStuckLiveState([station.status.state, station.sync.state])) {
+      if (hasStuckLiveState([station.status.state, station.sync.state, station.alerts.state])) {
         void station.refresh();
       }
       return;
     }
     void storage.refresh((signal) => call(api.GET("/storage", { signal })));
-    if (alerts.state.kind !== "unavailable") {
-      void alerts.refresh((signal) =>
-        call(api.GET("/alerts", { params: { query: { state: ["active"] } }, signal })),
-      );
-    }
   }, REFRESH_MS);
   return () => clearInterval(timer);
 });
@@ -315,9 +308,12 @@ let today = $derived(range.choice.kind === "preset" && range.choice.preset === "
 {:else}
   <AnalyzerFilter class="mb-4" />
   <div class="space-y-4 sm:space-y-7">
-    {#if alerts.state.kind === "ok" && alerts.state.data.items.length > 0}
-      <AlertsStrip alerts={alerts.state.data.items} stale={alerts.state.stale ?? null} />
-    {:else if alerts.state.kind === "ok" && alerts.state.stale}
+    {#if station.alerts.state.kind === "ok" && station.alerts.state.data.items.length > 0}
+      <AlertsStrip
+        alerts={station.alerts.state.data.items}
+        stale={station.alerts.state.stale ?? null}
+      />
+    {:else if station.alerts.state.kind === "ok" && station.alerts.state.stale}
       <section
         aria-labelledby="overview-alerts-stale-title"
         data-testid="overview-alerts-stale"
@@ -334,10 +330,10 @@ let today = $derived(range.choice.kind === "preset" && range.choice.preset === "
             {m.station_tab_diagnostics()}
           </a>
         </div>
-        <StaleLine stale={alerts.state.stale} />
+        <StaleLine stale={station.alerts.state.stale} />
         <p class="text-xs text-muted-foreground sm:text-sm">{m.notifications_none()}</p>
       </section>
-    {:else if alerts.state.kind === "problem" && isTransient(alerts.state.problem)}
+    {:else if station.alerts.state.kind === "problem" && isTransient(station.alerts.state.problem)}
       <section
         role="status"
         data-testid="query-busy"
@@ -357,7 +353,7 @@ let today = $derived(range.choice.kind === "preset" && range.choice.preset === "
           {m.station_tab_diagnostics()}
         </a>
       </section>
-    {:else if alerts.state.kind === "problem" && isCalm(alerts.state.problem)}
+    {:else if station.alerts.state.kind === "problem" && isCalm(station.alerts.state.problem)}
       <section
         role="status"
         data-testid="query-calm"
@@ -368,7 +364,7 @@ let today = $derived(range.choice.kind === "preset" && range.choice.preset === "
           <div class="min-w-0">
             <h2 class="text-sm font-semibold sm:text-base">{m.alerts_title()}</h2>
             <p class="text-xs text-muted-foreground sm:text-sm">
-              {problemText(alerts.state.problem)}
+              {problemText(station.alerts.state.problem)}
             </p>
           </div>
         </div>
@@ -379,17 +375,17 @@ let today = $derived(range.choice.kind === "preset" && range.choice.preset === "
           {m.station_tab_diagnostics()}
         </a>
       </section>
-    {:else if alerts.state.kind === "problem" || alerts.state.kind === "unreachable"}
+    {:else if station.alerts.state.kind === "problem" || station.alerts.state.kind === "unreachable"}
       <section
         role="alert"
         data-testid="overview-alerts-error"
-        class="flex items-start justify-between gap-3 rounded-xl bg-card px-3.5 py-2.5 text-card-foreground ring-1 sm:p-4 {alerts
-          .state.kind === 'unreachable'
+        class="flex items-start justify-between gap-3 rounded-xl bg-card px-3.5 py-2.5 text-card-foreground ring-1 sm:p-4 {station
+          .alerts.state.kind === 'unreachable'
           ? 'ring-warning/60'
           : 'ring-destructive/50'}"
       >
         <div class="flex min-w-0 items-start gap-2.5">
-          {#if alerts.state.kind === "unreachable"}
+          {#if station.alerts.state.kind === "unreachable"}
             <CloudOff class="mt-0.5 size-4 shrink-0 text-warning-text" aria-hidden="true" />
           {:else}
             <TriangleAlert class="mt-0.5 size-4 shrink-0 text-danger-text" aria-hidden="true" />
@@ -397,8 +393,8 @@ let today = $derived(range.choice.kind === "preset" && range.choice.preset === "
           <div class="min-w-0">
             <h2 class="text-sm font-semibold sm:text-base">{m.alerts_title()}</h2>
             <p class="text-xs text-muted-foreground sm:text-sm">
-              {alerts.state.kind === "problem"
-                ? problemText(alerts.state.problem)
+              {station.alerts.state.kind === "problem"
+                ? problemText(station.alerts.state.problem)
                 : m.state_unreachable()}
             </p>
           </div>
