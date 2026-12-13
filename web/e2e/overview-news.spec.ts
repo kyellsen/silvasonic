@@ -167,12 +167,12 @@ test("Discover Statistics new-species count links to the same filtered species g
   );
 
   // Keeps active analyzer and group alongside the period on the statistics link.
-  await page.goto("/discover/statistics?range=season&analyzer=birdnet&group=birds");
+  await page.goto("/discover/statistics?range=season&analyzer=birdnet&group=bird");
   await expect(
     page.getByTestId("statistics-species").getByTestId("new-species-link"),
   ).toHaveAttribute(
     "href",
-    "/discover/species?range=season&analyzer=birdnet&order=first&new=1&group=birds",
+    "/discover/species?range=season&analyzer=birdnet&order=first&new=1&group=bird",
   );
 });
 

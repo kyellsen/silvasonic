@@ -30,6 +30,7 @@ import {
   speciesCategories,
   withGroup,
 } from "#lib/discover/filters.ts";
+import { newSpeciesHref } from "#lib/discover/grid.ts";
 import HourProfileCard from "#lib/discover/HourProfileCard.svelte";
 import RarestSpecies from "#lib/discover/RarestSpecies.svelte";
 import StatsFilterBar from "#lib/discover/StatsFilterBar.svelte";
@@ -279,6 +280,12 @@ function hrefOf(chosen: Group): string {
   return `${page.url.pathname}${search === "" ? "" : `?${search}`}`;
 }
 
+let speciesNewHref = $derived.by(() => {
+  const base = new URL(newSpeciesHref(page.url.searchParams), "http://localhost");
+  const search = withGroup(base.searchParams, group).toString();
+  return `${base.pathname}${search === "" ? "" : `?${search}`}`;
+});
+
 const NUMBER = "num text-[1.75rem] leading-none font-semibold";
 const SUB = "text-sm text-muted-foreground";
 </script>
@@ -313,9 +320,16 @@ const SUB = "text-sm text-muted-foreground";
         <QueryView state={summary.state} lines={2}>
           {#snippet children(data)}
             <p class={NUMBER}>{formatNumber(data.species_count, i18n.locale)}</p>
-            <p class={SUB}>
+            <a
+              href={speciesNewHref}
+              class="inline-flex min-w-11 items-center gap-1 self-start rounded-sm text-sm text-muted-foreground underline underline-offset-4 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+              aria-label={m.ov_new_species_link({
+                count: formatNumber(data.new_species_count, i18n.locale),
+              })}
+              data-testid="new-species-link"
+            >
               {m.overview_new_species()}: <span class="num">{formatNumber(data.new_species_count, i18n.locale)}</span>
-            </p>
+            </a>
             {#if unfilteredNotes.allMicrophones}
               <p class="text-xs text-muted-foreground" data-testid="statistics-species-all-mics">
                 {m.sf_all_microphones()}
