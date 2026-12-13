@@ -57,10 +57,19 @@ export function isWindowQuery(query: LogQuery): boolean {
   return Boolean(query.from || query.to);
 }
 
+/**
+ * Unicode case folding matching Python's `str.casefold()` (used by `GET /logs`):
+ * lowering, uppercasing, and lowering again folds `ß` and `ẞ` to `ss` and
+ * expands Unicode ligatures; final sigma folds to medial sigma.
+ */
+function foldCase(text: string): string {
+  return text.toLowerCase().toUpperCase().toLowerCase().replaceAll("\u03c2", "\u03c3");
+}
+
 /** Case-insensitive substring check matching `GET /logs`'s `q` filter for live stream lines. */
 export function matchesLogSearch(line: LogLine, needle: string | undefined): boolean {
   if (!needle) return true;
-  return line.message.toLowerCase().includes(needle.toLowerCase());
+  return foldCase(line.message).includes(foldCase(needle));
 }
 
 /** Lines the panel keeps. */
