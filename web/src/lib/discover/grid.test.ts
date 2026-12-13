@@ -237,7 +237,11 @@ describe("collectNewSpeciesPage", () => {
     }
   });
 
-  it("matches the Overview new-species count on recorded data, including a period with none", async () => {
+  // `species.season.json` holds one truncated first page of 6 recorded animal species
+  // (not all 21 counted in `summary.season.json`), so this unit test verifies
+  // pager-vs-`isNewInPeriod` consistency on recorded items; full grid-vs-summary
+  // parity is exercised in `web/e2e/overview-news.spec.ts`.
+  it("collects every recorded animal species matching isNewInPeriod across pages, including a window with none", async () => {
     const recordedSeason = JSON.parse(
       readFileSync(new URL("../../../e2e/recorded/species.season.json", import.meta.url), "utf8"),
     ) as Schemas["SpeciesPage"];
@@ -254,16 +258,16 @@ describe("collectNewSpeciesPage", () => {
           Date.parse(a.stats?.first_ever_detected_at ?? ""),
       );
 
-    // Split recorded animals across a boundary so half are new and half are returning.
+    // Split recorded animals across a boundary so some fall inside the window and some before it.
     const cutoffWindow = {
       from: new Date("2026-05-06T10:00:00Z"),
       to: new Date(recordedClock.ranges.season.to),
     };
-    const overviewNewCount = recordedAnimals.filter((item) =>
+    const expectedNewCount = recordedAnimals.filter((item) =>
       isNewInPeriod(item, cutoffWindow),
     ).length;
-    expect(overviewNewCount).toBeGreaterThan(0);
-    expect(overviewNewCount).toBeLessThan(recordedAnimals.length);
+    expect(expectedNewCount).toBeGreaterThan(0);
+    expect(expectedNewCount).toBeLessThan(recordedAnimals.length);
 
     const pagedResult = await collectNewSpeciesPage(
       async (cursor) => {
@@ -277,19 +281,19 @@ describe("collectNewSpeciesPage", () => {
     );
     expect(pagedResult.kind).toBe("ok");
     if (pagedResult.kind === "ok") {
-      expect(pagedResult.data.items).toHaveLength(overviewNewCount);
+      expect(pagedResult.data.items).toHaveLength(expectedNewCount);
       expect(pagedResult.data.next_cursor).toBeNull();
     }
 
-    // Period with no new species (recorded today range has no recorded animal first-ever detections).
+    // Window with none of the recorded season animal species first detected in it.
     const emptyWindow = {
       from: new Date(recordedClock.ranges.today.from),
       to: new Date(recordedClock.ranges.today.to),
     };
-    const emptyOverviewCount = recordedAnimals.filter((item) =>
+    const expectedEmptyCount = recordedAnimals.filter((item) =>
       isNewInPeriod(item, emptyWindow),
     ).length;
-    expect(emptyOverviewCount).toBe(0);
+    expect(expectedEmptyCount).toBe(0);
 
     const fetchEmpty = vi.fn(async () => okPage(recordedAnimals.slice(0, 2), "2"));
     const emptyResult = await collectNewSpeciesPage(fetchEmpty, emptyWindow, {

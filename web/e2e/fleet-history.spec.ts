@@ -431,6 +431,87 @@ test("L3: active alerts panel drops its live badge once paged past the first pag
   await expect(alertsCard.locator('[data-follows="now"]')).toHaveCount(0);
 });
 
+test("R2: resolved alert history on /stations recovers automatically on visibilitychange and stops polling once loaded", async ({
+  page,
+}) => {
+  const { alertRequests } = await mountHistoryRoutes(page, {
+    stations: [healthy, silent, degraded],
+    alerts: [silentAlert, resolvedSilentAlert, resolvedStalledAlert],
+    pageSize: 10,
+  });
+
+  const alertsUrl = (url: URL) => url.pathname === "/api/v1/alerts";
+  let failOnce = true;
+  const failFirst = async (route: {
+    abort: () => Promise<void>;
+    fallback: () => Promise<void>;
+  }) => {
+    if (failOnce) {
+      failOnce = false;
+      await route.abort();
+      return;
+    }
+    await route.fallback();
+  };
+  await page.route(alertsUrl, failFirst);
+
+  await page.goto("/stations?alerts=resolved");
+  const alertsCard = page.locator("section, [data-slot='card']").filter({
+    has: page.getByTestId("fleet-alerts-filter"),
+  });
+  await expect(alertsCard.getByRole("alert")).toContainText(
+    "The fleet server does not answer. The page tries again by itself.",
+  );
+
+  await page.unroute(alertsUrl, failFirst);
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await expect(page.getByTestId("fleet-alert")).toHaveCount(2);
+  await expect(page.getByTestId("fleet-alert").first()).toHaveAttribute(
+    "data-alert-state",
+    "resolved",
+  );
+  const resolvedCountAfterOk = alertRequests.length;
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await page.waitForTimeout(250);
+  expect(alertRequests.length).toBe(resolvedCountAfterOk);
+});
+
+test("R2: all-alerts history on a station page recovers automatically on the 30 s timer and stops polling once loaded", async ({
+  page,
+}) => {
+  const alertsUrl = (url: URL) => url.pathname === "/api/v1/alerts";
+  await playBack(page, fleet, { ticking: true });
+
+  let stationAlertCalls = 0;
+  await page.route(alertsUrl, async (route) => {
+    stationAlertCalls += 1;
+    if (stationAlertCalls === 1) {
+      await route.abort();
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ items: [silentAlert, resolvedStalledAlert], next_cursor: null }),
+    });
+  });
+
+  await page.goto(`/stations/${silent.id}?alerts=all`);
+  const detailAlerts = page.getByTestId("fleet-detail-alerts");
+  await expect(detailAlerts.getByRole("alert")).toContainText(
+    "The fleet server does not answer. The page tries again by itself.",
+  );
+
+  await page.clock.runFor(30_000);
+  await expect(detailAlerts.getByTestId("fleet-alert")).toHaveCount(2);
+  expect(stationAlertCalls).toBe(2);
+
+  // Once loaded, history stops polling so rows do not move under the reader.
+  await page.clock.runFor(30_000);
+  await page.waitForTimeout(200);
+  expect(stationAlertCalls).toBe(2);
+});
+
 test("R4: removing a station requires typed confirmation, sends nothing on cancel, and removes it from the list on success", async ({
   page,
 }) => {
@@ -591,8 +672,8 @@ test("R4: removing a station shows the server refusal reason for 403, 404, and 4
     await expect(page).toHaveURL(new RegExp(`/stations/${silent.id}$`));
     const alert = page.getByTestId("fleet-remove-error");
     await expect(alert).toBeVisible();
-    await expect(alert).toContainText(refusal.expected);
-    await expect(alert).toContainText(refusal.detail);
+    await expect(alert).toHaveText(refusal.expected);
+    await expect(alert).not.toContainText(refusal.detail);
   }
 });
 
@@ -675,6 +756,27 @@ test.describe("in German", () => {
       "3 nicht zugestellte Berichte",
     );
 
+    await page.route(
+      (url) => url.pathname === `/api/v1/stations/${degraded.id}`,
+      async (route) => {
+        if (route.request().method() === "DELETE") {
+          await route.fulfill({
+            status: 404,
+            contentType: "application/problem+json",
+            body: JSON.stringify({
+              type: "https://docs.silvasonic.de/api/problems#not_found",
+              title: "Not Found",
+              status: 404,
+              code: "not_found",
+              detail: "Station was already deleted.",
+            }),
+          });
+          return;
+        }
+        await route.fallback();
+      },
+    );
+
     await page.goto(`/stations/${degraded.id}`);
     await expect(page.getByTestId("fleet-detail-dropped")).toContainText(
       "Nicht zugestellte Berichte",
@@ -685,5 +787,14 @@ test.describe("in German", () => {
     await expect(dialog).toContainText(
       "Auf der Station selbst wird nichts verändert oder gelöscht",
     );
+
+    // Server refusal stays strictly German: the raw English `detail` is not shown.
+    await dialog.getByTestId("fleet-remove-confirm-input").fill(degraded.name);
+    await dialog.getByTestId("fleet-remove-confirm").click();
+    const removeError = page.getByTestId("fleet-remove-error");
+    await expect(removeError).toBeVisible();
+    await expect(removeError).toHaveText("Diese Station ist nicht mehr auf dem Flottenserver.");
+    await expect(removeError).not.toContainText("Station was already deleted");
+    await expect(removeError).not.toContainText("Not Found");
   });
 });

@@ -56,12 +56,16 @@ export const UPLOAD_PERIOD_KEYS: PeriodKeys = {
   to: "uploads_to",
 };
 
+/** Why a custom period's bounds were refused. */
+export type CustomPeriodError = "invalid" | "clock_change";
+
 /** Resolved UTC bounds for an API request (`from` inclusive, `to` exclusive). */
 export interface ResolvedPeriod {
   from?: string;
   to?: string;
   fromDate?: Date;
   toDate?: Date;
+  invalid?: CustomPeriodError;
 }
 
 /** Combined filter state of the Logs card, kept in the page URL. */
@@ -202,23 +206,48 @@ export function withPeriod(
   return next;
 }
 
-/** Validates free `from`/`to` `datetime-local` inputs; at least one bound, with `from < to`. */
+/**
+ * Returns why a custom period choice cannot be queried in `zone`, or null when
+ * its resolved instants are valid. Detects wall-ordered bounds that invert or
+ * collapse across a spring-forward clock change in `zone`.
+ */
+export function customPeriodError(choice: PeriodChoice, zone: string): CustomPeriodError | null {
+  if (choice.kind !== "custom") return null;
+  if (choice.from === null && choice.to === null) return "invalid";
+  if (choice.from !== null && choice.to !== null) {
+    if (wallMinuteOrder(choice.to) <= wallMinuteOrder(choice.from)) return "invalid";
+    const fromDate = zonedMinute(choice.from, zone);
+    const toDate = zonedMinute(choice.to, zone);
+    if (toDate.getTime() <= fromDate.getTime()) return "clock_change";
+  }
+  return null;
+}
+
+/** Localized explanation for a refused custom period (`invalid` or `clock_change`). */
+export function periodErrorText(reason: CustomPeriodError, zone: string): string {
+  return reason === "clock_change" ? m.fu_period_clock_change({ zone }) : m.sd_period_invalid();
+}
+
+/** Validates free `from`/`to` `datetime-local` inputs in `zone`; at least one bound, ordered as instants. */
 export function parseCustomInputs(
   fromText: string,
   toText: string,
-): { ok: true; choice: Extract<PeriodChoice, { kind: "custom" }> } | { ok: false } {
+  zone = "UTC",
+):
+  | { ok: true; choice: Extract<PeriodChoice, { kind: "custom" }> }
+  | { ok: false; reason: CustomPeriodError } {
   const trimmedFrom = fromText.trim();
   const trimmedTo = toText.trim();
-  if (trimmedFrom === "" && trimmedTo === "") return { ok: false };
+  if (trimmedFrom === "" && trimmedTo === "") return { ok: false, reason: "invalid" };
   const from = trimmedFrom === "" ? null : parseWallMinute(trimmedFrom);
   const to = trimmedTo === "" ? null : parseWallMinute(trimmedTo);
   if ((trimmedFrom !== "" && from === null) || (trimmedTo !== "" && to === null)) {
-    return { ok: false };
+    return { ok: false, reason: "invalid" };
   }
-  if (from !== null && to !== null && wallMinuteOrder(to) <= wallMinuteOrder(from)) {
-    return { ok: false };
-  }
-  return { ok: true, choice: { kind: "custom", from, to } };
+  const choice: Extract<PeriodChoice, { kind: "custom" }> = { kind: "custom", from, to };
+  const reason = customPeriodError(choice, zone);
+  if (reason !== null) return { ok: false, reason };
+  return { ok: true, choice };
 }
 
 /** Resolves a period choice into ISO-8601 UTC `from`/`to` parameters at `now` in `zone`. */
@@ -235,9 +264,10 @@ export function resolvePeriod(choice: PeriodChoice, now: Date, zone: string): Re
       toDate,
     };
   }
+  const invalid = customPeriodError(choice, zone);
+  if (invalid !== null) return { invalid };
   const fromDate = choice.from ? zonedMinute(choice.from, zone) : undefined;
   const toDate = choice.to ? zonedMinute(choice.to, zone) : undefined;
-  if (fromDate && toDate && toDate.getTime() <= fromDate.getTime()) return {};
   return {
     ...(fromDate ? { from: fromDate.toISOString(), fromDate } : {}),
     ...(toDate ? { to: toDate.toISOString(), toDate } : {}),

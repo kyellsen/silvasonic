@@ -122,4 +122,18 @@ describe("FleetAlertListing", () => {
     await pendingRefresh;
     expect(listing.state).toEqual({ kind: "ok", data: { items: [a1], next: null } });
   });
+
+  it("recovers via refresh after an initial unreachable load", async () => {
+    const a1 = makeAlert("a1");
+    const answers: ApiResult<FleetAlertPage>[] = [{ kind: "unreachable" }, okPage([a1])];
+    const ask = vi.fn(async () => answers.shift() ?? okPage([]));
+
+    const listing = new FleetAlertListing();
+    await listing.load(ask);
+    expect(listing.state).toEqual({ kind: "unreachable" });
+
+    await listing.refresh();
+    expect(listing.state).toEqual({ kind: "ok", data: { items: [a1], next: null } });
+    expect(ask).toHaveBeenCalledTimes(2);
+  });
 });
