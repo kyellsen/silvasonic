@@ -19,11 +19,30 @@ from .cloud_sync import (
     WebDAVConfig,
     validate_rclone_config,
 )
+from .environment import (
+    Aggregation,
+    FetchOutcome,
+    FetchRecord,
+    ObservationBatch,
+    ObservationQuality,
+    ObservationSeries,
+    ObservationSource,
+    ObservationValue,
+    SourceKind,
+)
 from .microphones import (
     AudioConfig,
     MicrophoneProfile,
     ProcessingConfig,
     StreamConfig,
+)
+from .quantities import (
+    QUANTITIES,
+    QUANTITY_CATALOGUE,
+    QuantityDefinition,
+    get_quantity,
+    is_catalogue_quantity_unit,
+    require_catalogue_quantity_unit,
 )
 from .recorder import (
     AlsaDeviceSelector,
@@ -48,6 +67,9 @@ from .settings import (
 from .status import HeartbeatPayload, RecorderState, RecorderStatus, RecorderStatusReason
 
 __all__ = [
+    "QUANTITIES",
+    "QUANTITY_CATALOGUE",
+    "Aggregation",
     "AlsaDeviceSelector",
     "AnalysisState",
     "AudioConfig",
@@ -58,10 +80,18 @@ __all__ = [
     "BirdnetSettings",
     "DeviceSelector",
     "DriveConfig",
+    "FetchOutcome",
+    "FetchRecord",
     "HeartbeatPayload",
     "MicrophoneProfile",
     "ModelAsset",
+    "ObservationBatch",
+    "ObservationQuality",
+    "ObservationSeries",
+    "ObservationSource",
+    "ObservationValue",
     "ProcessingConfig",
+    "QuantityDefinition",
     "RecorderAudioConfig",
     "RecorderConfig",
     "RecorderProcessingConfig",
@@ -77,6 +107,7 @@ __all__ = [
     "SegmentFileEntry",
     "SegmentFiles",
     "SegmentJournalEntry",
+    "SourceKind",
     "StationSettings",
     "StorageSettings",
     "StreamConfig",
@@ -85,5 +116,8 @@ __all__ = [
     "UsbPortSelector",
     "UsbSerialSelector",
     "WebDAVConfig",
+    "get_quantity",
+    "is_catalogue_quantity_unit",
+    "require_catalogue_quantity_unit",
     "validate_rclone_config",
 ]
