@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import base64
 import dataclasses
+import datetime as dt
 import grp
 import hashlib
 import http.server
@@ -1248,12 +1249,14 @@ def _setup_stage1_station(
 
     # Stage 1 leftovers from deploy/prototype/station.yml.
     j_leftover = root / _LEFTOVER_JOURNALD_REL
-    j_leftover.parent.mkdir(parents=True, exist_ok=True)
+    j_leftover.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+    os.chmod(j_leftover.parent, 0o755)
     j_leftover.write_text("[Journal]\nStorage=persistent\nSystemMaxUse=500M\n", encoding="utf-8")
     os.chmod(j_leftover, 0o644)
 
     nh_leftover = root / _LEFTOVER_NETHELPER_DROPIN_REL
-    nh_leftover.parent.mkdir(parents=True, exist_ok=True)
+    nh_leftover.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+    os.chmod(nh_leftover.parent, 0o755)
     nh_leftover.write_text(
         "[Service]\nExecStart=\n"
         "ExecStart=/home/station/silvasonic/.venv/bin/python3 -m silvasonic.network_helper\n",
@@ -1483,7 +1486,10 @@ class TestMigrateCheck:
         fx = _setup_stage1_station(tmp_path)
         try:
             other = fx.root / "home" / fx.container_user / "other-data"
-            other.mkdir(parents=True)
+            (other / "database").mkdir(parents=True)
+            (other / "models" / "birdnet").mkdir(parents=True)
+            _create_station_db(other / "database" / "silvasonic.db", user_version=1)
+            (other / "models" / _TEST_MODEL_REL).write_bytes(_TEST_MODEL_BYTES)
             before = _tree_digest(fx.root)
             code, out, _ = fx.run_migrate(
                 _check_argv(fx, "--old-data", f"/home/{fx.container_user}/other-data")
@@ -1491,7 +1497,7 @@ class TestMigrateCheck:
             assert code == 3, out
             assert out["ok"] is False
             names = [p["name"] for p in out["failed_preconditions"]]
-            assert "current_stage1_and_station_env" in names
+            assert names == ["current_stage1_and_station_env"]
             assert _tree_digest(fx.root) == before
         finally:
             fx.close()
@@ -1516,7 +1522,7 @@ class TestMigrateCheck:
             )
             assert code == 3, out
             names = [p["name"] for p in out["failed_preconditions"]]
-            assert "tarball_stage2" in names
+            assert names == ["tarball_stage2"]
             assert _tree_digest(fx.root) == before
         finally:
             fx.close()
@@ -1528,7 +1534,7 @@ class TestMigrateCheck:
             code, out, _ = fx.run_migrate(_check_argv(fx))
             assert code == 3, out
             names = [p["name"] for p in out["failed_preconditions"]]
-            assert "caddy_and_address" in names
+            assert names == ["caddy_and_address"]
             assert _tree_digest(fx.root) == before
         finally:
             fx.close()
@@ -1545,7 +1551,7 @@ class TestMigrateCheck:
             code, out, _ = fx.run_migrate(_check_argv(fx))
             assert code == 3, out
             names = [p["name"] for p in out["failed_preconditions"]]
-            assert "caddy_and_address" in names
+            assert names == ["caddy_and_address"]
             assert _tree_digest(fx.root) == before
         finally:
             fx.close()
@@ -1623,7 +1629,7 @@ class TestMigrateCheck:
             code, out, _ = fx.run_migrate(_check_argv(fx))
             assert code == 3, out
             names = [p["name"] for p in out["failed_preconditions"]]
-            assert "data_filesystem_and_target" in names
+            assert names == ["data_filesystem_and_target"]
             assert _tree_digest(fx.root) == before
         finally:
             fx.close()
@@ -1658,7 +1664,7 @@ class TestMigrateCheck:
             out = json.loads(buf.getvalue())
             assert code == 3, out
             names = [p["name"] for p in out["failed_preconditions"]]
-            assert "data_filesystem_and_target" in names
+            assert names == ["data_filesystem_and_target"]
             assert _tree_digest(fx.root) == before
         finally:
             fx.close()
@@ -1679,7 +1685,7 @@ class TestMigrateCheck:
             out = json.loads(buf.getvalue())
             assert code == 3, out
             names = [p["name"] for p in out["failed_preconditions"]]
-            assert "free_space" in names
+            assert names == ["free_space"]
             assert _tree_digest(fx.root) == before
         finally:
             fx.close()
@@ -1698,7 +1704,7 @@ class TestMigrateCheck:
             code, out, _ = fx.run_migrate(_check_argv(fx))
             assert code == 3, out
             names = [p["name"] for p in out["failed_preconditions"]]
-            assert "old_env_and_encryption_key" in names
+            assert names == ["old_env_and_encryption_key"]
             assert other_key not in json.dumps(out)
             assert _TEST_ENCRYPTION_KEY not in json.dumps(out)
             assert _tree_digest(fx.root) == before
@@ -1714,7 +1720,7 @@ class TestMigrateCheck:
             code2, out2, _ = fx.run_migrate(_check_argv(fx))
             assert code2 == 3, out2
             names2 = [p["name"] for p in out2["failed_preconditions"]]
-            assert "old_env_and_encryption_key" in names2
+            assert set(names2) == {"old_env_and_encryption_key"}
             assert _tree_digest(fx.root) == before2
         finally:
             fx.close()
@@ -1728,7 +1734,7 @@ class TestMigrateCheck:
             code, out, _ = fx.run_migrate(_check_argv(fx))
             assert code == 3, out
             names = [p["name"] for p in out["failed_preconditions"]]
-            assert "models_available" in names
+            assert names == ["models_available"]
             assert len(out["missing_models"]) == 1
             assert out["missing_models"][0]["id"] == "birdnet-synth-v1"
             assert _tree_digest(fx.root) == before
@@ -1758,7 +1764,7 @@ class TestMigrateCheck:
             code, out, _ = fx.run_migrate(_check_argv(fx))
             assert code == 3, out
             names = [p["name"] for p in out["failed_preconditions"]]
-            assert "database_readable" in names
+            assert names == ["database_readable"]
             assert _tree_digest(fx.root) == before
         finally:
             fx.close()
@@ -1770,7 +1776,7 @@ class TestMigrateCheck:
             code, out, _ = fx.run_migrate(_check_argv(fx))
             assert code == 3, out
             names = [p["name"] for p in out["failed_preconditions"]]
-            assert "recorders_recording" in names
+            assert names == ["recorders_recording"]
             assert _tree_digest(fx.root) == before
         finally:
             fx.close()
@@ -1782,7 +1788,7 @@ class TestMigrateCheck:
             code, out, _ = fx.run_migrate(_check_argv(fx))
             assert code == 3, out
             names = [p["name"] for p in out["failed_preconditions"]]
-            assert "station_user_and_audio_group" in names
+            assert names == ["station_user_and_audio_group"]
             assert _tree_digest(fx.root) == before
         finally:
             fx.close()
@@ -1800,12 +1806,12 @@ class TestMigrateCheck:
             code, out, _ = fx.run_migrate(_check_argv(fx))
             assert code == 3, out
             names = {p["name"] for p in out["failed_preconditions"]}
-            assert {
+            assert names == {
                 "caddy_and_address",
                 "models_available",
                 "recorders_recording",
                 "station_user_and_audio_group",
-            }.issubset(names)
+            }
             assert _tree_digest(fx.root) == before
         finally:
             fx.close()
@@ -1849,8 +1855,9 @@ class TestMigrateCheck:
         """F10: precondition 1 fails if current is already Stage 2 with no completed state."""
         fx = _setup_stage1_station(tmp_path)
         try:
-            # Put a Stage 2 release directory in place and point current to it without state.json.
-            s2_rel = fx.stage2_release
+            # Put a different Stage 2 release in place and point current to it without state.json
+            # so precondition 1 fails alone (avoiding tarball_stage2's same-release check).
+            s2_rel = "0.13.0+eeeeeeee"
             s2_dir = fx.root / "opt" / "silvasonic" / "releases" / s2_rel
             (s2_dir / "venv" / "bin").mkdir(parents=True, exist_ok=True)
             (s2_dir / "manifest.json").write_text(
@@ -1872,7 +1879,7 @@ class TestMigrateCheck:
             assert code == 3, out
             assert out["already_migrated"] is False
             names = [p["name"] for p in out["failed_preconditions"]]
-            assert "current_stage1_and_station_env" in names
+            assert names == ["current_stage1_and_station_env"]
             assert _tree_digest(fx.root) == before
         finally:
             fx.close()
@@ -1904,7 +1911,7 @@ class TestMigrateCheck:
             )
             assert code_a == 3, out_a
             names_a = [p["name"] for p in out_a["failed_preconditions"]]
-            assert "tarball_stage2" in names_a
+            assert names_a == ["tarball_stage2"]
             assert _tree_digest(fx.root) == before_a
 
             # Subcase B: Tarball with invalid/corrupt manifest JSON.
@@ -1928,7 +1935,7 @@ class TestMigrateCheck:
             )
             assert code_b == 3, out_b
             names_b = [p["name"] for p in out_b["failed_preconditions"]]
-            assert "tarball_stage2" in names_b
+            assert names_b == ["tarball_stage2"]
             assert _tree_digest(fx.root) == before_b
         finally:
             fx.close()
@@ -1949,7 +1956,7 @@ class TestMigrateCheck:
             code_a, out_a, _ = fx.run_migrate(_check_argv(fx))
             assert code_a == 3, out_a
             names_a = [p["name"] for p in out_a["failed_preconditions"]]
-            assert "old_env_and_encryption_key" in names_a
+            assert names_a == ["old_env_and_encryption_key"]
             assert _tree_digest(fx.root) == before_a
 
             # Subcase B: SILVASONIC_FLEET_URL set without SILVASONIC_FLEET_TOKEN -> exit 3.
@@ -1963,7 +1970,7 @@ class TestMigrateCheck:
             code_b, out_b, _ = fx.run_migrate(_check_argv(fx))
             assert code_b == 3, out_b
             names_b = [p["name"] for p in out_b["failed_preconditions"]]
-            assert "old_env_and_encryption_key" in names_b
+            assert names_b == ["old_env_and_encryption_key"]
             assert _tree_digest(fx.root) == before_b
 
             # Subcase C: orphan SILVASONIC_FLEET_TOKEN without URL -> exit 0 + warning, no leak.
@@ -2442,6 +2449,49 @@ class TestMigrateForwardAndFleet:
         finally:
             fx.close()
 
+    def test_recording_gap_s_uses_last_segment_at_when_earlier_than_status_timestamp(
+        self, tmp_path: Path
+    ) -> None:
+        """F5b: exercise the recorder.last_segment_at branch when a segment already promoted."""
+        fx = _setup_stage1_station(tmp_path)
+        try:
+            s_doc = json.loads(fx.systemctl_state.read_text(encoding="utf-8"))
+            # Delay status.json write by 1.0 s while placing last_segment_at 0.7 s earlier
+            # (still strictly after Step 7 stopped the Recorder).
+            s_doc["recorder_start_delays"] = {_TEST_RECORDER_UNIT: 1.0}
+            s_doc["recorder_last_segment_offsets"] = {_TEST_RECORDER_UNIT: -0.7}
+            fx.systemctl_state.write_text(json.dumps(s_doc), encoding="utf-8")
+
+            code, out, _ = fx.run_migrate(_forward_argv(fx))
+            assert code == 0, out
+            state_doc = json.loads(
+                (fx.root / "etc" / "silvasonic" / "stage2-migration" / "state.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            stopped_wall = float(state_doc["recorders_stopped_wall_s"])
+            status_doc = json.loads(
+                (fx.root / "run" / "silvasonic" / _TEST_INSTANCE_ID / "status.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            status_ts = float(status_doc["timestamp"])
+            seg_iso = str(status_doc["recorder"]["last_segment_at"])
+            seg_ts = dt.datetime.fromisoformat(seg_iso.replace("Z", "+00:00")).timestamp()
+            assert seg_ts >= stopped_wall
+            assert status_ts - seg_ts >= 0.65
+
+            gap_s = float(out["recording_gap_s"])
+            expected_seg_gap = max(0.0, round(seg_ts - stopped_wall, 3))
+            status_gap = max(0.0, round(status_ts - stopped_wall, 3))
+            assert abs(gap_s - expected_seg_gap) < 0.02, (
+                f"expected last_segment_at gap {expected_seg_gap}s, got {gap_s}s "
+                f"(status timestamp gap was {status_gap}s)"
+            )
+            assert status_gap - gap_s >= 0.65
+        finally:
+            fx.close()
+
 
 def _rollback_argv(fx: Stage1Fixture, *extra: str) -> list[str]:
     return [
@@ -2469,7 +2519,7 @@ def _read_db_version_and_tables(db_path: Path) -> tuple[int, list[str]]:
 
 
 def _list_tree_entries(base: Path, *, exclude_prefixes: tuple[str, ...] = ()) -> dict[str, str]:
-    """Return relative path -> content/symlink signature for exact tree diffing."""
+    """Return relative path -> content/mode/dir/symlink signature for exact tree diffing."""
     entries: dict[str, str] = {}
     if not base.exists():
         return entries
@@ -2482,6 +2532,9 @@ def _list_tree_entries(base: Path, *, exclude_prefixes: tuple[str, ...] = ()) ->
         ):
             dirnames.clear()
             continue
+        if rel_dir != ".":
+            dir_mode = stat.S_IMODE(os.lstat(dirpath).st_mode)
+            entries[rel_dir] = f"dir:{dir_mode:04o}"
         kept: list[str] = []
         for name in dirnames:
             rel = name if rel_dir == "." else f"{rel_dir}/{name}"
@@ -2501,7 +2554,8 @@ def _list_tree_entries(base: Path, *, exclude_prefixes: tuple[str, ...] = ()) ->
             if p.is_symlink():
                 entries[rel] = f"symlink:{os.readlink(p)}"
             else:
-                entries[rel] = f"file:{hashlib.sha256(p.read_bytes()).hexdigest()}"
+                file_mode = stat.S_IMODE(os.lstat(p).st_mode)
+                entries[rel] = f"file:{file_mode:04o}:{hashlib.sha256(p.read_bytes()).hexdigest()}"
     return entries
 
 
@@ -3411,7 +3465,9 @@ class TestMigrateRollbackRoundTrip:
                     diff_rel == "previous"
                     or diff_rel == "last-migration.json"
                     or diff_rel == "managed-host-files.json"
+                    or diff_rel == f"releases/{fx.stage2_release}"
                     or diff_rel.startswith(f"releases/{fx.stage2_release}/")
+                    or diff_rel == "preserved-host-files"
                     or diff_rel.startswith("preserved-host-files/")
                 ), f"unexpected /opt/silvasonic diff: {diff_rel}"
 
