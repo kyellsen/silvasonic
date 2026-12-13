@@ -33,6 +33,7 @@ import importlib.util
 import json
 import math
 import os
+import posixpath
 import pwd
 import re
 import secrets
@@ -570,34 +571,34 @@ def _lookup_gid(root: Path, gid: int) -> str | None:
 
 
 def _resolve_host_path(root: Path, raw: str | Path) -> str:
-    """Normalize a host path, stripping ``root`` prefix if caller passed a rooted path."""
+    """Normalize an absolute host POSIX path, scoping rooted inputs strictly under ``root``."""
     p = Path(raw)
     if root != Path("/"):
         with contextlib.suppress(ValueError):
             rel = p.relative_to(root)
-            return "/" + rel.as_posix().lstrip("/")
+            return posixpath.normpath("/" + rel.as_posix().lstrip("/"))
         with contextlib.suppress(ValueError, OSError):
             rel = p.resolve().relative_to(root.resolve())
-            return "/" + rel.as_posix().lstrip("/")
+            return posixpath.normpath("/" + rel.as_posix().lstrip("/"))
     cleaned = str(p).strip()
     if not cleaned.startswith("/"):
         raise MigrateError(EXIT_USAGE, f"expected an absolute path, got {raw!r}")
-    return "/" + "/".join(part for part in cleaned.split("/") if part)
+    return posixpath.normpath(cleaned)
 
 
-def _resolve_old_repo_dir(root: Path, old_repo: Path) -> Path:
-    """Resolve ``--old-repo`` against ``root`` (accepting either host or rooted path)."""
-    if root == Path("/"):
-        return old_repo
-    with contextlib.suppress(ValueError):
-        old_repo.relative_to(root)
-        return old_repo
-    candidate = _install.under_root(root, old_repo)
-    if candidate.exists():
-        return candidate
-    if old_repo.exists():
-        return old_repo
-    return candidate
+def _resolve_old_repo(root: Path, old_repo: Path) -> tuple[str, Path]:
+    """Resolve ``--old-repo`` strictly under ``root`` like every other host path."""
+    host_path = _resolve_host_path(root, old_repo)
+    return host_path, _install.under_root(root, host_path)
+
+
+def _state_old_repo_dir(root: Path, state: dict[str, Any]) -> Path:
+    """Return the ``--root``-scoped Stage 1 repository path recorded in ``state``."""
+    raw = state.get("old_repo_host") or state.get("old_repo_dir")
+    if not isinstance(raw, str) or not raw:
+        raise MigrateError(EXIT_ERROR, "migration state.json is missing old_repo_host")
+    host_path = _resolve_host_path(root, raw)
+    return _install.under_root(root, host_path)
 
 
 def _path_st_dev(path: Path) -> int:
@@ -916,6 +917,7 @@ class _CheckContext:
     old_data_host: str | None = None
     old_data_dir: Path | None = None
     old_data_owner: Any | None = None
+    old_repo_host: str | None = None
     old_repo_dir: Path | None = None
     container_user: str | None = None
     container_uid: int | None = None
@@ -1360,20 +1362,25 @@ def _evaluate_check(
             _fail("free_space", f"cannot determine free space on {ctx.old_data_dir}: {exc}")
 
     # 6. <old-repo>/.env readable, valid gateway hash & encryption key, no key conflict.
-    old_repo_dir = _resolve_old_repo_dir(root, old_repo)
-    ctx.old_repo_dir = old_repo_dir
-    env_file = old_repo_dir / ".env"
     parsed_env: dict[str, str] = {}
     env_ok = False
-    if env_file.is_symlink() or not env_file.is_file():
-        _fail("old_env_and_encryption_key", f"Stage 1 .env file not found: {env_file}")
-    else:
-        try:
-            parsed_env = parse_dotenv(env_file.read_text(encoding="utf-8"))
-            ctx.parsed_env = parsed_env
-            env_ok = True
-        except (OSError, UnicodeDecodeError) as exc:
-            _fail("old_env_and_encryption_key", f"cannot read {env_file}: {exc}")
+    old_repo_dir: Path | None = None
+    try:
+        ctx.old_repo_host, old_repo_dir = _resolve_old_repo(root, old_repo)
+        ctx.old_repo_dir = old_repo_dir
+    except MigrateError as exc:
+        _fail("old_env_and_encryption_key", str(exc))
+    if old_repo_dir is not None:
+        env_file = old_repo_dir / ".env"
+        if env_file.is_symlink() or not env_file.is_file():
+            _fail("old_env_and_encryption_key", f"Stage 1 .env file not found: {env_file}")
+        else:
+            try:
+                parsed_env = parse_dotenv(env_file.read_text(encoding="utf-8"))
+                ctx.parsed_env = parsed_env
+                env_ok = True
+            except (OSError, UnicodeDecodeError) as exc:
+                _fail("old_env_and_encryption_key", f"cannot read {env_file}: {exc}")
 
     cred_dir = root / _install._CREDENTIALS_DIR_REL
     if cred_dir.exists() or cred_dir.is_symlink():
@@ -2370,7 +2377,7 @@ def _step_write_credentials(
     gateway_address_arg: str | None,
 ) -> None:
     """M5 Step 6: write encryption-key, gateway.env, and optional fleet files."""
-    old_repo_dir = Path(state["old_repo_dir"])
+    old_repo_dir = _state_old_repo_dir(root, state)
     env_file = old_repo_dir / ".env"
     if env_file.is_symlink() or not env_file.is_file():
         raise MigrateError(EXIT_ERROR, f"cannot read Stage 1 .env: {env_file}")
@@ -2627,7 +2634,7 @@ def _step_write_station_env(root: Path, state: dict[str, Any]) -> None:
     if rc != 0:
         raise MigrateError(EXIT_ERROR, f"install.py init-env failed (exit {rc}): {detail}")
 
-    old_repo_dir = Path(state["old_repo_dir"])
+    old_repo_dir = _state_old_repo_dir(root, state)
     old_env = parse_dotenv((old_repo_dir / ".env").read_text(encoding="utf-8"))
 
     carried_keys: list[str] = []
@@ -2869,6 +2876,7 @@ def _build_initial_state(
     assert ctx.old_data_host is not None
     assert ctx.old_data_dir is not None
     assert ctx.old_data_owner is not None
+    assert ctx.old_repo_host is not None
     assert ctx.old_repo_dir is not None
     assert ctx.station_env is not None
 
@@ -2893,7 +2901,7 @@ def _build_initial_state(
         "old_data_gid": ctx.old_data_owner.gid,
         "old_data_user": ctx.old_data_owner.user,
         "old_data_group": ctx.old_data_owner.group,
-        "old_repo_dir": str(ctx.old_repo_dir),
+        "old_repo_host": ctx.old_repo_host,
         "container_user": ctx.container_user,
         "container_uid": ctx.container_uid,
         "station_user": station_user,
@@ -3069,9 +3077,9 @@ def cmd_forward(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     else:
         assert state is not None
         # Register secrets from .env on resume so nothing can leak.
-        env_path_resume = Path(state["old_repo_dir"]) / ".env"
-        if env_path_resume.is_file() and not env_path_resume.is_symlink():
-            with contextlib.suppress(OSError, UnicodeDecodeError):
+        with contextlib.suppress(MigrateError, OSError, UnicodeDecodeError):
+            env_path_resume = _state_old_repo_dir(root, state) / ".env"
+            if env_path_resume.is_file() and not env_path_resume.is_symlink():
                 parse_dotenv(env_path_resume.read_text(encoding="utf-8"))
         state["status"] = "in_progress"
         state["failed_step"] = None
@@ -4006,12 +4014,10 @@ def cmd_rollback(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         )
 
     # Register secrets from .env immediately so rollback output can never leak them.
-    old_repo_raw = state.get("old_repo_dir")
-    if isinstance(old_repo_raw, str):
-        env_file = Path(old_repo_raw) / ".env"
+    with contextlib.suppress(MigrateError, OSError, UnicodeDecodeError):
+        env_file = _state_old_repo_dir(root, state) / ".env"
         if env_file.is_file() and not env_file.is_symlink():
-            with contextlib.suppress(OSError, UnicodeDecodeError):
-                parse_dotenv(env_file.read_text(encoding="utf-8"))
+            parse_dotenv(env_file.read_text(encoding="utf-8"))
 
     if state.get("status") == "rolled_back":
         return EXIT_OK, {
