@@ -1256,6 +1256,17 @@ def _evaluate_check(
         }
 
     ctx.leftovers = _find_leftovers(root)
+    for existing_cred_rel in (
+        "etc/silvasonic/gateway.env",
+        "etc/silvasonic/fleet.env",
+        f"{_install._CREDENTIALS_DIR_REL}/fleet-token",
+    ):
+        existing_cred_path = root / existing_cred_rel
+        if existing_cred_path.exists() or existing_cred_path.is_symlink():
+            warnings.append(
+                f"pre-existing /{existing_cred_rel} will be moved into "
+                f"/{STATE_DIR_REL}/preexisting-credentials/ before writing the Stage 2 file"
+            )
     ctx.rclone_available = shutil.which("rclone") is not None
     if not ctx.rclone_available:
         warnings.append(
@@ -2013,10 +2024,52 @@ def _step_write_credentials(
         raise MigrateError(EXIT_ERROR, "SILVASONIC_GATEWAY_USER contains newline")
 
     written: list[str] = list(state.get("written_credential_files", []))
+    preexisting_backups: list[dict[str, Any]] = list(
+        state.get("preexisting_credential_backups", [])
+    )
+    backed_up_rels = {str(entry["rel"]) for entry in preexisting_backups}
 
     def _track(rel: str) -> None:
         if rel not in written:
             written.append(rel)
+
+    def _preserve_existing_file(rel: str) -> None:
+        if rel in backed_up_rels or rel in written:
+            return
+        src = root / rel
+        if not src.exists() and not src.is_symlink():
+            return
+        state_dir = _ensure_state_dir(root)
+        backup_dir = state_dir / "preexisting-credentials"
+        if not backup_dir.exists():
+            os.mkdir(backup_dir, 0o700)
+        os.chmod(backup_dir, 0o700)
+        if os.geteuid() == 0:
+            os.chown(backup_dir, 0, 0)
+        st = os.lstat(src)
+        is_sym = stat.S_ISLNK(st.st_mode)
+        backup_name = rel.replace("/", "__")
+        dst = backup_dir / backup_name
+        if dst.exists() or dst.is_symlink():
+            dst.unlink()
+        os.replace(src, dst)
+        if not is_sym:
+            os.chmod(dst, 0o600)
+            if os.geteuid() == 0:
+                os.chown(dst, 0, 0)
+        preexisting_backups.append(
+            {
+                "rel": rel,
+                "backup": backup_name,
+                "is_symlink": is_sym,
+                "mode": stat.S_IMODE(st.st_mode),
+                "uid": st.st_uid,
+                "gid": st.st_gid,
+            }
+        )
+        backed_up_rels.add(rel)
+        state["preexisting_credential_backups"] = list(preexisting_backups)
+        _save_state(root, state)
 
     _ensure_credentials_dir(root)
     enc_path = root / _install._ENCRYPTION_KEY_REL
@@ -2040,6 +2093,7 @@ def _step_write_credentials(
         _parse_gateway_address(gateway_address_arg)
         gw_lines.append(f"SILVASONIC_GATEWAY_ADDRESS={gateway_address_arg.strip()}")
     gw_rel = "etc/silvasonic/gateway.env"
+    _preserve_existing_file(gw_rel)
     _atomic_write_strict(
         root / gw_rel,
         ("\n".join(gw_lines) + "\n").encode("utf-8"),
@@ -2066,6 +2120,7 @@ def _step_write_credentials(
                 fleet_lines.append(f"{fkey}={fval}")
         station_gid = int(state["station_gid"])
         fleet_env_rel = "etc/silvasonic/fleet.env"
+        _preserve_existing_file(fleet_env_rel)
         _atomic_write_strict(
             root / fleet_env_rel,
             ("\n".join(fleet_lines) + "\n").encode("utf-8"),
@@ -2077,6 +2132,7 @@ def _step_write_credentials(
         _track(fleet_env_rel)
 
         fleet_tok_rel = f"{_install._CREDENTIALS_DIR_REL}/fleet-token"
+        _preserve_existing_file(fleet_tok_rel)
         _atomic_write_strict(
             root / fleet_tok_rel,
             fleet_token.encode("utf-8"),
@@ -2088,6 +2144,7 @@ def _step_write_credentials(
         _track(fleet_tok_rel)
 
     state["written_credential_files"] = written
+    state["preexisting_credential_backups"] = preexisting_backups
 
 
 def _step_stop_recorders(state: dict[str, Any], *, timeout_s: float) -> None:
@@ -2118,21 +2175,45 @@ def _step_move_data_dir(root: Path, state: dict[str, Any]) -> None:
     try:
         _install._ensure_dir_mode(target_dir.parent, mode=0o755, root=root)
 
-        had_target_nh = False
-        if target_dir.exists() and not target_dir.is_symlink():
-            nh_src = target_dir / "network-helper"
-            if nh_src.exists() and not nh_src.is_symlink():
-                if migrating_nh.exists():
-                    raise MigrateError(
-                        EXIT_ERROR, f"temporary migration path already exists: {migrating_nh}"
-                    )
-                os.rename(nh_src, migrating_nh)
-                had_target_nh = True
+        had_target_nh = bool(state.get("had_target_network_helper_migrating", False))
+        if old_data_dir.exists():
+            if not state.get("move_data_started"):
+                state["move_data_started"] = True
+                _save_state(root, state)
 
-        os.rename(old_data_dir, target_dir)
+            if target_dir.exists() and not target_dir.is_symlink():
+                nh_src = target_dir / "network-helper"
+                if nh_src.exists() and not nh_src.is_symlink():
+                    if migrating_nh.exists():
+                        raise MigrateError(
+                            EXIT_ERROR, f"temporary migration path already exists: {migrating_nh}"
+                        )
+                    os.rename(nh_src, migrating_nh)
+                    had_target_nh = True
+                    state["had_target_network_helper_migrating"] = True
+                    _save_state(root, state)
 
-        if had_target_nh and migrating_nh.exists():
-            os.rename(migrating_nh, target_dir / "network-helper")
+            os.rename(old_data_dir, target_dir)
+            state["data_dir_renamed"] = True
+            _save_state(root, state)
+        elif target_dir.is_dir() and (
+            state.get("move_data_started") or state.get("data_dir_renamed")
+        ):
+            # Resuming after a crash between os.rename and Step 8 completion.
+            if not state.get("data_dir_renamed"):
+                state["data_dir_renamed"] = True
+                _save_state(root, state)
+        else:
+            raise MigrateError(
+                EXIT_ERROR, f"old data directory missing before move: {old_data_dir}"
+            )
+
+        if (had_target_nh or migrating_nh.exists()) and migrating_nh.exists():
+            nh_dest = target_dir / "network-helper"
+            if not nh_dest.exists():
+                os.rename(migrating_nh, nh_dest)
+            state["had_target_network_helper_migrating"] = False
+            _save_state(root, state)
 
         old_uid = int(state["old_data_uid"])
         old_gid = int(state["old_data_gid"])
@@ -2142,13 +2223,15 @@ def _step_move_data_dir(root: Path, state: dict[str, Any]) -> None:
         if (old_uid, old_gid) == (station_uid, station_gid):
             state["ownership_changed"] = False
         else:
+            # Persist before chown so a crash mid-chown still tells rollback to chown back.
+            state["ownership_changed"] = True
+            _save_state(root, state)
             _chown_tree_nofollow(
                 target_dir,
                 station_uid,
                 station_gid,
                 skip_top_dirs=frozenset({"network-helper"}),
             )
-            state["ownership_changed"] = True
 
         _tighten_network_helper_dir(target_dir / "network-helper")
     except OSError as exc:
@@ -3024,7 +3107,12 @@ def _execute_rollback(
     # M6 Step 3: Hand data tree back to recorded uid/gid and rename back to old path.
     migrating_nh = root / _NETWORK_HELPER_MIGRATING_REL
     restoring_nh = root / _NETWORK_HELPER_RESTORING_REL
-    if "move_data_dir" in touched and target_dir.is_dir() and not old_data_dir.exists():
+    data_was_moved = (
+        "move_data_dir" in touched
+        or bool(state.get("move_data_started"))
+        or bool(state.get("data_dir_renamed"))
+    )
+    if data_was_moved and target_dir.is_dir() and not old_data_dir.exists():
         nh_in_target = target_dir / "network-helper"
         had_pre_nh = bool(state.get("pre_existing_target_network_helper")) and nh_in_target.is_dir()
         if had_pre_nh:
@@ -3043,6 +3131,10 @@ def _execute_rollback(
         if had_pre_nh and restoring_nh.is_dir():
             _install._ensure_dir_mode(target_dir, mode=0o755, root=root)
             os.rename(restoring_nh, target_dir / "network-helper")
+            _tighten_network_helper_dir(target_dir / "network-helper")
+        elif migrating_nh.is_dir():
+            _install._ensure_dir_mode(target_dir, mode=0o755, root=root)
+            os.rename(migrating_nh, target_dir / "network-helper")
             _tighten_network_helper_dir(target_dir / "network-helper")
         elif state.get("pre_existing_target_dir"):
             _install._ensure_dir_mode(target_dir, mode=0o755, root=root)
@@ -3074,7 +3166,11 @@ def _execute_rollback(
             root=root,
         )
 
-    if "write_credentials" in touched:
+    if (
+        "write_credentials" in touched
+        or bool(state.get("written_credential_files"))
+        or bool(state.get("preexisting_credential_backups"))
+    ):
         aside_dir = state_dir / "rollback-aside"
         if not aside_dir.exists():
             os.mkdir(aside_dir, 0o700)
@@ -3092,6 +3188,26 @@ def _execute_rollback(
                     os.chmod(dst, 0o600)
                     if os.geteuid() == 0:
                         os.chown(dst, 0, 0)
+
+        pre_cred_dir = state_dir / "preexisting-credentials"
+        for entry in state.get("preexisting_credential_backups", []):
+            rel = str(entry["rel"])
+            src = pre_cred_dir / str(entry["backup"])
+            dest = root / rel
+            if not src.exists() and not src.is_symlink():
+                continue
+            if rel.startswith(f"{_install._CREDENTIALS_DIR_REL}/"):
+                _ensure_credentials_dir(root)
+            else:
+                _install._ensure_dir_mode(dest.parent, mode=0o755, root=root)
+            if dest.exists() or dest.is_symlink():
+                dest.unlink()
+            os.replace(src, dest)
+            if not entry.get("is_symlink"):
+                os.chmod(dest, int(entry.get("mode", 0o600)) & 0o777)
+                if os.geteuid() == 0:
+                    os.chown(dest, int(entry.get("uid", 0)), int(entry.get("gid", 0)))
+
         if not state.get("pre_existing_credentials_dir"):
             cred_dir = root / _install._CREDENTIALS_DIR_REL
             if cred_dir.is_dir() and not cred_dir.is_symlink():

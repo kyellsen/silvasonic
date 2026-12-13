@@ -2523,6 +2523,8 @@ class TestMigrateFailuresAndResume:
             monkeypatch.setenv("PATH", str(fx.bin_dir))
             monkeypatch.setenv("SILVASONIC_MIGRATE_API_HEALTH_URL", fx.api_health_url)
 
+            orig_chown = mod._chown_tree_nofollow
+
             def _kill_during_chown(*_args: Any, **_kwargs: Any) -> None:
                 raise SystemExit(137)
 
@@ -2540,7 +2542,6 @@ class TestMigrateFailuresAndResume:
             assert state_mid.get("data_dir_renamed") is True
 
             chown_calls: list[tuple[Path, int, int]] = []
-            orig_chown = mod._chown_tree_nofollow
 
             def _spy_chown(
                 root_dir: Path,
