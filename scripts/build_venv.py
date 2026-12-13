@@ -58,6 +58,8 @@ EXCLUDED_PACKAGES: tuple[str, ...] = (
     "silvasonic-fleet",
     "silvasonic-db-viewer",
     "silvasonic-test-utils",
+    # Joins STATION_PACKAGES with the package that ships its fetch job (ADR-0053).
+    "silvasonic-weather",
 )
 
 #: Always-checked runtime imports in the station venv (``argon2`` replaced ``bcrypt`` per ADR-0034).
