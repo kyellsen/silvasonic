@@ -1155,7 +1155,9 @@ def _start_local_health_server(
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
     port = server.server_address[1]
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    )
     thread.start()
     return server, f"http://127.0.0.1:{port}/api/v1/health"
 
@@ -1186,6 +1188,9 @@ def _setup_stage1_station(
     fail_once_systemctl_cmd: dict[str, tuple[int, str]] | None = None,
     fail_recorder_modes: dict[str, str] | None = None,
     venv_fail_import: bool = False,
+    prebuilt_stage1: tuple[Path, str] | None = None,
+    prebuilt_stage2: tuple[Path, str] | None = None,
+    fast_stage1_install: bool = False,
 ) -> Stage1Fixture:
     uid, gid, user, group = _current_user_info()
     root = tmp_path / "root"
@@ -1333,62 +1338,106 @@ def _setup_stage1_station(
         fail_recorder_modes=fail_recorder_modes,
     )
 
-    stage1_tarball, stage1_release = _build_release_tarball(
-        tmp_path,
-        version="0.12.0",
-        commit="a" * 40,
-        stage=1,
-    )
+    if prebuilt_stage1 is not None:
+        stage1_tarball, stage1_release = prebuilt_stage1
+    else:
+        stage1_tarball, stage1_release = _build_release_tarball(
+            tmp_path,
+            version="0.12.0",
+            commit="a" * 40,
+            stage=1,
+        )
     models_list = _default_test_model_manifest() if stage2_models is None else stage2_models
-    stage2_tarball, stage2_release = _build_release_tarball(
-        tmp_path,
-        version="0.13.0",
-        commit="1" * 40,
-        stage=2,
-        min_schema_version=stage2_min_schema,
-        target_schema_version=stage2_target_schema,
-        models=models_list,
-        venv_fail_import=venv_fail_import,
-    )
+    if prebuilt_stage2 is not None:
+        stage2_tarball, stage2_release = prebuilt_stage2
+    else:
+        stage2_tarball, stage2_release = _build_release_tarball(
+            tmp_path,
+            version="0.13.0",
+            commit="1" * 40,
+            stage=2,
+            min_schema_version=stage2_min_schema,
+            target_schema_version=stage2_target_schema,
+            models=models_list,
+            venv_fail_import=venv_fail_import,
+        )
 
     # Install Stage 1 release using the REAL deploy/native/install.py.
-    install_env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"}
-    init_proc = subprocess.run(
-        [
-            sys.executable,
-            str(_INSTALL_SCRIPT),
-            "--root",
-            str(root),
-            "init-env",
-            "--data-root",
-            old_data_host,
-            "--runtime-path",
-            "/run/silvasonic",
-        ],
-        capture_output=True,
-        text=True,
-        env=install_env,
-        check=False,
-    )
-    assert init_proc.returncode == 0, init_proc.stdout + init_proc.stderr
+    if fast_stage1_install:
+        mod_inst = _load_migrate_module()._install
+        prev_path = os.environ.get("PATH")
+        os.environ["PATH"] = f"{bin_dir}{os.pathsep}{prev_path or ''}"
+        try:
+            with (
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                rc_init = mod_inst.main(
+                    [
+                        "--root",
+                        str(root),
+                        "init-env",
+                        "--data-root",
+                        old_data_host,
+                        "--runtime-path",
+                        "/run/silvasonic",
+                    ]
+                )
+                assert rc_init == 0
+                rc_inst = mod_inst.main(
+                    [
+                        "--root",
+                        str(root),
+                        "install",
+                        str(stage1_tarball),
+                        "--check-timeout",
+                        "5",
+                    ]
+                )
+                assert rc_inst == 0
+        finally:
+            if prev_path is None:
+                os.environ.pop("PATH", None)
+            else:
+                os.environ["PATH"] = prev_path
+    else:
+        install_env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"}
+        init_proc = subprocess.run(
+            [
+                sys.executable,
+                str(_INSTALL_SCRIPT),
+                "--root",
+                str(root),
+                "init-env",
+                "--data-root",
+                old_data_host,
+                "--runtime-path",
+                "/run/silvasonic",
+            ],
+            capture_output=True,
+            text=True,
+            env=install_env,
+            check=False,
+        )
+        assert init_proc.returncode == 0, init_proc.stdout + init_proc.stderr
 
-    inst_proc = subprocess.run(
-        [
-            sys.executable,
-            str(_INSTALL_SCRIPT),
-            "--root",
-            str(root),
-            "install",
-            str(stage1_tarball),
-            "--check-timeout",
-            "5",
-        ],
-        capture_output=True,
-        text=True,
-        env=install_env,
-        check=False,
-    )
-    assert inst_proc.returncode == 0, inst_proc.stdout + inst_proc.stderr
+        inst_proc = subprocess.run(
+            [
+                sys.executable,
+                str(_INSTALL_SCRIPT),
+                "--root",
+                str(root),
+                "install",
+                str(stage1_tarball),
+                "--check-timeout",
+                "5",
+            ],
+            capture_output=True,
+            text=True,
+            env=install_env,
+            check=False,
+        )
+        assert inst_proc.returncode == 0, inst_proc.stdout + inst_proc.stderr
 
     # Adjust recorder status if a test wants a non-recording Stage 1 state.
     if recorder_status_state != "recording":
@@ -4332,11 +4381,19 @@ class TestMigrateFailuresAndResume:
             assert installer_calls == [], f"install.py ran with foreign key: {installer_calls}"
             monkeypatch.undo()
 
-            # Manual rollback must restore the original pre-existing encryption-key and verify hash.
+            # Manual rollback must restore the original pre-existing encryption-key and verify hash,
+            # leaving no original key stranded in rollback-aside/ or preexisting-credentials/.
             c_rb, o_rb, _ = fx.run_migrate(_rollback_argv(fx))
             assert c_rb == 0, o_rb
             assert enc_path.is_file()
             assert enc_path.read_text(encoding="utf-8").strip() == _TEST_ENCRYPTION_KEY
+            state_dir = fx.root / "etc" / "silvasonic" / "stage2-migration"
+            for sub in ("rollback-aside", "preexisting-credentials"):
+                d = state_dir / sub
+                if d.is_dir():
+                    for p in d.iterdir():
+                        if p.is_file():
+                            assert p.read_text(encoding="utf-8").strip() != _TEST_ENCRYPTION_KEY, p
         finally:
             fx.close()
 
@@ -6055,5 +6112,276 @@ class TestMigrateSecretsBoundaryAndDryRun:
             finally:
                 rb_conn.close()
             assert sentinel in rb_names, f"restored DB missed WAL row: {rb_names}"
+        finally:
+            fx.close()
+
+
+_MATRIX_FORWARD_STEP_FUNCS: dict[str, str] = {
+    "stop_containers": "_step_stop_containers",
+    "snapshot_database": "_step_snapshot_database",
+    "move_leftovers": "_step_move_leftovers",
+    "ensure_station_user": "_step_ensure_station_user",
+    "write_credentials": "_step_write_credentials",
+    "stop_recorders": "_step_stop_recorders",
+    "move_data_dir": "_step_move_data_dir",
+    "write_station_env": "_step_write_station_env",
+    "install_stage2_nostart": "_step_install_stage2_nostart",
+    "start_and_verify_recorders": "_step_start_and_verify_recorders",
+    "activate_stage2_services": "_step_activate_stage2_services",
+    "verify_stage2": "_step_verify_stage2",
+}
+
+_MATRIX_ROLLBACK_STEPS: tuple[str, ...] = (
+    "stop_stage2_services",
+    "restore_database_if_needed",
+    "restore_data_dir",
+    "restore_env_and_leftovers",
+    "installer_rollback_and_recorders",
+    "restore_container_service",
+    "mark_rolled_back",
+)
+
+_STATE_SPACE_CASES: list[tuple[str, str, str, str]] = [
+    ("forward", step_name, kill_point, follow_up)
+    for step_name in _MATRIX_FORWARD_STEP_FUNCS
+    for kill_point in ("before", "inside", "after")
+    for follow_up in ("forward", "rollback_twice")
+] + [
+    ("rollback", step_name, kill_point, follow_up)
+    for step_name in _MATRIX_ROLLBACK_STEPS
+    for kill_point in ("before", "inside", "after")
+    for follow_up in ("forward", "rollback_twice")
+]
+
+
+def _run_migrate_in_process(
+    mod: Any, fx: Stage1Fixture, argv: list[str], monkeypatch: pytest.MonkeyPatch
+) -> tuple[int, dict[str, Any]]:
+    monkeypatch.setenv("PATH", f"{fx.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+    monkeypatch.setenv("SILVASONIC_MIGRATE_API_HEALTH_URL", fx.api_health_url)
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        code = mod.main(argv)
+    return code, json.loads(buf.getvalue())
+
+
+def _assert_station_invariants(
+    mod: Any,
+    fx: Stage1Fixture,
+    *,
+    expected_stage: int,
+    out: dict[str, Any],
+    stage2_audio_rel: str | None = None,
+) -> None:
+    """Assert the three station invariants after any exit-0 recovery transition."""
+    # Invariant 1: no recording or database file is lost or stranded at an unreferenced path.
+    st_env = mod._install.read_station_env(fx.root)
+    live_data_dir = mod._install.under_root(fx.root, st_env.data_root)
+    target_dir = fx.root / "var" / "lib" / "silvasonic"
+    if expected_stage == 1:
+        assert live_data_dir == fx.old_data_dir, (live_data_dir, fx.old_data_dir)
+        assert not mod._target_dir_has_data(target_dir), "Stage 2 data stranded at target_dir"
+    else:
+        assert live_data_dir == target_dir, (live_data_dir, target_dir)
+        assert not fx.old_data_dir.exists(), "Stage 1 data dir still present after Stage 2 finish"
+
+    stage1_audio = (
+        live_data_dir
+        / "recorder"
+        / "ultramic-384-evo-cafe"
+        / "data"
+        / "raw"
+        / "2026-12-12T10-00-00Z.flac"
+    )
+    assert stage1_audio.is_file()
+    assert stage1_audio.read_bytes() == b"precious-stage1-flac-audio-bytes"
+    if stage2_audio_rel is not None:
+        stage2_audio = live_data_dir / stage2_audio_rel
+        assert stage2_audio.is_file()
+        assert stage2_audio.read_bytes() == b"stage2-matrix-audio-bytes"
+
+    live_db = live_data_dir / "database" / "silvasonic.db"
+    assert live_db.is_file() and not live_db.is_symlink()
+    uv, _tables = _read_db_version_and_tables(live_db)
+    assert uv == (1 if expected_stage == 1 else 2), (expected_stage, uv)
+    conn = sqlite3.connect(f"file:{live_db.as_posix()}?mode=ro", uri=True)
+    try:
+        ic = [r[0] for r in conn.execute("PRAGMA integrity_check").fetchall()]
+    finally:
+        conn.close()
+    assert ic == ["ok"], ic
+
+    # Invariant 2: exit 0 only when the station records and every unit that ran before runs again.
+    assert out["recording"] is True, out
+    s_doc = json.loads(fx.systemctl_state.read_text(encoding="utf-8"))
+    assert s_doc["units"][_TEST_RECORDER_UNIT]["active"] is True
+    rec_status = json.loads(
+        (fx.root / "run" / "silvasonic" / _TEST_INSTANCE_ID / "status.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    expected_rel = fx.stage1_release if expected_stage == 1 else fx.stage2_release
+    assert rec_status["version"] == expected_rel, rec_status
+    assert rec_status["recorder"]["state"] == "recording", rec_status
+    assert os.readlink(fx.root / "opt" / "silvasonic" / "current") == f"releases/{expected_rel}"
+    if expected_stage == 1:
+        assert s_doc["user_units"]["silvasonic.service"]["enabled"] is True
+        assert s_doc["user_units"]["silvasonic.service"]["active"] is True
+    else:
+        assert s_doc["units"]["silvasonic.target"]["active"] is True
+        assert s_doc["units"]["caddy.service"]["active"] is True
+
+    # Invariant 3: the encryption key in use is the original.
+    env_parsed = mod.parse_dotenv((fx.old_repo_dir / ".env").read_text(encoding="utf-8"))
+    assert env_parsed["SILVASONIC_ENCRYPTION_KEY"] == _TEST_ENCRYPTION_KEY
+    enc_path = fx.root / "etc" / "silvasonic" / "credentials" / "encryption-key"
+    if expected_stage == 2:
+        assert enc_path.is_file() and not enc_path.is_symlink()
+        assert enc_path.read_text(encoding="utf-8").strip() == _TEST_ENCRYPTION_KEY
+    else:
+        assert not enc_path.exists() and not enc_path.is_symlink()
+
+
+@pytest.fixture(scope="module")
+def _matrix_shared_tarballs(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> tuple[tuple[Path, str], tuple[Path, str]]:
+    base = tmp_path_factory.mktemp("s2_12b_matrix_tarballs")
+    s1 = _build_release_tarball(base, version="0.12.0", commit="a" * 40, stage=1)
+    s2 = _build_release_tarball(
+        base,
+        version="0.13.0",
+        commit="1" * 40,
+        stage=2,
+        min_schema_version=2,
+        target_schema_version=2,
+        models=_default_test_model_manifest(),
+    )
+    return s1, s2
+
+
+@pytest.mark.unit
+class TestMigrateStateSpaceMatrix:
+    """Exhaustive kill-recovery state-space matrix across every forward and rollback step."""
+
+    @pytest.mark.parametrize(
+        ("phase", "step_name", "kill_point", "follow_up"),
+        _STATE_SPACE_CASES,
+        ids=[f"{p}-{s}-{k}-{f}" for p, s, k, f in _STATE_SPACE_CASES],
+    )
+    def test_kill_at_every_step_boundary_preserves_invariants(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        _matrix_shared_tarballs: tuple[tuple[Path, str], tuple[Path, str]],
+        phase: str,
+        step_name: str,
+        kill_point: str,
+        follow_up: str,
+    ) -> None:
+        s1, s2 = _matrix_shared_tarballs
+        fx = _setup_stage1_station(
+            tmp_path,
+            db_user_version=1,
+            stage2_target_schema=2,
+            stage2_min_schema=2,
+            prebuilt_stage1=s1,
+            prebuilt_stage2=s2,
+            fast_stage1_install=True,
+        )
+        stage2_audio_rel: str | None = None
+        try:
+            mod = _load_migrate_module()
+
+            if phase == "rollback":
+                c0, o0 = _run_migrate_in_process(mod, fx, _forward_argv(fx), monkeypatch)
+                assert c0 == 0, o0
+                stage2_audio_rel = (
+                    "recorder/ultramic-384-evo-cafe/data/raw/2026-12-12T10-05-00Z.flac"
+                )
+                (fx.root / "var" / "lib" / "silvasonic" / stage2_audio_rel).write_bytes(
+                    b"stage2-matrix-audio-bytes"
+                )
+
+            # Inject hard kill (SystemExit 137) at the exact (phase, step_name, kill_point).
+            orig_save = mod._save_state
+            if phase == "forward" and kill_point == "inside":
+                fn_name = _MATRIX_FORWARD_STEP_FUNCS[step_name]
+                orig_fn = getattr(mod, fn_name)
+
+                def _kill_inside_forward(*args: Any, **kwargs: Any) -> Any:
+                    orig_fn(*args, **kwargs)
+                    raise SystemExit(137)
+
+                monkeypatch.setattr(mod, fn_name, _kill_inside_forward)
+            else:
+                begun_key = "begun_steps" if phase == "forward" else "rollback_begun_steps"
+                done_key = "completed_steps" if phase == "forward" else "rollback_completed_steps"
+
+                def _kill_on_save(root: Path, state: dict[str, Any]) -> Path:
+                    begun_list = state.get(begun_key, [])
+                    done_list = state.get(done_key, [])
+                    if (
+                        kill_point == "before"
+                        and step_name in begun_list
+                        and step_name not in done_list
+                    ):
+                        raise SystemExit(137)
+                    if kill_point == "inside" and step_name in done_list:
+                        raise SystemExit(137)
+                    saved = orig_save(root, state)
+                    if kill_point == "after" and step_name in done_list:
+                        raise SystemExit(137)
+                    return saved
+
+                monkeypatch.setattr(mod, "_save_state", _kill_on_save)
+
+            kill_argv = _forward_argv(fx) if phase == "forward" else _rollback_argv(fx)
+            monkeypatch.setenv("PATH", f"{fx.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+            monkeypatch.setenv("SILVASONIC_MIGRATE_API_HEALTH_URL", fx.api_health_url)
+            with (
+                pytest.raises(SystemExit) as exc_info,
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                mod.main(kill_argv)
+            assert exc_info.value.code == 137
+            monkeypatch.undo()
+
+            # Execute follow-up and verify all three invariants.
+            if follow_up == "forward":
+                if phase == "rollback" and not (
+                    step_name == "mark_rolled_back" and kill_point == "after"
+                ):
+                    c_ref, o_ref = _run_migrate_in_process(mod, fx, _forward_argv(fx), monkeypatch)
+                    assert c_ref == 3, o_ref
+                    assert o_ref.get("recommended_command") == "rollback", o_ref
+                    assert o_ref.get("failed_step") == "rollback_incomplete_guard", o_ref
+                    # Following the refusal with rollback must still recover Stage 1 completely.
+                    c_rec, o_rec = _run_migrate_in_process(mod, fx, _rollback_argv(fx), monkeypatch)
+                    assert c_rec == 0, o_rec
+                    _assert_station_invariants(
+                        mod, fx, expected_stage=1, out=o_rec, stage2_audio_rel=stage2_audio_rel
+                    )
+                else:
+                    c_f, o_f = _run_migrate_in_process(mod, fx, _forward_argv(fx), monkeypatch)
+                    assert c_f == 0, o_f
+                    _assert_station_invariants(
+                        mod, fx, expected_stage=2, out=o_f, stage2_audio_rel=stage2_audio_rel
+                    )
+            else:
+                # follow_up == "rollback_twice": tests both single rollback and repeated rollback.
+                c_r1, o_r1 = _run_migrate_in_process(mod, fx, _rollback_argv(fx), monkeypatch)
+                assert c_r1 == 0, o_r1
+                _assert_station_invariants(
+                    mod, fx, expected_stage=1, out=o_r1, stage2_audio_rel=stage2_audio_rel
+                )
+                after_r1 = _tree_digest(fx.root)
+                c_r2, o_r2 = _run_migrate_in_process(mod, fx, _rollback_argv(fx), monkeypatch)
+                assert c_r2 == 0, o_r2
+                assert o_r2["already_rolled_back"] is True, o_r2
+                assert _tree_digest(fx.root) == after_r1
+                _assert_station_invariants(
+                    mod, fx, expected_stage=1, out=o_r2, stage2_audio_rel=stage2_audio_rel
+                )
         finally:
             fx.close()
