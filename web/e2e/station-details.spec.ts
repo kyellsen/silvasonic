@@ -108,8 +108,8 @@ test("detection inspector shows bird settings, bat pass and clip window, unknown
   await expect(factValue(birdSection, "Minimum confidence")).toHaveText("65%");
   await expect(factValue(birdSection, "Location filter")).toHaveText("On");
   await expect(factValue(birdSection, "Range model")).toHaveText("birdnet-meta-2.4");
-  await expect(factValue(birdSection, "Latitude")).toHaveText("52.52°");
-  await expect(factValue(birdSection, "Longitude")).toHaveText("13.405°");
+  await expect(factValue(birdSection, "Latitude")).toHaveText("0.1234°");
+  await expect(factValue(birdSection, "Longitude")).toHaveText("0.5678°");
   await expect(factValue(birdSection, "Calendar week")).toHaveText("20");
   await expect(factValue(birdSection, "custom_band_hz")).toHaveText("4.5\u00a0kHz");
 

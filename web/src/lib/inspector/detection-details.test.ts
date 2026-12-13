@@ -19,8 +19,8 @@ describe("detection detail rows", () => {
         min_confidence: 0.65,
         location_filter_active: true,
         geo_model_id: "birdnet-meta-2.4",
-        lat: 52.52,
-        lon: 13.405,
+        lat: 0.1234,
+        lon: 0.5678,
         week: 20,
       },
     };
@@ -32,8 +32,8 @@ describe("detection detail rows", () => {
       { key: "min_confidence", term: "Minimum confidence", value: "65%" },
       { key: "location_filter_active", term: "Location filter", value: "On" },
       { key: "geo_model_id", term: "Range model", value: "birdnet-meta-2.4", mono: true },
-      { key: "lat", term: "Latitude", value: "52.52°" },
-      { key: "lon", term: "Longitude", value: "13.405°" },
+      { key: "lat", term: "Latitude", value: "0.1234°" },
+      { key: "lon", term: "Longitude", value: "0.5678°" },
       { key: "week", term: "Calendar week", value: "20" },
     ]);
 
@@ -51,7 +51,7 @@ describe("detection detail rows", () => {
     ]);
     expect(deRows.find((r) => r.key === "sensitivity")?.value).toBe("1,25");
     expect(deRows.find((r) => r.key === "location_filter_active")?.value).toBe("Ein");
-    expect(deRows.find((r) => r.key === "lat")?.value).toBe("52,52°");
+    expect(deRows.find((r) => r.key === "lat")?.value).toBe("0,1234°");
   });
 
   it("omits null optional bird fields and reports location filter off", () => {
