@@ -474,7 +474,6 @@ function storageState(storage: FleetSchemas["Storage"]): QueryState<FleetSchemas
           zoneFor={() => zone}
           containerTestId="fleet-detail-alerts"
           emptyTestId="fleet-detail-alerts-none"
-          cutTestId="fleet-detail-alerts-cut"
           radioName="fleet-station-alerts-filter"
         />
 
