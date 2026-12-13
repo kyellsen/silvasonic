@@ -2492,6 +2492,30 @@ class TestMigrateForwardAndFleet:
         finally:
             fx.close()
 
+    def test_zero_active_recorders_warns_and_reports_recording_false(self, tmp_path: Path) -> None:
+        """L2: zero active Recorders warns in check and reports recording=False."""
+        fx = _setup_stage1_station(tmp_path)
+        try:
+            s_doc = json.loads(fx.systemctl_state.read_text(encoding="utf-8"))
+            s_doc["units"][_TEST_RECORDER_UNIT]["active"] = False
+            fx.systemctl_state.write_text(json.dumps(s_doc), encoding="utf-8")
+
+            c_chk, o_chk, _ = fx.run_migrate(_check_argv(fx))
+            assert c_chk == 0, o_chk
+            assert o_chk["active_recorders"] == []
+            assert any("no active" in w.lower() for w in o_chk["warnings"]), o_chk["warnings"]
+
+            c_fwd, o_fwd, _ = fx.run_migrate(_forward_argv(fx))
+            assert c_fwd == 0, o_fwd
+            assert o_fwd["recording"] is False, o_fwd
+            assert "recording_gap_s" not in o_fwd, o_fwd
+
+            c_rb, o_rb, _ = fx.run_migrate(_rollback_argv(fx))
+            assert c_rb == 0, o_rb
+            assert o_rb["recording"] is False, o_rb
+        finally:
+            fx.close()
+
 
 def _rollback_argv(fx: Stage1Fixture, *extra: str) -> list[str]:
     return [
@@ -3955,6 +3979,75 @@ class TestMigrateSecretsBoundaryAndDryRun:
             assert o_rb["dry_run"] is True
             assert isinstance(o_rb["plan"], list) and len(o_rb["plan"]) >= 5
             assert _tree_digest(fx.root) == before_rb
+        finally:
+            fx.close()
+
+    def test_rollback_refuses_with_exit_3_when_old_data_path_recreated(
+        self, tmp_path: Path
+    ) -> None:
+        """L1: rollback refuses with exit 3 before changing anything if old_data exists."""
+        fx = _setup_stage1_station(tmp_path)
+        try:
+            c_fwd, o_fwd, _ = fx.run_migrate(_forward_argv(fx))
+            assert c_fwd == 0, o_fwd
+
+            # Simulate Stage 1 playbook or operator recreating <old-data> during Stage 2.
+            fx.old_data_dir.mkdir(parents=True)
+            (fx.old_data_dir / "recreated.txt").write_text("stray\n", encoding="utf-8")
+
+            before_rb = _tree_digest(fx.root)
+            fx.log_file.unlink()
+            for extra in (("--dry-run",), ()):
+                c_rb, o_rb, _ = fx.run_migrate(_rollback_argv(fx, *extra))
+                assert c_rb == 3, o_rb
+                assert o_rb["ok"] is False
+                assert o_rb["exit_code"] == 3
+                assert _tree_digest(fx.root) == before_rb
+                rb_calls = _read_calls(fx.log_file)
+                assert not any(
+                    c["tool"] == "systemctl" and c["args"][:1] == ["stop"] for c in rb_calls
+                ), rb_calls
+            assert (fx.root / "var" / "lib" / "silvasonic" / "database" / "silvasonic.db").is_file()
+        finally:
+            fx.close()
+
+    def test_rollback_after_step3_failure_does_not_stop_healthy_stage1_recorders(
+        self, tmp_path: Path
+    ) -> None:
+        """L3: rollback after a steps 1-6 failure leaves Stage 1 Recorders running untouched."""
+        fx = _setup_stage1_station(tmp_path)
+        parent = fx.old_data_dir.parent
+        orig_mode = parent.stat().st_mode & 0o777
+        try:
+            os.chmod(parent, 0o555)
+            c_fwd, o_fwd, _ = fx.run_migrate(_forward_argv(fx))
+            assert c_fwd == 1, o_fwd
+            assert o_fwd["failed_step"] == "snapshot_database"
+        finally:
+            os.chmod(parent, orig_mode)
+
+        try:
+            fx.log_file.unlink()
+            c_rb, o_rb, _ = fx.run_migrate(_rollback_argv(fx))
+            assert c_rb == 0, o_rb
+            assert o_rb["ok"] is True
+            assert o_rb["recording"] is True
+            rb_calls = _read_calls(fx.log_file)
+            assert not any(
+                c["tool"] == "systemctl"
+                and c["args"][:1] in (["stop"], ["start"], ["restart"])
+                and _TEST_RECORDER_UNIT in c["args"]
+                for c in rb_calls
+            ), f"rollback after step 3 touched Stage 1 Recorder: {rb_calls}"
+            assert any(
+                c["tool"] == "runuser"
+                and c["args"][:2] == ["-u", fx.container_user]
+                and "systemctl" in c["args"]
+                and "--user" in c["args"]
+                and "enable" in c["args"]
+                and "silvasonic.service" in c["args"]
+                for c in rb_calls
+            )
         finally:
             fx.close()
 
