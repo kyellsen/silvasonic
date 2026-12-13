@@ -33,6 +33,7 @@ import pwd
 import re
 import sqlite3
 import stat
+import struct
 import subprocess
 import sys
 import time
@@ -104,6 +105,135 @@ _SS_USER_RE = re.compile(r'\("([^"]*)",pid=(\d+)')
 _CGROUP_UNIT_RE = re.compile(r"(silvasonic-[A-Za-z0-9@._-]+\.service|caddy\.service)\b")
 _VMRSS_RE = re.compile(r"^VmRSS:\s*(\d+)\s*(kB|KiB|B|mB|MB|MiB)?\s*$", re.MULTILINE)
 _AUTH_HEADER_RE = re.compile(r"(?i)(Authorization\s*:\s*(?:(?:Bearer|Basic|Token)\s+)?)\S+")
+_SECRET_ENV_KEY_RE = re.compile(
+    r"(?i)(?:PASSWORD|PASSWD|PASS$|SECRET|TOKEN|HASH|CREDENTIAL|API_KEY|"
+    r"ENCRYPTION_KEY|PRIVATE_KEY|PASSPHRASE|AUTH|SALT|COOKIE|SIGNING|_KEY$|^KEY$)"
+)
+_FALLBACK_SECRET_REDACTION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\$2[aby]\$\d{2}\$[./A-Za-z0-9]{20,}"), "<REDACTED>"),
+    (re.compile(r"\$argon2(?:id|i|d)\$[^\s'\",}\]]+"), "<REDACTED>"),
+    (re.compile(r"\bsft_[A-Za-z0-9_-]{6,}\b"), "<REDACTED>"),
+    (re.compile(r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{43}=(?![A-Za-z0-9_=-])"), "<REDACTED>"),
+    (re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{6,}"), r"\1<REDACTED>"),
+    (
+        re.compile(
+            r"(?i)\b([A-Z0-9_]*(?:PASSWORD|PASSWD|SECRET|TOKEN|HASH|CREDENTIAL|"
+            r"API_KEY|ENCRYPTION_KEY|PRIVATE_KEY)[A-Z0-9_]*)\s*=\s*([^\s'\",}\]]+)"
+        ),
+        r"\1=<REDACTED>",
+    ),
+    (re.compile(r"(https?://)([^:@/\s]+):([^@/\s]+)@"), r"\1<REDACTED>:<REDACTED>@"),
+)
+
+_CANONICAL_CHECK_ORDER: dict[str, int] = {
+    name: idx
+    for idx, name in enumerate(
+        (
+            "units",
+            "status_files",
+            "listeners",
+            "resources",
+            "host_files",
+            "recorder",
+            "api",
+            "gateway",
+            "database",
+        )
+    )
+}
+
+_SQLITE_USER_VERSION_NO_SHM_HELPER = """
+import json, os, sqlite3, stat, struct, sys, urllib.parse
+
+def _wal_checksum(data, s0, s1, big_endian):
+    fmt = ">2I" if big_endian else "<2I"
+    for x0, x1 in struct.iter_unpack(fmt, data):
+        s0 = (s0 + x0 + s1) & 0xFFFFFFFF
+        s1 = (s1 + x1 + s0) & 0xFFFFFFFF
+    return s0, s1
+
+def _read_wal_user_version(wal_path, base_ver):
+    fd = os.open(wal_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        wst = os.fstat(fd)
+        if not stat.S_ISREG(wst.st_mode):
+            return base_ver
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            wal = fh.read()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(wal) < 32:
+        return base_ver
+    magic, fmt_ver, page_size, _ckpt, salt1, salt2, hdr_s0, hdr_s1 = struct.unpack(">8I", wal[:32])
+    if magic not in (0x377F0682, 0x377F0683) or fmt_ver != 3007000 or page_size < 512:
+        return base_ver
+    big_endian = magic == 0x377F0683
+    s0, s1 = _wal_checksum(wal[:24], 0, 0, big_endian)
+    if (s0, s1) != (hdr_s0, hdr_s1):
+        return base_ver
+    frame_size = 24 + page_size
+    offset = 32
+    committed_ver = base_ver
+    pending_ver = None
+    while offset + frame_size <= len(wal):
+        fhdr = wal[offset : offset + 24]
+        page = wal[offset + 24 : offset + frame_size]
+        pgno, db_size, fs1, fs2, f_s0, f_s1 = struct.unpack(">6I", fhdr)
+        if (fs1, fs2) != (salt1, salt2):
+            break
+        s0, s1 = _wal_checksum(fhdr[:8], s0, s1, big_endian)
+        s0, s1 = _wal_checksum(page, s0, s1, big_endian)
+        if (s0, s1) != (f_s0, f_s1):
+            break
+        if pgno == 1 and len(page) >= 64:
+            pending_ver = struct.unpack(">i", page[60:64])[0]
+        if db_size != 0 and pending_ver is not None:
+            committed_ver = pending_ver
+            pending_ver = None
+        offset += frame_size
+    return committed_ver
+
+def _main():
+    req = json.loads(sys.stdin.read())
+    db_path = req["db_path"]
+    st = os.lstat(db_path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise RuntimeError(f"database path is not a regular file: {db_path}")
+    wal_path = db_path + "-wal"
+    shm_path = db_path + "-shm"
+    has_nonempty_wal = False
+    try:
+        wst = os.lstat(wal_path)
+        has_nonempty_wal = stat.S_ISREG(wst.st_mode) and wst.st_size > 0
+    except OSError:
+        has_nonempty_wal = False
+    has_shm = False
+    try:
+        sst = os.lstat(shm_path)
+        has_shm = stat.S_ISREG(sst.st_mode)
+    except OSError:
+        has_shm = False
+    query = "mode=ro" if (has_nonempty_wal and has_shm) else "mode=ro&immutable=1"
+    uri = "file:" + urllib.parse.quote(db_path, safe="/") + "?" + query
+    conn = sqlite3.connect(uri, uri=True, timeout=15.0)
+    try:
+        conn.execute("PRAGMA query_only = ON")
+        row = conn.execute("PRAGMA user_version").fetchone()
+        version = int(row[0]) if row is not None else 0
+    finally:
+        conn.close()
+    if has_nonempty_wal and not has_shm:
+        version = _read_wal_user_version(wal_path, version)
+    print(json.dumps({"user_version": version}))
+
+try:
+    _main()
+except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
+    sys.stderr.write(f"{exc}\\n")
+    sys.exit(1)
+"""
 
 _SAFE_REDACTION_STOPWORDS: frozenset[str] = frozenset(
     {
@@ -133,25 +263,39 @@ _HELP_EPILOG = """exit codes:
 
 
 def _load_sibling(cache_name: str, script_path: Path) -> types.ModuleType:
-    """Import a sibling script beside ``accept_station.py`` (safe under ``python3 -I``)."""
+    """Import a sibling script beside ``accept_station.py`` without writing bytecode."""
     existing = sys.modules.get(cache_name)
     if existing is not None:
         return existing
+    if not script_path.is_file():
+        raise RuntimeError(f"cannot load sibling module at {script_path}")
     spec = importlib.util.spec_from_file_location(cache_name, script_path)
     if spec is None or spec.loader is None:
         raise RuntimeError(f"cannot load sibling module at {script_path}")
     mod = importlib.util.module_from_spec(spec)
     sys.modules[cache_name] = mod
+    prev_dont_write = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
     try:
         spec.loader.exec_module(mod)
     except BaseException:
         sys.modules.pop(cache_name, None)
         raise
+    finally:
+        sys.dont_write_bytecode = prev_dont_write
     return mod
 
 
 def _install_mod() -> Any:
     return _load_sibling("_silvasonic_native_install", _INSTALL_SCRIPT)
+
+
+def _try_install_mod() -> Any | None:
+    """Return the sibling ``install`` module if available, else ``None``."""
+    try:
+        return _install_mod()
+    except Exception as _exc:
+        return None
 
 
 def _recorder_mod() -> Any:
@@ -221,55 +365,113 @@ class _GatewayAddressSpec:
     is_hostname: bool = False
 
 
-def _collect_secret_literals(root: Path | None) -> list[str]:
-    """Collect secret values from ``gateway.env``, ``credentials/*``, and ``*.env``."""
-    inst = _install_mod()
-    found: set[str] = set(inst._collect_env_secrets(root))
-    found.update(inst._collect_credential_secrets(root))
+def _collect_secret_literals(
+    root: Path | None,
+    *,
+    include_all_gateway_values: bool = False,
+) -> list[str]:
+    """Collect secret values from ``credentials/*`` and ``etc/silvasonic/*.env``.
+
+    Never depends on sibling ``install.py`` being importable so the JSON boundary
+    stays self-contained.  Matches ``install.py`` (RV2 L1, B5): bare values from
+    env files are collected only for secret-bearing keys so non-secret usernames
+    such as ``SILVASONIC_GATEWAY_USER=processor`` never mangle diagnostics.
+    Pass ``include_all_gateway_values=True`` only when scrubbing unhandled
+    exception text and tracebacks.
+    """
+    found: set[str] = set()
+    inst = _try_install_mod()
+    if inst is not None:
+        with contextlib.suppress(Exception):
+            found.update(inst._collect_credential_secrets(root))
+            found.update(inst._collect_env_secrets(root))
 
     if root is not None:
-        etc_dir = root / "etc" / "silvasonic"
-        for env_name in ("gateway.env", "station.env", "fleet.env"):
-            env_path = etc_dir / env_name
-            if not env_path.is_file() or env_path.is_symlink():
-                continue
+        cred_dir = root / _CREDENTIALS_DIR_REL
+        if cred_dir.is_dir() and not cred_dir.is_symlink():
             try:
-                if env_path.stat().st_size > _MAX_SECRET_SCAN_BYTES:
-                    continue
-                raw = env_path.read_text(encoding="utf-8", errors="replace")
+                cred_entries = sorted(cred_dir.iterdir())
             except OSError as _exc:
-                continue
-            for raw_line in raw.splitlines():
-                line = raw_line.strip()
-                if not line or line.startswith("#") or "=" not in line:
+                cred_entries = []
+            for entry in cred_entries:
+                if entry.is_symlink() or not entry.is_file():
                     continue
-                key, val = line.split("=", 1)
-                key = key.strip()
-                val_raw = val.strip()
-                val_unquoted = val_raw.strip("'\"")
-                if env_name == "station.env" and key in {
-                    "SILVASONIC_DATA_ROOT",
-                    "SILVASONIC_RUNTIME_PATH",
-                }:
+                try:
+                    if entry.stat().st_size > _MAX_SECRET_SCAN_BYTES:
+                        continue
+                    raw_cred = entry.read_text(encoding="utf-8", errors="replace").strip()
+                except OSError as _exc:
                     continue
-                if env_name == "gateway.env" and key == "SILVASONIC_GATEWAY_ADDRESS":
+                if len(raw_cred) >= 4:
+                    found.add(raw_cred)
+                for raw_line in raw_cred.splitlines():
+                    stripped = raw_line.strip()
+                    if len(stripped) >= 4:
+                        found.add(stripped)
+
+        etc_dir = root / "etc" / "silvasonic"
+        if etc_dir.is_dir() and not etc_dir.is_symlink():
+            try:
+                env_entries = sorted(etc_dir.iterdir())
+            except OSError as _exc:
+                env_entries = []
+            for env_path in env_entries:
+                if (
+                    not env_path.name.endswith(".env")
+                    or env_path.is_symlink()
+                    or not env_path.is_file()
+                ):
                     continue
-                found.add(line)
-                for candidate in (val_raw, val_unquoted):
-                    if len(candidate) >= 4 and candidate.lower() not in _SAFE_REDACTION_STOPWORDS:
-                        found.add(candidate)
+                try:
+                    if env_path.stat().st_size > _MAX_SECRET_SCAN_BYTES:
+                        continue
+                    raw = env_path.read_text(encoding="utf-8", errors="replace")
+                except OSError as _exc:
+                    continue
+                for raw_line in raw.splitlines():
+                    line = raw_line.strip()
+                    if not line or line.startswith("#") or "=" not in line:
+                        continue
+                    key, val = line.split("=", 1)
+                    key = key.strip()
+                    val_raw = val.strip()
+                    val_unquoted = val_raw.strip("'\"")
+                    if env_path.name == "station.env" and key in {
+                        "SILVASONIC_DATA_ROOT",
+                        "SILVASONIC_RUNTIME_PATH",
+                    }:
+                        continue
+                    if env_path.name == "gateway.env" and key == "SILVASONIC_GATEWAY_ADDRESS":
+                        continue
+                    found.add(line)
+                    is_secret_key = bool(_SECRET_ENV_KEY_RE.search(key))
+                    if not is_secret_key and not (
+                        include_all_gateway_values and env_path.name == "gateway.env"
+                    ):
+                        continue
+                    for candidate in (val_raw, val_unquoted):
+                        if (
+                            len(candidate) >= 4
+                            and candidate.lower() not in _SAFE_REDACTION_STOPWORDS
+                        ):
+                            found.add(candidate)
 
     return sorted(found, key=len, reverse=True)
 
 
 def _redact_text(text: str, literals: list[str]) -> str:
     """Scrub collected secret literals and secret patterns from ``text``."""
-    inst = _install_mod()
+    inst = _try_install_mod()
+    patterns = (
+        inst._SECRET_REDACTION_PATTERNS
+        if inst is not None and hasattr(inst, "_SECRET_REDACTION_PATTERNS")
+        else _FALLBACK_SECRET_REDACTION_PATTERNS
+    )
     result = text
     for literal in literals:
         if literal and literal in result:
             result = result.replace(literal, "<REDACTED>")
-    for pattern, repl in inst._SECRET_REDACTION_PATTERNS:
+    for pattern, repl in patterns:
         result = pattern.sub(repl, result)
     result = _AUTH_HEADER_RE.sub(r"\1<REDACTED>", result)
     return result
@@ -277,7 +479,7 @@ def _redact_text(text: str, literals: list[str]) -> str:
 
 def _redact_obj(obj: Any, *, root: Path | None) -> Any:
     """Recursively scrub secrets from every string value in a JSON structure."""
-    literals = _collect_secret_literals(root)
+    literals = _collect_secret_literals(root, include_all_gateway_values=False)
 
     def _walk(node: Any) -> Any:
         if isinstance(node, str):
@@ -291,6 +493,14 @@ def _redact_obj(obj: Any, *, root: Path | None) -> Any:
         return node
 
     return _walk(obj)
+
+
+def _order_checks(checks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Order completed checks into canonical A1..A9 order while preserving unknown items."""
+    return sorted(
+        checks,
+        key=lambda item: _CANONICAL_CHECK_ORDER.get(str(item.get("name", "")), 999),
+    )
 
 
 def _compute_totals(checks: list[dict[str, Any]]) -> dict[str, int]:
@@ -393,7 +603,7 @@ def _read_gateway_address_from_env(root: Path) -> str | None:
         return None
     try:
         entries, _ = _parse_env_file_raw(gw_path)
-    except OSError as _exc:
+    except (OSError, UnicodeDecodeError) as _exc:
         return None
     mapping = dict(entries)
     return mapping.get("SILVASONIC_GATEWAY_ADDRESS")
@@ -566,7 +776,7 @@ def _discover_target_wants(root: Path, release_dir: Path) -> tuple[list[str], st
         return [], (f"silvasonic.target unit file not found at {host_target} or {rel_target}")
     try:
         wants = _parse_unit_wants_from_text(source_path.read_text(encoding="utf-8"), [])
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         return [], f"cannot read {source_path}: {exc}"
 
     dropin_dir = root / _HOST_TARGET_DROPIN_DIR_REL
@@ -576,7 +786,7 @@ def _discover_target_wants(root: Path, release_dir: Path) -> tuple[list[str], st
                 continue
             try:
                 wants = _parse_unit_wants_from_text(conf.read_text(encoding="utf-8"), wants)
-            except OSError as exc:
+            except (OSError, UnicodeDecodeError) as exc:
                 return wants, f"cannot read drop-in {conf}: {exc}"
     return wants, None
 
@@ -588,7 +798,7 @@ def _read_proc_cgroup_unit(root: Path, pid: int) -> str | None:
     cg_path = root / "proc" / str(pid) / "cgroup"
     try:
         text = cg_path.read_text(encoding="utf-8")
-    except OSError as _exc:
+    except (OSError, UnicodeDecodeError) as _exc:
         return None
     match = _CGROUP_UNIT_RE.search(text)
     return match.group(1) if match else None
@@ -601,7 +811,7 @@ def _read_proc_vm_rss_bytes(root: Path, pid: int) -> tuple[int | None, str | Non
     status_path = root / "proc" / str(pid) / "status"
     try:
         text = status_path.read_text(encoding="utf-8")
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         return None, f"cannot read {status_path}: {exc}"
     match = _VMRSS_RE.search(text)
     if match is None:
@@ -1039,12 +1249,13 @@ def _check_listeners(
             elif item.host != _API_LOOPBACK_HOST:
                 api_bad_listeners.append(item.local_raw)
 
-        # Gateway (Caddy) listener rule.
+        # Gateway (Caddy) listener rule: Caddyfile has no `bind` directive, so an
+        # IP-literal site address still listens on the wildcard socket for that port.
         if item.port == gateway_spec.listen_port and (is_caddy or not any_proc_info):
             if gateway_spec.listen_host is None:
                 if _is_wildcard_host(item.host) or (gateway_spec.is_hostname and bool(item.host)):
                     gateway_listener_found = True
-            elif item.host == gateway_spec.listen_host:
+            elif item.host == gateway_spec.listen_host or _is_wildcard_host(item.host):
                 gateway_listener_found = True
 
     if not api_valid_listener:
@@ -1365,6 +1576,8 @@ def _check_host_files(
                 if key.upper().endswith(_FORBIDDEN_STATION_ENV_KEY_SUFFIXES):
                     forbidden_keys.append(key)
                     st_env_issues.append(f"station.env contains forbidden secret key {key}")
+        except UnicodeDecodeError as _exc:
+            st_env_issues.append("station.env is not valid UTF-8")
         except OSError as exc:
             st_env_issues.append(f"cannot read station.env: {exc}")
     issues.extend(st_env_issues)
@@ -1406,6 +1619,8 @@ def _check_host_files(
                         "gateway.env: SILVASONIC_GATEWAY_PASSWORD_HASH must not have "
                         "surrounding quotes"
                     )
+        except UnicodeDecodeError as _exc:
+            gw_issues.append("gateway.env is not valid UTF-8")
         except OSError as exc:
             gw_issues.append(f"cannot read gateway.env: {exc}")
     hash_ok = hash_present and hash_unquoted
@@ -1781,6 +1996,60 @@ def _check_gateway(*, gateway_url: str) -> dict[str, Any]:
     }
 
 
+def _wal_checksum(data: bytes, s0: int, s1: int, big_endian: bool) -> tuple[int, int]:
+    """Compute SQLite cumulative WAL checksum over 8-byte aligned ``data``."""
+    fmt = ">2I" if big_endian else "<2I"
+    for x0, x1 in struct.iter_unpack(fmt, data):
+        s0 = (s0 + x0 + s1) & 0xFFFFFFFF
+        s1 = (s1 + x1 + s0) & 0xFFFFFFFF
+    return s0, s1
+
+
+def _read_wal_committed_user_version(wal_path: Path, base_ver: int) -> int:
+    """Scan committed SQLite WAL frames for page 1 ``user_version`` without creating ``-shm``."""
+    fd = os.open(wal_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        wst = os.fstat(fd)
+        if not stat.S_ISREG(wst.st_mode):
+            return base_ver
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            wal = fh.read()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(wal) < 32:
+        return base_ver
+    magic, fmt_ver, page_size, _ckpt, salt1, salt2, hdr_s0, hdr_s1 = struct.unpack(">8I", wal[:32])
+    if magic not in (0x377F0682, 0x377F0683) or fmt_ver != 3007000 or page_size < 512:
+        return base_ver
+    big_endian = magic == 0x377F0683
+    s0, s1 = _wal_checksum(wal[:24], 0, 0, big_endian)
+    if (s0, s1) != (hdr_s0, hdr_s1):
+        return base_ver
+    frame_size = 24 + page_size
+    offset = 32
+    committed_ver = base_ver
+    pending_ver: int | None = None
+    while offset + frame_size <= len(wal):
+        fhdr = wal[offset : offset + 24]
+        page = wal[offset + 24 : offset + frame_size]
+        pgno, db_size, fs1, fs2, f_s0, f_s1 = struct.unpack(">6I", fhdr)
+        if (fs1, fs2) != (salt1, salt2):
+            break
+        s0, s1 = _wal_checksum(fhdr[:8], s0, s1, big_endian)
+        s0, s1 = _wal_checksum(page, s0, s1, big_endian)
+        if (s0, s1) != (f_s0, f_s1):
+            break
+        if pgno == 1 and len(page) >= 64:
+            pending_ver = struct.unpack(">i", page[60:64])[0]
+        if db_size != 0 and pending_ver is not None:
+            committed_ver = pending_ver
+            pending_ver = None
+        offset += frame_size
+    return committed_ver
+
+
 def _read_sqlite_user_version_ro(db_path: Path) -> tuple[int | None, str | None, str | None]:
     """Read ``PRAGMA user_version`` strictly read-only as the database file owner.
 
@@ -1811,14 +2080,13 @@ def _read_sqlite_user_version_ro(db_path: Path) -> tuple[int | None, str | None,
         )
 
     if os.geteuid() != db_uid:
-        inst = _install_mod()
         rec = _recorder_mod()
         payload = json.dumps({"db_path": str(db_path)})
         try:
             proc = rec._run_as_owner(
                 db_uid,
                 db_user,
-                [sys.executable, "-I", "-B", "-c", inst._SQLITE_USER_VERSION_HELPER],
+                [sys.executable, "-I", "-B", "-c", _SQLITE_USER_VERSION_NO_SHM_HELPER],
                 payload,
                 timeout=15.0,
             )
@@ -1842,13 +2110,21 @@ def _read_sqlite_user_version_ro(db_path: Path) -> tuple[int | None, str | None,
 
     # Same non-root UID as the database file: open strictly read-only without creating WAL sidecars.
     wal_path = Path(f"{db_path}-wal")
+    shm_path = Path(f"{db_path}-shm")
     has_nonempty_wal = False
     try:
         wst = os.lstat(wal_path)
         has_nonempty_wal = stat.S_ISREG(wst.st_mode) and wst.st_size > 0
     except OSError as _exc:
         has_nonempty_wal = False
-    query = "mode=ro" if has_nonempty_wal else "mode=ro&immutable=1"
+    has_shm = False
+    try:
+        sst = os.lstat(shm_path)
+        has_shm = stat.S_ISREG(sst.st_mode)
+    except OSError as _exc:
+        has_shm = False
+
+    query = "mode=ro" if (has_nonempty_wal and has_shm) else "mode=ro&immutable=1"
     uri = f"file:{urllib.parse.quote(str(db_path), safe='/')}?{query}"
     try:
         conn = sqlite3.connect(uri, uri=True, timeout=5.0)
@@ -1859,6 +2135,8 @@ def _read_sqlite_user_version_ro(db_path: Path) -> tuple[int | None, str | None,
             version = int(row[0]) if row is not None else 0
         finally:
             conn.close()
+        if has_nonempty_wal and not has_shm:
+            version = _read_wal_committed_user_version(wal_path, version)
     except (OSError, sqlite3.Error, ValueError, TypeError) as exc:
         return None, db_user, f"failed to read PRAGMA user_version from {db_path}: {exc}"
     return version, db_user, None
@@ -1904,8 +2182,12 @@ def _check_database(*, data_root_dir: Path, manifest: dict[str, Any]) -> dict[st
 
 def _verify_stage2_release(root: Path) -> tuple[str, Path, dict[str, Any]]:
     """Verify ``current`` points to a Stage 2 release or raise ``_NotStage2Error`` (exit 3)."""
-    inst = _install_mod()
-    release_id = inst._read_symlink_release(root, _CURRENT_REL)
+    inst = _try_install_mod()
+    if inst is not None:
+        release_id = inst._read_symlink_release(root, _CURRENT_REL)
+    else:
+        link_path = root / _CURRENT_REL
+        release_id = Path(os.readlink(link_path)).name if link_path.is_symlink() else None
     if not release_id or release_id in (".", "..") or "/" in release_id or "\\" in release_id:
         raise _NotStage2Error(
             f"current release symlink missing or invalid at {root / _CURRENT_REL}",
@@ -1919,14 +2201,31 @@ def _verify_stage2_release(root: Path) -> tuple[str, Path, dict[str, Any]]:
             release_id=release_id,
             stage=None,
         )
-    manifest = inst._read_release_manifest_dict(release_dir)
+    if inst is not None:
+        manifest = inst._read_release_manifest_dict(release_dir)
+    else:
+        mf = release_dir / "manifest.json"
+        manifest = None
+        if mf.is_file() and not mf.is_symlink():
+            try:
+                loaded = json.loads(mf.read_text(encoding="utf-8"))
+                manifest = loaded if isinstance(loaded, dict) else None
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as _exc:
+                manifest = None
     if manifest is None:
         raise _NotStage2Error(
             f"release manifest missing or invalid at {release_dir / 'manifest.json'}",
             release_id=release_id,
             stage=None,
         )
-    if not inst.is_stage2_manifest(manifest):
+    if inst is not None:
+        is_stage2 = bool(inst.is_stage2_manifest(manifest))
+    else:
+        artifacts = manifest.get("artifacts")
+        is_stage2 = isinstance(artifacts, list) and any(
+            isinstance(entry, dict) and entry.get("kind") == "python_env" for entry in artifacts
+        )
+    if not is_stage2:
         raise _NotStage2Error(
             f"release {release_id} is not a Stage 2 station "
             "(manifest contains no python_env artifact)",
@@ -2080,6 +2379,8 @@ def _run_checks(
             api_url=args.api_url,
             skip_recorder=False,
         )
+    # Record A6 immediately upon completion so an exception in A1..A5 preserves it.
+    completed_checks.append(recorder_check)
 
     after_recorders, recorders_err = _systemctl_list_active_recorders()
     all_recorders = sorted(set(before_recorders) | set(after_recorders))
@@ -2150,9 +2451,6 @@ def _run_checks(
         )
     )
 
-    # A6 recorder (executed during the observation window above)
-    completed_checks.append(recorder_check)
-
     # A7 api
     completed_checks.append(
         _check_api(
@@ -2168,16 +2466,27 @@ def _run_checks(
     # A9 database
     completed_checks.append(_check_database(data_root_dir=data_root_dir, manifest=manifest))
 
-    all_ok = all(bool(c.get("ok")) for c in completed_checks)
+    ordered_checks = _order_checks(completed_checks)
+    all_ok = all(bool(c.get("ok")) for c in ordered_checks)
     payload = {
         "ok": all_ok,
         "release_id": release_id,
         "stage": 2,
-        "checks": completed_checks,
-        "totals": _compute_totals(completed_checks),
+        "checks": ordered_checks,
+        "totals": _compute_totals(ordered_checks),
     }
     print(json.dumps(_redact_obj(payload, root=root), indent=2))
     return EXIT_OK if all_ok else EXIT_FAIL
+
+
+def _emit_json_boundary(payload: dict[str, Any], *, root: Path | None) -> None:
+    """Serialize and redact one JSON object to stdout without ever raising."""
+    try:
+        rendered = json.dumps(_redact_obj(payload, root=root), indent=2)
+    except Exception as _exc:
+        rendered = json.dumps(payload, indent=2, default=str)
+    with contextlib.suppress(OSError):
+        print(rendered)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -2212,7 +2521,7 @@ def main(argv: list[str] | None = None) -> int:
             "checks": [],
             "totals": _compute_totals([]),
         }
-        print(json.dumps(_redact_obj(payload, root=root), indent=2))
+        _emit_json_boundary(payload, root=root)
         return EXIT_USAGE
     except _NotStage2Error as exc:
         payload = {
@@ -2225,14 +2534,19 @@ def main(argv: list[str] | None = None) -> int:
             "checks": [],
             "totals": _compute_totals([]),
         }
-        print(json.dumps(_redact_obj(payload, root=root), indent=2))
+        _emit_json_boundary(payload, root=root)
         return EXIT_NOT_STAGE2
     except Exception as exc:
-        literals = _collect_secret_literals(root)
-        safe_msg = _redact_text(str(exc), literals)
-        safe_tb = _redact_text(traceback.format_exc(), literals)
+        try:
+            literals = _collect_secret_literals(root, include_all_gateway_values=True)
+            safe_msg = _redact_text(str(exc), literals)
+            safe_tb = _redact_text(traceback.format_exc(), literals)
+        except Exception as _exc:
+            safe_msg = type(exc).__name__
+            safe_tb = f"{type(exc).__name__}\n"
         with contextlib.suppress(OSError):
             sys.stderr.write(safe_tb)
+        ordered_checks = _order_checks(completed_checks)
         err_payload: dict[str, Any] = {
             "ok": False,
             "exit_code": EXIT_FAIL,
@@ -2240,17 +2554,13 @@ def main(argv: list[str] | None = None) -> int:
             "stage": stage,
             "error_type": type(exc).__name__,
             "error": safe_msg,
-            "checks": completed_checks,
-            "totals": _compute_totals(completed_checks),
+            "checks": ordered_checks,
+            "totals": _compute_totals(ordered_checks),
         }
-        try:
-            rendered = json.dumps(_redact_obj(err_payload, root=root), indent=2)
-        except Exception as _exc:
-            rendered = json.dumps(err_payload, indent=2, default=str)
-        with contextlib.suppress(OSError):
-            print(rendered)
+        _emit_json_boundary(err_payload, root=root)
         return EXIT_FAIL
 
 
 if __name__ == "__main__":
+    sys.dont_write_bytecode = True
     sys.exit(main())
