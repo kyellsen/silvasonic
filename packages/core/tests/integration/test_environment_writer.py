@@ -7,6 +7,7 @@ import json
 import multiprocessing as mp
 import random
 import sqlite3
+import sys
 import time
 import uuid
 from collections.abc import AsyncGenerator, Callable
@@ -36,6 +37,20 @@ from silvasonic.core.schemas.environment import (
 )
 from silvasonic.test_utils.schema import connect, table_rows
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+
+
+def _start_spawned(proc: Any) -> None:
+    """Start a spawned child process so that it can import this module.
+
+    A spawned child unpickles its target by module name.  Under pytest's
+    importlib mode that name is this file's path below the directory pytest
+    took as its root (``packages.core.tests...``), importable only with that
+    directory on ``sys.path``; ``pytest`` started as a script does not put it
+    there.  The child takes over the parent's ``sys.path`` at start.
+    """
+    base = str(Path(__file__).resolve().parents[__name__.count(".")])
+    with patch.object(sys, "path", [base, *sys.path]):
+        proc.start()
 
 
 def _concurrent_writer_worker(
@@ -1996,7 +2011,7 @@ class TestShortChunkedTransactions:
             target=_concurrent_writer_worker,
             args=(str(path), ready, stop, out),
         )
-        proc.start()
+        _start_spawned(proc)
         try:
             assert ready.wait(timeout=10)
             await asyncio.sleep(0.1)
@@ -2657,7 +2672,7 @@ class TestFetchOrderingAndSuperseding:
                 target=_clock_shifted_process_writer,
                 args=(str(path), clock_offset_s, payload, t0.isoformat(), t30.isoformat(), out),
             )
-            proc.start()
+            _start_spawned(proc)
             proc.join(timeout=30)
             assert proc.exitcode == 0, f"worker process exited with {proc.exitcode}"
             return cast(tuple[str, int, int], out.get(timeout=5))
