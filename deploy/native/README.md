@@ -375,7 +375,7 @@ Use this manual procedure if the first rollout must return to `v0.9.3` (containe
 - Disables and stops the login user's container stack (`systemctl --user disable --now silvasonic.service` and `podman stop` on running `silvasonic-*` containers, strictly via `runuser`).
 - Takes a `VACUUM INTO` snapshot of `silvasonic.db` as the database owner beside (not inside) the Stage 1 data directory while Recorders continue capturing audio.
 - Moves Stage 1 prototype leftovers (`/etc/systemd/journald.conf.d/60-silvasonic-persistent.conf` and `/etc/systemd/system/silvasonic-network-helper.service.d/10-prototype.conf`) into its state directory `/etc/silvasonic/stage2-migration/` (`0700 root:root`).
-- Creates the `silvasonic` system user and group when absent (or leaves an existing station user untouched without changing ownership).
+- Creates the `silvasonic` system user and group when absent (or leaves an existing station user untouched; Step 8 skips ownership changes only when the existing station user already owns the Stage 1 data directory).
 - Writes `/etc/silvasonic/credentials/encryption-key` (`0600 root:root`), `/etc/silvasonic/gateway.env` (`0600 root:root`), and — only when `SILVASONIC_FLEET_URL` is configured in `.env` — `/etc/silvasonic/fleet.env` (`0640 root:<station-group>`) and `/etc/silvasonic/credentials/fleet-token` (`0600 root:root`) before invoking `install.py`.
 - Stops active Recorders, atomically renames the Stage 1 workspace to `/var/lib/silvasonic` (preserving any existing `network-helper/` directory as `0700 root:root`), updates ownership without following symlinks, writes `/etc/silvasonic/station.env` via `install.py init-env` plus allowlisted non-secret keys (`SILVASONIC_API_WRITES_ENABLED`, `SILVASONIC_ARCHIVE_BUDGET_*`), installs the Stage 2 tarball with `--no-start-target --containers-stopped`, restarts and verifies Recorders on the new release while measuring `recording_gap_s`, then runs a second `install.py install --containers-stopped` to enable `silvasonic.target` and restart `silvasonic-database-migrate.service`, `silvasonic.target`, and `caddy.service` (while `migrate_station.py` itself enables `caddy.service` if it was not enabled before, and reenables/restarts `silvasonic-network-helper.service` if it was enabled before).
 - Verifies `silvasonic.target`, `caddy.service`, `GET http://127.0.0.1:8000/api/v1/health` (`200`), the Controller's first reconcile cycle and pre-existing `config/recorder/<id>.json` files, active Recorders still reporting `recording`, and a cleared installer pending marker.
@@ -394,7 +394,7 @@ After `forward` completes, the Station Gateway is served by system `caddy.servic
 
 ### Operator Command Sequence (TO-BE)
 
-Stage `install.py`, `migrate_station.py`, and the verified Stage 2 tarball in a `0700` root-owned directory (e.g. `/root/silvasonic-release/`) first, then run as `root`. Over SSH, run `forward` inside a disconnect-safe session (`tmux` or `systemd-run --wait --collect`) so you keep its final JSON output even if the link drops (step 10 can run for several minutes; `forward` also ignores `SIGHUP`):
+Stage `install.py`, `migrate_station.py`, and the verified Stage 2 tarball in a `0700` root-owned directory (e.g. `/root/silvasonic-release/`) first, then run as `root`. Over SSH, run `forward` inside a disconnect-safe session (`tmux` or `systemd-run --wait --collect`) so you keep its final JSON output even if the link drops (step 10 can run for several minutes; `forward` also ignores `SIGHUP`, and `--install-timeout` raises the default `900` s cap on each `install.py` child call when downloading models over a slow link):
 
 ```bash
 # 1. Read-only preflight check (zero bytes modified)
@@ -427,9 +427,9 @@ sudo python3 -I /root/silvasonic-release/migrate_station.py rollback
 | Exit Code | Meaning |
 | --- | --- |
 | `0` | Success (including `check` when already migrated, or repeated `rollback`). |
-| `1` | A step failed and nothing was rolled back (steps 1–6 while Stage 1 Recorders still run, steps 12–13 while Stage 2 Recorders run, steps 7–11 with `--no-auto-rollback`, or an unhandled exception at the JSON boundary). |
+| `1` | A step failed and nothing was rolled back (steps 2–6 while Stage 1 Recorders still run, steps 12–13 while Stage 2 Recorders run, steps 7–11 with `--no-auto-rollback`, or an unhandled exception at the JSON boundary). |
 | `2` | CLI usage error (printed as JSON on stdout). |
-| `3` | Precondition failed; nothing changed (`check` failure, missing `state.json`, or `rollback` refused because the way back is closed). |
+| `3` | Precondition failed; nothing changed (`check` or `forward` Step 1 failure, missing `state.json`, or `rollback` refused because the way back is closed or the Stage 1 data path reappeared). |
 | `5` | `forward` failed during steps 7–11 (while no Recorder was running) and rolled back automatically to Stage 1 with Recorders recording again. |
 | `6` | `forward` failed during steps 7–11 and automatic rollback failed too (`"recording": false` in JSON and one plain warning line on stderr stating that the station is not recording). |
 
