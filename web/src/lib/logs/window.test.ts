@@ -365,6 +365,52 @@ describe("minute-precision wall time and period helpers", () => {
     expect(backToCustom.to).toBe("2026-12-05T19:00");
   });
 
+  it("refuses custom windows whose bounds invert across a spring-forward clock change", () => {
+    const now = new Date("2026-12-05T18:50:00Z");
+
+    // Europe/Berlin springs forward 02:00 -> 03:00 on 2026-03-29:
+    // 02:30 resolves to 01:30Z (03:30 CEST) while 03:00 resolves to 01:00Z (03:00 CEST).
+    const parseWithZone = parseCustomInputs as (
+      fromText: string,
+      toText: string,
+      zone?: string,
+    ) => unknown;
+    expect(parseWithZone("2026-03-29T02:30", "2026-03-29T03:00", "Europe/Berlin")).toEqual({
+      ok: false,
+      reason: "clock_change",
+    });
+    expect(parseWithZone("2026-03-29T02:00", "2026-03-29T03:00", "Europe/Berlin")).toEqual({
+      ok: false,
+      reason: "clock_change",
+    });
+
+    const urlPeriod = parsePeriod(
+      new URLSearchParams("log_from=2026-03-29T02:30&log_to=2026-03-29T03:00"),
+      LOG_PERIOD_KEYS,
+    );
+    expect(urlPeriod.kind).toBe("custom");
+    const resolved = resolvePeriod(urlPeriod, now, "Europe/Berlin");
+    expect(resolved).toEqual({ invalid: "clock_change" });
+
+    const { query, resolved: queryResolved } = buildLogQuery(
+      parseLogFilters(new URLSearchParams("log_from=2026-03-29T02:30&log_to=2026-03-29T03:00")),
+      now,
+      "Europe/Berlin",
+    );
+    expect(query).toEqual({});
+    expect(queryResolved).toEqual({ invalid: "clock_change" });
+
+    // Valid bounds outside the skipped hour still resolve normally.
+    expect(parseWithZone("2026-03-29T03:00", "2026-03-29T04:00", "Europe/Berlin")).toEqual({
+      ok: true,
+      choice: {
+        kind: "custom",
+        from: { year: 2026, month: 3, day: 29, hour: 3, minute: 0 },
+        to: { year: 2026, month: 3, day: 29, hour: 4, minute: 0 },
+      },
+    });
+  });
+
   it("hides the empty-log notice before a read succeeds and while loading, waiting, errored or stopped", () => {
     expect(shouldShowLogEmpty(0, false, "connecting")).toBe(false);
     expect(shouldShowLogEmpty(0, false, "waiting")).toBe(false);
