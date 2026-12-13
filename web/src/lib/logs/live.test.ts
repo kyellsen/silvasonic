@@ -9,6 +9,7 @@ import {
   type LogQuery,
   type LogSource,
   logsOf,
+  matchesLogSearch,
   STEADY_MS,
 } from "./live.svelte.ts";
 
@@ -479,6 +480,18 @@ describe("LiveLogs", () => {
     pendingLogs.start({ q: "other" });
     expect(pendingLogs.loaded).toBe(false);
     pendingLogs.stop();
+  });
+
+  it("folds Unicode case like server casefold() for German sharp-s in live search", async () => {
+    expect(matchesLogSearch({ ...line(1), message: "Straße" }, "strasse")).toBe(true);
+    expect(matchesLogSearch({ ...line(1), message: "GROẞE Pause" }, "grosse")).toBe(true);
+    expect(matchesLogSearch({ ...line(1), message: "STRASSE" }, "straße")).toBe(true);
+
+    logs.start({ q: "strasse" });
+    await settle();
+    source.pipe.send(sse({ ...line(2), message: "Ahornstraße sensor ready" }));
+    await settle();
+    expect(messages(logs)).toEqual(["Ahornstraße sensor ready"]);
   });
 });
 
