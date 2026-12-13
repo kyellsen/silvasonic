@@ -336,6 +336,8 @@ test("R3: stations list narrows by station state in the URL and timeline uses St
   await expect(
     page.getByTestId("fleet-alerts-filter").getByRole("radio", { name: "Resolved" }),
   ).toBeChecked();
+  // Even after reloading narrowed to silent stations, the resolved alert for degraded station "Wiese West" keeps its name.
+  await expect(page.getByTestId("fleet-alert").first()).toContainText(degraded.name);
 
   // State with no matching stations shows a clear filtered empty state and a reset button.
   const errorReq = asked(page, "/stations", { state: "error" });
@@ -356,6 +358,24 @@ test("R3: stations list narrows by station state in the URL and timeline uses St
   await timelineReq;
   await expect(page.getByTestId("filter-timeline-bucket")).toHaveCount(0);
   await expect(page.getByTestId("fleet-timeline-days")).toContainText("47 detections");
+});
+
+test("M1: opening /stations already narrowed by state still names every alert's station in its time zone", async ({
+  page,
+}) => {
+  await mountHistoryRoutes(page, {
+    stations: [healthy, silent],
+    alerts: [silentAlert],
+    pageSize: 10,
+  });
+
+  await page.goto("/stations?state=ok");
+  await expect(page.getByTestId("fleet-station")).toHaveCount(1);
+  await expect(page.getByTestId("fleet-station").first()).toContainText(healthy.name);
+  const alertRow = page.getByTestId("fleet-alert").first();
+  await expect(alertRow).toContainText(silent.name);
+  // 16:00 UTC is 05:00 PM in silent's zone (Europe/Berlin), proving its zone resolved too.
+  await expect(alertRow.getByTestId("fleet-alert-times")).toContainText(/05:00\sPM/);
 });
 
 test("R4: removing a station requires typed confirmation, sends nothing on cancel, and removes it from the list on success", async ({
