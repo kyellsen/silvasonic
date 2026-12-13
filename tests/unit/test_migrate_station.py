@@ -3324,6 +3324,127 @@ class TestMigrateFailuresAndResume:
         finally:
             fx.close()
 
+    def test_state_write_failure_after_step8_triggers_auto_rollback_and_exit_5_or_6(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """M1: OSError in post-step _save_state during steps 7-11 stays inside step boundary."""
+        # Case A: transient EIO on post-step state save after Step 8 -> auto-rollback (exit 5).
+        fx_a = _setup_stage1_station(tmp_path / "case_a")
+        try:
+            mod = _load_migrate_module()
+            monkeypatch.setenv("PATH", str(fx_a.bin_dir))
+            monkeypatch.setenv("SILVASONIC_MIGRATE_API_HEALTH_URL", fx_a.api_health_url)
+
+            orig_save = mod._save_state
+            fired = {"done": False}
+
+            def _fail_once_after_step8(root: Path, state: dict[str, Any]) -> Path:
+                if not fired["done"] and state.get("completed_steps", [])[-1:] == ["move_data_dir"]:
+                    fired["done"] = True
+                    raise OSError("EROFS: simulated read-only state write after step 8")
+                return orig_save(root, state)
+
+            monkeypatch.setattr(mod, "_save_state", _fail_once_after_step8)
+            out_a = io.StringIO()
+            err_a = io.StringIO()
+            monkeypatch.setattr(sys, "stdout", out_a)
+            monkeypatch.setattr(sys, "stderr", err_a)
+
+            code_a = mod.main(_forward_argv(fx_a))
+            parsed_a = json.loads(out_a.getvalue())
+            assert code_a == 5, parsed_a
+            assert parsed_a["ok"] is False
+            assert parsed_a["failed_step"] == "move_data_dir"
+            assert parsed_a["recording"] is True
+            assert parsed_a["rolled_back"] is True
+            assert fx_a.old_data_dir.is_dir()
+            assert not (fx_a.root / "var" / "lib" / "silvasonic").exists()
+        finally:
+            fx_a.close()
+
+        # Case B: post-step _save_state fails AND rollback also fails -> exit 6 + stderr line.
+        fx_b = _setup_stage1_station(
+            tmp_path / "case_b",
+            fail_systemctl_cmd={f"start {_TEST_RECORDER_UNIT}": (1, "ro fs")},
+        )
+        try:
+            mod = _load_migrate_module()
+            monkeypatch.setenv("PATH", str(fx_b.bin_dir))
+            monkeypatch.setenv("SILVASONIC_MIGRATE_API_HEALTH_URL", fx_b.api_health_url)
+
+            orig_save_b = mod._save_state
+
+            def _fail_after_step8_b(root: Path, state: dict[str, Any]) -> Path:
+                if state.get("completed_steps", [])[-1:] == ["move_data_dir"]:
+                    raise OSError("EROFS: simulated read-only state write after step 8")
+                return orig_save_b(root, state)
+
+            monkeypatch.setattr(mod, "_save_state", _fail_after_step8_b)
+            out_b = io.StringIO()
+            err_b = io.StringIO()
+            monkeypatch.setattr(sys, "stdout", out_b)
+            monkeypatch.setattr(sys, "stderr", err_b)
+
+            code_b = mod.main(_forward_argv(fx_b))
+            parsed_b = json.loads(out_b.getvalue())
+            assert code_b == 6, parsed_b
+            assert parsed_b["ok"] is False
+            assert parsed_b["failed_step"] == "move_data_dir"
+            assert parsed_b["recording"] is False
+            assert "not recording" in err_b.getvalue().lower()
+        finally:
+            fx_b.close()
+
+    def test_crash_inside_step6_does_not_mark_tool_files_as_preexisting(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """L4: a crash mid-Step 6 records already-written files so resume/rollback stay clean."""
+        fleet_env = [
+            'SILVASONIC_FLEET_URL="https://fleet.example.invalid"',
+            f"SILVASONIC_FLEET_TOKEN='{_TEST_FLEET_TOKEN}'",
+        ]
+        fx = _setup_stage1_station(tmp_path, extra_env_lines=fleet_env)
+        try:
+            mod = _load_migrate_module()
+            monkeypatch.setenv("PATH", str(fx.bin_dir))
+            monkeypatch.setenv("SILVASONIC_MIGRATE_API_HEALTH_URL", fx.api_health_url)
+
+            orig_write = mod._atomic_write_strict
+
+            def _kill_on_fleet_env(dest: Path, *args: Any, **kwargs: Any) -> None:
+                if dest.name == "fleet.env":
+                    raise SystemExit(137)
+                orig_write(dest, *args, **kwargs)
+
+            monkeypatch.setattr(mod, "_atomic_write_strict", _kill_on_fleet_env)
+            with pytest.raises(SystemExit) as exc_info:
+                mod.main(_forward_argv(fx))
+            assert exc_info.value.code == 137
+
+            # encryption-key and gateway.env were written before the crash.
+            assert (fx.root / "etc" / "silvasonic" / "gateway.env").is_file()
+            assert (fx.root / "etc" / "silvasonic" / "credentials" / "encryption-key").is_file()
+
+            # Resuming must NOT classify the tool's own gateway.env as pre-existing.
+            c_res, o_res, _ = fx.run_migrate(_forward_argv(fx))
+            assert c_res == 0, o_res
+            state_doc = json.loads(
+                (fx.root / "etc" / "silvasonic" / "stage2-migration" / "state.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            assert state_doc.get("preexisting_credential_backups", []) == []
+
+            # Rollback must remove all tool-created credential files from /etc/silvasonic.
+            c_rb, o_rb, _ = fx.run_migrate(_rollback_argv(fx))
+            assert c_rb == 0, o_rb
+            assert not (fx.root / "etc" / "silvasonic" / "gateway.env").exists()
+            assert not (fx.root / "etc" / "silvasonic" / "fleet.env").exists()
+            assert not (fx.root / "etc" / "silvasonic" / "credentials" / "encryption-key").exists()
+            assert not (fx.root / "etc" / "silvasonic" / "credentials" / "fleet-token").exists()
+        finally:
+            fx.close()
+
 
 @pytest.mark.unit
 class TestMigrateRollbackRoundTrip:
