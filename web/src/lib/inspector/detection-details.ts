@@ -206,6 +206,11 @@ export function detectionDetailRows(
         term: m.sd_detection_detail_clip_start_s(),
         value: formatSeconds(clipStart, locale),
       });
+    } else if (clipStart !== undefined && clipStart !== null && clipStart !== "") {
+      const fallback = formatUnknownValue("clip_start_s", clipStart, locale);
+      if (fallback) {
+        rows.push({ key: "clip_start_s", term: m.sd_detection_detail_clip_start_s(), ...fallback });
+      }
     }
     if (isFiniteNumber(clipEnd)) {
       rows.push({
@@ -213,6 +218,11 @@ export function detectionDetailRows(
         term: m.sd_detection_detail_clip_end_s(),
         value: formatSeconds(clipEnd, locale),
       });
+    } else if (clipEnd !== undefined && clipEnd !== null && clipEnd !== "") {
+      const fallback = formatUnknownValue("clip_end_s", clipEnd, locale);
+      if (fallback) {
+        rows.push({ key: "clip_end_s", term: m.sd_detection_detail_clip_end_s(), ...fallback });
+      }
     }
   }
 
@@ -242,6 +252,11 @@ export function detectionDetailRows(
       value: geoModelId,
       mono: true,
     });
+  } else if (geoModelId !== undefined && geoModelId !== null && geoModelId !== "") {
+    const fallback = formatUnknownValue("geo_model_id", geoModelId, locale);
+    if (fallback) {
+      rows.push({ key: "geo_model_id", term: m.sd_detection_detail_geo_model_id(), ...fallback });
+    }
   }
 
   const lat = ownValue(details, "lat");
@@ -251,6 +266,11 @@ export function detectionDetailRows(
       term: m.sd_detection_detail_lat(),
       value: `${formatDecimal(lat, locale, 4)}\u00b0`,
     });
+  } else if (lat !== undefined && lat !== null && lat !== "") {
+    const fallback = formatUnknownValue("lat", lat, locale);
+    if (fallback) {
+      rows.push({ key: "lat", term: m.sd_detection_detail_lat(), ...fallback });
+    }
   }
 
   const lon = ownValue(details, "lon");
@@ -260,6 +280,11 @@ export function detectionDetailRows(
       term: m.sd_detection_detail_lon(),
       value: `${formatDecimal(lon, locale, 4)}\u00b0`,
     });
+  } else if (lon !== undefined && lon !== null && lon !== "") {
+    const fallback = formatUnknownValue("lon", lon, locale);
+    if (fallback) {
+      rows.push({ key: "lon", term: m.sd_detection_detail_lon(), ...fallback });
+    }
   }
 
   const week = ownValue(details, "week");
@@ -269,22 +294,30 @@ export function detectionDetailRows(
       term: m.sd_detection_detail_week(),
       value: formatNumber(week, locale, 0),
     });
+  } else if (week !== undefined && week !== null && week !== "") {
+    const fallback = formatUnknownValue("week", week, locale);
+    if (fallback) {
+      rows.push({ key: "week", term: m.sd_detection_detail_week(), ...fallback });
+    }
   }
 
   // Recorded rows written before ADR-0046 repeat `model_version` inside `details`;
   // skip it when already shown on the Analyzer row, otherwise label it cleanly.
   const modelVersion = ownValue(details, "model_version");
-  if (
-    typeof modelVersion === "string" &&
-    modelVersion !== "" &&
-    modelVersion !== detection.model_version
-  ) {
-    rows.push({
-      key: "model_version",
-      term: m.sd_detection_detail_model_version(),
-      value: modelVersion,
-      mono: true,
-    });
+  if (typeof modelVersion === "string" && modelVersion !== "") {
+    if (modelVersion !== detection.model_version) {
+      rows.push({
+        key: "model_version",
+        term: m.sd_detection_detail_model_version(),
+        value: modelVersion,
+        mono: true,
+      });
+    }
+  } else if (modelVersion !== undefined && modelVersion !== null && modelVersion !== "") {
+    const fallback = formatUnknownValue("model_version", modelVersion, locale);
+    if (fallback) {
+      rows.push({ key: "model_version", term: m.sd_detection_detail_model_version(), ...fallback });
+    }
   }
 
   for (const [key, value] of Object.entries(details)) {
