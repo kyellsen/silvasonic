@@ -31,6 +31,17 @@ import {
   withFilters,
 } from "#lib/discover/filters.ts";
 import GroupsFallbackNotice from "#lib/discover/GroupsFallbackNotice.svelte";
+import StatsFilterBar from "#lib/discover/StatsFilterBar.svelte";
+import {
+  heatmapQuery,
+  narrowSpeciesListFilter,
+  resolveMicrophone,
+  speciesAllTimeScopeNote,
+  speciesGroupOf,
+  statsConfidenceOf,
+  statsPeriodScopes,
+  timelineQuery,
+} from "#lib/discover/stats-filter.ts";
 import UnvalidatedNotice from "#lib/discover/UnvalidatedNotice.svelte";
 import { formatConfidence, formatNumber } from "#lib/format/number.ts";
 import { formatDateTime } from "#lib/format/time.ts";
@@ -42,6 +53,7 @@ import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import { rememberSpecies, subscribeDetectionUpdates } from "#lib/review/updates.svelte.ts";
 import { type PeriodScope, selection } from "#lib/shell/selection.svelte.ts";
+import { station } from "#lib/shell/station.svelte.ts";
 import { speciesDisplayName } from "#lib/species/name.ts";
 import { page } from "$app/state";
 
@@ -52,17 +64,36 @@ const species = new Query<Schemas["Species"]>();
 const timeline = new Query<Schemas["DetectionTimeline"]>();
 const heatmap = new Query<Schemas["DetectionHeatmap"]>();
 const listing = new Listing<Schemas["Detection"]>();
+/** The station's settings, for where the confidence slider starts. */
+const settings = new Query<Schemas["Settings"]>();
+void settings.load((signal) => call(api.GET("/settings", { signal })));
 
 let id = $derived(page.params.id ?? "");
 let chosenAnalyzer = $derived(analyzerOf(page.url.searchParams));
-let listFilter = $derived(speciesListFilter(id, range.window, chosenAnalyzer));
+let chosenMicrophone = $derived(
+  resolveMicrophone(page.url.searchParams, station.microphones.state),
+);
+let microphonePending = $derived(chosenMicrophone.kind === "pending");
+let activeMicId = $derived(chosenMicrophone.kind === "known" ? chosenMicrophone.id : null);
+let chosenConfidence = $derived(statsConfidenceOf(page.url.searchParams));
+let allTimeNote = $derived(
+  speciesAllTimeScopeNote({ microphone: chosenMicrophone, confidence: chosenConfidence }),
+);
+let listFilter = $derived(
+  narrowSpeciesListFilter(speciesListFilter(id, range.window, chosenAnalyzer), {
+    microphone: chosenMicrophone,
+    confidence: chosenConfidence,
+  }),
+);
 
 $effect(() => {
   const species_id = id;
   const locale = i18n.locale;
   untrack(() => {
     void species
-      .load(() => call(api.GET("/species/{species_id}", { params: { path: { species_id } } })))
+      .load((signal) =>
+        call(api.GET("/species/{species_id}", { params: { path: { species_id } }, signal })),
+      )
       .then(() => {
         if (species.state.kind === "ok") rememberSpecies([species.state.data], locale);
       });
@@ -70,23 +101,51 @@ $effect(() => {
 });
 
 function loadRange(): void {
-  const filter = speciesListFilter(id, range.window, chosenAnalyzer);
+  const filter = narrowSpeciesListFilter(speciesListFilter(id, range.window, chosenAnalyzer), {
+    microphone: chosenMicrophone,
+    confidence: chosenConfidence,
+  });
   const from = range.window.from.toISOString();
   const to = range.window.to.toISOString();
   const timezone = range.zone;
   const species_id = [id];
   const analyzer = analyzerParam(chosenAnalyzer);
-  void timeline.load(() =>
+  const microphone = chosenMicrophone;
+  const minConfidence = chosenConfidence;
+  void timeline.load((signal) =>
     call(
       api.GET("/stats/detections/timeline", {
-        params: { query: { bucket: range.bucket, from, to, timezone, species_id, analyzer } },
+        params: {
+          query: timelineQuery({
+            bucket: range.bucket,
+            from,
+            to,
+            timezone,
+            species_id,
+            analyzer,
+            microphone,
+            confidence: minConfidence,
+          }),
+        },
+        signal,
       }),
     ),
   );
-  void heatmap.load(() =>
+  void heatmap.load((signal) =>
     call(
       api.GET("/stats/detections/heatmap", {
-        params: { query: { from, to, timezone, species_id, analyzer } },
+        params: {
+          query: heatmapQuery({
+            from,
+            to,
+            timezone,
+            species_id,
+            analyzer,
+            microphone,
+            confidence: minConfidence,
+          }),
+        },
+        signal,
       }),
     ),
   );
@@ -100,26 +159,42 @@ function loadRange(): void {
   );
 }
 
-// Reads again when the species, range or analyzer changes; the clock alone does
-// not, so that the list does not move under the reader.
+// Reads again when the species, range or filter changes; the clock alone does
+// not, so that the list does not move under the reader. Waits while a UUID
+// microphone filter checks against `GET /microphones` so no removed microphone
+// id is ever sent.
 $effect(() => {
   void id;
   void range.key;
   void chosenAnalyzer;
+  void activeMicId;
+  void chosenConfidence;
+  if (microphonePending) return;
   untrack(loadRange);
 });
 
-let scope = $derived<PeriodScope | undefined>(
-  chosenAnalyzer !== null
-    ? { term: m.discover_analyzer(), value: analyzerLabel(chosenAnalyzer) }
-    : undefined,
-);
-let shownAnalyzer = untrack(() => chosenAnalyzer);
+let scope = $derived.by<PeriodScope[] | undefined>(() => {
+  const scopes = statsPeriodScopes({
+    analyzer:
+      chosenAnalyzer !== null
+        ? { term: m.discover_analyzer(), value: analyzerLabel(chosenAnalyzer) }
+        : null,
+    microphone: chosenMicrophone,
+    microphoneTerm: m.detection_microphone(),
+    confidence: chosenConfidence,
+    confidenceTerm: m.discover_confidence(),
+    confidenceValue: (value) =>
+      m.discover_confidence_min({ value: formatConfidence(value, i18n.locale) }),
+  });
+  return scopes.length > 0 ? scopes : undefined;
+});
+let scopeKey = $derived(`${chosenAnalyzer ?? ""}|${activeMicId ?? ""}|${chosenConfidence ?? ""}`);
+let shownScope = untrack(() => scopeKey);
 $effect(() => {
-  const now = chosenAnalyzer;
+  const now = scopeKey;
   untrack(() => {
-    if (now === shownAnalyzer) return;
-    shownAnalyzer = now;
+    if (now === shownScope) return;
+    shownScope = now;
     if (selection.current?.kind === "period") selection.clear();
   });
 });
@@ -131,10 +206,16 @@ $effect(() =>
   }),
 );
 
-// Leaving the page calls off the list's request still under way.
-$effect(() => () => listing.abort());
+// Leaving the page calls off the requests still under way.
+$effect(() => () => {
+  species.abort();
+  timeline.abort();
+  heatmap.abort();
+  listing.abort();
+  settings.abort();
+});
 
-/** Discover with this species as its filter, in the same range. Sound classes open under their own group. */
+/** Discover with this species and active filters, in the same range. Sound classes open under their own group. */
 let inDiscover = $derived.by(() => {
   const category = species.data?.category ?? null;
   const group =
@@ -146,6 +227,8 @@ let inDiscover = $derived.by(() => {
     group,
     analyzer: chosenAnalyzer,
     species: id,
+    microphone: activeMicId,
+    confidence: chosenConfidence,
   }).toString();
   return `/discover?${search}`;
 });
@@ -181,6 +264,7 @@ function when(time: string | null | undefined): string | null {
 
     <GroupsFallbackNotice />
     <AnalyzerFilter class="mb-4" />
+    <StatsFilterBar group={speciesGroupOf(data.category)} settings={settings.data} />
     <UnvalidatedNotice show={unvalidated} />
 
     <div class="grid gap-3.5 lg:grid-cols-2">
@@ -233,6 +317,15 @@ function when(time: string | null | undefined): string | null {
               {formatNumber(data.stats.detection_count, i18n.locale)}
             </p>
             <p class="mt-1 mb-2 text-sm text-muted-foreground">{m.overview_detections()}</p>
+          {/if}
+          {#if allTimeNote !== "none"}
+            <p class="mb-2 text-xs text-muted-foreground" data-testid="species-stats-scope">
+              {allTimeNote === "both"
+                ? m.sf_all_microphones_and_confidence()
+                : allTimeNote === "microphones"
+                  ? m.sf_all_microphones()
+                  : m.sf_all_confidence()}
+            </p>
           {/if}
           <Facts
             rows={[

@@ -32,8 +32,20 @@ import {
 } from "#lib/discover/filters.ts";
 import HourProfileCard from "#lib/discover/HourProfileCard.svelte";
 import RarestSpecies from "#lib/discover/RarestSpecies.svelte";
+import StatsFilterBar from "#lib/discover/StatsFilterBar.svelte";
+import {
+  confidenceQuery,
+  heatmapQuery,
+  resolveMicrophone,
+  statisticsUnfilteredNotes,
+  statsConfidenceOf,
+  statsPeriodScopes,
+  statsSpeciesQuery,
+  summaryQuery,
+  timelineQuery,
+} from "#lib/discover/stats-filter.ts";
 import UnvalidatedNotice from "#lib/discover/UnvalidatedNotice.svelte";
-import { formatNumber } from "#lib/format/number.ts";
+import { formatConfidence, formatNumber } from "#lib/format/number.ts";
 import { i18n } from "#lib/i18n/locale.svelte.ts";
 import { analyzerLabel } from "#lib/labels.ts";
 import HeatmapCard from "#lib/overview/HeatmapCard.svelte";
@@ -44,6 +56,7 @@ import TopSpecies from "#lib/overview/TopSpecies.svelte";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import { type PeriodScope, selection } from "#lib/shell/selection.svelte.ts";
+import { station } from "#lib/shell/station.svelte.ts";
 import { page } from "$app/state";
 
 /** How many species each list shows. */
@@ -55,11 +68,23 @@ const rarest = new Query<Schemas["SpeciesPage"]>();
 const timeline = new Query<Schemas["DetectionTimeline"]>();
 const heatmap = new Query<Schemas["DetectionHeatmap"]>();
 const confidence = new Query<Schemas["DetectionConfidence"]>();
+/** The station's settings, for where the confidence slider starts. */
+const settings = new Query<Schemas["Settings"]>();
+void settings.load((signal) => call(api.GET("/settings", { signal })));
 
-const QUERIES = [summary, top, rarest, timeline, heatmap, confidence];
+const QUERIES = [summary, top, rarest, timeline, heatmap, confidence, settings];
 
 let group = $derived(groupOf(page.url.searchParams));
 let chosenAnalyzer = $derived(analyzerOf(page.url.searchParams));
+let chosenMicrophone = $derived(
+  resolveMicrophone(page.url.searchParams, station.microphones.state),
+);
+let microphonePending = $derived(chosenMicrophone.kind === "pending");
+let activeMicId = $derived(chosenMicrophone.kind === "known" ? chosenMicrophone.id : null);
+let chosenConfidence = $derived(statsConfidenceOf(page.url.searchParams));
+let unfilteredNotes = $derived(
+  statisticsUnfilteredNotes({ microphone: chosenMicrophone, confidence: chosenConfidence }),
+);
 let categories = $derived(speciesCategories(group, discoverCategories.items));
 let categoriesKey = $derived(categories.join(","));
 let isSoundClass = $derived(
@@ -69,18 +94,26 @@ let unvalidated = $derived(
   isUnvalidated(categoryValidation(discoverCategories.items, group === "all" ? null : group)),
 );
 
+let loadedSummaryKey = "";
+let loadedConfidenceKey = "";
+
 /**
- * Reads the cards: `anew` for another window or group, every card (a read
- * still under way is called off); `again` for the same one as the clock
- * ticks, the cards from the hourly counts only (a card whose read is still
- * under way is skipped).
+ * Reads the cards: `anew` for another window, group or filter, updating only
+ * the queries whose inputs changed (a read still under way is called off);
+ * `again` for the same one as the clock ticks, the cards from the hourly counts
+ * only (a card whose read is still under way is skipped).
  */
-function load(how: "anew" | "again"): void {
+function load(
+  how: "anew" | "again",
+  { loadSummary, loadConfidence }: { loadSummary: boolean; loadConfidence: boolean },
+): void {
   const from = range.window.from.toISOString();
   const to = range.window.to.toISOString();
   const timezone = range.zone;
   const category = categories;
   const analyzer = analyzerParam(chosenAnalyzer);
+  const microphone = chosenMicrophone;
+  const minConfidence = chosenConfidence;
   function read<T>(query: Query<T>, request: Request<T>): void {
     void (how === "anew" ? query.load(request) : query.refresh(request));
   }
@@ -88,27 +121,55 @@ function load(how: "anew" | "again"): void {
     return (signal) =>
       call(
         api.GET("/species", {
-          params: { query: { from, to, category, analyzer, sort, limit: LIST_SIZE } },
+          params: {
+            query: statsSpeciesQuery({
+              from,
+              to,
+              category,
+              analyzer,
+              confidence: minConfidence,
+              sort,
+              limit: LIST_SIZE,
+            }),
+          },
           signal,
         }),
       );
   }
-  read(summary, (signal) =>
-    call(
-      api.GET("/stats/summary", { params: { query: { from, to, category, analyzer } }, signal }),
-    ),
-  );
+  if (how === "again" || loadSummary) {
+    read(summary, (signal) =>
+      call(
+        api.GET("/stats/summary", {
+          params: {
+            query: summaryQuery({ from, to, category, analyzer, confidence: minConfidence }),
+          },
+          signal,
+        }),
+      ),
+    );
+  }
   // The species lists group the detections themselves, which costs the
   // station more than a chart from the hourly counts: they are read for a
-  // new window, group or analyzer only, never as the clock ticks.
-  if (how === "anew") {
+  // new window, group, analyzer or confidence only, never as the clock ticks.
+  if (how === "anew" && loadSummary) {
     void top.load(species("-detection_count"));
     void rarest.load(species("detection_count"));
   }
   read(timeline, (signal) =>
     call(
       api.GET("/stats/detections/timeline", {
-        params: { query: { bucket: range.bucket, from, to, timezone, category, analyzer } },
+        params: {
+          query: timelineQuery({
+            bucket: range.bucket,
+            from,
+            to,
+            timezone,
+            category,
+            analyzer,
+            microphone,
+            confidence: minConfidence,
+          }),
+        },
         signal,
       }),
     ),
@@ -116,48 +177,91 @@ function load(how: "anew" | "again"): void {
   read(heatmap, (signal) =>
     call(
       api.GET("/stats/detections/heatmap", {
-        params: { query: { from, to, timezone, category, analyzer } },
+        params: {
+          query: heatmapQuery({
+            from,
+            to,
+            timezone,
+            category,
+            analyzer,
+            microphone,
+            confidence: minConfidence,
+          }),
+        },
         signal,
       }),
     ),
   );
-  read(confidence, (signal) =>
-    call(
-      api.GET("/stats/detections/confidence", {
-        params: { query: { from, to, category, analyzer } },
-        signal,
-      }),
-    ),
-  );
+  if (how === "again" || loadConfidence) {
+    read(confidence, (signal) =>
+      call(
+        api.GET("/stats/detections/confidence", {
+          params: {
+            query: confidenceQuery({
+              from,
+              to,
+              category,
+              analyzer,
+              microphone,
+            }),
+          },
+          signal,
+        }),
+      ),
+    );
+  }
 }
 
 const pace = new ReadPace();
 
-// Reads anew when the range, group or analyzer changes; as the clock ticks, the
+// Reads anew when the range, group or filter changes; as the clock ticks, the
 // same again once the pause of its bucket has passed (overview/refresh.ts)
-// and only while the page can be seen.
+// and only while the page can be seen. Waits while a UUID microphone filter
+// checks against `GET /microphones` so no removed microphone id is ever sent.
 $effect(() => {
-  const key = `${range.key}|${group}|${categoriesKey}|${chosenAnalyzer ?? ""}`;
+  const baseKey = `${range.key}|${group}|${categoriesKey}|${chosenAnalyzer ?? ""}`;
+  const summaryKey = `${baseKey}|${chosenConfidence ?? ""}`;
+  const confidenceKey = `${baseKey}|${activeMicId ?? ""}`;
+  const fullKey = `${summaryKey}|${activeMicId ?? ""}`;
+  const pending = microphonePending;
   const now = range.now.getTime();
+  if (pending) return;
   untrack(() => {
-    const how = pace.next(key, range.bucket, now, document.visibilityState === "visible");
-    if (how) load(how);
+    const how = pace.next(fullKey, range.bucket, now, document.visibilityState === "visible");
+    if (!how) return;
+    const loadSummary = summaryKey !== loadedSummaryKey;
+    const loadConfidence = confidenceKey !== loadedConfidenceKey;
+    if (how === "anew") {
+      loadedSummaryKey = summaryKey;
+      loadedConfidenceKey = confidenceKey;
+    }
+    load(how, { loadSummary, loadConfidence });
   });
 });
 
-// A bar or a cell opens with the group (and analyzer) its counts are of.
-// Another group or analyzer makes the period on screen one of another count: it closes.
+// A bar or a cell opens with the group, analyzer, microphone and confidence its
+// counts are of. Another filter makes the period on screen one of another count: it closes.
 let scope = $derived<PeriodScope[]>(
-  chosenAnalyzer !== null
-    ? [
-        { term: m.discover_group(), value: groupLabel(group) },
-        { term: m.discover_analyzer(), value: analyzerLabel(chosenAnalyzer) },
-      ]
-    : [{ term: m.discover_group(), value: groupLabel(group) }],
+  statsPeriodScopes({
+    group: { term: m.discover_group(), value: groupLabel(group) },
+    analyzer:
+      chosenAnalyzer !== null
+        ? { term: m.discover_analyzer(), value: analyzerLabel(chosenAnalyzer) }
+        : null,
+    microphone: chosenMicrophone,
+    microphoneTerm: m.detection_microphone(),
+    confidence: chosenConfidence,
+    confidenceTerm: m.discover_confidence(),
+    confidenceValue: (value) =>
+      m.discover_confidence_min({ value: formatConfidence(value, i18n.locale) }),
+  }),
 );
-let shownScope = untrack(() => `${group}|${chosenAnalyzer ?? ""}`);
+let scopeKey = $derived(
+  `${group}|${chosenAnalyzer ?? ""}|${activeMicId ?? ""}|${chosenConfidence ?? ""}`,
+);
+let shownScope = untrack(() => scopeKey);
 $effect(() => {
-  const now = `${group}|${chosenAnalyzer ?? ""}`;
+  const now = scopeKey;
   untrack(() => {
     if (now === shownScope) return;
     shownScope = now;
@@ -183,9 +287,11 @@ const SUB = "text-sm text-muted-foreground";
 
 <AnalyzerFilter class="mb-4" />
 
+<StatsFilterBar {group} settings={settings.data} />
+
 <UnvalidatedNotice show={unvalidated} />
 
-<div class="space-y-7" data-testid="discover-statistics">
+<div class="min-w-0 space-y-7" data-testid="discover-statistics">
   <div class="grid gap-3.5 {isSoundClass ? 'grid-cols-1' : 'grid-cols-2'}">
     <Tile label={m.overview_detections()} follows="range" testid="statistics-detections">
       <QueryView state={summary.state} lines={2}>
@@ -193,6 +299,11 @@ const SUB = "text-sm text-muted-foreground";
           <p class={NUMBER}>{formatNumber(data.detection_count, i18n.locale)}</p>
           {#if chosenAnalyzer !== null}
             <p class={SUB}>{analyzerLabel(chosenAnalyzer)}</p>
+          {/if}
+          {#if unfilteredNotes.allMicrophones}
+            <p class="text-xs text-muted-foreground" data-testid="statistics-detections-all-mics">
+              {m.sf_all_microphones()}
+            </p>
           {/if}
         {/snippet}
       </QueryView>
@@ -205,22 +316,48 @@ const SUB = "text-sm text-muted-foreground";
             <p class={SUB}>
               {m.overview_new_species()}: <span class="num">{formatNumber(data.new_species_count, i18n.locale)}</span>
             </p>
+            {#if unfilteredNotes.allMicrophones}
+              <p class="text-xs text-muted-foreground" data-testid="statistics-species-all-mics">
+                {m.sf_all_microphones()}
+              </p>
+            {/if}
           {/snippet}
         </QueryView>
       </Tile>
     {/if}
   </div>
-  <div class="space-y-2">
+  <div class="min-w-0 space-y-2">
     <div class="grid gap-3.5 lg:grid-cols-2">
-      <TopSpecies species={top.state} analyzer={chosenAnalyzer} />
-      <RarestSpecies species={rarest.state} top={top.state} analyzer={chosenAnalyzer} />
+      <div class="min-w-0 space-y-1.5">
+        <TopSpecies species={top.state} analyzer={chosenAnalyzer} />
+        {#if unfilteredNotes.allMicrophones}
+          <p class="text-xs text-muted-foreground" data-testid="statistics-top-all-mics">
+            {m.sf_all_microphones()}
+          </p>
+        {/if}
+      </div>
+      <div class="min-w-0 space-y-1.5">
+        <RarestSpecies species={rarest.state} top={top.state} analyzer={chosenAnalyzer} />
+        {#if unfilteredNotes.allMicrophones}
+          <p class="text-xs text-muted-foreground" data-testid="statistics-rarest-all-mics">
+            {m.sf_all_microphones()}
+          </p>
+        {/if}
+      </div>
     </div>
     <p class="text-xs text-muted-foreground" data-testid="statistics-counts-note">{m.discover_counts_note()}</p>
   </div>
   <TimelineCard timeline={timeline.state} {scope} />
   <div class="grid gap-3.5 lg:grid-cols-2">
     <HourProfileCard heatmap={heatmap.state} />
-    <ConfidenceCard confidence={confidence.state} />
+    <div class="min-w-0 space-y-1.5">
+      <ConfidenceCard confidence={confidence.state} />
+      {#if unfilteredNotes.allConfidence}
+        <p class="text-xs text-muted-foreground" data-testid="statistics-confidence-all-levels">
+          {m.sf_confidence_all_levels()}
+        </p>
+      {/if}
+    </div>
   </div>
   <HeatmapCard heatmap={heatmap.state} {scope} />
 </div>
