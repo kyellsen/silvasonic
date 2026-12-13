@@ -284,6 +284,11 @@ test("logs search, look back without live tail, open structured fields, and name
   page,
 }) => {
   let streamCalls = 0;
+  page.on("request", (request) => {
+    if (new URL(request.url()).pathname === "/api/v1/logs/stream") {
+      streamCalls += 1;
+    }
+  });
   await playBack(page);
   await page.route("**/api/v1/logs?*", (route) => {
     const params = new URL(route.request().url()).searchParams;
@@ -292,7 +297,6 @@ test("logs search, look back without live tail, open structured fields, and name
   });
   await page.route("**/api/v1/logs/stream*", () => {
     // Keep the live SSE connection pending until the page aborts it when entering look-back mode.
-    streamCalls += 1;
   });
 
   const firstStream = asked(page, "/logs/stream", {});
@@ -389,12 +393,15 @@ test("logs search, look back without live tail, open structured fields, and name
   await page.waitForTimeout(300);
   expect(streamCalls).toBe(1);
 
-  // Returning to live restarts the live tail.
+  // Returning to live restarts the live tail and clears the window from the URL.
   const backToLive = asked(page, "/logs/stream", {});
   await page.getByTestId("logs-back-to-live").click();
   await backToLive;
+  await expect(page).not.toHaveURL(/[?&]log_(window|from|to)=/);
   expect(streamCalls).toBe(2);
+  await expect(rows).toHaveCount(3);
   await expect(page.getByTestId("logs-pause")).toBeVisible();
+  await expect(page.getByTestId("logs-back-to-live")).toHaveCount(0);
 });
 
 test("upload attempts narrow by 1h, 24h and custom periods combined with outcome in the URL", async ({
