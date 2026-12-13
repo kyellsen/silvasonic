@@ -64,18 +64,20 @@ type Answer<T> = ApiResult<T> | "open";
 
 /** Answers the two reads from queues; with an empty queue: no recent lines, a stream that stays open. */
 class FakeSource implements LogSource {
-  recentAnswers: ApiResult<{ items: LogLine[] }>[] = [];
+  recentAnswers: ApiResult<{ items: LogLine[]; next_cursor?: string | null }>[] = [];
   streamAnswers: Answer<ReadableStream<Uint8Array> | null>[] = [];
   recentCalls: LogQuery[] = [];
   streamCalls: LogQuery[] = [];
   pipes: Pipe[] = [];
 
-  async recent(query: LogQuery): Promise<ApiResult<{ items: LogLine[] }>> {
+  async recent(
+    query: LogQuery,
+  ): Promise<ApiResult<{ items: LogLine[]; next_cursor?: string | null }>> {
     this.recentCalls.push(query);
     return (
       this.recentAnswers.shift() ?? {
         kind: "ok",
-        data: { items: [] },
+        data: { items: [], next_cursor: null },
         response: new Response(null),
       }
     );
@@ -413,14 +415,14 @@ describe("LiveLogs", () => {
     await settle();
     expect(logs.state).toEqual({ kind: "window" });
     expect(messages(logs)).toEqual(["line 3", "line 4"]);
-    expect((logs as unknown as { hasMore?: boolean }).hasMore).toBe(true);
+    expect(logs.hasMore).toBe(true);
 
-    await (logs as unknown as { loadMore: () => Promise<void> }).loadMore();
+    await logs.loadMore();
     await settle();
     expect(source.recentCalls.at(-1)).toEqual({ ...windowQuery, cursor: "cursor-page-2" });
     expect(source.streamCalls).toHaveLength(0);
     expect(messages(logs)).toEqual(["line 1", "line 2", "line 3", "line 4"]);
-    expect((logs as unknown as { hasMore?: boolean }).hasMore).toBe(false);
+    expect(logs.hasMore).toBe(false);
   });
 
   it("keeps loaded window lines and allows retrying when loading older lines fails", async () => {
@@ -439,11 +441,11 @@ describe("LiveLogs", () => {
     logs.start(windowQuery);
     await settle();
 
-    await (logs as unknown as { loadMore: () => Promise<void> }).loadMore();
+    await logs.loadMore();
     await settle();
     expect(messages(logs)).toEqual(["line 3", "line 4"]);
-    expect((logs as unknown as { hasMore?: boolean }).hasMore).toBe(true);
-    expect((logs as unknown as { moreFailed?: boolean }).moreFailed).toBe(true);
+    expect(logs.hasMore).toBe(true);
+    expect(logs.moreFailed).toBe(true);
   });
 });
 
@@ -552,6 +554,34 @@ describe("LiveLogs through the contract's client", () => {
     expect(url?.searchParams.get("from")).toBe("2026-12-05T17:00:00.000Z");
     expect(url?.searchParams.get("to")).toBe("2026-12-05T18:00:00.000Z");
     expect(windowLogs.state).toEqual({ kind: "window" });
+    windowLogs.stop();
+  });
+
+  it("forwards cursor over HTTP when loading older pages in a past window", async () => {
+    const requestedUrls: URL[] = [];
+    const fetch = async (request: Request): Promise<Response> => {
+      const url = new URL(request.url);
+      requestedUrls.push(url);
+      if (url.searchParams.get("cursor") === "page-2") {
+        return Response.json({ items: [line(1)], next_cursor: null });
+      }
+      return Response.json({ items: [line(2)], next_cursor: "page-2" });
+    };
+    const client = createClient<paths>({ baseUrl: "http://station.test/api/v1", fetch });
+    const windowLogs = new LiveLogs(logsOf(client), { capacity: 5, schedule: atOnce });
+    windowLogs.start({
+      from: "2026-12-05T17:00:00.000Z",
+      to: "2026-12-05T18:00:00.000Z",
+    });
+    await settle();
+    expect(windowLogs.hasMore).toBe(true);
+    await windowLogs.loadMore();
+    await settle();
+    expect(requestedUrls).toHaveLength(2);
+    expect(requestedUrls[1]?.pathname).toBe("/api/v1/logs");
+    expect(requestedUrls[1]?.searchParams.get("cursor")).toBe("page-2");
+    expect(messages(windowLogs)).toEqual(["line 1", "line 2"]);
+    expect(windowLogs.hasMore).toBe(false);
     windowLogs.stop();
   });
 });
