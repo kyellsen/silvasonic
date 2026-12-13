@@ -19,6 +19,7 @@ import io
 import json
 import os
 import pwd
+import shutil
 import sqlite3
 import stat
 import subprocess
@@ -34,6 +35,7 @@ import pytest
 _ROOT = Path(__file__).resolve().parents[2]
 _STATION_SCRIPT = _ROOT / "deploy" / "native" / "accept_station.py"
 _RECORDER_SCRIPT = _ROOT / "deploy" / "native" / "accept_recorder.py"
+_INSTALL_SCRIPT = _ROOT / "deploy" / "native" / "install.py"
 _STAGE2_TARGET_SRC = _ROOT / "deploy" / "native" / "stage2" / "systemd" / "silvasonic.target"
 
 # PIDs strictly above Linux's kernel PID_MAX_LIMIT (4_194_304) so fake /proc/<pid>
@@ -1830,3 +1832,312 @@ class TestAdditionalInvariants:
         finally:
             station.close()
         _assert_only_check_failed(res, "host_files")
+
+
+@pytest.mark.unit
+class TestReview1Findings:
+    """Reproducers for Review 1 code findings (F1, F2(b), F3, F4, F5, F6, F8)."""
+
+    def test_f1_documented_isolated_invocation_writes_no_pycache_beside_scripts(
+        self, tmp_path: Path
+    ) -> None:
+        # Copy the three scripts into a clean release-like directory and invoke
+        # `python3 -I` (no `-B`, no PYTHONDONTWRITEBYTECODE) on Stage 1 and Stage 2 roots.
+        script_dir = tmp_path / "opt_release" / "deploy" / "native"
+        script_dir.mkdir(parents=True)
+        for src in (_STATION_SCRIPT, _RECORDER_SCRIPT, _INSTALL_SCRIPT):
+            dst = script_dir / src.name
+            shutil.copy2(src, dst)
+
+        stage1 = _FakeStage2Station(tmp_path / "s1", stage=1, include_recorder=False)
+        stage2 = _FakeStage2Station(tmp_path / "s2", include_recorder=False)
+        try:
+            clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONDONTWRITEBYTECODE"}
+            clean_env["PATH"] = f"{stage2.bin_dir}{os.pathsep}{clean_env.get('PATH', '')}"
+
+            proc_s1 = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    str(script_dir / "accept_station.py"),
+                    "--root",
+                    str(stage1.root),
+                ],
+                capture_output=True,
+                text=True,
+                env=clean_env,
+                timeout=60.0,
+                check=False,
+            )
+            assert proc_s1.returncode == 3
+            assert list(script_dir.rglob("__pycache__")) == []
+            assert list(script_dir.rglob("*.pyc")) == []
+
+            proc_s2 = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    str(script_dir / "accept_station.py"),
+                    *stage2.default_argv(extra=["--skip-recorder"]),
+                ],
+                capture_output=True,
+                text=True,
+                env=clean_env,
+                timeout=60.0,
+                check=False,
+            )
+            assert proc_s2.returncode == 0, f"stdout={proc_s2.stdout}\nstderr={proc_s2.stderr}"
+            assert list(script_dir.rglob("__pycache__")) == []
+            assert list(script_dir.rglob("*.pyc")) == []
+        finally:
+            stage1.close()
+            stage2.close()
+
+    def test_f2b_nonempty_wal_without_shm_reads_committed_version_and_creates_no_shm(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Build a WAL database where PRAGMA user_version=5 is committed ONLY in the
+        # uncheckpointed -wal file (main DB still has user_version=3), then copy only
+        # db + -wal (NO -shm) into the fake station's database directory.
+        src_dir = tmp_path / "wal_src"
+        src_dir.mkdir()
+        src_db = src_dir / "silvasonic.db"
+        writer = sqlite3.connect(src_db)
+        writer.execute("PRAGMA journal_mode = WAL")
+        writer.execute("PRAGMA user_version = 3")
+        writer.execute("CREATE TABLE t (x INTEGER)")
+        writer.commit()
+        reader = sqlite3.connect(src_db)
+        reader.execute("BEGIN")
+        reader.execute("SELECT * FROM t").fetchall()
+        writer.execute("PRAGMA user_version = 5")
+        writer.commit()
+        db_bytes = src_db.read_bytes()
+        wal_bytes = Path(f"{src_db}-wal").read_bytes()
+        reader.close()
+        writer.close()
+        assert len(wal_bytes) > 0
+
+        station = _FakeStage2Station(
+            tmp_path / "station",
+            min_schema_version=5,
+            db_user_version=3,
+            include_recorder=False,
+        )
+        try:
+            station.db_path.write_bytes(db_bytes)
+            wal_path = Path(f"{station.db_path}-wal")
+            shm_path = Path(f"{station.db_path}-shm")
+            wal_path.write_bytes(wal_bytes)
+            if shm_path.exists():
+                shm_path.unlink()
+
+            before = _hash_tree(station.root)
+            res = station.run_cli(station.default_argv(extra=["--skip-recorder"]))
+            after = _hash_tree(station.root)
+            assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
+            assert res.check("database")["user_version"] == 5
+            assert not shm_path.exists()
+            assert after == before
+
+            # Also verify the delegated runuser branch (euid=0 != db_uid) creates no -shm.
+            mod = _load_station_module("silvasonic_accept_station_f2b_runuser")
+            monkeypatch.setattr(os, "geteuid", lambda: 0)
+            real_lstat = os.lstat
+            root_owned = {
+                station.station_env_path,
+                station.gateway_env_path,
+                station.creds_dir,
+                station.encryption_key_path,
+            }
+
+            def _fake_lstat(path: Any, *, dir_fd: int | None = None) -> os.stat_result:
+                st = real_lstat(path, dir_fd=dir_fd)
+                if dir_fd is None and Path(path) in root_owned:
+                    fields = list(st)
+                    fields[4] = 0
+                    if Path(path) != station.station_env_path:
+                        fields[5] = 0
+                    return os.stat_result(fields)
+                return st
+
+            monkeypatch.setattr(os, "lstat", _fake_lstat)
+            res_root = station.run_inprocess(
+                monkeypatch, mod, station.default_argv(extra=["--skip-recorder"])
+            )
+            assert res_root.returncode == 0, f"stdout={res_root.stdout}\nstderr={res_root.stderr}"
+            assert res_root.check("database")["user_version"] == 5
+            assert not shm_path.exists()
+            assert _hash_tree(station.root) == before
+        finally:
+            station.close()
+
+    def test_f3_json_boundary_works_without_sibling_install_module(self, tmp_path: Path) -> None:
+        alone_dir = tmp_path / "alone"
+        alone_dir.mkdir()
+        lone_script = alone_dir / "accept_station.py"
+        shutil.copy2(_STATION_SCRIPT, lone_script)
+        empty_root = tmp_path / "empty_root"
+        empty_root.mkdir()
+
+        # Usage error must still emit one JSON object and exit 2 without install.py.
+        p_usage = subprocess.run(
+            [sys.executable, "-I", "-B", str(lone_script), "--bogus-unknown-opt"],
+            capture_output=True,
+            text=True,
+            timeout=30.0,
+            check=False,
+        )
+        assert p_usage.returncode == 2, f"stdout={p_usage.stdout}\nstderr={p_usage.stderr}"
+        usage_doc = json.loads(p_usage.stdout)
+        assert usage_doc["ok"] is False
+        assert usage_doc["exit_code"] == 2
+        assert usage_doc["checks"] == []
+
+        # Missing current symlink must still emit one JSON object and exit 3 without install.py.
+        p_empty = subprocess.run(
+            [sys.executable, "-I", "-B", str(lone_script), "--root", str(empty_root)],
+            capture_output=True,
+            text=True,
+            timeout=30.0,
+            check=False,
+        )
+        assert p_empty.returncode == 3, f"stdout={p_empty.stdout}\nstderr={p_empty.stderr}"
+        empty_doc = json.loads(p_empty.stdout)
+        assert empty_doc["ok"] is False
+        assert empty_doc["exit_code"] == 3
+        assert empty_doc["checks"] == []
+
+        # Stage 2 root with missing sibling module must return JSON exit 1 (not raw traceback).
+        station = _FakeStage2Station(tmp_path / "s2", include_recorder=False)
+        try:
+            p_s2 = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    str(lone_script),
+                    *station.default_argv(extra=["--skip-recorder"]),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30.0,
+                check=False,
+            )
+            assert p_s2.returncode == 1, f"stdout={p_s2.stdout}\nstderr={p_s2.stderr}"
+            s2_doc = json.loads(p_s2.stdout)
+            assert s2_doc["ok"] is False
+            assert s2_doc["error_type"] == "RuntimeError"
+        finally:
+            station.close()
+
+    def test_f4_non_utf8_gateway_env_fails_host_files_only_and_runs_all_checks(
+        self, tmp_path: Path
+    ) -> None:
+        station = _FakeStage2Station(tmp_path)
+        try:
+            station.gateway_env_path.write_bytes(
+                b"SILVASONIC_GATEWAY_USER=admin\nSILVASONIC_GATEWAY_PASSWORD_HASH=\xff\xfeinvalid\n"
+            )
+            station.gateway_env_path.chmod(0o600)
+            res = station.run_cli()
+        finally:
+            station.close()
+
+        _assert_only_check_failed(res, "host_files")
+        assert len(res.data["checks"]) == 9
+
+    def test_f4_non_utf8_station_env_fails_host_files_only_and_runs_all_checks(
+        self, tmp_path: Path
+    ) -> None:
+        station = _FakeStage2Station(tmp_path, include_recorder=False)
+        try:
+            station.station_env_path.write_bytes(
+                b"SILVASONIC_DATA_ROOT=/var/lib/silvasonic\n"
+                b"SILVASONIC_RUNTIME_PATH=/run/silvasonic\n"
+                b"# bad byte \xff\n"
+            )
+            station.station_env_path.chmod(0o640)
+            res = station.run_cli(station.default_argv(extra=["--skip-recorder"]))
+        finally:
+            station.close()
+
+        _assert_only_check_failed(res, "host_files")
+        assert len(res.data["checks"]) == 9
+
+    def test_f5_gateway_ip_literal_with_caddy_wildcard_bind_passes_listeners(
+        self, tmp_path: Path
+    ) -> None:
+        # Caddyfile has no `bind` directive, so an IP-literal site address like
+        # 127.0.0.1:<port> still listens on the wildcard socket *:<port>.
+        station = _FakeStage2Station(tmp_path)
+        try:
+            gw_port = station.gateway_server.port
+            station.gateway_env_path.write_text(
+                "SILVASONIC_GATEWAY_USER=admin\n"
+                f"SILVASONIC_GATEWAY_PASSWORD_HASH={_DEFAULT_BCRYPT_HASH}\n"
+                f"SILVASONIC_GATEWAY_ADDRESS=127.0.0.1:{gw_port}\n",
+                encoding="utf-8",
+            )
+            station.gateway_env_path.chmod(0o600)
+            station.set_ss_lines(
+                [
+                    _ss_line("127.0.0.1:8000", "python", _UNIT_PIDS["silvasonic-api.service"], 7),
+                    _ss_line(
+                        f"*:{gw_port}",
+                        "caddy",
+                        _UNIT_PIDS["caddy.service"],
+                        8,
+                        peer="*:*",
+                    ),
+                ]
+            )
+            res = station.run_cli(station.default_argv(include_gateway_url=False))
+        finally:
+            station.close()
+
+        assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
+        assert res.check("listeners")["ok"] is True
+
+    def test_f6_non_secret_gateway_user_does_not_mangle_diagnostics(self, tmp_path: Path) -> None:
+        station = _FakeStage2Station(tmp_path)
+        try:
+            station.gateway_env_path.write_text(
+                "SILVASONIC_GATEWAY_USER=processor\n"
+                f"SILVASONIC_GATEWAY_PASSWORD_HASH={_DEFAULT_BCRYPT_HASH}\n"
+                "SILVASONIC_GATEWAY_ADDRESS=:80\n",
+                encoding="utf-8",
+            )
+            station.gateway_env_path.chmod(0o600)
+            station.write_service_status("processor", version=station.release_id, age_s=120.0)
+            res = station.run_cli()
+        finally:
+            station.close()
+
+        _assert_only_check_failed(res, "status_files")
+        issues_joined = " ".join(res.check("status_files")["issues"])
+        assert "processor: status is stale" in issues_joined
+        assert "<REDACTED>" not in res.stdout
+        assert _DEFAULT_BCRYPT_HASH not in res.stdout
+
+    def test_f8_boundary_retains_completed_recorder_check_on_early_check_exception(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        mod = _load_station_module("silvasonic_accept_station_f8_boundary")
+        station = _FakeStage2Station(tmp_path)
+
+        def _boom(*_args: Any, **_kwargs: Any) -> Any:
+            raise RuntimeError("injected failure inside units check")
+
+        monkeypatch.setattr(mod, "_check_units", _boom)
+        try:
+            res = station.run_inprocess(monkeypatch, mod)
+        finally:
+            station.close()
+
+        assert res.returncode == 1
+        assert res.data["ok"] is False
+        assert res.data["error_type"] == "RuntimeError"
+        completed_names = [c["name"] for c in res.data["checks"]]
+        assert "recorder" in completed_names
+        assert res.check("recorder")["ok"] is True
