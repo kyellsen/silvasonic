@@ -1428,6 +1428,10 @@ def _evaluate_check(
             age_s = now - float(doc["timestamp"])
             if age_s > max_age_s:
                 bad_recorders.append(f"{inst_id}: status stale ({age_s:.0f}s > {max_age_s:.0f}s)")
+        if not active_units:
+            warnings.append(
+                "no active silvasonic-recorder@*.service units found; recording is false"
+            )
         if bad_recorders:
             _fail(
                 "recorders_recording",
@@ -2633,11 +2637,16 @@ def _step_start_and_verify_recorders(
             raise MigrateError(EXIT_ERROR, f"Recorder {unit} failed Stage 2 verification: {reason}")
         verified_times.append(rec_wall_s)
 
-    resumed_wall = min(verified_times) if verified_times else stopped_wall
-    gap_s = max(0.0, round(resumed_wall - stopped_wall, 3))
-    state["recorders_resumed_wall_s"] = resumed_wall
-    state["recording_gap_s"] = gap_s
-    state["recording"] = True
+    if verified_times:
+        resumed_wall = min(verified_times)
+        gap_s = max(0.0, round(resumed_wall - stopped_wall, 3))
+        state["recorders_resumed_wall_s"] = resumed_wall
+        state["recording_gap_s"] = gap_s
+        state["recording"] = True
+    else:
+        state.pop("recorders_resumed_wall_s", None)
+        state.pop("recording_gap_s", None)
+        state["recording"] = False
 
 
 def _step_activate_stage2_services(
@@ -2733,14 +2742,15 @@ def _step_verify_stage2(root: Path, state: dict[str, Any], *, timeout_s: float) 
 
     # Re-check active Recorders before checking surviving configs so state["recording"]
     # accurately reflects any Recorder that already dropped out of recording (e.g. no_config).
+    active_recorders: list[str] = list(state.get("active_recorders", []))
     recorder_failures: list[str] = []
-    for unit in state.get("active_recorders", []):
+    for unit in active_recorders:
         rec_ok, rec_err = _check_recorder_still_recording(
             root, STAGE2_RUNTIME_PATH, unit, target_release
         )
         if not rec_ok:
             recorder_failures.append(f"{unit}: {rec_err}")
-    state["recording"] = len(recorder_failures) == 0
+    state["recording"] = bool(active_recorders) and len(recorder_failures) == 0
 
     # Confirm every pre-existing config/recorder/<id>.json survived Controller's first reconcile.
     cfg_dir = root / STAGE2_DATA_ROOT.lstrip("/") / "config" / "recorder"
@@ -2788,7 +2798,7 @@ def _build_initial_state(
         "started_at": _utc_iso(),
         "completed_steps": ["preflight_check"],
         "failed_step": None,
-        "recording": True,
+        "recording": len(ctx.active_recorder_units) > 0,
         "old_data_host": ctx.old_data_host,
         "old_data_uid": ctx.old_data_owner.uid,
         "old_data_gid": ctx.old_data_owner.gid,
@@ -3198,15 +3208,90 @@ def _check_rollback_way_back_open(
     return current, previous
 
 
+_RECORDER_TOUCHING_STEPS = frozenset(
+    {
+        "stop_recorders",
+        "move_data_dir",
+        "write_station_env",
+        "install_stage2_nostart",
+        "start_and_verify_recorders",
+        "activate_stage2_services",
+        "verify_stage2",
+    }
+)
+
+
+def _rollback_recorders_touched(
+    touched: set[str],
+    state: dict[str, Any],
+    *,
+    current_release: str | None,
+    stage1_release: str,
+) -> bool:
+    """Return True if forward reached Step 7+ or altered the release/data Recorders use."""
+    if touched & _RECORDER_TOUCHING_STEPS:
+        return True
+    if state.get("move_data_started") or state.get("data_dir_renamed"):
+        return True
+    return current_release != stage1_release
+
+
+def _check_rollback_data_path_clear(root: Path, state: dict[str, Any]) -> None:
+    """Refuse rollback with exit 3 if data moved to Stage 2 and old_data_host reappeared."""
+    done = set(state.get("completed_steps", []))
+    failed = state.get("failed_step")
+    touched = done | ({failed} if isinstance(failed, str) and failed else set())
+    old_data_host = state.get("old_data_host")
+    if not isinstance(old_data_host, str) or not old_data_host:
+        return
+    old_data_dir = _install.under_root(root, old_data_host)
+    target_dir = root / STAGE2_DATA_ROOT.lstrip("/")
+    if old_data_dir == target_dir:
+        return
+    data_definitely_moved = "move_data_dir" in done or bool(state.get("data_dir_renamed"))
+    target_has_data = False
+    if target_dir.is_dir() and not target_dir.is_symlink():
+        with contextlib.suppress(OSError):
+            target_has_data = any(p.name != "network-helper" for p in target_dir.iterdir())
+    if (
+        target_dir.is_dir()
+        and (old_data_dir.exists() or old_data_dir.is_symlink())
+        and (
+            data_definitely_moved
+            or (
+                ("move_data_dir" in touched or bool(state.get("move_data_started")))
+                and target_has_data
+            )
+        )
+    ):
+        raise MigrateError(
+            EXIT_PRECONDITION,
+            f"cannot roll back: Stage 1 data path {old_data_host} already exists while Stage 2 "
+            f"data still resides at {STAGE2_DATA_ROOT}; move or remove {old_data_host} first",
+            extra={
+                "old_data_host": old_data_host,
+                "stage2_data_root": STAGE2_DATA_ROOT,
+            },
+        )
+
+
 def _build_rollback_plan(root: Path, state: dict[str, Any]) -> list[str]:
     done = set(state.get("completed_steps", []))
     failed = state.get("failed_step")
     touched = done | ({failed} if isinstance(failed, str) and failed else set())
-    plan: list[str] = []
-    plan.append(
-        "1. Stop silvasonic.target, Stage 2 network helper, Caddy (if inactive before), "
-        "and Recorder units"
+    current = _install._read_symlink_release(root, _install._CURRENT_REL)
+    stage1_release = str(state.get("stage1_release") or "")
+    recorders_touched = _rollback_recorders_touched(
+        touched, state, current_release=current, stage1_release=stage1_release
     )
+    plan: list[str] = []
+    if recorders_touched:
+        plan.append(
+            "1. Stop silvasonic.target, Stage 2 network helper, Caddy (if inactive before), "
+            "and Recorder units"
+        )
+    else:
+        plan.append("1. Leave healthy Stage 1 Recorder units running untouched")
     if "snapshot_database" in touched or "install_stage2_nostart" in touched:
         plan.append(
             "2. Inspect database user_version via runuser; if raised, set aside Stage 2 "
@@ -3221,16 +3306,18 @@ def _build_rollback_plan(root: Path, state: dict[str, Any]) -> list[str]:
             "4. Restore Stage 1 station.env, move Step 6 credential files into state dir, "
             "and put Step 4 leftovers back"
         )
-    plan.append(
-        f"5. Run install.py rollback to {state.get('stage1_release')} (if needed), restore any "
-        "missing Recorder drop-ins, and start/verify Stage 1 Recorders"
-    )
+    if recorders_touched:
+        plan.append(
+            f"5. Run install.py rollback to {stage1_release} (if needed), restore any "
+            "missing Recorder drop-ins, and start/verify Stage 1 Recorders"
+        )
+    else:
+        plan.append("5. Verify Stage 1 Recorders remain recording untouched")
     if "stop_containers" in touched:
         plan.append(
             f"6. Re-enable and start user silvasonic.service as {state.get('container_user')}"
         )
     plan.append(f"7. Mark /{STATE_FILE_REL} rolled_back and keep it")
-    _ = root
     return plan
 
 
@@ -3304,13 +3391,17 @@ def _execute_rollback(
     rb_steps: list[str] = rb_completed_out if rb_completed_out is not None else []
 
     current_before_rb, previous_before_rb = _check_rollback_way_back_open(root, state)
+    _check_rollback_data_path_clear(root, state)
     stage1_release = str(state["stage1_release"])
     old_data_dir = _install.under_root(root, state["old_data_host"])
     target_dir = root / STAGE2_DATA_ROOT.lstrip("/")
     state_dir = _ensure_state_dir(root)
+    recorders_touched = _rollback_recorders_touched(
+        touched, state, current_release=current_before_rb, stage1_release=stage1_release
+    )
 
     # M6 Step 1: Stop silvasonic.target, Stage 2 network helper, Caddy (if not active before),
-    # and Recorders.
+    # and Recorders (only when forward reached Step 7+ or altered release/data).
     if "activate_stage2_services" in touched or _is_unit_active("silvasonic.target"):
         _run_cmd(["systemctl", "stop", "silvasonic.target"], timeout=60.0)
         _run_cmd(["systemctl", "disable", "silvasonic.target"], timeout=30.0)
@@ -3326,15 +3417,16 @@ def _execute_rollback(
         _run_cmd(["systemctl", "disable", "caddy.service"], timeout=30.0)
 
     recorder_units: list[str] = list(state.get("active_recorders", []))
-    for unit in recorder_units:
-        if _is_unit_active(unit):
-            _run_cmd(["systemctl", "stop", unit], timeout=60.0)
-    stop_deadline = time.monotonic() + check_timeout
-    for unit in recorder_units:
-        while _is_unit_active(unit):
-            if time.monotonic() >= stop_deadline:
-                raise MigrateError(EXIT_ERROR, f"rollback timed out waiting for {unit} to stop")
-            _poll_sleep()
+    if recorders_touched:
+        for unit in recorder_units:
+            if _is_unit_active(unit):
+                _run_cmd(["systemctl", "stop", unit], timeout=60.0)
+        stop_deadline = time.monotonic() + check_timeout
+        for unit in recorder_units:
+            while _is_unit_active(unit):
+                if time.monotonic() >= stop_deadline:
+                    raise MigrateError(EXIT_ERROR, f"rollback timed out waiting for {unit} to stop")
+                _poll_sleep()
     rb_steps.append("stop_stage2_services")
 
     # M6 Step 2: Database restore if user_version increased; keep snapshot; set Stage 2 DB aside.
@@ -3450,6 +3542,16 @@ def _execute_rollback(
             _tighten_network_helper_dir(target_dir / "network-helper")
         elif state.get("pre_existing_target_dir"):
             _install._ensure_dir_mode(target_dir, mode=0o755, root=root)
+    elif (
+        data_was_moved
+        and target_dir.is_dir()
+        and (old_data_dir.exists() or old_data_dir.is_symlink())
+    ):
+        _check_rollback_data_path_clear(root, state)
+        if migrating_nh.is_dir() and not (target_dir / "network-helper").exists():
+            _install._ensure_dir_mode(target_dir, mode=0o755, root=root)
+            os.rename(migrating_nh, target_dir / "network-helper")
+            _tighten_network_helper_dir(target_dir / "network-helper")
     elif migrating_nh.is_dir() and not (target_dir / "network-helper").exists():
         _install._ensure_dir_mode(target_dir, mode=0o755, root=root)
         os.rename(migrating_nh, target_dir / "network-helper")
@@ -3589,33 +3691,52 @@ def _execute_rollback(
             raise MigrateError(EXIT_ERROR, f"failed to start Stage 1 network helper: {detail}")
 
     stage1_runtime = str(state.get("stage1_runtime_path", STAGE2_RUNTIME_PATH))
-    for unit in recorder_units:
-        inst_id = _install._instance_from_unit(unit)
-        status_path = _install.under_root(root, stage1_runtime) / inst_id / "status.json"
-        _, before_st, _ = _install._read_status_file_safe(status_path)
-        before_mtime_ns = before_st.st_mtime_ns if before_st is not None else 0
-        started_wall_s = time.time()
+    if recorders_touched or bool(restored_dropins):
+        for unit in recorder_units:
+            inst_id = _install._instance_from_unit(unit)
+            status_path = _install.under_root(root, stage1_runtime) / inst_id / "status.json"
+            _, before_st, _ = _install._read_status_file_safe(status_path)
+            before_mtime_ns = before_st.st_mtime_ns if before_st is not None else 0
+            started_wall_s = time.time()
 
-        verb = "restart" if _is_unit_active(unit) else "start"
-        proc = _run_cmd(["systemctl", verb, unit], timeout=60.0)
-        if proc.returncode != 0:
-            detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
-            raise MigrateError(EXIT_ERROR, f"failed to {verb} Stage 1 Recorder {unit}: {detail}")
-        ok, reason, _rec_ts = _verify_recorder_recording(
-            root,
-            stage1_runtime,
-            unit,
-            stage1_release,
-            before_mtime_ns=before_mtime_ns,
-            started_wall_s=started_wall_s,
-            timeout_s=check_timeout,
-        )
-        if not ok:
+            verb = "restart" if _is_unit_active(unit) else "start"
+            proc = _run_cmd(["systemctl", verb, unit], timeout=60.0)
+            if proc.returncode != 0:
+                detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+                raise MigrateError(
+                    EXIT_ERROR, f"failed to {verb} Stage 1 Recorder {unit}: {detail}"
+                )
+            ok, reason, _rec_ts = _verify_recorder_recording(
+                root,
+                stage1_runtime,
+                unit,
+                stage1_release,
+                before_mtime_ns=before_mtime_ns,
+                started_wall_s=started_wall_s,
+                timeout_s=check_timeout,
+            )
+            if not ok:
+                raise MigrateError(
+                    EXIT_ERROR,
+                    f"Stage 1 Recorder {unit} failed verification after rollback: {reason}",
+                )
+        recording_verified = bool(recorder_units)
+    else:
+        bad_units: list[str] = []
+        for unit in recorder_units:
+            still_ok, reason = _check_recorder_still_recording(
+                root, stage1_runtime, unit, stage1_release
+            )
+            if not still_ok:
+                bad_units.append(f"{unit}: {reason}")
+        if bad_units:
+            state["recording"] = False
             raise MigrateError(
                 EXIT_ERROR,
-                f"Stage 1 Recorder {unit} failed verification after rollback: {reason}",
+                "Stage 1 Recorder(s) not recording during rollback: " + "; ".join(bad_units),
             )
-    state["recording"] = True
+        recording_verified = bool(recorder_units)
+    state["recording"] = recording_verified
     rb_steps.append("installer_rollback_and_recorders")
 
     # M6 Step 6: Re-enable and start user container service as container user.
@@ -3646,7 +3767,7 @@ def _execute_rollback(
     # M6 Step 7: Mark state.json rolled_back and keep it.
     state["status"] = "rolled_back"
     state["rolled_back_at"] = _utc_iso()
-    state["recording"] = True
+    state["recording"] = recording_verified
     state["database_restored"] = database_restored
     state["set_aside_path"] = set_aside_path
     state["restored_recorder_dropins"] = restored_dropins
@@ -3696,7 +3817,7 @@ def cmd_rollback(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             "already_rolled_back": True,
             "completed_steps": [],
             "failed_step": None,
-            "recording": bool(state.get("recording", True)),
+            "recording": bool(state.get("recording", False)),
             "database_restored": False,
             "set_aside_path": None,
             "restored_recorder_dropins": [],
@@ -3704,6 +3825,7 @@ def cmd_rollback(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         }
 
     _check_rollback_way_back_open(root, state)
+    _check_rollback_data_path_clear(root, state)
 
     if dry_run:
         return EXIT_OK, {
@@ -3713,7 +3835,7 @@ def cmd_rollback(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             "already_rolled_back": False,
             "completed_steps": [],
             "failed_step": None,
-            "recording": bool(state.get("recording", True)),
+            "recording": bool(state.get("recording", False)),
             "database_restored": False,
             "set_aside_path": None,
             "restored_recorder_dropins": [],
@@ -3735,7 +3857,7 @@ def cmd_rollback(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         "already_rolled_back": False,
         "completed_steps": list(completed_ref),
         "failed_step": None,
-        "recording": True,
+        "recording": bool(state.get("recording", False)),
         "warnings": list(warnings),
         **rb_info,
     }
