@@ -4609,3 +4609,57 @@ class TestMigrateSecretsBoundaryAndDryRun:
             assert _tree_digest(fx.root) == root_before_rb
         finally:
             fx.close()
+
+    def test_old_repo_is_strictly_scoped_under_root(self, tmp_path: Path) -> None:
+        """L3: --old-repo never escapes --root to read a host path outside --root."""
+        fx = _setup_stage1_station(tmp_path)
+        try:
+            # Put a valid .env at a real host path OUTSIDE fx.root.
+            outside_repo = tmp_path / "host-only-repo"
+            outside_repo.mkdir()
+            (outside_repo / ".env").write_bytes((fx.old_repo_dir / ".env").read_bytes())
+
+            # Passing --old-repo <outside_repo> must look under <fx.root>/<outside_repo>, NOT
+            # fall back to the real host path outside --root.
+            argv_outside = [
+                "--root",
+                str(fx.root),
+                "--old-repo",
+                str(outside_repo),
+                "check",
+                "--tarball",
+                str(fx.stage2_tarball),
+            ]
+            c_out, o_out, _ = fx.run_migrate(argv_outside)
+            assert c_out == 3, o_out
+            assert [p["name"] for p in o_out["failed_preconditions"]] == [
+                "old_env_and_encryption_key"
+            ], o_out
+
+            # Path traversal via '..' must also stay scoped under --root.
+            argv_trav = [
+                "--root",
+                str(fx.root),
+                "--old-repo",
+                f"/home/{fx.container_user}/../../../../{outside_repo.as_posix().lstrip('/')}",
+                "check",
+                "--tarball",
+                str(fx.stage2_tarball),
+            ]
+            c_tr, o_tr, _ = fx.run_migrate(argv_trav)
+            assert c_tr == 3, o_tr
+            assert [p["name"] for p in o_tr["failed_preconditions"]] == [
+                "old_env_and_encryption_key"
+            ], o_tr
+
+            # Forward records old_repo_host scoped under root (not raw unrooted host path).
+            c_fwd, o_fwd, _ = fx.run_migrate(_forward_argv(fx))
+            assert c_fwd == 0, o_fwd
+            state_doc = json.loads(
+                (fx.root / "etc" / "silvasonic" / "stage2-migration" / "state.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            assert state_doc.get("old_repo_host") == fx.old_repo_host, state_doc
+        finally:
+            fx.close()
