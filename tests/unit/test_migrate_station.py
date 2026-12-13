@@ -4179,7 +4179,7 @@ class TestMigrateFailuresAndResume:
 
             # Make Recorder start slow enough that SIGTERM arrives during RB Step 5.
             s_doc = json.loads(fx.systemctl_state.read_text(encoding="utf-8"))
-            s_doc["recorder_start_delays"][_TEST_RECORDER_UNIT] = 1.5
+            s_doc.setdefault("recorder_start_delays", {})[_TEST_RECORDER_UNIT] = 1.5
             fx.systemctl_state.write_text(json.dumps(s_doc), encoding="utf-8")
 
             env = dict(os.environ)

@@ -983,6 +983,7 @@ class _CheckContext:
     pre_existing_target_network_helper: bool = False
     pre_existing_credentials_dir: bool = False
     pre_existing_encryption_key: bool = False
+    encryption_key_sha256: str | None = None
     network_helper_enabled: bool = False
     network_helper_active: bool = False
     caddy_enabled: bool = False
@@ -1445,6 +1446,7 @@ def _evaluate_check(
                 "SILVASONIC_ENCRYPTION_KEY is missing or not a valid url-safe base64 32-byte key"
             )
         else:
+            ctx.encryption_key_sha256 = hashlib.sha256(enc_key.strip().encode("ascii")).hexdigest()
             if enc_key_path.is_symlink():
                 env_issues.append(f"refusing symlink at {enc_key_path}")
             elif enc_key_path.exists():
@@ -2585,10 +2587,168 @@ def _step_write_credentials(
     state["preexisting_credential_backups"] = preexisting_backups
 
 
+def _key_sha256(raw: str) -> str:
+    """Return hex SHA-256 of a stripped encryption key string (never returns the key)."""
+    return hashlib.sha256(raw.strip().encode("ascii")).hexdigest()
+
+
+def _read_env_encryption_key(root: Path, state: dict[str, Any]) -> str | None:
+    """Read and register unwrapped ``SILVASONIC_ENCRYPTION_KEY`` from Stage 1 ``.env``."""
+    try:
+        env_file = _state_old_repo_dir(root, state) / ".env"
+        if env_file.is_symlink() or not env_file.is_file():
+            return None
+        parsed = parse_dotenv(env_file.read_text(encoding="utf-8"))
+    except (MigrateError, OSError, UnicodeDecodeError) as _exc:
+        return None
+    val = parsed.get("SILVASONIC_ENCRYPTION_KEY", "").strip()
+    if val:
+        _register_secret(val)
+    return val or None
+
+
+def _verify_stage2_key_before_installer(
+    root: Path,
+    state: dict[str, Any],
+    *,
+    require_stage2_env: bool = False,
+) -> None:
+    """Ensure the station's recorded encryption key is present before invoking ``install.py``."""
+    expected_hash = state.get("encryption_key_sha256")
+    if isinstance(expected_hash, str) and expected_hash:
+        key_path = root / _install._ENCRYPTION_KEY_REL
+        if key_path.is_symlink() or not key_path.is_file():
+            raise MigrateError(
+                EXIT_ERROR,
+                f"refusing to invoke install.py: encryption key missing at {key_path}",
+            )
+        try:
+            raw = key_path.read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeDecodeError) as exc:
+            raise MigrateError(
+                EXIT_ERROR, f"refusing to invoke install.py: cannot read {key_path}: {exc}"
+            ) from exc
+        _register_secret(raw)
+        if not hmac.compare_digest(_key_sha256(raw), expected_hash):
+            raise MigrateError(
+                EXIT_ERROR,
+                f"refusing to invoke install.py: {key_path} does not match recorded station key",
+            )
+    if require_stage2_env:
+        try:
+            st_env = _install.read_station_env(root)
+        except (_install.InstallerError, OSError) as exc:
+            raise MigrateError(
+                EXIT_ERROR,
+                f"refusing to invoke install.py: cannot read Stage 2 station.env: {exc}",
+            ) from exc
+        if st_env.data_root != STAGE2_DATA_ROOT:
+            raise MigrateError(
+                EXIT_ERROR,
+                f"refusing to invoke install.py: station.env data_root is {st_env.data_root!r}, "
+                f"expected {STAGE2_DATA_ROOT!r}",
+            )
+
+
+def _restore_and_verify_stage1_encryption_key(root: Path, state: dict[str, Any]) -> None:
+    """Ensure Stage 1's original encryption key is intact and never left moved aside."""
+    expected_hash = state.get("encryption_key_sha256")
+    if not isinstance(expected_hash, str) or not expected_hash:
+        return
+    enc_path = root / _install._ENCRYPTION_KEY_REL
+    state_dir = _ensure_state_dir(root)
+    pre_existed = bool(state.get("pre_existing_encryption_key", False))
+
+    if pre_existed:
+        key_ok = False
+        if enc_path.is_file() and not enc_path.is_symlink():
+            with contextlib.suppress(OSError, UnicodeDecodeError):
+                cur = enc_path.read_text(encoding="utf-8").strip()
+                _register_secret(cur)
+                key_ok = hmac.compare_digest(_key_sha256(cur), expected_hash)
+        if not key_ok:
+            if enc_path.exists() or enc_path.is_symlink():
+                _move_live_file_aside(enc_path, state_dir, "encryption-key__foreign")
+            _ensure_credentials_dir(root)
+            restored_from_aside = False
+            for folder_name in ("preexisting-credentials", "rollback-aside"):
+                folder = state_dir / folder_name
+                if not folder.is_dir():
+                    continue
+                for cand in sorted(folder.iterdir()):
+                    if not cand.is_file() or cand.is_symlink():
+                        continue
+                    if "encryption-key" not in cand.name:
+                        continue
+                    try:
+                        cand_raw = cand.read_text(encoding="utf-8").strip()
+                    except (OSError, UnicodeDecodeError) as _exc:
+                        continue
+                    _register_secret(cand_raw)
+                    if hmac.compare_digest(_key_sha256(cand_raw), expected_hash):
+                        os.replace(cand, enc_path)
+                        os.chmod(enc_path, 0o600)
+                        if os.geteuid() == 0:
+                            os.chown(enc_path, 0, 0)
+                        restored_from_aside = True
+                        break
+                if restored_from_aside:
+                    break
+            if not restored_from_aside:
+                env_key = _read_env_encryption_key(root, state)
+                if env_key is None or not hmac.compare_digest(_key_sha256(env_key), expected_hash):
+                    raise MigrateError(
+                        EXIT_ERROR,
+                        "rollback cannot restore pre-existing encryption-key: "
+                        "no matching original key found in state backups or Stage 1 .env",
+                    )
+                _atomic_write_strict(
+                    enc_path,
+                    env_key.encode("ascii"),
+                    mode=0o600,
+                    uid=0,
+                    gid=0,
+                    root=root,
+                )
+        # Re-read and verify hash on disk.
+        if enc_path.is_symlink() or not enc_path.is_file():
+            raise MigrateError(EXIT_ERROR, f"rollback failed: {enc_path} is missing after restore")
+        final_raw = enc_path.read_text(encoding="utf-8").strip()
+        _register_secret(final_raw)
+        if not hmac.compare_digest(_key_sha256(final_raw), expected_hash):
+            raise MigrateError(
+                EXIT_ERROR, f"rollback failed: {enc_path} hash mismatch after restore"
+            )
+    else:
+        # Station had no /etc/silvasonic/credentials/encryption-key before forward: never leave
+        # a generated/foreign key behind at that path, and verify Stage 1 .env holds original key.
+        if enc_path.exists() or enc_path.is_symlink():
+            _move_live_file_aside(
+                enc_path, state_dir, "etc__silvasonic__credentials__encryption-key"
+            )
+            cred_dir = root / _install._CREDENTIALS_DIR_REL
+            if (
+                not state.get("pre_existing_credentials_dir")
+                and cred_dir.is_dir()
+                and not cred_dir.is_symlink()
+            ):
+                with contextlib.suppress(OSError):
+                    if not any(cred_dir.iterdir()):
+                        cred_dir.rmdir()
+        env_key = _read_env_encryption_key(root, state)
+        if env_key is None or not hmac.compare_digest(_key_sha256(env_key), expected_hash):
+            raise MigrateError(
+                EXIT_ERROR,
+                "rollback failed: Stage 1 .env encryption key is missing or hash mismatch",
+            )
+
+
 def _step_stop_recorders(state: dict[str, Any], *, timeout_s: float) -> None:
     """M5 Step 7: stop every recorded Recorder instance and wait until inactive."""
     units: list[str] = list(state.get("active_recorders", []))
     for unit in units:
+        if not _is_unit_active(unit):
+            continue
         proc = _run_cmd(["systemctl", "stop", unit], timeout=60.0)
         if proc.returncode != 0:
             detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
@@ -2601,7 +2761,7 @@ def _step_stop_recorders(state: dict[str, Any], *, timeout_s: float) -> None:
                 raise MigrateError(EXIT_ERROR, f"timed out waiting for {unit} to become inactive")
             _poll_sleep()
 
-    state["recorders_stopped_wall_s"] = time.time()
+    state.setdefault("recorders_stopped_wall_s", time.time())
     state["recording"] = False
 
 
@@ -2728,6 +2888,7 @@ def _step_write_station_env(root: Path, state: dict[str, Any]) -> None:
             prev_attempt = _unique_aside_path(state_dir, "station.env.previous-attempt")
             os.replace(env_path, prev_attempt)
 
+    _verify_stage2_key_before_installer(root, state, require_stage2_env=False)
     rc, _parsed, detail = _run_installer(
         root,
         [
@@ -2781,6 +2942,7 @@ def _step_install_stage2_nostart(
     install_timeout: float = DEFAULT_INSTALL_TIMEOUT_S,
 ) -> None:
     """M5 Step 10: back up Stage 1 Recorder drop-ins and invoke install.py --no-start-target."""
+    _verify_stage2_key_before_installer(root, state, require_stage2_env=True)
     _backup_recorder_dropins(root, state)
     argv = [
         "install",
@@ -2792,6 +2954,7 @@ def _step_install_stage2_nostart(
     ]
     if models_cache is not None:
         argv.extend(["--models-cache", str(models_cache)])
+    _verify_stage2_key_before_installer(root, state, require_stage2_env=False)
     rc, _parsed, detail = _run_installer(root, argv, timeout=install_timeout)
     if rc != 0:
         raise MigrateError(
@@ -2808,20 +2971,6 @@ def _step_start_and_verify_recorders(
     target_release = str(state["target_release"])
     stopped_wall = float(state.get("recorders_stopped_wall_s", time.time()))
 
-    launch_meta: list[tuple[str, int, float]] = []
-    for unit in units:
-        inst_id = _install._instance_from_unit(unit)
-        status_path = _install.under_root(root, STAGE2_RUNTIME_PATH) / inst_id / "status.json"
-        _, before_st, _ = _install._read_status_file_safe(status_path)
-        before_mtime_ns = before_st.st_mtime_ns if before_st is not None else 0
-        started_wall_s = time.time()
-
-        proc = _run_cmd(["systemctl", "start", unit], timeout=60.0)
-        if proc.returncode != 0:
-            detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
-            raise MigrateError(EXIT_ERROR, f"failed to start {unit}: {detail}")
-        launch_meta.append((unit, before_mtime_ns, started_wall_s))
-
     target_dir = root / STAGE2_DATA_ROOT.lstrip("/")
     expected_stage2_uid = (
         int(state["station_uid"])
@@ -2830,6 +2979,37 @@ def _step_start_and_verify_recorders(
     )
 
     verified_times: list[float] = []
+    launch_meta: list[tuple[str, int, float]] = []
+    for unit in units:
+        inst_id = _install._instance_from_unit(unit)
+        status_path = _install.under_root(root, STAGE2_RUNTIME_PATH) / inst_id / "status.json"
+        already_ok, _already_reason = _check_recorder_still_recording(
+            root,
+            STAGE2_RUNTIME_PATH,
+            unit,
+            target_release,
+            expected_uid=expected_stage2_uid,
+        )
+        if already_ok:
+            doc, _st, _err = _install.read_and_validate_status(
+                status_path, expected_instance_id=inst_id
+            )
+            if doc is not None:
+                verified_times.append(
+                    _extract_recorder_recording_wall_s(doc, stopped_wall_s=stopped_wall)
+                )
+                continue
+        _, before_st, _ = _install._read_status_file_safe(status_path)
+        before_mtime_ns = before_st.st_mtime_ns if before_st is not None else 0
+        started_wall_s = time.time()
+
+        verb = "restart" if _is_unit_active(unit) else "start"
+        proc = _run_cmd(["systemctl", verb, unit], timeout=60.0)
+        if proc.returncode != 0:
+            detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+            raise MigrateError(EXIT_ERROR, f"failed to {verb} {unit}: {detail}")
+        launch_meta.append((unit, before_mtime_ns, started_wall_s))
+
     for unit, before_mtime_ns, started_wall_s in launch_meta:
         ok, reason, rec_wall_s = _verify_recorder_recording(
             root,
@@ -2868,13 +3048,15 @@ def _step_activate_stage2_services(
     install_timeout: float = DEFAULT_INSTALL_TIMEOUT_S,
 ) -> None:
     """M5 Step 12: second install.py install to activate target/Caddy, plus network helper."""
-    ctrl_status = _install.under_root(root, STAGE2_RUNTIME_PATH) / "controller" / "status.json"
-    _, before_ctrl_st, _ = _install._read_status_file_safe(ctrl_status)
-    state["controller_status_before_mtime_ns"] = (
-        before_ctrl_st.st_mtime_ns if before_ctrl_st is not None else 0
-    )
-    state["step12_started_wall_s"] = time.time()
-    _save_state(root, state)
+    _verify_stage2_key_before_installer(root, state, require_stage2_env=True)
+    if "step12_started_wall_s" not in state:
+        ctrl_status = _install.under_root(root, STAGE2_RUNTIME_PATH) / "controller" / "status.json"
+        _, before_ctrl_st, _ = _install._read_status_file_safe(ctrl_status)
+        state["controller_status_before_mtime_ns"] = (
+            before_ctrl_st.st_mtime_ns if before_ctrl_st is not None else 0
+        )
+        state["step12_started_wall_s"] = time.time()
+        _save_state(root, state)
 
     argv = [
         "install",
@@ -2885,6 +3067,7 @@ def _step_activate_stage2_services(
     ]
     if models_cache is not None:
         argv.extend(["--models-cache", str(models_cache)])
+    _verify_stage2_key_before_installer(root, state, require_stage2_env=False)
     rc, _parsed, detail = _run_installer(root, argv, timeout=install_timeout)
     if rc != 0:
         raise MigrateError(EXIT_ERROR, f"second install.py install failed (exit {rc}): {detail}")
@@ -3012,11 +3195,15 @@ def _build_initial_state(
     st_env_stat = os.lstat(st_env_path)
     return {
         "schema_version": 1,
+        "direction": "forward",
         "status": "in_progress",
         "started_at": _utc_iso(),
+        "begun_steps": ["preflight_check"],
         "completed_steps": ["preflight_check"],
+        "rollback_begun_steps": [],
         "rollback_completed_steps": [],
         "failed_step": None,
+        "last_error": None,
         "recording": len(ctx.active_recorder_units) > 0,
         "old_data_host": ctx.old_data_host,
         "old_data_uid": ctx.old_data_owner.uid,
@@ -3050,6 +3237,7 @@ def _build_initial_state(
         "pre_existing_target_network_helper": ctx.pre_existing_target_network_helper,
         "pre_existing_credentials_dir": ctx.pre_existing_credentials_dir,
         "pre_existing_encryption_key": ctx.pre_existing_encryption_key,
+        "encryption_key_sha256": ctx.encryption_key_sha256,
     }
 
 
@@ -3125,6 +3313,19 @@ def cmd_forward(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         return _cmd_forward_locked(args)
 
 
+def _rollback_is_incomplete(state: dict[str, Any]) -> bool:
+    """Return True whenever a rollback was begun and has not completed cleanly."""
+    status = state.get("status")
+    if status == "rolled_back":
+        return False
+    return (
+        state.get("direction") == "rollback"
+        or status in ("rolling_back", "rollback_failed")
+        or bool(state.get("rollback_begun_steps"))
+        or bool(state.get("rollback_completed_steps"))
+    )
+
+
 def _cmd_forward_locked(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     root: Path = args.root
     dry_run: bool = bool(args.dry_run)
@@ -3147,19 +3348,22 @@ def _cmd_forward_locked(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         )
 
     state = _load_state(root)
-    if state is not None and state.get("status") == "rollback_failed":
+    if state is not None and _rollback_is_incomplete(state):
         completed_ref[:] = list(state.get("completed_steps", []))
         raise MigrateError(
             EXIT_PRECONDITION,
-            "previous migration ended with an incomplete rollback (status=rollback_failed); "
-            "run 'rollback' first to recover Stage 1 before retrying 'forward'",
+            f"rollback is in progress or incomplete (status={state.get('status')}); "
+            "run 'rollback' first to finish recovering Stage 1 before retrying 'forward'",
             extra={
                 "failed_step": "rollback_incomplete_guard",
+                "recommended_command": "rollback",
+                "recording": _measure_recording_now(root, state),
                 "rollback_completed_steps": list(state.get("rollback_completed_steps", [])),
             },
         )
     resuming = (
         state is not None
+        and state.get("direction", "forward") == "forward"
         and state.get("status") in ("in_progress", "failed")
         and "preflight_check" in state.get("completed_steps", [])
     )
@@ -3337,14 +3541,20 @@ def _cmd_forward_locked(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         ),
     ]
 
+    begun: list[str] = list(state.get("begun_steps", []))
     with _forward_signal_guard() as suppress_for_rollback:
         for step_num, step_name, runner in step_runners:
             if step_name in completed:
                 continue
             try:
+                _check_interrupted()
+                if step_name not in begun:
+                    begun.append(step_name)
+                state["begun_steps"] = list(begun)
                 if step_num == 7:
                     state["recording"] = False
-                    _save_state(root, state)
+                    state.setdefault("recorders_stopped_wall_s", time.time())
+                _save_state(root, state)
                 _check_interrupted()
                 runner()
                 _check_interrupted()
@@ -3354,6 +3564,7 @@ def _cmd_forward_locked(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                     state["status"] = "completed"
                     state["completed_at"] = _utc_iso()
                     state["failed_step"] = None
+                    state["last_error"] = None
                 _save_state(root, state)
                 completed[:] = next_completed
                 completed_ref[:] = completed
@@ -3363,8 +3574,11 @@ def _cmd_forward_locked(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                     with contextlib.suppress(OSError):
                         sys.stderr.write(safe_tb)
                 safe_err = _redact_text(str(exc), root=root) or type(exc).__name__
+                forward_completed_before_rb = list(completed)
                 state["completed_steps"] = list(completed)
+                state["begun_steps"] = list(begun)
                 state["failed_step"] = step_name
+                state["last_error"] = safe_err
                 state["status"] = "failed"
                 if 7 <= step_num <= 11:
                     state["recording"] = False
@@ -3387,7 +3601,9 @@ def _cmd_forward_locked(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                             with contextlib.suppress(OSError):
                                 sys.stderr.write(safe_rb_tb)
                         safe_rb_err = _redact_text(str(rb_exc), root=root) or type(rb_exc).__name__
+                        state["direction"] = "rollback"
                         state["status"] = "rollback_failed"
+                        state["last_error"] = safe_rb_err
                         state["recording"] = False
                         with contextlib.suppress(OSError, MigrateError):
                             _save_state(root, state)
@@ -3402,6 +3618,8 @@ def _cmd_forward_locked(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                             state=state,
                             warnings=warnings,
                             extra={
+                                "completed_steps": forward_completed_before_rb,
+                                "failed_step": step_name,
                                 "exit_code": EXIT_ROLLBACK_FAILED,
                                 "error_type": type(exc).__name__,
                                 "error": safe_err,
@@ -3415,6 +3633,8 @@ def _cmd_forward_locked(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                         state=state,
                         warnings=warnings,
                         extra={
+                            "completed_steps": forward_completed_before_rb,
+                            "failed_step": step_name,
                             "exit_code": EXIT_AUTO_ROLLED_BACK,
                             "error_type": type(exc).__name__,
                             "error": safe_err,
@@ -3524,6 +3744,14 @@ _RECORDER_TOUCHING_STEPS = frozenset(
 )
 
 
+def _forward_touched_steps(state: dict[str, Any]) -> set[str]:
+    """Return all forward steps completed, begun, or failed."""
+    done = set(state.get("completed_steps", []))
+    begun = set(state.get("begun_steps", []))
+    failed = state.get("failed_step")
+    return done | begun | ({failed} if isinstance(failed, str) and failed else set())
+
+
 def _rollback_recorders_touched(
     touched: set[str],
     state: dict[str, Any],
@@ -3531,12 +3759,16 @@ def _rollback_recorders_touched(
     current_release: str | None,
     stage1_release: str,
 ) -> bool:
-    """Return True if forward reached Step 7+ or altered the release/data Recorders use."""
+    """Return True if forward touched Step 7+, altered release/data, or a Recorder stopped."""
     if touched & _RECORDER_TOUCHING_STEPS:
         return True
     if state.get("move_data_started") or state.get("data_dir_renamed"):
         return True
-    return current_release != stage1_release
+    if current_release != stage1_release:
+        return True
+    # Probe live state: if any recorded Recorder is inactive right now, rollback must start it.
+    recorder_units: list[str] = list(state.get("active_recorders", []))
+    return any(not _is_unit_active(unit) for unit in recorder_units)
 
 
 def _target_dir_has_data(target_dir: Path) -> bool:
@@ -3551,9 +3783,7 @@ def _target_dir_has_data(target_dir: Path) -> bool:
 
 def _check_rollback_data_path_clear(root: Path, state: dict[str, Any]) -> None:
     """Refuse rollback with exit 3 if Stage 2 data is still at target_dir and old_data exists."""
-    done = set(state.get("completed_steps", []))
-    failed = state.get("failed_step")
-    touched = done | ({failed} if isinstance(failed, str) and failed else set())
+    touched = _forward_touched_steps(state)
     old_data_host = state.get("old_data_host")
     if not isinstance(old_data_host, str) or not old_data_host:
         return
@@ -3588,10 +3818,8 @@ def _check_rollback_data_path_clear(root: Path, state: dict[str, Any]) -> None:
 
 
 def _build_rollback_plan(root: Path, state: dict[str, Any]) -> list[str]:
-    done = set(state.get("completed_steps", []))
     rb_done = set(state.get("rollback_completed_steps", []))
-    failed = state.get("failed_step")
-    touched = done | ({failed} if isinstance(failed, str) and failed else set())
+    touched = _forward_touched_steps(state)
     current = _install._read_symlink_release(root, _install._CURRENT_REL)
     stage1_release = str(state.get("stage1_release") or "")
     recorders_touched = _rollback_recorders_touched(
@@ -3715,11 +3943,10 @@ def _execute_rollback(
     rb_completed_out: list[str] | None = None,
     active_step_out: list[str | None] | None = None,
 ) -> dict[str, Any]:
-    """Execute M6 rollback steps in reverse for every completed/attempted forward step."""
+    """Execute M6 rollback steps in reverse for every completed/begun forward step."""
     _ = warnings
-    done = set(state.get("completed_steps", []))
-    failed = state.get("failed_step")
-    touched = done | ({failed} if isinstance(failed, str) and failed else set())
+    touched = _forward_touched_steps(state)
+    rb_begun: list[str] = list(state.get("rollback_begun_steps", []))
     rb_done: list[str] = list(state.get("rollback_completed_steps", []))
     rb_steps: list[str] = rb_completed_out if rb_completed_out is not None else []
     rb_steps[:] = rb_done
@@ -3727,6 +3954,15 @@ def _execute_rollback(
     def _set_active_step(step_name: str | None) -> None:
         if active_step_out is not None:
             active_step_out[0] = step_name
+
+    def _begin_rb_step(step_name: str) -> None:
+        _set_active_step(step_name)
+        _check_interrupted()
+        if step_name not in rb_begun:
+            rb_begun.append(step_name)
+        state["rollback_begun_steps"] = list(rb_begun)
+        _save_state(root, state)
+        _check_interrupted()
 
     def _record_rb_step(step_name: str, *, strict_save: bool = False) -> None:
         if step_name not in rb_done:
@@ -3750,10 +3986,17 @@ def _execute_rollback(
     )
     recorder_units: list[str] = list(state.get("active_recorders", []))
 
+    # Record rollback direction BEFORE the very first rollback action so forward refuses
+    # whenever a way back has begun and not completed.
+    state["direction"] = "rollback"
+    state["status"] = "rolling_back"
+    state["last_error"] = None
+    _save_state(root, state)
+
     # M6 Step 1: Stop silvasonic.target, Stage 2 network helper, Caddy (if not active before),
     # and Recorders (only when forward reached Step 7+ or altered release/data).
     if "stop_stage2_services" not in rb_done:
-        _set_active_step("stop_stage2_services")
+        _begin_rb_step("stop_stage2_services")
         if "activate_stage2_services" in touched or _is_unit_active("silvasonic.target"):
             _run_cmd(["systemctl", "stop", "silvasonic.target"], timeout=60.0)
             _run_cmd(["systemctl", "disable", "silvasonic.target"], timeout=30.0)
@@ -3798,7 +4041,7 @@ def _execute_rollback(
         else None
     )
     if "restore_database_if_needed" not in rb_done:
-        _set_active_step("restore_database_if_needed")
+        _begin_rb_step("restore_database_if_needed")
         db_dir: Path | None = None
         if _target_dir_has_data(target_dir) and (target_dir / "database").is_dir():
             db_dir = target_dir / "database"
@@ -3960,7 +4203,7 @@ def _execute_rollback(
     # M6 Step 3: Decide from what is on disk now; hand data tree back to recorded uid/gid and
     # rename back to old path when Stage 2 data still resides at /var/lib/silvasonic.
     if "restore_data_dir" not in rb_done:
-        _set_active_step("restore_data_dir")
+        _begin_rb_step("restore_data_dir")
         migrating_nh = root / _NETWORK_HELPER_MIGRATING_REL
         restoring_nh = root / _NETWORK_HELPER_RESTORING_REL
         target_has_data = _target_dir_has_data(target_dir)
@@ -4019,23 +4262,36 @@ def _execute_rollback(
 
     # M6 Step 4: Restore Stage 1 station.env, move Step 6 files into state dir, put leftovers back.
     if "restore_env_and_leftovers" not in rb_done:
-        _set_active_step("restore_env_and_leftovers")
+        _begin_rb_step("restore_env_and_leftovers")
         backup_name_raw = state.get("stage1_env_backup_name")
         stage1_env_backup = (
             state_dir / backup_name_raw
             if isinstance(backup_name_raw, str) and backup_name_raw
             else None
         )
-        if "write_station_env" in touched or (
-            stage1_env_backup is not None and stage1_env_backup.is_file()
+        live_station_env = root / _install._STATION_ENV_REL
+        expected_s1_env = str(state.get("stage1_station_env_content", ""))
+        live_env_differs = False
+        if expected_s1_env:
+            try:
+                live_env_differs = (
+                    not live_station_env.is_file()
+                    or live_station_env.read_text(encoding="utf-8") != expected_s1_env
+                )
+            except (OSError, UnicodeDecodeError) as _exc:
+                live_env_differs = True
+        if (
+            "write_station_env" in touched
+            or (stage1_env_backup is not None and stage1_env_backup.is_file())
+            or live_env_differs
         ):
             env_content = (
                 stage1_env_backup.read_bytes()
                 if stage1_env_backup is not None and stage1_env_backup.is_file()
-                else str(state["stage1_station_env_content"]).encode("utf-8")
+                else expected_s1_env.encode("utf-8")
             )
             _atomic_write_strict(
-                root / _install._STATION_ENV_REL,
+                live_station_env,
                 env_content,
                 mode=int(state.get("stage1_station_env_mode", 0o640)),
                 uid=0,
@@ -4050,6 +4306,8 @@ def _execute_rollback(
         ):
             aside_dir = _ensure_rollback_aside_dir(state_dir)
             for rel in state.get("written_credential_files", []):
+                if rel == _install._ENCRYPTION_KEY_REL and state.get("pre_existing_encryption_key"):
+                    continue
                 src = root / rel
                 if src.exists() or src.is_symlink():
                     dst = _unique_aside_path(aside_dir, rel.replace("/", "__"))
@@ -4084,6 +4342,8 @@ def _execute_rollback(
                         if not any(cred_dir.iterdir()):
                             cred_dir.rmdir()
 
+        _restore_and_verify_stage1_encryption_key(root, state)
+
         if "move_leftovers" in touched or bool(state.get("moved_leftovers")):
             leftovers_dir = state_dir / "leftovers"
             for entry in state.get("moved_leftovers", []):
@@ -4103,8 +4363,10 @@ def _execute_rollback(
 
     # M6 Step 5: install.py rollback, restore missing Recorder drop-ins, restart/verify Recorders.
     restored_dropins: list[str] = list(state.get("restored_recorder_dropins", []))
+    stage1_runtime = str(state.get("stage1_runtime_path", STAGE2_RUNTIME_PATH))
+    expected_stage1_uid = int(state["old_data_uid"])
     if "installer_rollback_and_recorders" not in rb_done:
-        _set_active_step("installer_rollback_and_recorders")
+        _begin_rb_step("installer_rollback_and_recorders")
         if current_before_rb != stage1_release or (
             "install_stage2_nostart" in touched
             and previous_before_rb == stage1_release
@@ -4128,7 +4390,9 @@ def _execute_rollback(
         state["restored_recorder_dropins"] = list(restored_dropins)
 
         if state.get("caddy_active_before") and (
-            "activate_stage2_services" in touched or "install_stage2_nostart" in touched
+            "activate_stage2_services" in touched
+            or "install_stage2_nostart" in touched
+            or not _is_unit_active("caddy.service")
         ):
             rs_caddy = _run_cmd(["systemctl", "restart", "caddy.service"], timeout=30.0)
             if rs_caddy.returncode != 0:
@@ -4143,7 +4407,9 @@ def _execute_rollback(
                 )
 
         if state.get("network_helper_enabled_before") and (
-            "activate_stage2_services" in touched or "install_stage2_nostart" in touched
+            "activate_stage2_services" in touched
+            or "install_stage2_nostart" in touched
+            or not _is_unit_enabled("silvasonic-network-helper.service")
         ):
             re_nh = _run_cmd(
                 ["systemctl", "reenable", "silvasonic-network-helper.service"], timeout=30.0
@@ -4154,7 +4420,9 @@ def _execute_rollback(
                     EXIT_ERROR, f"failed to reenable Stage 1 network helper: {detail}"
                 )
         if state.get("network_helper_active_before") and (
-            "activate_stage2_services" in touched or "install_stage2_nostart" in touched
+            "activate_stage2_services" in touched
+            or "install_stage2_nostart" in touched
+            or not _is_unit_active("silvasonic-network-helper.service")
         ):
             st_nh = _run_cmd(
                 ["systemctl", "start", "silvasonic-network-helper.service"], timeout=30.0
@@ -4163,10 +4431,18 @@ def _execute_rollback(
                 detail = st_nh.stderr.strip() or st_nh.stdout.strip() or f"exit {st_nh.returncode}"
                 raise MigrateError(EXIT_ERROR, f"failed to start Stage 1 network helper: {detail}")
 
-        stage1_runtime = str(state.get("stage1_runtime_path", STAGE2_RUNTIME_PATH))
-        expected_stage1_uid = int(state["old_data_uid"])
         if recorders_touched or bool(restored_dropins):
             for unit in recorder_units:
+                if not newly_restored:
+                    already_ok, _already_reason = _check_recorder_still_recording(
+                        root,
+                        stage1_runtime,
+                        unit,
+                        stage1_release,
+                        expected_uid=expected_stage1_uid,
+                    )
+                    if already_ok:
+                        continue
                 inst_id = _install._instance_from_unit(unit)
                 status_path = _install.under_root(root, stage1_runtime) / inst_id / "status.json"
                 _, before_st, _ = _install._read_status_file_safe(status_path)
@@ -4220,14 +4496,17 @@ def _execute_rollback(
     else:
         recording_verified = bool(state.get("recording", False))
 
-    # M6 Step 6: Re-enable and start user container service as container user.
+    # M6 Step 6: Re-enable and start user container service as container user (probe + verify).
+    c_user = str(state["container_user"])
+    c_uid = int(state["container_uid"])
+    en_before = bool(state.get("container_service_enabled_before"))
+    ac_before = bool(state.get("container_service_active_before"))
     if "restore_container_service" not in rb_done:
-        _set_active_step("restore_container_service")
-        if "stop_containers" in touched:
-            c_user = str(state["container_user"])
-            c_uid = int(state["container_uid"])
-            en_before = bool(state.get("container_service_enabled_before"))
-            ac_before = bool(state.get("container_service_active_before"))
+        _begin_rb_step("restore_container_service")
+        cur_svc = _query_user_container_service(c_user, c_uid)
+        need_en = en_before and not cur_svc["enabled"]
+        need_ac = ac_before and not cur_svc["active"]
+        if "stop_containers" in touched or need_en or need_ac:
             if en_before and ac_before:
                 user_cmd = ["systemctl", "--user", "enable", "--now", "silvasonic.service"]
             elif en_before:
@@ -4236,7 +4515,7 @@ def _execute_rollback(
                 user_cmd = ["systemctl", "--user", "start", "silvasonic.service"]
             else:
                 user_cmd = []
-            if user_cmd:
+            if user_cmd and (need_en or need_ac or "stop_containers" in touched):
                 u_proc = _run_user_session(c_user, c_uid, user_cmd, timeout=120.0)
                 if u_proc.returncode != 0:
                     detail = (
@@ -4247,10 +4526,111 @@ def _execute_rollback(
                     raise MigrateError(
                         EXIT_ERROR, f"failed to restore user silvasonic.service: {detail}"
                     )
+        post_svc = _query_user_container_service(c_user, c_uid)
+        if en_before and not post_svc["enabled"]:
+            raise MigrateError(EXIT_ERROR, "user silvasonic.service is not enabled after rollback")
+        if ac_before and not post_svc["active"]:
+            raise MigrateError(EXIT_ERROR, "user silvasonic.service is not active after rollback")
         _record_rb_step("restore_container_service")
 
-    # M6 Step 7: Mark state.json rolled_back and keep it.
-    _set_active_step("mark_rolled_back")
+    # M6 Step 7: Final verification of live DB user_version, original key, and every unit that
+    # ran before forward; only then clear forward steps and mark state.json rolled_back.
+    _begin_rb_step("mark_rolled_back")
+
+    # 7a. Verify live Stage 1 database user_version equals recorded user_version (never assume).
+    if state.get("user_version") is not None:
+        recorded_uv = int(state["user_version"])
+        live_stage1_db = old_data_dir / "database" / "silvasonic.db"
+        if live_stage1_db.is_symlink() or not live_stage1_db.is_file():
+            state["database_restored"] = False
+            raise MigrateError(
+                EXIT_ERROR,
+                f"rollback verification failed: Stage 1 database missing at {live_stage1_db}",
+            )
+        fallback_owner = _install.OwnerInfo(
+            uid=int(state["old_data_uid"]),
+            gid=int(state["old_data_gid"]),
+            user=str(state["old_data_user"]),
+            group=str(state["old_data_group"]),
+        )
+        try:
+            db_owner = _install._resolve_db_owner(live_stage1_db, fallback_owner)
+            actual_uv = int(_install._read_sqlite_user_version(live_stage1_db, db_owner))
+        except _install.InstallerError as exc:
+            state["database_restored"] = False
+            raise MigrateError(
+                EXIT_ERROR, f"rollback verification cannot read live database: {exc}"
+            ) from exc
+        if actual_uv != recorded_uv:
+            state["database_restored"] = False
+            raise MigrateError(
+                EXIT_ERROR,
+                f"rollback verification failed: live database user_version is {actual_uv}, "
+                f"expected recorded Stage 1 version {recorded_uv}",
+            )
+
+    # 7b. Verify Stage 1 original encryption key is intact and never left moved aside.
+    _restore_and_verify_stage1_encryption_key(root, state)
+
+    # 7c. Verify every unit that ran before forward runs again (do not assume).
+    bad_recorders_final: list[str] = []
+    for unit in recorder_units:
+        still_ok, reason = _check_recorder_still_recording(
+            root,
+            stage1_runtime,
+            unit,
+            stage1_release,
+            expected_uid=expected_stage1_uid,
+        )
+        if not still_ok:
+            bad_recorders_final.append(f"{unit}: {reason}")
+    if bad_recorders_final:
+        state["recording"] = False
+        raise MigrateError(
+            EXIT_ERROR,
+            "rollback verification failed: Stage 1 Recorder(s) not recording: "
+            + "; ".join(bad_recorders_final),
+        )
+    recording_verified = bool(recorder_units)
+
+    final_svc = _query_user_container_service(c_user, c_uid)
+    if en_before and not final_svc["enabled"]:
+        raise MigrateError(
+            EXIT_ERROR, "rollback verification failed: user silvasonic.service is not enabled"
+        )
+    if ac_before and not final_svc["active"]:
+        raise MigrateError(
+            EXIT_ERROR, "rollback verification failed: user silvasonic.service is not active"
+        )
+    if state.get("network_helper_enabled_before") and not _is_unit_enabled(
+        "silvasonic-network-helper.service"
+    ):
+        raise MigrateError(
+            EXIT_ERROR,
+            "rollback verification failed: silvasonic-network-helper.service is not enabled",
+        )
+    if state.get("network_helper_active_before") and not _is_unit_active(
+        "silvasonic-network-helper.service"
+    ):
+        raise MigrateError(
+            EXIT_ERROR,
+            "rollback verification failed: silvasonic-network-helper.service is not active",
+        )
+    if state.get("caddy_active_before") and not _is_unit_active("caddy.service"):
+        raise MigrateError(
+            EXIT_ERROR, "rollback verification failed: pre-existing caddy.service is not active"
+        )
+    if state.get("caddy_enabled_before") and not _is_unit_enabled("caddy.service"):
+        raise MigrateError(
+            EXIT_ERROR, "rollback verification failed: pre-existing caddy.service is not enabled"
+        )
+
+    # Clear forward steps on completed rollback so the next forward starts cleanly at Step 1.
+    state["completed_steps"] = []
+    state["begun_steps"] = []
+    state["failed_step"] = None
+    state["last_error"] = None
+    state["direction"] = "rollback"
     state["status"] = "rolled_back"
     state["rolled_back_at"] = _utc_iso()
     state["recording"] = recording_verified
@@ -4339,15 +4719,61 @@ def _cmd_rollback_locked(args: argparse.Namespace) -> tuple[int, dict[str, Any]]
             "plan": _build_rollback_plan(root, state),
         }
 
-    rb_info = _execute_rollback(
-        root,
-        state,
-        check_timeout=args.check_timeout,
-        install_timeout=args.install_timeout,
-        warnings=warnings,
-        rb_completed_out=completed_ref,
-        active_step_out=failed_step_ref,
-    )
+    with _forward_signal_guard():
+        try:
+            rb_info = _execute_rollback(
+                root,
+                state,
+                check_timeout=args.check_timeout,
+                install_timeout=args.install_timeout,
+                warnings=warnings,
+                rb_completed_out=completed_ref,
+                active_step_out=failed_step_ref,
+            )
+        except (Exception, KeyboardInterrupt) as exc:
+            if not isinstance(exc, MigrateError):
+                safe_tb = _redact_text(traceback.format_exc(), root=root)
+                with contextlib.suppress(OSError):
+                    sys.stderr.write(safe_tb)
+            safe_err = _redact_text(str(exc), root=root) or type(exc).__name__
+            active_step = (
+                failed_step_ref[0]
+                if failed_step_ref is not None and failed_step_ref[0] is not None
+                else "rollback"
+            )
+            exit_code = exc.code if isinstance(exc, MigrateError) else EXIT_ERROR
+            extra_fields = dict(exc.extra) if isinstance(exc, MigrateError) else {}
+            if exit_code != EXIT_PRECONDITION or state.get("direction") == "rollback":
+                state["direction"] = "rollback"
+                state["status"] = "rollback_failed"
+                state["failed_step"] = active_step
+                state["last_error"] = safe_err
+                rec_now = _measure_recording_now(root, state)
+                state["recording"] = rec_now
+                with contextlib.suppress(OSError, MigrateError):
+                    _save_state(root, state)
+            else:
+                rec_now = _measure_recording_now(root, state)
+            payload: dict[str, Any] = {
+                "ok": False,
+                "command": "rollback",
+                "dry_run": False,
+                "already_rolled_back": False,
+                "completed_steps": list(completed_ref),
+                "failed_step": extra_fields.get("failed_step") or active_step,
+                "recording": rec_now,
+                "database_restored": False,
+                "set_aside_path": None,
+                "restored_recorder_dropins": list(state.get("restored_recorder_dropins", [])),
+                "warnings": list(warnings),
+                "exit_code": exit_code,
+                "error_type": type(exc).__name__,
+                "error": safe_err,
+            }
+            for k, v in extra_fields.items():
+                if k not in payload:
+                    payload[k] = v
+            return exit_code, payload
     return EXIT_OK, {
         "ok": True,
         "command": "rollback",
