@@ -2648,12 +2648,18 @@ def cmd_forward(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             _save_state(root, state)
         try:
             runner()
-        except MigrateError as exc:
+        except Exception as exc:
+            if not isinstance(exc, MigrateError):
+                safe_tb = _redact_text(traceback.format_exc(), root=root)
+                with contextlib.suppress(OSError):
+                    sys.stderr.write(safe_tb)
+            safe_err = _redact_text(str(exc), root=root)
             state["failed_step"] = step_name
             state["status"] = "failed"
             if 7 <= step_num <= 11:
                 state["recording"] = False
-            _save_state(root, state)
+            with contextlib.suppress(OSError, MigrateError):
+                _save_state(root, state)
 
             if 7 <= step_num <= 11 and not args.no_auto_rollback:
                 try:
@@ -2664,6 +2670,10 @@ def cmd_forward(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                         warnings=warnings,
                     )
                 except Exception as rb_exc:
+                    if not isinstance(rb_exc, MigrateError):
+                        safe_rb_tb = _redact_text(traceback.format_exc(), root=root)
+                        with contextlib.suppress(OSError):
+                            sys.stderr.write(safe_rb_tb)
                     safe_rb_err = _redact_text(str(rb_exc), root=root)
                     state["status"] = "rollback_failed"
                     state["recording"] = False
@@ -2682,7 +2692,7 @@ def cmd_forward(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                         extra={
                             "exit_code": EXIT_ROLLBACK_FAILED,
                             "error_type": type(exc).__name__,
-                            "error": str(exc),
+                            "error": safe_err,
                             "rolled_back": False,
                             "rollback_error": safe_rb_err,
                         },
@@ -2695,7 +2705,7 @@ def cmd_forward(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                     extra={
                         "exit_code": EXIT_AUTO_ROLLED_BACK,
                         "error_type": type(exc).__name__,
-                        "error": str(exc),
+                        "error": safe_err,
                         "rolled_back": True,
                         "rollback": rb_info,
                     },
@@ -2709,7 +2719,7 @@ def cmd_forward(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 extra={
                     "exit_code": EXIT_ERROR,
                     "error_type": type(exc).__name__,
-                    "error": str(exc),
+                    "error": safe_err,
                 },
             )
         completed.append(step_name)
