@@ -92,19 +92,16 @@ export function alertResolutionLabel(resolution: unknown): string | null {
 }
 
 /**
- * Duration of a resolved alert in seconds: prefers the server's `params.duration_s`
- * (which excludes any resolve hold), falling back to `resolved_at - raised_at`.
+ * Duration of a resolved alert in seconds, taken strictly from the server's
+ * `params.duration_s` (which excludes any resolve hold). Returns null whenever
+ * the server omits it (e.g. `not_expected`, where duration cannot be measured).
  */
 export function alertDurationSeconds(alert: FleetAlert): number | null {
   const fromParams = alert.params.duration_s;
   if (typeof fromParams === "number" && Number.isFinite(fromParams) && fromParams >= 0) {
     return Math.round(fromParams);
   }
-  if (!alert.resolved_at) return null;
-  const began = Date.parse(alert.raised_at);
-  const ended = Date.parse(alert.resolved_at);
-  if (!Number.isFinite(began) || !Number.isFinite(ended)) return null;
-  return Math.max(0, Math.round((ended - began) / 1000));
+  return null;
 }
 
 /**
