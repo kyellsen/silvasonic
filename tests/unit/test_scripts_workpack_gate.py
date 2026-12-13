@@ -410,6 +410,9 @@ class TestR1PipelineInvocation:
         monkeypatch.setattr(test_runner, "PROJECT_ROOT", harness.clone)
         expected_prefix = test_runner.cmd_unit()[3:]
         assert call["argv"][: len(expected_prefix)] == expected_prefix
+        # scripts/test.py passes -rs, which drops fE from pytest's short test summary;
+        # the gate must pass -rfEs afterwards so grep ^(FAILED|ERROR) sees failing lines.
+        assert "-rfEs" in call["argv"][len(expected_prefix) :]
         assert "-p" in call["argv"]
         assert "no:cacheprovider" in call["argv"]
 
@@ -506,6 +509,7 @@ class TestR2IntegrationTier:
         monkeypatch.setattr(test_runner, "PROJECT_ROOT", harness.clone)
         expected_prefix = test_runner.cmd_integration()[3:]
         assert call["argv"][: len(expected_prefix)] == expected_prefix
+        assert "-rfEs" in call["argv"][len(expected_prefix) :]
         assert "no:cacheprovider" in call["argv"]
         assert not _basetemp_of(call["argv"]).is_relative_to(harness.clone)
         assert call["env"]["DOCKER_HOST"] == f"unix://{socket_path}"

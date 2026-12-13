@@ -123,7 +123,7 @@ step "unit suite" unit.txt "${heavy[@]}" env \
   OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}" \
   PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$sources" \
   "$venv/pytest" "${unit_args[@]}" \
-  -p no:cacheprovider --basetemp="$scratch/pytest"
+  -rfEs -p no:cacheprovider --basetemp="$scratch/pytest"
 grep -E '^(FAILED|ERROR) ' "$out/unit.txt" | cut -c1-240 | head -n 20
 
 integration_trigger='^(packages|services)/.*\.py$|(^|/)tests/integration/|^(packages|services)/.*/migrations/|^migrations/|^(packages|services|tests)/(.*/)?fixtures/|^fixtures/'
@@ -140,7 +140,7 @@ if touched "$integration_trigger"; then
       OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}" \
       PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$sources" \
       "$venv/pytest" "${integration_args[@]}" \
-      -p no:cacheprovider --basetemp="$scratch/pytest-integration"
+      -rfEs -p no:cacheprovider --basetemp="$scratch/pytest-integration"
     grep -E '^(FAILED|ERROR) ' "$out/integration.txt" | cut -c1-240 | head -n 20
   else
     echo "gate: integration suite: skipped, no Podman socket at $socket"
