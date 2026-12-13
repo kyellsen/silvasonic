@@ -5,13 +5,11 @@
 // microphone as the newest list has it, and its state as last reported while
 // the list could not be read again (under the list's quiet line), or while
 // the list has it no longer (with a note): an old green is never shown.
-import ChevronRight from "@lucide/svelte/icons/chevron-right";
 import { untrack } from "svelte";
 import { api, call, type Schemas } from "#lib/api/client.ts";
 import { Query } from "#lib/api/query.svelte.ts";
 import { auth } from "#lib/auth/session.svelte.ts";
 import Facts from "#lib/components/Facts.svelte";
-import SelectField from "#lib/components/SelectField.svelte";
 import StaleLine from "#lib/components/StaleLine.svelte";
 import StateDot from "#lib/components/StateDot.svelte";
 import { formatDuration, formatSampleRate } from "#lib/format/duration.ts";
@@ -30,7 +28,7 @@ import { range } from "#lib/range/range.svelte.ts";
 import { station } from "#lib/shell/station.svelte.ts";
 import MicrophoneForm from "#lib/station/MicrophoneForm.svelte";
 import ProfileFacts from "#lib/station/ProfileFacts.svelte";
-import { findProfile } from "#lib/station/profile-facts.ts";
+import { findProfile, inspectedProfileChoice } from "#lib/station/profile-facts.ts";
 
 let {
   microphone: selected,
@@ -60,19 +58,25 @@ let capture = $derived(microphone.capture ?? null);
 let writable = $derived(auth.can("operator"));
 
 const profilesQuery = new Query<Schemas["MicrophoneProfilePage"]>();
-let browseProfiles = $state(false);
-let inspectedSlug = $state("");
+let formProfileSlug = $state<string | null>(null);
+let editable = $derived(writable && listed !== null);
 
-// Read the profiles list for the selected microphone, and refresh when its
-// assigned profile changes so `in_use` reflects saved edits.
+// Reset the form's reported profile choice whenever switching microphones or leaving edit mode.
 $effect(() => {
   void selected.id;
+  if (!editable) {
+    untrack(() => {
+      formProfileSlug = null;
+    });
+    return;
+  }
   untrack(() => {
-    browseProfiles = false;
-    inspectedSlug = "";
+    formProfileSlug = null;
   });
 });
 
+// Read the profiles list for the selected microphone, and refresh when its
+// assigned profile changes so `in_use` reflects saved edits.
 $effect(() => {
   void microphone.id;
   void microphone.profile_slug;
@@ -83,34 +87,11 @@ $effect(() => {
 });
 
 let profiles = $derived(profilesQuery.state.kind === "ok" ? profilesQuery.state.data.items : null);
-let assignedProfile = $derived(
-  profiles !== null && microphone.profile_slug
-    ? findProfile(profiles, microphone.profile_slug)
-    : null,
+let shownChoice = $derived(
+  inspectedProfileChoice(microphone.profile_slug, formProfileSlug, editable),
 );
-let profileBrowserOptions = $derived(
-  (profiles ?? []).map((p) => ({
-    value: p.slug,
-    label: p.name === p.slug ? p.slug : `${p.name} (${p.slug})`,
-  })),
-);
-
-$effect(() => {
-  const list = profiles;
-  const current = microphone.profile_slug;
-  if (!list || list.length === 0) return;
-  untrack(() => {
-    if (inspectedSlug && list.some((p) => p.slug === inspectedSlug)) return;
-    if (current && list.some((p) => p.slug === current)) {
-      inspectedSlug = current;
-      return;
-    }
-    inspectedSlug = list[0]?.slug ?? "";
-  });
-});
-
-let inspectedProfile = $derived(
-  profiles !== null && inspectedSlug ? findProfile(profiles, inspectedSlug) : null,
+let shownProfile = $derived(
+  profiles !== null && shownChoice.slug ? findProfile(profiles, shownChoice.slug) : null,
 );
 
 function time(value: string | null | undefined): string | null {
@@ -172,51 +153,28 @@ function time(value: string | null | undefined): string | null {
     ]}
   />
 
-  {#if writable && listed !== null}
-    <MicrophoneForm microphoneId={microphone.id} focusRequest={focusEdit} />
-    {#if profiles !== null && profiles.length > 0}
-      <div>
-        <button
-          type="button"
-          class="flex min-h-9 w-full items-center gap-1.5 rounded-md px-1 text-left text-sm text-muted-foreground hover:text-foreground"
-          aria-expanded={browseProfiles}
-          aria-controls="profile-browser-panel"
-          onclick={() => (browseProfiles = !browseProfiles)}
-          data-testid="profile-browser-toggle"
-        >
-          <ChevronRight
-            class="size-4 shrink-0 transition-transform {browseProfiles ? 'rotate-90' : ''}"
-            aria-hidden="true"
-          />
-          <span>{m.sd_profile_browse_toggle()}</span>
-        </button>
-        {#if browseProfiles}
-          <div
-            id="profile-browser-panel"
-            class="mt-2 space-y-3 rounded-lg border border-border bg-muted/20 p-3.5"
-            data-testid="profile-browser"
-          >
-            <SelectField
-              label={m.sd_profile_browse_label()}
-              value={inspectedSlug}
-              options={profileBrowserOptions}
-              onchange={(value) => (inspectedSlug = value)}
-              testid="profile-browser-select"
-            />
-            {#if inspectedSlug}
-              <ProfileFacts slug={inspectedSlug} profile={inspectedProfile} />
-            {/if}
-          </div>
-        {/if}
-      </div>
-    {/if}
+  {#if editable}
+    <MicrophoneForm
+      microphoneId={microphone.id}
+      focusRequest={focusEdit}
+      onProfileChange={(slug) => (formProfileSlug = slug)}
+    />
   {/if}
 
   <section data-testid="microphone-capture-section">
     <h4 class="mb-1 text-sm font-medium">{m.microphone_capture()}</h4>
-    {#if microphone.profile_slug && profiles !== null}
-      <ProfileFacts slug={microphone.profile_slug} profile={assignedProfile} />
-      {#if assignedProfile === null && capture !== null}
+    {#if shownChoice.previewing}
+      <p
+        class="mb-2 text-xs text-muted-foreground"
+        role="status"
+        data-testid="profile-preview-note"
+      >
+        {m.fu_profile_preview_note()}
+      </p>
+    {/if}
+    {#if shownChoice.slug && profiles !== null}
+      <ProfileFacts slug={shownChoice.slug} profile={shownProfile} />
+      {#if shownProfile === null && !shownChoice.previewing && capture !== null}
         <div class="mt-2">
           <Facts
             rows={[
@@ -241,10 +199,14 @@ function time(value: string | null | undefined): string | null {
           />
         </div>
       {/if}
+    {:else if shownChoice.previewing && shownChoice.slug === ""}
+      <p class="text-sm text-muted-foreground" data-testid="profile-none-preview">
+        {m.settings_microphone_profile_none()}
+      </p>
     {:else}
       <Facts
         rows={[
-          { term: m.microphone_profile(), value: microphone.profile_slug, mono: true },
+          { term: m.microphone_profile(), value: shownChoice.slug || null, mono: true },
           {
             term: m.microphone_sample_rate(),
             value: capture ? formatSampleRate(capture.sample_rate_hz, i18n.locale) : null,

@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { Schemas } from "#lib/api/client.ts";
 import { i18n } from "#lib/i18n/locale.svelte.ts";
 import ProfileFacts from "./ProfileFacts.svelte";
-import { findProfile, profileFactSections } from "./profile-facts.ts";
+import { findProfile, inspectedProfileChoice, profileFactSections } from "./profile-facts.ts";
 
 const ULTRASONIC_PROFILE: Schemas["MicrophoneProfile"] = {
   slug: "ultramic_384_evo",
@@ -169,5 +169,32 @@ describe("microphone profile facts", () => {
     expect(html).toContain("Full-spectrum ultrasonic USB microphone");
     expect(html).toContain("384\u00a0kHz");
     expect(html).toContain("FLAC");
+  });
+
+  it("follows the form's chosen profile when editable and marks unsaved previews", () => {
+    expect(inspectedProfileChoice("ultramic_384_evo", null, true)).toEqual({
+      slug: "ultramic_384_evo",
+      previewing: false,
+    });
+    expect(inspectedProfileChoice("ultramic_384_evo", "ultramic_384_evo", true)).toEqual({
+      slug: "ultramic_384_evo",
+      previewing: false,
+    });
+    expect(inspectedProfileChoice("ultramic_384_evo", "meadow_custom", true)).toEqual({
+      slug: "meadow_custom",
+      previewing: true,
+    });
+    expect(inspectedProfileChoice("ultramic_384_evo", "", true)).toEqual({
+      slug: "",
+      previewing: true,
+    });
+    expect(inspectedProfileChoice("ultramic_384_evo", "meadow_custom", false)).toEqual({
+      slug: "ultramic_384_evo",
+      previewing: false,
+    });
+    expect(inspectedProfileChoice(null, "meadow_custom", true)).toEqual({
+      slug: "meadow_custom",
+      previewing: true,
+    });
   });
 });

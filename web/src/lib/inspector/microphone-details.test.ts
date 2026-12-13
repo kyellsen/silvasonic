@@ -8,8 +8,9 @@ const mockProfiles = vi.hoisted(() => ({
 }));
 
 vi.mock("#lib/api/query.svelte.ts", async () => {
-  const actual =
-    await vi.importActual<typeof import("#lib/api/query.svelte.ts")>("#lib/api/query.svelte.ts");
+  const actual = await vi.importActual<typeof import("#lib/api/query.svelte.ts")>(
+    "#lib/api/query.svelte.ts",
+  );
   class TestQuery<T> extends actual.Query<T> {
     constructor(options?: { within?: number | (() => number) | null }) {
       super(options);
@@ -104,5 +105,22 @@ describe("MicrophoneDetails profile facts", () => {
     expect(html).toContain("UltraMic 384K EVO");
     expect(html).not.toContain('data-testid="profile-browser-toggle"');
     expect(html).not.toContain('data-testid="profile-browser-select"');
+  });
+
+  it("renders an unknown profile's slug and notice inside the microphone inspector", () => {
+    const unknownMic: Schemas["Microphone"] = { ...MIC, profile_slug: "removed_profile" };
+    station.microphones.state = {
+      kind: "ok",
+      data: { items: [unknownMic], next_cursor: null },
+    };
+    mockProfiles.next = {
+      kind: "ok",
+      data: { items: [PROFILE], next_cursor: null },
+    };
+
+    const html = render(MicrophoneDetails, { props: { microphone: unknownMic } }).body;
+    expect(html).toContain('data-profile-state="unknown"');
+    expect(html).toContain("removed_profile");
+    expect(html).toContain('data-testid="profile-unknown"');
   });
 });
