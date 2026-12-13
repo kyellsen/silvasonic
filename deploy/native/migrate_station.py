@@ -174,24 +174,50 @@ class MigrateError(RuntimeError):
 
 
 class _MigrationInterruptedError(Exception):
-    """Raised when SIGINT or SIGTERM interrupts an active ``forward`` step."""
+    """Raised at safe checkpoints when SIGINT or SIGTERM arrives during ``forward``."""
+
+
+_INTERRUPT_SIGNAL: list[str | None] = [None]
+_SUPPRESS_INTERRUPT: list[bool] = [False]
+
+
+def _check_interrupted() -> None:
+    """Raise ``_MigrationInterruptedError`` at a safe checkpoint if a signal was recorded."""
+    if _SUPPRESS_INTERRUPT[0]:
+        return
+    sig_name = _INTERRUPT_SIGNAL[0]
+    if sig_name is not None:
+        raise _MigrationInterruptedError(f"interrupted by {sig_name}")
+
+
+def _poll_sleep() -> None:
+    """Sleep one polling interval while checking for recorded interrupt signals."""
+    _check_interrupted()
+    time.sleep(_POLL_INTERVAL_S)
+    _check_interrupted()
 
 
 @contextlib.contextmanager
 def _forward_signal_guard() -> Any:
-    """Ignore SIGHUP and turn SIGINT/SIGTERM into ``_MigrationInterruptedError`` during forward.
+    """Ignore SIGHUP and record SIGINT/SIGTERM without raising inside the signal handler.
 
-    Yields a mutable flag ``in_rollback = [False]``. Setting ``in_rollback[0] = True`` suppresses
-    subsequent SIGINT/SIGTERM signals while automatic rollback restores Stage 1.
+    Signal handlers in ``deploy/native/*.py`` must only record the signal and return (never raise).
+    Yields a callable ``suppress_for_rollback()`` that suppresses recorded signals while automatic
+    rollback restores Stage 1.
     """
-    in_rollback = [False]
+    _INTERRUPT_SIGNAL[0] = None
+    _SUPPRESS_INTERRUPT[0] = False
     prev_handlers: dict[int, Any] = {}
 
     def _handle_interrupt(signum: int, _frame: Any) -> None:
-        if in_rollback[0]:
+        if _SUPPRESS_INTERRUPT[0]:
             return
-        sig_name = signal.Signals(signum).name
-        raise _MigrationInterruptedError(f"interrupted by {sig_name}")
+        if _INTERRUPT_SIGNAL[0] is None:
+            _INTERRUPT_SIGNAL[0] = signal.Signals(signum).name
+
+    def _suppress_for_rollback() -> None:
+        _SUPPRESS_INTERRUPT[0] = True
+        _INTERRUPT_SIGNAL[0] = None
 
     try:
         if hasattr(signal, "SIGHUP"):
@@ -199,12 +225,14 @@ def _forward_signal_guard() -> Any:
         prev_handlers[int(signal.SIGINT)] = signal.signal(signal.SIGINT, _handle_interrupt)
         prev_handlers[int(signal.SIGTERM)] = signal.signal(signal.SIGTERM, _handle_interrupt)
     except ValueError:
-        yield in_rollback
+        yield _suppress_for_rollback
         return
 
     try:
-        yield in_rollback
+        yield _suppress_for_rollback
     finally:
+        _INTERRUPT_SIGNAL[0] = None
+        _SUPPRESS_INTERRUPT[0] = False
         for sig_num, prev_handler in prev_handlers.items():
             with contextlib.suppress(OSError, ValueError):
                 signal.signal(sig_num, prev_handler)
@@ -301,23 +329,66 @@ def _run_cmd(
 ) -> subprocess.CompletedProcess[str]:
     """Run an external command on ``PATH``, never passing secrets on argv."""
     _assert_no_secret_in_argv(argv)
+    _check_interrupted()
     env = dict(os.environ)
     if env_extra:
         env.update(env_extra)
     try:
-        return subprocess.run(
+        proc = subprocess.Popen(
             argv,
-            input=input_text,
-            capture_output=True,
+            stdin=subprocess.PIPE if input_text is not None else None,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
             env=env,
-            timeout=timeout,
-            check=False,
         )
     except FileNotFoundError as exc:
         raise MigrateError(EXIT_ERROR, f"required command not found on PATH: {argv[0]}") from exc
-    except subprocess.TimeoutExpired as exc:
-        raise MigrateError(EXIT_ERROR, f"command timed out after {timeout}s: {argv[0]}") from exc
+
+    with proc:
+        if input_text is not None and proc.stdin is not None:
+            with contextlib.suppress(BrokenPipeError, OSError):
+                proc.stdin.write(input_text)
+            with contextlib.suppress(OSError):
+                proc.stdin.close()
+            proc.stdin = None
+
+        deadline = time.monotonic() + timeout
+        stdout_text = ""
+        stderr_text = ""
+        while True:
+            _check_interrupted()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                with contextlib.suppress(OSError):
+                    proc.kill()
+                proc.communicate()
+                raise MigrateError(EXIT_ERROR, f"command timed out after {timeout}s: {argv[0]}")
+            slice_s = min(0.1, remaining)
+            try:
+                stdout_text, stderr_text = proc.communicate(timeout=slice_s)
+                break
+            except subprocess.TimeoutExpired:
+                if not _SUPPRESS_INTERRUPT[0] and _INTERRUPT_SIGNAL[0] is not None:
+                    with contextlib.suppress(OSError):
+                        proc.terminate()
+                    try:
+                        proc.wait(timeout=0.5)
+                    except subprocess.TimeoutExpired:
+                        with contextlib.suppress(OSError):
+                            proc.kill()
+                        proc.wait()
+                    for stream in (proc.stdout, proc.stderr):
+                        if stream is not None:
+                            with contextlib.suppress(OSError):
+                                stream.close()
+                    _check_interrupted()
+        return subprocess.CompletedProcess(
+            args=argv,
+            returncode=proc.returncode if proc.returncode is not None else 1,
+            stdout=stdout_text,
+            stderr=stderr_text,
+        )
 
 
 def _run_user_session(
@@ -1890,7 +1961,7 @@ def _verify_recorder_recording(
 
         if time.monotonic() >= deadline:
             return False, last_reason, None
-        time.sleep(_POLL_INTERVAL_S)
+        _poll_sleep()
 
 
 def _check_recorder_still_recording(
@@ -1934,7 +2005,7 @@ def _poll_api_health(url: str, *, timeout_s: float) -> tuple[bool, str]:
             last_err = str(exc)
         if time.monotonic() >= deadline:
             return False, last_err
-        time.sleep(_POLL_INTERVAL_S)
+        _poll_sleep()
 
 
 def _poll_controller_first_reconcile(
@@ -2015,7 +2086,7 @@ def _poll_controller_first_reconcile(
                         return True, "ok"
         if time.monotonic() >= deadline:
             return False, last_reason
-        time.sleep(_POLL_INTERVAL_S)
+        _poll_sleep()
 
 
 def _step_stop_containers(state: dict[str, Any]) -> None:
@@ -2363,7 +2434,7 @@ def _step_stop_recorders(state: dict[str, Any], *, timeout_s: float) -> None:
         while _is_unit_active(unit):
             if time.monotonic() >= deadline:
                 raise MigrateError(EXIT_ERROR, f"timed out waiting for {unit} to become inactive")
-            time.sleep(_POLL_INTERVAL_S)
+            _poll_sleep()
 
     state["recorders_stopped_wall_s"] = time.time()
     state["recording"] = False
@@ -2956,7 +3027,7 @@ def cmd_forward(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         ),
     ]
 
-    with _forward_signal_guard() as in_rollback:
+    with _forward_signal_guard() as suppress_for_rollback:
         for step_num, step_name, runner in step_runners:
             if step_name in completed:
                 continue
@@ -2964,7 +3035,9 @@ def cmd_forward(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 state["recording"] = False
                 _save_state(root, state)
             try:
+                _check_interrupted()
                 runner()
+                _check_interrupted()
             except (Exception, KeyboardInterrupt) as exc:
                 if not isinstance(exc, MigrateError):
                     safe_tb = _redact_text(traceback.format_exc(), root=root)
@@ -2979,7 +3052,7 @@ def cmd_forward(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                     _save_state(root, state)
 
                 if 7 <= step_num <= 11 and not args.no_auto_rollback:
-                    in_rollback[0] = True
+                    suppress_for_rollback()
                     try:
                         rb_info = _execute_rollback(
                             root,
@@ -3257,7 +3330,7 @@ def _execute_rollback(
         while _is_unit_active(unit):
             if time.monotonic() >= stop_deadline:
                 raise MigrateError(EXIT_ERROR, f"rollback timed out waiting for {unit} to stop")
-            time.sleep(_POLL_INTERVAL_S)
+            _poll_sleep()
     rb_steps.append("stop_stage2_services")
 
     # M6 Step 2: Database restore if user_version increased; keep snapshot; set Stage 2 DB aside.
