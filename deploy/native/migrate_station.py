@@ -858,6 +858,51 @@ def _is_already_migrated(root: Path) -> tuple[bool, dict[str, Any] | None, str |
     return False, state, current
 
 
+def _list_non_active_recorder_units() -> list[tuple[str, str]]:
+    """Return ``(unit, state)`` for Recorder units in activating/reloading/deactivating/failed."""
+    proc = _run_cmd(
+        [
+            "systemctl",
+            "list-units",
+            "--type=service",
+            "--state=activating,reloading,deactivating,failed",
+            "--no-legend",
+            "--no-pager",
+            "--plain",
+            _install._RECORDER_UNIT_GLOB,
+        ],
+        timeout=15.0,
+    )
+    if proc.returncode != 0:
+        return []
+    found: list[tuple[str, str]] = []
+    for line in proc.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 3 and parts[0].startswith("silvasonic-recorder@"):
+            found.append((parts[0], parts[2]))
+    return found
+
+
+def _read_proc_uid(root: Path, pid: int) -> int | None:
+    """Read effective UID from ``<root>/proc/<pid>/status``, or None if unavailable."""
+    if pid <= 0:
+        return None
+    status_file = root / "proc" / str(pid) / "status"
+    try:
+        text = status_file.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as _exc:
+        return None
+    for line in text.splitlines():
+        if line.startswith("Uid:"):
+            parts = line.split()
+            if len(parts) >= 3:
+                try:
+                    return int(parts[2])
+                except ValueError:
+                    return None
+    return None
+
+
 def _is_unit_active(unit: str) -> bool:
     proc = _run_cmd(["systemctl", "is-active", unit], timeout=15.0)
     return proc.returncode == 0 and proc.stdout.strip() == "active"
@@ -1481,14 +1526,18 @@ def _evaluate_check(
             except _install.InstallerError as exc:
                 _fail("database_readable", str(exc))
 
-    # 9. Every active silvasonic-recorder@*.service reports 'recording'.
+    # 9. Every active silvasonic-recorder@*.service reports 'recording'; none activating/failed.
     try:
         active_units = list(_install._list_active_recorder_units())
+        non_active_units = _list_non_active_recorder_units()
         ctx.active_recorder_units = active_units
         ctx.recorder_instances = [_install._instance_from_unit(u) for u in active_units]
         runtime_path = station_env.runtime_path if station_env is not None else STAGE2_RUNTIME_PATH
         now = time.time()
         bad_recorders: list[str] = []
+        for unit, u_state in non_active_units:
+            inst_id = _install._instance_from_unit(unit)
+            bad_recorders.append(f"{inst_id}: systemd state={u_state!r} (expected 'active')")
         for unit in active_units:
             inst_id = _install._instance_from_unit(unit)
             status_path = _install.under_root(root, runtime_path) / inst_id / "status.json"
@@ -1509,14 +1558,14 @@ def _evaluate_check(
             age_s = now - float(doc["timestamp"])
             if age_s > max_age_s:
                 bad_recorders.append(f"{inst_id}: status stale ({age_s:.0f}s > {max_age_s:.0f}s)")
-        if not active_units:
+        if not active_units and not non_active_units:
             warnings.append(
                 "no active silvasonic-recorder@*.service units found; recording is false"
             )
         if bad_recorders:
             _fail(
                 "recorders_recording",
-                "active Recorder(s) not reporting fresh 'recording': " + "; ".join(bad_recorders),
+                "Recorder(s) not reporting fresh 'recording': " + "; ".join(bad_recorders),
             )
     except _install.InstallerError as exc:
         _fail("recorders_recording", str(exc))
@@ -1998,6 +2047,7 @@ def _verify_recorder_recording(
     started_wall_s: float,
     timeout_s: float,
     stopped_wall_s: float = 0.0,
+    expected_uid: int | None = None,
 ) -> tuple[bool, str, float | None]:
     """Wait until ``unit`` is active on ``expected_release`` and reporting ``recording``."""
     instance_id = _install._instance_from_unit(unit)
@@ -2011,8 +2061,13 @@ def _verify_recorder_recording(
         else:
             pid = _install._unit_main_pid(unit)
             exe = _install._read_proc_exe(root, pid)
+            actual_uid = _read_proc_uid(root, pid) if expected_uid is not None else None
             if not _install._exe_in_release(root, exe, expected_release):
                 last_reason = f"exe_outside_release (pid={pid}, exe={exe!r})"
+            elif expected_uid is not None and actual_uid != expected_uid:
+                last_reason = (
+                    f"uid_mismatch (pid={pid}, expected={expected_uid}, got={actual_uid!r})"
+                )
             else:
                 doc, st, err = _install.read_and_validate_status(
                     status_path, expected_instance_id=instance_id
@@ -2050,7 +2105,12 @@ def _verify_recorder_recording(
 
 
 def _check_recorder_still_recording(
-    root: Path, runtime_path: str, unit: str, expected_release: str
+    root: Path,
+    runtime_path: str,
+    unit: str,
+    expected_release: str,
+    *,
+    expected_uid: int | None = None,
 ) -> tuple[bool, str]:
     """Single-shot check that ``unit`` is still active and reporting ``recording``."""
     if not _is_unit_active(unit):
@@ -2059,6 +2119,13 @@ def _check_recorder_still_recording(
     exe = _install._read_proc_exe(root, pid)
     if not _install._exe_in_release(root, exe, expected_release):
         return False, f"exe_outside_release (pid={pid}, exe={exe!r})"
+    if expected_uid is not None:
+        actual_uid = _read_proc_uid(root, pid)
+        if actual_uid != expected_uid:
+            return (
+                False,
+                f"uid_mismatch (pid={pid}, expected={expected_uid}, got={actual_uid!r})",
+            )
     instance_id = _install._instance_from_unit(unit)
     status_path = _install.under_root(root, runtime_path) / instance_id / "status.json"
     doc, _st, err = _install.read_and_validate_status(status_path, expected_instance_id=instance_id)
@@ -2283,14 +2350,15 @@ def _step_move_leftovers(root: Path, state: dict[str, Any]) -> None:
         os.chown(leftovers_dir, 0, 0)
 
     moved: list[dict[str, Any]] = list(state.get("moved_leftovers", []))
-    already_rels = {entry["rel"] for entry in moved}
+    by_rel: dict[str, dict[str, Any]] = {str(entry["rel"]): entry for entry in moved}
     for rel in LEFTOVER_RELS:
         src = root / rel
-        backup_name = rel.replace("/", "__")
-        dst = leftovers_dir / backup_name
-        if rel in already_rels:
-            if (src.exists() or src.is_symlink()) and not (dst.exists() or dst.is_symlink()):
-                os.replace(src, dst)
+        if rel in by_rel:
+            dst_prev = leftovers_dir / str(by_rel[rel]["backup"])
+            if (src.exists() or src.is_symlink()) and not (
+                dst_prev.exists() or dst_prev.is_symlink()
+            ):
+                os.replace(src, dst_prev)
                 parent = src.parent
                 if parent.name.endswith(".d") and parent.is_dir() and not parent.is_symlink():
                     with contextlib.suppress(OSError):
@@ -2302,24 +2370,23 @@ def _step_move_leftovers(root: Path, state: dict[str, Any]) -> None:
         st = os.lstat(src)
         is_link = stat.S_ISLNK(st.st_mode)
         link_target = os.readlink(src) if is_link else None
+        dst = _unique_aside_path(leftovers_dir, rel.replace("/", "__"))
+        backup_name = dst.name
         # Persist the leftover record BEFORE os.replace so a kill right after moving the file
         # never strands the leftover in the state directory on resume/rollback.
-        moved.append(
-            {
-                "rel": rel,
-                "backup": backup_name,
-                "mode": st.st_mode & 0o777,
-                "uid": st.st_uid,
-                "gid": st.st_gid,
-                "is_symlink": is_link,
-                "link_target": link_target,
-            }
-        )
-        already_rels.add(rel)
+        entry = {
+            "rel": rel,
+            "backup": backup_name,
+            "mode": st.st_mode & 0o777,
+            "uid": st.st_uid,
+            "gid": st.st_gid,
+            "is_symlink": is_link,
+            "link_target": link_target,
+        }
+        moved.append(entry)
+        by_rel[rel] = entry
         state["moved_leftovers"] = list(moved)
         _save_state(root, state)
-        if dst.exists() or dst.is_symlink():
-            dst.unlink()
         os.replace(src, dst)
         parent = src.parent
         if parent.name.endswith(".d") and parent.is_dir() and not parent.is_symlink():
@@ -2421,15 +2488,8 @@ def _step_write_credentials(
             os.chown(backup_dir, 0, 0)
         st = os.lstat(src)
         is_sym = stat.S_ISLNK(st.st_mode)
-        backup_name = rel.replace("/", "__")
-        dst = backup_dir / backup_name
-        if dst.exists() or dst.is_symlink():
-            dst.unlink()
-        os.replace(src, dst)
-        if not is_sym:
-            os.chmod(dst, 0o600)
-            if os.geteuid() == 0:
-                os.chown(dst, 0, 0)
+        dst = _unique_aside_path(backup_dir, rel.replace("/", "__"))
+        backup_name = dst.name
         preexisting_backups.append(
             {
                 "rel": rel,
@@ -2443,6 +2503,11 @@ def _step_write_credentials(
         backed_up_rels.add(rel)
         state["preexisting_credential_backups"] = list(preexisting_backups)
         _save_state(root, state)
+        os.replace(src, dst)
+        if not is_sym:
+            os.chmod(dst, 0o600)
+            if os.geteuid() == 0:
+                os.chown(dst, 0, 0)
 
     _ensure_credentials_dir(root)
     enc_path = root / _install._ENCRYPTION_KEY_REL
@@ -2626,6 +2691,29 @@ def _unique_aside_path(directory: Path, base_name: str) -> Path:
     return candidate
 
 
+def _ensure_rollback_aside_dir(state_dir: Path) -> Path:
+    aside_dir = state_dir / "rollback-aside"
+    if not aside_dir.exists():
+        os.mkdir(aside_dir, 0o700)
+    os.chmod(aside_dir, 0o700)
+    if os.geteuid() == 0:
+        os.chown(aside_dir, 0, 0)
+    return aside_dir
+
+
+def _move_live_file_aside(path: Path, state_dir: Path, label: str) -> None:
+    """Move an existing live file/symlink into ``rollback-aside/`` instead of deleting."""
+    if not path.exists() and not path.is_symlink():
+        return
+    aside_dir = _ensure_rollback_aside_dir(state_dir)
+    dst = _unique_aside_path(aside_dir, label)
+    os.replace(path, dst)
+    if not dst.is_symlink():
+        os.chmod(dst, 0o600)
+        if os.geteuid() == 0:
+            os.chown(dst, 0, 0)
+
+
 def _step_write_station_env(root: Path, state: dict[str, Any]) -> None:
     """M5 Step 9: write Stage 2 station.env via install.py init-env + explicit allowlist."""
     state_dir = _ensure_state_dir(root)
@@ -2734,6 +2822,13 @@ def _step_start_and_verify_recorders(
             raise MigrateError(EXIT_ERROR, f"failed to start {unit}: {detail}")
         launch_meta.append((unit, before_mtime_ns, started_wall_s))
 
+    target_dir = root / STAGE2_DATA_ROOT.lstrip("/")
+    expected_stage2_uid = (
+        int(state["station_uid"])
+        if os.geteuid() == 0
+        else (os.lstat(target_dir).st_uid if target_dir.exists() else int(state["station_uid"]))
+    )
+
     verified_times: list[float] = []
     for unit, before_mtime_ns, started_wall_s in launch_meta:
         ok, reason, rec_wall_s = _verify_recorder_recording(
@@ -2745,6 +2840,7 @@ def _step_start_and_verify_recorders(
             started_wall_s=started_wall_s,
             timeout_s=timeout_s,
             stopped_wall_s=stopped_wall,
+            expected_uid=expected_stage2_uid,
         )
         if not ok or rec_wall_s is None:
             raise MigrateError(EXIT_ERROR, f"Recorder {unit} failed Stage 2 verification: {reason}")
@@ -2856,11 +2952,17 @@ def _step_verify_stage2(root: Path, state: dict[str, Any], *, timeout_s: float) 
 
     # Re-check active Recorders before checking surviving configs so state["recording"]
     # accurately reflects any Recorder that already dropped out of recording (e.g. no_config).
+    target_dir = root / STAGE2_DATA_ROOT.lstrip("/")
+    expected_stage2_uid = (
+        int(state["station_uid"])
+        if os.geteuid() == 0
+        else (os.lstat(target_dir).st_uid if target_dir.exists() else int(state["station_uid"]))
+    )
     active_recorders: list[str] = list(state.get("active_recorders", []))
     recorder_failures: list[str] = []
     for unit in active_recorders:
         rec_ok, rec_err = _check_recorder_still_recording(
-            root, STAGE2_RUNTIME_PATH, unit, target_release
+            root, STAGE2_RUNTIME_PATH, unit, target_release, expected_uid=expected_stage2_uid
         )
         if not rec_ok:
             recorder_failures.append(f"{unit}: {rec_err}")
@@ -3568,7 +3670,7 @@ def _restore_missing_recorder_dropins(root: Path, state: dict[str, Any]) -> list
                 continue
             _install._ensure_dir_mode(dropin_dir, mode=0o755, root=root)
             if dest.exists() or dest.is_symlink():
-                dest.unlink()
+                _move_live_file_aside(dest, state_dir, f"dropin__{name}__replaced")
             os.symlink(target, dest)
             restored.append(name)
             continue
@@ -3946,18 +4048,11 @@ def _execute_rollback(
             or bool(state.get("written_credential_files"))
             or bool(state.get("preexisting_credential_backups"))
         ):
-            aside_dir = state_dir / "rollback-aside"
-            if not aside_dir.exists():
-                os.mkdir(aside_dir, 0o700)
-            os.chmod(aside_dir, 0o700)
-            if os.geteuid() == 0:
-                os.chown(aside_dir, 0, 0)
+            aside_dir = _ensure_rollback_aside_dir(state_dir)
             for rel in state.get("written_credential_files", []):
                 src = root / rel
                 if src.exists() or src.is_symlink():
-                    dst = aside_dir / rel.replace("/", "__")
-                    if dst.exists() or dst.is_symlink():
-                        dst.unlink()
+                    dst = _unique_aside_path(aside_dir, rel.replace("/", "__"))
                     os.replace(src, dst)
                     if not dst.is_symlink():
                         os.chmod(dst, 0o600)
@@ -3975,8 +4070,7 @@ def _execute_rollback(
                     _ensure_credentials_dir(root)
                 else:
                     _install._ensure_dir_mode(dest.parent, mode=0o755, root=root)
-                if dest.exists() or dest.is_symlink():
-                    dest.unlink()
+                _move_live_file_aside(dest, state_dir, rel.replace("/", "__") + "__replaced")
                 os.replace(src, dest)
                 if not entry.get("is_symlink"):
                     os.chmod(dest, int(entry.get("mode", 0o600)) & 0o777)
@@ -3999,8 +4093,7 @@ def _execute_rollback(
                 if not src.exists() and not src.is_symlink():
                     continue
                 _install._ensure_dir_mode(dest.parent, mode=0o755, root=root)
-                if dest.exists() or dest.is_symlink():
-                    dest.unlink()
+                _move_live_file_aside(dest, state_dir, rel.replace("/", "__") + "__replaced")
                 os.replace(src, dest)
                 if not entry.get("is_symlink"):
                     os.chmod(dest, int(entry.get("mode", 0o644)) & 0o777)
@@ -4071,6 +4164,7 @@ def _execute_rollback(
                 raise MigrateError(EXIT_ERROR, f"failed to start Stage 1 network helper: {detail}")
 
         stage1_runtime = str(state.get("stage1_runtime_path", STAGE2_RUNTIME_PATH))
+        expected_stage1_uid = int(state["old_data_uid"])
         if recorders_touched or bool(restored_dropins):
             for unit in recorder_units:
                 inst_id = _install._instance_from_unit(unit)
@@ -4094,6 +4188,7 @@ def _execute_rollback(
                     before_mtime_ns=before_mtime_ns,
                     started_wall_s=started_wall_s,
                     timeout_s=check_timeout,
+                    expected_uid=expected_stage1_uid,
                 )
                 if not ok:
                     raise MigrateError(
@@ -4105,7 +4200,11 @@ def _execute_rollback(
             bad_units: list[str] = []
             for unit in recorder_units:
                 still_ok, reason = _check_recorder_still_recording(
-                    root, stage1_runtime, unit, stage1_release
+                    root,
+                    stage1_runtime,
+                    unit,
+                    stage1_release,
+                    expected_uid=expected_stage1_uid,
                 )
                 if not still_ok:
                     bad_units.append(f"{unit}: {reason}")
