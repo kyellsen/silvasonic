@@ -1269,15 +1269,18 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/weather/current": {
+    "/environment/current": {
         parameters: {
             query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
-        /** The latest observation */
-        get: operations["getCurrentWeather"];
+        /**
+         * Newest value of each environmental quantity, with sources, distance and attribution
+         * @description Returns the latest observation for every available quantity from the environmental quantity catalogue, preferring a local `sensor` to a `provider_station` to a `model_grid`, with its age (`age_s`) at response time. `sources` lists all sources known on the station with their distance and licence attribution (e.g. CC BY 4.0). Returns `200` with empty `items` (and any known `sources`) when no observation has been recorded yet.
+         */
+        get: operations["getCurrentEnvironment"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1286,15 +1289,18 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/weather/observations": {
+    "/environment/observations": {
         parameters: {
             query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
-        /** Observations over time, for charts and correlation with detections */
-        get: operations["listWeatherObservations"];
+        /**
+         * Environmental observations over time for charts, by quantity and source
+         * @description Returns observations within the required UTC range `[from, to)` (or `(from, to]` for aggregated end-of-interval series) grouped by series, either in each series' native interval (`bucket=native`) or aggregated into coarser server-computed steps (`hour`, `day`). Requests with `to <= from` or a `native` span larger than the server's window limit return `422`. When `bucket != native`, each bucket is labelled by its UTC end timestamp (`observed_at`), carries the worst quality among its contributing observations (`suspect` > `unchecked` > `checked`), and combines values by the series' own aggregation where that already fixes the reduction (`max` for `max`, `min` for `min`, `sum` for `sum`), or otherwise by the quantity's natural rule: circular (vector) mean for directional angles (`wind_direction`, `wind_gust_direction`), sum for totals and durations (`precipitation_amount`, `precipitation_duration`), maximum for maxima and binary indicators (`wind_gust_maximum`, `wind_speed_rolling_mean_maximum`, `precipitation_index`), minimum for minima (`wind_speed_minimum`), and arithmetic mean for remaining scalar quantities. Each returned series keeps its native `interval_s` (`null` for `instant`), while the top-level `bucket` states the returned step. `sources` carries the distance and licence attribution of every source referenced by `series`.
+         */
+        get: operations["getEnvironmentObservations"];
         put?: never;
         post?: never;
         delete?: never;
@@ -3004,29 +3010,110 @@ export interface components {
             items: components["schemas"]["LogLine"][];
             next_cursor: components["schemas"]["Cursor"];
         };
-        WeatherObservation: {
-            observed_at: components["schemas"]["Timestamp"];
+        /**
+         * @description Origin kind (ADR-0053 §2.1); `model_grid` is never shown or exported as a measurement
+         * @enum {string}
+         */
+        EnvironmentSourceKind: "sensor" | "provider_station" | "model_grid";
+        /** @enum {string} */
+        EnvironmentAggregation: "instant" | "mean" | "sum" | "min" | "max";
+        /**
+         * @description Quality state reported by the source (ADR-0053 §2.2)
+         * @enum {string}
+         */
+        EnvironmentQuality: "unchecked" | "checked" | "suspect";
+        /**
+         * @description Outcome of a fetch from a provider or model (ADR-0053 §2.2); `superseded` means a later overlapping fetch of the same source took the write lock before this fetch finished writing
+         * @enum {string}
+         */
+        EnvironmentFetchOutcome: "success" | "empty" | "partial" | "failed" | "superseded";
+        EnvironmentSource: {
+            id: components["schemas"]["Uuid"];
+            kind: components["schemas"]["EnvironmentSourceKind"];
             /**
-             * @example open_meteo
-             * @example bme280
+             * @example dwd
+             * @example local
              */
-            source: string;
-            forecast: boolean;
-            temperature_c?: number | null;
-            humidity_percent?: number | null;
-            pressure_hpa?: number | null;
-            wind_speed_kmh?: number | null;
-            wind_gusts_kmh?: number | null;
-            precipitation_mm?: number | null;
-            cloud_cover_percent?: number | null;
-            uv_index?: number | null;
-            sunshine_duration_s?: number | null;
-            /** @description WMO weather code */
-            weather_code?: number | null;
+            provider: string;
+            /**
+             * @description Identifier assigned by the provider or local sensor address
+             * @example FX-0001
+             */
+            provider_id: string;
+            /** @example North Sea Buoy */
+            name: string;
+            location?: components["schemas"]["Location"] | null;
+            /** @description Distance from the station in metres; `null` when not applicable */
+            distance_m: number | null;
+            /** @description Licence attribution to display wherever values of this source are shown */
+            attribution: string | null;
+            last_observed_at?: components["schemas"]["NullableTimestamp"];
+            /** @description Newest fetch record for this source; `null` for sensors */
+            last_fetched_at?: components["schemas"]["NullableTimestamp"];
         };
-        WeatherObservationPage: {
-            items: components["schemas"]["WeatherObservation"][];
-            next_cursor: components["schemas"]["Cursor"];
+        EnvironmentCurrentValue: {
+            /**
+             * @description Key from the environmental quantity catalogue
+             * @example air_temperature
+             */
+            quantity: string;
+            labels: components["schemas"]["LocalizedText"];
+            /**
+             * @description UCUM storage unit code
+             * @example Cel
+             */
+            unit: string;
+            value: number;
+            /** @description UTC observation time; end of interval for aggregated series */
+            observed_at: components["schemas"]["Timestamp"];
+            /** @description Seconds since `observed_at` at response time */
+            age_s: number;
+            quality: components["schemas"]["EnvironmentQuality"];
+            aggregation: components["schemas"]["EnvironmentAggregation"];
+            /** @description Aggregation interval in seconds; `null` for `instant` */
+            interval_s?: number | null;
+            /** @description Measurement height above ground in metres, if known */
+            height_m?: number | null;
+            source_id: components["schemas"]["Uuid"];
+            source_kind: components["schemas"]["EnvironmentSourceKind"];
+        };
+        EnvironmentCurrent: {
+            /** @description Station UTC time at which `age_s` was computed */
+            time: components["schemas"]["Timestamp"];
+            items: components["schemas"]["EnvironmentCurrentValue"][];
+            sources: components["schemas"]["EnvironmentSource"][];
+        };
+        EnvironmentObservationPoint: {
+            /** @description UTC observation time; end of interval for aggregated series and coarser buckets */
+            observed_at: components["schemas"]["Timestamp"];
+            value: number;
+            /** @description Observation quality; for coarser buckets, worst quality among contributing rows (`suspect` > `unchecked` > `checked`) */
+            quality: components["schemas"]["EnvironmentQuality"];
+        };
+        EnvironmentSeries: {
+            id: components["schemas"]["Uuid"];
+            source_id: components["schemas"]["Uuid"];
+            /** @example wind_speed */
+            quantity: string;
+            labels: components["schemas"]["LocalizedText"];
+            /**
+             * @description UCUM storage unit code
+             * @example m/s
+             */
+            unit: string;
+            aggregation: components["schemas"]["EnvironmentAggregation"];
+            /** @description Native series interval in seconds (`null` for `instant`); top-level `bucket` names any coarser response step */
+            interval_s?: number | null;
+            height_m?: number | null;
+            items: components["schemas"]["EnvironmentObservationPoint"][];
+        };
+        EnvironmentObservations: {
+            /** @description Native series interval (`native`) or coarser server-computed step */
+            bucket: string;
+            /** @description IANA time zone used for coarser bucketing; `UTC` when `native` */
+            timezone: string;
+            sources: components["schemas"]["EnvironmentSource"][];
+            series: components["schemas"]["EnvironmentSeries"][];
         };
         ExportCreate: {
             /**
@@ -5551,7 +5638,7 @@ export interface operations {
             default: components["responses"]["Problem"];
         };
     };
-    getCurrentWeather: {
+    getCurrentEnvironment: {
         parameters: {
             query?: never;
             header?: never;
@@ -5566,25 +5653,27 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["WeatherObservation"];
+                    "application/json": components["schemas"]["EnvironmentCurrent"];
                 };
             };
-            404: components["responses"]["NotFound"];
             default: components["responses"]["Problem"];
         };
     };
-    listWeatherObservations: {
+    getEnvironmentObservations: {
         parameters: {
-            query?: {
-                /** @description Start of the time range, inclusive */
-                from?: components["parameters"]["From"];
-                /** @description End of the time range, exclusive */
-                to?: components["parameters"]["To"];
-                source?: string;
-                forecast?: boolean;
-                limit?: components["parameters"]["Limit"];
-                /** @description The `next_cursor` of the previous page */
-                cursor?: components["parameters"]["Cursor"];
+            query: {
+                /** @description Start of the time range (UTC, RFC 3339; inclusive for instant series, exclusive for aggregated end-of-interval series) */
+                from: string;
+                /** @description End of the time range (UTC, RFC 3339; exclusive for instant series, inclusive for aggregated end-of-interval series) */
+                to: string;
+                /** @description Catalogue quantity keys to include */
+                quantity?: string[];
+                /** @description Filter to one or more environmental sources */
+                source_id?: components["schemas"]["Uuid"][];
+                /** @description Native series interval or coarser server-computed step */
+                bucket?: "native" | "hour" | "day";
+                /** @description IANA time zone for bucketing; the station's when absent (UTC while the station has none) */
+                timezone?: components["parameters"]["Timezone"];
             };
             header?: never;
             path?: never;
@@ -5598,9 +5687,10 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["WeatherObservationPage"];
+                    "application/json": components["schemas"]["EnvironmentObservations"];
                 };
             };
+            422: components["responses"]["ValidationFailed"];
             default: components["responses"]["Problem"];
         };
     };

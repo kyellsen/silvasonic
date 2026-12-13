@@ -3,10 +3,13 @@
 import json
 import uuid
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
+import yaml
 from pydantic import ValidationError
 from silvasonic.core.schemas import api
+from silvasonic.core.schemas import environment as env_schemas
 
 
 @pytest.mark.unit
@@ -170,3 +173,111 @@ class TestAuthSchemas:
             outcome="success",
         )
         assert entry.actor.type == "user"
+
+
+@pytest.mark.unit
+class TestEnvironmentApiSchemas:
+    """Planned /environment read schemas match the ADR-0053 §2.4 contract."""
+
+    def test_environment_current_and_observations_round_trip(self) -> None:
+        """Current readings, sources and observation series serialise cleanly to JSON."""
+        now = datetime(2026, 6, 1, 12, 15, tzinfo=UTC)
+        observed = datetime(2026, 6, 1, 12, 10, tzinfo=UTC)
+        source_id = uuid.UUID(int=10)
+        series_id = uuid.UUID(int=11)
+
+        source = api.EnvironmentSource(
+            id=source_id,
+            kind="provider_station",
+            provider="fixture_weather",
+            provider_id="FX-0001",
+            name="North Sea Buoy",
+            location=api.Location(latitude=54.5, longitude=4.5, elevation_m=3.0),
+            distance_m=4200.0,
+            attribution="Fixture Weather Service (CC BY 4.0)",
+            last_observed_at=observed,
+            last_fetched_at=now,
+        )
+        current = api.EnvironmentCurrent(
+            time=now,
+            items=[
+                api.EnvironmentCurrentValue(
+                    quantity="wind_speed",
+                    labels={"en": "Wind speed", "de": "Windgeschwindigkeit"},
+                    unit="m/s",
+                    value=4.5,
+                    observed_at=observed,
+                    age_s=300.0,
+                    quality="checked",
+                    aggregation="mean",
+                    interval_s=600,
+                    height_m=10.0,
+                    source_id=source_id,
+                    source_kind="provider_station",
+                )
+            ],
+            sources=[source],
+        )
+        dumped_current = json.loads(current.model_dump_json())
+        assert dumped_current["items"][0]["labels"] == {
+            "en": "Wind speed",
+            "de": "Windgeschwindigkeit",
+        }
+        assert dumped_current["sources"][0]["attribution"] == "Fixture Weather Service (CC BY 4.0)"
+
+        observations = api.EnvironmentObservations(
+            bucket="native",
+            timezone="UTC",
+            sources=[source],
+            series=[
+                api.EnvironmentSeries(
+                    id=series_id,
+                    source_id=source_id,
+                    quantity="wind_speed",
+                    labels={"en": "Wind speed", "de": "Windgeschwindigkeit"},
+                    unit="m/s",
+                    aggregation="mean",
+                    interval_s=600,
+                    height_m=10.0,
+                    items=[
+                        api.EnvironmentObservationPoint(
+                            observed_at=observed,
+                            value=4.5,
+                            quality="checked",
+                        )
+                    ],
+                )
+            ],
+        )
+        dumped_obs = json.loads(observations.model_dump_json())
+        assert dumped_obs["series"][0]["items"][0]["observed_at"] == "2026-06-01T12:10:00Z"
+
+    def test_environment_closed_sets_are_reused_from_environment_schemas(self) -> None:
+        """API schemas reuse the single-source closed Literal types from schemas.environment."""
+        assert api.EnvironmentSourceKind is env_schemas.SourceKind
+        assert api.EnvironmentAggregation is env_schemas.Aggregation
+        assert api.EnvironmentQuality is env_schemas.ObservationQuality
+        assert api.EnvironmentFetchOutcome is env_schemas.FetchOutcome
+
+    def test_environment_contract_bounds_required_fields_and_responses(self) -> None:
+        """L3 & P3: required attribution/distance, bounded query, no 404, superseded outcome."""
+        openapi_path = Path(__file__).resolve().parents[4] / "docs" / "api" / "openapi.yaml"
+        spec = yaml.safe_load(openapi_path.read_text(encoding="utf-8"))
+
+        source_required = set(spec["components"]["schemas"]["EnvironmentSource"]["required"])
+        assert {"distance_m", "attribution"} <= source_required
+        assert api.EnvironmentSource.model_fields["distance_m"].is_required()
+        assert api.EnvironmentSource.model_fields["attribution"].is_required()
+
+        fetch_outcomes = spec["components"]["schemas"]["EnvironmentFetchOutcome"]["enum"]
+        assert fetch_outcomes == ["success", "empty", "partial", "failed", "superseded"]
+
+        current_op = spec["paths"]["/environment/current"]["get"]
+        assert "404" not in current_op["responses"]
+
+        obs_op = spec["paths"]["/environment/observations"]["get"]
+        assert "404" not in obs_op["responses"]
+        params = {p["name"]: p for p in obs_op["parameters"] if "name" in p}
+        assert params.get("from", {}).get("required") is True
+        assert params.get("to", {}).get("required") is True
+        assert params["bucket"]["schema"]["enum"] == ["native", "hour", "day"]
