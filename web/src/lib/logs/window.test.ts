@@ -280,4 +280,24 @@ describe("minute-precision wall time and period helpers", () => {
       },
     ]);
   });
+
+  it("hides the empty-log notice before a read succeeds and while loading, waiting, errored or stopped", async () => {
+    const mod = (await import("./window.ts")) as Record<string, unknown>;
+    const shouldShowLogEmpty = mod.shouldShowLogEmpty as
+      | ((count: number, loaded: boolean, stateKind: string) => boolean)
+      | undefined;
+    expect(shouldShowLogEmpty).toBeTypeOf("function");
+    if (!shouldShowLogEmpty) return;
+    expect(shouldShowLogEmpty(0, false, "connecting")).toBe(false);
+    expect(shouldShowLogEmpty(0, false, "waiting")).toBe(false);
+    expect(shouldShowLogEmpty(0, true, "waiting")).toBe(false);
+    expect(shouldShowLogEmpty(0, false, "loading")).toBe(false);
+    expect(shouldShowLogEmpty(0, false, "error")).toBe(false);
+    expect(shouldShowLogEmpty(0, false, "stopped")).toBe(false);
+    expect(shouldShowLogEmpty(0, true, "stopped")).toBe(false);
+    expect(shouldShowLogEmpty(1, true, "live")).toBe(false);
+    expect(shouldShowLogEmpty(0, true, "live")).toBe(true);
+    expect(shouldShowLogEmpty(0, true, "window")).toBe(true);
+    expect(shouldShowLogEmpty(0, true, "connecting")).toBe(true);
+  });
 });

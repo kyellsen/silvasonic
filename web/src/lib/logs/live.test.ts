@@ -447,6 +447,39 @@ describe("LiveLogs", () => {
     expect(logs.hasMore).toBe(true);
     expect(logs.moreFailed).toBe(true);
   });
+
+  it("reports loaded as false before the first read succeeds and while unreachable, and resets on a new query", async () => {
+    let resolveRecent!: (
+      value: ApiResult<{ items: LogLine[]; next_cursor?: string | null }>,
+    ) => void;
+    const pendingSource: LogSource = {
+      recent: () =>
+        new Promise((resolve) => {
+          resolveRecent = resolve;
+        }),
+      stream: source.stream.bind(source),
+    };
+    const pendingLogs = new LiveLogs(pendingSource, { capacity: 5, schedule: atOnce });
+    expect((pendingLogs as unknown as { loaded?: boolean }).loaded).toBe(false);
+
+    pendingLogs.start({ q: "timeout" });
+    expect(pendingLogs.state).toEqual({ kind: "connecting" });
+    expect((pendingLogs as unknown as { loaded?: boolean }).loaded).toBe(false);
+
+    resolveRecent({ kind: "unreachable" });
+    await settle();
+    expect(pendingLogs.state).toMatchObject({ kind: "waiting" });
+    expect((pendingLogs as unknown as { loaded?: boolean }).loaded).toBe(false);
+
+    pendingLogs.start({ q: "timeout" });
+    resolveRecent({ kind: "ok", data: { items: [], next_cursor: null }, response: new Response() });
+    await settle();
+    expect((pendingLogs as unknown as { loaded?: boolean }).loaded).toBe(true);
+
+    pendingLogs.start({ q: "other" });
+    expect((pendingLogs as unknown as { loaded?: boolean }).loaded).toBe(false);
+    pendingLogs.stop();
+  });
 });
 
 /** A problem document as the station answers with it. */
