@@ -82,8 +82,7 @@ export class FleetAlertListing extends Listing<FleetAlert> {
   async #askRefresh(ask: Ask<FleetAlert>, epoch: number, attempt: number): Promise<void> {
     const controller = new AbortController();
     this.#refreshController = controller;
-    const limit =
-      this.#within === null ? null : setTimeout(() => controller.abort(), this.#within);
+    const limit = this.#within === null ? null : setTimeout(() => controller.abort(), this.#within);
     let result: Awaited<ReturnType<Ask<FleetAlert>>>;
     try {
       result = await ask(undefined, controller.signal);
