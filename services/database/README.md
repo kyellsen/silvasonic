@@ -27,7 +27,7 @@
 ### Processing
 
 *   **Relational Storage:** Settings, Microphones, Microphone Profiles, Modules, Species, Users.
-*   **Time-Ordered Storage:** Recordings, Detections, Weather Observations and Uploads, indexed by time.
+*   **Time-Ordered Storage:** Recordings, Detections, Environment Observations and Uploads, indexed by time.
 *   **Long-Term Statistics:** Detection Rollups, the number of detections per hour, Microphone and Species (§8).
 
 ### Outputs
