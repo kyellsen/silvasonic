@@ -5488,3 +5488,116 @@ class TestMigrateSecretsBoundaryAndDryRun:
             assert "uid" in o_rb["error"].lower(), o_rb["error"]
         finally:
             fx.close()
+
+    def test_redaction_does_not_rewrite_old_data_host_in_state(self, tmp_path: Path) -> None:
+        """H3: weak .env secret matching a path fragment must not corrupt state.json or rollback."""
+        fx = _setup_stage1_station(
+            tmp_path, extra_env_lines=["SILVASONIC_BACKUP_PASSWORD=silvasonic-data"]
+        )
+        try:
+            c1, o1, _ = fx.run_migrate(_forward_argv(fx))
+            assert c1 == 0, o1
+            state_path = fx.root / "etc" / "silvasonic" / "stage2-migration" / "state.json"
+            st = json.loads(state_path.read_text(encoding="utf-8"))
+            assert st["old_data_host"] == fx.old_data_host, st
+            assert "<REDACTED>" not in str(st.get("snapshot_path", "")), st
+
+            c2, o2, _ = fx.run_migrate(_rollback_argv(fx))
+            assert c2 == 0, o2
+            assert fx.old_data_dir.is_dir()
+            assert not (fx.old_data_dir.parent / "<REDACTED>").exists()
+        finally:
+            fx.close()
+
+    def test_save_state_preserves_structural_fields_with_weak_secrets(self, tmp_path: Path) -> None:
+        """H3/R2-L1: state.json saves fixed structural fields unredacted; last_error is redacted."""
+        mod = _load_migrate_module()
+        mod._RUNTIME_SECRETS.clear()
+        login = pwd.getpwuid(os.getuid()).pw_name
+        mod.parse_dotenv(
+            "\n".join(
+                [
+                    "SILVASONIC_CLOUD_REMOTE_PASS=home",
+                    "SILVASONIC_BACKUP_PASSWORD=silvasonic-data",
+                    "SILVASONIC_UNIT_TOKEN=CAFE",
+                    f"SILVASONIC_LOGIN_SECRET={login}",
+                ]
+            )
+            + "\n"
+        )
+        root = tmp_path / "root"
+        (root / "etc" / "silvasonic").mkdir(parents=True)
+        state = {
+            "schema_version": 1,
+            "direction": "forward",
+            "status": "in_progress",
+            "started_at": "2026-12-13T00:00:00Z",
+            "begun_steps": ["preflight_check"],
+            "completed_steps": ["preflight_check"],
+            "rollback_begun_steps": [],
+            "rollback_completed_steps": [],
+            "failed_step": None,
+            "last_error": mod._redact_text(f"child failed with secret {login}", root=root),
+            "recording": True,
+            "old_data_host": f"/home/{login}/silvasonic-data",
+            "old_data_uid": 1000,
+            "old_data_gid": 1000,
+            "old_data_user": login,
+            "old_data_group": login,
+            "old_repo_host": f"/home/{login}/silvasonic",
+            "container_user": login,
+            "container_uid": 1000,
+            "station_user": "silvasonic",
+            "stage1_release": "0.12.0+aaaaaaaa",
+            "target_release": "0.13.0+11111111",
+            "stage1_runtime_path": "/run/silvasonic",
+            "stage1_station_env_content": (
+                f"SILVASONIC_DATA_ROOT=/home/{login}/silvasonic-data\n"
+                "SILVASONIC_RUNTIME_PATH=/run/silvasonic\n"
+            ),
+            "stage1_station_env_mode": 0o640,
+            "stage1_env_backup_name": "stage1-station.env",
+            "gateway_address": ":80",
+            "gateway_address_arg": None,
+            "user_version": 1,
+            "db_mode": 0o644,
+            "active_recorders": [f"silvasonic-recorder@{_TEST_INSTANCE_ID}.service"],
+            "recorder_instances": [_TEST_INSTANCE_ID],
+            "existing_recorder_configs": [f"{_TEST_INSTANCE_ID}.json"],
+            "snapshot_path": f"/home/{login}/silvasonic-stage1-snapshot-20261213T000000Z.db",
+            "encryption_key_sha256": "a" * 64,
+        }
+        mod._save_state(root, state)
+        loaded = json.loads((root / mod.STATE_FILE_REL).read_text(encoding="utf-8"))
+        for key, value in state.items():
+            if key == "last_error":
+                continue
+            assert loaded[key] == value, (key, loaded[key], value)
+        assert "<REDACTED>" in str(loaded["last_error"])
+
+        # Unknown / non-structural keys must be rejected by _save_state.
+        bad_state = dict(state)
+        bad_state["raw_secret_field"] = "never-allowed"
+        with pytest.raises(mod.MigrateError):
+            mod._save_state(root, bad_state)
+
+    def test_weak_env_secret_equal_to_login_name_does_not_block_forward(
+        self, tmp_path: Path
+    ) -> None:
+        """R2-L1: weak .env secret equal to login name or path/unit fragment must not break runs."""
+        login = pwd.getpwuid(os.getuid()).pw_name
+        extra = [
+            f"SILVASONIC_CLOUD_REMOTE_PASS={login}",
+            "SILVASONIC_BACKUP_PASSWORD=silvasonic-data",
+            "SILVASONIC_EXTRA_TOKEN=CAFE",
+        ]
+        fx = _setup_stage1_station(tmp_path, extra_env_lines=extra)
+        try:
+            c_f, o_f, _ = fx.run_migrate(_forward_argv(fx))
+            assert c_f == 0, o_f
+            c_rb, o_rb, _ = fx.run_migrate(_rollback_argv(fx))
+            assert c_rb == 0, o_rb
+            assert fx.old_data_dir.is_dir()
+            assert o_rb["recording"] is True
+        finally:
+            fx.close()
