@@ -177,8 +177,9 @@ test("R1: stations list defaults to active alerts, switches to all/resolved in t
   await expect(resolvedRow.getByTestId("fleet-alert-times")).toContainText("Ended");
   await expect(resolvedRow.getByTestId("fleet-alert-times")).toContainText("3 dropped reports");
 
-  // Load page 2 via ListFooter "Show more" button.
+  // Load page 2 via ListFooter "Show more" button (no redundant cut note beside it).
   await expect(page.getByTestId("list-shown")).toHaveText("Shown: 2");
+  await expect(page.getByTestId("fleet-alerts-cut")).toHaveCount(0);
   const page2Req = asked(page, "/alerts", { cursor: "offset:2" });
   await page.getByRole("button", { name: "Show more" }).click();
   await page2Req;
@@ -253,6 +254,7 @@ test("R1: station detail page shows resolved alert history with paging and keeps
   await expect(page).toHaveURL(/[?&]alerts=all\b/);
   await expect(alertsPanel.getByTestId("fleet-alert")).toHaveCount(1);
   await expect(alertsPanel.getByTestId("list-shown")).toHaveText("Shown: 1");
+  await expect(alertsPanel.getByTestId("fleet-detail-alerts-cut")).toHaveCount(0);
 
   const nextReq = asked(page, "/alerts", { station_id: silent.id, cursor: "offset:1" });
   await alertsPanel.getByRole("button", { name: "Show more" }).click();
