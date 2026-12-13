@@ -3525,6 +3525,103 @@ class TestMigrateFailuresAndResume:
         finally:
             fx.close()
 
+    def test_resume_refusal_json_carries_recording_and_failed_step(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """M1: resume refusal and corrupt state.json always report live recording & failed_step."""
+        fx = _setup_stage1_station(tmp_path)
+        try:
+            mod = _load_migrate_module()
+            monkeypatch.setenv("PATH", str(fx.bin_dir))
+            monkeypatch.setenv("SILVASONIC_MIGRATE_API_HEALTH_URL", fx.api_health_url)
+
+            def _kill(_root: Path, _state: dict[str, Any]) -> None:
+                raise SystemExit(137)
+
+            monkeypatch.setattr(mod, "_step_write_station_env", _kill)
+            with pytest.raises(SystemExit):
+                mod.main(_forward_argv(fx))
+
+            other, _rel = _build_release_tarball(
+                tmp_path / "other", version="0.14.0", commit="c" * 40, stage=2
+            )
+            for extra in ((), ("--dry-run",)):
+                argv = _forward_argv(fx, *extra)
+                argv[argv.index("--tarball") + 1] = str(other)
+                code, out, _ = fx.run_migrate(argv)
+                assert code == 3, (extra, out)
+                # Recorders stopped in step 7 and never restarted: station is NOT recording.
+                assert "recording" in out and out["recording"] is False, (extra, out)
+                assert isinstance(out.get("failed_step"), str) and out["failed_step"], (extra, out)
+
+            # Corrupt state.json: every forward/rollback/dry-run exit reports live recording & step.
+            state_path = fx.root / "etc" / "silvasonic" / "stage2-migration" / "state.json"
+            state_path.write_text("{corrupt-json", encoding="utf-8")
+            for argv in (
+                _forward_argv(fx),
+                _forward_argv(fx, "--dry-run"),
+                _rollback_argv(fx),
+                _rollback_argv(fx, "--dry-run"),
+            ):
+                code_c, out_c, _ = fx.run_migrate(argv)
+                assert code_c == 1, (argv, out_c)
+                assert "recording" in out_c and out_c["recording"] is False, (argv, out_c)
+                assert isinstance(out_c.get("failed_step"), str) and out_c["failed_step"], (
+                    argv,
+                    out_c,
+                )
+
+            # Mark Recorder active with fresh status: live measurement must now return True.
+            s_doc = json.loads(fx.systemctl_state.read_text(encoding="utf-8"))
+            s_doc["units"][_TEST_RECORDER_UNIT]["active"] = True
+            fx.systemctl_state.write_text(json.dumps(s_doc), encoding="utf-8")
+            _write_recorder_status(
+                fx.root / "run" / "silvasonic",
+                _TEST_INSTANCE_ID,
+                release_id=fx.stage1_release,
+                state="recording",
+            )
+            for argv in (_forward_argv(fx), _rollback_argv(fx)):
+                code_l, out_l, _ = fx.run_migrate(argv)
+                assert code_l == 1, (argv, out_l)
+                assert "recording" in out_l and out_l["recording"] is True, (argv, out_l)
+                assert isinstance(out_l.get("failed_step"), str) and out_l["failed_step"], (
+                    argv,
+                    out_l,
+                )
+        finally:
+            fx.close()
+
+    def test_rollback_refusals_and_failures_carry_live_recording_and_failed_step(
+        self, tmp_path: Path
+    ) -> None:
+        """M1: rollback refusals (missing state) and runtime failures carry live recording/step."""
+        fx = _setup_stage1_station(tmp_path)
+        try:
+            # Missing state.json while Stage 1 Recorder is recording -> exit 3, recording=True.
+            for extra in ((), ("--dry-run",)):
+                code_m, out_m, _ = fx.run_migrate(_rollback_argv(fx, *extra))
+                assert code_m == 3, (extra, out_m)
+                assert "recording" in out_m and out_m["recording"] is True, (extra, out_m)
+                assert isinstance(out_m.get("failed_step"), str) and out_m["failed_step"], (
+                    extra,
+                    out_m,
+                )
+
+            # Complete forward, then break Stage 1 Recorder start during manual rollback -> exit 1.
+            c_f, o_f, _ = fx.run_migrate(_forward_argv(fx))
+            assert c_f == 0, o_f
+            s_doc = json.loads(fx.systemctl_state.read_text(encoding="utf-8"))
+            s_doc["fail_cmds"][f"start {_TEST_RECORDER_UNIT}"] = [1, "usb error"]
+            fx.systemctl_state.write_text(json.dumps(s_doc), encoding="utf-8")
+
+            c_rb, o_rb, _ = fx.run_migrate(_rollback_argv(fx))
+            assert c_rb == 1, o_rb
+            assert "recording" in o_rb and o_rb["recording"] is False, o_rb
+            assert o_rb.get("failed_step") == "installer_rollback_and_recorders", o_rb
+        finally:
+            fx.close()
+
 
 @pytest.mark.unit
 class TestMigrateRollbackRoundTrip:
