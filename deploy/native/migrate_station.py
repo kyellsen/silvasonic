@@ -630,15 +630,16 @@ def _check_listening_conflicts(
     *,
     container_user: str | None,
     container_uid: int | None,
-) -> list[str]:
-    """Return human-readable conflict descriptions for listeners on ``gateway_address``."""
+    caddy_service_active: bool = False,
+) -> tuple[list[str], bool]:
+    """Return ``(conflicts, caddy_service_on_addr)`` for listeners on ``gateway_address``."""
     host, port = _parse_gateway_address(gateway_address)
     if shutil.which("ss") is None:
-        return ["'ss' binary not found on PATH; cannot verify listening sockets"]
+        return ["'ss' binary not found on PATH; cannot verify listening sockets"], False
     proc = _run_cmd(["ss", "-tlnpH"], timeout=15.0)
     if proc.returncode != 0:
         detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
-        return [f"'ss -tlnpH' failed: {detail}"]
+        return [f"'ss -tlnpH' failed: {detail}"], False
 
     gateway_ports: set[int] = (
         _get_old_gateway_ports(container_user, container_uid)
@@ -646,6 +647,7 @@ def _check_listening_conflicts(
         else set()
     )
     conflicts: list[str] = []
+    caddy_on_addr = False
     for raw_line in proc.stdout.splitlines():
         line = raw_line.strip()
         if not line or line.startswith("State"):
@@ -667,10 +669,18 @@ def _check_listening_conflicts(
             and bool(proc_names)
             and all(name in _PODMAN_FORWARDER_PROCS for name in proc_names)
         )
+        is_active_caddy = (
+            caddy_service_active
+            and bool(proc_names)
+            and all(name == "caddy" for name in proc_names)
+        )
+        if is_active_caddy:
+            caddy_on_addr = True
+            continue
         if not is_old_gateway:
             proc_desc = ",".join(proc_names) if proc_names else "unknown process"
             conflicts.append(f"{fields[3]} ({proc_desc})")
-    return conflicts
+    return conflicts, caddy_on_addr
 
 
 def _verify_cached_model_readonly(models_cache: Path | None, asset: Any) -> bool:
@@ -866,6 +876,106 @@ def _build_forward_plan(ctx: _CheckContext, tarball: Path, gateway_address: str)
     return plan
 
 
+def _build_resume_plan(
+    state: dict[str, Any], tarball: Path, gateway_address: str | None
+) -> list[str]:
+    """Return remaining ``forward`` plan items not yet recorded in ``state['completed_steps']``."""
+    done = set(state.get("completed_steps", []))
+    gw_addr = gateway_address or str(state.get("gateway_address") or DEFAULT_GATEWAY_ADDRESS)
+    ordered_steps: list[tuple[str, str]] = [
+        (
+            "stop_containers",
+            f"2. Disable/stop user silvasonic.service and any silvasonic-* containers as "
+            f"{state.get('container_user') or '<container-user>'}",
+        ),
+        (
+            "snapshot_database",
+            f"3. Snapshot {state.get('old_data_host') or '<old-data>'}/database/silvasonic.db "
+            "with VACUUM INTO",
+        ),
+        ("move_leftovers", f"4. Move Stage 1 leftovers into /{STATE_DIR_REL}/leftovers/"),
+        (
+            "ensure_station_user",
+            f"5. Ensure system user '{state.get('station_user') or 'silvasonic'}'",
+        ),
+        (
+            "write_credentials",
+            f"6. Write Stage 2 credentials (/etc/silvasonic/credentials/encryption-key, "
+            f"/etc/silvasonic/gateway.env for {gw_addr}, and optional fleet files)",
+        ),
+        (
+            "stop_recorders",
+            f"7. Stop {len(state.get('active_recorders', []))} active Recorder unit(s) "
+            "and record wall time",
+        ),
+        (
+            "move_data_dir",
+            f"8. Rename {state.get('old_data_host') or '<old-data>'} -> {STAGE2_DATA_ROOT} "
+            "and set ownership",
+        ),
+        (
+            "write_station_env",
+            f"9. Write {STAGE2_DATA_ROOT} station.env via install.py init-env and allowlist",
+        ),
+        (
+            "install_stage2_nostart",
+            f"10. Run install.py install {tarball} --no-start-target --containers-stopped",
+        ),
+        (
+            "start_and_verify_recorders",
+            "11. Start Recorder unit(s), verify new release recording, and compute recording_gap_s",
+        ),
+        (
+            "activate_stage2_services",
+            f"12. Run install.py install {tarball} --containers-stopped to activate Stage 2",
+        ),
+        (
+            "verify_stage2",
+            "13. Verify silvasonic.target, caddy.service, API /health, Controller first reconcile, "
+            "Recorder configs, and clear pending marker",
+        ),
+    ]
+    return [desc for name, desc in ordered_steps if name not in done]
+
+
+def _verified_recording_from_check(ctx: _CheckContext) -> bool:
+    """Return True iff precondition 9 verified at least one active Recorder as recording."""
+    if any(p["name"] == "recorders_recording" for p in ctx.failed_preconditions):
+        return False
+    return len(ctx.active_recorder_units) > 0
+
+
+def _validate_resume_tarball(root: Path, tarball: Path, state: dict[str, Any]) -> None:
+    """Refuse resuming ``forward`` unless ``tarball`` matches ``state['target_release']``."""
+    _ = root
+    expected = str(state.get("target_release") or "")
+    if not expected:
+        raise MigrateError(
+            EXIT_PRECONDITION,
+            "migration state.json is missing target_release; cannot safely resume",
+        )
+    try:
+        if os.geteuid() == 0:
+            _install._verify_root_only_writable(tarball, label="tarball")
+        manifest, _files, actual = _install._read_and_verify_tarball(tarball)
+    except _install.InstallerError as exc:
+        raise MigrateError(
+            EXIT_PRECONDITION, f"cannot resume with invalid tarball {tarball}: {exc}"
+        ) from exc
+    if not _install.is_stage2_manifest(manifest):
+        raise MigrateError(
+            EXIT_PRECONDITION,
+            f"tarball {tarball} ({actual}) is not a Stage 2 release; "
+            f"resumed forward requires {expected}",
+        )
+    if actual != expected:
+        raise MigrateError(
+            EXIT_PRECONDITION,
+            f"tarball release {actual} does not match in-progress migration target "
+            f"{expected}; pass the original tarball or run 'rollback' first",
+        )
+
+
 def _evaluate_check(
     *,
     root: Path,
@@ -1006,11 +1116,20 @@ def _evaluate_check(
         caddy_ok = False
         _fail("caddy_and_address", str(exc))
     else:
-        conflicts = _check_listening_conflicts(
+        caddy_active_now = False
+        with contextlib.suppress(MigrateError):
+            caddy_active_now = _is_unit_active("caddy.service")
+        conflicts, caddy_on_addr = _check_listening_conflicts(
             gw_addr,
             container_user=ctx.container_user,
             container_uid=ctx.container_uid,
+            caddy_service_active=caddy_active_now,
         )
+        if caddy_on_addr:
+            warnings.append(
+                f"caddy.service is already active on {gw_addr}; forward will replace "
+                "its Caddyfile and restart it"
+            )
         if conflicts:
             _fail(
                 "caddy_and_address",
@@ -2674,6 +2793,23 @@ def cmd_forward(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         and "preflight_check" in state.get("completed_steps", [])
     )
 
+    if resuming:
+        assert state is not None
+        completed_ref[:] = list(state.get("completed_steps", []))
+        _validate_resume_tarball(root, args.tarball, state)
+        if dry_run:
+            return EXIT_OK, {
+                "ok": True,
+                "command": "forward",
+                "dry_run": True,
+                "resuming": True,
+                "completed_steps": list(state.get("completed_steps", [])),
+                "failed_step": state.get("failed_step"),
+                "recording": bool(state.get("recording", False)),
+                "warnings": list(warnings),
+                "plan": _build_resume_plan(state, args.tarball, args.gateway_address),
+            }
+
     if dry_run:
         ctx = _evaluate_check(
             root=root,
@@ -2694,7 +2830,7 @@ def cmd_forward(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 "dry_run": True,
                 "completed_steps": [],
                 "failed_step": "preflight_check",
-                "recording": False,
+                "recording": _verified_recording_from_check(ctx),
                 "warnings": list(warnings),
                 "failed_preconditions": ctx.failed_preconditions,
                 "exit_code": EXIT_PRECONDITION,
@@ -2710,7 +2846,7 @@ def cmd_forward(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             "dry_run": True,
             "completed_steps": [],
             "failed_step": None,
-            "recording": True,
+            "recording": _verified_recording_from_check(ctx),
             "warnings": list(warnings),
             "plan": _build_forward_plan(ctx, args.tarball, ctx.gateway_address),
         }
@@ -2735,7 +2871,7 @@ def cmd_forward(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 "dry_run": False,
                 "completed_steps": [],
                 "failed_step": "preflight_check",
-                "recording": False,
+                "recording": _verified_recording_from_check(ctx),
                 "warnings": list(warnings),
                 "failed_preconditions": ctx.failed_preconditions,
                 "exit_code": EXIT_PRECONDITION,
@@ -3337,6 +3473,19 @@ def _execute_rollback(
             raise MigrateError(EXIT_ERROR, f"install.py rollback failed (exit {rc}): {detail}")
 
     restored_dropins = _restore_missing_recorder_dropins(root, state)
+
+    if state.get("caddy_active_before") and (
+        "activate_stage2_services" in touched or "install_stage2_nostart" in touched
+    ):
+        rs_caddy = _run_cmd(["systemctl", "restart", "caddy.service"], timeout=30.0)
+        if rs_caddy.returncode != 0:
+            detail = (
+                rs_caddy.stderr.strip() or rs_caddy.stdout.strip() or f"exit {rs_caddy.returncode}"
+            )
+            raise MigrateError(
+                EXIT_ERROR,
+                f"failed to restart pre-existing caddy.service after rollback: {detail}",
+            )
 
     if state.get("network_helper_enabled_before") and (
         "activate_stage2_services" in touched or "install_stage2_nostart" in touched
