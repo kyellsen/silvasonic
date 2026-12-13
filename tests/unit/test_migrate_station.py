@@ -1555,6 +1555,52 @@ class TestMigrateCheck:
         finally:
             fx.close()
 
+    def test_precondition_3_allows_active_debian_caddy_and_rollback_restarts_it(
+        self, tmp_path: Path
+    ) -> None:
+        """F2: active Debian caddy.service on :80 is allowed with warning and reloaded on RB."""
+        fx = _setup_stage1_station(
+            tmp_path,
+            ss_lines=['LISTEN 0 4096 *:80 *:* users:(("caddy",pid=412,fd=7))'],
+        )
+        try:
+            # First verify an unmanaged caddy listener while caddy.service is inactive still fails.
+            before_inact = _tree_digest(fx.root)
+            c_inact, o_inact, _ = fx.run_migrate(_check_argv(fx))
+            assert c_inact == 3, o_inact
+            assert [p["name"] for p in o_inact["failed_preconditions"]] == ["caddy_and_address"]
+            assert _tree_digest(fx.root) == before_inact
+
+            # Now mark Debian's caddy.service enabled & active with a pre-existing Caddyfile.
+            s_doc = json.loads(fx.systemctl_state.read_text(encoding="utf-8"))
+            s_doc["units"]["caddy.service"] = {"active": True, "enabled": True}
+            fx.systemctl_state.write_text(json.dumps(s_doc), encoding="utf-8")
+            debian_caddyfile = fx.root / "etc" / "caddy" / "Caddyfile"
+            debian_caddyfile.parent.mkdir(parents=True, exist_ok=True)
+            debian_body = b':80 {\n\trespond "debian default"\n}\n'
+            debian_caddyfile.write_bytes(debian_body)
+
+            before_act = _tree_digest(fx.root)
+            c_act, o_act, _ = fx.run_migrate(_check_argv(fx))
+            assert c_act == 0, o_act
+            assert any("caddy.service" in w for w in o_act["warnings"])
+            assert _tree_digest(fx.root) == before_act
+
+            # Round trip: forward + rollback must restore Debian Caddyfile and restart caddy.
+            c_fwd, o_fwd, _ = fx.run_migrate(_forward_argv(fx))
+            assert c_fwd == 0, o_fwd
+            fx.log_file.unlink()
+            c_rb, o_rb, _ = fx.run_migrate(_rollback_argv(fx))
+            assert c_rb == 0, o_rb
+            assert debian_caddyfile.read_bytes() == debian_body
+            rb_calls = _read_calls(fx.log_file)
+            assert any(
+                c["tool"] == "systemctl" and c["args"] == ["restart", "caddy.service"]
+                for c in rb_calls
+            ), f"expected systemctl restart caddy.service on rollback, got {rb_calls}"
+        finally:
+            fx.close()
+
     def test_precondition_4_fails_when_target_dir_has_unexpected_files(
         self, tmp_path: Path
     ) -> None:
@@ -3089,6 +3135,114 @@ class TestMigrateFailuresAndResume:
             assert parsed["exit_code"] == 1
             assert parsed["error_type"] == "KeyboardInterrupt"
             assert "KeyboardInterrupt" in err_buf.getvalue()
+        finally:
+            fx.close()
+
+    def test_forward_precondition_and_dry_run_failure_preserve_verified_recording_state(
+        self, tmp_path: Path
+    ) -> None:
+        """F3: forward Step 1 / dry-run precondition failure reports recording as last verified."""
+        fx_ok_rec = _setup_stage1_station(tmp_path / "rec_ok", include_audio_group=False)
+        try:
+            for extra in ((), ("--dry-run",)):
+                code, out, _ = fx_ok_rec.run_migrate(_forward_argv(fx_ok_rec, *extra))
+                assert code == 3, out
+                assert out["failed_step"] == "preflight_check"
+                assert out["recording"] is True, out
+        finally:
+            fx_ok_rec.close()
+
+        fx_bad_rec = _setup_stage1_station(tmp_path / "rec_bad", recorder_status_state="standby")
+        try:
+            code, out, _ = fx_bad_rec.run_migrate(_forward_argv(fx_bad_rec))
+            assert code == 3, out
+            assert out["failed_step"] == "preflight_check"
+            assert out["recording"] is False, out
+        finally:
+            fx_bad_rec.close()
+
+    def test_dry_run_after_interrupted_forward_lists_remaining_steps_and_exits_0(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """F4: forward --dry-run on a resumable state exits 0 and lists only remaining steps."""
+        fx = _setup_stage1_station(tmp_path)
+        try:
+            mod = _load_migrate_module()
+            monkeypatch.setenv("PATH", str(fx.bin_dir))
+            monkeypatch.setenv("SILVASONIC_MIGRATE_API_HEALTH_URL", fx.api_health_url)
+
+            def _kill_at_step9(_root: Path, _state: dict[str, Any]) -> None:
+                raise SystemExit(137)
+
+            monkeypatch.setattr(mod, "_step_write_station_env", _kill_at_step9)
+            with pytest.raises(SystemExit) as exc_info:
+                mod.main(_forward_argv(fx))
+            assert exc_info.value.code == 137
+
+            before_dry = _tree_digest(fx.root)
+            c_dry, o_dry, _ = fx.run_migrate(_forward_argv(fx, "--dry-run"))
+            assert c_dry == 0, o_dry
+            assert o_dry["ok"] is True
+            assert o_dry["dry_run"] is True
+            assert o_dry["resuming"] is True
+            assert len(o_dry["completed_steps"]) == 8
+            assert len(o_dry["plan"]) == 5
+            assert all(
+                not item.startswith(("1.", "2.", "3.", "4.", "5.", "6.", "7.", "8."))
+                for item in o_dry["plan"]
+            )
+            assert _tree_digest(fx.root) == before_dry
+
+            # Real resume still completes cleanly.
+            c_res, o_res, _ = fx.run_migrate(_forward_argv(fx))
+            assert c_res == 0, o_res
+            assert o_res["ok"] is True
+        finally:
+            fx.close()
+
+    def test_resume_refuses_mismatched_tarball_with_exit_3_and_no_changes(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """F8: resuming forward with a different Stage 2 tarball exits 3 before any step runs."""
+        fx = _setup_stage1_station(tmp_path)
+        try:
+            mod = _load_migrate_module()
+            monkeypatch.setenv("PATH", str(fx.bin_dir))
+            monkeypatch.setenv("SILVASONIC_MIGRATE_API_HEALTH_URL", fx.api_health_url)
+
+            def _kill_at_step9(_root: Path, _state: dict[str, Any]) -> None:
+                raise SystemExit(137)
+
+            monkeypatch.setattr(mod, "_step_write_station_env", _kill_at_step9)
+            with pytest.raises(SystemExit):
+                mod.main(_forward_argv(fx))
+
+            other_tarball, _other_rel = _build_release_tarball(
+                tmp_path / "other_s2",
+                version="0.14.0",
+                commit="c" * 40,
+                stage=2,
+            )
+            before_resume = _tree_digest(fx.root)
+            fx.log_file.unlink()
+            other_argv = [
+                "--root",
+                str(fx.root),
+                "--old-repo",
+                fx.old_repo_host,
+                "forward",
+                "--tarball",
+                str(other_tarball),
+                "--check-timeout",
+                "5",
+            ]
+            for extra in (("--dry-run",), ()):
+                c_mis, o_mis, _ = fx.run_migrate([*other_argv, *extra])
+                assert c_mis == 3, o_mis
+                assert o_mis["ok"] is False
+                assert o_mis["exit_code"] == 3
+                assert _tree_digest(fx.root) == before_resume
+                assert not fx.log_file.exists() or _read_calls(fx.log_file) == []
         finally:
             fx.close()
 
