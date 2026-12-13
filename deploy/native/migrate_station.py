@@ -29,6 +29,7 @@ import hashlib
 import hmac
 import importlib.util
 import json
+import math
 import os
 import pwd
 import re
@@ -59,6 +60,7 @@ STATE_FILE_REL = f"{STATE_DIR_REL}/state.json"
 STAGE2_DATA_ROOT = "/var/lib/silvasonic"
 STAGE2_RUNTIME_PATH = "/run/silvasonic"
 DEFAULT_API_HEALTH_URL = "http://127.0.0.1:8000/api/v1/health"
+DEFAULT_INSTALL_TIMEOUT_S = 900.0
 DEFAULT_GATEWAY_ADDRESS = ":80"
 DEFAULT_GATEWAY_USER = "admin"
 FREE_SPACE_MIN_EXTRA_BYTES = 1024 * 1024 * 1024  # 1 GiB
@@ -1739,7 +1741,7 @@ def _run_installer(
     root: Path,
     sub_argv: list[str],
     *,
-    timeout: float = 900.0,
+    timeout: float = DEFAULT_INSTALL_TIMEOUT_S,
 ) -> tuple[int, dict[str, Any] | None, str]:
     """Run ``deploy/native/install.py`` as a child process and return redacted outcome."""
     argv = [sys.executable, "-I", str(_INSTALL_SCRIPT), "--root", str(root), *sub_argv]
@@ -2578,6 +2580,7 @@ def _step_install_stage2_nostart(
     tarball: Path,
     models_cache: Path | None,
     check_timeout: float,
+    install_timeout: float = DEFAULT_INSTALL_TIMEOUT_S,
 ) -> None:
     """M5 Step 10: back up Stage 1 Recorder drop-ins and invoke install.py --no-start-target."""
     _backup_recorder_dropins(root, state)
@@ -2591,7 +2594,7 @@ def _step_install_stage2_nostart(
     ]
     if models_cache is not None:
         argv.extend(["--models-cache", str(models_cache)])
-    rc, _parsed, detail = _run_installer(root, argv)
+    rc, _parsed, detail = _run_installer(root, argv, timeout=install_timeout)
     if rc != 0:
         raise MigrateError(
             EXIT_ERROR,
@@ -2656,6 +2659,7 @@ def _step_activate_stage2_services(
     tarball: Path,
     models_cache: Path | None,
     check_timeout: float,
+    install_timeout: float = DEFAULT_INSTALL_TIMEOUT_S,
 ) -> None:
     """M5 Step 12: second install.py install to activate target/Caddy, plus network helper."""
     ctrl_status = _install.under_root(root, STAGE2_RUNTIME_PATH) / "controller" / "status.json"
@@ -2675,7 +2679,7 @@ def _step_activate_stage2_services(
     ]
     if models_cache is not None:
         argv.extend(["--models-cache", str(models_cache)])
-    rc, _parsed, detail = _run_installer(root, argv)
+    rc, _parsed, detail = _run_installer(root, argv, timeout=install_timeout)
     if rc != 0:
         raise MigrateError(EXIT_ERROR, f"second install.py install failed (exit {rc}): {detail}")
 
@@ -3014,6 +3018,7 @@ def cmd_forward(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 tarball=args.tarball,
                 models_cache=args.models_cache,
                 check_timeout=args.check_timeout,
+                install_timeout=args.install_timeout,
             ),
         ),
         (
@@ -3030,6 +3035,7 @@ def cmd_forward(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 tarball=args.tarball,
                 models_cache=args.models_cache,
                 check_timeout=args.check_timeout,
+                install_timeout=args.install_timeout,
             ),
         ),
         (
@@ -3080,6 +3086,7 @@ def cmd_forward(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                             root,
                             state,
                             check_timeout=args.check_timeout,
+                            install_timeout=args.install_timeout,
                             warnings=warnings,
                         )
                     except (Exception, KeyboardInterrupt) as rb_exc:
@@ -3381,6 +3388,7 @@ def _execute_rollback(
     *,
     check_timeout: float,
     warnings: list[str],
+    install_timeout: float = DEFAULT_INSTALL_TIMEOUT_S,
     rb_completed_out: list[str] | None = None,
 ) -> dict[str, Any]:
     """Execute M6 rollback steps in reverse for every completed/attempted forward step."""
@@ -3654,6 +3662,7 @@ def _execute_rollback(
         rc, _parsed, detail = _run_installer(
             root,
             ["rollback", "--check-timeout", str(check_timeout)],
+            timeout=install_timeout,
         )
         if rc != 0:
             raise MigrateError(EXIT_ERROR, f"install.py rollback failed (exit {rc}): {detail}")
@@ -3847,6 +3856,7 @@ def cmd_rollback(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         root,
         state,
         check_timeout=args.check_timeout,
+        install_timeout=args.install_timeout,
         warnings=warnings,
         rb_completed_out=completed_ref,
     )
@@ -3962,6 +3972,15 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"Seconds to wait for service checks (default: {_install.DEFAULT_CHECK_TIMEOUT_S}).",
     )
     p_fwd.add_argument(
+        "--install-timeout",
+        type=float,
+        default=DEFAULT_INSTALL_TIMEOUT_S,
+        help=(
+            "Seconds to wait for each install.py child process "
+            f"(default: {DEFAULT_INSTALL_TIMEOUT_S:g})."
+        ),
+    )
+    p_fwd.add_argument(
         "--no-auto-rollback",
         action="store_true",
         help="Do not roll back automatically if steps 7-11 fail (exit 1 instead of 5/6).",
@@ -3975,6 +3994,15 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=_install.DEFAULT_CHECK_TIMEOUT_S,
         help=f"Seconds to wait for Recorder checks (default: {_install.DEFAULT_CHECK_TIMEOUT_S}).",
+    )
+    p_rb.add_argument(
+        "--install-timeout",
+        type=float,
+        default=DEFAULT_INSTALL_TIMEOUT_S,
+        help=(
+            "Seconds to wait for install.py rollback child process "
+            f"(default: {DEFAULT_INSTALL_TIMEOUT_S:g})."
+        ),
     )
     p_rb.set_defaults(func=cmd_rollback)
 
@@ -3995,9 +4023,17 @@ def main(argv: list[str] | None = None) -> int:
             raw_root = getattr(args, "root", None)
             root = raw_root if isinstance(raw_root, Path) else None
             if hasattr(args, "check_timeout") and (
-                not isinstance(args.check_timeout, (int, float)) or args.check_timeout <= 0
+                not isinstance(args.check_timeout, (int, float))
+                or not math.isfinite(args.check_timeout)
+                or args.check_timeout <= 0
             ):
                 raise MigrateError(EXIT_USAGE, "--check-timeout must be a positive number")
+            if hasattr(args, "install_timeout") and (
+                not isinstance(args.install_timeout, (int, float))
+                or not math.isfinite(args.install_timeout)
+                or args.install_timeout <= 0
+            ):
+                raise MigrateError(EXIT_USAGE, "--install-timeout must be a positive number")
             args._completed_steps = completed_steps
             args._warnings = warnings
             code, result = args.func(args)
