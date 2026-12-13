@@ -2141,3 +2141,145 @@ class TestReview1Findings:
         completed_names = [c["name"] for c in res.data["checks"]]
         assert "recorder" in completed_names
         assert res.check("recorder")["ok"] is True
+
+    def test_f2a_old_journal_line_with_closed_wal_db_creates_no_sidecars_even_when_api_down(
+        self, tmp_path: Path
+    ) -> None:
+        # Proves F2(a): accept_station.py always passes --api-url to accept_recorder.py,
+        # so even with a cleanly closed WAL DB and a journal line older than --index-grace
+        # (and even when the API is down), neither accept_station nor the A6 child creates
+        # -wal or -shm sidecars.
+        station = _FakeStage2Station(tmp_path, include_recorder=True, auto_emit_segment=False)
+        try:
+            old_start = dt.datetime.now(dt.UTC).replace(microsecond=0) - dt.timedelta(hours=2)
+            _write_segment(station.workspace, start=old_start, seq=0)
+            station.api_state.recordings = [
+                {
+                    "microphone_id": "mic-0001",
+                    "started_at": old_start.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                }
+            ]
+            wal_path = Path(f"{station.db_path}-wal")
+            shm_path = Path(f"{station.db_path}-shm")
+            assert not wal_path.exists()
+            assert not shm_path.exists()
+
+            # 1. With API up: child uses source="api", indexed passes, zero sidecars created.
+            before_up = _hash_tree(station.root)
+            res_up = station.run_cli()
+            after_up = _hash_tree(station.root)
+            assert after_up == before_up
+            assert not wal_path.exists()
+            assert not shm_path.exists()
+            child_checks = {c["name"]: c for c in res_up.check("recorder")["result"]["checks"]}
+            assert child_checks["indexed"]["source"] == "api"
+            assert child_checks["indexed"]["checked"] == 1
+            assert child_checks["indexed"]["ok"] is True
+
+            # 2. With API down (stopped stack): child still uses source="api" (never falls back
+            # to SQLite), fails indexed cleanly, and creates zero -wal/-shm sidecars.
+            dead_api_url = station.api_server.url
+            station.api_server.close()
+            before_down = _hash_tree(station.root)
+            res_down = station.run_cli(
+                [
+                    "--root",
+                    str(station.root),
+                    "--window",
+                    "0",
+                    "--index-grace",
+                    "600",
+                    "--api-url",
+                    dead_api_url,
+                    "--gateway-url",
+                    station.gateway_server.url,
+                ]
+            )
+            after_down = _hash_tree(station.root)
+            assert res_down.returncode == 1
+            assert after_down == before_down
+            assert not wal_path.exists()
+            assert not shm_path.exists()
+            child_checks_down = {
+                c["name"]: c for c in res_down.check("recorder")["result"]["checks"]
+            }
+            assert child_checks_down["indexed"]["source"] == "api"
+            assert child_checks_down["indexed"]["checked"] == 1
+            assert child_checks_down["indexed"]["ok"] is False
+        finally:
+            station.gateway_server.close()
+            with contextlib.suppress(Exception):
+                station.api_server.close()
+
+    def test_f7_stage1_and_missing_current_invoke_no_tools_or_http(self, tmp_path: Path) -> None:
+        # Proves F7 behaviourally: exit 3 runs no check — zero calls to systemctl, ss,
+        # runuser, and zero HTTP requests to API or Gateway.
+        call_log = tmp_path / "tool-calls.log"
+        bin_dir = tmp_path / "spy-bin"
+        bin_dir.mkdir()
+        for tool in ("systemctl", "ss", "runuser"):
+            script = bin_dir / tool
+            script.write_text(
+                f"#!{sys.executable}\n"
+                "import sys\n"
+                "from pathlib import Path\n"
+                f"with Path({str(call_log)!r}).open('a', encoding='utf-8') as fh:\n"
+                f"    fh.write({tool!r} + ' ' + ' '.join(sys.argv[1:]) + '\\n')\n"
+                "sys.exit(1)\n",
+                encoding="utf-8",
+            )
+            script.chmod(0o755)
+
+        http_hits: list[str] = []
+
+        class _SpyHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                http_hits.append(self.path)
+                self.send_response(500)
+                self.end_headers()
+
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+        spy_srv = _LocalHttpServer(_SpyHandler)
+        stage1 = _FakeStage2Station(tmp_path / "s1", stage=1, include_recorder=False)
+        empty_root = tmp_path / "empty_root"
+        empty_root.mkdir()
+        try:
+            env = {
+                **os.environ,
+                "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                "PYTHONDONTWRITEBYTECODE": "1",
+            }
+            for target_root in (stage1.root, empty_root):
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        "-I",
+                        "-B",
+                        str(_STATION_SCRIPT),
+                        "--root",
+                        str(target_root),
+                        "--window",
+                        "0",
+                        "--api-url",
+                        spy_srv.url,
+                        "--gateway-url",
+                        spy_srv.url,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=30.0,
+                    check=False,
+                )
+                assert proc.returncode == 3, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+                doc = json.loads(proc.stdout)
+                assert doc["ok"] is False
+                assert doc["checks"] == []
+
+            assert not call_log.exists() or call_log.read_text(encoding="utf-8") == ""
+            assert http_hits == []
+        finally:
+            spy_srv.close()
+            stage1.close()
