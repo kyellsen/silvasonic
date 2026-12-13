@@ -10,10 +10,11 @@ import sqlite3
 import time
 import uuid
 from collections.abc import AsyncGenerator, Callable
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
+from unittest.mock import patch
 
 import pytest
 import silvasonic.core.database.environment as env_writer
@@ -76,13 +77,6 @@ def _clock_shifted_process_writer(
 ) -> None:
     """Separate OS process writing one provider batch with an optional wall-clock offset."""
     real_time_ns = time.time_ns
-    if clock_offset_s != 0.0:
-        offset_ns = int(clock_offset_s * 1_000_000_000)
-
-        def shifted_time_ns() -> int:
-            return real_time_ns() + offset_ns
-
-        time.time_ns = shifted_time_ns
 
     async def _run() -> tuple[str, int, int]:
         engine = create_station_engine(db_path)
@@ -117,11 +111,15 @@ def _clock_shifted_process_writer(
         finally:
             await engine.dispose()
 
-    try:
-        out.put(asyncio.run(_run()))
-    finally:
+    with ExitStack() as stack:
         if clock_offset_s != 0.0:
-            time.time_ns = real_time_ns
+            offset_ns = int(clock_offset_s * 1_000_000_000)
+
+            def shifted_time_ns() -> int:
+                return real_time_ns() + offset_ns
+
+            stack.enter_context(patch.object(time, "time_ns", shifted_time_ns))
+        out.put(asyncio.run(_run()))
 
 
 @pytest.fixture
