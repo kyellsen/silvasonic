@@ -2269,19 +2269,25 @@ def _step_move_leftovers(root: Path, state: dict[str, Any]) -> None:
     moved: list[dict[str, Any]] = list(state.get("moved_leftovers", []))
     already_rels = {entry["rel"] for entry in moved}
     for rel in LEFTOVER_RELS:
-        if rel in already_rels:
-            continue
         src = root / rel
+        backup_name = rel.replace("/", "__")
+        dst = leftovers_dir / backup_name
+        if rel in already_rels:
+            if (src.exists() or src.is_symlink()) and not (dst.exists() or dst.is_symlink()):
+                os.replace(src, dst)
+                parent = src.parent
+                if parent.name.endswith(".d") and parent.is_dir() and not parent.is_symlink():
+                    with contextlib.suppress(OSError):
+                        if not any(parent.iterdir()):
+                            parent.rmdir()
+            continue
         if not src.exists() and not src.is_symlink():
             continue
         st = os.lstat(src)
-        backup_name = rel.replace("/", "__")
-        dst = leftovers_dir / backup_name
         is_link = stat.S_ISLNK(st.st_mode)
         link_target = os.readlink(src) if is_link else None
-        if dst.exists() or dst.is_symlink():
-            dst.unlink()
-        os.replace(src, dst)
+        # Persist the leftover record BEFORE os.replace so a kill right after moving the file
+        # never strands the leftover in the state directory on resume/rollback.
         moved.append(
             {
                 "rel": rel,
@@ -2293,6 +2299,12 @@ def _step_move_leftovers(root: Path, state: dict[str, Any]) -> None:
                 "link_target": link_target,
             }
         )
+        already_rels.add(rel)
+        state["moved_leftovers"] = list(moved)
+        _save_state(root, state)
+        if dst.exists() or dst.is_symlink():
+            dst.unlink()
+        os.replace(src, dst)
         parent = src.parent
         if parent.name.endswith(".d") and parent.is_dir() and not parent.is_symlink():
             with contextlib.suppress(OSError):
