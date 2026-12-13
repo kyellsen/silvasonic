@@ -16,7 +16,16 @@ import { range } from "#lib/range/range.svelte.ts";
 import { speciesDisplayName } from "#lib/species/name.ts";
 import { pictureToShow } from "#lib/species/picture.svelte.ts";
 
-let { species, href }: { species: Schemas["Species"]; href: string } = $props();
+let {
+  species,
+  href,
+  isNew = false,
+}: {
+  species: Schemas["Species"];
+  href: string;
+  /** Whether the species' first-ever detection falls inside the chosen period. */
+  isNew?: boolean;
+} = $props();
 
 /** The credit shows only while the picture does. */
 let picture = $derived(pictureToShow(species.image_url));
@@ -38,17 +47,27 @@ let name = $derived(speciesDisplayName(species));
   />
 
   <div class="flex flex-1 flex-col gap-0.5 p-3">
-    <h3 class="line-clamp-2 text-base leading-snug font-medium">
-      <!-- The link covers the card; the picture credit sits above it. The
-           card's ring shows when the link has the keyboard's focus. -->
-      <a
-        {href}
-        class="rounded-sm outline-none after:absolute after:inset-0 after:content-['']"
-        class:italic={name.scientificOnly}
-      >
-        {name.primary}
-      </a>
-    </h3>
+    <div class="flex items-start justify-between gap-2">
+      <h3 class="min-w-0 line-clamp-2 text-base leading-snug font-medium">
+        <!-- The link covers the card; the picture credit sits above it. The
+             card's ring shows when the link has the keyboard's focus. -->
+        <a
+          {href}
+          class="rounded-sm outline-none after:absolute after:inset-0 after:content-['']"
+          class:italic={name.scientificOnly}
+        >
+          {name.primary}
+        </a>
+      </h3>
+      {#if isNew}
+        <span
+          class="mt-0.5 shrink-0 rounded-full bg-area-soft px-2 py-0.5 text-xs font-medium text-area-text"
+          data-testid="species-new-badge"
+        >
+          {m.ov_species_new_badge()}
+        </span>
+      {/if}
+    </div>
     {#if name.secondary}
       <p class="truncate text-sm text-muted-foreground italic">{name.secondary}</p>
     {/if}

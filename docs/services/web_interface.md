@@ -83,7 +83,9 @@ Five fixed zones: Header, Sidebar Nav, Main Content, Inspector (right), Footer. 
 
 ### 4.1 Dashboard
 
-Bento-Grid of system function cards: Orchestration (Controller status), Data Pipeline (Processor status), SSD Storage, CPU, RAM, Uptime. Active Alerts. ECharts upload throughput chart (TO-BE).
+**AS-IS:** Built as *Overview* (`/`) with four *Now* operational tiles (*Recording* → `/station`, *Storage* → `/station/storage`, *Upload* → `/station/storage`, and *Analysis* → `/station/modules`) above the range headline tiles (*Detections*, *Species*, *Recorded*), open-alerts strip, latest detections, most heard species, timeline, recording coverage, and activity heat map. *Analysis* shows the station's waiting total (`status.analysis.pending_count`, stating *Nothing waiting* in words when zero) and per-analyzer counts by display name when `GET /modules` is available (showing switched-off analyzers as *Off*, never as `0 waiting`), deriving its tile state strictly from `status.components` (`kind: "analysis"`) and active `analysis.*` alerts (`GET /alerts`) without client-side count thresholds. In the *Species* tile, the *New* species count links to *Discover › Species* (`/discover/species`) for the same period (and active analyzer, if chosen), ordered newest first (`order=first`) and narrowed to new species (`new=1`).
+
+**TO-BE:** Bento-Grid of system function cards: Orchestration (Controller status), Data Pipeline (Processor status), SSD Storage, CPU, RAM, Uptime. Active Alerts. ECharts upload throughput chart.
 
 ### 4.2 Recorders (Bento-Grid, max 5)
 
@@ -101,7 +103,7 @@ Single-page view: upload queue size, throughput, last sync, status, configured r
 
 `[ Discovery ] [ Analyzer ] [ Statistics ]`
 
-**AS-IS:** Built as *Discover* with the group switch (*All* plus the animal groups and sound classes the station has heard, from `GET /stats/categories`) and the tabs *Detections*, *Species* and *Statistics*: the detections as a list with filters, a row opening in the inspector with its clip; the species as cards with picture; ECharts statistics. What each tab shows: [web/README.md](https://github.com/kyellsen/silvasonic/blob/main/web/README.md).
+**AS-IS:** Built as *Discover* with the group switch (*All* plus the animal groups and sound classes the station has heard, from `GET /stats/categories`) and the tabs *Detections*, *Species* and *Statistics*: the detections as a list with filters, a row opening in the inspector with its clip; the species as cards with picture, sortable by detection count, last detection, first detection newest first (`?order=first`, `GET /species?sort=-first_detected_at`), or name, with a *Only new in this period* filter (`?new=1`, paging `-first_detected_at` without a window so the API orders by `first_ever_detected_at` descending and stopping at the first species older than the period) and a text *New* badge on cards whose `first_ever_detected_at` falls in the active period; ECharts statistics. What each tab shows: [web/README.md](https://github.com/kyellsen/silvasonic/blob/main/web/README.md).
 
 **TO-BE:** Wavesurfer.js spectrogram with annotation regions in the inspector, and review by keyboard.
 
