@@ -12,6 +12,7 @@ import {
   fleetAlertFilterLabel,
   formatAlertDroppedReports,
   isAlertResolved,
+  shouldPollAlerts,
   withAlertFilter,
 } from "./alerts.ts";
 
@@ -61,6 +62,23 @@ describe("fleet alert history filters", () => {
     expect(fleetAlertFilterLabel("active")).toBe("Active");
     expect(fleetAlertFilterLabel("all")).toBe("All");
     expect(fleetAlertFilterLabel("resolved")).toBe("Resolved");
+  });
+
+  it("polls active alerts on page 1 and retries unreachable/failed history until loaded", () => {
+    expect(shouldPollAlerts("active", "ok", false)).toBe(true);
+    expect(shouldPollAlerts("active", "unreachable", false)).toBe(true);
+    expect(shouldPollAlerts("active", "problem", false)).toBe(true);
+    expect(shouldPollAlerts("active", "ok", true)).toBe(false);
+    expect(shouldPollAlerts("active", "unavailable", false)).toBe(false);
+
+    for (const history of ["resolved", "all"] as const) {
+      expect(shouldPollAlerts(history, "loading", false)).toBe(true);
+      expect(shouldPollAlerts(history, "unreachable", false)).toBe(true);
+      expect(shouldPollAlerts(history, "problem", false)).toBe(true);
+      expect(shouldPollAlerts(history, "ok", false)).toBe(false);
+      expect(shouldPollAlerts(history, "ok", true)).toBe(false);
+      expect(shouldPollAlerts(history, "unavailable", false)).toBe(false);
+    }
   });
 });
 
