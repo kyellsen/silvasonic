@@ -13,12 +13,16 @@ import Panel from "#lib/components/Panel.svelte";
 import QueryView from "#lib/components/QueryView.svelte";
 import SelectField from "#lib/components/SelectField.svelte";
 import { Button } from "#lib/components/ui/button/index.ts";
+import { i18n } from "#lib/i18n/locale.svelte.ts";
 import {
   type CustomDraft,
   defaultCustomBounds,
+  describePeriod,
   type PeriodChoice,
   parseCustomInputs,
   periodKey,
+  type ResolvedPeriod,
+  resolvePeriod,
   syncCustomDraft,
 } from "#lib/logs/window.ts";
 import { m } from "#lib/paraglide/messages.js";
@@ -55,12 +59,14 @@ const listing = new Listing<Schemas["Upload"]>();
 
 let customOpen = $state(false);
 let customDraft = $state<CustomDraft>({ from: "", to: "", invalid: false, syncedKey: "" });
+let lastResolved = $state<ResolvedPeriod>({});
 
 let filters = $derived(parseUploadFilters(page.url.searchParams));
 let appliedPeriodKey = $derived(periodKey(filters.period));
 let effectiveZone = $derived(filters.period.kind === "custom" ? range.zone : "UTC");
 let filterKey = $derived(`${uploadFiltersKey(filters)}|${effectiveZone}`);
 let isFiltered = $derived(hasActiveUploadFilters(filters));
+let periodLabel = $derived(describePeriod(filters.period, lastResolved, i18n.locale, range.zone));
 
 // Keep custom time inputs synced only when the URL's own period changes,
 // so edits in progress survive changing the outcome filter until Apply.
@@ -73,7 +79,9 @@ $effect(() => {
 });
 
 function load(): void {
-  const query = buildUploadQuery(filters, new Date(), effectiveZone);
+  const now = new Date();
+  lastResolved = resolvePeriod(filters.period, now, effectiveZone);
+  const query = buildUploadQuery(filters, now, effectiveZone);
   void listing.load((cursor, signal) =>
     call(
       api.GET("/sync/uploads", {
@@ -103,8 +111,16 @@ function show(value: string): void {
 }
 
 function choosePeriod(period: PeriodChoice): void {
+  const samePreset =
+    period.kind === "preset" &&
+    filters.period.kind === "preset" &&
+    filters.period.preset === period.preset;
   customOpen = false;
   customDraft.invalid = false;
+  if (samePreset) {
+    load();
+    return;
+  }
   updateFilters({ period });
 }
 
@@ -197,6 +213,12 @@ function applyCustom(event: SubmitEvent): void {
         </div>
       </div>
     </div>
+
+    {#if filters.period.kind === "preset" && !customOpen && periodLabel}
+      <p class="text-sm text-muted-foreground" data-testid="uploads-period-window">
+        {periodLabel}
+      </p>
+    {/if}
 
     {#if customOpen || filters.period.kind === "custom"}
       <form

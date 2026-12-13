@@ -806,6 +806,7 @@
   "sd_period_from": "From",
   "sd_period_from_only": "From {from}",
   "sd_period_invalid": "Choose a valid start or end time, with the start before the end.",
+  "sd_period_preset_window": "{preset} ({bounds})",
   "sd_period_to": "To",
   "sd_period_to_only": "Until {to}",
   "sd_profile_alsa_match": "ALSA match",

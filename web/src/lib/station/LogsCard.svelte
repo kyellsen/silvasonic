@@ -190,8 +190,16 @@ function clearSearch(): void {
 }
 
 function choosePeriod(period: PeriodChoice): void {
+  const samePreset =
+    period.kind === "preset" &&
+    filters.period.kind === "preset" &&
+    filters.period.preset === period.preset;
   customOpen = false;
   customDraft.invalid = false;
+  if (samePreset) {
+    runCurrentQuery();
+    return;
+  }
   updateFilters({ period });
 }
 
