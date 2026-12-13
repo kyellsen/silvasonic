@@ -1,5 +1,6 @@
-import { describe, expect, it } from "vitest";
-import { fleetProblemText } from "./words.ts";
+import { afterEach, describe, expect, it } from "vitest";
+import { i18n } from "#lib/i18n/locale.svelte.ts";
+import { fleetProblemText, fleetWords } from "./words.ts";
 
 describe("fleetProblemText", () => {
   it("words the admin listener's refusals as the fleet server's", () => {
@@ -13,5 +14,26 @@ describe("fleetProblemText", () => {
 
   it("falls back to the server's title for a code it has no words for", () => {
     expect(fleetProblemText({ code: "something_new", title: "Teapot" })).toBe("Teapot");
+  });
+});
+
+describe("fleetWords", () => {
+  const originalLocale = i18n.locale;
+
+  afterEach(() => {
+    i18n.locale = originalLocale;
+  });
+
+  it("omits the automatic-retry sentence when the view is not polling", () => {
+    i18n.locale = "en";
+    expect(fleetWords().unreachable).toContain("tries again");
+    expect(fleetWords({ polling: true }).unreachable).toContain("tries again");
+    expect(fleetWords({ polling: false }).unreachable).toBe("The fleet server does not answer.");
+    expect(fleetWords({ polling: false }).unreachable).not.toContain("tries again");
+
+    i18n.locale = "de";
+    expect(fleetWords({ polling: true }).unreachable).toContain("versucht es von selbst");
+    expect(fleetWords({ polling: false }).unreachable).toBe("Der Flottenserver antwortet nicht.");
+    expect(fleetWords({ polling: false }).unreachable).not.toContain("versucht es von selbst");
   });
 });

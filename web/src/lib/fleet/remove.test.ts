@@ -1,6 +1,7 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ApiResult, Schemas } from "#lib/api/client.ts";
 import type { Problem } from "#lib/api/problem.ts";
+import { i18n } from "#lib/i18n/locale.svelte.ts";
 import {
   canRemoveStation,
   consumeRemovedStation,
@@ -97,7 +98,13 @@ describe("matchesStationName", () => {
 });
 
 describe("removeStationError", () => {
-  it("returns null on success and a plain message on unreachable", () => {
+  const originalLocale = i18n.locale;
+
+  afterEach(() => {
+    i18n.locale = originalLocale;
+  });
+
+  it("returns null on success and a non-retrying unreachable message without detail", () => {
     expect(
       removeStationError({
         kind: "ok",
@@ -105,13 +112,11 @@ describe("removeStationError", () => {
         response: new Response(null, { status: 204 }),
       }),
     ).toBeNull();
-    expect(removeStationError({ kind: "unreachable" })).toEqual({
-      message: "The fleet server does not answer. The page tries again by itself.",
-      detail: null,
-    });
+    expect(removeStationError({ kind: "unreachable" })).toBe("The fleet server does not answer.");
   });
 
-  it("maps 403, 404, and 409 refusals to localized reasons while preserving server detail", () => {
+  it("maps 403, 404, 409 and unknown refusals to the Console wording without server detail", () => {
+    i18n.locale = "en";
     expect(
       removeStationError(
         problemResult({
@@ -121,10 +126,7 @@ describe("removeStationError", () => {
           detail: "Missing CSRF header",
         }),
       ),
-    ).toEqual({
-      message: "The fleet server refused the request; reloading the page helps.",
-      detail: "Missing CSRF header",
-    });
+    ).toBe("The fleet server refused the request; reloading the page helps.");
 
     expect(
       removeStationError(
@@ -135,10 +137,7 @@ describe("removeStationError", () => {
           detail: "Admin role required",
         }),
       ),
-    ).toEqual({
-      message: "This account may not do that on the fleet server.",
-      detail: "Admin role required",
-    });
+    ).toBe("This account may not do that on the fleet server.");
 
     expect(
       removeStationError(
@@ -146,12 +145,10 @@ describe("removeStationError", () => {
           status: 403,
           code: "writes_disabled",
           title: "Forbidden",
+          detail: "Server is read-only",
         }),
       ),
-    ).toEqual({
-      message: "The fleet server does not accept changes right now.",
-      detail: null,
-    });
+    ).toBe("The fleet server does not accept changes right now.");
 
     expect(
       removeStationError(
@@ -162,10 +159,7 @@ describe("removeStationError", () => {
           detail: "No station with that id",
         }),
       ),
-    ).toEqual({
-      message: "This station is no longer on the fleet server.",
-      detail: "No station with that id",
-    });
+    ).toBe("This station is no longer on the fleet server.");
 
     expect(
       removeStationError(
@@ -176,10 +170,30 @@ describe("removeStationError", () => {
           detail: "Station is currently locked",
         }),
       ),
-    ).toEqual({
-      message: "The fleet server could not remove this station in its current state.",
-      detail: "Station is currently locked",
-    });
+    ).toBe("The fleet server could not remove this station in its current state.");
+
+    expect(
+      removeStationError(
+        problemResult({
+          status: 418,
+          code: "something_new",
+          title: "Teapot",
+          detail: "English server detail that must not appear",
+        }),
+      ),
+    ).toBe("Teapot");
+
+    i18n.locale = "de";
+    const german = removeStationError(
+      problemResult({
+        status: 404,
+        code: "not_found",
+        title: "Not Found",
+        detail: "Station was already deleted.",
+      }),
+    );
+    expect(german).toBe("Diese Station ist nicht mehr auf dem Flottenserver.");
+    expect(german).not.toContain("Station was already deleted");
   });
 });
 

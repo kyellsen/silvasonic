@@ -4,6 +4,7 @@ import { i18n } from "#lib/i18n/locale.svelte.ts";
 import {
   buildLogQuery,
   type CustomDraft,
+  customPeriodError,
   describeLogFilters,
   describePeriod,
   formatWallMinute,
@@ -14,6 +15,7 @@ import {
   parseLogFilters,
   parsePeriod,
   parseWallMinute,
+  periodErrorText,
   resolvePeriod,
   shouldShowLogEmpty,
   syncCustomDraft,
@@ -95,10 +97,16 @@ describe("minute-precision wall time and period helpers", () => {
   });
 
   it("validates free custom bounds and rejects empty or inverted ranges", () => {
-    expect(parseCustomInputs("", "")).toEqual({ ok: false });
-    expect(parseCustomInputs("2026-12-05T18:00", "2026-12-05T17:00")).toEqual({ ok: false });
-    expect(parseCustomInputs("2026-12-05T18:00", "2026-12-05T18:00")).toEqual({ ok: false });
-    expect(parseCustomInputs("bad", "")).toEqual({ ok: false });
+    expect(parseCustomInputs("", "")).toEqual({ ok: false, reason: "invalid" });
+    expect(parseCustomInputs("2026-12-05T18:00", "2026-12-05T17:00")).toEqual({
+      ok: false,
+      reason: "invalid",
+    });
+    expect(parseCustomInputs("2026-12-05T18:00", "2026-12-05T18:00")).toEqual({
+      ok: false,
+      reason: "invalid",
+    });
+    expect(parseCustomInputs("bad", "")).toEqual({ ok: false, reason: "invalid" });
 
     expect(parseCustomInputs("2026-12-05T17:00", "")).toEqual({
       ok: true,
@@ -363,6 +371,55 @@ describe("minute-precision wall time and period helpers", () => {
     );
     expect(backToCustom.from).toBe("2026-12-05T16:00");
     expect(backToCustom.to).toBe("2026-12-05T19:00");
+  });
+
+  it("refuses custom windows whose bounds invert across a spring-forward clock change", () => {
+    const now = new Date("2026-12-05T18:50:00Z");
+
+    // Europe/Berlin springs forward 02:00 -> 03:00 on 2026-03-29:
+    // 02:30 resolves to 01:30Z (03:30 CEST) while 03:00 resolves to 01:00Z (03:00 CEST).
+    expect(parseCustomInputs("2026-03-29T02:30", "2026-03-29T03:00", "Europe/Berlin")).toEqual({
+      ok: false,
+      reason: "clock_change",
+    });
+    expect(parseCustomInputs("2026-03-29T02:00", "2026-03-29T03:00", "Europe/Berlin")).toEqual({
+      ok: false,
+      reason: "clock_change",
+    });
+
+    const urlPeriod = parsePeriod(
+      new URLSearchParams("log_from=2026-03-29T02:30&log_to=2026-03-29T03:00"),
+      LOG_PERIOD_KEYS,
+    );
+    expect(urlPeriod.kind).toBe("custom");
+    expect(customPeriodError(urlPeriod, "Europe/Berlin")).toBe("clock_change");
+    const resolved = resolvePeriod(urlPeriod, now, "Europe/Berlin");
+    expect(resolved).toEqual({ invalid: "clock_change" });
+
+    const { query, resolved: queryResolved } = buildLogQuery(
+      parseLogFilters(new URLSearchParams("log_from=2026-03-29T02:30&log_to=2026-03-29T03:00")),
+      now,
+      "Europe/Berlin",
+    );
+    expect(query).toEqual({});
+    expect(queryResolved).toEqual({ invalid: "clock_change" });
+
+    i18n.locale = "en";
+    expect(periodErrorText("clock_change", "Europe/Berlin")).toContain("Europe/Berlin");
+    expect(periodErrorText("clock_change", "Europe/Berlin")).toContain("clock change");
+    i18n.locale = "de";
+    expect(periodErrorText("clock_change", "Europe/Berlin")).toContain("Europe/Berlin");
+    expect(periodErrorText("clock_change", "Europe/Berlin")).toContain("Zeitumstellung");
+
+    // Valid bounds outside the skipped hour still resolve normally.
+    expect(parseCustomInputs("2026-03-29T03:00", "2026-03-29T04:00", "Europe/Berlin")).toEqual({
+      ok: true,
+      choice: {
+        kind: "custom",
+        from: { year: 2026, month: 3, day: 29, hour: 3, minute: 0 },
+        to: { year: 2026, month: 3, day: 29, hour: 4, minute: 0 },
+      },
+    });
   });
 
   it("hides the empty-log notice before a read succeeds and while loading, waiting, errored or stopped", () => {
