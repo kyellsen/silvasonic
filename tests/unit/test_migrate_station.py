@@ -588,6 +588,7 @@ with log_file.open("a", encoding="utf-8") as fh:
     fh.write(json.dumps({{
         "tool": "systemctl",
         "args": args,
+        "via_runuser": os.environ.get("SILVASONIC_TEST_VIA_RUNUSER"),
         "xdg": os.environ.get("XDG_RUNTIME_DIR"),
         "dbus": os.environ.get("DBUS_SESSION_BUS_ADDRESS"),
         "has_encryption_key": (
@@ -825,7 +826,7 @@ sys.exit(0)
     _write_exec(
         "runuser",
         f"""
-import json, subprocess, sys
+import json, os, subprocess, sys
 from pathlib import Path
 
 log_file = Path({str(log_file)!r})
@@ -834,8 +835,15 @@ with log_file.open("a", encoding="utf-8") as fh:
     fh.write(json.dumps({{"tool": "runuser", "args": args}}) + "\\n")
 if "--" not in args:
     sys.exit(2)
+target_user = ""
+if "-u" in args:
+    u_idx = args.index("-u")
+    if u_idx + 1 < len(args):
+        target_user = args[u_idx + 1]
 cmd = args[args.index("--") + 1 :]
-proc = subprocess.run(cmd, check=False)
+child_env = dict(os.environ)
+child_env["SILVASONIC_TEST_VIA_RUNUSER"] = target_user
+proc = subprocess.run(cmd, env=child_env, check=False)
 sys.exit(proc.returncode)
 """,
     )
@@ -853,6 +861,7 @@ with log_file.open("a", encoding="utf-8") as fh:
     fh.write(json.dumps({{
         "tool": "podman",
         "args": args,
+        "via_runuser": os.environ.get("SILVASONIC_TEST_VIA_RUNUSER"),
         "xdg": os.environ.get("XDG_RUNTIME_DIR"),
         "dbus": os.environ.get("DBUS_SESSION_BUS_ADDRESS"),
     }}) + "\\n")
@@ -1038,12 +1047,23 @@ class Stage1Fixture:
             else f"{self.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"
         )
         env = {
-            **os.environ,
-            "PATH": path_val,
-            "PYTHONDONTWRITEBYTECODE": "1",
-            "SILVASONIC_MIGRATE_API_HEALTH_URL": self.api_health_url,
-            **(extra_env or {}),
+            k: v
+            for k, v in os.environ.items()
+            if k
+            not in {
+                "SILVASONIC_TEST_VIA_RUNUSER",
+                "XDG_RUNTIME_DIR",
+                "DBUS_SESSION_BUS_ADDRESS",
+            }
         }
+        env.update(
+            {
+                "PATH": path_val,
+                "PYTHONDONTWRITEBYTECODE": "1",
+                "SILVASONIC_MIGRATE_API_HEALTH_URL": self.api_health_url,
+                **(extra_env or {}),
+            }
+        )
         proc = subprocess.run(
             [sys.executable, str(_MIGRATE_SCRIPT), *argv],
             capture_output=True,
@@ -1766,6 +1786,145 @@ class TestMigrateCheck:
         finally:
             fx.close()
 
+    def test_precondition_1_fails_when_current_is_stage2_without_completed_state(
+        self, tmp_path: Path
+    ) -> None:
+        """F10: precondition 1 fails if current is already Stage 2 with no completed state."""
+        fx = _setup_stage1_station(tmp_path)
+        try:
+            # Put a Stage 2 release directory in place and point current to it without state.json.
+            s2_rel = fx.stage2_release
+            s2_dir = fx.root / "opt" / "silvasonic" / "releases" / s2_rel
+            (s2_dir / "venv" / "bin").mkdir(parents=True, exist_ok=True)
+            (s2_dir / "manifest.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": "1.1.0",
+                        "release_id": s2_rel,
+                        "artifacts": [{"path": "venv/bin/python", "kind": "python_env"}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cur = fx.root / "opt" / "silvasonic" / "current"
+            cur.unlink()
+            cur.symlink_to(f"releases/{s2_rel}")
+
+            before = _tree_digest(fx.root)
+            code, out, _ = fx.run_migrate(_check_argv(fx))
+            assert code == 3, out
+            assert out["already_migrated"] is False
+            names = [p["name"] for p in out["failed_preconditions"]]
+            assert "current_stage1_and_station_env" in names
+            assert _tree_digest(fx.root) == before
+        finally:
+            fx.close()
+
+    def test_precondition_2_fails_for_same_release_or_invalid_manifest(
+        self, tmp_path: Path
+    ) -> None:
+        """F10: precondition 2 fails when tarball matches current release or manifest is invalid."""
+        fx = _setup_stage1_station(tmp_path)
+        try:
+            # Subcase A: Stage 2 tarball carrying the same release_id as current.
+            same_tarball, _ = _build_release_tarball(
+                tmp_path / "same_rel",
+                version="0.12.0",
+                commit="a" * 40,
+                stage=2,
+            )
+            before_a = _tree_digest(fx.root)
+            code_a, out_a, _ = fx.run_migrate(
+                [
+                    "--root",
+                    str(fx.root),
+                    "--old-repo",
+                    fx.old_repo_host,
+                    "check",
+                    "--tarball",
+                    str(same_tarball),
+                ]
+            )
+            assert code_a == 3, out_a
+            names_a = [p["name"] for p in out_a["failed_preconditions"]]
+            assert "tarball_stage2" in names_a
+            assert _tree_digest(fx.root) == before_a
+
+            # Subcase B: Tarball with invalid/corrupt manifest JSON.
+            bad_tar = tmp_path / "corrupt-manifest.tar.gz"
+            with tarfile.open(bad_tar, "w:gz") as tf:
+                payload = b"{not valid json"
+                ti = tarfile.TarInfo(name="manifest.json")
+                ti.size = len(payload)
+                tf.addfile(ti, io.BytesIO(payload))
+            before_b = _tree_digest(fx.root)
+            code_b, out_b, _ = fx.run_migrate(
+                [
+                    "--root",
+                    str(fx.root),
+                    "--old-repo",
+                    fx.old_repo_host,
+                    "check",
+                    "--tarball",
+                    str(bad_tar),
+                ]
+            )
+            assert code_b == 3, out_b
+            names_b = [p["name"] for p in out_b["failed_preconditions"]]
+            assert "tarball_stage2" in names_b
+            assert _tree_digest(fx.root) == before_b
+        finally:
+            fx.close()
+
+    def test_precondition_6_empty_gateway_hash_alone_and_fleet_url_token_edges(
+        self, tmp_path: Path
+    ) -> None:
+        """F10: precondition 6 covers empty hash alone, fleet URL without token, orphan token."""
+        fx = _setup_stage1_station(tmp_path)
+        try:
+            # Subcase A: valid encryption key, empty gateway hash alone -> exit 3.
+            (fx.old_repo_dir / ".env").write_text(
+                f'SILVASONIC_ENCRYPTION_KEY="{_TEST_ENCRYPTION_KEY}"\n'
+                "SILVASONIC_GATEWAY_PASSWORD_HASH=''\n",
+                encoding="utf-8",
+            )
+            before_a = _tree_digest(fx.root)
+            code_a, out_a, _ = fx.run_migrate(_check_argv(fx))
+            assert code_a == 3, out_a
+            names_a = [p["name"] for p in out_a["failed_preconditions"]]
+            assert "old_env_and_encryption_key" in names_a
+            assert _tree_digest(fx.root) == before_a
+
+            # Subcase B: SILVASONIC_FLEET_URL set without SILVASONIC_FLEET_TOKEN -> exit 3.
+            (fx.old_repo_dir / ".env").write_text(
+                f'SILVASONIC_ENCRYPTION_KEY="{_TEST_ENCRYPTION_KEY}"\n'
+                f"SILVASONIC_GATEWAY_PASSWORD_HASH='{_TEST_GATEWAY_HASH}'\n"
+                'SILVASONIC_FLEET_URL="https://fleet.example.invalid"\n',
+                encoding="utf-8",
+            )
+            before_b = _tree_digest(fx.root)
+            code_b, out_b, _ = fx.run_migrate(_check_argv(fx))
+            assert code_b == 3, out_b
+            names_b = [p["name"] for p in out_b["failed_preconditions"]]
+            assert "old_env_and_encryption_key" in names_b
+            assert _tree_digest(fx.root) == before_b
+
+            # Subcase C: orphan SILVASONIC_FLEET_TOKEN without URL -> exit 0 + warning, no leak.
+            (fx.old_repo_dir / ".env").write_text(
+                f'SILVASONIC_ENCRYPTION_KEY="{_TEST_ENCRYPTION_KEY}"\n'
+                f"SILVASONIC_GATEWAY_PASSWORD_HASH='{_TEST_GATEWAY_HASH}'\n"
+                f"SILVASONIC_FLEET_TOKEN='{_TEST_FLEET_TOKEN}'\n",
+                encoding="utf-8",
+            )
+            before_c = _tree_digest(fx.root)
+            code_c, out_c, _ = fx.run_migrate(_check_argv(fx))
+            assert code_c == 0, out_c
+            assert any("SILVASONIC_FLEET_TOKEN" in w for w in out_c["warnings"])
+            assert _TEST_FLEET_TOKEN not in json.dumps(out_c)
+            assert _tree_digest(fx.root) == before_c
+        finally:
+            fx.close()
+
 
 def _forward_argv(fx: Stage1Fixture, *extra: str) -> list[str]:
     return [
@@ -1816,12 +1975,19 @@ class TestMigrateForwardAndFleet:
             expected_xdg = f"/run/user/{fx.container_uid}"
             expected_dbus = f"unix:path=/run/user/{fx.container_uid}/bus"
             user_sc_calls = [c for c in calls if c["tool"] == "systemctl" and "--user" in c["args"]]
+            sys_sc_calls = [
+                c for c in calls if c["tool"] == "systemctl" and "--user" not in c["args"]
+            ]
             podman_calls = [c for c in calls if c["tool"] == "podman"]
             assert user_sc_calls, calls
+            assert sys_sc_calls, calls
             assert podman_calls, calls
             for c in [*user_sc_calls, *podman_calls]:
+                assert c["via_runuser"] == fx.container_user, c
                 assert c["xdg"] == expected_xdg, c
                 assert c["dbus"] == expected_dbus, c
+            for c in sys_sc_calls:
+                assert c["via_runuser"] is None, c
             runuser_calls = [c for c in calls if c["tool"] == "runuser"]
             assert any(
                 a[:2] == ["-u", fx.container_user]
@@ -3058,6 +3224,12 @@ class TestMigrateSecretsBoundaryAndDryRun:
             )
         finally:
             fx4.close()
+
+    def test_no_secret_leaks_in_step3_rollback_and_no_auto_rollback(self, tmp_path: Path) -> None:
+        fleet_env = [
+            'SILVASONIC_FLEET_URL="https://fleet.example.invalid"',
+            f"SILVASONIC_FLEET_TOKEN='{_TEST_FLEET_TOKEN}'",
+        ]
 
         # 5. step 3 failure -> exit 1
         fx5 = _setup_stage1_station(tmp_path / "case5", extra_env_lines=fleet_env)
