@@ -174,4 +174,32 @@ describe("detection detail rows", () => {
       detectionDetailRows({ model_version: null, details: { model_version: "v2.4" } }, "en"),
     ).toEqual([{ key: "model_version", term: "Model version", value: "v2.4", mono: true }]);
   });
+
+  it("shows known detail keys with unexpected value types rather than dropping them", () => {
+    i18n.locale = "en";
+    const rows = detectionDetailRows(
+      {
+        model_version: "v2.4",
+        details: {
+          geo_model_id: 7,
+          lat: "0.1234",
+          lon: "0.5678",
+          week: "20",
+          clip_start_s: "1.0",
+          clip_end_s: "2.5",
+          model_version: 24,
+        },
+      },
+      "en",
+    );
+    expect(rows).toEqual([
+      { key: "clip_start_s", term: "Clip start", value: "1.0" },
+      { key: "clip_end_s", term: "Clip end", value: "2.5" },
+      { key: "geo_model_id", term: "Range model", value: "7" },
+      { key: "lat", term: "Latitude", value: "0.1234" },
+      { key: "lon", term: "Longitude", value: "0.5678" },
+      { key: "week", term: "Calendar week", value: "20" },
+      { key: "model_version", term: "Model version", value: "24" },
+    ]);
+  });
 });
