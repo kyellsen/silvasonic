@@ -1770,19 +1770,51 @@ class TestMigrateCheck:
     ) -> None:
         fx = _setup_stage1_station(tmp_path)
         try:
-            mod = _load_migrate_module()
-            monkeypatch.setenv("PATH", str(fx.bin_dir))
-            monkeypatch.setattr(mod, "_disk_free_bytes", lambda _p: 512 * 1024 * 1024)
+            # Grow the SQLite database to ~2 MiB so the 2 * db_size factor is clearly distinct
+            # from 1 * db_size and from the 1 GiB baseline.
+            db_path = fx.old_data_dir / "database" / "silvasonic.db"
+            conn = sqlite3.connect(db_path)
+            try:
+                conn.execute("CREATE TABLE blob_pad (id INTEGER PRIMARY KEY, payload BLOB)")
+                conn.executemany(
+                    "INSERT INTO blob_pad (payload) VALUES (?)",
+                    [(b"x" * 65536,) for _ in range(36)],
+                )
+                conn.commit()
+            finally:
+                conn.close()
+            db_bytes = db_path.stat().st_size
+            assert db_bytes >= 2 * 1024 * 1024, db_bytes
+            one_gib = 1024 * 1024 * 1024
 
-            before = _tree_digest(fx.root)
-            buf = io.StringIO()
-            monkeypatch.setattr(sys, "stdout", buf)
-            code = mod.main(_check_argv(fx))
-            out = json.loads(buf.getvalue())
-            assert code == 3, out
-            names = [p["name"] for p in out["failed_preconditions"]]
-            assert names == ["free_space"]
-            assert _tree_digest(fx.root) == before
+            mod = _load_migrate_module()
+            monkeypatch.setenv("PATH", f"{fx.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+
+            for free_val in (
+                512 * 1024 * 1024,
+                one_gib + db_bytes,
+                one_gib + 2 * db_bytes - 1,
+            ):
+                monkeypatch.setattr(mod, "_disk_free_bytes", lambda _p, v=free_val: v)
+                before = _tree_digest(fx.root)
+                buf = io.StringIO()
+                monkeypatch.setattr(sys, "stdout", buf)
+                code = mod.main(_check_argv(fx))
+                out = json.loads(buf.getvalue())
+                assert code == 3, (free_val, out)
+                names = [p["name"] for p in out["failed_preconditions"]]
+                assert names == ["free_space"], (free_val, names)
+                assert _tree_digest(fx.root) == before
+
+            # Exact boundary 2 * db_size + 1 GiB passes.
+            monkeypatch.setattr(mod, "_disk_free_bytes", lambda _p: one_gib + 2 * db_bytes)
+            before_ok = _tree_digest(fx.root)
+            buf_ok = io.StringIO()
+            monkeypatch.setattr(sys, "stdout", buf_ok)
+            code_ok = mod.main(_check_argv(fx))
+            out_ok = json.loads(buf_ok.getvalue())
+            assert code_ok == 0, out_ok
+            assert _tree_digest(fx.root) == before_ok
         finally:
             fx.close()
 
@@ -5948,5 +5980,80 @@ class TestMigrateSecretsBoundaryAndDryRun:
             aside = fx.root / "etc" / "silvasonic" / "stage2-migration" / "rollback-aside"
             names = sorted(p.name for p in aside.iterdir()) if aside.is_dir() else []
             assert any("10-silvasonic-station.conf" in n for n in names), names
+        finally:
+            fx.close()
+
+    def test_snapshot_captures_nonempty_uncheckpointed_wal_and_survives_rollback(
+        self, tmp_path: Path
+    ) -> None:
+        """IndRev L5 (kills Mutation M7): Step 3 VACUUM INTO captures a non-empty WAL."""
+        fx = _setup_stage1_station(
+            tmp_path, db_user_version=1, stage2_target_schema=2, stage2_min_schema=2
+        )
+        try:
+            db_path = fx.old_data_dir / "database" / "silvasonic.db"
+            sentinel = "wal-uncheckpointed-sentinel-row"
+            # Simulate a container SIGKILL leaving a non-empty uncheckpointed WAL on disk.
+            writer_code = (
+                "import sqlite3, sys, time\n"
+                "conn = sqlite3.connect(sys.argv[1])\n"
+                "conn.execute('PRAGMA journal_mode=WAL')\n"
+                "conn.execute('PRAGMA wal_autocheckpoint=0')\n"
+                "conn.execute('INSERT INTO stations (name) VALUES (?)', (sys.argv[2],))\n"
+                "conn.commit()\n"
+                "print('READY', flush=True)\n"
+                "time.sleep(60)\n"
+            )
+            writer = subprocess.Popen(
+                [sys.executable, "-c", writer_code, str(db_path), sentinel],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                assert writer.stdout is not None
+                assert writer.stdout.readline().strip() == "READY"
+                writer.kill()
+                writer.wait(timeout=5.0)
+            finally:
+                if writer.poll() is None:
+                    writer.kill()
+                    writer.wait(timeout=5.0)
+
+            wal_path = db_path.with_name(db_path.name + "-wal")
+            assert wal_path.is_file() and wal_path.stat().st_size > 0, "expected non-empty WAL"
+
+            # Prove sentinel lives ONLY in the uncheckpointed WAL (immutable=1 misses it).
+            imm_uri = f"file:{db_path.as_posix()}?mode=ro&immutable=1"
+            imm_conn = sqlite3.connect(imm_uri, uri=True)
+            try:
+                imm_names = [r[0] for r in imm_conn.execute("SELECT name FROM stations").fetchall()]
+            finally:
+                imm_conn.close()
+            assert sentinel not in imm_names, f"sentinel was already checkpointed: {imm_names}"
+
+            c_f, o_f, _ = fx.run_migrate(_forward_argv(fx))
+            assert c_f == 0, o_f
+            snap_path = Path(o_f["snapshot_path"])
+            assert snap_path.is_file()
+            snap_conn = sqlite3.connect(f"file:{snap_path.as_posix()}?mode=ro", uri=True)
+            try:
+                snap_names = [
+                    r[0] for r in snap_conn.execute("SELECT name FROM stations").fetchall()
+                ]
+            finally:
+                snap_conn.close()
+            assert sentinel in snap_names, f"snapshot missed uncheckpointed WAL: {snap_names}"
+
+            # Full raised-schema rollback restores the WAL row into Stage 1's live DB.
+            c_rb, o_rb, _ = fx.run_migrate(_rollback_argv(fx))
+            assert c_rb == 0, o_rb
+            assert o_rb["database_restored"] is True
+            rb_conn = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True)
+            try:
+                rb_names = [r[0] for r in rb_conn.execute("SELECT name FROM stations").fetchall()]
+            finally:
+                rb_conn.close()
+            assert sentinel in rb_names, f"restored DB missed WAL row: {rb_names}"
         finally:
             fx.close()
