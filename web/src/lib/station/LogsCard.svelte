@@ -33,6 +33,7 @@ import {
   parseCustomInputs,
   parseLogFilters,
   type ResolvedPeriod,
+  shouldShowLogEmpty,
   withLogFilters,
 } from "#lib/logs/window.ts";
 import { m } from "#lib/paraglide/messages.js";
@@ -491,7 +492,7 @@ onMount(() => {
       {/if}
     </div>
 
-    {#if logs.lines.length === 0 && logs.state.kind !== "loading" && logs.state.kind !== "error"}
+    {#if shouldShowLogEmpty(logs.lines.length, logs.loaded, logs.state.kind)}
       {#if activeFilters.length > 0}
         <div
           class="mt-3 flex flex-wrap items-center gap-2 text-sm text-muted-foreground"

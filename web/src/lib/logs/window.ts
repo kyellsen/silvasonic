@@ -6,7 +6,7 @@ import { formatDateTime, formatWindow } from "#lib/format/time.ts";
 import { m } from "#lib/paraglide/messages.js";
 import type { Params } from "#lib/range/range.ts";
 import { offsetMs } from "#lib/range/zone.ts";
-import type { LogLevel, LogQuery } from "./live.svelte.ts";
+import type { LiveState, LogLevel, LogQuery } from "./live.svelte.ts";
 
 /** Longest text search (`q`) accepted by `GET /logs` (`routes/logs.py`). */
 export const LOG_SEARCH_MAX = 200;
@@ -366,6 +366,20 @@ export function describeLogFilters(
     parts.push(m.sd_logs_filter_window({ value: windowLabel }));
   }
   return parts;
+}
+
+/**
+ * Whether the logs card should show its empty-result notice: only when a read
+ * has actually completed with zero lines and the card is not loading, waiting
+ * to reconnect, errored, or stopped.
+ */
+export function shouldShowLogEmpty(
+  lineCount: number,
+  loaded: boolean,
+  stateKind: LiveState["kind"],
+): boolean {
+  if (lineCount > 0 || !loaded) return false;
+  return stateKind === "live" || stateKind === "window" || stateKind === "connecting";
 }
 
 /** Turns a log line's structured `fields` object into plain-text key/value entries. */

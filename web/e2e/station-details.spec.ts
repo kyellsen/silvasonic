@@ -442,6 +442,30 @@ test("past log windows announce older pages behind next_cursor and prepend them 
   expect(streamCalls).toBe(0);
 });
 
+test("logs do not claim empty filters before the first GET /logs answer arrives", async ({
+  page,
+}) => {
+  let releaseLogs!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    releaseLogs = resolve;
+  });
+  await playBack(page);
+  await page.route("**/api/v1/logs?*", async (route) => {
+    await gate;
+    await route.fulfill({ json: { items: [], next_cursor: null } });
+  });
+  await page.route("**/api/v1/logs/stream*", () => undefined);
+
+  const pendingReq = asked(page, "/logs", { q: "timeout" });
+  await page.goto("/station/diagnostics?log_q=timeout");
+  await pendingReq;
+  await expect(page.getByTestId("logs-status")).toContainText("Connecting");
+  await expect(page.getByTestId("logs-empty")).toHaveCount(0);
+
+  releaseLogs();
+  await expect(page.getByTestId("logs-empty")).toContainText('Search: "timeout"');
+});
+
 test("upload attempts narrow by 1h, 24h and custom periods combined with outcome in the URL", async ({
   page,
 }) => {

@@ -460,24 +460,24 @@ describe("LiveLogs", () => {
       stream: source.stream.bind(source),
     };
     const pendingLogs = new LiveLogs(pendingSource, { capacity: 5, schedule: atOnce });
-    expect((pendingLogs as unknown as { loaded?: boolean }).loaded).toBe(false);
+    expect(pendingLogs.loaded).toBe(false);
 
     pendingLogs.start({ q: "timeout" });
     expect(pendingLogs.state).toEqual({ kind: "connecting" });
-    expect((pendingLogs as unknown as { loaded?: boolean }).loaded).toBe(false);
+    expect(pendingLogs.loaded).toBe(false);
 
     resolveRecent({ kind: "unreachable" });
     await settle();
     expect(pendingLogs.state).toMatchObject({ kind: "waiting" });
-    expect((pendingLogs as unknown as { loaded?: boolean }).loaded).toBe(false);
+    expect(pendingLogs.loaded).toBe(false);
 
     pendingLogs.start({ q: "timeout" });
     resolveRecent({ kind: "ok", data: { items: [], next_cursor: null }, response: new Response() });
     await settle();
-    expect((pendingLogs as unknown as { loaded?: boolean }).loaded).toBe(true);
+    expect(pendingLogs.loaded).toBe(true);
 
     pendingLogs.start({ q: "other" });
-    expect((pendingLogs as unknown as { loaded?: boolean }).loaded).toBe(false);
+    expect(pendingLogs.loaded).toBe(false);
     pendingLogs.stop();
   });
 });

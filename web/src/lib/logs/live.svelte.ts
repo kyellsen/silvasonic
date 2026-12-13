@@ -176,6 +176,8 @@ export class LiveLogs {
   loadingMore = $state(false);
   /** Whether the latest request for older lines failed (lines kept; retryable). */
   moreFailed = $state(false);
+  /** Whether at least one `GET /logs` read for the current query has succeeded. */
+  loaded = $state(false);
 
   readonly #source: LogSource;
   readonly #schedule: Schedule;
@@ -211,6 +213,7 @@ export class LiveLogs {
     this.#end();
     this.#query = query;
     this.#attempt = 0;
+    this.loaded = false;
     if (isWindowQuery(query)) {
       this.paused = false;
       this.missed = 0;
@@ -303,6 +306,7 @@ export class LiveLogs {
     this.lines = entries;
     this.#cursor = recent.data.next_cursor ?? null;
     this.hasMore = this.#cursor !== null;
+    this.loaded = true;
     this.state = { kind: "window" };
   }
 
@@ -322,6 +326,7 @@ export class LiveLogs {
     for (const line of [...recent.data.items].reverse()) {
       if (isLogLine(line)) this.#push(line);
     }
+    this.loaded = true;
     this.#show();
     const opened = await this.#source.stream(streamQueryOf(this.#query), controller.signal);
     if (run !== this.#run) return;
