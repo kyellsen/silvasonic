@@ -403,6 +403,7 @@
   "fleet_unavailable_text": "The fleet server does not offer this through its API.",
   "fleet_unavailable_title": "Not offered by this server",
   "fleet_unreachable": "The fleet server does not answer. The page tries again by itself.",
+  "fu_period_clock_change": "These times fall across a clock change in {zone} and are not in order as instants. Choose times outside the skipped hour.",
   "identity_api": "API version",
   "identity_architecture": "Architecture",
   "identity_created": "Set up on",

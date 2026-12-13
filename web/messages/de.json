@@ -403,6 +403,7 @@
   "fleet_unavailable_text": "Der Flottenserver bietet das über seine API nicht an.",
   "fleet_unavailable_title": "Von diesem Server nicht angeboten",
   "fleet_unreachable": "Der Flottenserver antwortet nicht. Die Seite versucht es von selbst wieder.",
+  "fu_period_clock_change": "Diese Zeiten liegen in einer Zeitumstellung in {zone} und ergeben keinen gültigen Zeitraum. Bitte Zeiten außerhalb der übersprungenen Stunde wählen.",
   "identity_api": "API-Version",
   "identity_architecture": "Architektur",
   "identity_created": "Eingerichtet am",

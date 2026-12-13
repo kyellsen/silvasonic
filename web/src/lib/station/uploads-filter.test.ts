@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { customPeriodError } from "#lib/logs/window.ts";
 import {
   buildUploadQuery,
   hasActiveUploadFilters,
@@ -71,5 +72,13 @@ describe("uploads status and period filters", () => {
       period: { kind: "none" },
     });
     expect(cleared.toString()).toBe("uploads=failed");
+  });
+
+  it("flags URL upload bounds that invert across a clock change", () => {
+    const parsed = parseUploadFilters(
+      new URLSearchParams("uploads_from=2026-03-29T02:30&uploads_to=2026-03-29T03:00"),
+    );
+    expect(parsed.period.kind).toBe("custom");
+    expect(customPeriodError(parsed.period, "Europe/Berlin")).toBe("clock_change");
   });
 });
