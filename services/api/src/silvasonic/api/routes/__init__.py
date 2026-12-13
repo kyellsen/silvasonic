@@ -7,6 +7,7 @@ from silvasonic.api.routes import (
     audit_log,
     auth,
     detections,
+    environment,
     logs,
     meta,
     microphone_profiles,
@@ -45,5 +46,6 @@ for _module in (
     network,
     alerts,
     logs,
+    environment,
 ):
     router.include_router(_module.router)

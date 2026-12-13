@@ -1521,7 +1521,7 @@ paths:
         their distance and licence attribution (e.g. CC BY 4.0). Returns
         `200` with empty `items` (and any known `sources`) when no observation
         has been recorded yet.
-      x-maturity: planned
+      x-maturity: core
       x-required-role: viewer
       responses:
         '200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/EnvironmentCurrent'}}}}
@@ -1553,7 +1553,7 @@ paths:
         for `instant`), while the top-level `bucket` states the returned step.
         `sources` carries the distance and licence attribution of every source
         referenced by `series`.
-      x-maturity: planned
+      x-maturity: core
       x-required-role: viewer
       parameters:
         - {name: from, in: query, required: true, description: 'Start of the time range (UTC, RFC 3339; inclusive for instant series, exclusive for aggregated end-of-interval series)', schema: {type: string, format: date-time}}
