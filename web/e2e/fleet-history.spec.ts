@@ -431,7 +431,7 @@ test("L3: active alerts panel drops its live badge once paged past the first pag
   await expect(alertsCard.locator('[data-follows="now"]')).toHaveCount(0);
 });
 
-test("R2: resolved and all-alerts history views recover automatically after the fleet server was unreachable", async ({
+test("R2: resolved alert history on /stations recovers automatically on visibilitychange and stops polling once loaded", async ({
   page,
 }) => {
   const { alertRequests } = await mountHistoryRoutes(page, {
@@ -440,8 +440,6 @@ test("R2: resolved and all-alerts history views recover automatically after the 
     pageSize: 10,
   });
 
-  // 1. Resolved history on /stations: first request aborts, recovery on visibilitychange loads rows,
-  //    then polling stops once rows are on screen.
   const alertsUrl = (url: URL) => url.pathname === "/api/v1/alerts";
   let failOnce = true;
   const failFirst = async (route: {
@@ -458,7 +456,10 @@ test("R2: resolved and all-alerts history views recover automatically after the 
   await page.route(alertsUrl, failFirst);
 
   await page.goto("/stations?alerts=resolved");
-  await expect(page.getByRole("alert")).toContainText(
+  const alertsCard = page.locator("section, [data-slot='card']").filter({
+    has: page.getByTestId("fleet-alerts-filter"),
+  });
+  await expect(alertsCard.getByRole("alert")).toContainText(
     "The fleet server does not answer. The page tries again by itself.",
   );
 
@@ -473,18 +474,14 @@ test("R2: resolved and all-alerts history views recover automatically after the 
   await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
   await page.waitForTimeout(250);
   expect(alertRequests.length).toBe(resolvedCountAfterOk);
+});
 
-  // 2. All-alerts view on a station page recovers automatically on the 30 s timer too.
-  await page.unrouteAll();
-  await playBack(
-    page,
-    {
-      ...fleet,
-      [`/stations/${silent.id}`]: silent,
-      [`/stations/${silent.id}/stats/detections/timeline`]: silent.report.detection_timeline,
-    },
-    { ticking: true },
-  );
+test("R2: all-alerts history on a station page recovers automatically on the 30 s timer and stops polling once loaded", async ({
+  page,
+}) => {
+  const alertsUrl = (url: URL) => url.pathname === "/api/v1/alerts";
+  await playBack(page, fleet, { ticking: true });
+
   let stationAlertCalls = 0;
   await page.route(alertsUrl, async (route) => {
     stationAlertCalls += 1;
