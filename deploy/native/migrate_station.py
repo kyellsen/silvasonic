@@ -34,6 +34,7 @@ import pwd
 import re
 import secrets
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -170,6 +171,43 @@ class MigrateError(RuntimeError):
         super().__init__(message)
         self.code = code
         self.extra: dict[str, Any] = extra or {}
+
+
+class _MigrationInterruptedError(Exception):
+    """Raised when SIGINT or SIGTERM interrupts an active ``forward`` step."""
+
+
+@contextlib.contextmanager
+def _forward_signal_guard() -> Any:
+    """Ignore SIGHUP and turn SIGINT/SIGTERM into ``_MigrationInterruptedError`` during forward.
+
+    Yields a mutable flag ``in_rollback = [False]``. Setting ``in_rollback[0] = True`` suppresses
+    subsequent SIGINT/SIGTERM signals while automatic rollback restores Stage 1.
+    """
+    in_rollback = [False]
+    prev_handlers: dict[int, Any] = {}
+
+    def _handle_interrupt(signum: int, _frame: Any) -> None:
+        if in_rollback[0]:
+            return
+        sig_name = signal.Signals(signum).name
+        raise _MigrationInterruptedError(f"interrupted by {sig_name}")
+
+    try:
+        if hasattr(signal, "SIGHUP"):
+            prev_handlers[int(signal.SIGHUP)] = signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        prev_handlers[int(signal.SIGINT)] = signal.signal(signal.SIGINT, _handle_interrupt)
+        prev_handlers[int(signal.SIGTERM)] = signal.signal(signal.SIGTERM, _handle_interrupt)
+    except ValueError:
+        yield in_rollback
+        return
+
+    try:
+        yield in_rollback
+    finally:
+        for sig_num, prev_handler in prev_handlers.items():
+            with contextlib.suppress(OSError, ValueError):
+                signal.signal(sig_num, prev_handler)
 
 
 class _JsonArgumentParser(argparse.ArgumentParser):
@@ -2775,96 +2813,98 @@ def cmd_forward(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         ),
     ]
 
-    for step_num, step_name, runner in step_runners:
-        if step_name in completed:
-            continue
-        if step_num == 7:
-            state["recording"] = False
-            _save_state(root, state)
-        try:
-            runner()
-        except Exception as exc:
-            if not isinstance(exc, MigrateError):
-                safe_tb = _redact_text(traceback.format_exc(), root=root)
-                with contextlib.suppress(OSError):
-                    sys.stderr.write(safe_tb)
-            safe_err = _redact_text(str(exc), root=root)
-            state["failed_step"] = step_name
-            state["status"] = "failed"
-            if 7 <= step_num <= 11:
+    with _forward_signal_guard() as in_rollback:
+        for step_num, step_name, runner in step_runners:
+            if step_name in completed:
+                continue
+            if step_num == 7:
                 state["recording"] = False
-            with contextlib.suppress(OSError, MigrateError):
                 _save_state(root, state)
-
-            if 7 <= step_num <= 11 and not args.no_auto_rollback:
-                try:
-                    rb_info = _execute_rollback(
-                        root,
-                        state,
-                        check_timeout=args.check_timeout,
-                        warnings=warnings,
-                    )
-                except Exception as rb_exc:
-                    if not isinstance(rb_exc, MigrateError):
-                        safe_rb_tb = _redact_text(traceback.format_exc(), root=root)
-                        with contextlib.suppress(OSError):
-                            sys.stderr.write(safe_rb_tb)
-                    safe_rb_err = _redact_text(str(rb_exc), root=root)
-                    state["status"] = "rollback_failed"
-                    state["recording"] = False
-                    with contextlib.suppress(OSError, MigrateError):
-                        _save_state(root, state)
+            try:
+                runner()
+            except (Exception, KeyboardInterrupt) as exc:
+                if not isinstance(exc, MigrateError):
+                    safe_tb = _redact_text(traceback.format_exc(), root=root)
                     with contextlib.suppress(OSError):
-                        sys.stderr.write(
-                            "CRITICAL: station is NOT recording; automatic rollback to Stage 1 "
-                            f"failed: {safe_rb_err}\n"
+                        sys.stderr.write(safe_tb)
+                safe_err = _redact_text(str(exc), root=root) or type(exc).__name__
+                state["failed_step"] = step_name
+                state["status"] = "failed"
+                if 7 <= step_num <= 11:
+                    state["recording"] = False
+                with contextlib.suppress(OSError, MigrateError):
+                    _save_state(root, state)
+
+                if 7 <= step_num <= 11 and not args.no_auto_rollback:
+                    in_rollback[0] = True
+                    try:
+                        rb_info = _execute_rollback(
+                            root,
+                            state,
+                            check_timeout=args.check_timeout,
+                            warnings=warnings,
                         )
-                    return EXIT_ROLLBACK_FAILED, _forward_result_payload(
+                    except (Exception, KeyboardInterrupt) as rb_exc:
+                        if not isinstance(rb_exc, MigrateError):
+                            safe_rb_tb = _redact_text(traceback.format_exc(), root=root)
+                            with contextlib.suppress(OSError):
+                                sys.stderr.write(safe_rb_tb)
+                        safe_rb_err = _redact_text(str(rb_exc), root=root) or type(rb_exc).__name__
+                        state["status"] = "rollback_failed"
+                        state["recording"] = False
+                        with contextlib.suppress(OSError, MigrateError):
+                            _save_state(root, state)
+                        with contextlib.suppress(OSError):
+                            sys.stderr.write(
+                                "CRITICAL: station is NOT recording; automatic rollback to Stage 1 "
+                                f"failed: {safe_rb_err}\n"
+                            )
+                        return EXIT_ROLLBACK_FAILED, _forward_result_payload(
+                            ok=False,
+                            dry_run=False,
+                            state=state,
+                            warnings=warnings,
+                            extra={
+                                "exit_code": EXIT_ROLLBACK_FAILED,
+                                "error_type": type(exc).__name__,
+                                "error": safe_err,
+                                "rolled_back": False,
+                                "rollback_error": safe_rb_err,
+                            },
+                        )
+                    return EXIT_AUTO_ROLLED_BACK, _forward_result_payload(
                         ok=False,
                         dry_run=False,
                         state=state,
                         warnings=warnings,
                         extra={
-                            "exit_code": EXIT_ROLLBACK_FAILED,
+                            "exit_code": EXIT_AUTO_ROLLED_BACK,
                             "error_type": type(exc).__name__,
                             "error": safe_err,
-                            "rolled_back": False,
-                            "rollback_error": safe_rb_err,
+                            "rolled_back": True,
+                            "rollback": rb_info,
                         },
                     )
-                return EXIT_AUTO_ROLLED_BACK, _forward_result_payload(
+
+                return EXIT_ERROR, _forward_result_payload(
                     ok=False,
                     dry_run=False,
                     state=state,
                     warnings=warnings,
                     extra={
-                        "exit_code": EXIT_AUTO_ROLLED_BACK,
+                        "exit_code": EXIT_ERROR,
                         "error_type": type(exc).__name__,
                         "error": safe_err,
-                        "rolled_back": True,
-                        "rollback": rb_info,
                     },
                 )
-
-            return EXIT_ERROR, _forward_result_payload(
-                ok=False,
-                dry_run=False,
-                state=state,
-                warnings=warnings,
-                extra={
-                    "exit_code": EXIT_ERROR,
-                    "error_type": type(exc).__name__,
-                    "error": safe_err,
-                },
-            )
-        completed.append(step_name)
-        completed_ref[:] = completed
-        state["completed_steps"] = list(completed)
-        if step_name == "verify_stage2":
-            state["status"] = "completed"
-            state["completed_at"] = _utc_iso()
-            state["failed_step"] = None
-        _save_state(root, state)
+            completed.append(step_name)
+            completed_ref[:] = completed
+            state["completed_steps"] = list(completed)
+            if step_name == "verify_stage2":
+                state["status"] = "completed"
+                state["completed_at"] = _utc_iso()
+                state["failed_step"] = None
+            _save_state(root, state)
 
     return EXIT_OK, _forward_result_payload(
         ok=True,
@@ -3626,8 +3666,8 @@ def main(argv: list[str] | None = None) -> int:
             rendered_err = json.dumps(_redact_json(payload, root=root), indent=2)
             print(rendered_err)
             return exc.code
-    except Exception as exc:
-        safe_msg = _redact_text(str(exc), root=root)
+    except (Exception, KeyboardInterrupt) as exc:
+        safe_msg = _redact_text(str(exc), root=root) or type(exc).__name__
         safe_tb = _redact_text(traceback.format_exc(), root=root)
         with contextlib.suppress(OSError):
             sys.stderr.write(safe_tb)
