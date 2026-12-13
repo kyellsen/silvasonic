@@ -106,7 +106,7 @@ tags:
   - {name: Modules, description: Optional features and their lifecycle}
   - {name: Settings, description: User-facing configuration}
   - {name: Logs, description: Component logs}
-  - {name: Weather, description: Environmental observations}
+  - {name: Environment, description: 'Environmental observations from local sensors, weather stations and weather models (ADR-0053)'}
   - {name: Exports, description: Bulk data exports}
   - {name: Network, description: 'The uplink, the Wi-Fi radio and the known networks (ADR-0048)'}
   - {name: System, description: 'Updates, power, network and diagnostics'}
@@ -1507,34 +1507,64 @@ paths:
         '503': {$ref: '#/components/responses/LogSourceUnavailable'}
         default: {$ref: '#/components/responses/Problem'}
 
-  # ─────────────────────────────── Weather ───────────────────────────────
-  /weather/current:
+  # ─────────────────────────────── Environment ───────────────────────────────
+  /environment/current:
     get:
-      tags: [Weather]
-      operationId: getCurrentWeather
-      summary: The latest observation
+      tags: [Environment]
+      operationId: getCurrentEnvironment
+      summary: 'Newest value of each environmental quantity, with sources, distance and attribution'
+      description: >-
+        Returns the latest observation for every available quantity from the
+        environmental quantity catalogue, preferring a local `sensor` to a
+        `provider_station` to a `model_grid`, with its age (`age_s`) at
+        response time. `sources` lists all sources known on the station with
+        their distance and licence attribution (e.g. CC BY 4.0). Returns
+        `200` with empty `items` (and any known `sources`) when no observation
+        has been recorded yet.
       x-maturity: planned
       x-required-role: viewer
       responses:
-        '200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/WeatherObservation'}}}}
-        '404': {$ref: '#/components/responses/NotFound'}
+        '200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/EnvironmentCurrent'}}}}
         default: {$ref: '#/components/responses/Problem'}
-  /weather/observations:
+  /environment/observations:
     get:
-      tags: [Weather]
-      operationId: listWeatherObservations
-      summary: Observations over time, for charts and correlation with detections
+      tags: [Environment]
+      operationId: getEnvironmentObservations
+      summary: 'Environmental observations over time for charts, by quantity and source'
+      description: >-
+        Returns observations within the required UTC range `[from, to)`
+        (or `(from, to]` for aggregated end-of-interval series) grouped by
+        series, either in each series' native interval (`bucket=native`) or
+        aggregated into coarser server-computed steps (`hour`, `day`).
+        Requests with `to <= from` or a `native` span larger than the server's
+        window limit return `422`. When `bucket != native`, each bucket is
+        labelled by its UTC end timestamp (`observed_at`), carries the worst
+        quality among its contributing observations (`suspect` > `unchecked` >
+        `checked`), and combines values by the series' own aggregation where
+        that already fixes the reduction (`max` for `max`, `min` for `min`,
+        `sum` for `sum`), or otherwise by the quantity's natural rule:
+        circular (vector) mean for directional angles (`wind_direction`,
+        `wind_gust_direction`), sum for totals and durations
+        (`precipitation_amount`, `precipitation_duration`), maximum for maxima
+        and binary indicators (`wind_gust_maximum`,
+        `wind_speed_rolling_mean_maximum`, `precipitation_index`), minimum for
+        minima (`wind_speed_minimum`), and arithmetic mean for remaining scalar
+        quantities. Each returned series keeps its native `interval_s` (`null`
+        for `instant`), while the top-level `bucket` states the returned step.
+        `sources` carries the distance and licence attribution of every source
+        referenced by `series`.
       x-maturity: planned
       x-required-role: viewer
       parameters:
-        - {$ref: '#/components/parameters/From'}
-        - {$ref: '#/components/parameters/To'}
-        - {name: source, in: query, schema: {type: string}}
-        - {name: forecast, in: query, schema: {type: boolean, default: false}}
-        - {$ref: '#/components/parameters/Limit'}
-        - {$ref: '#/components/parameters/Cursor'}
+        - {name: from, in: query, required: true, description: 'Start of the time range (UTC, RFC 3339; inclusive for instant series, exclusive for aggregated end-of-interval series)', schema: {type: string, format: date-time}}
+        - {name: to, in: query, required: true, description: 'End of the time range (UTC, RFC 3339; exclusive for instant series, inclusive for aggregated end-of-interval series)', schema: {type: string, format: date-time}}
+        - {name: quantity, in: query, description: Catalogue quantity keys to include, schema: {type: array, items: {type: string}}, style: form, explode: false}
+        - {name: source_id, in: query, description: Filter to one or more environmental sources, schema: {type: array, items: {$ref: '#/components/schemas/Uuid'}}, style: form, explode: false}
+        - {name: bucket, in: query, description: Native series interval or coarser server-computed step, schema: {type: string, enum: [native, hour, day], default: native}}
+        - {$ref: '#/components/parameters/Timezone'}
       responses:
-        '200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/WeatherObservationPage'}}}}
+        '200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/EnvironmentObservations'}}}}
+        '422': {$ref: '#/components/responses/ValidationFailed'}
         default: {$ref: '#/components/responses/Problem'}
 
   # ─────────────────────────────── Exports ───────────────────────────────
@@ -3205,30 +3235,87 @@ components:
         items: {type: array, items: {$ref: '#/components/schemas/LogLine'}}
         next_cursor: {$ref: '#/components/schemas/Cursor'}
 
-    # ───── weather ─────
-    WeatherObservation:
+    # ───── environment ─────
+    EnvironmentSourceKind:
+      type: string
+      enum: [sensor, provider_station, model_grid]
+      description: 'Origin kind (ADR-0053 §2.1); `model_grid` is never shown or exported as a measurement'
+    EnvironmentAggregation:
+      type: string
+      enum: [instant, mean, sum, min, max]
+    EnvironmentQuality:
+      type: string
+      enum: [unchecked, checked, suspect]
+      description: 'Quality state reported by the source (ADR-0053 §2.2)'
+    EnvironmentFetchOutcome:
+      type: string
+      enum: [success, empty, partial, failed, superseded]
+      description: 'Outcome of a fetch from a provider or model (ADR-0053 §2.2); `superseded` means a later overlapping fetch of the same source took the write lock before this fetch finished writing'
+    EnvironmentSource:
       type: object
-      required: [observed_at, source, forecast]
+      required: [id, kind, provider, provider_id, name, distance_m, attribution]
       properties:
-        observed_at: {$ref: '#/components/schemas/Timestamp'}
-        source: {type: string, examples: [open_meteo, bme280]}
-        forecast: {type: boolean}
-        temperature_c: {type: [number, 'null']}
-        humidity_percent: {type: [number, 'null']}
-        pressure_hpa: {type: [number, 'null']}
-        wind_speed_kmh: {type: [number, 'null']}
-        wind_gusts_kmh: {type: [number, 'null']}
-        precipitation_mm: {type: [number, 'null']}
-        cloud_cover_percent: {type: [number, 'null']}
-        uv_index: {type: [number, 'null']}
-        sunshine_duration_s: {type: [number, 'null']}
-        weather_code: {type: [integer, 'null'], description: WMO weather code}
-    WeatherObservationPage:
+        id: {$ref: '#/components/schemas/Uuid'}
+        kind: {$ref: '#/components/schemas/EnvironmentSourceKind'}
+        provider: {type: string, examples: [dwd, local]}
+        provider_id: {type: string, description: Identifier assigned by the provider or local sensor address, examples: ['FX-0001']}
+        name: {type: string, examples: [North Sea Buoy]}
+        location: {anyOf: [{$ref: '#/components/schemas/Location'}, {type: 'null'}]}
+        distance_m: {type: [number, 'null'], minimum: 0, description: 'Distance from the station in metres; `null` when not applicable'}
+        attribution: {type: [string, 'null'], description: Licence attribution to display wherever values of this source are shown}
+        last_observed_at: {$ref: '#/components/schemas/NullableTimestamp'}
+        last_fetched_at: {$ref: '#/components/schemas/NullableTimestamp', description: 'Newest fetch record for this source; `null` for sensors'}
+    EnvironmentCurrentValue:
       type: object
-      required: [items, next_cursor]
+      required: [quantity, labels, unit, value, observed_at, age_s, quality, aggregation, source_id, source_kind]
       properties:
-        items: {type: array, items: {$ref: '#/components/schemas/WeatherObservation'}}
-        next_cursor: {$ref: '#/components/schemas/Cursor'}
+        quantity: {type: string, description: Key from the environmental quantity catalogue, examples: [air_temperature]}
+        labels: {$ref: '#/components/schemas/LocalizedText'}
+        unit: {type: string, description: UCUM storage unit code, examples: [Cel]}
+        value: {type: number}
+        observed_at: {$ref: '#/components/schemas/Timestamp', description: 'UTC observation time; end of interval for aggregated series'}
+        age_s: {type: number, minimum: 0, description: Seconds since `observed_at` at response time}
+        quality: {$ref: '#/components/schemas/EnvironmentQuality'}
+        aggregation: {$ref: '#/components/schemas/EnvironmentAggregation'}
+        interval_s: {type: [integer, 'null'], minimum: 1, description: 'Aggregation interval in seconds; `null` for `instant`'}
+        height_m: {type: [number, 'null'], description: 'Measurement height above ground in metres, if known'}
+        source_id: {$ref: '#/components/schemas/Uuid'}
+        source_kind: {$ref: '#/components/schemas/EnvironmentSourceKind'}
+    EnvironmentCurrent:
+      type: object
+      required: [time, items, sources]
+      properties:
+        time: {$ref: '#/components/schemas/Timestamp', description: Station UTC time at which `age_s` was computed}
+        items: {type: array, items: {$ref: '#/components/schemas/EnvironmentCurrentValue'}}
+        sources: {type: array, items: {$ref: '#/components/schemas/EnvironmentSource'}}
+    EnvironmentObservationPoint:
+      type: object
+      required: [observed_at, value, quality]
+      properties:
+        observed_at: {$ref: '#/components/schemas/Timestamp', description: 'UTC observation time; end of interval for aggregated series and coarser buckets'}
+        value: {type: number}
+        quality: {$ref: '#/components/schemas/EnvironmentQuality', description: 'Observation quality; for coarser buckets, worst quality among contributing rows (`suspect` > `unchecked` > `checked`)'}
+    EnvironmentSeries:
+      type: object
+      required: [id, source_id, quantity, labels, unit, aggregation, items]
+      properties:
+        id: {$ref: '#/components/schemas/Uuid'}
+        source_id: {$ref: '#/components/schemas/Uuid'}
+        quantity: {type: string, examples: [wind_speed]}
+        labels: {$ref: '#/components/schemas/LocalizedText'}
+        unit: {type: string, description: UCUM storage unit code, examples: [m/s]}
+        aggregation: {$ref: '#/components/schemas/EnvironmentAggregation'}
+        interval_s: {type: [integer, 'null'], minimum: 1, description: 'Native series interval in seconds (`null` for `instant`); top-level `bucket` names any coarser response step'}
+        height_m: {type: [number, 'null']}
+        items: {type: array, items: {$ref: '#/components/schemas/EnvironmentObservationPoint'}}
+    EnvironmentObservations:
+      type: object
+      required: [bucket, timezone, sources, series]
+      properties:
+        bucket: {type: string, description: 'Native series interval (`native`) or coarser server-computed step'}
+        timezone: {type: string, description: 'IANA time zone used for coarser bucketing; `UTC` when `native`'}
+        sources: {type: array, items: {$ref: '#/components/schemas/EnvironmentSource'}}
+        series: {type: array, items: {$ref: '#/components/schemas/EnvironmentSeries'}}
 
     # ───── exports ─────
     ExportCreate:

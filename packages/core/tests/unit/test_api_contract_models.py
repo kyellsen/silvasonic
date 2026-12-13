@@ -44,6 +44,7 @@ from silvasonic.core.schemas import fleet
 from silvasonic.core.schemas.alerts import Severity
 from silvasonic.core.schemas.analysis import ANALYZER_MODULES
 from silvasonic.core.schemas.cloud_sync import CONFIG_SCHEMAS
+from silvasonic.core.schemas.environment import FetchOutcome
 from silvasonic.core.schemas.settings import SETTINGS_SECTIONS
 from silvasonic.core.schemas.species import (
     CATEGORY_VALIDATIONS,
@@ -78,6 +79,7 @@ VOCABULARIES: dict[str, frozenset[str]] = {
     "SettingsSectionName": frozenset(SETTINGS_SECTIONS) - {"station"},
     "SyncTarget.type": frozenset(CONFIG_SCHEMAS),
     "SyncArchive.phase": frozenset(phase.value for phase in BudgetPhase),
+    "EnvironmentFetchOutcome": frozenset(get_args(FetchOutcome)),
 }
 
 #: Today's differences between contract and models, each with why it stands.
