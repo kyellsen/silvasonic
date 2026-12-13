@@ -388,6 +388,63 @@ describe("LiveLogs", () => {
     await settle();
     expect(source.recentCalls).toHaveLength(1);
   });
+
+  it("exposes older pages in a past window via next_cursor and prepends them in chronological order without streaming", async () => {
+    const windowQuery: LogQuery = {
+      component_id: ["birdnet"],
+      q: "timeout",
+      from: "2026-12-05T16:00:00.000Z",
+      to: "2026-12-05T18:50:00.000Z",
+    };
+    source.recentAnswers.push(
+      {
+        kind: "ok",
+        data: { items: [line(4), line(3)], next_cursor: "cursor-page-2" },
+        response: new Response(null),
+      },
+      {
+        kind: "ok",
+        data: { items: [line(2), line(1)], next_cursor: null },
+        response: new Response(null),
+      },
+    );
+
+    logs.start(windowQuery);
+    await settle();
+    expect(logs.state).toEqual({ kind: "window" });
+    expect(messages(logs)).toEqual(["line 3", "line 4"]);
+    expect((logs as unknown as { hasMore?: boolean }).hasMore).toBe(true);
+
+    await (logs as unknown as { loadMore: () => Promise<void> }).loadMore();
+    await settle();
+    expect(source.recentCalls.at(-1)).toEqual({ ...windowQuery, cursor: "cursor-page-2" });
+    expect(source.streamCalls).toHaveLength(0);
+    expect(messages(logs)).toEqual(["line 1", "line 2", "line 3", "line 4"]);
+    expect((logs as unknown as { hasMore?: boolean }).hasMore).toBe(false);
+  });
+
+  it("keeps loaded window lines and allows retrying when loading older lines fails", async () => {
+    const windowQuery: LogQuery = {
+      from: "2026-12-05T16:00:00.000Z",
+      to: "2026-12-05T18:50:00.000Z",
+    };
+    source.recentAnswers.push(
+      {
+        kind: "ok",
+        data: { items: [line(4), line(3)], next_cursor: "cursor-2" },
+        response: new Response(null),
+      },
+      { kind: "unreachable" },
+    );
+    logs.start(windowQuery);
+    await settle();
+
+    await (logs as unknown as { loadMore: () => Promise<void> }).loadMore();
+    await settle();
+    expect(messages(logs)).toEqual(["line 3", "line 4"]);
+    expect((logs as unknown as { hasMore?: boolean }).hasMore).toBe(true);
+    expect((logs as unknown as { moreFailed?: boolean }).moreFailed).toBe(true);
+  });
 });
 
 /** A problem document as the station answers with it. */
