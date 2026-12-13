@@ -17,6 +17,7 @@ dependencies = [
     "silvasonic-fleet",
     "silvasonic-fleet-agent",
     "silvasonic-network-helper",
+    "silvasonic-weather",
 ]
 
 [tool.uv.workspace]
@@ -30,7 +31,6 @@ exclude = [
 
     "services/web-interface",
     "services/icecast",
-    "services/weather",
     "services/tailscale",
 ]
 
@@ -48,6 +48,7 @@ silvasonic-api = { workspace = true }
 silvasonic-fleet = { workspace = true }
 silvasonic-fleet-agent = { workspace = true }
 silvasonic-network-helper = { workspace = true }
+silvasonic-weather = { workspace = true }
 silvasonic-test-utils = { workspace = true }
 
 

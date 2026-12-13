@@ -123,7 +123,12 @@ class TestBuildVenvCliAndPaths:
             "silvasonic-fleet-agent",
             "silvasonic-network-helper",
         } == station
-        assert {"silvasonic-fleet", "silvasonic-db-viewer", "silvasonic-test-utils"} == excluded
+        assert {
+            "silvasonic-fleet",
+            "silvasonic-db-viewer",
+            "silvasonic-test-utils",
+            "silvasonic-weather",
+        } == excluded
         # Deleted Python Recorder package is absent from the workspace and exclusion list.
         assert "silvasonic-recorder" not in station
         assert "silvasonic-recorder" not in excluded
