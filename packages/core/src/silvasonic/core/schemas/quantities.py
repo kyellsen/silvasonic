@@ -11,11 +11,15 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from types import MappingProxyType
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 #: Languages every quantity entry must supply a label for.
 REQUIRED_LABEL_LANGUAGES: frozenset[str] = frozenset({"en", "de"})
+
+#: Natural reduction rule when aggregating a quantity into coarser time buckets (ADR-0053 §2.4).
+BucketReduction = Literal["mean", "sum", "min", "max", "circular_mean"]
 
 
 class QuantityDefinition(BaseModel):
@@ -31,6 +35,9 @@ class QuantityDefinition(BaseModel):
     )
     labels: dict[str, str] = Field(
         description="Display labels by BCP 47 language tag (at least 'en' and 'de')",
+    )
+    reduction: BucketReduction = Field(
+        description="Natural reduction rule when aggregating into coarser time buckets",
     )
 
     @field_validator("labels")
@@ -53,42 +60,49 @@ QUANTITY_CATALOGUE: tuple[QuantityDefinition, ...] = (
         unit="Cel",
         cf_standard_name="air_temperature",
         labels={"en": "Air temperature", "de": "Lufttemperatur"},
+        reduction="mean",
     ),
     QuantityDefinition(
         key="air_temperature_near_ground",
         unit="Cel",
         cf_standard_name=None,
         labels={"en": "Air temperature near ground", "de": "Bodennahe Lufttemperatur"},
+        reduction="mean",
     ),
     QuantityDefinition(
         key="dew_point_temperature",
         unit="Cel",
         cf_standard_name="dew_point_temperature",
         labels={"en": "Dew point temperature", "de": "Taupunkttemperatur"},
+        reduction="mean",
     ),
     QuantityDefinition(
         key="relative_humidity",
         unit="1",
         cf_standard_name="relative_humidity",
         labels={"en": "Relative humidity", "de": "Relative Luftfeuchtigkeit"},
+        reduction="mean",
     ),
     QuantityDefinition(
         key="air_pressure_station",
         unit="hPa",
         cf_standard_name="air_pressure",
         labels={"en": "Station air pressure", "de": "Stationsluftdruck"},
+        reduction="mean",
     ),
     QuantityDefinition(
         key="wind_speed",
         unit="m/s",
         cf_standard_name="wind_speed",
         labels={"en": "Wind speed", "de": "Windgeschwindigkeit"},
+        reduction="mean",
     ),
     QuantityDefinition(
         key="wind_speed_minimum",
         unit="m/s",
         cf_standard_name=None,
         labels={"en": "Minimum wind speed", "de": "Minimale Windgeschwindigkeit"},
+        reduction="min",
     ),
     QuantityDefinition(
         key="wind_speed_rolling_mean_maximum",
@@ -98,42 +112,49 @@ QUANTITY_CATALOGUE: tuple[QuantityDefinition, ...] = (
             "en": "Maximum rolling mean wind speed",
             "de": "Maximales gleitendes Windmittel",
         },
+        reduction="max",
     ),
     QuantityDefinition(
         key="wind_gust_maximum",
         unit="m/s",
         cf_standard_name="wind_speed_of_gust",
         labels={"en": "Maximum wind gust", "de": "Maximale Windböe"},
+        reduction="max",
     ),
     QuantityDefinition(
         key="wind_direction",
         unit="deg",
         cf_standard_name="wind_from_direction",
         labels={"en": "Wind direction", "de": "Windrichtung"},
+        reduction="circular_mean",
     ),
     QuantityDefinition(
         key="wind_gust_direction",
         unit="deg",
         cf_standard_name=None,
         labels={"en": "Wind gust direction", "de": "Windböenrichtung"},
+        reduction="circular_mean",
     ),
     QuantityDefinition(
         key="precipitation_amount",
         unit="mm",
         cf_standard_name=None,
         labels={"en": "Precipitation amount", "de": "Niederschlagsmenge"},
+        reduction="sum",
     ),
     QuantityDefinition(
         key="precipitation_duration",
         unit="s",
         cf_standard_name=None,
         labels={"en": "Precipitation duration", "de": "Niederschlagsdauer"},
+        reduction="sum",
     ),
     QuantityDefinition(
         key="precipitation_index",
         unit="1",
         cf_standard_name=None,
         labels={"en": "Precipitation indicator", "de": "Niederschlagsindikator"},
+        reduction="max",
     ),
 )
 
