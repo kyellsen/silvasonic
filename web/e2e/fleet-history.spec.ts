@@ -480,10 +480,12 @@ test("R4: removing a station requires typed confirmation, sends nothing on cance
   const confirmButton = dialog.getByTestId("fleet-remove-confirm");
   await expect(confirmButton).toBeDisabled();
 
-  // Wrong name keeps confirm disabled and pressing Enter sends nothing.
+  // Wrong name keeps confirm disabled and pressing Enter sends nothing (even asynchronously).
   await input.fill("Teich");
   await expect(confirmButton).toBeDisabled();
   await input.press("Enter");
+  await page.waitForTimeout(300);
+  await expect(dialog).toBeVisible();
   expect(deleteRequests).toEqual([]);
 
   // Cancelling closes the dialog and sends nothing.
