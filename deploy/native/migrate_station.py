@@ -1043,17 +1043,15 @@ def _measure_recording_now(root: Path | None, state: dict[str, Any] | None = Non
         return False
     try:
         active_units = list(_install._list_active_recorder_units())
-    except _install.InstallerError, MigrateError, OSError:
+    except (_install.InstallerError, MigrateError, OSError) as _exc:
         return False
     if not active_units:
         return False
 
     candidate_runtimes: list[str] = []
-    try:
+    with contextlib.suppress(_install.InstallerError, OSError):
         st_env = _install.read_station_env(root)
         candidate_runtimes.append(st_env.runtime_path)
-    except _install.InstallerError, OSError:
-        pass
     if state is not None:
         s1_rt = state.get("stage1_runtime_path")
         if isinstance(s1_rt, str) and s1_rt and s1_rt not in candidate_runtimes:
