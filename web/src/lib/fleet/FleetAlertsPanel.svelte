@@ -2,8 +2,9 @@
 // Paginated fleet alerts panel shared between the stations list and a station's
 // detail page (`GET /alerts`). Keeps active alerts as the default view, stores
 // the chosen state filter in `?alerts=`, pages with `Listing` + `ListFooter`,
-// and polls every 30 s only while viewing the first page of active alerts so
-// history browsing never jumps under the reader.
+// polls every 30 s while viewing page 1 of active alerts, and retries history
+// views (`all`, `resolved`) until an initial read succeeds so outages recover
+// automatically without moving loaded rows under the reader.
 import { untrack } from "svelte";
 import { call } from "#lib/api/client.ts";
 import { type FleetSchemas, fleetApi } from "#lib/api/fleet.ts";
@@ -23,6 +24,7 @@ import {
   FLEET_ALERT_FILTERS,
   type FleetAlertFilter,
   fleetAlertFilterLabel,
+  shouldPollAlerts,
   withAlertFilter,
 } from "./alerts.ts";
 import { FleetAlertListing } from "./alerts-listing.svelte.ts";
@@ -59,9 +61,10 @@ let {
 } = $props();
 
 const listing = new FleetAlertListing({ within: REFRESH_MS });
-const words = fleetWords();
 
 let filter = $derived(alertFilterOf(page.url.searchParams));
+let polling = $derived(shouldPollAlerts(filter, listing.state.kind, listing.paged));
+let words = $derived(fleetWords({ polling }));
 
 function loadAlerts(activeFilter: FleetAlertFilter, targetStation: string | null): void {
   const state = alertStateParam(activeFilter);
@@ -89,7 +92,10 @@ $effect(() => {
   untrack(() => loadAlerts(activeFilter, targetStation));
 
   const reread = (): void => {
-    if (document.visibilityState === "visible" && activeFilter === "active") {
+    if (
+      document.visibilityState === "visible" &&
+      shouldPollAlerts(activeFilter, listing.state.kind, listing.paged)
+    ) {
       void listing.refresh();
     }
   };

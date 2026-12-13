@@ -97,7 +97,7 @@ async function createToken(event: SubmitEvent): Promise<void> {
   } else if (result.kind === "problem") {
     actionError = fleetProblemText(result.problem);
   } else {
-    actionError = m.fleet_unreachable();
+    actionError = m.fu_fleet_unreachable_no_retry();
   }
 }
 
@@ -127,7 +127,7 @@ async function revokeToken(tokenId: string): Promise<void> {
   } else if (result.kind === "problem") {
     actionError = fleetProblemText(result.problem);
   } else {
-    actionError = m.fleet_unreachable();
+    actionError = m.fu_fleet_unreachable_no_retry();
   }
 }
 </script>

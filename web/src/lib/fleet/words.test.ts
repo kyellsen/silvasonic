@@ -25,25 +25,15 @@ describe("fleetWords", () => {
   });
 
   it("omits the automatic-retry sentence when the view is not polling", () => {
-    const wordsWithOptions = fleetWords as (options?: {
-      polling?: boolean;
-    }) => ReturnType<typeof fleetWords>;
-
     i18n.locale = "en";
-    expect(wordsWithOptions().unreachable).toContain("tries again");
-    expect(wordsWithOptions({ polling: true }).unreachable).toContain("tries again");
-    expect(wordsWithOptions({ polling: false }).unreachable).toBe(
-      "The fleet server does not answer.",
-    );
-    expect(wordsWithOptions({ polling: false }).unreachable).not.toContain("tries again");
+    expect(fleetWords().unreachable).toContain("tries again");
+    expect(fleetWords({ polling: true }).unreachable).toContain("tries again");
+    expect(fleetWords({ polling: false }).unreachable).toBe("The fleet server does not answer.");
+    expect(fleetWords({ polling: false }).unreachable).not.toContain("tries again");
 
     i18n.locale = "de";
-    expect(wordsWithOptions({ polling: true }).unreachable).toContain("versucht es von selbst");
-    expect(wordsWithOptions({ polling: false }).unreachable).toBe(
-      "Der Flottenserver antwortet nicht.",
-    );
-    expect(wordsWithOptions({ polling: false }).unreachable).not.toContain(
-      "versucht es von selbst",
-    );
+    expect(fleetWords({ polling: true }).unreachable).toContain("versucht es von selbst");
+    expect(fleetWords({ polling: false }).unreachable).toBe("Der Flottenserver antwortet nicht.");
+    expect(fleetWords({ polling: false }).unreachable).not.toContain("versucht es von selbst");
   });
 });

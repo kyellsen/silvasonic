@@ -4,6 +4,7 @@
 // row tone so active alerts stay prominent while resolved ones read as history.
 import { oneOf, put } from "#lib/api/address.ts";
 import type { FleetSchemas } from "#lib/api/fleet.ts";
+import type { QueryState } from "#lib/api/query.svelte.ts";
 import { formatNumber } from "#lib/format/number.ts";
 import type { Tone } from "#lib/labels.ts";
 import { m } from "#lib/paraglide/messages.js";
@@ -55,6 +56,22 @@ export function fleetAlertFilterLabel(filter: FleetAlertFilter): string {
     case "resolved":
       return m.fc_alerts_filter_resolved();
   }
+}
+
+/**
+ * Whether the fleet alerts panel should keep polling (every 30 s and on tab
+ * return): active alerts poll while on page 1; resolved and all-alerts history
+ * views poll only until an initial read succeeds, so an unreachable server
+ * recovers automatically while loaded history never jumps under the reader.
+ */
+export function shouldPollAlerts(
+  filter: FleetAlertFilter,
+  stateKind: QueryState<unknown>["kind"],
+  paged: boolean,
+): boolean {
+  if (paged || stateKind === "unavailable") return false;
+  if (filter === "active") return true;
+  return stateKind !== "ok";
 }
 
 /** Whether a fleet alert has resolved. */
