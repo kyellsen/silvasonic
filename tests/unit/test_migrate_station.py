@@ -9,6 +9,7 @@ real ``deploy/native/install.py``, and fake ``systemctl``, ``runuser``,
 
 from __future__ import annotations
 
+import ast
 import base64
 import contextlib
 import dataclasses
@@ -2569,6 +2570,108 @@ class TestMigrateForwardAndFleet:
             c_rb, o_rb, _ = fx.run_migrate(_rollback_argv(fx))
             assert c_rb == 0, o_rb
             assert o_rb["recording"] is False, o_rb
+        finally:
+            fx.close()
+
+    def test_first_install_argv_flags_and_no_sqlite3_outside_runuser(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """L4: assert exact Step 10 install.py argv flags and zero sqlite3 outside runuser."""
+        # 1. Static check: migrate_station.py itself never imports sqlite3.
+        tree = ast.parse(_MIGRATE_SCRIPT.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                assert all(a.name.split(".")[0] != "sqlite3" for a in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                assert node.module.split(".")[0] != "sqlite3"
+
+        fx = _setup_stage1_station(
+            tmp_path, db_user_version=1, stage2_target_schema=2, stage2_min_schema=2
+        )
+        try:
+            mod = _load_migrate_module()
+            monkeypatch.setenv("PATH", f"{fx.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+            monkeypatch.setenv("SILVASONIC_MIGRATE_API_HEALTH_URL", fx.api_health_url)
+
+            # 2. Forbid any direct sqlite3.connect inside the migrate_station.py process.
+            def _forbid_direct_sqlite(*_a: Any, **_k: Any) -> Any:
+                raise AssertionError("direct sqlite3.connect outside runuser is forbidden")
+
+            monkeypatch.setattr(sqlite3, "connect", _forbid_direct_sqlite)
+
+            # 3. Record every child argv spawned by migrate_station.py and in-process install.py.
+            spawned_argvs: list[list[str]] = []
+            real_popen = subprocess.Popen
+
+            def _spy_popen(args: Any, *p_args: Any, **p_kwargs: Any) -> Any:
+                if isinstance(args, (list, tuple)):
+                    spawned_argvs.append([str(a) for a in args])
+                return real_popen(args, *p_args, **p_kwargs)
+
+            monkeypatch.setattr(subprocess, "Popen", _spy_popen)
+
+            def _run_inproc(argv: list[str]) -> tuple[int, dict[str, Any]]:
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = mod.main(argv)
+                return rc, json.loads(buf.getvalue())
+
+            c_chk, o_chk = _run_inproc(_check_argv(fx))
+            assert c_chk == 0, o_chk
+            assert o_chk["user_version"] == 1
+
+            fwd_start_idx = len(spawned_argvs)
+            c_fwd, o_fwd = _run_inproc(_forward_argv(fx))
+            assert c_fwd == 0, o_fwd
+            fwd_argvs = spawned_argvs[fwd_start_idx:]
+
+            c_rb, o_rb = _run_inproc(_rollback_argv(fx))
+            assert c_rb == 0, o_rb
+            assert o_rb["database_restored"] is True
+
+            # Verify exact installer child argv for Step 10 (first install) and Step 12 (second).
+            install_calls = [
+                (idx, a)
+                for idx, a in enumerate(fwd_argvs)
+                if str(_INSTALL_SCRIPT) in a and "install" in a
+            ]
+            assert len(install_calls) == 2, install_calls
+            idx_first_inst, first_argv = install_calls[0]
+            idx_second_inst, second_argv = install_calls[1]
+            assert "--no-start-target" in first_argv, first_argv
+            assert "--containers-stopped" in first_argv, first_argv
+            assert str(fx.stage2_tarball) in first_argv, first_argv
+            assert "--no-start-target" not in second_argv, second_argv
+            assert "--containers-stopped" in second_argv, second_argv
+            assert str(fx.stage2_tarball) in second_argv, second_argv
+
+            idx_rec_start = next(
+                idx
+                for idx, a in enumerate(fwd_argvs)
+                if a[:3] == ["systemctl", "start", _TEST_RECORDER_UNIT]
+            )
+            assert idx_first_inst < idx_rec_start < idx_second_inst
+
+            # No secret ever appears in any install.py child argv.
+            all_installer_argvs = [a for a in spawned_argvs if str(_INSTALL_SCRIPT) in a]
+            assert len(all_installer_argvs) >= 4
+            joined_installer = "\n".join(" ".join(a) for a in all_installer_argvs)
+            for secret in (_TEST_ENCRYPTION_KEY, _TEST_GATEWAY_HASH, _TEST_CLOUD_PASS):
+                assert secret not in joined_installer
+
+            # Every child invocation referencing SQLite / user_version / VACUUM ran via runuser.
+            sqlite_argvs = [
+                a
+                for a in spawned_argvs
+                if any(
+                    tok in arg
+                    for arg in a
+                    for tok in ("sqlite3", "VACUUM INTO", "PRAGMA user_version", "silvasonic.db")
+                )
+            ]
+            assert sqlite_argvs, "expected SQLite commands via runuser"
+            for a in sqlite_argvs:
+                assert Path(a[0]).name == "runuser" and a[1:3] == ["-u", fx.container_user], a
         finally:
             fx.close()
 
