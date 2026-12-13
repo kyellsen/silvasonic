@@ -93,3 +93,90 @@ export function uploadTileState(query: QueryState<Schemas["SyncStatus"]>): TileS
       return "unknown";
   }
 }
+
+/** Active alerts whose code belongs to analysis (`analysis.*`), when fresh. */
+export function activeAnalysisAlerts(query?: QueryState<Schemas["AlertPage"]>): Schemas["Alert"][] {
+  if (query?.kind !== "ok" || query.stale) return [];
+  return query.data.items.filter(
+    (alert) => alert.state === "active" && alert.code.startsWith("analysis."),
+  );
+}
+
+function isModuleOff(module: Schemas["Module"]): boolean {
+  return (
+    !module.enabled ||
+    !module.available ||
+    module.state === "disabled" ||
+    module.state === "unavailable"
+  );
+}
+
+/**
+ * Analysis tile state from what the API already reports about analysis
+ * (`StationStatus.components` with `kind === "analysis"`, active `analysis.*`
+ * alerts from `GET /alerts`, and optionally `GET /modules` when `components`
+ * lists no analyzer) — never inventing a `pending_count` threshold:
+ * - critical when any analysis component is `failed` or an active `analysis.*`
+ *   alert has severity `critical`,
+ * - warning when any active `analysis.*` alert has severity `warning`
+ *   (`analysis.lagging`, `analysis.stalled`, `analysis.failing`, …) or an
+ *   analysis component is `starting`,
+ * - unknown when `status` is non-ok or stale, or an analysis component reports
+ *   `unknown` or an unrecognized open-enum state,
+ * - neutral when every analysis component (or module) is switched off,
+ * - ok when at least one analysis component is `running` or `idle` with none
+ *   of the problems above.
+ */
+export function analysisTileState(
+  statusQuery: QueryState<Schemas["StationStatus"]>,
+  alertsQuery?: QueryState<Schemas["AlertPage"]>,
+  modulesQuery?: QueryState<Schemas["ModulePage"]>,
+): TileState {
+  if (statusQuery.kind !== "ok" || statusQuery.stale) return "unknown";
+  const components = statusQuery.data.components.filter(
+    (component) => component.kind === "analysis",
+  );
+  const alerts = activeAnalysisAlerts(alertsQuery);
+
+  if (
+    components.some((component) => component.state === "failed") ||
+    alerts.some((alert) => alert.severity === "critical")
+  ) {
+    return "critical";
+  }
+  if (
+    alerts.some((alert) => alert.severity === "warning") ||
+    components.some((component) => component.state === "starting")
+  ) {
+    return "warning";
+  }
+  if (
+    components.some(
+      (component) =>
+        component.state !== "running" &&
+        component.state !== "idle" &&
+        component.state !== "stopped",
+    )
+  ) {
+    return "unknown";
+  }
+  if (components.length > 0) {
+    return components.every((component) => component.state === "stopped") ? "neutral" : "ok";
+  }
+  if (modulesQuery?.kind === "ok" && !modulesQuery.stale) {
+    const modules = modulesQuery.data.items.filter((module) => module.category === "analysis");
+    if (modules.some((module) => module.enabled && module.state === "failed")) return "critical";
+    if (modules.some((module) => module.enabled && module.state === "starting")) return "warning";
+    if (
+      modules.some(
+        (module) => module.enabled && (module.state === "running" || module.state === "idle"),
+      )
+    ) {
+      return "ok";
+    }
+    if (modules.length > 0 && modules.every(isModuleOff)) return "neutral";
+    if (modules.length === 0 && statusQuery.data.analysis.pending_count === 0) return "neutral";
+    return "unknown";
+  }
+  return "unknown";
+}

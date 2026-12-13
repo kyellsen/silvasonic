@@ -111,3 +111,24 @@ export function detectionsToday(station: FleetStation, now: Date): DayCount | nu
     species: bucket?.species_count ?? 0,
   };
 }
+
+/** Software version reported by the station (`report.station.software.version`). */
+export function softwareVersionOf(station: FleetStation): string | null {
+  const version = station.report.station.software?.version;
+  return typeof version === "string" && version.trim() !== "" ? version : null;
+}
+
+/** Count of reports the station could not deliver before its last contact (`report.dropped_count`). */
+export function droppedReportsCount(station: FleetStation): number {
+  const count = station.report.dropped_count;
+  return typeof count === "number" && Number.isFinite(count) && count > 0 ? Math.round(count) : 0;
+}
+
+/**
+ * State marking for dropped reports: warning while any report was dropped
+ * (or hollow `"unknown"` while the page is showing stale data), null when zero.
+ */
+export function droppedReportsTone(count: number, past = false): Tone | "unknown" | null {
+  if (count <= 0) return null;
+  return past ? "unknown" : "warning";
+}

@@ -1,0 +1,82 @@
+// Station lookup directory for the Console's `/stations` page: keeps station
+// names, time zones, and microphone lists available to the fleet-wide alerts
+// panel even when the stations list itself opens narrowed (`?state=...`).
+// An unfiltered read populates the directory with zero extra requests; opening
+// or reloading a narrowed view triggers one unfiltered directory read in parallel.
+import type { ApiResult } from "#lib/api/client.ts";
+import type { FleetSchemas } from "#lib/api/fleet.ts";
+import { zoneOf } from "./stations.ts";
+
+type FleetStation = FleetSchemas["FleetStation"];
+type FleetStationPage = FleetSchemas["FleetStationPage"];
+
+export type DirectoryFetch = (signal: AbortSignal) => Promise<ApiResult<FleetStationPage>>;
+
+export class StationDirectory {
+  known = $state.raw<Record<string, FleetStation>>({});
+  #loaded = false;
+  #controller: AbortController | null = null;
+
+  /** Whether a full unfiltered station list has already populated this directory. */
+  get loaded(): boolean {
+    return this.#loaded;
+  }
+
+  /**
+   * Stores stations returned by a list read. When `complete` is true (an
+   * unfiltered read), replaces the cached snapshot and marks the directory loaded.
+   */
+  record(items: readonly FleetStation[], complete = false): void {
+    const next: Record<string, FleetStation> = complete ? {} : { ...this.known };
+    for (const item of items) next[item.id] = item;
+    this.known = next;
+    if (complete) this.#loaded = true;
+  }
+
+  /**
+   * Fetches the unfiltered station list once when the page opened already
+   * narrowed. No-op once loaded or while a fetch is already in flight.
+   */
+  async ensure(fetchAll: DirectoryFetch): Promise<void> {
+    if (this.#loaded || this.#controller !== null) return;
+    const controller = new AbortController();
+    this.#controller = controller;
+    try {
+      const result = await fetchAll(controller.signal);
+      if (!controller.signal.aborted && result.kind === "ok") {
+        this.record(result.data.items, true);
+      }
+    } finally {
+      if (this.#controller === controller) this.#controller = null;
+    }
+  }
+
+  /** Cancels any in-flight directory fetch when leaving the page. */
+  abort(): void {
+    this.#controller?.abort();
+    this.#controller = null;
+  }
+
+  /** Finds a station by id, preferring the freshly listed rows over the cached directory. */
+  find(id: string, listed: readonly FleetStation[]): FleetStation | undefined {
+    return listed.find((station) => station.id === id) ?? this.known[id];
+  }
+
+  /** Combines cached directory stations with freshly listed rows (fresher entries win). */
+  all(listed: readonly FleetStation[]): FleetStation[] {
+    const merged = new Map<string, FleetStation>(Object.entries(this.known));
+    for (const item of listed) merged.set(item.id, item);
+    return [...merged.values()];
+  }
+
+  /** Station name for an alert's `station_id`, or null while unknown. */
+  nameOf(id: string, listed: readonly FleetStation[]): string | null {
+    return this.find(id, listed)?.name ?? null;
+  }
+
+  /** IANA time zone for an alert's station, falling back to `"UTC"`. */
+  zoneOf(id: string, listed: readonly FleetStation[]): string {
+    const found = this.find(id, listed);
+    return found ? (zoneOf(found) ?? "UTC") : "UTC";
+  }
+}
