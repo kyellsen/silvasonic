@@ -384,10 +384,13 @@ onMount(() => {
         onchange={(value) => updateFilters({ level: value as LogLevel | "" })}
         testid="logs-level"
       />
-      <label class="block min-w-0 text-sm">
-        <span class="text-muted-foreground">{m.sd_logs_search()}</span>
-        <span class="relative mt-1 block">
+      <div class="min-w-0 text-sm">
+        <label for="logs-search-input" class="block text-muted-foreground">
+          {m.sd_logs_search()}
+        </label>
+        <div class="relative mt-1">
           <input
+            id="logs-search-input"
             type="search"
             bind:value={typedSearch}
             maxlength={LOG_SEARCH_MAX}
@@ -413,8 +416,8 @@ onMount(() => {
               <X class="size-4" aria-hidden="true" />
             </button>
           {/if}
-        </span>
-      </label>
+        </div>
+      </div>
     </div>
 
     <div class="mt-3">
