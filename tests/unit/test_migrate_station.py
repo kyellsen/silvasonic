@@ -632,11 +632,21 @@ def _write_controller_status(release_id: str) -> None:
             "status_files": {{"healthy": True, "details": "ok", "required": False}},
         }}
     else:
-        if mode == "delete_config":
+        if mode in ("delete_config", "delete_config_and_standby"):
             cfg_dir = root / "var" / "lib" / "silvasonic" / "config" / "recorder"
             if cfg_dir.is_dir():
                 for cfg in cfg_dir.glob("*.json"):
+                    inst = cfg.stem
                     cfg.unlink()
+                    if mode == "delete_config_and_standby":
+                        r_status = runtime_dir / inst / "status.json"
+                        if r_status.is_file():
+                            r_doc = json.loads(r_status.read_text(encoding="utf-8"))
+                            r_doc["activity"] = "standby"
+                            r_doc["timestamp"] = time.time()
+                            r_doc["recorder"]["state"] = "standby"
+                            r_doc["recorder"]["reason"] = "no_config"
+                            r_status.write_text(json.dumps(r_doc), encoding="utf-8")
         components = {{
             "controller": {{"healthy": True, "details": "running", "required": True}},
             "database": {{"healthy": True, "details": "Connected", "required": True}},
@@ -2314,6 +2324,20 @@ class TestMigrateForwardAndFleet:
             assert out["ok"] is False
             assert out["failed_step"] == "verify_stage2"
             assert out["recording"] is True
+        finally:
+            fx.close()
+
+    def test_step13_reports_recording_false_when_config_deleted_and_recorder_stands_by(
+        self, tmp_path: Path
+    ) -> None:
+        """F5d: when Controller deletes config and Recorder enters standby, recording is False."""
+        fx = _setup_stage1_station(tmp_path, controller_reconcile_mode="delete_config_and_standby")
+        try:
+            code, out, _ = fx.run_migrate(_forward_argv(fx))
+            assert code == 1, out
+            assert out["ok"] is False
+            assert out["failed_step"] == "verify_stage2"
+            assert out["recording"] is False, out
         finally:
             fx.close()
 
