@@ -82,6 +82,7 @@ function statusOf(
 afterEach(() => {
   station.status.state = { kind: "loading" };
   station.sync.state = { kind: "loading" };
+  station.alerts.state = { kind: "loading" };
   mockPage.url = new URL("http://localhost/?range=season&analyzer=birdnet");
 });
 
@@ -245,5 +246,47 @@ describe("Glance", () => {
     }).body;
     expect(lagging).toContain('data-tile-state="warning"');
     expect(lagging).toContain("Lagging");
+  });
+
+  it("reads active analysis alerts from shared station.alerts without an override prop", () => {
+    station.status.state = {
+      kind: "ok",
+      data: statusOf(2, [
+        {
+          id: "birdnet",
+          kind: "analysis",
+          state: "running",
+          updated_at: "2026-12-05T18:49:50Z",
+        },
+      ]),
+    };
+    station.alerts.state = {
+      kind: "ok",
+      data: {
+        items: [
+          {
+            id: "00000000-0000-4000-8000-000000000012",
+            code: "analysis.stalled",
+            severity: "warning",
+            state: "active",
+            subject: { type: "module", id: "birdnet" },
+            params: {},
+            raised_at: "2026-12-05T18:20:00Z",
+          },
+        ],
+        next_cursor: null,
+      },
+    };
+
+    const { body } = render(Glance, {
+      props: {
+        summary: SUMMARY,
+        storage: STORAGE,
+        analysisModules: { kind: "unavailable" },
+      },
+    });
+    expect(body).toContain('data-testid="tile-analysis"');
+    expect(body).toContain('data-tile-state="warning"');
+    expect(body).toContain("Stalled");
   });
 });
