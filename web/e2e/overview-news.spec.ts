@@ -142,7 +142,7 @@ test("Overview Analysis tile shows total, per-analyzer counts, switched-off anal
   });
 
   await page.goto("/?range=season");
-  const tile = page.getByTestId("analysis-tile");
+  const tile = page.getByTestId("tile-analysis");
   await expect(tile).toBeVisible();
   await expect(tile).toHaveAttribute("data-tile-state", "ok");
   await expect(tile.locator('[data-tone="success"]')).toBeVisible();
@@ -178,7 +178,7 @@ test("Analysis tile says Nothing waiting when 0 wait, shows Switched off when al
     "/alerts": { items: [], next_cursor: null },
   });
   await page.goto("/");
-  const tile = page.getByTestId("analysis-tile");
+  const tile = page.getByTestId("tile-analysis");
   await expect(tile).toHaveAttribute("data-tile-state", "ok");
   await expect(tile).toContainText("0");
   await expect(tile).toContainText("Nothing waiting");
@@ -220,7 +220,7 @@ test("Analysis tile reflects API alerts, component failure and unavailability", 
     "/alerts": gw1AnalysisLaggingAlerts,
   });
   await page.goto("/");
-  const tile = page.getByTestId("analysis-tile");
+  const tile = page.getByTestId("tile-analysis");
   await expect(tile).toHaveAttribute("data-tile-state", "warning");
   await expect(tile.locator('[data-tone="warning"]')).toBeVisible();
   await expect(tile).toContainText("Lagging");
@@ -268,7 +268,7 @@ test("stale live status turns the Analysis tile unknown with no green mark", asy
     { ticking: true },
   );
   await page.goto("/");
-  const tile = page.getByTestId("analysis-tile");
+  const tile = page.getByTestId("tile-analysis");
   await expect(tile).toHaveAttribute("data-tile-state", "ok");
   await expect(tile).toContainText("3");
 
@@ -298,7 +298,7 @@ test("German locale renders localized Analysis tile and new-species controls", a
   });
 
   await page.goto("/?range=season");
-  const analysis = page.getByTestId("analysis-tile");
+  const analysis = page.getByTestId("tile-analysis");
   await expect(analysis).toContainText("Analyse");
   await expect(analysis).toContainText("Aufnahmen warten");
   await expect(analysis).toContainText("BirdNET: 3 wartend");

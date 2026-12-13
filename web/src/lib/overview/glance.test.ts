@@ -114,7 +114,7 @@ describe("Glance", () => {
     expect(body).toContain('data-testid="new-species-link"');
     expect(body).toContain("New:");
 
-    // Preserves the six existing `tile-*` testids expected by overview.spec.ts.
+    // Includes all seven `tile-*` testids in display order (four Now tiles before three range tiles).
     const tileTestIds = [...body.matchAll(/data-testid="(tile-[^"]+)"/g)]
       .map((match) => match[1])
       .filter((id) => !id?.endsWith("-label"));
@@ -122,6 +122,7 @@ describe("Glance", () => {
       "tile-recording",
       "tile-storage",
       "tile-upload",
+      "tile-analysis",
       "tile-detections",
       "tile-species",
       "tile-recorded",
@@ -186,7 +187,7 @@ describe("Glance", () => {
       },
     });
 
-    expect(body).toContain('data-testid="analysis-tile"');
+    expect(body).toContain('data-testid="tile-analysis"');
     expect(body).toContain('href="/station/modules?range=7d"');
     expect(body).toContain('data-tile-state="ok"');
     expect(body).toContain("Recordings waiting");

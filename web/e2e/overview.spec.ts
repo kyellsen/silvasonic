@@ -3,7 +3,12 @@
 // a real station; and an empty state for what the API does not serve yet.
 import { expect, type Locator, type Page, test } from "@playwright/test";
 import { asked, onPhone, playBack, recorded } from "./api.ts";
-import { reported } from "./reported.ts";
+import {
+  gw1AnalysisLaggingAlerts,
+  gw1AnalysisModules,
+  gw1AnalysisStalledAlerts,
+  reported,
+} from "./reported.ts";
 
 const number = new Intl.NumberFormat("en");
 // The animal species of `SpeciesCategory`, as lib/labels.ts asks for them.
@@ -491,6 +496,7 @@ test("operational health tiles come before range counts on every viewport", asyn
     "tile-recording",
     "tile-storage",
     "tile-upload",
+    "tile-analysis",
     "tile-detections",
     "tile-species",
     "tile-recorded",
@@ -499,16 +505,19 @@ test("operational health tiles come before range counts on every viewport", asyn
   const recordingBox = await page.getByTestId("tile-recording").boundingBox();
   const storageBox = await page.getByTestId("tile-storage").boundingBox();
   const uploadBox = await page.getByTestId("tile-upload").boundingBox();
+  const analysisBox = await page.getByTestId("tile-analysis").boundingBox();
   const detectionsBox = await page.getByTestId("tile-detections").boundingBox();
   expect(recordingBox).not.toBeNull();
   expect(storageBox).not.toBeNull();
   expect(uploadBox).not.toBeNull();
+  expect(analysisBox).not.toBeNull();
   expect(detectionsBox).not.toBeNull();
-  if (!recordingBox || !storageBox || !uploadBox || !detectionsBox) return;
+  if (!recordingBox || !storageBox || !uploadBox || !analysisBox || !detectionsBox) return;
 
   expect(recordingBox.y).toBeLessThan(detectionsBox.y);
   expect(storageBox.y).toBeLessThan(detectionsBox.y);
   expect(uploadBox.y).toBeLessThan(detectionsBox.y);
+  expect(analysisBox.y).toBeLessThan(detectionsBox.y);
 
   if (onPhone(testInfo.project.name)) {
     const headBox = await page.getByTestId("phone-head").boundingBox();
@@ -517,7 +526,7 @@ test("operational health tiles come before range counts on every viewport", asyn
     expect(tabBox).not.toBeNull();
     if (!headBox || !tabBox) return;
 
-    for (const box of [recordingBox, storageBox, uploadBox]) {
+    for (const box of [recordingBox, storageBox, uploadBox, analysisBox]) {
       expect(box.y).toBeGreaterThanOrEqual(headBox.y + headBox.height - 1);
       expect(box.y + box.height).toBeLessThanOrEqual(tabBox.y);
       expect(box.x).toBeGreaterThanOrEqual(0);
@@ -526,7 +535,7 @@ test("operational health tiles come before range counts on every viewport", asyn
   }
 });
 
-test("on a phone in German, all three operational tiles fit in the first viewport", async ({
+test("on a phone in German, all four operational tiles fit in the first viewport", async ({
   page,
 }, testInfo) => {
   test.skip(!onPhone(testInfo.project.name), "phone first-viewport check");
@@ -536,6 +545,7 @@ test("on a phone in German, all three operational tiles fit in the first viewpor
   await expect(page.getByTestId("tile-recording")).toContainText("1 von 2");
   await expect(page.getByTestId("tile-storage")).toContainText("%");
   await expect(page.getByTestId("tile-upload")).toContainText("12");
+  await expect(page.getByTestId("tile-analysis")).toContainText("3");
 
   const headBox = await page.getByTestId("phone-head").boundingBox();
   const tabBox = await page.getByTestId("tab-bar").boundingBox();
@@ -543,7 +553,12 @@ test("on a phone in German, all three operational tiles fit in the first viewpor
   expect(tabBox).not.toBeNull();
   if (!headBox || !tabBox) return;
 
-  for (const testid of ["tile-recording", "tile-storage", "tile-upload"] as const) {
+  for (const testid of [
+    "tile-recording",
+    "tile-storage",
+    "tile-upload",
+    "tile-analysis",
+  ] as const) {
     const box = await page.getByTestId(testid).boundingBox();
     expect(box).not.toBeNull();
     if (!box) continue;
@@ -1654,6 +1669,49 @@ test("transient 503 database_busy and calm problems on GET /alerts render as cal
   await expect(page.getByTestId("query-calm")).toBeVisible();
   await expect(page.getByTestId("query-calm")).toHaveAttribute("role", "status");
   await expect(page.getByRole("alert")).toHaveCount(0);
+});
+
+test("overview reads active alerts once per refresh for the bell, the page and the analysis tile together", async ({
+  page,
+}) => {
+  let alertReads = 0;
+  let activePayload = gw1AnalysisLaggingAlerts;
+
+  await playBack(
+    page,
+    {
+      ...reported,
+      "/modules": gw1AnalysisModules,
+    },
+    { ticking: true },
+  );
+  await page.route("**/api/v1/alerts*", async (route) => {
+    alertReads += 1;
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify(activePayload),
+    });
+  });
+
+  await page.goto("/");
+  await expect(page.getByTestId("notifications-badge")).toHaveText("1");
+  await expect(page.getByTestId("overview-alerts")).toBeVisible();
+  const analysisTile = page.getByTestId("tile-analysis");
+  await expect(analysisTile).toHaveAttribute("data-tile-state", "warning");
+  await expect(analysisTile).toContainText("Lagging");
+  await page.waitForTimeout(250);
+  expect(alertReads).toBe(1);
+
+  // One 30 s refresh updates bell, strip, and Analysis tile from a single GET /alerts read.
+  activePayload = gw1AnalysisStalledAlerts;
+  const beforeRefresh = alertReads;
+  await page.clock.runFor(30_000);
+  await expect(analysisTile).toContainText("Stalled");
+  await expect(page.getByTestId("notifications-badge")).toHaveText("1");
+  await expect(page.getByTestId("overview-alerts")).toBeVisible();
+  await page.waitForTimeout(250);
+  expect(alertReads - beforeRefresh).toBe(1);
 });
 
 test("sound classes in latest detections stay upright before and after visiting Discover", async ({
