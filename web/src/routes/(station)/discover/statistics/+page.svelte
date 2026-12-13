@@ -291,7 +291,7 @@ const SUB = "text-sm text-muted-foreground";
 
 <UnvalidatedNotice show={unvalidated} />
 
-<div class="space-y-7" data-testid="discover-statistics">
+<div class="min-w-0 space-y-7" data-testid="discover-statistics">
   <div class="grid gap-3.5 {isSoundClass ? 'grid-cols-1' : 'grid-cols-2'}">
     <Tile label={m.overview_detections()} follows="range" testid="statistics-detections">
       <QueryView state={summary.state} lines={2}>
@@ -326,9 +326,9 @@ const SUB = "text-sm text-muted-foreground";
       </Tile>
     {/if}
   </div>
-  <div class="space-y-2">
+  <div class="min-w-0 space-y-2">
     <div class="grid gap-3.5 lg:grid-cols-2">
-      <div class="space-y-1.5">
+      <div class="min-w-0 space-y-1.5">
         <TopSpecies species={top.state} analyzer={chosenAnalyzer} />
         {#if unfilteredNotes.allMicrophones}
           <p class="text-xs text-muted-foreground" data-testid="statistics-top-all-mics">
@@ -336,7 +336,7 @@ const SUB = "text-sm text-muted-foreground";
           </p>
         {/if}
       </div>
-      <div class="space-y-1.5">
+      <div class="min-w-0 space-y-1.5">
         <RarestSpecies species={rarest.state} top={top.state} analyzer={chosenAnalyzer} />
         {#if unfilteredNotes.allMicrophones}
           <p class="text-xs text-muted-foreground" data-testid="statistics-rarest-all-mics">
@@ -350,7 +350,7 @@ const SUB = "text-sm text-muted-foreground";
   <TimelineCard timeline={timeline.state} {scope} />
   <div class="grid gap-3.5 lg:grid-cols-2">
     <HourProfileCard heatmap={heatmap.state} />
-    <div class="space-y-1.5">
+    <div class="min-w-0 space-y-1.5">
       <ConfidenceCard confidence={confidence.state} />
       {#if unfilteredNotes.allConfidence}
         <p class="text-xs text-muted-foreground" data-testid="statistics-confidence-all-levels">

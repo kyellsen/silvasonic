@@ -16,6 +16,7 @@ vi.mock("$app/navigation", () => ({
   goto: vi.fn(),
 }));
 
+import StatisticsPage from "../../routes/(station)/discover/statistics/+page.svelte";
 import StatsFilterBar from "./StatsFilterBar.svelte";
 import StatsFilterConfidence from "./StatsFilterConfidence.svelte";
 import {
@@ -477,6 +478,17 @@ describe("StatsFilterBar and StatsFilterConfidence rendering (R1, R2, R4)", () =
     expect(html).toContain('step="0.1"');
     expect(html).toContain('aria-valuetext="50% and above"');
     expect(html).toContain("50% and above");
+  });
+
+  it("keeps min-w-0 on every card wrapper inside statistics two-column grids so phone viewports never overflow", () => {
+    const html = render(StatisticsPage).body;
+    const wrappers = [...html.matchAll(/<div class="([^"]*space-y-1\.5[^"]*)">/g)].map(
+      (match) => match[1] ?? "",
+    );
+    expect(wrappers).toHaveLength(3);
+    for (const classes of wrappers) {
+      expect(classes.split(/\s+/)).toContain("min-w-0");
+    }
   });
 });
 
