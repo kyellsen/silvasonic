@@ -687,28 +687,37 @@ def _start_recorder(unit: str) -> None:
     if fail_mode != "stale_status":
         status_dir = runtime_dir / instance_id
         status_dir.mkdir(parents=True, exist_ok=True)
-        time.sleep(0.02)
+        delay_s = float(state.get("recorder_start_delays", {{}}).get(unit, 0.02))
+        if delay_s > 0:
+            time.sleep(delay_s)
         reported = "0.0.0+wrongver" if fail_mode == "wrong_version" else release_id
         rec_state = "standby" if fail_mode == "standby" else (
             "stopped" if fail_mode == "stopped" else "recording"
         )
+        now_ts = time.time()
+        rec_payload = {{
+            "state": rec_state,
+            "start_count": 2,
+            "frames_dropped": 0,
+            "segments_promoted": 1,
+        }}
+        seg_offset = state.get("recorder_last_segment_offsets", {{}}).get(unit)
+        if seg_offset is not None:
+            import datetime as _dt
+            seg_dt = _dt.datetime.fromtimestamp(now_ts + float(seg_offset), tz=_dt.UTC)
+            rec_payload["last_segment_at"] = seg_dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
         (status_dir / "status.json").write_text(
             json.dumps({{
                 "contract_version": 1,
                 "service": "recorder",
                 "instance_id": instance_id,
-                "timestamp": time.time(),
+                "timestamp": now_ts,
                 "health": {{"status": "ok", "live": True, "components": {{}}}},
                 "activity": rec_state,
                 "meta": {{}},
                 "interval_s": 10.0,
                 "version": reported,
-                "recorder": {{
-                    "state": rec_state,
-                    "start_count": 2,
-                    "frames_dropped": 0,
-                    "segments_promoted": 1,
-                }},
+                "recorder": rec_payload,
             }}),
             encoding="utf-8",
         )
@@ -1724,6 +1733,39 @@ class TestMigrateCheck:
         finally:
             fx.close()
 
+    def test_legacy_etc_silvasonic_recorder_file_warned_and_kept_untouched(
+        self, tmp_path: Path
+    ) -> None:
+        """F8: old root-owned file in /etc/silvasonic/recorder/ is warned and left untouched."""
+        fx = _setup_stage1_station(tmp_path)
+        try:
+            legacy_dir = fx.root / "etc" / "silvasonic" / "recorder"
+            legacy_dir.mkdir(parents=True, exist_ok=True, mode=0o755)
+            legacy_file = legacy_dir / "trial-mic.json"
+            legacy_bytes = b'{"legacy": "trial"}\n'
+            legacy_file.write_bytes(legacy_bytes)
+            os.chmod(legacy_file, 0o644)
+
+            before_chk = _tree_digest(fx.root)
+            code_chk, out_chk, _ = fx.run_migrate(_check_argv(fx))
+            assert code_chk == 0, out_chk
+            assert _tree_digest(fx.root) == before_chk
+            warnings_blob = "\n".join(out_chk["warnings"])
+            assert "/etc/silvasonic/recorder" in warnings_blob
+            assert "trial-mic.json" in warnings_blob
+
+            code_fwd, out_fwd, _ = fx.run_migrate(_forward_argv(fx))
+            assert code_fwd == 0, out_fwd
+            assert legacy_file.is_file()
+            assert legacy_file.read_bytes() == legacy_bytes
+
+            code_rb, out_rb, _ = fx.run_migrate(_rollback_argv(fx))
+            assert code_rb == 0, out_rb
+            assert legacy_file.is_file()
+            assert legacy_file.read_bytes() == legacy_bytes
+        finally:
+            fx.close()
+
 
 def _forward_argv(fx: Stage1Fixture, *extra: str) -> list[str]:
     return [
@@ -2059,6 +2101,107 @@ class TestMigrateForwardAndFleet:
             assert out["ok"] is False
             assert out["failed_step"] == "verify_stage2"
             assert out["recording"] is True
+        finally:
+            fx.close()
+
+    def test_recording_gap_s_excludes_second_recorder_delay_and_polling(
+        self, tmp_path: Path
+    ) -> None:
+        """F4: recording_gap_s measures Step 7 stop to earliest new segment, not second delay."""
+        fx = _setup_stage1_station(tmp_path)
+        try:
+            second_id = "0869-0389-00000000D00D"
+            second_unit = f"silvasonic-recorder@{second_id}.service"
+            (fx.old_data_dir / "config" / "recorder" / f"{second_id}.json").write_text(
+                json.dumps(
+                    {
+                        "contract_version": 1,
+                        "revision": 1,
+                        "instance_id": second_id,
+                        "profile_slug": "ultramic_384_evo",
+                        "workspace_name": "ultramic-384-evo-d00d",
+                    },
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            s_doc = json.loads(fx.systemctl_state.read_text(encoding="utf-8"))
+            pid2 = int(s_doc["next_pid"])
+            s_doc["next_pid"] = pid2 + 1
+            s_doc["units"][second_unit] = {"enabled": True, "active": True, "pid": pid2}
+            # Delay ONLY the second Recorder by 1.8 s on Stage 2 start.
+            s_doc["recorder_start_delays"] = {second_unit: 1.8}
+            fx.systemctl_state.write_text(json.dumps(s_doc), encoding="utf-8")
+
+            proc2 = fx.root / "proc" / str(pid2)
+            proc2.mkdir(parents=True, exist_ok=True)
+            (proc2 / "exe").symlink_to(
+                fx.root
+                / "opt"
+                / "silvasonic"
+                / "releases"
+                / fx.stage1_release
+                / "bin"
+                / "silvasonic-recorder"
+            )
+            st2_dir = fx.root / "run" / "silvasonic" / second_id
+            st2_dir.mkdir(parents=True, exist_ok=True)
+            (st2_dir / "status.json").write_text(
+                json.dumps(
+                    {
+                        "contract_version": 1,
+                        "service": "recorder",
+                        "instance_id": second_id,
+                        "timestamp": time.time(),
+                        "health": {"status": "ok", "live": True, "components": {}},
+                        "activity": "recording",
+                        "meta": {},
+                        "interval_s": 10.0,
+                        "version": fx.stage1_release,
+                        "recorder": {
+                            "state": "recording",
+                            "start_count": 1,
+                            "frames_dropped": 0,
+                            "segments_promoted": 5,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            code, out, _ = fx.run_migrate(_forward_argv(fx))
+            assert code == 0, out
+            assert out["ok"] is True
+            assert out["recording"] is True
+
+            state_doc = json.loads(
+                (fx.root / "etc" / "silvasonic" / "stage2-migration" / "state.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            stopped_wall = float(state_doc["recorders_stopped_wall_s"])
+            cafe_ts = float(
+                json.loads(
+                    (fx.root / "run" / "silvasonic" / _TEST_INSTANCE_ID / "status.json").read_text(
+                        encoding="utf-8"
+                    )
+                )["timestamp"]
+            )
+            d00d_ts = float(
+                json.loads(
+                    (fx.root / "run" / "silvasonic" / second_id / "status.json").read_text(
+                        encoding="utf-8"
+                    )
+                )["timestamp"]
+            )
+            assert d00d_ts - cafe_ts >= 1.5
+            gap_s = float(out["recording_gap_s"])
+            expected_gap = max(0.0, round(cafe_ts - stopped_wall, 3))
+            assert abs(gap_s - expected_gap) < 0.05, (
+                f"recording_gap_s={gap_s}s != earliest Recorder gap {expected_gap}s "
+                f"(second Recorder gap was {round(d00d_ts - stopped_wall, 3)}s)"
+            )
         finally:
             fx.close()
 
