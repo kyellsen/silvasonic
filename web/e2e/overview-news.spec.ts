@@ -132,6 +132,50 @@ test("species order -first_detected_at lives in the URL and survives reload, and
   );
 });
 
+test("Discover Statistics new-species count links to the same filtered species grid for the period", async ({
+  page,
+}) => {
+  await playBack(page, {
+    ...reported,
+    "/modules": gw1AnalysisModules,
+    "/stats/summary": gw1SeasonNewSpeciesSummary,
+  });
+  await page.route("**/api/v1/species*", async (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname !== "/api/v1/species") return route.fallback();
+    if (!url.searchParams.has("from") && !url.searchParams.has("to")) {
+      const cursor = url.searchParams.get("cursor");
+      const body = gw1SeasonNewSpeciesPages[cursor ?? "first"] ?? { items: [], next_cursor: null };
+      await route.fulfill({ json: body });
+      return;
+    }
+    await route.fulfill({ json: { items: gw1SeasonMixedSpecies, next_cursor: null } });
+  });
+
+  await page.goto("/discover/statistics?range=season");
+  const link = page.getByTestId("statistics-species").getByTestId("new-species-link");
+  await expect(link).toBeVisible();
+  await expect(link).toContainText("New: 3");
+  await expect(link).toHaveAccessibleName("New: 3 — show new species");
+  await expect(link).toHaveAttribute("href", "/discover/species?range=season&order=first&new=1");
+
+  await link.click();
+  await expect(page).toHaveURL(/\/discover\/species\?range=season&order=first&new=1$/);
+  await expect(page.getByTestId("species-new-only")).toBeChecked();
+  await expect(page.getByTestId("species-card")).toHaveCount(
+    gw1SeasonNewSpeciesSummary.new_species_count,
+  );
+
+  // Keeps active analyzer and group alongside the period on the statistics link.
+  await page.goto("/discover/statistics?range=season&analyzer=birdnet&group=birds");
+  await expect(
+    page.getByTestId("statistics-species").getByTestId("new-species-link"),
+  ).toHaveAttribute(
+    "href",
+    "/discover/species?range=season&analyzer=birdnet&order=first&new=1&group=birds",
+  );
+});
+
 test("Overview Analysis tile shows total, per-analyzer counts, switched-off analyzers, and links to Modules", async ({
   page,
 }) => {
