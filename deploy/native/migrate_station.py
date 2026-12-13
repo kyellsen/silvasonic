@@ -50,6 +50,9 @@ import zipfile
 from pathlib import Path
 from typing import Any, NoReturn
 
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True
+
 EXIT_OK = 0
 EXIT_ERROR = 1
 EXIT_USAGE = 2
@@ -148,7 +151,13 @@ def _load_install_module() -> Any:
         raise RuntimeError(f"cannot load sibling installer at {_INSTALL_SCRIPT}")
     module = importlib.util.module_from_spec(spec)
     sys.modules["install"] = module
-    spec.loader.exec_module(module)
+    prev_dwb = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        if __name__ != "__main__":
+            sys.dont_write_bytecode = prev_dwb
     return module
 
 
