@@ -378,6 +378,57 @@ test("M1: opening /stations already narrowed by state still names every alert's 
   await expect(alertRow.getByTestId("fleet-alert-times")).toContainText(/05:00\sPM/);
 });
 
+test("L2: active alerts stay visible with a stale mark when a refresh fails", async ({ page }) => {
+  await playBack(page, fleet, { ticking: true });
+  await page.goto("/stations");
+  const row = page.getByTestId("fleet-alert").first();
+  await expect(row).toContainText("A station has stopped reporting");
+  await expect(row.locator("[data-tone]")).toHaveAttribute("data-tone", "danger");
+
+  const alertsUrl = (url: URL) => url.pathname === "/api/v1/alerts";
+  const failAlerts = (route: { abort: () => Promise<void> }) => route.abort();
+  await page.route(alertsUrl, failAlerts);
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+
+  await expect(page.getByTestId("query-stale")).toContainText("The fleet server does not answer.");
+  await expect(page.getByTestId("fleet-alert")).toHaveCount(1);
+  await expect(row).toContainText("A station has stopped reporting");
+  await expect(row.locator("[data-tone]")).toHaveAttribute("data-tone", "unknown");
+
+  await page.unroute(alertsUrl, failAlerts);
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await expect(page.getByTestId("query-stale")).toHaveCount(0);
+  await expect(row.locator("[data-tone]")).toHaveAttribute("data-tone", "danger");
+});
+
+test("L3: active alerts panel drops its live badge once paged past the first page", async ({
+  page,
+}) => {
+  const secondActiveAlert: FleetSchemas["FleetAlert"] = {
+    ...silentAlert,
+    id: "01a2479a-83a4-75c6-d102-7d8e9fa0b194",
+    station_id: degraded.id,
+  };
+  await mountHistoryRoutes(page, {
+    stations: [healthy, silent, degraded],
+    alerts: [silentAlert, secondActiveAlert],
+    pageSize: 1,
+  });
+
+  await page.goto("/stations");
+  const alertsCard = page.locator("section, [data-slot='card']").filter({
+    has: page.getByTestId("fleet-alerts-filter"),
+  });
+  await expect(alertsCard.locator('[data-follows="now"]')).toHaveCount(1);
+  await expect(page.getByTestId("fleet-alert")).toHaveCount(1);
+
+  const page2Req = asked(page, "/alerts", { state: "active", cursor: "offset:1" });
+  await alertsCard.getByRole("button", { name: "Show more" }).click();
+  await page2Req;
+  await expect(page.getByTestId("fleet-alert")).toHaveCount(2);
+  await expect(alertsCard.locator('[data-follows="now"]')).toHaveCount(0);
+});
+
 test("R4: removing a station requires typed confirmation, sends nothing on cancel, and removes it from the list on success", async ({
   page,
 }) => {
