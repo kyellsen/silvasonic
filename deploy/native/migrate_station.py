@@ -2976,6 +2976,17 @@ def cmd_forward(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         )
 
     state = _load_state(root)
+    if state is not None and state.get("status") == "rollback_failed":
+        completed_ref[:] = list(state.get("completed_steps", []))
+        raise MigrateError(
+            EXIT_PRECONDITION,
+            "previous migration ended with an incomplete rollback (status=rollback_failed); "
+            "run 'rollback' first to recover Stage 1 before retrying 'forward'",
+            extra={
+                "failed_step": "rollback_incomplete_guard",
+                "rollback_completed_steps": list(state.get("rollback_completed_steps", [])),
+            },
+        )
     resuming = (
         state is not None
         and state.get("status") in ("in_progress", "failed")
@@ -3602,60 +3613,136 @@ def _execute_rollback(
     )
     if "restore_database_if_needed" not in rb_done:
         _set_active_step("restore_database_if_needed")
-        live_db: Path | None = None
-        if (
-            _target_dir_has_data(target_dir)
-            and (target_dir / "database" / "silvasonic.db").is_file()
-        ):
-            live_db = target_dir / "database" / "silvasonic.db"
-        elif (old_data_dir / "database" / "silvasonic.db").is_file():
-            live_db = old_data_dir / "database" / "silvasonic.db"
+        db_dir: Path | None = None
+        if _target_dir_has_data(target_dir) and (target_dir / "database").is_dir():
+            db_dir = target_dir / "database"
+        elif (old_data_dir / "database").is_dir():
+            db_dir = old_data_dir / "database"
+        live_db: Path | None = (
+            db_dir / "silvasonic.db"
+            if db_dir is not None and (db_dir / "silvasonic.db").is_file()
+            else None
+        )
 
-        if live_db is not None and state.get("user_version") is not None:
-            fallback_owner = _install.OwnerInfo(
-                uid=int(state["old_data_uid"]),
-                gid=int(state["old_data_gid"]),
-                user=str(state["old_data_user"]),
-                group=str(state["old_data_group"]),
-            )
-            try:
-                db_owner = _install._resolve_db_owner(live_db, fallback_owner)
-                cur_uv = int(_install._read_sqlite_user_version(live_db, db_owner))
-            except _install.InstallerError as exc:
-                raise MigrateError(EXIT_ERROR, f"rollback cannot inspect database: {exc}") from exc
+        fallback_owner = _install.OwnerInfo(
+            uid=int(state["old_data_uid"]),
+            gid=int(state["old_data_gid"]),
+            user=str(state["old_data_user"]),
+            group=str(state["old_data_group"]),
+        )
 
+        if state.get("user_version") is not None and db_dir is not None:
             recorded_uv = int(state["user_version"])
-            if cur_uv > recorded_uv:
+            db_restore_pending = bool(state.get("db_restore_pending", False))
+            need_snapshot_copy = False
+            db_owner = fallback_owner
+
+            if live_db is None and (
+                db_restore_pending
+                or (set_aside_name is not None and (db_dir / set_aside_name).is_file())
+            ):
+                # Recover from power loss between moving Stage 2 DB aside and copying snapshot.
+                saved_owner = state.get("db_restore_owner")
+                if isinstance(saved_owner, dict):
+                    db_owner = _install.OwnerInfo(
+                        uid=int(saved_owner.get("uid", fallback_owner.uid)),
+                        gid=int(saved_owner.get("gid", fallback_owner.gid)),
+                        user=str(saved_owner.get("user", fallback_owner.user)),
+                        group=str(saved_owner.get("group", fallback_owner.group)),
+                    )
+                live_db = db_dir / "silvasonic.db"
+                if set_aside_name is not None:
+                    aside_db = db_dir / set_aside_name
+                    for suffix in ("-wal", "-shm"):
+                        sidecar = live_db.with_name(live_db.name + suffix)
+                        if sidecar.exists() or sidecar.is_symlink():
+                            aside_side = aside_db.with_name(aside_db.name + suffix)
+                            os.replace(sidecar, aside_side)
+                            if suffix == "-wal":
+                                set_aside_wal_name = aside_side.name
+                            else:
+                                set_aside_shm_name = aside_side.name
+                need_snapshot_copy = True
+            elif live_db is not None:
+                try:
+                    db_owner = _install._resolve_db_owner(live_db, fallback_owner)
+                    cur_uv = int(_install._read_sqlite_user_version(live_db, db_owner))
+                except _install.InstallerError as exc:
+                    raise MigrateError(
+                        EXIT_ERROR, f"rollback cannot inspect database: {exc}"
+                    ) from exc
+
+                if cur_uv > recorded_uv:
+                    snap_raw_pre = state.get("snapshot_path")
+                    if not isinstance(snap_raw_pre, str) or not snap_raw_pre:
+                        raise MigrateError(
+                            EXIT_ERROR,
+                            f"database user_version rose ({recorded_uv} -> {cur_uv}) but no "
+                            "snapshot path is recorded in state.json",
+                        )
+                    snap_check = Path(snap_raw_pre)
+                    if not snap_check.is_file() or snap_check.is_symlink():
+                        raise MigrateError(EXIT_ERROR, f"database snapshot missing: {snap_check}")
+
+                    if set_aside_name is not None and not (db_dir / set_aside_name).exists():
+                        aside_db = db_dir / set_aside_name
+                    else:
+                        stamp = _utc_stamp()
+                        base_aside = f"{live_db.name}.stage2-set-aside-{stamp}"
+                        aside_db = live_db.parent / base_aside
+                        counter = 1
+                        while aside_db.exists():
+                            aside_db = live_db.parent / f"{base_aside}-{counter}"
+                            counter += 1
+                    set_aside_name = aside_db.name
+                    wal_src = live_db.with_name(live_db.name + "-wal")
+                    shm_src = live_db.with_name(live_db.name + "-shm")
+                    if wal_src.exists() or wal_src.is_symlink():
+                        set_aside_wal_name = aside_db.name + "-wal"
+                    if shm_src.exists() or shm_src.is_symlink():
+                        set_aside_shm_name = aside_db.name + "-shm"
+
+                    # Persist intended set-aside names and pending flag BEFORE os.replace so a
+                    # power loss between moving Stage 2 DB aside and copying snapshot is resumable.
+                    state["set_aside_name"] = set_aside_name
+                    state["set_aside_wal_name"] = set_aside_wal_name
+                    state["set_aside_shm_name"] = set_aside_shm_name
+                    state["db_restore_pending"] = True
+                    state["db_restore_owner"] = {
+                        "uid": db_owner.uid,
+                        "gid": db_owner.gid,
+                        "user": db_owner.user,
+                        "group": db_owner.group,
+                    }
+                    with contextlib.suppress(OSError, MigrateError):
+                        _save_state(root, state)
+
+                    os.replace(live_db, aside_db)
+                    for suffix in ("-wal", "-shm"):
+                        sidecar = live_db.with_name(live_db.name + suffix)
+                        if sidecar.exists() or sidecar.is_symlink():
+                            aside_side = aside_db.with_name(aside_db.name + suffix)
+                            os.replace(sidecar, aside_side)
+                    need_snapshot_copy = True
+                elif (
+                    db_restore_pending
+                    and set_aside_name is not None
+                    and (db_dir / set_aside_name).is_file()
+                ):
+                    # Crash happened right after snapshot copy finished and verified.
+                    database_restored = True
+                    state["db_restore_pending"] = False
+
+            if need_snapshot_copy and live_db is not None:
                 snap_raw = state.get("snapshot_path")
                 if not isinstance(snap_raw, str) or not snap_raw:
                     raise MigrateError(
                         EXIT_ERROR,
-                        f"database user_version rose ({recorded_uv} -> {cur_uv}) but no snapshot "
-                        "path is recorded in state.json",
+                        "database restore pending but no snapshot path is recorded in state.json",
                     )
                 snap_path = Path(snap_raw)
                 if not snap_path.is_file() or snap_path.is_symlink():
                     raise MigrateError(EXIT_ERROR, f"database snapshot missing: {snap_path}")
-
-                stamp = _utc_stamp()
-                base_aside = f"{live_db.name}.stage2-set-aside-{stamp}"
-                aside_db = live_db.parent / base_aside
-                counter = 1
-                while aside_db.exists():
-                    aside_db = live_db.parent / f"{base_aside}-{counter}"
-                    counter += 1
-
-                os.replace(live_db, aside_db)
-                set_aside_name = aside_db.name
-                for suffix in ("-wal", "-shm"):
-                    sidecar = live_db.with_name(live_db.name + suffix)
-                    if sidecar.exists() or sidecar.is_symlink():
-                        aside_side = aside_db.with_name(aside_db.name + suffix)
-                        os.replace(sidecar, aside_side)
-                        if suffix == "-wal":
-                            set_aside_wal_name = aside_side.name
-                        else:
-                            set_aside_shm_name = aside_side.name
 
                 _copy_file_atomic(
                     snap_path,
@@ -3677,6 +3764,7 @@ def _execute_rollback(
                         f"restored database user_version {restored_uv} != expected {recorded_uv}",
                     )
                 database_restored = True
+                state["db_restore_pending"] = False
         state["database_restored"] = database_restored
         state["set_aside_name"] = set_aside_name
         state["set_aside_wal_name"] = set_aside_wal_name
