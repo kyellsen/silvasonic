@@ -2608,16 +2608,34 @@ def _step_move_data_dir(root: Path, state: dict[str, Any]) -> None:
         raise MigrateError(EXIT_ERROR, f"failed to move data directory: {exc}") from exc
 
 
+def _unique_aside_path(directory: Path, base_name: str) -> Path:
+    """Return a non-colliding path inside ``directory`` without overwriting prior backups."""
+    candidate = directory / base_name
+    if not candidate.exists() and not candidate.is_symlink():
+        return candidate
+    stamp = _utc_stamp()
+    stem = f"{base_name}.{stamp}"
+    candidate = directory / stem
+    counter = 1
+    while candidate.exists() or candidate.is_symlink():
+        candidate = directory / f"{stem}-{counter}"
+        counter += 1
+    return candidate
+
+
 def _step_write_station_env(root: Path, state: dict[str, Any]) -> None:
     """M5 Step 9: write Stage 2 station.env via install.py init-env + explicit allowlist."""
     state_dir = _ensure_state_dir(root)
     env_path = root / _install._STATION_ENV_REL
-    stage1_backup = state_dir / "stage1-station.env"
     if env_path.exists() and not env_path.is_symlink():
-        if not stage1_backup.exists():
+        if not state.get("stage1_env_backup_name"):
+            stage1_backup = _unique_aside_path(state_dir, "stage1-station.env")
+            state["stage1_env_backup_name"] = stage1_backup.name
+            _save_state(root, state)
             os.replace(env_path, stage1_backup)
         else:
-            os.replace(env_path, state_dir / "station.env.previous-attempt")
+            prev_attempt = _unique_aside_path(state_dir, "station.env.previous-attempt")
+            os.replace(env_path, prev_attempt)
 
     rc, _parsed, detail = _run_installer(
         root,
@@ -2870,6 +2888,7 @@ def _build_initial_state(
     ctx: _CheckContext,
     *,
     station_user: str,
+    gateway_address_arg: str | None = None,
 ) -> dict[str, Any]:
     assert ctx.old_data_host is not None
     assert ctx.old_data_dir is not None
@@ -2908,6 +2927,9 @@ def _build_initial_state(
         "stage1_runtime_path": ctx.station_env.runtime_path,
         "stage1_station_env_content": st_env_path.read_text(encoding="utf-8"),
         "stage1_station_env_mode": st_env_stat.st_mode & 0o777,
+        "stage1_env_backup_name": None,
+        "gateway_address": ctx.gateway_address,
+        "gateway_address_arg": gateway_address_arg,
         "user_version": ctx.user_version,
         "db_mode": ctx.db_mode if ctx.db_mode is not None else 0o644,
         "active_recorders": list(ctx.active_recorder_units),
@@ -3081,7 +3103,12 @@ def cmd_forward(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                     + ", ".join(p["name"] for p in ctx.failed_preconditions)
                 ),
             }
-        state = _build_initial_state(root, ctx, station_user=args.station_user)
+        state = _build_initial_state(
+            root,
+            ctx,
+            station_user=args.station_user,
+            gateway_address_arg=args.gateway_address,
+        )
         _save_state(root, state)
     else:
         assert state is not None
@@ -3098,6 +3125,16 @@ def cmd_forward(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     completed: list[str] = list(state.get("completed_steps", []))
     completed_ref[:] = completed
 
+    effective_gw_arg: str | None = (
+        args.gateway_address
+        if args.gateway_address is not None
+        else (
+            str(state["gateway_address_arg"])
+            if isinstance(state.get("gateway_address_arg"), str)
+            else None
+        )
+    )
+
     step_runners: list[tuple[int, str, Any]] = [
         (2, "stop_containers", lambda: _step_stop_containers(state)),
         (3, "snapshot_database", lambda: _step_snapshot_database(root, state)),
@@ -3106,7 +3143,7 @@ def cmd_forward(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         (
             6,
             "write_credentials",
-            lambda: _step_write_credentials(root, state, gateway_address_arg=args.gateway_address),
+            lambda: _step_write_credentials(root, state, gateway_address_arg=effective_gw_arg),
         ),
         (
             7,
@@ -3834,11 +3871,18 @@ def _execute_rollback(
     # M6 Step 4: Restore Stage 1 station.env, move Step 6 files into state dir, put leftovers back.
     if "restore_env_and_leftovers" not in rb_done:
         _set_active_step("restore_env_and_leftovers")
-        stage1_env_backup = state_dir / "stage1-station.env"
-        if "write_station_env" in touched or stage1_env_backup.is_file():
+        backup_name_raw = state.get("stage1_env_backup_name")
+        stage1_env_backup = (
+            state_dir / backup_name_raw
+            if isinstance(backup_name_raw, str) and backup_name_raw
+            else None
+        )
+        if "write_station_env" in touched or (
+            stage1_env_backup is not None and stage1_env_backup.is_file()
+        ):
             env_content = (
                 stage1_env_backup.read_bytes()
-                if stage1_env_backup.is_file()
+                if stage1_env_backup is not None and stage1_env_backup.is_file()
                 else str(state["stage1_station_env_content"]).encode("utf-8")
             )
             _atomic_write_strict(
