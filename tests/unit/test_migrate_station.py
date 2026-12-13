@@ -1439,11 +1439,61 @@ class TestMigrateCheck:
             assert any("rclone" in w.lower() for w in out["warnings"])
             assert isinstance(out["plan"], list) and len(out["plan"]) >= 10
             assert before == after
-            # Verify no -wal or -shm files were created beside sqlite DB.
+            # Verify no -wal or -shm files were created beside sqlite DB, and
+            # PRAGMA user_version read went through runuser as the DB owner.
             db_dir = fx.old_data_dir / "database"
             assert not (db_dir / "silvasonic.db-wal").exists()
             assert not (db_dir / "silvasonic.db-shm").exists()
+            chk_calls = _read_calls(fx.log_file)
+            assert any(
+                c["tool"] == "runuser"
+                and c["args"][:2] == ["-u", fx.container_user]
+                and any("PRAGMA user_version" in tok for tok in c["args"])
+                for c in chk_calls
+            ), chk_calls
         finally:
+            fx.close()
+
+    def test_check_reads_live_wal_database_via_runuser_mode_ro(self, tmp_path: Path) -> None:
+        """L6/R1: check takes mode=ro branch on a live WAL DB without modifying DB or WAL."""
+        fx = _setup_stage1_station(
+            tmp_path, db_user_version=1, stage2_min_schema=1, stage2_target_schema=2
+        )
+        db_path = fx.old_data_dir / "database" / "silvasonic.db"
+        wal_path = fx.old_data_dir / "database" / "silvasonic.db-wal"
+        writer = sqlite3.connect(db_path)
+        try:
+            writer.execute("PRAGMA journal_mode=WAL")
+            writer.execute("PRAGMA wal_autocheckpoint=0")
+            # Bump user_version only inside the uncheckpointed WAL frame so only mode=ro
+            # (never immutable=1) can observe user_version == 2.
+            writer.execute("PRAGMA user_version = 2")
+            writer.commit()
+            assert wal_path.is_file() and wal_path.stat().st_size > 0
+
+            before_db = db_path.read_bytes()
+            before_wal = wal_path.read_bytes()
+            shm_rel = str((fx.old_data_dir / "database" / "silvasonic.db-shm").relative_to(fx.root))
+            before_root = _list_tree_entries(fx.root, exclude_prefixes=(shm_rel,))
+
+            fx.log_file.unlink() if fx.log_file.exists() else None
+            code, out, _ = fx.run_migrate(_check_argv(fx))
+            assert code == 0, out
+            assert out["ok"] is True
+            assert out["user_version"] == 2
+            assert db_path.read_bytes() == before_db
+            assert wal_path.read_bytes() == before_wal
+            assert _list_tree_entries(fx.root, exclude_prefixes=(shm_rel,)) == before_root
+
+            chk_calls = _read_calls(fx.log_file)
+            assert any(
+                c["tool"] == "runuser"
+                and c["args"][:2] == ["-u", fx.container_user]
+                and any("PRAGMA user_version" in tok for tok in c["args"])
+                for c in chk_calls
+            ), chk_calls
+        finally:
+            writer.close()
             fx.close()
 
     def test_already_migrated_returns_zero(self, tmp_path: Path) -> None:
@@ -2065,7 +2115,12 @@ class TestMigrateForwardAndFleet:
                 a[:2] == ["-u", fx.container_user] and "podman" in a and "stop" in a
                 for a in (c["args"] for c in runuser_calls)
             )
-            # SQLite snapshot (VACUUM INTO) ran through runuser.
+            # Every SQLite access (Step 1 PRAGMA user_version, Step 3 VACUUM INTO) ran via runuser.
+            assert any(
+                a[:2] == ["-u", fx.container_user]
+                and any("PRAGMA user_version" in tok for tok in a)
+                for a in (c["args"] for c in runuser_calls)
+            )
             assert any(
                 a[:2] == ["-u", fx.container_user] and any("VACUUM INTO" in tok for tok in a)
                 for a in (c["args"] for c in runuser_calls)
@@ -3536,7 +3591,7 @@ class TestMigrateRollbackRoundTrip:
             assert out_rb["set_aside_path"] is not None
 
             # Data back at old_data_dir: pre-existing non-DB files byte-identical,
-            # Stage 2 audio kept.
+            # Stage 2 audio kept, and ownership matches recorded uid/gid across the tree.
             assert fx.old_data_dir.is_dir()
             for rel, content in before_data_files.items():
                 if rel == "database/silvasonic.db":
@@ -3545,6 +3600,16 @@ class TestMigrateRollbackRoundTrip:
             assert (fx.old_data_dir / stage2_audio_rel).read_bytes() == (
                 b"audio-captured-during-stage2"
             )
+            root_st = os.lstat(fx.old_data_dir)
+            assert (root_st.st_uid, root_st.st_gid) == (fx.container_uid, fx.container_gid)
+            for dirpath, dirnames, filenames in os.walk(fx.old_data_dir, followlinks=False):
+                cur_dir = Path(dirpath)
+                for entry_name in (*dirnames, *filenames):
+                    est = os.lstat(cur_dir / entry_name)
+                    assert (est.st_uid, est.st_gid) == (
+                        fx.container_uid,
+                        fx.container_gid,
+                    ), cur_dir / entry_name
 
             # Live DB restored to snapshot (user_version == 1, mode 0644),
             # Stage 2 DB+WAL+SHM set aside.
@@ -3599,6 +3664,9 @@ class TestMigrateRollbackRoundTrip:
             assert os.readlink(fx.root / "opt" / "silvasonic" / "current") == (
                 f"releases/{fx.stage1_release}"
             )
+            assert os.readlink(fx.root / "opt" / "silvasonic" / "previous") == (
+                f"releases/{fx.stage1_release}"
+            )
             after_opt_entries = _list_tree_entries(fx.root / "opt" / "silvasonic")
             opt_diffs = sorted(
                 k
@@ -3617,8 +3685,34 @@ class TestMigrateRollbackRoundTrip:
                     or diff_rel.startswith("preserved-host-files/")
                 ), f"unexpected /opt/silvasonic diff: {diff_rel}"
 
-            # User container service was re-enabled via runuser.
+            # SQLite user_version reads during rollback went via runuser (pre-restore + verify),
+            # Recorders stopped BEFORE install.py rollback's daemon-reload (so install.py saw zero
+            # active Recorders) and restarted afterwards, and user container service re-enabled.
             rb_calls = _read_calls(fx.log_file)
+            rb_uv_calls = [
+                c
+                for c in rb_calls
+                if c["tool"] == "runuser"
+                and c["args"][:2] == ["-u", fx.container_user]
+                and any("PRAGMA user_version" in tok for tok in c["args"])
+            ]
+            assert len(rb_uv_calls) >= 2, rb_calls
+            idx_rb_stop = next(
+                i
+                for i, c in enumerate(rb_calls)
+                if c["tool"] == "systemctl" and c["args"] == ["stop", _TEST_RECORDER_UNIT]
+            )
+            idx_rb_reload = next(
+                i
+                for i, c in enumerate(rb_calls)
+                if c["tool"] == "systemctl" and c["args"] == ["daemon-reload"]
+            )
+            idx_rb_start = next(
+                i
+                for i, c in enumerate(rb_calls)
+                if c["tool"] == "systemctl" and c["args"] == ["start", _TEST_RECORDER_UNIT]
+            )
+            assert idx_rb_stop < idx_rb_reload < idx_rb_start
             assert any(
                 c["tool"] == "runuser"
                 and c["args"][:2] == ["-u", fx.container_user]
@@ -3636,6 +3730,67 @@ class TestMigrateRollbackRoundTrip:
             assert out_rb2["ok"] is True
             assert out_rb2["already_rolled_back"] is True
             assert _tree_digest(fx.root) == before_second
+        finally:
+            fx.close()
+
+    def test_round_trip_with_distinct_station_user_chowns_forward_and_back(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """L6/R5: full forward -> rollback chowns forward to station uid/gid and back to old."""
+        fx = _setup_stage1_station(tmp_path, include_station_user_in_passwd=True)
+        try:
+            mod = _load_migrate_module()
+            monkeypatch.setenv("PATH", f"{fx.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+            monkeypatch.setenv("SILVASONIC_MIGRATE_API_HEALTH_URL", fx.api_health_url)
+
+            chown_calls: list[tuple[Path, int, int, frozenset[str]]] = []
+            real_chown = mod._chown_tree_nofollow
+
+            def _spy_chown(
+                tree_root: Path,
+                uid: int,
+                gid: int,
+                *,
+                skip_top_dirs: frozenset[str] = frozenset(),
+            ) -> None:
+                chown_calls.append((tree_root, uid, gid, skip_top_dirs))
+                real_chown(tree_root, uid, gid, skip_top_dirs=skip_top_dirs)
+
+            monkeypatch.setattr(mod, "_chown_tree_nofollow", _spy_chown)
+
+            buf_fwd = io.StringIO()
+            with contextlib.redirect_stdout(buf_fwd):
+                c_fwd = mod.main(_forward_argv(fx))
+            o_fwd = json.loads(buf_fwd.getvalue())
+            assert c_fwd == 0, o_fwd
+            target_dir = fx.root / "var" / "lib" / "silvasonic"
+            assert chown_calls == [(target_dir, 995, 995, frozenset({"network-helper"}))]
+
+            state_doc = json.loads(
+                (fx.root / "etc" / "silvasonic" / "stage2-migration" / "state.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            assert state_doc["ownership_changed"] is True
+
+            chown_calls.clear()
+            buf_rb = io.StringIO()
+            with contextlib.redirect_stdout(buf_rb):
+                c_rb = mod.main(_rollback_argv(fx))
+            o_rb = json.loads(buf_rb.getvalue())
+            assert c_rb == 0, o_rb
+            assert chown_calls == [
+                (target_dir, fx.container_uid, fx.container_gid, frozenset({"network-helper"}))
+            ]
+
+            for dirpath, dirnames, filenames in os.walk(fx.old_data_dir, followlinks=False):
+                cur_dir = Path(dirpath)
+                for entry_name in (*dirnames, *filenames):
+                    est = os.lstat(cur_dir / entry_name)
+                    assert (est.st_uid, est.st_gid) == (
+                        fx.container_uid,
+                        fx.container_gid,
+                    ), cur_dir / entry_name
         finally:
             fx.close()
 
