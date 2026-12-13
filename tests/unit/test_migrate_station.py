@@ -914,10 +914,19 @@ import json, sys
 from pathlib import Path
 
 log_file = Path({str(log_file)!r})
-root = Path({str(root)!r})
+expected_root = Path({str(root)!r})
 args = sys.argv[1:]
 with log_file.open("a", encoding="utf-8") as fh:
     fh.write(json.dumps({{"tool": "useradd", "args": args}}) + "\\n")
+
+target_root = None
+if "--root" in args:
+    target_root = Path(args[args.index("--root") + 1])
+elif "-R" in args:
+    target_root = Path(args[args.index("-R") + 1])
+if target_root is None or target_root.resolve() != expected_root.resolve():
+    sys.stderr.write(f"fake useradd requires --root {{expected_root}}, got {{args!r}}\\n")
+    sys.exit(2)
 
 username = args[-1]
 home_dir = "/var/lib/silvasonic"
@@ -927,8 +936,8 @@ if "--home-dir" in args:
 if "--shell" in args:
     shell = args[args.index("--shell") + 1]
 
-passwd_path = root / "etc" / "passwd"
-group_path = root / "etc" / "group"
+passwd_path = target_root / "etc" / "passwd"
+group_path = target_root / "etc" / "group"
 passwd_path.parent.mkdir(parents=True, exist_ok=True)
 existing_pw = passwd_path.read_text(encoding="utf-8") if passwd_path.exists() else ""
 existing_gr = group_path.read_text(encoding="utf-8") if group_path.exists() else ""

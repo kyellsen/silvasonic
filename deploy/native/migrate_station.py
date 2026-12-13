@@ -26,6 +26,7 @@ import base64
 import contextlib
 import dataclasses
 import datetime as dt
+import fcntl
 import grp
 import hashlib
 import hmac
@@ -63,6 +64,7 @@ EXIT_ROLLBACK_FAILED = 6
 
 STATE_DIR_REL = "etc/silvasonic/stage2-migration"
 STATE_FILE_REL = f"{STATE_DIR_REL}/state.json"
+MIGRATION_LOCK_REL = "run/silvasonic-migrate.lock"
 STAGE2_DATA_ROOT = "/var/lib/silvasonic"
 STAGE2_RUNTIME_PATH = "/run/silvasonic"
 DEFAULT_API_HEALTH_URL = "http://127.0.0.1:8000/api/v1/health"
@@ -2342,6 +2344,7 @@ def _step_ensure_station_user(root: Path, state: dict[str, Any]) -> None:
     group_existed = _lookup_group(root, station_user) is not None
     cmd = [
         "useradd",
+        *(["--root", str(root)] if root != Path("/") else []),
         "--system",
         *(["-g", station_user] if group_existed else ["--user-group"]),
         "--no-create-home",
@@ -2972,15 +2975,59 @@ def _forward_result_payload(
     return payload
 
 
+@contextlib.contextmanager
+def _acquire_migration_lock(root: Path) -> Any:
+    """Hold a non-blocking exclusive flock on ``<root>/run/silvasonic-migrate.lock``."""
+    lock_path = root / MIGRATION_LOCK_REL
+    _install._ensure_dir_mode(lock_path.parent, mode=0o755, root=root)
+    if lock_path.is_symlink():
+        raise MigrateError(
+            EXIT_ERROR,
+            f"refusing symlink migration lock: {lock_path}",
+            extra={"failed_step": "migration_lock"},
+        )
+    fd = os.open(
+        lock_path,
+        os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC,
+        0o600,
+    )
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise MigrateError(
+                EXIT_PRECONDITION,
+                f"another migrate_station.py forward/rollback process is already running "
+                f"(lock held: {lock_path})",
+                extra={"failed_step": "migration_lock"},
+            ) from exc
+        yield
+    finally:
+        with contextlib.suppress(OSError):
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        with contextlib.suppress(OSError):
+            os.close(fd)
+
+
 def cmd_forward(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     """Execute Stage 1 -> Stage 2 migration (M3, M5)."""
     root: Path = args.root
     dry_run: bool = bool(args.dry_run)
-    warnings: list[str] = getattr(args, "_warnings", [])
-    completed_ref: list[str] = getattr(args, "_completed_steps", [])
-
     if args.old_repo is None:
         raise MigrateError(EXIT_USAGE, "--old-repo is required for 'forward'")
+
+    lock_cm: contextlib.AbstractContextManager[Any] = (
+        contextlib.nullcontext() if dry_run else _acquire_migration_lock(root)
+    )
+    with lock_cm:
+        return _cmd_forward_locked(args)
+
+
+def _cmd_forward_locked(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    root: Path = args.root
+    dry_run: bool = bool(args.dry_run)
+    warnings: list[str] = getattr(args, "_warnings", [])
+    completed_ref: list[str] = getattr(args, "_completed_steps", [])
 
     already, existing_state, current = _is_already_migrated(root)
     if already and existing_state is not None:
@@ -4129,6 +4176,16 @@ def _execute_rollback(
 
 def cmd_rollback(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     """Roll a Stage 2 station back to Stage 1 from state.json (M6)."""
+    root: Path = args.root
+    dry_run: bool = bool(args.dry_run)
+    lock_cm: contextlib.AbstractContextManager[Any] = (
+        contextlib.nullcontext() if dry_run else _acquire_migration_lock(root)
+    )
+    with lock_cm:
+        return _cmd_rollback_locked(args)
+
+
+def _cmd_rollback_locked(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     root: Path = args.root
     dry_run: bool = bool(args.dry_run)
     warnings: list[str] = getattr(args, "_warnings", [])
