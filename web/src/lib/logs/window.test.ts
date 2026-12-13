@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { i18n } from "#lib/i18n/locale.svelte.ts";
 import {
   buildLogQuery,
+  type CustomDraft,
   describeLogFilters,
   describePeriod,
   formatWallMinute,
@@ -14,6 +15,7 @@ import {
   parseWallMinute,
   resolvePeriod,
   shouldShowLogEmpty,
+  syncCustomDraft,
   wallMinuteOf,
   withLogFilters,
   withPeriod,
@@ -280,6 +282,55 @@ describe("minute-precision wall time and period helpers", () => {
         multiline: true,
       },
     ]);
+  });
+
+  it("preserves unsaved custom draft edits when another filter changes, and syncs when the URL period changes", () => {
+    const initial: CustomDraft = { from: "", to: "", invalid: false, syncedKey: "" };
+    const applied = parsePeriod(
+      new URLSearchParams("log_from=2026-12-05T16:00&log_to=2026-12-05T19:00"),
+      LOG_PERIOD_KEYS,
+    );
+    const synced = syncCustomDraft(initial, applied);
+    expect(synced).toEqual({
+      from: "2026-12-05T16:00",
+      to: "2026-12-05T19:00",
+      invalid: false,
+      syncedKey: "custom:2026-12-05T16:00..2026-12-05T19:00",
+    });
+
+    // User edits the start bound and triggers another filter (URL gets log_service=birdnet,
+    // producing a new PeriodChoice object with the exact same custom bounds).
+    const editing: CustomDraft = { ...synced, from: "2026-12-05T15:30", invalid: true };
+    const reparsedSamePeriod = parsePeriod(
+      new URLSearchParams("log_service=birdnet&log_from=2026-12-05T16:00&log_to=2026-12-05T19:00"),
+      LOG_PERIOD_KEYS,
+    );
+    const afterOtherFilter = syncCustomDraft(editing, reparsedSamePeriod);
+    expect(afterOtherFilter).toBe(editing);
+    expect(afterOtherFilter.from).toBe("2026-12-05T15:30");
+    expect(afterOtherFilter.invalid).toBe(true);
+
+    // Applying a new custom period (or navigating history to a different one) syncs the inputs.
+    const nextPeriod = parsePeriod(
+      new URLSearchParams("log_service=birdnet&log_from=2026-12-05T15:30&log_to=2026-12-05T19:00"),
+      LOG_PERIOD_KEYS,
+    );
+    expect(syncCustomDraft(afterOtherFilter, nextPeriod)).toEqual({
+      from: "2026-12-05T15:30",
+      to: "2026-12-05T19:00",
+      invalid: false,
+      syncedKey: "custom:2026-12-05T15:30..2026-12-05T19:00",
+    });
+
+    // Switching to a preset and navigating back to a custom period syncs again.
+    const onPreset = syncCustomDraft(synced, { kind: "preset", preset: "1h" });
+    expect(onPreset.syncedKey).toBe("preset:1h");
+    const backToCustom = syncCustomDraft(
+      { ...onPreset, from: "2026-12-05T10:00" },
+      reparsedSamePeriod,
+    );
+    expect(backToCustom.from).toBe("2026-12-05T16:00");
+    expect(backToCustom.to).toBe("2026-12-05T19:00");
   });
 
   it("hides the empty-log notice before a read succeeds and while loading, waiting, errored or stopped", () => {

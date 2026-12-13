@@ -14,10 +14,12 @@ import QueryView from "#lib/components/QueryView.svelte";
 import SelectField from "#lib/components/SelectField.svelte";
 import { Button } from "#lib/components/ui/button/index.ts";
 import {
+  type CustomDraft,
   defaultCustomBounds,
-  formatWallMinute,
   type PeriodChoice,
   parseCustomInputs,
+  periodKey,
+  syncCustomDraft,
 } from "#lib/logs/window.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
@@ -52,23 +54,21 @@ const SHOWN_LABELS: Record<UploadShown, () => string> = {
 const listing = new Listing<Schemas["Upload"]>();
 
 let customOpen = $state(false);
-let customFrom = $state("");
-let customTo = $state("");
-let customInvalid = $state(false);
+let customDraft = $state<CustomDraft>({ from: "", to: "", invalid: false, syncedKey: "" });
 
 let filters = $derived(parseUploadFilters(page.url.searchParams));
+let appliedPeriodKey = $derived(periodKey(filters.period));
 let effectiveZone = $derived(filters.period.kind === "custom" ? range.zone : "UTC");
 let filterKey = $derived(`${uploadFiltersKey(filters)}|${effectiveZone}`);
 let isFiltered = $derived(hasActiveUploadFilters(filters));
 
+// Keep custom time inputs synced only when the URL's own period changes,
+// so edits in progress survive changing the outcome filter until Apply.
 $effect(() => {
-  const period = filters.period;
+  void appliedPeriodKey;
   untrack(() => {
-    if (period.kind === "custom") {
-      customFrom = period.from ? formatWallMinute(period.from) : "";
-      customTo = period.to ? formatWallMinute(period.to) : "";
-      customInvalid = false;
-    }
+    const next = syncCustomDraft(customDraft, filters.period);
+    if (next !== customDraft) customDraft = next;
   });
 });
 
@@ -104,31 +104,29 @@ function show(value: string): void {
 
 function choosePeriod(period: PeriodChoice): void {
   customOpen = false;
-  customInvalid = false;
+  customDraft.invalid = false;
   updateFilters({ period });
 }
 
 function openCustom(): void {
+  if (customOpen || filters.period.kind === "custom") return;
   customOpen = true;
-  customInvalid = false;
-  if (filters.period.kind === "custom") {
-    customFrom = filters.period.from ? formatWallMinute(filters.period.from) : "";
-    customTo = filters.period.to ? formatWallMinute(filters.period.to) : "";
-  } else if (customFrom === "" && customTo === "") {
+  customDraft.invalid = false;
+  if (customDraft.from === "" && customDraft.to === "") {
     const defaults = defaultCustomBounds(new Date(), range.zone);
-    customFrom = defaults.from;
-    customTo = defaults.to;
+    customDraft.from = defaults.from;
+    customDraft.to = defaults.to;
   }
 }
 
 function applyCustom(event: SubmitEvent): void {
   event.preventDefault();
-  const parsed = parseCustomInputs(customFrom, customTo);
+  const parsed = parseCustomInputs(customDraft.from, customDraft.to);
   if (!parsed.ok) {
-    customInvalid = true;
+    customDraft.invalid = true;
     return;
   }
-  customInvalid = false;
+  customDraft.invalid = false;
   customOpen = false;
   updateFilters({ period: parsed.choice });
 }
@@ -212,7 +210,7 @@ function applyCustom(event: SubmitEvent): void {
             <span class="text-muted-foreground">{m.sd_period_from()}</span>
             <input
               type="datetime-local"
-              bind:value={customFrom}
+              bind:value={customDraft.from}
               class={INPUT}
               data-testid="uploads-from"
             />
@@ -221,7 +219,7 @@ function applyCustom(event: SubmitEvent): void {
             <span class="text-muted-foreground">{m.sd_period_to()}</span>
             <input
               type="datetime-local"
-              bind:value={customTo}
+              bind:value={customDraft.to}
               class={INPUT}
               data-testid="uploads-to"
             />
@@ -230,7 +228,7 @@ function applyCustom(event: SubmitEvent): void {
             {m.sd_period_apply()}
           </Button>
         </div>
-        {#if customInvalid}
+        {#if customDraft.invalid}
           <p class="text-sm text-danger-text" role="alert" data-testid="uploads-period-invalid">
             {m.sd_period_invalid()}
           </p>
