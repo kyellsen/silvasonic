@@ -76,7 +76,9 @@ describe("FleetAlertListing", () => {
   it("marks paged after loading a second page, skips refresh while paged, and resets on fresh load", async () => {
     const a1 = makeAlert("a1");
     const a2 = makeAlert("a2");
-    const ask = vi.fn(async (cursor?: string) => (cursor ? okPage([a2], null) : okPage([a1], "c2")));
+    const ask = vi.fn(async (cursor?: string) =>
+      cursor ? okPage([a2], null) : okPage([a1], "c2"),
+    );
 
     const listing = new FleetAlertListing();
     await listing.load(ask);
