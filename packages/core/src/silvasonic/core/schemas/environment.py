@@ -36,7 +36,11 @@ ObservationQuality = Literal["unchecked", "checked", "suspect"]
 #:     one observation; upserts delivered rows and never deletes older rows.
 #: *   ``failed`` — failed fetch with zero observations; records the attempt and
 #:     leaves stored rows untouched.
-FetchOutcome = Literal["success", "empty", "partial", "failed"]
+#: *   ``superseded`` — a later fetch of the same source with an overlapping
+#:     window took the write lock before this fetch finished writing; the writer
+#:     stopped without writing or deleting further rows and recorded the number
+#:     of rows it did write.
+FetchOutcome = Literal["success", "empty", "partial", "failed", "superseded"]
 
 #: Natural key of one series under its source.
 type SeriesIdentity = tuple[str, Aggregation, int | None, float | None]
@@ -288,6 +292,12 @@ class ObservationBatch(BaseModel):
 
         if self.fetch is not None:
             total_observations = sum(len(item.observations) for item in self.series)
+            if self.fetch.outcome == "superseded":
+                msg = (
+                    "'superseded' is assigned by the writer when a later overlapping fetch "
+                    "arrives and cannot be submitted on an incoming batch"
+                )
+                raise ValueError(msg)
             if self.fetch.outcome == "failed" and total_observations > 0:
                 msg = "A failed fetch batch must not carry observations"
                 raise ValueError(msg)

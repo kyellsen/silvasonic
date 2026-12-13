@@ -18,11 +18,19 @@ This module is the only writer of ``environment_sources``, ``environment_series`
     and ``empty`` outcomes only; ``partial`` never deletes) are removed in
     chunks within the series' window (``[window_from_at, window_to_at)`` for
     ``instant``, ``(window_from_at, window_to_at]`` for aggregated series),
-    and the final commit atomically marks the fetch's final outcome.  Both
-    upserts (``fetch_id <= excluded.fetch_id``) and stale deletions
-    (``fetch_id < :fetch_id``) compare monotonic UUIDv7 fetch identifiers so an
-    older overlapping backfill never overwrites or deletes values written by a
-    newer fetch.
+    and the final commit atomically marks the fetch's final outcome.  Fetches
+    of one source are ordered by the order in which they took the write lock
+    (``BEGIN IMMEDIATE``) when recording their fetch row, not by the wall
+    clock: inside the metadata transaction the writer reads the source's
+    highest stored fetch id and, where a fresh UUIDv7 does not sort after it,
+    mints a UUIDv7 that does.  Inside every subsequent write transaction,
+    before writing or deleting anything, the writer checks whether a later
+    fetch of the same source with an overlapping window exists; if so it
+    writes nothing more, deletes nothing, and ends with outcome ``superseded``
+    and the count of rows it did write.  Row-level upserts
+    (``fetch_id <= excluded.fetch_id``) and stale deletions
+    (``fetch_id < :fetch_id``) compare those write-lock-ordered fetch
+    identifiers as defense in depth.
 *   **Bounded short transactions without starving other writers:** the SQLite
     station database has one writer at a time (ADR-0037), and SQLite's default
     busy handler sleeps up to 100 ms between lock polls.  Every transaction
@@ -61,6 +69,7 @@ from silvasonic.core.database.models.environment import (
 from silvasonic.core.ids import uuid7
 from silvasonic.core.schemas.environment import (
     Aggregation,
+    FetchOutcome,
     FetchRecord,
     ObservationBatch,
     ObservationSeries,
@@ -89,6 +98,10 @@ INTER_TRANSACTION_PAUSE_S = 0.12
 
 _INTERRUPTED_MESSAGE = "write interrupted before completion"
 
+_UUID7_MAX_TS_MS = (1 << 48) - 1
+_UUID7_RAND_A_MASK = (1 << 12) - 1
+_UUID7_RAND_B_MASK = (1 << 62) - 1
+
 
 class EnvironmentWriteError(RuntimeError):
     """The batch contradicts stored source or series metadata."""
@@ -104,6 +117,47 @@ class WriteResult:
     rows_inserted: int
     rows_deleted: int
     transactions: int
+    outcome: FetchOutcome | None = None
+
+
+def _mint_ordered_fetch_id(previous: uuid.UUID | None) -> uuid.UUID:
+    """Return a UUIDv7 for a fetch that sorts strictly after ``previous``.
+
+    Fetches of one source are ordered by write-lock acquisition order rather
+    than by wall-clock time: when a fresh UUIDv7 does not sort after the
+    source's highest stored fetch id (for instance after a clock step back),
+    mint a valid RFC 9562 UUIDv7 strictly greater than ``previous``.
+    """
+    candidate = uuid7()
+    if previous is None or candidate > previous:
+        return candidate
+
+    prev_int = previous.int
+    prev_ts_ms = prev_int >> 80
+    if prev_ts_ms < _UUID7_MAX_TS_MS:
+        next_ts_ms = prev_ts_ms + 1
+        rand_a = (candidate.int >> 64) & _UUID7_RAND_A_MASK
+        rand_b = candidate.int & _UUID7_RAND_B_MASK
+        minted = uuid.UUID(
+            int=(next_ts_ms << 80) | (0x7 << 76) | (rand_a << 64) | (0b10 << 62) | rand_b
+        )
+        assert minted > previous
+        return minted
+
+    prev_payload = (((prev_int >> 64) & _UUID7_RAND_A_MASK) << 62) | (prev_int & _UUID7_RAND_B_MASK)
+    next_payload = prev_payload + 1
+    if next_payload >= (1 << 74):
+        msg = "Cannot mint a UUIDv7 greater than the maximum representable UUIDv7"
+        raise OverflowError(msg)
+    rand_a = next_payload >> 62
+    rand_b = next_payload & _UUID7_RAND_B_MASK
+    minted = uuid.UUID(
+        int=(prev_ts_ms << 80) | (0x7 << 76) | (rand_a << 64) | (0b10 << 62) | rand_b
+    )
+    if minted <= previous:
+        msg = "Cannot mint a UUIDv7 strictly greater than the stored fetch id"
+        raise OverflowError(msg)
+    return minted
 
 
 def _require_aware_utc(value: datetime, *, field_name: str) -> datetime:
@@ -178,6 +232,12 @@ def _validate_batch_for_write(
             msg = "window_to_at must be strictly after window_from_at"
             raise ValueError(msg)
 
+        if batch.fetch.outcome == "superseded":
+            msg = (
+                "'superseded' is assigned by the writer when a later overlapping fetch "
+                "arrives and cannot be submitted on an incoming batch"
+            )
+            raise ValueError(msg)
         if batch.fetch.outcome == "failed" and total_observations > 0:
             msg = "A failed fetch batch must not carry observations"
             raise ValueError(msg)
@@ -364,6 +424,7 @@ async def _get_or_create_series(
 
 
 def _build_fetch_row(
+    fetch_id: uuid.UUID,
     source_id: uuid.UUID,
     record: FetchRecord,
     normalised_options: dict[str, Any],
@@ -371,7 +432,7 @@ def _build_fetch_row(
     provisional: bool,
 ) -> EnvironmentFetch:
     return EnvironmentFetch(
-        id=uuid7(),
+        id=fetch_id,
         source_id=source_id,
         window_from_at=record.window_from_at,
         window_to_at=record.window_to_at,
@@ -384,6 +445,47 @@ def _build_fetch_row(
         row_count=0 if provisional else record.row_count,
         outcome="failed" if provisional else record.outcome,
         error_message=_INTERRUPTED_MESSAGE if provisional else record.error_message,
+    )
+
+
+async def _has_superseding_fetch(
+    session: AsyncSession,
+    source_id: uuid.UUID,
+    fetch_id: uuid.UUID,
+    window_from: datetime,
+    window_to: datetime,
+) -> bool:
+    """Return whether a later fetch of ``source_id`` has a window overlapping this fetch."""
+    found = (
+        await session.execute(
+            select(EnvironmentFetch.id)
+            .where(
+                EnvironmentFetch.source_id == source_id,
+                EnvironmentFetch.id > fetch_id,
+                EnvironmentFetch.window_from_at < window_to,
+                EnvironmentFetch.window_to_at > window_from,
+            )
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    return found is not None
+
+
+async def _mark_fetch_superseded(
+    session: AsyncSession,
+    fetch_id: uuid.UUID,
+    rows_written: int,
+    error_message: str | None,
+) -> None:
+    """Finalise an overtaken fetch as ``superseded`` with the rows it wrote so far."""
+    await session.execute(
+        update(EnvironmentFetch)
+        .where(EnvironmentFetch.id == fetch_id)
+        .values(
+            outcome="superseded",
+            row_count=rows_written,
+            error_message=error_message,
+        )
     )
 
 
@@ -420,15 +522,27 @@ async def _write_sensor_observations(
 async def _upsert_provider_observations(
     session_factory: async_sessionmaker[AsyncSession],
     rows: Sequence[dict[str, Any]],
+    *,
+    source_id: uuid.UUID,
+    fetch_id: uuid.UUID,
+    record: FetchRecord,
     chunk_size: int,
     pause_s: float,
-) -> tuple[int, int]:
-    """Upsert provider/model observations in bounded chunks without clobbering newer fetches."""
+) -> tuple[int, int, bool]:
+    """Upsert provider/model observations in bounded chunks, stopping if superseded."""
     inserted = 0
     transactions = 0
     for chunk in batched(rows, chunk_size, strict=False):
         await _pause_between_transactions(pause_s)
         async with session_factory() as session:
+            if await _has_superseding_fetch(
+                session, source_id, fetch_id, record.window_from_at, record.window_to_at
+            ):
+                await _mark_fetch_superseded(session, fetch_id, inserted, record.error_message)
+                await session.commit()
+                transactions += 1
+                return inserted, transactions, True
+
             stmt = sqlite_insert(EnvironmentObservation).values(list(chunk))
             upsert = stmt.on_conflict_do_update(
                 index_elements=["series_id", "observed_at"],
@@ -446,19 +560,21 @@ async def _upsert_provider_observations(
             await session.commit()
             inserted += max(result.rowcount, 0)
             transactions += 1
-    return inserted, transactions
+    return inserted, transactions, False
 
 
 async def _delete_stale_and_finalise_fetch(
     session_factory: async_sessionmaker[AsyncSession],
     series_specs: Sequence[tuple[uuid.UUID, Aggregation]],
+    *,
+    source_id: uuid.UUID,
     fetch_id: uuid.UUID,
     record: FetchRecord,
+    rows_written: int,
     chunk_size: int,
     pause_s: float,
-    *,
     delete_stale: bool,
-) -> tuple[int, int]:
+) -> tuple[int, int, bool]:
     """Remove retracted in-window rows in bounded scan/delete chunks and mark fetch final."""
     deleted = 0
     transactions = 0
@@ -468,6 +584,14 @@ async def _delete_stale_and_finalise_fetch(
     while True:
         await _pause_between_transactions(pause_s)
         async with session_factory() as session:
+            if await _has_superseding_fetch(
+                session, source_id, fetch_id, record.window_from_at, record.window_to_at
+            ):
+                await _mark_fetch_superseded(session, fetch_id, rows_written, record.error_message)
+                await session.commit()
+                transactions += 1
+                return deleted, transactions, True
+
             remaining_delete = chunk_size
             remaining_scan = MAX_SCAN_ROWS_PER_TRANSACTION
             while series_idx < len(series_specs) and remaining_delete > 0 and remaining_scan > 0:
@@ -542,7 +666,7 @@ async def _delete_stale_and_finalise_fetch(
             if finished:
                 break
 
-    return deleted, transactions
+    return deleted, transactions, False
 
 
 async def write_observation_batch(
@@ -596,7 +720,17 @@ async def write_observation_batch(
         fetch_row: EnvironmentFetch | None = None
         if batch.fetch is not None:
             assert normalised_options is not None
+            latest_fetch_id = (
+                await session.execute(
+                    select(EnvironmentFetch.id)
+                    .where(EnvironmentFetch.source_id == source_row.id)
+                    .order_by(EnvironmentFetch.id.desc())
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            ordered_fetch_id = _mint_ordered_fetch_id(latest_fetch_id)
             fetch_row = _build_fetch_row(
+                ordered_fetch_id,
                 source_row.id,
                 batch.fetch,
                 normalised_options,
@@ -612,6 +746,9 @@ async def write_observation_batch(
 
     rows_inserted = 0
     rows_deleted = 0
+    final_outcome: FetchOutcome | None = (
+        batch.fetch.outcome if (batch.fetch is not None and not needs_provisional_fetch) else None
+    )
 
     if batch.source.kind == "sensor":
         sensor_rows = [
@@ -644,27 +781,39 @@ async def write_observation_batch(
             for series_id, item in zip(series_ids, batch.series, strict=True)
             for obs in item.observations
         ]
-        inserted, ins_tx = await _upsert_provider_observations(
-            session_factory, provider_rows, chunk_size, pause_s
+        inserted, ins_tx, superseded = await _upsert_provider_observations(
+            session_factory,
+            provider_rows,
+            source_id=source_id,
+            fetch_id=fetch_id,
+            record=batch.fetch,
+            chunk_size=chunk_size,
+            pause_s=pause_s,
         )
         rows_inserted += inserted
         transactions += ins_tx
 
-        series_specs = tuple(
-            (series_id, item.aggregation)
-            for series_id, item in zip(series_ids, batch.series, strict=True)
-        )
-        deleted, fin_tx = await _delete_stale_and_finalise_fetch(
-            session_factory,
-            series_specs,
-            fetch_id,
-            batch.fetch,
-            chunk_size,
-            pause_s,
-            delete_stale=batch.fetch.outcome in ("success", "empty"),
-        )
-        rows_deleted += deleted
-        transactions += fin_tx
+        if superseded:
+            final_outcome = "superseded"
+        else:
+            series_specs = tuple(
+                (series_id, item.aggregation)
+                for series_id, item in zip(series_ids, batch.series, strict=True)
+            )
+            deleted, fin_tx, superseded = await _delete_stale_and_finalise_fetch(
+                session_factory,
+                series_specs,
+                source_id=source_id,
+                fetch_id=fetch_id,
+                record=batch.fetch,
+                rows_written=rows_inserted,
+                chunk_size=chunk_size,
+                pause_s=pause_s,
+                delete_stale=batch.fetch.outcome in ("success", "empty"),
+            )
+            rows_deleted += deleted
+            transactions += fin_tx
+            final_outcome = "superseded" if superseded else batch.fetch.outcome
 
     return WriteResult(
         source_id=source_id,
@@ -673,4 +822,5 @@ async def write_observation_batch(
         rows_inserted=rows_inserted,
         rows_deleted=rows_deleted,
         transactions=transactions,
+        outcome=final_outcome,
     )

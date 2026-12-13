@@ -219,7 +219,7 @@ CREATE TABLE environment_fetches (
         CONSTRAINT environment_fetches_row_count_nonnegative CHECK (row_count >= 0),
     outcome TEXT NOT NULL
         CONSTRAINT environment_fetches_outcome_known
-        CHECK (outcome IN ('success', 'empty', 'partial', 'failed')),
+        CHECK (outcome IN ('success', 'empty', 'partial', 'failed', 'superseded')),
     error_message TEXT,
     CONSTRAINT environment_fetches_window_order CHECK (window_from_at < window_to_at)
 ) STRICT;
@@ -227,6 +227,9 @@ CREATE TABLE environment_fetches (
 CREATE INDEX ix_environment_fetches_source_fetched_at
     -- Newest fetch of one source.
     ON environment_fetches (source_id, fetched_at DESC);
+CREATE INDEX ix_environment_fetches_source_id
+    -- Write-lock ordering of fetches per source and covering lookup of later overlapping fetches.
+    ON environment_fetches (source_id, id, window_from_at, window_to_at);
 CREATE INDEX ix_environment_fetches_source_window
     -- Fetched windows of one source, to tell a missing provider value from an unfetched gap.
     ON environment_fetches (source_id, window_from_at, window_to_at);
