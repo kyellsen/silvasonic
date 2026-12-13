@@ -54,7 +54,7 @@ test("Overview new-species link opens matching new species, stops paging at olde
 
   await page.goto("/?range=season");
 
-  const link = page.getByTestId("tile-new-species-link");
+  const link = page.getByTestId("new-species-link");
   await expect(link).toBeVisible();
   await expect(link).toContainText("New: 3");
   await expect(link).toHaveAccessibleName("New: 3 — show new species");
@@ -98,7 +98,7 @@ test("period with zero new species agrees between Overview and species grid on r
   await playBack(page, reported);
   await page.goto("/?range=7d");
 
-  const link = page.getByTestId("tile-new-species-link");
+  const link = page.getByTestId("new-species-link");
   await expect(link).toContainText("New: 0");
   await link.click();
 
@@ -126,7 +126,7 @@ test("species order -first_detected_at lives in the URL and survives reload, and
 
   // Overview carries an active analyzer filter onto the new-species link.
   await page.goto("/?range=season&analyzer=birdnet");
-  await expect(page.getByTestId("tile-new-species-link")).toHaveAttribute(
+  await expect(page.getByTestId("new-species-link")).toHaveAttribute(
     "href",
     "/discover/species?range=season&analyzer=birdnet&order=first&new=1",
   );
@@ -142,7 +142,7 @@ test("Overview Analysis tile shows total, per-analyzer counts, switched-off anal
   });
 
   await page.goto("/?range=season");
-  const tile = page.getByTestId("tile-analysis");
+  const tile = page.getByTestId("analysis-tile");
   await expect(tile).toBeVisible();
   await expect(tile).toHaveAttribute("data-tile-state", "ok");
   await expect(tile.locator('[data-tone="success"]')).toBeVisible();
@@ -153,6 +153,15 @@ test("Overview Analysis tile shows total, per-analyzer counts, switched-off anal
   await expect(tile).toContainText("BatDetect: Off");
   await expect(tile).not.toContainText("BatDetect: 0 waiting");
   await expect(tile).not.toContainText("Upload");
+
+  // Operational Analysis tile sits before range counts on every viewport.
+  const analysisBox = await tile.boundingBox();
+  const detectionsBox = await page.getByTestId("tile-detections").boundingBox();
+  expect(analysisBox).not.toBeNull();
+  expect(detectionsBox).not.toBeNull();
+  if (analysisBox && detectionsBox) {
+    expect(analysisBox.y).toBeLessThan(detectionsBox.y);
+  }
 
   await tile.click();
   await expect(page).toHaveURL(/\/station\/modules\?range=season$/);
@@ -169,7 +178,7 @@ test("Analysis tile says Nothing waiting when 0 wait, shows Switched off when al
     "/alerts": { items: [], next_cursor: null },
   });
   await page.goto("/");
-  const tile = page.getByTestId("tile-analysis");
+  const tile = page.getByTestId("analysis-tile");
   await expect(tile).toHaveAttribute("data-tile-state", "ok");
   await expect(tile).toContainText("0");
   await expect(tile).toContainText("Nothing waiting");
@@ -211,7 +220,7 @@ test("Analysis tile reflects API alerts, component failure and unavailability", 
     "/alerts": gw1AnalysisLaggingAlerts,
   });
   await page.goto("/");
-  const tile = page.getByTestId("tile-analysis");
+  const tile = page.getByTestId("analysis-tile");
   await expect(tile).toHaveAttribute("data-tile-state", "warning");
   await expect(tile.locator('[data-tone="warning"]')).toBeVisible();
   await expect(tile).toContainText("Lagging");
@@ -259,7 +268,7 @@ test("stale live status turns the Analysis tile unknown with no green mark", asy
     { ticking: true },
   );
   await page.goto("/");
-  const tile = page.getByTestId("tile-analysis");
+  const tile = page.getByTestId("analysis-tile");
   await expect(tile).toHaveAttribute("data-tile-state", "ok");
   await expect(tile).toContainText("3");
 
@@ -268,7 +277,7 @@ test("stale live status turns the Analysis tile unknown with no green mark", asy
   await expect(tile).toHaveAttribute("data-tile-state", "unknown");
   await expect(tile.locator('[data-tone="unknown"]')).toBeVisible();
   await expect(tile).toContainText("Not current");
-  await expect(tile.getByTestId("tile-analysis-detail")).toContainText("Last reported:");
+  await expect(tile.getByTestId("analysis-detail")).toContainText("Last reported:");
   await expect(tile.locator('[data-tone="success"]')).toHaveCount(0);
 });
 
@@ -289,13 +298,13 @@ test("German locale renders localized Analysis tile and new-species controls", a
   });
 
   await page.goto("/?range=season");
-  const analysis = page.getByTestId("tile-analysis");
+  const analysis = page.getByTestId("analysis-tile");
   await expect(analysis).toContainText("Analyse");
   await expect(analysis).toContainText("Aufnahmen warten");
   await expect(analysis).toContainText("BirdNET: 3 wartend");
   await expect(analysis).toContainText("BatDetect: Aus");
 
-  const link = page.getByTestId("tile-new-species-link");
+  const link = page.getByTestId("new-species-link");
   await expect(link).toContainText("Neu: 3");
   await link.click();
 
