@@ -259,6 +259,33 @@ export function defaultCustomBounds(now: Date, zone: string): { from: string; to
   };
 }
 
+/** Editable custom `from`/`to` inputs plus the URL period key they last synced with. */
+export interface CustomDraft {
+  from: string;
+  to: string;
+  invalid: boolean;
+  syncedKey: string;
+}
+
+/**
+ * Syncs custom `from`/`to` inputs when the URL's period itself changes
+ * (navigation or Apply), while preserving unsaved edits when another filter
+ * changes and the URL's period stays identical.
+ */
+export function syncCustomDraft(draft: CustomDraft, period: PeriodChoice): CustomDraft {
+  const nextKey = periodKey(period);
+  if (nextKey === draft.syncedKey) return draft;
+  if (period.kind === "custom") {
+    return {
+      from: period.from ? formatWallMinute(period.from) : "",
+      to: period.to ? formatWallMinute(period.to) : "",
+      invalid: false,
+      syncedKey: nextKey,
+    };
+  }
+  return { ...draft, syncedKey: nextKey };
+}
+
 /** Human-readable localized label for an active period choice. */
 export function describePeriod(
   choice: PeriodChoice,

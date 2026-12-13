@@ -20,10 +20,10 @@ import { analyzerLabel, componentKindLabel, type Tone } from "#lib/labels.ts";
 import { LiveLogs, type LogLevel } from "#lib/logs/live.svelte.ts";
 import {
   buildLogQuery,
+  type CustomDraft,
   defaultCustomBounds,
   describeLogFilters,
   describePeriod,
-  formatWallMinute,
   LOG_LEVELS,
   LOG_SEARCH_MAX,
   type LogFilters,
@@ -32,8 +32,10 @@ import {
   type PeriodChoice,
   parseCustomInputs,
   parseLogFilters,
+  periodKey,
   type ResolvedPeriod,
   shouldShowLogEmpty,
+  syncCustomDraft,
   withLogFilters,
 } from "#lib/logs/window.ts";
 import { m } from "#lib/paraglide/messages.js";
@@ -62,12 +64,11 @@ let atEnd = true;
 let expanded = $state<Set<number>>(new Set());
 let lastResolved = $state<ResolvedPeriod>({});
 let customOpen = $state(false);
-let customFrom = $state("");
-let customTo = $state("");
-let customInvalid = $state(false);
+let customDraft = $state<CustomDraft>({ from: "", to: "", invalid: false, syncedKey: "" });
 
 let filters = $derived(parseLogFilters(page.url.searchParams));
 let lookingBack = $derived(filters.period.kind !== "none");
+let appliedPeriodKey = $derived(periodKey(filters.period));
 // Only custom local wall times depend on the station time zone; presets and
 // live mode are zone-independent so resolving `GET /station` never re-fetches.
 let effectiveZone = $derived(filters.period.kind === "custom" ? range.zone : "UTC");
@@ -124,15 +125,13 @@ $effect(() => {
   });
 });
 
-// Keep custom time inputs synced with custom URL params.
+// Keep custom time inputs synced only when the URL's own period changes,
+// so edits in progress survive changes to service, level or search until Apply.
 $effect(() => {
-  const period = filters.period;
+  void appliedPeriodKey;
   untrack(() => {
-    if (period.kind === "custom") {
-      customFrom = period.from ? formatWallMinute(period.from) : "";
-      customTo = period.to ? formatWallMinute(period.to) : "";
-      customInvalid = false;
-    }
+    const next = syncCustomDraft(customDraft, filters.period);
+    if (next !== customDraft) customDraft = next;
   });
 });
 
@@ -192,31 +191,29 @@ function clearSearch(): void {
 
 function choosePeriod(period: PeriodChoice): void {
   customOpen = false;
-  customInvalid = false;
+  customDraft.invalid = false;
   updateFilters({ period });
 }
 
 function openCustom(): void {
+  if (customOpen || filters.period.kind === "custom") return;
   customOpen = true;
-  customInvalid = false;
-  if (filters.period.kind === "custom") {
-    customFrom = filters.period.from ? formatWallMinute(filters.period.from) : "";
-    customTo = filters.period.to ? formatWallMinute(filters.period.to) : "";
-  } else if (customFrom === "" && customTo === "") {
+  customDraft.invalid = false;
+  if (customDraft.from === "" && customDraft.to === "") {
     const defaults = defaultCustomBounds(new Date(), range.zone);
-    customFrom = defaults.from;
-    customTo = defaults.to;
+    customDraft.from = defaults.from;
+    customDraft.to = defaults.to;
   }
 }
 
 function applyCustomWindow(event: SubmitEvent): void {
   event.preventDefault();
-  const parsed = parseCustomInputs(customFrom, customTo);
+  const parsed = parseCustomInputs(customDraft.from, customDraft.to);
   if (!parsed.ok) {
-    customInvalid = true;
+    customDraft.invalid = true;
     return;
   }
-  customInvalid = false;
+  customDraft.invalid = false;
   customOpen = false;
   updateFilters({ period: parsed.choice });
 }
@@ -232,7 +229,7 @@ function clearAllFilters(): void {
   }
   typedSearch = "";
   customOpen = false;
-  customInvalid = false;
+  customDraft.invalid = false;
   updateFilters({ service: "", level: "", search: "", period: { kind: "none" } });
 }
 
@@ -446,7 +443,7 @@ onMount(() => {
               <span class="text-muted-foreground">{m.sd_period_from()}</span>
               <input
                 type="datetime-local"
-                bind:value={customFrom}
+                bind:value={customDraft.from}
                 class={INPUT}
                 data-testid="logs-from"
               />
@@ -455,7 +452,7 @@ onMount(() => {
               <span class="text-muted-foreground">{m.sd_period_to()}</span>
               <input
                 type="datetime-local"
-                bind:value={customTo}
+                bind:value={customDraft.to}
                 class={INPUT}
                 data-testid="logs-to"
               />
@@ -464,7 +461,7 @@ onMount(() => {
               {m.sd_period_apply()}
             </Button>
           </div>
-          {#if customInvalid}
+          {#if customDraft.invalid}
             <p class="text-sm text-danger-text" role="alert" data-testid="logs-window-invalid">
               {m.sd_period_invalid()}
             </p>

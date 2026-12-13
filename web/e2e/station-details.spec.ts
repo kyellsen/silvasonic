@@ -386,6 +386,23 @@ test("logs search, look back without live tail, open structured fields, and name
   await expect(rows).toHaveCount(1);
   await expect(rows.first()).toContainText("Recorder segment rotated");
 
+  // Editing custom bounds survives changing another filter until Apply is pressed.
+  await page.getByTestId("logs-from").fill("2026-12-05T15:30");
+  await page.getByTestId("logs-service").selectOption("recorder");
+  await expect(page).toHaveURL(/[?&]log_service=recorder\b/);
+  await expect(page.getByTestId("logs-from")).toHaveValue("2026-12-05T15:30");
+  const editedCustomReq = asked(page, "/logs", {
+    component_id: "recorder",
+    from: "2026-12-05T14:30:00.000Z",
+    to: "2026-12-05T18:00:00.000Z",
+  });
+  await page.getByTestId("logs-window-apply").click();
+  await editedCustomReq;
+  await expect(rows).toHaveCount(1);
+  await expect(rows.first()).toContainText("Recorder segment rotated");
+  await page.getByTestId("logs-service").selectOption("");
+  await expect(page).not.toHaveURL(/[?&]log_service=/);
+
   // No live stream was opened during any window query or after reload on a window URL.
   expect(streamCalls).toBe(1);
   await page.reload();
@@ -536,6 +553,23 @@ test("upload attempts narrow by 1h, 24h and custom periods combined with outcome
   await customReq;
   await expect(page).toHaveURL(/[?&]uploads_from=2026-12-03T09(?:%3A|:)00\b/);
   await expect(rows).toHaveCount(1);
+
+  // Editing custom upload bounds survives changing the outcome filter until Apply.
+  await page.getByTestId("uploads-from").fill("2026-12-03T08:00");
+  await page.getByTestId("filter-uploads").selectOption("succeeded");
+  await expect(page).toHaveURL(/[?&]uploads=succeeded\b/);
+  await expect(page.getByTestId("uploads-from")).toHaveValue("2026-12-03T08:00");
+  const editedUploadReq = asked(page, "/sync/uploads", {
+    success: "true",
+    from: "2026-12-03T07:00:00.000Z",
+    to: "2026-12-03T11:00:00.000Z",
+  });
+  await page.getByTestId("uploads-period-apply").click();
+  await editedUploadReq;
+  await expect(page).toHaveURL(/[?&]uploads_from=2026-12-03T08(?:%3A|:)00\b/);
+  await expect(rows).toHaveCount(1);
+  await page.getByTestId("filter-uploads").selectOption("all");
+  await expect(page).not.toHaveURL(/[?&]uploads=/);
 
   // Returning to all time clears period URL params and shows all four attempts.
   await page.getByTestId("uploads-period-all").click();
