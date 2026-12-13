@@ -132,6 +132,50 @@ test("species order -first_detected_at lives in the URL and survives reload, and
   );
 });
 
+test("Discover Statistics new-species count links to the same filtered species grid for the period", async ({
+  page,
+}) => {
+  await playBack(page, {
+    ...reported,
+    "/modules": gw1AnalysisModules,
+    "/stats/summary": gw1SeasonNewSpeciesSummary,
+  });
+  await page.route("**/api/v1/species*", async (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname !== "/api/v1/species") return route.fallback();
+    if (!url.searchParams.has("from") && !url.searchParams.has("to")) {
+      const cursor = url.searchParams.get("cursor");
+      const body = gw1SeasonNewSpeciesPages[cursor ?? "first"] ?? { items: [], next_cursor: null };
+      await route.fulfill({ json: body });
+      return;
+    }
+    await route.fulfill({ json: { items: gw1SeasonMixedSpecies, next_cursor: null } });
+  });
+
+  await page.goto("/discover/statistics?range=season");
+  const link = page.getByTestId("statistics-species").getByTestId("new-species-link");
+  await expect(link).toBeVisible();
+  await expect(link).toContainText("New: 3");
+  await expect(link).toHaveAccessibleName("New: 3 — show new species");
+  await expect(link).toHaveAttribute("href", "/discover/species?range=season&order=first&new=1");
+
+  await link.click();
+  await expect(page).toHaveURL(/\/discover\/species\?range=season&order=first&new=1$/);
+  await expect(page.getByTestId("species-new-only")).toBeChecked();
+  await expect(page.getByTestId("species-card")).toHaveCount(
+    gw1SeasonNewSpeciesSummary.new_species_count,
+  );
+
+  // Keeps active analyzer and group alongside the period on the statistics link.
+  await page.goto("/discover/statistics?range=season&analyzer=birdnet&group=bird");
+  await expect(
+    page.getByTestId("statistics-species").getByTestId("new-species-link"),
+  ).toHaveAttribute(
+    "href",
+    "/discover/species?range=season&analyzer=birdnet&order=first&new=1&group=bird",
+  );
+});
+
 test("Overview Analysis tile shows total, per-analyzer counts, switched-off analyzers, and links to Modules", async ({
   page,
 }) => {
@@ -142,7 +186,7 @@ test("Overview Analysis tile shows total, per-analyzer counts, switched-off anal
   });
 
   await page.goto("/?range=season");
-  const tile = page.getByTestId("analysis-tile");
+  const tile = page.getByTestId("tile-analysis");
   await expect(tile).toBeVisible();
   await expect(tile).toHaveAttribute("data-tile-state", "ok");
   await expect(tile.locator('[data-tone="success"]')).toBeVisible();
@@ -178,7 +222,7 @@ test("Analysis tile says Nothing waiting when 0 wait, shows Switched off when al
     "/alerts": { items: [], next_cursor: null },
   });
   await page.goto("/");
-  const tile = page.getByTestId("analysis-tile");
+  const tile = page.getByTestId("tile-analysis");
   await expect(tile).toHaveAttribute("data-tile-state", "ok");
   await expect(tile).toContainText("0");
   await expect(tile).toContainText("Nothing waiting");
@@ -220,7 +264,7 @@ test("Analysis tile reflects API alerts, component failure and unavailability", 
     "/alerts": gw1AnalysisLaggingAlerts,
   });
   await page.goto("/");
-  const tile = page.getByTestId("analysis-tile");
+  const tile = page.getByTestId("tile-analysis");
   await expect(tile).toHaveAttribute("data-tile-state", "warning");
   await expect(tile.locator('[data-tone="warning"]')).toBeVisible();
   await expect(tile).toContainText("Lagging");
@@ -268,7 +312,7 @@ test("stale live status turns the Analysis tile unknown with no green mark", asy
     { ticking: true },
   );
   await page.goto("/");
-  const tile = page.getByTestId("analysis-tile");
+  const tile = page.getByTestId("tile-analysis");
   await expect(tile).toHaveAttribute("data-tile-state", "ok");
   await expect(tile).toContainText("3");
 
@@ -298,7 +342,7 @@ test("German locale renders localized Analysis tile and new-species controls", a
   });
 
   await page.goto("/?range=season");
-  const analysis = page.getByTestId("analysis-tile");
+  const analysis = page.getByTestId("tile-analysis");
   await expect(analysis).toContainText("Analyse");
   await expect(analysis).toContainText("Aufnahmen warten");
   await expect(analysis).toContainText("BirdNET: 3 wartend");

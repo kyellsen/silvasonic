@@ -8,7 +8,6 @@
 // can never ring would promise a warning that cannot come.
 import Bell from "@lucide/svelte/icons/bell";
 import { Popover } from "bits-ui";
-import { untrack } from "svelte";
 import { api, call, type Schemas } from "#lib/api/client.ts";
 import { Query } from "#lib/api/query.svelte.ts";
 import QueryView from "#lib/components/QueryView.svelte";
@@ -29,16 +28,11 @@ const SEVERITY_LABELS: Record<AlertSeverityFilter, () => string> = {
   critical: () => m.notifications_severity_critical(),
 };
 
-const alerts = new Query<Schemas["AlertPage"]>({ within: REFRESH_MS });
 const filtered = new Query<Schemas["AlertPage"]>({ within: REFRESH_MS });
 let open = $state(false);
 let minSeverity = $state<AlertSeverityFilter>("all");
 
-function refresh(): void {
-  if (alerts.state.kind === "unavailable") return;
-  void alerts.refresh((signal) =>
-    call(api.GET("/alerts", { params: { query: { state: ["active"] } }, signal })),
-  );
+function refreshFiltered(): void {
   const severity = minSeverityParam(minSeverity);
   if (open && severity !== undefined) {
     void filtered.refresh((signal) =>
@@ -50,6 +44,11 @@ function refresh(): void {
       ),
     );
   }
+}
+
+function refreshOnOpen(): void {
+  void station.refreshAlerts();
+  refreshFiltered();
 }
 
 function chooseSeverity(next: AlertSeverityFilter): void {
@@ -70,17 +69,15 @@ function chooseSeverity(next: AlertSeverityFilter): void {
 }
 
 $effect(() => {
-  untrack(() => refresh());
   const timer = setInterval(() => {
-    if (document.visibilityState === "visible") refresh();
+    if (document.visibilityState === "visible") refreshFiltered();
   }, REFRESH_MS);
   const stopRecovery = subscribeOverviewRecovered(() => {
-    refresh();
+    refreshFiltered();
   });
   return () => {
     clearInterval(timer);
     stopRecovery();
-    alerts.abort();
     filtered.abort();
   };
 });
@@ -91,14 +88,14 @@ const BADGE_STYLE: Record<"critical" | "warning" | "info", string> = {
   info: "bg-muted text-foreground ring-1 ring-foreground/20",
 };
 
-let count = $derived(alerts.data?.items.length ?? 0);
-let badgeSeverity = $derived(highestAlertSeverity(alerts.data?.items ?? []));
-let displayed = $derived(minSeverity === "all" ? alerts.state : filtered.state);
+let count = $derived(station.alerts.data?.items.length ?? 0);
+let badgeSeverity = $derived(highestAlertSeverity(station.alerts.data?.items ?? []));
+let displayed = $derived(minSeverity === "all" ? station.alerts.state : filtered.state);
 
 // Shown from the first answer on, and kept while a later read is under way.
 let shown = $state(false);
 $effect(() => {
-  const kind = alerts.state.kind;
+  const kind = station.alerts.state.kind;
   if (kind === "unavailable") shown = false;
   else if (kind !== "loading") shown = true;
 });
@@ -108,7 +105,7 @@ $effect(() => {
 <Popover.Root
   bind:open
   onOpenChange={(now) => {
-    if (now) refresh();
+    if (now) refreshOnOpen();
   }}
 >
   <Popover.Trigger

@@ -16,10 +16,13 @@ import { Button } from "#lib/components/ui/button/index.ts";
 import { i18n } from "#lib/i18n/locale.svelte.ts";
 import {
   type CustomDraft,
+  type CustomPeriodError,
+  customPeriodError,
   defaultCustomBounds,
   describePeriod,
   type PeriodChoice,
   parseCustomInputs,
+  periodErrorText,
   periodKey,
   type ResolvedPeriod,
   resolvePeriod,
@@ -28,6 +31,7 @@ import {
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import ZoneNote from "#lib/range/ZoneNote.svelte";
+import { station } from "#lib/shell/station.svelte.ts";
 import { goto } from "$app/navigation";
 import { page } from "$app/state";
 import UploadRow from "./UploadRow.svelte";
@@ -59,12 +63,22 @@ const listing = new Listing<Schemas["Upload"]>();
 
 let customOpen = $state(false);
 let customDraft = $state<CustomDraft>({ from: "", to: "", invalid: false, syncedKey: "" });
+let customError = $state<CustomPeriodError | null>(null);
 let lastResolved = $state<ResolvedPeriod>({});
 
 let filters = $derived(parseUploadFilters(page.url.searchParams));
 let appliedPeriodKey = $derived(periodKey(filters.period));
 let effectiveZone = $derived(filters.period.kind === "custom" ? range.zone : "UTC");
-let filterKey = $derived(`${uploadFiltersKey(filters)}|${effectiveZone}`);
+let zonePending = $derived(
+  filters.period.kind === "custom" && station.identity.state.kind === "loading",
+);
+let periodError = $derived(zonePending ? null : customPeriodError(filters.period, effectiveZone));
+let shownPeriodError = $derived<CustomPeriodError | null>(
+  customDraft.invalid ? (customError ?? "invalid") : periodError,
+);
+let filterKey = $derived(
+  `${uploadFiltersKey(filters)}|${effectiveZone}|${zonePending ? "pending" : "ready"}`,
+);
 let isFiltered = $derived(hasActiveUploadFilters(filters));
 let periodLabel = $derived(describePeriod(filters.period, lastResolved, i18n.locale, range.zone));
 
@@ -74,11 +88,20 @@ $effect(() => {
   void appliedPeriodKey;
   untrack(() => {
     const next = syncCustomDraft(customDraft, filters.period);
-    if (next !== customDraft) customDraft = next;
+    if (next !== customDraft) {
+      customDraft = next;
+      customError = null;
+    }
   });
 });
 
 function load(): void {
+  if (zonePending) return;
+  if (periodError !== null) {
+    lastResolved = { invalid: periodError };
+    listing.abort();
+    return;
+  }
   const now = new Date();
   lastResolved = resolvePeriod(filters.period, now, effectiveZone);
   const query = buildUploadQuery(filters, now, effectiveZone);
@@ -117,6 +140,7 @@ function choosePeriod(period: PeriodChoice): void {
     filters.period.preset === period.preset;
   customOpen = false;
   customDraft.invalid = false;
+  customError = null;
   if (samePreset) {
     load();
     return;
@@ -128,6 +152,7 @@ function openCustom(): void {
   if (customOpen || filters.period.kind === "custom") return;
   customOpen = true;
   customDraft.invalid = false;
+  customError = null;
   if (customDraft.from === "" && customDraft.to === "") {
     const defaults = defaultCustomBounds(new Date(), range.zone);
     customDraft.from = defaults.from;
@@ -137,12 +162,14 @@ function openCustom(): void {
 
 function applyCustom(event: SubmitEvent): void {
   event.preventDefault();
-  const parsed = parseCustomInputs(customDraft.from, customDraft.to);
+  const parsed = parseCustomInputs(customDraft.from, customDraft.to, range.zone);
   if (!parsed.ok) {
     customDraft.invalid = true;
+    customError = parsed.reason;
     return;
   }
   customDraft.invalid = false;
+  customError = null;
   customOpen = false;
   updateFilters({ period: parsed.choice });
 }
@@ -233,6 +260,8 @@ function applyCustom(event: SubmitEvent): void {
             <input
               type="datetime-local"
               bind:value={customDraft.from}
+              aria-invalid={shownPeriodError !== null ? "true" : undefined}
+              aria-describedby={shownPeriodError !== null ? "uploads-period-invalid" : undefined}
               class={INPUT}
               data-testid="uploads-from"
             />
@@ -242,6 +271,8 @@ function applyCustom(event: SubmitEvent): void {
             <input
               type="datetime-local"
               bind:value={customDraft.to}
+              aria-invalid={shownPeriodError !== null ? "true" : undefined}
+              aria-describedby={shownPeriodError !== null ? "uploads-period-invalid" : undefined}
               class={INPUT}
               data-testid="uploads-to"
             />
@@ -250,9 +281,14 @@ function applyCustom(event: SubmitEvent): void {
             {m.sd_period_apply()}
           </Button>
         </div>
-        {#if customDraft.invalid}
-          <p class="text-sm text-danger-text" role="alert" data-testid="uploads-period-invalid">
-            {m.sd_period_invalid()}
+        {#if shownPeriodError !== null}
+          <p
+            id="uploads-period-invalid"
+            class="text-sm text-danger-text"
+            role="alert"
+            data-testid="uploads-period-invalid"
+          >
+            {periodErrorText(shownPeriodError, range.zone)}
           </p>
         {/if}
         <ZoneNote />
@@ -260,6 +296,7 @@ function applyCustom(event: SubmitEvent): void {
     {/if}
   </div>
 
+  {#if periodError === null}
   <QueryView state={listing.state} lines={4}>
     {#snippet children(rows)}
       {#if rows.items.length === 0}
@@ -280,4 +317,5 @@ function applyCustom(event: SubmitEvent): void {
       {/if}
     {/snippet}
   </QueryView>
+  {/if}
 </Panel>
