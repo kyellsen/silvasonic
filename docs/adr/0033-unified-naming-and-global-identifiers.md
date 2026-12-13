@@ -28,7 +28,7 @@ No station has collected data worth keeping. Renaming now costs a refactoring; r
     | Rule | Example |
     | --- | --- |
     | A point in time ends in `_at` | `started_at`, `deleted_at` |
-    | A quantity carries its unit | `duration_s`, `sample_rate_hz`, `size_bytes`, `used_percent` |
+    | A quantity carries its unit | `duration_s`, `sample_rate_hz`, `size_bytes`, `used_percent` *(exception for long-form observation tables: `environment_observations.value` holds values of different quantities across rows, so its UCUM storage unit lives in `environment_series.unit` while every other column keeps the rule — `interval_s`, `height_m`, `distance_m`, `elevation_m`, [ADR-0053](0053-environmental-data-model-and-sources.md))* |
     | A reference ends in `_id` and names its target | `microphone_id`, `species_id` |
     | A lifecycle field ends in `_state` and holds a fixed set of values | `connection_state`, `review_state` |
     | A boolean is an adjective, without `is_` | `enabled`, `built_in`, `clock_synced` |
@@ -77,7 +77,7 @@ No station has collected data worth keeping. Renaming now costs a refactoring; r
 | `birdnet.confidence_threshold`, `overlap`, `clip_padding_seconds`, `threads` | `min_confidence`, `overlap_s`, `clip_padding_s`, `thread_count` | unit rule |
 | section `auth` (default credentials) | removed | [ADR-0034](0034-authentication-and-authorization.md) |
 | `users.id` (bigint), `is_active` | `id` (UUIDv7), `active`; new `role`, `display_name`, `language`, `last_login_at` | [ADR-0034](0034-authentication-and-authorization.md) |
-| table `weather`, `time`, `temp_c`, `humidity`, `cloud_cover`, `sunshine_duration`, `is_forecast` | `weather_observations`, `observed_at`, `temperature_c`, `humidity_percent`, `cloud_cover_percent`, `sunshine_duration_s`, `forecast` | glossary term; rules above |
+| table `weather`, `time`, `temp_c`, `humidity`, `cloud_cover`, `sunshine_duration`, `is_forecast` | `weather_observations`, `observed_at`, `temperature_c`, `humidity_percent`, `cloud_cover_percent`, `sunshine_duration_s`, `forecast` *(replaced in schema v6 by `environment_sources`, `environment_series`, `environment_observations`, `environment_fetches`, [ADR-0053](0053-environmental-data-model-and-sources.md))* | glossary term; rules above (long-table unit exception in `environment_series.unit`) |
 | — | new tables `sessions`, `api_tokens`, `events`, `alerts`, `audit_log`, `sync_target` | state the API needs; they arrive with the API service |
 
 Operational tuning that no user sets follows the unit rule (`index_interval_s`, `cleanup_interval_s`, `cleanup_batch_files`, `poll_interval_s`, `thread_count`) and stays outside the API. Redis keys and heartbeat payloads remain internal contracts in `silvasonic.core.schemas`; the API translates them into `components`.
