@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from silvasonic.api import coverage
+from silvasonic.api import coverage, environment
 from silvasonic.api.routes import microphones, station, storage, sync
 from silvasonic.core.archive import archived_bytes
 from silvasonic.core.database.schema import migrate
@@ -75,8 +75,13 @@ async def planner(tmp_path: Path) -> AsyncIterator[Planner]:
 
 
 def scans_no_big_table(plan: str) -> bool:
-    """Neither recordings nor uploads is read from end to end."""
-    return "SCAN recordings" not in plan and "SCAN uploads" not in plan
+    """Neither recordings, uploads nor environmental observation/fetch tables are scanned whole."""
+    return (
+        "SCAN recordings" not in plan
+        and "SCAN uploads" not in plan
+        and "SCAN environment_observations" not in plan
+        and "SCAN environment_fetches" not in plan
+    )
 
 
 def sorts_nothing(plan: str) -> bool:
@@ -181,3 +186,105 @@ class TestGrowthRead:
         assert read.startswith("SEARCH recordings")
         assert "started_at>?" in read
         assert scans_no_big_table(plan)  # the one sort groups the microphones, a handful
+
+
+@pytest.mark.unit
+class TestEnvironmentReads:
+    """``GET /environment/*`` seeks the wx1 indexes and never scans observations or fetches."""
+
+    async def test_sources_with_last_fetched_uses_covering_fetch_index(
+        self, planner: Planner
+    ) -> None:
+        """``last_fetched_at`` per source seeks ``ix_environment_fetches_source_fetched_at``."""
+        (plan,) = await planner.plans(environment.sources_with_last_fetched)
+        assert (
+            "SEARCH environment_fetches USING COVERING INDEX "
+            "ix_environment_fetches_source_fetched_at (source_id=?)"
+        ) in plan
+        assert scans_no_big_table(plan)
+        assert sorts_nothing(plan)
+
+    async def test_filtered_sources_with_last_fetched_seeks_primary_key(
+        self, planner: Planner
+    ) -> None:
+        """Filtering sources by ID seeks the source PK and the covering fetch index."""
+        (plan,) = await planner.plans(
+            lambda session: environment.sources_with_last_fetched(session, MICROPHONES)
+        )
+        assert "SEARCH environment_sources USING INDEX" in plan
+        assert "ix_environment_fetches_source_fetched_at (source_id=?)" in plan
+        assert scans_no_big_table(plan)
+        assert sorts_nothing(plan)
+
+    async def test_latest_observations_by_series_seeks_observations_pk(
+        self, planner: Planner
+    ) -> None:
+        """``GET /environment/current`` joins each series to its newest row via the PK B-tree."""
+        (plan,) = await planner.plans(environment.latest_observations_by_series)
+        assert (
+            "SEARCH environment_observations USING PRIMARY KEY (series_id=? AND observed_at=?)"
+            in plan
+        )
+        assert "SEARCH environment_observations_1 USING PRIMARY KEY (series_id=?)" in plan
+        assert scans_no_big_table(plan)
+        assert sorts_nothing(plan)
+
+    async def test_matching_series_uses_quantity_and_source_indexes(self, planner: Planner) -> None:
+        """Series filters seek ``ix_environment_series_quantity`` and the source unique index."""
+        (by_qty,) = await planner.plans(
+            lambda session: environment.matching_series(
+                session, quantities=("air_temperature", "wind_speed")
+            )
+        )
+        assert (
+            "SEARCH environment_series USING INDEX ix_environment_series_quantity (quantity=?)"
+            in by_qty
+        )
+        assert sorts_nothing(by_qty)
+
+        (by_src,) = await planner.plans(
+            lambda session: environment.matching_series(session, source_ids=MICROPHONES)
+        )
+        assert "SEARCH environment_series USING INDEX" in by_src
+        assert "(source_id=?)" in by_src
+        assert sorts_nothing(by_src)
+
+        (by_both,) = await planner.plans(
+            lambda session: environment.matching_series(
+                session, quantities=("air_temperature",), source_ids=MICROPHONES
+            )
+        )
+        assert (
+            "SEARCH environment_series USING INDEX ix_environment_series_quantity "
+            "(quantity=? AND source_id=?)"
+        ) in by_both
+        assert sorts_nothing(by_both)
+
+    @pytest.mark.parametrize("aggregation", ["instant", "mean"])
+    async def test_series_observations_range_uses_primary_key_without_sort(
+        self, planner: Planner, aggregation: str
+    ) -> None:
+        """A time range on one series walks ``PRIMARY KEY (series_id, observed_at)`` in order."""
+        day_us = 24 * 3600 * 1_000_000
+        stmt = environment.series_observations_statement(
+            MICROPHONES[0], aggregation, NOW_US - day_us, NOW_US
+        )
+        (plan,) = await planner.plans(lambda session: session.execute(stmt))
+        assert (
+            "SEARCH environment_observations USING PRIMARY KEY "
+            "(series_id=? AND observed_at>? AND observed_at<?)"
+        ) in plan
+        assert scans_no_big_table(plan)
+        assert sorts_nothing(plan)
+
+    async def test_source_last_observed_uses_series_index_and_observations_pk(
+        self, planner: Planner
+    ) -> None:
+        """``last_observed_at`` for referenced sources seeks each series' rightmost PK leaf."""
+        (plan,) = await planner.plans(
+            lambda session: environment.source_last_observed(session, MICROPHONES)
+        )
+        assert "SEARCH environment_series USING INDEX" in plan
+        assert "SEARCH environment_observations USING PRIMARY KEY (series_id=?)" in plan
+        assert scans_no_big_table(plan)
+        assert sorts_nothing(plan)

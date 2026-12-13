@@ -2,33 +2,36 @@
 
 from __future__ import annotations
 
+from typing import get_args
+
 import pytest
 from pydantic import ValidationError
 from silvasonic.core.schemas.quantities import (
     QUANTITIES,
     QUANTITY_CATALOGUE,
     REQUIRED_LABEL_LANGUAGES,
+    BucketReduction,
     QuantityDefinition,
     get_quantity,
     is_catalogue_quantity_unit,
     require_catalogue_quantity_unit,
 )
 
-EXPECTED_ENTRIES: list[tuple[str, str, str | None]] = [
-    ("air_temperature", "Cel", "air_temperature"),
-    ("air_temperature_near_ground", "Cel", None),
-    ("dew_point_temperature", "Cel", "dew_point_temperature"),
-    ("relative_humidity", "1", "relative_humidity"),
-    ("air_pressure_station", "hPa", "air_pressure"),
-    ("wind_speed", "m/s", "wind_speed"),
-    ("wind_speed_minimum", "m/s", None),
-    ("wind_speed_rolling_mean_maximum", "m/s", None),
-    ("wind_gust_maximum", "m/s", "wind_speed_of_gust"),
-    ("wind_direction", "deg", "wind_from_direction"),
-    ("wind_gust_direction", "deg", None),
-    ("precipitation_amount", "mm", None),
-    ("precipitation_duration", "s", None),
-    ("precipitation_index", "1", None),
+EXPECTED_ENTRIES: list[tuple[str, str, str | None, str]] = [
+    ("air_temperature", "Cel", "air_temperature", "mean"),
+    ("air_temperature_near_ground", "Cel", None, "mean"),
+    ("dew_point_temperature", "Cel", "dew_point_temperature", "mean"),
+    ("relative_humidity", "1", "relative_humidity", "mean"),
+    ("air_pressure_station", "hPa", "air_pressure", "mean"),
+    ("wind_speed", "m/s", "wind_speed", "mean"),
+    ("wind_speed_minimum", "m/s", None, "min"),
+    ("wind_speed_rolling_mean_maximum", "m/s", None, "max"),
+    ("wind_gust_maximum", "m/s", "wind_speed_of_gust", "max"),
+    ("wind_direction", "deg", "wind_from_direction", "circular_mean"),
+    ("wind_gust_direction", "deg", None, "circular_mean"),
+    ("precipitation_amount", "mm", None, "sum"),
+    ("precipitation_duration", "s", None, "sum"),
+    ("precipitation_index", "1", None, "max"),
 ]
 
 
@@ -49,14 +52,24 @@ class TestQuantityCatalogue:
             for lang in REQUIRED_LABEL_LANGUAGES:
                 assert entry.labels[lang].strip(), f"{entry.key} has empty {lang!r} label"
 
-    def test_initial_entries_match_reference_keys_units_and_cf_names(self) -> None:
-        """Keys, UCUM units and CF standard names match quantities_reference.md."""
-        actual = [(entry.key, entry.unit, entry.cf_standard_name) for entry in QUANTITY_CATALOGUE]
+    def test_initial_entries_match_reference_keys_units_cf_names_and_reductions(self) -> None:
+        """Keys, UCUM units, CF standard names and reduction rules match the specification."""
+        actual = [
+            (entry.key, entry.unit, entry.cf_standard_name, entry.reduction)
+            for entry in QUANTITY_CATALOGUE
+        ]
         assert actual == EXPECTED_ENTRIES
 
-    @pytest.mark.parametrize(("key", "unit", "_cf"), EXPECTED_ENTRIES)
+    def test_every_entry_declares_a_known_bucket_reduction(self) -> None:
+        """Every quantity in the catalogue carries a valid BucketReduction (ADR-0053, E5)."""
+        allowed = set(get_args(BucketReduction))
+        assert allowed == {"mean", "sum", "min", "max", "circular_mean"}
+        for entry in QUANTITY_CATALOGUE:
+            assert entry.reduction in allowed, f"{entry.key} has unknown reduction"
+
+    @pytest.mark.parametrize(("key", "unit", "_cf", "_reduction"), EXPECTED_ENTRIES)
     def test_accepts_every_catalogue_key_and_unit_pair(
-        self, key: str, unit: str, _cf: str | None
+        self, key: str, unit: str, _cf: str | None, _reduction: str
     ) -> None:
         """Every declared key with its UCUM storage unit is accepted."""
         assert is_catalogue_quantity_unit(key, unit) is True
@@ -110,4 +123,24 @@ class TestQuantityCatalogue:
     ) -> None:
         """QuantityDefinition itself enforces non-empty 'en' and 'de' labels."""
         with pytest.raises(ValidationError, match="label"):
-            QuantityDefinition(key="custom_metric", unit="1", labels=bad_labels)
+            QuantityDefinition(key="custom_metric", unit="1", labels=bad_labels, reduction="mean")
+
+    def test_quantity_definition_requires_known_reduction(self) -> None:
+        """QuantityDefinition refuses missing or unknown bucket reduction rules."""
+        with pytest.raises(ValidationError):
+            QuantityDefinition.model_validate(
+                {
+                    "key": "custom_metric",
+                    "unit": "1",
+                    "labels": {"en": "Custom", "de": "Benutzerdefiniert"},
+                }
+            )
+        with pytest.raises(ValidationError):
+            QuantityDefinition.model_validate(
+                {
+                    "key": "custom_metric",
+                    "unit": "1",
+                    "labels": {"en": "Custom", "de": "Benutzerdefiniert"},
+                    "reduction": "median",
+                }
+            )
