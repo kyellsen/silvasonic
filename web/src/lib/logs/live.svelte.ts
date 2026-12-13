@@ -277,6 +277,7 @@ export class LiveLogs {
 
   #end(): void {
     this.#run += 1;
+    this.#shown = true;
     this.#controller?.abort();
     this.#controller = null;
     this.#moreController?.abort();
@@ -398,8 +399,10 @@ export class LiveLogs {
   /** Shows the buffer before the next frame; more lines until then join the same update. */
   #show(): void {
     if (!this.#shown) return;
+    const run = this.#run;
     this.#shown = false;
     this.#schedule(() => {
+      if (run !== this.#run) return;
       this.#shown = true;
       if (!this.paused) this.lines = this.#buffer.toArray();
     });
