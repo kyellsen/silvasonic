@@ -2305,6 +2305,8 @@ def _step_write_credentials(
     def _track(rel: str) -> None:
         if rel not in written:
             written.append(rel)
+            state["written_credential_files"] = list(written)
+            _save_state(root, state)
 
     def _preserve_existing_file(rel: str) -> None:
         if rel in backed_up_rels or rel in written:
@@ -2355,8 +2357,8 @@ def _step_write_credentials(
                 f"existing {enc_path} disagrees with .env SILVASONIC_ENCRYPTION_KEY",
             )
     else:
-        _atomic_write_strict(enc_path, enc_key.encode("ascii"), mode=0o600, uid=0, gid=0, root=root)
         _track(_install._ENCRYPTION_KEY_REL)
+        _atomic_write_strict(enc_path, enc_key.encode("ascii"), mode=0o600, uid=0, gid=0, root=root)
 
     gw_lines = [
         f"SILVASONIC_GATEWAY_USER={gw_user}",
@@ -2367,6 +2369,7 @@ def _step_write_credentials(
         gw_lines.append(f"SILVASONIC_GATEWAY_ADDRESS={gateway_address_arg.strip()}")
     gw_rel = "etc/silvasonic/gateway.env"
     _preserve_existing_file(gw_rel)
+    _track(gw_rel)
     _atomic_write_strict(
         root / gw_rel,
         ("\n".join(gw_lines) + "\n").encode("utf-8"),
@@ -2375,7 +2378,6 @@ def _step_write_credentials(
         gid=0,
         root=root,
     )
-    _track(gw_rel)
 
     fleet_url = parsed.get("SILVASONIC_FLEET_URL", "").strip()
     fleet_token = parsed.get(FLEET_TOKEN_KEY, "").strip()
@@ -2394,6 +2396,7 @@ def _step_write_credentials(
         station_gid = int(state["station_gid"])
         fleet_env_rel = "etc/silvasonic/fleet.env"
         _preserve_existing_file(fleet_env_rel)
+        _track(fleet_env_rel)
         _atomic_write_strict(
             root / fleet_env_rel,
             ("\n".join(fleet_lines) + "\n").encode("utf-8"),
@@ -2402,10 +2405,10 @@ def _step_write_credentials(
             gid=station_gid,
             root=root,
         )
-        _track(fleet_env_rel)
 
         fleet_tok_rel = f"{_install._CREDENTIALS_DIR_REL}/fleet-token"
         _preserve_existing_file(fleet_tok_rel)
+        _track(fleet_tok_rel)
         _atomic_write_strict(
             root / fleet_tok_rel,
             fleet_token.encode("utf-8"),
@@ -2414,7 +2417,6 @@ def _step_write_credentials(
             gid=0,
             root=root,
         )
-        _track(fleet_tok_rel)
 
     state["written_credential_files"] = written
     state["preexisting_credential_backups"] = preexisting_backups
@@ -3031,19 +3033,29 @@ def cmd_forward(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         for step_num, step_name, runner in step_runners:
             if step_name in completed:
                 continue
-            if step_num == 7:
-                state["recording"] = False
-                _save_state(root, state)
             try:
+                if step_num == 7:
+                    state["recording"] = False
+                    _save_state(root, state)
                 _check_interrupted()
                 runner()
                 _check_interrupted()
+                next_completed = [*completed, step_name]
+                state["completed_steps"] = list(next_completed)
+                if step_name == "verify_stage2":
+                    state["status"] = "completed"
+                    state["completed_at"] = _utc_iso()
+                    state["failed_step"] = None
+                _save_state(root, state)
+                completed[:] = next_completed
+                completed_ref[:] = completed
             except (Exception, KeyboardInterrupt) as exc:
                 if not isinstance(exc, MigrateError):
                     safe_tb = _redact_text(traceback.format_exc(), root=root)
                     with contextlib.suppress(OSError):
                         sys.stderr.write(safe_tb)
                 safe_err = _redact_text(str(exc), root=root) or type(exc).__name__
+                state["completed_steps"] = list(completed)
                 state["failed_step"] = step_name
                 state["status"] = "failed"
                 if 7 <= step_num <= 11:
@@ -3113,14 +3125,6 @@ def cmd_forward(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                         "error": safe_err,
                     },
                 )
-            completed.append(step_name)
-            completed_ref[:] = completed
-            state["completed_steps"] = list(completed)
-            if step_name == "verify_stage2":
-                state["status"] = "completed"
-                state["completed_at"] = _utc_iso()
-                state["failed_step"] = None
-            _save_state(root, state)
 
     return EXIT_OK, _forward_result_payload(
         ok=True,
