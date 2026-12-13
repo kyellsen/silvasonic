@@ -2323,6 +2323,151 @@ class TestMigrateFailuresAndResume:
         finally:
             fx.close()
 
+    @pytest.mark.parametrize(
+        ("expected_step", "patch_target", "exc_kind"),
+        [
+            ("stop_recorders", "_step_stop_recorders", "oserror"),
+            ("move_data_dir", "_step_move_data_dir", "oserror"),
+            ("write_station_env", "_step_write_station_env", "oserror"),
+            ("install_stage2_nostart", "_backup_recorder_dropins", "oserror"),
+            ("start_and_verify_recorders", "_unit_main_pid", "installer_error"),
+        ],
+    )
+    def test_unexpected_exception_in_steps_7_to_11_auto_rolls_back(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        expected_step: str,
+        patch_target: str,
+        exc_kind: str,
+    ) -> None:
+        """F1: non-MigrateError exceptions in steps 7-11 trigger auto-rollback (exit 5)."""
+        fx = _setup_stage1_station(tmp_path)
+        try:
+            mod = _load_migrate_module()
+            monkeypatch.setenv("PATH", str(fx.bin_dir))
+            monkeypatch.setenv("SILVASONIC_MIGRATE_API_HEALTH_URL", fx.api_health_url)
+
+            if exc_kind == "installer_error":
+                orig_main_pid = mod._install._unit_main_pid
+                triggered = {"done": False}
+
+                def _flaky_main_pid(unit: str) -> int:
+                    if not triggered["done"]:
+                        triggered["done"] = True
+                        raise mod._install.InstallerError(1, "systemctl show timed out")
+                    return int(orig_main_pid(unit))
+
+                monkeypatch.setattr(mod._install, "_unit_main_pid", _flaky_main_pid)
+            else:
+
+                def _boom(*_args: Any, **_kwargs: Any) -> None:
+                    raise OSError(f"unexpected I/O failure during {expected_step}")
+
+                monkeypatch.setattr(mod, patch_target, _boom)
+
+            out_buf = io.StringIO()
+            err_buf = io.StringIO()
+            monkeypatch.setattr(sys, "stdout", out_buf)
+            monkeypatch.setattr(sys, "stderr", err_buf)
+
+            code = mod.main(_forward_argv(fx))
+            parsed = json.loads(out_buf.getvalue())
+            assert code == 5, parsed
+            assert parsed["ok"] is False
+            assert parsed["exit_code"] == 5
+            assert parsed["failed_step"] == expected_step
+            assert parsed["recording"] is True
+            assert parsed["rolled_back"] is True
+            assert "Traceback" in err_buf.getvalue()
+            assert fx.old_data_dir.is_dir()
+            assert not (fx.root / "var" / "lib" / "silvasonic").exists()
+            cur = os.readlink(fx.root / "opt" / "silvasonic" / "current")
+            assert cur == f"releases/{fx.stage1_release}"
+            state_doc = json.loads(
+                (fx.root / "etc" / "silvasonic" / "stage2-migration" / "state.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            assert state_doc["status"] == "rolled_back"
+        finally:
+            fx.close()
+
+    def test_unexpected_exception_in_step10_failing_rollback_and_no_auto_rollback(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """F1: unexpected step 10 error honors exit 6 (failed rollback) and --no-auto-rollback."""
+        # Case A: automatic rollback also fails -> exit 6, recording=False, stderr warning.
+        fx_a = _setup_stage1_station(
+            tmp_path / "case_a",
+            fail_systemctl_cmd={f"start {_TEST_RECORDER_UNIT}": (1, "cannot restart")},
+        )
+        try:
+            mod = _load_migrate_module()
+            monkeypatch.setenv("PATH", str(fx_a.bin_dir))
+            monkeypatch.setenv("SILVASONIC_MIGRATE_API_HEALTH_URL", fx_a.api_health_url)
+
+            def _boom_a(*_args: Any, **_kwargs: Any) -> None:
+                raise OSError("unexpected dropin backup error")
+
+            monkeypatch.setattr(mod, "_backup_recorder_dropins", _boom_a)
+            out_a = io.StringIO()
+            err_a = io.StringIO()
+            monkeypatch.setattr(sys, "stdout", out_a)
+            monkeypatch.setattr(sys, "stderr", err_a)
+
+            code_a = mod.main(_forward_argv(fx_a))
+            parsed_a = json.loads(out_a.getvalue())
+            assert code_a == 6, parsed_a
+            assert parsed_a["ok"] is False
+            assert parsed_a["exit_code"] == 6
+            assert parsed_a["failed_step"] == "install_stage2_nostart"
+            assert parsed_a["recording"] is False
+            assert parsed_a["rolled_back"] is False
+            assert "not recording" in err_a.getvalue().lower()
+            state_a = json.loads(
+                (fx_a.root / "etc" / "silvasonic" / "stage2-migration" / "state.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            assert state_a["status"] == "rollback_failed"
+        finally:
+            fx_a.close()
+
+        # Case B: --no-auto-rollback -> exit 1 with failed_step and recording=False.
+        fx_b = _setup_stage1_station(tmp_path / "case_b")
+        try:
+            mod = _load_migrate_module()
+            monkeypatch.setenv("PATH", str(fx_b.bin_dir))
+            monkeypatch.setenv("SILVASONIC_MIGRATE_API_HEALTH_URL", fx_b.api_health_url)
+
+            def _boom_b(*_args: Any, **_kwargs: Any) -> None:
+                raise OSError("unexpected dropin backup error")
+
+            monkeypatch.setattr(mod, "_backup_recorder_dropins", _boom_b)
+            out_b = io.StringIO()
+            err_b = io.StringIO()
+            monkeypatch.setattr(sys, "stdout", out_b)
+            monkeypatch.setattr(sys, "stderr", err_b)
+
+            code_b = mod.main(_forward_argv(fx_b, "--no-auto-rollback"))
+            parsed_b = json.loads(out_b.getvalue())
+            assert code_b == 1, parsed_b
+            assert parsed_b["ok"] is False
+            assert parsed_b["failed_step"] == "install_stage2_nostart"
+            assert parsed_b["recording"] is False
+            assert (fx_b.root / "var" / "lib" / "silvasonic").is_dir()
+            assert not fx_b.old_data_dir.exists()
+            state_b = json.loads(
+                (fx_b.root / "etc" / "silvasonic" / "stage2-migration" / "state.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            assert state_b["status"] == "failed"
+            assert state_b["failed_step"] == "install_stage2_nostart"
+        finally:
+            fx_b.close()
+
 
 @pytest.mark.unit
 class TestMigrateRollbackRoundTrip:
@@ -2696,6 +2841,62 @@ class TestMigrateSecretsBoundaryAndDryRun:
             )
         finally:
             fx6.close()
+
+        # 7. step 10 failure with --no-auto-rollback -> exit 1 (R6 every failure class)
+        fx7 = _setup_stage1_station(
+            tmp_path / "case7", extra_env_lines=fleet_env, venv_fail_import=True
+        )
+        try:
+            c7, o7, e7 = fx7.run_migrate(_forward_argv(fx7, "--no-auto-rollback"))
+            assert c7 == 1, o7
+            assert o7["recording"] is False
+            self._assert_no_secrets_leaked(
+                stdout_obj=o7, stderr=e7, root=fx7.root, log_file=fx7.log_file
+            )
+        finally:
+            fx7.close()
+
+    def test_unexpected_exception_in_step10_with_secrets_redacts_and_rolls_back(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """F1 + R6: unexpected exception in steps 7-11 redacts all secrets and auto-rolls back."""
+        fx = _setup_stage1_station(
+            tmp_path,
+            extra_env_lines=[
+                'SILVASONIC_FLEET_URL="https://fleet.example.invalid"',
+                f"SILVASONIC_FLEET_TOKEN='{_TEST_FLEET_TOKEN}'",
+            ],
+        )
+        try:
+            mod = _load_migrate_module()
+            monkeypatch.setenv("PATH", str(fx.bin_dir))
+            monkeypatch.setenv("SILVASONIC_MIGRATE_API_HEALTH_URL", fx.api_health_url)
+
+            def _explode(_root: Path, _state: dict[str, Any]) -> None:
+                raise RuntimeError(
+                    f"step10 boom {_TEST_ENCRYPTION_KEY} {_TEST_GATEWAY_HASH} "
+                    f"{_TEST_CLOUD_PASS} {_TEST_FLEET_TOKEN}"
+                )
+
+            monkeypatch.setattr(mod, "_backup_recorder_dropins", _explode)
+            out_buf = io.StringIO()
+            err_buf = io.StringIO()
+            monkeypatch.setattr(sys, "stdout", out_buf)
+            monkeypatch.setattr(sys, "stderr", err_buf)
+
+            code = mod.main(_forward_argv(fx))
+            parsed = json.loads(out_buf.getvalue())
+            assert code == 5, parsed
+            assert parsed["ok"] is False
+            assert parsed["failed_step"] == "install_stage2_nostart"
+            assert parsed["recording"] is True
+            assert parsed["rolled_back"] is True
+            assert "Traceback" in err_buf.getvalue()
+            self._assert_no_secrets_leaked(
+                stdout_obj=parsed, stderr=err_buf.getvalue(), root=fx.root, log_file=fx.log_file
+            )
+        finally:
+            fx.close()
 
     def test_injected_exception_returns_redacted_json_and_stderr_traceback(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
