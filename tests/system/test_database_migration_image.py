@@ -37,6 +37,9 @@ pytestmark = [
 CONTROLLER_IMAGE = "localhost/silvasonic_controller:latest"
 FIXTURES = Path(__file__).resolve().parents[2] / "packages/core/tests/fixtures/database"
 
+# No service ever wrote weather_observations, so a station holds no row there;
+# migration 0006 refuses a table that does (ADR-0053).  The fixtures fill every
+# table, so the scripts below empty this one unless a test asks to keep it.
 # Runs inside the image: for the fixture of every version, build a database
 # at that version, load the fixture, migrate to the newest version and then
 # one file further, a table rebuild.  Prints one JSON document.
@@ -55,6 +58,10 @@ for version in range(1, len(shipped) + 1):
     migrate(connection, shipped[:version])
     connection.execute("PRAGMA foreign_keys = ON")
     connection.executescript((fixtures / f"v{version:04d}.sql").read_text())
+    if connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE name = 'weather_observations'"
+    ).fetchone():
+        connection.execute("DELETE FROM weather_observations")
     connection.execute("PRAGMA foreign_keys = OFF")
     to_head = migrate(connection, shipped)
     one_further = migrate(connection, release)
@@ -204,10 +211,15 @@ from pathlib import Path
 from silvasonic.core.database.schema import migrate, migrations
 
 fixtures, version, database = Path(sys.argv[1]), int(sys.argv[2]), Path(sys.argv[3])
+keep_weather_rows = sys.argv[4] == "keep"
 connection = sqlite3.connect(database, isolation_level=None)
 migrate(connection, migrations()[:version])
 connection.execute("PRAGMA foreign_keys = ON")
 connection.executescript((fixtures / f"v{version:04d}.sql").read_text())
+if not keep_weather_rows and connection.execute(
+    "SELECT 1 FROM sqlite_master WHERE name = 'weather_observations'"
+).fetchone():
+    connection.execute("DELETE FROM weather_observations")
 connection.close()
 """
 
@@ -240,7 +252,7 @@ def _playbook_step(directory: Path) -> list[str]:
     return argv
 
 
-def _station_database(tmp_path: Path, version: int) -> Path:
+def _station_database(tmp_path: Path, version: int, *, keep_weather_rows: bool = False) -> Path:
     """A database directory as a station of that schema version has it."""
     assert (FIXTURES / f"v{version:04d}.sql").is_file(), f"no fixture for version {version}"
     directory = _shared_directory(tmp_path, "database")
@@ -249,7 +261,7 @@ def _station_database(tmp_path: Path, version: int) -> Path:
             "podman", "run", "--rm", "--network", "none", "--entrypoint", "python",
             "-v", f"{FIXTURES}:/fixtures:ro,z", "-v", f"{directory}:/data/database:z",
             MIGRATE_IMAGE, "-c", BUILD_SCRIPT, "/fixtures", str(version),
-            "/data/database/silvasonic.db",
+            "/data/database/silvasonic.db", "keep" if keep_weather_rows else "clear",
         ],
         capture_output=True, text=True, timeout=180, check=False,
     )  # fmt: skip
@@ -322,6 +334,27 @@ def test_step_migrates_a_predecessor_database_and_keeps_a_backup(
     assert schema_version(database) == SCHEMA_VERSION
     assert _backups(directory) == [backup], "a run with nothing to do wrote or removed a backup"
     assert schema_version(backup) == version, "a run with nothing to do replaced the backup"
+
+
+@_PREFLIGHT_XDIST_GROUP
+def test_step_refuses_a_database_with_weather_rows_and_leaves_it(tmp_path: Path) -> None:
+    """Migration 0006 refuses ``weather_observations`` with rows: the step fails, nothing moves."""
+    require_image(MIGRATE_IMAGE)
+    version = 5
+    directory = _station_database(tmp_path, version, keep_weather_rows=True)
+    database = directory / "silvasonic.db"
+
+    code, line = _step(directory)
+    assert code != 0, line
+    assert line["event"] == "migrate.failed", line
+    assert schema_version(database) == version
+    assert _integrity(database) == [("ok",)]
+    connection = sqlite3.connect(database)
+    try:
+        [kept] = connection.execute("SELECT count(*) FROM weather_observations").fetchone()
+        assert kept > 0, "the refused step emptied the table it refused to drop"
+    finally:
+        connection.close()
 
 
 @_PREFLIGHT_XDIST_GROUP
