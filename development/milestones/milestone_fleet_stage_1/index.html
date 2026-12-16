@@ -4122,15 +4122,15 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#phase-7-deployment-example-and-desk-check-day-10" class="md-nav__link">
+  <a href="#phase-6c-the-console-in-the-station-apps-standard-to-be-by-2026-12-18" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Phase 7: Deployment Example and Desk Check (day 10)
+        Phase 6c: The Console in the Station App's Standard (TO-BE, by 2026-12-18)
       
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="Phase 7: Deployment Example and Desk Check (day 10)">
+    <nav class="md-nav" aria-label="Phase 6c: The Console in the Station App&#39;s Standard (TO-BE, by 2026-12-18)">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
@@ -4146,6 +4146,45 @@
         
           <li class="md-nav__item">
   <a href="#test_7" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Test
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#phase-7-deployment-example-and-desk-check-day-10" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Phase 7: Deployment Example and Desk Check (day 10)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Phase 7: Deployment Example and Desk Check (day 10)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#tasks_8" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Tasks
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#test_8" class="md-nav__link">
     <span class="md-ellipsis">
       
         Test
@@ -5149,15 +5188,15 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#phase-7-deployment-example-and-desk-check-day-10" class="md-nav__link">
+  <a href="#phase-6c-the-console-in-the-station-apps-standard-to-be-by-2026-12-18" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Phase 7: Deployment Example and Desk Check (day 10)
+        Phase 6c: The Console in the Station App's Standard (TO-BE, by 2026-12-18)
       
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="Phase 7: Deployment Example and Desk Check (day 10)">
+    <nav class="md-nav" aria-label="Phase 6c: The Console in the Station App&#39;s Standard (TO-BE, by 2026-12-18)">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
@@ -5173,6 +5212,45 @@
         
           <li class="md-nav__item">
   <a href="#test_7" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Test
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#phase-7-deployment-example-and-desk-check-day-10" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Phase 7: Deployment Example and Desk Check (day 10)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Phase 7: Deployment Example and Desk Check (day 10)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#tasks_8" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Tasks
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#test_8" class="md-nav__link">
     <span class="md-ellipsis">
       
         Test
@@ -5397,9 +5475,25 @@
 <li>[x] Integration: two reports with the same critical alert send one message; the report without it sends the second; a report whose <code>alerts</code> is <code>null</code> decides nothing (<code>d93d679c</code>, <code>61fdd710</code>; <code>services/fleet/tests/integration/test_watch.py</code>)</li>
 </ul>
 <hr />
+<h2 id="phase-6c-the-console-in-the-station-apps-standard-to-be-by-2026-12-18">Phase 6c: The Console in the Station App's Standard (TO-BE, by 2026-12-18)<a class="headerlink" href="#phase-6c-the-console-in-the-station-apps-standard-to-be-by-2026-12-18" title="Permanent link">&para;</a></h2>
+<p><strong>Goal:</strong> The Console looks and works like the Station app: theme and language can be switched, and it is as clean on a phone as on a desktop. Added on 2026-12-15 after a review of the Console against <a href="../../../arch/web_interface_shell/">Web Interface — Shell</a>.</p>
+<p><strong>AS-IS:</strong> the Console uses the shared tokens and components and takes every string from the message catalogues; it follows the device's theme and the browser's language. Its header is a plain title: no theme button, no language menu, no phone head. The browser tests run on a desktop and a phone project, in light and English only.</p>
+<h3 id="tasks_7">Tasks<a class="headerlink" href="#tasks_7" title="Permanent link">&para;</a></h3>
+<ul>
+<li>[ ] Header of the wide shell as §2 of the shell specification where it applies to a fleet: logo, app name, language menu and theme button, from the same components as the Station app</li>
+<li>[ ] Phone head below the wide-shell width (§7): back where a page has a parent, page title, theme and language one tap away; no horizontal scroll at 360 px; touch targets of 44 px</li>
+<li>[ ] Desktop widths: the station list and the detail page use the width up to the Station app's content width</li>
+<li>[ ] Keyboard access with visible focus; every state colour paired with words (§9)</li>
+<li>[ ] <code>docs/arch/frontend_design_system.md</code> (still the retired <code>db-viewer</code>'s) becomes a link to the shell specification; the specification gets a short Console section</li>
+</ul>
+<h3 id="test_7">Test<a class="headerlink" href="#test_7" title="Permanent link">&para;</a></h3>
+<ul>
+<li>[ ] End-to-end: both Console pages at phone and desktop width, light and dark, German and English — no horizontal overflow, the header controls' names in both languages, the theme button switches the theme, the language menu switches the text</li>
+</ul>
+<hr />
 <h2 id="phase-7-deployment-example-and-desk-check-day-10">Phase 7: Deployment Example and Desk Check (day 10)<a class="headerlink" href="#phase-7-deployment-example-and-desk-check-day-10" title="Permanent link">&para;</a></h2>
 <p><strong>Goal:</strong> The stage can be run by someone who has not built it, and has been seen working with two real stations.</p>
-<h3 id="tasks_7">Tasks<a class="headerlink" href="#tasks_7" title="Permanent link">&para;</a></h3>
+<h3 id="tasks_8">Tasks<a class="headerlink" href="#tasks_8" title="Permanent link">&para;</a></h3>
 <ul>
 <li>[x] <code>deploy/fleet/</code>: compose file, Caddyfile, <code>.env.example</code> (424daf08; the admin listener's host names and the Console's origin in b0a04c4d)</li>
 <li>[x] <code>services/fleet/Containerfile</code>; the image serves the Console's build (0c5e8e41 and 0ec7ae6a, merged in gate run 18). Its resource limits are set where the container runs, since a Containerfile cannot hold them: <code>mem_limit: 256m</code> and <code>cpus: 0.5</code> in <code>deploy/fleet/compose.yml</code></li>
@@ -5407,7 +5501,7 @@
 <li>[ ] The documents ADR-0047 names under "On acceptance" — partly done: <code>docs/arch/port_allocation.md</code>, <code>compose.yml</code> and <code>.env.example</code> carry the Fleet-Agent and the <code>fleet</code> profile. The status labels beside the links to ADR-0047 are done, and so are <code>VISION.md</code> (the fleet-agent in the service table, Deployment &amp; Fleet Management), the glossary's Fleet-Agent, Fleet Server, Console, Station Report and Station Token, and the amendments to ADR-0034 and ADR-0038. Still open: the version in <code>ROADMAP.md</code>, which the stage takes when it is released</li>
 <li>[ ] The desk check of <a href="../../../deployment/fleet_server/#4-checking-the-stage-without-a-server">Fleet Server Deployment §4</a>, with its results recorded here. It uses the stations and Podman on the workstation and needs the approval that hardware work needs. Not started</li>
 </ul>
-<h3 id="test_7">Test<a class="headerlink" href="#test_7" title="Permanent link">&para;</a></h3>
+<h3 id="test_8">Test<a class="headerlink" href="#test_8" title="Permanent link">&para;</a></h3>
 <ul>
 <li>[x] System: fleet server and two simulated stations with periods of seconds — both appear, one stops and is reported, it resumes and the alert resolves (<code>tests/system/test_fleet_two_stations.py</code>: the fleet server's image with a 20-second silence period; the test posts both stations' reports, since the Fleet-Agent reports once a minute at most; both stations carry the same name and stay apart by their ids; only the silent one's alert is raised and resolved. The Fleet-Agent in front of the real Station API: <code>tests/system/test_fleet_reporting.py</code>)</li>
 <li>[ ] The desk check, step by step</li>
@@ -5425,6 +5519,7 @@
 <p>The goal of the roadmap: two stations report to a running fleet server for 72 hours, and a silence reaches a person. As of 2026-12-11:</p>
 <p><strong>Code</strong></p>
 <ul>
+<li>The Console in the Station app's standard (Phase 6c, by 2026-12-18).</li>
 <li>Live seeded fleet-server Playwright run (Phase 6) — recorded browser coverage exists for both desktop and phone viewports (<code>web/e2e/fleet.spec.ts</code>).</li>
 </ul>
 <p><strong>Operation</strong></p>
