@@ -63,12 +63,12 @@ An outside review of the same day reached the same list. It rated the contract w
 ## 4. Consequences
 
 *   **Positive:** one contract serves the web app, scripts and agents; every agent act is visible in the audit log; the acts that stop capture or remove data stay with people by construction; open-data and breaking-change work get an owner.
-*   **Negative:** every new operation needs an `x-agent` decision and, where it is useful to agents, a tool; the MCP SDK becomes a dependency of the Station API and the fleet server (its library row in AGENTS.md §5 is the owner's to add); a migration adds the audit channel and the agent flag of tokens and reviews.
+*   **Negative:** every new operation needs an `x-agent` decision and, where it is useful to agents, a tool; the MCP SDK becomes a dependency of the Station API and the fleet server (AGENTS.md §5, added by the owner on 2026-12-16); a migration adds the audit channel and the agent flag of tokens and reviews.
 *   **Plan:** [Milestone v0.17.0 — Agent Access](../development/milestones/milestone_0_17_0.md). Phases 0 and 1 (markers, agent identity, breaking-change report, station read tools) before 2027-01-01; the fleet's read tools with Fleet Stage 4; writes after ADR-0034's enforcement on domain routes, before v1.0.0.
 
 ## 5. Open Points
 
-*   The MCP SDK (`mcp`, MIT) and its pinned version — added to AGENTS.md §5 by the owner.
+*   The pinned version of the MCP SDK (`mcp`, MIT; in AGENTS.md §5 since 2026-12-16) — chosen in Phase 1.
 *   Whether the stdio bridge ships in the station release or only as a workstation tool.
 *   Rate limits per agent token, and whether an agent token may be bound to one network (the tailnet).
 *   The exact list of fleet tools for Phase 2.
