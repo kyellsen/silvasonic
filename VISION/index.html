@@ -3322,6 +3322,34 @@
 
               
             
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../adr/0055-agent-native-access-mcp/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0055: Agent-Native Access (MCP)
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
           </ul>
         </nav>
       
@@ -3979,6 +4007,34 @@
     
   
     Milestone v0.16.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../development/milestones/milestone_0_17_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.17.0
   
 
     
@@ -5142,6 +5198,7 @@ Any operation that risks the continuity of sound recording is forbidden.</p>
 <li><strong>Transparency</strong> — Structured logging (JSON to <code>systemd-journald</code> in TO-BE), typed status files (<code>service-status</code>), health metrics, and remote observability built in from day one.</li>
 <li><strong>Security by Default</strong> — <strong>AS-IS:</strong> Container isolation, minimal attack surface. <strong>TO-BE (<a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0042-native-units-rust-first.md">ADR-0042</a>):</strong> Dedicated unprivileged <code>silvasonic</code> system user, strict systemd unit sandboxing (including <code>InaccessiblePaths=/run/dbus/system_bus_socket</code> outside the network helper and group <code>silvasonic-net</code> isolation for its socket), loopback-only Station API, zero <code>0.0.0.0</code> listeners outside the Gateway, and zero custom root code outside the installer and network helper.</li>
 <li><strong>Resource Isolation</strong> — <strong>AS-IS:</strong> Managed containers run with explicit memory/CPU limits and <code>oom_score_adj</code> clamped by rootless Podman. <strong>TO-BE (<a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0020-resource-limits-qos.md">ADR-0020</a> amended by <a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0042-native-units-rust-first.md">ADR-0042</a>):</strong> Native systemd system units enforce <code>MemoryHigh</code>, <code>MemoryMax</code>, <code>CPUWeight</code>, <code>IOWeight</code>, <code>Nice</code>, and true kernel <code>OOMScoreAdjust=-999</code> on the Recorder so analysis workers are always sacrificed before audio capture.</li>
+<li><strong>Agent-Native</strong> — <strong>TO-BE (<a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0055-agent-native-access-mcp.md">ADR-0055</a>):</strong> Assistants are first-class clients of the station and the fleet server: they read and act through MCP over the same contract as the web app, identified as agents in every request and in the audit log, while every act that stops capture or removes data stays with people.</li>
 </ol>
 <hr />
 <h2 id="deployment-fleet-management">Deployment &amp; Fleet Management<a class="headerlink" href="#deployment-fleet-management" title="Permanent link">&para;</a></h2>

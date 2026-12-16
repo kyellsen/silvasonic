@@ -3119,6 +3119,34 @@
 
               
             
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0055-agent-native-access-mcp/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0055: Agent-Native Access (MCP)
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
           </ul>
         </nav>
       
@@ -3776,6 +3804,34 @@
     
   
     Milestone v0.16.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_17_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.17.0
   
 
     
@@ -4584,7 +4640,7 @@
 
 <h1 id="adr-0032-api-first-station-contract">ADR-0032: API-First Station Contract<a class="headerlink" href="#adr-0032-api-first-station-contract" title="Permanent link">&para;</a></h1>
 <blockquote>
-<p><strong>Status:</strong> Accepted (accepted by Kyell on 2026-12-02), amended by Kyell on 2026-12-06: the document is kept by hand and bound to the models by tests, not generated from the service • <strong>Date:</strong> 2026-11-10</p>
+<p><strong>Status:</strong> Accepted (accepted by Kyell on 2026-12-02), amended by Kyell on 2026-12-06: the document is kept by hand and bound to the models by tests, not generated from the service; amended 2026-12-16: breaking changes are found by a tool (ADR-0055) • <strong>Date:</strong> 2026-11-10</p>
 </blockquote>
 <h2 id="1-context-problem">1. Context &amp; Problem<a class="headerlink" href="#1-context-problem" title="Permanent link">&para;</a></h2>
 <p>Four attempts at a user interface exist — <code>web-mock</code>, <code>webtest</code> and two archived stands. Each renders HTML on the server and reads the database, Redis and the filesystem directly. None has a JSON API, so:</p>
@@ -4601,10 +4657,15 @@
 <li><strong>One contract, every client.</strong> The dashboard (<a href="../0036-svelte-spa-frontend/">ADR-0036</a>), the fleet, scripts and third-party tools use the same API. No client reads the database, Redis or the filesystem. The DB-Viewer stays a development tool.</li>
 <li><strong>Domain terms, not storage.</strong> Resources are what a user means — recording, detection, species, microphone, module — never a table, a Redis key or a path. Media is a URL. A storage engine or a service can then be replaced behind the API, one part at a time, without a client noticing.</li>
 <li><strong>The document is the contract, written first.</strong> <a href="../../api/openapi.yaml"><code>docs/api/openapi.yaml</code></a> is kept by hand and is the source of the wire format. The Pydantic models in <code>silvasonic.core.schemas</code> mirror it, and tests bind the two field by field: names, required fields, enum values and bounds; a deliberate omission is a named exception in the test. The TypeScript client is generated from the document. The gate rejects a change that breaks compatibility with <code>main</code>. Contract tests run the document against a running implementation — the Python one now, any later one unchanged. Contract first, because the document plans ahead: it describes operations no code serves yet, and the dashboard and the fleet are built against them. A document generated from the service can only describe what is already built.</li>
-<li><strong>Additive within a major version.</strong> <code>/api/v1</code> gains operations, optional fields and enum values; nothing is renamed or removed without <code>/api/v2</code>. Clients tolerate unknown fields and enum values.</li>
-<li><strong>Reserved shapes.</strong> The draft is larger than the first implementation. Each operation is marked <code>core</code> or <code>planned</code>; planned operations fix the name and shape of features whose backend does not exist yet (environmental observations under <code>/environment</code> — replacing the never-implemented <code>/weather/current</code> and <code>/weather/observations</code> shapes per <a href="../0053-environmental-data-model-and-sources/">ADR-0053</a> — live audio, bat detection, updates), so they fit when they arrive. <code>GET /info</code> tells a client what a station supports.</li>
-<li><strong>Server-Sent Events for live data.</strong> Status, new detections and alerts flow one way. SSE reconnects by itself, resumes with <code>Last-Event-ID</code>, passes every proxy and carries the session cookie.</li>
-<li><strong>The fleet reuses the schemas.</strong> A fleet server serves the same resources under <code>/api/v1/stations/{station_id}/…</code>, and a station reports to it in the same representations. This is why identifiers are unique across stations (<a href="../0033-unified-naming-and-global-identifiers/">ADR-0033</a>).</li>
+<li>
+<p><strong>Additive within a major version.</strong> <code>/api/v1</code> gains operations, optional fields and enum values; nothing is renamed or removed without <code>/api/v2</code>. Clients tolerate unknown fields and enum values.</p>
+<blockquote>
+<p><strong>Amended 2026-12-16 (<a href="../0055-agent-native-access-mcp/">ADR-0055</a>):</strong> the rule is checked by a tool, not by reading. CI compares <code>docs/api/openapi.yaml</code> and <code>docs/api/fleet-openapi.yaml</code> with the same files at the merge base on <code>main</code> and classifies every change by a breaking-change tool (<code>oasdiff breaking</code>, pinned in CI). Before v1.0.0 the check reports breaking changes of the Station API in the job's summary and fails nothing, because no outside client exists yet. The fleet report contract (<code>POST /api/v1/reports</code>) is refused from now on, because deployed stations post it (<code>N</code> and <code>N - 1</code>, <a href="../../arch/contracts/fleet_report/">fleet report</a>). From v1.0.0 on a breaking change of either contract fails unless the operation was marked <code>deprecated</code> in a released version first or the change opens <code>/api/v2</code>. A breaking change carries <code>!</code> in its Conventional Commit type. The local gate runs the tool once it is a catalogue entry of the workstation's provisioning and says so while it is not.
+*   <strong>Reserved shapes.</strong> The draft is larger than the first implementation. Each operation is marked <code>core</code> or <code>planned</code>; planned operations fix the name and shape of features whose backend does not exist yet (environmental observations under <code>/environment</code> — replacing the never-implemented <code>/weather/current</code> and <code>/weather/observations</code> shapes per <a href="../0053-environmental-data-model-and-sources/">ADR-0053</a> — live audio, bat detection, updates), so they fit when they arrive. <code>GET /info</code> tells a client what a station supports.
+*   <strong>Server-Sent Events for live data.</strong> Status, new detections and alerts flow one way. SSE reconnects by itself, resumes with <code>Last-Event-ID</code>, passes every proxy and carries the session cookie.
+*   <strong>The fleet reuses the schemas.</strong> A fleet server serves the same resources under <code>/api/v1/stations/{station_id}/…</code>, and a station reports to it in the same representations. This is why identifiers are unique across stations (<a href="../0033-unified-naming-and-global-identifiers/">ADR-0033</a>).</p>
+</blockquote>
+</li>
 </ul>
 <p>The API is a new Tier 1 service, <code>api</code> (<a href="../../services/api/">planned service</a>). It reads the database and Redis, writes desired state and sends the Reconcile-Nudge (ADR-0017 is unchanged), and serves media read-only (Consumer Principle). Controller, Processor and the analysis workers get no HTTP API of their own. The conventions of the contract — naming, paging, errors, concurrency — are stated once, in the description of the OpenAPI document.</p>
 <h2 id="3-options-considered">3. Options Considered<a class="headerlink" href="#3-options-considered" title="Permanent link">&para;</a></h2>

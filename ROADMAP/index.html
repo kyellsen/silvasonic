@@ -3145,6 +3145,34 @@
 
               
             
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../adr/0055-agent-native-access-mcp/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0055: Agent-Native Access (MCP)
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
           </ul>
         </nav>
       
@@ -3802,6 +3830,34 @@
     
   
     Milestone v0.16.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../development/milestones/milestone_0_17_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.17.0
   
 
     
@@ -4782,6 +4838,11 @@
 <td>🔨 In Progress</td>
 </tr>
 <tr>
+<td>v0.17.0</td>
+<td>Agent Access — MCP as a core interface of the station and the fleet server, a thin projection of their contracts: <code>x-agent</code> markers on every operation, agent tokens and an <code>agent</code> channel in the audit log, acts that stop capture or remove data kept for people, read tools before 2027-01-01 and write tools before v1.0.0 (<a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0055-agent-native-access-mcp.md">ADR-0055</a>, <a href="https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_0_17_0.md">Milestone v0.17.0</a>)</td>
+<td>⏳ Planned</td>
+</tr>
+<tr>
 <td>v1.0.0</td>
 <td>MVP — a complete station that runs locally and autonomously, reachable on site and optionally via Tailscale: hardening, security and licensing review, field trial on the reference hardware, operator documentation</td>
 <td>⏳ Planned</td>
@@ -4819,6 +4880,11 @@
 <tr>
 <td>v1.6.0</td>
 <td>Lite Station — capture-only 48 kHz avian satellite on Raspberry Pi Zero 2 W using the native systemd units (v0.13.0) without local inference, buffering to SD and forwarding segments to a local LAN hub (<a href="https://github.com/kyellsen/silvasonic/blob/main/docs/arch/lite_station.md">Lite Station</a>)</td>
+<td>⏳ Planned</td>
+</tr>
+<tr>
+<td>v1.7.0</td>
+<td>Open Data — Darwin Core Archive for GBIF and a Zenodo deposit, from person-reviewed or aggregated detections only; Camtrap DP with its bioacoustics extension once the extension is released; builds on v1.4.0's Parquet tables (<a href="https://github.com/kyellsen/silvasonic/blob/main/docs/development/research/prior_art_2026_11.md">prior-art survey</a>, <a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0055-agent-native-access-mcp.md">ADR-0055 §2.5</a>)</td>
 <td>⏳ Planned</td>
 </tr>
 </tbody>
@@ -4925,6 +4991,11 @@
 <td>2026-12-18</td>
 </tr>
 <tr>
+<td><strong>Stage 3c</strong></td>
+<td>Agent access, the cheap part first (<a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0055-agent-native-access-mcp.md">ADR-0055</a>, <a href="https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_0_17_0.md">v0.17.0</a> Phases 0–1): <code>x-agent</code> markers with a contract test, agent tokens and the audit channel in one migration, the breaking-change report in CI (ADR-0032, amended), then the station's read tools over MCP; the fleet's read tools follow with Stage 4</td>
+<td>2026-12-23</td>
+</tr>
+<tr>
 <td><strong>Stage 4</strong></td>
 <td>Fleet server operational with fixed alarms (ADR-0047), second station provisioned fresh from the release bundle</td>
 <td>2026-12-28</td>
@@ -5002,6 +5073,11 @@
 <td><strong>TO-BE,</strong> with status without Redis (ADR-0041, v0.10.0)</td>
 </tr>
 <tr>
+<td>The station's data model checked against what open-data exports need (Darwin Core occurrence terms, Camtrap DP deployments and observations): coordinates with uncertainty, taxon identifiers, model and version, who reviewed (a person or an agent), licence (ADR-0055 §2.5)</td>
+<td>A field that cannot be filled in for a year of recordings once continuous operation has begun</td>
+<td><strong>TO-BE,</strong> a check with a short written result before 2026-12-28; gaps become migrations of Stage 3c</td>
+</tr>
+<tr>
 <td>A register of the modules, a slimmer core, the Janitor split by task</td>
 <td>—</td>
 <td><strong>TO-BE,</strong> after 2027-01-01</td>
@@ -5035,6 +5111,7 @@
 <li><strong><a href="https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_0_12_0.md">Milestone v0.12.0</a></strong> — Secure Access (native HTTPS, optional Tailscale)</li>
 <li><strong><a href="https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_0_15_0.md">Milestone v0.15.0</a></strong> — Bats (on-device bat classification, ADR-0046)</li>
 <li><strong><a href="https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_0_16_0.md">Milestone v0.16.0</a></strong> — Animal Groups and Sound Classes (the groups in the interface, the capture facts of a sound level, speech, noise, validation)</li>
+<li><strong><a href="https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_0_17_0.md">Milestone v0.17.0</a></strong> — Agent Access (MCP for station and fleet, agent identity, acts kept for people)</li>
 <li><strong><a href="https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_1_0_0.md">Milestone v1.0.0</a></strong> — MVP (hardening, security and licensing review, field trial, operator docs)</li>
 </ul>
 <hr />

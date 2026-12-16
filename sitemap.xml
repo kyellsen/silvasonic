@@ -237,6 +237,10 @@
          <lastmod>2026-12-16</lastmod>
     </url>
     <url>
+         <loc>https://docs.silvasonic.de/adr/0055-agent-native-access-mcp/</loc>
+         <lastmod>2026-12-16</lastmod>
+    </url>
+    <url>
          <loc>https://docs.silvasonic.de/adr/_template/</loc>
          <lastmod>2026-12-16</lastmod>
     </url>
@@ -394,6 +398,10 @@
     </url>
     <url>
          <loc>https://docs.silvasonic.de/development/milestones/milestone_0_16_0/</loc>
+         <lastmod>2026-12-16</lastmod>
+    </url>
+    <url>
+         <loc>https://docs.silvasonic.de/development/milestones/milestone_0_17_0/</loc>
          <lastmod>2026-12-16</lastmod>
     </url>
     <url>
