@@ -171,6 +171,26 @@ Without `GET /station/status` the stage still works: `status` is `null` in every
 
 ---
 
+## Phase 6c: The Console in the Station App's Standard (TO-BE, by 2026-12-18)
+
+**Goal:** The Console looks and works like the Station app: theme and language can be switched, and it is as clean on a phone as on a desktop. Added on 2026-12-15 after a review of the Console against [Web Interface — Shell](../../arch/web_interface_shell.md).
+
+**AS-IS:** the Console uses the shared tokens and components and takes every string from the message catalogues; it follows the device's theme and the browser's language. Its header is a plain title: no theme button, no language menu, no phone head. The browser tests run on a desktop and a phone project, in light and English only.
+
+### Tasks
+
+- [ ] Header of the wide shell as §2 of the shell specification where it applies to a fleet: logo, app name, language menu and theme button, from the same components as the Station app
+- [ ] Phone head below the wide-shell width (§7): back where a page has a parent, page title, theme and language one tap away; no horizontal scroll at 360 px; touch targets of 44 px
+- [ ] Desktop widths: the station list and the detail page use the width up to the Station app's content width
+- [ ] Keyboard access with visible focus; every state colour paired with words (§9)
+- [ ] `docs/arch/frontend_design_system.md` (still the retired `db-viewer`'s) becomes a link to the shell specification; the specification gets a short Console section
+
+### Test
+
+- [ ] End-to-end: both Console pages at phone and desktop width, light and dark, German and English — no horizontal overflow, the header controls' names in both languages, the theme button switches the theme, the language menu switches the text
+
+---
+
 ## Phase 7: Deployment Example and Desk Check (day 10)
 
 **Goal:** The stage can be run by someone who has not built it, and has been seen working with two real stations.
@@ -204,6 +224,7 @@ The goal of the roadmap: two stations report to a running fleet server for 72 ho
 
 **Code**
 
+- The Console in the Station app's standard (Phase 6c, by 2026-12-18).
 - Live seeded fleet-server Playwright run (Phase 6) — recorded browser coverage exists for both desktop and phone viewports (`web/e2e/fleet.spec.ts`).
 
 **Operation**
