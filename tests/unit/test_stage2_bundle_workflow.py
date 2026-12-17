@@ -25,6 +25,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import importlib
+import importlib.util
 import io
 import json
 import os
@@ -674,71 +675,109 @@ class TestStage2BundleWorkflow:
                 f"{label}: expected {expected_err!r} in {res.stderr!r}"
             )
 
-    def test_proof4_result_validator_behaviour(self, tmp_path: Path) -> None:
-        """L3: execute embedded Proof 4 validator against valid and failing installer outputs."""
+    def test_proof4_runs_end_to_end_against_real_install_py(self, tmp_path: Path) -> None:
+        """F1: run Proof 4's shims, install.py calls, and validator on a real Stage 2 tarball."""
+        installer_tests_path = _ROOT / "tests" / "unit" / "test_stage2_installer.py"
+        spec = importlib.util.spec_from_file_location(
+            "_stage2_installer_fixture", installer_tests_path
+        )
+        assert spec is not None and spec.loader is not None
+        installer_fixture = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(installer_fixture)
+
+        tarball_path, release_id = installer_fixture._build_stage2_tarball(tmp_path, stage=2)
+
         steps: list[dict[str, Any]] = _load(_WORKFLOW)["jobs"]["bundle"]["steps"]
         proof_run = str(next(step for step in steps if step.get("id") == "prove")["run"])
-        proof4_validator = _PYEOF_BLOCK_RE.findall(proof_run)[2]
+        start_marker = 'FAKE_ROOT="/tmp/silvasonic-fake-root"'
+        end_marker = 'echo "=== Proof 5:'
+        start_idx = proof_run.index(start_marker)
+        end_idx = proof_run.index(end_marker)
+        proof4_section = proof_run[start_idx:end_idx]
 
-        release_id = "0.13.0+aaaaaaaa"
+        stage_dir = tmp_path / "stage"
+        stage_dir.mkdir(mode=0o700)
+        shutil.copy2(_ROOT / "deploy" / "native" / "install.py", stage_dir / "install.py")
+        shutil.copy2(tarball_path, stage_dir / tarball_path.name)
+
         fake_root = tmp_path / "fake-root"
-        expected_files = (
-            "opt/silvasonic/current/bin/silvasonic-recorder",
-            "etc/systemd/system/silvasonic.target",
-            "etc/systemd/system/silvasonic-api.service",
-            "etc/systemd/system/silvasonic-birdnet.service.d/20-silvasonic-ram.conf",
-            "etc/caddy/Caddyfile",
-            "etc/caddy/caddy.service.d/silvasonic.conf",
-            "etc/systemd/journald.conf.d/50-silvasonic.conf",
-            "etc/silvasonic/credentials/encryption-key",
-        )
-        for rel in expected_files:
-            p = fake_root / rel
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text("ok\n", encoding="utf-8")
-
+        fake_bin = tmp_path / "fake-bin"
+        extra_bin = tmp_path / "extra-bin"
+        extra_bin.mkdir()
         install_json = tmp_path / "install-result.json"
         status_json = tmp_path / "status-result.json"
-        install_json.write_text(
-            json.dumps({"ok": True, "stage": 2, "release_id": release_id, "no_start_target": True}),
+
+        # Non-root pass-through runuser and python3 pointing at the current interpreter.
+        runuser_shim = extra_bin / "runuser"
+        runuser_shim.write_text(
+            f"#!{sys.executable}\n"
+            "import subprocess, sys\n"
+            "args = sys.argv[1:]\n"
+            "cmd = args[args.index('--') + 1:]\n"
+            "sys.exit(subprocess.run(cmd, check=False).returncode)\n",
             encoding="utf-8",
         )
-        status_json.write_text(
-            json.dumps({"ok": True, "current": release_id}),
-            encoding="utf-8",
+        runuser_shim.chmod(0o755)
+        python_shim = extra_bin / "python3"
+        python_shim.symlink_to(sys.executable)
+
+        adapted = (
+            proof4_section.replace("/root/silvasonic-stage2-proof", str(stage_dir))
+            .replace("/tmp/silvasonic-fake-root", str(fake_root))
+            .replace("/tmp/silvasonic-fake-bin", str(fake_bin))
+            .replace("/tmp/install-result.json", str(install_json))
+            .replace("/tmp/status-result.json", str(status_json))
+            .replace(" -o silvasonic -g silvasonic", "")
+            .replace('INSTALL_PATH="${FAKE_BIN}:', f'INSTALL_PATH="${{FAKE_BIN}}:{extra_bin}:')
         )
 
-        env = {
+        script = (
+            "set -euo pipefail\n"
+            f'TARBALL_NAME="{tarball_path.name}"\n'
+            f'RELEASE_ID="{release_id}"\n'
+            f'export PATH="{extra_bin}:$PATH"\n'
+            f'export SILVASONIC_PROOF_INSTALL_JSON="{install_json}"\n'
+            f'export SILVASONIC_PROOF_STATUS_JSON="{status_json}"\n'
+            f"{adapted}\n"
+        )
+        res = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
+        assert res.returncode == 0, f"Proof 4 failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+        assert f"Verified install.py Stage 2 --root install + status for {release_id}" in res.stdout
+
+        # Negative controls on the real installed tree via the embedded Proof 4 validator.
+        proof4_validator = _PYEOF_BLOCK_RE.findall(proof_run)[2]
+        val_env = {
             **os.environ,
             "SILVASONIC_PROOF_INSTALL_JSON": str(install_json),
             "SILVASONIC_PROOF_STATUS_JSON": str(status_json),
         }
 
-        def _run() -> subprocess.CompletedProcess[str]:
-            return subprocess.run(
-                [sys.executable, "-B", "-", str(fake_root), release_id],
-                input=proof4_validator,
-                env=env,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-
-        ok_res = _run()
-        assert ok_res.returncode == 0, ok_res.stderr
-
-        # Missing required host file fails loudly.
-        (fake_root / "etc/caddy/Caddyfile").unlink()
-        missing_res = _run()
+        dropin = fake_root / "etc/systemd/system/caddy.service.d/silvasonic.conf"
+        assert dropin.is_file(), "real install.py must place caddy drop-in under etc/systemd/system"
+        dropin.unlink()
+        missing_res = subprocess.run(
+            [sys.executable, "-B", "-", str(fake_root), release_id],
+            input=proof4_validator,
+            env=val_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
         assert missing_res.returncode != 0
         assert "missing installed host file" in missing_res.stderr
-        (fake_root / "etc/caddy/Caddyfile").write_text("ok\n", encoding="utf-8")
+        dropin.write_text("[Service]\n", encoding="utf-8")
 
-        # Non-matching current release fails loudly.
         status_json.write_text(
             json.dumps({"ok": True, "current": "0.13.0+bbbbbbbb"}), encoding="utf-8"
         )
-        wrong_res = _run()
+        wrong_res = subprocess.run(
+            [sys.executable, "-B", "-", str(fake_root), release_id],
+            input=proof4_validator,
+            env=val_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
         assert wrong_res.returncode != 0
 
     @pytest.mark.parametrize(
