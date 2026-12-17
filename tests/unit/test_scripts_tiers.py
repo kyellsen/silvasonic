@@ -194,6 +194,20 @@ class TestGlobMatch:
 class TestRealPathTable:
     """``[tool.tiers]`` and ``[tool.tiers.paths]`` in the repository's ``pyproject.toml``."""
 
+    _FULL_OVERRIDE_SAMPLES: tuple[tuple[str, str], ...] = (
+        ("docs/api/*.yaml", "docs/api/openapi.yaml"),
+        ("docs/api/*.yml", "docs/api/openapi.yml"),
+        ("deploy/native/README.md", "deploy/native/README.md"),
+        ("services/bats/models/ATTRIBUTION.md", "services/bats/models/ATTRIBUTION.md"),
+        (
+            "services/bats/src/silvasonic/bats/golden/README.md",
+            "services/bats/src/silvasonic/bats/golden/README.md",
+        ),
+        ("web/src/lib/api/schema.d.ts", "web/src/lib/api/schema.d.ts"),
+        ("web/src/lib/api/fleet-schema.d.ts", "web/src/lib/api/fleet-schema.d.ts"),
+        ("web/scripts/e2e-container.mjs", "web/scripts/e2e-container.mjs"),
+    )
+
     def test_loads_binding_keys_and_push_tiers(self) -> None:
         raw = tomllib.loads((_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         # L1: strictly stick to the template's binding vocabulary ({push, paths}).
@@ -210,14 +224,33 @@ class TestRealPathTable:
         )
         # Safe-by-construction table: only docs (`none`) and web (`web`, `smoke`, `e2e`) narrow;
         # every other glob present in `[tool.tiers.paths]` is a full-tier override repeated across
-        # all eight expensive keys so those files stay at all_tiers without a non-template key.
+        # every expensive key (derived dynamically from `cfg.rest_tiers` so a newly added tier key
+        # without the exception globs fails immediately).
         assert cfg.paths["none"] == ("docs/**", "**/*.md")
         full_override_globs = set(cfg.paths["integration"])
-        assert full_override_globs
-        for tier_name in ("integration", "system", "rust", "images", "bundle"):
+        assert full_override_globs == {glob for glob, _ in self._FULL_OVERRIDE_SAMPLES}
+        web_tiers = {"web", "smoke", "e2e"}
+        non_web_tiers = cfg.rest_tiers - web_tiers
+        assert non_web_tiers
+        for tier_name in sorted(non_web_tiers):
             assert set(cfg.paths[tier_name]) == full_override_globs, tier_name
-        for web_tier in ("web", "smoke", "e2e"):
+        for web_tier in sorted(web_tiers):
             assert set(cfg.paths[web_tier]) == full_override_globs | {"web/**"}, web_tier
+
+    @pytest.mark.parametrize(
+        ("glob", "sample_path"),
+        _FULL_OVERRIDE_SAMPLES,
+        ids=[glob for glob, _ in _FULL_OVERRIDE_SAMPLES],
+    )
+    def test_all_cross_tier_exception_globs_select_all_tiers(
+        self, glob: str, sample_path: str
+    ) -> None:
+        """L4: every cross-tier exception glob under docs/ or web/ selects all_tiers."""
+        cfg = tiers.load_tiers_config(_ROOT)
+        assert tiers.glob_match(sample_path, glob)
+        selection = tiers.select_tiers_for_paths([sample_path], cfg)
+        assert selection.tiers == cfg.all_tiers
+        assert selection.all_selected is True
 
     @pytest.mark.parametrize(
         ("paths", "expected"),
