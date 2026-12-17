@@ -824,6 +824,17 @@ class TestStage2DetectionAndPreflightRefusals:
         inst = _load_module("silvasonic_install_c1_parse", _INSTALL_SCRIPT)
         assert inst.parse_caddy_version(raw) == expected
 
+    def test_r2_l4_parse_caddy_version_accepts_debian_tilde_revision_refuses_prerelease_tilde(
+        self,
+    ) -> None:
+        """Review 2 L4: Debian revision tilde (2.6.2-1~bpo12+1) parses; 2.6.2~rc1 stays refused."""
+        inst = _load_module("silvasonic_install_r2_l4", _INSTALL_SCRIPT)
+        assert inst.parse_caddy_version("2.6.2-1~bpo12+1") == (2, 6, 2)
+        assert inst.parse_caddy_version("2.6.2+dfsg1-1~deb12u1 h1:abc") == (2, 6, 2)
+        for prerelease in ("2.6.2~rc1", "v2.6.2~beta.1"):
+            with pytest.raises(ValueError):
+                inst.parse_caddy_version(prerelease)
+
     @pytest.mark.parametrize(
         ("version_out", "expected_directive"),
         [
