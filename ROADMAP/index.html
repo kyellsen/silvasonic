@@ -4981,12 +4981,12 @@
 <tr>
 <td><strong>Stage 2</strong></td>
 <td>Container-free station stack: CI-built target Python venv proved first (B-8), Controller rebuilt once natively (B-10), all station services as native systemd system units without root lifecycle code (B-9), Redis and Podman retired, native process harness replacing station <code>compose.yml</code> (B-11), full release-bundle rollout with rollback and acceptance in final layout</td>
-<td>2026-12-23 <em>(moved from 2026-12-18: the cut-over tool is in rework after an independent review)</em></td>
+<td><strong>2026-12-19</strong> <em>(fast path, owner 2026-12-17: the cut-over runs on the test station as soon as the cut-over tool is on main; installer follow-ups and the CI job for a Stage 2 bundle follow beside it, hours of downtime of analysis and web app are accepted, the way back is the container stack)</em></td>
 </tr>
 <tr>
 <td><strong>Stage 3</strong> <em>(parallel from Stage 1)</em></td>
 <td>Authentication in small slices (ADR-0034), web app fixes and live events, ultrasonic bat trigger and DSP in Rust (meets ADR-0045 admission rule), negative test, bat module re-enabled</td>
-<td>2026-12-28 <em>(moved from 2026-12-22: enforcement of sign-in follows Stage 2)</em></td>
+<td>2026-12-23 <em>(follows Stage 2's fast path)</em></td>
 </tr>
 <tr>
 <td><strong>Stage 3b</strong></td>
