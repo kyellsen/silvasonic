@@ -14,11 +14,17 @@
     ``no_location`` — state unchanged, overall state unchanged — unless it
     has a failure of its own to report.
 *   **The overall state** follows the contract's ``ok`` — every expected
-    microphone records and no critical alert is active — and is stricter
-    where the contract is silent: a station with no microphone to record
-    with, an unreadable status, a failed component, a storage level of
-    ``critical`` or worse, or an unsynchronised clock is ``degraded``.  It is
-    ``error`` when microphones are expected and none records.
+    (connected, enrolled, enabled) microphone records and no degraded
+    condition holds — and shares its per-microphone judgement with the fleet
+    server (:func:`~silvasonic.core.schemas.microphone_judgement.judge_microphone`).
+    It is ``error`` when heartbeats are available and any connected, enrolled,
+    enabled microphone is ``stopped`` or ``failed`` (or, when no per-microphone
+    judgements are passed, when microphones are expected and none records).
+    It is ``degraded`` for an enabled, enrolled microphone that is disconnected
+    (``microphone_not_connected``), a connected expected microphone still in
+    ``starting`` or ``unknown``, a station with no microphone to record with,
+    an unreadable status, a failed component, a storage level of ``critical``
+    or worse, or an unsynchronised clock.
 
 The alert counts come from ``silvasonic.api.alerts``, as ``GET /alerts`` does.
 """
