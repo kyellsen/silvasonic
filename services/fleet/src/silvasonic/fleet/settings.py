@@ -93,7 +93,6 @@ class FleetServerSettings(BaseSettings):
         validation_alias=AliasChoices(
             "SILVASONIC_FLEET_ACCESS_LOG",
             "SILVASONIC_FLEET_SERVER_ACCESS_LOG",
-            "ACCESS_LOG",
         ),
     )
 
