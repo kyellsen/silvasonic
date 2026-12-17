@@ -1249,6 +1249,192 @@ def _query_user_container_service(container_user: str, container_uid: int) -> di
     }
 
 
+def _strip_yaml_comment(raw: str) -> str:
+    """Strip an unquoted trailing ``# ...`` comment from a single YAML line."""
+    in_single = False
+    in_double = False
+    for idx, ch in enumerate(raw):
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == "#" and not in_single and not in_double and (idx == 0 or raw[idx - 1].isspace()):
+            return raw[:idx].rstrip()
+    return raw.rstrip()
+
+
+def _parse_yaml_scalar(raw: str) -> str:
+    """Return a cleaned YAML scalar string without surrounding quotes."""
+    val = _strip_yaml_comment(raw).strip()
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+        return val[1:-1].strip()
+    return val
+
+
+def _derive_compose_stage1_images(
+    old_repo_dir: Path | None, parsed_env: dict[str, str]
+) -> list[str]:
+    """Derive required Stage 1 Podman image refs from ``<old_repo>/compose.yml`` (stdlib only)."""
+    if old_repo_dir is None:
+        return []
+    compose_path = old_repo_dir / "compose.yml"
+    if compose_path.is_symlink() or not compose_path.is_file():
+        return []
+    try:
+        text = compose_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as _exc:
+        return []
+
+    project = old_repo_dir.name or "silvasonic"
+    services: dict[str, dict[str, Any]] = {}
+    in_services = False
+    svc_indent: int | None = None
+    cur_svc: str | None = None
+    in_profiles_list = False
+    profiles_indent: int | None = None
+
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+        if indent == 0:
+            in_profiles_list = False
+            profiles_indent = None
+            cur_svc = None
+            clean0 = _strip_yaml_comment(raw_line).strip()
+            if clean0 == "services:":
+                in_services = True
+                svc_indent = None
+            elif clean0.startswith("name:"):
+                in_services = False
+                parsed_name = _parse_yaml_scalar(clean0.split(":", 1)[1])
+                if parsed_name:
+                    project = parsed_name
+            else:
+                in_services = False
+            continue
+
+        if not in_services:
+            continue
+
+        if svc_indent is None:
+            svc_indent = indent
+
+        if indent == svc_indent:
+            in_profiles_list = False
+            profiles_indent = None
+            key_part = _strip_yaml_comment(raw_line).strip()
+            if key_part.endswith(":"):
+                cur_svc = key_part[:-1].strip().strip("'\"")
+                if cur_svc:
+                    services[cur_svc] = {"image": None, "has_build": False, "profiles": []}
+            else:
+                cur_svc = None
+            continue
+
+        if cur_svc is None:
+            continue
+
+        if in_profiles_list and profiles_indent is not None and indent > profiles_indent:
+            item = _strip_yaml_comment(raw_line).strip()
+            if item.startswith("-"):
+                prof = _parse_yaml_scalar(item[1:])
+                if prof:
+                    services[cur_svc]["profiles"].append(prof)
+                continue
+            in_profiles_list = False
+            profiles_indent = None
+        elif in_profiles_list and profiles_indent is not None and indent <= profiles_indent:
+            in_profiles_list = False
+            profiles_indent = None
+
+        # Only inspect direct service attributes (one indent level below the service key).
+        if indent != svc_indent + 2:
+            continue
+        line_clean = _strip_yaml_comment(raw_line).strip()
+        if ":" not in line_clean:
+            continue
+        key, rest = line_clean.split(":", 1)
+        key = key.strip()
+        val = rest.strip()
+        if key == "image":
+            parsed_img = _parse_yaml_scalar(val)
+            if parsed_img:
+                services[cur_svc]["image"] = parsed_img
+        elif key == "build":
+            services[cur_svc]["has_build"] = True
+        elif key == "profiles":
+            if val.startswith("[") and val.endswith("]"):
+                inner = val[1:-1].strip()
+                if inner:
+                    for part in inner.split(","):
+                        prof = _parse_yaml_scalar(part)
+                        if prof:
+                            services[cur_svc]["profiles"].append(prof)
+            elif not val:
+                in_profiles_list = True
+                profiles_indent = indent
+
+    active_profiles: set[str] = set()
+    if parsed_env.get("SILVASONIC_FLEET_URL", "").strip():
+        active_profiles.add("fleet")
+
+    images: set[str] = set()
+    for svc_name, meta in services.items():
+        profs: list[str] = meta["profiles"]
+        if profs and not (set(profs) & active_profiles):
+            continue
+        if meta["image"]:
+            images.add(str(meta["image"]))
+        elif meta["has_build"]:
+            images.add(f"localhost/{project}_{svc_name}:latest")
+    return sorted(images)
+
+
+def _query_local_stage1_store_images(container_user: str, container_uid: int) -> list[str]:
+    """Fallback: inspect ``podman images`` for Stage 1 ``silvasonic`` / ``redis`` images."""
+    if shutil.which("podman") is None or shutil.which("runuser") is None:
+        return []
+    try:
+        proc = _run_user_session(
+            container_user,
+            container_uid,
+            ["podman", "images", "--format", "{{.Repository}}:{{.Tag}}"],
+            timeout=15.0,
+        )
+    except _ArgvSecretGuardError:
+        raise
+    except MigrateError:
+        return []
+    if proc.returncode != 0:
+        return []
+    images: set[str] = set()
+    for raw_line in proc.stdout.splitlines():
+        ref = raw_line.strip()
+        if not ref or ref == "<none>:<none>":
+            continue
+        repo = ref.rsplit(":", 1)[0].lower()
+        base = repo.rsplit("/", 1)[-1]
+        if "silvasonic" in repo or base == "redis":
+            images.add(ref)
+    return sorted(images)
+
+
+def _discover_stage1_images(
+    container_user: str,
+    container_uid: int,
+    old_repo_dir: Path | None,
+    parsed_env: dict[str, str],
+) -> list[str]:
+    """Discover required Stage 1 Podman images from containers, ``compose.yml``, or image store."""
+    images: set[str] = set(_query_stage1_images(container_user, container_uid))
+    images.update(_derive_compose_stage1_images(old_repo_dir, parsed_env))
+    if not images:
+        images.update(_query_local_stage1_store_images(container_user, container_uid))
+    return sorted(images)
+
+
 def _query_stage1_images(container_user: str, container_uid: int) -> list[str]:
     """Return sorted unique Podman image refs used by ``silvasonic-*`` containers."""
     if shutil.which("podman") is None or shutil.which("runuser") is None:
@@ -2163,7 +2349,19 @@ def _evaluate_check(
     #     plus systemd state of network-helper and caddy.
     if ctx.container_user is not None and ctx.container_uid is not None:
         ctx.container_service = _query_user_container_service(ctx.container_user, ctx.container_uid)
-        ctx.stage1_images = _query_stage1_images(ctx.container_user, ctx.container_uid)
+        ctx.stage1_images = _discover_stage1_images(
+            ctx.container_user,
+            ctx.container_uid,
+            ctx.old_repo_dir,
+            ctx.parsed_env,
+        )
+        if not ctx.stage1_images and (
+            ctx.container_service.get("enabled") or ctx.container_service.get("active")
+        ):
+            warnings.append(
+                "no Stage 1 Podman images discovered from running containers, compose.yml, "
+                "or local image store; rollback will refuse if Podman's image store is empty"
+            )
     else:
         ctx.container_service = {
             "unit": "silvasonic.service",
@@ -5338,14 +5536,6 @@ def _check_rollback_stage1_stack_ready(root: Path, state: dict[str, Any]) -> Non
             },
         )
 
-    raw_images = state.get("stage1_images")
-    required_images = (
-        [str(item) for item in raw_images if isinstance(item, str) and item.strip()]
-        if isinstance(raw_images, list)
-        else []
-    )
-    if not required_images:
-        return
     touched = _forward_touched_steps(state)
     need_stack = (
         bool(state.get("container_service_enabled_before"))
@@ -5354,6 +5544,18 @@ def _check_rollback_stage1_stack_ready(root: Path, state: dict[str, Any]) -> Non
     )
     if not need_stack:
         return
+
+    raw_images = state.get("stage1_images")
+    required_images = (
+        [str(item) for item in raw_images if isinstance(item, str) and item.strip()]
+        if isinstance(raw_images, list)
+        else []
+    )
+    if not required_images:
+        env_for_compose: dict[str, str] = {}
+        with contextlib.suppress(OSError, UnicodeDecodeError):
+            env_for_compose = parse_dotenv(old_env.read_text(encoding="utf-8"))
+        required_images = _derive_compose_stage1_images(old_repo_dir, env_for_compose)
 
     c_user = str(state["container_user"])
     c_uid = int(state["container_uid"])
@@ -5397,20 +5599,32 @@ def _check_rollback_stage1_stack_ready(root: Path, state: dict[str, Any]) -> Non
             if img_id:
                 available_ids.add(img_id)
 
-    missing_images = [
-        img
-        for img in required_images
-        if not _image_matches_available(img, available_refs, available_ids)
-    ]
-    if missing_images:
+    if required_images:
+        missing_images = [
+            img
+            for img in required_images
+            if not _image_matches_available(img, available_refs, available_ids)
+        ]
+        if missing_images:
+            raise MigrateError(
+                EXIT_PRECONDITION,
+                f"cannot roll back: required Stage 1 Podman image(s) missing from {c_user}'s "
+                f"local store: {', '.join(missing_images)}; restore the missing image(s) before "
+                "running rollback",
+                extra={
+                    "failed_step": "rollback_stage1_images_preflight",
+                    "missing_images": missing_images,
+                    "recording": _measure_recording_now(root, state),
+                },
+            )
+    elif not available_refs and not available_ids:
         raise MigrateError(
             EXIT_PRECONDITION,
-            f"cannot roll back: required Stage 1 Podman image(s) missing from {c_user}'s local "
-            f"store: {', '.join(missing_images)}; restore the missing image(s) before running "
-            "rollback",
+            f"cannot roll back: {c_user}'s local Podman image store is empty; restore the "
+            "Stage 1 images before running rollback",
             extra={
                 "failed_step": "rollback_stage1_images_preflight",
-                "missing_images": missing_images,
+                "missing_images": [],
                 "recording": _measure_recording_now(root, state),
             },
         )
