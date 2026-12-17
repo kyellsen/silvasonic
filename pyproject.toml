@@ -233,83 +233,22 @@ omit = ["*/tests/*", "tests/*", "*/test_utils/*"]
 
 # --- PATH-BASED CI TIERS ---
 # Binding vocabulary matching copier_repo:
-# - `push`: tiers the fast job runs after the static gate.
-# - `paths`: globs from the repository root (`**` spans directories).
-#   A path matching both an active tier and `none` selects the active tier(s).
-#   A path matching no glob at all (e.g. pyproject.toml, uv.lock, ci.yml, or any
-#   unknown file) selects every tier.
+# - `push`: always-on tiers (`unit`) executed after the static gate on every PR,
+#   every push to `main`, `just ci`, and the pre-push hook — never narrowed away
+#   because docs, contracts, and tests feed the unit suite directly.
+# - `paths`: root-anchored globs (`**` spans directories) narrowing ONLY the
+#   eight expensive tiers (`integration`, `system`, `smoke`, `e2e`, `rust`,
+#   `web`, `images`, `bundle`).
+#   - `none`: paths that need no expensive tier (static gate + always-on `unit` only).
+#   - A path matching both an active expensive tier and `none` selects the active
+#     tier(s) plus always-on `unit`.
+#   - A path matching no glob at all (e.g. pyproject.toml, uv.lock, ci.yml,
+#     .python-version, or any unknown file) fails closed and selects every tier.
 
 [tool.tiers]
 push = ["unit"]
 
 [tool.tiers.paths]
-unit = [
-    "packages/*/src/**",
-    "packages/*/pyproject.toml",
-    "packages/*/tests/unit/**",
-    "packages/tests/tests/unit/**",
-    "packages/*/tests/conftest.py",
-    "packages/*/tests/fixtures/**",
-    "services/*/src/**",
-    "services/*/pyproject.toml",
-    "services/*/tests/unit/**",
-    "services/*/tests/conftest.py",
-    "services/*/tests/fixtures/**",
-    "services/*/Containerfile",
-    "services/gateway/Caddyfile",
-    "services/bats/models/**",
-    "services/birdnet/notices/**",
-    "services/db-viewer/package.json",
-    "services/api/README.md",
-    "services/recorder/README.md",
-    "services/processor/tests/integration/test_rclone_minio.py",
-    "services/processor/tests/integration/test_rclone_sftp.py",
-    "tests/unit/**",
-    "tests/fixtures/**",
-    "tests/system/_system_helpers.py",
-    "tests/system/test_hw_recording.py",
-    "tests/system/test_zz_manual_hotplug.py",
-    "tests/e2e/_browser.py",
-    "tests/e2e/test_app_recorded.py",
-    "conftest.py",
-    "docs/index.md",
-    "docs/adr/*.md",
-    "docs/CNAME",
-    "docs/api/*.yaml",
-    "docs/api/*.yml",
-    "docs/arch/contracts/release_manifest.md",
-    "docs/development/release_checklist.md",
-    "docs/development/milestones/milestone_0_10_0.md",
-    "ROADMAP.md",
-    "contracts/README.md",
-    "contracts/*/**",
-    "crates/silvasonic-recorder/src/config.rs",
-    "crates/silvasonic-recorder/src/main.rs",
-    "config/**",
-    "deploy/native/**",
-    "deploy/network-helper/**",
-    "deploy/wifi-watchdog/**",
-    "deploy/prototype/**",
-    "deploy/fleet/**",
-    "compose.yml",
-    ".containerignore",
-    ".env.example",
-    ".keep",
-    "justfile",
-    "workpack.toml",
-    "scripts/**",
-    "prototypes/**",
-    "web/package.json",
-    "web/vite.config.ts",
-    "web/playwright.config.ts",
-    "web/src/lib/api/fleet-schema.d.ts",
-    "web/scripts/**",
-    ".github/workflows/arm64-build.yml",
-    ".github/workflows/docs-deploy.yml",
-    ".github/workflows/fleet-image.yml",
-    ".github/workflows/python-315-watch.yml",
-    ".github/workflows/stage2-bundle.yml",
-]
 integration = [
     "packages/*/src/**",
     "packages/*/pyproject.toml",
@@ -512,5 +451,17 @@ none = [
     ".agent/**",
     ".github/copilot-instructions.md",
     ".github/dependabot.yml",
+    ".github/workflows/docs-deploy.yml",
+    ".github/workflows/python-315-watch.yml",
     "**/.gitkeep",
+    "tests/unit/**",
+    "packages/*/tests/unit/**",
+    "packages/tests/tests/unit/**",
+    "services/*/tests/unit/**",
+    "scripts/**",
+    "justfile",
+    ".keep",
+    "workpack.toml",
+    "prototypes/**",
+    "deploy/prototype/**",
 ]
