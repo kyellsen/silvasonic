@@ -54,6 +54,27 @@ pytestmark = [
 ]
 
 
+def expected_oom_score_adj(requested: int, caller_oom_score_adj: int) -> int:
+    """Effective ``OomScoreAdj`` under rootless Podman's clamp (ADR-0020 §2.1).
+
+    Without ``CAP_SYS_RESOURCE``, rootless Podman cannot lower a container's
+    ``oom_score_adj`` below the caller process's own value: it clamps any lower
+    request up to ``caller_oom_score_adj`` (e.g. 300 -> 500 on a CI runner
+    whose own score is 500).
+    """
+    return max(requested, caller_oom_score_adj)
+
+
+def matches_cpu_limit(host_cfg: dict[str, Any], expected_cpus: float) -> bool:
+    """Whether ``HostConfig`` enforces ``expected_cpus`` via NanoCpus or CpuQuota/CpuPeriod."""
+    nano = int(host_cfg.get("NanoCpus") or 0)
+    if nano > 0:
+        return nano == round(expected_cpus * 1_000_000_000)
+    quota = int(host_cfg.get("CpuQuota") or 0)
+    period = int(host_cfg.get("CpuPeriod") or 0)
+    return period > 0 and abs((quota / period) - expected_cpus) < 1e-6
+
+
 def _inspect_container(name: str) -> dict[str, Any]:
     result = subprocess.run(
         ["podman", "inspect", name],
@@ -218,10 +239,15 @@ def test_recreate_fleet_agent_leaves_api_and_redis_untouched(
         assert agent_after["Id"] != agent_before["Id"]
         assert agent_after["State"]["StartedAt"] != agent_before["State"]["StartedAt"]
 
+        before_host_cfg = agent_before["HostConfig"]
         host_cfg = agent_after["HostConfig"]
-        assert host_cfg["OomScoreAdj"] == compose_mod.TIER1_OOM_SCORE_ADJ
+        # Rootless Podman clamps lower oom_score_adj requests up to the caller's own score
+        # (ADR-0020 §2.1: e.g. 300 -> 500 on a CI runner whose score is 500), so the recreated
+        # container must match what ``podman-compose up`` gave it on the same host.
+        assert host_cfg["OomScoreAdj"] == before_host_cfg["OomScoreAdj"]
+        assert host_cfg["OomScoreAdj"] >= compose_mod.TIER1_OOM_SCORE_ADJ
         assert host_cfg["Memory"] == 128 * 1024 * 1024
-        assert host_cfg["NanoCpus"] == int(0.1 * 1_000_000_000)
+        assert matches_cpu_limit(host_cfg, 0.1)
 
         env_list = agent_after["Config"]["Env"]
         env_map = dict(entry.split("=", 1) for entry in env_list if "=" in entry)

@@ -20,13 +20,13 @@ import re
 import socket
 import subprocess
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
-import yaml
+from silvasonic.core.ids import uuid7
 from silvasonic.core.schemas.fleet import MAX_REPORT_BYTES
 from silvasonic.test_utils.built_images import image_of, require_image
 
@@ -40,7 +40,16 @@ from .conftest import PODMAN_SOCKET, SOCKET_AVAILABLE
 
 _ROOT = Path(__file__).resolve().parents[2]
 _CADDYFILE = _ROOT / "deploy" / "fleet" / "Caddyfile"
-_FLEET_OPENAPI = _ROOT / "docs" / "api" / "fleet-openapi.yaml"
+_REPORT_FIXTURE = (
+    _ROOT
+    / "services"
+    / "fleet"
+    / "tests"
+    / "fixtures"
+    / "reports"
+    / "report_dev_1a16ccb_least.json"
+)
+_TIMESTAMP_RE = re.compile(r'"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?)Z"')
 _CADDY_IMAGE = "docker.io/library/caddy:2-alpine"
 FLEET_IMAGE = image_of("fleet")
 
@@ -77,12 +86,32 @@ def _rendered_caddyfile(proxy_port: int, fleet_port: int) -> str:
     return rendered
 
 
-def _example_report() -> dict[str, Any]:
-    doc = yaml.safe_load(_FLEET_OPENAPI.read_text(encoding="utf-8"))
-    report: dict[str, Any] = doc["components"]["schemas"]["StationReport"]["example"]
-    now = datetime.now(UTC).isoformat().replace("+00:00", "Z")
-    report["id"] = str(uuid.uuid4())
-    report["sent_at"] = now
+def _example_report(*, now: datetime | None = None) -> dict[str, Any]:
+    """Build a valid current-time report from the frozen fixture of ``test_fleet_two_stations``."""
+    moment = now or datetime.now(UTC)
+    template = _REPORT_FIXTURE.read_text(encoding="utf-8")
+    sent = datetime.fromisoformat(json.loads(template)["sent_at"])
+    shift = moment - sent
+
+    def _shifted(match: re.Match[str]) -> str:
+        shifted = datetime.fromisoformat(match.group(1)).replace(tzinfo=UTC) + shift
+        return f'"{shifted.isoformat().replace("+00:00", "Z")}"'
+
+    report: dict[str, Any] = json.loads(_TIMESTAMP_RE.sub(_shifted, template))
+    report["id"] = str(uuid7())
+    today = moment.replace(hour=0, minute=0, second=0, microsecond=0)
+    report["detection_timeline"]["items"] = [
+        {
+            "start": (today - timedelta(days=1)).isoformat().replace("+00:00", "Z"),
+            "detection_count": 4,
+            "species_count": 2,
+        },
+        {
+            "start": today.isoformat().replace("+00:00", "Z"),
+            "detection_count": 1,
+            "species_count": 1,
+        },
+    ]
     return report
 
 
