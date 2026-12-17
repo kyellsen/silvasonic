@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Runs Silvasonic's fast Podman-free check (static analysis + all unit tests)
-# before branch pushes, and skips pure tag pushes (refs/tags/*).
+# Runs Silvasonic's static gate (`just check`) followed by path-filtered dev
+# tests (`just test` with TIERS_BASE set against the upstream) before branch
+# pushes, and skips pure tag pushes (refs/tags/*).
 #
 # Versioned here instead of in .git/hooks so it survives a fresh clone;
 # 'just install-hooks' points core.hooksPath at this directory.
@@ -8,24 +9,29 @@
 # Git passes pushed refs on stdin as:
 #   <local ref> <local object name> <remote ref> <remote object name>
 # Pushing a release tag points at an already verified commit, so tag-only
-# pushes skip the check. Branch pushes (or empty stdin) run `just check`.
-# Full integration, system, smoke, and E2E suites are enforced by GitHub
-# Actions on every PR before merge (and remain available via `just v` / `just ci`).
+# pushes skip the check. When `just push` already verified HEAD with `just ci`,
+# it exports SILVASONIC_PUSH_VERIFIED_SHA=<sha> so this hook does not repeat
+# the same test run (while global hooks such as private-address-guard still run).
 #
 # The PATH line is appended after /usr/bin so Homebrew tools are found in
 # non-login shells without shadowing system python3.
 set -euo pipefail
 export PATH="$PATH:/home/linuxbrew/.linuxbrew/bin"
 
+remote_name="${1:-origin}"
 cd "$(git rev-parse --show-toplevel)"
 
 has_refs=false
 non_tag=false
-while read -r local_ref _local_sha remote_ref _remote_sha; do
+remote_sha=""
+while read -r local_ref _local_sha remote_ref r_sha; do
     [ -z "${local_ref:-}" ] && continue
     has_refs=true
     if [[ "${remote_ref:-}" != refs/tags/* && "$local_ref" != refs/tags/* ]]; then
         non_tag=true
+        if [ -z "$remote_sha" ] && [ -n "${r_sha:-}" ]; then
+            remote_sha="$r_sha"
+        fi
         break
     fi
 done
@@ -42,4 +48,21 @@ for _git_var in "${!GIT_@}"; do
     unset "$_git_var"
 done
 
-exec just check
+if [ -n "${SILVASONIC_PUSH_VERIFIED_SHA:-}" ]; then
+    current_head=$(git rev-parse --verify HEAD 2>/dev/null || true)
+    if [ -n "$current_head" ] && [ "$current_head" = "$SILVASONIC_PUSH_VERIFIED_SHA" ]; then
+        echo "Skipping local pre-push check (HEAD already verified by 'just push')."
+        exit 0
+    fi
+fi
+
+tiers_base=""
+zero_sha="0000000000000000000000000000000000000000"
+if [ -n "$remote_sha" ] && [ "$remote_sha" != "$zero_sha" ] && git cat-file -e "${remote_sha}^{commit}" 2>/dev/null; then
+    tiers_base="$remote_sha"
+else
+    tiers_base=$(git merge-base HEAD "@{upstream}" 2>/dev/null || git merge-base HEAD "${remote_name}/main" 2>/dev/null || git merge-base HEAD origin/main 2>/dev/null || true)
+fi
+
+just check
+TIERS_BASE="$tiers_base" exec just test

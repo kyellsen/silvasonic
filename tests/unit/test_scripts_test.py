@@ -496,3 +496,82 @@ class TestHardwarePreflightRecorderBinary:
         monkeypatch.setitem(sys.modules, "silvasonic.test_utils.recorder_binary", None)
 
         assert test_runner._find_recorder_binary() == tmp_path / "target/debug/silvasonic-recorder"
+
+
+@pytest.mark.unit
+class TestTierFilteredJustTest:
+    """R3: ``scripts/test.py test`` honours ``TIERS_BASE`` against ``[tool.tiers.paths]``."""
+
+    def test_docs_only_change_skips_unit_integration_and_rust(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        import tiers
+
+        monkeypatch.setenv("TIERS_BASE", "a" * 40)
+        monkeypatch.delenv("GITHUB_REF", raising=False)
+        with (
+            patch.object(tiers, "changed_paths", return_value=("README.md",)),
+            patch.object(test_runner, "_pytest") as mock_pytest,
+            patch.object(test_runner, "run_rust") as mock_rust,
+        ):
+            code = test_runner.run_test()
+
+        assert code == 0
+        mock_pytest.assert_not_called()
+        mock_rust.assert_not_called()
+        out = capsys.readouterr().out
+        assert out.count(tiers.SKIP_REASON_NO_PATH) == 3
+
+    def test_installer_change_runs_only_unit_tests(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import tiers
+
+        monkeypatch.setenv("TIERS_BASE", "a" * 40)
+        monkeypatch.delenv("GITHUB_REF", raising=False)
+        ran: list[str] = []
+
+        def fake_pytest(marker: str, _cmd: list[str]) -> int:
+            ran.append(marker)
+            return 0
+
+        with (
+            patch.object(tiers, "changed_paths", return_value=("deploy/native/install.py",)),
+            patch.object(test_runner, "_pytest", side_effect=fake_pytest),
+            patch.object(test_runner, "run_rust") as mock_rust,
+        ):
+            code = test_runner.run_test()
+
+        assert code == 0
+        assert ran == ["Unit"]
+        mock_rust.assert_not_called()
+
+    def test_dsp_change_runs_only_rust_tests(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import tiers
+
+        monkeypatch.setenv("TIERS_BASE", "a" * 40)
+        monkeypatch.delenv("GITHUB_REF", raising=False)
+        with (
+            patch.object(
+                tiers, "changed_paths", return_value=("crates/silvasonic-dsp/src/lib.rs",)
+            ),
+            patch.object(test_runner, "_pytest") as mock_pytest,
+            patch.object(test_runner, "run_rust", return_value=0) as mock_rust,
+        ):
+            code = test_runner.run_test()
+
+        assert code == 0
+        mock_pytest.assert_not_called()
+        mock_rust.assert_called_once()
+
+    def test_unset_tiers_base_runs_full_dev_test_suite(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("TIERS_BASE", raising=False)
+        with (
+            patch.object(test_runner, "_pytest", return_value=0) as mock_pytest,
+            patch.object(test_runner, "run_rust", return_value=0) as mock_rust,
+        ):
+            code = test_runner.run_test()
+
+        assert code == 0
+        mock_pytest.assert_called_once()
+        mock_rust.assert_called_once()
