@@ -218,7 +218,39 @@ class TestPlanCiDecisions:
         assert plan.run_web is True
         assert plan.run_full is True
         assert plan.run_rust is False
-        assert plan.run_release is False
+        assert plan.run_release is True
+        assert plan.run_venv_proof is False
+
+    @pytest.mark.parametrize(
+        "changed_path",
+        [
+            "web/src/routes/+page.svelte",
+            "docs/index.md",
+            "tests/unit/test_x.py",
+            "services/api/Containerfile",
+        ],
+    )
+    def test_push_to_main_always_runs_release_even_without_bundle_paths(
+        self, changed_path: str
+    ) -> None:
+        """Every main commit needs a release tarball for scripts/fetch_release.py."""
+        main_plan = ci_tier.plan_ci(
+            "push",
+            "refs/heads/main",
+            push_before_sha=self._BASE,
+            selection=_selection_for(changed_path),
+            statuses=[],
+        )
+        assert main_plan.run_release is True
+
+        pr_plan = ci_tier.plan_ci(
+            "pull_request",
+            "refs/pull/42/merge",
+            pr_base_sha=self._BASE,
+            selection=_selection_for(changed_path),
+            statuses=[],
+        )
+        assert pr_plan.run_release is False
 
     def test_unknown_event_fails_closed_to_everything(self) -> None:
         plan = ci_tier.plan_ci(
