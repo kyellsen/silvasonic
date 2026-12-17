@@ -257,6 +257,19 @@ class InstallerError(RuntimeError):
         self.extra: dict[str, Any] = extra or {}
 
 
+class ManagedHostStateError(InstallerError):
+    """Raised when ``managed-host-files.json`` exists but is unreadable, corrupt, or invalid (C5)."""
+
+    def __init__(self, path: Path, detail: str) -> None:
+        self.path = path
+        self.detail = detail
+        super().__init__(
+            EXIT_ERROR,
+            f"corrupt managed host state file {path}: {detail}",
+            extra={"managed_state_path": str(path)},
+        )
+
+
 def _collect_credential_secrets(root: Path | None) -> list[str]:
     """Collect high-confidence secrets (runtime keys and ``credentials/*`` files) (B5)."""
     found: set[str] = {s for s in _RUNTIME_SECRETS if s}
@@ -3560,54 +3573,99 @@ def _desired_host_files(
     )
 
 
+def _read_managed_host_state_raw(root: Path) -> dict[str, Any] | None:
+    """Read and validate ``managed-host-files.json``, returning ``None`` only when absent (C5)."""
+    state_path = root / _MANAGED_STATE_REL
+    try:
+        st = os.lstat(state_path)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise ManagedHostStateError(state_path, f"cannot stat file: {exc}") from exc
+
+    if stat.S_ISLNK(st.st_mode):
+        raise ManagedHostStateError(state_path, "refusing symlink")
+    if not stat.S_ISREG(st.st_mode):
+        raise ManagedHostStateError(state_path, "not a regular file")
+
+    try:
+        raw_text = state_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ManagedHostStateError(state_path, f"unreadable ({type(exc).__name__}): {exc}") from exc
+
+    try:
+        data = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        raise ManagedHostStateError(state_path, f"invalid JSON: {exc}") from exc
+
+    if not isinstance(data, dict):
+        raise ManagedHostStateError(
+            state_path, f"expected JSON object, got {type(data).__name__}"
+        )
+
+    if "files" not in data:
+        raise ManagedHostStateError(state_path, "missing required key 'files'")
+    files = data["files"]
+    if not isinstance(files, list) or any(not isinstance(item, str) for item in files):
+        raise ManagedHostStateError(state_path, "key 'files' must be a list of strings")
+
+    for bool_key in ("reloads_pending", "journald_reload_pending", "stage2_start_pending"):
+        if bool_key in data and not isinstance(data[bool_key], bool):
+            raise ManagedHostStateError(
+                state_path,
+                f"key {bool_key!r} must be a boolean, got {type(data[bool_key]).__name__}",
+            )
+
+    if "preserved" in data and not isinstance(data["preserved"], dict):
+        raise ManagedHostStateError(
+            state_path,
+            f"key 'preserved' must be an object, got {type(data['preserved']).__name__}",
+        )
+
+    return data
+
+
 def _load_managed_host_state(
     root: Path,
 ) -> tuple[list[str], bool, bool, dict[str, dict[str, Any]]]:
-    state_path = root / _MANAGED_STATE_REL
-    if not state_path.is_file():
+    data = _read_managed_host_state_raw(root)
+    if data is None:
         return [], False, False, {}
-    try:
-        data = json.loads(state_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as _exc:
-        return [], False, False, {}
-    if not isinstance(data, dict):
-        return [], False, False, {}
-    files = data.get("files", [])
-    safe_files = [str(item) for item in files if isinstance(item, str) and _is_safe_relpath(item)]
+    files = data["files"]
+    safe_files = [item for item in files if _is_safe_relpath(item)]
     raw_preserved = data.get("preserved", {})
     safe_preserved: dict[str, dict[str, Any]] = {}
-    if isinstance(raw_preserved, dict):
-        for rel_key, entry in raw_preserved.items():
-            if not isinstance(rel_key, str) or not _is_safe_relpath(rel_key):
-                continue
-            if not isinstance(entry, dict):
-                continue
-            backup = entry.get("backup")
-            mode = entry.get("mode", 0o644)
-            if (
-                isinstance(backup, str)
-                and _is_safe_relpath(backup)
-                and isinstance(mode, int)
-                and not isinstance(mode, bool)
-            ):
-                uid_raw = entry.get("uid", 0)
-                gid_raw = entry.get("gid", 0)
-                uid = (
-                    uid_raw
-                    if isinstance(uid_raw, int) and not isinstance(uid_raw, bool) and uid_raw >= 0
-                    else 0
-                )
-                gid = (
-                    gid_raw
-                    if isinstance(gid_raw, int) and not isinstance(gid_raw, bool) and gid_raw >= 0
-                    else 0
-                )
-                safe_preserved[rel_key] = {
-                    "backup": backup,
-                    "mode": mode & 0o777,
-                    "uid": uid,
-                    "gid": gid,
-                }
+    for rel_key, entry in raw_preserved.items():
+        if not isinstance(rel_key, str) or not _is_safe_relpath(rel_key):
+            continue
+        if not isinstance(entry, dict):
+            continue
+        backup = entry.get("backup")
+        mode = entry.get("mode", 0o644)
+        if (
+            isinstance(backup, str)
+            and _is_safe_relpath(backup)
+            and isinstance(mode, int)
+            and not isinstance(mode, bool)
+        ):
+            uid_raw = entry.get("uid", 0)
+            gid_raw = entry.get("gid", 0)
+            uid = (
+                uid_raw
+                if isinstance(uid_raw, int) and not isinstance(uid_raw, bool) and uid_raw >= 0
+                else 0
+            )
+            gid = (
+                gid_raw
+                if isinstance(gid_raw, int) and not isinstance(gid_raw, bool) and gid_raw >= 0
+                else 0
+            )
+            safe_preserved[rel_key] = {
+                "backup": backup,
+                "mode": mode & 0o777,
+                "uid": uid,
+                "gid": gid,
+            }
     return (
         safe_files,
         bool(data.get("reloads_pending", False)),
@@ -3627,33 +3685,23 @@ def _load_preserved_host_files(root: Path) -> dict[str, dict[str, Any]]:
 
 
 def _is_stage2_start_pending(root: Path) -> bool:
-    """Return True if ``managed-host-files.json`` marks Stage 2 service start pending (D2)."""
-    state_path = root / _MANAGED_STATE_REL
-    if not state_path.is_file():
+    """Return True if ``managed-host-files.json`` marks Stage 2 service start pending (D2, C5)."""
+    data = _read_managed_host_state_raw(root)
+    if data is None:
         return False
-    try:
-        data = json.loads(state_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as _exc:
-        return False
-    return isinstance(data, dict) and bool(data.get("stage2_start_pending", False))
+    return bool(data.get("stage2_start_pending", False))
 
 
 def _set_stage2_start_pending(root: Path, pending: bool) -> None:
-    """Update ``stage2_start_pending`` in ``managed-host-files.json`` for Stage 2 stations (D2)."""
-    state_path = root / _MANAGED_STATE_REL
-    if not state_path.is_file() or state_path.is_symlink():
-        return
-    try:
-        data = json.loads(state_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as _exc:
-        return
-    if not isinstance(data, dict):
+    """Update ``stage2_start_pending`` in ``managed-host-files.json`` for Stage 2 stations (D2, C5)."""
+    data = _read_managed_host_state_raw(root)
+    if data is None:
         return
     if data.get("stage2_start_pending") is pending:
         return
     data["stage2_start_pending"] = pending
     payload = (json.dumps(data, indent=2) + "\n").encode("utf-8")
-    _atomic_write_bytes(state_path, payload, mode=0o644, uid=0, gid=0, root=root)
+    _atomic_write_bytes(root / _MANAGED_STATE_REL, payload, mode=0o644, uid=0, gid=0, root=root)
 
 
 def _is_installer_dropin_rel(rel_path: str) -> bool:
