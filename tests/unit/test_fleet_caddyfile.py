@@ -9,14 +9,17 @@ block in ``deploy/fleet/Caddyfile``; people reach it over the tailnet via
 
 from __future__ import annotations
 
+import importlib
+import json
 import re
+import sys
 from pathlib import Path
 
 import ci
 import pytest
 import yaml
 from fastapi import FastAPI
-from silvasonic.core.schemas.fleet import MAX_REPORT_BYTES
+from silvasonic.core.schemas.fleet import MAX_REPORT_BYTES, StationReport
 from silvasonic.fleet.routes import public_router
 from silvasonic.fleet.settings import FleetServerSettings
 
@@ -184,3 +187,32 @@ class TestFleetCaddyfile:
         assert match is not None
         hostnames = {h.strip() for h in match.group(1).split(",") if h.strip()}
         assert public_host not in hostnames
+
+    def test_system_body_limit_report_builder_validates_and_pads_to_limit(self) -> None:
+        """Pure helper of ``tests/system/test_fleet_proxy_body_limit.py`` yields valid reports."""
+        root_str = str(_ROOT)
+        if root_str not in sys.path:
+            sys.path.insert(0, root_str)
+        mod = importlib.import_module("tests.system.test_fleet_proxy_body_limit")
+
+        first = mod._example_report()
+        second = mod._example_report()
+        assert first["id"] != second["id"]
+
+        validated = StationReport.model_validate(first)
+        assert validated.station.name == "Garten Nord"
+        assert validated.detection_timeline is not None
+        assert len(validated.detection_timeline.items) == 2
+
+        over = mod._example_report()
+        over["station"]["padding"] = ""
+        overhead = len(json.dumps(over).encode())
+        over["station"]["padding"] = "x" * (MAX_REPORT_BYTES - overhead + 1)
+        over_body = json.dumps(over).encode()
+        assert len(over_body) == MAX_REPORT_BYTES + 1
+        assert StationReport.model_validate(over).station.id == validated.station.id
+
+        rendered = mod._rendered_caddyfile(18080, 18000)
+        assert "http://127.0.0.1:18080 {" in rendered
+        assert "reverse_proxy 127.0.0.1:18000" in rendered
+        assert f"max_size {MAX_REPORT_BYTES // 1024}KiB" in rendered
