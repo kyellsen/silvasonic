@@ -801,6 +801,31 @@ class TestResolveChangeTiers:
         assert selection.all_selected is True
         assert "tag" in selection.reason.lower()
 
+    @pytest.mark.parametrize("annotated", [False, True], ids=["lightweight", "annotated"])
+    def test_local_tag_at_head_selects_all_tiers_without_github_ref(
+        self, tmp_path: Path, annotated: bool
+    ) -> None:
+        """L2: checked-out local Git tags select all tiers even when ``GITHUB_REF`` is unset."""
+        cfg = tiers.load_tiers_config(_ROOT)
+        repo, base = _init_repo(tmp_path)
+        _commit_files(repo, {"docs/development/notes.md": "hello\n"})
+        if annotated:
+            _git(repo, "tag", "-a", "v0.9.5", "-m", "release v0.9.5")
+        else:
+            _git(repo, "tag", "v0.9.5")
+        _git(repo, "checkout", "-q", "v0.9.5")
+
+        selection = tiers.resolve_change_tiers(
+            base=base,
+            head="HEAD",
+            ref="",
+            config=cfg,
+            cwd=repo,
+        )
+        assert selection.tiers == cfg.all_tiers
+        assert selection.all_selected is True
+        assert "tag" in selection.reason.lower()
+
     def test_unreadable_base_fails_closed_to_all_tiers(self, tmp_path: Path) -> None:
         cfg = tiers.load_tiers_config(_ROOT)
         repo, _ = _init_repo(tmp_path)
@@ -1029,6 +1054,49 @@ class TestPipelineAndCiFiltering:
         assert isinstance(stages, list)
         assert "Build Images" in stages
         assert "E2E Tests" in stages
+
+    def test_ci_runs_all_stages_when_head_is_at_local_tag(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """L2: ``just ci`` with ``TIERS_BASE`` on a local annotated tag runs all stages."""
+        from unittest.mock import patch
+
+        import ci
+
+        repo, _ = _init_repo(tmp_path)
+        base = _commit_files(
+            repo,
+            {"pyproject.toml": (_ROOT / "pyproject.toml").read_text(encoding="utf-8")},
+            msg="chore: add pyproject",
+        )
+        _commit_files(repo, {"docs/development/notes.md": "# notes\n"}, msg="docs: edit")
+        _git(repo, "tag", "-a", "v0.9.5", "-m", "release v0.9.5")
+        _git(repo, "checkout", "-q", "v0.9.5")
+
+        monkeypatch.setenv("TIERS_BASE", base)
+        monkeypatch.delenv("GITHUB_REF", raising=False)
+
+        captured: dict[str, object] = {}
+
+        def fake_pipeline(
+            all_stages: list[tuple[str, object]],
+            *,
+            skipped_reasons: dict[str, str] | None = None,
+            **_kwargs: object,
+        ) -> bool:
+            captured["stages"] = [name for name, _ in all_stages]
+            captured["skipped"] = dict(skipped_reasons or {})
+            return True
+
+        with (
+            patch.object(ci, "PROJECT_ROOT", repo),
+            patch.object(ci, "ensure_initialized"),
+            patch.object(ci, "configure_podman_env"),
+            patch("pipeline.run_pipeline", side_effect=fake_pipeline),
+        ):
+            ci.main([])
+
+        assert captured["skipped"] == {}
 
     def test_ci_push_and_rest_modes_partition_the_pipeline(
         self, monkeypatch: pytest.MonkeyPatch
