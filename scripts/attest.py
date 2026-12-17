@@ -21,6 +21,7 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -60,7 +61,7 @@ PushRunner = Callable[[list[str], dict[str, str]], subprocess.CompletedProcess[s
 
 
 def resolve_heavy_wrapper(env: Mapping[str, str] | None = None) -> list[str]:
-    """Return ``[wrapper]`` when ``SILVASONIC_HEAVY`` names an executable, else ``[]``."""
+    """Return ``[wrapper]`` when ``SILVASONIC_HEAVY`` is a safe user-owned executable."""
     source = os.environ if env is None else env
     if (source.get(HEAVY_ACTIVE_VAR) or "").strip():
         return []
@@ -68,9 +69,18 @@ def resolve_heavy_wrapper(env: Mapping[str, str] | None = None) -> list[str]:
     if not raw:
         return []
     candidate = Path(raw)
-    if candidate.is_file() and os.access(candidate, os.X_OK):
-        return [str(candidate)]
-    return []
+    try:
+        st = candidate.stat()
+    except OSError:
+        return []
+    if (
+        not stat.S_ISREG(st.st_mode)
+        or st.st_uid != os.getuid()
+        or bool(st.st_mode & stat.S_IWOTH)
+        or not os.access(candidate, os.X_OK)
+    ):
+        return []
+    return [str(candidate)]
 
 
 def find_tool(name: str) -> str | None:
