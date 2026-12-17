@@ -2,15 +2,18 @@
 
 ``deploy/fleet/silvasonic-fleet.container`` repeats what ``compose.yml``
 sets for the fleet server: image, host network, database path, data
-directory, healthcheck and limits. The two may not drift apart, so these
-tests read both files and compare them. Whether Podman accepts the unit is
-checked by hand with ``quadlet -dryrun`` (docs/deployment/fleet_server.md §1).
+directory, healthcheck and limits, and hardens the container runtime
+(``DropCapability=ALL``, ``NoNewPrivileges=true``, ``ReadOnly=true`` with
+``Tmpfs=/tmp``, ``TimeoutStartSec=300``, and an optional second environment
+file for notification channels). The two may not drift apart, so these tests
+read both files and compare them. Whether Podman accepts the unit is checked
+by hand with ``quadlet -dryrun`` (docs/deployment/fleet_server.md §1).
 """
 
 from __future__ import annotations
 
-import configparser
 import re
+from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
@@ -20,17 +23,29 @@ import yaml
 _DEPLOY = Path(__file__).resolve().parents[2] / "deploy" / "fleet"
 
 
-class _UnitFile(configparser.ConfigParser):
-    """Keys keep their case, as systemd reads them."""
+def _unit() -> dict[str, dict[str, list[str]]]:
+    """Parse ``silvasonic-fleet.container`` as a systemd unit, preserving repeated keys."""
+    sections: dict[str, dict[str, list[str]]] = defaultdict(lambda: defaultdict(list))
+    current: str | None = None
+    for raw_line in (
+        (_DEPLOY / "silvasonic-fleet.container").read_text(encoding="utf-8").splitlines()
+    ):
+        line = raw_line.strip()
+        if not line or line.startswith(("#", ";")):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            current = line[1:-1]
+            continue
+        if current is not None and "=" in line:
+            key, value = line.split("=", 1)
+            sections[current][key.strip()].append(value.strip())
+    return sections
 
-    def optionxform(self, optionstr: str) -> str:
-        return optionstr
 
-
-def _unit() -> configparser.ConfigParser:
-    parser = _UnitFile(interpolation=None, strict=True)
-    parser.read_string((_DEPLOY / "silvasonic-fleet.container").read_text(encoding="utf-8"))
-    return parser
+def _one(unit: dict[str, dict[str, list[str]]], section: str, key: str) -> str:
+    values = unit[section].get(key, [])
+    assert len(values) == 1, f"expected one [{section}] {key}=, got {values!r}"
+    return values[0]
 
 
 def _compose_fleet() -> dict[str, Any]:
@@ -38,30 +53,29 @@ def _compose_fleet() -> dict[str, Any]:
     return compose["services"]["fleet"]
 
 
-def _podman_args(unit: configparser.ConfigParser) -> dict[str, str]:
-    pairs = (
-        arg.removeprefix("--").split("=", 1) for arg in unit["Container"]["PodmanArgs"].split()
-    )
+def _podman_args(unit: dict[str, dict[str, list[str]]]) -> dict[str, str]:
+    tokens = [tok for raw in unit["Container"].get("PodmanArgs", []) for tok in raw.split()]
+    pairs = (arg.removeprefix("--").split("=", 1) for arg in tokens)
     return dict(pairs)
 
 
 @pytest.mark.unit
 class TestFleetQuadlet:
     def test_it_runs_the_image_of_the_compose_template(self) -> None:
-        assert _unit()["Container"]["Image"] == _compose_fleet()["image"]
+        assert _one(_unit(), "Container", "Image") == _compose_fleet()["image"]
 
     def test_it_uses_the_host_network(self) -> None:
         """The admin listener's loopback is the machine's own only on the host network."""
-        assert _unit()["Container"]["Network"] == "host"
+        assert _one(_unit(), "Container", "Network") == "host"
         assert _compose_fleet()["network_mode"] == "host"
 
     def test_it_puts_the_database_where_compose_does(self) -> None:
-        unit = _unit()["Container"]
+        unit = _unit()
         compose = _compose_fleet()
         path = compose["environment"]["SILVASONIC_FLEET_SERVER_DB_PATH"]
 
-        assert unit["Environment"] == f"SILVASONIC_FLEET_SERVER_DB_PATH={path}"
-        target = unit["Volume"].split(":")[1]
+        assert _one(unit, "Container", "Environment") == f"SILVASONIC_FLEET_SERVER_DB_PATH={path}"
+        target = _one(unit, "Container", "Volume").split(":")[1]
         assert [volume.split(":")[1] for volume in compose["volumes"]] == [target]
         assert path.startswith(f"{target}/")
 
@@ -73,19 +87,43 @@ class TestFleetQuadlet:
         assert float(args["cpus"]) == float(compose["cpus"])
 
     def test_its_healthcheck_asks_the_public_health_route_on_the_default_port(self) -> None:
-        unit = _unit()["Container"]
+        unit = _unit()
         compose = _compose_fleet()["healthcheck"]
 
-        assert re.fullmatch(r"curl -fsS http://127\.0\.0\.1:8000/api/v1/health", unit["HealthCmd"])
+        assert re.fullmatch(
+            r"curl -fsS http://127\.0\.0\.1:8000/api/v1/health",
+            _one(unit, "Container", "HealthCmd"),
+        )
         assert "/api/v1/health" in compose["test"][1]
         for key in ("interval", "timeout", "retries"):
-            assert str(unit[f"Health{key.capitalize()}"]) == str(compose[key])
-        assert unit["HealthStartPeriod"] == compose["start_period"]
+            assert _one(unit, "Container", f"Health{key.capitalize()}") == str(compose[key])
+        assert _one(unit, "Container", "HealthStartPeriod") == compose["start_period"]
 
     def test_systemd_waits_longer_than_podman_stops(self) -> None:
         """Otherwise systemd kills the container while Podman still stops it."""
         unit = _unit()
-        stop = int(unit["Container"]["StopTimeout"])
+        stop = int(_one(unit, "Container", "StopTimeout"))
 
-        assert int(unit["Service"]["TimeoutStopSec"]) > stop
-        assert unit["Service"]["Restart"] == "always"
+        assert int(_one(unit, "Service", "TimeoutStopSec")) > stop
+        assert _one(unit, "Service", "Restart") == "always"
+
+    def test_container_is_hardened_and_allows_image_pull_startup_timeout(self) -> None:
+        """F5: dropped caps, no new privileges, read-only rootfs with /tmp, start timeout."""
+        unit = _unit()
+        container = unit["Container"]
+
+        assert "ALL" in container.get("DropCapability", [])
+        assert _one(unit, "Container", "NoNewPrivileges") == "true"
+        assert _one(unit, "Container", "ReadOnly") == "true"
+        assert any(
+            entry == "/tmp" or entry.startswith("/tmp:") for entry in container.get("Tmpfs", [])
+        )
+        assert int(_one(unit, "Service", "TimeoutStartSec")) == 300
+
+    def test_second_optional_environment_file_for_notification_channels(self) -> None:
+        """F5: main env file plus an optional ('-') second env file for notification channels."""
+        env_files = _unit()["Container"].get("EnvironmentFile", [])
+        assert len(env_files) == 2
+        assert not env_files[0].startswith("-")
+        assert env_files[1].startswith("-")
+        assert "notify" in env_files[1].lower()
