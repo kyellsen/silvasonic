@@ -2496,6 +2496,62 @@ class TestS11cAcceptReviewFixes:
         assert units_gone["ok"] is False
         assert any(gone_unit in issue for issue in units_gone["issues"]), units_gone
 
+    def test_l3_hotplugged_recorder_without_status_file_warns_instead_of_failing_status_files(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Review 1 L3: hot-plugged Recorder without status.json yet warns, does not fail A2."""
+        mod = _load_station_module("accept_station_l3")
+
+        # Case 1: hot-plugged seconds before window end, no status.json written yet -> exit 0,
+        # warning naming the unit in both units and status_files.
+        st_no_status = _FakeStage2Station(tmp_path / "no_status", include_recorder=True)
+        try:
+            hot_unit = st_no_status.recorder_unit
+            status_path = st_no_status.runtime_dir / st_no_status.instance_id / "status.json"
+            status_path.unlink()
+            calls = {"n": 0}
+
+            def _list_hot() -> tuple[list[str], str | None]:
+                calls["n"] += 1
+                return ([], None) if calls["n"] == 1 else ([hot_unit], None)
+
+            monkeypatch.setattr(mod, "_systemctl_list_active_recorders", _list_hot)
+            res = st_no_status.run_inprocess(
+                monkeypatch, mod, st_no_status.default_argv(extra=["--skip-recorder"])
+            )
+        finally:
+            monkeypatch.undo()
+            st_no_status.close()
+
+        assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
+        assert res.data["ok"] is True
+        sf = res.check("status_files")
+        assert sf["ok"] is True, sf
+        assert sf["issues"] == []
+        assert any(hot_unit in w for w in sf.get("warnings", [])), sf
+        assert any(hot_unit in w for w in res.check("units").get("warnings", []))
+
+        # Case 2: hot-plugged Recorder that DID write a wrong-version status.json still fails.
+        st_bad_ver = _FakeStage2Station(tmp_path / "wrong_ver", include_recorder=True)
+        try:
+            hot_unit2 = st_bad_ver.recorder_unit
+            st_bad_ver.write_recorder_status(version="0.0.0+wrongver", age_s=1.0)
+            calls2 = {"n": 0}
+
+            def _list_hot2() -> tuple[list[str], str | None]:
+                calls2["n"] += 1
+                return ([], None) if calls2["n"] == 1 else ([hot_unit2], None)
+
+            monkeypatch.setattr(mod, "_systemctl_list_active_recorders", _list_hot2)
+            res2 = st_bad_ver.run_inprocess(
+                monkeypatch, mod, st_bad_ver.default_argv(extra=["--skip-recorder"])
+            )
+        finally:
+            monkeypatch.undo()
+            st_bad_ver.close()
+
+        _assert_only_check_failed(res2, "status_files")
+
     def test_a3_l4_skip_recorder_still_checks_active_recorder_status_file(
         self, tmp_path: Path
     ) -> None:
