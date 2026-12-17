@@ -71,14 +71,13 @@ fn run_segment_bounded(bin: &Path, wav_path: &Path) -> Output {
     }
     #[cfg(not(unix))]
     {
-        Command::new(bin)
-            .arg(wav_path)
-            .output()
-            .expect("spawn segment child process")
+        let _ = (bin, wav_path);
+        unreachable!("per-child RLIMIT_AS check is ignored on non-unix targets")
     }
 }
 
 #[test]
+#[cfg_attr(not(unix), ignore = "per-child RLIMIT_AS requires Unix ulimit -v")]
 fn truncated_wav_with_max_data_size_and_huge_channels_do_not_oom() {
     let bin = common::segment_example_bin();
 
@@ -115,8 +114,8 @@ fn truncated_wav_with_max_data_size_and_huge_channels_do_not_oom() {
     }
 }
 
-#[cfg(unix)]
 #[test]
+#[cfg_attr(not(unix), ignore = "per-child RLIMIT_AS requires Unix ulimit -v")]
 fn bounded_oom_check_succeeds_under_utf8_locale() {
     let self_bin = std::env::current_exe().expect("locate current test binary");
     for locale in ["en_US.UTF-8", "de_DE.UTF-8"] {
