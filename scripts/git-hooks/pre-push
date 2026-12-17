@@ -23,13 +23,19 @@ cd "$(git rev-parse --show-toplevel)"
 
 has_refs=false
 non_tag=false
+non_tag_count=0
 all_non_tag_match_verified=true
+pushed_local_sha=""
 remote_sha=""
 while read -r local_ref local_sha remote_ref r_sha; do
     [ -z "${local_ref:-}" ] && continue
     has_refs=true
     if [[ "${remote_ref:-}" != refs/tags/* && "$local_ref" != refs/tags/* ]]; then
         non_tag=true
+        non_tag_count=$((non_tag_count + 1))
+        if [ -z "$pushed_local_sha" ] && [ -n "${local_sha:-}" ]; then
+            pushed_local_sha="$local_sha"
+        fi
         if [ -z "$remote_sha" ] && [ -n "${r_sha:-}" ]; then
             remote_sha="$r_sha"
         fi
@@ -51,23 +57,28 @@ for _git_var in "${!GIT_@}"; do
     unset "$_git_var"
 done
 
+current_head=$(git rev-parse --verify HEAD 2>/dev/null || true)
+
 if [ -n "${SILVASONIC_PUSH_VERIFIED_SHA:-}" ] \
     && [ "$has_refs" = true ] \
     && [ "$non_tag" = true ] \
     && [ "$all_non_tag_match_verified" = true ]; then
-    current_head=$(git rev-parse --verify HEAD 2>/dev/null || true)
     if [ -n "$current_head" ] && [ "$current_head" = "$SILVASONIC_PUSH_VERIFIED_SHA" ]; then
         echo "Skipping local pre-push check (pushed commit already verified by 'just push')."
         exit 0
     fi
 fi
 
+# Narrow `just test` only when pushing a single non-tag ref pointing at HEAD;
+# otherwise (other branch, multiple refs, deletion, or empty stdin) run unnarrowed.
 tiers_base=""
 zero_sha="0000000000000000000000000000000000000000"
-if [ -n "$remote_sha" ] && [ "$remote_sha" != "$zero_sha" ] && git cat-file -e "${remote_sha}^{commit}" 2>/dev/null; then
-    tiers_base="$remote_sha"
-else
-    tiers_base=$(git merge-base HEAD "@{upstream}" 2>/dev/null || git merge-base HEAD "${remote_name}/main" 2>/dev/null || git merge-base HEAD origin/main 2>/dev/null || true)
+if [ "$non_tag_count" -eq 1 ] && [ -n "$current_head" ] && [ "$pushed_local_sha" = "$current_head" ]; then
+    if [ -n "$remote_sha" ] && [ "$remote_sha" != "$zero_sha" ] && git cat-file -e "${remote_sha}^{commit}" 2>/dev/null; then
+        tiers_base="$remote_sha"
+    else
+        tiers_base=$(git merge-base HEAD "@{upstream}" 2>/dev/null || git merge-base HEAD "${remote_name}/main" 2>/dev/null || git merge-base HEAD origin/main 2>/dev/null || true)
+    fi
 fi
 
 just check
