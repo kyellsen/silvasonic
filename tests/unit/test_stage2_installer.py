@@ -8018,3 +8018,103 @@ class TestStage2IsolationZstdAndDocstring:
         assert not (root_f / "opt" / "silvasonic" / "current").exists()
         assert _tree_digest(root_f) == before_fresh
         assert not any(c["tool"] == "systemctl" for c in _read_calls(log_f))
+
+    @pytest.mark.parametrize(
+        ("label", "payload"),
+        [
+            ("non_string_release", {"release": 123, "files": []}),
+            ("unsafe_file_path", {"files": ["../../etc/passwd"]}),
+            ("preserved_entry_not_object", {"files": [], "preserved": {"etc/caddy/Caddyfile": "x"}}),
+            (
+                "preserved_backup_not_string",
+                {"files": [], "preserved": {"etc/caddy/Caddyfile": {"backup": 42}}},
+            ),
+            (
+                "preserved_backup_missing",
+                {"files": [], "preserved": {"etc/caddy/Caddyfile": {"mode": 420}}},
+            ),
+            (
+                "preserved_backup_unsafe",
+                {"files": [], "preserved": {"etc/caddy/Caddyfile": {"backup": "../escape"}}},
+            ),
+            (
+                "preserved_key_unsafe",
+                {"files": [], "preserved": {"../escape": {"backup": "safe.bak"}}},
+            ),
+            (
+                "preserved_mode_wrong_type",
+                {
+                    "files": [],
+                    "preserved": {"etc/caddy/Caddyfile": {"backup": "safe.bak", "mode": "0644"}},
+                },
+            ),
+            (
+                "preserved_uid_negative",
+                {
+                    "files": [],
+                    "preserved": {"etc/caddy/Caddyfile": {"backup": "safe.bak", "uid": -1}},
+                },
+            ),
+        ],
+    )
+    def test_r2_l2_nested_corrupt_managed_host_files_raises_named_error_in_every_reader(
+        self, tmp_path: Path, label: str, payload: dict[str, Any]
+    ) -> None:
+        """Review 2 L2: wrong-typed or unsafe nested fields raise ManagedHostStateError."""
+        inst = _load_module("silvasonic_install_r2_l2", _INSTALL_SCRIPT)
+        root = tmp_path / label
+        state_path = root / "opt" / "silvasonic" / "managed-host-files.json"
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        state_path.write_text(json.dumps(payload), encoding="utf-8")
+
+        for reader in (
+            lambda: inst._load_managed_host_state(root),
+            lambda: inst._load_managed_host_files(root),
+            lambda: inst._load_preserved_host_files(root),
+            lambda: inst._is_stage2_start_pending(root),
+            lambda: inst._set_stage2_start_pending(root, False),
+        ):
+            with pytest.raises(inst.ManagedHostStateError) as exc_info:
+                reader()
+            assert str(state_path) in str(exc_info.value), str(exc_info.value)
+
+    def test_r2_l2_rollback_with_corrupt_managed_state_refuses_before_lock_or_switch(
+        self, tmp_path: Path
+    ) -> None:
+        """Review 2: explicit rollback with corrupt managed state refuses before lock or switch."""
+        root, _ = _setup_station_root(tmp_path)
+        bin_dir, log_file, _ = _install_fake_tools(tmp_path, root=root)
+        _init_station_env(bin_dir, root)
+
+        tb_v1, _ = _build_stage2_tarball(tmp_path / "v1", version="0.13.0", commit="1" * 40, stage=2)
+        tb_v2, rel_v2 = _build_stage2_tarball(
+            tmp_path / "v2", version="0.14.0", commit="2" * 40, stage=2
+        )
+        assert (
+            _run_installer(bin_dir, ["--root", str(root), "install", "--skip-models", str(tb_v1)])[0]
+            == 0
+        )
+        assert (
+            _run_installer(bin_dir, ["--root", str(root), "install", "--skip-models", str(tb_v2)])[0]
+            == 0
+        )
+        # Remove install lock so we prove rollback refuses before creating one.
+        lock_file = root / "opt" / "silvasonic" / ".install.lock"
+        if lock_file.exists():
+            lock_file.unlink()
+        state_path = root / "opt" / "silvasonic" / "managed-host-files.json"
+        state_path.write_text(
+            json.dumps({"files": [], "preserved": {"etc/caddy/Caddyfile": {"backup": 99}}}),
+            encoding="utf-8",
+        )
+        log_file.write_text("", encoding="utf-8")
+        before = _tree_digest(root)
+
+        rc, out = _run_installer(bin_dir, ["--root", str(root), "rollback"])
+        assert rc == 1, out
+        assert out["ok"] is False
+        assert str(state_path) in out["error"], out
+        assert (root / "opt" / "silvasonic" / "current").resolve().name == rel_v2
+        assert not lock_file.exists()
+        assert _tree_digest(root) == before
+        assert not any(c["tool"] == "systemctl" for c in _read_calls(log_file))
