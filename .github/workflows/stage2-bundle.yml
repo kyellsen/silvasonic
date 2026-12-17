@@ -191,12 +191,15 @@ jobs:
           os.umask(0o022)
           tarball = Path(sys.argv[1])
           expected_commit = sys.argv[2]
-          releases_root = Path("/opt/silvasonic/releases")
+          releases_root = Path(
+              os.environ.get("SILVASONIC_PROOF_RELEASES_ROOT", "/opt/silvasonic/releases")
+          )
           releases_root.mkdir(parents=True, exist_ok=True)
-          os.chmod("/opt/silvasonic", 0o755)
+          if releases_root == Path("/opt/silvasonic/releases"):
+              os.chmod("/opt/silvasonic", 0o755)
           os.chmod(releases_root, 0o755)
 
-          tmp_tar = Path("/tmp/stage2-proof.tar")
+          tmp_tar = Path(os.environ.get("SILVASONIC_PROOF_TMP_TAR", "/tmp/stage2-proof.tar"))
           proc = subprocess.run(
               ["zstd", "-q", "-d", "-f", "-o", str(tmp_tar), str(tarball)],
               capture_output=True,
@@ -400,13 +403,20 @@ jobs:
 
           PYTHONDONTWRITEBYTECODE=1 python3 -B - "$FAKE_ROOT" "$RELEASE_ID" <<'PYEOF'
           import json
+          import os
           import sys
           from pathlib import Path
 
           fake_root = Path(sys.argv[1])
           release_id = sys.argv[2]
-          install_res = json.loads(Path("/tmp/install-result.json").read_text(encoding="utf-8"))
-          status_res = json.loads(Path("/tmp/status-result.json").read_text(encoding="utf-8"))
+          install_json = Path(
+              os.environ.get("SILVASONIC_PROOF_INSTALL_JSON", "/tmp/install-result.json")
+          )
+          status_json = Path(
+              os.environ.get("SILVASONIC_PROOF_STATUS_JSON", "/tmp/status-result.json")
+          )
+          install_res = json.loads(install_json.read_text(encoding="utf-8"))
+          status_res = json.loads(status_json.read_text(encoding="utf-8"))
 
           assert install_res.get("ok") is True, install_res
           assert install_res.get("stage") == 2, install_res
