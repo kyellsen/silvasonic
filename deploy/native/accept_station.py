@@ -995,7 +995,8 @@ def _check_units(
                     )
                 elif nr_after > 0:
                     u_issues.append(
-                        f"Recorder plugged in during window already restarted (NRestarts={nr_after})"
+                        "Recorder plugged in during window already restarted "
+                        f"(NRestarts={nr_after})"
                     )
                 else:
                     warnings.append(
@@ -2500,9 +2501,7 @@ def _emit_json_boundary(payload: dict[str, Any], *, root: Path | None) -> None:
                 "release_id": payload.get("release_id")
                 if isinstance(payload.get("release_id"), str)
                 else None,
-                "stage": payload.get("stage")
-                if isinstance(payload.get("stage"), int)
-                else None,
+                "stage": payload.get("stage") if isinstance(payload.get("stage"), int) else None,
                 "error_type": payload.get("error_type")
                 if isinstance(payload.get("error_type"), str)
                 else "RedactionError",

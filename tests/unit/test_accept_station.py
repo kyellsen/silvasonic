@@ -1492,8 +1492,7 @@ class TestNamedFailuresR2:
         assert api_chk["ok"] is True
         assert api_chk["warnings"], "expected warning when expected_count > recording_count"
         assert any(
-            "expected_count (2)" in w and "recording_count (1)" in w
-            for w in api_chk["warnings"]
+            "expected_count (2)" in w and "recording_count (1)" in w for w in api_chk["warnings"]
         ), api_chk["warnings"]
         assert api_chk["station_status"]["expected_count"] == 2
         assert api_chk["station_status"]["recording_count"] == 1
