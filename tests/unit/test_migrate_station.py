@@ -7999,6 +7999,119 @@ class TestMigrateStage1ImagesAndRollback:
         finally:
             fx.close()
 
+    def test_empty_containers_derives_images_from_compose_yml_and_guards_rollback(
+        self, tmp_path: Path
+    ) -> None:
+        """s2-16 M2: compose.yml supplies stage1_images when podman ps -a is empty at check time."""
+        compose_images = [
+            "docker.io/library/redis:8-alpine",
+            "localhost/silvasonic_controller:latest",
+            "localhost/silvasonic_gateway:latest",
+        ]
+        fx = _setup_stage1_station(
+            tmp_path,
+            podman_containers=[],
+            podman_images=list(compose_images),
+            exec_stop_removes_containers=True,
+        )
+        try:
+            (fx.old_repo_dir / "compose.yml").write_text(
+                "\n".join(
+                    [
+                        "name: silvasonic",
+                        "services:",
+                        "  gateway:",
+                        "    build:",
+                        "      context: .",
+                        "      dockerfile: services/gateway/Containerfile",
+                        "  controller:",
+                        "    build:",
+                        "      context: .",
+                        "  redis:",
+                        "    image: docker.io/library/redis:8-alpine",
+                        "  birdnet:",
+                        '    profiles: ["managed"]',
+                        "    build:",
+                        "      context: .",
+                        "  fleet-agent:",
+                        "    profiles:",
+                        "      - fleet",
+                        "    build:",
+                        "      context: .",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            c_chk, o_chk, _ = fx.run_migrate(_check_argv(fx))
+            assert c_chk == 0, o_chk
+            assert o_chk["stage1_images"] == compose_images, o_chk
+
+            c_fwd, o_fwd, _ = fx.run_migrate(_forward_argv(fx))
+            assert c_fwd == 0, o_fwd
+
+            p_path = fx.tmp_path / "podman-state.json"
+            p_state = json.loads(p_path.read_text(encoding="utf-8"))
+            p_state["images"] = [
+                img for img in p_state["images"] if img != "docker.io/library/redis:8-alpine"
+            ]
+            p_path.write_text(json.dumps(p_state), encoding="utf-8")
+
+            fx.log_file.unlink()
+            c_rb, o_rb, _ = fx.run_migrate(_rollback_argv(fx))
+            assert c_rb == 3, o_rb
+            assert o_rb["failed_step"] == "rollback_stage1_images_preflight"
+            assert o_rb["missing_images"] == ["docker.io/library/redis:8-alpine"]
+            assert o_rb["recording"] is True
+            rb_calls = _read_calls(fx.log_file)
+            assert not any(
+                c["tool"] == "systemctl" and c["args"][:1] == ["stop"] for c in rb_calls
+            ), rb_calls
+        finally:
+            fx.close()
+
+    def test_empty_containers_and_no_compose_yml_still_guards_empty_podman_store_on_rollback(
+        self, tmp_path: Path
+    ) -> None:
+        """s2-16 M2: rollback refuses exit 3 when image store is empty even without containers."""
+        fx = _setup_stage1_station(
+            tmp_path,
+            podman_containers=[],
+            podman_images=["localhost/silvasonic_api:latest"],
+            exec_stop_removes_containers=True,
+        )
+        try:
+            # With no containers and no compose.yml, check falls back to local podman images.
+            c_chk, o_chk, _ = fx.run_migrate(_check_argv(fx))
+            assert c_chk == 0, o_chk
+            assert o_chk["stage1_images"] == ["localhost/silvasonic_api:latest"], o_chk
+
+            c_fwd, o_fwd, _ = fx.run_migrate(_forward_argv(fx))
+            assert c_fwd == 0, o_fwd
+
+            # Wipe Podman's local store and also clear stage1_images to test the empty-store guard.
+            p_path = fx.tmp_path / "podman-state.json"
+            p_state = json.loads(p_path.read_text(encoding="utf-8"))
+            p_state["images"] = []
+            p_path.write_text(json.dumps(p_state), encoding="utf-8")
+
+            state_path = fx.root / "etc" / "silvasonic" / "stage2-migration" / "state.json"
+            state_doc = json.loads(state_path.read_text(encoding="utf-8"))
+            state_doc["stage1_images"] = []
+            state_path.write_text(json.dumps(state_doc, indent=2) + "\n", encoding="utf-8")
+
+            fx.log_file.unlink()
+            c_rb, o_rb, _ = fx.run_migrate(_rollback_argv(fx))
+            assert c_rb == 3, o_rb
+            assert o_rb["failed_step"] == "rollback_stage1_images_preflight"
+            assert o_rb["recording"] is True
+            rb_calls = _read_calls(fx.log_file)
+            assert not any(
+                c["tool"] == "systemctl" and c["args"][:1] == ["stop"] for c in rb_calls
+            ), rb_calls
+        finally:
+            fx.close()
+
     def test_native_readme_documents_real_cutover_facts_and_what_stays(self) -> None:
         """s2-16 R2 & R4: deploy/native/README.md matches facts from the first station cut-over."""
         readme = (_NATIVE_DIR / "README.md").read_text(encoding="utf-8")
