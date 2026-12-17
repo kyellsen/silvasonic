@@ -6528,7 +6528,7 @@ class TestMigrateSecretsBoundaryAndDryRun:
             for c in _read_calls(log_path):
                 a = [x for x in c["args"] if x != "--user"]
                 if (c["tool"] == "systemctl" and (not a or a[0] not in ro_systemctl)) or (
-                    c["tool"] == "podman" and (not a or a[0] != "ps")
+                    c["tool"] == "podman" and (not a or a[0] not in {"ps", "images"})
                 ):
                     bad.append(c["args"])
                 elif c["tool"] in ("useradd", "udevadm", "systemd-tmpfiles"):
