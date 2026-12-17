@@ -182,6 +182,7 @@ Pushing a `v*` tag also triggers `.github/workflows/stage2-bundle.yml` to build 
 
 ```bash
 gh workflow run stage2-bundle.yml -f ref=<ref>
+gh run list --workflow stage2-bundle.yml --limit 5
 gh run download <run-id> -n silvasonic-stage2-<commit>-arm64 -D .tmp/releases
 sha256sum .tmp/releases/silvasonic-<version>+<sha8>-linux-arm64.tar.zst
 ```
