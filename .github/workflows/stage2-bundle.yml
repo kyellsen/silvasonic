@@ -373,9 +373,11 @@ jobs:
           #!/bin/sh
           exit 0
           SHIM
-          # Shim caddy version for install.py's MIN_CADDY_VERSION gate so install.py's
-          # unpack, binary --version, venv import, and host-file rendering all run;
-          # Debian 13's real /usr/bin/caddy validates the Caddyfile right afterwards.
+          # Shim caddy version for install.py's MIN_CADDY_VERSION (>= 2.8.0) gate so
+          # Proof 4 still exercises unpack, binary --version, venv import, and host-file
+          # rendering. Proof 5 below runs Debian 13's real /usr/bin/caddy (2.6.2), which
+          # currently rejects `basic_auth` and blocks upload until Caddyfile / install.py
+          # and the station's Caddy version are aligned.
           cat > "$FAKE_BIN/caddy" <<'SHIM'
           #!/bin/sh
           echo "v2.8.4 h1:stage2-proof-shim"
