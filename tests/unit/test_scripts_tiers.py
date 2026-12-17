@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import os
 import subprocess
 from pathlib import Path
@@ -147,7 +148,7 @@ class TestRealPathTable:
             (["tests/e2e/test_app_on_stack.py"], {"unit", "e2e"}),
             (
                 ["contracts/release-manifest/schema.json"],
-                {"unit", "integration", "rust", "bundle"},
+                {"unit", "integration", "system", "smoke", "rust", "bundle"},
             ),
         ],
     )
@@ -159,50 +160,131 @@ class TestRealPathTable:
         assert selection.tiers == frozenset(expected)
         assert selection.unknown_files == ()
 
-    def test_files_read_by_unit_tests_select_unit(self) -> None:
-        """Every tracked repo file read or imported by unit tests must select ``unit``."""
+    def test_push_tier_is_never_narrowed_away(self) -> None:
+        """``[tool.tiers].push`` stays in every selection even when absent from ``paths``."""
+        synthetic = tiers.TiersConfig(
+            push=("unit",),
+            paths={"rust": ("crates/**",), "none": ("docs/**",)},
+            all_tiers=frozenset({"unit", "rust"}),
+            rest_tiers=frozenset({"rust"}),
+        )
+        assert tiers.select_tiers_for_paths(["docs/note.md"], synthetic).tiers == frozenset(
+            {"unit"}
+        )
+        assert tiers.select_tiers_for_paths(["crates/a/src/lib.rs"], synthetic).tiers == frozenset(
+            {"unit", "rust"}
+        )
+        assert tiers.select_tiers_for_paths(["unknown.xyz"], synthetic).tiers == frozenset(
+            {"unit", "rust"}
+        )
+
+    @pytest.mark.parametrize(
+        ("rel_path", "required_tiers"),
+        [
+            # M1: system migration test loads and runs deploy/prototype/station.yml
+            ("deploy/prototype/station.yml", {"images", "system"}),
+            # M1: process_harness renders stage2 Caddyfile for native smoke & e2e tests
+            ("deploy/native/stage2/caddy/Caddyfile", {"bundle", "smoke", "e2e"}),
+            # M1: system recorder integrity test reads device_identity_vectors.json
+            (
+                "contracts/recorder-config/examples/device_identity_vectors.json",
+                {"integration", "system", "smoke", "rust", "bundle"},
+            ),
+        ],
+    )
+    def test_files_read_by_higher_tier_tests_select_their_tier(
+        self, rel_path: str, required_tiers: set[str]
+    ) -> None:
+        """Repo files opened or executed by system/smoke/e2e tests must select those tiers."""
         cfg = tiers.load_tiers_config(_ROOT)
-        adr_files = sorted(
-            path.relative_to(_ROOT).as_posix()
-            for path in (_ROOT / "docs" / "adr").glob("[0-9][0-9][0-9][0-9]-*.md")
+        assert (_ROOT / rel_path).is_file(), f"Expected tracked file: {rel_path}"
+        selected = tiers.select_tiers_for_paths([rel_path], cfg).tiers
+        missing = required_tiers - selected
+        assert not missing, (
+            f"{rel_path} missed required tier(s) {sorted(missing)} (got {sorted(selected)})"
         )
-        assert adr_files, "Expected numbered ADR documents under docs/adr/"
 
-        unit_read_paths = [
-            "docs/index.md",
-            *adr_files,
-            "docs/CNAME",
-            "docs/arch/contracts/release_manifest.md",
-            "docs/development/release_checklist.md",
-            "docs/development/milestones/milestone_0_10_0.md",
-            "ROADMAP.md",
-            "contracts/README.md",
-            "services/api/README.md",
-            "services/recorder/README.md",
-            "services/birdnet/notices/BirdNET_GLOBAL_6K_V2.4_NOTICE.txt",
-            "web/src/lib/api/fleet-schema.d.ts",
-            "web/playwright.config.ts",
-            "tests/system/_system_helpers.py",
-            "tests/system/test_hw_recording.py",
-            "tests/system/test_zz_manual_hotplug.py",
-            "tests/e2e/_browser.py",
-            "tests/e2e/test_app_recorded.py",
-            "services/processor/tests/integration/test_rclone_minio.py",
-            "services/processor/tests/integration/test_rclone_sftp.py",
-            "crates/silvasonic-recorder/src/config.rs",
-            "crates/silvasonic-recorder/src/main.rs",
-        ]
+    def test_script_local_imports_and_data_files_select_caller_tiers(self) -> None:
+        """Every local script/file a tiered script depends on selects at least its caller's tiers.
 
-        missing_unit: list[str] = []
-        for rel in unit_read_paths:
-            assert (_ROOT / rel).is_file(), f"Tracked unit-test input does not exist: {rel}"
-            selection = tiers.select_tiers_for_paths([rel], cfg)
-            if "unit" not in selection.tiers:
-                missing_unit.append(f"{rel} -> {sorted(selection.tiers)}")
+        Also verifies that core CI/pipeline scripts and any unclassified script under
+        ``scripts/`` fail closed to every tier (no ``scripts/**`` catch-all in ``none``).
+        """
+        cfg = tiers.load_tiers_config(_ROOT)
+        assert "scripts/**" not in cfg.paths.get("none", ())
 
-        assert not missing_unit, "Files read by unit tests do not select 'unit':\n" + "\n".join(
-            missing_unit
-        )
+        scripts_dir = _ROOT / "scripts"
+        known_stems = {p.stem for p in scripts_dir.glob("*.py")}
+
+        def local_imports(script_path: Path) -> set[Path]:
+            tree = ast.parse(script_path.read_text(encoding="utf-8"))
+            found: set[Path] = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        top = alias.name.split(".")[0]
+                        if top in known_stems and (scripts_dir / f"{top}.py") != script_path:
+                            found.add(scripts_dir / f"{top}.py")
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    top = node.module.split(".")[0]
+                    if top in known_stems and (scripts_dir / f"{top}.py") != script_path:
+                        found.add(scripts_dir / f"{top}.py")
+            return found
+
+        # Check every script under scripts/ that selects any expensive tier.
+        violations: list[str] = []
+        for script_path in sorted(scripts_dir.glob("*.py")):
+            rel = script_path.relative_to(_ROOT).as_posix()
+            caller_tiers = tiers.select_tiers_for_paths([rel], cfg).tiers
+            if caller_tiers == frozenset(cfg.push):
+                continue
+            # BFS over transitive local imports under scripts/*.py
+            visited: set[Path] = set()
+            queue = list(local_imports(script_path))
+            while queue:
+                dep = queue.pop()
+                if dep in visited:
+                    continue
+                visited.add(dep)
+                dep_rel = dep.relative_to(_ROOT).as_posix()
+                dep_tiers = tiers.select_tiers_for_paths([dep_rel], cfg).tiers
+                missing = caller_tiers - dep_tiers
+                if missing:
+                    violations.append(
+                        f"{rel} imports {dep_rel}, which misses {sorted(missing)} "
+                        f"(caller={sorted(caller_tiers)}, dep={sorted(dep_tiers)})"
+                    )
+                queue.extend(local_imports(dep))
+
+            # Explicit data file opened by compose.py / setup.py
+            if "workspace_dirs.txt" in script_path.read_text(encoding="utf-8"):
+                ws_tiers = tiers.select_tiers_for_paths(["scripts/workspace_dirs.txt"], cfg).tiers
+                missing = caller_tiers - ws_tiers
+                if missing:
+                    violations.append(
+                        f"{rel} reads scripts/workspace_dirs.txt, which misses {sorted(missing)}"
+                    )
+
+        assert not violations, "Script dependency tier gaps:\n" + "\n".join(violations)
+
+        # Core CI infrastructure and brand-new scripts must fail closed to all tiers.
+        for global_script in (
+            "scripts/ci.py",
+            "scripts/ci_tier.py",
+            "scripts/tiers.py",
+            "scripts/pipeline.py",
+            "scripts/setup.py",
+            "scripts/clear.py",
+            "scripts/common.py",
+            "scripts/workspace_dirs.txt",
+            "scripts/banner.txt",
+            "scripts/memory_cap.py",
+            "scripts/test.py",
+            "scripts/brand_new_unclassified_script.py",
+        ):
+            sel = tiers.select_tiers_for_paths([global_script], cfg)
+            assert sel.tiers == cfg.all_tiers, f"{global_script} got {sorted(sel.tiers)}"
+            assert sel.all_selected is True, global_script
 
     def test_every_containerfile_copy_source_selects_images(self) -> None:
         """Every non-stage ``COPY`` source in ``services/*/Containerfile`` selects ``images``."""
