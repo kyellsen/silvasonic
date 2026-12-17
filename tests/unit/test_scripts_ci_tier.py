@@ -454,6 +454,20 @@ class TestFetchCommitStatuses:
             ci_tier.fetch_commit_statuses("org/repo", self._SHA, token="tok")
         assert page_num == ci_tier.MAX_STATUS_PAGES
 
+    @pytest.mark.parametrize(
+        ("repo", "sha"),
+        [
+            ("", "a" * 40),
+            ("not-a-repo", "a" * 40),
+            ("org/repo", ""),
+            ("org/repo", "shortsha"),
+            ("org/repo", "../etc/passwd"),
+        ],
+    )
+    def test_rejects_invalid_repo_or_sha(self, repo: str, sha: str) -> None:
+        with pytest.raises(ci_tier.StatusFetchError):
+            ci_tier.fetch_commit_statuses(repo, sha)
+
 
 @pytest.mark.unit
 class TestMainCli:
@@ -560,6 +574,59 @@ class TestMainCli:
         assert plan.local_ci is False
         assert plan.run_full is True
         assert _parse_outputs(output_file)["run_full"] == "true"
+
+    def test_falls_back_to_github_token_when_gh_token_is_unset(self, tmp_path: Path) -> None:
+        output_file = tmp_path / "github_output.txt"
+        tokens: list[str | None] = []
+
+        def fake_fetcher(_repo: str, _sha: str, token: str | None, _api_url: str) -> list[object]:
+            tokens.append(token)
+            return [_status(state="success")]
+
+        env = {
+            "GITHUB_EVENT_NAME": "pull_request",
+            "GITHUB_REF": "refs/pull/12/merge",
+            "GITHUB_REPOSITORY": "org/silvasonic",
+            "PR_BASE_SHA": self._BASE,
+            "HEAD_SHA": self._SHA,
+            "GITHUB_TOKEN": "fallback-tok",
+            "GITHUB_OUTPUT": str(output_file),
+        }
+        with patch.object(tiers, "changed_paths", return_value=("services/api/src/a.py",)):
+            plan = ci_tier.main([], env=env, fetcher=fake_fetcher)
+
+        assert plan.local_ci is True
+        assert plan.run_full is False
+        assert tokens == ["fallback-tok"]
+
+    def test_unexpected_exception_from_fetcher_falls_back_to_full(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        output_file = tmp_path / "github_output.txt"
+
+        def crashing_fetcher(_repo: str, _sha: str, _token: str | None, _api_url: str) -> object:
+            raise RuntimeError("unexpected transport crash")
+
+        env = {
+            "GITHUB_EVENT_NAME": "pull_request",
+            "GITHUB_REF": "refs/pull/12/merge",
+            "GITHUB_REPOSITORY": "org/silvasonic",
+            "PR_BASE_SHA": self._BASE,
+            "HEAD_SHA": self._SHA,
+            "GH_TOKEN": "tok",
+            "GITHUB_OUTPUT": str(output_file),
+        }
+        with patch.object(tiers, "changed_paths", return_value=("services/api/src/a.py",)):
+            plan = ci_tier.main([], env=env, fetcher=crashing_fetcher)
+
+        assert plan.local_ci is False
+        assert plan.run_full is True
+        assert _parse_outputs(output_file)["run_full"] == "true"
+        lines = capsys.readouterr().out.splitlines()
+        assert len(lines) == 1
+        assert "unexpected transport crash" in lines[0]
 
     @pytest.mark.parametrize("github_output", [None, "", "   "])
     def test_missing_github_output_exits_non_zero(
