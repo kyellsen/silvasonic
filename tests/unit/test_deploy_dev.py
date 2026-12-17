@@ -3,7 +3,7 @@
 Covers:
 - stdlib compose.yml & inventory.yml parsers (checked against PyYAML),
 - service safety guards (refusing DB migrations and Recorder disruption),
-- isolated arm64 build command and single-container ``--no-deps --force-recreate``
+- isolated arm64 build command and single-container ``scripts/compose.py recreate``
   remote restart script,
 - Recorder continuity check (0 s gap),
 - ``deploy/prototype/station.yml`` content-digest skip structure, and
@@ -159,10 +159,9 @@ class TestFastDeployCommands:
             "podman tag localhost/silvasonic_gateway:dev localhost/silvasonic_gateway:latest"
             in script
         )
-        assert "--no-deps" in script
-        assert "--force-recreate" in script
-        assert "--no-build" in script
-        assert "'gateway'" in script
+        assert "python3 scripts/compose.py recreate gateway" in script
+        assert "--no-deps" not in script
+        assert "--force-recreate" not in script
         assert "just stop" not in script
         assert "compose down" not in script
 
@@ -277,7 +276,9 @@ class TestFastDeployMainFlow:
         assert ran[0][0] == "podman" and "linux/arm64" in ran[0]
         assert ran[1] == [str(_TRANSFER_SH), "localhost/silvasonic_gateway:dev"]
         assert ran[2][:3] == ["ssh", "-o", "BatchMode=yes"]
-        assert "--no-deps" in ran[2][-1] and "--force-recreate" in ran[2][-1]
+        assert "python3 scripts/compose.py recreate gateway" in ran[2][-1]
+        assert "--no-deps" not in ran[2][-1]
+        assert "--force-recreate" not in ran[2][-1]
 
     def test_warns_when_no_active_native_recorders_found(
         self, capsys: pytest.CaptureFixture[str]
