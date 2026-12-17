@@ -843,6 +843,10 @@ class TestHeavyWrapperAndPushFlow:
             ["--all"],
             ["--mirror"],
             ["--tags"],
+            ["-n"],
+            ["-n", "origin", "HEAD"],
+            ["--dry-run"],
+            ["-un", "origin", "HEAD"],
         ],
     )
     def test_push_refuses_delete_or_multi_ref_flags_before_ci_push_or_attest(
@@ -860,6 +864,18 @@ class TestHeavyWrapperAndPushFlow:
         )
         assert code == 1
         assert events == []
+
+    def test_split_push_argv_treats_short_n_as_dry_run_and_keeps_post_dash_dry_run_forwarded(
+        self,
+    ) -> None:
+        """L4: ``just push -n`` triggers dry-run; ``-- --dry-run`` stays forwarded to be refused."""
+        dry_n, fwd_n = attest._split_push_argv(["-n", "origin"])
+        assert dry_n is True
+        assert fwd_n == ["origin"]
+
+        dry_after, fwd_after = attest._split_push_argv(["--", "--dry-run", "origin"])
+        assert dry_after is False
+        assert fwd_after == ["--dry-run", "origin"]
 
     @pytest.mark.parametrize(
         "push_args",
