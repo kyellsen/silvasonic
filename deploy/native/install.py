@@ -82,7 +82,7 @@ MIN_CADDY_VERSION: tuple[int, int, int] = (2, 6, 2)
 #: First Caddy version supporting ``basic_auth`` (below this uses ``basicauth``; C1).
 CADDY_BASIC_AUTH_MIN_VERSION: tuple[int, int, int] = (2, 8, 0)
 
-#: Default Caddy binary path matching ``deploy/native/stage2/caddy/caddy.service.d/silvasonic.conf``.
+#: Default Caddy binary path matching ``stage2/caddy/caddy.service.d/silvasonic.conf``.
 DEFAULT_CADDY_BINARY: str = "/usr/bin/caddy"
 
 #: Host RAM boundary in MiB separating standard (<= 4 GB) from high-RAM (> 4 GB) stations.
@@ -258,9 +258,10 @@ class InstallerError(RuntimeError):
 
 
 class ManagedHostStateError(InstallerError):
-    """Raised when ``managed-host-files.json`` exists but is unreadable, corrupt, or invalid (C5)."""
+    """Raised when ``managed-host-files.json`` is unreadable, corrupt, or invalid (C5)."""
 
     def __init__(self, path: Path, detail: str) -> None:
+        """Create a named managed-host-state error carrying the offending file path."""
         self.path = path
         self.detail = detail
         super().__init__(
@@ -442,9 +443,7 @@ def _render_caddyfile(raw_bytes: bytes, caddy_version: tuple[int, int, int] | No
         if line.lstrip().startswith("#"):
             rendered_lines.append(line)
         else:
-            rendered_lines.append(
-                _CADDY_AUTH_DIRECTIVE_RE.sub(rf"\1{directive}\2", line, count=1)
-            )
+            rendered_lines.append(_CADDY_AUTH_DIRECTIVE_RE.sub(rf"\1{directive}\2", line, count=1))
     return "".join(rendered_lines).encode("utf-8")
 
 
@@ -479,11 +478,8 @@ def _caddy_binary_from_dropin(dropin_text: str, *, source: str = "caddy drop-in"
         if key.strip() != "ExecStart":
             continue
         val = value.strip()
-        if not val:
-            last_exec = None
-        else:
-            last_exec = val
-    if not last_exec:
+        last_exec = val or None
+    if last_exec is None:
         raise InstallerError(
             EXIT_VERIFICATION,
             f"missing non-empty ExecStart= in {source}; cannot determine Caddy binary path",
@@ -491,13 +487,9 @@ def _caddy_binary_from_dropin(dropin_text: str, *, source: str = "caddy drop-in"
     try:
         tokens = shlex.split(last_exec)
     except ValueError as exc:
-        raise InstallerError(
-            EXIT_VERIFICATION, f"malformed ExecStart= in {source}: {exc}"
-        ) from exc
+        raise InstallerError(EXIT_VERIFICATION, f"malformed ExecStart= in {source}: {exc}") from exc
     if not tokens:
-        raise InstallerError(
-            EXIT_VERIFICATION, f"empty ExecStart= command in {source}"
-        )
+        raise InstallerError(EXIT_VERIFICATION, f"empty ExecStart= command in {source}")
     binary = tokens[0].lstrip("-@+!:")
     return _validate_absolute_exec_path(binary, source=source)
 
@@ -543,7 +535,7 @@ def _check_caddy_version(
     root: Path,
     caddy_exec_path: str = DEFAULT_CADDY_BINARY,
 ) -> tuple[tuple[int, int, int], str]:
-    """Verify the Caddy binary named by the drop-in exists under ``root`` and is >= 2.6.2 (C1/C2)."""
+    """Verify the drop-in Caddy binary exists under ``root`` and is >= 2.6.2 (C1/C2)."""
     validated_exec = _validate_absolute_exec_path(caddy_exec_path, source="caddy drop-in")
     caddy_path = under_root(root, validated_exec)
     min_str = ".".join(str(x) for x in MIN_CADDY_VERSION)
@@ -3108,9 +3100,7 @@ def _read_host_mem_total_mib(root: Path) -> int:
     """Read host total memory in MiB strictly from ``<root>/proc/meminfo`` (C4/L5)."""
     meminfo_path = root / "proc" / "meminfo"
     if meminfo_path.is_symlink():
-        raise InstallerError(
-            EXIT_PRECONDITION, f"refusing symlink meminfo path: {meminfo_path}"
-        )
+        raise InstallerError(EXIT_PRECONDITION, f"refusing symlink meminfo path: {meminfo_path}")
     try:
         raw = meminfo_path.read_text(encoding="utf-8")
         return _parse_meminfo_total_mib(raw)
@@ -3591,7 +3581,9 @@ def _read_managed_host_state_raw(root: Path) -> dict[str, Any] | None:
     try:
         raw_text = state_path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:
-        raise ManagedHostStateError(state_path, f"unreadable ({type(exc).__name__}): {exc}") from exc
+        raise ManagedHostStateError(
+            state_path, f"unreadable ({type(exc).__name__}): {exc}"
+        ) from exc
 
     try:
         data = json.loads(raw_text)
@@ -3599,9 +3591,7 @@ def _read_managed_host_state_raw(root: Path) -> dict[str, Any] | None:
         raise ManagedHostStateError(state_path, f"invalid JSON: {exc}") from exc
 
     if not isinstance(data, dict):
-        raise ManagedHostStateError(
-            state_path, f"expected JSON object, got {type(data).__name__}"
-        )
+        raise ManagedHostStateError(state_path, f"expected JSON object, got {type(data).__name__}")
 
     if "files" not in data:
         raise ManagedHostStateError(state_path, "missing required key 'files'")
@@ -3693,7 +3683,7 @@ def _is_stage2_start_pending(root: Path) -> bool:
 
 
 def _set_stage2_start_pending(root: Path, pending: bool) -> None:
-    """Update ``stage2_start_pending`` in ``managed-host-files.json`` for Stage 2 stations (D2, C5)."""
+    """Update ``stage2_start_pending`` in ``managed-host-files.json`` (D2, C5)."""
     data = _read_managed_host_state_raw(root)
     if data is None:
         return
@@ -5169,7 +5159,7 @@ def _adopt_interrupted_migration_record(
     release_id: str,
     current_db_version: int,
 ) -> dict[str, Any] | None:
-    """Adopt an incomplete ``last-migration.json`` left by an interrupted run of this upgrade (C3)."""
+    """Adopt an incomplete ``last-migration.json`` from an interrupted run of this upgrade (C3)."""
     existing = _load_last_migration_record(root)
     if existing is None or existing.get("completed") is not False:
         return None

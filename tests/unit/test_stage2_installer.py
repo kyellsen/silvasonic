@@ -859,7 +859,9 @@ class TestStage2DetectionAndPreflightRefusals:
         assert code == 0, out
         rendered = (root / "etc" / "caddy" / "Caddyfile").read_text(encoding="utf-8")
         active_lines = [
-            ln.strip() for ln in rendered.splitlines() if ln.strip() and not ln.strip().startswith("#")
+            ln.strip()
+            for ln in rendered.splitlines()
+            if ln.strip() and not ln.strip().startswith("#")
         ]
         other_directive = "basic_auth" if expected_directive == "basicauth" else "basicauth"
         assert any(ln.startswith(f"{expected_directive} ") for ln in active_lines), active_lines
@@ -984,10 +986,11 @@ class TestStage2DetectionAndPreflightRefusals:
             f"ExecStart={expected_binary} ",
             "ExecStart=/usr/local/bin/caddy ",
         ).encode("utf-8")
+        dropin_rel = "deploy/native/stage2/caddy/caddy.service.d/silvasonic.conf"
         tb2, _ = _build_stage2_tarball(
             c2,
             stage=2,
-            extra_files={"deploy/native/stage2/caddy/caddy.service.d/silvasonic.conf": (custom_dropin, False)},
+            extra_files={dropin_rel: (custom_dropin, False)},
         )
         rc2, out2 = _run_installer(
             bin2,
@@ -997,7 +1000,7 @@ class TestStage2DetectionAndPreflightRefusals:
         assert rc2 == 3, out2
         assert "/usr/local/bin/caddy" in out2["error"], out2
 
-        # Once /usr/local/bin/caddy exists under root, the same tarball installs and renders from it.
+        # Once /usr/local/bin/caddy exists under root, the same tarball installs and renders.
         local_caddy = root2 / "usr" / "local" / "bin" / "caddy"
         local_caddy.parent.mkdir(parents=True, exist_ok=True)
         local_caddy.write_text(
@@ -1011,7 +1014,8 @@ class TestStage2DetectionAndPreflightRefusals:
             isolated_path=True,
         )
         assert rc2_ok == 0, out2_ok
-        assert "basicauth /* {" in (root2 / "etc" / "caddy" / "Caddyfile").read_text(encoding="utf-8")
+        caddy_text = (root2 / "etc" / "caddy" / "Caddyfile").read_text(encoding="utf-8")
+        assert "basicauth /* {" in caddy_text
 
     def test_stage1_install_never_checks_caddy_or_touches_stage2_files(
         self, tmp_path: Path
@@ -5488,7 +5492,8 @@ class TestStage2RollbackAndDataMonotonicity:
             # immediately before switching previous/current symlinks (L1 scenario).
             kill_harness = (
                 "import importlib.util, os, signal, sys\n"
-                f"spec = importlib.util.spec_from_file_location('inst_kill', {str(_INSTALL_SCRIPT)!r})\n"
+                f"script_path = {str(_INSTALL_SCRIPT)!r}\n"
+                "spec = importlib.util.spec_from_file_location('inst_kill', script_path)\n"
                 "assert spec and spec.loader\n"
                 "inst = importlib.util.module_from_spec(spec)\n"
                 "sys.modules['inst_kill'] = inst\n"
@@ -5496,7 +5501,9 @@ class TestStage2RollbackAndDataMonotonicity:
                 "def _kill_before_switch(*args, **kwargs):\n"
                 "    os.kill(os.getpid(), signal.SIGKILL)\n"
                 "inst._atomic_symlink = _kill_before_switch\n"
-                f"inst.main(['--root', {str(root)!r}, 'install', '--check-timeout', '3', {str(tb_v2)!r}])\n"
+                f"argv = ['--root', {str(root)!r}, 'install', '--check-timeout', '3', "
+                f"{str(tb_v2)!r}]\n"
+                "inst.main(argv)\n"
             )
             env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"}
             proc = subprocess.run(
