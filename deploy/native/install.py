@@ -5096,6 +5096,38 @@ def _read_release_manifest_dict(release_dir: Path) -> dict[str, Any] | None:
 _DB_MIGRATE_TIMEOUT_S = 900.0  # 600s migrate.py lock wait + 300s backup/migration headroom (L3)
 
 
+def _adopt_interrupted_migration_record(
+    root: Path,
+    *,
+    db_path: Path,
+    current_before: str | None,
+    release_id: str,
+    current_db_version: int,
+) -> dict[str, Any] | None:
+    """Adopt an incomplete ``last-migration.json`` left by an interrupted run of this upgrade (C3)."""
+    existing = _load_last_migration_record(root)
+    if existing is None or existing.get("completed") is not False:
+        return None
+    if existing.get("from_release") != current_before:
+        return None
+    if existing.get("to_release") != release_id:
+        return None
+    if existing.get("database") != str(db_path):
+        return None
+    rec_pre = existing.get("pre_version")
+    rec_post = existing.get("post_version")
+    if (
+        isinstance(rec_pre, bool)
+        or not isinstance(rec_pre, int)
+        or isinstance(rec_post, bool)
+        or not isinstance(rec_post, int)
+    ):
+        return None
+    if rec_post <= rec_pre or current_db_version < rec_post:
+        return None
+    return existing
+
+
 def _run_pre_switch_db_migration(
     root: Path,
     env: StationEnv,
@@ -5184,6 +5216,20 @@ def _run_pre_switch_db_migration(
             "completed": False,
         }
         _save_last_migration_record(root, record)
+    elif post_version == pre_version:
+        adopted = _adopt_interrupted_migration_record(
+            root,
+            db_path=db_path,
+            current_before=current_before,
+            release_id=release_id,
+            current_db_version=post_version,
+        )
+        if adopted is not None:
+            record = adopted
+            actions.append(
+                f"adopted interrupted migration record {current_before} -> {release_id} "
+                f"(schema {adopted['pre_version']} -> {adopted['post_version']})"
+            )
 
     if post_version < min_schema_version:
         msg = (
