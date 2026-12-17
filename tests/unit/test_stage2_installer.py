@@ -8113,7 +8113,10 @@ class TestStage2IsolationZstdAndDocstring:
         [
             ("non_string_release", {"release": 123, "files": []}),
             ("unsafe_file_path", {"files": ["../../etc/passwd"]}),
-            ("preserved_entry_not_object", {"files": [], "preserved": {"etc/caddy/Caddyfile": "x"}}),
+            (
+                "preserved_entry_not_object",
+                {"files": [], "preserved": {"etc/caddy/Caddyfile": "x"}},
+            ),
             (
                 "preserved_backup_not_string",
                 {"files": [], "preserved": {"etc/caddy/Caddyfile": {"backup": 42}}},
@@ -8175,16 +8178,22 @@ class TestStage2IsolationZstdAndDocstring:
         bin_dir, log_file, _ = _install_fake_tools(tmp_path, root=root)
         _init_station_env(bin_dir, root)
 
-        tb_v1, _ = _build_stage2_tarball(tmp_path / "v1", version="0.13.0", commit="1" * 40, stage=2)
+        tb_v1, _ = _build_stage2_tarball(
+            tmp_path / "v1", version="0.13.0", commit="1" * 40, stage=2
+        )
         tb_v2, rel_v2 = _build_stage2_tarball(
             tmp_path / "v2", version="0.14.0", commit="2" * 40, stage=2
         )
         assert (
-            _run_installer(bin_dir, ["--root", str(root), "install", "--skip-models", str(tb_v1)])[0]
+            _run_installer(bin_dir, ["--root", str(root), "install", "--skip-models", str(tb_v1)])[
+                0
+            ]
             == 0
         )
         assert (
-            _run_installer(bin_dir, ["--root", str(root), "install", "--skip-models", str(tb_v2)])[0]
+            _run_installer(bin_dir, ["--root", str(root), "install", "--skip-models", str(tb_v2)])[
+                0
+            ]
             == 0
         )
         # Remove install lock so we prove rollback refuses before creating one.
