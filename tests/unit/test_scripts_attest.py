@@ -879,3 +879,67 @@ class TestHeavyWrapperAndPushFlow:
             gh_bin="/usr/bin/gh",
         )
         assert code == 0
+
+    def test_push_ignores_inherited_tiers_base_env_and_labels_narrowed_status(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Inherited ``TIERS_BASE`` must never narrow ``just push`` past ``<remote>/main``."""
+        repo, base_sha = _init_repo(tmp_path)
+        _git(repo, "update-ref", "refs/remotes/origin/main", base_sha)
+
+        api_file = repo / "services" / "api" / "src" / "silvasonic" / "api" / "x.py"
+        api_file.parent.mkdir(parents=True, exist_ok=True)
+        api_file.write_text("x = 1\n", encoding="utf-8")
+        _git(repo, "add", "--", str(api_file.relative_to(repo)))
+        _git(repo, "commit", "-q", "-m", "feat: api change")
+        api_sha = _git(repo, "rev-parse", "HEAD")
+
+        (repo / "README.md").write_text("docs follow-up\n", encoding="utf-8")
+        _git(repo, "add", "--", "README.md")
+        _git(repo, "commit", "-q", "-m", "docs: note")
+
+        # Stale TIERS_BASE pointing at api_sha would hide the API commit if honoured.
+        monkeypatch.setenv("TIERS_BASE", api_sha)
+        seen_base: list[str] = []
+        gh_calls: list[list[str]] = []
+        ticks = iter([0.0, 42.0])
+
+        code = attest.run_push(
+            [],
+            cwd=repo,
+            pipeline_runner=lambda base: (seen_base.append(base), 0)[1],
+            push_runner=lambda _cmd, _env: _done(0),
+            gh_runner=lambda cmd: (gh_calls.append(cmd), _done(0))[1],
+            gh_bin="/usr/bin/gh",
+            clock=lambda: next(ticks),
+        )
+        assert code == 0
+        assert seen_base == [base_sha]
+        desc_args = [arg for arg in gh_calls[0] if arg.startswith("description=")]
+        assert len(desc_args) == 1
+        desc = desc_args[0].removeprefix("description=")
+        assert "selected tiers" in desc
+        assert base_sha[:12] in desc
+        assert "full pipeline" not in desc
+
+    def test_push_description_says_full_pipeline_when_base_is_empty(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Without a merge-base, ``just push`` runs full CI and labels it as full pipeline."""
+        repo, _ = _init_repo(tmp_path)
+        monkeypatch.delenv("TIERS_BASE", raising=False)
+        gh_calls: list[list[str]] = []
+        ticks = iter([0.0, 15.0])
+
+        code = attest.run_push(
+            [],
+            cwd=repo,
+            pipeline_runner=lambda _base: 0,
+            push_runner=lambda _cmd, _env: _done(0),
+            gh_runner=lambda cmd: (gh_calls.append(cmd), _done(0))[1],
+            gh_bin="/usr/bin/gh",
+            clock=lambda: next(ticks),
+        )
+        assert code == 0
+        desc_args = [arg for arg in gh_calls[0] if arg.startswith("description=")]
+        assert desc_args == ["description=full pipeline green locally in 00:15"]
