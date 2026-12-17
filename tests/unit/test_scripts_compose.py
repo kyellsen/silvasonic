@@ -769,3 +769,156 @@ class TestRecreateSingleService:
             if tok == "--label" and i + 1 < len(plan.run_cmd)
         ]
         assert not any(lbl.startswith("io.podman.compose.config-hash=") for lbl in labels)
+
+    def test_recreate_allows_api_when_fleet_profile_inactive(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """M2: api is a leaf when fleet-agent's profile is inactive (no SILVASONIC_FLEET_URL)."""
+        root = Path(__file__).resolve().parents[2]
+        work = tmp_path / "station"
+        work.mkdir()
+        (work / "compose.yml").write_text(
+            (root / "compose.yml").read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        (work / ".env").write_text(
+            f"SILVASONIC_WORKSPACE_PATH={work / 'ws'}\nSILVASONIC_RUNTIME_PATH={work / 'rt'}\n",
+            encoding="utf-8",
+        )
+        for key in list(os.environ):
+            if key.startswith("SILVASONIC_"):
+                monkeypatch.delenv(key, raising=False)
+
+        plan = compose_mod.build_recreate_plan("api", project_root=work)
+        assert plan.container_name == "silvasonic-api"
+        assert plan.service == "api"
+
+        # Non-leaf services whose dependents are always active stay refused.
+        with pytest.raises(ValueError, match="api"):
+            compose_mod.build_recreate_plan("controller", project_root=work)
+        with pytest.raises(ValueError, match="controller"):
+            compose_mod.build_recreate_plan("redis", project_root=work)
+
+    @pytest.mark.parametrize(
+        ("extra_key", "extra_val"),
+        [
+            ("cap_add", ["NET_ADMIN"]),
+            ("security_opt", ["no-new-privileges:true"]),
+            ("read_only", True),
+            ("tmpfs", ["/tmp"]),
+            ("devices", ["/dev/snd:/dev/snd"]),
+            ("user", "1000:1000"),
+        ],
+    )
+    def test_recreate_refuses_unsupported_compose_keys(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        extra_key: str,
+        extra_val: object,
+    ) -> None:
+        """L1: untranslated compose runtime keys raise ValueError instead of silent drop."""
+        root = Path(__file__).resolve().parents[2]
+        work = tmp_path / "station"
+        work.mkdir()
+        doc = yaml.safe_load((root / "compose.yml").read_text(encoding="utf-8"))
+        doc["services"]["gateway"][extra_key] = extra_val
+        (work / "compose.yml").write_text(yaml.safe_dump(doc), encoding="utf-8")
+        (work / ".env").write_text(
+            f"SILVASONIC_WORKSPACE_PATH={work / 'ws'}\nSILVASONIC_RUNTIME_PATH={work / 'rt'}\n",
+            encoding="utf-8",
+        )
+        for key in list(os.environ):
+            if key.startswith("SILVASONIC_"):
+                monkeypatch.delenv(key, raising=False)
+
+        with pytest.raises(ValueError, match=extra_key):
+            compose_mod.build_recreate_plan("gateway", project_root=work)
+
+    def test_recreate_parses_env_file_with_dotenv_quote_stripping(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """L1: env_file entries use dotenv quote-stripping via -e KEY, not raw --env-file."""
+        root = Path(__file__).resolve().parents[2]
+        work = tmp_path / "station"
+        work.mkdir()
+        (work / "compose.yml").write_text(
+            (root / "compose.yml").read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        (work / ".env").write_text(
+            f"SILVASONIC_WORKSPACE_PATH={work / 'ws'}\n"
+            f"SILVASONIC_RUNTIME_PATH={work / 'rt'}\n"
+            'SILVASONIC_QUOTED="hello world"\n'
+            "SILVASONIC_SINGLE='abc'\n",
+            encoding="utf-8",
+        )
+        for key in list(os.environ):
+            if key.startswith("SILVASONIC_"):
+                monkeypatch.delenv(key, raising=False)
+
+        plan = compose_mod.build_recreate_plan("gateway", project_root=work)
+        assert "--env-file" not in plan.run_cmd
+        env_flags = [
+            plan.run_cmd[i + 1]
+            for i, tok in enumerate(plan.run_cmd)
+            if tok == "-e" and i + 1 < len(plan.run_cmd)
+        ]
+        assert "SILVASONIC_QUOTED" in env_flags
+        assert "SILVASONIC_SINGLE" in env_flags
+        assert plan.run_env["SILVASONIC_QUOTED"] == "hello world"
+        assert plan.run_env["SILVASONIC_SINGLE"] == "abc"
+        assert "hello world" not in " ".join(plan.run_cmd)
+
+    @pytest.mark.parametrize(
+        ("service", "enable_fleet"),
+        [
+            ("gateway", True),
+            ("processor", True),
+            ("fleet-agent", True),
+            ("db-viewer", True),
+            ("api", False),
+        ],
+    )
+    def test_recreate_leaf_services_match_compose_parity(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        service: str,
+        enable_fleet: bool,
+    ) -> None:
+        """L1: every leaf service plan matches compose.yml limits, oom, ports and config-hash."""
+        root = Path(__file__).resolve().parents[2]
+        work = tmp_path / "station"
+        work.mkdir()
+        raw_text = (root / "compose.yml").read_text(encoding="utf-8")
+        (work / "compose.yml").write_text(raw_text, encoding="utf-8")
+        svc_cfg = yaml.safe_load(raw_text)["services"][service]
+        env_lines = [
+            f"SILVASONIC_WORKSPACE_PATH={work / 'ws'}",
+            f"SILVASONIC_RUNTIME_PATH={work / 'rt'}",
+            "SILVASONIC_DB_VIEWER_RUN=true",
+        ]
+        if enable_fleet:
+            env_lines.extend(
+                [
+                    "SILVASONIC_FLEET_URL=https://fleet.silvasonic.de",
+                    f"SILVASONIC_FLEET_TOKEN=sft_{'h' * 43}",
+                ]
+            )
+        (work / ".env").write_text("\n".join(env_lines) + "\n", encoding="utf-8")
+        for key in list(os.environ):
+            if key.startswith("SILVASONIC_"):
+                monkeypatch.delenv(key, raising=False)
+
+        plan = compose_mod.build_recreate_plan(service, project_root=work)
+        cmd = plan.run_cmd
+        assert plan.container_name == svc_cfg["container_name"]
+        assert f"--oom-score-adj={TIER1_OOM_SCORE_ADJ}" in cmd
+        assert cmd[cmd.index("--memory") + 1] == str(svc_cfg["mem_limit"])
+        assert cmd[cmd.index("--cpus") + 1] == str(svc_cfg["cpus"])
+        assert cmd[cmd.index("--restart") + 1] == str(svc_cfg["restart"])
+        if svc_cfg.get("healthcheck"):
+            assert "--health-cmd" in cmd
+        if svc_cfg.get("ports"):
+            assert "-p" in cmd
+        labels = [cmd[i + 1] for i, tok in enumerate(cmd) if tok == "--label" and i + 1 < len(cmd)]
+        assert any(lbl.startswith("io.podman.compose.config-hash=") for lbl in labels)
