@@ -4,17 +4,21 @@
 Single source of truth used by ``scripts/ci.py``, ``scripts/test.py``,
 ``scripts/attest.py``, ``scripts/ci_tier.py``, and ``scripts/git-hooks/pre-push``.
 
-Semantics (fail-closed — a doubt selects more, never less):
+Semantics (safe by construction — default is every tier and stage):
 - ``[tool.tiers].push`` (``unit``) is always on and never narrowed away: it runs
   on every pull request, every push to ``main``, and in the pre-push hook,
   whatever paths changed (docs and tests feed unit tests directly).
-- ``[tool.tiers.paths]`` narrows only the expensive tiers (``integration``,
-  ``system``, ``smoke``, ``e2e``, ``rust``, ``web``, ``images``, ``bundle``).
+- ``[tool.tiers].always_full`` overrides any narrowing glob (e.g. OpenAPI specs
+  under ``docs/api/``, ``deploy/native/README.md``, generated web API type files)
+  and forces every tier.
+- ``[tool.tiers.paths]`` narrows only explicitly proved path families (currently
+  ``docs/**`` & ``**/*.md`` -> ``unit`` only; ``web/**`` -> ``unit``, ``web``,
+  ``e2e`` only).
 - Globs are anchored at the repository root; ``**`` spans zero or more directories.
-- A path matching both an active expensive tier and ``none`` selects the active
-  tier(s) plus the always-on ``push`` tier(s).
+- A path matching both an active tier and ``none`` selects the active tier(s)
+  plus the always-on ``push`` tier(s).
 - A path matching only ``none`` selects only the always-on ``push`` tier(s).
-- A path matching no glob in any key (unknown path) selects every tier.
+- Every other path (matching no glob in ``paths``) selects every tier by default.
 - Empty ``TIERS_BASE``, all-zero SHA, unreadable base, empty diff, or a tag ref
   (``refs/tags/...``) selects every tier.
 
@@ -63,6 +67,7 @@ class TiersConfig:
     paths: dict[str, tuple[str, ...]]
     all_tiers: frozenset[str]
     rest_tiers: frozenset[str]
+    always_full: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -167,6 +172,12 @@ def load_tiers_config(root: Path = PROJECT_ROOT) -> TiersConfig:
     if not isinstance(raw_push, list) or not all(isinstance(x, str) for x in raw_push):
         raise ValueError(f"[tool.tiers].push must be a list of strings in {pyproject_path}")
 
+    raw_always_full = tool_tiers.get("always_full", [])
+    if not isinstance(raw_always_full, list) or not all(
+        isinstance(x, str) for x in raw_always_full
+    ):
+        raise ValueError(f"[tool.tiers].always_full must be a list of strings in {pyproject_path}")
+
     raw_paths = tool_tiers.get("paths")
     if not isinstance(raw_paths, dict) or not raw_paths:
         raise ValueError(f"Missing or empty [tool.tiers.paths] table in {pyproject_path}")
@@ -193,6 +204,7 @@ def load_tiers_config(root: Path = PROJECT_ROOT) -> TiersConfig:
         paths=paths,
         all_tiers=all_tiers,
         rest_tiers=all_tiers - frozenset(push),
+        always_full=tuple(raw_always_full),
     )
 
 
@@ -200,7 +212,8 @@ def select_tiers_for_paths(paths: Sequence[str], config: TiersConfig) -> TierSel
     """Return the required tiers for ``paths`` according to ``config``.
 
     Always includes ``config.push`` (e.g. ``unit``), which is never narrowed away.
-    Empty path lists and any path matched by no glob fail closed to all tiers.
+    Empty path lists, ``always_full`` overrides, and any path matched by no glob
+    select all tiers.
     """
     normalized = tuple(_normalize_path(p) for p in paths if _normalize_path(p))
     if not normalized:
@@ -215,11 +228,15 @@ def select_tiers_for_paths(paths: Sequence[str], config: TiersConfig) -> TierSel
     none_globs = config.paths.get("none", ())
     active_items = [(tier, globs) for tier, globs in config.paths.items() if tier != "none"]
 
-    # Push tiers (unit) are always on; the path table narrows only expensive tiers.
+    # Push tiers (unit) are always on; only explicit narrowings reduce the rest.
     selected: set[str] = set(config.push)
+    full_overrides: list[str] = []
     unknown: list[str] = []
 
     for path in normalized:
+        if any(glob_match(path, g) for g in config.always_full):
+            full_overrides.append(path)
+            continue
         matched_active = [
             tier for tier, globs in active_items if any(glob_match(path, g) for g in globs)
         ]
@@ -230,13 +247,15 @@ def select_tiers_for_paths(paths: Sequence[str], config: TiersConfig) -> TierSel
             continue
         unknown.append(path)
 
-    if unknown:
-        preview = ", ".join(unknown[:3])
-        suffix = f" (+{len(unknown) - 3} more)" if len(unknown) > 3 else ""
+    if full_overrides or unknown:
+        trigger = [*full_overrides, *unknown]
+        preview = ", ".join(trigger[:3])
+        suffix = f" (+{len(trigger) - 3} more)" if len(trigger) > 3 else ""
+        label = "full-tier path(s)" if full_overrides and not unknown else "path(s)"
         return TierSelection(
             tiers=config.all_tiers,
             all_selected=True,
-            reason=f"unknown path(s) {preview}{suffix} select all tiers",
+            reason=f"{label} {preview}{suffix} select all tiers",
             changed_files=normalized,
             unknown_files=tuple(unknown),
         )

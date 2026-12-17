@@ -231,264 +231,42 @@ filterwarnings = [
 [tool.coverage.run]
 omit = ["*/tests/*", "tests/*", "*/test_utils/*"]
 
-# --- PATH-BASED CI TIERS ---
-# Binding vocabulary matching copier_repo:
-# - `push`: always-on tiers (`unit`) executed after the static gate on every PR,
-#   every push to `main`, `just ci`, and the pre-push hook — never narrowed away
-#   because docs, contracts, and tests feed the unit suite directly.
-# - `paths`: root-anchored globs (`**` spans directories) narrowing ONLY the
-#   eight expensive tiers (`integration`, `system`, `smoke`, `e2e`, `rust`,
-#   `web`, `images`, `bundle`).
-#   - `none`: paths that need no expensive tier (static gate + always-on `unit` only).
-#   - A path matching both an active expensive tier and `none` selects the active
-#     tier(s) plus always-on `unit`.
-#   - A path matching no glob at all (e.g. pyproject.toml, uv.lock, ci.yml,
-#     .python-version, or any unknown file) fails closed and selects every tier.
+# --- PATH-BASED CI TIERS (safe by construction) ---
+# Default: every changed path selects EVERY tier and stage.
+# Only three narrowings exist in this package, each proved by a unit test from
+# the repository tree (`tests/unit/test_scripts_tiers.py`):
+# 1. `docs/**` and `**/*.md` (outside `always_full`) -> always-on `push` (`unit`) only.
+# 2. `web/**` (outside `always_full`) -> `unit`, `web`, and `e2e` only
+#    (`e2e` still triggers `Build Images` for `gateway` and `fleet`).
+# 3. `push` to `refs/heads/main` always builds and uploads the `release` artefacts
+#    (enforced in `scripts/ci_tier.py`).
+#
+# Everything else — services, packages, crates, deploy, contracts, scripts,
+# tests, config, workflows, root manifests, and any unclassified path — stays
+# unnamed in `[tool.tiers.paths]` and therefore falls through to every tier.
+# `always_full` overrides the two narrowing globs for files inside `docs/**`,
+# `**/*.md`, or `web/**` that other tiers read.
 
 [tool.tiers]
 push = ["unit"]
+always_full = [
+    "docs/api/*.yaml",
+    "docs/api/*.yml",
+    "deploy/native/README.md",
+    "services/bats/models/ATTRIBUTION.md",
+    "services/bats/src/silvasonic/bats/golden/README.md",
+    "web/src/lib/api/schema.d.ts",
+    "web/src/lib/api/fleet-schema.d.ts",
+    "web/scripts/e2e-container.mjs",
+]
 
 [tool.tiers.paths]
-integration = [
-    "packages/*/src/**",
-    "packages/*/pyproject.toml",
-    "packages/*/tests/integration/**",
-    "packages/*/tests/conftest.py",
-    "packages/*/tests/fixtures/**",
-    "services/*/src/**",
-    "services/*/pyproject.toml",
-    "services/*/tests/integration/**",
-    "services/*/tests/conftest.py",
-    "services/*/tests/fixtures/**",
-    "tests/integration/**",
-    "tests/fixtures/**",
-    "conftest.py",
-    "docs/api/*.yaml",
-    "docs/api/*.yml",
-    "contracts/*/**",
-    "config/**",
-    ".env.example",
-]
-system = [
-    "packages/*/src/**",
-    "packages/*/pyproject.toml",
-    "packages/*/tests/fixtures/**",
-    "services/*/src/**",
-    "services/*/pyproject.toml",
-    "services/*/Containerfile",
-    "services/gateway/Caddyfile",
-    "services/bats/models/**",
-    "services/birdnet/notices/**",
-    "services/db-viewer/package.json",
-    "services/*/tests/fixtures/**",
-    "docs/api/openapi.yaml",
-    "contracts/*/**",
-    "crates/silvasonic-recorder/**",
-    "Cargo.toml",
-    "Cargo.lock",
-    "tests/system/**",
-    "tests/fixtures/**",
-    "conftest.py",
-    "compose.yml",
-    ".containerignore",
-    "config/**",
-    ".env.example",
-    "deploy/fleet/**",
-    "deploy/prototype/station.yml",
-    "scripts/build.py",
-    "scripts/compose.py",
-    "scripts/pull_images.py",
-    "scripts/compare_images.py",
-    "scripts/rust_gate.py",
-]
-smoke = [
-    "packages/*/src/**",
-    "packages/*/pyproject.toml",
-    "packages/*/tests/fixtures/**",
-    "services/*/src/**",
-    "services/*/pyproject.toml",
-    "services/*/Containerfile",
-    "services/gateway/Caddyfile",
-    "services/bats/models/**",
-    "services/birdnet/notices/**",
-    "services/db-viewer/package.json",
-    "services/*/tests/fixtures/**",
-    "docs/api/openapi.yaml",
-    "contracts/*/**",
-    "crates/silvasonic-recorder/**",
-    "Cargo.toml",
-    "Cargo.lock",
-    "tests/smoke/**",
-    "tests/fixtures/**",
-    "conftest.py",
-    "compose.yml",
-    ".containerignore",
-    "config/**",
-    "deploy/fleet/**",
-    "deploy/native/stage2/caddy/Caddyfile",
-    "scripts/build.py",
-    "scripts/compose.py",
-    "scripts/pull_images.py",
-    "scripts/compare_images.py",
-    "scripts/rust_gate.py",
-]
-e2e = [
-    "tests/e2e/**",
-    "tests/fixtures/**",
-    "conftest.py",
-    "docs/api/openapi.yaml",
-    "deploy/native/stage2/caddy/Caddyfile",
-    "web/src/**",
-    "web/e2e/**",
-    "web/e2e-stack/**",
-    "web/messages/**",
-    "web/static/**",
-    "web/vendor/**",
-    "web/project.inlang/**",
-    "web/package.json",
-    "web/pnpm-lock.yaml",
-    "web/pnpm-workspace.yaml",
-    "web/paraglide.config.ts",
-    "web/svelte.config.js",
-    "web/tsconfig.json",
-    "web/vite.config.ts",
-    "web/playwright.config.ts",
-    "web/playwright.stack.config.ts",
-    "web/scripts/e2e-container.mjs",
-    "web/scripts/compile-i18n.mjs",
-    "web/scripts/sync-design.mjs",
-    ".node-version",
-    "services/api/src/**",
-    "services/api/pyproject.toml",
-    "services/api/Containerfile",
-    "services/gateway/Containerfile",
-    "services/gateway/Caddyfile",
-    "packages/core/src/**",
-    "packages/apikit/src/**",
-    "packages/test-utils/src/**",
-    "compose.yml",
-    ".containerignore",
-    "config/**",
-    "scripts/build.py",
-    "scripts/compose.py",
-    "scripts/pull_images.py",
-]
-rust = [
-    "crates/**",
-    "Cargo.toml",
-    "Cargo.lock",
-    "contracts/*/**",
-    "scripts/rust_gate.py",
-]
-web = [
-    "web/**",
-    ".node-version",
-    "docs/api/*.yaml",
-    "docs/api/*.yml",
-    "scripts/web_check.py",
-]
-images = [
-    "services/*/Containerfile",
-    "services/gateway/Caddyfile",
-    "services/*/src/**",
-    "services/*/pyproject.toml",
-    "services/bats/models/**",
-    "services/birdnet/notices/**",
-    "services/db-viewer/package.json",
-    "docs/api/openapi.yaml",
-    "web/src/**",
-    "web/messages/**",
-    "web/static/**",
-    "web/vendor/**",
-    "web/project.inlang/**",
-    "web/package.json",
-    "web/pnpm-lock.yaml",
-    "web/pnpm-workspace.yaml",
-    "web/paraglide.config.ts",
-    "web/svelte.config.js",
-    "web/tsconfig.json",
-    "web/vite.config.ts",
-    "web/scripts/compile-i18n.mjs",
-    "web/scripts/sync-design.mjs",
-    ".node-version",
-    "packages/*/src/**",
-    "packages/*/pyproject.toml",
-    "compose.yml",
-    ".containerignore",
-    "config/**",
-    "deploy/fleet/**",
-    "deploy/prototype/station.yml",
-    "scripts/build.py",
-    "scripts/compose.py",
-    "scripts/pull_images.py",
-    "scripts/compare_images.py",
-    ".github/workflows/arm64-build.yml",
-    ".github/workflows/fleet-image.yml",
-]
-bundle = [
-    "deploy/native/**",
-    "deploy/network-helper/**",
-    "deploy/wifi-watchdog/**",
-    "scripts/build_release.py",
-    "scripts/build_venv.py",
-    "scripts/model_assets.py",
-    "scripts/fetch_release.py",
-    "services/birdnet/notices/**",
-    "crates/silvasonic-recorder/**",
-    "Cargo.toml",
-    "Cargo.lock",
-    "contracts/*/**",
-    "config/**",
-    "packages/*/src/**",
-    "packages/*/pyproject.toml",
-    "services/*/src/**",
-    "services/*/pyproject.toml",
-    ".github/workflows/stage2-bundle.yml",
-]
-none = [
-    "**/*.md",
-    "docs/**",
-    "mkdocs.yml",
-    "LICENCE",
-    ".gitignore",
-    ".cursorrules",
-    ".gemini/**",
-    ".agent/**",
-    ".github/copilot-instructions.md",
-    ".github/dependabot.yml",
-    ".github/workflows/docs-deploy.yml",
-    ".github/workflows/python-315-watch.yml",
-    "**/.gitkeep",
-    "tests/unit/**",
-    "packages/*/tests/unit/**",
-    "packages/tests/tests/unit/**",
-    "services/*/tests/unit/**",
-    "scripts/attest.py",
-    "scripts/birdnet_model_probe.py",
-    "scripts/clean.py",
-    "scripts/deploy_dev.py",
-    "scripts/export_contracts.py",
-    "scripts/fix.py",
-    "scripts/flash_station.py",
-    "scripts/git-hooks/**",
-    "scripts/lint.py",
-    "scripts/loc.py",
-    "scripts/logs.py",
-    "scripts/measure_birdnet_models.py",
-    "scripts/measure_station.py",
-    "scripts/migrate.py",
-    "scripts/nuke.py",
-    "scripts/pr.py",
-    "scripts/prune.py",
-    "scripts/python315_watch.py",
-    "scripts/spikes/**",
-    "scripts/start.py",
-    "scripts/status.py",
-    "scripts/stop.py",
-    "scripts/tier_scan.py",
-    "scripts/workpack_gate.sh",
-    ".keep",
-    "workpack.toml",
-    "prototypes/**",
-    "deploy/prototype/**",
-]
+integration = []
+system = []
+smoke = []
+e2e = ["web/**"]
+rust = []
+web = ["web/**"]
+images = []
+bundle = []
+none = ["docs/**", "**/*.md"]
