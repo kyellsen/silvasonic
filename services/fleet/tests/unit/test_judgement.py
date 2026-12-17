@@ -108,6 +108,35 @@ class TestReportState:
         example["microphones"][0]["recording"]["state"] = "failed"
         assert _state(example) == "error"
 
+    def test_enabled_enrolled_disconnected_microphone_is_degraded_and_not_stalled(
+        self, example: dict[str, Any]
+    ) -> None:
+        """F3: enabled, enrolled, unplugged mic degrades the station without error or stall."""
+        mic = example["microphones"][1]
+        mic["enabled"] = True
+        mic["enrollment_state"] = "enrolled"
+        mic["connection_state"] = "disconnected"
+        mic["recording"]["state"] = "stopped"
+        _stall(mic, example["sent_at"], minutes=600)
+        report = StationReport.model_validate(example)
+
+        assert _state(example) == "degraded"
+        assert stalled_microphones(report, STALLED_AFTER) == []
+        assert str(mic["id"]) not in [str(m.id) for m in judged_microphones(report)]
+
+    @pytest.mark.parametrize(
+        "change",
+        [{"enabled": False}, {"enrollment_state": "pending"}, {"enrollment_state": "ignored"}],
+    )
+    def test_disconnected_microphone_that_is_disabled_or_not_enrolled_stays_ok(
+        self, example: dict[str, Any], change: dict[str, Any]
+    ) -> None:
+        mic = example["microphones"][1]
+        mic.update(change)
+        mic["connection_state"] = "disconnected"
+        mic["recording"]["state"] = "stopped"
+        assert _state(example) == "ok"
+
 
 @pytest.mark.unit
 class TestStalledMicrophones:
