@@ -433,7 +433,7 @@ jobs:
               "etc/systemd/system/silvasonic-api.service",
               "etc/systemd/system/silvasonic-birdnet.service.d/20-silvasonic-ram.conf",
               "etc/caddy/Caddyfile",
-              "etc/caddy/caddy.service.d/silvasonic.conf",
+              "etc/systemd/system/caddy.service.d/silvasonic.conf",
               "etc/systemd/journald.conf.d/50-silvasonic.conf",
               "etc/silvasonic/credentials/encryption-key",
           ):
