@@ -31,11 +31,10 @@ Image=localhost/silvasonic_fleet:latest
 Network=host
 
 EnvironmentFile=/etc/silvasonic-fleet/fleet.env
-# Optional file for notification channel URLs (mode 0600): keeps channel
-# secrets separate from general settings and lets the unit start before
-# channels are configured.
-EnvironmentFile=-/etc/silvasonic-fleet/notify.env
 Environment=SILVASONIC_FLEET_SERVER_DB_PATH=/data/fleet/fleet.db
+# Forward notification channel URLs from [Service] EnvironmentFile=- below when
+# that optional file is present; Podman omits a value-less --env key when unset.
+Environment=SILVASONIC_FLEET_SERVER_NOTIFY_URLS
 
 # The database: station tokens, stations, alerts, history.
 Volume=/var/lib/silvasonic-fleet:/data/fleet:Z
@@ -67,6 +66,11 @@ StopTimeout=30
 
 [Service]
 Restart=always
+# Optional file for notification channel URLs (mode 0600): systemd's leading '-'
+# ignores a missing file cleanly (Quadlet [Container] EnvironmentFile= has no
+# '-' prefix and treats '-/...' as a relative path). Loaded into the unit's env
+# and forwarded selectively via [Container] Environment=SILVASONIC_FLEET_SERVER_NOTIFY_URLS.
+EnvironmentFile=-/etc/silvasonic-fleet/notify.env
 # Allow time for pulling a newly tagged image before systemd times out start.
 TimeoutStartSec=300
 # Above StopTimeout, so systemd does not kill what Podman is still stopping.
