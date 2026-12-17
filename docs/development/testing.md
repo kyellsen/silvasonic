@@ -75,32 +75,38 @@ just test-cov-all    # Combined coverage map (Unit+Int+System+Smoke+E2E)
 ### Quality Gates
 
 ```bash
-just c               # Fast dev check (~25s, run by pre-push on branch pushes):
-                     #   Lock + Ruff + Type-ignore + Tiers + Release + ty + Unit Tests
-just c --static      # Static checks only (~2–5s, run by the pre-commit hook)
+just c               # Static quality gate only (~2-5s, no tests; run by pre-commit):
+                     #   Lock + Ruff + Type-ignore + Tiers + Release + Workflow Audit + ty + Rust Static
+just c --full        # Static gate + Dep Audit + Containerfile Lint (still no tests)
+just test            # Dev tests: Unit + Integration + Rust (honours TIERS_BASE; run by pre-push)
 just v               # Manual local verification:
-                     #   Fast Check + DB-Integration Tests (Podman / Testcontainers)
-just ci              # Full CI pipeline (> 4m):
-                     #   Lock → Audit → Lint → Type → Rust → Web → Unit → Int
-                     #   → Containerfile → Build → Build Recorder → System → Smoke → E2E
-just attest          # Run `just ci` on a clean tree and post the `local-ci` commit status
-just attest --dry-run  # Same full run, prints the `gh api` call without posting
+                     #   Static gate + Unit + Rust + DB-Integration Tests (Podman / Testcontainers)
+just ci              # Full CI pipeline (obeys TIERS_BASE; pass --full to run every stage):
+                     #   Lock → Audit → Containerfile → Lint → Tiers → Release → Workflow Audit
+                     #   → ty → Rust Static → Web → Unit → Rust Tests → Int → Clear → Build Images
+                     #   → Build Recorder → System → Smoke → E2E
+just ci-push         # Fast slice: static gate + [tool.tiers].push tiers (obeys TIERS_BASE)
+just ci-rest         # Remaining slice: every tier after ci-push (obeys TIERS_BASE)
+just push [args...]  # Clean tree → selected `just ci` (via SILVASONIC_HEAVY) → git push → `local-ci`
+just attest          # Marking half: clean-tree `just ci` + `local-ci` commit status (no git push)
+just attest --dry-run  # Same run, prints the `gh api` call without posting
 ```
 
 > [!NOTE]
-> The versioned Git hooks in `scripts/git-hooks/` (configured via `just install-hooks` / `core.hooksPath`) run `commit-msg` (Conventional Commits), `pre-commit` (`just fix` on staged Python files, `just check --static`, and — only when files under `web/` are staged — Biome lint + `svelte-check` via `scripts/web_check.py`), and `pre-push` (`just check`, ~25 s, Podman-free, on branch pushes; skips tag-only pushes `refs/tags/...`). On GitHub Actions, `Full Pipeline (ci)` runs in three tiers (`docs`, `fast`, or `full`; see *GitHub Actions CI Tiers* below) while `just check` (`just c`), `just verify` (`just v`), and `just ci` keep their full local suites.
+> The versioned Git hooks in `scripts/git-hooks/` (configured via `just install-hooks` / `core.hooksPath`) run `commit-msg` (Conventional Commits), `pre-commit` (`just fix` on staged Python files, `just check` — static gate only, no tests — and, only when files under `web/` are staged, Biome lint + `svelte-check` via `scripts/web_check.py`), and `pre-push` (`just check` followed by `TIERS_BASE=<upstream> just test`, honouring `[tool.tiers.paths]` against the upstream commit; skips tag-only pushes `refs/tags/...` and skips redundant local checks when invoked from `just push`, while global hooks such as `private-address-guard` still run).
 
 ### When to Run What
 
 | Situation              | Command            | What it covers                                  |
 | ---------------------- | ------------------ | ----------------------------------------------- |
-| During development     | `just test`        | Unit + Integration (quick feedback)             |
-| Before every push / PR | `just c`           | Lint, types, unit tests (no containers; pre-push) |
-| Local DB/Redis check   | `just v`           | Code Quality + Integration Tests (Podman)       |
+| Before every commit    | `just c`           | Static gate only, no tests (pre-commit)         |
+| During development     | `just test`        | Unit + Integration + Rust (honours `TIERS_BASE`) |
+| Before every push / PR | `just push`        | Clean-tree selected `just ci`, `git push`, `local-ci` |
+| Local DB/Redis check   | `just v`           | Static gate + Unit + Rust + Integration (Podman) |
 | Thorough test run      | `just test-all`    | All test suites except hardware                 |
-| Verify Full CI         | `just ci`          | Full pipeline incl. build                       |
-| Attest PR head locally | `just attest`      | Clean-tree `just ci` + `local-ci` commit status |
-| Before release         | `just ci`          | All automated gates (see Release Checklist)     |
+| Verify Full CI         | `just ci --full`   | Full pipeline incl. container builds (ignores `TIERS_BASE`) |
+| Mark HEAD without push | `just attest`      | Clean-tree `just ci` + `local-ci` commit status |
+| Before release         | `just ci --full`   | All automated gates (see Release Checklist)     |
 | Release test audit     | `just test-cov-all`| Combined coverage map for Changed-Path Audit    |
 | With USB mic connected | `just test-hw-all` | Real hardware detection + native capture        |
 
@@ -159,7 +165,7 @@ systemd-run --user --scope --quiet --collect -p MemoryMax=8G -p MemorySwapMax=0 
 ### Architecture Rules
 
 Unit tests in `tests/unit/test_gate_*.py` hold module boundaries that no
-single service's tests see, so `just c` fails when one is crossed. Each lists
+single service's tests see, so `just test-unit` / `just ci-push` fail when one is crossed. Each lists
 today's deviations by name with the reason; a new deviation is an edit to
 that list, visible in review.
 
@@ -365,79 +371,118 @@ container's live address, and from the gateway container both the container's
 network's name service using whichever DNS tool the image carries (or a note
 when none is present).
 
-### GitHub Actions CI Tiers (AS-IS)
+### Path-Based Tiers (`[tool.tiers]` in `pyproject.toml`, AS-IS)
 
-In `.github/workflows/ci.yml`, the required job `Full Pipeline (ci)` keeps its
-name for branch ruleset compatibility and runs in one of three tiers chosen by
-`scripts/ci_tier.py` before any heavy runner setup runs. The required job
-`Station app (web gate)` is unchanged (it runs on every non-docs-only run).
+Silvasonic selects only the test tiers and build stages that a change's modified
+paths actually need, using the `[tool.tiers]` and `[tool.tiers.paths]` tables in
+`pyproject.toml` and the resolver in `scripts/tiers.py`:
 
-- **`docs`** — docs-only pull request: `just check --static` and strict MkDocs
-  build (`mkdocs build --strict`).
-- **`fast`** — static stages and unit suite (`just check`): no Podman setup, no
-  container image pulls, no Playwright browser image, and no container builds.
-- **`full`** — full pipeline (`just ci`), with every stage in the same order as
-  locally.
+- **`[tool.tiers].push = ["unit"]`**: tiers executed by the fast slice (`just ci-push`
+  and the GitHub `Fast gate` job) right after the static gate.
+- **`[tool.tiers.paths]`**: root-anchored globs (`**` spans zero or more directories)
+  for the nine active keys (`unit`, `integration`, `system`, `smoke`, `e2e`, `rust`,
+  `web`, `images`, `bundle`) plus `none`.
+- **Fail-closed rules (a doubt selects more, never less):**
+  - If a path matches both an active tier and `none` (e.g. `docs/api/openapi.yaml`
+    matches `docs/**` in `none` and `docs/api/*.yaml` in `unit`, `integration`,
+    `web`), the active tier(s) win.
+  - A path matched by no glob in any key (including `pyproject.toml`, `uv.lock`,
+    `.python-version`, `.github/workflows/ci.yml`, or any brand-new unclassified
+    file) selects **every** tier.
+  - An empty or all-zero `TIERS_BASE`, an unreadable base commit, an empty diff,
+    `--full`, or a tag ref (`refs/tags/...`) selects **every** tier.
 
-| Event | Tier |
-| --- | --- |
-| `schedule` (nightly at 02:30 UTC on `main`), `workflow_dispatch`, push of a tag `v*` | `full`, always |
-| `pull_request`, docs-only | `docs` |
-| `pull_request`, head commit carries a newest `local-ci` commit status of `success` | `fast` |
-| `pull_request`, otherwise | `full` |
-| `push` to `main` | `fast` (the nightly `schedule` run is the full one) |
+`scripts/ci.py` (`just ci`, `just ci-push`, `just ci-rest`) obeys `TIERS_BASE`:
+every omitted stage prints one line (`skipped (no changed path needs it)`),
+`Build Images` runs only when a selected stage needs images (`images`, `system`,
+`smoke`, or `e2e`), and `Build Recorder` runs only when `system` or `smoke` is
+selected. Inspect what a diff selects at any time with:
 
-#### Local Attestation (`just attest`)
+```bash
+python3 scripts/tiers.py --base origin/main
+```
 
-A maintainer can run and attest the full pipeline for the current commit with
-`just attest` (`scripts/attest.py`). It always executes the pipeline itself and
-ignores any earlier run:
+### GitHub Actions Two-Job Pipeline (AS-IS)
+
+In `.github/workflows/ci.yml`, one planning job (`plan`, running
+`scripts/ci_tier.py`) inspects the diff from `TIERS_BASE` and (for pull requests
+whose changed paths need full-job tiers) the head commit's `local-ci` status,
+then emits shared outputs for every downstream job:
+
+- **`fast` (`Fast gate`, `timeout-minutes: 15`)** — runs on every event: static
+  gate + `[tool.tiers].push` tiers (`just ci-push`, honouring `TIERS_BASE`),
+  plus `mkdocs build --strict` when documentation changed. No Podman, container
+  builds, Rust toolchain, or Playwright image.
+- **`ci` (`Full Pipeline (ci)`, required check)** — runs `just ci-rest` with
+  `TIERS_BASE` (installing Rust/audio tools only when `need_recorder == 'true'`
+  and Node/pnpm/Playwright only when `need_e2e == 'true'`). Skipped at job level
+  when `local-ci=success` is set on the PR head **or** when the path table
+  selects none of its tiers (`integration`, `images`, `system`, `smoke`, `e2e`).
+  If `plan` or `fast` fails, `ci` enters a fail-fast guard step and exits `1` so
+  the required check still blocks merge even before `Fast gate` is required by
+  the ruleset.
+- **`web` (`Station app (web gate)`, required check)** — job-level skip unless
+  `run_web == 'true'`.
+- **`rust`**, **`release`**, **`venv-proof`** — job-level skip unless
+  `run_rust == 'true'` (for `rust`) or `run_release` / `run_venv_proof == 'true'`
+  (for `bundle`). Thus a web-only change builds no Recorder, a Rust-only change
+  runs no browser, and an installer change skips containers, web, and Rust.
+
+| Event | `TIERS_BASE` | Jobs run |
+| --- | --- | --- |
+| `workflow_dispatch`, push of tag `v*` | *(empty — full run)* | `plan`, `fast`, `ci`, `web`, `rust`, `release`, `venv-proof` (ignores `local-ci`) |
+| `pull_request` | `pull_request.base.sha` | `plan`, `fast`, plus only the jobs selected by `[tool.tiers.paths]`; `ci` is also skipped when `local-ci=success` |
+| `push` to `main` | `github.event.before` | `plan`, `fast`, plus only the jobs selected by `[tool.tiers.paths]` (`local-ci` is never used to skip on `main`) |
+
+The nightly `schedule` trigger was retired. Previously it covered two things:
+catching integration/system/E2E clashes between locally attested PR heads and
+newer commits on `main` (because pushes to `main` ran only the old `fast` tier),
+and providing a periodic full run on a neutral runner. Now every push to `main`
+runs the tiers its diff selects directly on GitHub's runners, and release tags
+(`v*`) plus manual `workflow_dispatch` are the complete runs.
+
+#### Local Push & Attestation (`just push` and `just attest`)
+
+Use `just push [git-push-args...]` (`scripts/attest.py --push`) as the single
+command to verify, push, and mark `HEAD`:
 
 1. Refuses any working tree with uncommitted or untracked-unignored changes.
-2. Records `HEAD` and resolves `owner/repo` from the `origin` remote.
-3. Runs the full pipeline (`scripts/ci.py`, identically to `just ci`).
-4. Only when the pipeline exits `0`, `HEAD` is still the same commit, and the
-   working tree is still clean, posts the commit status `local-ci` = `success`
-   for that SHA via `gh api` (`repos/{owner}/{repo}/statuses/{sha}`) with
-   description `full pipeline green locally in <mm:ss>` (free of host name,
-   user name, or local paths). On failure, nothing is posted and the pipeline's
-   exit code is preserved.
+2. Records `HEAD`, resolves `owner/repo` from the target Git remote, and
+   computes `TIERS_BASE` as the merge-base with `<remote>/main` (unless
+   `TIERS_BASE` is already set in the environment).
+3. Runs `scripts/ci.py` for the selected tiers on `HEAD`, wrapping it with
+   `SILVASONIC_HEAVY` (defaulting to `/var/tmp/silvasonic-heavy` where that
+   executable exists on the workstation).
+4. Only when the pipeline exits `0`, `HEAD` did not move, and the working tree
+   is still clean, runs `git push [args...]` (exporting
+   `SILVASONIC_PUSH_VERIFIED_SHA` so `scripts/git-hooks/pre-push` does not
+   repeat the local test run while global hooks such as `private-address-guard`
+   still run).
+5. Only after `git push` exits `0`, posts the commit status `local-ci=success`
+   for `HEAD` via `gh api` (`repos/{owner}/{repo}/statuses/{sha}`) with a
+   clean duration description (free of host name, user name, or local paths).
 
-`just attest --dry-run` runs the full pipeline with the same guards and prints
-the `gh api` command without posting.
-
-**Order of steps to get the `fast` tier:** GitHub accepts a commit status only
-for a commit that is already on the remote, and `scripts/ci_tier.py` reads
-statuses once when the workflow run starts (posting a status does not trigger a
-run):
-
-- **Before opening a PR:** push the branch (`git push -u origin <branch>`), run
-  `just attest`, then open the PR (`just pr`). Running `just attest` before
-  pushing runs the whole pipeline locally and then fails when `gh api` posts to
-  an unknown commit; running `just pr` first starts an unattested `full` run.
-- **On an already open PR:** push the commit, run `just attest`, and if an
-  unattested `Full Pipeline (ci)` run is already in progress on GitHub, cancel
-  it first and then re-run the workflow.
+`just attest` stays as the marking half without running `git push` (for cases
+where `HEAD` was already pushed). Both support `--dry-run`.
 
 #### Trust Model & Neutral Proof
 
-- **Why the attestation is trustworthy for fork PRs:** GitHub commit statuses
-  can only be created by an account with write access to this repository, so a
-  pull request cannot forge `local-ci` (no attestation file in the tree, label,
-  or PR title/body is consulted). The workflow reads statuses for
-  `github.event.pull_request.head.sha` with the job's own token
-  (`statuses: read`, nothing wider). The newest `local-ci` status by timestamp
-  decides, so a later `failure` or `error` withdraws an earlier `success`; any
-  malformed payload or error while reading statuses falls back to `full`. As in
-  every `pull_request` run, `.github/workflows/ci.yml`, `scripts/ci_tier.py`,
-  and the tests themselves are checked out from the pull request's merge
-  commit, so code review must still inspect edits to `.github/` and `scripts/`.
-- **Neutral test bench on GitHub:** Local attestation covers the PR's head
-  commit (while the `fast` tier tests the merge commit), so an integration,
-  system, or E2E clash with a newer `main` is caught by the nightly run. Local
-  attestation only speeds up pull requests from maintainers: the nightly
-  `schedule` run on `main` (02:30 UTC) and every release tag (`v*`) always
-  execute the `full` tier on GitHub's runners and are never cancelled by pushes.
+- **Why `local-ci` is trustworthy for fork PRs:** GitHub commit statuses can
+  only be created by an account with write access to this repository, so a fork
+  pull request cannot forge `local-ci` (no file in the tree, label, or PR text
+  is consulted). Only job `plan` holds `statuses: read`. The newest `local-ci`
+  status by timestamp (tie-broken by status ID, failing closed on ties without
+  IDs) decides, so a later `failure`, `error`, or `pending` withdraws an earlier
+  `success`; any API error or malformed payload fails closed to running `ci`.
+  As in every `pull_request` run, `.github/workflows/ci.yml`, `pyproject.toml`,
+  `scripts/tiers.py`, `scripts/ci_tier.py`, and the tests come from the PR merge
+  commit, so review must inspect edits to `.github/`, `pyproject.toml`, and
+  `scripts/`.
+- **Neutral proof on GitHub:** `local-ci` skips only the `ci` job on pull
+  requests; `fast`, `web`, `rust`, `release`, and `venv-proof` still run on
+  GitHub whenever the change touches their paths, pushes to `main` never skip
+  `ci` via `local-ci`, and `v*` tags plus `workflow_dispatch` always run the
+  entire workflow.
 
 ---
 
