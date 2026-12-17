@@ -384,8 +384,9 @@ paths actually need, using the `[tool.tiers]` and `[tool.tiers.paths]` tables in
   `web`, `images`, `bundle`) plus `none`.
 - **Fail-closed rules (a doubt selects more, never less):**
   - If a path matches both an active tier and `none` (e.g. `docs/api/openapi.yaml`
-    matches `docs/**` in `none` and `docs/api/*.yaml` in `unit`, `integration`,
-    `web`), the active tier(s) win.
+    matches `docs/**` in `none` and `docs/api/*.yaml` / `docs/api/openapi.yaml` in
+    `unit`, `integration`, `web`, `images`, `system`, `smoke`, `e2e`), the active
+    tier(s) win.
   - A path matched by no glob in any key (including `pyproject.toml`, `uv.lock`,
     `.python-version`, `.github/workflows/ci.yml`, or any brand-new unclassified
     file) selects **every** tier.
@@ -425,14 +426,16 @@ then emits shared outputs for every downstream job:
   `run_web == 'true'`.
 - **`rust`**, **`release`**, **`venv-proof`** — job-level skip unless
   `run_rust == 'true'` (for `rust`) or `run_release` / `run_venv_proof == 'true'`
-  (for `bundle`). Thus a web-only change builds no Recorder, a Rust-only change
-  runs no browser, and an installer change skips containers, web, and Rust.
+  (for `bundle`, plus `release` always runs on `push` to `main` so every green
+  `main` commit has a tarball for `scripts/fetch_release.py`). Thus on pull
+  requests a web-only change builds no Recorder, a Rust-only change runs no
+  browser, and an installer change skips containers, web, and Rust.
 
 | Event | `TIERS_BASE` | Jobs run |
 | --- | --- | --- |
 | `workflow_dispatch`, push of tag `v*` | *(empty — full run)* | `plan`, `fast`, `ci`, `web`, `rust`, `release`, `venv-proof` (ignores `local-ci`) |
 | `pull_request` | `pull_request.base.sha` | `plan`, `fast`, plus only the jobs selected by `[tool.tiers.paths]`; `ci` is also skipped when `local-ci=success` |
-| `push` to `main` | `github.event.before` | `plan`, `fast`, plus only the jobs selected by `[tool.tiers.paths]` (`local-ci` is never used to skip on `main`) |
+| `push` to `main` | `github.event.before` | `plan`, `fast`, `release` (always, for rollouts), plus only the other jobs selected by `[tool.tiers.paths]` (`local-ci` is never used to skip on `main`) |
 
 The nightly `schedule` trigger was retired. Previously it covered two things:
 catching integration/system/E2E clashes between locally attested PR heads and
@@ -446,7 +449,10 @@ runs the tiers its diff selects directly on GitHub's runners, and release tags
 Use `just push [git-push-args...]` (`scripts/attest.py --push`) as the single
 command to verify, push, and mark `HEAD`:
 
-1. Refuses any working tree with uncommitted or untracked-unignored changes.
+1. Refuses any working tree with uncommitted or untracked-unignored changes,
+   as well as flags or refspecs (`--delete`, `--all`, `--mirror`, `--tags`,
+   `:branch`, or `<other>:<target>`) that would push or delete anything other
+   than `HEAD`.
 2. Records `HEAD`, resolves `owner/repo` from the target Git remote, and
    computes `TIERS_BASE` as the merge-base with `<remote>/main` (unless
    `TIERS_BASE` is already set in the environment).
