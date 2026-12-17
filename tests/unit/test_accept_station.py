@@ -2552,6 +2552,44 @@ class TestS11cAcceptReviewFixes:
 
         _assert_only_check_failed(res2, "status_files")
 
+    def test_r2_m1_failed_before_recorder_listing_fails_units_and_never_classifies_hotplug(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Review 2 M1: failed first list-units must fail units and never mask stale Recorders."""
+        mod = _load_station_module("accept_station_r2_m1")
+        station = _FakeStage2Station(tmp_path, include_recorder=True)
+        try:
+            rec_unit = station.recorder_unit
+            # Make Recorder status stale (hung capture) so false hot-plug would hide it.
+            station.write_recorder_status(version=station.release_id, age_s=600.0)
+            calls = {"n": 0}
+
+            def _flaky_list() -> tuple[list[str], str | None]:
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    return [], "D-Bus timeout on initial list-units"
+                return [rec_unit], None
+
+            monkeypatch.setattr(mod, "_systemctl_list_active_recorders", _flaky_list)
+            res = station.run_inprocess(
+                monkeypatch, mod, station.default_argv(extra=["--skip-recorder"])
+            )
+        finally:
+            monkeypatch.undo()
+            station.close()
+
+        assert res.returncode == 1, f"stdout={res.stdout}\nstderr={res.stderr}"
+        assert res.data["ok"] is False
+        units_chk = res.check("units")
+        assert units_chk["ok"] is False, units_chk
+        assert any("D-Bus timeout on initial list-units" in i for i in units_chk["issues"]), (
+            units_chk
+        )
+        assert not any("plugged in" in w for w in units_chk.get("warnings", [])), units_chk
+        sf_chk = res.check("status_files")
+        assert sf_chk["ok"] is False, sf_chk
+        assert not any("plugged in" in w for w in sf_chk.get("warnings", [])), sf_chk
+
     def test_a3_l4_skip_recorder_still_checks_active_recorder_status_file(
         self, tmp_path: Path
     ) -> None:
