@@ -153,11 +153,14 @@ def _wal_checksum(data, s0, s1, big_endian):
     return s0, s1
 
 def _read_wal_user_version(wal_path, base_ver):
-    fd = os.open(wal_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        fd = os.open(wal_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return base_ver
     try:
         wst = os.fstat(fd)
         if not stat.S_ISREG(wst.st_mode):
-            return base_ver
+            raise RuntimeError(f"database WAL path is not a regular file: {wal_path}")
         with os.fdopen(fd, "rb") as fh:
             fd = -1
             wal = fh.read()
@@ -201,22 +204,7 @@ def _main():
     st = os.lstat(db_path)
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
         raise RuntimeError(f"database path is not a regular file: {db_path}")
-    wal_path = db_path + "-wal"
-    shm_path = db_path + "-shm"
-    has_nonempty_wal = False
-    try:
-        wst = os.lstat(wal_path)
-        has_nonempty_wal = stat.S_ISREG(wst.st_mode) and wst.st_size > 0
-    except OSError:
-        has_nonempty_wal = False
-    has_shm = False
-    try:
-        sst = os.lstat(shm_path)
-        has_shm = stat.S_ISREG(sst.st_mode)
-    except OSError:
-        has_shm = False
-    query = "mode=ro" if (has_nonempty_wal and has_shm) else "mode=ro&immutable=1"
-    uri = "file:" + urllib.parse.quote(db_path, safe="/") + "?" + query
+    uri = "file:" + urllib.parse.quote(db_path, safe="/") + "?mode=ro&immutable=1"
     conn = sqlite3.connect(uri, uri=True, timeout=15.0)
     try:
         conn.execute("PRAGMA query_only = ON")
@@ -224,8 +212,7 @@ def _main():
         version = int(row[0]) if row is not None else 0
     finally:
         conn.close()
-    if has_nonempty_wal and not has_shm:
-        version = _read_wal_user_version(wal_path, version)
+    version = _read_wal_user_version(db_path + "-wal", version)
     print(json.dumps({"user_version": version}))
 
 try:
@@ -2016,11 +2003,14 @@ def _wal_checksum(data: bytes, s0: int, s1: int, big_endian: bool) -> tuple[int,
 
 def _read_wal_committed_user_version(wal_path: Path, base_ver: int) -> int:
     """Scan committed SQLite WAL frames for page 1 ``user_version`` without creating ``-shm``."""
-    fd = os.open(wal_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        fd = os.open(wal_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return base_ver
     try:
         wst = os.fstat(fd)
         if not stat.S_ISREG(wst.st_mode):
-            return base_ver
+            raise OSError(f"database WAL path is not a regular file: {wal_path}")
         with os.fdopen(fd, "rb") as fh:
             fd = -1
             wal = fh.read()
@@ -2117,24 +2107,11 @@ def _read_sqlite_user_version_ro(db_path: Path) -> tuple[int | None, str | None,
             return None, db_user, f"invalid PRAGMA user_version {version!r} for {db_path}"
         return version, db_user, None
 
-    # Same non-root UID as the database file: open strictly read-only without creating WAL sidecars.
+    # Same non-root UID as the database file: ALWAYS open immutable=1 so SQLite can never
+    # create -wal or -shm under any file state or concurrent close race (A1/L1), then scan
+    # any existing -wal file directly for committed user_version updates.
     wal_path = Path(f"{db_path}-wal")
-    shm_path = Path(f"{db_path}-shm")
-    has_nonempty_wal = False
-    try:
-        wst = os.lstat(wal_path)
-        has_nonempty_wal = stat.S_ISREG(wst.st_mode) and wst.st_size > 0
-    except OSError as _exc:
-        has_nonempty_wal = False
-    has_shm = False
-    try:
-        sst = os.lstat(shm_path)
-        has_shm = stat.S_ISREG(sst.st_mode)
-    except OSError as _exc:
-        has_shm = False
-
-    query = "mode=ro" if (has_nonempty_wal and has_shm) else "mode=ro&immutable=1"
-    uri = f"file:{urllib.parse.quote(str(db_path), safe='/')}?{query}"
+    uri = f"file:{urllib.parse.quote(str(db_path), safe='/')}?mode=ro&immutable=1"
     try:
         conn = sqlite3.connect(uri, uri=True, timeout=5.0)
         try:
@@ -2144,8 +2121,7 @@ def _read_sqlite_user_version_ro(db_path: Path) -> tuple[int | None, str | None,
             version = int(row[0]) if row is not None else 0
         finally:
             conn.close()
-        if has_nonempty_wal and not has_shm:
-            version = _read_wal_committed_user_version(wal_path, version)
+        version = _read_wal_committed_user_version(wal_path, version)
     except (OSError, sqlite3.Error, ValueError, TypeError) as exc:
         return None, db_user, f"failed to read PRAGMA user_version from {db_path}: {exc}"
     return version, db_user, None
