@@ -131,7 +131,7 @@ ci-rest *args:
 # 🚀 Run selected CI tiers on a clean tree, push, and mark HEAD with local-ci
 [positional-arguments]
 push *args:
-    @SILVASONIC_HEAVY="${SILVASONIC_HEAVY-/var/tmp/silvasonic-heavy}" {{ BOOTSTRAP_PYTHON }} scripts/attest.py --push "$@"
+    @{{ BOOTSTRAP_PYTHON }} scripts/attest.py --push "$@"
 
 # 🔏 Run full CI locally on a clean tree and attest HEAD via GitHub commit status (local-ci)
 [positional-arguments]
