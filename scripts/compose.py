@@ -355,6 +355,7 @@ def compose(*args: str, check: bool = True, quiet: bool = False) -> int:
 
     oom_args = [f"--podman-run-args=--oom-score-adj={TIER1_OOM_SCORE_ADJ}"]
     cmd = [binary, *oom_args, *compose_files, *profiles, *args]
+    sub_env = _compose_subprocess_env(PROJECT_ROOT, compose_files)
 
     if quiet:
         return subprocess.run(
@@ -362,8 +363,52 @@ def compose(*args: str, check: bool = True, quiet: bool = False) -> int:
             cwd=PROJECT_ROOT,
             check=False,
             stderr=subprocess.DEVNULL,
+            env=sub_env,
         ).returncode
-    return run_command(cmd, cwd=PROJECT_ROOT, check=check).returncode
+    return run_command(cmd, cwd=PROJECT_ROOT, check=check, env=sub_env).returncode
+
+
+def _passthrough_env_keys(project_root: Path, compose_files: list[str]) -> set[str]:
+    """Collect every value-less pass-through ``environment:`` key across ``compose_files``."""
+    keys: set[str] = set()
+    for token in compose_files:
+        if token == "-f":
+            continue
+        path = Path(token)
+        if not path.is_absolute():
+            path = project_root / path
+        if not path.is_file():
+            continue
+        data = _load_compose_yaml(path)
+        for svc in (data.get("services") or {}).values():
+            if not isinstance(svc, dict):
+                continue
+            for key, value in _norm_env_map(svc.get("environment")).items():
+                if value is None:
+                    keys.add(key)
+    return keys
+
+
+def _compose_subprocess_env(project_root: Path, compose_files: list[str]) -> dict[str, str]:
+    """Build the subprocess environment for ``podman-compose``.
+
+    podman-compose before 1.5.0 (including 1.3.0 on stations) turns a value-less
+    ``KEY:`` entry in ``environment:`` into a bare ``-e KEY``, which Podman
+    resolves only from its process environment — not from ``.env``. Forwarding
+    the ``.env`` values of declared pass-through keys into the child process
+    environment makes value-less pass-through keys work on every version of
+    ``podman-compose`` without leaking unrelated ``.env`` secrets or mutating
+    ``os.environ``.
+    """
+    sub_env = dict(os.environ)
+    passthrough = _passthrough_env_keys(project_root, compose_files)
+    if not passthrough:
+        return sub_env
+    dotenv = _load_dotenv_map(project_root / ".env")
+    for key in passthrough:
+        if key not in sub_env and key in dotenv:
+            sub_env[key] = dotenv[key]
+    return sub_env
 
 
 # --- Single-container recreation via plain Podman (F2) -----------------------
