@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -11,6 +12,108 @@ import pytest
 import tiers
 
 _ROOT = Path(__file__).resolve().parents[2]
+
+
+def _tracked_files() -> set[str]:
+    res = subprocess.run(
+        ["git", "ls-files"],
+        cwd=_ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return {line.strip() for line in res.stdout.splitlines() if line.strip()}
+
+
+def _extract_python_path_chains(source: str) -> list[str]:
+    """Return POSIX path chains built with ``/`` or ``Path(...)`` / ``open(...)`` in Python."""
+    tree = ast.parse(source)
+    found: list[str] = []
+
+    def _div_segments(node: ast.AST) -> list[str]:
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+            left = _div_segments(node.left)
+            if isinstance(node.right, ast.Constant) and isinstance(node.right.value, str):
+                return [*left, node.right.value]
+            return []
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return [node.value]
+        return []
+
+    seen_div_nodes: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+            if id(node) in seen_div_nodes:
+                continue
+            segs = _div_segments(node)
+            if segs:
+                found.append("/".join(s.strip("/") for s in segs if s.strip("/")))
+                cur: ast.AST = node.left
+                while isinstance(cur, ast.BinOp) and isinstance(cur.op, ast.Div):
+                    seen_div_nodes.add(id(cur))
+                    cur = cur.left
+        elif isinstance(node, ast.Call):
+            fn_name = ""
+            if isinstance(node.func, ast.Name):
+                fn_name = node.func.id
+            elif isinstance(node.func, ast.Attribute):
+                fn_name = node.func.attr
+            if fn_name in {"Path", "open", "join", "joinpath"}:
+                parts: list[str] = []
+                for arg in node.args:
+                    if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                        parts.append(arg.value.strip("/"))
+                if parts:
+                    found.append("/".join(p for p in parts if p))
+    return found
+
+
+def _extract_rust_repo_paths(source: str) -> list[str]:
+    """Extract repository-relative paths built from ``repo_root()`` in a Rust source file."""
+    found: list[str] = []
+
+    # Track `let <var> = repo_root().join(...)` bindings so `<var>.join("...")` resolves too.
+    var_bases: dict[str, str] = {}
+    binding_re = re.compile(
+        r"""let\s+(?:mut\s+)?(?P<var>[A-Za-z_][A-Za-z0-9_]*)\s*=\s*repo_root\(\)"""
+        r"""(?P<joins>(?:\s*\.join\(\s*"[^"]+"\s*\))+)\s*;""",
+        re.MULTILINE,
+    )
+    join_arg_re = re.compile(r"""\.join\(\s*"([^"]+)"\s*\)""")
+
+    for match in binding_re.finditer(source):
+        parts = join_arg_re.findall(match.group("joins"))
+        if parts:
+            rel = "/".join(p.strip("/") for p in parts if p.strip("/"))
+            var_bases[match.group("var")] = rel
+            found.append(rel)
+
+    # All direct `repo_root().join("a").join("b")...` chains (single- or multi-line).
+    direct_re = re.compile(
+        r"""repo_root\(\)(?P<joins>(?:\s*\.join\(\s*"[^"]+"\s*\))+)""",
+        re.MULTILINE,
+    )
+    for match in direct_re.finditer(source):
+        parts = join_arg_re.findall(match.group("joins"))
+        if parts:
+            found.append("/".join(p.strip("/") for p in parts if p.strip("/")))
+
+    # Follow `<var>.join("...")` for bound repo_root() variables (e.g. `base.join("README.md")`).
+    for var, base_rel in var_bases.items():
+        var_re = re.compile(
+            rf"""\b{re.escape(var)}\b(?P<joins>(?:\s*\.join\(\s*"[^"]+"\s*\))+)""",
+            re.MULTILINE,
+        )
+        for match in var_re.finditer(source):
+            parts = join_arg_re.findall(match.group("joins"))
+            if parts:
+                found.append("/".join([base_rel, *(p.strip("/") for p in parts if p.strip("/"))]))
+
+    # Also capture `include_str!` / `include_bytes!` relative paths.
+    for match in re.finditer(r"""include_(?:str|bytes)!\(\s*"([^"]+)"\s*\)""", source):
+        found.append(match.group(1))
+
+    return list(dict.fromkeys(found))
 
 
 def _clean_git_env() -> dict[str, str]:
@@ -100,65 +203,71 @@ class TestRealPathTable:
         assert cfg.rest_tiers == frozenset(
             {"integration", "system", "smoke", "e2e", "rust", "web", "images", "bundle"}
         )
-        assert "none" in cfg.paths
+        # Safe-by-construction table: only docs (`none`) and web (`web`, `e2e`) narrow.
+        assert cfg.paths["none"] == ("docs/**", "**/*.md")
+        assert cfg.paths["web"] == ("web/**",)
+        assert cfg.paths["e2e"] == ("web/**",)
+        for non_narrowed in ("integration", "system", "smoke", "rust", "images", "bundle"):
+            assert cfg.paths[non_narrowed] == (), non_narrowed
 
     @pytest.mark.parametrize(
         ("paths", "expected"),
         [
             (["README.md", "docs/development/testing.md"], {"unit"}),
             (["docs/api/index.md"], {"unit"}),
-            (
-                ["docs/api/openapi.yaml"],
-                {"unit", "integration", "web", "images", "system", "smoke", "e2e"},
-            ),
-            (["docs/api/fleet-openapi.yaml"], {"unit", "integration", "web"}),
-            (["web/biome.json"], {"unit", "web"}),
-            (["web/src/lib/fleet/ConsoleHeader.svelte"], {"unit", "web", "e2e", "images"}),
+            (["web/biome.json"], {"unit", "web", "e2e"}),
+            (["web/src/lib/fleet/ConsoleHeader.svelte"], {"unit", "web", "e2e"}),
             (
                 ["web/e2e/fleet.spec.ts", "docs/arch/web_interface_shell.md"],
                 {"unit", "web", "e2e"},
             ),
-            (["crates/silvasonic-dsp/src/spectrogram.rs"], {"unit", "rust"}),
-            (
-                ["crates/silvasonic-recorder/src/main.rs"],
-                {"unit", "rust", "system", "smoke", "bundle"},
-            ),
-            (
-                ["Cargo.toml", "Cargo.lock", "crates/silvasonic-dsp/src/lib.rs", "README.md"],
-                {"unit", "rust", "system", "smoke", "bundle"},
-            ),
-            (
-                ["deploy/native/install.py", "tests/unit/test_stage2_installer.py"],
-                {"unit", "bundle"},
-            ),
-            (["scripts/build_release.py"], {"unit", "bundle"}),
-            (["services/bats/Containerfile"], {"unit", "images", "system", "smoke"}),
-            (
-                ["services/gateway/Containerfile"],
-                {"unit", "images", "system", "smoke", "e2e"},
-            ),
-            (
-                ["services/birdnet/notices/BirdNET_GLOBAL_6K_V2.4_NOTICE.txt"],
-                {"unit", "images", "system", "smoke", "bundle"},
-            ),
-            (["tests/unit/test_scripts_check.py"], {"unit"}),
-            (["tests/integration/test_worker_pull_query.py"], {"unit", "integration"}),
-            (["tests/system/test_controller_lifecycle.py"], {"unit", "system"}),
-            (["tests/smoke/test_health.py"], {"unit", "smoke"}),
-            (["tests/e2e/test_app_on_stack.py"], {"unit", "e2e"}),
-            (
-                ["contracts/release-manifest/schema.json"],
-                {"unit", "integration", "system", "smoke", "rust", "bundle"},
-            ),
+            (["web/vendor/arbo-design/README.md"], {"unit", "web", "e2e"}),
         ],
     )
-    def test_selects_expected_tiers_for_real_paths(
+    def test_selects_expected_tiers_for_narrowed_paths(
         self, paths: list[str], expected: set[str]
     ) -> None:
         cfg = tiers.load_tiers_config(_ROOT)
         selection = tiers.select_tiers_for_paths(paths, cfg)
         assert selection.tiers == frozenset(expected)
+        assert selection.all_selected is False
         assert selection.unknown_files == ()
+
+    @pytest.mark.parametrize(
+        "paths",
+        [
+            # Explicit always_full overrides inside docs/**, **/*.md, and web/**
+            ["docs/api/openapi.yaml"],
+            ["docs/api/fleet-openapi.yaml"],
+            ["deploy/native/README.md"],
+            ["web/src/lib/api/schema.d.ts"],
+            ["web/src/lib/api/fleet-schema.d.ts"],
+            ["web/scripts/e2e-container.mjs"],
+            ["web/src/App.svelte", "web/src/lib/api/schema.d.ts"],
+            # Default: every other path in the repository selects every tier
+            ["crates/silvasonic-dsp/src/spectrogram.rs"],
+            ["crates/silvasonic-recorder/src/main.rs"],
+            ["Cargo.toml", "Cargo.lock", "crates/silvasonic-dsp/src/lib.rs", "README.md"],
+            ["deploy/native/install.py", "tests/unit/test_stage2_installer.py"],
+            ["scripts/build_release.py"],
+            ["services/bats/Containerfile"],
+            ["services/gateway/Containerfile"],
+            ["services/birdnet/notices/BirdNET_GLOBAL_6K_V2.4_NOTICE.txt"],
+            ["services/api/src/silvasonic/api/app.py"],
+            ["packages/core/src/silvasonic/core/database/session.py"],
+            ["tests/unit/test_scripts_check.py"],
+            ["tests/integration/test_worker_pull_query.py"],
+            ["tests/system/test_controller_lifecycle.py"],
+            ["tests/smoke/test_health.py"],
+            ["tests/e2e/test_app_on_stack.py"],
+            ["contracts/release-manifest/schema.json"],
+        ],
+    )
+    def test_default_and_always_full_paths_select_every_tier(self, paths: list[str]) -> None:
+        cfg = tiers.load_tiers_config(_ROOT)
+        selection = tiers.select_tiers_for_paths(paths, cfg)
+        assert selection.tiers == cfg.all_tiers
+        assert selection.all_selected is True
 
     def test_push_tier_is_never_narrowed_away(self) -> None:
         """``[tool.tiers].push`` stays in every selection even when absent from ``paths``."""
@@ -307,8 +416,8 @@ class TestRealPathTable:
             missing = required_tiers - selected
             assert not missing, f"{rel_path} missed {sorted(missing)} (got {sorted(selected)})"
 
-    def test_every_containerfile_copy_source_selects_images(self) -> None:
-        """Every non-stage ``COPY`` source in ``services/*/Containerfile`` selects ``images``."""
+    def test_every_containerfile_copy_source_triggers_image_build(self) -> None:
+        """Every non-stage ``COPY`` source in ``services/*/Containerfile`` triggers image builds."""
         cfg = tiers.load_tiers_config(_ROOT)
         containerfiles = sorted(_ROOT.glob("services/*/Containerfile"))
         assert containerfiles, "Expected at least one service Containerfile"
@@ -369,15 +478,209 @@ class TestRealPathTable:
                     for sample in sample_paths:
                         checked_sources.append(sample)
                         selection = tiers.select_tiers_for_paths([sample], cfg)
-                        if "images" not in selection.tiers:
+                        if not tiers.needs_images(selection.tiers):
                             missing_images.append(
                                 f"{cf.relative_to(_ROOT)}: {sample} -> {sorted(selection.tiers)}"
                             )
 
         assert checked_sources, "Expected to inspect at least one Containerfile COPY source"
         assert not missing_images, (
-            "Containerfile COPY sources do not select 'images':\n" + "\n".join(missing_images)
+            "Containerfile COPY sources do not trigger image builds:\n" + "\n".join(missing_images)
         )
+
+    def test_docs_narrowing_has_no_non_unit_or_rust_or_containerfile_readers(self) -> None:
+        """Proof (2a): no non-unit test, Rust test, or Containerfile reads unit-only docs."""
+        cfg = tiers.load_tiers_config(_ROOT)
+        tracked = _tracked_files()
+        unit_only = frozenset(cfg.push)
+        violations: list[str] = []
+
+        # 1. Non-unit Python tests and shared test utilities
+        non_unit_py: list[Path] = []
+        for pattern in (
+            "tests/integration/**/*.py",
+            "tests/system/**/*.py",
+            "tests/smoke/**/*.py",
+            "tests/e2e/**/*.py",
+            "services/*/tests/integration/**/*.py",
+            "packages/*/tests/integration/**/*.py",
+            "packages/test-utils/src/**/*.py",
+        ):
+            non_unit_py.extend(sorted(_ROOT.glob(pattern)))
+
+        for py_file in non_unit_py:
+            rel_reader = py_file.relative_to(_ROOT).as_posix()
+            for candidate in _extract_python_path_chains(py_file.read_text(encoding="utf-8")):
+                if not (candidate.startswith("docs/") or candidate.endswith(".md")):
+                    continue
+                if candidate not in tracked and not (_ROOT / candidate).exists():
+                    continue
+                sel = tiers.select_tiers_for_paths([candidate], cfg)
+                if sel.tiers == unit_only:
+                    violations.append(f"{rel_reader} reads {candidate}, which narrows to unit-only")
+
+        # 2. All Rust sources and tests under crates/
+        for rs_file in sorted(_ROOT.glob("crates/**/*.rs")):
+            rel_reader = rs_file.relative_to(_ROOT).as_posix()
+            for candidate in _extract_rust_repo_paths(rs_file.read_text(encoding="utf-8")):
+                resolved = candidate
+                if candidate.startswith(".."):
+                    resolved = (rs_file.parent / candidate).resolve().relative_to(_ROOT).as_posix()
+                if not (resolved.startswith("docs/") or resolved.endswith(".md")):
+                    continue
+                sel = tiers.select_tiers_for_paths([resolved], cfg)
+                if sel.tiers == unit_only or "rust" not in sel.tiers:
+                    violations.append(
+                        f"{rel_reader} reads {resolved}, which selects {sorted(sel.tiers)}"
+                    )
+
+        # 3. Containerfile COPY sources under docs/ or ending in .md
+        for cf in sorted(_ROOT.glob("services/*/Containerfile")):
+            rel_reader = cf.relative_to(_ROOT).as_posix()
+            for raw_line in cf.read_text(encoding="utf-8").splitlines():
+                parts = raw_line.strip().split()
+                if not parts or parts[0].upper() != "COPY":
+                    continue
+                if any(tok.startswith("--from=") for tok in parts[1:]):
+                    continue
+                for tok in parts[1:-1]:
+                    if tok.startswith("--"):
+                        continue
+                    rel = tok.rstrip("/")
+                    if not (rel.startswith("docs/") or rel.endswith(".md")):
+                        continue
+                    sel = tiers.select_tiers_for_paths([rel], cfg)
+                    if sel.tiers == unit_only or not tiers.needs_images(sel.tiers):
+                        violations.append(
+                            f"{rel_reader} copies {rel}, which selects {sorted(sel.tiers)}"
+                        )
+
+        assert not violations, "Docs narrowing violations:\n" + "\n".join(violations)
+
+    def test_web_narrowing_has_no_outside_readers_other_than_always_full(self) -> None:
+        """Proof (2b): outside readers of ``web/`` only read ``always_full`` paths."""
+        cfg = tiers.load_tiers_config(_ROOT)
+        tracked = _tracked_files()
+        web_tracked = {p for p in tracked if p.startswith("web/")}
+        violations: list[str] = []
+
+        # Generated API type files under web/ MUST stay 'everything'.
+        for gen_types in ("web/src/lib/api/schema.d.ts", "web/src/lib/api/fleet-schema.d.ts"):
+            assert gen_types in web_tracked, f"Expected tracked generated types: {gen_types}"
+            sel = tiers.select_tiers_for_paths([gen_types], cfg)
+            assert sel.all_selected is True, f"{gen_types} must select all tiers"
+
+        # Walk every tracked Python and Rust file outside web/ and tests/e2e/.
+        web_literal_re = re.compile(r"""["'](web/[^"'\s]+)["']""")
+        for rel in sorted(tracked):
+            if rel.startswith(("web/", "tests/e2e/", "docs/")):
+                continue
+            path = _ROOT / rel
+            if path.suffix not in {".py", ".rs"}:
+                continue
+            # Unit tests run on every change anyway (unit is always on); skip synthetic
+            # test_scripts_tiers.py / test_scripts_ci_tier.py / test_git_hooks.py string data.
+            if rel.startswith("tests/unit/") or "/tests/unit/" in rel:
+                continue
+
+            source = path.read_text(encoding="utf-8")
+            candidates: set[str] = set()
+            if path.suffix == ".py":
+                candidates.update(_extract_python_path_chains(source))
+            else:
+                candidates.update(_extract_rust_repo_paths(source))
+            candidates.update(web_literal_re.findall(source))
+
+            for cand in sorted(candidates):
+                if cand not in web_tracked:
+                    continue
+                sel = tiers.select_tiers_for_paths([cand], cfg)
+                if not sel.all_selected:
+                    violations.append(
+                        f"{rel} reads tracked {cand}, which narrows to {sorted(sel.tiers)}"
+                    )
+
+        assert not violations, "Web narrowing outside-reader violations:\n" + "\n".join(violations)
+
+    def test_paths_read_by_rust_tests_select_rust(self) -> None:
+        """Guard (H1/M2): every repo path read by ``crates/**/tests/**/*.rs`` selects ``rust``."""
+        cfg = tiers.load_tiers_config(_ROOT)
+        tracked = _tracked_files()
+        checked: list[str] = []
+        violations: list[str] = []
+
+        for rs_test in sorted(_ROOT.glob("crates/**/tests/**/*.rs")):
+            rel_test = rs_test.relative_to(_ROOT).as_posix()
+            for rel_path in _extract_rust_repo_paths(rs_test.read_text(encoding="utf-8")):
+                if rel_path == "target" or rel_path.startswith("target/"):
+                    continue
+                if rel_path.startswith(".."):
+                    rel_path = (rs_test.parent / rel_path).resolve().relative_to(_ROOT).as_posix()
+                target = _ROOT / rel_path
+                if not target.exists():
+                    # Non-existent path checked by negative-existence tests (e.g. deploy/recorder)
+                    continue
+                if target.is_file():
+                    samples = [rel_path]
+                else:
+                    prefix = rel_path.rstrip("/") + "/"
+                    samples = sorted(p for p in tracked if p.startswith(prefix))
+                for sample in samples:
+                    checked.append(sample)
+                    sel = tiers.select_tiers_for_paths([sample], cfg)
+                    if "rust" not in sel.tiers:
+                        violations.append(
+                            f"{rel_test} reads {sample}, which misses 'rust' "
+                            f"(got {sorted(sel.tiers)})"
+                        )
+
+        assert "deploy/native/systemd/silvasonic-recorder@.service" in checked
+        assert "deploy/native/README.md" in checked
+        assert "services/bats/src/silvasonic/bats/golden/golden_bsgbat_r1.json" in checked
+        assert not violations, "Rust test reader tier gaps:\n" + "\n".join(violations)
+
+    def test_services_imported_by_e2e_tests_select_e2e(self) -> None:
+        """Guard (M1): every ``silvasonic.<pkg>`` imported by ``tests/e2e/`` selects ``e2e``."""
+        cfg = tiers.load_tiers_config(_ROOT)
+        tracked = _tracked_files()
+        imported_pkgs: set[str] = set()
+
+        for py_file in sorted(_ROOT.glob("tests/e2e/**/*.py")):
+            tree = ast.parse(py_file.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom) and node.module:
+                    parts = node.module.split(".")
+                    if len(parts) >= 2 and parts[0] == "silvasonic":
+                        imported_pkgs.add(parts[1])
+                elif isinstance(node, ast.Import):
+                    for alias in node.names:
+                        parts = alias.name.split(".")
+                        if len(parts) >= 2 and parts[0] == "silvasonic":
+                            imported_pkgs.add(parts[1])
+
+        assert {"birdnet", "controller", "processor"} <= imported_pkgs
+
+        violations: list[str] = []
+        checked: list[str] = []
+        for pkg in sorted(imported_pkgs):
+            slug = pkg.replace("_", "-")
+            roots = [
+                f"services/{slug}/src/",
+                f"packages/{slug}/src/",
+            ]
+            matched_files = [p for p in tracked if any(p.startswith(r) for r in roots)]
+            assert matched_files, f"No tracked source files found for silvasonic.{pkg}"
+            sample = sorted(matched_files)[0]
+            checked.append(sample)
+            sel = tiers.select_tiers_for_paths([sample], cfg)
+            if "e2e" not in sel.tiers:
+                violations.append(
+                    f"tests/e2e imports silvasonic.{pkg}, but {sample} misses 'e2e' "
+                    f"(got {sorted(sel.tiers)})"
+                )
+
+        assert checked
+        assert not violations, "E2E import tier gaps:\n" + "\n".join(violations)
 
     @pytest.mark.parametrize(
         "paths",
@@ -407,12 +710,12 @@ class TestResolveChangeTiers:
         _commit_files(
             repo,
             {
-                "deploy/native/install.py": "# installer\n",
-                "tests/unit/test_stage2_installer.py": "# test\n",
+                "web/src/routes/+page.svelte": "<main>hi</main>\n",
+                "docs/arch/web_interface_shell.md": "# docs\n",
             },
         )
         selection = tiers.resolve_change_tiers(base=base, head="HEAD", config=cfg, cwd=repo)
-        assert selection.tiers == frozenset({"unit", "bundle"})
+        assert selection.tiers == frozenset({"unit", "web", "e2e"})
         assert selection.all_selected is False
 
     def test_docs_only_commit_selects_only_push_unit_tier(self, tmp_path: Path) -> None:
@@ -524,7 +827,7 @@ class TestPipelineAndCiFiltering:
         assert pre_summary.count(tiers.SKIP_REASON_NO_PATH) == 2
         assert "due to earlier failures" not in summary
 
-    def test_ci_skips_unneeded_stages_including_build_images_for_installer_change(
+    def test_ci_skips_expensive_stages_for_docs_only_change(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         from unittest.mock import patch
@@ -532,7 +835,7 @@ class TestPipelineAndCiFiltering:
         import ci
 
         repo, base = _init_repo(tmp_path)
-        _commit_files(repo, {"deploy/native/install.py": "# installer\n"})
+        _commit_files(repo, {"docs/development/notes.md": "# notes\n"})
         monkeypatch.setenv("TIERS_BASE", base)
         monkeypatch.delenv("GITHUB_REF", raising=False)
 
@@ -551,7 +854,7 @@ class TestPipelineAndCiFiltering:
         with (
             patch.object(ci, "ensure_initialized"),
             patch.object(ci, "configure_podman_env"),
-            patch.object(tiers, "changed_paths", return_value=("deploy/native/install.py",)),
+            patch.object(tiers, "changed_paths", return_value=("docs/development/notes.md",)),
             patch("pipeline.run_pipeline", side_effect=fake_pipeline),
         ):
             ci.main([])
