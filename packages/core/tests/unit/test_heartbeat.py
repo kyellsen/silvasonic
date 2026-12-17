@@ -215,7 +215,7 @@ class TestHeartbeatPublisher:
         finally:
             await pub.stop()
 
-        assert collector.collect.call_count >= 1
+        assert collector.collect.call_count >= 2
 
     def test_build_payload_health_fn_raises_known_error(self) -> None:
         """Known error types (ValueError etc.) trigger warning branch (lines 133-135)."""

@@ -5297,6 +5297,9 @@ fn m3_startup_journal_completion_memory_stays_bounded_on_long_run() {
     }
 
     proc.send_sigterm();
+    // 15 s (up from 5 s) absorbs CPU scheduling stalls during graceful SIGTERM
+    // shutdown (FLAC finalisation + journal fsync) under heavy host load without
+    // weakening the exit_code == 0 or peak_rss_kib < 48 MiB assertions.
     let (exit_code, peak_rss_kib) = proc
         .wait_with_max_rss_kib(Duration::from_secs(15))
         .expect("M3: recorder must exit cleanly on SIGTERM");
