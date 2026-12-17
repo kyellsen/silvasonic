@@ -461,10 +461,10 @@ def _validate_absolute_exec_path(raw_path: str, *, source: str) -> str:
     return "/" + "/".join(parts)
 
 
-def _caddy_binary_from_dropin(dropin_text: str, *, source: str = "caddy drop-in") -> str:
-    """Extract the binary path from the last non-empty ``ExecStart=`` in a Caddy drop-in (C2)."""
+def _parse_dropin_execstart_updates(dropin_text: str) -> list[str | None]:
+    """Return ordered ``ExecStart=`` values (``None`` for reset lines) from ``[Service]``."""
     in_service = False
-    last_exec: str | None = None
+    updates: list[str | None] = []
     for raw_line in dropin_text.splitlines():
         stripped = raw_line.strip()
         if not stripped or stripped.startswith(("#", ";")):
@@ -478,12 +478,12 @@ def _caddy_binary_from_dropin(dropin_text: str, *, source: str = "caddy drop-in"
         if key.strip() != "ExecStart":
             continue
         val = value.strip()
-        last_exec = val or None
-    if last_exec is None:
-        raise InstallerError(
-            EXIT_VERIFICATION,
-            f"missing non-empty ExecStart= in {source}; cannot determine Caddy binary path",
-        )
+        updates.append(val or None)
+    return updates
+
+
+def _extract_execstart_binary(last_exec: str, *, source: str) -> str:
+    """Extract and validate the executable path from one non-empty ``ExecStart=`` value."""
     try:
         tokens = shlex.split(last_exec)
     except ValueError as exc:
@@ -494,41 +494,118 @@ def _caddy_binary_from_dropin(dropin_text: str, *, source: str = "caddy drop-in"
     return _validate_absolute_exec_path(binary, source=source)
 
 
-def _resolve_caddy_binary_path_from_mapping(files: dict[str, bytes]) -> str:
-    """Return the Caddy binary path named by the release's shipped Caddy drop-in (C2)."""
-    dropin_rels = sorted(
-        rel
-        for rel in files
-        if rel.startswith(
-            (
-                "deploy/native/stage2/caddy/caddy.service.d/",
-                "deploy/native/caddy/caddy.service.d/",
-            )
+def _caddy_binary_from_dropin(dropin_text: str, *, source: str = "caddy drop-in") -> str:
+    """Extract the binary path from the last non-empty ``ExecStart=`` in a Caddy drop-in (C2)."""
+    last_exec: str | None = None
+    for val in _parse_dropin_execstart_updates(dropin_text):
+        last_exec = val
+    if last_exec is None:
+        raise InstallerError(
+            EXIT_VERIFICATION,
+            f"missing non-empty ExecStart= in {source}; cannot determine Caddy binary path",
         )
-        and rel.endswith(".conf")
-    )
-    for rel in reversed(dropin_rels):
-        text = files[rel].decode("utf-8", errors="replace")
-        if "ExecStart=" in text:
-            return _caddy_binary_from_dropin(text, source=rel)
-    return DEFAULT_CADDY_BINARY
+    return _extract_execstart_binary(last_exec, source=source)
 
 
-def _resolve_caddy_binary_path_from_release(release_dir: Path) -> str:
-    """Return the Caddy binary path named by an unpacked release's Caddy drop-in (C2)."""
-    candidates: list[Path] = []
+def _collect_host_caddy_dropins(root: Path) -> dict[str, tuple[str, str]]:
+    """Collect host ``caddy.service.d/*.conf`` drop-ins in systemd precedence order (R2 L3)."""
+    merged: dict[str, tuple[str, str]] = {}
     for rel_dir in (
-        "deploy/native/stage2/caddy/caddy.service.d",
+        "usr/lib/systemd/system/caddy.service.d",
+        "run/systemd/system/caddy.service.d",
+        "etc/systemd/system/caddy.service.d",
+    ):
+        d = root / rel_dir
+        if not d.exists() or d.is_symlink() or not d.is_dir():
+            continue
+        for entry in sorted(d.iterdir(), key=lambda p: p.name):
+            if entry.suffix != ".conf":
+                continue
+            if entry.is_symlink():
+                try:
+                    target = os.readlink(entry)
+                except OSError as exc:
+                    raise InstallerError(
+                        EXIT_PRECONDITION, f"unreadable symlink Caddy drop-in {entry}: {exc}"
+                    ) from exc
+                if target == "/dev/null":
+                    merged.pop(entry.name, None)
+                    continue
+                raise InstallerError(
+                    EXIT_PRECONDITION, f"refusing symlink Caddy drop-in: {entry}"
+                )
+            if not entry.is_file():
+                continue
+            try:
+                text = entry.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as exc:
+                raise InstallerError(
+                    EXIT_PRECONDITION, f"unreadable Caddy drop-in {entry}: {exc}"
+                ) from exc
+            merged[entry.name] = (str(entry), text)
+    return merged
+
+
+def _resolve_caddy_binary_from_dropins(dropins_by_name: dict[str, tuple[str, str]]) -> str:
+    """Merge ``caddy.service.d/*.conf`` sorted by filename and return the final binary (C2/L3)."""
+    last_exec: str | None = None
+    last_source = "caddy drop-in"
+    saw_exec = False
+    for name in sorted(dropins_by_name):
+        source, text = dropins_by_name[name]
+        for val in _parse_dropin_execstart_updates(text):
+            saw_exec = True
+            last_exec = val
+            last_source = source
+    if not saw_exec:
+        return DEFAULT_CADDY_BINARY
+    if last_exec is None:
+        raise InstallerError(
+            EXIT_VERIFICATION,
+            f"missing non-empty ExecStart= in {last_source}; cannot determine Caddy binary path",
+        )
+    return _extract_execstart_binary(last_exec, source=last_source)
+
+
+def _resolve_caddy_binary_path_from_mapping(
+    files: dict[str, bytes], *, root: Path | None = None
+) -> str:
+    """Return the effective Caddy binary path merging host and release drop-ins by name (C2)."""
+    dropins: dict[str, tuple[str, str]] = (
+        _collect_host_caddy_dropins(root) if root is not None else {}
+    )
+    for prefix in (
+        "deploy/native/caddy/caddy.service.d/",
+        "deploy/native/stage2/caddy/caddy.service.d/",
+    ):
+        for rel in sorted(files):
+            if rel.startswith(prefix) and rel.endswith(".conf"):
+                name = rel[len(prefix) :]
+                if "/" not in name:
+                    dropins[name] = (rel, files[rel].decode("utf-8", errors="replace"))
+    return _resolve_caddy_binary_from_dropins(dropins)
+
+
+def _resolve_caddy_binary_path_from_release(
+    release_dir: Path, *, root: Path | None = None
+) -> str:
+    """Return the effective Caddy binary path merging host and unpacked release drop-ins (C2)."""
+    dropins: dict[str, tuple[str, str]] = (
+        _collect_host_caddy_dropins(root) if root is not None else {}
+    )
+    for rel_dir in (
         "deploy/native/caddy/caddy.service.d",
+        "deploy/native/stage2/caddy/caddy.service.d",
     ):
         d = release_dir / rel_dir
         if d.is_dir():
-            candidates.extend(sorted(p for p in d.iterdir() if p.is_file() and p.suffix == ".conf"))
-    for path in reversed(candidates):
-        text = path.read_text(encoding="utf-8", errors="replace")
-        if "ExecStart=" in text:
-            return _caddy_binary_from_dropin(text, source=str(path))
-    return DEFAULT_CADDY_BINARY
+            for path in sorted(d.iterdir(), key=lambda p: p.name):
+                if path.is_file() and path.suffix == ".conf":
+                    dropins[path.name] = (
+                        str(path),
+                        path.read_text(encoding="utf-8", errors="replace"),
+                    )
+    return _resolve_caddy_binary_from_dropins(dropins)
 
 
 def _check_caddy_version(
@@ -4002,7 +4079,7 @@ def apply_host_files(
         mem_total_mib = _read_host_mem_total_mib(root) if is_stage2 else None
         effective_caddy_version = caddy_version
         if is_stage2 and effective_caddy_version is None:
-            caddy_exec_path = _resolve_caddy_binary_path_from_mapping(source_files)
+            caddy_exec_path = _resolve_caddy_binary_path_from_mapping(source_files, root=root)
             effective_caddy_version, _ = _check_caddy_version(root, caddy_exec_path)
         desired = _desired_host_files_from_mapping(
             source_files,
@@ -4027,7 +4104,7 @@ def apply_host_files(
         mem_total_mib = _read_host_mem_total_mib(root) if is_stage2 else None
         effective_caddy_version = caddy_version
         if is_stage2 and effective_caddy_version is None:
-            caddy_exec_path = _resolve_caddy_binary_path_from_release(release_dir)
+            caddy_exec_path = _resolve_caddy_binary_path_from_release(release_dir, root=root)
             effective_caddy_version, _ = _check_caddy_version(root, caddy_exec_path)
         desired = _desired_host_files(
             release_dir,
@@ -5925,7 +6002,7 @@ def _execute_rollback(
     effective_caddy_version = caddy_version
     if prev_is_stage2:
         if effective_caddy_version is None:
-            prev_caddy_exec = _resolve_caddy_binary_path_from_release(prev_dir)
+            prev_caddy_exec = _resolve_caddy_binary_path_from_release(prev_dir, root=root)
             effective_caddy_version, _ = _check_caddy_version(root, prev_caddy_exec)
         _read_host_mem_total_mib(root)
 
@@ -6359,7 +6436,7 @@ def cmd_install(args: argparse.Namespace) -> dict[str, Any]:
     _read_managed_host_state_raw(root)
     current_before_preflight = _read_symlink_release(root, _CURRENT_REL)
     if is_stage2_manifest(manifest):
-        caddy_exec_path = _resolve_caddy_binary_path_from_mapping(files)
+        caddy_exec_path = _resolve_caddy_binary_path_from_mapping(files, root=root)
         _check_caddy_version(root, caddy_exec_path)
         _read_host_mem_total_mib(root)
         _check_no_running_containers(
@@ -6426,7 +6503,7 @@ def _cmd_install_unlocked(
     # Stage 2 / cross-stage preflight checks (B1, B2, C1, C2): always enforce before any mutation.
     caddy_version: tuple[int, int, int] | None = None
     if is_stage2:
-        caddy_exec_path = _resolve_caddy_binary_path_from_mapping(files)
+        caddy_exec_path = _resolve_caddy_binary_path_from_mapping(files, root=root)
         caddy_version, _ = _check_caddy_version(root, caddy_exec_path)
         _read_host_mem_total_mib(root)
         _check_no_running_containers(
@@ -7102,7 +7179,9 @@ def cmd_rollback(args: argparse.Namespace) -> dict[str, Any]:
         if prev_pre_id is not None:
             prev_pre_dir = root / _RELEASES_REL / prev_pre_id
             if prev_pre_dir.is_dir() and is_stage2_release_dir(prev_pre_dir):
-                _check_caddy_version(root, _resolve_caddy_binary_path_from_release(prev_pre_dir))
+                _check_caddy_version(
+                    root, _resolve_caddy_binary_path_from_release(prev_pre_dir, root=root)
+                )
                 _read_host_mem_total_mib(root)
         _preflight_explicit_rollback_db_choice(
             root, env_pre, owner_pre, db_mode=db_mode, dry_run=False
