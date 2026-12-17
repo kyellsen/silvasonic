@@ -107,3 +107,27 @@ fn truncated_wav_with_max_data_size_and_huge_channels_do_not_oom() {
         assert_eq!(parsed.n_frames, 1, "case {label}");
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn bounded_oom_check_succeeds_under_utf8_locale() {
+    let self_bin = std::env::current_exe().expect("locate current test binary");
+    for locale in ["en_US.UTF-8", "de_DE.UTF-8"] {
+        let output = Command::new(&self_bin)
+            .env("LC_ALL", locale)
+            .args([
+                "--exact",
+                "truncated_wav_with_max_data_size_and_huge_channels_do_not_oom",
+                "--nocapture",
+            ])
+            .output()
+            .expect("spawn OOM test under UTF-8 LC_ALL");
+        assert!(
+            output.status.success(),
+            "OOM test failed with LC_ALL={locale}: status={:?}\nstdout={}\nstderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
