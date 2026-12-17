@@ -6,6 +6,7 @@ import ast
 import os
 import re
 import subprocess
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -194,6 +195,10 @@ class TestRealPathTable:
     """``[tool.tiers]`` and ``[tool.tiers.paths]`` in the repository's ``pyproject.toml``."""
 
     def test_loads_binding_keys_and_push_tiers(self) -> None:
+        raw = tomllib.loads((_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        # L1: strictly stick to the template's binding vocabulary ({push, paths}).
+        assert set(raw["tool"]["tiers"]) == {"push", "paths"}
+
         cfg = tiers.load_tiers_config(_ROOT)
         assert cfg.push == ("unit",)
         assert "unit" not in cfg.paths
@@ -203,25 +208,30 @@ class TestRealPathTable:
         assert cfg.rest_tiers == frozenset(
             {"integration", "system", "smoke", "e2e", "rust", "web", "images", "bundle"}
         )
-        # Safe-by-construction table: only docs (`none`) and web (`web`, `e2e`) narrow.
+        # Safe-by-construction table: only docs (`none`) and web (`web`, `smoke`, `e2e`) narrow;
+        # every other glob present in `[tool.tiers.paths]` is a full-tier override repeated across
+        # all eight expensive keys so those files stay at all_tiers without a non-template key.
         assert cfg.paths["none"] == ("docs/**", "**/*.md")
-        assert cfg.paths["web"] == ("web/**",)
-        assert cfg.paths["e2e"] == ("web/**",)
-        for non_narrowed in ("integration", "system", "smoke", "rust", "images", "bundle"):
-            assert cfg.paths[non_narrowed] == (), non_narrowed
+        full_override_globs = set(cfg.paths["integration"])
+        assert full_override_globs
+        for tier_name in ("integration", "system", "rust", "images", "bundle"):
+            assert set(cfg.paths[tier_name]) == full_override_globs, tier_name
+        for web_tier in ("web", "smoke", "e2e"):
+            assert set(cfg.paths[web_tier]) == full_override_globs | {"web/**"}, web_tier
 
     @pytest.mark.parametrize(
         ("paths", "expected"),
         [
             (["README.md", "docs/development/testing.md"], {"unit"}),
             (["docs/api/index.md"], {"unit"}),
-            (["web/biome.json"], {"unit", "web", "e2e"}),
-            (["web/src/lib/fleet/ConsoleHeader.svelte"], {"unit", "web", "e2e"}),
+            (["web/biome.json"], {"unit", "web", "smoke", "e2e"}),
+            (["web/src/lib/fleet/ConsoleHeader.svelte"], {"unit", "web", "smoke", "e2e"}),
+            (["web/src/app.html"], {"unit", "web", "smoke", "e2e"}),
             (
                 ["web/e2e/fleet.spec.ts", "docs/arch/web_interface_shell.md"],
-                {"unit", "web", "e2e"},
+                {"unit", "web", "smoke", "e2e"},
             ),
-            (["web/vendor/arbo-design/README.md"], {"unit", "web", "e2e"}),
+            (["web/vendor/arbo-design/README.md"], {"unit", "web", "smoke", "e2e"}),
         ],
     )
     def test_selects_expected_tiers_for_narrowed_paths(
@@ -558,19 +568,20 @@ class TestRealPathTable:
         assert not violations, "Docs narrowing violations:\n" + "\n".join(violations)
 
     def test_web_narrowing_has_no_outside_readers_other_than_always_full(self) -> None:
-        """Proof (2b): outside readers of ``web/`` only read ``always_full`` paths."""
+        """Proof (2b/M1): outside readers of ``web/``, ``web/build``, and web images match."""
         cfg = tiers.load_tiers_config(_ROOT)
         tracked = _tracked_files()
         web_tracked = {p for p in tracked if p.startswith("web/")}
+        web_sample_tiers = tiers.select_tiers_for_paths(["web/src/app.html"], cfg).tiers
         violations: list[str] = []
 
-        # Generated API type files under web/ MUST stay 'everything'.
+        # 1. Generated API type files under web/ MUST stay 'everything'.
         for gen_types in ("web/src/lib/api/schema.d.ts", "web/src/lib/api/fleet-schema.d.ts"):
             assert gen_types in web_tracked, f"Expected tracked generated types: {gen_types}"
             sel = tiers.select_tiers_for_paths([gen_types], cfg)
             assert sel.all_selected is True, f"{gen_types} must select all tiers"
 
-        # Walk every tracked Python and Rust file outside web/ and tests/e2e/.
+        # 2. Walk every tracked Python and Rust file outside web/ and tests/e2e/ for tracked web/.
         web_literal_re = re.compile(r"""["'](web/[^"'\s]+)["']""")
         for rel in sorted(tracked):
             if rel.startswith(("web/", "tests/e2e/", "docs/")):
@@ -578,8 +589,7 @@ class TestRealPathTable:
             path = _ROOT / rel
             if path.suffix not in {".py", ".rs"}:
                 continue
-            # Unit tests run on every change anyway (unit is always on); skip synthetic
-            # test_scripts_tiers.py / test_scripts_ci_tier.py / test_git_hooks.py string data.
+            # Unit tests run on every change anyway (unit is always on).
             if rel.startswith("tests/unit/") or "/tests/unit/" in rel:
                 continue
 
@@ -598,6 +608,48 @@ class TestRealPathTable:
                 if not sel.all_selected:
                     violations.append(
                         f"{rel} reads tracked {cand}, which narrows to {sorted(sel.tiers)}"
+                    )
+
+        # 3. M1: Any non-unit test reading built `web/build` OR testing a web-embedding image
+        #    (`services/*/Containerfile` with `COPY web/`) must have its tier selected by `web/**`.
+        web_image_services: set[str] = set()
+        for cf in sorted(_ROOT.glob("services/*/Containerfile")):
+            for line in cf.read_text(encoding="utf-8").splitlines():
+                parts = line.strip().split()
+                if (
+                    parts
+                    and parts[0].upper() == "COPY"
+                    and not any(t.startswith("--from=") for t in parts[1:])
+                    and any(tok == "web" or tok.startswith("web/") for tok in parts[1:-1])
+                ):
+                    web_image_services.add(cf.parent.name)
+        assert {"gateway", "fleet"} <= web_image_services
+
+        tier_globs: list[tuple[str, str]] = [
+            ("integration", "tests/integration/**/*.py"),
+            ("integration", "services/*/tests/integration/**/*.py"),
+            ("integration", "packages/*/tests/integration/**/*.py"),
+            ("system", "tests/system/**/*.py"),
+            ("smoke", "tests/smoke/**/*.py"),
+            ("e2e", "tests/e2e/**/*.py"),
+        ]
+        html_or_asset_re = re.compile(r"(<title>|/_app/immutable/|text/html|console_build)")
+        for tier_name, pattern in tier_globs:
+            for py_file in sorted(_ROOT.glob(pattern)):
+                rel = py_file.relative_to(_ROOT).as_posix()
+                source = py_file.read_text(encoding="utf-8")
+                chains = _extract_python_path_chains(source)
+                reads_web_build = any(
+                    c == "web/build" or c.startswith("web/build/") for c in chains
+                )
+                checks_web_image_ui = (
+                    any(f"{svc}_" in source for svc in web_image_services)
+                    and html_or_asset_re.search(source) is not None
+                )
+                if (reads_web_build or checks_web_image_ui) and tier_name not in web_sample_tiers:
+                    violations.append(
+                        f"{rel} (tier '{tier_name}') verifies built web/ output, "
+                        f"but web/** selects only {sorted(web_sample_tiers)}"
                     )
 
         assert not violations, "Web narrowing outside-reader violations:\n" + "\n".join(violations)
@@ -715,7 +767,7 @@ class TestResolveChangeTiers:
             },
         )
         selection = tiers.resolve_change_tiers(base=base, head="HEAD", config=cfg, cwd=repo)
-        assert selection.tiers == frozenset({"unit", "web", "e2e"})
+        assert selection.tiers == frozenset({"unit", "web", "smoke", "e2e"})
         assert selection.all_selected is False
 
     def test_docs_only_commit_selects_only_push_unit_tier(self, tmp_path: Path) -> None:
@@ -863,12 +915,13 @@ class TestPipelineAndCiFiltering:
         assert isinstance(skipped, dict)
         assert "Unit Tests" not in skipped
         assert "Ruff Lint" not in skipped
+        # L5: `just ci` always runs `check --full`, including Containerfile Lint.
+        assert "Containerfile Lint" not in skipped
         for should_skip in (
             "Rust Static",
             "Web Gate",
             "Rust Tests",
             "Integration Tests",
-            "Containerfile Lint",
             "Clear",
             "Build Images",
             "Build Recorder",
@@ -878,7 +931,7 @@ class TestPipelineAndCiFiltering:
         ):
             assert skipped.get(should_skip) == tiers.SKIP_REASON_NO_PATH, should_skip
 
-    def test_ci_runs_build_images_and_e2e_for_web_src_without_recorder_or_system(
+    def test_ci_runs_build_images_smoke_and_e2e_for_web_src_without_integration_or_system(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         from unittest.mock import patch
@@ -909,11 +962,14 @@ class TestPipelineAndCiFiltering:
         skipped = captured["skipped"]
         assert isinstance(skipped, dict)
         for must_run in (
+            "Containerfile Lint",
             "Ruff Lint",
             "Unit Tests",
             "Web Gate",
             "Clear",
             "Build Images",
+            "Build Recorder",
+            "Smoke Tests",
             "E2E Tests",
         ):
             assert must_run not in skipped, must_run
@@ -921,9 +977,7 @@ class TestPipelineAndCiFiltering:
             "Integration Tests",
             "Rust Static",
             "Rust Tests",
-            "Build Recorder",
             "System Tests",
-            "Smoke Tests",
         ):
             assert skipped.get(must_skip) == tiers.SKIP_REASON_NO_PATH, must_skip
 

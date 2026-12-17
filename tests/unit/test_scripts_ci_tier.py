@@ -139,7 +139,9 @@ class TestPlanCiDecisions:
         assert plan.need_recorder is False
         assert plan.need_e2e is False
 
-    def test_pr_web_only_without_local_ci_runs_web_and_e2e_without_recorder(self) -> None:
+    def test_pr_web_only_without_local_ci_runs_web_smoke_and_e2e_without_rust_or_release(
+        self,
+    ) -> None:
         plan = ci_tier.plan_ci(
             "pull_request",
             "refs/pull/42/merge",
@@ -153,7 +155,7 @@ class TestPlanCiDecisions:
         assert plan.run_full is True
         assert plan.need_images is True
         assert plan.need_e2e is True
-        assert plan.need_recorder is False
+        assert plan.need_recorder is True  # smoke tier includes native recorder smoke tests
         assert plan.run_rust is False
         assert plan.run_release is False
         assert plan.run_venv_proof is False
