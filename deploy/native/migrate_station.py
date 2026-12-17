@@ -14,8 +14,8 @@ Exit codes:
     3  Precondition or refusal check failed (this run changed nothing; on a
        refused ``forward`` resume, earlier steps from the interrupted run
        remain on disk and ``recording`` reports the current live state).
-    5  ``forward`` failed in steps 7-11 and rolled back to Stage 1 by itself.
-    6  ``forward`` failed in steps 7-11 and automatic rollback failed too
+    5  ``forward`` failed in steps 8-12 (no Recorder ran) and rolled back to Stage 1 by itself.
+    6  ``forward`` failed in steps 8-12 and automatic rollback failed too
        (``recording: false`` in JSON and one plain line on stderr).
 """
 
@@ -131,6 +131,7 @@ FORWARD_STEPS: tuple[str, ...] = (
     "preflight_check",
     "stop_containers",
     "snapshot_database",
+    "fetch_models",
     "move_leftovers",
     "ensure_station_user",
     "write_credentials",
@@ -141,6 +142,16 @@ FORWARD_STEPS: tuple[str, ...] = (
     "start_and_verify_recorders",
     "activate_stage2_services",
     "verify_stage2",
+)
+
+_AUTO_ROLLBACK_STEPS: frozenset[str] = frozenset(
+    {
+        "stop_recorders",
+        "move_data_dir",
+        "write_station_env",
+        "install_stage2_nostart",
+        "start_and_verify_recorders",
+    }
 )
 
 _INSTALL_SCRIPT = Path(__file__).resolve().with_name("install.py")
@@ -250,6 +261,7 @@ _STATE_ALLOWED_KEYS: frozenset[str] = frozenset(
         "snapshot_created_at",
         "snapshot_dev",
         "snapshot_ino",
+        "models_cache_path",
         "moved_leftovers",
         "written_credential_files",
         "preexisting_credential_backups",
@@ -278,8 +290,8 @@ _HELP_EPILOG = """exit codes:
   1  a step failed and nothing was rolled back (also unhandled exception)
   2  CLI usage error (JSON on stdout)
   3  precondition failed; nothing changed
-  5  forward failed in steps 7-11 and rolled back to Stage 1 automatically
-  6  forward failed in steps 7-11 and automatic rollback failed too
+  5  forward failed in steps 8-12 (while no Recorder ran) and rolled back to Stage 1 automatically
+  6  forward failed in steps 8-12 and automatic rollback failed too
 """
 
 
@@ -417,6 +429,7 @@ def _register_structural_state(state: dict[str, Any]) -> None:
         "stage1_release",
         "target_release",
         "snapshot_path",
+        "models_cache_path",
         "active_recorders",
         "recorder_instances",
     ):
@@ -1260,7 +1273,10 @@ class _CheckContext:
     db_mode: int | None = None
     active_recorder_units: list[str] = dataclasses.field(default_factory=list)
     recorder_instances: list[str] = dataclasses.field(default_factory=list)
-    missing_models: list[dict[str, str]] = dataclasses.field(default_factory=list)
+    missing_models: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+    missing_models_total_bytes: int = 0
+    missing_models_unknown_size_count: int = 0
+    total_models: int = 0
     station_user_info: dict[str, Any] = dataclasses.field(default_factory=dict)
     container_service: dict[str, Any] = dataclasses.field(default_factory=dict)
     leftovers: list[str] = dataclasses.field(default_factory=list)
@@ -1278,38 +1294,69 @@ class _CheckContext:
     caddy_active: bool = False
 
 
-def _build_forward_plan(ctx: _CheckContext, tarball: Path, gateway_address: str) -> list[str]:
+def _build_forward_plan(
+    ctx: _CheckContext,
+    tarball: Path,
+    gateway_address: str,
+    *,
+    models_cache: Path | None = None,
+) -> list[str]:
+    cache_label = (
+        str(models_cache) if models_cache is not None else f"/{STATE_DIR_REL}/models-cache"
+    )
+    if ctx.missing_models:
+        fetch_line = (
+            f"4. Fetch and hash-verify {len(ctx.missing_models)} missing model asset(s) "
+            f"({ctx.missing_models_total_bytes} bytes) into {cache_label} before stopping Recorders"
+        )
+    else:
+        fetch_line = (
+            f"4. Verify {ctx.total_models} manifest model asset(s) locally "
+            "(cache complete; no download needed)"
+        )
     plan = [
         "1. Verify all preconditions and record Stage 1 state in state.json",
         f"2. Disable/stop user silvasonic.service and any silvasonic-* containers as "
         f"{ctx.container_user or '<container-user>'}",
         f"3. Snapshot {ctx.old_data_host or '<old-data>'}/database/silvasonic.db with VACUUM INTO",
-        f"4. Move Stage 1 leftovers into /{STATE_DIR_REL}/leftovers/ ({len(ctx.leftovers)} found)",
+        fetch_line,
+        f"5. Move Stage 1 leftovers into /{STATE_DIR_REL}/leftovers/ ({len(ctx.leftovers)} found)",
         (
-            f"5. Create system user and group '{ctx.station_user_info.get('name', 'silvasonic')}'"
+            f"6. Create system user and group '{ctx.station_user_info.get('name', 'silvasonic')}'"
             if ctx.station_user_info.get("will_create")
-            else f"5. Keep existing user '{ctx.station_user_info.get('name', 'silvasonic')}'"
+            else f"6. Keep existing user '{ctx.station_user_info.get('name', 'silvasonic')}'"
         ),
-        f"6. Write Stage 2 credentials (/etc/silvasonic/credentials/encryption-key, "
+        f"7. Write Stage 2 credentials (/etc/silvasonic/credentials/encryption-key, "
         f"/etc/silvasonic/gateway.env for {gateway_address}, and optional fleet files)",
-        f"7. Stop {len(ctx.active_recorder_units)} active Recorder unit(s) and record wall time",
-        f"8. Rename {ctx.old_data_host or '<old-data>'} -> {STAGE2_DATA_ROOT} and set ownership",
-        f"9. Write {STAGE2_DATA_ROOT} station.env via install.py init-env and allowlist",
-        f"10. Run install.py install {tarball} --no-start-target --containers-stopped",
-        "11. Start Recorder unit(s), verify new release recording, and compute recording_gap_s",
-        f"12. Run install.py install {tarball} --containers-stopped to enable/start Stage 2",
-        "13. Verify silvasonic.target, caddy.service, API /health, Controller first reconcile, "
+        f"8. Stop {len(ctx.active_recorder_units)} active Recorder unit(s) and record wall time",
+        f"9. Rename {ctx.old_data_host or '<old-data>'} -> {STAGE2_DATA_ROOT} and set ownership",
+        f"10. Write {STAGE2_DATA_ROOT} station.env via install.py init-env and allowlist",
+        f"11. Run install.py install {tarball} --no-start-target --containers-stopped "
+        f"--offline-models against {cache_label}",
+        "12. Start Recorder unit(s), verify new release recording, and compute recording_gap_s",
+        f"13. Run install.py install {tarball} --containers-stopped --offline-models "
+        "to enable/start Stage 2",
+        "14. Verify silvasonic.target, caddy.service, API /health, Controller first reconcile, "
         "Recorder configs, and clear pending marker",
     ]
     return plan
 
 
 def _build_resume_plan(
-    state: dict[str, Any], tarball: Path, gateway_address: str | None
+    state: dict[str, Any],
+    tarball: Path,
+    gateway_address: str | None,
+    *,
+    models_cache: Path | None = None,
 ) -> list[str]:
     """Return remaining ``forward`` plan items not yet recorded in ``state['completed_steps']``."""
     done = set(state.get("completed_steps", []))
     gw_addr = gateway_address or str(state.get("gateway_address") or DEFAULT_GATEWAY_ADDRESS)
+    cache_label = (
+        str(models_cache)
+        if models_cache is not None
+        else str(state.get("models_cache_path") or f"/{STATE_DIR_REL}/models-cache")
+    )
     ordered_steps: list[tuple[str, str]] = [
         (
             "stop_containers",
@@ -1321,45 +1368,52 @@ def _build_resume_plan(
             f"3. Snapshot {state.get('old_data_host') or '<old-data>'}/database/silvasonic.db "
             "with VACUUM INTO",
         ),
-        ("move_leftovers", f"4. Move Stage 1 leftovers into /{STATE_DIR_REL}/leftovers/"),
+        (
+            "fetch_models",
+            f"4. Fetch and hash-verify any missing manifest model asset(s) into {cache_label} "
+            "before stopping Recorders",
+        ),
+        ("move_leftovers", f"5. Move Stage 1 leftovers into /{STATE_DIR_REL}/leftovers/"),
         (
             "ensure_station_user",
-            f"5. Ensure system user '{state.get('station_user') or 'silvasonic'}'",
+            f"6. Ensure system user '{state.get('station_user') or 'silvasonic'}'",
         ),
         (
             "write_credentials",
-            f"6. Write Stage 2 credentials (/etc/silvasonic/credentials/encryption-key, "
+            f"7. Write Stage 2 credentials (/etc/silvasonic/credentials/encryption-key, "
             f"/etc/silvasonic/gateway.env for {gw_addr}, and optional fleet files)",
         ),
         (
             "stop_recorders",
-            f"7. Stop {len(state.get('active_recorders', []))} active Recorder unit(s) "
+            f"8. Stop {len(state.get('active_recorders', []))} active Recorder unit(s) "
             "and record wall time",
         ),
         (
             "move_data_dir",
-            f"8. Rename {state.get('old_data_host') or '<old-data>'} -> {STAGE2_DATA_ROOT} "
+            f"9. Rename {state.get('old_data_host') or '<old-data>'} -> {STAGE2_DATA_ROOT} "
             "and set ownership",
         ),
         (
             "write_station_env",
-            f"9. Write {STAGE2_DATA_ROOT} station.env via install.py init-env and allowlist",
+            f"10. Write {STAGE2_DATA_ROOT} station.env via install.py init-env and allowlist",
         ),
         (
             "install_stage2_nostart",
-            f"10. Run install.py install {tarball} --no-start-target --containers-stopped",
+            f"11. Run install.py install {tarball} --no-start-target --containers-stopped "
+            f"--offline-models against {cache_label}",
         ),
         (
             "start_and_verify_recorders",
-            "11. Start Recorder unit(s), verify new release recording, and compute recording_gap_s",
+            "12. Start Recorder unit(s), verify new release recording, and compute recording_gap_s",
         ),
         (
             "activate_stage2_services",
-            f"12. Run install.py install {tarball} --containers-stopped to activate Stage 2",
+            f"13. Run install.py install {tarball} --containers-stopped --offline-models "
+            "to activate Stage 2",
         ),
         (
             "verify_stage2",
-            "13. Verify silvasonic.target, caddy.service, API /health, Controller first reconcile, "
+            "14. Verify silvasonic.target, caddy.service, API /health, Controller first reconcile, "
             "Recorder configs, and clear pending marker",
         ),
     ]
@@ -1854,13 +1908,26 @@ def _evaluate_check(
         if env_issues:
             _fail("old_env_and_encryption_key", "; ".join(env_issues))
 
-    # 7. Every model in manifest present and hash-verified in <old-data>/models or --models-cache.
-    if manifest is not None and ctx.old_data_dir is not None and ctx.old_data_dir.is_dir():
+    # 7. Inspect manifest models in <old-data>/models and --models-cache; warn on any missing
+    #    assets (with count and total size) since forward fetches & verifies them before stopping
+    #    Recorders (s2-16 R1).
+    _ = allow_model_download
+    if models_cache is not None and (
+        models_cache.is_symlink() or (models_cache.exists() and not models_cache.is_dir())
+    ):
+        _fail(
+            "models_available",
+            f"refusing invalid --models-cache path (symlink or non-directory): {models_cache}",
+        )
+    elif manifest is not None and ctx.old_data_dir is not None and ctx.old_data_dir.is_dir():
         raw_models = manifest.get("models")
         if raw_models:
             try:
                 assets = _install._validate_manifest_models(raw_models)
-                missing: list[dict[str, str]] = []
+                ctx.total_models = len(assets)
+                missing: list[dict[str, Any]] = []
+                total_missing_bytes = 0
+                unknown_size_count = 0
                 for asset in assets:
                     present_in_data = False
                     try:
@@ -1873,22 +1940,41 @@ def _evaluate_check(
                         continue
                     if _verify_cached_model_readonly(models_cache, asset):
                         continue
-                    missing.append({"id": asset.id, "path": asset.path})
-                ctx.missing_models = missing
-                if missing:
-                    if allow_model_download:
-                        warnings.append(
-                            f"{len(missing)} model(s) missing locally and will be downloaded "
-                            "during install (--allow-model-download)"
-                        )
+                    missing.append(
+                        {
+                            "id": asset.id,
+                            "path": asset.path,
+                            "size_bytes": asset.size_bytes,
+                        }
+                    )
+                    if asset.size_bytes is not None:
+                        total_missing_bytes += asset.size_bytes
                     else:
-                        _fail(
-                            "models_available",
-                            f"{len(missing)} manifest model(s) missing or unverified in "
-                            f"{ctx.old_data_dir / 'models'}"
-                            + (f" and {models_cache}" if models_cache else "")
-                            + " (pass --models-cache or --allow-model-download)",
-                        )
+                        unknown_size_count += 1
+                ctx.missing_models = missing
+                ctx.missing_models_total_bytes = total_missing_bytes
+                ctx.missing_models_unknown_size_count = unknown_size_count
+                if missing:
+                    size_mib = total_missing_bytes / (1024 * 1024)
+                    unknown_note = (
+                        f" (+ {unknown_size_count} without declared size)"
+                        if unknown_size_count
+                        else ""
+                    )
+                    id_list = ", ".join(str(m["id"]) for m in missing[:10])
+                    if len(missing) > 10:
+                        id_list += f", ... (+{len(missing) - 10} more)"
+                    cache_label = (
+                        str(models_cache)
+                        if models_cache is not None
+                        else f"/{STATE_DIR_REL}/models-cache"
+                    )
+                    warnings.append(
+                        f"{len(missing)} manifest model(s) missing from local cache "
+                        f"({total_missing_bytes} bytes / {size_mib:.1f} MiB{unknown_note}): "
+                        f"{id_list}; forward will fetch and hash-verify them into {cache_label} "
+                        "before stopping Recorders"
+                    )
             except _install.InstallerError as exc:
                 _fail("models_available", str(exc))
 
@@ -2101,12 +2187,22 @@ def cmd_check(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         "active_recorders": ctx.active_recorder_units,
         "recorder_instances": ctx.recorder_instances,
         "missing_models": ctx.missing_models,
+        "missing_models_total_bytes": ctx.missing_models_total_bytes,
         "station_user": ctx.station_user_info,
         "container_service": ctx.container_service,
         "leftovers": ctx.leftovers,
         "rclone_available": ctx.rclone_available,
         "gateway_address": ctx.gateway_address,
-        "plan": _build_forward_plan(ctx, args.tarball, ctx.gateway_address) if ok else [],
+        "plan": (
+            _build_forward_plan(
+                ctx,
+                args.tarball,
+                ctx.gateway_address,
+                models_cache=args.models_cache,
+            )
+            if ok
+            else []
+        ),
     }
     if not ok:
         payload["exit_code"] = EXIT_PRECONDITION
@@ -2911,6 +3007,420 @@ def _step_snapshot_database(root: Path, state: dict[str, Any]) -> None:
     state["snapshot_created_at"] = _utc_iso()
 
 
+def _resolve_effective_models_cache(
+    root: Path,
+    args_models_cache: Path | None,
+    state: dict[str, Any] | None = None,
+) -> Path:
+    """Return the effective local model cache directory for pre-stop fetch and offline install."""
+    if args_models_cache is not None:
+        return args_models_cache
+    if state is not None:
+        recorded = state.get("models_cache_path")
+        if isinstance(recorded, str) and recorded:
+            return Path(recorded)
+    return root / STATE_DIR_REL / "models-cache"
+
+
+def _ensure_cache_dir_nofollow(cache_dir: Path, rel_parts: list[str]) -> Path:
+    """Create ``cache_dir`` and optional relative subdirectories without following symlinks."""
+    if cache_dir.is_symlink():
+        raise MigrateError(EXIT_ERROR, f"refusing symlink model cache directory: {cache_dir}")
+    if cache_dir.exists():
+        if not cache_dir.is_dir():
+            raise MigrateError(EXIT_ERROR, f"model cache path is not a directory: {cache_dir}")
+    else:
+        for parent in reversed(list(cache_dir.parents)):
+            if parent.is_symlink():
+                raise MigrateError(
+                    EXIT_ERROR,
+                    f"refusing symlink ancestor {parent} for model cache {cache_dir}",
+                )
+        cache_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+        with contextlib.suppress(OSError):
+            os.chmod(cache_dir, 0o700)
+
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        cur_fd = os.open(cache_dir, flags)
+    except OSError as exc:
+        raise MigrateError(
+            EXIT_ERROR, f"cannot safely open model cache directory {cache_dir}: {exc}"
+        ) from exc
+
+    cur_path = cache_dir
+    try:
+        for part in rel_parts:
+            if not part or part in (".", "..") or "/" in part or "\x00" in part:
+                raise MigrateError(EXIT_ERROR, f"invalid model cache subdir component: {part!r}")
+            try:
+                os.mkdir(part, 0o700, dir_fd=cur_fd)
+            except FileExistsError:
+                pass
+            except OSError as exc:
+                raise MigrateError(
+                    EXIT_ERROR, f"cannot create model cache subdir {cur_path / part}: {exc}"
+                ) from exc
+            try:
+                next_fd = os.open(part, flags, dir_fd=cur_fd)
+            except OSError as exc:
+                raise MigrateError(
+                    EXIT_ERROR,
+                    f"refusing symlink or non-directory {cur_path / part} in model cache: {exc}",
+                ) from exc
+            os.close(cur_fd)
+            cur_fd = next_fd
+            cur_path = cur_path / part
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(cur_fd)
+    return cur_path
+
+
+def _verify_cached_file_integrity(
+    path: Path,
+    *,
+    expected_sha256: str | None,
+    expected_size: int | None,
+    archive_members: list[Any] | None = None,
+) -> tuple[bool, str]:
+    """Verify a regular non-symlink file's size, SHA-256, and (optionally) ZIP members."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as exc:
+        return False, f"cannot open {path}: {exc}"
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return False, f"{path} is not a regular file"
+        if expected_size is not None and st.st_size != expected_size:
+            return False, f"size mismatch: expected {expected_size} bytes, got {st.st_size} bytes"
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            if expected_sha256 is not None or expected_size is not None:
+                digest = hashlib.sha256()
+                total = 0
+                while True:
+                    chunk = fh.read(_install._MODEL_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    digest.update(chunk)
+                if expected_size is not None and total != expected_size:
+                    return (
+                        False,
+                        f"size mismatch: expected {expected_size} bytes, got {total} bytes",
+                    )
+                if expected_sha256 is not None and digest.hexdigest() != expected_sha256:
+                    return (
+                        False,
+                        f"SHA-256 mismatch: expected {expected_sha256}, got {digest.hexdigest()}",
+                    )
+            if archive_members:
+                fh.seek(0)
+                try:
+                    with zipfile.ZipFile(fh, "r") as zf:
+                        for asset in archive_members:
+                            info = _install._verify_archive_member_info(
+                                zf,
+                                asset.archive_member,
+                                path.name,
+                                expected_size_bytes=asset.size_bytes,
+                            )
+                            m_hash = hashlib.sha256()
+                            m_total = 0
+                            with zf.open(info, "r") as m_fh:
+                                while True:
+                                    chunk = m_fh.read(_install._MODEL_CHUNK_BYTES)
+                                    if not chunk:
+                                        break
+                                    m_total += len(chunk)
+                                    if asset.size_bytes is not None and m_total > asset.size_bytes:
+                                        return (
+                                            False,
+                                            f"archive member {asset.archive_member!r} exceeded "
+                                            f"size_bytes {asset.size_bytes}",
+                                        )
+                                    m_hash.update(chunk)
+                            if asset.size_bytes is not None and m_total != asset.size_bytes:
+                                return (
+                                    False,
+                                    f"archive member {asset.archive_member!r} size mismatch: "
+                                    f"expected {asset.size_bytes}, got {m_total}",
+                                )
+                            if m_hash.hexdigest() != asset.sha256:
+                                return (
+                                    False,
+                                    f"archive member {asset.archive_member!r} SHA-256 mismatch: "
+                                    f"expected {asset.sha256}, got {m_hash.hexdigest()}",
+                                )
+                except (zipfile.BadZipFile, _install.InstallerError, OSError) as exc:
+                    return False, f"invalid archive {path.name}: {exc}"
+    finally:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+    return True, ""
+
+
+def _commit_verified_part(part_path: Path, dest_path: Path) -> None:
+    """Atomically promote a verified ``.part`` file to ``dest_path`` and fsync its parent dir."""
+    if dest_path.is_symlink():
+        raise MigrateError(EXIT_ERROR, f"refusing symlink model cache target: {dest_path}")
+    with contextlib.suppress(OSError):
+        os.chmod(part_path, 0o644)
+    os.replace(part_path, dest_path)
+    _fsync_dir(dest_path.parent)
+
+
+def _download_https_resumable(
+    url: str,
+    dest_path: Path,
+    *,
+    expected_sha256: str | None,
+    expected_size: int | None,
+    archive_members: list[Any] | None = None,
+    timeout_s: float = _install._MODEL_DOWNLOAD_TIMEOUT_S,
+) -> None:
+    """Download ``url`` into ``dest_path`` resumable via HTTP Range and hash-verified."""
+    try:
+        _install._validate_model_https_url(url, label="model download URL")
+    except _install.InstallerError as exc:
+        raise MigrateError(EXIT_ERROR, str(exc)) from exc
+
+    if dest_path.is_symlink():
+        raise MigrateError(EXIT_ERROR, f"refusing symlink model cache target: {dest_path}")
+    part_path = dest_path.parent / f".{dest_path.name}.part"
+    if part_path.is_symlink():
+        raise MigrateError(EXIT_ERROR, f"refusing symlink partial download file: {part_path}")
+
+    existing_bytes = 0
+    if part_path.exists():
+        st = os.lstat(part_path)
+        if not stat.S_ISREG(st.st_mode):
+            raise MigrateError(
+                EXIT_ERROR, f"partial download path is not a regular file: {part_path}"
+            )
+        if expected_size is not None and st.st_size > expected_size:
+            part_path.unlink()
+        elif expected_size is not None and st.st_size == expected_size:
+            ok_prev, _ = _verify_cached_file_integrity(
+                part_path,
+                expected_sha256=expected_sha256,
+                expected_size=expected_size,
+                archive_members=archive_members,
+            )
+            if ok_prev:
+                _commit_verified_part(part_path, dest_path)
+                return
+            part_path.unlink()
+        else:
+            existing_bytes = st.st_size
+
+    for attempt in range(2):
+        _check_interrupted()
+        headers: dict[str, str] = {"User-Agent": "silvasonic-migrator/2.0"}
+        if existing_bytes > 0:
+            headers["Range"] = f"bytes={existing_bytes}-"
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            response_cm = urllib.request.urlopen(req, timeout=timeout_s)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 416 and existing_bytes > 0 and attempt == 0:
+                ok_416, _ = _verify_cached_file_integrity(
+                    part_path,
+                    expected_sha256=expected_sha256,
+                    expected_size=expected_size,
+                    archive_members=archive_members,
+                )
+                if ok_416:
+                    _commit_verified_part(part_path, dest_path)
+                    return
+                with contextlib.suppress(OSError):
+                    part_path.unlink()
+                existing_bytes = 0
+                continue
+            raise MigrateError(EXIT_ERROR, f"model download failed for {url}: {exc}") from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise MigrateError(EXIT_ERROR, f"model download failed for {url}: {exc}") from exc
+
+        try:
+            with response_cm as response:
+                status = getattr(response, "status", None)
+                if status is None:
+                    status = response.getcode()
+                resp_headers = getattr(response, "headers", None)
+                resuming_range = existing_bytes > 0 and status == 206
+                if resuming_range and resp_headers is not None:
+                    content_range = resp_headers.get("Content-Range")
+                    if content_range is not None and not str(content_range).strip().startswith(
+                        f"bytes {existing_bytes}-"
+                    ):
+                        resuming_range = False
+                if expected_size is not None and resp_headers is not None:
+                    cl_raw = resp_headers.get("Content-Length")
+                    if cl_raw is not None:
+                        with contextlib.suppress(ValueError):
+                            declared = int(str(cl_raw).strip())
+                            projected = (existing_bytes + declared) if resuming_range else declared
+                            if projected > expected_size:
+                                raise MigrateError(
+                                    EXIT_ERROR,
+                                    f"declared download size {projected} exceeds manifest "
+                                    f"size_bytes {expected_size} for {url}",
+                                )
+
+                if resuming_range:
+                    fd = os.open(part_path, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
+                    open_mode = "r+b"
+                    total = existing_bytes
+                else:
+                    fd = os.open(
+                        part_path,
+                        os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC,
+                        0o600,
+                    )
+                    open_mode = "wb"
+                    total = 0
+
+                with os.fdopen(fd, open_mode) as out_fh:
+                    if resuming_range:
+                        out_fh.seek(existing_bytes)
+                    try:
+                        while True:
+                            _check_interrupted()
+                            read_len = _install._MODEL_CHUNK_BYTES
+                            if expected_size is not None:
+                                remaining = (expected_size + 1) - total
+                                if remaining <= 0:
+                                    raise MigrateError(
+                                        EXIT_ERROR,
+                                        f"download for {url} exceeded manifest size_bytes "
+                                        f"{expected_size}",
+                                    )
+                                read_len = min(read_len, remaining)
+                            chunk = response.read(read_len)
+                            if not chunk:
+                                break
+                            total += len(chunk)
+                            if expected_size is not None and total > expected_size:
+                                raise MigrateError(
+                                    EXIT_ERROR,
+                                    f"download for {url} exceeded manifest size_bytes "
+                                    f"{expected_size}",
+                                )
+                            out_fh.write(chunk)
+                        out_fh.flush()
+                        os.fsync(out_fh.fileno())
+                    except BaseException:
+                        with contextlib.suppress(OSError):
+                            out_fh.flush()
+                        raise
+        except _MigrationInterruptedError:
+            raise
+        except MigrateError:
+            raise
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise MigrateError(EXIT_ERROR, f"model download failed for {url}: {exc}") from exc
+        break
+
+    ok_final, reason = _verify_cached_file_integrity(
+        part_path,
+        expected_sha256=expected_sha256,
+        expected_size=expected_size,
+        archive_members=archive_members,
+    )
+    if not ok_final:
+        with contextlib.suppress(OSError):
+            part_path.unlink()
+        raise MigrateError(
+            EXIT_ERROR,
+            f"downloaded model verification failed for {url}: {reason}",
+        )
+    _commit_verified_part(part_path, dest_path)
+
+
+def _step_fetch_models(
+    root: Path,
+    state: dict[str, Any],
+    *,
+    tarball: Path,
+    models_cache: Path,
+    timeout_s: float = _install._MODEL_DOWNLOAD_TIMEOUT_S,
+) -> None:
+    """R1 Step 4: fetch and hash-verify every missing manifest model before stopping Recorders."""
+    try:
+        manifest, _files, _release_id = _install._read_and_verify_tarball(tarball)
+        raw_models = manifest.get("models")
+        assets = _install._validate_manifest_models(raw_models if raw_models is not None else [])
+    except _install.InstallerError as exc:
+        raise MigrateError(
+            EXIT_ERROR, f"failed to read manifest models from {tarball}: {exc}"
+        ) from exc
+
+    if not assets:
+        return
+
+    old_data_dir = _install.under_root(root, state["old_data_host"])
+    missing_direct: list[Any] = []
+    missing_archives: dict[str, list[Any]] = {}
+    for asset in assets:
+        present_in_data = False
+        try:
+            present_in_data = bool(_install._check_existing_model(old_data_dir, asset))
+        except _install.InstallerError:
+            present_in_data = False
+        if present_in_data:
+            continue
+        if _verify_cached_model_readonly(models_cache, asset):
+            continue
+        if asset.archive_url is None:
+            missing_direct.append(asset)
+        else:
+            missing_archives.setdefault(asset.archive_url, []).append(asset)
+
+    if not missing_direct and not missing_archives:
+        return
+
+    _ensure_cache_dir_nofollow(models_cache, [])
+
+    for asset in missing_direct:
+        _check_interrupted()
+        parts = asset.path.split("/")
+        parent_dir = _ensure_cache_dir_nofollow(models_cache, parts[:-1])
+        dest_path = parent_dir / parts[-1]
+        _download_https_resumable(
+            asset.source_url,
+            dest_path,
+            expected_sha256=asset.sha256,
+            expected_size=asset.size_bytes,
+            timeout_s=timeout_s,
+        )
+
+    for archive_url, group_assets in missing_archives.items():
+        _check_interrupted()
+        archive_shas = {a.archive_sha256 for a in group_assets if a.archive_sha256 is not None}
+        if len(archive_shas) > 1:
+            raise MigrateError(
+                EXIT_ERROR,
+                f"conflicting archive_sha256 values in manifest for {archive_url}",
+            )
+        archive_sha256 = next(iter(archive_shas), None)
+        try:
+            archive_name = _install._archive_filename(archive_url)
+        except _install.InstallerError as exc:
+            raise MigrateError(EXIT_ERROR, str(exc)) from exc
+        dest_path = models_cache / archive_name
+        _download_https_resumable(
+            archive_url,
+            dest_path,
+            expected_sha256=archive_sha256,
+            expected_size=None,
+            archive_members=group_assets,
+            timeout_s=timeout_s,
+        )
+
+
 def _step_move_leftovers(root: Path, state: dict[str, Any]) -> None:
     """M5 Step 4: move Stage 1 journald/network-helper leftovers into the state directory."""
     state_dir = _ensure_state_dir(root)
@@ -3543,7 +4053,7 @@ def _step_install_stage2_nostart(
     check_timeout: float,
     install_timeout: float = DEFAULT_INSTALL_TIMEOUT_S,
 ) -> None:
-    """M5 Step 10: back up Stage 1 Recorder drop-ins and invoke install.py --no-start-target."""
+    """M5 Step 11: back up Stage 1 Recorder drop-ins and invoke install.py offline."""
     _verify_stage2_key_before_installer(root, state, require_stage2_env=True)
     _backup_recorder_dropins(root, state)
     argv = [
@@ -3551,10 +4061,11 @@ def _step_install_stage2_nostart(
         str(tarball),
         "--no-start-target",
         "--containers-stopped",
+        "--offline-models",
         "--check-timeout",
         str(check_timeout),
     ]
-    if models_cache is not None:
+    if models_cache is not None and models_cache.is_dir():
         argv.extend(["--models-cache", str(models_cache)])
     _register_structural_argv([tarball, models_cache])
     _verify_stage2_key_before_installer(root, state, require_stage2_env=False)
@@ -3665,10 +4176,11 @@ def _step_activate_stage2_services(
         "install",
         str(tarball),
         "--containers-stopped",
+        "--offline-models",
         "--check-timeout",
         str(check_timeout),
     ]
-    if models_cache is not None:
+    if models_cache is not None and models_cache.is_dir():
         argv.extend(["--models-cache", str(models_cache)])
     _register_structural_argv([tarball, models_cache])
     _verify_stage2_key_before_installer(root, state, require_stage2_env=False)
@@ -3787,6 +4299,7 @@ def _build_initial_state(
     *,
     station_user: str,
     gateway_address_arg: str | None = None,
+    models_cache_path: Path | None = None,
 ) -> dict[str, Any]:
     assert ctx.old_data_host is not None
     assert ctx.old_data_dir is not None
@@ -3850,6 +4363,11 @@ def _build_initial_state(
         "pre_existing_credentials_dir": ctx.pre_existing_credentials_dir,
         "pre_existing_encryption_key": ctx.pre_existing_encryption_key,
         "encryption_key_sha256": ctx.encryption_key_sha256,
+        "models_cache_path": (
+            str(models_cache_path)
+            if models_cache_path is not None
+            else str(root / STATE_DIR_REL / "models-cache")
+        ),
     }
     _register_structural_state(state)
     return state
@@ -4004,7 +4522,12 @@ def _cmd_forward_locked(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 "failed_step": state.get("failed_step"),
                 "recording": _measure_recording_now(root, state),
                 "warnings": list(warnings),
-                "plan": _build_resume_plan(state, args.tarball, args.gateway_address),
+                "plan": _build_resume_plan(
+                    state,
+                    args.tarball,
+                    args.gateway_address,
+                    models_cache=args.models_cache,
+                ),
             }
 
     if dry_run:
@@ -4045,7 +4568,12 @@ def _cmd_forward_locked(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             "failed_step": None,
             "recording": _verified_recording_from_check(ctx),
             "warnings": list(warnings),
-            "plan": _build_forward_plan(ctx, args.tarball, ctx.gateway_address),
+            "plan": _build_forward_plan(
+                ctx,
+                args.tarball,
+                ctx.gateway_address,
+                models_cache=args.models_cache,
+            ),
         }
 
     if not resuming:
@@ -4083,6 +4611,7 @@ def _cmd_forward_locked(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             ctx,
             station_user=args.station_user,
             gateway_address_arg=args.gateway_address,
+            models_cache_path=_resolve_effective_models_cache(root, args.models_cache),
         )
         _save_state(root, state)
     else:
@@ -4110,54 +4639,68 @@ def _cmd_forward_locked(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         )
     )
 
+    effective_models_cache = _resolve_effective_models_cache(root, args.models_cache, state)
+    state["models_cache_path"] = str(effective_models_cache)
+    _register_structural_argv([effective_models_cache])
+
     step_runners: list[tuple[int, str, Any]] = [
         (2, "stop_containers", lambda: _step_stop_containers(state)),
         (3, "snapshot_database", lambda: _step_snapshot_database(root, state)),
-        (4, "move_leftovers", lambda: _step_move_leftovers(root, state)),
-        (5, "ensure_station_user", lambda: _step_ensure_station_user(root, state)),
         (
-            6,
+            4,
+            "fetch_models",
+            lambda: _step_fetch_models(
+                root,
+                state,
+                tarball=args.tarball,
+                models_cache=effective_models_cache,
+            ),
+        ),
+        (5, "move_leftovers", lambda: _step_move_leftovers(root, state)),
+        (6, "ensure_station_user", lambda: _step_ensure_station_user(root, state)),
+        (
+            7,
             "write_credentials",
             lambda: _step_write_credentials(root, state, gateway_address_arg=effective_gw_arg),
         ),
         (
-            7,
+            8,
             "stop_recorders",
             lambda: _step_stop_recorders(state, timeout_s=args.check_timeout),
         ),
-        (8, "move_data_dir", lambda: _step_move_data_dir(root, state)),
-        (9, "write_station_env", lambda: _step_write_station_env(root, state)),
+        (9, "move_data_dir", lambda: _step_move_data_dir(root, state)),
+        (10, "write_station_env", lambda: _step_write_station_env(root, state)),
         (
-            10,
+            11,
             "install_stage2_nostart",
             lambda: _step_install_stage2_nostart(
                 root,
                 state,
                 tarball=args.tarball,
-                models_cache=args.models_cache,
+                models_cache=effective_models_cache,
                 check_timeout=args.check_timeout,
                 install_timeout=args.install_timeout,
             ),
         ),
         (
-            11,
+            12,
             "start_and_verify_recorders",
             lambda: _step_start_and_verify_recorders(root, state, timeout_s=args.check_timeout),
         ),
         (
-            12,
+            13,
             "activate_stage2_services",
             lambda: _step_activate_stage2_services(
                 root,
                 state,
                 tarball=args.tarball,
-                models_cache=args.models_cache,
+                models_cache=effective_models_cache,
                 check_timeout=args.check_timeout,
                 install_timeout=args.install_timeout,
             ),
         ),
         (
-            13,
+            14,
             "verify_stage2",
             lambda: _step_verify_stage2(root, state, timeout_s=args.check_timeout),
         ),
@@ -4165,7 +4708,7 @@ def _cmd_forward_locked(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
 
     begun: list[str] = list(state.get("begun_steps", []))
     with _forward_signal_guard() as suppress_for_rollback:
-        for step_num, step_name, runner in step_runners:
+        for _step_num, step_name, runner in step_runners:
             if step_name in completed:
                 continue
             try:
@@ -4173,7 +4716,7 @@ def _cmd_forward_locked(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 if step_name not in begun:
                     begun.append(step_name)
                 state["begun_steps"] = list(begun)
-                if step_num == 7:
+                if step_name == "stop_recorders":
                     state["recording"] = False
                     state.setdefault("recorders_stopped_wall_s", time.time())
                 _save_state(root, state)
@@ -4202,12 +4745,12 @@ def _cmd_forward_locked(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 state["failed_step"] = step_name
                 state["last_error"] = safe_err
                 state["status"] = "failed"
-                if 7 <= step_num <= 11:
+                if step_name in _AUTO_ROLLBACK_STEPS:
                     state["recording"] = False
                 with contextlib.suppress(OSError, MigrateError):
                     _save_state(root, state)
 
-                if 7 <= step_num <= 11 and not args.no_auto_rollback:
+                if step_name in _AUTO_ROLLBACK_STEPS and not args.no_auto_rollback:
                     suppress_for_rollback()
                     try:
                         rb_info = _execute_rollback(
@@ -5761,7 +6304,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_check.add_argument(
         "--allow-model-download",
         action="store_true",
-        help="Allow missing models to be downloaded during forward.",
+        help=(
+            "Accepted for compatibility (forward always fetches missing models before "
+            "stopping Recorders)."
+        ),
     )
     p_check.add_argument(
         "--gateway-address",
@@ -5785,7 +6331,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_fwd.add_argument(
         "--allow-model-download",
         action="store_true",
-        help="Allow missing models to be downloaded during install.",
+        help=(
+            "Accepted for compatibility (forward always fetches missing models before "
+            "stopping Recorders)."
+        ),
     )
     p_fwd.add_argument(
         "--gateway-address",
@@ -5810,7 +6359,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_fwd.add_argument(
         "--no-auto-rollback",
         action="store_true",
-        help="Do not roll back automatically if steps 7-11 fail (exit 1 instead of 5/6).",
+        help=(
+            "Do not roll back automatically if steps 8-12 (no Recorder running) fail "
+            "(exit 1 instead of 5/6)."
+        ),
     )
     p_fwd.set_defaults(func=cmd_forward)
 
