@@ -10,6 +10,8 @@ Strictly relies on the Python Standard Library (no .venv required).
 from __future__ import annotations
 
 import argparse
+import copy
+import importlib
 import json
 import os
 import re
@@ -650,12 +652,165 @@ def _prepare_dirs_for_root(root: Path, env: dict[str, str]) -> None:
             os.environ[NETWORK_HELPER_DIR_VAR] = prev_nh
 
 
+_CONFIG_HASH_RE = re.compile(r"^[0-9a-f]{64}$")
+
+_CONFIG_HASH_HELPER = """\
+import copy, sys
+import podman_compose
+pc_proto = getattr(podman_compose, "podman_compose", None)
+if pc_proto is None or not hasattr(pc_proto, "config_hash"):
+    sys.exit(2)
+pc = copy.copy(pc_proto)
+pc.commands = dict(pc_proto.commands)
+pc.containers = []
+pc.vols = {}
+pc.networks = {}
+pc.services = {}
+pc.all_services = set()
+pc.dotenv_dict = {}
+service = sys.argv[1]
+pc._parse_args(sys.argv[2:])
+pc._parse_compose_file()
+svc = pc.services.get(service)
+if svc is None:
+    sys.exit(3)
+print(pc.config_hash(svc))
+"""
+
+
+def _dependents_of(
+    service: str,
+    services: Mapping[str, Any],
+    override_services: Mapping[str, Any],
+) -> list[str]:
+    """Return sorted names of services that declare ``depends_on`` on ``service``."""
+    dependents: list[str] = []
+    for other_name, raw_cfg in services.items():
+        if other_name == service or not isinstance(raw_cfg, Mapping):
+            continue
+        merged = dict(raw_cfg)
+        if other_name in override_services and isinstance(override_services[other_name], Mapping):
+            merged = _merge_service_dicts(merged, override_services[other_name])
+        deps = merged.get("depends_on")
+        if isinstance(deps, Mapping):
+            dep_names = [str(k) for k in deps]
+        elif isinstance(deps, list):
+            dep_names = [str(d) for d in deps]
+        else:
+            dep_names = []
+        if service in dep_names:
+            dependents.append(other_name)
+    return sorted(dependents)
+
+
+def _podman_compose_python() -> list[str] | None:
+    """Return the Python command from ``podman-compose``'s shebang, or ``None``."""
+    pc_bin = shutil.which("podman-compose")
+    if not pc_bin:
+        return None
+    try:
+        with Path(pc_bin).open("rb") as fh:
+            first_line = fh.readline(256)
+    except OSError:
+        return None
+    if not first_line.startswith(b"#!"):
+        return None
+    shebang = first_line[2:].decode("utf-8", errors="ignore").strip()
+    parts = shlex.split(shebang)
+    if not parts or "python" not in Path(parts[0]).name.lower():
+        return None
+    return parts
+
+
+def _podman_compose_config_hash(
+    service: str,
+    *,
+    project_root: Path,
+    compose_files: list[str],
+    profiles: list[str],
+    env: Mapping[str, str],
+) -> str | None:
+    """Compute ``podman-compose``'s ``io.podman.compose.config-hash`` for ``service``.
+
+    Matches the exact SHA-256 digest that ``podman-compose up`` (>= 1.5) puts on
+    each container so a subsequent ``just start`` does not recreate the container
+    a second time. Never invokes ``podman``. Returns ``None`` when
+    ``podman-compose`` is not installed or predates ``config_hash`` (e.g. 1.3.0,
+    which does not read the label anyway).
+    """
+    cli_args: list[str] = ["--dry-run", *compose_files]
+    for profile in profiles:
+        cli_args.extend(["--profile", profile])
+    cli_args.extend(["up", "-d"])
+
+    # Fast in-process path when running under the system Python that hosts podman-compose.
+    pc_mod: Any = None
+    try:
+        pc_mod = importlib.import_module("podman_compose")
+    except ImportError:
+        pc_mod = None
+
+    if pc_mod is not None:
+        pc_proto = getattr(pc_mod, "podman_compose", None)
+        if pc_proto is None or not hasattr(pc_proto, "config_hash"):
+            return None
+        old_cwd = os.getcwd()
+        old_env = dict(os.environ)
+        try:
+            os.chdir(project_root)
+            os.environ.clear()
+            os.environ.update(env)
+            pc = copy.copy(pc_proto)
+            pc.commands = dict(pc_proto.commands)
+            pc.containers = []
+            pc.vols = {}
+            pc.networks = {}
+            pc.services = {}
+            pc.all_services = set()
+            pc.dotenv_dict = {}
+            pc._parse_args(cli_args)
+            pc._parse_compose_file()
+            svc = pc.services.get(service)
+            if svc is None:
+                return None
+            digest = str(pc.config_hash(svc)).strip()
+            return digest if _CONFIG_HASH_RE.fullmatch(digest) else None
+        except Exception:
+            return None
+        finally:
+            os.chdir(old_cwd)
+            os.environ.clear()
+            os.environ.update(old_env)
+
+    # Fallback when running inside a virtualenv (e.g. pytest): invoke podman-compose's Python.
+    py_cmd = _podman_compose_python()
+    if py_cmd is None:
+        return None
+    try:
+        result = subprocess.run(
+            [*py_cmd, "-c", _CONFIG_HASH_HELPER, service, *cli_args],
+            cwd=project_root,
+            env=dict(env),
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0:
+        return None
+    digest = result.stdout.strip()
+    return digest if _CONFIG_HASH_RE.fullmatch(digest) else None
+
+
 def build_recreate_plan(service: str, *, project_root: Path | None = None) -> RecreatePlan:
-    """Build the plain-``podman`` command to recreate one Tier 1 service from ``compose.yml``.
+    """Build the plain-``podman`` command to recreate one leaf Tier 1 service from ``compose.yml``.
 
     Raises:
         ValueError: When ``service`` is unknown, a Tier 2 ``managed`` worker,
-            a one-shot (``restart: "no"``), or belongs to an inactive profile.
+            a one-shot (``restart: "no"``), belongs to an inactive profile, or
+            other services declare ``depends_on`` on it.
     """
     root = (project_root or PROJECT_ROOT).resolve()
     dotenv = _load_dotenv_map(root / ".env")
@@ -699,6 +854,15 @@ def build_recreate_plan(service: str, *, project_root: Path | None = None) -> Re
             f"Service {service!r} requires profile {profiles!r}, which is inactive "
             f"(active profiles: {sorted(active)})."
         )
+    dependents = _dependents_of(service, services, override_services)
+    if dependents:
+        names = ", ".join(dependents)
+        raise ValueError(
+            f"Service {service!r} is depended on by: {names}. "
+            "Single-container recreate only supports leaf services (podman rm refuses "
+            "containers required by dependents); use 'just stop && just start' or "
+            "the deployment play instead."
+        )
 
     container_name = str(svc.get("container_name") or f"{project_name}_{service}_1")
     image = str(svc["image"]) if svc.get("image") else f"localhost/{project_name}_{service}:latest"
@@ -722,6 +886,8 @@ def build_recreate_plan(service: str, *, project_root: Path | None = None) -> Re
         cmd.append("--privileged")
 
     # Compose project/service labels keep ``podman-compose ps/down/logs`` aware of the container.
+    # Attach ``io.podman.compose.config-hash`` when podman-compose >= 1.5 is available so a
+    # subsequent ``just start`` / ``podman-compose up -d`` keeps this container untouched.
     labels = [
         f"io.podman.compose.project={project_name}",
         f"com.docker.compose.project={project_name}",
@@ -729,6 +895,26 @@ def build_recreate_plan(service: str, *, project_root: Path | None = None) -> Re
         f"com.docker.compose.service={service}",
         "com.docker.compose.container-number=1",
     ]
+    compose_files = ["-f", "compose.yml"]
+    if dev_mode and override_path.is_file():
+        compose_files.extend(["-f", OVERRIDE_FILE])
+    hash_env = dict(os.environ)
+    hash_env[RUNTIME_VAR] = merged_env[RUNTIME_VAR]
+    hash_env[NETWORK_HELPER_DIR_VAR] = merged_env[NETWORK_HELPER_DIR_VAR]
+    if WORKSPACE_VAR in merged_env:
+        hash_env[WORKSPACE_VAR] = merged_env[WORKSPACE_VAR]
+    for key in _passthrough_env_keys(root, compose_files):
+        if key in merged_env:
+            hash_env[key] = merged_env[key]
+    config_hash = _podman_compose_config_hash(
+        service,
+        project_root=root,
+        compose_files=compose_files,
+        profiles=sorted(active),
+        env=hash_env,
+    )
+    if config_hash:
+        labels.append(f"io.podman.compose.config-hash={config_hash}")
     for label in labels:
         cmd.extend(["--label", label])
 
@@ -921,7 +1107,10 @@ def main(argv: list[str] | None = None) -> int:
         "recreate",
         help="Recreate exactly one Tier 1 container via plain podman without touching others.",
     )
-    rec.add_argument("service", help="Tier 1 compose service name (e.g. fleet-agent, api, gateway)")
+    rec.add_argument(
+        "service",
+        help="Leaf Tier 1 compose service name (e.g. fleet-agent, gateway, processor)",
+    )
     args = parser.parse_args(argv)
     if args.command == "recreate":
         return recreate_service(args.service, check=False)
