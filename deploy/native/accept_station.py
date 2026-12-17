@@ -153,11 +153,14 @@ def _wal_checksum(data, s0, s1, big_endian):
     return s0, s1
 
 def _read_wal_user_version(wal_path, base_ver):
-    fd = os.open(wal_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        fd = os.open(wal_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return base_ver
     try:
         wst = os.fstat(fd)
         if not stat.S_ISREG(wst.st_mode):
-            return base_ver
+            raise RuntimeError(f"database WAL path is not a regular file: {wal_path}")
         with os.fdopen(fd, "rb") as fh:
             fd = -1
             wal = fh.read()
@@ -201,22 +204,7 @@ def _main():
     st = os.lstat(db_path)
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
         raise RuntimeError(f"database path is not a regular file: {db_path}")
-    wal_path = db_path + "-wal"
-    shm_path = db_path + "-shm"
-    has_nonempty_wal = False
-    try:
-        wst = os.lstat(wal_path)
-        has_nonempty_wal = stat.S_ISREG(wst.st_mode) and wst.st_size > 0
-    except OSError:
-        has_nonempty_wal = False
-    has_shm = False
-    try:
-        sst = os.lstat(shm_path)
-        has_shm = stat.S_ISREG(sst.st_mode)
-    except OSError:
-        has_shm = False
-    query = "mode=ro" if (has_nonempty_wal and has_shm) else "mode=ro&immutable=1"
-    uri = "file:" + urllib.parse.quote(db_path, safe="/") + "?" + query
+    uri = "file:" + urllib.parse.quote(db_path, safe="/") + "?mode=ro&immutable=1"
     conn = sqlite3.connect(uri, uri=True, timeout=15.0)
     try:
         conn.execute("PRAGMA query_only = ON")
@@ -224,8 +212,7 @@ def _main():
         version = int(row[0]) if row is not None else 0
     finally:
         conn.close()
-    if has_nonempty_wal and not has_shm:
-        version = _read_wal_user_version(wal_path, version)
+    version = _read_wal_user_version(db_path + "-wal", version)
     print(json.dumps({"user_version": version}))
 
 try:
@@ -923,11 +910,15 @@ def _check_units(
     recorders_list_error: str | None,
     before_nrestarts: dict[str, int | None],
     after_nrestarts: dict[str, int | None],
+    hotplugged_recorders: set[str] | None = None,
+    before_recorders_list_error: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, dict[str, str]]]:
     """A1 ``units``: target, database-migrate, caddy, optional units, exe release, NRestarts."""
     inst = _install_mod()
     rec = _recorder_mod()
     issues: list[str] = []
+    warnings: list[str] = []
+    hotplugged = hotplugged_recorders or set()
     unit_details: dict[str, dict[str, Any]] = {}
     cached_props: dict[str, dict[str, str]] = {}
 
@@ -935,6 +926,8 @@ def _check_units(
         issues.append(target_wants_error)
     elif not target_wants:
         issues.append("silvasonic.target declares no Wants= units")
+    if before_recorders_list_error:
+        issues.append(f"pre-window Recorder listing failed: {before_recorders_list_error}")
     if recorders_list_error:
         issues.append(recorders_list_error)
 
@@ -945,9 +938,17 @@ def _check_units(
     if not target_active:
         issues.append(f"silvasonic.target is not active (state={target_active_state})")
 
-    stage2_pending = bool(inst._is_stage2_start_pending(root))
-    if stage2_pending:
-        issues.append("stage2_start_pending is true in /opt/silvasonic/managed-host-files.json")
+    stage2_pending: bool | None
+    managed_state_error: str | None = None
+    try:
+        stage2_pending = bool(inst._is_stage2_start_pending(root))
+    except Exception as exc:
+        stage2_pending = None
+        managed_state_error = str(exc)
+        issues.append(managed_state_error)
+    else:
+        if stage2_pending:
+            issues.append("stage2_start_pending is true in /opt/silvasonic/managed-host-files.json")
 
     def _inspect_long_running_unit(
         unit: str,
@@ -990,7 +991,22 @@ def _check_units(
                 u_issues.append(
                     f"main process exe {exe!r} is not from current release {release_id!r}"
                 )
-            if nr_before is None or nr_after is None:
+            if nr_before is None and unit in hotplugged:
+                if nr_after is None:
+                    u_issues.append(
+                        f"NRestarts unavailable (before={nr_before!r}, after={nr_after!r})"
+                    )
+                elif nr_after > 0:
+                    u_issues.append(
+                        "Recorder plugged in during window already restarted "
+                        f"(NRestarts={nr_after})"
+                    )
+                else:
+                    warnings.append(
+                        f"{unit}: plugged in during observation window "
+                        f"(no pre-window NRestarts baseline; NRestarts={nr_after})"
+                    )
+            elif nr_before is None or nr_after is None:
                 u_issues.append(f"NRestarts unavailable (before={nr_before!r}, after={nr_after!r})")
             elif nr_after != nr_before:
                 u_issues.append(f"NRestarts changed during window ({nr_before} -> {nr_after})")
@@ -1068,9 +1084,11 @@ def _check_units(
         "name": "units",
         "ok": not issues,
         "issues": issues,
+        "warnings": warnings,
         "target_enabled": target_enabled,
         "target_active": target_active,
         "stage2_start_pending": stage2_pending,
+        **({"managed_state_error": managed_state_error} if managed_state_error else {}),
         "fleet_env_present": fleet_enabled,
         "database_migrate": {
             "active": mig_active,
@@ -1107,11 +1125,13 @@ def _check_status_files(
     target_wants: list[str],
     fleet_enabled: bool,
     active_recorders: list[str],
-    skip_recorder: bool,
+    hotplugged_recorders: set[str] | None = None,
 ) -> dict[str, Any]:
     """A2 ``status_files``: every status-writing service has a fresh, matching-version file."""
     rec = _recorder_mod()
     issues: list[str] = []
+    warnings: list[str] = []
+    hotplugged = hotplugged_recorders or set()
     services_out: dict[str, dict[str, Any]] = {}
 
     expected: list[tuple[str, str]] = []
@@ -1124,12 +1144,11 @@ def _check_status_files(
             seen_ids.add(svc_id)
             expected.append((unit, svc_id))
 
-    if not skip_recorder:
-        for rec_unit in active_recorders:
-            inst_id = _status_id_for_unit(rec_unit)
-            if inst_id is not None and inst_id not in seen_ids:
-                seen_ids.add(inst_id)
-                expected.append((rec_unit, inst_id))
+    for rec_unit in active_recorders:
+        inst_id = _status_id_for_unit(rec_unit)
+        if inst_id is not None and inst_id not in seen_ids:
+            seen_ids.add(inst_id)
+            expected.append((rec_unit, inst_id))
 
     for unit, svc_id in expected:
         status_path = runtime_dir / svc_id / "status.json"
@@ -1138,13 +1157,27 @@ def _check_status_files(
         )
         svc_issues: list[str] = []
         if doc is None or age_s is None:
-            svc_issues.append(status_err or "status.json missing or unreadable")
+            detail = status_err or "status.json missing or unreadable"
+            if unit in hotplugged:
+                warnings.append(
+                    f"{unit}: status.json not yet available for Recorder plugged in during window "
+                    f"({detail})"
+                )
+            else:
+                svc_issues.append(detail)
         else:
             interval_raw = doc.get("interval_s")
             interval_s = float(interval_raw) if interval_raw is not None else 10.0
             fresh_limit = max(30.0, 3.0 * interval_s)
             if age_s > fresh_limit:
-                svc_issues.append(f"status is stale (age {age_s:.1f}s > {fresh_limit:.1f}s)")
+                stale_msg = f"status is stale (age {age_s:.1f}s > {fresh_limit:.1f}s)"
+                if unit in hotplugged:
+                    warnings.append(
+                        f"{unit}: status.json not yet fresh for Recorder plugged in during window "
+                        f"({stale_msg})"
+                    )
+                else:
+                    svc_issues.append(stale_msg)
             actual_ver = doc.get("version")
             if actual_ver != release_id:
                 svc_issues.append(
@@ -1164,6 +1197,7 @@ def _check_status_files(
         "name": "status_files",
         "ok": not issues,
         "issues": issues,
+        "warnings": warnings,
         "runtime_path": str(runtime_dir),
         "services": services_out,
     }
@@ -2007,11 +2041,14 @@ def _wal_checksum(data: bytes, s0: int, s1: int, big_endian: bool) -> tuple[int,
 
 def _read_wal_committed_user_version(wal_path: Path, base_ver: int) -> int:
     """Scan committed SQLite WAL frames for page 1 ``user_version`` without creating ``-shm``."""
-    fd = os.open(wal_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        fd = os.open(wal_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return base_ver
     try:
         wst = os.fstat(fd)
         if not stat.S_ISREG(wst.st_mode):
-            return base_ver
+            raise OSError(f"database WAL path is not a regular file: {wal_path}")
         with os.fdopen(fd, "rb") as fh:
             fd = -1
             wal = fh.read()
@@ -2108,24 +2145,11 @@ def _read_sqlite_user_version_ro(db_path: Path) -> tuple[int | None, str | None,
             return None, db_user, f"invalid PRAGMA user_version {version!r} for {db_path}"
         return version, db_user, None
 
-    # Same non-root UID as the database file: open strictly read-only without creating WAL sidecars.
+    # Same non-root UID as the database file: ALWAYS open immutable=1 so SQLite can never
+    # create -wal or -shm under any file state or concurrent close race (A1/L1), then scan
+    # any existing -wal file directly for committed user_version updates.
     wal_path = Path(f"{db_path}-wal")
-    shm_path = Path(f"{db_path}-shm")
-    has_nonempty_wal = False
-    try:
-        wst = os.lstat(wal_path)
-        has_nonempty_wal = stat.S_ISREG(wst.st_mode) and wst.st_size > 0
-    except OSError as _exc:
-        has_nonempty_wal = False
-    has_shm = False
-    try:
-        sst = os.lstat(shm_path)
-        has_shm = stat.S_ISREG(sst.st_mode)
-    except OSError as _exc:
-        has_shm = False
-
-    query = "mode=ro" if (has_nonempty_wal and has_shm) else "mode=ro&immutable=1"
-    uri = f"file:{urllib.parse.quote(str(db_path), safe='/')}?{query}"
+    uri = f"file:{urllib.parse.quote(str(db_path), safe='/')}?mode=ro&immutable=1"
     try:
         conn = sqlite3.connect(uri, uri=True, timeout=5.0)
         try:
@@ -2135,8 +2159,7 @@ def _read_sqlite_user_version_ro(db_path: Path) -> tuple[int | None, str | None,
             version = int(row[0]) if row is not None else 0
         finally:
             conn.close()
-        if has_nonempty_wal and not has_shm:
-            version = _read_wal_committed_user_version(wal_path, version)
+        version = _read_wal_committed_user_version(wal_path, version)
     except (OSError, sqlite3.Error, ValueError, TypeError) as exc:
         return None, db_user, f"failed to read PRAGMA user_version from {db_path}: {exc}"
     return version, db_user, None
@@ -2148,13 +2171,14 @@ def _check_database(*, data_root_dir: Path, manifest: dict[str, Any]) -> dict[st
     db_path = data_root_dir / "database" / "silvasonic.db"
 
     raw_min = manifest.get("min_schema_version")
-    min_schema_version: int | None = (
-        raw_min
-        if isinstance(raw_min, int) and not isinstance(raw_min, bool) and raw_min >= 1
-        else None
-    )
-    if min_schema_version is None:
-        issues.append(f"release manifest missing valid min_schema_version (got {raw_min!r})")
+    min_schema_version: int | None
+    if raw_min is None:
+        min_schema_version = None
+    elif isinstance(raw_min, int) and not isinstance(raw_min, bool) and raw_min >= 1:
+        min_schema_version = raw_min
+    else:
+        min_schema_version = None
+        issues.append(f"release manifest has invalid min_schema_version (got {raw_min!r})")
 
     user_version, db_owner, read_err = _read_sqlite_user_version_ro(db_path)
     if read_err is not None:
@@ -2341,7 +2365,7 @@ def _run_checks(
 
     target_wants, target_wants_err = _discover_target_wants(root, release_dir)
     network_helper_enabled, _ = _systemctl_is_enabled_state("silvasonic-network-helper.service")
-    before_recorders, _ = _systemctl_list_active_recorders()
+    before_recorders, before_recorders_err = _systemctl_list_active_recorders()
 
     monitored_units: list[str] = []
     for unit in (
@@ -2384,6 +2408,11 @@ def _run_checks(
 
     after_recorders, recorders_err = _systemctl_list_active_recorders()
     all_recorders = sorted(set(before_recorders) | set(after_recorders))
+    hotplugged_recorders = (
+        set(after_recorders) - set(before_recorders)
+        if before_recorders_err is None and recorders_err is None
+        else set()
+    )
     for rec_unit in all_recorders:
         if rec_unit not in monitored_units:
             monitored_units.append(rec_unit)
@@ -2401,6 +2430,8 @@ def _run_checks(
         recorders_list_error=recorders_err,
         before_nrestarts=before_nrestarts,
         after_nrestarts=after_nrestarts,
+        hotplugged_recorders=hotplugged_recorders,
+        before_recorders_list_error=before_recorders_err,
     )
     completed_checks.append(units_check)
 
@@ -2412,7 +2443,7 @@ def _run_checks(
             target_wants=target_wants,
             fleet_enabled=fleet_enabled,
             active_recorders=all_recorders,
-            skip_recorder=args.skip_recorder,
+            hotplugged_recorders=hotplugged_recorders,
         )
     )
 
@@ -2480,11 +2511,32 @@ def _run_checks(
 
 
 def _emit_json_boundary(payload: dict[str, Any], *, root: Path | None) -> None:
-    """Serialize and redact one JSON object to stdout without ever raising."""
+    """Serialize and redact one JSON object to stdout without ever raising (A4/L6)."""
     try:
         rendered = json.dumps(_redact_obj(payload, root=root), indent=2)
     except Exception as _exc:
-        rendered = json.dumps(payload, indent=2, default=str)
+        try:
+            raw = json.dumps(payload, indent=2, default=str)
+            literals = _collect_secret_literals(root, include_all_gateway_values=True)
+            rendered = _redact_text(raw, literals)
+        except Exception as _exc2:
+            safe_fallback = {
+                "ok": False,
+                "exit_code": payload.get("exit_code", EXIT_FAIL)
+                if isinstance(payload.get("exit_code"), int)
+                else EXIT_FAIL,
+                "release_id": payload.get("release_id")
+                if isinstance(payload.get("release_id"), str)
+                else None,
+                "stage": payload.get("stage") if isinstance(payload.get("stage"), int) else None,
+                "error_type": payload.get("error_type")
+                if isinstance(payload.get("error_type"), str)
+                else "RedactionError",
+                "error": "output redacted because payload redaction failed",
+                "checks": [],
+                "totals": _compute_totals([]),
+            }
+            rendered = json.dumps(safe_fallback, indent=2)
     with contextlib.suppress(OSError):
         print(rendered)
 

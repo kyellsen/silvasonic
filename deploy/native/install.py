@@ -4,7 +4,8 @@
 Runs as ``root`` on a Silvasonic station with the system Python (3.11+,
 standard library only).  Every filesystem path is scoped under ``--root``
 (default ``/``) and external tools (``systemctl``, ``udevadm``,
-``systemd-tmpfiles``, ``runuser``, ``caddy``) are resolved on ``PATH``.
+``systemd-tmpfiles``, ``runuser``) are resolved on ``PATH``; the Caddy binary is
+probed at the exact path named in ``caddy.service.d/silvasonic.conf`` under ``--root``.
 
 Exit codes (also shown in ``--help``):
     0  Success.
@@ -13,7 +14,7 @@ Exit codes (also shown in ``--help``):
        ``rolled_back: false``).
     2  CLI usage error.
     3  Precondition error (missing or root-owned data root or database,
-       missing station.env, caddy < 2.8, running containers without
+       missing station.env, caddy < 2.6.2, running containers without
        ``--containers-stopped``, Stage 1 install over an active Stage 2
        release, explicit rollback over a newer database without
        ``--restore-database`` or ``--keep-database``, missing ``zstd`` on
@@ -47,6 +48,7 @@ import platform
 import pwd
 import re
 import secrets
+import shlex
 import shutil
 import signal
 import stat
@@ -74,8 +76,14 @@ EXIT_ROLLBACK = 5
 #: release version, and ``/proc/<MainPID>/exe`` to match the target release.
 DEFAULT_CHECK_TIMEOUT_S = 30.0
 
-#: Minimum supported Caddy version for Stage 2 ``basic_auth`` (ADR-0042, F5/B2).
-MIN_CADDY_VERSION: tuple[int, int, int] = (2, 8, 0)
+#: Minimum supported Caddy version for Stage 2 (Debian 13 ships 2.6.2; C1).
+MIN_CADDY_VERSION: tuple[int, int, int] = (2, 6, 2)
+
+#: First Caddy version supporting ``basic_auth`` (below this uses ``basicauth``; C1).
+CADDY_BASIC_AUTH_MIN_VERSION: tuple[int, int, int] = (2, 8, 0)
+
+#: Default Caddy binary path matching ``stage2/caddy/caddy.service.d/silvasonic.conf``.
+DEFAULT_CADDY_BINARY: str = "/usr/bin/caddy"
 
 #: Host RAM boundary in MiB separating standard (<= 4 GB) from high-RAM (> 4 GB) stations.
 RAM_CLASS_THRESHOLD_MIB = 4096
@@ -109,7 +117,8 @@ _SEMVER_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$")
 _CONTRACT_SEMVER_RE = re.compile(
     r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$"
 )
-_CADDY_VERSION_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
+_CADDY_VERSION_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:[-+][0-9A-Za-z.+~-]+)?$")
+_CADDY_AUTH_DIRECTIVE_RE = re.compile(r"^([ \t]*)(?:basic_auth|basicauth)([ \t]+)")
 _MEMTOTAL_RE = re.compile(r"^MemTotal:\s*(\d+)\s*(kB|mB|MB|B)?\s*$", re.MULTILINE)
 _MODEL_PATH_SEGMENT = (
     r"(?:[A-Za-z0-9_+@-][A-Za-z0-9._+@-]*"
@@ -228,7 +237,7 @@ _HELP_EPILOG = """exit codes:
      Stage 2 re-run of the current release with rolled_back: false)
   2  CLI usage error
   3  precondition error (missing/root-owned data root or database, missing station.env,
-     caddy < 2.8, running containers without --containers-stopped, Stage 1 install over
+     caddy < 2.6.2, running containers without --containers-stopped, Stage 1 install over
      an active Stage 2 release, explicit rollback without --restore-database/--keep-database,
      missing zstd on Python <3.14, or no previous release)
   4  verification error (corrupt tarball, manifest/checksum/model mismatch, arch mismatch,
@@ -246,6 +255,20 @@ class InstallerError(RuntimeError):
         super().__init__(message)
         self.code = code
         self.extra: dict[str, Any] = extra or {}
+
+
+class ManagedHostStateError(InstallerError):
+    """Raised when ``managed-host-files.json`` is unreadable, corrupt, or invalid (C5)."""
+
+    def __init__(self, path: Path, detail: str) -> None:
+        """Create a named managed-host-state error carrying the offending file path."""
+        self.path = path
+        self.detail = detail
+        super().__init__(
+            EXIT_ERROR,
+            f"corrupt managed host state file {path}: {detail}",
+            extra={"managed_state_path": str(path)},
+        )
 
 
 def _collect_credential_secrets(root: Path | None) -> list[str]:
@@ -384,9 +407,10 @@ def is_stage2_release_dir(release_dir: Path) -> bool:
 
 
 def parse_caddy_version(output: str) -> tuple[int, int, int]:
-    """Parse ``caddy version`` output into ``(major, minor, patch)`` (B2).
+    """Parse ``caddy version`` output into ``(major, minor, patch)`` (B2, C1).
 
-    Accepts outputs such as ``'v2.6.2'``, ``'v2.8.0'``, or ``'2.10.0 h1:...'``.
+    Accepts outputs such as ``'v2.6.2'``, ``'2.6.2-13+deb13u1'``,
+    ``'2.6.2+dfsg1-1 h1:...'``, ``'v2.8.0'``, or ``'2.10.0 h1:...'``.
 
     Raises:
         ValueError: If ``output`` is empty or does not begin with a valid version.
@@ -398,42 +422,224 @@ def parse_caddy_version(output: str) -> tuple[int, int, int]:
         token = line.split()[0]
         match = _CADDY_VERSION_RE.match(token)
         if match is None:
-            raise ValueError(f"cannot parse caddy version from {output!r}")
+            raise ValueError(f"cannot parse caddy version from {line!r}")
         return int(match.group(1)), int(match.group(2)), int(match.group(3))
     raise ValueError(f"cannot parse caddy version from {output!r}")
 
 
-def _check_caddy_version() -> str:
-    """Verify ``caddy`` is on ``PATH`` and at least ``MIN_CADDY_VERSION`` (2.8.0) (B2)."""
-    caddy_bin = shutil.which("caddy")
-    if caddy_bin is None:
+def caddy_auth_directive(version: tuple[int, int, int]) -> str:
+    """Return the Caddy basic-auth directive spelling understood by ``version`` (C1)."""
+    return "basic_auth" if version >= CADDY_BASIC_AUTH_MIN_VERSION else "basicauth"
+
+
+def _render_caddyfile(raw_bytes: bytes, caddy_version: tuple[int, int, int] | None) -> bytes:
+    """Render ``Caddyfile`` with the auth directive spelling for ``caddy_version`` (C1)."""
+    if caddy_version is None:
+        return raw_bytes
+    directive = caddy_auth_directive(caddy_version)
+    text = raw_bytes.decode("utf-8")
+    rendered_lines: list[str] = []
+    for line in text.splitlines(keepends=True):
+        if line.lstrip().startswith("#"):
+            rendered_lines.append(line)
+        else:
+            rendered_lines.append(_CADDY_AUTH_DIRECTIVE_RE.sub(rf"\1{directive}\2", line, count=1))
+    return "".join(rendered_lines).encode("utf-8")
+
+
+def _validate_absolute_exec_path(raw_path: str, *, source: str) -> str:
+    """Validate that an ``ExecStart=`` binary path is absolute and contains no ``..``."""
+    if not raw_path.startswith("/") or "\x00" in raw_path:
+        raise InstallerError(
+            EXIT_VERIFICATION, f"invalid ExecStart binary path {raw_path!r} in {source}"
+        )
+    parts = [part for part in raw_path.split("/") if part]
+    if not parts or any(part in (".", "..") for part in parts):
+        raise InstallerError(
+            EXIT_VERIFICATION, f"unsafe ExecStart binary path {raw_path!r} in {source}"
+        )
+    return "/" + "/".join(parts)
+
+
+def _parse_dropin_execstart_updates(dropin_text: str) -> list[str | None]:
+    """Return ordered ``ExecStart=`` values (``None`` for reset lines) from ``[Service]``."""
+    in_service = False
+    updates: list[str | None] = []
+    for raw_line in dropin_text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith(("#", ";")):
+            continue
+        if stripped.startswith("[") and stripped.endswith("]"):
+            in_service = stripped == "[Service]"
+            continue
+        if not in_service or "=" not in stripped:
+            continue
+        key, value = stripped.split("=", 1)
+        if key.strip() != "ExecStart":
+            continue
+        val = value.strip()
+        updates.append(val or None)
+    return updates
+
+
+def _extract_execstart_binary(last_exec: str, *, source: str) -> str:
+    """Extract and validate the executable path from one non-empty ``ExecStart=`` value."""
+    try:
+        tokens = shlex.split(last_exec)
+    except ValueError as exc:
+        raise InstallerError(EXIT_VERIFICATION, f"malformed ExecStart= in {source}: {exc}") from exc
+    if not tokens:
+        raise InstallerError(EXIT_VERIFICATION, f"empty ExecStart= command in {source}")
+    binary = tokens[0].lstrip("-@+!:")
+    return _validate_absolute_exec_path(binary, source=source)
+
+
+def _caddy_binary_from_dropin(dropin_text: str, *, source: str = "caddy drop-in") -> str:
+    """Extract the binary path from the last non-empty ``ExecStart=`` in a Caddy drop-in (C2)."""
+    last_exec: str | None = None
+    for val in _parse_dropin_execstart_updates(dropin_text):
+        last_exec = val
+    if last_exec is None:
+        raise InstallerError(
+            EXIT_VERIFICATION,
+            f"missing non-empty ExecStart= in {source}; cannot determine Caddy binary path",
+        )
+    return _extract_execstart_binary(last_exec, source=source)
+
+
+def _collect_host_caddy_dropins(root: Path) -> dict[str, tuple[str, str]]:
+    """Collect host ``caddy.service.d/*.conf`` drop-ins in systemd precedence order (R2 L3)."""
+    merged: dict[str, tuple[str, str]] = {}
+    for rel_dir in (
+        "usr/lib/systemd/system/caddy.service.d",
+        "run/systemd/system/caddy.service.d",
+        "etc/systemd/system/caddy.service.d",
+    ):
+        d = root / rel_dir
+        if not d.exists() or d.is_symlink() or not d.is_dir():
+            continue
+        for entry in sorted(d.iterdir(), key=lambda p: p.name):
+            if entry.suffix != ".conf":
+                continue
+            if entry.is_symlink():
+                try:
+                    target = os.readlink(entry)
+                except OSError as exc:
+                    raise InstallerError(
+                        EXIT_PRECONDITION, f"unreadable symlink Caddy drop-in {entry}: {exc}"
+                    ) from exc
+                if target == "/dev/null":
+                    merged.pop(entry.name, None)
+                    continue
+                raise InstallerError(EXIT_PRECONDITION, f"refusing symlink Caddy drop-in: {entry}")
+            if not entry.is_file():
+                continue
+            try:
+                text = entry.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as exc:
+                raise InstallerError(
+                    EXIT_PRECONDITION, f"unreadable Caddy drop-in {entry}: {exc}"
+                ) from exc
+            merged[entry.name] = (str(entry), text)
+    return merged
+
+
+def _resolve_caddy_binary_from_dropins(dropins_by_name: dict[str, tuple[str, str]]) -> str:
+    """Merge ``caddy.service.d/*.conf`` sorted by filename and return the final binary (C2/L3)."""
+    last_exec: str | None = None
+    last_source = "caddy drop-in"
+    saw_exec = False
+    for name in sorted(dropins_by_name):
+        source, text = dropins_by_name[name]
+        for val in _parse_dropin_execstart_updates(text):
+            saw_exec = True
+            last_exec = val
+            last_source = source
+    if not saw_exec:
+        return DEFAULT_CADDY_BINARY
+    if last_exec is None:
+        raise InstallerError(
+            EXIT_VERIFICATION,
+            f"missing non-empty ExecStart= in {last_source}; cannot determine Caddy binary path",
+        )
+    return _extract_execstart_binary(last_exec, source=last_source)
+
+
+def _resolve_caddy_binary_path_from_mapping(
+    files: dict[str, bytes], *, root: Path | None = None
+) -> str:
+    """Return the effective Caddy binary path merging host and release drop-ins by name (C2)."""
+    dropins: dict[str, tuple[str, str]] = (
+        _collect_host_caddy_dropins(root) if root is not None else {}
+    )
+    for prefix in (
+        "deploy/native/caddy/caddy.service.d/",
+        "deploy/native/stage2/caddy/caddy.service.d/",
+    ):
+        for rel in sorted(files):
+            if rel.startswith(prefix) and rel.endswith(".conf"):
+                name = rel[len(prefix) :]
+                if "/" not in name:
+                    dropins[name] = (rel, files[rel].decode("utf-8", errors="replace"))
+    return _resolve_caddy_binary_from_dropins(dropins)
+
+
+def _resolve_caddy_binary_path_from_release(release_dir: Path, *, root: Path | None = None) -> str:
+    """Return the effective Caddy binary path merging host and unpacked release drop-ins (C2)."""
+    dropins: dict[str, tuple[str, str]] = (
+        _collect_host_caddy_dropins(root) if root is not None else {}
+    )
+    for rel_dir in (
+        "deploy/native/caddy/caddy.service.d",
+        "deploy/native/stage2/caddy/caddy.service.d",
+    ):
+        d = release_dir / rel_dir
+        if d.is_dir():
+            for path in sorted(d.iterdir(), key=lambda p: p.name):
+                if path.is_file() and path.suffix == ".conf":
+                    dropins[path.name] = (
+                        str(path),
+                        path.read_text(encoding="utf-8", errors="replace"),
+                    )
+    return _resolve_caddy_binary_from_dropins(dropins)
+
+
+def _check_caddy_version(
+    root: Path,
+    caddy_exec_path: str = DEFAULT_CADDY_BINARY,
+) -> tuple[tuple[int, int, int], str]:
+    """Verify the drop-in Caddy binary exists under ``root`` and is >= 2.6.2 (C1/C2)."""
+    validated_exec = _validate_absolute_exec_path(caddy_exec_path, source="caddy drop-in")
+    caddy_path = under_root(root, validated_exec)
+    min_str = ".".join(str(x) for x in MIN_CADDY_VERSION)
+    if not caddy_path.is_file() or not os.access(caddy_path, os.X_OK):
         raise InstallerError(
             EXIT_PRECONDITION,
-            "caddy binary not found on PATH; Stage 2 requires Caddy >= 2.8.0 for basic_auth",
+            f"caddy binary not found at {caddy_path} (unit ExecStart={validated_exec}); "
+            f"Stage 2 requires Caddy >= {min_str}",
         )
-    proc = _run_tool(["caddy", "version"], check=False, timeout=10.0)
+    proc = _run_tool([str(caddy_path), "version"], check=False, timeout=10.0)
     if proc.returncode != 0:
         detail = proc.stderr.strip() or proc.stdout.strip() or f"exit code {proc.returncode}"
         raise InstallerError(
             EXIT_PRECONDITION,
-            f"caddy version check failed: {detail}",
+            f"caddy version check failed for {caddy_path}: {detail}",
         )
     try:
         parsed = parse_caddy_version(proc.stdout)
     except ValueError as exc:
+        first_line = next((ln.strip() for ln in proc.stdout.splitlines() if ln.strip()), "")
         raise InstallerError(
             EXIT_PRECONDITION,
-            f"unrecognized caddy version output: {proc.stdout.strip()!r}",
+            f"unrecognized caddy version output from {caddy_path}: {first_line!r}",
         ) from exc
     if parsed < MIN_CADDY_VERSION:
         found_str = ".".join(str(x) for x in parsed)
-        min_str = ".".join(str(x) for x in MIN_CADDY_VERSION)
         raise InstallerError(
             EXIT_PRECONDITION,
-            f"caddy version {found_str} is older than required minimum {min_str} "
-            "(Stage 2 Caddyfile uses basic_auth, introduced in Caddy 2.8.0)",
+            f"caddy version {found_str} at {caddy_path} is older than required minimum {min_str}",
         )
-    return proc.stdout.strip()
+    return parsed, proc.stdout.strip()
 
 
 def _is_systemd_unit_active(unit: str) -> bool:
@@ -2964,10 +3170,10 @@ def _parse_meminfo_total_mib(meminfo_text: str) -> int:
 
 
 def _read_host_mem_total_mib(root: Path) -> int:
-    """Read host total memory in MiB from ``<root>/proc/meminfo`` (fallback ``/proc/meminfo``)."""
+    """Read host total memory in MiB strictly from ``<root>/proc/meminfo`` (C4/L5)."""
     meminfo_path = root / "proc" / "meminfo"
-    if not meminfo_path.is_file() and root != Path("/") and Path("/proc/meminfo").is_file():
-        meminfo_path = Path("/proc/meminfo")
+    if meminfo_path.is_symlink():
+        raise InstallerError(EXIT_PRECONDITION, f"refusing symlink meminfo path: {meminfo_path}")
     try:
         raw = meminfo_path.read_text(encoding="utf-8")
         return _parse_meminfo_total_mib(raw)
@@ -3174,6 +3380,10 @@ def _ensure_encryption_key(
     key_path = root / _ENCRYPTION_KEY_REL
     if cred_dir.is_symlink():
         raise InstallerError(EXIT_PRECONDITION, f"refusing symlink credentials dir: {cred_dir}")
+    if cred_dir.exists() and not cred_dir.is_dir():
+        raise InstallerError(
+            EXIT_PRECONDITION, f"credentials dir path is not a directory: {cred_dir}"
+        )
     if key_path.is_symlink():
         raise InstallerError(EXIT_PRECONDITION, f"refusing symlink credential file: {key_path}")
     if key_path.exists():
@@ -3181,6 +3391,17 @@ def _ensure_encryption_key(
             raise InstallerError(
                 EXIT_PRECONDITION, f"encryption-key path is not a regular file: {key_path}"
             )
+        st_dir = os.lstat(cred_dir)
+        needs_dir_fix = stat.S_IMODE(st_dir.st_mode) != 0o700 or (
+            os.geteuid() == 0 and (st_dir.st_uid != 0 or st_dir.st_gid != 0)
+        )
+        if needs_dir_fix:
+            if actions is not None:
+                actions.append(f"tighten credentials dir {cred_dir} to 0700 root:root")
+            if not dry_run:
+                os.chmod(cred_dir, 0o700)
+                if os.geteuid() == 0:
+                    os.chown(cred_dir, 0, 0)
         return key_path, False
 
     if actions is not None:
@@ -3268,6 +3489,7 @@ def _desired_host_files_from_mapping(
     *,
     stage2: bool = False,
     mem_total_mib: int | None = None,
+    caddy_version: tuple[int, int, int] | None = None,
 ) -> dict[str, bytes]:
     """Compute the exact map of relative ``etc/...`` host files from release archive bytes."""
     desired: dict[str, bytes] = {}
@@ -3286,7 +3508,7 @@ def _desired_host_files_from_mapping(
                 text = files[rel].decode("utf-8")
                 desired[f"etc/tmpfiles.d/{filename}"] = _render_tmpfiles(text, env, owner)
             elif stage2 and subdir == "caddy" and filename == "Caddyfile":
-                desired["etc/caddy/Caddyfile"] = files[rel]
+                desired["etc/caddy/Caddyfile"] = _render_caddyfile(files[rel], caddy_version)
             elif stage2 and subdir == "journald":
                 desired[f"{_JOURNALD_DIR_REL}/{filename}"] = files[rel]
             continue
@@ -3304,7 +3526,7 @@ def _desired_host_files_from_mapping(
                     )
                 desired[f"etc/systemd/system/{filename}"] = files[rel]
             elif subdir == "caddy" and filename == "Caddyfile":
-                desired["etc/caddy/Caddyfile"] = files[rel]
+                desired["etc/caddy/Caddyfile"] = _render_caddyfile(files[rel], caddy_version)
             elif subdir == "journald":
                 desired[f"{_JOURNALD_DIR_REL}/{filename}"] = files[rel]
         elif len(parts) == 6 and parts[:5] == [
@@ -3372,6 +3594,7 @@ def _desired_host_files(
     *,
     stage2: bool = False,
     mem_total_mib: int | None = None,
+    caddy_version: tuple[int, int, int] | None = None,
 ) -> dict[str, bytes]:
     """Compute the exact map of relative ``etc/...`` host files for ``release_dir``."""
     allowed_paths = _manifest_artifact_paths(release_dir)
@@ -3404,58 +3627,123 @@ def _desired_host_files(
             _collect_dir(rel_dir)
 
     return _desired_host_files_from_mapping(
-        files, env, owner, stage2=stage2, mem_total_mib=mem_total_mib
+        files,
+        env,
+        owner,
+        stage2=stage2,
+        mem_total_mib=mem_total_mib,
+        caddy_version=caddy_version,
     )
+
+
+def _read_managed_host_state_raw(root: Path) -> dict[str, Any] | None:
+    """Read and validate ``managed-host-files.json``, returning ``None`` only when absent (C5)."""
+    state_path = root / _MANAGED_STATE_REL
+    try:
+        st = os.lstat(state_path)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise ManagedHostStateError(state_path, f"cannot stat file: {exc}") from exc
+
+    if stat.S_ISLNK(st.st_mode):
+        raise ManagedHostStateError(state_path, "refusing symlink")
+    if not stat.S_ISREG(st.st_mode):
+        raise ManagedHostStateError(state_path, "not a regular file")
+
+    try:
+        raw_text = state_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ManagedHostStateError(
+            state_path, f"unreadable ({type(exc).__name__}): {exc}"
+        ) from exc
+
+    try:
+        data = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        raise ManagedHostStateError(state_path, f"invalid JSON: {exc}") from exc
+
+    if not isinstance(data, dict):
+        raise ManagedHostStateError(state_path, f"expected JSON object, got {type(data).__name__}")
+
+    if "release" in data and not isinstance(data["release"], str):
+        raise ManagedHostStateError(
+            state_path,
+            f"key 'release' must be a string, got {type(data['release']).__name__}",
+        )
+
+    if "files" not in data:
+        raise ManagedHostStateError(state_path, "missing required key 'files'")
+    files = data["files"]
+    if not isinstance(files, list) or any(not isinstance(item, str) for item in files):
+        raise ManagedHostStateError(state_path, "key 'files' must be a list of strings")
+    for item in files:
+        if not _is_safe_relpath(item):
+            raise ManagedHostStateError(state_path, f"unsafe path in key 'files': {item!r}")
+
+    for bool_key in ("reloads_pending", "journald_reload_pending", "stage2_start_pending"):
+        if bool_key in data and not isinstance(data[bool_key], bool):
+            raise ManagedHostStateError(
+                state_path,
+                f"key {bool_key!r} must be a boolean, got {type(data[bool_key]).__name__}",
+            )
+
+    if "preserved" in data:
+        raw_preserved = data["preserved"]
+        if not isinstance(raw_preserved, dict):
+            raise ManagedHostStateError(
+                state_path,
+                f"key 'preserved' must be an object, got {type(raw_preserved).__name__}",
+            )
+        for rel_key, entry in raw_preserved.items():
+            if not isinstance(rel_key, str) or not _is_safe_relpath(rel_key):
+                raise ManagedHostStateError(state_path, f"unsafe key in 'preserved': {rel_key!r}")
+            if not isinstance(entry, dict):
+                raise ManagedHostStateError(
+                    state_path,
+                    f"preserved entry {rel_key!r} must be an object, got {type(entry).__name__}",
+                )
+            backup = entry.get("backup")
+            if not isinstance(backup, str) or not _is_safe_relpath(backup):
+                raise ManagedHostStateError(
+                    state_path,
+                    f"preserved entry {rel_key!r} missing valid safe 'backup' string",
+                )
+            if "mode" in entry:
+                mode_raw = entry["mode"]
+                if isinstance(mode_raw, bool) or not isinstance(mode_raw, int) or mode_raw < 0:
+                    raise ManagedHostStateError(
+                        state_path,
+                        f"preserved entry {rel_key!r} has invalid 'mode': {mode_raw!r}",
+                    )
+            for id_key in ("uid", "gid"):
+                if id_key in entry:
+                    id_raw = entry[id_key]
+                    if isinstance(id_raw, bool) or not isinstance(id_raw, int) or id_raw < 0:
+                        raise ManagedHostStateError(
+                            state_path,
+                            f"preserved entry {rel_key!r} has invalid {id_key!r}: {id_raw!r}",
+                        )
+
+    return data
 
 
 def _load_managed_host_state(
     root: Path,
 ) -> tuple[list[str], bool, bool, dict[str, dict[str, Any]]]:
-    state_path = root / _MANAGED_STATE_REL
-    if not state_path.is_file():
+    data = _read_managed_host_state_raw(root)
+    if data is None:
         return [], False, False, {}
-    try:
-        data = json.loads(state_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as _exc:
-        return [], False, False, {}
-    if not isinstance(data, dict):
-        return [], False, False, {}
-    files = data.get("files", [])
-    safe_files = [str(item) for item in files if isinstance(item, str) and _is_safe_relpath(item)]
+    safe_files = list(data["files"])
     raw_preserved = data.get("preserved", {})
     safe_preserved: dict[str, dict[str, Any]] = {}
-    if isinstance(raw_preserved, dict):
-        for rel_key, entry in raw_preserved.items():
-            if not isinstance(rel_key, str) or not _is_safe_relpath(rel_key):
-                continue
-            if not isinstance(entry, dict):
-                continue
-            backup = entry.get("backup")
-            mode = entry.get("mode", 0o644)
-            if (
-                isinstance(backup, str)
-                and _is_safe_relpath(backup)
-                and isinstance(mode, int)
-                and not isinstance(mode, bool)
-            ):
-                uid_raw = entry.get("uid", 0)
-                gid_raw = entry.get("gid", 0)
-                uid = (
-                    uid_raw
-                    if isinstance(uid_raw, int) and not isinstance(uid_raw, bool) and uid_raw >= 0
-                    else 0
-                )
-                gid = (
-                    gid_raw
-                    if isinstance(gid_raw, int) and not isinstance(gid_raw, bool) and gid_raw >= 0
-                    else 0
-                )
-                safe_preserved[rel_key] = {
-                    "backup": backup,
-                    "mode": mode & 0o777,
-                    "uid": uid,
-                    "gid": gid,
-                }
+    for rel_key, entry in raw_preserved.items():
+        safe_preserved[rel_key] = {
+            "backup": entry["backup"],
+            "mode": entry.get("mode", 0o644) & 0o777,
+            "uid": entry.get("uid", 0),
+            "gid": entry.get("gid", 0),
+        }
     return (
         safe_files,
         bool(data.get("reloads_pending", False)),
@@ -3475,33 +3763,23 @@ def _load_preserved_host_files(root: Path) -> dict[str, dict[str, Any]]:
 
 
 def _is_stage2_start_pending(root: Path) -> bool:
-    """Return True if ``managed-host-files.json`` marks Stage 2 service start pending (D2)."""
-    state_path = root / _MANAGED_STATE_REL
-    if not state_path.is_file():
+    """Return True if ``managed-host-files.json`` marks Stage 2 service start pending (D2, C5)."""
+    data = _read_managed_host_state_raw(root)
+    if data is None:
         return False
-    try:
-        data = json.loads(state_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as _exc:
-        return False
-    return isinstance(data, dict) and bool(data.get("stage2_start_pending", False))
+    return bool(data.get("stage2_start_pending", False))
 
 
 def _set_stage2_start_pending(root: Path, pending: bool) -> None:
-    """Update ``stage2_start_pending`` in ``managed-host-files.json`` for Stage 2 stations (D2)."""
-    state_path = root / _MANAGED_STATE_REL
-    if not state_path.is_file() or state_path.is_symlink():
-        return
-    try:
-        data = json.loads(state_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as _exc:
-        return
-    if not isinstance(data, dict):
+    """Update ``stage2_start_pending`` in ``managed-host-files.json`` (D2, C5)."""
+    data = _read_managed_host_state_raw(root)
+    if data is None:
         return
     if data.get("stage2_start_pending") is pending:
         return
     data["stage2_start_pending"] = pending
     payload = (json.dumps(data, indent=2) + "\n").encode("utf-8")
-    _atomic_write_bytes(state_path, payload, mode=0o644, uid=0, gid=0, root=root)
+    _atomic_write_bytes(root / _MANAGED_STATE_REL, payload, mode=0o644, uid=0, gid=0, root=root)
 
 
 def _is_installer_dropin_rel(rel_path: str) -> bool:
@@ -3756,6 +4034,7 @@ def apply_host_files(
     stage2: bool | None = None,
     changes_out: dict[str, Any] | None = None,
     mark_stage2_start_pending: bool = False,
+    caddy_version: tuple[int, int, int] | None = None,
 ) -> bool:
     """Apply host files from the release ``current`` points to (P-4, S11-4).
 
@@ -3792,8 +4071,17 @@ def apply_host_files(
         else:
             is_stage2 = stage2
         mem_total_mib = _read_host_mem_total_mib(root) if is_stage2 else None
+        effective_caddy_version = caddy_version
+        if is_stage2 and effective_caddy_version is None:
+            caddy_exec_path = _resolve_caddy_binary_path_from_mapping(source_files, root=root)
+            effective_caddy_version, _ = _check_caddy_version(root, caddy_exec_path)
         desired = _desired_host_files_from_mapping(
-            source_files, env, owner, stage2=is_stage2, mem_total_mib=mem_total_mib
+            source_files,
+            env,
+            owner,
+            stage2=is_stage2,
+            mem_total_mib=mem_total_mib,
+            caddy_version=effective_caddy_version,
         )
     else:
         current_id = (
@@ -3808,8 +4096,17 @@ def apply_host_files(
             raise InstallerError(EXIT_ERROR, f"current release directory missing: {release_dir}")
         is_stage2 = is_stage2_release_dir(release_dir) if stage2 is None else stage2
         mem_total_mib = _read_host_mem_total_mib(root) if is_stage2 else None
+        effective_caddy_version = caddy_version
+        if is_stage2 and effective_caddy_version is None:
+            caddy_exec_path = _resolve_caddy_binary_path_from_release(release_dir, root=root)
+            effective_caddy_version, _ = _check_caddy_version(root, caddy_exec_path)
         desired = _desired_host_files(
-            release_dir, env, owner, stage2=is_stage2, mem_total_mib=mem_total_mib
+            release_dir,
+            env,
+            owner,
+            stage2=is_stage2,
+            mem_total_mib=mem_total_mib,
+            caddy_version=effective_caddy_version,
         )
 
     (
@@ -4942,6 +5239,38 @@ def _read_release_manifest_dict(release_dir: Path) -> dict[str, Any] | None:
 _DB_MIGRATE_TIMEOUT_S = 900.0  # 600s migrate.py lock wait + 300s backup/migration headroom (L3)
 
 
+def _adopt_interrupted_migration_record(
+    root: Path,
+    *,
+    db_path: Path,
+    current_before: str | None,
+    release_id: str,
+    current_db_version: int,
+) -> dict[str, Any] | None:
+    """Adopt an incomplete ``last-migration.json`` from an interrupted run of this upgrade (C3)."""
+    existing = _load_last_migration_record(root)
+    if existing is None or existing.get("completed") is not False:
+        return None
+    if existing.get("from_release") != current_before:
+        return None
+    if existing.get("to_release") != release_id:
+        return None
+    if existing.get("database") != str(db_path):
+        return None
+    rec_pre = existing.get("pre_version")
+    rec_post = existing.get("post_version")
+    if (
+        isinstance(rec_pre, bool)
+        or not isinstance(rec_pre, int)
+        or isinstance(rec_post, bool)
+        or not isinstance(rec_post, int)
+    ):
+        return None
+    if rec_post <= rec_pre or current_db_version < rec_post:
+        return None
+    return existing
+
+
 def _run_pre_switch_db_migration(
     root: Path,
     env: StationEnv,
@@ -5030,6 +5359,20 @@ def _run_pre_switch_db_migration(
             "completed": False,
         }
         _save_last_migration_record(root, record)
+    elif post_version == pre_version:
+        adopted = _adopt_interrupted_migration_record(
+            root,
+            db_path=db_path,
+            current_before=current_before,
+            release_id=release_id,
+            current_db_version=post_version,
+        )
+        if adopted is not None:
+            record = adopted
+            actions.append(
+                f"adopted interrupted migration record {current_before} -> {release_id} "
+                f"(schema {adopted['pre_version']} -> {adopted['post_version']})"
+            )
 
     if post_version < min_schema_version:
         msg = (
@@ -5630,6 +5973,7 @@ def _execute_rollback(
     force_stage2_restart: bool = False,
     automatic: bool = False,
     db_mode: str = "auto",
+    caddy_version: tuple[int, int, int] | None = None,
 ) -> dict[str, Any]:
     """Unified code-first rollback (D1, D4, D5): code/host -> Recorders -> DB -> Stage 2."""
     prev_id = _read_symlink_release(root, _PREVIOUS_REL)
@@ -5646,6 +5990,15 @@ def _execute_rollback(
     prev_files_rb, _, _, preserved_rb = _load_managed_host_state(root)
     previous_managed = set(prev_files_rb)
     managed_has_target = "etc/systemd/system/silvasonic.target" in previous_managed
+
+    # Probe Stage 2 host preconditions (Caddy binary & meminfo) BEFORE stopping services or
+    # switching symlinks so a precondition refusal leaves current and /etc untouched (L1).
+    effective_caddy_version = caddy_version
+    if prev_is_stage2:
+        if effective_caddy_version is None:
+            prev_caddy_exec = _resolve_caddy_binary_path_from_release(prev_dir, root=root)
+            effective_caddy_version, _ = _check_caddy_version(root, prev_caddy_exec)
+        _read_host_mem_total_mib(root)
 
     # D4: Automatic rollbacks restore the DB ONLY when THIS process ran the migration.
     # D5: Explicit rollback to Stage 1 NEVER reads or restores the database.
@@ -5699,6 +6052,7 @@ def _execute_rollback(
         stage2=prev_is_stage2,
         changes_out=rb_apply_changes,
         mark_stage2_start_pending=prev_is_stage2,
+        caddy_version=effective_caddy_version,
     )
 
     # (b) Restart the Recorders on previous and check them — Recorder has no DB access (D1).
@@ -6073,9 +6427,12 @@ def cmd_install(args: argparse.Namespace) -> dict[str, Any]:
     owner = resolve_data_root_owner(root, env.data_root)
     manifest, files, release_id = _read_and_verify_tarball(tarball_path)
     _check_installed_release_conflict(root, release_id, manifest, files["manifest.json"])
+    _read_managed_host_state_raw(root)
     current_before_preflight = _read_symlink_release(root, _CURRENT_REL)
     if is_stage2_manifest(manifest):
-        _check_caddy_version()
+        caddy_exec_path = _resolve_caddy_binary_path_from_mapping(files, root=root)
+        _check_caddy_version(root, caddy_exec_path)
+        _read_host_mem_total_mib(root)
         _check_no_running_containers(
             root,
             env,
@@ -6132,12 +6489,17 @@ def _cmd_install_unlocked(
     previous_before = _read_symlink_release(root, _PREVIOUS_REL)
     release_dir = root / _RELEASES_REL / release_id
 
-    # Refuse before unpacking if release_id is already installed with a different manifest.
+    # Refuse before unpacking if release_id is already installed with a different manifest
+    # or if managed-host-files.json exists on disk in a corrupt/unreadable state (C5, M1).
     _check_installed_release_conflict(root, release_id, manifest, files["manifest.json"])
+    _read_managed_host_state_raw(root)
 
-    # Stage 2 / cross-stage preflight checks (B1, B2): always enforce before any mutation.
+    # Stage 2 / cross-stage preflight checks (B1, B2, C1, C2): always enforce before any mutation.
+    caddy_version: tuple[int, int, int] | None = None
     if is_stage2:
-        _check_caddy_version()
+        caddy_exec_path = _resolve_caddy_binary_path_from_mapping(files, root=root)
+        caddy_version, _ = _check_caddy_version(root, caddy_exec_path)
+        _read_host_mem_total_mib(root)
         _check_no_running_containers(
             root,
             env,
@@ -6181,6 +6543,7 @@ def _cmd_install_unlocked(
             stage2=is_stage2,
             changes_out=apply_changes,
             mark_stage2_start_pending=prev_start_pending,
+            caddy_version=caddy_version,
         )
         models_changed = bool(
             models_summary_conv
@@ -6452,6 +6815,7 @@ def _cmd_install_unlocked(
             source_files=files,
             stage2=is_stage2,
             changes_out=dry_changes,
+            caddy_version=caddy_version,
         )
         if is_stage2 and no_start_target:
             return {
@@ -6517,6 +6881,7 @@ def _cmd_install_unlocked(
             stage2=is_stage2,
             changes_out=apply_changes_live,
             mark_stage2_start_pending=is_stage2,
+            caddy_version=caddy_version,
         )
         if is_stage2 and no_start_target:
             if migration_record is not None:
@@ -6803,6 +7168,15 @@ def cmd_rollback(args: argparse.Namespace) -> dict[str, Any]:
     if not dry_run and not lock_path.exists() and not lock_path.is_symlink():
         env_pre = read_station_env(root)
         owner_pre = resolve_data_root_owner(root, env_pre.data_root)
+        _read_managed_host_state_raw(root)
+        prev_pre_id = _read_symlink_release(root, _PREVIOUS_REL)
+        if prev_pre_id is not None:
+            prev_pre_dir = root / _RELEASES_REL / prev_pre_id
+            if prev_pre_dir.is_dir() and is_stage2_release_dir(prev_pre_dir):
+                _check_caddy_version(
+                    root, _resolve_caddy_binary_path_from_release(prev_pre_dir, root=root)
+                )
+                _read_host_mem_total_mib(root)
         _preflight_explicit_rollback_db_choice(
             root, env_pre, owner_pre, db_mode=db_mode, dry_run=False
         )
