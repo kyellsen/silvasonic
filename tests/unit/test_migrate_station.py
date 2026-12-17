@@ -8234,6 +8234,64 @@ class TestMigratePreStopModelFetch:
         finally:
             fx.close()
 
+    def test_check_and_forward_agree_on_free_space_when_models_are_prefilled_in_cache(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """s2-16 R3 L5: check and forward must reserve the exact same model install space."""
+        model_bytes = b"P" * (4 * 1024 * 1024)  # 4 MiB pre-filled in --models-cache
+        models = [
+            {
+                "id": "prefilled-4m-v1",
+                "path": "birdnet/prefilled.onnx",
+                "source_url": "https://example.invalid/models/prefilled.onnx",
+                "size_bytes": len(model_bytes),
+                "sha256": hashlib.sha256(model_bytes).hexdigest(),
+                "license": "MIT",
+            }
+        ]
+        fx = _setup_stage1_station(tmp_path, include_model_in_data=False)
+        try:
+            s2_tb, s2_rel = _build_release_tarball(
+                tmp_path / "s2-l5",
+                version="0.13.0",
+                commit="66666666" * 5,
+                stage=2,
+                models=models,
+            )
+            fx.stage2_tarball = s2_tb
+            fx.stage2_release = s2_rel
+
+            cache_dir = tmp_path / "prefilled-cache"
+            (cache_dir / "birdnet").mkdir(parents=True)
+            (cache_dir / "birdnet" / "prefilled.onnx").write_bytes(model_bytes)
+
+            mod = _load_migrate_module(reload=True)
+            db_bytes = mod._database_total_bytes(fx.old_data_dir / "database" / "silvasonic.db")
+            one_gib = 1024 * 1024 * 1024
+
+            # Free space covers 2*db + 1 GiB + 1 MiB, which is below the 4 MiB install requirement.
+            tight_free = one_gib + 2 * db_bytes + (1 * 1024 * 1024)
+            monkeypatch.setattr(mod, "_disk_free_bytes", lambda _p: tight_free)
+            c_chk, o_chk = _run_migrate_in_process(
+                mod, fx, _check_argv(fx, "--models-cache", str(cache_dir)), monkeypatch
+            )
+            assert c_chk == 3, o_chk
+            assert "free_space" in [p["name"] for p in o_chk["failed_preconditions"]], o_chk
+
+            # At exact boundary (2*db + 1 GiB + 4 MiB), both check and forward agree and pass.
+            exact_free = one_gib + 2 * db_bytes + len(model_bytes)
+            monkeypatch.setattr(mod, "_disk_free_bytes", lambda _p: exact_free)
+            c_ok, o_ok = _run_migrate_in_process(
+                mod, fx, _check_argv(fx, "--models-cache", str(cache_dir)), monkeypatch
+            )
+            assert c_ok == 0, o_ok
+            c_fwd, o_fwd = _run_migrate_in_process(
+                mod, fx, _forward_argv(fx, "--models-cache", str(cache_dir)), monkeypatch
+            )
+            assert c_fwd == 0, o_fwd
+        finally:
+            fx.close()
+
 
 @pytest.mark.unit
 class TestMigrateStage1ImagesAndRollback:
