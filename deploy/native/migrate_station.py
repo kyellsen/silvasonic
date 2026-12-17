@@ -252,6 +252,7 @@ _STATE_ALLOWED_KEYS: frozenset[str] = frozenset(
         "caddy_active_before",
         "container_service_enabled_before",
         "container_service_active_before",
+        "stage1_images",
         "pre_existing_target_dir",
         "pre_existing_target_network_helper",
         "pre_existing_credentials_dir",
@@ -1242,6 +1243,75 @@ def _query_user_container_service(container_user: str, container_uid: int) -> di
     }
 
 
+def _query_stage1_images(container_user: str, container_uid: int) -> list[str]:
+    """Return sorted unique Podman image refs used by ``silvasonic-*`` containers."""
+    if shutil.which("podman") is None or shutil.which("runuser") is None:
+        return []
+    try:
+        proc = _run_user_session(
+            container_user,
+            container_uid,
+            ["podman", "ps", "-a", "--format", "{{.Names}}\t{{.Image}}"],
+            timeout=15.0,
+        )
+    except _ArgvSecretGuardError:
+        raise
+    except MigrateError:
+        return []
+    if proc.returncode != 0:
+        return []
+    images: set[str] = set()
+    for raw_line in proc.stdout.splitlines():
+        parts = raw_line.split("\t", 1)
+        if len(parts) < 2:
+            continue
+        name = parts[0].strip()
+        image = parts[1].strip()
+        if name.startswith("silvasonic-") and image:
+            images.add(image)
+    return sorted(images)
+
+
+def _normalize_image_variants(ref: str) -> set[str]:
+    """Generate equivalent short/qualified Podman image reference spellings for ``ref``."""
+    cleaned = ref.strip()
+    if not cleaned:
+        return set()
+    variants: set[str] = {cleaned}
+    last_part = cleaned.rsplit("/", 1)[-1]
+    has_tag_or_digest = ":" in last_part or "@" in cleaned
+    if not has_tag_or_digest:
+        variants.add(f"{cleaned}:latest")
+    elif cleaned.endswith(":latest") and "@" not in cleaned:
+        variants.add(cleaned.removesuffix(":latest"))
+
+    expanded: set[str] = set(variants)
+    for item in list(variants):
+        if "/" not in item:
+            expanded.add(f"localhost/{item}")
+            expanded.add(f"docker.io/library/{item}")
+        elif item.startswith("localhost/"):
+            expanded.add(item.removeprefix("localhost/"))
+        elif item.startswith("docker.io/library/"):
+            expanded.add(item.removeprefix("docker.io/library/"))
+    return expanded
+
+
+def _image_matches_available(
+    required: str, available_refs: set[str], available_ids: set[str]
+) -> bool:
+    """Return True iff ``required`` matches an image present in the container user's store."""
+    req_variants = _normalize_image_variants(required)
+    if req_variants & available_refs:
+        return True
+    cleaned = required.strip().lower()
+    if len(cleaned) >= 12 and all(ch in "0123456789abcdef" for ch in cleaned):
+        for img_id in available_ids:
+            if img_id.startswith(cleaned) or cleaned.startswith(img_id):
+                return True
+    return False
+
+
 def _find_leftovers(root: Path) -> list[str]:
     found: list[str] = []
     for rel in LEFTOVER_RELS:
@@ -1279,6 +1349,7 @@ class _CheckContext:
     total_models: int = 0
     station_user_info: dict[str, Any] = dataclasses.field(default_factory=dict)
     container_service: dict[str, Any] = dataclasses.field(default_factory=dict)
+    stage1_images: list[str] = dataclasses.field(default_factory=list)
     leftovers: list[str] = dataclasses.field(default_factory=list)
     rclone_available: bool = False
     gateway_address: str = DEFAULT_GATEWAY_ADDRESS
@@ -2086,6 +2157,7 @@ def _evaluate_check(
     #     plus systemd state of network-helper and caddy.
     if ctx.container_user is not None and ctx.container_uid is not None:
         ctx.container_service = _query_user_container_service(ctx.container_user, ctx.container_uid)
+        ctx.stage1_images = _query_stage1_images(ctx.container_user, ctx.container_uid)
     else:
         ctx.container_service = {
             "unit": "silvasonic.service",
@@ -2093,6 +2165,7 @@ def _evaluate_check(
             "enabled": False,
             "active": False,
         }
+        ctx.stage1_images = []
 
     ctx.leftovers = _find_leftovers(root)
     for existing_cred_rel in (
@@ -2190,6 +2263,7 @@ def cmd_check(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         "missing_models_total_bytes": ctx.missing_models_total_bytes,
         "station_user": ctx.station_user_info,
         "container_service": ctx.container_service,
+        "stage1_images": ctx.stage1_images,
         "leftovers": ctx.leftovers,
         "rclone_available": ctx.rclone_available,
         "gateway_address": ctx.gateway_address,
@@ -4358,6 +4432,7 @@ def _build_initial_state(
         "caddy_active_before": ctx.caddy_active,
         "container_service_enabled_before": bool(ctx.container_service.get("enabled")),
         "container_service_active_before": bool(ctx.container_service.get("active")),
+        "stage1_images": list(ctx.stage1_images),
         "pre_existing_target_dir": ctx.pre_existing_target_dir,
         "pre_existing_target_network_helper": ctx.pre_existing_target_network_helper,
         "pre_existing_credentials_dir": ctx.pre_existing_credentials_dir,
@@ -5224,6 +5299,117 @@ def _check_rollback_encryption_key_ready(root: Path, state: dict[str, Any]) -> N
         )
 
 
+def _check_rollback_stage1_stack_ready(root: Path, state: dict[str, Any]) -> None:
+    """Verify the Stage 1 checkout, ``.env``, and required Podman images before stopping Stage 2.
+
+    Disabling ``silvasonic.service`` in Step 2 runs ``ExecStop=/usr/bin/just stop``, which removes
+    the stopped containers while leaving the images, checkout, and ``.env`` in place.  Starting the
+    unit again on rollback recreates the containers from those images, so rollback must refuse
+    before stopping anything when the checkout, ``.env``, or any recorded image is missing.
+    """
+    if _rollback_is_incomplete(state):
+        return
+    old_repo_dir = _state_old_repo_dir(root, state)
+    if old_repo_dir.is_symlink() or not old_repo_dir.is_dir():
+        raise MigrateError(
+            EXIT_PRECONDITION,
+            f"cannot roll back: Stage 1 repository checkout is missing at {old_repo_dir}; "
+            "restore the Stage 1 checkout before running rollback",
+            extra={
+                "failed_step": "rollback_stage1_stack_preflight",
+                "recording": _measure_recording_now(root, state),
+            },
+        )
+    old_env = old_repo_dir / ".env"
+    if old_env.is_symlink() or not old_env.is_file():
+        raise MigrateError(
+            EXIT_PRECONDITION,
+            f"cannot roll back: Stage 1 .env is missing at {old_env}; "
+            "restore Stage 1 .env before running rollback",
+            extra={
+                "failed_step": "rollback_stage1_stack_preflight",
+                "recording": _measure_recording_now(root, state),
+            },
+        )
+
+    raw_images = state.get("stage1_images")
+    required_images = (
+        [str(item) for item in raw_images if isinstance(item, str) and item.strip()]
+        if isinstance(raw_images, list)
+        else []
+    )
+    if not required_images:
+        return
+    touched = _forward_touched_steps(state)
+    need_stack = (
+        bool(state.get("container_service_enabled_before"))
+        or bool(state.get("container_service_active_before"))
+        or "stop_containers" in touched
+    )
+    if not need_stack:
+        return
+
+    c_user = str(state["container_user"])
+    c_uid = int(state["container_uid"])
+    if shutil.which("podman") is None or shutil.which("runuser") is None:
+        raise MigrateError(
+            EXIT_PRECONDITION,
+            f"cannot roll back: 'podman' or 'runuser' is missing; cannot verify Stage 1 images "
+            f"for {c_user}",
+            extra={
+                "failed_step": "rollback_stage1_images_preflight",
+                "missing_images": required_images,
+                "recording": _measure_recording_now(root, state),
+            },
+        )
+    proc = _run_user_session(
+        c_user,
+        c_uid,
+        ["podman", "images", "--format", "{{.Repository}}:{{.Tag}}\t{{.ID}}"],
+        timeout=30.0,
+    )
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+        raise MigrateError(
+            EXIT_PRECONDITION,
+            f"cannot roll back: failed to inspect Stage 1 Podman images as {c_user}: {detail}",
+            extra={
+                "failed_step": "rollback_stage1_images_preflight",
+                "recording": _measure_recording_now(root, state),
+            },
+        )
+
+    available_refs: set[str] = set()
+    available_ids: set[str] = set()
+    for raw_line in proc.stdout.splitlines():
+        parts = raw_line.split("\t", 1)
+        ref = parts[0].strip()
+        if ref and ref != "<none>:<none>":
+            available_refs.update(_normalize_image_variants(ref))
+        if len(parts) > 1:
+            img_id = parts[1].strip().lower()
+            if img_id:
+                available_ids.add(img_id)
+
+    missing_images = [
+        img
+        for img in required_images
+        if not _image_matches_available(img, available_refs, available_ids)
+    ]
+    if missing_images:
+        raise MigrateError(
+            EXIT_PRECONDITION,
+            f"cannot roll back: required Stage 1 Podman image(s) missing from {c_user}'s local "
+            f"store: {', '.join(missing_images)}; restore the missing image(s) before running "
+            "rollback",
+            extra={
+                "failed_step": "rollback_stage1_images_preflight",
+                "missing_images": missing_images,
+                "recording": _measure_recording_now(root, state),
+            },
+        )
+
+
 def _build_rollback_plan(root: Path, state: dict[str, Any]) -> list[str]:
     rb_done = set(state.get("rollback_completed_steps", []))
     touched = _forward_touched_steps(state)
@@ -5279,7 +5465,8 @@ def _build_rollback_plan(root: Path, state: dict[str, Any]) -> list[str]:
             plan.append("5. Verify Stage 1 Recorders remain recording untouched")
     if "restore_container_service" not in rb_done and "stop_containers" in touched:
         plan.append(
-            f"6. Re-enable and start user silvasonic.service as {state.get('container_user')}"
+            f"6. Re-enable and start user silvasonic.service as {state.get('container_user')} "
+            "(recreates Stage 1 containers from local images)"
         )
     if "mark_rolled_back" not in rb_done:
         plan.append(f"7. Mark /{STATE_FILE_REL} rolled_back and keep it")
@@ -6158,6 +6345,7 @@ def _cmd_rollback_locked(args: argparse.Namespace) -> tuple[int, dict[str, Any]]
     _check_rollback_managed_host_state(root, state)
     _check_rollback_snapshot_ready(root, state)
     _check_rollback_encryption_key_ready(root, state)
+    _check_rollback_stage1_stack_ready(root, state)
 
     if dry_run:
         return EXIT_OK, {
