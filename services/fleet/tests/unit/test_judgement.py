@@ -7,6 +7,7 @@ from typing import Any
 
 import pytest
 from silvasonic.core.schemas.fleet import JUDGED_MICROPHONES, StationReport
+from silvasonic.fleet import judgement
 from silvasonic.fleet.judgement import (
     CLOCK_OFFSET_LIMIT_S,
     SilenceRule,
@@ -136,6 +137,62 @@ class TestReportState:
         mic["connection_state"] = "disconnected"
         mic["recording"]["state"] = "stopped"
         assert _state(example) == "ok"
+
+
+@pytest.mark.unit
+class TestDegradedReasons:
+    """The server names its own reasons for judging a report ``degraded`` (F3)."""
+
+    def _reasons(self, document: dict[str, Any], *, clock_offset_s: float = 0.5) -> list[str]:
+        report = StationReport.model_validate(document)
+        return judgement.degraded_reasons(report, clock_offset_s=clock_offset_s)
+
+    def test_healthy_report_has_no_degraded_reasons(self, example: dict[str, Any]) -> None:
+        assert self._reasons(example) == []
+
+    def test_disconnected_enrolled_microphone_names_microphone_not_connected(
+        self, example: dict[str, Any]
+    ) -> None:
+        """Older stations send status.state='ok' without component reason; server still names it."""
+        example["status"]["state"] = "ok"
+        mic = example["microphones"][1]
+        mic["enabled"] = True
+        mic["enrollment_state"] = "enrolled"
+        mic["connection_state"] = "disconnected"
+        mic["recording"]["state"] = "stopped"
+
+        assert self._reasons(example) == ["microphone_not_connected"]
+
+    def test_missing_report_part_names_report_incomplete(self, example: dict[str, Any]) -> None:
+        example["storage"] = None
+        assert self._reasons(example) == ["report_incomplete"]
+
+    def test_unsynced_clock_names_clock_unsynced(self, example: dict[str, Any]) -> None:
+        example["status"]["clock"]["synced"] = False
+        assert self._reasons(example) == ["clock_unsynced"]
+
+    def test_large_clock_offset_names_clock_offset(self, example: dict[str, Any]) -> None:
+        assert self._reasons(example, clock_offset_s=CLOCK_OFFSET_LIMIT_S + 1.0) == ["clock_offset"]
+
+    def test_critical_storage_names_disk_pressure(self, example: dict[str, Any]) -> None:
+        example["storage"]["retention_level"] = "critical"
+        assert self._reasons(example) == ["disk_pressure"]
+
+    def test_station_self_reported_degraded_names_station_degraded_when_no_other_cause(
+        self, example: dict[str, Any]
+    ) -> None:
+        example["status"]["state"] = "degraded"
+        assert self._reasons(example) == ["station_degraded"]
+
+    def test_upgraded_station_with_disconnected_mic_does_not_duplicate_station_degraded(
+        self, example: dict[str, Any]
+    ) -> None:
+        example["status"]["state"] = "degraded"
+        mic = example["microphones"][1]
+        mic["connection_state"] = "disconnected"
+        mic["recording"]["state"] = "stopped"
+
+        assert self._reasons(example) == ["microphone_not_connected"]
 
 
 @pytest.mark.unit
