@@ -1122,10 +1122,13 @@ def _check_status_files(
     target_wants: list[str],
     fleet_enabled: bool,
     active_recorders: list[str],
+    hotplugged_recorders: set[str] | None = None,
 ) -> dict[str, Any]:
     """A2 ``status_files``: every status-writing service has a fresh, matching-version file."""
     rec = _recorder_mod()
     issues: list[str] = []
+    warnings: list[str] = []
+    hotplugged = hotplugged_recorders or set()
     services_out: dict[str, dict[str, Any]] = {}
 
     expected: list[tuple[str, str]] = []
@@ -1151,13 +1154,27 @@ def _check_status_files(
         )
         svc_issues: list[str] = []
         if doc is None or age_s is None:
-            svc_issues.append(status_err or "status.json missing or unreadable")
+            detail = status_err or "status.json missing or unreadable"
+            if unit in hotplugged:
+                warnings.append(
+                    f"{unit}: status.json not yet available for Recorder plugged in during window "
+                    f"({detail})"
+                )
+            else:
+                svc_issues.append(detail)
         else:
             interval_raw = doc.get("interval_s")
             interval_s = float(interval_raw) if interval_raw is not None else 10.0
             fresh_limit = max(30.0, 3.0 * interval_s)
             if age_s > fresh_limit:
-                svc_issues.append(f"status is stale (age {age_s:.1f}s > {fresh_limit:.1f}s)")
+                stale_msg = f"status is stale (age {age_s:.1f}s > {fresh_limit:.1f}s)"
+                if unit in hotplugged:
+                    warnings.append(
+                        f"{unit}: status.json not yet fresh for Recorder plugged in during window "
+                        f"({stale_msg})"
+                    )
+                else:
+                    svc_issues.append(stale_msg)
             actual_ver = doc.get("version")
             if actual_ver != release_id:
                 svc_issues.append(
@@ -1177,6 +1194,7 @@ def _check_status_files(
         "name": "status_files",
         "ok": not issues,
         "issues": issues,
+        "warnings": warnings,
         "runtime_path": str(runtime_dir),
         "services": services_out,
     }
@@ -2417,6 +2435,7 @@ def _run_checks(
             target_wants=target_wants,
             fleet_enabled=fleet_enabled,
             active_recorders=all_recorders,
+            hotplugged_recorders=hotplugged_recorders,
         )
     )
 
