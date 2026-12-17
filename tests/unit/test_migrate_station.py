@@ -541,14 +541,22 @@ def _install_fake_tools(
 
     def _write_exec(name: str, body: str) -> None:
         p = bin_dir / name
-        p.write_text(f"#!{sys.executable}\n" + body, encoding="utf-8")
+        p.write_text(f"#!{sys.executable} -S\n" + body, encoding="utf-8")
+        p.chmod(p.stat().st_mode | stat.S_IEXEC)
+
+    def _write_sh(name: str, body: str) -> None:
+        p = bin_dir / name
+        p.write_text("#!/bin/sh\n" + body, encoding="utf-8")
         p.chmod(p.stat().st_mode | stat.S_IEXEC)
 
     # Portable env shim so isolated PATH works without /usr/bin on PATH.
-    _write_exec(
-        "env",
-        """
-import os, subprocess, sys
+    if Path("/usr/bin/env").is_file():
+        (bin_dir / "env").symlink_to("/usr/bin/env")
+    else:
+        _write_exec(
+            "env",
+            """
+import os, sys
 args = sys.argv[1:]
 env = dict(os.environ)
 idx = 0
@@ -561,10 +569,9 @@ if not cmd:
     for k, v in sorted(env.items()):
         print(f"{k}={v}")
     sys.exit(0)
-proc = subprocess.run(cmd, env=env, check=False)
-sys.exit(proc.returncode)
+os.execvpe(cmd[0], cmd, env)
 """,
-    )
+        )
 
     _write_exec(
         "systemctl",
@@ -625,7 +632,7 @@ def _write_controller_status(release_id: str) -> None:
     mode = state.get("controller_reconcile_mode", "ok")
     c_dir = runtime_dir / "controller"
     c_dir.mkdir(parents=True, exist_ok=True)
-    time.sleep(0.02)
+    time.sleep(0.005)
     if mode == "never_reconcile":
         components = {{
             "controller": {{"healthy": True, "details": "running", "required": True}},
@@ -736,7 +743,7 @@ def _start_recorder(unit: str) -> None:
     if fail_mode != "stale_status":
         status_dir = runtime_dir / instance_id
         status_dir.mkdir(parents=True, exist_ok=True)
-        delay_s = float(state.get("recorder_start_delays", {{}}).get(unit, 0.02))
+        delay_s = float(state.get("recorder_start_delays", {{}}).get(unit, 0.005))
         if delay_s > 0:
             time.sleep(delay_s)
         reported = "0.0.0+wrongver" if fail_mode == "wrong_version" else release_id
@@ -875,7 +882,7 @@ sys.exit(0)
     _write_exec(
         "runuser",
         f"""
-import json, os, subprocess, sys
+import json, os, sys
 from pathlib import Path
 
 log_file = Path({str(log_file)!r})
@@ -892,8 +899,7 @@ if "-u" in args:
 cmd = args[args.index("--") + 1 :]
 child_env = dict(os.environ)
 child_env["SILVASONIC_TEST_VIA_RUNUSER"] = target_user
-proc = subprocess.run(cmd, env=child_env, check=False)
-sys.exit(proc.returncode)
+os.execvpe(cmd[0], cmd, child_env)
 """,
     )
 
@@ -1007,16 +1013,16 @@ sys.exit(int(state.get("exit_code", 0)))
     )
 
     for simple_tool in ("udevadm", "systemd-tmpfiles"):
-        _write_exec(
+        _write_sh(
             simple_tool,
-            f"""
-import json, sys
-from pathlib import Path
-
-log_file = Path({str(log_file)!r})
-with log_file.open("a", encoding="utf-8") as fh:
-    fh.write(json.dumps({{"tool": {simple_tool!r}, "args": sys.argv[1:]}}) + "\\n")
-sys.exit(0)
+            f"""printf '{{"tool":"{simple_tool}","args":[' >> {str(log_file)!r}
+sep=""
+for a in "$@"; do
+    printf '%s"%s"' "$sep" "$a" >> {str(log_file)!r}
+    sep=","
+done
+printf ']}}\\n' >> {str(log_file)!r}
+exit 0
 """,
         )
 
@@ -1039,17 +1045,17 @@ sys.exit(0)
         )
 
     if include_rclone:
-        _write_exec(
+        _write_sh(
             "rclone",
-            f"""
-import json, sys
-from pathlib import Path
-
-log_file = Path({str(log_file)!r})
-with log_file.open("a", encoding="utf-8") as fh:
-    fh.write(json.dumps({{"tool": "rclone", "args": sys.argv[1:]}}) + "\\n")
-print("rclone v1.68.0")
-sys.exit(0)
+            f"""printf '{{"tool":"rclone","args":[' >> {str(log_file)!r}
+sep=""
+for a in "$@"; do
+    printf '%s"%s"' "$sep" "$a" >> {str(log_file)!r}
+    sep=","
+done
+printf ']}}\\n' >> {str(log_file)!r}
+printf 'rclone v1.68.0\\n'
+exit 0
 """,
         )
 
@@ -1190,7 +1196,7 @@ def _setup_stage1_station(
     venv_fail_import: bool = False,
     prebuilt_stage1: tuple[Path, str] | None = None,
     prebuilt_stage2: tuple[Path, str] | None = None,
-    fast_stage1_install: bool = False,
+    fast_stage1_install: bool = True,
 ) -> Stage1Fixture:
     uid, gid, user, group = _current_user_info()
     root = tmp_path / "root"
