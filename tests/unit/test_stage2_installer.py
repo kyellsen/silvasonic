@@ -21,6 +21,7 @@ import json
 import os
 import platform
 import shutil
+import signal
 import sqlite3
 import stat
 import subprocess
@@ -5378,6 +5379,132 @@ class TestStage2RollbackAndDataMonotonicity:
         ver_b, _, rows_b = _read_db_summary(db_b)
         assert ver_b == 2, f"expected v2 restored, got v{ver_b}"
         assert (2, "v2-kept-data") in rows_b
+
+    def test_c3_rerun_adopts_own_interrupted_migration_record_after_kill_before_switch(
+        self, tmp_path: Path
+    ) -> None:
+        """C3 (L1): killing v1->v2 after migration & before switch is adopted cleanly on re-run."""
+        rec1 = "silvasonic-recorder@0869-0389-00000001.service"
+
+        def _setup_killed_upgrade(case_dir: Path) -> tuple[Path, Path, Path, Path, Path, str, str]:
+            case_dir.mkdir()
+            root, data_dir = _setup_station_root(case_dir)
+            db_path = data_dir / "database" / "silvasonic.db"
+            _create_station_sqlite_db(db_path, schema_version=1, station_name="c3-v1-orig")
+            bin_dir, _, state_file = _install_fake_tools(case_dir, root=root, active_units=[rec1])
+            _init_station_env(bin_dir, root)
+
+            tb_v1, rel_v1 = _build_stage2_tarball(
+                case_dir,
+                version="0.13.0",
+                commit="1" * 40,
+                stage=2,
+                min_schema_version=1,
+                venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=1),
+            )
+            rc1, out1 = _run_installer(
+                bin_dir,
+                [
+                    "--root",
+                    str(root),
+                    "install",
+                    "--containers-stopped",
+                    "--check-timeout",
+                    "3",
+                    str(tb_v1),
+                ],
+            )
+            assert rc1 == 0, out1
+            assert not (root / "opt" / "silvasonic" / "previous").exists()
+
+            tb_v2, rel_v2 = _build_stage2_tarball(
+                case_dir,
+                version="0.14.0",
+                commit="2" * 40,
+                stage=2,
+                min_schema_version=2,
+                venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=2),
+            )
+
+            # Kill the first v1->v2 run with SIGKILL right after pre-switch migration and
+            # immediately before switching previous/current symlinks (L1 scenario).
+            kill_harness = (
+                "import importlib.util, os, signal, sys\n"
+                f"spec = importlib.util.spec_from_file_location('inst_kill', {str(_INSTALL_SCRIPT)!r})\n"
+                "assert spec and spec.loader\n"
+                "inst = importlib.util.module_from_spec(spec)\n"
+                "sys.modules['inst_kill'] = inst\n"
+                "spec.loader.exec_module(inst)\n"
+                "def _kill_before_switch(*args, **kwargs):\n"
+                "    os.kill(os.getpid(), signal.SIGKILL)\n"
+                "inst._atomic_symlink = _kill_before_switch\n"
+                f"inst.main(['--root', {str(root)!r}, 'install', '--check-timeout', '3', {str(tb_v2)!r}])\n"
+            )
+            env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"}
+            proc = subprocess.run(
+                [sys.executable, "-c", kill_harness],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            assert proc.returncode == -signal.SIGKILL, (
+                f"expected SIGKILL (-9), got {proc.returncode}, stderr={proc.stderr!r}"
+            )
+            assert (root / "opt" / "silvasonic" / "current").resolve().name == rel_v1
+            assert not (root / "opt" / "silvasonic" / "previous").exists()
+            ver_mid, _, _ = _read_db_summary(db_path)
+            assert ver_mid == 2
+            mig_rec = json.loads(
+                (root / "opt" / "silvasonic" / "last-migration.json").read_text(encoding="utf-8")
+            )
+            assert mig_rec["completed"] is False
+            assert mig_rec["from_release"] == rel_v1
+            assert mig_rec["to_release"] == rel_v2
+            return root, db_path, bin_dir, state_file, tb_v2, rel_v1, rel_v2
+
+        # Sub-case A: second run fails Recorder check -> adopts incomplete migration record,
+        # rolls back DB to schema 1 non-destructively, preserves schema-2 set-aside, restarts v1.
+        root_a, db_a, bin_a, state_a, tb_a2, rel_a1, _ = _setup_killed_upgrade(
+            tmp_path / "c3_rollback"
+        )
+        st_a = json.loads(state_a.read_text(encoding="utf-8"))
+        st_a["fail_modes"][rec1] = "wrong_version"
+        state_a.write_text(json.dumps(st_a), encoding="utf-8")
+
+        rc_a, out_a = _run_installer(
+            bin_a, ["--root", str(root_a), "install", "--check-timeout", "0.5", str(tb_a2)]
+        )
+        assert rc_a == 5, out_a
+        assert out_a["rolled_back"] is True, out_a
+        assert out_a["database_restored"] is True, out_a
+        assert out_a["rollback"]["database_rollback"]["performed"] is True, out_a
+        assert out_a["stage2_services_started"] is True, out_a
+        assert (root_a / "opt" / "silvasonic" / "current").resolve().name == rel_a1
+        ver_a, _, rows_a = _read_db_summary(db_a)
+        assert ver_a == 1, f"expected DB restored to schema 1, got {ver_a}"
+        assert (1, "c3-v1-orig") in rows_a
+        set_aside = list(db_a.parent.glob("silvasonic.db.rollback-*"))
+        assert len(set_aside) == 1, set_aside
+        ver_aside, _, rows_aside = _read_db_summary(set_aside[0])
+        assert ver_aside == 2
+        assert (1, "c3-v1-orig") in rows_aside
+        assert not (root_a / "opt" / "silvasonic" / "last-migration.json").exists()
+
+        # Sub-case B: second run with healthy Recorder finishes cleanly with zero manual steps.
+        root_b, db_b, bin_b, _, tb_b2, _, rel_b2 = _setup_killed_upgrade(tmp_path / "c3_succeed")
+        rc_b, out_b = _run_installer(
+            bin_b, ["--root", str(root_b), "install", "--check-timeout", "3", str(tb_b2)]
+        )
+        assert rc_b == 0, out_b
+        assert (root_b / "opt" / "silvasonic" / "current").resolve().name == rel_b2
+        ver_b, _, rows_b = _read_db_summary(db_b)
+        assert ver_b == 2
+        assert (1, "c3-v1-orig") in rows_b
+        final_rec = json.loads(
+            (root_b / "opt" / "silvasonic" / "last-migration.json").read_text(encoding="utf-8")
+        )
+        assert final_rec["completed"] is True, final_rec
 
     def test_c4_f2_d5_explicit_rollback_refuses_completed_or_missing_and_supports_flags(
         self, tmp_path: Path
