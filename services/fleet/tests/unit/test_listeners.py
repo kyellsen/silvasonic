@@ -148,3 +148,35 @@ class TestForwardedHeaders:
         listeners = Listeners(FleetServer(settings, engine=engine, reader=engine))
         assert listeners.public.config.forwarded_allow_ips == "*"
         assert server.settings.FORWARDED_ALLOW_IPS == "127.0.0.1"
+
+
+@pytest.mark.unit
+class TestAccessLog:
+    """F4: Uvicorn's HTTP access log is off by default so station addresses are not logged."""
+
+    def test_access_log_is_off_by_default(
+        self, server: FleetServer, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("SILVASONIC_FLEET_ACCESS_LOG", raising=False)
+        monkeypatch.delenv("SILVASONIC_FLEET_SERVER_ACCESS_LOG", raising=False)
+        listeners = Listeners(server)
+        assert server.settings.ACCESS_LOG is False
+        assert listeners.public.config.access_log is False
+        assert listeners.admin.config.access_log is False
+
+    @pytest.mark.parametrize(
+        "env_var",
+        ["SILVASONIC_FLEET_ACCESS_LOG", "SILVASONIC_FLEET_SERVER_ACCESS_LOG"],
+    )
+    def test_access_log_can_be_enabled_by_env_var(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, env_var: str
+    ) -> None:
+        monkeypatch.delenv("SILVASONIC_FLEET_ACCESS_LOG", raising=False)
+        monkeypatch.delenv("SILVASONIC_FLEET_SERVER_ACCESS_LOG", raising=False)
+        monkeypatch.setenv(env_var, "true")
+        settings = FleetServerSettings(DB_PATH=tmp_path / "unused.db")
+        engine = create_fleet_engine(settings.DB_PATH)
+        listeners = Listeners(FleetServer(settings, engine=engine, reader=engine))
+        assert settings.ACCESS_LOG is True
+        assert listeners.public.config.access_log is True
+        assert listeners.admin.config.access_log is True

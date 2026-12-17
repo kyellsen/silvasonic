@@ -5,6 +5,7 @@ import json
 import math
 import re
 import uuid
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
@@ -249,6 +250,14 @@ def parse_report(body: bytes) -> tuple[StationReport, dict[str, Any]]:
     return report, document
 
 
+@dataclass
+class _ReportLogContext:
+    """Metadata collected during ``POST /reports`` for structured logging (no client address)."""
+
+    station_id: uuid.UUID | None = None
+    body_bytes: int = 0
+
+
 @router.post("/reports", status_code=204, response_class=Response)
 async def submit_report(
     request: Request, reader: Session, session: WriteSession, settings: Settings, now: Now
@@ -269,21 +278,39 @@ async def submit_report(
     Every refusal closes the connection: a refused client keeps nothing it
     could go on feeding.
     """
+    ctx = _ReportLogContext()
     try:
-        return await _submit(request, reader, session, settings, now)
+        return await _submit(request, reader, session, settings, now, ctx)
     except ApiError as exc:
         exc.headers.setdefault("Connection", "close")
+        logger.info(
+            "fleet.report_refused",
+            station_id=str(ctx.station_id) if ctx.station_id is not None else None,
+            status=exc.status,
+            code=exc.code,
+            bytes=ctx.body_bytes,
+        )
         raise
 
 
 async def _submit(
-    request: Request, reader: Session, session: WriteSession, settings: Settings, now: Now
+    request: Request,
+    reader: Session,
+    session: WriteSession,
+    settings: Settings,
+    now: Now,
+    ctx: _ReportLogContext,
 ) -> Response:
     secret = bearer_secret(request)
     found = await find_token(reader, secret)
-    # Read the id and the last use before the rollback, which expires the row.
-    token_id, last_used_at = (found.id, found.last_used_at) if found is not None else (None, None)
+    # Read the id, station_id and last use before the rollback, which expires the row.
+    token_id, token_station_id, last_used_at = (
+        (found.id, found.station_id, found.last_used_at)
+        if found is not None
+        else (None, None, None)
+    )
     await reader.rollback()
+    ctx.station_id = token_station_id
     if token_id is None:
         raise unauthenticated()
     if (refusal := too_soon(last_used_at, now)) is not None:
@@ -310,7 +337,9 @@ async def _submit(
     attempts[token_id] = started
     try:
         body = await read_capped(request, MAX_REPORT_BYTES)
+        ctx.body_bytes = len(body)
         report, document = parse_report(body)
+        ctx.station_id = report.station.id
         document, dropped_reasons = filter_report_alerts(report, document)
         # The same token under the lock: it may have been revoked in between.
         token = await session.get(models.Token, token_id)
@@ -322,12 +351,19 @@ async def _submit(
         await session.commit()
     finally:
         uploads.discard(token_id)
+    logger.info(
+        "fleet.report_accepted",
+        station_id=str(report.station.id),
+        report_id=str(report.id),
+        status=204,
+        bytes=ctx.body_bytes,
+        duplicate=not accepted,
+    )
     if accepted:
         if dropped_reasons:
             request.app.state.alert_drops.record(
                 report.station.id, dropped_reasons, monotonic_now=started
             )
-        logger.debug("fleet.report_accepted", station_id=report.station.id, report_id=report.id)
         # The report may end a silence or a stall: judge now, not in half a minute.
         request.app.state.watch.wake()
     return Response(status_code=204)

@@ -10,7 +10,7 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import AliasChoices, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 #: Addresses that bind a listener to every interface of the machine.
@@ -84,6 +84,18 @@ class FleetServerSettings(BaseSettings):
     #: runs it.  Anyone else's header is ignored, so a client cannot write
     #: the address it likes into the log.  ``*`` trusts everyone.
     FORWARDED_ALLOW_IPS: str = "127.0.0.1"
+
+    #: Emit Uvicorn's HTTP access log (off by default so client IP addresses
+    #: are not written to logs; structured ``fleet.report_accepted`` and
+    #: ``fleet.report_refused`` lines without addresses always stay on).
+    ACCESS_LOG: bool = Field(
+        default=False,
+        validation_alias=AliasChoices(
+            "SILVASONIC_FLEET_ACCESS_LOG",
+            "SILVASONIC_FLEET_SERVER_ACCESS_LOG",
+            "ACCESS_LOG",
+        ),
+    )
 
     #: The server's own database file. Its directory must exist.
     DB_PATH: Path = Path("/data/fleet/fleet.db")
