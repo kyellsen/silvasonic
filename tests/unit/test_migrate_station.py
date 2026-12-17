@@ -497,6 +497,9 @@ def _install_fake_tools(
     exec_stop_removes_containers: bool = False,
     user_service_enabled: bool = True,
     user_service_active: bool = True,
+    user_linger_user: str | None = None,
+    user_linger_enabled: bool = True,
+    other_enabled_user_units: list[str] | None = None,
     network_helper_enabled: bool = False,
     network_helper_active: bool = False,
     caddy_enabled: bool = False,
@@ -513,6 +516,7 @@ def _install_fake_tools(
     systemctl_state = tmp_path / "systemctl-state.json"
     podman_state = tmp_path / "podman-state.json"
     ss_state = tmp_path / "ss-state.json"
+    loginctl_state = tmp_path / "loginctl-state.json"
 
     units: dict[str, dict[str, Any]] = {
         "caddy.service": {"active": caddy_active, "enabled": caddy_enabled},
@@ -537,6 +541,7 @@ def _install_fake_tools(
                         "enabled": user_service_enabled,
                     }
                 },
+                "other_enabled_user_units": list(other_enabled_user_units or []),
                 "next_pid": pid_counter + 1,
                 "fail_modes": fail_recorder_modes or {},
                 "fail_cmds": fail_systemctl_cmd or {},
@@ -590,6 +595,10 @@ def _install_fake_tools(
             'LISTEN 0 4096 127.0.0.1:8000 0.0.0.0:* users:(("rootlessport",pid=2223,fd=8))',
         ]
     ss_state.write_text(json.dumps({"lines": ss_lines, "exit_code": 0}), encoding="utf-8")
+    linger_map: dict[str, bool] = {}
+    if user_linger_user:
+        linger_map[user_linger_user] = bool(user_linger_enabled)
+    loginctl_state.write_text(json.dumps({"linger": linger_map}), encoding="utf-8")
 
     def _write_exec(name: str, body: str) -> None:
         p = bin_dir / name
@@ -859,6 +868,21 @@ if verb == "list-units":
         u_state = str(bucket[name].get("state") or default_st)
         if wanted_states is None or u_state in wanted_states:
             print(f"{{name}} loaded {{u_state}} running Silvasonic Recorder")
+    sys.exit(0)
+
+if verb == "list-unit-files":
+    wanted_states = None
+    for a in clean_args[1:]:
+        if a.startswith("--state="):
+            wanted_states = set(a.split("=", 1)[1].split(","))
+    if is_user:
+        for name, info in sorted(bucket.items()):
+            u_state = "enabled" if info.get("enabled") else "disabled"
+            if wanted_states is None or u_state in wanted_states:
+                print(f"{{name}} {{u_state}}")
+        for extra_name in sorted(state.get("other_enabled_user_units", [])):
+            if wanted_states is None or "enabled" in wanted_states:
+                print(f"{{extra_name}} enabled")
     sys.exit(0)
 
 if verb == "is-active":
@@ -1170,6 +1194,41 @@ exit 0
 """,
         )
 
+    _write_exec(
+        "loginctl",
+        f"""
+import json, sys
+from pathlib import Path
+
+log_file = Path({str(log_file)!r})
+state_file = Path({str(loginctl_state)!r})
+args = sys.argv[1:]
+with log_file.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"tool": "loginctl", "args": args}}) + "\\n")
+
+doc = json.loads(state_file.read_text(encoding="utf-8"))
+linger = doc.setdefault("linger", {{}})
+if not args:
+    sys.exit(0)
+verb = args[0]
+if verb == "show-user":
+    user = args[1] if len(args) > 1 else ""
+    print("yes" if linger.get(user, False) else "no")
+    sys.exit(0)
+if verb == "disable-linger":
+    user = args[-1]
+    linger[user] = False
+    state_file.write_text(json.dumps(doc), encoding="utf-8")
+    sys.exit(0)
+if verb == "enable-linger":
+    user = args[-1]
+    linger[user] = True
+    state_file.write_text(json.dumps(doc), encoding="utf-8")
+    sys.exit(0)
+sys.exit(0)
+""",
+    )
+
     return bin_dir, log_file, systemctl_state, ss_state
 
 
@@ -1296,6 +1355,8 @@ def _setup_stage1_station(
     podman_containers: list[dict[str, Any]] | None = None,
     podman_images: list[str] | None = None,
     exec_stop_removes_containers: bool = False,
+    user_linger_enabled: bool = True,
+    other_enabled_user_units: list[str] | None = None,
     recorder_status_state: str = "recording",
     extra_env_lines: list[str] | None = None,
     network_helper_enabled: bool = False,
@@ -1451,6 +1512,9 @@ def _setup_stage1_station(
         podman_containers=podman_containers,
         podman_images=podman_images,
         exec_stop_removes_containers=exec_stop_removes_containers,
+        user_linger_user=user,
+        user_linger_enabled=user_linger_enabled,
+        other_enabled_user_units=other_enabled_user_units,
         network_helper_enabled=network_helper_enabled,
         network_helper_active=network_helper_active,
         controller_reconcile_mode=controller_reconcile_mode,
@@ -6527,8 +6591,10 @@ class TestMigrateSecretsBoundaryAndDryRun:
             bad: list[Any] = []
             for c in _read_calls(log_path):
                 a = [x for x in c["args"] if x != "--user"]
-                if (c["tool"] == "systemctl" and (not a or a[0] not in ro_systemctl)) or (
-                    c["tool"] == "podman" and (not a or a[0] not in {"ps", "images"})
+                if (
+                    (c["tool"] == "systemctl" and (not a or a[0] not in ro_systemctl))
+                    or (c["tool"] == "podman" and (not a or a[0] not in {"ps", "images"}))
+                    or (c["tool"] == "loginctl" and (not a or a[0] != "show-user"))
                 ):
                     bad.append(c["args"])
                 elif c["tool"] in ("useradd", "udevadm", "systemd-tmpfiles"):
@@ -8527,3 +8593,69 @@ class TestMigrateStage1ImagesAndRollback:
         assert "stopped Stage 1 container stack" not in cutover_section
         assert "containers" in cutover_section and "images" in cutover_section
         assert "sha256" in cutover_section.lower() or "SHA-256" in cutover_section
+
+
+@pytest.mark.unit
+class TestMigrateUserLingering:
+    """s2-16 R3 (c): disable container-user lingering after forward if no other user unit exists."""
+
+    def test_forward_disables_user_linger_when_no_other_unit_enabled_and_rollback_reenables_it(
+        self, tmp_path: Path
+    ) -> None:
+        fx = _setup_stage1_station(
+            tmp_path,
+            user_linger_enabled=True,
+            other_enabled_user_units=[],
+        )
+        try:
+            c_chk, o_chk, _ = fx.run_migrate(_check_argv(fx))
+            assert c_chk == 0, o_chk
+            assert o_chk["container_service"]["linger_enabled"] is True, o_chk
+
+            c_fwd, o_fwd, _ = fx.run_migrate(_forward_argv(fx))
+            assert c_fwd == 0, o_fwd
+
+            state_path = fx.root / "etc" / "silvasonic" / "stage2-migration" / "state.json"
+            state_doc = json.loads(state_path.read_text(encoding="utf-8"))
+            assert state_doc["container_user_linger_enabled_before"] is True
+            assert state_doc["container_user_linger_disabled"] is True
+
+            lc_path = fx.tmp_path / "loginctl-state.json"
+            lc_after_fwd = json.loads(lc_path.read_text(encoding="utf-8"))
+            assert lc_after_fwd["linger"][fx.user] is False
+
+            c_rb, o_rb, _ = fx.run_migrate(_rollback_argv(fx))
+            assert c_rb == 0, o_rb
+            lc_after_rb = json.loads(lc_path.read_text(encoding="utf-8"))
+            assert lc_after_rb["linger"][fx.user] is True
+            state_after_rb = json.loads(state_path.read_text(encoding="utf-8"))
+            assert state_after_rb["container_user_linger_disabled"] is False
+        finally:
+            fx.close()
+
+    def test_forward_keeps_user_linger_enabled_when_other_user_unit_is_enabled(
+        self, tmp_path: Path
+    ) -> None:
+        fx = _setup_stage1_station(
+            tmp_path,
+            user_linger_enabled=True,
+            other_enabled_user_units=["backup.timer"],
+        )
+        try:
+            c_fwd, o_fwd, _ = fx.run_migrate(_forward_argv(fx))
+            assert c_fwd == 0, o_fwd
+
+            state_path = fx.root / "etc" / "silvasonic" / "stage2-migration" / "state.json"
+            state_doc = json.loads(state_path.read_text(encoding="utf-8"))
+            assert state_doc["container_user_linger_enabled_before"] is True
+            assert state_doc["container_user_linger_disabled"] is False
+
+            lc_path = fx.tmp_path / "loginctl-state.json"
+            lc_after_fwd = json.loads(lc_path.read_text(encoding="utf-8"))
+            assert lc_after_fwd["linger"][fx.user] is True
+            calls = _read_calls(fx.log_file)
+            assert not any(
+                c["tool"] == "loginctl" and c["args"][:1] == ["disable-linger"] for c in calls
+            ), calls
+        finally:
+            fx.close()
