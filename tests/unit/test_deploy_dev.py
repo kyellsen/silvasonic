@@ -160,7 +160,8 @@ class TestFastDeployCommands:
         assert "build_recreate_plan" in script
         assert "recreate_service" in script
         assert script.index("build_recreate_plan") < script.index(tag_cmd)
-        assert script.index(tag_cmd) < script.index("recreate_service('gateway'")
+        assert script.index(tag_cmd) < script.rindex("recreate_service")
+        assert script.splitlines()[-1].endswith(" gateway")
         assert "--no-deps" not in script
         assert "--force-recreate" not in script
         assert "just stop" not in script
