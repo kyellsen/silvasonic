@@ -748,7 +748,7 @@ class TestStage2BundleWorkflow:
     def test_proof4_install_and_status_emit_error_json_to_log_on_failure(
         self, tmp_path: Path, result_file: str
     ) -> None:
-        """L2: failing install.py install/status still prints its error JSON under set -euo pipefail."""
+        """L2: failing install.py install/status still prints error JSON under set -euo pipefail."""
         steps: list[dict[str, Any]] = _load(_WORKFLOW)["jobs"]["bundle"]["steps"]
         proof_run = str(next(step for step in steps if step.get("id") == "prove")["run"])
         logical_lines = proof_run.replace("\\\n", " ").splitlines()
