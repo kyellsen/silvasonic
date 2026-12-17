@@ -92,32 +92,39 @@ class TestRealPathTable:
     def test_loads_binding_keys_and_push_tiers(self) -> None:
         cfg = tiers.load_tiers_config(_ROOT)
         assert cfg.push == ("unit",)
+        assert "unit" not in cfg.paths
         assert cfg.all_tiers == frozenset(
             {"unit", "integration", "system", "smoke", "e2e", "rust", "web", "images", "bundle"}
+        )
+        assert cfg.rest_tiers == frozenset(
+            {"integration", "system", "smoke", "e2e", "rust", "web", "images", "bundle"}
         )
         assert "none" in cfg.paths
 
     @pytest.mark.parametrize(
         ("paths", "expected"),
         [
-            (["README.md", "docs/development/testing.md"], set()),
-            (["docs/api/index.md"], set()),
+            (["README.md", "docs/development/testing.md"], {"unit"}),
+            (["docs/api/index.md"], {"unit"}),
             (
                 ["docs/api/openapi.yaml"],
                 {"unit", "integration", "web", "images", "system", "smoke", "e2e"},
             ),
             (["docs/api/fleet-openapi.yaml"], {"unit", "integration", "web"}),
-            (["web/biome.json"], {"web"}),
-            (["web/src/lib/fleet/ConsoleHeader.svelte"], {"web", "e2e", "images"}),
-            (["web/e2e/fleet.spec.ts", "docs/arch/web_interface_shell.md"], {"web", "e2e"}),
-            (["crates/silvasonic-dsp/src/spectrogram.rs"], {"rust"}),
+            (["web/biome.json"], {"unit", "web"}),
+            (["web/src/lib/fleet/ConsoleHeader.svelte"], {"unit", "web", "e2e", "images"}),
+            (
+                ["web/e2e/fleet.spec.ts", "docs/arch/web_interface_shell.md"],
+                {"unit", "web", "e2e"},
+            ),
+            (["crates/silvasonic-dsp/src/spectrogram.rs"], {"unit", "rust"}),
             (
                 ["crates/silvasonic-recorder/src/main.rs"],
                 {"unit", "rust", "system", "smoke", "bundle"},
             ),
             (
                 ["Cargo.toml", "Cargo.lock", "crates/silvasonic-dsp/src/lib.rs", "README.md"],
-                {"rust", "system", "smoke", "bundle"},
+                {"unit", "rust", "system", "smoke", "bundle"},
             ),
             (
                 ["deploy/native/install.py", "tests/unit/test_stage2_installer.py"],
@@ -134,10 +141,10 @@ class TestRealPathTable:
                 {"unit", "images", "system", "smoke", "bundle"},
             ),
             (["tests/unit/test_scripts_check.py"], {"unit"}),
-            (["tests/integration/test_worker_pull_query.py"], {"integration"}),
-            (["tests/system/test_controller_lifecycle.py"], {"system"}),
-            (["tests/smoke/test_health.py"], {"smoke"}),
-            (["tests/e2e/test_app_on_stack.py"], {"e2e"}),
+            (["tests/integration/test_worker_pull_query.py"], {"unit", "integration"}),
+            (["tests/system/test_controller_lifecycle.py"], {"unit", "system"}),
+            (["tests/smoke/test_health.py"], {"unit", "smoke"}),
+            (["tests/e2e/test_app_on_stack.py"], {"unit", "e2e"}),
             (
                 ["contracts/release-manifest/schema.json"],
                 {"unit", "integration", "rust", "bundle"},
@@ -305,12 +312,12 @@ class TestResolveChangeTiers:
         assert selection.tiers == frozenset({"unit", "bundle"})
         assert selection.all_selected is False
 
-    def test_docs_only_commit_selects_no_tiers(self, tmp_path: Path) -> None:
+    def test_docs_only_commit_selects_only_push_unit_tier(self, tmp_path: Path) -> None:
         cfg = tiers.load_tiers_config(_ROOT)
         repo, base = _init_repo(tmp_path)
         _commit_files(repo, {"docs/development/notes.md": "hello\n"})
         selection = tiers.resolve_change_tiers(base=base, head="HEAD", config=cfg, cwd=repo)
-        assert selection.tiers == frozenset()
+        assert selection.tiers == frozenset({"unit"})
         assert selection.all_selected is False
 
     @pytest.mark.parametrize("base", [None, "", "   ", "0" * 40])
@@ -460,10 +467,16 @@ class TestPipelineAndCiFiltering:
 
         skipped = captured["skipped"]
         assert isinstance(skipped, dict)
-        for must_run in ("Ruff Lint", "Web Gate", "Clear", "Build Images", "E2E Tests"):
+        for must_run in (
+            "Ruff Lint",
+            "Unit Tests",
+            "Web Gate",
+            "Clear",
+            "Build Images",
+            "E2E Tests",
+        ):
             assert must_run not in skipped, must_run
         for must_skip in (
-            "Unit Tests",
             "Integration Tests",
             "Rust Static",
             "Rust Tests",

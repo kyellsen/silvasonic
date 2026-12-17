@@ -129,7 +129,7 @@ class TestPlanCiDecisions:
         )
         assert plan.tiers_base == self._BASE
         assert plan.run_docs is True
-        assert plan.run_unit is False
+        assert plan.run_unit is True
         assert plan.run_full is False
         assert plan.run_web is False
         assert plan.run_rust is False
