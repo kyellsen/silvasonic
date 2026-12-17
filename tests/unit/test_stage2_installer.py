@@ -1017,6 +1017,84 @@ class TestStage2DetectionAndPreflightRefusals:
         caddy_text = (root2 / "etc" / "caddy" / "Caddyfile").read_text(encoding="utf-8")
         assert "basicauth /* {" in caddy_text
 
+    def test_r2_l3_caddy_probe_honors_effective_dropin_merge_order_including_host_dropins(
+        self, tmp_path: Path
+    ) -> None:
+        """Review 2 L3: probe follows effective systemd drop-in merge order by filename."""
+        # Case 1: /etc/systemd/system/caddy.service.d/zz-local.conf overrides silvasonic.conf.
+        c1 = tmp_path / "etc_override"
+        c1.mkdir()
+        root1, _ = _setup_station_root(c1)
+        bin1, _, _ = _install_fake_tools(c1, root=root1, caddy_version_output="v2.10.2 h1:distro")
+        opt_x = root1 / "opt" / "x" / "caddy"
+        opt_x.parent.mkdir(parents=True, exist_ok=True)
+        opt_x.write_text(
+            f"#!{sys.executable}\nimport sys\nsys.stdout.write('v2.6.1 h1:oldlocal\\n')\n",
+            encoding="utf-8",
+        )
+        opt_x.chmod(0o755)
+        zz_etc = root1 / "etc" / "systemd" / "system" / "caddy.service.d" / "zz-local.conf"
+        zz_etc.parent.mkdir(parents=True, exist_ok=True)
+        zz_etc.write_text(
+            "[Service]\nExecStart=\nExecStart=/opt/x/caddy run --config /etc/caddy/Caddyfile\n",
+            encoding="utf-8",
+        )
+        _init_station_env(bin1, root1)
+        tb1, _ = _build_stage2_tarball(c1, stage=2)
+        before1 = _tree_digest(root1)
+
+        rc1, out1 = _run_installer(
+            bin1, ["--root", str(root1), "install", "--skip-models", str(tb1)]
+        )
+        assert rc1 == 3, out1
+        assert "/opt/x/caddy" in out1["error"] and "2.6.1" in out1["error"], out1
+        assert _tree_digest(root1) == before1
+
+        # Case 2: /run/systemd/system/caddy.service.d/zz-runtime.conf sorts after silvasonic.conf
+        # and selects a 2.6.2 binary -> installer renders basicauth (not basic_auth).
+        c2 = tmp_path / "run_override"
+        c2.mkdir()
+        root2, _ = _setup_station_root(c2)
+        bin2, _, _ = _install_fake_tools(c2, root=root2, caddy_version_output="v2.10.2 h1:distro")
+        opt_y = root2 / "opt" / "y" / "caddy"
+        opt_y.parent.mkdir(parents=True, exist_ok=True)
+        opt_y.write_text(
+            f"#!{sys.executable}\nimport sys\nsys.stdout.write('v2.6.2 h1:runbin\\n')\n",
+            encoding="utf-8",
+        )
+        opt_y.chmod(0o755)
+        zz_run = root2 / "run" / "systemd" / "system" / "caddy.service.d" / "zz-runtime.conf"
+        zz_run.parent.mkdir(parents=True, exist_ok=True)
+        zz_run.write_text(
+            "[Service]\nExecStart=\nExecStart=/opt/y/caddy run --config /etc/caddy/Caddyfile\n",
+            encoding="utf-8",
+        )
+        # Also place 00-before.conf sorting BEFORE silvasonic.conf -> must NOT win over silvasonic.
+        early_etc = root2 / "etc" / "systemd" / "system" / "caddy.service.d" / "00-before.conf"
+        early_etc.parent.mkdir(parents=True, exist_ok=True)
+        early_etc.write_text(
+            "[Service]\nExecStart=\nExecStart=/opt/missing/caddy run\n",
+            encoding="utf-8",
+        )
+        _init_station_env(bin2, root2)
+        tb2, _ = _build_stage2_tarball(c2, stage=2)
+
+        rc2, out2 = _run_installer(
+            bin2, ["--root", str(root2), "install", "--skip-models", str(tb2)]
+        )
+        assert rc2 == 0, out2
+        caddy_text2 = (root2 / "etc" / "caddy" / "Caddyfile").read_text(encoding="utf-8")
+        assert "basicauth /* {" in caddy_text2
+
+        # Case 3: 00-before.conf alone (without zz-runtime.conf) is overridden by silvasonic.conf.
+        zz_run.unlink()
+        rc3, out3 = _run_installer(
+            bin2, ["--root", str(root2), "install", "--skip-models", str(tb2)]
+        )
+        assert rc3 == 0, out3
+        caddy_text3 = (root2 / "etc" / "caddy" / "Caddyfile").read_text(encoding="utf-8")
+        assert "basic_auth /* {" in caddy_text3
+
     def test_stage1_install_never_checks_caddy_or_touches_stage2_files(
         self, tmp_path: Path
     ) -> None:
