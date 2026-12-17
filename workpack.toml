@@ -6,7 +6,6 @@
 # public repository), so they live in the git-ignored .tmp/.
 briefs = ".tmp/work"
 base = "origin/main"
-fix_rounds = 2
 # The gate runs in the package's clone, on the commit, before a review is spent:
 # Ruff on changed Python, the type-ignore rule, ty check, the unit suite via
 # the environment's pytest script (derived from scripts/test.py), the
@@ -21,54 +20,7 @@ gate = "env SILVASONIC_HEAVY=/var/tmp/silvasonic-heavy bash scripts/workpack_gat
 # Homebrew holds cargo, pnpm and the pkg-config files of ALSA, FLAC and soxr.
 read = ["/home/linuxbrew"]
 
-# The default: a feature or a fix inside one service or the web app. Which
-# package gets which profile is a rule of AGENTS.md (section 9).
-# Who builds and who reviews, and at which level, follows the measurements in
-# workpack's docs/models.md; a model or a level changes there first.
-[builder]
-harness = "agy"
-model = "gemini-4-neon-high"
-
-[[reviewer]]
-harness = "claude"
-model = "opus"
-effort = "high"
-
-# Asked only when the one above leaves no review: a Claude model again, so a
-# Gemini build is never judged by a Gemini model.
-[[reviewer]]
-harness = "agy"
-model = "claude-opus-5-5-high"
-
-# Profiles: `workpack run <id> --profile <name>`. A profile replaces what it
-# names and keeps the rest; without the flag the tables above apply.
-
-# light: wording, documentation, layout, tests only.
-[profile.light.builder]
-harness = "agy"
-model = "gemini-4-neon-medium"
-
-[[profile.light.reviewer]]
-harness = "claude"
-model = "sonnet"
-effort = "high"
-
-[[profile.light.reviewer]] # asked only when the one above leaves no review
-harness = "agy"
-model = "claude-sonnet-5-5-high"
-
-# deep: architecture and contracts, sign-in and secrets, the capture path,
-# privileged code.
-# The builder stays the default's: what a costly defect needs is the stronger
-# reader and one more round.
-[profile.deep]
-fix_rounds = 3
-
-[[profile.deep.reviewer]]
-harness = "claude"
-model = "fable"
-effort = "high"
-
-[[profile.deep.reviewer]] # asked only when the one above leaves no review
-harness = "agy"
-model = "claude-opus-5-5-high"
+# Who builds and who reviews is workpack's own default, and so are the
+# profiles `light` and `deep`: `workpack profiles` prints them, and the
+# measurements behind them are in workpack's docs/models.md.
+# Which package gets which profile is a rule of AGENTS.md (section 9).

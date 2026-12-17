@@ -87,7 +87,7 @@ Full testing guide (anti-patterns, CI stages, writing rules, isolation): **[Test
 *   **No Duplication:** **Never** hardcode or duplicate these payloads inside individual Tier 2 services. Before writing code that exchanges data between services, check the core schemas first.
 
 ## 9. Work Packages (`workpack`)
-A package built by a headless model runs through `workpack run <id>`; the profiles are in [`workpack.toml`](https://github.com/kyellsen/silvasonic/blob/main/workpack.toml). The session that writes the brief picks the profile by what a defect in the package would cost:
+A package built by a headless model runs through `workpack run <id>`; who builds and who reviews under each profile is `workpack`'s own default, printed by `workpack profiles`; [`workpack.toml`](https://github.com/kyellsen/silvasonic/blob/main/workpack.toml) holds only this project's paths and gate. The session that writes the brief picks the profile by what a defect in the package would cost:
 
 | Profile | The package touches |
 | ------- | ------------------- |
