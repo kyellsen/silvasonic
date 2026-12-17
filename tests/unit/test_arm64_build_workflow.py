@@ -106,6 +106,4 @@ class TestCiWorkflowMainOnly:
         assert "run_web" in plan["outputs"]
 
         cfg = tiers.load_tiers_config(_ROOT)
-        assert tiers.select_tiers_for_paths(["docs/api/openapi.yaml"], cfg).tiers == frozenset(
-            {"unit", "integration", "web", "images", "system", "smoke", "e2e"}
-        )
+        assert tiers.select_tiers_for_paths(["docs/api/openapi.yaml"], cfg).tiers == cfg.all_tiers

@@ -173,37 +173,34 @@ class TestPlanCiDecisions:
         assert plan.run_release is False
         assert plan.run_venv_proof is False
 
-    def test_pr_rust_dsp_only_runs_rust_without_browser_or_full_job(self) -> None:
+    @pytest.mark.parametrize(
+        "changed_path",
+        [
+            "crates/silvasonic-dsp/src/spectrogram.rs",
+            "deploy/native/install.py",
+            "services/api/src/silvasonic/api/app.py",
+            "docs/api/openapi.yaml",
+            "web/src/lib/api/fleet-schema.d.ts",
+        ],
+    )
+    def test_pr_default_and_always_full_paths_run_every_job(self, changed_path: str) -> None:
         plan = ci_tier.plan_ci(
             "pull_request",
             "refs/pull/42/merge",
             pr_base_sha=self._BASE,
-            selection=_selection_for("crates/silvasonic-dsp/src/spectrogram.rs"),
+            selection=_selection_for(changed_path),
             statuses=[],
         )
-        assert plan.run_rust is True
-        assert plan.run_full is False
-        assert plan.run_web is False
-        assert plan.run_release is False
-        assert plan.run_venv_proof is False
-        assert plan.need_e2e is False
-
-    def test_pr_installer_only_runs_unit_and_bundle_without_full_web_or_rust(self) -> None:
-        plan = ci_tier.plan_ci(
-            "pull_request",
-            "refs/pull/42/merge",
-            pr_base_sha=self._BASE,
-            selection=_selection_for(
-                "deploy/native/install.py", "tests/unit/test_stage2_installer.py"
-            ),
-            statuses=[],
-        )
+        assert plan.all_selected is True
         assert plan.run_unit is True
+        assert plan.run_full is True
+        assert plan.run_web is True
+        assert plan.run_rust is True
         assert plan.run_release is True
         assert plan.run_venv_proof is True
-        assert plan.run_full is False
-        assert plan.run_web is False
-        assert plan.run_rust is False
+        assert plan.need_images is True
+        assert plan.need_recorder is True
+        assert plan.need_e2e is True
 
     def test_push_to_main_narrows_by_before_sha_and_ignores_local_ci(self) -> None:
         plan = ci_tier.plan_ci(
@@ -226,8 +223,7 @@ class TestPlanCiDecisions:
         [
             "web/src/routes/+page.svelte",
             "docs/index.md",
-            "tests/unit/test_x.py",
-            "services/api/Containerfile",
+            "README.md",
         ],
     )
     def test_push_to_main_always_runs_release_even_without_bundle_paths(
@@ -526,11 +522,12 @@ class TestMainCli:
             "HEAD_SHA": self._SHA,
             "GITHUB_OUTPUT": str(output_file),
         }
-        with patch.object(tiers, "changed_paths", return_value=("deploy/native/install.py",)):
+        with patch.object(tiers, "changed_paths", return_value=("docs/development/testing.md",)):
             plan = ci_tier.main([], env=env, fetcher=must_not_be_called)
 
         assert plan.run_unit is True
-        assert plan.run_release is True
+        assert plan.run_docs is True
+        assert plan.run_release is False
         assert plan.run_full is False
 
     @pytest.mark.parametrize(
