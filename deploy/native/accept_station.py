@@ -910,11 +910,14 @@ def _check_units(
     recorders_list_error: str | None,
     before_nrestarts: dict[str, int | None],
     after_nrestarts: dict[str, int | None],
+    hotplugged_recorders: set[str] | None = None,
 ) -> tuple[dict[str, Any], dict[str, dict[str, str]]]:
     """A1 ``units``: target, database-migrate, caddy, optional units, exe release, NRestarts."""
     inst = _install_mod()
     rec = _recorder_mod()
     issues: list[str] = []
+    warnings: list[str] = []
+    hotplugged = hotplugged_recorders or set()
     unit_details: dict[str, dict[str, Any]] = {}
     cached_props: dict[str, dict[str, str]] = {}
 
@@ -985,7 +988,21 @@ def _check_units(
                 u_issues.append(
                     f"main process exe {exe!r} is not from current release {release_id!r}"
                 )
-            if nr_before is None or nr_after is None:
+            if nr_before is None and unit in hotplugged:
+                if nr_after is None:
+                    u_issues.append(
+                        f"NRestarts unavailable (before={nr_before!r}, after={nr_after!r})"
+                    )
+                elif nr_after > 0:
+                    u_issues.append(
+                        f"Recorder plugged in during window already restarted (NRestarts={nr_after})"
+                    )
+                else:
+                    warnings.append(
+                        f"{unit}: plugged in during observation window "
+                        f"(no pre-window NRestarts baseline; NRestarts={nr_after})"
+                    )
+            elif nr_before is None or nr_after is None:
                 u_issues.append(f"NRestarts unavailable (before={nr_before!r}, after={nr_after!r})")
             elif nr_after != nr_before:
                 u_issues.append(f"NRestarts changed during window ({nr_before} -> {nr_after})")
@@ -1063,6 +1080,7 @@ def _check_units(
         "name": "units",
         "ok": not issues,
         "issues": issues,
+        "warnings": warnings,
         "target_enabled": target_enabled,
         "target_active": target_active,
         "stage2_start_pending": stage2_pending,
@@ -1103,7 +1121,6 @@ def _check_status_files(
     target_wants: list[str],
     fleet_enabled: bool,
     active_recorders: list[str],
-    skip_recorder: bool,
 ) -> dict[str, Any]:
     """A2 ``status_files``: every status-writing service has a fresh, matching-version file."""
     rec = _recorder_mod()
@@ -1120,12 +1137,11 @@ def _check_status_files(
             seen_ids.add(svc_id)
             expected.append((unit, svc_id))
 
-    if not skip_recorder:
-        for rec_unit in active_recorders:
-            inst_id = _status_id_for_unit(rec_unit)
-            if inst_id is not None and inst_id not in seen_ids:
-                seen_ids.add(inst_id)
-                expected.append((rec_unit, inst_id))
+    for rec_unit in active_recorders:
+        inst_id = _status_id_for_unit(rec_unit)
+        if inst_id is not None and inst_id not in seen_ids:
+            seen_ids.add(inst_id)
+            expected.append((rec_unit, inst_id))
 
     for unit, svc_id in expected:
         status_path = runtime_dir / svc_id / "status.json"
@@ -2133,13 +2149,14 @@ def _check_database(*, data_root_dir: Path, manifest: dict[str, Any]) -> dict[st
     db_path = data_root_dir / "database" / "silvasonic.db"
 
     raw_min = manifest.get("min_schema_version")
-    min_schema_version: int | None = (
-        raw_min
-        if isinstance(raw_min, int) and not isinstance(raw_min, bool) and raw_min >= 1
-        else None
-    )
-    if min_schema_version is None:
-        issues.append(f"release manifest missing valid min_schema_version (got {raw_min!r})")
+    min_schema_version: int | None
+    if raw_min is None:
+        min_schema_version = None
+    elif isinstance(raw_min, int) and not isinstance(raw_min, bool) and raw_min >= 1:
+        min_schema_version = raw_min
+    else:
+        min_schema_version = None
+        issues.append(f"release manifest has invalid min_schema_version (got {raw_min!r})")
 
     user_version, db_owner, read_err = _read_sqlite_user_version_ro(db_path)
     if read_err is not None:
@@ -2369,6 +2386,7 @@ def _run_checks(
 
     after_recorders, recorders_err = _systemctl_list_active_recorders()
     all_recorders = sorted(set(before_recorders) | set(after_recorders))
+    hotplugged_recorders = set(after_recorders) - set(before_recorders)
     for rec_unit in all_recorders:
         if rec_unit not in monitored_units:
             monitored_units.append(rec_unit)
@@ -2386,6 +2404,7 @@ def _run_checks(
         recorders_list_error=recorders_err,
         before_nrestarts=before_nrestarts,
         after_nrestarts=after_nrestarts,
+        hotplugged_recorders=hotplugged_recorders,
     )
     completed_checks.append(units_check)
 
@@ -2397,7 +2416,6 @@ def _run_checks(
             target_wants=target_wants,
             fleet_enabled=fleet_enabled,
             active_recorders=all_recorders,
-            skip_recorder=args.skip_recorder,
         )
     )
 
@@ -2465,11 +2483,34 @@ def _run_checks(
 
 
 def _emit_json_boundary(payload: dict[str, Any], *, root: Path | None) -> None:
-    """Serialize and redact one JSON object to stdout without ever raising."""
+    """Serialize and redact one JSON object to stdout without ever raising (A4/L6)."""
     try:
         rendered = json.dumps(_redact_obj(payload, root=root), indent=2)
     except Exception as _exc:
-        rendered = json.dumps(payload, indent=2, default=str)
+        try:
+            raw = json.dumps(payload, indent=2, default=str)
+            literals = _collect_secret_literals(root, include_all_gateway_values=True)
+            rendered = _redact_text(raw, literals)
+        except Exception as _exc2:
+            safe_fallback = {
+                "ok": False,
+                "exit_code": payload.get("exit_code", EXIT_FAIL)
+                if isinstance(payload.get("exit_code"), int)
+                else EXIT_FAIL,
+                "release_id": payload.get("release_id")
+                if isinstance(payload.get("release_id"), str)
+                else None,
+                "stage": payload.get("stage")
+                if isinstance(payload.get("stage"), int)
+                else None,
+                "error_type": payload.get("error_type")
+                if isinstance(payload.get("error_type"), str)
+                else "RedactionError",
+                "error": "output redacted because payload redaction failed",
+                "checks": [],
+                "totals": _compute_totals([]),
+            }
+            rendered = json.dumps(safe_fallback, indent=2)
     with contextlib.suppress(OSError):
         print(rendered)
 
