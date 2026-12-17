@@ -62,6 +62,21 @@ python3 scripts/fetch_release.py <commit> --arch arm64
 
 `scripts/fetch_release.py` accepts only completed `success` `push` runs on `main` (refusing pull-request, non-`main`, non-`push`, failed, or in-progress runs as well as ambiguous short commit prefixes), and verifies `manifest.json` (including required fields, allowed artefact kinds, and requested architecture), commit identity, and every artefact's size and SHA-256 digest before placing the tarball in `.tmp/releases/`. On pull requests, CI still builds the tested checkout as build proof and labels it with the checked-out commit (`github.sha`); `scripts/build_release.py` refuses any `--commit` that does not match the checkout's `HEAD`.
 
+#### Stage 2 Station Bundle (`.github/workflows/stage2-bundle.yml`) (AS-IS workflow; TO-BE first run on GitHub)
+
+To build a full Stage 2 station tarball (`silvasonic-<version>+<sha>-linux-arm64.tar.zst` containing the native Recorder, bundled CPython 3.14 + `venv/`, static `web/`, `share/`, Stage 2 host units, and `manifest.json` v1.1.0), `.github/workflows/stage2-bundle.yml` runs on pushed `v*` tags and on manual `workflow_dispatch` (optional `ref` input defaulting to the branch or tag it is started on). Before uploading workflow artefact `silvasonic-stage2-<commit>-arm64` (30-day retention), the job unpacks the bundle in a fresh Debian 13 container and verifies manifest hashes, pre-compiled bytecode, unprivileged service entry-module imports, `deploy/native/install.py --root` checks without systemd, and Debian 13 `caddy validate`, then prints the tarball's SHA-256 in the GitHub Actions job summary.
+
+Trigger a build for any branch, tag, or full commit SHA and download the artefact into `.tmp/releases/`:
+
+```bash
+gh workflow run stage2-bundle.yml -f ref=<ref>
+gh run list --workflow stage2-bundle.yml --limit 5
+gh run download <run-id> -n silvasonic-stage2-<commit>-arm64 -D .tmp/releases
+sha256sum .tmp/releases/silvasonic-<version>+<sha8>-linux-arm64.tar.zst
+```
+
+**A station takes a Stage 2 bundle only after its `sha256sum` matches the SHA-256 printed in the completed green workflow run's job summary.** Stage the verified tarball under a root-only `0700` directory before running `install.py`.
+
 ---
 
 ### Installer (`deploy/native/install.py`) (AS-IS)
