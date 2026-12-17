@@ -5885,6 +5885,7 @@ def _execute_rollback(
     force_stage2_restart: bool = False,
     automatic: bool = False,
     db_mode: str = "auto",
+    caddy_version: tuple[int, int, int] | None = None,
 ) -> dict[str, Any]:
     """Unified code-first rollback (D1, D4, D5): code/host -> Recorders -> DB -> Stage 2."""
     prev_id = _read_symlink_release(root, _PREVIOUS_REL)
@@ -5901,6 +5902,15 @@ def _execute_rollback(
     prev_files_rb, _, _, preserved_rb = _load_managed_host_state(root)
     previous_managed = set(prev_files_rb)
     managed_has_target = "etc/systemd/system/silvasonic.target" in previous_managed
+
+    # Probe Stage 2 host preconditions (Caddy binary & meminfo) BEFORE stopping services or
+    # switching symlinks so a precondition refusal leaves current and /etc untouched (L1).
+    effective_caddy_version = caddy_version
+    if prev_is_stage2:
+        if effective_caddy_version is None:
+            prev_caddy_exec = _resolve_caddy_binary_path_from_release(prev_dir)
+            effective_caddy_version, _ = _check_caddy_version(root, prev_caddy_exec)
+        _read_host_mem_total_mib(root)
 
     # D4: Automatic rollbacks restore the DB ONLY when THIS process ran the migration.
     # D5: Explicit rollback to Stage 1 NEVER reads or restores the database.
@@ -5954,6 +5964,7 @@ def _execute_rollback(
         stage2=prev_is_stage2,
         changes_out=rb_apply_changes,
         mark_stage2_start_pending=prev_is_stage2,
+        caddy_version=effective_caddy_version,
     )
 
     # (b) Restart the Recorders on previous and check them — Recorder has no DB access (D1).
@@ -7070,6 +7081,12 @@ def cmd_rollback(args: argparse.Namespace) -> dict[str, Any]:
         env_pre = read_station_env(root)
         owner_pre = resolve_data_root_owner(root, env_pre.data_root)
         _read_managed_host_state_raw(root)
+        prev_pre_id = _read_symlink_release(root, _PREVIOUS_REL)
+        if prev_pre_id is not None:
+            prev_pre_dir = root / _RELEASES_REL / prev_pre_id
+            if prev_pre_dir.is_dir() and is_stage2_release_dir(prev_pre_dir):
+                _check_caddy_version(root, _resolve_caddy_binary_path_from_release(prev_pre_dir))
+                _read_host_mem_total_mib(root)
         _preflight_explicit_rollback_db_choice(
             root, env_pre, owner_pre, db_mode=db_mode, dry_run=False
         )
