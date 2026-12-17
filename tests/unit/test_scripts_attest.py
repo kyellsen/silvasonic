@@ -585,10 +585,16 @@ class TestJustfileAttestRecipe:
         assert "scripts/ci.py --mode push" in text
         assert "ci-rest *args:" in text
         assert "scripts/ci.py --mode rest" in text
-        assert "push *args:" in text
-        assert "SILVASONIC_HEAVY" in text
-        assert "/var/tmp/silvasonic-heavy" in text
-        assert 'scripts/attest.py --push "$@"' in text
+        # L2: `just push` takes SILVASONIC_HEAVY from the environment only (no /var/tmp default).
+        push_pattern = re.compile(
+            r"^# [^\n]+\n"
+            r"\[positional-arguments\]\n"
+            r"push \*args:\n"
+            r'    @\{\{ BOOTSTRAP_PYTHON \}\} scripts/attest\.py --push "\$@"$',
+            re.MULTILINE,
+        )
+        assert push_pattern.search(text) is not None
+        assert "/var/tmp/silvasonic-heavy" not in text
 
 
 @pytest.mark.unit
