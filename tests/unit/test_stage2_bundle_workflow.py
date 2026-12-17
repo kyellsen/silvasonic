@@ -502,7 +502,11 @@ class TestStage2BundleWorkflow:
         steps: list[dict[str, Any]] = job["steps"]
 
         assert job["runs-on"] == "ubuntu-24.04-arm"
-        assert isinstance(job["timeout-minutes"], int) and job["timeout-minutes"] > 0
+        ci_jobs = _load(_CI_WORKFLOW)["jobs"]
+        min_timeout = int(ci_jobs["release"]["timeout-minutes"]) + int(
+            ci_jobs["venv-proof"]["timeout-minutes"]
+        )
+        assert isinstance(job["timeout-minutes"], int) and job["timeout-minutes"] >= min_timeout
 
         web_step = next(step for step in steps if step.get("working-directory") == "web")
         assert "pnpm install --frozen-lockfile" in web_step["run"]
