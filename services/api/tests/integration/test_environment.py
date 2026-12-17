@@ -1326,7 +1326,14 @@ class TestEnvironmentBoundedPerformance:
             total_rows = (
                 await conn.execute(text("SELECT COUNT(*) FROM environment_observations"))
             ).scalar_one()
+            fetch_row_count = (
+                await conn.execute(
+                    text("SELECT row_count FROM environment_fetches WHERE id = :fid"),
+                    {"fid": fetch_hex},
+                )
+            ).scalar_one()
         assert total_rows == 262_800
+        assert fetch_row_count == 262_800
 
         executed: list[tuple[str, Any]] = []
 
