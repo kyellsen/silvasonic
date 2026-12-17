@@ -100,17 +100,20 @@ class TestRealPathTable:
     @pytest.mark.parametrize(
         ("paths", "expected"),
         [
-            (["README.md", "ROADMAP.md", "docs/development/testing.md"], set()),
+            (["README.md", "docs/development/testing.md"], set()),
             (["docs/api/index.md"], set()),
-            (["docs/api/openapi.yaml"], {"unit", "integration", "web"}),
+            (
+                ["docs/api/openapi.yaml"],
+                {"unit", "integration", "web", "images", "system", "smoke", "e2e"},
+            ),
             (["docs/api/fleet-openapi.yaml"], {"unit", "integration", "web"}),
             (["web/biome.json"], {"web"}),
-            (["web/src/lib/fleet/ConsoleHeader.svelte"], {"web", "e2e"}),
+            (["web/src/lib/fleet/ConsoleHeader.svelte"], {"web", "e2e", "images"}),
             (["web/e2e/fleet.spec.ts", "docs/arch/web_interface_shell.md"], {"web", "e2e"}),
             (["crates/silvasonic-dsp/src/spectrogram.rs"], {"rust"}),
             (
                 ["crates/silvasonic-recorder/src/main.rs"],
-                {"rust", "system", "smoke", "bundle"},
+                {"unit", "rust", "system", "smoke", "bundle"},
             ),
             (
                 ["Cargo.toml", "Cargo.lock", "crates/silvasonic-dsp/src/lib.rs", "README.md"],
@@ -126,11 +129,15 @@ class TestRealPathTable:
                 ["services/gateway/Containerfile"],
                 {"unit", "images", "system", "smoke", "e2e"},
             ),
+            (
+                ["services/birdnet/notices/BirdNET_GLOBAL_6K_V2.4_NOTICE.txt"],
+                {"unit", "images", "system", "smoke", "bundle"},
+            ),
             (["tests/unit/test_scripts_check.py"], {"unit"}),
             (["tests/integration/test_worker_pull_query.py"], {"integration"}),
             (["tests/system/test_controller_lifecycle.py"], {"system"}),
             (["tests/smoke/test_health.py"], {"smoke"}),
-            (["tests/e2e/test_app_recorded.py"], {"e2e"}),
+            (["tests/e2e/test_app_on_stack.py"], {"e2e"}),
             (
                 ["contracts/release-manifest/schema.json"],
                 {"unit", "integration", "rust", "bundle"},
@@ -144,6 +151,123 @@ class TestRealPathTable:
         selection = tiers.select_tiers_for_paths(paths, cfg)
         assert selection.tiers == frozenset(expected)
         assert selection.unknown_files == ()
+
+    def test_files_read_by_unit_tests_select_unit(self) -> None:
+        """Every tracked repo file read or imported by unit tests must select ``unit``."""
+        cfg = tiers.load_tiers_config(_ROOT)
+        adr_files = sorted(
+            path.relative_to(_ROOT).as_posix()
+            for path in (_ROOT / "docs" / "adr").glob("[0-9][0-9][0-9][0-9]-*.md")
+        )
+        assert adr_files, "Expected numbered ADR documents under docs/adr/"
+
+        unit_read_paths = [
+            "docs/index.md",
+            *adr_files,
+            "docs/CNAME",
+            "docs/arch/contracts/release_manifest.md",
+            "docs/development/release_checklist.md",
+            "docs/development/milestones/milestone_0_10_0.md",
+            "ROADMAP.md",
+            "contracts/README.md",
+            "services/api/README.md",
+            "services/recorder/README.md",
+            "services/birdnet/notices/BirdNET_GLOBAL_6K_V2.4_NOTICE.txt",
+            "web/src/lib/api/fleet-schema.d.ts",
+            "web/playwright.config.ts",
+            "tests/system/_system_helpers.py",
+            "tests/system/test_hw_recording.py",
+            "tests/system/test_zz_manual_hotplug.py",
+            "tests/e2e/_browser.py",
+            "tests/e2e/test_app_recorded.py",
+            "services/processor/tests/integration/test_rclone_minio.py",
+            "services/processor/tests/integration/test_rclone_sftp.py",
+            "crates/silvasonic-recorder/src/config.rs",
+            "crates/silvasonic-recorder/src/main.rs",
+        ]
+
+        missing_unit: list[str] = []
+        for rel in unit_read_paths:
+            assert (_ROOT / rel).is_file(), f"Tracked unit-test input does not exist: {rel}"
+            selection = tiers.select_tiers_for_paths([rel], cfg)
+            if "unit" not in selection.tiers:
+                missing_unit.append(f"{rel} -> {sorted(selection.tiers)}")
+
+        assert not missing_unit, "Files read by unit tests do not select 'unit':\n" + "\n".join(
+            missing_unit
+        )
+
+    def test_every_containerfile_copy_source_selects_images(self) -> None:
+        """Every non-stage ``COPY`` source in ``services/*/Containerfile`` selects ``images``."""
+        cfg = tiers.load_tiers_config(_ROOT)
+        containerfiles = sorted(_ROOT.glob("services/*/Containerfile"))
+        assert containerfiles, "Expected at least one service Containerfile"
+
+        checked_sources: list[str] = []
+        missing_images: list[str] = []
+
+        for cf in containerfiles:
+            raw_lines = cf.read_text(encoding="utf-8").splitlines()
+            logical_lines: list[str] = []
+            buf = ""
+            for line in raw_lines:
+                stripped = line.strip()
+                if not buf and (not stripped or stripped.startswith("#")):
+                    continue
+                if stripped.endswith("\\"):
+                    buf += stripped[:-1] + " "
+                else:
+                    logical_lines.append((buf + stripped).strip())
+                    buf = ""
+
+            for line in logical_lines:
+                parts = line.split()
+                if not parts or parts[0].upper() != "COPY":
+                    continue
+                if any(tok.startswith("--from=") for tok in parts[1:]):
+                    continue
+                args = [tok for tok in parts[1:] if not tok.startswith("--")]
+                # Last token is the container destination; preceding tokens are host sources.
+                for raw_src in args[:-1]:
+                    rel = raw_src.rstrip("/")
+                    target = _ROOT / rel
+                    assert target.exists(), f"{cf.relative_to(_ROOT)}: COPY source missing: {rel}"
+                    if target.is_file():
+                        sample_paths = [rel]
+                    elif rel in ("services/bats/models", "web/vendor"):
+                        sample_paths = sorted(
+                            p.relative_to(_ROOT).as_posix()
+                            for p in target.rglob("*")
+                            if p.is_file()
+                        )
+                    elif rel == "web":
+                        sample_paths = [
+                            "web/package.json",
+                            "web/pnpm-lock.yaml",
+                            "web/pnpm-workspace.yaml",
+                            "web/src/app.html",
+                            "web/svelte.config.js",
+                            "web/vite.config.ts",
+                        ]
+                    else:
+                        sample_paths = sorted(
+                            p.relative_to(_ROOT).as_posix()
+                            for p in target.rglob("pyproject.toml")
+                            if p.is_file()
+                        )
+                    assert sample_paths, f"No files discovered for COPY source {rel}"
+                    for sample in sample_paths:
+                        checked_sources.append(sample)
+                        selection = tiers.select_tiers_for_paths([sample], cfg)
+                        if "images" not in selection.tiers:
+                            missing_images.append(
+                                f"{cf.relative_to(_ROOT)}: {sample} -> {sorted(selection.tiers)}"
+                            )
+
+        assert checked_sources, "Expected to inspect at least one Containerfile COPY source"
+        assert not missing_images, (
+            "Containerfile COPY sources do not select 'images':\n" + "\n".join(missing_images)
+        )
 
     @pytest.mark.parametrize(
         "paths",

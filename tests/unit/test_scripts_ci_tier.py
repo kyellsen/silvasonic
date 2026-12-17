@@ -124,7 +124,7 @@ class TestPlanCiDecisions:
             "pull_request",
             "refs/pull/42/merge",
             pr_base_sha=self._BASE,
-            selection=_selection_for("ROADMAP.md", "docs/development/testing.md"),
+            selection=_selection_for("README.md", "docs/development/testing.md"),
             statuses=[],
         )
         assert plan.tiers_base == self._BASE
