@@ -120,9 +120,13 @@ def format_duration_mmss(elapsed_seconds: float) -> str:
     return f"{minutes:02d}:{seconds:02d}"
 
 
-def format_description(elapsed_seconds: float) -> str:
+def format_description(elapsed_seconds: float, *, tiers_base: str = "") -> str:
     """Build the public commit status description without host, user, or path."""
-    return f"full pipeline green locally in {format_duration_mmss(elapsed_seconds)}"
+    duration = format_duration_mmss(elapsed_seconds)
+    cleaned_base = tiers_base.strip()
+    if cleaned_base:
+        return f"selected tiers green locally in {duration} (base {cleaned_base[:12]})"
+    return f"full pipeline green locally in {duration}"
 
 
 def build_status_command(
@@ -560,8 +564,10 @@ def run_push(
     if tiers_base is not None:
         effective_base = tiers_base.strip()
     else:
-        env_base = os.environ.get(tiers.TIERS_BASE_VAR, "").strip()
-        effective_base = env_base or tiers.default_push_base(remote=resolved_remote, cwd=cwd)
+        # Ignore any inherited TIERS_BASE from the shell: `local-ci` is trusted
+        # for the entire PR on GitHub, so narrowing must always start from the
+        # merge-base with `<remote>/main` (or run full CI when unavailable).
+        effective_base = tiers.default_push_base(remote=resolved_remote, cwd=cwd)
 
     scope_note = f" (TIERS_BASE={effective_base[:12]})" if effective_base else " (full)"
     print_step(f"Running CI for {owner}/{repo}@{sha_before[:12]}{scope_note}...")
@@ -600,7 +606,7 @@ def run_push(
         return 1
 
     push_cmd = ["git", "push", *push_args]
-    description = format_description(elapsed)
+    description = format_description(elapsed, tiers_base=effective_base)
     if dry_run:
         status_cmd = build_status_command(
             owner,
