@@ -171,7 +171,7 @@ Without `GET /station/status` the stage still works: `status` is `null` in every
 
 ---
 
-## Phase 6c: The Console in the Station App's Standard (TO-BE, by 2026-12-18)
+## Phase 6c: The Console in the Station App's Standard (TO-BE, by 2026-12-20)
 
 **Goal:** The Console looks and works like the Station app: theme and language can be switched, and it is as clean on a phone as on a desktop. Added on 2026-12-15 after a review of the Console against [Web Interface — Shell](../../arch/web_interface_shell.md).
 
@@ -220,11 +220,11 @@ Without `GET /station/status` the stage still works: `status` is `null` in every
 
 ## Remaining Until Two Stations Report for 72 Hours (TO-BE)
 
-The goal of the roadmap: two stations report to a running fleet server for 72 hours, and a silence reaches a person. As of 2026-12-11:
+The goal of the roadmap: two stations report to a running fleet server for 72 hours, and a silence reaches a person. Since 2026-12-17 the goal is proved with one station (no second station in 2026; the two-station behaviour stays covered by `tests/system/test_fleet_two_stations.py`). As of 2026-12-11:
 
 **Code**
 
-- The Console in the Station app's standard (Phase 6c, by 2026-12-18).
+- The Console in the Station app's standard (Phase 6c, by 2026-12-20).
 - Live seeded fleet-server Playwright run (Phase 6) — recorded browser coverage exists for both desktop and phone viewports (`web/e2e/fleet.spec.ts`).
 
 **Operation**
