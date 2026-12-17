@@ -27,6 +27,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import tomllib
@@ -174,6 +175,9 @@ def _spawn_accept_with_mutation_hook(
     proc_env = {
         **os.environ,
         "PATH": f"{env.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+        "TMPDIR": str(env.tmp_dir),
+        "TEMP": str(env.tmp_dir),
+        "TMP": str(env.tmp_dir),
         "SILVASONIC_TEST_HOOK_OP": hook_op,
         "SILVASONIC_TEST_HOOK_MARKER": str(ready_marker),
         "SILVASONIC_TEST_HOOK_RELEASE": str(release_marker) if release_marker is not None else "",
@@ -662,6 +666,8 @@ class _FakeStationEnv:
         self.tmp_path = tmp_path
         self.root = tmp_path / "root"
         self.root.mkdir(parents=True, exist_ok=True)
+        self.tmp_dir = self.root / "tmp"
+        self.tmp_dir.mkdir(parents=True, exist_ok=True)
         self.release_id = release_id
         self.instance_id = instance_id
         self.workspace_name = workspace_name
@@ -919,6 +925,9 @@ sys.exit(0)
         env = {
             **os.environ,
             "PATH": f"{self.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+            "TMPDIR": str(self.tmp_dir),
+            "TEMP": str(self.tmp_dir),
+            "TMP": str(self.tmp_dir),
             **(extra_env or {}),
         }
         proc = subprocess.run(
@@ -2066,23 +2075,30 @@ class TestNativeAcceptRecorder:
             ),
         )
         monkeypatch.setenv("PATH", f"{env2.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+        monkeypatch.setenv("TMPDIR", str(env2.tmp_dir))
+        monkeypatch.setenv("TEMP", str(env2.tmp_dir))
+        monkeypatch.setenv("TMP", str(env2.tmp_dir))
+        monkeypatch.setattr(tempfile, "tempdir", str(env2.tmp_dir))
 
-        accept_mod.main(
-            [
-                "--root",
-                str(env2.root),
-                "--window",
-                "120",
-                "--soak",
-                "1",
-                "--soak-interval",
-                "300",
-                "--soak-rounds",
-                "2",
-                "--index-grace",
-                "999999999",
-            ]
-        )
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            accept_mod.main(
+                [
+                    "--root",
+                    str(env2.root),
+                    "--window",
+                    "120",
+                    "--soak",
+                    "1",
+                    "--soak-interval",
+                    "300",
+                    "--soak-rounds",
+                    "2",
+                    "--index-grace",
+                    "999999999",
+                ]
+            )
         # Round 1 sleeps 120s window, then sleeps 180s (300 - 120) so round 2 starts at +300s (5m),
         # then round 2 sleeps 120s window — NEVER sleeping a full 300s after a 120s window!
         assert sleeps == [120.0, 180.0, 120.0], sleeps
