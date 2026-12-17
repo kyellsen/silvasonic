@@ -16,11 +16,12 @@ use silvasonic_dsp::SAMPLE_RATE;
 
 /// Virtual address-space limit for each child `segment` invocation (128 MiB in KiB).
 ///
-/// The bounded `segment` binary maps ~15 MiB on x86-64 for a 44-byte truncated WAV,
-/// leaving ample headroom across architectures and toolchains while failing immediately
-/// on the multi-hundred-MiB / GiB upfront allocations (`~1.43 GiB` for `channels=1` and
-/// `~8.59 GiB` for `channels=u16::MAX`) that occur if header clamping or buffer bounds
-/// are removed.
+/// The bounded `segment` binary maps ~15 MiB on x86-64 for a 44-byte truncated WAV
+/// (and its `LC_ALL=C` shell wrapper maps ~3.6 MiB), leaving ample headroom across
+/// architectures and toolchains while failing immediately on infallible upfront
+/// allocations such as an unbounded `raw_buf` (~4.29 GiB / ~8.59 GiB). The fallible
+/// `MelStream::with_capacity_samples` pre-allocation cap is guarded directly by the
+/// unit test `spectrogram::tests::with_capacity_samples_caps_output_preallocation`.
 #[cfg(unix)]
 const CHILD_AS_LIMIT_KIB: &str = "131072";
 
