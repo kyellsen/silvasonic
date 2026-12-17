@@ -91,6 +91,10 @@ STATION_ENV_ALLOWLIST: tuple[str, ...] = (
 )
 
 #: Non-secret Fleet-Agent settings from services/fleet-agent/src/silvasonic/fleet_agent/settings.py.
+#: ``SILVASONIC_FLEET_AGENT_PORT`` and ``SILVASONIC_HEARTBEAT_INTERVAL_S`` are deliberately omitted:
+#: ``deploy/native/stage2/systemd/silvasonic-fleet-agent.service`` sets
+#: ``SILVASONIC_HEALTH_HTTP_ENABLED=false`` (no listening port, services/fleet-agent/README.md:68)
+#: and clears ``SILVASONIC_REDIS_URL=`` (systemd Type=notify/WatchdogSec replaces Redis heartbeats).
 FLEET_ENV_NON_SECRET_KEYS: tuple[str, ...] = (
     "SILVASONIC_FLEET_URL",
     "SILVASONIC_FLEET_REPORT_INTERVAL_S",
@@ -4181,8 +4185,8 @@ def _cmd_forward_locked(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                         with contextlib.suppress(OSError):
                             if rec_now:
                                 sys.stderr.write(
-                                    "WARNING: automatic rollback to Stage 1 failed after "
-                                    f"Recorders resumed recording: {safe_rb_err}\n"
+                                    "WARNING: automatic rollback to Stage 1 failed while "
+                                    f"Recorders are recording: {safe_rb_err}\n"
                                 )
                             else:
                                 sys.stderr.write(
