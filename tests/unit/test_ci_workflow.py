@@ -275,12 +275,31 @@ class TestCiWorkflowTiers:
                 need_outputs={"plan": {"run_web": run_web}},
                 workflow_cancelled=wf_cancelled,
             )
-            expected = (
-                (not wf_cancelled)
-                and plan_res not in ("failure", "cancelled")
-                and run_web == "true"
+            if wf_cancelled:
+                expected = False
+            elif plan_res != "success":
+                expected = True
+            else:
+                expected = run_web == "true"
+            assert runs is expected, (
+                f"web.if mismatch for plan={plan_res}, run_web={run_web!r}, "
+                f"cancelled={wf_cancelled}: got {runs}, expected {expected}"
             )
-            assert runs is expected, f"web.if mismatch for plan={plan_res}, run_web={run_web!r}"
+
+        web_guard_step = web_job["steps"][0]
+        web_guard_if = str(web_guard_step.get("if", ""))
+        assert web_guard_if, "web job must start with a fail-closed guard step"
+        # Guard step runs before checkout, so it overrides defaults.run.working-directory.
+        assert web_guard_step.get("working-directory") == "."
+        for plan_res in _JOB_RESULTS:
+            guard_runs = _eval_gha_expr(
+                web_guard_if,
+                need_results={"plan": plan_res},
+                step_level=True,
+            )
+            assert guard_runs is (plan_res != "success"), (
+                f"web guard step mismatch for plan={plan_res}"
+            )
 
         web_steps = {step["name"]: step for step in web_job["steps"] if "name" in step}
         assert _run_lines(web_steps["Run the web gate"]) == ["pnpm run gate"]
