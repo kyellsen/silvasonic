@@ -4,7 +4,8 @@
 Runs as ``root`` on a Silvasonic station with the system Python (3.11+,
 standard library only).  Every filesystem path is scoped under ``--root``
 (default ``/``) and external tools (``systemctl``, ``udevadm``,
-``systemd-tmpfiles``, ``runuser``, ``caddy``) are resolved on ``PATH``.
+``systemd-tmpfiles``, ``runuser``) are resolved on ``PATH``; the Caddy binary is
+probed at the exact path named in ``caddy.service.d/silvasonic.conf`` under ``--root``.
 
 Exit codes (also shown in ``--help``):
     0  Success.
@@ -13,7 +14,7 @@ Exit codes (also shown in ``--help``):
        ``rolled_back: false``).
     2  CLI usage error.
     3  Precondition error (missing or root-owned data root or database,
-       missing station.env, caddy < 2.8, running containers without
+       missing station.env, caddy < 2.6.2, running containers without
        ``--containers-stopped``, Stage 1 install over an active Stage 2
        release, explicit rollback over a newer database without
        ``--restore-database`` or ``--keep-database``, missing ``zstd`` on
@@ -47,6 +48,7 @@ import platform
 import pwd
 import re
 import secrets
+import shlex
 import shutil
 import signal
 import stat
@@ -74,8 +76,14 @@ EXIT_ROLLBACK = 5
 #: release version, and ``/proc/<MainPID>/exe`` to match the target release.
 DEFAULT_CHECK_TIMEOUT_S = 30.0
 
-#: Minimum supported Caddy version for Stage 2 ``basic_auth`` (ADR-0042, F5/B2).
-MIN_CADDY_VERSION: tuple[int, int, int] = (2, 8, 0)
+#: Minimum supported Caddy version for Stage 2 (Debian 13 ships 2.6.2; C1).
+MIN_CADDY_VERSION: tuple[int, int, int] = (2, 6, 2)
+
+#: First Caddy version supporting ``basic_auth`` (below this uses ``basicauth``; C1).
+CADDY_BASIC_AUTH_MIN_VERSION: tuple[int, int, int] = (2, 8, 0)
+
+#: Default Caddy binary path matching ``deploy/native/stage2/caddy/caddy.service.d/silvasonic.conf``.
+DEFAULT_CADDY_BINARY: str = "/usr/bin/caddy"
 
 #: Host RAM boundary in MiB separating standard (<= 4 GB) from high-RAM (> 4 GB) stations.
 RAM_CLASS_THRESHOLD_MIB = 4096
@@ -109,7 +117,8 @@ _SEMVER_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$")
 _CONTRACT_SEMVER_RE = re.compile(
     r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$"
 )
-_CADDY_VERSION_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
+_CADDY_VERSION_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:[-+][0-9A-Za-z.+-]+)?$")
+_CADDY_AUTH_DIRECTIVE_RE = re.compile(r"^([ \t]*)(?:basic_auth|basicauth)([ \t]+)")
 _MEMTOTAL_RE = re.compile(r"^MemTotal:\s*(\d+)\s*(kB|mB|MB|B)?\s*$", re.MULTILINE)
 _MODEL_PATH_SEGMENT = (
     r"(?:[A-Za-z0-9_+@-][A-Za-z0-9._+@-]*"
@@ -228,7 +237,7 @@ _HELP_EPILOG = """exit codes:
      Stage 2 re-run of the current release with rolled_back: false)
   2  CLI usage error
   3  precondition error (missing/root-owned data root or database, missing station.env,
-     caddy < 2.8, running containers without --containers-stopped, Stage 1 install over
+     caddy < 2.6.2, running containers without --containers-stopped, Stage 1 install over
      an active Stage 2 release, explicit rollback without --restore-database/--keep-database,
      missing zstd on Python <3.14, or no previous release)
   4  verification error (corrupt tarball, manifest/checksum/model mismatch, arch mismatch,
@@ -384,9 +393,10 @@ def is_stage2_release_dir(release_dir: Path) -> bool:
 
 
 def parse_caddy_version(output: str) -> tuple[int, int, int]:
-    """Parse ``caddy version`` output into ``(major, minor, patch)`` (B2).
+    """Parse ``caddy version`` output into ``(major, minor, patch)`` (B2, C1).
 
-    Accepts outputs such as ``'v2.6.2'``, ``'v2.8.0'``, or ``'2.10.0 h1:...'``.
+    Accepts outputs such as ``'v2.6.2'``, ``'2.6.2-13+deb13u1'``,
+    ``'2.6.2+dfsg1-1 h1:...'``, ``'v2.8.0'``, or ``'2.10.0 h1:...'``.
 
     Raises:
         ValueError: If ``output`` is empty or does not begin with a valid version.
@@ -398,42 +408,160 @@ def parse_caddy_version(output: str) -> tuple[int, int, int]:
         token = line.split()[0]
         match = _CADDY_VERSION_RE.match(token)
         if match is None:
-            raise ValueError(f"cannot parse caddy version from {output!r}")
+            raise ValueError(f"cannot parse caddy version from {line!r}")
         return int(match.group(1)), int(match.group(2)), int(match.group(3))
     raise ValueError(f"cannot parse caddy version from {output!r}")
 
 
-def _check_caddy_version() -> str:
-    """Verify ``caddy`` is on ``PATH`` and at least ``MIN_CADDY_VERSION`` (2.8.0) (B2)."""
-    caddy_bin = shutil.which("caddy")
-    if caddy_bin is None:
+def caddy_auth_directive(version: tuple[int, int, int]) -> str:
+    """Return the Caddy basic-auth directive spelling understood by ``version`` (C1)."""
+    return "basic_auth" if version >= CADDY_BASIC_AUTH_MIN_VERSION else "basicauth"
+
+
+def _render_caddyfile(raw_bytes: bytes, caddy_version: tuple[int, int, int] | None) -> bytes:
+    """Render ``Caddyfile`` with the auth directive spelling for ``caddy_version`` (C1)."""
+    if caddy_version is None:
+        return raw_bytes
+    directive = caddy_auth_directive(caddy_version)
+    text = raw_bytes.decode("utf-8")
+    rendered_lines: list[str] = []
+    for line in text.splitlines(keepends=True):
+        if line.lstrip().startswith("#"):
+            rendered_lines.append(line)
+        else:
+            rendered_lines.append(
+                _CADDY_AUTH_DIRECTIVE_RE.sub(rf"\1{directive}\2", line, count=1)
+            )
+    return "".join(rendered_lines).encode("utf-8")
+
+
+def _validate_absolute_exec_path(raw_path: str, *, source: str) -> str:
+    """Validate that an ``ExecStart=`` binary path is absolute and contains no ``..``."""
+    if not raw_path.startswith("/") or "\x00" in raw_path:
+        raise InstallerError(
+            EXIT_VERIFICATION, f"invalid ExecStart binary path {raw_path!r} in {source}"
+        )
+    parts = [part for part in raw_path.split("/") if part]
+    if not parts or any(part in (".", "..") for part in parts):
+        raise InstallerError(
+            EXIT_VERIFICATION, f"unsafe ExecStart binary path {raw_path!r} in {source}"
+        )
+    return "/" + "/".join(parts)
+
+
+def _caddy_binary_from_dropin(dropin_text: str, *, source: str = "caddy drop-in") -> str:
+    """Extract the binary path from the last non-empty ``ExecStart=`` in a Caddy drop-in (C2)."""
+    in_service = False
+    last_exec: str | None = None
+    for raw_line in dropin_text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith(("#", ";")):
+            continue
+        if stripped.startswith("[") and stripped.endswith("]"):
+            in_service = stripped == "[Service]"
+            continue
+        if not in_service or "=" not in stripped:
+            continue
+        key, value = stripped.split("=", 1)
+        if key.strip() != "ExecStart":
+            continue
+        val = value.strip()
+        if not val:
+            last_exec = None
+        else:
+            last_exec = val
+    if not last_exec:
+        raise InstallerError(
+            EXIT_VERIFICATION,
+            f"missing non-empty ExecStart= in {source}; cannot determine Caddy binary path",
+        )
+    try:
+        tokens = shlex.split(last_exec)
+    except ValueError as exc:
+        raise InstallerError(
+            EXIT_VERIFICATION, f"malformed ExecStart= in {source}: {exc}"
+        ) from exc
+    if not tokens:
+        raise InstallerError(
+            EXIT_VERIFICATION, f"empty ExecStart= command in {source}"
+        )
+    binary = tokens[0].lstrip("-@+!:")
+    return _validate_absolute_exec_path(binary, source=source)
+
+
+def _resolve_caddy_binary_path_from_mapping(files: dict[str, bytes]) -> str:
+    """Return the Caddy binary path named by the release's shipped Caddy drop-in (C2)."""
+    dropin_rels = sorted(
+        rel
+        for rel in files
+        if rel.startswith(
+            (
+                "deploy/native/stage2/caddy/caddy.service.d/",
+                "deploy/native/caddy/caddy.service.d/",
+            )
+        )
+        and rel.endswith(".conf")
+    )
+    for rel in reversed(dropin_rels):
+        text = files[rel].decode("utf-8", errors="replace")
+        if "ExecStart=" in text:
+            return _caddy_binary_from_dropin(text, source=rel)
+    return DEFAULT_CADDY_BINARY
+
+
+def _resolve_caddy_binary_path_from_release(release_dir: Path) -> str:
+    """Return the Caddy binary path named by an unpacked release's Caddy drop-in (C2)."""
+    candidates: list[Path] = []
+    for rel_dir in (
+        "deploy/native/stage2/caddy/caddy.service.d",
+        "deploy/native/caddy/caddy.service.d",
+    ):
+        d = release_dir / rel_dir
+        if d.is_dir():
+            candidates.extend(sorted(p for p in d.iterdir() if p.is_file() and p.suffix == ".conf"))
+    for path in reversed(candidates):
+        text = path.read_text(encoding="utf-8", errors="replace")
+        if "ExecStart=" in text:
+            return _caddy_binary_from_dropin(text, source=str(path))
+    return DEFAULT_CADDY_BINARY
+
+
+def _check_caddy_version(
+    root: Path,
+    caddy_exec_path: str = DEFAULT_CADDY_BINARY,
+) -> tuple[tuple[int, int, int], str]:
+    """Verify the Caddy binary named by the drop-in exists under ``root`` and is >= 2.6.2 (C1/C2)."""
+    validated_exec = _validate_absolute_exec_path(caddy_exec_path, source="caddy drop-in")
+    caddy_path = under_root(root, validated_exec)
+    min_str = ".".join(str(x) for x in MIN_CADDY_VERSION)
+    if not caddy_path.is_file() or not os.access(caddy_path, os.X_OK):
         raise InstallerError(
             EXIT_PRECONDITION,
-            "caddy binary not found on PATH; Stage 2 requires Caddy >= 2.8.0 for basic_auth",
+            f"caddy binary not found at {caddy_path} (unit ExecStart={validated_exec}); "
+            f"Stage 2 requires Caddy >= {min_str}",
         )
-    proc = _run_tool(["caddy", "version"], check=False, timeout=10.0)
+    proc = _run_tool([str(caddy_path), "version"], check=False, timeout=10.0)
     if proc.returncode != 0:
         detail = proc.stderr.strip() or proc.stdout.strip() or f"exit code {proc.returncode}"
         raise InstallerError(
             EXIT_PRECONDITION,
-            f"caddy version check failed: {detail}",
+            f"caddy version check failed for {caddy_path}: {detail}",
         )
     try:
         parsed = parse_caddy_version(proc.stdout)
     except ValueError as exc:
+        first_line = next((ln.strip() for ln in proc.stdout.splitlines() if ln.strip()), "")
         raise InstallerError(
             EXIT_PRECONDITION,
-            f"unrecognized caddy version output: {proc.stdout.strip()!r}",
+            f"unrecognized caddy version output from {caddy_path}: {first_line!r}",
         ) from exc
     if parsed < MIN_CADDY_VERSION:
         found_str = ".".join(str(x) for x in parsed)
-        min_str = ".".join(str(x) for x in MIN_CADDY_VERSION)
         raise InstallerError(
             EXIT_PRECONDITION,
-            f"caddy version {found_str} is older than required minimum {min_str} "
-            "(Stage 2 Caddyfile uses basic_auth, introduced in Caddy 2.8.0)",
+            f"caddy version {found_str} at {caddy_path} is older than required minimum {min_str}",
         )
-    return proc.stdout.strip()
+    return parsed, proc.stdout.strip()
 
 
 def _is_systemd_unit_active(unit: str) -> bool:
@@ -3268,6 +3396,7 @@ def _desired_host_files_from_mapping(
     *,
     stage2: bool = False,
     mem_total_mib: int | None = None,
+    caddy_version: tuple[int, int, int] | None = None,
 ) -> dict[str, bytes]:
     """Compute the exact map of relative ``etc/...`` host files from release archive bytes."""
     desired: dict[str, bytes] = {}
@@ -3286,7 +3415,7 @@ def _desired_host_files_from_mapping(
                 text = files[rel].decode("utf-8")
                 desired[f"etc/tmpfiles.d/{filename}"] = _render_tmpfiles(text, env, owner)
             elif stage2 and subdir == "caddy" and filename == "Caddyfile":
-                desired["etc/caddy/Caddyfile"] = files[rel]
+                desired["etc/caddy/Caddyfile"] = _render_caddyfile(files[rel], caddy_version)
             elif stage2 and subdir == "journald":
                 desired[f"{_JOURNALD_DIR_REL}/{filename}"] = files[rel]
             continue
@@ -3304,7 +3433,7 @@ def _desired_host_files_from_mapping(
                     )
                 desired[f"etc/systemd/system/{filename}"] = files[rel]
             elif subdir == "caddy" and filename == "Caddyfile":
-                desired["etc/caddy/Caddyfile"] = files[rel]
+                desired["etc/caddy/Caddyfile"] = _render_caddyfile(files[rel], caddy_version)
             elif subdir == "journald":
                 desired[f"{_JOURNALD_DIR_REL}/{filename}"] = files[rel]
         elif len(parts) == 6 and parts[:5] == [
@@ -3372,6 +3501,7 @@ def _desired_host_files(
     *,
     stage2: bool = False,
     mem_total_mib: int | None = None,
+    caddy_version: tuple[int, int, int] | None = None,
 ) -> dict[str, bytes]:
     """Compute the exact map of relative ``etc/...`` host files for ``release_dir``."""
     allowed_paths = _manifest_artifact_paths(release_dir)
@@ -3404,7 +3534,12 @@ def _desired_host_files(
             _collect_dir(rel_dir)
 
     return _desired_host_files_from_mapping(
-        files, env, owner, stage2=stage2, mem_total_mib=mem_total_mib
+        files,
+        env,
+        owner,
+        stage2=stage2,
+        mem_total_mib=mem_total_mib,
+        caddy_version=caddy_version,
     )
 
 
@@ -3756,6 +3891,7 @@ def apply_host_files(
     stage2: bool | None = None,
     changes_out: dict[str, Any] | None = None,
     mark_stage2_start_pending: bool = False,
+    caddy_version: tuple[int, int, int] | None = None,
 ) -> bool:
     """Apply host files from the release ``current`` points to (P-4, S11-4).
 
@@ -3792,8 +3928,17 @@ def apply_host_files(
         else:
             is_stage2 = stage2
         mem_total_mib = _read_host_mem_total_mib(root) if is_stage2 else None
+        effective_caddy_version = caddy_version
+        if is_stage2 and effective_caddy_version is None:
+            caddy_exec_path = _resolve_caddy_binary_path_from_mapping(source_files)
+            effective_caddy_version, _ = _check_caddy_version(root, caddy_exec_path)
         desired = _desired_host_files_from_mapping(
-            source_files, env, owner, stage2=is_stage2, mem_total_mib=mem_total_mib
+            source_files,
+            env,
+            owner,
+            stage2=is_stage2,
+            mem_total_mib=mem_total_mib,
+            caddy_version=effective_caddy_version,
         )
     else:
         current_id = (
@@ -3808,8 +3953,17 @@ def apply_host_files(
             raise InstallerError(EXIT_ERROR, f"current release directory missing: {release_dir}")
         is_stage2 = is_stage2_release_dir(release_dir) if stage2 is None else stage2
         mem_total_mib = _read_host_mem_total_mib(root) if is_stage2 else None
+        effective_caddy_version = caddy_version
+        if is_stage2 and effective_caddy_version is None:
+            caddy_exec_path = _resolve_caddy_binary_path_from_release(release_dir)
+            effective_caddy_version, _ = _check_caddy_version(root, caddy_exec_path)
         desired = _desired_host_files(
-            release_dir, env, owner, stage2=is_stage2, mem_total_mib=mem_total_mib
+            release_dir,
+            env,
+            owner,
+            stage2=is_stage2,
+            mem_total_mib=mem_total_mib,
+            caddy_version=effective_caddy_version,
         )
 
     (
@@ -6075,7 +6229,8 @@ def cmd_install(args: argparse.Namespace) -> dict[str, Any]:
     _check_installed_release_conflict(root, release_id, manifest, files["manifest.json"])
     current_before_preflight = _read_symlink_release(root, _CURRENT_REL)
     if is_stage2_manifest(manifest):
-        _check_caddy_version()
+        caddy_exec_path = _resolve_caddy_binary_path_from_mapping(files)
+        _check_caddy_version(root, caddy_exec_path)
         _check_no_running_containers(
             root,
             env,
@@ -6135,9 +6290,11 @@ def _cmd_install_unlocked(
     # Refuse before unpacking if release_id is already installed with a different manifest.
     _check_installed_release_conflict(root, release_id, manifest, files["manifest.json"])
 
-    # Stage 2 / cross-stage preflight checks (B1, B2): always enforce before any mutation.
+    # Stage 2 / cross-stage preflight checks (B1, B2, C1, C2): always enforce before any mutation.
+    caddy_version: tuple[int, int, int] | None = None
     if is_stage2:
-        _check_caddy_version()
+        caddy_exec_path = _resolve_caddy_binary_path_from_mapping(files)
+        caddy_version, _ = _check_caddy_version(root, caddy_exec_path)
         _check_no_running_containers(
             root,
             env,
@@ -6181,6 +6338,7 @@ def _cmd_install_unlocked(
             stage2=is_stage2,
             changes_out=apply_changes,
             mark_stage2_start_pending=prev_start_pending,
+            caddy_version=caddy_version,
         )
         models_changed = bool(
             models_summary_conv
@@ -6452,6 +6610,7 @@ def _cmd_install_unlocked(
             source_files=files,
             stage2=is_stage2,
             changes_out=dry_changes,
+            caddy_version=caddy_version,
         )
         if is_stage2 and no_start_target:
             return {
@@ -6517,6 +6676,7 @@ def _cmd_install_unlocked(
             stage2=is_stage2,
             changes_out=apply_changes_live,
             mark_stage2_start_pending=is_stage2,
+            caddy_version=caddy_version,
         )
         if is_stage2 and no_start_target:
             if migration_record is not None:
