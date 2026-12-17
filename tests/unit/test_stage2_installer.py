@@ -1593,6 +1593,28 @@ class TestStage2InstallHostFilesDropinsAndBoundary:
         assert (b_svc["MemoryHigh"][-1], b_svc["MemoryMax"][-1]) == expected_birdnet
         assert (t_svc["MemoryHigh"][-1], t_svc["MemoryMax"][-1]) == expected_bats
 
+    def test_c4_l5_stage2_under_root_without_meminfo_refuses_exit_3_before_any_change(
+        self, tmp_path: Path
+    ) -> None:
+        """C4 (L5): --root without <root>/proc/meminfo never falls back to host /proc/meminfo."""
+        root, _ = _setup_station_root(tmp_path)
+        meminfo = root / "proc" / "meminfo"
+        meminfo.unlink()
+        bin_dir, log_file, _ = _install_fake_tools(tmp_path, root=root)
+        _init_station_env(bin_dir, root)
+        tb, _ = _build_stage2_tarball(tmp_path, stage=2)
+        before = _tree_digest(root)
+
+        code, out = _run_installer(
+            bin_dir, ["--root", str(root), "install", "--skip-models", str(tb)]
+        )
+        assert code == 3, out
+        assert out["ok"] is False
+        assert "meminfo" in out["error"].lower(), out
+        assert _tree_digest(root) == before
+        calls = [c for c in _read_calls(log_file) if c["tool"] == "systemctl"]
+        assert not calls, calls
+
     @pytest.mark.parametrize(
         ("data_root", "expect_protect_home", "expect_rw_rewrite"),
         [
@@ -1866,6 +1888,42 @@ class TestStage2InstallHostFilesDropinsAndBoundary:
         )
         assert code2 == 0, out2
         assert key_path.read_text(encoding="ascii").strip() == raw_key
+
+    def test_c4_l4_existing_credentials_dir_tightened_to_0700_without_overwriting_key(
+        self, tmp_path: Path
+    ) -> None:
+        """C4 (L4): pre-existing 0755 credentials dir with a key is tightened to 0700."""
+        root, _ = _setup_station_root(tmp_path)
+        bin_dir, _, _ = _install_fake_tools(tmp_path, root=root)
+        _init_station_env(bin_dir, root)
+        tb, _ = _build_stage2_tarball(tmp_path, stage=2)
+
+        cred_dir = root / "etc" / "silvasonic" / "credentials"
+        cred_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(cred_dir, 0o755)
+        existing_key = base64.urlsafe_b64encode(b"A" * 32).decode("ascii")
+        key_path = cred_dir / "encryption-key"
+        key_path.write_text(existing_key, encoding="ascii")
+        os.chmod(key_path, 0o600)
+        fleet_token = cred_dir / "fleet-token"
+        fleet_token.write_text("sft_preexisting_token_001\n", encoding="ascii")
+        os.chmod(fleet_token, 0o600)
+
+        # Dry run must NOT chmod the directory.
+        rc_dry, out_dry = _run_installer(
+            bin_dir, ["--root", str(root), "--dry-run", "install", "--skip-models", str(tb)]
+        )
+        assert rc_dry == 0, out_dry
+        assert (cred_dir.stat().st_mode & 0o777) == 0o755
+
+        # Live install tightens credentials dir to 0700 while preserving existing key & token.
+        rc, out = _run_installer(
+            bin_dir, ["--root", str(root), "install", "--skip-models", str(tb)]
+        )
+        assert rc == 0, out
+        assert (cred_dir.stat().st_mode & 0o777) == 0o700
+        assert key_path.read_text(encoding="ascii") == existing_key
+        assert fleet_token.read_text(encoding="ascii") == "sft_preexisting_token_001\n"
 
     def test_no_start_target_suppresses_all_stage2_service_starts_and_restarts(
         self, tmp_path: Path
