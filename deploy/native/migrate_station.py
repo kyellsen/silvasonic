@@ -1764,6 +1764,89 @@ def _measure_recording_now(root: Path | None, state: dict[str, Any] | None = Non
     return True
 
 
+def _check_legacy_resume_models(
+    root: Path,
+    state: dict[str, Any],
+    *,
+    tarball: Path,
+    models_cache: Path | None,
+) -> bool:
+    """Guard legacy 13-step resumes past ``stop_recorders`` from downloading while stopped.
+
+    Returns True iff this is a legacy resume past ``stop_recorders`` whose manifest models
+    are already verified locally (so ``fetch_models`` can be skipped offline).  Raises
+    ``MigrateError(EXIT_PRECONDITION)`` if any manifest model is missing locally.
+    """
+    done = set(state.get("completed_steps", []))
+    begun = set(state.get("begun_steps", []))
+    if "fetch_models" in done or not (_RECORDER_TOUCHING_STEPS & (done | begun)):
+        return False
+
+    try:
+        manifest, _files, _release_id = _install._read_and_verify_tarball(tarball)
+        raw_models = manifest.get("models")
+        assets = _install._validate_manifest_models(raw_models if raw_models is not None else [])
+    except _install.InstallerError as exc:
+        raise MigrateError(
+            EXIT_PRECONDITION,
+            f"cannot resume legacy migration: failed to read manifest models from {tarball}: {exc}",
+            extra={
+                "failed_step": "legacy_resume_models_missing",
+                "recommended_command": "rollback",
+                "recording": _measure_recording_now(root, state),
+            },
+        ) from exc
+
+    if not assets:
+        return True
+
+    target_dir = root / STAGE2_DATA_ROOT.lstrip("/")
+    old_data_host = state.get("old_data_host")
+    old_data_dir = (
+        _install.under_root(root, old_data_host)
+        if isinstance(old_data_host, str) and old_data_host
+        else None
+    )
+    data_dirs = [
+        d for d in (target_dir, old_data_dir) if d is not None and d.is_dir() and not d.is_symlink()
+    ]
+    effective_cache = _resolve_effective_models_cache(root, models_cache, state)
+
+    missing_ids: list[str] = []
+    for asset in assets:
+        found = False
+        for data_dir in data_dirs:
+            try:
+                if _install._check_existing_model(data_dir, asset):
+                    found = True
+                    break
+            except _install.InstallerError as _exc:
+                pass
+        if found:
+            continue
+        if _verify_cached_model_readonly(effective_cache, asset):
+            continue
+        missing_ids.append(asset.id)
+
+    if missing_ids:
+        shown = ", ".join(missing_ids[:10])
+        if len(missing_ids) > 10:
+            shown += f", ... (+{len(missing_ids) - 10} more)"
+        raise MigrateError(
+            EXIT_PRECONDITION,
+            f"cannot resume migration while Recorders are stopped: {len(missing_ids)} manifest "
+            f"model(s) missing locally ({shown}); refusing to download while Recorders are "
+            "stopped — provide a complete --models-cache or run 'rollback' first to restore "
+            "recording",
+            extra={
+                "failed_step": "legacy_resume_models_missing",
+                "recommended_command": "rollback",
+                "recording": _measure_recording_now(root, state),
+            },
+        )
+    return True
+
+
 def _validate_resume_tarball(root: Path, tarball: Path, state: dict[str, Any]) -> None:
     """Refuse resuming ``forward`` unless ``tarball`` matches ``state['target_release']``."""
     _ = root
@@ -4808,12 +4891,27 @@ def _cmd_forward_locked(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         and "preflight_check" in state.get("completed_steps", [])
     )
 
+    legacy_skip_fetch = False
     if resuming:
         assert state is not None
         completed_ref[:] = list(state.get("completed_steps", []))
         _validate_resume_tarball(root, args.tarball, state)
         _validate_resume_options(root, args, state)
+        legacy_skip_fetch = _check_legacy_resume_models(
+            root,
+            state,
+            tarball=args.tarball,
+            models_cache=args.models_cache,
+        )
         if dry_run:
+            plan = _build_resume_plan(
+                state,
+                args.tarball,
+                args.gateway_address,
+                models_cache=args.models_cache,
+            )
+            if legacy_skip_fetch:
+                plan = [item for item in plan if not item.startswith("2. Fetch")]
             return EXIT_OK, {
                 "ok": True,
                 "command": "forward",
@@ -4823,12 +4921,7 @@ def _cmd_forward_locked(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 "failed_step": state.get("failed_step"),
                 "recording": _measure_recording_now(root, state),
                 "warnings": list(warnings),
-                "plan": _build_resume_plan(
-                    state,
-                    args.tarball,
-                    args.gateway_address,
-                    models_cache=args.models_cache,
-                ),
+                "plan": plan,
             }
 
     if dry_run:
@@ -5011,6 +5104,8 @@ def _cmd_forward_locked(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     with _forward_signal_guard() as suppress_for_rollback:
         for _step_num, step_name, runner in step_runners:
             if step_name in completed:
+                continue
+            if step_name == "fetch_models" and legacy_skip_fetch:
                 continue
             try:
                 _check_interrupted()
