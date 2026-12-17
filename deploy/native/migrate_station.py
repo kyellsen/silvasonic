@@ -256,6 +256,8 @@ _STATE_ALLOWED_KEYS: frozenset[str] = frozenset(
         "caddy_active_before",
         "container_service_enabled_before",
         "container_service_active_before",
+        "container_user_linger_enabled_before",
+        "container_user_linger_disabled",
         "stage1_images",
         "pre_existing_target_dir",
         "pre_existing_target_network_helper",
@@ -1238,6 +1240,101 @@ def _is_unit_active(unit: str) -> bool:
 def _is_unit_enabled(unit: str) -> bool:
     proc = _run_cmd(["systemctl", "is-enabled", unit], timeout=15.0)
     return proc.returncode == 0 and proc.stdout.strip() in ("enabled", "enabled-runtime")
+
+
+def _query_user_linger_enabled(root: Path, container_user: str) -> bool:
+    """Return True iff systemd user lingering is currently enabled for ``container_user``."""
+    if shutil.which("loginctl") is not None:
+        try:
+            _register_structural_argv([container_user])
+            proc = _run_cmd(
+                ["loginctl", "show-user", container_user, "-p", "Linger", "--value"],
+                timeout=15.0,
+            )
+            if proc.returncode == 0:
+                return proc.stdout.strip().lower() == "yes"
+        except _ArgvSecretGuardError:
+            raise
+        except MigrateError:
+            pass
+    linger_file = root / "var" / "lib" / "systemd" / "linger" / container_user
+    return linger_file.is_file() and not linger_file.is_symlink()
+
+
+def _list_other_enabled_user_units(container_user: str, container_uid: int) -> list[str] | None:
+    """Return sorted enabled user units other than ``silvasonic.service``, or None on error."""
+    if shutil.which("runuser") is None:
+        return None
+    try:
+        proc = _run_user_session(
+            container_user,
+            container_uid,
+            [
+                "systemctl",
+                "--user",
+                "list-unit-files",
+                "--state=enabled",
+                "--no-legend",
+                "--no-pager",
+                "--plain",
+            ],
+            timeout=15.0,
+        )
+    except _ArgvSecretGuardError:
+        raise
+    except MigrateError:
+        return None
+    if proc.returncode != 0:
+        return None
+    others: set[str] = set()
+    for raw_line in proc.stdout.splitlines():
+        parts = raw_line.split()
+        if not parts:
+            continue
+        unit_name = parts[0].strip()
+        if unit_name and unit_name != "silvasonic.service":
+            others.add(unit_name)
+    return sorted(others)
+
+
+def _disable_user_linger_if_unused(
+    state: dict[str, Any],
+    warnings: list[str],
+) -> None:
+    """Disable lingering for the old container user after Stage 2 verification if unused."""
+    if not state.get("container_user_linger_enabled_before"):
+        return
+    c_user = state.get("container_user")
+    c_uid = state.get("container_uid")
+    if not isinstance(c_user, str) or not c_user or c_uid is None:
+        return
+    other_units = _list_other_enabled_user_units(c_user, int(c_uid))
+    if other_units is None:
+        warnings.append(
+            f"leaving user lingering enabled for {c_user}: could not list enabled user units"
+        )
+        return
+    if other_units:
+        shown = ", ".join(other_units[:5])
+        if len(other_units) > 5:
+            shown += f", ... (+{len(other_units) - 5} more)"
+        warnings.append(
+            f"leaving user lingering enabled for {c_user}: other enabled user unit(s) "
+            f"present ({shown})"
+        )
+        return
+    if shutil.which("loginctl") is None:
+        warnings.append(
+            f"leaving user lingering enabled for {c_user}: 'loginctl' not found on PATH"
+        )
+        return
+    _register_structural_argv([c_user])
+    proc = _run_cmd(["loginctl", "disable-linger", c_user], timeout=30.0)
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+        warnings.append(f"failed to disable user lingering for {c_user}: {detail}")
+        return
+    state["container_user_linger_disabled"] = True
 
 
 def _query_user_container_service(container_user: str, container_uid: int) -> dict[str, Any]:
@@ -2480,6 +2577,9 @@ def _evaluate_check(
     #     plus systemd state of network-helper and caddy.
     if ctx.container_user is not None and ctx.container_uid is not None:
         ctx.container_service = _query_user_container_service(ctx.container_user, ctx.container_uid)
+        ctx.container_service["linger_enabled"] = _query_user_linger_enabled(
+            root, ctx.container_user
+        )
         ctx.stage1_images = _discover_stage1_images(
             ctx.container_user,
             ctx.container_uid,
@@ -2499,6 +2599,7 @@ def _evaluate_check(
             "user": None,
             "enabled": False,
             "active": False,
+            "linger_enabled": False,
         }
         ctx.stage1_images = []
 
@@ -4907,6 +5008,8 @@ def _build_initial_state(
         "caddy_active_before": ctx.caddy_active,
         "container_service_enabled_before": bool(ctx.container_service.get("enabled")),
         "container_service_active_before": bool(ctx.container_service.get("active")),
+        "container_user_linger_enabled_before": bool(ctx.container_service.get("linger_enabled")),
+        "container_user_linger_disabled": False,
         "stage1_images": list(ctx.stage1_images),
         "pre_existing_target_dir": ctx.pre_existing_target_dir,
         "pre_existing_target_network_helper": ctx.pre_existing_target_network_helper,
@@ -5312,6 +5415,7 @@ def _cmd_forward_locked(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 next_completed = [*completed, step_name]
                 state["completed_steps"] = list(next_completed)
                 if step_name == "verify_stage2":
+                    _disable_user_linger_if_unused(state, warnings)
                     state["status"] = "completed"
                     state["completed_at"] = _utc_iso()
                     state["failed_step"] = None
@@ -6684,6 +6788,22 @@ def _execute_rollback(
     if "restore_container_service" not in rb_done:
         _begin_rb_step("restore_container_service")
         _restore_and_verify_stage1_encryption_key(root, state, verify_env_key=True)
+        if state.get("container_user_linger_disabled"):
+            if shutil.which("loginctl") is None:
+                raise MigrateError(
+                    EXIT_ERROR,
+                    f"failed to re-enable user lingering for {c_user}: 'loginctl' not found",
+                )
+            _register_structural_argv([c_user])
+            l_proc = _run_cmd(["loginctl", "enable-linger", c_user], timeout=30.0)
+            if l_proc.returncode != 0:
+                detail = (
+                    l_proc.stderr.strip() or l_proc.stdout.strip() or f"exit {l_proc.returncode}"
+                )
+                raise MigrateError(
+                    EXIT_ERROR, f"failed to re-enable user lingering for {c_user}: {detail}"
+                )
+            state["container_user_linger_disabled"] = False
         cur_svc = _query_user_container_service(c_user, c_uid)
         need_en = en_before and not cur_svc["enabled"]
         need_ac = ac_before and not cur_svc["active"]

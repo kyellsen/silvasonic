@@ -8620,14 +8620,15 @@ class TestMigrateUserLingering:
             assert state_doc["container_user_linger_enabled_before"] is True
             assert state_doc["container_user_linger_disabled"] is True
 
+            c_user = state_doc["container_user"]
             lc_path = fx.tmp_path / "loginctl-state.json"
             lc_after_fwd = json.loads(lc_path.read_text(encoding="utf-8"))
-            assert lc_after_fwd["linger"][fx.user] is False
+            assert lc_after_fwd["linger"][c_user] is False
 
             c_rb, o_rb, _ = fx.run_migrate(_rollback_argv(fx))
             assert c_rb == 0, o_rb
             lc_after_rb = json.loads(lc_path.read_text(encoding="utf-8"))
-            assert lc_after_rb["linger"][fx.user] is True
+            assert lc_after_rb["linger"][c_user] is True
             state_after_rb = json.loads(state_path.read_text(encoding="utf-8"))
             assert state_after_rb["container_user_linger_disabled"] is False
         finally:
@@ -8650,9 +8651,10 @@ class TestMigrateUserLingering:
             assert state_doc["container_user_linger_enabled_before"] is True
             assert state_doc["container_user_linger_disabled"] is False
 
+            c_user = state_doc["container_user"]
             lc_path = fx.tmp_path / "loginctl-state.json"
             lc_after_fwd = json.loads(lc_path.read_text(encoding="utf-8"))
-            assert lc_after_fwd["linger"][fx.user] is True
+            assert lc_after_fwd["linger"][c_user] is True
             calls = _read_calls(fx.log_file)
             assert not any(
                 c["tool"] == "loginctl" and c["args"][:1] == ["disable-linger"] for c in calls
