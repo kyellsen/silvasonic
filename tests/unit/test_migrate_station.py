@@ -493,6 +493,8 @@ def _install_fake_tools(
     include_rclone: bool = True,
     ss_lines: list[str] | None = None,
     podman_containers: list[dict[str, Any]] | None = None,
+    podman_images: list[str] | None = None,
+    exec_stop_removes_containers: bool = False,
     user_service_enabled: bool = True,
     user_service_active: bool = True,
     network_helper_enabled: bool = False,
@@ -551,14 +553,34 @@ def _install_fake_tools(
         podman_containers = [
             {
                 "name": "silvasonic-gateway",
+                "image": "localhost/silvasonic_gateway:latest",
                 "running": True,
                 "ports": "0.0.0.0:8080->80/tcp",
             },
-            {"name": "silvasonic-controller", "running": True, "ports": ""},
-            {"name": "silvasonic-api", "running": True, "ports": "127.0.0.1:8000->8000/tcp"},
+            {
+                "name": "silvasonic-controller",
+                "image": "localhost/silvasonic_controller:latest",
+                "running": True,
+                "ports": "",
+            },
+            {
+                "name": "silvasonic-api",
+                "image": "localhost/silvasonic_api:latest",
+                "running": True,
+                "ports": "127.0.0.1:8000->8000/tcp",
+            },
         ]
+    if podman_images is None:
+        podman_images = sorted({str(c["image"]) for c in podman_containers if c.get("image")})
     podman_state.write_text(
-        json.dumps({"containers": podman_containers, "refuse_stop": []}),
+        json.dumps(
+            {
+                "containers": podman_containers,
+                "images": podman_images,
+                "refuse_stop": [],
+                "exec_stop_removes_containers": exec_stop_removes_containers,
+            }
+        ),
         encoding="utf-8",
     )
 
@@ -867,6 +889,20 @@ if verb in ("enable", "reenable"):
     bucket.setdefault(unit, {{}})["enabled"] = True
     if now_flag:
         bucket[unit]["active"] = True
+        if is_user and unit == "silvasonic.service":
+            p_path = Path({str(podman_state)!r})
+            p_doc = json.loads(p_path.read_text(encoding="utf-8"))
+            if p_doc.get("exec_stop_removes_containers"):
+                p_doc["containers"] = [
+                    {{
+                        "name": f"silvasonic-recreated-{{idx}}",
+                        "image": img,
+                        "running": True,
+                        "ports": "",
+                    }}
+                    for idx, img in enumerate(p_doc.get("images", []))
+                ]
+                p_path.write_text(json.dumps(p_doc), encoding="utf-8")
     state_file.write_text(json.dumps(state), encoding="utf-8")
     sys.exit(0)
 
@@ -876,6 +912,12 @@ if verb == "disable":
     bucket.setdefault(unit, {{}})["enabled"] = False
     if now_flag:
         bucket[unit]["active"] = False
+        if is_user and unit == "silvasonic.service":
+            p_path = Path({str(podman_state)!r})
+            p_doc = json.loads(p_path.read_text(encoding="utf-8"))
+            if p_doc.get("exec_stop_removes_containers"):
+                p_doc["containers"] = []
+                p_path.write_text(json.dumps(p_doc), encoding="utf-8")
     state_file.write_text(json.dumps(state), encoding="utf-8")
     sys.exit(0)
 
@@ -965,14 +1007,33 @@ with log_file.open("a", encoding="utf-8") as fh:
 
 state = json.loads(state_file.read_text(encoding="utf-8"))
 if args and args[0] == "ps":
+    include_all = "-a" in args or "--all" in args
     fmt = "{{{{.Names}}}}"
     if "--format" in args:
         fmt = args[args.index("--format") + 1]
     for c in state["containers"]:
-        if not c.get("running"):
+        if not include_all and not c.get("running"):
             continue
         line = fmt.replace("{{{{.Names}}}}", c["name"])
         line = line.replace("{{{{.Ports}}}}", c.get("ports", ""))
+        line = line.replace("{{{{.Image}}}}", c.get("image", ""))
+        print(line)
+    sys.exit(0)
+
+if args and args[0] == "images":
+    import hashlib as _hl
+    fmt = "{{{{.Repository}}}}:{{{{.Tag}}}}"
+    if "--format" in args:
+        fmt = args[args.index("--format") + 1]
+    for img in state.get("images", []):
+        if ":" in img.rsplit("/", 1)[-1]:
+            repo, tag = img.rsplit(":", 1)
+        else:
+            repo, tag = img, "latest"
+        img_id = _hl.sha256(img.encode("utf-8")).hexdigest()[:12]
+        line = fmt.replace("{{{{.Repository}}}}", repo)
+        line = line.replace("{{{{.Tag}}}}", tag)
+        line = line.replace("{{{{.ID}}}}", img_id)
         print(line)
     sys.exit(0)
 
@@ -1233,6 +1294,8 @@ def _setup_stage1_station(
     include_station_user_in_passwd: bool = False,
     ss_lines: list[str] | None = None,
     podman_containers: list[dict[str, Any]] | None = None,
+    podman_images: list[str] | None = None,
+    exec_stop_removes_containers: bool = False,
     recorder_status_state: str = "recording",
     extra_env_lines: list[str] | None = None,
     network_helper_enabled: bool = False,
@@ -1386,6 +1449,8 @@ def _setup_stage1_station(
         include_rclone=include_rclone,
         ss_lines=ss_lines,
         podman_containers=podman_containers,
+        podman_images=podman_images,
+        exec_stop_removes_containers=exec_stop_removes_containers,
         network_helper_enabled=network_helper_enabled,
         network_helper_active=network_helper_active,
         controller_reconcile_mode=controller_reconcile_mode,
@@ -7706,5 +7771,111 @@ class TestMigratePreStopModelFetch:
             assert c_chk == 0, o_chk
             assert o_chk["already_migrated"] is True
             assert o_chk["failed_preconditions"] == []
+        finally:
+            fx.close()
+
+
+@pytest.mark.unit
+class TestMigrateStage1ImagesAndRollback:
+    """s2-16 R2: ExecStop removes containers while images remain; rollback guards missing images."""
+
+    def test_forward_leaves_podman_ps_a_empty_and_rollback_restores_stack_and_recorders(
+        self, tmp_path: Path
+    ) -> None:
+        fx = _setup_stage1_station(tmp_path, exec_stop_removes_containers=True)
+        try:
+            expected_images = [
+                "localhost/silvasonic_api:latest",
+                "localhost/silvasonic_controller:latest",
+                "localhost/silvasonic_gateway:latest",
+            ]
+            c_chk, o_chk, _ = fx.run_migrate(_check_argv(fx))
+            assert c_chk == 0, o_chk
+            assert o_chk["stage1_images"] == expected_images
+
+            c_fwd, o_fwd, _ = fx.run_migrate(_forward_argv(fx))
+            assert c_fwd == 0, o_fwd
+            assert o_fwd["ok"] is True
+
+            state_path = fx.root / "etc" / "silvasonic" / "stage2-migration" / "state.json"
+            state_doc = json.loads(state_path.read_text(encoding="utf-8"))
+            assert state_doc["stage1_images"] == expected_images
+
+            # After forward, ExecStop removed every container (`podman ps -a` is empty).
+            p_state = json.loads((fx.tmp_path / "podman-state.json").read_text(encoding="utf-8"))
+            assert p_state["containers"] == []
+            assert p_state["images"] == expected_images
+
+            # Rollback still succeeds from images + checkout + .env, bringing unit + Recorders up.
+            c_rb, o_rb, _ = fx.run_migrate(_rollback_argv(fx))
+            assert c_rb == 0, o_rb
+            assert o_rb["ok"] is True
+            assert o_rb["recording"] is True
+            sc_state = json.loads(fx.systemctl_state.read_text(encoding="utf-8"))
+            assert sc_state["user_units"]["silvasonic.service"]["enabled"] is True
+            assert sc_state["user_units"]["silvasonic.service"]["active"] is True
+            p_after = json.loads((fx.tmp_path / "podman-state.json").read_text(encoding="utf-8"))
+            assert len(p_after["containers"]) == len(expected_images)
+        finally:
+            fx.close()
+
+    def test_rollback_refuses_exit_3_when_required_image_missing_leaving_stage2_active(
+        self, tmp_path: Path
+    ) -> None:
+        fx = _setup_stage1_station(tmp_path, exec_stop_removes_containers=True)
+        try:
+            c_fwd, o_fwd, _ = fx.run_migrate(_forward_argv(fx))
+            assert c_fwd == 0, o_fwd
+
+            # Remove one required Stage 1 image from Podman's local store.
+            p_path = fx.tmp_path / "podman-state.json"
+            p_state = json.loads(p_path.read_text(encoding="utf-8"))
+            missing_img = "localhost/silvasonic_api:latest"
+            p_state["images"] = [img for img in p_state["images"] if img != missing_img]
+            p_path.write_text(json.dumps(p_state), encoding="utf-8")
+
+            fx.log_file.unlink()
+            c_rb, o_rb, _ = fx.run_migrate(_rollback_argv(fx))
+            assert c_rb == 3, o_rb
+            assert o_rb["ok"] is False
+            assert o_rb["failed_step"] == "rollback_stage1_images_preflight"
+            assert missing_img in o_rb["error"]
+            assert o_rb["missing_images"] == [missing_img]
+            assert o_rb["recording"] is True
+
+            # Station stays untouched on Stage 2: nothing was stopped.
+            rb_calls = _read_calls(fx.log_file)
+            assert not any(
+                c["tool"] == "systemctl" and c["args"][:1] == ["stop"] for c in rb_calls
+            ), rb_calls
+            sc_state = json.loads(fx.systemctl_state.read_text(encoding="utf-8"))
+            assert sc_state["units"]["silvasonic.target"]["active"] is True
+            cur_rel = (fx.root / "opt" / "silvasonic" / "current").resolve().name
+            assert cur_rel == fx.stage2_release
+        finally:
+            fx.close()
+
+    def test_rollback_refuses_exit_3_when_old_checkout_missing_leaving_stage2_active(
+        self, tmp_path: Path
+    ) -> None:
+        fx = _setup_stage1_station(tmp_path, exec_stop_removes_containers=True)
+        try:
+            c_fwd, o_fwd, _ = fx.run_migrate(_forward_argv(fx))
+            assert c_fwd == 0, o_fwd
+
+            # Remove the old Stage 1 checkout directory.
+            shutil.rmtree(fx.old_repo_dir)
+            fx.log_file.unlink()
+
+            c_rb, o_rb, _ = fx.run_migrate(_rollback_argv(fx))
+            assert c_rb == 3, o_rb
+            assert o_rb["ok"] is False
+            assert o_rb["recording"] is True
+            rb_calls = _read_calls(fx.log_file)
+            assert not any(
+                c["tool"] == "systemctl" and c["args"][:1] == ["stop"] for c in rb_calls
+            ), rb_calls
+            cur_rel = (fx.root / "opt" / "silvasonic" / "current").resolve().name
+            assert cur_rel == fx.stage2_release
         finally:
             fx.close()
