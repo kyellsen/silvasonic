@@ -1,0 +1,443 @@
+"""Unit tests for ``scripts/tiers.py`` and ``[tool.tiers]`` in ``pyproject.toml``."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+from pathlib import Path
+
+import pytest
+import tiers
+
+_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _clean_git_env() -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    return env
+
+
+def _git(repo: Path, *args: str) -> str:
+    res = subprocess.run(
+        ["git", *args],
+        cwd=repo,
+        env=_clean_git_env(),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return res.stdout.strip()
+
+
+def _init_repo(tmp_path: Path) -> tuple[Path, str]:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "Test")
+    _git(repo, "config", "commit.gpgsign", "false")
+    _git(repo, "config", "core.hooksPath", "/dev/null")
+    (repo / "README.md").write_text("# base\n", encoding="utf-8")
+    _git(repo, "add", "--", "README.md")
+    _git(repo, "commit", "-q", "-m", "chore: base")
+    return repo, _git(repo, "rev-parse", "HEAD")
+
+
+def _commit_files(repo: Path, files: dict[str, str], msg: str = "chore: edit") -> str:
+    for rel, content in files.items():
+        path = repo / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+    _git(repo, "add", "--", *files.keys())
+    _git(repo, "commit", "-q", "-m", msg)
+    return _git(repo, "rev-parse", "HEAD")
+
+
+@pytest.mark.unit
+class TestGlobMatch:
+    """Glob matching from repository root with ``**`` spanning zero or more directories."""
+
+    @pytest.mark.parametrize(
+        ("path", "pattern", "expected"),
+        [
+            ("README.md", "**/*.md", True),
+            ("docs/index.md", "**/*.md", True),
+            ("a/b/c/note.md", "**/*.md", True),
+            ("README.mdx", "**/*.md", False),
+            ("README.md", "*.md", True),
+            ("docs/index.md", "*.md", False),
+            ("docs/index.md", "docs/**", True),
+            ("docs/api/openapi.yaml", "docs/**", True),
+            ("docs_other/index.md", "docs/**", False),
+            ("docs/api/openapi.yaml", "docs/api/*.yaml", True),
+            ("docs/api/sub/openapi.yaml", "docs/api/*.yaml", False),
+            ("services/api/Containerfile", "services/*/Containerfile", True),
+            ("services/api/sub/Containerfile", "services/*/Containerfile", False),
+            ("a/b.py", "a/**/b.py", True),
+            ("a/x/y/b.py", "a/**/b.py", True),
+            ("./docs/index.md", "docs/**", True),
+            ("web/src/App.svelte", "web/**", True),
+        ],
+    )
+    def test_glob_match(self, path: str, pattern: str, expected: bool) -> None:
+        assert tiers.glob_match(path, pattern) is expected
+
+
+@pytest.mark.unit
+class TestRealPathTable:
+    """``[tool.tiers]`` and ``[tool.tiers.paths]`` in the repository's ``pyproject.toml``."""
+
+    def test_loads_binding_keys_and_push_tiers(self) -> None:
+        cfg = tiers.load_tiers_config(_ROOT)
+        assert cfg.push == ("unit",)
+        assert cfg.all_tiers == frozenset(
+            {"unit", "integration", "system", "smoke", "e2e", "rust", "web", "images", "bundle"}
+        )
+        assert "none" in cfg.paths
+
+    @pytest.mark.parametrize(
+        ("paths", "expected"),
+        [
+            (["README.md", "ROADMAP.md", "docs/development/testing.md"], set()),
+            (["docs/api/index.md"], set()),
+            (["docs/api/openapi.yaml"], {"unit", "integration", "web"}),
+            (["docs/api/fleet-openapi.yaml"], {"unit", "integration", "web"}),
+            (["web/biome.json"], {"web"}),
+            (["web/src/lib/fleet/ConsoleHeader.svelte"], {"web", "e2e"}),
+            (["web/e2e/fleet.spec.ts", "docs/arch/web_interface_shell.md"], {"web", "e2e"}),
+            (["crates/silvasonic-dsp/src/spectrogram.rs"], {"rust"}),
+            (
+                ["crates/silvasonic-recorder/src/main.rs"],
+                {"rust", "system", "smoke", "bundle"},
+            ),
+            (
+                ["Cargo.toml", "Cargo.lock", "crates/silvasonic-dsp/src/lib.rs", "README.md"],
+                {"rust", "system", "smoke", "bundle"},
+            ),
+            (
+                ["deploy/native/install.py", "tests/unit/test_stage2_installer.py"],
+                {"unit", "bundle"},
+            ),
+            (["scripts/build_release.py"], {"unit", "bundle"}),
+            (["services/bats/Containerfile"], {"unit", "images", "system", "smoke"}),
+            (
+                ["services/gateway/Containerfile"],
+                {"unit", "images", "system", "smoke", "e2e"},
+            ),
+            (["tests/unit/test_scripts_check.py"], {"unit"}),
+            (["tests/integration/test_worker_pull_query.py"], {"integration"}),
+            (["tests/system/test_controller_lifecycle.py"], {"system"}),
+            (["tests/smoke/test_health.py"], {"smoke"}),
+            (["tests/e2e/test_app_recorded.py"], {"e2e"}),
+            (
+                ["contracts/release-manifest/schema.json"],
+                {"unit", "integration", "rust", "bundle"},
+            ),
+        ],
+    )
+    def test_selects_expected_tiers_for_real_paths(
+        self, paths: list[str], expected: set[str]
+    ) -> None:
+        cfg = tiers.load_tiers_config(_ROOT)
+        selection = tiers.select_tiers_for_paths(paths, cfg)
+        assert selection.tiers == frozenset(expected)
+        assert selection.unknown_files == ()
+
+    @pytest.mark.parametrize(
+        "paths",
+        [
+            ["brand_new_unclassified_file.xyz"],
+            ["README.md", "unclassified/mystery.dat"],
+            ["pyproject.toml"],
+            ["uv.lock"],
+            [".github/workflows/ci.yml"],
+            [],
+        ],
+    )
+    def test_unknown_or_global_or_empty_paths_select_all_tiers(self, paths: list[str]) -> None:
+        cfg = tiers.load_tiers_config(_ROOT)
+        selection = tiers.select_tiers_for_paths(paths, cfg)
+        assert selection.tiers == cfg.all_tiers
+        assert selection.all_selected is True
+
+
+@pytest.mark.unit
+class TestResolveChangeTiers:
+    """Git-backed resolution from ``TIERS_BASE..HEAD``, tags, and unreadable bases."""
+
+    def test_resolves_changed_paths_from_base_to_head(self, tmp_path: Path) -> None:
+        cfg = tiers.load_tiers_config(_ROOT)
+        repo, base = _init_repo(tmp_path)
+        _commit_files(
+            repo,
+            {
+                "deploy/native/install.py": "# installer\n",
+                "tests/unit/test_stage2_installer.py": "# test\n",
+            },
+        )
+        selection = tiers.resolve_change_tiers(base=base, head="HEAD", config=cfg, cwd=repo)
+        assert selection.tiers == frozenset({"unit", "bundle"})
+        assert selection.all_selected is False
+
+    def test_docs_only_commit_selects_no_tiers(self, tmp_path: Path) -> None:
+        cfg = tiers.load_tiers_config(_ROOT)
+        repo, base = _init_repo(tmp_path)
+        _commit_files(repo, {"docs/development/notes.md": "hello\n"})
+        selection = tiers.resolve_change_tiers(base=base, head="HEAD", config=cfg, cwd=repo)
+        assert selection.tiers == frozenset()
+        assert selection.all_selected is False
+
+    @pytest.mark.parametrize("base", [None, "", "   ", "0" * 40])
+    def test_empty_or_zero_base_selects_all_tiers(self, tmp_path: Path, base: str | None) -> None:
+        cfg = tiers.load_tiers_config(_ROOT)
+        repo, _ = _init_repo(tmp_path)
+        selection = tiers.resolve_change_tiers(base=base, head="HEAD", config=cfg, cwd=repo)
+        assert selection.tiers == cfg.all_tiers
+        assert selection.all_selected is True
+
+    def test_tag_ref_always_selects_all_tiers_even_with_docs_base(self, tmp_path: Path) -> None:
+        cfg = tiers.load_tiers_config(_ROOT)
+        repo, base = _init_repo(tmp_path)
+        _commit_files(repo, {"docs/development/notes.md": "hello\n"})
+        selection = tiers.resolve_change_tiers(
+            base=base,
+            head="HEAD",
+            ref="refs/tags/v0.9.5",
+            config=cfg,
+            cwd=repo,
+        )
+        assert selection.tiers == cfg.all_tiers
+        assert selection.all_selected is True
+        assert "tag" in selection.reason.lower()
+
+    def test_unreadable_base_fails_closed_to_all_tiers(self, tmp_path: Path) -> None:
+        cfg = tiers.load_tiers_config(_ROOT)
+        repo, _ = _init_repo(tmp_path)
+        selection = tiers.resolve_change_tiers(
+            base="deadbeef" * 5,
+            head="HEAD",
+            config=cfg,
+            cwd=repo,
+        )
+        assert selection.tiers == cfg.all_tiers
+        assert selection.all_selected is True
+
+
+@pytest.mark.unit
+class TestPipelineAndCiFiltering:
+    """R2: ``scripts/pipeline.py`` and ``scripts/ci.py`` obey ``TIERS_BASE`` and ``--full``."""
+
+    def test_pipeline_prints_one_line_per_tier_skipped_stage_and_passes(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from pipeline import run_pipeline
+
+        ran: list[str] = []
+        passed = run_pipeline(
+            all_stages=[
+                ("Ruff Lint", lambda: ran.append("Ruff Lint")),
+                ("Integration Tests", lambda: ran.append("Integration Tests")),
+                ("Build Images", lambda: ran.append("Build Images")),
+            ],
+            skipped_reasons={
+                "Integration Tests": tiers.SKIP_REASON_NO_PATH,
+                "Build Images": tiers.SKIP_REASON_NO_PATH,
+            },
+        )
+        assert passed is True
+        assert ran == ["Ruff Lint"]
+        out = capsys.readouterr().out
+        pre_summary, summary = out.split("FULL PIPELINE SUMMARY")
+        assert "Integration Tests" in pre_summary
+        assert "Build Images" in pre_summary
+        assert pre_summary.count(tiers.SKIP_REASON_NO_PATH) == 2
+        assert "due to earlier failures" not in summary
+
+    def test_ci_skips_unneeded_stages_including_build_images_for_installer_change(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from unittest.mock import patch
+
+        import ci
+
+        repo, base = _init_repo(tmp_path)
+        _commit_files(repo, {"deploy/native/install.py": "# installer\n"})
+        monkeypatch.setenv("TIERS_BASE", base)
+        monkeypatch.delenv("GITHUB_REF", raising=False)
+
+        captured: dict[str, object] = {}
+
+        def fake_pipeline(
+            all_stages: list[tuple[str, object]],
+            *,
+            skipped_reasons: dict[str, str] | None = None,
+            **_kwargs: object,
+        ) -> bool:
+            captured["stages"] = [name for name, _ in all_stages]
+            captured["skipped"] = dict(skipped_reasons or {})
+            return True
+
+        with (
+            patch.object(ci, "ensure_initialized"),
+            patch.object(ci, "configure_podman_env"),
+            patch.object(tiers, "changed_paths", return_value=("deploy/native/install.py",)),
+            patch("pipeline.run_pipeline", side_effect=fake_pipeline),
+        ):
+            ci.main([])
+
+        skipped = captured["skipped"]
+        assert isinstance(skipped, dict)
+        assert "Unit Tests" not in skipped
+        assert "Ruff Lint" not in skipped
+        for should_skip in (
+            "Rust Static",
+            "Web Gate",
+            "Rust Tests",
+            "Integration Tests",
+            "Containerfile Lint",
+            "Clear",
+            "Build Images",
+            "Build Recorder",
+            "System Tests",
+            "Smoke Tests",
+            "E2E Tests",
+        ):
+            assert skipped.get(should_skip) == tiers.SKIP_REASON_NO_PATH, should_skip
+
+    def test_ci_runs_build_images_and_e2e_for_web_src_without_recorder_or_system(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from unittest.mock import patch
+
+        import ci
+
+        monkeypatch.setenv("TIERS_BASE", "a" * 40)
+        monkeypatch.delenv("GITHUB_REF", raising=False)
+        captured: dict[str, object] = {}
+
+        def fake_pipeline(
+            all_stages: list[tuple[str, object]],
+            *,
+            skipped_reasons: dict[str, str] | None = None,
+            **_kwargs: object,
+        ) -> bool:
+            captured["skipped"] = dict(skipped_reasons or {})
+            return True
+
+        with (
+            patch.object(ci, "ensure_initialized"),
+            patch.object(ci, "configure_podman_env"),
+            patch.object(tiers, "changed_paths", return_value=("web/src/App.svelte",)),
+            patch("pipeline.run_pipeline", side_effect=fake_pipeline),
+        ):
+            ci.main([])
+
+        skipped = captured["skipped"]
+        assert isinstance(skipped, dict)
+        for must_run in ("Ruff Lint", "Web Gate", "Clear", "Build Images", "E2E Tests"):
+            assert must_run not in skipped, must_run
+        for must_skip in (
+            "Unit Tests",
+            "Integration Tests",
+            "Rust Static",
+            "Rust Tests",
+            "Build Recorder",
+            "System Tests",
+            "Smoke Tests",
+        ):
+            assert skipped.get(must_skip) == tiers.SKIP_REASON_NO_PATH, must_skip
+
+    @pytest.mark.parametrize(
+        ("argv", "env_extra"),
+        [
+            ([], {}),
+            (["--full"], {"TIERS_BASE": "a" * 40}),
+            ([], {"TIERS_BASE": "a" * 40, "GITHUB_REF": "refs/tags/v0.9.5"}),
+        ],
+    )
+    def test_ci_runs_all_stages_without_base_or_with_full_or_on_tag(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        argv: list[str],
+        env_extra: dict[str, str],
+    ) -> None:
+        from unittest.mock import patch
+
+        import ci
+
+        monkeypatch.delenv("TIERS_BASE", raising=False)
+        monkeypatch.delenv("GITHUB_REF", raising=False)
+        for key, value in env_extra.items():
+            monkeypatch.setenv(key, value)
+
+        captured: dict[str, object] = {}
+
+        def fake_pipeline(
+            all_stages: list[tuple[str, object]],
+            *,
+            skipped_reasons: dict[str, str] | None = None,
+            **_kwargs: object,
+        ) -> bool:
+            captured["stages"] = [name for name, _ in all_stages]
+            captured["skipped"] = dict(skipped_reasons or {})
+            return True
+
+        with (
+            patch.object(ci, "ensure_initialized"),
+            patch.object(ci, "configure_podman_env"),
+            patch.object(tiers, "changed_paths", return_value=("README.md",)),
+            patch("pipeline.run_pipeline", side_effect=fake_pipeline),
+        ):
+            ci.main(argv)
+
+        assert captured["skipped"] == {}
+        stages = captured["stages"]
+        assert isinstance(stages, list)
+        assert "Build Images" in stages
+        assert "E2E Tests" in stages
+
+    def test_ci_push_and_rest_modes_partition_the_pipeline(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from unittest.mock import patch
+
+        import ci
+
+        monkeypatch.delenv("TIERS_BASE", raising=False)
+        monkeypatch.delenv("GITHUB_REF", raising=False)
+
+        def collect(argv: list[str]) -> list[str]:
+            seen: list[str] = []
+
+            def fake_pipeline(all_stages: list[tuple[str, object]], **_kwargs: object) -> bool:
+                seen.extend(name for name, _ in all_stages)
+                return True
+
+            with (
+                patch.object(ci, "ensure_initialized"),
+                patch.object(ci, "configure_podman_env"),
+                patch("pipeline.run_pipeline", side_effect=fake_pipeline),
+            ):
+                ci.main(argv)
+            return seen
+
+        push_stages = collect(["--mode", "push"])
+        rest_stages = collect(["--mode", "rest"])
+        all_stages = collect([])
+
+        assert "Ruff Lint" in push_stages
+        assert "Workflow Audit" in push_stages
+        assert "Unit Tests" in push_stages
+        assert "Integration Tests" not in push_stages
+        assert "Build Images" not in push_stages
+
+        assert "Integration Tests" in rest_stages
+        assert "Build Images" in rest_stages
+        assert "E2E Tests" in rest_stages
+        assert "Unit Tests" not in rest_stages
+        assert "Ruff Lint" not in rest_stages
+
+        assert set(push_stages).isdisjoint(set(rest_stages))
+        assert set(push_stages) | set(rest_stages) == set(all_stages)
