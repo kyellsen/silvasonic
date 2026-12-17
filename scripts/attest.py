@@ -208,11 +208,10 @@ def run_full_pipeline(
     re-entrant lock deadlocks.
     """
     child_env = dict(os.environ if env is None else env)
-    if tiers_base is not None:
-        if tiers_base.strip():
-            child_env[tiers.TIERS_BASE_VAR] = tiers_base.strip()
-        else:
-            child_env.pop(tiers.TIERS_BASE_VAR, None)
+    if tiers_base is not None and tiers_base.strip():
+        child_env[tiers.TIERS_BASE_VAR] = tiers_base.strip()
+    else:
+        child_env.pop(tiers.TIERS_BASE_VAR, None)
 
     wrapper = resolve_heavy_wrapper(child_env) if use_heavy_wrapper else []
     if wrapper:
