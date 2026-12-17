@@ -1073,3 +1073,47 @@ class TestPipelineAndCiFiltering:
 
         assert set(push_stages).isdisjoint(set(rest_stages))
         assert set(push_stages) | set(rest_stages) == set(all_stages)
+
+    def test_testing_md_ci_stage_table_matches_ci_main_stages(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """L2: ``docs/development/testing.md`` §6 lists every ``scripts/ci.py`` stage in order."""
+        from unittest.mock import patch
+
+        import ci
+
+        monkeypatch.delenv("TIERS_BASE", raising=False)
+        monkeypatch.delenv("GITHUB_REF", raising=False)
+        actual_stages: list[str] = []
+
+        def capture_stages(all_stages: list[tuple[str, object]], **_kwargs: object) -> bool:
+            actual_stages.extend(name for name, _ in all_stages)
+            return True
+
+        with (
+            patch.object(ci, "ensure_initialized"),
+            patch.object(ci, "configure_podman_env"),
+            patch("pipeline.run_pipeline", side_effect=capture_stages),
+        ):
+            ci.main([])
+
+        doc_text = (_ROOT / "docs" / "development" / "testing.md").read_text(encoding="utf-8")
+        section_start = doc_text.index("## 6. `ci` Pipeline Stages")
+        table_lines = doc_text[section_start:].splitlines()
+        doc_stages: list[str] = []
+        in_table = False
+        for line in table_lines:
+            stripped = line.strip()
+            if stripped.startswith("| Stage Name"):
+                in_table = True
+                continue
+            if not in_table:
+                continue
+            if not stripped.startswith("|"):
+                break
+            cells = [cell.strip() for cell in stripped.strip("|").split("|")]
+            if not cells or set(cells[0]) <= {"-", " "}:
+                continue
+            doc_stages.append(cells[0])
+
+        assert doc_stages == actual_stages
