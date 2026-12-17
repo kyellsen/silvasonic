@@ -393,12 +393,10 @@ jobs:
             --root "$FAKE_ROOT" install \
             --skip-models --no-start-target \
             "/root/silvasonic-stage2-proof/${TARBALL_NAME}" \
-            > /tmp/install-result.json
-          cat /tmp/install-result.json
+            | tee /tmp/install-result.json
           PATH="$INSTALL_PATH" python3 -I /root/silvasonic-stage2-proof/install.py \
             --root "$FAKE_ROOT" status \
-            > /tmp/status-result.json
-          cat /tmp/status-result.json
+            | tee /tmp/status-result.json
 
           PYTHONDONTWRITEBYTECODE=1 python3 -B - "$FAKE_ROOT" "$RELEASE_ID" <<'PYEOF'
           import json
