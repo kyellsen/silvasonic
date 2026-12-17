@@ -679,3 +679,30 @@ pub fn window_starts(n_frames: usize, step: usize) -> Result<Vec<usize>, DspErro
     }
     Ok(starts)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn with_capacity_samples_caps_output_preallocation() {
+        let max_cap = MAX_PREALLOC_FRAMES * N_MELS;
+        for hint in [
+            4 * MAX_PREALLOC_FRAMES * HOP,
+            (u32::MAX as usize) / 2,
+            usize::MAX,
+        ] {
+            let stream = MelStream::with_capacity_samples(hint);
+            assert!(
+                stream.output.capacity() <= max_cap,
+                "hint={hint} reserved {} elements (> {max_cap} cap)",
+                stream.output.capacity()
+            );
+        }
+
+        // Small hints reserve at least the requested frames without exceeding the cap.
+        let small = MelStream::with_capacity_samples(10 * HOP);
+        assert!(small.output.capacity() >= frame_count(10 * HOP) * N_MELS);
+        assert!(small.output.capacity() <= max_cap);
+    }
+}
