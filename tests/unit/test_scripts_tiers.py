@@ -270,8 +270,10 @@ class TestRealPathTable:
 
         assert not violations, "Script dependency tier gaps:\n" + "\n".join(violations)
 
-        # Core CI infrastructure and brand-new scripts must fail closed to all tiers.
+        # Core CI infrastructure, workflow recipe runners, and brand-new scripts fail closed.
         for global_script in (
+            "justfile",
+            "scripts/check.py",
             "scripts/ci.py",
             "scripts/ci_tier.py",
             "scripts/tiers.py",
@@ -288,6 +290,22 @@ class TestRealPathTable:
             sel = tiers.select_tiers_for_paths([global_script], cfg)
             assert sel.tiers == cfg.all_tiers, f"{global_script} got {sorted(sel.tiers)}"
             assert sel.all_selected is True, global_script
+
+    def test_workflow_invoked_files_select_full_job_tiers(self) -> None:
+        """Files run by ``.github/workflows/ci.yml`` steps trigger the jobs using them."""
+        cfg = tiers.load_tiers_config(_ROOT)
+        for rel_path, required_tiers in (
+            ("justfile", tiers.FULL_JOB_TIERS),
+            ("scripts/pull_images.py", {"images", "system", "smoke", "e2e"}),
+            ("scripts/check.py", tiers.FULL_JOB_TIERS),
+            ("scripts/ci.py", tiers.FULL_JOB_TIERS),
+            ("scripts/ci_tier.py", tiers.FULL_JOB_TIERS),
+            ("scripts/build_release.py", {"bundle"}),
+            ("scripts/build_venv.py", {"bundle"}),
+        ):
+            selected = tiers.select_tiers_for_paths([rel_path], cfg).tiers
+            missing = required_tiers - selected
+            assert not missing, f"{rel_path} missed {sorted(missing)} (got {sorted(selected)})"
 
     def test_every_containerfile_copy_source_selects_images(self) -> None:
         """Every non-stage ``COPY`` source in ``services/*/Containerfile`` selects ``images``."""
