@@ -1,0 +1,484 @@
+name: Stage 2 release bundle
+
+# Builds and proves the full Stage 2 native station release tarball
+# (`silvasonic-<version>+<sha>-linux-arm64.tar.zst`) in Debian 13 (Trixie)
+# userland and uploads it as a workflow artefact.
+#
+# Runs on pushed release tags (`v*`) and on manual `workflow_dispatch` (with an
+# optional `ref` input defaulting to the branch or tag it is started on).
+# Needs only `contents: read`; publishes nothing outside the workflow artefact.
+#
+# arm64 only for now: `ci.yml` pins the standalone `uv` 0.13.13 tarball SHA-256
+# for aarch64 only (`PIN-4`), so adding an amd64 matrix entry would require a
+# new pin.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Git ref (branch, tag, or full commit SHA) to bundle; defaults to the branch or tag the workflow is started on"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stage2-bundle-${{ inputs.ref || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  bundle:
+    name: Stage 2 bundle (arm64)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - name: Resolve checked-out commit
+        id: commit
+        run: |
+          set -euo pipefail
+          sha="$(git rev-parse HEAD)"
+          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
+          echo "Checked out commit: ${sha}"
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          # Version comes from the packageManager field (same setup as ci.yml web job).
+          package_json_file: web/package.json
+
+      - name: Setup Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          # Cache disabled: this workflow triggers on release tags (v*) and
+          # uploads release artefacts (setup-node v7 enables package-manager-cache
+          # unless explicitly set to false).
+          node-version-file: .node-version
+          package-manager-cache: false
+
+      - name: Build Station web app
+        working-directory: web
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm run build
+          test -f build/index.html
+
+      - name: Build and package Stage 2 bundle in Debian 13 userland
+        id: build
+        env:
+          COMMIT_SHA: ${{ steps.commit.outputs.sha }}
+          # Multi-arch Debian 13 (Trixie) Rust image pinned by index digest (same pin as ci.yml release).
+          RUST_DEBIAN13_IMAGE: docker.io/library/rust:1.100-slim-trixie@sha256:391b75c3f92c9be38199a8c5b93a4e05394f1b33e288aac99f327706f918a578
+          # Standalone uv 0.13.13 aarch64 tarball pinned by URL and SHA-256 (PIN-4, same pin as ci.yml venv-proof).
+          UV_URL: https://github.com/astral-sh/uv/releases/download/0.13.13/uv-aarch64-unknown-linux-gnu.tar.gz
+          UV_SHA256: 0fde2c32458c8679c6abfd391a99a3c313527d777859ac2331aa9882bff0aa9e
+        run: |
+          set -euo pipefail
+          mkdir -p .tmp/releases
+          docker pull "$RUST_DEBIAN13_IMAGE"
+          docker run --rm \
+            -v "${GITHUB_WORKSPACE}:/work" \
+            -w /work \
+            -e COMMIT_SHA \
+            -e UV_URL \
+            -e UV_SHA256 \
+            "$RUST_DEBIAN13_IMAGE" \
+            bash -euo pipefail -c '
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update -qq
+              apt-get install -y -qq --no-install-recommends \
+                binutils \
+                ca-certificates \
+                curl \
+                git \
+                libasound2-dev \
+                libflac-dev \
+                libsoxr-dev \
+                pkg-config \
+                python3 \
+                tzdata \
+                zstd
+              curl -fsSL -o /tmp/uv.tar.gz "$UV_URL"
+              printf "%s  %s\n" "$UV_SHA256" /tmp/uv.tar.gz | sha256sum --check --strict -
+              mkdir -p /tmp/uv-unpack
+              tar -xzf /tmp/uv.tar.gz -C /tmp/uv-unpack
+              install -m 0755 /tmp/uv-unpack/uv-aarch64-unknown-linux-gnu/uv /usr/local/bin/uv
+              rm -rf /tmp/uv.tar.gz /tmp/uv-unpack
+              uv --version
+              git config --global --add safe.directory /work
+              python3 scripts/build_release.py \
+                --arch arm64 \
+                --stage 2 \
+                --commit "$COMMIT_SHA" \
+                --build-venv \
+                --uv-bin /usr/local/bin/uv \
+                --target-dir /tmp/cargo-target \
+                --output-dir /work/.tmp/releases \
+                --verify-debian13-abi
+            '
+          shopt -s nullglob
+          tarballs=(.tmp/releases/silvasonic-*-linux-arm64.tar.zst)
+          if [ "${#tarballs[@]}" -ne 1 ]; then
+            echo "Expected exactly one arm64 Stage 2 tarball, found ${#tarballs[@]}" >&2
+            exit 1
+          fi
+          tarball="${tarballs[0]}"
+          tarball_name="$(basename "$tarball")"
+          tarball_sha256="$(sha256sum "$tarball" | awk '{print $1}')"
+          tarball_bytes="$(stat -c '%s' "$tarball")"
+          echo "tarball_path=${tarball}" >> "$GITHUB_OUTPUT"
+          echo "tarball_name=${tarball_name}" >> "$GITHUB_OUTPUT"
+          echo "tarball_sha256=${tarball_sha256}" >> "$GITHUB_OUTPUT"
+          echo "tarball_bytes=${tarball_bytes}" >> "$GITHUB_OUTPUT"
+          echo "Built ${tarball_name} (${tarball_bytes} bytes, sha256=${tarball_sha256})"
+
+      - name: Prove Stage 2 bundle in fresh Debian 13 container
+        id: prove
+        env:
+          COMMIT_SHA: ${{ steps.commit.outputs.sha }}
+          TARBALL_NAME: ${{ steps.build.outputs.tarball_name }}
+          TARBALL_SHA256: ${{ steps.build.outputs.tarball_sha256 }}
+          # Multi-arch Debian 13 (Trixie) slim image pinned by index digest (PIN-1, same pin as ci.yml venv-proof).
+          DEBIAN13_IMAGE: docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+        run: |
+          set -euo pipefail
+          docker pull "$DEBIAN13_IMAGE"
+          docker run --rm -i \
+            -v "${GITHUB_WORKSPACE}:/work:ro" \
+            -e COMMIT_SHA \
+            -e TARBALL_NAME \
+            -e TARBALL_SHA256 \
+            "$DEBIAN13_IMAGE" \
+            bash -euo pipefail -s <<'PROOF_EOF'
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends \
+            caddy \
+            libasound2t64 \
+            libflac14 \
+            libsoxr0 \
+            python3 \
+            tzdata \
+            zstd
+
+          TARBALL="/work/.tmp/releases/${TARBALL_NAME}"
+          test -f "$TARBALL"
+          printf '%s  %s\n' "$TARBALL_SHA256" "$TARBALL" | sha256sum --check --strict -
+
+          echo "=== Proof 1: Unpack bundle and verify manifest hashes ==="
+          RELEASE_ID="$(PYTHONDONTWRITEBYTECODE=1 python3 -B - "$TARBALL" "$COMMIT_SHA" <<'PYEOF'
+          import hashlib
+          import json
+          import os
+          import shutil
+          import subprocess
+          import sys
+          import tarfile
+          from pathlib import Path
+
+          os.umask(0o022)
+          tarball = Path(sys.argv[1])
+          expected_commit = sys.argv[2]
+          releases_root = Path(
+              os.environ.get("SILVASONIC_PROOF_RELEASES_ROOT", "/opt/silvasonic/releases")
+          )
+          releases_root.mkdir(parents=True, exist_ok=True)
+          if releases_root == Path("/opt/silvasonic/releases"):
+              os.chmod("/opt/silvasonic", 0o755)
+          os.chmod(releases_root, 0o755)
+
+          tmp_tar = Path(os.environ.get("SILVASONIC_PROOF_TMP_TAR", "/tmp/stage2-proof.tar"))
+          proc = subprocess.run(
+              ["zstd", "-q", "-d", "-f", "-o", str(tmp_tar), str(tarball)],
+              capture_output=True,
+              text=True,
+              check=False,
+          )
+          if proc.returncode != 0:
+              raise SystemExit(f"zstd decompression failed: {proc.stderr.strip()}")
+
+          try:
+              with tarfile.open(tmp_tar, mode="r:") as tf:
+                  mf_member = tf.getmember("manifest.json")
+                  mf_fh = tf.extractfile(mf_member)
+                  assert mf_fh is not None
+                  manifest = json.loads(mf_fh.read().decode("utf-8"))
+
+              assert manifest.get("commit") == expected_commit, (
+                  f"manifest commit {manifest.get('commit')!r} != {expected_commit!r}"
+              )
+              assert manifest.get("target_arch") == "aarch64", (
+                  f"unexpected target_arch {manifest.get('target_arch')!r}"
+              )
+              artifacts = manifest.get("artifacts")
+              assert isinstance(artifacts, list) and artifacts, "manifest artifacts empty"
+              assert any(a.get("kind") == "python_env" for a in artifacts), (
+                  "manifest lacks python_env artefacts (not Stage 2)"
+              )
+              min_schema = manifest.get("min_schema_version")
+              assert isinstance(min_schema, int) and not isinstance(min_schema, bool) and min_schema >= 1
+              models = manifest.get("models")
+              assert isinstance(models, list) and len(models) > 0
+
+              release_id = f"{manifest['version']}+{manifest['commit'][:8]}"
+              release_dir = releases_root / release_id
+              if release_dir.exists():
+                  shutil.rmtree(release_dir)
+              release_dir.mkdir(mode=0o755)
+
+              unpacked_files: set[str] = set()
+              with tarfile.open(tmp_tar, mode="r:") as tf:
+                  for member in tf.getmembers():
+                      if member.isdir():
+                          continue
+                      if not member.isfile():
+                          raise SystemExit(f"non-regular member in tarball: {member.name!r}")
+                      if member.name.startswith("/") or ".." in member.name.split("/"):
+                          raise SystemExit(f"unsafe member path: {member.name!r}")
+                      if member.name in unpacked_files:
+                          raise SystemExit(f"duplicate member in tarball: {member.name!r}")
+                      unpacked_files.add(member.name)
+                      dest = release_dir / member.name
+                      dest.parent.mkdir(parents=True, exist_ok=True)
+                      src_fh = tf.extractfile(member)
+                      assert src_fh is not None
+                      with src_fh, dest.open("wb") as out_fh:
+                          shutil.copyfileobj(src_fh, out_fh, 1024 * 1024)
+                      os.chmod(dest, 0o755 if (member.mode & 0o111) else 0o644)
+
+              listed: set[str] = set()
+              for entry in artifacts:
+                  rel = entry["path"]
+                  assert rel not in listed, f"duplicate manifest entry: {rel}"
+                  listed.add(rel)
+                  path = release_dir / rel
+                  assert path.is_file() and not path.is_symlink(), f"missing unpacked file: {rel}"
+                  h = hashlib.sha256()
+                  size = 0
+                  with path.open("rb") as fh:
+                      while chunk := fh.read(1024 * 1024):
+                          h.update(chunk)
+                          size += len(chunk)
+                  assert size == entry["size_bytes"], (
+                      f"size mismatch for {rel}: {size} != {entry['size_bytes']}"
+                  )
+                  assert h.hexdigest() == entry["sha256"], (
+                      f"sha256 mismatch for {rel}: {h.hexdigest()} != {entry['sha256']}"
+                  )
+                  is_exec = bool(path.stat().st_mode & 0o111)
+                  assert is_exec == bool(entry.get("executable", False)), (
+                      f"executable bit mismatch for {rel}: {is_exec} != {entry.get('executable')}"
+                  )
+
+              extra = sorted(unpacked_files - listed - {"manifest.json"})
+              assert not extra, f"unlisted files in tarball: {extra}"
+              print(release_id)
+          finally:
+              if tmp_tar.exists():
+                  tmp_tar.unlink()
+          PYEOF
+          )"
+          RELEASE_DIR="/opt/silvasonic/releases/${RELEASE_ID}"
+          echo "Verified manifest hashes and unpacked ${RELEASE_ID} -> ${RELEASE_DIR}"
+
+          id silvasonic >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin silvasonic
+
+          echo "=== Proof 2: Builder bytecode, self-containment, and console-script checks ==="
+          PYTHONDONTWRITEBYTECODE=1 python3 -B - "$RELEASE_DIR" <<'PYEOF'
+          import json
+          import sys
+          from pathlib import Path
+
+          sys.path.insert(0, "/work/scripts")
+          import build_venv
+
+          repo_root = Path("/work")
+          release_dir = Path(sys.argv[1])
+
+          self_errors = build_venv.verify_self_contained(release_dir)
+          assert not self_errors, f"self-containment errors: {self_errors}"
+
+          scripts = build_venv.required_console_scripts(repo_root)
+          script_errors = build_venv.verify_console_scripts(release_dir, scripts)
+          assert not script_errors, f"console script errors: {script_errors}"
+
+          imports = build_venv.required_imports(repo_root)
+          bc_result = build_venv.verify_release_bytecode(
+              release_dir=release_dir,
+              required_modules=imports,
+              expected_invalidation_mode=build_venv.BYTECODE_INVALIDATION_MODE,
+              check_hash_based_pycs="always",
+              dont_write_bytecode=True,
+          )
+          print(json.dumps(bc_result, indent=2))
+          PYEOF
+
+          echo "=== Proof 3: Unprivileged venv/bin/python import of every Stage 2 service entry module ==="
+          runuser -u silvasonic -- env \
+            PYTHONDONTWRITEBYTECODE=1 \
+            OPENBLAS_NUM_THREADS=1 \
+            OMP_NUM_THREADS=1 \
+            "$RELEASE_DIR/venv/bin/python" -I -B -c "
+          import silvasonic.api.__main__
+          import silvasonic.bats.__main__
+          import silvasonic.birdnet.__main__
+          import silvasonic.controller.__main__
+          import silvasonic.core.database.migrate
+          import silvasonic.fleet_agent.__main__
+          import silvasonic.network_helper.__main__
+          import silvasonic.processor.__main__
+          print('Imported all 8 Stage 2 service entry modules cleanly as unprivileged user')
+          "
+
+          echo "=== Proof 4: deploy/native/install.py checks without systemd (--root fake host layout) ==="
+          install -d -m 0700 /root/silvasonic-stage2-proof
+          install -m 0644 "$RELEASE_DIR/deploy/native/install.py" /root/silvasonic-stage2-proof/install.py
+          install -m 0644 "$TARBALL" "/root/silvasonic-stage2-proof/${TARBALL_NAME}"
+
+          FAKE_ROOT="/tmp/silvasonic-fake-root"
+          FAKE_BIN="/tmp/silvasonic-fake-bin"
+          rm -rf "$FAKE_ROOT" "$FAKE_BIN"
+          install -d -m 0755 "$FAKE_ROOT" "$FAKE_ROOT/proc" "$FAKE_ROOT/var/lib" "$FAKE_BIN"
+          install -d -m 0755 -o silvasonic -g silvasonic \
+            "$FAKE_ROOT/var/lib/silvasonic" \
+            "$FAKE_ROOT/var/lib/silvasonic/recorder"
+          printf 'MemTotal:        4194304 kB\nMemFree:          512000 kB\nMemAvailable:    1024000 kB\n' \
+            > "$FAKE_ROOT/proc/meminfo"
+
+          cat > "$FAKE_BIN/systemctl" <<'SHIM'
+          #!/bin/sh
+          if [ "$1" = "is-active" ]; then
+            echo "inactive"
+            exit 3
+          fi
+          exit 0
+          SHIM
+          cat > "$FAKE_BIN/udevadm" <<'SHIM'
+          #!/bin/sh
+          exit 0
+          SHIM
+          cat > "$FAKE_BIN/systemd-tmpfiles" <<'SHIM'
+          #!/bin/sh
+          exit 0
+          SHIM
+          # Shim caddy version for install.py's MIN_CADDY_VERSION (>= 2.8.0) gate so
+          # Proof 4 still exercises unpack, binary --version, venv import, and host-file
+          # rendering. Proof 5 below runs Debian 13's real /usr/bin/caddy (2.6.2), which
+          # currently rejects `basic_auth` and blocks upload until Caddyfile / install.py
+          # and the station's Caddy version are aligned.
+          cat > "$FAKE_BIN/caddy" <<'SHIM'
+          #!/bin/sh
+          echo "v2.8.4 h1:stage2-proof-shim"
+          exit 0
+          SHIM
+          chmod 0755 "$FAKE_BIN/systemctl" "$FAKE_BIN/udevadm" "$FAKE_BIN/systemd-tmpfiles" "$FAKE_BIN/caddy"
+
+          INSTALL_PATH="${FAKE_BIN}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+          PATH="$INSTALL_PATH" python3 -I /root/silvasonic-stage2-proof/install.py \
+            --root "$FAKE_ROOT" init-env \
+            --data-root /var/lib/silvasonic \
+            --runtime-path /run/silvasonic
+          PATH="$INSTALL_PATH" python3 -I /root/silvasonic-stage2-proof/install.py \
+            --root "$FAKE_ROOT" --dry-run install \
+            --skip-models --no-start-target \
+            "/root/silvasonic-stage2-proof/${TARBALL_NAME}"
+          PATH="$INSTALL_PATH" python3 -I /root/silvasonic-stage2-proof/install.py \
+            --root "$FAKE_ROOT" install \
+            --skip-models --no-start-target \
+            "/root/silvasonic-stage2-proof/${TARBALL_NAME}" \
+            | tee /tmp/install-result.json
+          PATH="$INSTALL_PATH" python3 -I /root/silvasonic-stage2-proof/install.py \
+            --root "$FAKE_ROOT" status \
+            | tee /tmp/status-result.json
+
+          PYTHONDONTWRITEBYTECODE=1 python3 -B - "$FAKE_ROOT" "$RELEASE_ID" <<'PYEOF'
+          import json
+          import os
+          import sys
+          from pathlib import Path
+
+          fake_root = Path(sys.argv[1])
+          release_id = sys.argv[2]
+          install_json = Path(
+              os.environ.get("SILVASONIC_PROOF_INSTALL_JSON", "/tmp/install-result.json")
+          )
+          status_json = Path(
+              os.environ.get("SILVASONIC_PROOF_STATUS_JSON", "/tmp/status-result.json")
+          )
+          install_res = json.loads(install_json.read_text(encoding="utf-8"))
+          status_res = json.loads(status_json.read_text(encoding="utf-8"))
+
+          assert install_res.get("ok") is True, install_res
+          assert install_res.get("stage") == 2, install_res
+          assert install_res.get("release_id") == release_id, install_res
+          assert install_res.get("no_start_target") is True, install_res
+          assert status_res.get("ok") is True, status_res
+          assert status_res.get("current") == release_id, status_res
+
+          for rel in (
+              "opt/silvasonic/current/bin/silvasonic-recorder",
+              "etc/systemd/system/silvasonic.target",
+              "etc/systemd/system/silvasonic-api.service",
+              "etc/systemd/system/silvasonic-birdnet.service.d/20-silvasonic-ram.conf",
+              "etc/caddy/Caddyfile",
+              "etc/systemd/system/caddy.service.d/silvasonic.conf",
+              "etc/systemd/journald.conf.d/50-silvasonic.conf",
+              "etc/silvasonic/credentials/encryption-key",
+          ):
+              target = fake_root / rel
+              assert target.is_file(), f"missing installed host file: {target}"
+          print(f"Verified install.py Stage 2 --root install + status for {release_id}")
+          PYEOF
+
+          echo "=== Proof 5: caddy validate with Debian 13's own caddy package ==="
+          /usr/bin/caddy version
+          SILVASONIC_GATEWAY_ADDRESS=":80" \
+          SILVASONIC_GATEWAY_USER="admin" \
+          SILVASONIC_GATEWAY_PASSWORD_HASH='$2a$14$T0vFTVr0QOSNT4/fbg.h0.GFYp9mdKI8iyDF7IdBndoovRnhW.mVa' \
+            /usr/bin/caddy validate \
+              --config "$RELEASE_DIR/deploy/native/stage2/caddy/Caddyfile" \
+              --adapter caddyfile
+          PROOF_EOF
+
+      - name: Upload Stage 2 bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: silvasonic-stage2-${{ steps.commit.outputs.sha }}-arm64
+          path: ${{ steps.build.outputs.tarball_path }}
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Write job summary
+        env:
+          COMMIT_SHA: ${{ steps.commit.outputs.sha }}
+          TARBALL_NAME: ${{ steps.build.outputs.tarball_name }}
+          TARBALL_SHA256: ${{ steps.build.outputs.tarball_sha256 }}
+          TARBALL_BYTES: ${{ steps.build.outputs.tarball_bytes }}
+        run: |
+          set -euo pipefail
+          {
+            echo "## Stage 2 Release Bundle (arm64)"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Artifact | \`silvasonic-stage2-${COMMIT_SHA}-arm64\` |"
+            echo "| Tarball | \`${TARBALL_NAME}\` |"
+            echo "| Commit | \`${COMMIT_SHA}\` |"
+            echo "| Architecture | \`arm64\` (\`aarch64\`) |"
+            echo "| Size (bytes) | \`${TARBALL_BYTES}\` |"
+            echo "| SHA-256 | \`${TARBALL_SHA256}\` |"
+            echo ""
+            echo "Compare \`sha256sum ${TARBALL_NAME}\` against the SHA-256 above before transferring the bundle to a station."
+          } >> "$GITHUB_STEP_SUMMARY"
