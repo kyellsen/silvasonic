@@ -1063,56 +1063,62 @@ def _check_listening_conflicts(
 
 
 def _verify_cached_model_readonly(models_cache: Path | None, asset: Any) -> bool:
-    """Return True iff ``asset`` is present and hash-verified in ``models_cache`` (read-only)."""
+    """Return True iff ``asset`` is present and hash-verified in ``models_cache`` (read-only).
+
+    Dispatches strictly on ``asset.archive_url is None`` to match ``install.py`` offline cache
+    resolution: archive-backed assets require the verified archive in ``models_cache`` and are
+    never satisfied by a loose extracted member file.
+    """
     if models_cache is None or not models_cache.is_dir():
         return False
 
-    direct = _install._find_cached_direct(models_cache, asset)
-    if direct is not None:
+    if asset.archive_url is None:
+        direct = _install._find_cached_direct(models_cache, asset)
+        if direct is None:
+            return False
         try:
             size, digest = _install._file_size_and_sha256(direct, max_bytes=asset.size_bytes)
         except (OSError, _install.InstallerError) as _exc:
-            size, digest = -1, ""
-        if digest == asset.sha256 and (asset.size_bytes is None or size == asset.size_bytes):
-            return True
+            return False
+        return digest == asset.sha256 and (asset.size_bytes is None or size == asset.size_bytes)
 
-    if asset.archive_url and asset.archive_member:
-        try:
-            archive_name = _install._archive_filename(asset.archive_url)
-        except _install.InstallerError as _exc:
-            return False
-        cached_archive = _install._find_cached_archive(models_cache, archive_name)
-        if cached_archive is None:
-            return False
-        try:
-            if asset.archive_sha256 is not None:
-                _, arch_sha = _install._file_size_and_sha256(cached_archive)
-                if arch_sha != asset.archive_sha256:
-                    return False
-            with zipfile.ZipFile(cached_archive, "r") as zf:
-                info = _install._verify_archive_member_info(
-                    zf,
-                    asset.archive_member,
-                    cached_archive.name,
-                    expected_size_bytes=asset.size_bytes,
-                )
-                hasher = hashlib.sha256()
-                total = 0
-                with zf.open(info, "r") as fh:
-                    while True:
-                        chunk = fh.read(_install._MODEL_CHUNK_BYTES)
-                        if not chunk:
-                            break
-                        total += len(chunk)
-                        if asset.size_bytes is not None and total > asset.size_bytes:
-                            return False
-                        hasher.update(chunk)
-                return hasher.hexdigest() == asset.sha256 and (
-                    asset.size_bytes is None or total == asset.size_bytes
-                )
-        except (OSError, zipfile.BadZipFile, _install.InstallerError) as _exc:
-            return False
-    return False
+    if not asset.archive_member:
+        return False
+    try:
+        archive_name = _install._archive_filename(asset.archive_url)
+    except _install.InstallerError as _exc:
+        return False
+    cached_archive = _install._find_cached_archive(models_cache, archive_name)
+    if cached_archive is None:
+        return False
+    try:
+        if asset.archive_sha256 is not None:
+            _, arch_sha = _install._file_size_and_sha256(cached_archive)
+            if arch_sha != asset.archive_sha256:
+                return False
+        with zipfile.ZipFile(cached_archive, "r") as zf:
+            info = _install._verify_archive_member_info(
+                zf,
+                asset.archive_member,
+                cached_archive.name,
+                expected_size_bytes=asset.size_bytes,
+            )
+            hasher = hashlib.sha256()
+            total = 0
+            with zf.open(info, "r") as fh:
+                while True:
+                    chunk = fh.read(_install._MODEL_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if asset.size_bytes is not None and total > asset.size_bytes:
+                        return False
+                    hasher.update(chunk)
+            return hasher.hexdigest() == asset.sha256 and (
+                asset.size_bytes is None or total == asset.size_bytes
+            )
+    except (OSError, zipfile.BadZipFile, _install.InstallerError) as _exc:
+        return False
 
 
 def _load_state(root: Path) -> dict[str, Any] | None:
