@@ -6328,6 +6328,7 @@ def cmd_install(args: argparse.Namespace) -> dict[str, Any]:
     owner = resolve_data_root_owner(root, env.data_root)
     manifest, files, release_id = _read_and_verify_tarball(tarball_path)
     _check_installed_release_conflict(root, release_id, manifest, files["manifest.json"])
+    _read_managed_host_state_raw(root)
     current_before_preflight = _read_symlink_release(root, _CURRENT_REL)
     if is_stage2_manifest(manifest):
         caddy_exec_path = _resolve_caddy_binary_path_from_mapping(files)
@@ -6389,8 +6390,10 @@ def _cmd_install_unlocked(
     previous_before = _read_symlink_release(root, _PREVIOUS_REL)
     release_dir = root / _RELEASES_REL / release_id
 
-    # Refuse before unpacking if release_id is already installed with a different manifest.
+    # Refuse before unpacking if release_id is already installed with a different manifest
+    # or if managed-host-files.json exists on disk in a corrupt/unreadable state (C5, M1).
     _check_installed_release_conflict(root, release_id, manifest, files["manifest.json"])
+    _read_managed_host_state_raw(root)
 
     # Stage 2 / cross-stage preflight checks (B1, B2, C1, C2): always enforce before any mutation.
     caddy_version: tuple[int, int, int] | None = None
@@ -7066,6 +7069,7 @@ def cmd_rollback(args: argparse.Namespace) -> dict[str, Any]:
     if not dry_run and not lock_path.exists() and not lock_path.is_symlink():
         env_pre = read_station_env(root)
         owner_pre = resolve_data_root_owner(root, env_pre.data_root)
+        _read_managed_host_state_raw(root)
         _preflight_explicit_rollback_db_choice(
             root, env_pre, owner_pre, db_mode=db_mode, dry_run=False
         )
