@@ -1491,9 +1491,13 @@ class TestNamedFailuresR2:
         api_chk = res.check("api")
         assert api_chk["ok"] is True
         assert api_chk["warnings"], "expected warning when expected_count > recording_count"
-        joined = " ".join(api_chk["warnings"])
-        assert "2" in joined and "1" in joined
-        assert res.data["totals"]["warnings"] >= 1
+        assert any(
+            "expected_count (2)" in w and "recording_count (1)" in w
+            for w in api_chk["warnings"]
+        ), api_chk["warnings"]
+        assert api_chk["station_status"]["expected_count"] == 2
+        assert api_chk["station_status"]["recording_count"] == 1
+        assert res.data["totals"]["warnings"] == 1
 
     def test_logs_503_fails_api_only(self, tmp_path: Path) -> None:
         station = _FakeStage2Station(tmp_path)
@@ -2429,3 +2433,181 @@ class TestS11cAcceptReviewFixes:
             assert after_post == before_post
         finally:
             station.close()
+
+    def test_a2_l3_hotplugged_recorder_warns_while_disappeared_recorder_fails(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A2 (L3): hot-plugged Recorder warns naming unit; vanished Recorder fails units."""
+        mod = _load_station_module("accept_station_a2")
+
+        # Case 1: Recorder plugged in during the observation window -> warning, ok=True.
+        st_hot = _FakeStage2Station(tmp_path / "hotplug", include_recorder=True)
+        try:
+            hot_unit = st_hot.recorder_unit
+            call_count = {"n": 0}
+
+            def _list_hotplug() -> tuple[list[str], str | None]:
+                call_count["n"] += 1
+                if call_count["n"] == 1:
+                    return [], None
+                return [hot_unit], None
+
+            monkeypatch.setattr(mod, "_systemctl_list_active_recorders", _list_hotplug)
+            res_hot = st_hot.run_inprocess(
+                monkeypatch, mod, st_hot.default_argv(extra=["--skip-recorder"])
+            )
+        finally:
+            monkeypatch.undo()
+            st_hot.close()
+
+        assert res_hot.returncode == 0, f"stdout={res_hot.stdout}\nstderr={res_hot.stderr}"
+        assert res_hot.data["ok"] is True
+        units_hot = res_hot.check("units")
+        assert units_hot["ok"] is True
+        assert units_hot["issues"] == []
+        assert any(hot_unit in w for w in units_hot.get("warnings", [])), units_hot
+        assert res_hot.data["totals"]["warnings"] >= 1
+
+        # Case 2: Recorder active at start and gone at end -> units fails.
+        st_gone = _FakeStage2Station(tmp_path / "gone", include_recorder=True)
+        try:
+            gone_unit = st_gone.recorder_unit
+            call_count2 = {"n": 0}
+
+            def _list_vanished() -> tuple[list[str], str | None]:
+                call_count2["n"] += 1
+                if call_count2["n"] == 1:
+                    return [gone_unit], None
+                st_gone.systemctl_state["units"][gone_unit]["active"] = False
+                st_gone.systemctl_state["units"][gone_unit]["ActiveState"] = "inactive"
+                st_gone.save_systemctl_state()
+                return [], None
+
+            monkeypatch.setattr(mod, "_systemctl_list_active_recorders", _list_vanished)
+            res_gone = st_gone.run_inprocess(
+                monkeypatch, mod, st_gone.default_argv(extra=["--skip-recorder"])
+            )
+        finally:
+            monkeypatch.undo()
+            st_gone.close()
+
+        assert res_gone.returncode == 1, res_gone.stdout
+        assert res_gone.data["ok"] is False
+        units_gone = res_gone.check("units")
+        assert units_gone["ok"] is False
+        assert any(gone_unit in issue for issue in units_gone["issues"]), units_gone
+
+    def test_a3_l4_skip_recorder_still_checks_active_recorder_status_file(
+        self, tmp_path: Path
+    ) -> None:
+        """A3 (L4): --skip-recorder skips only the recorder check, not active status_files."""
+        station = _FakeStage2Station(tmp_path, include_recorder=True)
+        try:
+            station.write_recorder_status(version=station.release_id, age_s=600.0)
+            res = station.run_cli(station.default_argv(extra=["--skip-recorder"]))
+        finally:
+            station.close()
+
+        assert res.check("recorder")["skipped"] is True
+        assert res.check("recorder")["ok"] is True
+        _assert_only_check_failed(res, "status_files")
+        sf = res.check("status_files")
+        assert station.instance_id in sf["services"], sf
+        assert sf["services"][station.instance_id]["issues"], sf
+
+    def test_a4_l6_json_fallback_redacts_secrets_when_redact_obj_raises(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """A4 (L6): JSON boundary fallback never leaks unredacted secrets if _redact_obj raises."""
+        mod = _load_station_module("accept_station_a4_l6")
+        station = _FakeStage2Station(tmp_path, include_recorder=False)
+        secret_marker = "$2a$14$UNIQUEFALLBACKSECRETMARKER9876543210"
+        try:
+            station.gateway_env_path.write_text(
+                f"SILVASONIC_GATEWAY_USER=admin\n"
+                f"SILVASONIC_GATEWAY_PASSWORD_HASH={secret_marker}\n"
+                f"SILVASONIC_GATEWAY_ADDRESS={station.gateway_addr}\n",
+                encoding="utf-8",
+            )
+            station.gateway_env_path.chmod(0o600)
+
+            payload = {
+                "ok": False,
+                "exit_code": 1,
+                "release_id": station.release_id,
+                "stage": 2,
+                "checks": [
+                    {"name": "host_files", "ok": False, "issues": [f"leaked {secret_marker}"]}
+                ],
+                "totals": {"total": 1, "passed": 0, "failed": 1, "skipped": 0, "warnings": 0},
+            }
+
+            def _boom_redact(*args: Any, **kwargs: Any) -> Any:
+                raise RuntimeError("forced redaction failure")
+
+            # Stage 1 fallback: _redact_obj fails -> text-level scrubbing still strips marker.
+            monkeypatch.setattr(mod, "_redact_obj", _boom_redact)
+            capsys.readouterr()
+            mod._emit_json_boundary(payload, root=station.root)
+            out1 = capsys.readouterr().out
+            assert secret_marker not in out1, out1
+            parsed1 = json.loads(out1)
+            assert parsed1["ok"] is False
+
+            # Stage 2 fallback: both _redact_obj and _collect_secret_literals fail -> safe stub.
+            monkeypatch.setattr(mod, "_collect_secret_literals", _boom_redact)
+            capsys.readouterr()
+            mod._emit_json_boundary(payload, root=station.root)
+            out2 = capsys.readouterr().out
+            assert secret_marker not in out2, out2
+            parsed2 = json.loads(out2)
+            assert parsed2["ok"] is False
+            assert parsed2["checks"] == []
+        finally:
+            monkeypatch.undo()
+            station.close()
+
+    def test_a4_l7_null_min_schema_version_is_accepted_while_invalid_fails(
+        self, tmp_path: Path
+    ) -> None:
+        """A4 (L7): contract-valid min_schema_version null/omitted passes A9; invalid fails."""
+        # 1. Explicit null in manifest -> database check passes (DB still read read-only).
+        st_null = _FakeStage2Station(tmp_path / "null_case", include_recorder=False)
+        try:
+            mf_path = st_null.release_dir / "manifest.json"
+            mf = json.loads(mf_path.read_text(encoding="utf-8"))
+            mf["min_schema_version"] = None
+            mf_path.write_text(json.dumps(mf, indent=2), encoding="utf-8")
+            res_null = st_null.run_cli(st_null.default_argv(extra=["--skip-recorder"]))
+        finally:
+            st_null.close()
+        assert res_null.returncode == 0, res_null.stdout
+        db_null = res_null.check("database")
+        assert db_null["ok"] is True
+        assert db_null["min_schema_version"] is None
+        assert db_null["user_version"] == 5
+
+        # 2. Omitted key in manifest -> database check passes.
+        st_omit = _FakeStage2Station(tmp_path / "omit_case", include_recorder=False)
+        try:
+            mf_path = st_omit.release_dir / "manifest.json"
+            mf = json.loads(mf_path.read_text(encoding="utf-8"))
+            mf.pop("min_schema_version", None)
+            mf_path.write_text(json.dumps(mf, indent=2), encoding="utf-8")
+            res_omit = st_omit.run_cli(st_omit.default_argv(extra=["--skip-recorder"]))
+        finally:
+            st_omit.close()
+        assert res_omit.returncode == 0, res_omit.stdout
+        assert res_omit.check("database")["ok"] is True
+
+        # 3. Invalid non-null value (0) -> database check fails.
+        st_bad = _FakeStage2Station(tmp_path / "bad_case", include_recorder=False)
+        try:
+            mf_path = st_bad.release_dir / "manifest.json"
+            mf = json.loads(mf_path.read_text(encoding="utf-8"))
+            mf["min_schema_version"] = 0
+            mf_path.write_text(json.dumps(mf, indent=2), encoding="utf-8")
+            res_bad = st_bad.run_cli(st_bad.default_argv(extra=["--skip-recorder"]))
+        finally:
+            st_bad.close()
+        _assert_only_check_failed(res_bad, "database")
