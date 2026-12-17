@@ -911,6 +911,7 @@ def _check_units(
     before_nrestarts: dict[str, int | None],
     after_nrestarts: dict[str, int | None],
     hotplugged_recorders: set[str] | None = None,
+    before_recorders_list_error: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, dict[str, str]]]:
     """A1 ``units``: target, database-migrate, caddy, optional units, exe release, NRestarts."""
     inst = _install_mod()
@@ -925,6 +926,8 @@ def _check_units(
         issues.append(target_wants_error)
     elif not target_wants:
         issues.append("silvasonic.target declares no Wants= units")
+    if before_recorders_list_error:
+        issues.append(f"pre-window Recorder listing failed: {before_recorders_list_error}")
     if recorders_list_error:
         issues.append(recorders_list_error)
 
@@ -2362,7 +2365,7 @@ def _run_checks(
 
     target_wants, target_wants_err = _discover_target_wants(root, release_dir)
     network_helper_enabled, _ = _systemctl_is_enabled_state("silvasonic-network-helper.service")
-    before_recorders, _ = _systemctl_list_active_recorders()
+    before_recorders, before_recorders_err = _systemctl_list_active_recorders()
 
     monitored_units: list[str] = []
     for unit in (
@@ -2405,7 +2408,11 @@ def _run_checks(
 
     after_recorders, recorders_err = _systemctl_list_active_recorders()
     all_recorders = sorted(set(before_recorders) | set(after_recorders))
-    hotplugged_recorders = set(after_recorders) - set(before_recorders)
+    hotplugged_recorders = (
+        set(after_recorders) - set(before_recorders)
+        if before_recorders_err is None and recorders_err is None
+        else set()
+    )
     for rec_unit in all_recorders:
         if rec_unit not in monitored_units:
             monitored_units.append(rec_unit)
@@ -2424,6 +2431,7 @@ def _run_checks(
         before_nrestarts=before_nrestarts,
         after_nrestarts=after_nrestarts,
         hotplugged_recorders=hotplugged_recorders,
+        before_recorders_list_error=before_recorders_err,
     )
     completed_checks.append(units_check)
 
