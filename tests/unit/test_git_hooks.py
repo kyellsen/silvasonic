@@ -299,6 +299,74 @@ class TestPrePushHook:
         assert result.returncode == 0, result.stdout + result.stderr
         assert not log_file.exists()
 
+    @pytest.mark.parametrize(
+        "stdin_kind",
+        ["other_commit", "mixed_head_and_other", "empty_stdin"],
+    )
+    def test_does_not_skip_when_pushed_ref_differs_from_verified_head(
+        self, tmp_path: Path, stdin_kind: str
+    ) -> None:
+        """``SILVASONIC_PUSH_VERIFIED_SHA`` must never skip a push carrying an unverified SHA."""
+        repo, stub_bin, log_file = _init_stub_repo(tmp_path)
+        git_env = {
+            **_clean_git_env(),
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_CONFIG_NOSYSTEM": "1",
+        }
+        (repo / "README.md").write_text("base\n", encoding="utf-8")
+        subprocess.run(["git", "add", "README.md"], cwd=repo, env=git_env, check=True)
+        subprocess.run(
+            ["git", "commit", "-q", "-m", "chore: base"], cwd=repo, env=git_env, check=True
+        )
+        other_sha = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=repo,
+            env=git_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        (repo / "README.md").write_text("head\n", encoding="utf-8")
+        subprocess.run(["git", "add", "README.md"], cwd=repo, env=git_env, check=True)
+        subprocess.run(
+            ["git", "commit", "-q", "-m", "chore: head"], cwd=repo, env=git_env, check=True
+        )
+        head_sha = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=repo,
+            env=git_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+
+        if stdin_kind == "other_commit":
+            stdin_data = f"refs/heads/other {other_sha} refs/heads/main {'0' * 40}\n"
+        elif stdin_kind == "mixed_head_and_other":
+            stdin_data = (
+                f"refs/heads/main {head_sha} refs/heads/main {'0' * 40}\n"
+                f"refs/heads/other {other_sha} refs/heads/other {'0' * 40}\n"
+            )
+        else:
+            stdin_data = ""
+
+        env = _clean_git_env(stub_bin)
+        env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+        env["GIT_CONFIG_NOSYSTEM"] = "1"
+        env["SILVASONIC_PUSH_VERIFIED_SHA"] = head_sha
+
+        result = subprocess.run(
+            [str(_HOOKS_DIR / "pre-push"), "origin", "https://example.invalid/repo.git"],
+            cwd=repo,
+            env=env,
+            input=stdin_data,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert log_file.read_text(encoding="utf-8").splitlines() == ["check", "test"]
+
     def test_clears_inherited_git_dir_before_just_check(self, tmp_path: Path) -> None:
         """``pre-push`` must unset ``GIT_DIR`` so child git commands never touch the outer repo."""
         repo, stub_bin, _log_file = _init_stub_repo(tmp_path)

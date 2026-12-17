@@ -660,6 +660,7 @@ class TestHeavyWrapperAndPushFlow:
     ) -> None:
         repo, base_sha = _init_repo(tmp_path)
         _git(repo, "update-ref", "refs/remotes/origin/main", base_sha)
+        _git(repo, "checkout", "-q", "-b", "feat/x")
         (repo / "tracked.txt").write_text("next\n", encoding="utf-8")
         _git(repo, "add", "--", "tracked.txt")
         _git(repo, "commit", "-q", "-m", "chore: next")
@@ -752,6 +753,7 @@ class TestHeavyWrapperAndPushFlow:
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
         repo, sha = _init_repo(tmp_path)
+        _git(repo, "checkout", "-q", "-b", "feat/x")
         ticks = iter([0.0, 30.0])
         push_called = False
         gh_called = False
@@ -771,3 +773,73 @@ class TestHeavyWrapperAndPushFlow:
         out = capsys.readouterr().out
         assert "git push -u origin feat/x" in out
         assert f"repos/example-org/silvasonic/statuses/{sha}" in out
+
+    def test_push_refuses_non_head_refspec_before_ci_push_or_attest(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        repo, _base = _init_repo(tmp_path)
+        _git(repo, "branch", "other")
+        (repo / "tracked.txt").write_text("newer\n", encoding="utf-8")
+        _git(repo, "add", "--", "tracked.txt")
+        _git(repo, "commit", "-q", "-m", "chore: head ahead of other")
+
+        events: list[str] = []
+        code = attest.run_push(
+            ["origin", "other:main"],
+            cwd=repo,
+            pipeline_runner=lambda _base: (events.append("ci"), 0)[1],
+            push_runner=lambda _cmd, _env: (events.append("push"), _done(0))[1],
+            gh_runner=lambda _cmd: (events.append("gh"), _done(0))[1],
+            gh_bin="/usr/bin/gh",
+        )
+        assert code == 1
+        assert events == []
+        err = capsys.readouterr().err
+        assert "other:main" in err
+        assert "HEAD" in err
+
+    @pytest.mark.parametrize(
+        "push_args",
+        [
+            ["origin", ":old-branch"],
+            ["--delete", "origin", "old-branch"],
+            ["-d", "origin", "old-branch"],
+            ["--all"],
+            ["--mirror"],
+            ["--tags"],
+        ],
+    )
+    def test_push_refuses_delete_or_multi_ref_flags_before_ci_push_or_attest(
+        self, tmp_path: Path, push_args: list[str]
+    ) -> None:
+        repo, _ = _init_repo(tmp_path)
+        events: list[str] = []
+        code = attest.run_push(
+            push_args,
+            cwd=repo,
+            pipeline_runner=lambda _base: (events.append("ci"), 0)[1],
+            push_runner=lambda _cmd, _env: (events.append("push"), _done(0))[1],
+            gh_runner=lambda _cmd: (events.append("gh"), _done(0))[1],
+            gh_bin="/usr/bin/gh",
+        )
+        assert code == 1
+        assert events == []
+
+    @pytest.mark.parametrize(
+        "push_args",
+        [
+            ["origin", "HEAD:main"],
+            ["origin", "+HEAD:refs/heads/feat/x"],
+        ],
+    )
+    def test_push_allows_explicit_head_refspecs(self, tmp_path: Path, push_args: list[str]) -> None:
+        repo, _ = _init_repo(tmp_path)
+        code = attest.run_push(
+            push_args,
+            cwd=repo,
+            pipeline_runner=lambda _base: 0,
+            push_runner=lambda _cmd, _env: _done(0),
+            gh_runner=lambda _cmd: _done(0),
+            gh_bin="/usr/bin/gh",
+        )
+        assert code == 0
