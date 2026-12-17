@@ -2283,3 +2283,34 @@ class TestReview1Findings:
         finally:
             spy_srv.close()
             stage1.close()
+
+
+@pytest.mark.unit
+class TestS11cAcceptReviewFixes:
+    """WP-s11c: C5 and A1-A4 regressions for deploy/native/accept_station.py."""
+
+    @pytest.mark.parametrize(
+        ("label", "raw_bytes"),
+        [
+            ("truncated_json", b'{"files": ['),
+            ("list_instead_of_object", b'["etc/systemd/system/silvasonic.target"]'),
+            ("missing_files_key", b'{"stage2_start_pending": false}'),
+            ("wrong_type_pending", b'{"files": [], "stage2_start_pending": "yes"}'),
+            ("invalid_utf8", b"\xff\xfe\x00"),
+        ],
+    )
+    def test_c5_l2_corrupt_managed_host_files_fails_units_only_and_keeps_all_9_checks(
+        self, tmp_path: Path, label: str, raw_bytes: bytes
+    ) -> None:
+        """C5 (accept L2): corrupt managed-host-files.json fails units with path, never aborts."""
+        station = _FakeStage2Station(tmp_path / label, include_recorder=False)
+        try:
+            station.managed_state_path.write_bytes(raw_bytes)
+            res = station.run_cli(station.default_argv(extra=["--skip-recorder"]))
+        finally:
+            station.close()
+
+        _assert_only_check_failed(res, "units")
+        assert len(res.data["checks"]) == 9
+        units_issues = " ".join(res.check("units")["issues"])
+        assert str(station.managed_state_path) in units_issues, units_issues
