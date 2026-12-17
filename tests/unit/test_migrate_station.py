@@ -4879,6 +4879,126 @@ class TestMigrateRollbackRoundTrip:
         finally:
             fx.close()
 
+    def test_rollback_refuses_before_stopping_recorders_when_snapshot_missing(
+        self, tmp_path: Path
+    ) -> None:
+        """Review 1 M1-A: missing snapshot refuses exit 3 before stopping Recorders."""
+        fx = _setup_stage1_station(
+            tmp_path, db_user_version=1, stage2_target_schema=2, stage2_min_schema=2
+        )
+        try:
+            c_f, o_f, _ = fx.run_migrate(_forward_argv(fx))
+            assert c_f == 0, o_f
+            snap = Path(o_f["snapshot_path"])
+            assert snap.is_file()
+            snap.rename(snap.with_name(snap.name + ".moved-by-operator"))
+
+            before_digest = _tree_digest(fx.root)
+            fx.log_file.write_text("", encoding="utf-8")
+
+            c_dr, o_dr, _ = fx.run_migrate(_rollback_argv(fx, "--dry-run"))
+            assert c_dr == 3, o_dr
+            assert o_dr["recording"] is True, o_dr
+
+            c_r, o_r, _ = fx.run_migrate(_rollback_argv(fx))
+            assert c_r == 3, o_r
+            assert o_r["ok"] is False
+            assert o_r["recording"] is True, o_r
+            calls = _read_calls(fx.log_file)
+            assert not any(
+                c["tool"] == "systemctl" and c["args"] and c["args"][0] == "stop" for c in calls
+            ), calls
+            assert _tree_digest(fx.root) == before_digest
+            state_doc = json.loads(
+                (fx.root / "etc" / "silvasonic" / "stage2-migration" / "state.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            assert state_doc["direction"] == "forward"
+            assert state_doc["status"] == "completed"
+        finally:
+            fx.close()
+
+    def test_rollback_refuses_before_stopping_recorders_when_old_env_missing(
+        self, tmp_path: Path
+    ) -> None:
+        """Review 1 M1-B: missing old .env refuses exit 3 without stopping Recorders."""
+        fx = _setup_stage1_station(tmp_path)
+        try:
+            c_f, o_f, _ = fx.run_migrate(_forward_argv(fx))
+            assert c_f == 0, o_f
+            env_file = fx.old_repo_dir / ".env"
+            env_file.rename(env_file.with_name(".env.moved-by-operator"))
+
+            before_digest = _tree_digest(fx.root)
+            fx.log_file.write_text("", encoding="utf-8")
+
+            c_dr, o_dr, _ = fx.run_migrate(_rollback_argv(fx, "--dry-run"))
+            assert c_dr == 3, o_dr
+            assert o_dr["recording"] is True, o_dr
+
+            c_r, o_r, _ = fx.run_migrate(_rollback_argv(fx))
+            assert c_r == 3, o_r
+            assert o_r["ok"] is False
+            assert o_r["recording"] is True, o_r
+            calls = _read_calls(fx.log_file)
+            assert not any(
+                c["tool"] == "systemctl" and c["args"] and c["args"][0] == "stop" for c in calls
+            ), calls
+            assert _tree_digest(fx.root) == before_digest
+            state_doc = json.loads(
+                (fx.root / "etc" / "silvasonic" / "stage2-migration" / "state.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            assert state_doc["direction"] == "forward"
+            assert state_doc["status"] == "completed"
+        finally:
+            fx.close()
+
+    def test_mid_rollback_missing_old_env_restarts_recorders_before_failing(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Review 1 M1-B mid-rollback: if .env vanishes after RB step 1, Recorders still restart."""
+        fx = _setup_stage1_station(tmp_path)
+        try:
+            c_f, o_f, _ = fx.run_migrate(_forward_argv(fx))
+            assert c_f == 0, o_f
+
+            mod = _load_migrate_module()
+            orig_save = mod._save_state
+
+            def _kill_after_rb_step1(root: Path, state: dict[str, Any]) -> Path:
+                saved = orig_save(root, state)
+                if "stop_stage2_services" in state.get("rollback_completed_steps", []):
+                    raise SystemExit(137)
+                return saved
+
+            monkeypatch.setattr(mod, "_save_state", _kill_after_rb_step1)
+            monkeypatch.setenv("PATH", f"{fx.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+            monkeypatch.setenv("SILVASONIC_MIGRATE_API_HEALTH_URL", fx.api_health_url)
+            with (
+                pytest.raises(SystemExit) as exc_info,
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                mod.main(_rollback_argv(fx))
+            assert exc_info.value.code == 137
+            monkeypatch.undo()
+
+            # Now old .env disappears while rollback is already past RB step 1.
+            env_file = fx.old_repo_dir / ".env"
+            env_file.rename(env_file.with_name(".env.gone"))
+
+            c_r, o_r, _ = fx.run_migrate(_rollback_argv(fx))
+            assert c_r == 1, o_r
+            assert o_r["recording"] is True, o_r
+            assert o_r["failed_step"] == "restore_container_service", o_r
+            assert os.readlink(fx.root / "opt" / "silvasonic" / "current") == (
+                f"releases/{fx.stage1_release}"
+            )
+        finally:
+            fx.close()
+
 
 @pytest.mark.unit
 class TestMigrateSecretsBoundaryAndDryRun:
