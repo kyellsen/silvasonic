@@ -334,6 +334,8 @@ export interface components {
              */
             name: string;
             state: components["schemas"]["FleetStationState"];
+            /** @description Open enum; server-side reasons when `state` is `degraded` (`microphone_not_connected`, `report_incomplete`, `clock_unsynced`, `clock_offset`, `disk_pressure`, `station_degraded`), empty otherwise */
+            degraded_reasons?: string[];
             /** @description Server clock */
             first_report_at: components["schemas"]["Timestamp"];
             /** @description Server clock; the last contact */

@@ -445,6 +445,10 @@ components:
         id: {$ref: 'openapi.yaml#/components/schemas/Uuid', description: The station's own identifier}
         name: {type: string, description: As the last report named the station, examples: [Garten Nord]}
         state: {$ref: '#/components/schemas/FleetStationState'}
+        degraded_reasons:
+          type: array
+          items: {type: string}
+          description: Open enum; server-side reasons when `state` is `degraded` (`microphone_not_connected`, `report_incomplete`, `clock_unsynced`, `clock_offset`, `disk_pressure`, `station_degraded`), empty otherwise
         first_report_at: {$ref: 'openapi.yaml#/components/schemas/Timestamp', description: Server clock}
         last_report_at: {$ref: 'openapi.yaml#/components/schemas/Timestamp', description: Server clock; the last contact}
         silent_since: {$ref: 'openapi.yaml#/components/schemas/NullableTimestamp', description: The last contact of a station that is `silent`; `null` otherwise}
