@@ -7826,3 +7826,60 @@ class TestStage2IsolationZstdAndDocstring:
         assert "database" in epilog_lower and "stopped" in epilog_lower, (
             "_HELP_EPILOG missing D1 database rollback outcome under exit code 5"
         )
+
+    @pytest.mark.parametrize(
+        ("label", "raw_bytes"),
+        [
+            ("truncated_json", b'{"files": ['),
+            ("list_instead_of_object", b'["etc/systemd/system/silvasonic.target"]'),
+            ("missing_files_key", b'{"release": "0.13.0+11111111", "stage2_start_pending": false}'),
+            ("wrong_type_files", b'{"files": "not-a-list"}'),
+            ("wrong_type_pending", b'{"files": [], "stage2_start_pending": "yes"}'),
+            ("invalid_utf8", b"\xff\xfe\x00"),
+            ("symlink", None),
+        ],
+    )
+    def test_c5_corrupt_managed_host_files_raises_named_error_in_every_reader(
+        self, tmp_path: Path, label: str, raw_bytes: bytes | None
+    ) -> None:
+        """C5 (accept L2): every reader raises ManagedHostStateError with path on corrupt state."""
+        inst = _load_module("silvasonic_install_c5", _INSTALL_SCRIPT)
+        root = tmp_path / label
+        state_path = root / "opt" / "silvasonic" / "managed-host-files.json"
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        if raw_bytes is None:
+            decoy = tmp_path / f"{label}_decoy.json"
+            decoy.write_text('{"files": []}\n', encoding="utf-8")
+            state_path.symlink_to(decoy)
+        else:
+            state_path.write_bytes(raw_bytes)
+
+        for reader in (
+            lambda: inst._load_managed_host_state(root),
+            lambda: inst._load_managed_host_files(root),
+            lambda: inst._load_preserved_host_files(root),
+            lambda: inst._is_stage2_start_pending(root),
+            lambda: inst._set_stage2_start_pending(root, False),
+        ):
+            with pytest.raises(inst.ManagedHostStateError) as exc_info:
+                reader()
+            assert str(state_path) in str(exc_info.value), str(exc_info.value)
+
+    def test_c5_cli_install_reports_named_error_on_corrupt_managed_host_files(
+        self, tmp_path: Path
+    ) -> None:
+        """C5: CLI install surfaces ManagedHostStateError naming the corrupt state file."""
+        root, _ = _setup_station_root(tmp_path)
+        bin_dir, _, _ = _install_fake_tools(tmp_path, root=root)
+        _init_station_env(bin_dir, root)
+        tb, _ = _build_stage2_tarball(tmp_path, stage=2)
+        state_path = root / "opt" / "silvasonic" / "managed-host-files.json"
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        state_path.write_bytes(b'{"files": [')
+
+        code, out = _run_installer(
+            bin_dir, ["--root", str(root), "install", "--skip-models", str(tb)]
+        )
+        assert code == 1, out
+        assert out["ok"] is False
+        assert str(state_path) in out["error"], out
