@@ -133,12 +133,14 @@ class TestFleetQuadlet:
         assert int(_one(unit, "Service", "TimeoutStartSec")) == 300
 
     def test_second_optional_environment_file_for_notification_channels(self) -> None:
-        """F5 (H1): optional notify.env uses systemd [Service] '-' + [Container] env pass-through.
+        """F5 (H1): optional notify.env uses [Service] EnvironmentFile=- + PodmanArgs=--env=.
 
         Quadlet's [Container] EnvironmentFile= has no '-' optional prefix and
-        treats '-/...' as a relative path; systemd's [Service] EnvironmentFile=-
-        combined with [Container] Environment=SILVASONIC_FLEET_SERVER_NOTIFY_URLS
-        makes the notification file genuinely optional without leaking host env.
+        treats '-/...' as a relative path; Quadlet on Podman 4.9 also ignores
+        a bare (value-less) [Container] Environment=KEY. Loading notify.env via
+        systemd's [Service] EnvironmentFile=- and forwarding it via
+        PodmanArgs=--env=SILVASONIC_FLEET_SERVER_NOTIFY_URLS works identically
+        on Podman 4.9 and on current Podman releases without leaking host env.
         """
         unit = _unit()
         container_env_files = unit["Container"].get("EnvironmentFile", [])
@@ -150,7 +152,12 @@ class TestFleetQuadlet:
         assert service_env_files[0].startswith("-/")
         assert "notify" in service_env_files[0].lower()
 
-        assert "SILVASONIC_FLEET_SERVER_NOTIFY_URLS" in unit["Container"].get("Environment", [])
+        container_envs = unit["Container"].get("Environment", [])
+        assert all("=" in entry for entry in container_envs), (
+            f"Bare Environment=KEY is ignored by Podman 4.9 Quadlet; use PodmanArgs=--env=KEY: "
+            f"{container_envs!r}"
+        )
+        assert _podman_args(unit).get("env") == "SILVASONIC_FLEET_SERVER_NOTIFY_URLS"
 
     def test_quadlet_dryrun_accepts_unit_and_emits_valid_hardened_execstart(
         self, tmp_path: Path
