@@ -375,8 +375,9 @@ def build_remote_restart_script(
 ) -> str:
     """Build the remote shell command that retags and recreates ONLY ``service``.
 
-    Uses ``compose("up", "-d", "--no-deps", "--force-recreate", "--no-build", service)``
-    so linked services and running Tier 2 Recorder containers are never touched.
+    Uses ``python3 scripts/compose.py recreate <service>`` (plain ``podman``
+    for that single leaf container) instead of ``podman-compose up --no-deps
+    --force-recreate``, which walks dependencies on podman-compose 1.3.0.
     """
     if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", service):
         raise ValueError(f"Invalid service name: {service!r}")
@@ -388,11 +389,6 @@ def build_remote_restart_script(
     else:
         cd_target = shlex.quote(station_dir)
 
-    py_snippet = (
-        "import sys; sys.path.insert(0, './scripts'); "
-        "from compose import compose; "
-        f"compose('up', '-d', '--no-deps', '--force-recreate', '--no-build', {service!r})"
-    )
     return "\n".join(
         [
             "set -euo pipefail",
@@ -400,7 +396,7 @@ def build_remote_restart_script(
             'export XDG_RUNTIME_DIR="/run/user/$(id -u)"',
             f"podman tag {shlex.quote(image_tag)} {shlex.quote(latest_tag)}",
             f"cd {cd_target}",
-            f"python3 -c {shlex.quote(py_snippet)}",
+            f"python3 scripts/compose.py recreate {shlex.quote(service)}",
         ]
     )
 
