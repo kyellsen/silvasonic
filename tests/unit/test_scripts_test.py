@@ -516,6 +516,7 @@ class TestTierFilteredJustTest:
             return 0
 
         with (
+            patch.object(tiers, "tags_at_commit", return_value=()),
             patch.object(tiers, "changed_paths", return_value=("README.md",)),
             patch.object(test_runner, "_pytest", side_effect=fake_pytest),
             patch.object(test_runner, "run_rust") as mock_rust,
@@ -542,6 +543,7 @@ class TestTierFilteredJustTest:
             return 0
 
         with (
+            patch.object(tiers, "tags_at_commit", return_value=()),
             patch.object(tiers, "changed_paths", return_value=("web/src/routes/+page.svelte",)),
             patch.object(test_runner, "_pytest", side_effect=fake_pytest),
             patch.object(test_runner, "run_rust") as mock_rust,

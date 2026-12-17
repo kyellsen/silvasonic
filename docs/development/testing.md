@@ -417,8 +417,8 @@ strictly the template's binding vocabulary (`push`, `paths.<tier>`, and
      tarballs for `scripts/fetch_release.py`, even after a docs-only or
      web-only merge.
 - **Fail-closed fallbacks:** an empty or all-zero `TIERS_BASE`, an unreadable
-  base commit, an empty diff, `--full`, or a tag ref (`refs/tags/...`) selects
-  **every** tier.
+  base commit, an empty diff, `--full`, a tag ref (`refs/tags/...`), or a local
+  Git tag pointing at `HEAD` (when `GITHUB_REF` is unset) selects **every** tier.
 
 `scripts/ci.py` (`just ci`, `just ci-push`, `just ci-rest`) obeys `TIERS_BASE`:
 the Python, YAML, workflow, and Containerfile static stages of `check --full`
