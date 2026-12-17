@@ -1066,6 +1066,27 @@ def _check_listening_conflicts(
     return conflicts, caddy_on_addr
 
 
+def _required_model_space_bytes(
+    old_data_dir: Path,
+    effective_cache: Path,
+    *,
+    pending_install_bytes: int,
+    pending_download_bytes: int,
+) -> tuple[int, int]:
+    """Return ``(data_fs_bytes, cache_fs_bytes)`` needed for pending model downloads and installs.
+
+    Shared by ``check`` (precondition 5) and ``forward`` (post-fetch re-check) so both reserve
+    the exact same free space for manifest models.
+    """
+    same_cache_fs = True
+    if pending_download_bytes > 0:
+        with contextlib.suppress(OSError):
+            same_cache_fs = _path_st_dev(effective_cache) == _path_st_dev(old_data_dir)
+    if same_cache_fs:
+        return pending_install_bytes + pending_download_bytes, 0
+    return pending_install_bytes, pending_download_bytes
+
+
 def _verify_cached_model_readonly(models_cache: Path | None, asset: Any) -> bool:
     """Return True iff ``asset`` is present and hash-verified in ``models_cache`` (read-only).
 
@@ -2247,6 +2268,7 @@ def _evaluate_check(
     #    assets (with count and total size) since forward fetches & verifies them before stopping
     #    Recorders (s2-16 R1).
     _ = allow_model_download
+    pending_install_bytes = 0
     if models_cache is not None and (
         models_cache.is_symlink() or (models_cache.exists() and not models_cache.is_dir())
     ):
@@ -2273,6 +2295,8 @@ def _evaluate_check(
                         present_in_data = False
                     if present_in_data:
                         continue
+                    if asset.size_bytes is not None:
+                        pending_install_bytes += asset.size_bytes
                     if _verify_cached_model_readonly(models_cache, asset):
                         continue
                     missing.append(
@@ -2313,24 +2337,22 @@ def _evaluate_check(
             except _install.InstallerError as exc:
                 _fail("models_available", str(exc))
 
-    # 5. Free space >= 2 * db_size + 1 GiB + space for any missing models to download & install.
+    # 5. Free space >= 2 * db_size + 1 GiB + space for pending model downloads & installs.
     if ctx.old_data_dir is not None and ctx.old_data_dir.is_dir():
         db_bytes = _database_total_bytes(db_path) if db_path is not None else 0
-        missing_model_bytes = ctx.missing_models_total_bytes
         effective_cache = _resolve_effective_models_cache(root, models_cache)
-        same_cache_fs = True
-        if missing_model_bytes > 0:
-            with contextlib.suppress(OSError):
-                same_cache_fs = _path_st_dev(effective_cache) == _path_st_dev(ctx.old_data_dir)
-        model_bytes_on_data_fs = 2 * missing_model_bytes if same_cache_fs else missing_model_bytes
+        model_bytes_on_data_fs, model_bytes_on_cache_fs = _required_model_space_bytes(
+            ctx.old_data_dir,
+            effective_cache,
+            pending_install_bytes=pending_install_bytes,
+            pending_download_bytes=ctx.missing_models_total_bytes,
+        )
         required_bytes = 2 * db_bytes + FREE_SPACE_MIN_EXTRA_BYTES + model_bytes_on_data_fs
         try:
             free_bytes = _disk_free_bytes(ctx.old_data_dir)
             if free_bytes < required_bytes:
                 model_note = (
-                    f" + {model_bytes_on_data_fs} missing-model bytes"
-                    if model_bytes_on_data_fs
-                    else ""
+                    f" + {model_bytes_on_data_fs} model bytes" if model_bytes_on_data_fs else ""
                 )
                 _fail(
                     "free_space",
@@ -2338,13 +2360,13 @@ def _evaluate_check(
                     f"{free_bytes} bytes free, need at least {required_bytes} "
                     f"(2 * {db_bytes} DB bytes + 1 GiB{model_note})",
                 )
-            elif not same_cache_fs and missing_model_bytes > 0:
+            elif model_bytes_on_cache_fs > 0:
                 cache_free = _disk_free_bytes(effective_cache)
-                if cache_free < missing_model_bytes:
+                if cache_free < model_bytes_on_cache_fs:
                     _fail(
                         "free_space",
                         f"insufficient free space on model cache {effective_cache}: "
-                        f"{cache_free} bytes free, need at least {missing_model_bytes} "
+                        f"{cache_free} bytes free, need at least {model_bytes_on_cache_fs} "
                         "for missing models",
                     )
         except OSError as exc:
@@ -3792,7 +3814,14 @@ def _reverify_post_fetch_preflight(
     old_data_dir = _install.under_root(root, state["old_data_host"])
     if old_data_dir.is_dir() and not old_data_dir.is_symlink():
         db_bytes = _database_total_bytes(old_data_dir / "database" / "silvasonic.db")
-        required_bytes = 2 * db_bytes + FREE_SPACE_MIN_EXTRA_BYTES + pending_install_bytes
+        effective_cache = _resolve_effective_models_cache(root, None, state)
+        data_model_bytes, _ = _required_model_space_bytes(
+            old_data_dir,
+            effective_cache,
+            pending_install_bytes=pending_install_bytes,
+            pending_download_bytes=0,
+        )
+        required_bytes = 2 * db_bytes + FREE_SPACE_MIN_EXTRA_BYTES + data_model_bytes
         try:
             free_bytes = _disk_free_bytes(old_data_dir)
         except OSError as exc:
