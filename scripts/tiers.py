@@ -262,10 +262,14 @@ def changed_paths(
     *,
     cwd: Path = PROJECT_ROOT,
 ) -> tuple[str, ...] | None:
-    """Return paths changed between ``base`` and ``head``, or ``None`` on any Git error."""
+    """Return paths changed between ``base`` and ``head``, or ``None`` on any Git error.
+
+    Passes ``--no-renames`` so moving a file out of a tiered directory reports
+    both the removed source path and the new destination path (fail-closed).
+    """
     try:
         res = subprocess.run(
-            ["git", "diff", "--name-only", f"{base}...{head}"],
+            ["git", "diff", "--name-only", "--no-renames", f"{base}...{head}"],
             cwd=cwd,
             capture_output=True,
             text=True,
