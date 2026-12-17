@@ -678,12 +678,44 @@ print(pc.config_hash(svc))
 """
 
 
+#: Compose service keys handled (or build/profile/dep metadata) by single-container recreate.
+#: Any other key raises ValueError rather than being dropped silently (review L1).
+_SUPPORTED_RECREATE_KEYS = frozenset(
+    {
+        "build",
+        "command",
+        "container_name",
+        "cpus",
+        "depends_on",
+        "env_file",
+        "environment",
+        "healthcheck",
+        "image",
+        "mem_limit",
+        "network_mode",
+        "networks",
+        "oom_score_adj",
+        "ports",
+        "privileged",
+        "profiles",
+        "restart",
+        "volumes",
+    }
+)
+
+
 def _dependents_of(
     service: str,
     services: Mapping[str, Any],
     override_services: Mapping[str, Any],
+    active_profiles: set[str],
 ) -> list[str]:
-    """Return sorted names of services that declare ``depends_on`` on ``service``."""
+    """Return sorted names of active services that declare ``depends_on`` on ``service``.
+
+    Services whose ``profiles`` are not active under ``active_profiles`` are not
+    created on the station and therefore hold no Podman ``--requires`` link to
+    ``service`` (e.g. ``api`` is a leaf when ``fleet-agent`` is not enrolled).
+    """
     dependents: list[str] = []
     for other_name, raw_cfg in services.items():
         if other_name == service or not isinstance(raw_cfg, Mapping):
@@ -691,6 +723,9 @@ def _dependents_of(
         merged = dict(raw_cfg)
         if other_name in override_services and isinstance(override_services[other_name], Mapping):
             merged = _merge_service_dicts(merged, override_services[other_name])
+        other_profiles = [str(p) for p in (merged.get("profiles") or [])]
+        if other_profiles and not (set(other_profiles) & active_profiles):
+            continue
         deps = merged.get("depends_on")
         if isinstance(deps, Mapping):
             dep_names = [str(k) for k in deps]
@@ -854,7 +889,7 @@ def build_recreate_plan(service: str, *, project_root: Path | None = None) -> Re
             f"Service {service!r} requires profile {profiles!r}, which is inactive "
             f"(active profiles: {sorted(active)})."
         )
-    dependents = _dependents_of(service, services, override_services)
+    dependents = _dependents_of(service, services, override_services, active)
     if dependents:
         names = ", ".join(dependents)
         raise ValueError(
@@ -862,6 +897,13 @@ def build_recreate_plan(service: str, *, project_root: Path | None = None) -> Re
             "Single-container recreate only supports leaf services (podman rm refuses "
             "containers required by dependents); use 'just stop && just start' or "
             "the deployment play instead."
+        )
+    unsupported = sorted(set(svc) - _SUPPORTED_RECREATE_KEYS)
+    if unsupported:
+        keys = ", ".join(unsupported)
+        raise ValueError(
+            f"Unsupported compose key(s) for single-container recreate of {service!r}: {keys}. "
+            "Translate them in scripts/compose.py or use 'just stop && just start'."
         )
 
     container_name = str(svc.get("container_name") or f"{project_name}_{service}_1")
@@ -918,6 +960,8 @@ def build_recreate_plan(service: str, *, project_root: Path | None = None) -> Re
     for label in labels:
         cmd.extend(["--label", label])
 
+    # Note: the recreated container joins the project network directly (not ``pod_<project>``)
+    # because Podman forbids ``--network`` and ``-p`` on containers inside a pod.
     top_networks = compose_data.get("networks") or {}
     resolved_networks: list[str] = []
     network_mode = svc.get("network_mode")
@@ -940,10 +984,13 @@ def build_recreate_plan(service: str, *, project_root: Path | None = None) -> Re
             resolved_networks.append(net_name)
             cmd.extend(["--network", net_name, "--network-alias", service])
 
-    # env_file: pass via --env-file so secrets stay off argv.
+    # env_file: parse with dotenv semantics (stripping quotes, matching podman-compose)
+    # and forward via subprocess env (-e KEY) so secrets stay off argv and quoted values
+    # match podman-compose instead of podman --env-file's literal-quote handling.
     raw_env_files = svc.get("env_file") or []
     if isinstance(raw_env_files, (str, dict)):
         raw_env_files = [raw_env_files]
+    env_file_vars: dict[str, str] = {}
     for entry in raw_env_files:
         path_str = entry["path"] if isinstance(entry, dict) else str(entry)
         required = entry.get("required", True) if isinstance(entry, dict) else True
@@ -951,18 +998,26 @@ def build_recreate_plan(service: str, *, project_root: Path | None = None) -> Re
         if not env_path.is_absolute():
             env_path = (root / env_path).resolve()
         if env_path.is_file():
-            cmd.extend(["--env-file", str(env_path)])
+            env_file_vars.update(_load_dotenv_map(env_path))
         elif required:
             raise ValueError(f"Required env_file not found for {service!r}: {env_path}")
 
-    # environment: pass-through keys (value None) forward via subprocess env (-e KEY)
-    # ONLY when present in .env/os.environ, keeping secrets off argv and letting the
+    # environment: overrides env_file; pass-through keys (value None) forward via
+    # subprocess env (-e KEY) ONLY when set, keeping secrets off argv and letting the
     # service's own settings supply defaults for unset keys.
+    explicit_env = _norm_env_map(svc.get("environment"))
     run_env = dict(os.environ)
-    for key, val in _norm_env_map(svc.get("environment")).items():
+    for key, val in env_file_vars.items():
+        if key not in explicit_env:
+            run_env[key] = val
+            cmd.extend(["-e", key])
+    for key, val in explicit_env.items():
         if val is None:
             if key in merged_env:
                 run_env[key] = merged_env[key]
+                cmd.extend(["-e", key])
+            elif key in env_file_vars:
+                run_env[key] = env_file_vars[key]
                 cmd.extend(["-e", key])
         else:
             expanded = _expand_compose_str(val, merged_env)
