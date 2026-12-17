@@ -7879,3 +7879,20 @@ class TestMigrateStage1ImagesAndRollback:
             assert cur_rel == fx.stage2_release
         finally:
             fx.close()
+
+    def test_native_readme_documents_real_cutover_facts_and_what_stays(self) -> None:
+        """s2-16 R2 & R4: deploy/native/README.md matches facts from the first station cut-over."""
+        readme = (_NATIVE_DIR / "README.md").read_text(encoding="utf-8")
+        cutover_section = readme.split("## Moving a Stage 1 station to Stage 2", 1)[1]
+        assert "not yet been run on a physical station" not in cutover_section
+        assert "15 s" in cutover_section
+        assert "9 of 9" in cutover_section or "9/9" in cutover_section
+        assert "systemd-run --wait --collect" in cutover_section
+        assert "setsid" in cutover_section and "nohup" in cutover_section
+        assert "exit code" in cutover_section.lower()
+        assert "rclone" in cutover_section
+        assert ":80" in cutover_section and "8080" in cutover_section
+        assert "--offline-models" in cutover_section
+        assert "stopped Stage 1 container stack" not in cutover_section
+        assert "containers" in cutover_section and "images" in cutover_section
+        assert "sha256" in cutover_section.lower() or "SHA-256" in cutover_section
