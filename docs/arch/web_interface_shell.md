@@ -168,7 +168,18 @@ The navigation above is the prototype's. The page sections of the [Feature Catal
 - **Open in the prototype:** bars, heat-map cells and dots can only be selected with a pointer. The implementation gives them keyboard access.
 - Touch targets are at least 44 px.
 
-## 10. Open Points
+## 10. Console (AS-IS)
+
+The fleet Console (`web/src/routes/(fleet)/**`, [ADR-0047](../adr/0047-fleet-stage-1-status-reports.md)) is built from the same SvelteKit application and shared shell components, narrowed to what applies to a fleet server:
+
+- **§2 Header (wide shell):** Shows the shared logo tile and app name (linking to `/stations`), followed on the right by the Station app's language menu and theme button. Station-scoped elements (menu toggle, station menu, search, time range, notifications, inspector toggle) do not appear. The rule that every status dot is paired with words applies to every station card and station detail header.
+- **§3 Panels, §4 Inspector, §5 Time range:** Do not apply; the Console has no side menu, no inspector, no global time range and no player bar.
+- **§6 Theme and language:** Applies in full (automatic theme by default, one-click toggle returning to automatic when matching the device; Paraglide catalogues in English and German). Because the Console has no Settings page, the language menu and theme button stay directly in the wide header and in the phone head (one tap away in both shells).
+- **§7 Phone shell:** Uses the same wide-shell threshold (`768 px`, `1024 px` on touch devices). Below it, the wide header becomes a phone head with a back link where a page has a parent (station detail → `/stations`) or the logo tile on `/stations`, the current page title, and the language menu and theme button. There is no tab bar, bottom sheet or mini player.
+- **§8 Area colour and content width:** Uses the `silvasonic-station` (slate) area colour and the Station app's maximum content width (`1280 px`), with multi-column card and detail grids on desktop viewports.
+- **§9 Accessibility:** Applies in full — `arbo_design` contrast tokens, keyboard navigation with visible focus, skip-to-content link, state dots paired with words, no horizontal scroll at `360 px`, and `44 px` minimum touch targets on coarse pointers.
+
+## 11. Open Points
 
 | Point | Needs |
 |---|---|

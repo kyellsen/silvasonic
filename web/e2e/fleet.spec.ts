@@ -2,9 +2,16 @@
 // the everyday view of the stations, the one most in need first, with the
 // alerts open across all of them; and the addresses of the other app, which
 // lead to the home of the one the server serves.
-import { expect, type Route, test } from "@playwright/test";
-import { clock, playBack, recorded } from "./api.ts";
-import { fleet, healthy, silent as silentStation } from "./fleet.ts";
+import { expect, type Page, type Route, test } from "@playwright/test";
+import { clock, onPhone, playBack, recorded } from "./api.ts";
+import {
+  createdLongToken,
+  degraded,
+  fleet,
+  healthy,
+  LONG_TOKEN_SECRET,
+  silent as silentStation,
+} from "./fleet.ts";
 
 /** The station's reads that a fleet server does not serve. */
 const STATION_READS = ["/api/v1/station", "/api/v1/microphones", "/api/v1/station/status"];
@@ -495,4 +502,664 @@ test("the station token panel follows every page before deciding whether tokens 
   await expect(page.getByTestId("fleet-token-row").first()).toContainText("sft_pg3x");
   await expect(page.getByTestId("fleet-tokens-none")).toHaveCount(0);
   expect(cursors).toEqual([null, "page-2", "page-3"]);
+});
+
+// ---------------------------------------------------------------------------
+// Console shell standard (gw6, web_interface_shell.md §2, §6, §7, §9, §10):
+// both pages across phone (360x780) and desktop (1280x800, 1920x1080),
+// light and dark colour schemes, English and German — checking overflow,
+// header accessible names, theme toggle (`data-theme`), language switching,
+// token wrapping, coarse-pointer 44 px targets, keyboard focus visibility,
+// paired state words, and WCAG 2.1 text contrast.
+// ---------------------------------------------------------------------------
+
+const MIN_TOUCH_PX = 43.5;
+
+const SHELL_COPY = {
+  "en-US": {
+    lang: "en",
+    stationsTitle: "Stations",
+    homeLink: "Silvasonic Console, to the stations",
+    backToStations: "All stations",
+    languageButton: "Language: English",
+    toDark: "Switch to dark",
+    toLight: "Switch to light",
+    otherLanguageName: "Deutsch",
+    otherLocale: "de-DE" as const,
+    detailSyncWord: "Synchronised",
+    tokensHeading: "Station tokens",
+  },
+  "de-DE": {
+    lang: "de",
+    stationsTitle: "Stationen",
+    homeLink: "Silvasonic Konsole, zu den Stationen",
+    backToStations: "Alle Stationen",
+    languageButton: "Sprache: Deutsch",
+    toDark: "Zu Dunkel wechseln",
+    toLight: "Zu Hell wechseln",
+    otherLanguageName: "English",
+    otherLocale: "en-US" as const,
+    detailSyncWord: "Synchronisiert",
+    tokensHeading: "Stationstoken",
+  },
+} as const;
+
+type MatrixLocale = keyof typeof SHELL_COPY;
+type MatrixScheme = "light" | "dark";
+
+const SHELL_VIEWPORTS = [
+  {
+    name: "phone",
+    phone: true,
+    viewport: { width: 360, height: 780 },
+    hasTouch: true,
+    isMobile: true,
+  },
+  {
+    name: "desktop",
+    phone: false,
+    viewport: { width: 1280, height: 800 },
+    hasTouch: false,
+    isMobile: false,
+  },
+] as const;
+
+async function settleLayout(page: Page): Promise<void> {
+  await page.evaluate(async () => {
+    if (document.fonts) await document.fonts.ready;
+    await new Promise<void>((resolve) =>
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+    );
+  });
+}
+
+async function measureOverflow(
+  page: Page,
+): Promise<{ docOver: number; mainOver: number; docSW: number; docCW: number }> {
+  return page.evaluate(() => {
+    const doc = document.documentElement;
+    const main = document.querySelector("main");
+    return {
+      docOver: doc.scrollWidth - doc.clientWidth,
+      mainOver: main ? main.scrollWidth - main.clientWidth : 0,
+      docSW: doc.scrollWidth,
+      docCW: doc.clientWidth,
+    };
+  });
+}
+
+async function sampleBodyLuminance(page: Page): Promise<{ bodyLum: number; cardLum: number }> {
+  return page.evaluate(() => {
+    const lum = (color: string): number => {
+      const canvas = document.createElement("canvas");
+      canvas.width = 1;
+      canvas.height = 1;
+      const ctx = canvas.getContext("2d", { willReadFrequently: true });
+      if (!ctx) return 1;
+      ctx.fillStyle = color;
+      ctx.fillRect(0, 0, 1, 1);
+      const [r = 255, g = 255, b = 255] = ctx.getImageData(0, 0, 1, 1).data;
+      return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+    };
+    const bodyBg = getComputedStyle(document.body).backgroundColor;
+    const card = document.querySelector<HTMLElement>(
+      '[data-testid="header"], [data-testid="phone-head"]',
+    );
+    const cardBg = card ? getComputedStyle(card).backgroundColor : bodyBg;
+    return { bodyLum: lum(bodyBg), cardLum: lum(cardBg) };
+  });
+}
+
+/**
+ * In-browser WCAG 2.1 contrast and structural accessibility audit (replaces
+ * axe-core offline): checks every visible enabled text element against its
+ * composited ancestor background (>= 4.5:1 normal, >= 3:1 large), accessible
+ * names on buttons/links, landmarks, and state-dot pairing with words.
+ */
+async function auditConsoleAccessibility(page: Page): Promise<string[]> {
+  return page.evaluate(() => {
+    const findings: string[] = [];
+
+    const shellHeads = document.querySelectorAll(
+      '[data-testid="header"], [data-testid="phone-head"]',
+    );
+    if (shellHeads.length !== 1) {
+      findings.push(`expected 1 shell header, found ${shellHeads.length}`);
+    }
+    if (document.querySelectorAll("main").length !== 1) {
+      findings.push(`expected 1 <main>, found ${document.querySelectorAll("main").length}`);
+    }
+    if (document.querySelectorAll("h1").length !== 1) {
+      findings.push(`expected 1 <h1>, found ${document.querySelectorAll("h1").length}`);
+    }
+
+    // Every visible button and link must carry a non-empty accessible name.
+    for (const el of document.querySelectorAll("button, a[href]")) {
+      const st = getComputedStyle(el);
+      if (st.display === "none" || st.visibility === "hidden" || el.classList.contains("sr-only")) {
+        continue;
+      }
+      const labelledBy = el.getAttribute("aria-labelledby");
+      const name = (
+        el.getAttribute("aria-label") ||
+        (labelledBy ? (document.getElementById(labelledBy)?.textContent ?? "") : "") ||
+        el.textContent ||
+        ""
+      ).trim();
+      if (!name) {
+        findings.push(`unnamed control: ${el.tagName.toLowerCase()} ${el.outerHTML.slice(0, 80)}`);
+      }
+    }
+
+    // Every state dot must be hidden from AT and paired with words in its card/row.
+    for (const dot of document.querySelectorAll("[data-tone]")) {
+      if (dot.tagName === "SPAN" && dot.getAttribute("aria-hidden") !== "true") {
+        findings.push("state dot missing aria-hidden=true");
+      }
+      const container = dot.closest("header, li, dl");
+      if (!container || (container.textContent ?? "").trim().length === 0) {
+        findings.push("state dot without adjacent words");
+      }
+    }
+    for (const card of document.querySelectorAll('[data-testid="fleet-station"]')) {
+      const link = card.querySelector("h2 a");
+      const describedBy = link?.getAttribute("aria-describedby") ?? "";
+      const descText = describedBy
+        ? (document.getElementById(describedBy)?.textContent ?? "").trim()
+        : "";
+      if (!descText) {
+        findings.push("station card link missing aria-describedby state words");
+      }
+    }
+
+    // WCAG 2.1 text contrast audit over every visible, enabled DOM text node.
+    const canvas = document.createElement("canvas");
+    canvas.width = 1;
+    canvas.height = 1;
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+    if (!ctx) return findings;
+
+    const chan = (v: number): number => {
+      const s = v / 255;
+      return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+    };
+    const relLum = (r: number, g: number, b: number): number =>
+      0.2126 * chan(r) + 0.7152 * chan(g) + 0.0722 * chan(b);
+
+    const compositeBackground = (el: Element): [number, number, number] => {
+      const chain: string[] = [];
+      let cur: Element | null = el;
+      while (cur) {
+        const bg = getComputedStyle(cur).backgroundColor;
+        if (bg && bg !== "transparent" && bg !== "rgba(0, 0, 0, 0)") chain.push(bg);
+        cur = cur.parentElement;
+      }
+      ctx.clearRect(0, 0, 1, 1);
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, 1, 1);
+      for (let i = chain.length - 1; i >= 0; i -= 1) {
+        ctx.fillStyle = chain[i] ?? "transparent";
+        ctx.fillRect(0, 0, 1, 1);
+      }
+      const [r = 255, g = 255, b = 255] = ctx.getImageData(0, 0, 1, 1).data;
+      return [r, g, b];
+    };
+
+    const compositeForeground = (
+      fgColor: string,
+      bgRgb: [number, number, number],
+    ): [number, number, number] => {
+      ctx.clearRect(0, 0, 1, 1);
+      ctx.fillStyle = `rgb(${bgRgb[0]}, ${bgRgb[1]}, ${bgRgb[2]})`;
+      ctx.fillRect(0, 0, 1, 1);
+      ctx.fillStyle = fgColor;
+      ctx.fillRect(0, 0, 1, 1);
+      const [r = 0, g = 0, b = 0] = ctx.getImageData(0, 0, 1, 1).data;
+      return [r, g, b];
+    };
+
+    const seen = new Set<Element>();
+    const skipTags = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "TITLE", "OPTION", "OPTGROUP"]);
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    let node = walker.nextNode();
+    while (node) {
+      if ((node.textContent ?? "").trim().length > 0 && node.parentElement) {
+        const el = node.parentElement;
+        if (!seen.has(el) && !skipTags.has(el.tagName)) {
+          seen.add(el);
+          if (
+            !el.closest("[disabled], [aria-disabled='true'], svg, canvas, .sr-only") &&
+            !el.classList.contains("sr-only")
+          ) {
+            const st = getComputedStyle(el);
+            const rect = el.getBoundingClientRect();
+            if (
+              st.display !== "none" &&
+              st.visibility !== "hidden" &&
+              Number.parseFloat(st.opacity) > 0 &&
+              rect.width > 0 &&
+              rect.height > 0
+            ) {
+              const bgRgb = compositeBackground(el);
+              const fgRgb = compositeForeground(st.color, bgRgb);
+              const l1 = relLum(fgRgb[0], fgRgb[1], fgRgb[2]);
+              const l2 = relLum(bgRgb[0], bgRgb[1], bgRgb[2]);
+              const contrast = (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+              const fontSize = Number.parseFloat(st.fontSize);
+              const fontWeight = Number.parseInt(st.fontWeight, 10) || 400;
+              const isLarge = fontSize >= 24 || (fontSize >= 18.66 && fontWeight >= 700);
+              const threshold = isLarge ? 3.0 : 4.5;
+              if (contrast < threshold) {
+                const snippet = (el.textContent ?? "").trim().replace(/\s+/g, " ").slice(0, 32);
+                findings.push(
+                  `low contrast ${contrast.toFixed(2)}:1 (< ${threshold}:1) on <${el.tagName.toLowerCase()}> "${snippet}"`,
+                );
+              }
+            }
+          }
+        }
+      }
+      node = walker.nextNode();
+    }
+
+    return findings;
+  });
+}
+
+/** Checks every visible interactive control on a coarse-pointer phone hits >= 44 x 44 px. */
+async function auditConsoleTouchTargets(page: Page): Promise<string[]> {
+  return page.evaluate((threshold) => {
+    const selector =
+      'button, a[href], input:not([type="hidden"]), select, textarea, [role="radio"], [role="menuitemradio"]';
+    const findings: string[] = [];
+
+    for (const el of document.querySelectorAll(selector)) {
+      const st = getComputedStyle(el);
+      if (
+        st.display === "none" ||
+        st.visibility === "hidden" ||
+        Number.parseFloat(st.opacity) === 0
+      )
+        continue;
+      const srOnly = el.classList.contains("sr-only");
+      const labelledInput =
+        el instanceof HTMLInputElement &&
+        (el.type === "checkbox" || el.type === "radio") &&
+        el.labels !== null &&
+        el.labels.length > 0;
+      if (srOnly && !labelledInput) continue;
+
+      const rect = el.getBoundingClientRect();
+      if (!labelledInput && rect.width <= 2 && rect.height <= 2) continue;
+
+      let effW = srOnly ? 0 : rect.width;
+      let effH = srOnly ? 0 : rect.height;
+
+      if (!srOnly) {
+        for (const pseudo of ["::after", "::before"] as const) {
+          const ps = getComputedStyle(el, pseudo);
+          if (ps.content && ps.content !== "none" && ps.pointerEvents !== "none") {
+            const pw = Number.parseFloat(ps.width);
+            const ph = Number.parseFloat(ps.height);
+            if (!Number.isNaN(pw) && pw > effW) effW = pw;
+            if (!Number.isNaN(ph) && ph > effH) effH = ph;
+          }
+        }
+      }
+
+      if (labelledInput && el.labels) {
+        for (const label of el.labels) {
+          const lr = label.getBoundingClientRect();
+          if (lr.width > effW) effW = lr.width;
+          if (lr.height > effH) effH = lr.height;
+        }
+      }
+
+      if (effW < threshold || effH < threshold) {
+        const name = (el.getAttribute("aria-label") || el.textContent || "")
+          .trim()
+          .replace(/\s+/g, " ")
+          .slice(0, 32);
+        findings.push(
+          `${el.tagName.toLowerCase()} "${name}": ${Math.round(effW * 10) / 10}x${Math.round(effH * 10) / 10}px`,
+        );
+      }
+    }
+
+    return findings;
+  }, MIN_TOUCH_PX);
+}
+
+test.describe("Console shell across viewports, schemes and languages", () => {
+  for (const vp of SHELL_VIEWPORTS) {
+    for (const scheme of ["light", "dark"] as const satisfies readonly MatrixScheme[]) {
+      for (const locale of ["en-US", "de-DE"] as const satisfies readonly MatrixLocale[]) {
+        test(`${vp.name} (${vp.viewport.width}x${vp.viewport.height}), ${scheme}, ${locale}: header, overflow, theme, language and contrast`, async ({
+          browser,
+        }, testInfo) => {
+          test.skip(
+            onPhone(testInfo.project.name),
+            "matrix runs dedicated phone and desktop contexts once",
+          );
+          const copy = SHELL_COPY[locale];
+          const other = SHELL_COPY[copy.otherLocale];
+
+          const context = await browser.newContext({
+            viewport: vp.viewport,
+            hasTouch: vp.hasTouch,
+            isMobile: vp.isMobile,
+            colorScheme: scheme,
+            locale,
+            timezoneId: "Europe/Berlin",
+            baseURL: testInfo.project.use.baseURL,
+          });
+          const page = await context.newPage();
+
+          try {
+            await playBack(page, fleet);
+            await page.route(
+              (url) => url.pathname === "/api/v1/station-tokens",
+              async (route) => {
+                if (route.request().method() === "POST") {
+                  const body = route.request().postDataJSON() as {
+                    name: string;
+                    station_id: string;
+                  };
+                  await route.fulfill({
+                    status: 201,
+                    contentType: "application/json",
+                    body: JSON.stringify(createdLongToken(body.name, body.station_id)),
+                  });
+                  return;
+                }
+                await route.fallback();
+              },
+            );
+
+            // 1. Stations list page (/stations)
+            await page.goto("/stations");
+            await expect(page.getByTestId("fleet-station")).toHaveCount(2);
+            await settleLayout(page);
+
+            const headTestId = vp.phone ? "phone-head" : "header";
+            const head = page.getByTestId(headTestId);
+            await expect(page.locator("[data-shell]")).toHaveAttribute(
+              "data-shell",
+              vp.phone ? "phone" : "wide",
+            );
+            await expect(head).toBeVisible();
+
+            if (vp.phone) {
+              await expect(page.getByTestId("header")).toHaveCount(0);
+              await expect(page.getByTestId("fleet-back")).toHaveCount(0);
+              await expect(page.getByTestId("phone-head-title")).toHaveText(copy.stationsTitle);
+            } else {
+              await expect(page.getByTestId("phone-head")).toHaveCount(0);
+              const home = head.getByRole("link", { name: copy.homeLink });
+              await expect(home).toBeVisible();
+              await expect(home).toHaveAttribute("href", "/stations");
+              // Station-only shell controls must not appear in the Console.
+              for (const absent of [
+                "station-menu",
+                "range-control",
+                "notifications",
+                "menu",
+                "inspector",
+                "tab-bar",
+              ]) {
+                await expect(page.getByTestId(absent)).toHaveCount(0);
+              }
+            }
+
+            // Accessible names of language menu and theme button in the active language.
+            const expectedThemeLabel = scheme === "dark" ? copy.toLight : copy.toDark;
+            await expect(head.getByRole("button", { name: copy.languageButton })).toBeVisible();
+            await expect(head.getByRole("button", { name: expectedThemeLabel })).toBeVisible();
+
+            // No horizontal overflow on /stations.
+            const listOverflow = await measureOverflow(page);
+            expect(
+              listOverflow.docOver,
+              `/stations doc overflow (${listOverflow.docSW}/${listOverflow.docCW})`,
+            ).toBeLessThanOrEqual(0);
+            expect(listOverflow.mainOver, "/stations main overflow").toBeLessThanOrEqual(0);
+
+            // Computed surface reflects light vs dark colorScheme.
+            const listSurface = await sampleBodyLuminance(page);
+            if (scheme === "dark") {
+              expect(listSurface.bodyLum).toBeLessThan(0.25);
+              expect(listSurface.cardLum).toBeLessThan(0.3);
+            } else {
+              expect(listSurface.bodyLum).toBeGreaterThan(0.75);
+            }
+
+            // Desktop 1280x800 uses two columns of cards within the Station app's 1280 px max width.
+            if (!vp.phone) {
+              const layout = await page.evaluate(() => {
+                const content = document.querySelector<HTMLElement>(
+                  '[data-testid="console-content"]',
+                );
+                const cards = [
+                  ...document.querySelectorAll<HTMLElement>('[data-testid="fleet-station"]'),
+                ].map((el) => el.getBoundingClientRect());
+                return {
+                  contentWidth: content?.getBoundingClientRect().width ?? 0,
+                  firstTop: cards[0]?.top ?? 0,
+                  secondTop: cards[1]?.top ?? -1,
+                  firstLeft: cards[0]?.left ?? 0,
+                  secondLeft: cards[1]?.left ?? 0,
+                };
+              });
+              expect(layout.contentWidth).toBeLessThanOrEqual(1280);
+              expect(Math.abs(layout.firstTop - layout.secondTop)).toBeLessThanOrEqual(2);
+              expect(layout.secondLeft).toBeGreaterThan(layout.firstLeft);
+            }
+
+            // WCAG contrast, landmarks, names, and state-dot word pairing on /stations.
+            expect(await auditConsoleAccessibility(page)).toEqual([]);
+            if (vp.phone) {
+              expect(await auditConsoleTouchTargets(page)).toEqual([]);
+            }
+
+            // 2. Station detail page (/stations/<id>)
+            await page.goto(`/stations/${healthy.id}`);
+            await expect(page.getByTestId("fleet-station-detail")).toBeVisible();
+            await settleLayout(page);
+
+            if (vp.phone) {
+              const back = head.getByRole("link", { name: copy.backToStations });
+              await expect(back).toBeVisible();
+              await expect(back).toHaveAttribute("href", "/stations");
+              await expect(page.getByTestId("phone-head-title")).toHaveText(healthy.name);
+            } else {
+              await expect(page.getByTestId("fleet-back")).toBeVisible();
+              const detailGrid = await page.evaluate(() => {
+                const status = document
+                  .querySelector('[data-testid="fleet-detail-status"]')
+                  ?.getBoundingClientRect();
+                const mics = document
+                  .querySelector('[data-testid="fleet-detail-microphones"]')
+                  ?.getBoundingClientRect();
+                return {
+                  statusTop: status?.top ?? 0,
+                  micsTop: mics?.top ?? -1,
+                  statusLeft: status?.left ?? 0,
+                  micsLeft: mics?.left ?? 0,
+                };
+              });
+              expect(Math.abs(detailGrid.statusTop - detailGrid.micsTop)).toBeLessThanOrEqual(2);
+              expect(detailGrid.micsLeft).toBeGreaterThan(detailGrid.statusLeft);
+            }
+
+            const detailOverflow = await measureOverflow(page);
+            expect(detailOverflow.docOver, "detail doc overflow").toBeLessThanOrEqual(0);
+            expect(detailOverflow.mainOver, "detail main overflow").toBeLessThanOrEqual(0);
+
+            // On a 360 px phone, creating a long token wraps instead of widening the page.
+            if (vp.phone) {
+              await page.getByTestId("fleet-token-name-input").fill("Phone-wrapping-token");
+              await page.getByTestId("fleet-token-create").click();
+              const secret = page.getByTestId("fleet-token-secret");
+              await expect(secret).toHaveText(LONG_TOKEN_SECRET);
+              await settleLayout(page);
+
+              const afterTokenOverflow = await measureOverflow(page);
+              expect(
+                afterTokenOverflow.docOver,
+                "detail overflow after showing long token secret",
+              ).toBeLessThanOrEqual(0);
+              const secretBox = await secret.evaluate((el) => {
+                const r = el.getBoundingClientRect();
+                const lh = Number.parseFloat(getComputedStyle(el).lineHeight) || 16;
+                return { right: r.right, height: r.height, lineHeight: lh };
+              });
+              expect(secretBox.right).toBeLessThanOrEqual(vp.viewport.width + 1);
+              expect(secretBox.height).toBeGreaterThan(secretBox.lineHeight * 1.4);
+              expect(await auditConsoleTouchTargets(page)).toEqual([]);
+            }
+
+            expect(await auditConsoleAccessibility(page)).toEqual([]);
+
+            // 3. Theme button flips `data-theme` and returns to automatic on the second click (§6).
+            const html = page.locator("html");
+            await expect(html).not.toHaveAttribute("data-theme", /.+/);
+            const flipped: MatrixScheme = scheme === "dark" ? "light" : "dark";
+            await head.getByRole("button", { name: expectedThemeLabel }).click();
+            await expect(html).toHaveAttribute("data-theme", flipped);
+            const flippedThemeLabel = flipped === "dark" ? copy.toLight : copy.toDark;
+            await expect(head.getByRole("button", { name: flippedThemeLabel })).toBeVisible();
+            const flippedSurface = await sampleBodyLuminance(page);
+            if (flipped === "dark") {
+              expect(flippedSurface.bodyLum).toBeLessThan(0.25);
+            } else {
+              expect(flippedSurface.bodyLum).toBeGreaterThan(0.75);
+            }
+            await head.getByRole("button", { name: flippedThemeLabel }).click();
+            await expect(html).not.toHaveAttribute("data-theme", /.+/);
+            await expect(head.getByRole("button", { name: expectedThemeLabel })).toBeVisible();
+
+            // 4. Language menu changes visible text, <html lang> and header control accessible names.
+            await head.getByRole("button", { name: copy.languageButton }).click();
+            await page.getByRole("menuitemradio", { name: copy.otherLanguageName }).click();
+            await expect(html).toHaveAttribute("lang", other.lang);
+            await expect(page.getByTestId("fleet-detail-status")).toContainText(
+              other.detailSyncWord,
+            );
+            await expect(page.getByTestId("fleet-detail-tokens")).toBeVisible();
+            await expect(page.getByRole("heading", { name: other.tokensHeading })).toBeVisible();
+            await expect(head.getByRole("button", { name: other.languageButton })).toBeVisible();
+            await expect(
+              head.getByRole("button", {
+                name: scheme === "dark" ? other.toLight : other.toDark,
+              }),
+            ).toBeVisible();
+            if (vp.phone) {
+              await expect(head.getByRole("link", { name: other.backToStations })).toBeVisible();
+            } else {
+              await expect(head.getByRole("link", { name: other.homeLink })).toBeVisible();
+            }
+          } finally {
+            await context.close();
+          }
+        });
+      }
+    }
+  }
+});
+
+test("desktop 1920x1080 uses the Station app content width and every control shows keyboard focus", async ({
+  page,
+}, testInfo) => {
+  test.skip(onPhone(testInfo.project.name), "desktop width and keyboard focus check");
+  await page.setViewportSize({ width: 1920, height: 1080 });
+  await playBack(page, {
+    ...fleet,
+    "/stations": { items: [healthy, silentStation, degraded], next_cursor: null },
+  });
+
+  await page.goto("/stations");
+  await expect(page.getByTestId("fleet-station")).toHaveCount(3);
+  await settleLayout(page);
+
+  const metrics = await page.evaluate(() => {
+    const content = document.querySelector<HTMLElement>('[data-testid="console-content"]');
+    const rect = content?.getBoundingClientRect();
+    const cards = [...document.querySelectorAll<HTMLElement>('[data-testid="fleet-station"]')].map(
+      (el) => el.getBoundingClientRect(),
+    );
+    return {
+      contentWidth: rect?.width ?? 0,
+      contentLeft: rect?.left ?? 0,
+      firstTop: cards[0]?.top ?? 0,
+      secondTop: cards[1]?.top ?? -1,
+      thirdTop: cards[2]?.top ?? 0,
+      firstLeft: cards[0]?.left ?? 0,
+      secondLeft: cards[1]?.left ?? 0,
+    };
+  });
+  expect(metrics.contentWidth).toBeLessThanOrEqual(1280);
+  expect(metrics.contentWidth).toBeGreaterThanOrEqual(1200);
+  expect(metrics.contentLeft).toBeGreaterThan(250);
+  expect(Math.abs(metrics.firstTop - metrics.secondTop)).toBeLessThanOrEqual(2);
+  expect(metrics.secondLeft).toBeGreaterThan(metrics.firstLeft);
+  expect(metrics.thirdTop).toBeGreaterThan(metrics.firstTop + 50);
+
+  // Keyboard Tab reaches the skip link, header controls, alert filters, and station card links with visible focus.
+  const focused: string[] = [];
+  for (let i = 0; i < 10; i += 1) {
+    await page.keyboard.press("Tab");
+    const info = await page.evaluate(() => {
+      const el = document.activeElement as HTMLElement | null;
+      if (!el) return null;
+      const indicator =
+        el instanceof HTMLInputElement && el.classList.contains("sr-only") && el.labels?.[0]
+          ? el.labels[0]
+          : el;
+      const st = getComputedStyle(indicator);
+      const hasOutline = st.outlineStyle !== "none" && Number.parseFloat(st.outlineWidth) >= 2;
+      const hasRing = st.boxShadow !== "none";
+      const inCard = el.closest('[data-testid="fleet-station"]') !== null;
+      return {
+        tag: el.tagName.toLowerCase(),
+        testid: el.getAttribute("data-testid") ?? (inCard ? "fleet-station-link" : ""),
+        visibleFocus: hasOutline || hasRing,
+      };
+    });
+    expect(info).not.toBeNull();
+    if (info) {
+      expect(
+        info.visibleFocus,
+        `Tab #${i + 1} (${info.tag} ${info.testid}) missing focus ring`,
+      ).toBe(true);
+      focused.push(`${info.tag}:${info.testid}`);
+    }
+  }
+  expect(focused).toContain("a:console-home");
+  expect(focused).toContain("button:theme-toggle");
+  expect(focused).toContain("a:fleet-station-link");
+
+  // Detail page also holds its two-column sections within 1280 px at 1920x1080.
+  await page.goto(`/stations/${healthy.id}`);
+  await expect(page.getByTestId("fleet-station-detail")).toBeVisible();
+  await settleLayout(page);
+  const detail = await page.evaluate(() => {
+    const content = document.querySelector<HTMLElement>('[data-testid="console-content"]');
+    const storageCard = document
+      .querySelector('[data-testid="fleet-detail-storage"] [data-slot="card"]')
+      ?.getBoundingClientRect();
+    const timelineCard = document
+      .querySelector('[data-testid="fleet-detail-timeline"]')
+      ?.closest('[data-slot="card"]')
+      ?.getBoundingClientRect();
+    return {
+      contentWidth: content?.getBoundingClientRect().width ?? 0,
+      storageTop: storageCard?.top ?? 0,
+      timelineTop: timelineCard?.top ?? -1,
+      storageLeft: storageCard?.left ?? 0,
+      timelineLeft: timelineCard?.left ?? 0,
+    };
+  });
+  expect(detail.contentWidth).toBeLessThanOrEqual(1280);
+  expect(Math.abs(detail.storageTop - detail.timelineTop)).toBeLessThanOrEqual(2);
+  expect(detail.timelineLeft).toBeGreaterThan(detail.storageLeft);
 });
