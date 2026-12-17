@@ -7893,6 +7893,53 @@ class TestMigratePreStopModelFetch:
         finally:
             fx.close()
 
+    def test_check_free_space_precondition_includes_missing_models_size(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """s2-16 L4: free_space check must reserve room for missing models to download & install."""
+        declared_model_bytes = 200 * 1024 * 1024  # 200 MiB declared missing model
+        models = [
+            {
+                "id": "large-model-v1",
+                "path": "birdnet/large.onnx",
+                "source_url": "https://example.invalid/models/large.onnx",
+                "size_bytes": declared_model_bytes,
+                "sha256": "a" * 64,
+                "license": "MIT",
+            }
+        ]
+        fx = _setup_stage1_station(tmp_path, include_model_in_data=False)
+        try:
+            s2_tb, s2_rel = _build_release_tarball(
+                tmp_path / "s2-l4",
+                version="0.13.0",
+                commit="44444444" * 5,
+                stage=2,
+                models=models,
+            )
+            fx.stage2_tarball = s2_tb
+            fx.stage2_release = s2_rel
+
+            mod = _load_migrate_module(reload=True)
+            db_bytes = mod._database_total_bytes(fx.old_data_dir / "database" / "silvasonic.db")
+            one_gib = 1024 * 1024 * 1024
+            # Enough for 2*db + 1 GiB, but NOT enough for 2*db + 1 GiB + 2*missing_models.
+            tight_free = one_gib + 2 * db_bytes + declared_model_bytes
+            monkeypatch.setattr(mod, "_disk_free_bytes", lambda _p: tight_free)
+
+            code, out = _run_migrate_in_process(mod, fx, _check_argv(fx), monkeypatch)
+            assert code == 3, out
+            names = [p["name"] for p in out["failed_preconditions"]]
+            assert "free_space" in names, out
+
+            # Exact boundary (2*db + 1 GiB + 2*missing_models on same fs) passes.
+            exact_free = one_gib + 2 * db_bytes + 2 * declared_model_bytes
+            monkeypatch.setattr(mod, "_disk_free_bytes", lambda _p: exact_free)
+            code_ok, out_ok = _run_migrate_in_process(mod, fx, _check_argv(fx), monkeypatch)
+            assert code_ok == 0, out_ok
+        finally:
+            fx.close()
+
 
 @pytest.mark.unit
 class TestMigrateStage1ImagesAndRollback:
