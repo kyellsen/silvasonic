@@ -2316,3 +2316,116 @@ class TestS11cAcceptReviewFixes:
         assert len(res.data["checks"]) == 9
         units_issues = " ".join(res.check("units")["issues"])
         assert str(station.managed_state_path) in units_issues, units_issues
+
+    def test_a1_l1_toctou_race_when_sidecars_vanish_creates_zero_wal_or_shm(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A1 (L1): sidecar TOCTOU race never causes sqlite3 to create -wal or -shm."""
+        mod = _load_station_module("accept_station_a1_race")
+        db_dir = tmp_path / "database"
+        db_dir.mkdir()
+        db_path = db_dir / "silvasonic.db"
+        _init_station_db(db_path, user_version=5)
+        assert sorted(p.name for p in db_dir.iterdir()) == ["silvasonic.db"]
+
+        # Simulate L1 race: lstat reports both -wal and -shm present right before connect,
+        # while the real directory contains only silvasonic.db.
+        real_lstat = os.lstat
+        db_st = real_lstat(db_path)
+        wal_str = f"{db_path}-wal"
+        shm_str = f"{db_path}-shm"
+
+        def _racy_lstat(path: os.PathLike[str] | str, *args: Any, **kwargs: Any) -> os.stat_result:
+            if os.fspath(path) in (wal_str, shm_str):
+                return db_st
+            return real_lstat(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, "lstat", _racy_lstat)
+        ver, _, err = mod._read_sqlite_user_version_ro(db_path)
+        monkeypatch.undo()
+
+        assert err is None, err
+        assert ver == 5
+        assert sorted(p.name for p in db_dir.iterdir()) == ["silvasonic.db"]
+
+        # Same TOCTOU race against the delegated runuser helper script.
+        helper_runner = (
+            "import os\n"
+            f"wal_str = {wal_str!r}\n"
+            f"shm_str = {shm_str!r}\n"
+            f"db_st = os.lstat({str(db_path)!r})\n"
+            "real_lstat = os.lstat\n"
+            "def _racy_lstat(p, *a, **kw):\n"
+            "    return db_st if os.fspath(p) in (wal_str, shm_str) else real_lstat(p, *a, **kw)\n"
+            "os.lstat = _racy_lstat\n"
+            f"exec({mod._SQLITE_USER_VERSION_NO_SHM_HELPER!r}, {{}})\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", helper_runner],
+            input=json.dumps({"db_path": str(db_path)}),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert json.loads(proc.stdout.strip()) == {"user_version": 5}
+        assert sorted(p.name for p in db_dir.iterdir()) == ["silvasonic.db"]
+
+    def test_a1_l1_directory_listing_unchanged_with_and_without_active_writer(
+        self, tmp_path: Path
+    ) -> None:
+        """A1: database directory listing is identical before & after with/without a writer."""
+        mod = _load_station_module("accept_station_a1_writer")
+        station = _FakeStage2Station(
+            tmp_path / "writer_case",
+            include_recorder=False,
+            min_schema_version=5,
+            db_user_version=5,
+        )
+        db_dir = station.db_path.parent
+        try:
+            # 1. Closed WAL DB (no writer): listing stays ['silvasonic.db'].
+            before_closed = sorted(p.name for p in db_dir.iterdir())
+            assert before_closed == ["silvasonic.db"]
+            res_closed = station.run_cli(station.default_argv(extra=["--skip-recorder"]))
+            after_closed = sorted(p.name for p in db_dir.iterdir())
+            assert res_closed.returncode == 0, res_closed.stdout
+            assert res_closed.check("database")["user_version"] == 5
+            assert after_closed == before_closed
+
+            # 2. Active writer holding DB open with uncheckpointed user_version=6 in WAL
+            #    plus an open uncommitted write transaction.
+            writer = sqlite3.connect(station.db_path, isolation_level=None)
+            try:
+                writer.execute("PRAGMA journal_mode=WAL")
+                writer.execute("PRAGMA wal_autocheckpoint=0")
+                writer.execute("PRAGMA user_version = 6")
+                writer.execute("CREATE TABLE IF NOT EXISTS probe (v INTEGER)")
+                writer.execute("INSERT INTO probe VALUES (1)")
+                writer.execute("BEGIN IMMEDIATE")
+                writer.execute("INSERT INTO probe VALUES (2)")
+
+                before_open = sorted(p.name for p in db_dir.iterdir())
+                assert "silvasonic.db-wal" in before_open
+                assert "silvasonic.db-shm" in before_open
+
+                ver_open, _, err_open = mod._read_sqlite_user_version_ro(station.db_path)
+                after_open = sorted(p.name for p in db_dir.iterdir())
+                assert err_open is None, err_open
+                assert ver_open == 6
+                assert after_open == before_open
+
+                writer.execute("COMMIT")
+            finally:
+                writer.close()
+
+            # 3. After writer closes cleanly, sidecars are gone and check creates none.
+            before_post = sorted(p.name for p in db_dir.iterdir())
+            assert before_post == ["silvasonic.db"]
+            res_post = station.run_cli(station.default_argv(extra=["--skip-recorder"]))
+            after_post = sorted(p.name for p in db_dir.iterdir())
+            assert res_post.returncode == 0, res_post.stdout
+            assert res_post.check("database")["user_version"] == 6
+            assert after_post == before_post
+        finally:
+            station.close()
