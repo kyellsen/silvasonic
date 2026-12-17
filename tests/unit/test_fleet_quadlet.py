@@ -103,9 +103,18 @@ class TestFleetQuadlet:
         assert _one(unit, "Container", "HealthStartPeriod") == compose["start_period"]
 
     def test_systemd_waits_longer_than_podman_stops(self) -> None:
-        """Otherwise systemd kills the container while Podman still stops it."""
+        """Otherwise systemd kills the container while Podman still stops it.
+
+        Stop timeout goes through ``PodmanArgs=--stop-timeout=...`` rather than
+        ``[Container] StopTimeout=`` so the unit loads on Podman 4.9 Quadlet
+        (Ubuntu 24.04 / Debian) as well as Podman 5/6.
+        """
         unit = _unit()
-        stop = int(_one(unit, "Container", "StopTimeout"))
+        assert "StopTimeout" not in unit["Container"], (
+            "Quadlet [Container] StopTimeout= is unsupported on Podman 4.9; "
+            "use PodmanArgs=--stop-timeout=<seconds> instead"
+        )
+        stop = int(_podman_args(unit)["stop-timeout"])
 
         assert int(_one(unit, "Service", "TimeoutStopSec")) > stop
         assert _one(unit, "Service", "Restart") == "always"
@@ -171,13 +180,16 @@ class TestFleetQuadlet:
         assert len(exec_lines) == 1, f"Expected one ExecStart line, got:\n{output}"
         exec_start = exec_lines[0]
 
-        env_files = re.findall(r"--env-file\s+(\S+)", exec_start)
+        env_files = re.findall(r"--env-file(?:=|\s+)(\S+)", exec_start)
         assert env_files == ["/etc/silvasonic-fleet/fleet.env"], (
             f"Unexpected --env-file args in ExecStart: {env_files!r}"
         )
         assert "/-/" not in exec_start
-        assert "--env SILVASONIC_FLEET_SERVER_NOTIFY_URLS" in exec_start
-        assert "--cap-drop all" in exec_start
-        assert "--security-opt=no-new-privileges" in exec_start
+        assert re.search(
+            r"(?:--env|-e)(?:=|\s+)SILVASONIC_FLEET_SERVER_NOTIFY_URLS(?:\s|$)", exec_start
+        )
+        assert re.search(r"--cap-drop(?:=|\s+)(?:all|ALL)\b", exec_start)
+        assert re.search(r"--security-opt(?:=|\s+)no-new-privileges", exec_start)
         assert "--read-only" in exec_start
-        assert "--tmpfs /tmp" in exec_start
+        assert re.search(r"--tmpfs(?:=|\s+)/tmp(?::|\s|$)", exec_start)
+        assert re.search(r"--stop-timeout(?:=|\s+)30\b", exec_start)
