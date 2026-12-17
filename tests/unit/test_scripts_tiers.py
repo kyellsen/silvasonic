@@ -231,12 +231,15 @@ class TestRealPathTable:
                         found.add(scripts_dir / f"{top}.py")
             return found
 
-        # Check every script under scripts/ that selects any expensive tier.
+        # Check every script explicitly named in an active tier (skipping unit-only scripts
+        # and fail-closed global orchestrators such as ci.py / test.py that dispatch to
+        # tier-specific modules).
         violations: list[str] = []
         for script_path in sorted(scripts_dir.glob("*.py")):
             rel = script_path.relative_to(_ROOT).as_posix()
-            caller_tiers = tiers.select_tiers_for_paths([rel], cfg).tiers
-            if caller_tiers == frozenset(cfg.push):
+            caller_sel = tiers.select_tiers_for_paths([rel], cfg)
+            caller_tiers = caller_sel.tiers
+            if caller_sel.all_selected or caller_tiers == frozenset(cfg.push):
                 continue
             # BFS over transitive local imports under scripts/*.py
             visited: set[Path] = set()
