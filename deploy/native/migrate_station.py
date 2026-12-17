@@ -1476,6 +1476,41 @@ def _validate_resume_tarball(root: Path, tarball: Path, state: dict[str, Any]) -
         )
 
 
+def _validate_resume_options(root: Path, args: argparse.Namespace, state: dict[str, Any]) -> None:
+    """Refuse resuming ``forward`` if ``--station-user`` or post-Step-6 gateway address changed."""
+    recorded_user = state.get("station_user")
+    if isinstance(recorded_user, str) and recorded_user and args.station_user != recorded_user:
+        raise MigrateError(
+            EXIT_PRECONDITION,
+            f"--station-user {args.station_user!r} does not match in-progress migration "
+            f"station_user {recorded_user!r}; pass the original value or run 'rollback' first",
+            extra={
+                "failed_step": "resume_options_check",
+                "recording": _measure_recording_now(root, state),
+            },
+        )
+    if args.gateway_address is not None:
+        completed = set(state.get("completed_steps", []))
+        recorded_gw_arg = state.get("gateway_address_arg")
+        recorded_gw = state.get("gateway_address")
+        expected_gw = (
+            recorded_gw_arg.strip()
+            if isinstance(recorded_gw_arg, str) and recorded_gw_arg.strip()
+            else (recorded_gw.strip() if isinstance(recorded_gw, str) else "")
+        )
+        if "write_credentials" in completed and args.gateway_address.strip() != expected_gw:
+            raise MigrateError(
+                EXIT_PRECONDITION,
+                f"--gateway-address {args.gateway_address!r} cannot be changed after "
+                f"write_credentials completed (recorded {expected_gw!r}); pass the original "
+                "value or run 'rollback' first",
+                extra={
+                    "failed_step": "resume_options_check",
+                    "recording": _measure_recording_now(root, state),
+                },
+            )
+
+
 def _evaluate_check(
     *,
     root: Path,
@@ -3906,6 +3941,7 @@ def _cmd_forward_locked(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         assert state is not None
         completed_ref[:] = list(state.get("completed_steps", []))
         _validate_resume_tarball(root, args.tarball, state)
+        _validate_resume_options(root, args, state)
         if dry_run:
             return EXIT_OK, {
                 "ok": True,
