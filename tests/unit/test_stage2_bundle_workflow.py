@@ -25,6 +25,8 @@ from __future__ import annotations
 import ast
 import re
 import shlex
+import stat
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -428,6 +430,55 @@ class TestStage2BundleWorkflow:
         assert len(py_blocks) >= 3, "expected embedded Python proof blocks"
         for idx, block in enumerate(py_blocks):
             ast.parse(block, filename=f"stage2-bundle.yml:PYEOF[{idx}]")
+
+    @pytest.mark.parametrize(
+        "result_file",
+        ["/tmp/install-result.json", "/tmp/status-result.json"],
+    )
+    def test_proof4_install_and_status_emit_error_json_to_log_on_failure(
+        self, tmp_path: Path, result_file: str
+    ) -> None:
+        """L2: failing install.py install/status still prints its error JSON under set -euo pipefail."""
+        steps: list[dict[str, Any]] = _load(_WORKFLOW)["jobs"]["bundle"]["steps"]
+        proof_run = str(next(step for step in steps if step.get("id") == "prove")["run"])
+        logical_lines = proof_run.replace("\\\n", " ").splitlines()
+
+        cmd_idx = next(
+            i
+            for i, line in enumerate(logical_lines)
+            if "install.py" in line and result_file in line
+        )
+        snippet_lines = [logical_lines[cmd_idx]]
+        if cmd_idx + 1 < len(logical_lines) and f"cat {result_file}" in logical_lines[cmd_idx + 1]:
+            snippet_lines.append(logical_lines[cmd_idx + 1])
+
+        local_result = tmp_path / Path(result_file).name
+        snippet = "\n".join(snippet_lines).replace(result_file, str(local_result))
+
+        fake_bin = tmp_path / "fake-bin"
+        fake_bin.mkdir()
+        fake_py = fake_bin / "python3"
+        fake_py.write_text(
+            '#!/bin/sh\nprintf \'{"ok": false, "error": "boom-diagnostic"}\\n\'\nexit 4\n',
+            encoding="utf-8",
+        )
+        fake_py.chmod(fake_py.stat().st_mode | stat.S_IEXEC)
+
+        script = (
+            "set -euo pipefail\n"
+            f'INSTALL_PATH="{fake_bin}:/usr/bin:/bin"\n'
+            f'FAKE_ROOT="{tmp_path / "fake-root"}"\n'
+            'TARBALL_NAME="silvasonic-0.13.0+01234567-linux-arm64.tar.zst"\n'
+            f"{snippet}\n"
+        )
+        proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
+
+        assert proc.returncode == 4, (
+            f"expected failure exit 4, got {proc.returncode}: {proc.stderr}"
+        )
+        assert "boom-diagnostic" in proc.stdout, (
+            f"error JSON was lost from job log on failure (stdout={proc.stdout!r})"
+        )
 
     def test_all_workflows_pin_every_action_to_full_commit_sha(self) -> None:
         workflow_files = sorted(_WORKFLOWS.glob("*.yml"))
