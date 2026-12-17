@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/silvasonic-recorder"]
+members = ["crates/silvasonic-dsp", "crates/silvasonic-recorder"]
 resolver = "2"
 
 [profile.release]
