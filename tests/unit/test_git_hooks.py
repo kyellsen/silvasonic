@@ -259,6 +259,96 @@ class TestPrePushHook:
             f"test|TIERS_BASE={base_sha}",
         ]
 
+    @pytest.mark.parametrize(
+        "push_kind",
+        ["other_branch", "mixed_head_and_other", "delete_ref"],
+    )
+    def test_falls_back_to_unnarrowed_test_when_pushed_ref_is_not_head(
+        self, tmp_path: Path, push_kind: str
+    ) -> None:
+        """L2: pre-push narrows only when the sole non-tag pushed ref matches ``HEAD``."""
+        repo, stub_bin, log_file = _init_stub_repo(tmp_path)
+        git_env = {
+            **_clean_git_env(),
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_CONFIG_NOSYSTEM": "1",
+        }
+        (repo / "README.md").write_text("base\n", encoding="utf-8")
+        subprocess.run(["git", "add", "README.md"], cwd=repo, env=git_env, check=True)
+        subprocess.run(
+            ["git", "commit", "-q", "-m", "chore: base"], cwd=repo, env=git_env, check=True
+        )
+        base_sha = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=repo,
+            env=git_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        (repo / "README.md").write_text("other\n", encoding="utf-8")
+        subprocess.run(["git", "add", "README.md"], cwd=repo, env=git_env, check=True)
+        subprocess.run(
+            ["git", "commit", "-q", "-m", "docs: other"], cwd=repo, env=git_env, check=True
+        )
+        other_sha = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=repo,
+            env=git_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        (repo / "README.md").write_text("head\n", encoding="utf-8")
+        subprocess.run(["git", "add", "README.md"], cwd=repo, env=git_env, check=True)
+        subprocess.run(
+            ["git", "commit", "-q", "-m", "docs: head"], cwd=repo, env=git_env, check=True
+        )
+        head_sha = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=repo,
+            env=git_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+
+        if push_kind == "other_branch":
+            stdin_data = f"refs/heads/other {other_sha} refs/heads/other {base_sha}\n"
+        elif push_kind == "mixed_head_and_other":
+            stdin_data = (
+                f"refs/heads/main {head_sha} refs/heads/main {other_sha}\n"
+                f"refs/heads/other {other_sha} refs/heads/other {base_sha}\n"
+            )
+        else:
+            stdin_data = f"(delete) {'0' * 40} refs/heads/old {base_sha}\n"
+
+        stub_just = stub_bin / "just"
+        stub_just.write_text(
+            "#!/usr/bin/env bash\n"
+            f'printf "%s|TIERS_BASE=%s\\n" "$*" "${{TIERS_BASE:-}}" >> "{log_file}"\n',
+            encoding="utf-8",
+        )
+        stub_just.chmod(0o755)
+        env = _clean_git_env(stub_bin)
+        env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+        env["GIT_CONFIG_NOSYSTEM"] = "1"
+
+        result = subprocess.run(
+            [str(_HOOKS_DIR / "pre-push"), "origin", "https://example.invalid/repo.git"],
+            cwd=repo,
+            env=env,
+            input=stdin_data,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert log_file.read_text(encoding="utf-8").splitlines() == [
+            "check|TIERS_BASE=",
+            "test|TIERS_BASE=",
+        ]
+
     def test_skips_redundant_local_check_when_push_verified_sha_matches_head(
         self, tmp_path: Path
     ) -> None:
