@@ -176,7 +176,9 @@ A pushed tag is never moved or deleted.
 
 Every green CI run (`Full Pipeline (ci)`, `Station app (web gate)`, and `Rust recorder`) builds and uploads the commit-pinned native release tarballs `silvasonic-<version>+<sha>-linux-arm64.tar.zst` and `silvasonic-<version>+<sha>-linux-amd64.tar.zst` (workflow artefacts `silvasonic-release-<commit>-arm64` and `silvasonic-release-<commit>-amd64`). Fetch and verify a green `main` push commit's artefact with `python3 scripts/fetch_release.py <commit> --arch arm64` into `.tmp/releases/` before station rollout (see [`deploy/native/README.md`](https://github.com/kyellsen/silvasonic/blob/main/deploy/native/README.md)).
 
-### Stage 2 Native Station Bundle (ADR-0042)
+### Stage 2 Native Station Bundle (ADR-0042, TO-BE first green run)
+
+> **Current blocker:** `.github/workflows/stage2-bundle.yml` does not upload an artefact yet until the open Caddy decision (Debian 13 `caddy` 2.6.2 vs `basic_auth` / Caddy >= 2.8.0 in `deploy/native/stage2/caddy/Caddyfile` and `deploy/native/install.py`) is resolved.
 
 Pushing a `v*` tag also triggers `.github/workflows/stage2-bundle.yml` to build and prove the arm64 Stage 2 station tarball (`silvasonic-<version>+<sha>-linux-arm64.tar.zst`, workflow artefact `silvasonic-stage2-<commit>-arm64`, 30-day retention). To build a Stage 2 bundle for a specific branch, tag, or commit on demand and download it into `.tmp/releases/`:
 
