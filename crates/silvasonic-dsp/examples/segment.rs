@@ -5,7 +5,7 @@
 //! prints timing and results as one JSON line per file.
 //!
 //! Usage:
-//! `cargo run --release --manifest-path crates/silvasonic-dsp/Cargo.toml --example segment -- [--min-frequency-hz 15000] [--threshold-db 23] <file.wav> [...]`
+//! `cargo run --release -p silvasonic-dsp --example segment -- [--min-frequency-hz 15000] [--threshold-db 23] <file.wav> [...]`
 
 #![forbid(unsafe_code)]
 
