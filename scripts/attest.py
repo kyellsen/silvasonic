@@ -26,9 +26,10 @@ import sys
 import threading
 import time
 import urllib.parse
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
+import tiers
 from common import print_error, print_step, print_success
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -38,6 +39,12 @@ EXTRA_TOOL_DIRS: tuple[str, ...] = ("/home/linuxbrew/.linuxbrew/bin",)
 ATTESTATION_CONTEXT = "local-ci"
 ATTESTATION_STATE = "success"
 
+#: Optional heavy-run serializer wrapper (e.g. ``/var/tmp/silvasonic-heavy``).
+HEAVY_WRAPPER_VAR = "SILVASONIC_HEAVY"
+
+#: Environment variable telling ``scripts/git-hooks/pre-push`` HEAD is already verified.
+PUSH_VERIFIED_SHA_VAR = "SILVASONIC_PUSH_VERIFIED_SHA"
+
 _SCP_GITHUB_RE = re.compile(
     r"^[^@\s/]+@github\.com:(?P<path>[^\s]+)$",
     re.IGNORECASE,
@@ -46,6 +53,19 @@ _SEGMENT_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 _SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 
 CommandRunner = Callable[[list[str]], subprocess.CompletedProcess[str]]
+PushRunner = Callable[[list[str], dict[str, str]], subprocess.CompletedProcess[str]]
+
+
+def resolve_heavy_wrapper(env: Mapping[str, str] | None = None) -> list[str]:
+    """Return ``[wrapper]`` when ``SILVASONIC_HEAVY`` names an executable, else ``[]``."""
+    source = os.environ if env is None else env
+    raw = (source.get(HEAVY_WRAPPER_VAR) or "").strip()
+    if not raw:
+        return []
+    candidate = Path(raw)
+    if candidate.is_file() and os.access(candidate, os.X_OK):
+        return [str(candidate)]
+    return []
 
 
 def find_tool(name: str) -> str | None:
@@ -165,15 +185,29 @@ def origin_owner_repo(remote: str = "origin", cwd: Path = PROJECT_ROOT) -> tuple
     return parse_github_owner_repo(result.stdout.strip())
 
 
-def run_full_pipeline(cwd: Path = PROJECT_ROOT) -> int:
+def run_full_pipeline(
+    cwd: Path = PROJECT_ROOT,
+    *,
+    tiers_base: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> int:
     """Run ``scripts/ci.py`` with clean interruption handling and return its exit code.
 
     Keeps ``scripts/ci.py`` in the same process group, forwards ``SIGTERM`` to
     it, and waits for it to finish its own stage and container cleanup on either
     ``SIGTERM`` or ``SIGINT`` (Ctrl-C) instead of leaving it orphaned or sending
-    ``SIGKILL`` before ``memory_cap`` cleans up.
+    ``SIGKILL`` before ``memory_cap`` cleans up. Wraps with ``SILVASONIC_HEAVY``
+    when that variable names an executable wrapper.
     """
-    cmd = [sys.executable, str(cwd / "scripts" / "ci.py")]
+    child_env = dict(os.environ if env is None else env)
+    if tiers_base is not None:
+        if tiers_base.strip():
+            child_env[tiers.TIERS_BASE_VAR] = tiers_base.strip()
+        else:
+            child_env.pop(tiers.TIERS_BASE_VAR, None)
+
+    wrapper = resolve_heavy_wrapper(child_env)
+    cmd = [*wrapper, sys.executable, str(cwd / "scripts" / "ci.py")]
     is_main = threading.current_thread() is threading.main_thread()
     proc: subprocess.Popen[bytes] | None = None
     interrupted_by: int | None = None
@@ -192,7 +226,7 @@ def run_full_pipeline(cwd: Path = PROJECT_ROOT) -> int:
         else {}
     )
     try:
-        proc = subprocess.Popen(cmd, cwd=cwd)
+        proc = subprocess.Popen(cmd, cwd=cwd, env=child_env)
         if interrupted_by == signal.SIGTERM and proc.poll() is None:
             with contextlib.suppress(ProcessLookupError, OSError):
                 proc.send_signal(signal.SIGTERM)
@@ -371,6 +405,159 @@ def run_attest(
     return 0
 
 
+def infer_push_remote(
+    push_args: Sequence[str],
+    *,
+    cwd: Path = PROJECT_ROOT,
+    default: str = "origin",
+) -> str:
+    """Infer the target Git remote from ``git push`` arguments, defaulting to ``origin``."""
+    res = _run_git(["remote"], cwd)
+    remotes = (
+        {line.strip() for line in res.stdout.splitlines() if line.strip()}
+        if res.returncode == 0
+        else set()
+    )
+    for arg in push_args:
+        if arg.startswith("-"):
+            continue
+        if arg in remotes:
+            return arg
+        break
+    return default
+
+
+def run_push(
+    push_args: Sequence[str] = (),
+    *,
+    dry_run: bool = False,
+    remote: str | None = None,
+    tiers_base: str | None = None,
+    cwd: Path = PROJECT_ROOT,
+    pipeline_runner: Callable[[str], int] | None = None,
+    push_runner: PushRunner | None = None,
+    gh_runner: CommandRunner | None = None,
+    gh_bin: str | None = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> int:
+    """Validate clean tree, run selected CI tiers, push, and post ``local-ci``."""
+    try:
+        dirty = dirty_entries(cwd)
+    except RuntimeError as exc:
+        print_error(str(exc))
+        return 1
+
+    if dirty:
+        print_error(
+            "Working tree is dirty. Commit or clean uncommitted and untracked changes "
+            f"before running 'just push':\n{_format_dirty_preview(dirty)}"
+        )
+        return 1
+
+    resolved_remote = remote or infer_push_remote(push_args, cwd=cwd)
+    try:
+        sha_before = head_sha(cwd)
+        owner, repo = origin_owner_repo(remote=resolved_remote, cwd=cwd)
+    except (RuntimeError, ValueError) as exc:
+        print_error(str(exc))
+        return 1
+
+    resolved_gh = gh_bin or find_tool("gh")
+    if not dry_run and resolved_gh is None:
+        if gh_runner is not None:
+            resolved_gh = "gh"
+        else:
+            print_error("'gh' (GitHub CLI) not found in PATH.")
+            return 1
+
+    if tiers_base is not None:
+        effective_base = tiers_base.strip()
+    else:
+        env_base = os.environ.get(tiers.TIERS_BASE_VAR, "").strip()
+        effective_base = env_base or tiers.default_push_base(remote=resolved_remote, cwd=cwd)
+
+    scope_note = f" (TIERS_BASE={effective_base[:12]})" if effective_base else " (full)"
+    print_step(f"Running CI for {owner}/{repo}@{sha_before[:12]}{scope_note}...")
+    run_ci = (
+        (lambda base: run_full_pipeline(cwd, tiers_base=base))
+        if pipeline_runner is None
+        else pipeline_runner
+    )
+    started = clock()
+    exit_code = run_ci(effective_base)
+    elapsed = max(0.0, clock() - started)
+
+    if exit_code != 0:
+        print_error(f"CI pipeline failed (exit {exit_code}); nothing pushed or attested.")
+        return exit_code
+
+    try:
+        sha_after = head_sha(cwd)
+        dirty_after = dirty_entries(cwd)
+    except RuntimeError as exc:
+        print_error(str(exc))
+        return 1
+
+    if sha_after != sha_before:
+        print_error(
+            f"HEAD moved during the pipeline run ({sha_before[:12]} -> {sha_after[:12]}); "
+            "refusing to push or attest."
+        )
+        return 1
+
+    if dirty_after:
+        print_error(
+            "Working tree became dirty during the pipeline run; refusing to push or attest:\n"
+            f"{_format_dirty_preview(dirty_after)}"
+        )
+        return 1
+
+    push_cmd = ["git", "push", *push_args]
+    description = format_description(elapsed)
+    if dry_run:
+        status_cmd = build_status_command(
+            owner,
+            repo,
+            sha_before,
+            description=description,
+            gh=resolved_gh or "gh",
+        )
+        print(f"Dry run — would push: {shlex.join(push_cmd)}")
+        print(f"Dry run — would run: {shlex.join(status_cmd)}")
+        return 0
+
+    push_env = {**os.environ, PUSH_VERIFIED_SHA_VAR: sha_before}
+    print_step(f"Pushing: {shlex.join(push_cmd)}")
+    if push_runner is not None:
+        push_res = push_runner(push_cmd, push_env)
+    else:
+        push_res = subprocess.run(push_cmd, cwd=cwd, env=push_env, text=True, check=False)
+
+    if push_res.returncode != 0:
+        print_error(f"git push failed (exit {push_res.returncode}); nothing attested.")
+        return push_res.returncode
+
+    try:
+        post_commit_status(
+            owner,
+            repo,
+            sha_before,
+            description=description,
+            gh=resolved_gh,
+            cwd=cwd,
+            command_runner=gh_runner,
+        )
+    except RuntimeError as exc:
+        print_error(str(exc))
+        return 1
+
+    print_success(
+        f"Pushed and attested {owner}/{repo}@{sha_before[:12]} "
+        f"({ATTESTATION_CONTEXT}={ATTESTATION_STATE}: {description})"
+    )
+    return 0
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse CLI arguments for ``just attest``."""
     parser = argparse.ArgumentParser(
@@ -393,9 +580,33 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _split_push_argv(raw_args: Sequence[str]) -> tuple[bool, list[str]]:
+    """Extract ``--dry-run`` from ``--push`` args and forward everything else to ``git push``."""
+    dry_run = False
+    forwarded: list[str] = []
+    passthrough = False
+    for arg in raw_args:
+        if not passthrough and arg == "--":
+            passthrough = True
+            continue
+        if not passthrough and arg == "--dry-run":
+            dry_run = True
+            continue
+        forwarded.append(arg)
+    return dry_run, forwarded
+
+
 def main(argv: list[str] | None = None) -> None:
-    """CLI entrypoint for ``just attest``."""
-    args = parse_args(argv)
+    """CLI entrypoint for ``just attest`` and ``just push``."""
+    raw = sys.argv[1:] if argv is None else list(argv)
+    if raw and raw[0] == "--push":
+        dry_run, push_args = _split_push_argv(raw[1:])
+        code = run_push(push_args, dry_run=dry_run)
+        if code != 0:
+            sys.exit(code)
+        return
+
+    args = parse_args(raw)
     code = run_attest(dry_run=args.dry_run, remote=args.remote)
     if code != 0:
         sys.exit(code)

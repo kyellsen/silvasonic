@@ -530,7 +530,7 @@ class TestAttestSignalHandling:
 
 @pytest.mark.unit
 class TestJustfileAttestRecipe:
-    """``justfile`` exposes ``just attest`` delegating to ``scripts/attest.py``."""
+    """``justfile`` exposes ``attest``, ``push``, ``ci-push``, and ``ci-rest``."""
 
     def test_attest_recipe_forwards_args_with_comment(self) -> None:
         text = (_ROOT / "justfile").read_text(encoding="utf-8")
@@ -542,3 +542,184 @@ class TestJustfileAttestRecipe:
             re.MULTILINE,
         )
         assert pattern.search(text) is not None
+
+    def test_push_and_ci_split_recipes_exist_in_justfile(self) -> None:
+        text = (_ROOT / "justfile").read_text(encoding="utf-8")
+        assert "ci-push *args:" in text
+        assert "scripts/ci.py --mode push" in text
+        assert "ci-rest *args:" in text
+        assert "scripts/ci.py --mode rest" in text
+        assert "push *args:" in text
+        assert "SILVASONIC_HEAVY" in text
+        assert "/var/tmp/silvasonic-heavy" in text
+        assert 'scripts/attest.py --push "$@"' in text
+
+
+@pytest.mark.unit
+class TestHeavyWrapperAndPushFlow:
+    """R4: ``just push`` runs selected CI via ``SILVASONIC_HEAVY``, pushes, and attests."""
+
+    def test_resolve_heavy_wrapper_uses_executable_and_ignores_missing_or_empty(
+        self, tmp_path: Path
+    ) -> None:
+        wrapper = tmp_path / "silvasonic-heavy"
+        wrapper.write_text('#!/bin/sh\nexec "$@"\n', encoding="utf-8")
+        wrapper.chmod(0o755)
+        assert attest.resolve_heavy_wrapper({"SILVASONIC_HEAVY": str(wrapper)}) == [str(wrapper)]
+        assert attest.resolve_heavy_wrapper({"SILVASONIC_HEAVY": ""}) == []
+        assert attest.resolve_heavy_wrapper({"SILVASONIC_HEAVY": str(tmp_path / "missing")}) == []
+        assert attest.resolve_heavy_wrapper({}) == []
+
+    def test_run_full_pipeline_wraps_with_silvasonic_heavy_and_exports_tiers_base(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        marker = tmp_path / "heavy_ran.txt"
+        wrapper = tmp_path / "silvasonic-heavy"
+        wrapper.write_text(
+            "#!/usr/bin/env bash\n"
+            f'printf "WRAP:%s\\n" "${{TIERS_BASE:-}}" > "{marker}"\n'
+            'exec "$@"\n',
+            encoding="utf-8",
+        )
+        wrapper.chmod(0o755)
+        ci_script = tmp_path / "scripts" / "ci.py"
+        ci_script.parent.mkdir(parents=True)
+        ci_script.write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
+
+        monkeypatch.setenv("SILVASONIC_HEAVY", str(wrapper))
+        code = attest.run_full_pipeline(cwd=tmp_path, tiers_base="a" * 40)
+        assert code == 0
+        assert marker.read_text(encoding="utf-8").strip() == f"WRAP:{'a' * 40}"
+
+    def test_push_refuses_dirty_tree_before_pipeline_push_or_status(self, tmp_path: Path) -> None:
+        repo, _ = _init_repo(tmp_path)
+        (repo / "tracked.txt").write_text("dirty\n", encoding="utf-8")
+        events: list[str] = []
+
+        code = attest.run_push(
+            ["-u", "origin", "feat/x"],
+            cwd=repo,
+            pipeline_runner=lambda _base: (events.append("ci"), 0)[1],
+            push_runner=lambda _cmd, _env: (events.append("push"), _done(0))[1],
+            gh_runner=lambda _cmd: (events.append("gh"), _done(0))[1],
+            gh_bin="/usr/bin/gh",
+        )
+        assert code == 1
+        assert events == []
+
+    def test_push_runs_ci_then_pushes_with_args_and_verified_sha_then_attests(
+        self, tmp_path: Path
+    ) -> None:
+        repo, base_sha = _init_repo(tmp_path)
+        _git(repo, "update-ref", "refs/remotes/origin/main", base_sha)
+        (repo / "tracked.txt").write_text("next\n", encoding="utf-8")
+        _git(repo, "add", "--", "tracked.txt")
+        _git(repo, "commit", "-q", "-m", "chore: next")
+        head_sha = _git(repo, "rev-parse", "HEAD")
+
+        events: list[str] = []
+        seen_base: list[str] = []
+        push_calls: list[tuple[list[str], dict[str, str]]] = []
+        gh_calls: list[list[str]] = []
+        ticks = iter([10.0, 75.0])
+
+        def fake_ci(tiers_base: str) -> int:
+            events.append("ci")
+            seen_base.append(tiers_base)
+            return 0
+
+        def fake_push(cmd: list[str], env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+            events.append("push")
+            push_calls.append((cmd, env))
+            return _done(0)
+
+        def fake_gh(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+            events.append("gh")
+            gh_calls.append(cmd)
+            return _done(0)
+
+        code = attest.run_push(
+            ["-u", "origin", "feat/x"],
+            cwd=repo,
+            pipeline_runner=fake_ci,
+            push_runner=fake_push,
+            gh_runner=fake_gh,
+            gh_bin="/usr/bin/gh",
+            clock=lambda: next(ticks),
+        )
+        assert code == 0
+        assert events == ["ci", "push", "gh"]
+        assert seen_base == [base_sha]
+        assert push_calls[0][0] == ["git", "push", "-u", "origin", "feat/x"]
+        assert push_calls[0][1].get("SILVASONIC_PUSH_VERIFIED_SHA") == head_sha
+        assert f"repos/example-org/silvasonic/statuses/{head_sha}" in gh_calls[0]
+
+    def test_push_aborts_before_attest_when_git_push_fails(self, tmp_path: Path) -> None:
+        repo, _ = _init_repo(tmp_path)
+        gh_calls: list[list[str]] = []
+
+        code = attest.run_push(
+            [],
+            cwd=repo,
+            pipeline_runner=lambda _base: 0,
+            push_runner=lambda _cmd, _env: _done(128, stderr="rejected"),
+            gh_runner=lambda cmd: (gh_calls.append(cmd), _done(0))[1],
+            gh_bin="/usr/bin/gh",
+        )
+        assert code == 128
+        assert gh_calls == []
+
+    def test_push_aborts_before_push_when_head_moves_during_ci(self, tmp_path: Path) -> None:
+        repo, _ = _init_repo(tmp_path)
+        push_called = False
+        gh_called = False
+
+        def moving_ci(_base: str) -> int:
+            _git(repo, "commit", "-q", "--allow-empty", "-m", "chore: moved")
+            return 0
+
+        def fake_push(_cmd: list[str], _env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+            nonlocal push_called
+            push_called = True
+            return _done(0)
+
+        def fake_gh(_cmd: list[str]) -> subprocess.CompletedProcess[str]:
+            nonlocal gh_called
+            gh_called = True
+            return _done(0)
+
+        code = attest.run_push(
+            [],
+            cwd=repo,
+            pipeline_runner=moving_ci,
+            push_runner=fake_push,
+            gh_runner=fake_gh,
+            gh_bin="/usr/bin/gh",
+        )
+        assert code == 1
+        assert not push_called
+        assert not gh_called
+
+    def test_push_dry_run_prints_push_and_gh_without_executing_either(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        repo, sha = _init_repo(tmp_path)
+        ticks = iter([0.0, 30.0])
+        push_called = False
+        gh_called = False
+
+        code = attest.run_push(
+            ["-u", "origin", "feat/x"],
+            dry_run=True,
+            cwd=repo,
+            pipeline_runner=lambda _base: 0,
+            push_runner=lambda _c, _e: (_ for _ in ()).throw(AssertionError("must not push")),
+            gh_runner=lambda _c: (_ for _ in ()).throw(AssertionError("must not attest")),
+            clock=lambda: next(ticks),
+        )
+        assert code == 0
+        assert not push_called
+        assert not gh_called
+        out = capsys.readouterr().out
+        assert "git push -u origin feat/x" in out
+        assert f"repos/example-org/silvasonic/statuses/{sha}" in out

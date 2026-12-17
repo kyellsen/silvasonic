@@ -1,24 +1,24 @@
-"""Unit tests for the tiered Silvasonic CI workflow (``.github/workflows/ci.yml``).
+"""Unit tests for the path-filtered Silvasonic CI workflow (``.github/workflows/ci.yml``).
 
-Verifies:
-- Required status check job names stay unchanged (ruleset compatibility).
-- Triggers cover ``pull_request``/``push`` on ``main``, ``v*`` tags, nightly
-  ``schedule`` at 02:30 UTC, and ``workflow_dispatch``.
-- Concurrency cancels only superseded pull-request runs and keeps nightly and
-  tag runs safe from pushes.
-- Least-privilege permissions (``statuses: read`` on ``ci`` only).
-- Every step of ``ci`` is gated on ``steps.tier.outputs.tier`` except an
-  explicit allow-list of lightweight setup steps; ``scripts/ci_tier.py`` runs
-  exact and alone before any heavy step; ``just ci`` runs only under ``full``,
-  ``just check`` only under ``fast``, and ``just check --static`` only under
-  ``docs``.
+Verifies R5:
+- Single planning job (``plan``) invokes ``scripts/ci_tier.py`` and emits the
+  shared decisions consumed by ``fast``, ``ci``, ``web``, ``rust``, ``release``,
+  and ``venv-proof``.
+- Job ``fast`` runs the static gate + ``push`` tiers (``just ci-push``) with
+  ``timeout-minutes: 15`` and no Podman/container/Rust/Node setup.
+- Required check job names ``Full Pipeline (ci)`` and ``Station app (web gate)``
+  remain intact, are never path-filtered at workflow trigger level, and use
+  job-level skips; ``Full Pipeline (ci)`` fails closed if ``plan`` or ``fast``
+  fails so the ruleset blocks merge even before ``fast`` is required.
+- Nightly ``schedule`` trigger is removed; ``push`` (``main`` + ``v*`` tags),
+  ``pull_request`` (``main``), and ``workflow_dispatch`` remain.
+- Least-privilege permissions (``statuses: read`` on ``plan`` only), zero
+  ``continue-on-error``, and every action pinned to a 40-char commit SHA.
 """
 
 from __future__ import annotations
 
-import os
 import re
-import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -27,25 +27,6 @@ import yaml
 
 _ROOT = Path(__file__).resolve().parents[2]
 _CI_WORKFLOW = _ROOT / ".github" / "workflows" / "ci.yml"
-
-_UNGATED_CI_ALLOWLIST = frozenset({"Checkout repository", "Select CI tier", "Setup uv"})
-
-_HEAVY_STEPS = (
-    "Install system tools",
-    "Configure Rootless Podman",
-    "Create CI Environment",
-    "Pre-pull Test Container Images",
-    "Setup pnpm",
-    "Setup Node",
-    "Install the Station app's dependencies",
-    "Initialize Project",
-    "Pull the e2e browser image",
-    "Run Full Pipeline",
-)
-
-_JUST_CI_RE = re.compile(r"\bjust\s+ci\b")
-_JUST_CHECK_FAST_RE = re.compile(r"\bjust\s+check\b(?!\s+--static\b)")
-_JUST_CHECK_STATIC_RE = re.compile(r"\bjust\s+check\s+--static\b")
 _HEAVY_CMD_RE = re.compile(r"\b(podman|pull_images\.py|just\s+setup|just\s+build)\b")
 
 
@@ -55,7 +36,6 @@ def _load_ci() -> dict[Any, Any]:
 
 
 def _triggers(document: dict[Any, Any]) -> dict[str, Any]:
-    # YAML 1.1 reads the unquoted key "on" as the boolean True.
     triggers: dict[str, Any] = document["on"] if "on" in document else document[True]
     return triggers
 
@@ -71,234 +51,114 @@ def _run_lines(step: dict[str, Any]) -> list[str]:
 
 @pytest.mark.unit
 class TestCiWorkflowTiers:
-    """Structure, triggers, permissions, concurrency, and tier gating of ``ci.yml``."""
+    """Structure, triggers, permissions, concurrency, and path-based job gating of ``ci.yml``."""
 
-    def test_required_jobs_are_unconditional_and_cannot_continue_on_error(self) -> None:
-        jobs = _load_ci()["jobs"]
+    def test_triggers_drop_schedule_and_keep_pr_push_tags_and_dispatch(self) -> None:
+        triggers = _triggers(_load_ci())
 
-        assert jobs["ci"]["name"] == "Full Pipeline (ci)"
-        assert jobs["web"]["name"] == "Station app (web gate)"
-        assert jobs["ci"]["needs"] == "changes"
-        assert jobs["web"]["needs"] == "changes"
+        assert "schedule" not in triggers
+        assert sorted(triggers) == ["pull_request", "push", "workflow_dispatch"]
+        assert triggers["push"] == {"branches": ["main"], "tags": ["v*"]}
+        assert triggers["pull_request"] == {"branches": ["main"]}
+        assert "paths" not in triggers["pull_request"]
+        assert "paths-ignore" not in triggers["pull_request"]
+        assert triggers["workflow_dispatch"] is None
 
-        for job_id in ("changes", "ci", "web"):
-            job = jobs[job_id]
-            assert "if" not in job, f"job {job_id!r} must not be conditionally skipped"
+    def test_concurrency_cancels_only_pull_requests(self) -> None:
+        concurrency = _load_ci()["concurrency"]
+        assert concurrency["group"] == "ci-${{ github.ref }}"
+        assert concurrency["cancel-in-progress"] == "${{ github.event_name == 'pull_request' }}"
+
+    def test_permissions_grant_statuses_read_only_to_plan_job(self) -> None:
+        workflow = _load_ci()
+        jobs = workflow["jobs"]
+
+        assert workflow["permissions"] == {"contents": "read"}
+        assert jobs["plan"]["permissions"] == {"contents": "read", "statuses": "read"}
+        for job_id, job in jobs.items():
+            if job_id == "plan":
+                continue
+            assert job.get("permissions") in (None, {"contents": "read"}), job_id
             assert job.get("continue-on-error") in (None, False), job_id
             for step in job["steps"]:
                 assert step.get("continue-on-error") in (None, False), (
                     f"{job_id}.{step.get('name')}"
                 )
 
-    def test_web_job_runs_pnpm_gate_and_clean_diff_check(self) -> None:
-        steps: list[dict[str, Any]] = _load_ci()["jobs"]["web"]["steps"]
-        by_name = {step["name"]: step for step in steps if "name" in step}
-
-        gate_step = by_name["Run the web gate"]
-        diff_step = by_name["Check that the gate changed no tracked file"]
-        assert gate_step.get("if") == "needs.changes.outputs.docs_only != 'true'"
-        assert _run_lines(gate_step) == ["pnpm run gate"]
-        assert diff_step.get("if") == "needs.changes.outputs.docs_only != 'true'"
-        assert _run_lines(diff_step) == ["git diff --exit-code -- ."]
-
-    @pytest.mark.parametrize(
-        ("event_name", "changed_file", "expected_docs_only"),
-        [
-            ("push", "README.md", "false"),
-            ("schedule", "README.md", "false"),
-            ("pull_request", "README.md", "true"),
-            ("pull_request", "scripts/ci_tier.py", "false"),
-            ("pull_request", "docs/api/openapi.yaml", "false"),
-        ],
-    )
-    def test_changes_classify_script_sets_docs_only_accurately(
-        self,
-        tmp_path: Path,
-        event_name: str,
-        changed_file: str,
-        expected_docs_only: str,
-    ) -> None:
-        steps: list[dict[str, Any]] = _load_ci()["jobs"]["changes"]["steps"]
-        detect = next(step for step in steps if step.get("id") == "detect")
-        script = str(detect["run"])
-
-        repo = tmp_path / "repo"
-        repo.mkdir()
-        git_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-        git_env["GIT_CONFIG_GLOBAL"] = "/dev/null"
-        git_env["GIT_CONFIG_NOSYSTEM"] = "1"
-
-        def _git(*args: str) -> str:
-            res = subprocess.run(
-                ["git", *args],
-                cwd=repo,
-                env=git_env,
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            return res.stdout.strip()
-
-        _git("init", "-q")
-        _git("config", "user.email", "test@example.com")
-        _git("config", "user.name", "Test")
-        _git("config", "commit.gpgsign", "false")
-        (repo / "base.txt").write_text("base\n", encoding="utf-8")
-        _git("add", "--", "base.txt")
-        _git("commit", "-q", "-m", "chore: base")
-        base_sha = _git("rev-parse", "HEAD")
-
-        target = repo / changed_file
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text("changed\n", encoding="utf-8")
-        _git("add", "--", changed_file)
-        _git("commit", "-q", "-m", "chore: change")
-        head_sha = _git("rev-parse", "HEAD")
-
-        output_file = tmp_path / "github_output.txt"
-        run_env = {
-            **git_env,
-            "EVENT_NAME": event_name,
-            "BASE_SHA": base_sha,
-            "HEAD_SHA": head_sha,
-            "GITHUB_OUTPUT": str(output_file),
-        }
-        subprocess.run(
-            ["bash", "-euo", "pipefail", "-c", script], cwd=repo, env=run_env, check=True
-        )
-        assert output_file.read_text(encoding="utf-8").strip() == f"docs_only={expected_docs_only}"
-
-    def test_triggers_match_tiered_schedule_and_tag_policy(self) -> None:
-        triggers = _triggers(_load_ci())
-
-        assert sorted(triggers) == ["pull_request", "push", "schedule", "workflow_dispatch"]
-        assert triggers["push"] == {"branches": ["main"], "tags": ["v*"]}
-        assert triggers["pull_request"] == {"branches": ["main"]}
-        assert triggers["schedule"] == [{"cron": "30 2 * * *"}]
-        assert triggers["workflow_dispatch"] is None
-
-    def test_concurrency_cancels_only_pull_requests_and_protects_nightly_and_tags(self) -> None:
-        concurrency = _load_ci()["concurrency"]
-
-        assert concurrency["group"] == (
-            "ci-${{ github.event_name == 'schedule' && 'nightly' || github.ref }}"
-        )
-        assert concurrency["cancel-in-progress"] == "${{ github.event_name == 'pull_request' }}"
-
-    def test_permissions_grant_statuses_read_only_to_ci_job(self) -> None:
-        workflow = _load_ci()
-
-        assert workflow["permissions"] == {"contents": "read"}
-        assert workflow["jobs"]["ci"]["permissions"] == {
-            "contents": "read",
-            "statuses": "read",
-        }
-        assert workflow["jobs"]["changes"]["permissions"] == {"contents": "read"}
-        assert workflow["jobs"]["web"].get("permissions") in (None, {"contents": "read"})
-
-    def test_every_ci_step_is_gated_on_tier_except_lightweight_allowlist(self) -> None:
-        steps: list[dict[str, Any]] = _load_ci()["jobs"]["ci"]["steps"]
-
-        tier_indices = [
-            idx
-            for idx, step in enumerate(steps)
-            if any("scripts/ci_tier.py" in line for line in _run_lines(step))
+    def test_plan_job_runs_ci_tier_py_and_exposes_shared_outputs(self) -> None:
+        plan = _load_ci()["jobs"]["plan"]
+        steps: list[dict[str, Any]] = plan["steps"]
+        tier_steps = [
+            step for step in steps if any("scripts/ci_tier.py" in line for line in _run_lines(step))
         ]
-        assert len(tier_indices) == 1
-        tier_idx = tier_indices[0]
-        tier_step = steps[tier_idx]
+        assert len(tier_steps) == 1
+        assert _run_lines(tier_steps[0]) == ["python3 scripts/ci_tier.py"]
 
-        assert tier_step["name"] == "Select CI tier"
-        assert tier_step["id"] == "tier"
-        assert "if" not in tier_step
-        assert _run_lines(tier_step) == ["python3 scripts/ci_tier.py"]
-        assert tier_step["env"] == {
-            "DOCS_ONLY": "${{ needs.changes.outputs.docs_only }}",
-            "HEAD_SHA": "${{ github.event.pull_request.head.sha }}",
-            "GH_TOKEN": "${{ github.token }}",
-        }
+        outputs = plan["outputs"]
+        for key in (
+            "tiers_base",
+            "selected_tiers",
+            "local_ci",
+            "run_unit",
+            "run_docs",
+            "run_full",
+            "run_web",
+            "run_rust",
+            "run_release",
+            "run_venv_proof",
+            "need_images",
+            "need_recorder",
+            "need_e2e",
+        ):
+            assert key in outputs, f"missing plan output: {key}"
 
-        non_full_gates = {
-            "Verify CI tier output": (
-                "steps.tier.outputs.tier != 'docs' "
-                "&& steps.tier.outputs.tier != 'fast' "
-                "&& steps.tier.outputs.tier != 'full'"
-            ),
-            "Setup just (docs and fast tiers)": (
-                "steps.tier.outputs.tier == 'docs' || steps.tier.outputs.tier == 'fast'"
-            ),
-            "Run Docs-Only Checks": "steps.tier.outputs.tier == 'docs'",
-            "Run Fast Checks": "steps.tier.outputs.tier == 'fast'",
-        }
+    def test_fast_job_runs_ci_push_with_15_min_timeout_and_no_heavy_tools(self) -> None:
+        fast = _load_ci()["jobs"]["fast"]
+        assert fast["needs"] == "plan"
+        assert "if" not in fast
+        assert fast["timeout-minutes"] == 15
 
-        for idx, step in enumerate(steps):
-            name = step.get("name", f"<unnamed step {idx}>")
-            if name in _UNGATED_CI_ALLOWLIST:
-                assert "if" not in step, f"{name} unexpectedly gated"
-                if name == "Checkout repository":
-                    assert str(step.get("uses", "")).startswith("actions/checkout@")
-                    assert "run" not in step
-                elif name == "Setup uv":
-                    assert str(step.get("uses", "")).startswith("astral-sh/setup-uv@")
-                    assert "run" not in step
-                continue
+        all_lines = [line for step in fast["steps"] for line in _run_lines(step)]
+        assert "just ci-push" in all_lines
+        assert not any(_HEAVY_CMD_RE.search(line) for line in all_lines)
+        assert any("mkdocs build --strict" in line for line in all_lines)
 
-            assert idx > tier_idx, f"{name} must not run before Select CI tier"
-            expected_if = non_full_gates.get(name, "steps.tier.outputs.tier == 'full'")
-            actual_if = " ".join(str(step.get("if", "")).split())
-            assert actual_if == expected_if, f"{name} has wrong tier gate: {step.get('if')!r}"
+    def test_required_jobs_keep_names_and_use_job_level_skips_with_fail_closed_ci(self) -> None:
+        jobs = _load_ci()["jobs"]
 
-        step_names = {step.get("name") for step in steps}
-        for heavy_name in _HEAVY_STEPS:
-            assert heavy_name in step_names, f"missing expected heavy step: {heavy_name}"
+        ci_job = jobs["ci"]
+        web_job = jobs["web"]
+        assert ci_job["name"] == "Full Pipeline (ci)"
+        assert web_job["name"] == "Station app (web gate)"
 
-        guard = steps[tier_idx + 1]
-        assert guard.get("name") == "Verify CI tier output"
-        assert "exit 1" in _run_lines(guard)
+        assert ci_job["needs"] == ["plan", "fast"]
+        ci_if = " ".join(str(ci_job.get("if", "")).split())
+        assert "needs.plan.outputs.run_full == 'true'" in ci_if
+        assert "needs.fast.result == 'failure'" in ci_if
+        assert "needs.plan.result == 'failure'" in ci_if
 
-    def test_tier_steps_run_exact_commands_and_keep_just_ci_and_just_check_isolated(self) -> None:
-        steps: list[dict[str, Any]] = _load_ci()["jobs"]["ci"]["steps"]
-        by_name = {step["name"]: step for step in steps if "name" in step}
+        ci_lines = [line for step in ci_job["steps"] for line in _run_lines(step)]
+        assert "just ci-rest" in ci_lines
 
-        assert _run_lines(by_name["Run Docs-Only Checks"]) == [
-            "uv sync --locked",
-            "just install-hooks",
-            "just check --static",
-            "NO_MKDOCS_2_WARNING=1 uv run mkdocs build --strict -d /tmp/silvasonic-mkdocs-ci",
-        ]
-        assert _run_lines(by_name["Run Fast Checks"]) == [
-            "uv sync --locked",
-            "just install-hooks",
-            "just check",
-        ]
-        assert _run_lines(by_name["Run Full Pipeline"]) == ["just ci"]
+        assert web_job["needs"] == "plan"
+        assert web_job.get("if") == "needs.plan.outputs.run_web == 'true'"
 
-        ci_steps = [
-            step for step in steps if any(_JUST_CI_RE.search(line) for line in _run_lines(step))
-        ]
-        fast_check_steps = [
-            step
-            for step in steps
-            if any(_JUST_CHECK_FAST_RE.search(line) for line in _run_lines(step))
-        ]
-        docs_check_steps = [
-            step
-            for step in steps
-            if any(_JUST_CHECK_STATIC_RE.search(line) for line in _run_lines(step))
-        ]
-        heavy_cmd_steps = [
-            step for step in steps if any(_HEAVY_CMD_RE.search(line) for line in _run_lines(step))
+        web_steps = {step["name"]: step for step in web_job["steps"] if "name" in step}
+        assert _run_lines(web_steps["Run the web gate"]) == ["pnpm run gate"]
+        assert _run_lines(web_steps["Check that the gate changed no tracked file"]) == [
+            "git diff --exit-code -- ."
         ]
 
-        assert [s["name"] for s in ci_steps] == ["Run Full Pipeline"]
-        assert ci_steps[0].get("if") == "steps.tier.outputs.tier == 'full'"
+    def test_rust_release_and_venv_proof_consume_plan_outputs(self) -> None:
+        jobs = _load_ci()["jobs"]
 
-        assert [s["name"] for s in fast_check_steps] == ["Run Fast Checks"]
-        assert fast_check_steps[0].get("if") == "steps.tier.outputs.tier == 'fast'"
+        assert jobs["rust"]["needs"] == "plan"
+        assert jobs["rust"]["if"] == "needs.plan.outputs.run_rust == 'true'"
 
-        assert [s["name"] for s in docs_check_steps] == ["Run Docs-Only Checks"]
-        assert docs_check_steps[0].get("if") == "steps.tier.outputs.tier == 'docs'"
+        release_if = " ".join(str(jobs["release"].get("if", "")).split())
+        assert "needs.plan.outputs.run_release == 'true'" in release_if
+        assert "needs.ci.result == 'skipped'" in release_if
 
-        assert heavy_cmd_steps
-        for step in heavy_cmd_steps:
-            assert step.get("if") == "steps.tier.outputs.tier == 'full'", step.get("name")
+        venv_if = " ".join(str(jobs["venv-proof"].get("if", "")).split())
+        assert "needs.plan.outputs.run_venv_proof == 'true'" in venv_if
+        assert "needs.ci.result == 'skipped'" in venv_if
