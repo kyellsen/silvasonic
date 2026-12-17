@@ -1126,7 +1126,10 @@ def _load_state(root: Path) -> dict[str, Any] | None:
 
 def _is_already_migrated(root: Path) -> tuple[bool, dict[str, Any] | None, str | None]:
     state = _load_state(root)
-    current = _install._read_symlink_release(root, _install._CURRENT_REL)
+    try:
+        current = _install._read_symlink_release(root, _install._CURRENT_REL)
+    except _install.InstallerError:
+        return False, state, None
     if (
         state is not None
         and state.get("status") == "completed"
@@ -1536,10 +1539,18 @@ def _evaluate_check(
         failed.append({"name": name, "message": message})
 
     # 1. current points to a Stage 1 release and station.env names --old-data.
-    current = _install._read_symlink_release(root, _install._CURRENT_REL)
+    current: str | None = None
+    try:
+        current = _install._read_symlink_release(root, _install._CURRENT_REL)
+    except _install.InstallerError as exc:
+        _fail("current_stage1_and_station_env", str(exc))
     ctx.current_release = current
     if current is None:
-        _fail("current_stage1_and_station_env", "no current release symlink under /opt/silvasonic")
+        if not any(p["name"] == "current_stage1_and_station_env" for p in failed):
+            _fail(
+                "current_stage1_and_station_env",
+                "no current release symlink under /opt/silvasonic",
+            )
     else:
         cur_dir = root / _install._RELEASES_REL / current
         if not cur_dir.is_dir():
@@ -1585,9 +1596,15 @@ def _evaluate_check(
         )
 
     if old_data_host is not None:
-        old_data_dir = _install.under_root(root, old_data_host)
+        try:
+            old_data_dir = _install.under_root(root, old_data_host)
+        except _install.InstallerError as exc:
+            _fail("current_stage1_and_station_env", str(exc))
+            old_data_dir = None
         ctx.old_data_dir = old_data_dir
-        if old_data_dir.is_symlink() or not old_data_dir.is_dir():
+        if old_data_dir is None:
+            pass
+        elif old_data_dir.is_symlink() or not old_data_dir.is_dir():
             _fail(
                 "current_stage1_and_station_env",
                 f"--old-data directory does not exist or is not a real directory: {old_data_dir}",
@@ -1619,6 +1636,7 @@ def _evaluate_check(
 
     # 2. Tarball manifest valid, Stage 2 (installer rule), and not current release.
     manifest: dict[str, Any] | None = None
+    files: dict[str, bytes] = {}
     try:
         if os.geteuid() == 0:
             _install._verify_root_only_writable(tarball, label="tarball")
@@ -1642,12 +1660,14 @@ def _evaluate_check(
     except _install.InstallerError as exc:
         _fail("tarball_stage2", str(exc))
 
-    # 3. Caddy present & >= MIN_CADDY_VERSION; nothing but old Gateway listens on target address.
+    # 3. Caddy binary named by host+release drop-ins present & >= MIN_CADDY_VERSION (2.6.2);
+    #    nothing but old Gateway listens on target address.
     gw_addr = gateway_address_arg if gateway_address_arg is not None else DEFAULT_GATEWAY_ADDRESS
     ctx.gateway_address = gw_addr
     caddy_ok = True
     try:
-        _install._check_caddy_version()
+        caddy_exec_path = _install._resolve_caddy_binary_path_from_mapping(files, root=root)
+        _install._check_caddy_version(root, caddy_exec_path)
     except _install.InstallerError as exc:
         caddy_ok = False
         _fail("caddy_and_address", str(exc))
@@ -1792,6 +1812,10 @@ def _evaluate_check(
         gw_hash = parsed_env.get("SILVASONIC_GATEWAY_PASSWORD_HASH", "")
         enc_key = parsed_env.get("SILVASONIC_ENCRYPTION_KEY", "")
         env_issues: list[str] = []
+        if cred_dir.is_symlink():
+            env_issues.append(f"refusing symlink credentials dir: {cred_dir}")
+        elif cred_dir.exists() and not cred_dir.is_dir():
+            env_issues.append(f"credentials dir path is not a directory: {cred_dir}")
         if not gw_hash or "\n" in gw_hash or "\r" in gw_hash:
             env_issues.append("SILVASONIC_GATEWAY_PASSWORD_HASH is missing or empty in .env")
         if not _is_valid_encryption_key(enc_key):
@@ -1960,6 +1984,17 @@ def _evaluate_check(
 
     if _lookup_group(root, "audio") is None:
         _fail("station_user_and_audio_group", "required system group 'audio' does not exist")
+
+    # Installer host-file & meminfo preflight checks (wp/s11c C4/C5): catch before Step 10.
+    try:
+        _install._read_host_mem_total_mib(root)
+    except _install.InstallerError as exc:
+        _fail("host_meminfo", str(exc))
+
+    try:
+        _install._read_managed_host_state_raw(root)
+    except _install.InstallerError as exc:
+        _fail("managed_host_state", str(exc))
 
     # 11. Reported, not failed: container user service, leftovers, rclone on PATH,
     #     plus systemd state of network-helper and caddy.
@@ -3680,7 +3715,13 @@ def _step_verify_stage2(root: Path, state: dict[str, Any], *, timeout_s: float) 
         if not _is_unit_active("silvasonic-network-helper.service"):
             raise MigrateError(EXIT_ERROR, "silvasonic-network-helper.service is not active")
 
-    if _install._is_stage2_start_pending(root):
+    try:
+        pending = _install._is_stage2_start_pending(root)
+    except _install.InstallerError as exc:
+        raise MigrateError(
+            EXIT_ERROR, f"failed to inspect installer managed host state: {exc}"
+        ) from exc
+    if pending:
         raise MigrateError(EXIT_ERROR, "installer stage2_start_pending marker is still set")
 
     api_url = _resolve_api_health_url()
@@ -3842,7 +3883,14 @@ def _forward_result_payload(
 def _acquire_migration_lock(root: Path) -> Any:
     """Hold a non-blocking exclusive flock on ``<root>/run/silvasonic-migrate.lock``."""
     lock_path = root / MIGRATION_LOCK_REL
-    _install._ensure_dir_mode(lock_path.parent, mode=0o755, root=root)
+    try:
+        _install._ensure_dir_mode(lock_path.parent, mode=0o755, root=root)
+    except _install.InstallerError as exc:
+        raise MigrateError(
+            exc.code,
+            f"cannot prepare migration lock directory: {exc}",
+            extra={"failed_step": "migration_lock"},
+        ) from exc
     if lock_path.is_symlink():
         raise MigrateError(
             EXIT_ERROR,
@@ -4536,7 +4584,17 @@ def _check_rollback_snapshot_ready(root: Path, state: dict[str, Any]) -> None:
                 "recording": _measure_recording_now(root, state),
             },
         )
-    snap_owner = _install._resolve_db_owner(snap_path, fallback_owner)
+    try:
+        snap_owner = _install._resolve_db_owner(snap_path, fallback_owner)
+    except _install.InstallerError as exc:
+        raise MigrateError(
+            EXIT_PRECONDITION,
+            f"cannot roll back: cannot resolve snapshot owner for {snap_path}: {exc}",
+            extra={
+                "failed_step": "rollback_snapshot_preflight",
+                "recording": _measure_recording_now(root, state),
+            },
+        ) from exc
     try:
         _verify_snapshot_via_runuser(snap_path, snap_owner, expected_uv=recorded_uv)
     except MigrateError as exc:
@@ -4545,6 +4603,21 @@ def _check_rollback_snapshot_ready(root: Path, state: dict[str, Any]) -> None:
             f"cannot roll back: database snapshot {snap_path} failed preflight check: {exc}",
             extra={
                 "failed_step": "rollback_snapshot_preflight",
+                "recording": _measure_recording_now(root, state),
+            },
+        ) from exc
+
+
+def _check_rollback_managed_host_state(root: Path, state: dict[str, Any]) -> None:
+    """Verify ``managed-host-files.json`` is valid before stopping Recorders on rollback."""
+    try:
+        _install._read_managed_host_state_raw(root)
+    except _install.InstallerError as exc:
+        raise MigrateError(
+            EXIT_PRECONDITION,
+            f"cannot roll back: {exc}",
+            extra={
+                "failed_step": "rollback_managed_host_state",
                 "recording": _measure_recording_now(root, state),
             },
         ) from exc
@@ -5539,6 +5612,7 @@ def _cmd_rollback_locked(args: argparse.Namespace) -> tuple[int, dict[str, Any]]
 
     _check_rollback_way_back_open(root, state)
     _check_rollback_data_path_clear(root, state)
+    _check_rollback_managed_host_state(root, state)
     _check_rollback_snapshot_ready(root, state)
     _check_rollback_encryption_key_ready(root, state)
 
@@ -5832,6 +5906,26 @@ def main(argv: list[str] | None = None) -> int:
                     )
             rendered_err = json.dumps(_redact_json(payload, root=root), indent=2)
             print(rendered_err)
+            return exc.code
+        except _install.InstallerError as exc:
+            cmd_raw = getattr(args, "command", None)
+            dry_raw = bool(getattr(args, "dry_run", False))
+            payload_inst: dict[str, Any] = {
+                "ok": False,
+                "command": cmd_raw if isinstance(cmd_raw, str) else None,
+                "dry_run": dry_raw,
+                "completed_steps": list(completed_steps),
+                "warnings": list(warnings),
+                "exit_code": exc.code,
+                "error_type": type(exc).__name__,
+                "error": str(exc),
+                "failed_step": failed_step_ref[0] or "installer_error",
+                **exc.extra,
+            }
+            if cmd_raw in ("forward", "rollback") and "recording" not in payload_inst:
+                payload_inst["recording"] = _measure_recording_now(root)
+            rendered_inst = json.dumps(_redact_json(payload_inst, root=root), indent=2)
+            print(rendered_inst)
             return exc.code
     except (Exception, KeyboardInterrupt) as exc:
         safe_msg = _redact_text(str(exc), root=root) or type(exc).__name__

@@ -1071,8 +1071,10 @@ exit 0
         caddy_out_file = tmp_path / "caddy-output.txt"
         caddy_out_file.write_text(caddy_version_output + "\n", encoding="utf-8")
         redirect = ">&2" if caddy_exit_code != 0 else ""
-        _write_sh(
-            "caddy",
+        caddy_bin = root / "usr" / "bin" / "caddy"
+        caddy_bin.parent.mkdir(parents=True, exist_ok=True)
+        caddy_bin.write_text(
+            "#!/bin/sh\n"
             f"""printf '{{"tool":"caddy","args":[' >> {str(log_file)!r}
 sep=""
 for a in "$@"; do
@@ -1085,7 +1087,9 @@ while IFS= read -r line; do
 done < {str(caddy_out_file)!r}
 exit {int(caddy_exit_code)}
 """,
+            encoding="utf-8",
         )
+        os.chmod(caddy_bin, 0o755)
 
     if include_rclone:
         _write_sh(
@@ -1733,7 +1737,7 @@ class TestMigrateCheck:
             fx.close()
 
     def test_precondition_3_fails_on_old_caddy_version(self, tmp_path: Path) -> None:
-        fx = _setup_stage1_station(tmp_path, caddy_version_output="v2.6.2 h1:old")
+        fx = _setup_stage1_station(tmp_path, caddy_version_output="v2.6.1 h1:old")
         try:
             before = _tree_digest(fx.root)
             code, out, _ = fx.run_migrate(_check_argv(fx))
@@ -2033,7 +2037,7 @@ class TestMigrateCheck:
     def test_multiple_failing_preconditions_are_all_listed_together(self, tmp_path: Path) -> None:
         fx = _setup_stage1_station(
             tmp_path,
-            caddy_version_output="v2.6.2 h1:old",
+            caddy_version_output="v2.6.1 h1:old",
             include_model_in_data=False,
             recorder_status_state="standby",
             include_audio_group=False,
@@ -6662,6 +6666,142 @@ class TestMigrateSecretsBoundaryAndDryRun:
             c_f, o_f, _ = fx.run_migrate(_forward_argv(fx))
             assert c_f == 0, o_f
             assert o_f["recording"] is True, o_f
+        finally:
+            fx.close()
+
+    def test_debian13_caddy_2_6_2_and_no_credentials_dir_check_forward_and_rollback(
+        self, tmp_path: Path
+    ) -> None:
+        """wp/s11c first-station case: Debian 13 Caddy 2.6.2-12+deb13u1, no credentials dir yet."""
+        fx = _setup_stage1_station(tmp_path, caddy_version_output="2.6.2-12+deb13u1")
+        try:
+            cred_dir = fx.root / "etc" / "silvasonic" / "credentials"
+            enc_key = cred_dir / "encryption-key"
+            assert not cred_dir.exists()
+            assert not enc_key.exists()
+            assert not (fx.bin_dir / "caddy").exists()
+            assert (fx.root / "usr" / "bin" / "caddy").is_file()
+
+            before_check = _tree_digest(fx.root)
+            c_chk, o_chk, _ = fx.run_migrate(_check_argv(fx))
+            assert c_chk == 0, o_chk
+            assert o_chk["ok"] is True
+            assert o_chk["failed_preconditions"] == []
+            assert not cred_dir.exists()
+            assert _tree_digest(fx.root) == before_check
+
+            c_f, o_f, _ = fx.run_migrate(_forward_argv(fx))
+            assert c_f == 0, o_f
+            assert o_f["ok"] is True
+            assert o_f["recording"] is True
+            assert cred_dir.is_dir() and not cred_dir.is_symlink()
+            assert (os.lstat(cred_dir).st_mode & 0o777) == 0o700
+            assert enc_key.is_file() and not enc_key.is_symlink()
+            assert (os.lstat(enc_key).st_mode & 0o777) == 0o600
+            assert enc_key.read_text(encoding="utf-8") == _TEST_ENCRYPTION_KEY
+
+            # Caddy 2.6.2-12+deb13u1 (< 2.8.0) must render 'basicauth', not 'basic_auth'.
+            caddyfile = (fx.root / "etc" / "caddy" / "Caddyfile").read_text(encoding="utf-8")
+            non_comment = "\n".join(
+                ln for ln in caddyfile.splitlines() if not ln.lstrip().startswith("#")
+            )
+            assert "basicauth " in non_comment, caddyfile
+            assert "basic_auth " not in non_comment, caddyfile
+
+            # Rollback removes the empty credentials dir and restores Debian Caddyfile.
+            c_rb, o_rb, _ = fx.run_migrate(_rollback_argv(fx))
+            assert c_rb == 0, o_rb
+            assert o_rb["recording"] is True
+            assert not enc_key.exists()
+            assert not cred_dir.exists()
+            assert "debian-default" in (fx.root / "etc" / "caddy" / "Caddyfile").read_text(
+                encoding="utf-8"
+            )
+        finally:
+            fx.close()
+
+    def test_check_probes_host_caddy_dropin_binary_not_path(self, tmp_path: Path) -> None:
+        """wp/s11c C2/R2-L3: check probes merged host+release Caddy drop-in binary under --root."""
+        fx = _setup_stage1_station(tmp_path, caddy_version_output="2.6.2-12+deb13u1")
+        try:
+            # Put a bogus newer caddy on PATH to prove PATH is ignored.
+            path_caddy = fx.bin_dir / "caddy"
+            path_caddy.write_text("#!/bin/sh\necho 'v2.9.9'\n", encoding="utf-8")
+            os.chmod(path_caddy, 0o755)
+
+            # Host drop-in sorting after silvasonic.conf overrides ExecStart to a custom binary.
+            dropin_dir = fx.root / "etc" / "systemd" / "system" / "caddy.service.d"
+            dropin_dir.mkdir(parents=True, exist_ok=True)
+            (dropin_dir / "zz-local.conf").write_text(
+                "[Service]\nExecStart=\nExecStart=/usr/local/bin/caddy-custom run\n",
+                encoding="utf-8",
+            )
+            c1, o1, _ = fx.run_migrate(_check_argv(fx))
+            assert c1 == 3, o1
+            assert [p["name"] for p in o1["failed_preconditions"]] == ["caddy_and_address"]
+
+            # Place a valid Debian 13 Caddy 2.6.2 binary at that exact path under --root.
+            custom_bin = fx.root / "usr" / "local" / "bin" / "caddy-custom"
+            custom_bin.parent.mkdir(parents=True, exist_ok=True)
+            custom_bin.write_text("#!/bin/sh\necho '2.6.2-12+deb13u1'\n", encoding="utf-8")
+            os.chmod(custom_bin, 0o755)
+            c2, o2, _ = fx.run_migrate(_check_argv(fx))
+            assert c2 == 0, o2
+        finally:
+            fx.close()
+
+    def test_corrupt_managed_host_state_and_missing_meminfo_become_named_failures(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """wp/s11c C4/C5: every installer error maps to a named precondition or failed_step."""
+        fx = _setup_stage1_station(tmp_path)
+        try:
+            managed = fx.root / "opt" / "silvasonic" / "managed-host-files.json"
+            orig_managed = managed.read_bytes()
+            meminfo = fx.root / "proc" / "meminfo"
+            orig_meminfo = meminfo.read_bytes()
+
+            # 1. Corrupt managed-host-files.json + missing <root>/proc/meminfo in check -> exit 3.
+            managed.write_text("{corrupt-json", encoding="utf-8")
+            meminfo.unlink()
+            c_chk, o_chk, _ = fx.run_migrate(_check_argv(fx))
+            assert c_chk == 3, o_chk
+            names = {p["name"] for p in o_chk["failed_preconditions"]}
+            assert names == {"host_meminfo", "managed_host_state"}, o_chk
+
+            # Restore both and complete forward cleanly.
+            managed.write_bytes(orig_managed)
+            meminfo.write_bytes(orig_meminfo)
+            c_f, o_f, _ = fx.run_migrate(_forward_argv(fx))
+            assert c_f == 0, o_f
+
+            # 2. Corrupt managed-host-files.json before rollback -> exit 3 before stopping units.
+            stage2_managed = managed.read_bytes()
+            managed.write_text('{"files": "not-a-list"}', encoding="utf-8")
+            fx.log_file.write_text("", encoding="utf-8")
+            c_rb, o_rb, _ = fx.run_migrate(_rollback_argv(fx))
+            assert c_rb == 3, o_rb
+            assert o_rb["failed_step"] == "rollback_managed_host_state", o_rb
+            assert o_rb["recording"] is True, o_rb
+            assert not any(
+                c["tool"] == "systemctl" and c["args"] and c["args"][0] == "stop"
+                for c in _read_calls(fx.log_file)
+            )
+            managed.write_bytes(stage2_managed)
+
+            # 3. Corrupt managed-host-files.json inside Step 13 -> named failed_step verify_stage2.
+            mod = _load_migrate_module()
+            state_doc = json.loads(
+                (fx.root / "etc" / "silvasonic" / "stage2-migration" / "state.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            managed.write_text("{corrupt-step13", encoding="utf-8")
+            monkeypatch.setenv("PATH", f"{fx.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+            with pytest.raises(mod.MigrateError) as exc_info:
+                mod._step_verify_stage2(fx.root, state_doc, timeout_s=1.0)
+            assert exc_info.value.code == mod.EXIT_ERROR
+            assert "managed host state" in str(exc_info.value).lower()
         finally:
             fx.close()
 
