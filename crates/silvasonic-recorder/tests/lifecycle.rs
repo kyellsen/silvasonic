@@ -5143,14 +5143,18 @@ fn m3_startup_journal_completion_memory_stays_bounded_on_long_run() {
     use silvasonic_recorder::clock::now_utc_parts;
     use silvasonic_recorder::contracts::{format_unix_secs_utc_date, parse_segment_journal_entry};
     use silvasonic_recorder::ffi_flac::FlacEncoder;
+    use std::ffi::CString;
     use std::io::{BufWriter, Write};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
 
-    // Prefer `/tmp` (tmpfs) over `$TMPDIR` when available: placing 155,520 entries in a single
-    // directory alongside concurrent recorder `fsync` calls stalls on btrfs (385+ s), whereas
-    // tmpfs completes in ~2-5 s and the per-day hard-link seeds below consume only 18 inodes.
-    let tmp = tempfile::tempdir_in("/tmp")
-        .or_else(|_| tempfile::tempdir())
-        .unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let is_tmpfs = CString::new(tmp.path().as_os_str().as_bytes())
+        .ok()
+        .is_some_and(|c_path| {
+            let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+            unsafe { libc::statfs(c_path.as_ptr(), &mut st) == 0 && st.f_type == libc::TMPFS_MAGIC }
+        });
     let data_root = tmp.path().join("data");
     let runtime = tmp.path().join("run");
     let sysfs = tmp.path().join("sys");
@@ -5204,6 +5208,7 @@ fn m3_startup_journal_completion_memory_stays_bounded_on_long_run() {
         enc.finish().unwrap();
     };
 
+    let mut first_dummy_path = PathBuf::new();
     for d in 0..DAYS {
         let day_midnight = today_midnight - ((DAYS - d) as i64) * 86_400;
         let day_str = format_unix_secs_utc_date(day_midnight);
@@ -5214,12 +5219,17 @@ fn m3_startup_journal_completion_memory_stays_bounded_on_long_run() {
         if d == DAYS - 1 {
             last_journal_path = jpath.clone();
         }
-        // Share one empty seed inode per day via hard links (18 inodes instead of 155,518 on
-        // tmpfs), falling back to distinct empty files if the filesystem refuses hard links.
-        // Startup journal completion only lists filenames in `data/raw/` and never opens
-        // already-journaled segments; the two unjournaled segments are real distinct FLACs.
-        let day_seed = tmp.path().join(format!("seed-day-{d}.flac"));
-        let _ = fs::File::create(&day_seed).unwrap();
+        // On tmpfs (capped host-wide inode table, no-op fsync), share one empty seed inode per
+        // day via hard links (18 inodes instead of 155,518). On disk filesystems (e.g. btrfs,
+        // where 8,640 hard links per inode trigger O(N^2) INODE_EXTREF stalls on fsync(raw_dir)),
+        // create distinct empty files instead.
+        let day_seed = if is_tmpfs {
+            let seed = tmp.path().join(format!("seed-day-{d}.flac"));
+            let _ = fs::File::create(&seed).unwrap();
+            Some(seed)
+        } else {
+            None
+        };
         let mut writer = BufWriter::with_capacity(256 * 1024, fs::File::create(&jpath).unwrap());
         for i in 0..SEGS_PER_DAY {
             let seq = (d * SEGS_PER_DAY + i) as u64;
@@ -5243,8 +5253,15 @@ fn m3_startup_journal_completion_memory_stays_bounded_on_long_run() {
                 continue;
             }
 
-            if fs::hard_link(&day_seed, &fpath).is_err() {
+            if let Some(ref seed) = day_seed {
+                if fs::hard_link(seed, &fpath).is_err() {
+                    let _ = fs::File::create(&fpath).unwrap();
+                }
+            } else {
                 let _ = fs::File::create(&fpath).unwrap();
+            }
+            if first_dummy_path.as_os_str().is_empty() {
+                first_dummy_path = fpath;
             }
             writeln!(
                 writer,
@@ -5253,6 +5270,12 @@ fn m3_startup_journal_completion_memory_stays_bounded_on_long_run() {
             .unwrap();
         }
         writer.flush().unwrap();
+    }
+    if is_tmpfs {
+        assert!(
+            fs::metadata(&first_dummy_path).unwrap().nlink() > 1,
+            "M3: tmpfs fixture must share seed inodes via hard links to avoid inode exhaustion"
+        );
     }
 
     let cfg_path = data_root.join(format!("config/recorder/{id}.json"));
