@@ -59,10 +59,10 @@ HealthStartPeriod=15s
 
 # Limits for a machine with other duties: measured with two stations
 # (services/fleet/README.md §4), the same as compose.yml.
-PodmanArgs=--memory=256m --cpus=0.5
-
-# The server closes its database and ends its watch on SIGTERM; give it time.
-StopTimeout=30
+# The server closes its database and ends its watch on SIGTERM; --stop-timeout=30
+# lives in PodmanArgs= rather than [Container] StopTimeout= so the unit loads on
+# Podman 4.9 Quadlet (Ubuntu 24.04 / Debian) as well as Podman 5/6.
+PodmanArgs=--memory=256m --cpus=0.5 --stop-timeout=30
 
 [Service]
 Restart=always
@@ -73,7 +73,7 @@ Restart=always
 EnvironmentFile=-/etc/silvasonic-fleet/notify.env
 # Allow time for pulling a newly tagged image before systemd times out start.
 TimeoutStartSec=300
-# Above StopTimeout, so systemd does not kill what Podman is still stopping.
+# Above --stop-timeout, so systemd does not kill what Podman is still stopping.
 TimeoutStopSec=60
 
 [Install]
