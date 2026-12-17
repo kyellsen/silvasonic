@@ -3723,6 +3723,77 @@ def _download_https_resumable(
     _commit_verified_part(part_path, dest_path)
 
 
+def _reverify_post_fetch_preflight(
+    root: Path,
+    state: dict[str, Any],
+    *,
+    pending_install_bytes: int = 0,
+) -> None:
+    """Re-verify time-sensitive preflight facts after ``fetch_models``, before stopping Stage 1."""
+    try:
+        live_active = list(_install._list_active_recorder_units())
+        non_active = _list_non_active_recorder_units()
+    except _install.InstallerError as exc:
+        raise MigrateError(
+            EXIT_ERROR, f"failed to re-check active Recorders after fetch_models: {exc}"
+        ) from exc
+
+    recorded: list[str] = list(state.get("active_recorders", []))
+    if non_active or set(live_active) != set(recorded):
+        raise MigrateError(
+            EXIT_ERROR,
+            "active Recorder unit set changed after preflight "
+            f"(preflight={recorded}, active={live_active}, non_active={non_active}); "
+            "Stage 1 was not stopped — run 'rollback' (no-op) then retry 'forward' "
+            "to re-run preflight with the current Recorders",
+        )
+
+    runtime_path = str(state.get("stage1_runtime_path") or STAGE2_RUNTIME_PATH)
+    now = time.time()
+    bad_recorders: list[str] = []
+    for unit in recorded:
+        inst_id = _install._instance_from_unit(unit)
+        status_path = _install.under_root(root, runtime_path) / inst_id / "status.json"
+        doc, _st, err = _install.read_and_validate_status(status_path, expected_instance_id=inst_id)
+        if doc is None:
+            bad_recorders.append(f"{inst_id}: {err or 'unreadable status'}")
+            continue
+        rec = doc.get("recorder")
+        rec_state = rec.get("state") if isinstance(rec, dict) else None
+        if rec_state != "recording":
+            bad_recorders.append(f"{inst_id}: state={rec_state!r} (expected 'recording')")
+            continue
+        interval_raw = doc.get("interval_s")
+        interval_s = float(interval_raw) if isinstance(interval_raw, (int, float)) else 10.0
+        max_age_s = max(3.0 * interval_s, 60.0)
+        age_s = now - float(doc["timestamp"])
+        if age_s > max_age_s:
+            bad_recorders.append(f"{inst_id}: status stale ({age_s:.0f}s > {max_age_s:.0f}s)")
+    if bad_recorders:
+        raise MigrateError(
+            EXIT_ERROR,
+            "Recorder(s) no longer reporting fresh 'recording' after fetch_models: "
+            + "; ".join(bad_recorders),
+        )
+
+    old_data_dir = _install.under_root(root, state["old_data_host"])
+    if old_data_dir.is_dir() and not old_data_dir.is_symlink():
+        db_bytes = _database_total_bytes(old_data_dir / "database" / "silvasonic.db")
+        required_bytes = 2 * db_bytes + FREE_SPACE_MIN_EXTRA_BYTES + pending_install_bytes
+        try:
+            free_bytes = _disk_free_bytes(old_data_dir)
+        except OSError as exc:
+            raise MigrateError(
+                EXIT_ERROR, f"cannot re-check free space on {old_data_dir}: {exc}"
+            ) from exc
+        if free_bytes < required_bytes:
+            raise MigrateError(
+                EXIT_ERROR,
+                f"insufficient free space on {old_data_dir} after fetch_models: "
+                f"{free_bytes} bytes free, need at least {required_bytes}",
+            )
+
+
 def _step_fetch_models(
     root: Path,
     state: dict[str, Any],
@@ -3741,12 +3812,10 @@ def _step_fetch_models(
             EXIT_ERROR, f"failed to read manifest models from {tarball}: {exc}"
         ) from exc
 
-    if not assets:
-        return
-
     old_data_dir = _install.under_root(root, state["old_data_host"])
     missing_direct: list[Any] = []
     missing_archives: dict[str, list[Any]] = {}
+    pending_install_bytes = 0
     for asset in assets:
         present_in_data = False
         try:
@@ -3755,6 +3824,8 @@ def _step_fetch_models(
             present_in_data = False
         if present_in_data:
             continue
+        if asset.size_bytes is not None:
+            pending_install_bytes += asset.size_bytes
         if _verify_cached_model_readonly(models_cache, asset):
             continue
         if asset.archive_url is None:
@@ -3762,46 +3833,50 @@ def _step_fetch_models(
         else:
             missing_archives.setdefault(asset.archive_url, []).append(asset)
 
-    if not missing_direct and not missing_archives:
-        return
+    if missing_direct or missing_archives:
+        _ensure_cache_dir_nofollow(models_cache, [])
 
-    _ensure_cache_dir_nofollow(models_cache, [])
-
-    for asset in missing_direct:
-        _check_interrupted()
-        parts = asset.path.split("/")
-        parent_dir = _ensure_cache_dir_nofollow(models_cache, parts[:-1])
-        dest_path = parent_dir / parts[-1]
-        _download_https_resumable(
-            asset.source_url,
-            dest_path,
-            expected_sha256=asset.sha256,
-            expected_size=asset.size_bytes,
-            timeout_s=timeout_s,
-        )
-
-    for archive_url, group_assets in missing_archives.items():
-        _check_interrupted()
-        archive_shas = {a.archive_sha256 for a in group_assets if a.archive_sha256 is not None}
-        if len(archive_shas) > 1:
-            raise MigrateError(
-                EXIT_ERROR,
-                f"conflicting archive_sha256 values in manifest for {archive_url}",
+        for asset in missing_direct:
+            _check_interrupted()
+            parts = asset.path.split("/")
+            parent_dir = _ensure_cache_dir_nofollow(models_cache, parts[:-1])
+            dest_path = parent_dir / parts[-1]
+            _download_https_resumable(
+                asset.source_url,
+                dest_path,
+                expected_sha256=asset.sha256,
+                expected_size=asset.size_bytes,
+                timeout_s=timeout_s,
             )
-        archive_sha256 = next(iter(archive_shas), None)
-        try:
-            archive_name = _install._archive_filename(archive_url)
-        except _install.InstallerError as exc:
-            raise MigrateError(EXIT_ERROR, str(exc)) from exc
-        dest_path = models_cache / archive_name
-        _download_https_resumable(
-            archive_url,
-            dest_path,
-            expected_sha256=archive_sha256,
-            expected_size=None,
-            archive_members=group_assets,
-            timeout_s=timeout_s,
-        )
+
+        for archive_url, group_assets in missing_archives.items():
+            _check_interrupted()
+            archive_shas = {a.archive_sha256 for a in group_assets if a.archive_sha256 is not None}
+            if len(archive_shas) > 1:
+                raise MigrateError(
+                    EXIT_ERROR,
+                    f"conflicting archive_sha256 values in manifest for {archive_url}",
+                )
+            archive_sha256 = next(iter(archive_shas), None)
+            try:
+                archive_name = _install._archive_filename(archive_url)
+            except _install.InstallerError as exc:
+                raise MigrateError(EXIT_ERROR, str(exc)) from exc
+            dest_path = models_cache / archive_name
+            _download_https_resumable(
+                archive_url,
+                dest_path,
+                expected_sha256=archive_sha256,
+                expected_size=None,
+                archive_members=group_assets,
+                timeout_s=timeout_s,
+            )
+
+    _reverify_post_fetch_preflight(
+        root,
+        state,
+        pending_install_bytes=pending_install_bytes,
+    )
 
 
 def _step_move_leftovers(root: Path, state: dict[str, Any]) -> None:
@@ -4210,8 +4285,24 @@ def _restore_and_verify_stage1_encryption_key(
 
 
 def _step_stop_recorders(state: dict[str, Any], *, timeout_s: float) -> None:
-    """M5 Step 7: stop every recorded Recorder instance and wait until inactive."""
+    """M5 Step 8: stop every recorded Recorder instance and verify zero Recorders remain active."""
     units: list[str] = list(state.get("active_recorders", []))
+    try:
+        live_active = list(_install._list_active_recorder_units())
+        non_active = _list_non_active_recorder_units()
+    except _install.InstallerError as exc:
+        raise MigrateError(
+            EXIT_ERROR, f"failed to enumerate active Recorders before stop_recorders: {exc}"
+        ) from exc
+    extra_active = sorted(set(live_active) - set(units))
+    if extra_active or non_active:
+        raise MigrateError(
+            EXIT_ERROR,
+            "unexpected Recorder unit(s) present before stop_recorders "
+            f"(extra_active={extra_active}, non_active={non_active}); "
+            "refusing to move data directory while an unrecorded Recorder exists",
+        )
+
     for unit in units:
         if not _is_unit_active(unit):
             continue
@@ -4226,6 +4317,16 @@ def _step_stop_recorders(state: dict[str, Any], *, timeout_s: float) -> None:
             if time.monotonic() >= deadline:
                 raise MigrateError(EXIT_ERROR, f"timed out waiting for {unit} to become inactive")
             _poll_sleep()
+
+    try:
+        remaining_active = list(_install._list_active_recorder_units())
+    except _install.InstallerError as exc:
+        raise MigrateError(EXIT_ERROR, f"failed to verify all Recorders stopped: {exc}") from exc
+    if remaining_active:
+        raise MigrateError(
+            EXIT_ERROR,
+            "Recorder unit(s) still active after stop_recorders: " + ", ".join(remaining_active),
+        )
 
     state.setdefault("recorders_stopped_wall_s", time.time())
     state["recording"] = False
