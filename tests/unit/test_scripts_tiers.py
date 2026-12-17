@@ -440,6 +440,41 @@ class TestResolveChangeTiers:
         assert selection.tiers == cfg.all_tiers
         assert selection.all_selected is True
 
+    @pytest.mark.parametrize(
+        ("src", "dst", "expected_tiers"),
+        [
+            (
+                "services/api/src/silvasonic/api/routes.py",
+                "prototypes/routes.py",
+                {"integration", "system", "smoke", "e2e", "images", "bundle"},
+            ),
+            (
+                "deploy/native/systemd/silvasonic-capture.slice",
+                "deploy/prototype/capture.slice",
+                {"bundle"},
+            ),
+        ],
+    )
+    def test_rename_out_of_tiered_path_selects_source_tiers(
+        self, tmp_path: Path, src: str, dst: str, expected_tiers: set[str]
+    ) -> None:
+        """Moving a file out of a tiered path into ``none`` still triggers the source tiers."""
+        cfg = tiers.load_tiers_config(_ROOT)
+        repo, _ = _init_repo(tmp_path)
+        body = "line\n" * 40
+        base = _commit_files(repo, {src: body}, msg="chore: add tiered file")
+        dst_path = repo / dst
+        dst_path.parent.mkdir(parents=True, exist_ok=True)
+        _git(repo, "mv", src, dst)
+        _git(repo, "commit", "-q", "-m", "refactor: move file out of tiered path")
+
+        selection = tiers.resolve_change_tiers(base=base, head="HEAD", config=cfg, cwd=repo)
+        missing = expected_tiers - selection.tiers
+        assert not missing, (
+            f"Rename {src} -> {dst} missed source tier(s) {sorted(missing)} "
+            f"(changed={selection.changed_files}, tiers={sorted(selection.tiers)})"
+        )
+
 
 @pytest.mark.unit
 class TestPipelineAndCiFiltering:
