@@ -572,8 +572,10 @@ class TestStage2BundleWorkflow:
         }
         assert imported_modules == derived_modules
 
+        assert 'install -m 0755 /usr/bin/caddy "$FAKE_ROOT/usr/bin/caddy"' in proof_run
+        assert "$FAKE_BIN/caddy" not in proof_run
         assert "/usr/bin/caddy validate" in proof_run
-        assert "deploy/native/stage2/caddy/Caddyfile" in proof_run
+        assert '"$FAKE_ROOT/etc/caddy/Caddyfile"' in proof_run
         assert "install.py" in proof_run
         assert "--root" in proof_run
         assert "init-env" in proof_run
@@ -711,7 +713,8 @@ class TestStage2BundleWorkflow:
         install_json = tmp_path / "install-result.json"
         status_json = tmp_path / "status-result.json"
 
-        # Non-root pass-through runuser and python3 pointing at the current interpreter.
+        # Non-root pass-through runuser, python3, and a 2.6.2 caddy stand-in copied into
+        # <fake-root>/usr/bin/caddy by Proof 4's own `install -m 0755` command.
         runuser_shim = extra_bin / "runuser"
         runuser_shim.write_text(
             f"#!{sys.executable}\n"
@@ -724,6 +727,12 @@ class TestStage2BundleWorkflow:
         runuser_shim.chmod(0o755)
         python_shim = extra_bin / "python3"
         python_shim.symlink_to(sys.executable)
+        caddy_standin = extra_bin / "caddy-2.6.2"
+        caddy_standin.write_text(
+            "#!/bin/sh\necho 'v2.6.2 h1:synthetic'\nexit 0\n",
+            encoding="utf-8",
+        )
+        caddy_standin.chmod(0o755)
 
         adapted = (
             proof4_section.replace("/root/silvasonic-stage2-proof", str(stage_dir))
@@ -732,6 +741,10 @@ class TestStage2BundleWorkflow:
             .replace("/tmp/install-result.json", str(install_json))
             .replace("/tmp/status-result.json", str(status_json))
             .replace(" -o silvasonic -g silvasonic", "")
+            .replace(
+                'install -m 0755 /usr/bin/caddy "$FAKE_ROOT/usr/bin/caddy"',
+                f'install -m 0755 "{caddy_standin}" "$FAKE_ROOT/usr/bin/caddy"',
+            )
             .replace('INSTALL_PATH="${FAKE_BIN}:', f'INSTALL_PATH="${{FAKE_BIN}}:{extra_bin}:')
         )
 
@@ -747,6 +760,17 @@ class TestStage2BundleWorkflow:
         res = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
         assert res.returncode == 0, f"Proof 4 failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
         assert f"Verified install.py Stage 2 --root install + status for {release_id}" in res.stdout
+
+        # Proving the real installer probed <fake-root>/usr/bin/caddy (2.6.2) and rendered
+        # etc/caddy/Caddyfile with `basicauth` (the directive Caddy 2.6.2 accepts in Proof 5).
+        rendered_caddyfile = (fake_root / "etc/caddy/Caddyfile").read_text(encoding="utf-8")
+        non_comment_lines = [
+            ln.strip()
+            for ln in rendered_caddyfile.splitlines()
+            if ln.strip() and not ln.strip().startswith("#")
+        ]
+        assert any(ln.startswith("basicauth ") for ln in non_comment_lines), rendered_caddyfile
+        assert not any(ln.startswith("basic_auth ") for ln in non_comment_lines), rendered_caddyfile
 
         # Negative controls on the real installed tree via the embedded Proof 4 validator.
         proof4_validator = _PYEOF_BLOCK_RE.findall(proof_run)[2]

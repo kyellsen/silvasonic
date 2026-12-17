@@ -350,12 +350,16 @@ jobs:
           FAKE_ROOT="/tmp/silvasonic-fake-root"
           FAKE_BIN="/tmp/silvasonic-fake-bin"
           rm -rf "$FAKE_ROOT" "$FAKE_BIN"
-          install -d -m 0755 "$FAKE_ROOT" "$FAKE_ROOT/proc" "$FAKE_ROOT/var/lib" "$FAKE_BIN"
+          install -d -m 0755 "$FAKE_ROOT" "$FAKE_ROOT/proc" "$FAKE_ROOT/usr/bin" "$FAKE_ROOT/var/lib" "$FAKE_BIN"
           install -d -m 0755 -o silvasonic -g silvasonic \
             "$FAKE_ROOT/var/lib/silvasonic" \
             "$FAKE_ROOT/var/lib/silvasonic/recorder"
           printf 'MemTotal:        4194304 kB\nMemFree:          512000 kB\nMemAvailable:    1024000 kB\n' \
             > "$FAKE_ROOT/proc/meminfo"
+          # Stage Debian 13's real /usr/bin/caddy inside --root so install.py's
+          # _check_caddy_version probes the real station binary (2.6.2) and renders
+          # etc/caddy/Caddyfile for that version.
+          install -m 0755 /usr/bin/caddy "$FAKE_ROOT/usr/bin/caddy"
 
           cat > "$FAKE_BIN/systemctl" <<'SHIM'
           #!/bin/sh
@@ -373,17 +377,7 @@ jobs:
           #!/bin/sh
           exit 0
           SHIM
-          # Shim caddy version for install.py's MIN_CADDY_VERSION (>= 2.8.0) gate so
-          # Proof 4 still exercises unpack, binary --version, venv import, and host-file
-          # rendering. Proof 5 below runs Debian 13's real /usr/bin/caddy (2.6.2), which
-          # currently rejects `basic_auth` and blocks upload until Caddyfile / install.py
-          # and the station's Caddy version are aligned.
-          cat > "$FAKE_BIN/caddy" <<'SHIM'
-          #!/bin/sh
-          echo "v2.8.4 h1:stage2-proof-shim"
-          exit 0
-          SHIM
-          chmod 0755 "$FAKE_BIN/systemctl" "$FAKE_BIN/udevadm" "$FAKE_BIN/systemd-tmpfiles" "$FAKE_BIN/caddy"
+          chmod 0755 "$FAKE_BIN/systemctl" "$FAKE_BIN/udevadm" "$FAKE_BIN/systemd-tmpfiles"
 
           INSTALL_PATH="${FAKE_BIN}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
           PATH="$INSTALL_PATH" python3 -I /root/silvasonic-stage2-proof/install.py \
@@ -448,7 +442,7 @@ jobs:
           SILVASONIC_GATEWAY_USER="admin" \
           SILVASONIC_GATEWAY_PASSWORD_HASH='$2a$14$T0vFTVr0QOSNT4/fbg.h0.GFYp9mdKI8iyDF7IdBndoovRnhW.mVa' \
             /usr/bin/caddy validate \
-              --config "$RELEASE_DIR/deploy/native/stage2/caddy/Caddyfile" \
+              --config "$FAKE_ROOT/etc/caddy/Caddyfile" \
               --adapter caddyfile
           PROOF_EOF
 
