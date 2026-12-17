@@ -3650,6 +3650,50 @@ class TestMigrateFailuresAndResume:
         finally:
             fx.close()
 
+    def test_resume_refuses_changed_gateway_address_or_station_user_with_exit_3(
+        self, tmp_path: Path
+    ) -> None:
+        """Review 1 L2: resumed forward refuses changed --gateway-address or --station-user."""
+        fx = _setup_stage1_station(
+            tmp_path,
+            fail_once_systemctl_cmd={f"stop {_TEST_RECORDER_UNIT}": (1, "transient")},
+        )
+        try:
+            c1, o1, _ = fx.run_migrate(_forward_argv(fx, "--no-auto-rollback"))
+            assert c1 == 1, o1
+            assert o1["failed_step"] == "stop_recorders", o1
+            assert "write_credentials" in o1["completed_steps"]
+
+            before_digest = _tree_digest(fx.root)
+            for extra_flags in (
+                ("--gateway-address", ":8081"),
+                ("--gateway-address", ":8081", "--dry-run"),
+                ("--station-user", "otheruser"),
+                ("--station-user", "otheruser", "--dry-run"),
+            ):
+                argv = _forward_argv(fx)
+                if extra_flags[0] == "--station-user":
+                    # Insert top-level --station-user before the subcommand.
+                    sub_idx = argv.index("forward")
+                    argv = [*argv[:sub_idx], extra_flags[0], extra_flags[1], *argv[sub_idx:]]
+                    if "--dry-run" in extra_flags:
+                        argv.append("--dry-run")
+                else:
+                    argv.extend(extra_flags)
+                c_ref, o_ref, _ = fx.run_migrate(argv)
+                assert c_ref == 3, (extra_flags, o_ref)
+                assert o_ref["ok"] is False
+                assert o_ref["failed_step"] == "resume_options_check", o_ref
+                assert isinstance(o_ref["recording"], bool), o_ref
+                assert _tree_digest(fx.root) == before_digest
+
+            # Resuming with the original options still completes cleanly.
+            c_ok, o_ok, _ = fx.run_migrate(_forward_argv(fx))
+            assert c_ok == 0, o_ok
+            assert o_ok["recording"] is True
+        finally:
+            fx.close()
+
     def test_state_write_failure_after_step8_triggers_auto_rollback_and_exit_5_or_6(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
