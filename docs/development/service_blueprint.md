@@ -395,6 +395,6 @@ Use this checklist when adding a new service:
 - [ ] `.env.example` port variable added (Tier 1 only) (§6)
 - [ ] `docs/arch/port_allocation.md` updated (Tier 1 only) (§6)
 - [ ] Unit tests at 100% coverage (§7)
-- [ ] `just check` passes (lint + type + tests)
+- [ ] `just check` passes (static gate: lint, types, consistency) and `just test` passes (unit, Rust, integration)
 - [ ] `just ci` passes (full CI pipeline incl. build + smoke)
 
