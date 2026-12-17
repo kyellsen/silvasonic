@@ -425,6 +425,7 @@ _PUSH_VALUE_OPTIONS: frozenset[str] = frozenset(
 _PUSH_FORBIDDEN_OPTIONS: frozenset[str] = frozenset(
     {"--all", "--branches", "--mirror", "--delete", "-d", "--tags"}
 )
+_PUSH_DRY_RUN_OPTIONS: frozenset[str] = frozenset({"-n", "--dry-run"})
 
 
 def _split_push_positionals(push_args: Sequence[str]) -> tuple[list[str], list[str]]:
@@ -466,7 +467,13 @@ def validate_push_args_for_head(
     flags, positionals = _split_push_positionals(push_args)
     for flag in flags:
         flag_name = flag.split("=", 1)[0]
-        if flag_name in _PUSH_FORBIDDEN_OPTIONS:
+        is_short_bundle = flag.startswith("-") and not flag.startswith("--") and len(flag) > 2
+        if flag_name in _PUSH_DRY_RUN_OPTIONS or (is_short_bundle and "n" in flag[1:]):
+            raise ValueError(
+                f"Option {flag!r} cannot be forwarded to 'git push' because it skips pushing; "
+                "use 'just push --dry-run' (or 'just push -n') directly."
+            )
+        if flag_name in _PUSH_FORBIDDEN_OPTIONS or (is_short_bundle and "d" in flag[1:]):
             raise ValueError(
                 f"Option {flag!r} cannot be used with 'just push' because it pushes or deletes "
                 "refs other than HEAD; use 'git push' directly."
@@ -674,7 +681,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def _split_push_argv(raw_args: Sequence[str]) -> tuple[bool, list[str]]:
-    """Extract ``--dry-run`` from ``--push`` args and forward everything else to ``git push``."""
+    """Extract ``--dry-run`` / ``-n`` from ``--push`` args and forward the rest to ``git push``."""
     dry_run = False
     forwarded: list[str] = []
     passthrough = False
@@ -682,7 +689,7 @@ def _split_push_argv(raw_args: Sequence[str]) -> tuple[bool, list[str]]:
         if not passthrough and arg == "--":
             passthrough = True
             continue
-        if not passthrough and arg == "--dry-run":
+        if not passthrough and arg in ("--dry-run", "-n"):
             dry_run = True
             continue
         forwarded.append(arg)
