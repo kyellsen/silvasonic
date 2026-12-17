@@ -42,6 +42,9 @@ ATTESTATION_STATE = "success"
 #: Optional heavy-run serializer wrapper (e.g. ``/var/tmp/silvasonic-heavy``).
 HEAVY_WRAPPER_VAR = "SILVASONIC_HEAVY"
 
+#: Re-entrancy guard set in child environments once ``SILVASONIC_HEAVY`` wraps a run.
+HEAVY_ACTIVE_VAR = "SILVASONIC_HEAVY_ACTIVE"
+
 #: Environment variable telling ``scripts/git-hooks/pre-push`` HEAD is already verified.
 PUSH_VERIFIED_SHA_VAR = "SILVASONIC_PUSH_VERIFIED_SHA"
 
@@ -59,6 +62,8 @@ PushRunner = Callable[[list[str], dict[str, str]], subprocess.CompletedProcess[s
 def resolve_heavy_wrapper(env: Mapping[str, str] | None = None) -> list[str]:
     """Return ``[wrapper]`` when ``SILVASONIC_HEAVY`` names an executable, else ``[]``."""
     source = os.environ if env is None else env
+    if (source.get(HEAVY_ACTIVE_VAR) or "").strip():
+        return []
     raw = (source.get(HEAVY_WRAPPER_VAR) or "").strip()
     if not raw:
         return []
@@ -190,14 +195,17 @@ def run_full_pipeline(
     *,
     tiers_base: str | None = None,
     env: Mapping[str, str] | None = None,
+    use_heavy_wrapper: bool = False,
 ) -> int:
     """Run ``scripts/ci.py`` with clean interruption handling and return its exit code.
 
     Keeps ``scripts/ci.py`` in the same process group, forwards ``SIGTERM`` to
     it, and waits for it to finish its own stage and container cleanup on either
     ``SIGTERM`` or ``SIGINT`` (Ctrl-C) instead of leaving it orphaned or sending
-    ``SIGKILL`` before ``memory_cap`` cleans up. Wraps with ``SILVASONIC_HEAVY``
-    when that variable names an executable wrapper.
+    ``SIGKILL`` before ``memory_cap`` cleans up. When ``use_heavy_wrapper`` is
+    True, wraps the run with ``SILVASONIC_HEAVY`` (if executable and not already
+    active) and clears ``SILVASONIC_HEAVY`` in the child environment to prevent
+    re-entrant lock deadlocks.
     """
     child_env = dict(os.environ if env is None else env)
     if tiers_base is not None:
@@ -206,7 +214,10 @@ def run_full_pipeline(
         else:
             child_env.pop(tiers.TIERS_BASE_VAR, None)
 
-    wrapper = resolve_heavy_wrapper(child_env)
+    wrapper = resolve_heavy_wrapper(child_env) if use_heavy_wrapper else []
+    if wrapper:
+        child_env.pop(HEAVY_WRAPPER_VAR, None)
+        child_env[HEAVY_ACTIVE_VAR] = "1"
     cmd = [*wrapper, sys.executable, str(cwd / "scripts" / "ci.py")]
     is_main = threading.current_thread() is threading.main_thread()
     proc: subprocess.Popen[bytes] | None = None
@@ -479,7 +490,7 @@ def run_push(
     scope_note = f" (TIERS_BASE={effective_base[:12]})" if effective_base else " (full)"
     print_step(f"Running CI for {owner}/{repo}@{sha_before[:12]}{scope_note}...")
     run_ci = (
-        (lambda base: run_full_pipeline(cwd, tiers_base=base))
+        (lambda base: run_full_pipeline(cwd, tiers_base=base, use_heavy_wrapper=True))
         if pipeline_runner is None
         else pipeline_runner
     )
