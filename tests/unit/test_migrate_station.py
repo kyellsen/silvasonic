@@ -5817,6 +5817,55 @@ class TestMigrateSecretsBoundaryAndDryRun:
         finally:
             fx.close()
 
+    def test_weak_secret_matching_tool_verb_or_flag_completes_and_preserves_service_probes(
+        self, tmp_path: Path
+    ) -> None:
+        """Review 1 L1: weak .env secret like 'active'/'user'/'service' must not break tool argv."""
+        extra = [
+            "SILVASONIC_UPLOAD_TOKEN=active",
+            "SILVASONIC_EXTRA_KEY=user",
+            "SILVASONIC_OTHER_SECRET=service",
+        ]
+        fx = _setup_stage1_station(tmp_path, extra_env_lines=extra)
+        try:
+            # Make network-helper active & enabled so we verify check didn't swallow the probe.
+            s_doc = json.loads(fx.systemctl_state.read_text(encoding="utf-8"))
+            s_doc["units"]["silvasonic-network-helper.service"] = {
+                "active": True,
+                "enabled": True,
+            }
+            fx.systemctl_state.write_text(json.dumps(s_doc), encoding="utf-8")
+
+            c_chk, o_chk, _ = fx.run_migrate(_check_argv(fx))
+            assert c_chk == 0, o_chk
+
+            c_f, o_f, _ = fx.run_migrate(_forward_argv(fx))
+            assert c_f == 0, o_f
+            state_doc = json.loads(
+                (fx.root / "etc" / "silvasonic" / "stage2-migration" / "state.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            assert state_doc["network_helper_active_before"] is True, state_doc
+            assert state_doc["network_helper_enabled_before"] is True, state_doc
+
+            c_rb, o_rb, _ = fx.run_migrate(_rollback_argv(fx))
+            assert c_rb == 0, o_rb
+            assert o_rb["recording"] is True, o_rb
+
+            # Guard must still refuse non-structural args carrying a runtime secret and
+            # refuse active credentials in any arg.
+            mod = _load_migrate_module()
+            mod._reset_runtime_secrets()
+            mod._register_secret("active", active_credential=False)
+            mod._register_secret(_TEST_ENCRYPTION_KEY, active_credential=True)
+            with pytest.raises(mod.MigrateError):
+                mod._assert_no_secret_in_argv(["systemctl", "--unexpected=active"])
+            with pytest.raises(mod.MigrateError):
+                mod._assert_no_secret_in_argv(["systemctl", _TEST_ENCRYPTION_KEY])
+        finally:
+            fx.close()
+
     def test_step8_refuses_swapped_symlink_or_changed_inode_and_chown_stays_in_tree(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
