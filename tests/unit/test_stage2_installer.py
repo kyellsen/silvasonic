@@ -7890,3 +7890,80 @@ class TestStage2IsolationZstdAndDocstring:
         assert code == 1, out
         assert out["ok"] is False
         assert str(state_path) in out["error"], out
+
+    def test_m1_corrupt_managed_state_on_upgrade_and_fresh_install_refused_before_any_change(
+        self, tmp_path: Path
+    ) -> None:
+        """Review 1 M1: corrupt managed-host-files.json refuses in preflight with zero mutations."""
+        # Case 1: Stage 2 v1->v2 upgrade with truncated managed-host-files.json must NOT migrate
+        # the DB, must NOT switch current, and must leave the tree digest and systemctl untouched.
+        c_up = tmp_path / "upgrade"
+        c_up.mkdir()
+        root, data_dir = _setup_station_root(c_up)
+        db_path = data_dir / "database" / "silvasonic.db"
+        _create_station_sqlite_db(db_path, schema_version=1, station_name="m1-v1")
+        bin_dir, log_file, _ = _install_fake_tools(c_up, root=root)
+        _init_station_env(bin_dir, root)
+
+        tb_v1, rel_v1 = _build_stage2_tarball(
+            c_up,
+            version="0.13.0",
+            commit="1" * 40,
+            stage=2,
+            min_schema_version=1,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=1),
+        )
+        rc1, out1 = _run_installer(
+            bin_dir,
+            ["--root", str(root), "install", "--containers-stopped", "--skip-models", str(tb_v1)],
+        )
+        assert rc1 == 0, out1
+
+        state_path = root / "opt" / "silvasonic" / "managed-host-files.json"
+        state_path.write_bytes(b'{"files": [')
+        tb_v2, _ = _build_stage2_tarball(
+            c_up,
+            version="0.14.0",
+            commit="2" * 40,
+            stage=2,
+            min_schema_version=2,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=2),
+        )
+        log_file.write_text("", encoding="utf-8")
+        before_upgrade = _tree_digest(root)
+
+        rc2, out2 = _run_installer(
+            bin_dir, ["--root", str(root), "install", "--skip-models", str(tb_v2)]
+        )
+        assert rc2 == 1, out2
+        assert out2["ok"] is False
+        assert str(state_path) in out2["error"], out2
+        assert (root / "opt" / "silvasonic" / "current").resolve().name == rel_v1
+        ver_after, _, _ = _read_db_summary(db_path)
+        assert ver_after == 1, f"DB was migrated to schema {ver_after} despite corrupt state file!"
+        assert _tree_digest(root) == before_upgrade
+        assert not any(c["tool"] == "systemctl" for c in _read_calls(log_file))
+
+        # Case 2: Fresh install with pre-existing corrupt managed-host-files.json leaves zero
+        # mutations under --root (no lock file, no unpacked release, no current symlink).
+        c_fresh = tmp_path / "fresh"
+        c_fresh.mkdir()
+        root_f, _ = _setup_station_root(c_fresh)
+        bin_f, log_f, _ = _install_fake_tools(c_fresh, root=root_f)
+        _init_station_env(bin_f, root_f)
+        tb_f, _ = _build_stage2_tarball(c_fresh, stage=2)
+        state_f = root_f / "opt" / "silvasonic" / "managed-host-files.json"
+        state_f.parent.mkdir(parents=True, exist_ok=True)
+        state_f.write_bytes(b'["not-an-object"]')
+        log_f.write_text("", encoding="utf-8")
+        before_fresh = _tree_digest(root_f)
+
+        rc_f, out_f = _run_installer(
+            bin_f, ["--root", str(root_f), "install", "--skip-models", str(tb_f)]
+        )
+        assert rc_f == 1, out_f
+        assert out_f["ok"] is False
+        assert str(state_f) in out_f["error"], out_f
+        assert not (root_f / "opt" / "silvasonic" / "current").exists()
+        assert _tree_digest(root_f) == before_fresh
+        assert not any(c["tool"] == "systemctl" for c in _read_calls(log_f))
