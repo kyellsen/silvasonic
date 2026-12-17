@@ -753,7 +753,9 @@ class _FakeStage2Station:
         self.managed_state_path.write_text(
             json.dumps(
                 {
-                    "managed_files": ["etc/systemd/system/silvasonic.target"],
+                    "release": self.release_id,
+                    "files": ["etc/systemd/system/silvasonic.target"],
+                    "reloads_pending": False,
                     "stage2_start_pending": pending,
                 },
                 indent=2,

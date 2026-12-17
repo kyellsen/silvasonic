@@ -945,9 +945,17 @@ def _check_units(
     if not target_active:
         issues.append(f"silvasonic.target is not active (state={target_active_state})")
 
-    stage2_pending = bool(inst._is_stage2_start_pending(root))
-    if stage2_pending:
-        issues.append("stage2_start_pending is true in /opt/silvasonic/managed-host-files.json")
+    stage2_pending: bool | None
+    managed_state_error: str | None = None
+    try:
+        stage2_pending = bool(inst._is_stage2_start_pending(root))
+    except Exception as exc:
+        stage2_pending = None
+        managed_state_error = str(exc)
+        issues.append(managed_state_error)
+    else:
+        if stage2_pending:
+            issues.append("stage2_start_pending is true in /opt/silvasonic/managed-host-files.json")
 
     def _inspect_long_running_unit(
         unit: str,
@@ -1071,6 +1079,7 @@ def _check_units(
         "target_enabled": target_enabled,
         "target_active": target_active,
         "stage2_start_pending": stage2_pending,
+        **({"managed_state_error": managed_state_error} if managed_state_error else {}),
         "fleet_env_present": fleet_enabled,
         "database_migrate": {
             "active": mig_active,
