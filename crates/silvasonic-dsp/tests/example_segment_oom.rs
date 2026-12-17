@@ -54,8 +54,14 @@ fn write_header_only_wav(path: &Path, channels: u16, data_size: u32) {
 fn run_segment_bounded(bin: &Path, wav_path: &Path) -> Output {
     #[cfg(unix)]
     {
-        Command::new("sh")
-            .args(["-c", r#"ulimit -v "$1" && shift && exec "$@""#, "_"])
+        let mut cmd = Command::new("sh");
+        cmd.env_clear().env("LC_ALL", "C");
+        for var in ["PATH", "LD_LIBRARY_PATH"] {
+            if let Some(val) = std::env::var_os(var) {
+                cmd.env(var, val);
+            }
+        }
+        cmd.args(["-c", r#"ulimit -v "$1" && shift && exec "$@""#, "_"])
             .arg(CHILD_AS_LIMIT_KIB)
             .arg(bin)
             .arg(wav_path)
