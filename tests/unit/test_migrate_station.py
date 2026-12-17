@@ -7774,6 +7774,78 @@ class TestMigratePreStopModelFetch:
         finally:
             fx.close()
 
+    def test_archive_backed_asset_with_only_extracted_member_in_cache_is_fetched_as_archive(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """s2-16 H1: extracted member in --models-cache must not mask a missing archive."""
+        member_bytes = b"ARCHIVE-MEMBER-PAYLOAD-" * 24
+        zip_buf = io.BytesIO()
+        with zipfile.ZipFile(zip_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("pkg/model.tflite", member_bytes)
+        archive_bytes = zip_buf.getvalue()
+        archive_url = "https://example.invalid/wheels/model-1.0.whl"
+        models = [
+            {
+                "id": "archive-only-v1",
+                "path": "birdnet/model.tflite",
+                "source_url": archive_url,
+                "size_bytes": len(member_bytes),
+                "sha256": hashlib.sha256(member_bytes).hexdigest(),
+                "license": "MIT",
+                "archive_url": archive_url,
+                "archive_sha256": hashlib.sha256(archive_bytes).hexdigest(),
+                "archive_member": "pkg/model.tflite",
+            }
+        ]
+        fx = _setup_stage1_station(tmp_path, include_model_in_data=False)
+        try:
+            s2_tb, s2_rel = _build_release_tarball(
+                tmp_path / "s2-h1",
+                version="0.13.0",
+                commit="33333333" * 5,
+                stage=2,
+                models=models,
+            )
+            fx.stage2_tarball = s2_tb
+            fx.stage2_release = s2_rel
+
+            # Operator pre-filled the extracted member file rather than the .whl archive.
+            cache_dir = tmp_path / "extracted-only-cache"
+            (cache_dir / "birdnet").mkdir(parents=True)
+            (cache_dir / "birdnet" / "model.tflite").write_bytes(member_bytes)
+
+            c_chk, o_chk, _ = fx.run_migrate(_check_argv(fx, "--models-cache", str(cache_dir)))
+            assert c_chk == 0, o_chk
+            assert [m["id"] for m in o_chk["missing_models"]] == ["archive-only-v1"], o_chk
+            assert o_chk["missing_models_total_bytes"] == len(member_bytes)
+
+            mod = _load_migrate_module(reload=True)
+            orig_urlopen = mod.urllib.request.urlopen
+
+            def _fake_urlopen(req: Any, timeout: float = 30.0) -> Any:
+                url = req.full_url if hasattr(req, "full_url") else str(req)
+                if "127.0.0.1" in url or "localhost" in url:
+                    return orig_urlopen(req, timeout=timeout)
+                assert url == archive_url, url
+                return _FakeHttpResponse(archive_bytes, status=200)
+
+            monkeypatch.setattr(mod.urllib.request, "urlopen", _fake_urlopen)
+
+            code, out = _run_migrate_in_process(
+                mod,
+                fx,
+                _forward_argv(fx, "--models-cache", str(cache_dir)),
+                monkeypatch,
+            )
+            assert code == 0, out
+            assert out["ok"] is True
+            assert (cache_dir / "model-1.0.whl").is_file()
+            assert (
+                fx.root / "var" / "lib" / "silvasonic" / "models" / "birdnet" / "model.tflite"
+            ).read_bytes() == member_bytes
+        finally:
+            fx.close()
+
 
 @pytest.mark.unit
 class TestMigrateStage1ImagesAndRollback:
