@@ -26,6 +26,7 @@ from silvasonic.api.heartbeats import Heartbeats
 from silvasonic.core.database.models import Microphone
 from silvasonic.core.heartbeat import HeartbeatPayload
 from silvasonic.core.schemas import api as v1
+from silvasonic.core.schemas.microphone_judgement import judge_microphone
 
 #: ``failure_reason`` when an expected microphone has no Recorder reporting.
 NO_HEARTBEAT = "no_heartbeat"
@@ -44,11 +45,12 @@ _STANDBY_STARTING_REASONS = frozenset({"no_config"})
 
 def expected_to_record(microphone: Microphone) -> bool:
     """Connected, enrolled and enabled: the microphone should record (contract)."""
-    return (
-        microphone.enabled
-        and microphone.enrollment_state == "enrolled"
-        and microphone.connection_state == "connected"
-    )
+    return judge_microphone(
+        enabled=microphone.enabled,
+        enrollment_state=microphone.enrollment_state,
+        connection_state=microphone.connection_state,
+        recording_state="unknown",
+    ).expected
 
 
 def recorder_beat(heartbeats: Heartbeats, microphone: Microphone) -> HeartbeatPayload | None:

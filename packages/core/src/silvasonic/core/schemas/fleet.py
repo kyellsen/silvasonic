@@ -116,6 +116,8 @@ class FleetStationHead(BaseModel):
     name: str
     #: Open enum (``FleetStationState``): ``ok``, ``degraded``, ``error``, ``silent``.
     state: str
+    #: Open enum; server-side reasons when ``state`` is ``degraded``, empty otherwise.
+    degraded_reasons: list[str] = Field(default_factory=list)
     first_report_at: AwareDatetime
     last_report_at: AwareDatetime
     silent_since: AwareDatetime | None
