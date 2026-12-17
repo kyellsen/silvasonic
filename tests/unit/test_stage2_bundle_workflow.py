@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import ast
 import re
+import shlex
 from pathlib import Path
 from typing import Any
 
@@ -36,9 +37,40 @@ _WORKFLOW = _WORKFLOWS / "stage2-bundle.yml"
 _CI_WORKFLOW = _WORKFLOWS / "ci.yml"
 
 _SHA_PIN_RE = re.compile(r"^[^@]+@[0-9a-f]{40}$")
-_IMAGE_DIGEST_RE = re.compile(r"\bdocker\.io/[A-Za-z0-9._/-]+:[^\s'\"]+")
+_REGISTRY_IMAGE_RE = re.compile(
+    r"\b(?:docker\.io|ghcr\.io|quay\.io|gcr\.io|registry\.k8s\.io)/[A-Za-z0-9._/-]+:[^\s'\"]+"
+)
 _DIGEST_SUFFIX_RE = re.compile(r"@sha256:[0-9a-f]{64}$")
 _PYEOF_BLOCK_RE = re.compile(r"<<'PYEOF'\n(.*?)\nPYEOF\b", re.DOTALL)
+_ENV_VAR_REF_RE = re.compile(r"^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$")
+
+# Flags on `docker|podman run` and `pull` that consume the next argument token.
+_CONTAINER_VALUE_FLAGS: frozenset[str] = frozenset(
+    {
+        "-v",
+        "--volume",
+        "-w",
+        "--workdir",
+        "-e",
+        "--env",
+        "--env-file",
+        "-u",
+        "--user",
+        "-p",
+        "--publish",
+        "--name",
+        "--network",
+        "--platform",
+        "--entrypoint",
+        "--mount",
+        "--tmpfs",
+        "--label",
+        "--security-opt",
+        "--cap-add",
+        "--cap-drop",
+        "--pull",
+    }
+)
 
 _PIN_RUST_DEBIAN13 = (
     "docker.io/library/rust:1.100-slim-trixie"
@@ -86,10 +118,98 @@ def _ci_action_pins() -> set[str]:
     return pins
 
 
+def _extract_cli_images(run_text: str, env_map: dict[str, str]) -> list[str]:
+    """Extract image arguments from ``docker|podman pull|run`` lines in a shell script."""
+    joined = run_text.replace("\\\n", " ")
+    found: list[str] = []
+    for raw_line in joined.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        try:
+            tokens = shlex.split(line, comments=True)
+        except ValueError:
+            tokens = line.split()
+        idx = 0
+        while idx + 1 < len(tokens):
+            if tokens[idx] in ("docker", "podman") and tokens[idx + 1] in ("pull", "run"):
+                subcmd = tokens[idx + 1]
+                pos = idx + 2
+                while pos < len(tokens):
+                    tok = tokens[pos]
+                    if tok in ("&&", "||", ";", "|"):
+                        break
+                    if tok.startswith("-"):
+                        if "=" not in tok and tok in _CONTAINER_VALUE_FLAGS:
+                            pos += 2
+                        else:
+                            pos += 1
+                        continue
+                    unquoted = tok.strip("\"'")
+                    var_match = _ENV_VAR_REF_RE.match(unquoted)
+                    resolved = env_map.get(var_match.group(1), unquoted) if var_match else unquoted
+                    found.append(resolved)
+                    if subcmd == "run":
+                        break
+                    pos += 1
+                idx = pos
+            else:
+                idx += 1
+    return found
+
+
 def _find_unpinned_images(workflow: dict[Any, Any]) -> list[str]:
     """Return any container image references in ``workflow`` lacking a ``@sha256:`` digest."""
-    raw = yaml.safe_dump(workflow)
-    return [img for img in _IMAGE_DIGEST_RE.findall(raw) if not _DIGEST_SUFFIX_RE.search(img)]
+    unpinned: list[str] = []
+    wf_env = {str(k): str(v) for k, v in (workflow.get("env") or {}).items()}
+
+    for key, val in wf_env.items():
+        if (key == "IMAGE" or key.endswith("_IMAGE")) and not _DIGEST_SUFFIX_RE.search(val):
+            unpinned.append(f"workflow.env.{key}={val}")
+
+    for job_id, job in (workflow.get("jobs") or {}).items():
+        job_env = {**wf_env, **{str(k): str(v) for k, v in (job.get("env") or {}).items()}}
+        for key, val in (job.get("env") or {}).items():
+            key_s, val_s = str(key), str(val)
+            if (key_s == "IMAGE" or key_s.endswith("_IMAGE")) and not _DIGEST_SUFFIX_RE.search(
+                val_s
+            ):
+                unpinned.append(f"{job_id}.env.{key_s}={val_s}")
+
+        container = job.get("container")
+        if isinstance(container, str) and not _DIGEST_SUFFIX_RE.search(container):
+            unpinned.append(f"{job_id}.container={container}")
+        elif isinstance(container, dict):
+            c_img = str(container.get("image", ""))
+            if c_img and not _DIGEST_SUFFIX_RE.search(c_img):
+                unpinned.append(f"{job_id}.container.image={c_img}")
+
+        for svc_name, svc in (job.get("services") or {}).items():
+            if isinstance(svc, dict):
+                s_img = str(svc.get("image", ""))
+                if s_img and not _DIGEST_SUFFIX_RE.search(s_img):
+                    unpinned.append(f"{job_id}.services.{svc_name}.image={s_img}")
+
+        for step in job.get("steps") or []:
+            step_env = {**job_env, **{str(k): str(v) for k, v in (step.get("env") or {}).items()}}
+            for key, val in (step.get("env") or {}).items():
+                key_s, val_s = str(key), str(val)
+                if (key_s == "IMAGE" or key_s.endswith("_IMAGE")) and not _DIGEST_SUFFIX_RE.search(
+                    val_s
+                ):
+                    unpinned.append(f"{job_id}.step.env.{key_s}={val_s}")
+
+            run_text = str(step.get("run", ""))
+            if not run_text:
+                continue
+            for img in _extract_cli_images(run_text, step_env):
+                if not _DIGEST_SUFFIX_RE.search(img):
+                    unpinned.append(f"{job_id}.run:{img}")
+            for img in _REGISTRY_IMAGE_RE.findall(run_text):
+                if not _DIGEST_SUFFIX_RE.search(img):
+                    unpinned.append(f"{job_id}.run:{img}")
+
+    return unpinned
 
 
 @pytest.mark.unit
@@ -169,7 +289,7 @@ class TestStage2BundleWorkflow:
             assert pin in ci_raw, f"expected baseline pin in ci.yml: {pin}"
             assert pin in raw, f"stage2-bundle.yml must reuse pin verbatim from ci.yml: {pin}"
 
-        images = _IMAGE_DIGEST_RE.findall(raw)
+        images = _REGISTRY_IMAGE_RE.findall(raw)
         assert images, "workflow must reference pinned container images"
         assert _find_unpinned_images(_load(_WORKFLOW)) == []
 
