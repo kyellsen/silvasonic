@@ -382,12 +382,13 @@ Silvasonic uses a **safe-by-construction** tier table in `[tool.tiers]` and
 strictly the template's binding vocabulary (`push`, `paths.<tier>`, and
 `paths.none`):
 
-- **Default: every changed path selects every tier and stage.** Services,
-  packages, Rust crates, deploy units, contracts, scripts, tests, config,
-  workflows, root manifests, and any newly added file stay unnamed in
-  `[tool.tiers.paths]` and therefore run every tier (attested locally via
-  `just push` or in full on GitHub). Further narrowing belongs to a later
-  package backed by measurements and automated dependency guards.
+- **Default: every changed path selects every tier and stage.** By project
+  ruling, only docs-only and web-only changes narrow here; services, packages,
+  Rust crates, deploy units, contracts, scripts, tests, config, workflows, root
+  manifests, and any newly added file stay unnamed in `[tool.tiers.paths]` and
+  therefore run every tier (attested locally via `just push` or in full on
+  GitHub). Further narrowing belongs to a later package backed by measurements
+  and automated dependency guards.
 - **`[tool.tiers].push = ["unit"]`**: always-on tier executed after the static
   gate on every pull request, every push to `main`, `just ci` / `just ci-push`,
   and the `pre-push` hook (`just test`), **never narrowed away** regardless of
@@ -444,13 +445,17 @@ then emits shared outputs for every downstream job:
 - **`ci` (`Full Pipeline (ci)`, required check)** — runs `just ci-rest` with
   `TIERS_BASE` (installing Rust/audio tools only when `need_recorder == 'true'`
   and Node/pnpm/Playwright only when `need_e2e == 'true'`). Skipped at job level
-  when `local-ci=success` is set on the PR head **or** when the path table
-  selects none of its tiers (`integration`, `images`, `system`, `smoke`, `e2e`).
-  If `plan` or `fast` fails, `ci` enters a fail-fast guard step and exits `1` so
-  the required check still blocks merge even before `Fast gate` is required by
-  the ruleset.
-- **`web` (`Station app (web gate)`, required check)** — job-level skip unless
-  `run_web == 'true'`.
+  only when both `plan` and `fast` succeeded and `run_full != 'true'`
+  (`local-ci=success` on the PR head or no full-job tier selected). Whenever
+  `plan` or `fast` ends in any non-`success` state (`failure`, `cancelled`, or
+  `skipped`), `ci` enters its fail-closed guard step and exits `1` so the
+  required check blocks merge even before `Fast gate` is required by the
+  ruleset.
+- **`web` (`Station app (web gate)`, required check)** — skipped at job level
+  only when `plan` succeeded and `run_web != 'true'`; whenever `plan` does not
+  succeed (`failure`, `cancelled`, or `skipped`), `web` enters its fail-closed
+  guard step and exits `1` so a failed or timed-out `plan` never leaves this
+  required check green.
 - **`rust`**, **`release`**, **`venv-proof`** — job-level skip unless
   `run_rust == 'true'` (for `rust`) or `run_release` / `run_venv_proof == 'true'`
   (for `bundle`, plus `release` always runs on `push` to `main` so every green
@@ -491,8 +496,9 @@ command to verify, push, and mark `HEAD`:
    cannot under-verify a PR before posting `local-ci`; runs full CI if no
    merge-base is available).
 3. Runs `scripts/ci.py` for the selected tiers on `HEAD`, wrapping it with
-   `SILVASONIC_HEAVY` (defaulting to `/var/tmp/silvasonic-heavy` where that
-   executable exists on the workstation).
+   `SILVASONIC_HEAVY` only when that environment variable is explicitly set and
+   points to a user-owned, non-world-writable executable (no default path is
+   assumed).
 4. Only when the pipeline exits `0`, `HEAD` did not move, and the working tree
    is still clean, runs `git push [args...]` (exporting
    `SILVASONIC_PUSH_VERIFIED_SHA` so `scripts/git-hooks/pre-push` does not
