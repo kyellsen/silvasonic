@@ -34,6 +34,9 @@ import sys
 import tarfile
 import threading
 import time
+import urllib.error
+import urllib.request
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -1966,21 +1969,22 @@ class TestMigrateCheck:
         finally:
             fx.close()
 
-    def test_precondition_7_fails_on_missing_model_and_passes_with_cache_or_allow_flag(
+    def test_precondition_7_warns_on_missing_model_and_clears_with_cache(
         self, tmp_path: Path
     ) -> None:
         fx = _setup_stage1_station(tmp_path, include_model_in_data=False)
         try:
             before = _tree_digest(fx.root)
             code, out, _ = fx.run_migrate(_check_argv(fx))
-            assert code == 3, out
-            names = [p["name"] for p in out["failed_preconditions"]]
-            assert names == ["models_available"]
+            assert code == 0, out
+            assert out["failed_preconditions"] == []
             assert len(out["missing_models"]) == 1
             assert out["missing_models"][0]["id"] == "birdnet-synth-v1"
+            assert out["missing_models_total_bytes"] == len(_TEST_MODEL_BYTES)
+            assert any("birdnet-synth-v1" in w for w in out["warnings"]), out["warnings"]
             assert _tree_digest(fx.root) == before
 
-            # With --allow-model-download: passes with missing_models still listed.
+            # --allow-model-download remains accepted for backwards compatibility.
             code2, out2, _ = fx.run_migrate(_check_argv(fx, "--allow-model-download"))
             assert code2 == 0, out2
             assert len(out2["missing_models"]) == 1
@@ -1993,6 +1997,7 @@ class TestMigrateCheck:
             code3, out3, _ = fx.run_migrate(_check_argv(fx, "--models-cache", str(cache_dir)))
             assert code3 == 0, out3
             assert out3["missing_models"] == []
+            assert out3["missing_models_total_bytes"] == 0
             assert _tree_digest(fx.root) == before
         finally:
             fx.close()
@@ -2049,10 +2054,11 @@ class TestMigrateCheck:
             names = {p["name"] for p in out["failed_preconditions"]}
             assert names == {
                 "caddy_and_address",
-                "models_available",
                 "recorders_recording",
                 "station_user_and_audio_group",
             }
+            assert len(out["missing_models"]) == 1
+            assert any("birdnet-synth-v1" in w for w in out["warnings"])
             assert _tree_digest(fx.root) == before
         finally:
             fx.close()
@@ -2271,7 +2277,7 @@ class TestMigrateForwardAndFleet:
             assert out["failed_step"] is None
             assert isinstance(out["recording_gap_s"], (int, float))
             assert out["recording_gap_s"] >= 0.0
-            assert len(out["completed_steps"]) == 13
+            assert len(out["completed_steps"]) == 14
             assert out["completed_steps"][-1] == "verify_stage2"
 
             calls = _read_calls(fx.log_file)
@@ -3121,7 +3127,7 @@ class TestMigrateFailuresAndResume:
                 )
             )
             assert state_doc["completed_steps"][-1] == "move_data_dir"
-            assert len(state_doc["completed_steps"]) == 8
+            assert len(state_doc["completed_steps"]) == 9
 
             # Snapshot Step 4/6 file identities before resuming to verify neither step repeats.
             enc_key_path = fx.root / "etc" / "silvasonic" / "credentials" / "encryption-key"
@@ -3137,8 +3143,8 @@ class TestMigrateFailuresAndResume:
             assert code == 0, out
             assert out["ok"] is True
             assert out["recording"] is True
-            assert len(out["completed_steps"]) == 13
-            assert len(set(out["completed_steps"])) == 13
+            assert len(out["completed_steps"]) == 14
+            assert len(set(out["completed_steps"])) == 14
 
             resume_calls = _read_calls(fx.log_file)
             assert not any(c["tool"] == "podman" for c in resume_calls)
@@ -3350,7 +3356,7 @@ class TestMigrateFailuresAndResume:
             assert code == 0, out
             assert out["ok"] is True
             assert out["recording"] is True
-            assert len(out["completed_steps"]) == 13
+            assert len(out["completed_steps"]) == 14
             assert (
                 fx.root / "var" / "lib" / "silvasonic" / "network-helper" / "last_trial.json"
             ).read_text(encoding="utf-8") == '{"trial": 7}\n'
@@ -3593,7 +3599,7 @@ class TestMigrateFailuresAndResume:
             parsed = json.loads(stdout_text.strip())
             assert parsed["ok"] is True
             assert parsed["recording"] is True
-            assert len(parsed["completed_steps"]) == 13
+            assert len(parsed["completed_steps"]) == 14
         finally:
             fx.close()
 
@@ -3673,10 +3679,10 @@ class TestMigrateFailuresAndResume:
             assert o_dry["ok"] is True
             assert o_dry["dry_run"] is True
             assert o_dry["resuming"] is True
-            assert len(o_dry["completed_steps"]) == 8
+            assert len(o_dry["completed_steps"]) == 9
             assert len(o_dry["plan"]) == 5
             assert all(
-                not item.startswith(("1.", "2.", "3.", "4.", "5.", "6.", "7.", "8."))
+                not item.startswith(("1.", "2.", "3.", "4.", "5.", "6.", "7.", "8.", "9."))
                 for item in o_dry["plan"]
             )
             assert _tree_digest(fx.root) == before_dry
@@ -6504,8 +6510,10 @@ class TestMigrateSecretsBoundaryAndDryRun:
         try:
             (fx_m.old_data_dir / "models" / _TEST_MODEL_REL).write_bytes(b"tampered-weights")
             c2, o2, _ = fx_m.run_migrate(_check_argv(fx_m))
-            assert c2 == 3, o2
-            assert [p["name"] for p in o2["failed_preconditions"]] == ["models_available"]
+            assert c2 == 0, o2
+            assert len(o2["missing_models"]) == 1
+            assert o2["missing_models"][0]["id"] == "birdnet-synth-v1"
+            assert any("birdnet-synth-v1" in w for w in o2["warnings"])
         finally:
             fx_m.close()
 
@@ -7334,5 +7342,369 @@ class TestMigrateStateSpaceMatrix:
                 _assert_station_invariants(
                     mod, fx, expected_stage=1, out=o_r2, stage2_audio_rel=stage2_audio_rel
                 )
+        finally:
+            fx.close()
+
+
+class _FakeHttpResponse:
+    """Minimal context-manager HTTP response supporting 200 and 206 Range slices."""
+
+    def __init__(
+        self,
+        data: bytes,
+        *,
+        status: int = 200,
+        headers: dict[str, str] | None = None,
+        fail_after: int | None = None,
+    ) -> None:
+        self._data = data
+        self._pos = 0
+        self.status = status
+        self.headers = headers or {"Content-Length": str(len(data))}
+        self._fail_after = fail_after
+
+    def getcode(self) -> int:
+        return self.status
+
+    def read(self, n: int = -1) -> bytes:
+        if self._fail_after is not None and self._pos >= self._fail_after:
+            raise urllib.error.URLError("simulated mid-stream connection reset")
+        if self._pos >= len(self._data):
+            return b""
+        end = len(self._data) if n is None or n < 0 else min(len(self._data), self._pos + n)
+        if self._fail_after is not None:
+            end = min(end, self._fail_after)
+        chunk = self._data[self._pos : end]
+        self._pos = end
+        return chunk
+
+    def __enter__(self) -> _FakeHttpResponse:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        return None
+
+
+@pytest.mark.unit
+class TestMigratePreStopModelFetch:
+    """s2-16 R1: pre-stop resumable model fetch, check warning with total size, offline step 10."""
+
+    def test_check_warns_missing_models_with_total_size_and_dry_run_shows_fetch_step(
+        self, tmp_path: Path
+    ) -> None:
+        fx = _setup_stage1_station(tmp_path, include_model_in_data=False)
+        try:
+            before = _tree_digest(fx.root)
+            code, out, _ = fx.run_migrate(_check_argv(fx))
+            assert code == 0, out
+            assert out["ok"] is True
+            assert out["failed_preconditions"] == []
+            assert len(out["missing_models"]) == 1
+            assert out["missing_models"][0]["id"] == "birdnet-synth-v1"
+            assert out["missing_models"][0]["size_bytes"] == len(_TEST_MODEL_BYTES)
+            assert out["missing_models_total_bytes"] == len(_TEST_MODEL_BYTES)
+            assert any(
+                "birdnet-synth-v1" in w and str(len(_TEST_MODEL_BYTES)) in w and "1" in w
+                for w in out["warnings"]
+            ), out["warnings"]
+            assert any("fetch" in step.lower() for step in out["plan"]), out["plan"]
+            assert _tree_digest(fx.root) == before
+
+            code_dry, out_dry, _ = fx.run_migrate(_forward_argv(fx, "--dry-run"))
+            assert code_dry == 0, out_dry
+            assert out_dry["ok"] is True
+            plan = out_dry["plan"]
+            fetch_idx = next(i for i, s in enumerate(plan) if "fetch" in s.lower())
+            snap_idx = next(i for i, s in enumerate(plan) if "snapshot" in s.lower())
+            stop_rec_idx = next(
+                i
+                for i, s in enumerate(plan)
+                if "active recorder" in s.lower() and "stop" in s.lower()
+            )
+            assert snap_idx < fetch_idx < stop_rec_idx, plan
+            assert _tree_digest(fx.root) == before
+        finally:
+            fx.close()
+
+    def test_forward_fetches_missing_direct_and_archive_before_stopping_recorders(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        direct_bytes = b"PRE-STOP-DIRECT-MODEL-" * 32
+        member_bytes = b"PRE-STOP-ARCHIVE-MEMBER-" * 24
+        zip_buf = io.BytesIO()
+        with zipfile.ZipFile(zip_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("pkg/weights.tflite", member_bytes)
+        archive_bytes = zip_buf.getvalue()
+
+        direct_url = "https://example.invalid/models/direct.onnx"
+        archive_url = "https://example.invalid/wheels/pkg-1.0.whl"
+        models = [
+            {
+                "id": "direct-v1",
+                "path": "birdnet/direct.onnx",
+                "source_url": direct_url,
+                "size_bytes": len(direct_bytes),
+                "sha256": hashlib.sha256(direct_bytes).hexdigest(),
+                "license": "MIT",
+            },
+            {
+                "id": "archive-v1",
+                "path": "birdnet/weights.tflite",
+                "source_url": archive_url,
+                "size_bytes": len(member_bytes),
+                "sha256": hashlib.sha256(member_bytes).hexdigest(),
+                "license": "MIT",
+                "archive_url": archive_url,
+                "archive_sha256": hashlib.sha256(archive_bytes).hexdigest(),
+                "archive_member": "pkg/weights.tflite",
+            },
+        ]
+        fx = _setup_stage1_station(tmp_path, include_model_in_data=False)
+        try:
+            # Replace Stage 2 tarball with one pinning both direct & archive models.
+            s2_tb, s2_rel = _build_release_tarball(
+                tmp_path / "s2-multi",
+                version="0.13.0",
+                commit="22222222" * 5,
+                stage=2,
+                models=models,
+            )
+            fx.stage2_tarball = s2_tb
+            fx.stage2_release = s2_rel
+
+            cache_dir = tmp_path / "models-cache"
+            mod = _load_migrate_module(reload=True)
+            payloads = {direct_url: direct_bytes, archive_url: archive_bytes}
+            orig_urlopen = mod.urllib.request.urlopen
+
+            def _fake_urlopen(req: Any, timeout: float = 30.0) -> Any:
+                url = req.full_url if hasattr(req, "full_url") else str(req)
+                if "127.0.0.1" in url or "localhost" in url:
+                    return orig_urlopen(req, timeout=timeout)
+                if url not in payloads:
+                    raise urllib.error.URLError(f"unexpected URL {url}")
+                with fx.log_file.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"tool": "fetch", "url": url}) + "\n")
+                return _FakeHttpResponse(payloads[url], status=200)
+
+            monkeypatch.setattr(mod.urllib.request, "urlopen", _fake_urlopen)
+            # Capture argv passed to install.py to assert --offline-models is always passed.
+            seen_installer_argvs: list[list[str]] = []
+            orig_run_installer = mod._run_installer
+
+            def _spy_run_installer(
+                root: Path, sub_argv: list[str], *, timeout: float = mod.DEFAULT_INSTALL_TIMEOUT_S
+            ) -> tuple[int, dict[str, Any] | None, str]:
+                seen_installer_argvs.append(list(sub_argv))
+                return orig_run_installer(root, sub_argv, timeout=timeout)
+
+            monkeypatch.setattr(mod, "_run_installer", _spy_run_installer)
+
+            code, out = _run_migrate_in_process(
+                mod,
+                fx,
+                _forward_argv(fx, "--models-cache", str(cache_dir)),
+                monkeypatch,
+            )
+            assert code == 0, out
+            assert out["ok"] is True
+            steps = out["completed_steps"]
+            assert (
+                steps.index("snapshot_database")
+                < steps.index("fetch_models")
+                < steps.index("stop_recorders")
+            ), steps
+
+            calls = _read_calls(fx.log_file)
+            fetch_indices = [i for i, c in enumerate(calls) if c["tool"] == "fetch"]
+            stop_rec_indices = [
+                i
+                for i, c in enumerate(calls)
+                if c["tool"] == "systemctl" and c["args"] == ["stop", _TEST_RECORDER_UNIT]
+            ]
+            assert len(fetch_indices) == 2, calls
+            assert stop_rec_indices, calls
+            assert max(fetch_indices) < min(stop_rec_indices), (
+                f"model fetch happened after Recorder stop: "
+                f"fetch={fetch_indices}, stop={stop_rec_indices}"
+            )
+
+            install_calls = [a for a in seen_installer_argvs if a and a[0] == "install"]
+            assert install_calls, seen_installer_argvs
+            for inst_argv in install_calls:
+                assert "--offline-models" in inst_argv, inst_argv
+                assert "--models-cache" in inst_argv, inst_argv
+
+            models_root = fx.root / "var" / "lib" / "silvasonic" / "models"
+            assert (models_root / "birdnet" / "direct.onnx").read_bytes() == direct_bytes
+            assert (models_root / "birdnet" / "weights.tflite").read_bytes() == member_bytes
+        finally:
+            fx.close()
+
+    def test_forward_fetch_failure_stops_recording_untouched_and_resumes_from_partial(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        fx = _setup_stage1_station(tmp_path, include_model_in_data=False)
+        try:
+            cache_dir = tmp_path / "resumable-cache"
+            mod = _load_migrate_module(reload=True)
+            cut_point = len(_TEST_MODEL_BYTES) // 2
+            attempts: list[dict[str, Any]] = []
+            orig_urlopen = mod.urllib.request.urlopen
+
+            def _flaky_urlopen(req: Any, timeout: float = 30.0) -> Any:
+                url = req.full_url if hasattr(req, "full_url") else str(req)
+                if "127.0.0.1" in url or "localhost" in url:
+                    return orig_urlopen(req, timeout=timeout)
+                rng = req.get_header("Range") if hasattr(req, "get_header") else None
+                attempts.append({"url": url, "range": rng})
+                if len(attempts) == 1:
+                    return _FakeHttpResponse(
+                        _TEST_MODEL_BYTES,
+                        status=200,
+                        headers={"Content-Length": str(len(_TEST_MODEL_BYTES))},
+                        fail_after=cut_point,
+                    )
+                assert rng == f"bytes={cut_point}-", f"expected Range resume header, got {rng!r}"
+                rest = _TEST_MODEL_BYTES[cut_point:]
+                total_len = len(_TEST_MODEL_BYTES)
+                return _FakeHttpResponse(
+                    rest,
+                    status=206,
+                    headers={
+                        "Content-Length": str(len(rest)),
+                        "Content-Range": f"bytes {cut_point}-{total_len - 1}/{total_len}",
+                    },
+                )
+
+            monkeypatch.setattr(mod.urllib.request, "urlopen", _flaky_urlopen)
+
+            # First run fails mid-download -> exit 1, Recorders untouched & still recording.
+            code1, out1 = _run_migrate_in_process(
+                mod,
+                fx,
+                _forward_argv(fx, "--models-cache", str(cache_dir)),
+                monkeypatch,
+            )
+            assert code1 == 1, out1
+            assert out1["ok"] is False
+            assert out1["failed_step"] == "fetch_models"
+            assert out1["recording"] is True
+            assert "rolled_back" not in out1
+            calls1 = _read_calls(fx.log_file)
+            assert not any(
+                c["tool"] == "systemctl" and c["args"] == ["stop", _TEST_RECORDER_UNIT]
+                for c in calls1
+            ), "Recorder must not be stopped when fetch_models fails"
+            # Partial file is kept for resume.
+            part_file = cache_dir / "birdnet" / f".{Path(_TEST_MODEL_REL).name}.part"
+            assert part_file.is_file() and part_file.stat().st_size == cut_point
+
+            # Second run resumes from partial via HTTP Range 206 and completes cut-over.
+            code2, out2 = _run_migrate_in_process(
+                mod,
+                fx,
+                _forward_argv(fx, "--models-cache", str(cache_dir)),
+                monkeypatch,
+            )
+            assert code2 == 0, out2
+            assert out2["ok"] is True
+            assert len(attempts) == 2
+            assert not part_file.exists()
+            assert (cache_dir / _TEST_MODEL_REL).read_bytes() == _TEST_MODEL_BYTES
+            assert (
+                fx.root / "var" / "lib" / "silvasonic" / "models" / _TEST_MODEL_REL
+            ).read_bytes() == _TEST_MODEL_BYTES
+        finally:
+            fx.close()
+
+    def test_forward_complete_cache_makes_zero_network_calls(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        fx = _setup_stage1_station(tmp_path, include_model_in_data=False)
+        try:
+            cache_dir = tmp_path / "complete-cache"
+            (cache_dir / "birdnet").mkdir(parents=True)
+            (cache_dir / _TEST_MODEL_REL).write_bytes(_TEST_MODEL_BYTES)
+
+            mod = _load_migrate_module(reload=True)
+            fetch_calls: list[str] = []
+            orig_urlopen = mod.urllib.request.urlopen
+
+            def _forbid_urlopen(req: Any, timeout: float = 30.0) -> Any:
+                url = req.full_url if hasattr(req, "full_url") else str(req)
+                if "127.0.0.1" in url or "localhost" in url:
+                    return orig_urlopen(req, timeout=timeout)
+                fetch_calls.append(url)
+                raise AssertionError(f"unexpected network download for {url}")
+
+            monkeypatch.setattr(mod.urllib.request, "urlopen", _forbid_urlopen)
+
+            code, out = _run_migrate_in_process(
+                mod,
+                fx,
+                _forward_argv(fx, "--models-cache", str(cache_dir)),
+                monkeypatch,
+            )
+            assert code == 0, out
+            assert out["ok"] is True
+            assert fetch_calls == []
+        finally:
+            fx.close()
+
+    def test_step11_install_offline_refuses_and_rolls_back_if_cache_removed_after_fetch(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        fx = _setup_stage1_station(tmp_path, include_model_in_data=False)
+        try:
+            cache_dir = tmp_path / "tampered-cache"
+            (cache_dir / "birdnet").mkdir(parents=True)
+            (cache_dir / _TEST_MODEL_REL).write_bytes(_TEST_MODEL_BYTES)
+
+            mod = _load_migrate_module(reload=True)
+            orig_write_env = mod._step_write_station_env
+
+            def _remove_cached_model_before_install(root: Path, state: dict[str, Any]) -> None:
+                orig_write_env(root, state)
+                # Remove the cached model after fetch_models completed; Step 11 must refuse offline!
+                (cache_dir / _TEST_MODEL_REL).unlink()
+
+            monkeypatch.setattr(mod, "_step_write_station_env", _remove_cached_model_before_install)
+
+            code, out = _run_migrate_in_process(
+                mod,
+                fx,
+                _forward_argv(fx, "--models-cache", str(cache_dir)),
+                monkeypatch,
+            )
+            # Step 11 fails offline (never downloads) -> auto-rollback -> exit 5, Stage 1 recording.
+            assert code == 5, out
+            assert out["failed_step"] == "install_stage2_nostart"
+            assert out["rolled_back"] is True
+            assert out["recording"] is True
+            assert "offline" in out["error"].lower()
+        finally:
+            fx.close()
+
+    def test_check_on_legacy_13_step_migrated_station_still_says_already_migrated(
+        self, tmp_path: Path
+    ) -> None:
+        """Rule 3: a station already migrated by the 13-step version stays already_migrated."""
+        fx = _setup_stage1_station(tmp_path)
+        try:
+            code, out, _ = fx.run_migrate(_forward_argv(fx))
+            assert code == 0, out
+            state_path = fx.root / "etc" / "silvasonic" / "stage2-migration" / "state.json"
+            doc = json.loads(state_path.read_text(encoding="utf-8"))
+            # Mimic prior 13-step state.json (no fetch_models, no models_cache_path).
+            doc["completed_steps"] = [s for s in doc["completed_steps"] if s != "fetch_models"]
+            doc["begun_steps"] = [s for s in doc["begun_steps"] if s != "fetch_models"]
+            doc.pop("models_cache_path", None)
+            state_path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+
+            c_chk, o_chk, _ = fx.run_migrate(_check_argv(fx))
+            assert c_chk == 0, o_chk
+            assert o_chk["already_migrated"] is True
+            assert o_chk["failed_preconditions"] == []
         finally:
             fx.close()
