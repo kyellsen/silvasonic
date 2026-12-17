@@ -421,8 +421,9 @@ strictly the template's binding vocabulary (`push`, `paths.<tier>`, and
   **every** tier.
 
 `scripts/ci.py` (`just ci`, `just ci-push`, `just ci-rest`) obeys `TIERS_BASE`:
-the static `check --full` stages (including `Containerfile Lint`) always run,
-every omitted tier stage prints one line (`skipped (no changed path needs it)`),
+the Python, YAML, workflow, and Containerfile static stages of `check --full`
+always run (while `Rust Static` follows the `rust` tier), every omitted tier
+stage prints one line (`skipped (no changed path needs it)`),
 `Build Images` runs only when a selected stage needs images (`images`, `system`,
 `smoke`, or `e2e`), and `Build Recorder` runs only when `system` or `smoke` is
 selected. Inspect what a diff selects at any time with:
