@@ -5,9 +5,15 @@ Single source of truth used by ``scripts/ci.py``, ``scripts/test.py``,
 ``scripts/attest.py``, ``scripts/ci_tier.py``, and ``scripts/git-hooks/pre-push``.
 
 Semantics (fail-closed — a doubt selects more, never less):
+- ``[tool.tiers].push`` (``unit``) is always on and never narrowed away: it runs
+  on every pull request, every push to ``main``, and in the pre-push hook,
+  whatever paths changed (docs and tests feed unit tests directly).
+- ``[tool.tiers.paths]`` narrows only the expensive tiers (``integration``,
+  ``system``, ``smoke``, ``e2e``, ``rust``, ``web``, ``images``, ``bundle``).
 - Globs are anchored at the repository root; ``**`` spans zero or more directories.
-- A path matching both active tier(s) and ``none`` selects the active tier(s).
-- A path matching only ``none`` selects no tiers.
+- A path matching both an active expensive tier and ``none`` selects the active
+  tier(s) plus the always-on ``push`` tier(s).
+- A path matching only ``none`` selects only the always-on ``push`` tier(s).
 - A path matching no glob in any key (unknown path) selects every tier.
 - Empty ``TIERS_BASE``, all-zero SHA, unreadable base, empty diff, or a tag ref
   (``refs/tags/...``) selects every tier.
@@ -173,14 +179,14 @@ def load_tiers_config(root: Path = PROJECT_ROOT) -> TiersConfig:
             raise ValueError(f"Non-string glob in [tool.tiers.paths].{key}")
         paths[key] = tuple(globs)
 
-    all_tiers = frozenset(k for k in paths if k != "none")
-    if not all_tiers:
-        raise ValueError(f"[tool.tiers.paths] defines no active tiers in {pyproject_path}")
-
     push = tuple(raw_push)
-    unknown_push = set(push) - all_tiers
-    if unknown_push:
-        raise ValueError(f"[tool.tiers].push names unknown tier(s): {sorted(unknown_push)}")
+    if "none" in push:
+        raise ValueError(f"[tool.tiers].push must not include 'none' in {pyproject_path}")
+
+    path_tiers = frozenset(k for k in paths if k != "none")
+    all_tiers = frozenset(push) | path_tiers
+    if not all_tiers:
+        raise ValueError(f"[tool.tiers] defines no active tiers in {pyproject_path}")
 
     return TiersConfig(
         push=push,
@@ -193,6 +199,7 @@ def load_tiers_config(root: Path = PROJECT_ROOT) -> TiersConfig:
 def select_tiers_for_paths(paths: Sequence[str], config: TiersConfig) -> TierSelection:
     """Return the required tiers for ``paths`` according to ``config``.
 
+    Always includes ``config.push`` (e.g. ``unit``), which is never narrowed away.
     Empty path lists and any path matched by no glob fail closed to all tiers.
     """
     normalized = tuple(_normalize_path(p) for p in paths if _normalize_path(p))
@@ -208,7 +215,8 @@ def select_tiers_for_paths(paths: Sequence[str], config: TiersConfig) -> TierSel
     none_globs = config.paths.get("none", ())
     active_items = [(tier, globs) for tier, globs in config.paths.items() if tier != "none"]
 
-    selected: set[str] = set()
+    # Push tiers (unit) are always on; the path table narrows only expensive tiers.
+    selected: set[str] = set(config.push)
     unknown: list[str] = []
 
     for path in normalized:
