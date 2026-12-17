@@ -4316,8 +4316,8 @@ def _restore_and_verify_stage1_encryption_key(
                 )
 
 
-def _step_stop_recorders(state: dict[str, Any], *, timeout_s: float) -> None:
-    """M5 Step 8: stop every recorded Recorder instance and verify zero Recorders remain active."""
+def _verify_recorders_before_stop(state: dict[str, Any]) -> None:
+    """Guard run BEFORE ``stop_recorders`` begins (outside auto-rollback): refuse on new units."""
     units: list[str] = list(state.get("active_recorders", []))
     try:
         live_active = list(_install._list_active_recorder_units())
@@ -4332,9 +4332,13 @@ def _step_stop_recorders(state: dict[str, Any], *, timeout_s: float) -> None:
             EXIT_ERROR,
             "unexpected Recorder unit(s) present before stop_recorders "
             f"(extra_active={extra_active}, non_active={non_active}); "
-            "refusing to move data directory while an unrecorded Recorder exists",
+            "refusing to stop Recorders or move data directory while an unrecorded Recorder exists",
         )
 
+
+def _step_stop_recorders(state: dict[str, Any], *, timeout_s: float) -> None:
+    """M5 Step 8: stop every recorded Recorder instance and verify zero Recorders remain active."""
+    units: list[str] = list(state.get("active_recorders", []))
     for unit in units:
         if not _is_unit_active(unit):
             continue
@@ -5240,6 +5244,30 @@ def _cmd_forward_locked(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 continue
             if step_name == "fetch_models" and legacy_skip_fetch:
                 continue
+            if step_name == "stop_recorders":
+                try:
+                    _verify_recorders_before_stop(state)
+                except MigrateError as guard_exc:
+                    safe_err = _redact_text(str(guard_exc), root=root) or type(guard_exc).__name__
+                    state["completed_steps"] = list(completed)
+                    state["begun_steps"] = list(begun)
+                    state["failed_step"] = "pre_stop_recorder_guard"
+                    state["last_error"] = safe_err
+                    state["status"] = "failed"
+                    state["recording"] = _measure_recording_now(root, state)
+                    with contextlib.suppress(OSError, MigrateError):
+                        _save_state(root, state)
+                    return EXIT_ERROR, _forward_result_payload(
+                        ok=False,
+                        dry_run=False,
+                        state=state,
+                        warnings=warnings,
+                        extra={
+                            "exit_code": EXIT_ERROR,
+                            "error_type": type(guard_exc).__name__,
+                            "error": safe_err,
+                        },
+                    )
             try:
                 _check_interrupted()
                 if step_name not in begun:
