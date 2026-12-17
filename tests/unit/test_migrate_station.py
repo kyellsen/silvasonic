@@ -8189,6 +8189,34 @@ class TestMigratePreStopModelFetch:
         finally:
             fx.close()
 
+    def test_default_internal_models_cache_is_cleaned_up_after_verify_stage2(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """s2-16 R2 L4: default /etc/.../models-cache is removed once Stage 2 verifies cleanly."""
+        fx = _setup_stage1_station(tmp_path, include_model_in_data=False)
+        try:
+            mod = _load_migrate_module(reload=True)
+            orig_urlopen = mod.urllib.request.urlopen
+
+            def _serve_model(req: Any, timeout: float = 30.0) -> Any:
+                url = req.full_url if hasattr(req, "full_url") else str(req)
+                if "127.0.0.1" in url or "localhost" in url:
+                    return orig_urlopen(req, timeout=timeout)
+                return _FakeHttpResponse(_TEST_MODEL_BYTES, status=200)
+
+            monkeypatch.setattr(mod.urllib.request, "urlopen", _serve_model)
+
+            # Omit --models-cache so forward uses the default internal cache under state dir.
+            code, out = _run_migrate_in_process(mod, fx, _forward_argv(fx), monkeypatch)
+            assert code == 0, out
+            assert (
+                fx.root / "var" / "lib" / "silvasonic" / "models" / _TEST_MODEL_REL
+            ).read_bytes() == _TEST_MODEL_BYTES
+            default_cache = fx.root / "etc" / "silvasonic" / "stage2-migration" / "models-cache"
+            assert not default_cache.exists(), "default internal models-cache must be cleaned up"
+        finally:
+            fx.close()
+
 
 @pytest.mark.unit
 class TestMigrateStage1ImagesAndRollback:
