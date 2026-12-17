@@ -143,11 +143,11 @@ async function revokeToken(tokenId: string): Promise<void> {
         data-testid="fleet-token-created"
       >
         <div class="flex flex-wrap items-start justify-between gap-2">
-          <div>
-            <p class="font-medium text-warning-text">
+          <div class="min-w-0 flex-1">
+            <p class="break-words font-medium text-warning-text">
               {m.fleet_tokens_created_title()}: {created.name}
             </p>
-            <p class="mt-1 text-xs text-muted-foreground">{m.fleet_tokens_created_hint()}</p>
+            <p class="mt-1 text-xs text-foreground">{m.fleet_tokens_created_hint()}</p>
           </div>
           <Button
             type="button"
@@ -165,7 +165,7 @@ async function revokeToken(tokenId: string): Promise<void> {
         </div>
         <div class="mt-2 flex flex-wrap items-center gap-2">
           <code
-            class="min-w-0 flex-1 select-all break-all rounded bg-background px-2.5 py-1.5 font-mono text-xs"
+            class="min-w-0 max-w-full basis-full select-all break-all rounded bg-background px-2.5 py-1.5 font-mono text-xs sm:basis-0 sm:flex-1"
             data-testid="fleet-token-secret"
           >
             {created.token}
@@ -194,14 +194,14 @@ async function revokeToken(tokenId: string): Promise<void> {
     {/if}
 
     <form class="flex flex-wrap items-end gap-2" onsubmit={createToken}>
-      <label class="flex min-w-48 flex-1 flex-col gap-1 text-sm">
+      <label class="flex min-w-0 basis-full flex-col gap-1 text-sm sm:min-w-48 sm:basis-0 sm:flex-1">
         <span class="text-muted-foreground">{m.fleet_tokens_name_label()}</span>
         <input
           type="text"
           bind:value={newName}
           placeholder={m.fleet_tokens_name_placeholder()}
           maxlength={100}
-          class="h-9 rounded-md border bg-background px-3 text-sm"
+          class="h-9 w-full min-w-0 rounded-md border border-input bg-background px-3 text-sm"
           data-testid="fleet-token-name-input"
         />
       </label>
@@ -222,9 +222,9 @@ async function revokeToken(tokenId: string): Promise<void> {
             {#each bound as token (token.id)}
               <li class="flex flex-wrap items-center gap-3 py-2.5" data-testid="fleet-token-row">
                 <div class="min-w-0 flex-1">
-                  <p class="truncate font-medium">{token.name}</p>
-                  <p class="text-xs text-muted-foreground">
-                    {m.fleet_tokens_prefix()}: <span class="font-mono">{token.token_prefix}</span> ·
+                  <p class="break-words font-medium">{token.name}</p>
+                  <p class="break-words text-xs text-muted-foreground">
+                    {m.fleet_tokens_prefix()}: <span class="break-all font-mono">{token.token_prefix}</span> ·
                     {m.fleet_tokens_last_used()}:
                     {token.last_used_at
                       ? formatRelative(new Date(token.last_used_at), now, i18n.locale)
