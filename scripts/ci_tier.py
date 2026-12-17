@@ -278,7 +278,9 @@ def plan_ci(
     run_docs = tiers.docs_touched(resolved.changed_files, all_selected=resolved.all_selected)
     run_web = "web" in selected
     run_rust = "rust" in selected
-    run_release = "bundle" in selected
+    # Every commit on main must upload a release tarball so `scripts/fetch_release.py`
+    # can roll out any green main SHA; pull requests still gate `release` on `bundle`.
+    run_release = ("bundle" in selected) or (event_name == "push" and ref == "refs/heads/main")
     run_venv_proof = "bundle" in selected
     need_images = run_full and tiers.needs_images(selected)
     need_recorder = run_full and tiers.needs_recorder(selected)
