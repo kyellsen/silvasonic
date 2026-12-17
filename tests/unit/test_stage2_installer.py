@@ -5571,6 +5571,57 @@ class TestStage2RollbackAndDataMonotonicity:
         )
         assert final_rec["completed"] is True, final_rec
 
+    def test_l1_explicit_rollback_with_broken_caddy_refuses_before_switching_current(
+        self, tmp_path: Path
+    ) -> None:
+        """Review 1 L1: broken/missing Caddy probe on rollback refuses before switching current."""
+        root, _ = _setup_station_root(tmp_path)
+        bin_dir, log_file, _ = _install_fake_tools(tmp_path, root=root)
+        _init_station_env(bin_dir, root)
+
+        tb_v1, rel_v1 = _build_stage2_tarball(
+            tmp_path / "v1", version="0.13.0", commit="1" * 40, stage=2
+        )
+        tb_v2, rel_v2 = _build_stage2_tarball(
+            tmp_path / "v2", version="0.14.0", commit="2" * 40, stage=2
+        )
+        assert (
+            _run_installer(
+                bin_dir, ["--root", str(root), "install", "--skip-models", str(tb_v1)]
+            )[0]
+            == 0
+        )
+        assert (
+            _run_installer(
+                bin_dir, ["--root", str(root), "install", "--skip-models", str(tb_v2)]
+            )[0]
+            == 0
+        )
+        assert (root / "opt" / "silvasonic" / "current").resolve().name == rel_v2
+        assert (root / "opt" / "silvasonic" / "previous").resolve().name == rel_v1
+
+        # Break Caddy binary so its version output is unparsable.
+        caddy_bin = root / "usr" / "bin" / "caddy"
+        caddy_bin.write_text(
+            f"#!{sys.executable}\nimport sys\nsys.stdout.write('corrupt-caddy-output\\n')\n",
+            encoding="utf-8",
+        )
+        caddy_bin.chmod(0o755)
+
+        log_file.write_text("", encoding="utf-8")
+        before_rb = _tree_digest(root)
+
+        rc, out = _run_installer(bin_dir, ["--root", str(root), "rollback"])
+        assert rc == 3, out
+        assert out["ok"] is False
+        assert "caddy" in out["error"].lower(), out
+        assert (root / "opt" / "silvasonic" / "current").resolve().name == rel_v2, (
+            f"rollback switched current before probing Caddy: {out}"
+        )
+        assert (root / "opt" / "silvasonic" / "previous").resolve().name == rel_v1
+        assert _tree_digest(root) == before_rb
+        assert not any(c["tool"] == "systemctl" for c in _read_calls(log_file))
+
     def test_c4_f2_d5_explicit_rollback_refuses_completed_or_missing_and_supports_flags(
         self, tmp_path: Path
     ) -> None:
