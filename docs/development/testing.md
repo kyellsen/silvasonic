@@ -393,9 +393,10 @@ paths actually need, using the `[tool.tiers]` and `[tool.tiers.paths]` tables in
     `docs/api/openapi.yaml` in `integration`, `web`, `images`, `system`,
     `smoke`, `e2e`), the active tier(s) win (alongside always-on `unit`).
   - A path matched by no glob in any key (including `pyproject.toml`, `uv.lock`,
-    `.python-version`, `.github/workflows/ci.yml`, core CI/pipeline scripts such
-    as `scripts/ci.py`, `scripts/common.py`, `scripts/pipeline.py`, and
-    `scripts/test.py`, or any brand-new unclassified file) selects **every** tier.
+    `.python-version`, `justfile`, `.github/workflows/ci.yml`, core CI/pipeline
+    scripts such as `scripts/check.py`, `scripts/ci.py`, `scripts/common.py`,
+    `scripts/pipeline.py`, and `scripts/test.py`, or any brand-new unclassified
+    file) selects **every** tier.
   - An empty or all-zero `TIERS_BASE`, an unreadable base commit, an empty diff,
     `--full`, or a tag ref (`refs/tags/...`) selects **every** tier.
 
@@ -462,8 +463,10 @@ command to verify, push, and mark `HEAD`:
    `:branch`, or `<other>:<target>`) that would push or delete anything other
    than `HEAD`.
 2. Records `HEAD`, resolves `owner/repo` from the target Git remote, and
-   computes `TIERS_BASE` as the merge-base with `<remote>/main` (unless
-   `TIERS_BASE` is already set in the environment).
+   computes `TIERS_BASE` strictly from the merge-base with `<remote>/main`
+   (ignoring any inherited `TIERS_BASE` in the environment so a narrowed run
+   cannot under-verify a PR before posting `local-ci`; runs full CI if no
+   merge-base is available).
 3. Runs `scripts/ci.py` for the selected tiers on `HEAD`, wrapping it with
    `SILVASONIC_HEAVY` (defaulting to `/var/tmp/silvasonic-heavy` where that
    executable exists on the workstation).
@@ -474,7 +477,9 @@ command to verify, push, and mark `HEAD`:
    still run).
 5. Only after `git push` exits `0`, posts the commit status `local-ci=success`
    for `HEAD` via `gh api` (`repos/{owner}/{repo}/statuses/{sha}`) with a
-   clean duration description (free of host name, user name, or local paths).
+   clean duration description (naming `selected tiers` + base SHA when narrowed,
+   or `full pipeline` when run without a base; free of host name, user name, or
+   local paths).
 
 `just attest` stays as the marking half without running `git push` (for cases
 where `HEAD` was already pushed). Both support `--dry-run`.
