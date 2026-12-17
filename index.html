@@ -4939,17 +4939,18 @@
 <a id="__codelineno-2-14" name="__codelineno-2-14" href="#__codelineno-2-14"></a>│   ├── analysis/        # silvasonic-analysis: the loop of the analysis workers
 <a id="__codelineno-2-15" name="__codelineno-2-15" href="#__codelineno-2-15"></a>│   ├── core/            # silvasonic-core: service base class, DB, Redis, heartbeat
 <a id="__codelineno-2-16" name="__codelineno-2-16" href="#__codelineno-2-16"></a>│   └── test-utils/      # silvasonic-test-utils: shared testcontainer fixtures
-<a id="__codelineno-2-17" name="__codelineno-2-17" href="#__codelineno-2-17"></a>├── crates/              # Native Rust binaries
-<a id="__codelineno-2-18" name="__codelineno-2-18" href="#__codelineno-2-18"></a>│   └── silvasonic-recorder/ # Native ALSA + libsoxr + libFLAC Recorder (ADR-0051)
-<a id="__codelineno-2-19" name="__codelineno-2-19" href="#__codelineno-2-19"></a>├── services/            # Container service definitions &amp; service READMEs
-<a id="__codelineno-2-20" name="__codelineno-2-20" href="#__codelineno-2-20"></a>│   ├── api/             # Station API (/api/v1, read-only slice)
-<a id="__codelineno-2-21" name="__codelineno-2-21" href="#__codelineno-2-21"></a>│   ├── database/        # Station database docs (SQLite file, no container)
-<a id="__codelineno-2-22" name="__codelineno-2-22" href="#__codelineno-2-22"></a>│   ├── controller/      # Hardware/config &amp; analysis worker manager
-<a id="__codelineno-2-23" name="__codelineno-2-23" href="#__codelineno-2-23"></a>│   ├── gateway/         # Caddy reverse proxy, HTTPS termination &amp; routing
-<a id="__codelineno-2-24" name="__codelineno-2-24" href="#__codelineno-2-24"></a>│   ├── processor/       # Data ingestion, indexing &amp; retention (Janitor)
-<a id="__codelineno-2-25" name="__codelineno-2-25" href="#__codelineno-2-25"></a>│   └── recorder/        # Native Recorder documentation (binary in crates/silvasonic-recorder)
-<a id="__codelineno-2-26" name="__codelineno-2-26" href="#__codelineno-2-26"></a>├── scripts/             # Build &amp; lifecycle scripts (Python)
-<a id="__codelineno-2-27" name="__codelineno-2-27" href="#__codelineno-2-27"></a>└── tests/               # Cross-cutting tests (integration, system, smoke, e2e)
+<a id="__codelineno-2-17" name="__codelineno-2-17" href="#__codelineno-2-17"></a>├── crates/              # Rust workspace crates
+<a id="__codelineno-2-18" name="__codelineno-2-18" href="#__codelineno-2-18"></a>│   ├── silvasonic-dsp/      # Pure-Rust bat spectrogram &amp; ultrasonic trigger kernels (ADR-0045)
+<a id="__codelineno-2-19" name="__codelineno-2-19" href="#__codelineno-2-19"></a>│   └── silvasonic-recorder/ # Native ALSA + libsoxr + libFLAC Recorder (ADR-0051)
+<a id="__codelineno-2-20" name="__codelineno-2-20" href="#__codelineno-2-20"></a>├── services/            # Container service definitions &amp; service READMEs
+<a id="__codelineno-2-21" name="__codelineno-2-21" href="#__codelineno-2-21"></a>│   ├── api/             # Station API (/api/v1, read-only slice)
+<a id="__codelineno-2-22" name="__codelineno-2-22" href="#__codelineno-2-22"></a>│   ├── database/        # Station database docs (SQLite file, no container)
+<a id="__codelineno-2-23" name="__codelineno-2-23" href="#__codelineno-2-23"></a>│   ├── controller/      # Hardware/config &amp; analysis worker manager
+<a id="__codelineno-2-24" name="__codelineno-2-24" href="#__codelineno-2-24"></a>│   ├── gateway/         # Caddy reverse proxy, HTTPS termination &amp; routing
+<a id="__codelineno-2-25" name="__codelineno-2-25" href="#__codelineno-2-25"></a>│   ├── processor/       # Data ingestion, indexing &amp; retention (Janitor)
+<a id="__codelineno-2-26" name="__codelineno-2-26" href="#__codelineno-2-26"></a>│   └── recorder/        # Native Recorder documentation (binary in crates/silvasonic-recorder)
+<a id="__codelineno-2-27" name="__codelineno-2-27" href="#__codelineno-2-27"></a>├── scripts/             # Build &amp; lifecycle scripts (Python)
+<a id="__codelineno-2-28" name="__codelineno-2-28" href="#__codelineno-2-28"></a>└── tests/               # Cross-cutting tests (integration, system, smoke, e2e)
 </code></pre></div>
 <hr />
 <h2 id="current-services">Current Services<a class="headerlink" href="#current-services" title="Permanent link">&para;</a></h2>
