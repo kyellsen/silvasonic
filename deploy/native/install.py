@@ -3092,10 +3092,12 @@ def _parse_meminfo_total_mib(meminfo_text: str) -> int:
 
 
 def _read_host_mem_total_mib(root: Path) -> int:
-    """Read host total memory in MiB from ``<root>/proc/meminfo`` (fallback ``/proc/meminfo``)."""
+    """Read host total memory in MiB strictly from ``<root>/proc/meminfo`` (C4/L5)."""
     meminfo_path = root / "proc" / "meminfo"
-    if not meminfo_path.is_file() and root != Path("/") and Path("/proc/meminfo").is_file():
-        meminfo_path = Path("/proc/meminfo")
+    if meminfo_path.is_symlink():
+        raise InstallerError(
+            EXIT_PRECONDITION, f"refusing symlink meminfo path: {meminfo_path}"
+        )
     try:
         raw = meminfo_path.read_text(encoding="utf-8")
         return _parse_meminfo_total_mib(raw)
@@ -3302,6 +3304,10 @@ def _ensure_encryption_key(
     key_path = root / _ENCRYPTION_KEY_REL
     if cred_dir.is_symlink():
         raise InstallerError(EXIT_PRECONDITION, f"refusing symlink credentials dir: {cred_dir}")
+    if cred_dir.exists() and not cred_dir.is_dir():
+        raise InstallerError(
+            EXIT_PRECONDITION, f"credentials dir path is not a directory: {cred_dir}"
+        )
     if key_path.is_symlink():
         raise InstallerError(EXIT_PRECONDITION, f"refusing symlink credential file: {key_path}")
     if key_path.exists():
@@ -3309,6 +3315,17 @@ def _ensure_encryption_key(
             raise InstallerError(
                 EXIT_PRECONDITION, f"encryption-key path is not a regular file: {key_path}"
             )
+        st_dir = os.lstat(cred_dir)
+        needs_dir_fix = stat.S_IMODE(st_dir.st_mode) != 0o700 or (
+            os.geteuid() == 0 and (st_dir.st_uid != 0 or st_dir.st_gid != 0)
+        )
+        if needs_dir_fix:
+            if actions is not None:
+                actions.append(f"tighten credentials dir {cred_dir} to 0700 root:root")
+            if not dry_run:
+                os.chmod(cred_dir, 0o700)
+                if os.geteuid() == 0:
+                    os.chown(cred_dir, 0, 0)
         return key_path, False
 
     if actions is not None:
@@ -6277,6 +6294,7 @@ def cmd_install(args: argparse.Namespace) -> dict[str, Any]:
     if is_stage2_manifest(manifest):
         caddy_exec_path = _resolve_caddy_binary_path_from_mapping(files)
         _check_caddy_version(root, caddy_exec_path)
+        _read_host_mem_total_mib(root)
         _check_no_running_containers(
             root,
             env,
@@ -6341,6 +6359,7 @@ def _cmd_install_unlocked(
     if is_stage2:
         caddy_exec_path = _resolve_caddy_binary_path_from_mapping(files)
         caddy_version, _ = _check_caddy_version(root, caddy_exec_path)
+        _read_host_mem_total_mib(root)
         _check_no_running_containers(
             root,
             env,
