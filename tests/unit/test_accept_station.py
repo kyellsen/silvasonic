@@ -2526,7 +2526,7 @@ class TestS11cAcceptReviewFixes:
             station.gateway_env_path.write_text(
                 f"SILVASONIC_GATEWAY_USER=admin\n"
                 f"SILVASONIC_GATEWAY_PASSWORD_HASH={secret_marker}\n"
-                f"SILVASONIC_GATEWAY_ADDRESS={station.gateway_addr}\n",
+                "SILVASONIC_GATEWAY_ADDRESS=127.0.0.1:8080\n",
                 encoding="utf-8",
             )
             station.gateway_env_path.chmod(0o600)
