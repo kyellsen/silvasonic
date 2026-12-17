@@ -3035,7 +3035,9 @@ def _verify_stage2_key_before_installer(
             )
 
 
-def _restore_and_verify_stage1_encryption_key(root: Path, state: dict[str, Any]) -> None:
+def _restore_and_verify_stage1_encryption_key(
+    root: Path, state: dict[str, Any], *, verify_env_key: bool = True
+) -> None:
     """Ensure Stage 1's original encryption key is intact and never left moved aside."""
     expected_hash = state.get("encryption_key_sha256")
     if not isinstance(expected_hash, str) or not expected_hash:
@@ -3120,12 +3122,13 @@ def _restore_and_verify_stage1_encryption_key(root: Path, state: dict[str, Any])
                 with contextlib.suppress(OSError):
                     if not any(cred_dir.iterdir()):
                         cred_dir.rmdir()
-        env_key = _read_env_encryption_key(root, state)
-        if env_key is None or not hmac.compare_digest(_key_sha256(env_key), expected_hash):
-            raise MigrateError(
-                EXIT_ERROR,
-                "rollback failed: Stage 1 .env encryption key is missing or hash mismatch",
-            )
+        if verify_env_key:
+            env_key = _read_env_encryption_key(root, state)
+            if env_key is None or not hmac.compare_digest(_key_sha256(env_key), expected_hash):
+                raise MigrateError(
+                    EXIT_ERROR,
+                    "rollback failed: Stage 1 .env encryption key is missing or hash mismatch",
+                )
 
 
 def _step_stop_recorders(state: dict[str, Any], *, timeout_s: float) -> None:
@@ -4269,6 +4272,189 @@ def _check_rollback_data_path_clear(root: Path, state: dict[str, Any]) -> None:
         )
 
 
+def _check_rollback_snapshot_ready(root: Path, state: dict[str, Any]) -> None:
+    """Verify the pre-migration SQLite snapshot before stopping Recorders if schema rose (M1)."""
+    rb_done = set(state.get("rollback_completed_steps", []))
+    if "restore_database_if_needed" in rb_done:
+        return
+    if state.get("user_version") is None:
+        return
+    old_data_host = state.get("old_data_host")
+    if not isinstance(old_data_host, str) or not old_data_host:
+        return
+    old_data_dir = _install.under_root(root, old_data_host)
+    target_dir = root / STAGE2_DATA_ROOT.lstrip("/")
+
+    db_dir: Path | None = None
+    if _target_dir_has_data(target_dir) and (target_dir / "database").is_dir():
+        db_dir = target_dir / "database"
+    elif (old_data_dir / "database").is_dir():
+        db_dir = old_data_dir / "database"
+    if db_dir is None:
+        return
+
+    recorded_uv = int(state["user_version"])
+    live_db = db_dir / "silvasonic.db"
+    set_aside_name = state.get("set_aside_name")
+    db_restore_pending = bool(state.get("db_restore_pending", False))
+    fallback_owner = _install.OwnerInfo(
+        uid=int(state["old_data_uid"]),
+        gid=int(state["old_data_gid"]),
+        user=str(state["old_data_user"]),
+        group=str(state["old_data_group"]),
+    )
+
+    need_snapshot = False
+    cur_uv: int | None = None
+    if not live_db.is_file() and (
+        db_restore_pending
+        or (isinstance(set_aside_name, str) and (db_dir / set_aside_name).is_file())
+    ):
+        need_snapshot = True
+    elif live_db.is_file() and not live_db.is_symlink():
+        try:
+            db_owner = _install._resolve_db_owner(live_db, fallback_owner)
+            cur_uv = int(_install._read_sqlite_user_version(live_db, db_owner))
+        except _install.InstallerError as exc:
+            raise MigrateError(
+                EXIT_PRECONDITION,
+                f"rollback cannot inspect live database before stopping Recorders: {exc}",
+                extra={
+                    "failed_step": "rollback_snapshot_preflight",
+                    "recording": _measure_recording_now(root, state),
+                },
+            ) from exc
+        if cur_uv > recorded_uv:
+            need_snapshot = True
+
+    if not need_snapshot:
+        return
+
+    snap_raw = state.get("snapshot_path")
+    if not isinstance(snap_raw, str) or not snap_raw:
+        raise MigrateError(
+            EXIT_PRECONDITION,
+            f"cannot roll back: database user_version rose ({recorded_uv} -> {cur_uv}) "
+            "but no snapshot path is recorded in state.json",
+            extra={
+                "failed_step": "rollback_snapshot_preflight",
+                "recording": _measure_recording_now(root, state),
+            },
+        )
+    snap_path = Path(snap_raw)
+    try:
+        snap_st = os.lstat(snap_path)
+    except OSError as exc:
+        raise MigrateError(
+            EXIT_PRECONDITION,
+            f"cannot roll back: required Stage 1 database snapshot is missing or unreadable "
+            f"at {snap_path} ({exc}); restore the snapshot before running rollback",
+            extra={
+                "failed_step": "rollback_snapshot_preflight",
+                "recording": _measure_recording_now(root, state),
+            },
+        ) from exc
+    if stat.S_ISLNK(snap_st.st_mode) or not stat.S_ISREG(snap_st.st_mode):
+        raise MigrateError(
+            EXIT_PRECONDITION,
+            f"cannot roll back: database snapshot path {snap_path} is not a regular file",
+            extra={
+                "failed_step": "rollback_snapshot_preflight",
+                "recording": _measure_recording_now(root, state),
+            },
+        )
+    exp_dev = state.get("snapshot_dev")
+    exp_ino = state.get("snapshot_ino")
+    if isinstance(exp_dev, int) and snap_st.st_dev != exp_dev:
+        raise MigrateError(
+            EXIT_PRECONDITION,
+            f"cannot roll back: database snapshot {snap_path} device changed since Step 3",
+            extra={
+                "failed_step": "rollback_snapshot_preflight",
+                "recording": _measure_recording_now(root, state),
+            },
+        )
+    if isinstance(exp_ino, int) and snap_st.st_ino != exp_ino:
+        raise MigrateError(
+            EXIT_PRECONDITION,
+            f"cannot roll back: database snapshot {snap_path} inode changed since Step 3",
+            extra={
+                "failed_step": "rollback_snapshot_preflight",
+                "recording": _measure_recording_now(root, state),
+            },
+        )
+    snap_owner = _install._resolve_db_owner(snap_path, fallback_owner)
+    try:
+        _verify_snapshot_via_runuser(snap_path, snap_owner, expected_uv=recorded_uv)
+    except MigrateError as exc:
+        raise MigrateError(
+            EXIT_PRECONDITION,
+            f"cannot roll back: database snapshot {snap_path} failed preflight check: {exc}",
+            extra={
+                "failed_step": "rollback_snapshot_preflight",
+                "recording": _measure_recording_now(root, state),
+            },
+        ) from exc
+
+
+def _check_rollback_encryption_key_ready(root: Path, state: dict[str, Any]) -> None:
+    """Verify Stage 1's encryption key is available before stopping Recorders (M1).
+
+    Only refuses before rollback has begun (``direction != "rollback"`` and no rollback
+    steps started/completed). Once a rollback has already stopped Recorders, RB step 5
+    restarts them before RB step 6 verifies ``old_repo/.env`` for Stage 1 containers.
+    """
+    if _rollback_is_incomplete(state):
+        return
+    expected_hash = state.get("encryption_key_sha256")
+    if not isinstance(expected_hash, str) or not expected_hash:
+        return
+    pre_existed = bool(state.get("pre_existing_encryption_key", False))
+    if pre_existed:
+        enc_path = root / _install._ENCRYPTION_KEY_REL
+        state_dir = root / STATE_DIR_REL
+        candidates: list[Path] = []
+        if enc_path.is_file() and not enc_path.is_symlink():
+            candidates.append(enc_path)
+        for folder_name in ("preexisting-credentials", "rollback-aside"):
+            folder = state_dir / folder_name
+            if folder.is_dir():
+                for cand in sorted(folder.iterdir()):
+                    if cand.is_file() and not cand.is_symlink() and "encryption-key" in cand.name:
+                        candidates.append(cand)
+        for cand in candidates:
+            with contextlib.suppress(OSError, UnicodeDecodeError):
+                raw = cand.read_text(encoding="utf-8").strip()
+                _register_secret(raw, active_credential=True)
+                if hmac.compare_digest(_key_sha256(raw), expected_hash):
+                    return
+        env_key = _read_env_encryption_key(root, state)
+        if env_key is not None and hmac.compare_digest(_key_sha256(env_key), expected_hash):
+            return
+        raise MigrateError(
+            EXIT_PRECONDITION,
+            "cannot roll back: Stage 1 pre-existing encryption key is missing or mismatched "
+            "across credentials, migration backups, and Stage 1 .env",
+            extra={
+                "failed_step": "rollback_encryption_key_preflight",
+                "recording": _measure_recording_now(root, state),
+            },
+        )
+
+    env_key = _read_env_encryption_key(root, state)
+    if env_key is None or not hmac.compare_digest(_key_sha256(env_key), expected_hash):
+        old_env_path = _state_old_repo_dir(root, state) / ".env"
+        raise MigrateError(
+            EXIT_PRECONDITION,
+            f"cannot roll back: Stage 1 .env encryption key at {old_env_path} is missing or "
+            "does not match the recorded key hash; restore Stage 1 .env before running rollback",
+            extra={
+                "failed_step": "rollback_encryption_key_preflight",
+                "recording": _measure_recording_now(root, state),
+            },
+        )
+
+
 def _build_rollback_plan(root: Path, state: dict[str, Any]) -> list[str]:
     rb_done = set(state.get("rollback_completed_steps", []))
     touched = _forward_touched_steps(state)
@@ -4839,7 +5025,7 @@ def _execute_rollback(
                         if not any(cred_dir.iterdir()):
                             cred_dir.rmdir()
 
-        _restore_and_verify_stage1_encryption_key(root, state)
+        _restore_and_verify_stage1_encryption_key(root, state, verify_env_key=False)
 
         if "move_leftovers" in touched or bool(state.get("moved_leftovers")):
             leftovers_dir = state_dir / "leftovers"
@@ -5000,6 +5186,7 @@ def _execute_rollback(
     ac_before = bool(state.get("container_service_active_before"))
     if "restore_container_service" not in rb_done:
         _begin_rb_step("restore_container_service")
+        _restore_and_verify_stage1_encryption_key(root, state, verify_env_key=True)
         cur_svc = _query_user_container_service(c_user, c_uid)
         need_en = en_before and not cur_svc["enabled"]
         need_ac = ac_before and not cur_svc["active"]
@@ -5199,6 +5386,8 @@ def _cmd_rollback_locked(args: argparse.Namespace) -> tuple[int, dict[str, Any]]
 
     _check_rollback_way_back_open(root, state)
     _check_rollback_data_path_clear(root, state)
+    _check_rollback_snapshot_ready(root, state)
+    _check_rollback_encryption_key_ready(root, state)
 
     if dry_run:
         return EXIT_OK, {
