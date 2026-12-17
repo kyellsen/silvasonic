@@ -531,9 +531,7 @@ def _collect_host_caddy_dropins(root: Path) -> dict[str, tuple[str, str]]:
                 if target == "/dev/null":
                     merged.pop(entry.name, None)
                     continue
-                raise InstallerError(
-                    EXIT_PRECONDITION, f"refusing symlink Caddy drop-in: {entry}"
-                )
+                raise InstallerError(EXIT_PRECONDITION, f"refusing symlink Caddy drop-in: {entry}")
             if not entry.is_file():
                 continue
             try:
@@ -586,9 +584,7 @@ def _resolve_caddy_binary_path_from_mapping(
     return _resolve_caddy_binary_from_dropins(dropins)
 
 
-def _resolve_caddy_binary_path_from_release(
-    release_dir: Path, *, root: Path | None = None
-) -> str:
+def _resolve_caddy_binary_path_from_release(release_dir: Path, *, root: Path | None = None) -> str:
     """Return the effective Caddy binary path merging host and unpacked release drop-ins (C2)."""
     dropins: dict[str, tuple[str, str]] = (
         _collect_host_caddy_dropins(root) if root is not None else {}
@@ -3701,9 +3697,7 @@ def _read_managed_host_state_raw(root: Path) -> dict[str, Any] | None:
             )
         for rel_key, entry in raw_preserved.items():
             if not isinstance(rel_key, str) or not _is_safe_relpath(rel_key):
-                raise ManagedHostStateError(
-                    state_path, f"unsafe key in 'preserved': {rel_key!r}"
-                )
+                raise ManagedHostStateError(state_path, f"unsafe key in 'preserved': {rel_key!r}")
             if not isinstance(entry, dict):
                 raise ManagedHostStateError(
                     state_path,
