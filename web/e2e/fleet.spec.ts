@@ -1144,18 +1144,19 @@ test("desktop 1920x1080 uses the Station app content width and every control sho
   await settleLayout(page);
   const detail = await page.evaluate(() => {
     const content = document.querySelector<HTMLElement>('[data-testid="console-content"]');
-    const storage = document
-      .querySelector('[data-testid="fleet-detail-storage"]')
+    const storageCard = document
+      .querySelector('[data-testid="fleet-detail-storage"] [data-slot="card"]')
       ?.getBoundingClientRect();
-    const timeline = document
+    const timelineCard = document
       .querySelector('[data-testid="fleet-detail-timeline"]')
+      ?.closest('[data-slot="card"]')
       ?.getBoundingClientRect();
     return {
       contentWidth: content?.getBoundingClientRect().width ?? 0,
-      storageTop: storage?.top ?? 0,
-      timelineTop: timeline?.top ?? -1,
-      storageLeft: storage?.left ?? 0,
-      timelineLeft: timeline?.left ?? 0,
+      storageTop: storageCard?.top ?? 0,
+      timelineTop: timelineCard?.top ?? -1,
+      storageLeft: storageCard?.left ?? 0,
+      timelineLeft: timelineCard?.left ?? 0,
     };
   });
   expect(detail.contentWidth).toBeLessThanOrEqual(1280);
