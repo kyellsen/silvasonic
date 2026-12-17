@@ -2076,26 +2076,11 @@ def _evaluate_check(
                 else:
                     ctx.pre_existing_target_network_helper = True
 
-    # 5. Free space >= 2 * db_size + 1 GiB.
     db_path: Path | None = (
         ctx.old_data_dir / "database" / "silvasonic.db"
         if ctx.old_data_dir is not None and ctx.old_data_dir.is_dir()
         else None
     )
-    if ctx.old_data_dir is not None and ctx.old_data_dir.is_dir():
-        db_bytes = _database_total_bytes(db_path) if db_path is not None else 0
-        required_bytes = 2 * db_bytes + FREE_SPACE_MIN_EXTRA_BYTES
-        try:
-            free_bytes = _disk_free_bytes(ctx.old_data_dir)
-            if free_bytes < required_bytes:
-                _fail(
-                    "free_space",
-                    f"insufficient free space on {ctx.old_data_dir}: "
-                    f"{free_bytes} bytes free, need at least {required_bytes} "
-                    f"(2 * {db_bytes} DB bytes + 1 GiB)",
-                )
-        except OSError as exc:
-            _fail("free_space", f"cannot determine free space on {ctx.old_data_dir}: {exc}")
 
     # 6. <old-repo>/.env readable, valid gateway hash & encryption key, no key conflict.
     parsed_env: dict[str, str] = {}
@@ -2240,6 +2225,43 @@ def _evaluate_check(
                     )
             except _install.InstallerError as exc:
                 _fail("models_available", str(exc))
+
+    # 5. Free space >= 2 * db_size + 1 GiB + space for any missing models to download & install.
+    if ctx.old_data_dir is not None and ctx.old_data_dir.is_dir():
+        db_bytes = _database_total_bytes(db_path) if db_path is not None else 0
+        missing_model_bytes = ctx.missing_models_total_bytes
+        effective_cache = _resolve_effective_models_cache(root, models_cache)
+        same_cache_fs = True
+        if missing_model_bytes > 0:
+            with contextlib.suppress(OSError):
+                same_cache_fs = _path_st_dev(effective_cache) == _path_st_dev(ctx.old_data_dir)
+        model_bytes_on_data_fs = 2 * missing_model_bytes if same_cache_fs else missing_model_bytes
+        required_bytes = 2 * db_bytes + FREE_SPACE_MIN_EXTRA_BYTES + model_bytes_on_data_fs
+        try:
+            free_bytes = _disk_free_bytes(ctx.old_data_dir)
+            if free_bytes < required_bytes:
+                model_note = (
+                    f" + {model_bytes_on_data_fs} missing-model bytes"
+                    if model_bytes_on_data_fs
+                    else ""
+                )
+                _fail(
+                    "free_space",
+                    f"insufficient free space on {ctx.old_data_dir}: "
+                    f"{free_bytes} bytes free, need at least {required_bytes} "
+                    f"(2 * {db_bytes} DB bytes + 1 GiB{model_note})",
+                )
+            elif not same_cache_fs and missing_model_bytes > 0:
+                cache_free = _disk_free_bytes(effective_cache)
+                if cache_free < missing_model_bytes:
+                    _fail(
+                        "free_space",
+                        f"insufficient free space on model cache {effective_cache}: "
+                        f"{cache_free} bytes free, need at least {missing_model_bytes} "
+                        "for missing models",
+                    )
+        except OSError as exc:
+            _fail("free_space", f"cannot determine free space on {ctx.old_data_dir}: {exc}")
 
     # 8. Database readable as owner via runuser; report user_version (zero bytes modified).
     if db_path is not None and ctx.old_data_owner is not None:
