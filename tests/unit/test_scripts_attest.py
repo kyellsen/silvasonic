@@ -612,6 +612,41 @@ class TestHeavyWrapperAndPushFlow:
             == []
         )
 
+    def test_resolve_heavy_wrapper_refuses_foreign_owner_or_world_writable(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """L2: ignore a wrapper in /var/tmp owned by another user or writable by others."""
+        wrapper = tmp_path / "silvasonic-heavy"
+        wrapper.write_text('#!/bin/sh\nexec "$@"\n', encoding="utf-8")
+        wrapper.chmod(0o777)
+        assert attest.resolve_heavy_wrapper({"SILVASONIC_HEAVY": str(wrapper)}) == []
+
+        wrapper.chmod(0o755)
+        real_stat = wrapper.stat()
+        foreign_stat = os.stat_result(
+            (
+                real_stat.st_mode,
+                real_stat.st_ino,
+                real_stat.st_dev,
+                real_stat.st_nlink,
+                os.getuid() + 1,
+                real_stat.st_gid,
+                real_stat.st_size,
+                real_stat.st_atime,
+                real_stat.st_mtime,
+                real_stat.st_ctime,
+            )
+        )
+        orig_stat = Path.stat
+
+        def fake_stat(self: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+            if self == wrapper:
+                return foreign_stat
+            return orig_stat(self, follow_symlinks=follow_symlinks)
+
+        monkeypatch.setattr(Path, "stat", fake_stat)
+        assert attest.resolve_heavy_wrapper({"SILVASONIC_HEAVY": str(wrapper)}) == []
+
     def test_run_full_pipeline_ignores_inherited_heavy_wrapper_by_default(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
