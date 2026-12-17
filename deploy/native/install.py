@@ -3593,11 +3593,20 @@ def _read_managed_host_state_raw(root: Path) -> dict[str, Any] | None:
     if not isinstance(data, dict):
         raise ManagedHostStateError(state_path, f"expected JSON object, got {type(data).__name__}")
 
+    if "release" in data and not isinstance(data["release"], str):
+        raise ManagedHostStateError(
+            state_path,
+            f"key 'release' must be a string, got {type(data['release']).__name__}",
+        )
+
     if "files" not in data:
         raise ManagedHostStateError(state_path, "missing required key 'files'")
     files = data["files"]
     if not isinstance(files, list) or any(not isinstance(item, str) for item in files):
         raise ManagedHostStateError(state_path, "key 'files' must be a list of strings")
+    for item in files:
+        if not _is_safe_relpath(item):
+            raise ManagedHostStateError(state_path, f"unsafe path in key 'files': {item!r}")
 
     for bool_key in ("reloads_pending", "journald_reload_pending", "stage2_start_pending"):
         if bool_key in data and not isinstance(data[bool_key], bool):
@@ -3606,11 +3615,44 @@ def _read_managed_host_state_raw(root: Path) -> dict[str, Any] | None:
                 f"key {bool_key!r} must be a boolean, got {type(data[bool_key]).__name__}",
             )
 
-    if "preserved" in data and not isinstance(data["preserved"], dict):
-        raise ManagedHostStateError(
-            state_path,
-            f"key 'preserved' must be an object, got {type(data['preserved']).__name__}",
-        )
+    if "preserved" in data:
+        raw_preserved = data["preserved"]
+        if not isinstance(raw_preserved, dict):
+            raise ManagedHostStateError(
+                state_path,
+                f"key 'preserved' must be an object, got {type(raw_preserved).__name__}",
+            )
+        for rel_key, entry in raw_preserved.items():
+            if not isinstance(rel_key, str) or not _is_safe_relpath(rel_key):
+                raise ManagedHostStateError(
+                    state_path, f"unsafe key in 'preserved': {rel_key!r}"
+                )
+            if not isinstance(entry, dict):
+                raise ManagedHostStateError(
+                    state_path,
+                    f"preserved entry {rel_key!r} must be an object, got {type(entry).__name__}",
+                )
+            backup = entry.get("backup")
+            if not isinstance(backup, str) or not _is_safe_relpath(backup):
+                raise ManagedHostStateError(
+                    state_path,
+                    f"preserved entry {rel_key!r} missing valid safe 'backup' string",
+                )
+            if "mode" in entry:
+                mode_raw = entry["mode"]
+                if isinstance(mode_raw, bool) or not isinstance(mode_raw, int) or mode_raw < 0:
+                    raise ManagedHostStateError(
+                        state_path,
+                        f"preserved entry {rel_key!r} has invalid 'mode': {mode_raw!r}",
+                    )
+            for id_key in ("uid", "gid"):
+                if id_key in entry:
+                    id_raw = entry[id_key]
+                    if isinstance(id_raw, bool) or not isinstance(id_raw, int) or id_raw < 0:
+                        raise ManagedHostStateError(
+                            state_path,
+                            f"preserved entry {rel_key!r} has invalid {id_key!r}: {id_raw!r}",
+                        )
 
     return data
 
@@ -3621,41 +3663,16 @@ def _load_managed_host_state(
     data = _read_managed_host_state_raw(root)
     if data is None:
         return [], False, False, {}
-    files = data["files"]
-    safe_files = [item for item in files if _is_safe_relpath(item)]
+    safe_files = list(data["files"])
     raw_preserved = data.get("preserved", {})
     safe_preserved: dict[str, dict[str, Any]] = {}
     for rel_key, entry in raw_preserved.items():
-        if not isinstance(rel_key, str) or not _is_safe_relpath(rel_key):
-            continue
-        if not isinstance(entry, dict):
-            continue
-        backup = entry.get("backup")
-        mode = entry.get("mode", 0o644)
-        if (
-            isinstance(backup, str)
-            and _is_safe_relpath(backup)
-            and isinstance(mode, int)
-            and not isinstance(mode, bool)
-        ):
-            uid_raw = entry.get("uid", 0)
-            gid_raw = entry.get("gid", 0)
-            uid = (
-                uid_raw
-                if isinstance(uid_raw, int) and not isinstance(uid_raw, bool) and uid_raw >= 0
-                else 0
-            )
-            gid = (
-                gid_raw
-                if isinstance(gid_raw, int) and not isinstance(gid_raw, bool) and gid_raw >= 0
-                else 0
-            )
-            safe_preserved[rel_key] = {
-                "backup": backup,
-                "mode": mode & 0o777,
-                "uid": uid,
-                "gid": gid,
-            }
+        safe_preserved[rel_key] = {
+            "backup": entry["backup"],
+            "mode": entry.get("mode", 0o644) & 0o777,
+            "uid": entry.get("uid", 0),
+            "gid": entry.get("gid", 0),
+        }
     return (
         safe_files,
         bool(data.get("reloads_pending", False)),
