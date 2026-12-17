@@ -40,6 +40,13 @@ CLOCK_OFFSET_LIMIT_S = 30.0
 #: Retention levels at which the disk makes a station degraded.
 _DISK_PRESSURE = frozenset({"critical", "emergency"})
 
+#: Open-enum codes reported in ``FleetStation.degraded_reasons`` (ADR-0047 §2.6).
+REPORT_INCOMPLETE = "report_incomplete"
+CLOCK_UNSYNCED = "clock_unsynced"
+CLOCK_OFFSET = "clock_offset"
+DISK_PRESSURE = "disk_pressure"
+STATION_DEGRADED = "station_degraded"
+
 
 @dataclass(frozen=True)
 class SilenceRule:
@@ -150,6 +157,35 @@ def dig(document: dict[str, Any] | None, *path: str) -> Any:
     return node
 
 
+def degraded_reasons(report: StationReport, *, clock_offset_s: float | None = None) -> list[str]:
+    """Why the server judges ``report`` as ``degraded``; empty when no degraded condition holds.
+
+    Evaluated directly from the report so older stations that do not yet
+    populate component-level messages still carry a named reason on the
+    fleet server (ADR-0047 §2.6).
+    """
+    reasons: list[str] = []
+    if disconnected_microphones(report):
+        reasons.append(MICROPHONE_NOT_CONNECTED)
+    if None in (
+        report.status,
+        report.microphones,
+        report.storage,
+        report.detection_timeline,
+    ):
+        reasons.append(REPORT_INCOMPLETE)
+    status = report.status
+    if status is not None and status.clock.synced is False:
+        reasons.append(CLOCK_UNSYNCED)
+    if clock_offset_s is not None and abs(clock_offset_s) > CLOCK_OFFSET_LIMIT_S:
+        reasons.append(CLOCK_OFFSET)
+    if report.storage is not None and report.storage.retention_level in _DISK_PRESSURE:
+        reasons.append(DISK_PRESSURE)
+    if status is not None and status.state == DEGRADED and not reasons:
+        reasons.append(STATION_DEGRADED)
+    return reasons
+
+
 def report_state(report: StationReport, *, clock_offset_s: float, stalled_after: timedelta) -> str:
     """What a report says about its station: ``ok``, ``degraded`` or ``error``."""
     status = report.status
@@ -160,19 +196,6 @@ def report_state(report: StationReport, *, clock_offset_s: float, stalled_after:
     )
     if own_state == ERROR or not_recording or stalled_microphones(report, stalled_after):
         return ERROR
-    part_missing = None in (
-        report.status,
-        report.microphones,
-        report.storage,
-        report.detection_timeline,
-    )
-    if (
-        own_state == DEGRADED
-        or bool(disconnected_microphones(report))
-        or part_missing
-        or (status is not None and status.clock.synced is False)
-        or abs(clock_offset_s) > CLOCK_OFFSET_LIMIT_S
-        or (report.storage is not None and report.storage.retention_level in _DISK_PRESSURE)
-    ):
+    if degraded_reasons(report, clock_offset_s=clock_offset_s):
         return DEGRADED
     return OK
