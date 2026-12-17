@@ -237,3 +237,102 @@ pub fn build_case_samples(name: &str) -> Vec<f32> {
         other => panic!("unknown golden case: {other}"),
     }
 }
+
+pub struct TempFileGuard(pub PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn cargo_profile_dir() -> PathBuf {
+    let exe = std::env::current_exe().expect("locate current test executable");
+    for ancestor in exe.ancestors().skip(1) {
+        if let Some(name) = ancestor.file_name().and_then(|n| n.to_str())
+            && (name == "deps" || name == "build")
+            && let Some(profile_dir) = ancestor.parent()
+        {
+            return profile_dir.to_path_buf();
+        }
+    }
+    let profile = if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    };
+    repo_root().join("target").join(profile)
+}
+
+fn example_binary_is_fresh(bin_path: &Path) -> bool {
+    let Ok(bin_mtime) = fs::metadata(bin_path).and_then(|m| m.modified()) else {
+        return false;
+    };
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut watched = vec![
+        manifest_dir.join("Cargo.toml"),
+        manifest_dir.join("examples").join("segment.rs"),
+    ];
+    if let Ok(entries) = fs::read_dir(manifest_dir.join("src")) {
+        for entry in entries.flatten() {
+            watched.push(entry.path());
+        }
+    }
+    for src in watched {
+        if let Ok(src_mtime) = fs::metadata(&src).and_then(|m| m.modified())
+            && src_mtime > bin_mtime
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Return the path to the compiled `segment` example binary for this Cargo profile,
+/// building it offline if a single-target `cargo test --test ...` invocation skipped examples.
+pub fn segment_example_bin() -> PathBuf {
+    static BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    BIN.get_or_init(|| {
+        let profile_dir = cargo_profile_dir();
+        let bin_path = profile_dir
+            .join("examples")
+            .join(format!("segment{}", std::env::consts::EXE_SUFFIX));
+        if example_binary_is_fresh(&bin_path) {
+            return bin_path;
+        }
+
+        let target_dir = profile_dir
+            .parent()
+            .expect("profile directory has target parent");
+        let mut cmd = std::process::Command::new(env!("CARGO"));
+        cmd.args([
+            "build",
+            "--manifest-path",
+            &Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("Cargo.toml")
+                .to_string_lossy(),
+            "--example",
+            "segment",
+            "--locked",
+            "--offline",
+            "--target-dir",
+            &target_dir.to_string_lossy(),
+        ]);
+        if profile_dir.file_name().and_then(|n| n.to_str()) == Some("release") {
+            cmd.arg("--release");
+        }
+        let output = cmd.output().expect("invoke cargo to build segment example");
+        assert!(
+            output.status.success(),
+            "failed to build segment example: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            bin_path.is_file(),
+            "compiled segment example missing at {}",
+            bin_path.display()
+        );
+        bin_path
+    })
+    .clone()
+}

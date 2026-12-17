@@ -554,3 +554,108 @@ fn non_utf8_os_arguments_exit_cleanly_without_panicking() {
         assert!(out.is_empty());
     }
 }
+
+#[test]
+fn segment_example_binary_cli_end_to_end() {
+    use std::process::Command;
+
+    let bin = common::segment_example_bin();
+
+    // 1. Valid 16-bit PCM WAV produces exit 0 and a matching single-line JSON report.
+    let samples = common::lcg_noise(40_000, 707, 0.05);
+    let pcm: Vec<i16> = samples
+        .iter()
+        .map(|&s| (s * 32_768.0_f32).round().clamp(-32768.0, 32767.0) as i16)
+        .collect();
+    let wav_guard = common::TempFileGuard(std::env::temp_dir().join(format!(
+        "silvasonic_dsp_subproc_valid_{}.wav",
+        std::process::id()
+    )));
+    write_test_wav_with_list_chunk(&wav_guard.0, &pcm);
+
+    let ok_out = Command::new(&bin)
+        .arg(&wav_guard.0)
+        .output()
+        .expect("spawn segment binary with valid WAV");
+    assert!(
+        ok_out.status.success(),
+        "expected exit 0, got {:?}, stderr: {}",
+        ok_out.status,
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    assert!(
+        ok_out.stderr.is_empty(),
+        "expected empty stderr on success, got: {}",
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    let stdout = String::from_utf8(ok_out.stdout).expect("valid UTF-8 stdout");
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 1, "expected 1 JSON line, got: {stdout}");
+    let parsed: SegmentOutput = serde_json::from_str(lines[0]).expect("valid JSON line");
+    assert_eq!(parsed.file, wav_guard.0.to_string_lossy());
+    assert_eq!(parsed.sample_rate, SAMPLE_RATE);
+    assert_eq!(parsed.n_samples, pcm.len());
+    assert_eq!(parsed.trigger_rule, TRIGGER_RULE);
+    assert_eq!(parsed.min_frequency_hz, 15_000.0);
+    assert_eq!(parsed.threshold_db, 23.0);
+
+    let direct_samples: Vec<f32> = pcm.iter().map(|&s| f32::from(s) / 32_768.0_f32).collect();
+    let mel = mel_power(&direct_samples).unwrap();
+    let starts = window_starts(mel.n_frames(), STEP_FRAMES).unwrap();
+    let fl = frame_levels(&mel, 15_000.0).unwrap();
+    let wl = window_levels(&fl, &starts).unwrap();
+    assert_eq!(parsed.n_frames, mel.n_frames());
+    assert_eq!(parsed.window_starts, starts);
+    for (got, exp) in parsed.window_levels_db.iter().zip(&wl) {
+        assert!((got - exp).abs() < 1e-5, "got {got}, exp {exp}");
+    }
+
+    // 2. `--help` exits 0 and prints usage to stderr.
+    let help_out = Command::new(&bin)
+        .arg("--help")
+        .output()
+        .expect("spawn segment binary with --help");
+    assert!(help_out.status.success());
+    assert!(help_out.stdout.is_empty());
+    let help_err = String::from_utf8_lossy(&help_out.stderr);
+    assert!(
+        help_err.contains("Usage: segment"),
+        "unexpected --help stderr: {help_err}"
+    );
+
+    // 3. Unknown flag exits non-zero with unrecognized-option error.
+    let bad_flag_out = Command::new(&bin)
+        .args(["--unknown-flag", "missing.wav"])
+        .output()
+        .expect("spawn segment binary with unknown flag");
+    assert_eq!(bad_flag_out.status.code(), Some(1));
+    assert!(bad_flag_out.stdout.is_empty());
+    let bad_flag_err = String::from_utf8_lossy(&bad_flag_out.stderr);
+    assert!(
+        bad_flag_err.contains("unrecognized option: --unknown-flag"),
+        "unexpected unknown-flag stderr: {bad_flag_err}"
+    );
+
+    // 4. Non-UTF-8 OS argument exits cleanly with status 1 (no panic in main).
+    #[cfg(unix)]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let non_utf8_out = Command::new(&bin)
+            .arg(OsStr::from_bytes(b"\xff\xfe"))
+            .output()
+            .expect("spawn segment binary with non-UTF-8 arg");
+        assert_eq!(non_utf8_out.status.code(), Some(1));
+        assert!(non_utf8_out.stdout.is_empty());
+        let non_utf8_err = String::from_utf8_lossy(&non_utf8_out.stderr);
+        assert!(
+            non_utf8_err.contains("non-UTF-8"),
+            "expected non-UTF-8 error on stderr, got: {non_utf8_err}"
+        );
+        assert!(
+            !non_utf8_err.contains("panicked"),
+            "main() panicked on non-UTF-8 argv: {non_utf8_err}"
+        );
+    }
+}
