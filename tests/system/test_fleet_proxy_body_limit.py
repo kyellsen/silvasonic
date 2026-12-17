@@ -1,10 +1,14 @@
-"""System test: the reference Caddyfile refuses reports above 256 KiB (F6).
+"""System test: the reference Caddyfile refuses reports above 256 KiB (F5, F6).
 
 Runs ``docker.io/library/caddy:2-alpine`` with the reference
 ``deploy/fleet/Caddyfile`` (site block bound to a local HTTP port and pointing
 at the test's ``silvasonic_fleet`` container) in front of the real fleet server
-container, using a valid station token. Proves end-to-end through the proxy:
+container started with the hardening flags of ``deploy/fleet/silvasonic-fleet.container``
+(``--read-only``, ``--tmpfs /tmp``, ``--cap-drop=all``, ``--security-opt=no-new-privileges``),
+using a valid station token. Proves end-to-end through the proxy:
 
+* the hardened fleet container boots, migrates its database on ``/data/fleet``,
+  creates a token, answers ``/api/v1/health``, and accepts a valid report;
 * a report of ``MAX_REPORT_BYTES + 1`` bytes is refused with HTTP ``413``;
 * a report within ``MAX_REPORT_BYTES`` bytes is accepted with HTTP ``204``.
 """
@@ -112,6 +116,13 @@ def test_reference_caddyfile_refuses_report_above_256kib(tmp_path: Path) -> None
                 "SILVASONIC_FLEET_SERVER_DB_PATH": "/data/fleet/fleet.db",
             },
             volumes=[f"{data_dir}:/data/fleet:z"],
+            extra_args=[
+                "--read-only",
+                "--tmpfs",
+                "/tmp",
+                "--cap-drop=all",
+                "--security-opt=no-new-privileges",
+            ],
         )
         wait_until(
             f"{fleet_name} ready",
