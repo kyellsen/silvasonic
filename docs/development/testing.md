@@ -282,24 +282,28 @@ Particularly for AI-generated tests, distinguish carefully between fixing and de
 
 The `just ci` command runs these stages in order:
 
-| Stage Name         | Critical | Description                                      |
-| ------------------ | -------- | ------------------------------------------------ |
-| Lock-File Check    | No       | `uv lock --check`                                |
-| Dep Audit          | No       | `pip-audit` (skipped by default in dev)           |
-| Containerfile Lint | No       | Hadolint, ansible-lint, Compose files, Caddyfiles |
-| Ruff Lint          | Yes      | Linting + formatting                              |
-| Type-ignore Syntax | Yes      | No `# type: ignore`; ty's is `# ty: ignore[rule]` |
-| Test Tiers         | Yes      | One tier marker per test, in its directory (§2)   |
-| Release Consistency | Yes     | Version, ROADMAP, README, milestone statuses      |
-| ty                 | Yes      | Static type checking (`[tool.ty]`)                |
-| Web Gate           | Yes      | `pnpm run gate` in `web/` (Station app)           |
-| Unit Tests         | Yes      | `@pytest.mark.unit` (parallel)                    |
-| Integration Tests  | Yes      | `@pytest.mark.integration` (testcontainers)       |
-| Clear              | Always   | Clean workspace                                   |
-| Build Images       | Always   | `just build`                                      |
-| System Tests       | Yes      | `@pytest.mark.system` (native binary + Podman)    |
-| Smoke Tests        | Yes      | `@pytest.mark.smoke` (testcontainers)             |
-| E2E Tests          | Yes      | `@pytest.mark.e2e` (Playwright)                   |
+| Stage Name          | Critical | Description                                      |
+| ------------------- | -------- | ------------------------------------------------ |
+| Lock-File Check     | No       | `uv lock --check`                                |
+| Dep Audit           | No       | `pip-audit` (skipped by default in dev)          |
+| Containerfile Lint  | No       | Hadolint, ansible-lint, Compose files, Caddyfiles |
+| Ruff Lint           | Yes      | Linting + formatting                             |
+| Type-ignore Syntax  | Yes      | No `# type: ignore`; ty's is `# ty: ignore[rule]` |
+| Test Tiers          | Yes      | One tier marker per test, in its directory (§2)  |
+| Release Consistency | Yes      | Version, ROADMAP, README, milestone statuses     |
+| Workflow Audit      | Yes      | `zizmor --offline --quiet .github/`              |
+| ty                  | Yes      | Static type checking (`[tool.ty]`)               |
+| Rust Static         | Yes      | `cargo fmt --check` + `cargo clippy`             |
+| Web Gate            | Yes      | `pnpm run gate` in `web/` (Station app)          |
+| Unit Tests          | Yes      | `@pytest.mark.unit` (parallel)                   |
+| Rust Tests          | Yes      | `cargo test --workspace`                         |
+| Integration Tests   | Yes      | `@pytest.mark.integration` (testcontainers)      |
+| Clear               | Always   | Clean workspace                                  |
+| Build Images        | Always   | `just build`                                     |
+| Build Recorder      | Yes      | `cargo build` native `silvasonic-recorder`       |
+| System Tests        | Yes      | `@pytest.mark.system` (native binary + Podman)   |
+| Smoke Tests         | Yes      | `@pytest.mark.smoke` (testcontainers + native)   |
+| E2E Tests           | Yes      | `@pytest.mark.e2e` (Playwright)                  |
 
 The Containerfile Lint also runs `ansible-lint --offline` on the deploy
 playbook (`deploy/prototype/station.yml`), `podman-compose config` on
@@ -374,7 +378,9 @@ when none is present).
 ### Path-Based Tiers (`[tool.tiers]` in `pyproject.toml`, AS-IS)
 
 Silvasonic uses a **safe-by-construction** tier table in `[tool.tiers]` and
-`[tool.tiers.paths]` (`pyproject.toml`, resolved by `scripts/tiers.py`):
+`[tool.tiers.paths]` (`pyproject.toml`, resolved by `scripts/tiers.py`) using
+strictly the template's binding vocabulary (`push`, `paths.<tier>`, and
+`paths.none`):
 
 - **Default: every changed path selects every tier and stage.** Services,
   packages, Rust crates, deploy units, contracts, scripts, tests, config,
@@ -394,25 +400,28 @@ Silvasonic uses a **safe-by-construction** tier table in `[tool.tiers]` and
      non-unit tier, Rust test, or Containerfile reads (`docs/api/*.yaml`,
      `docs/api/*.yml`, `deploy/native/README.md`,
      `services/bats/models/ATTRIBUTION.md`,
-     `services/bats/src/silvasonic/bats/golden/README.md`) are listed in
-     `[tool.tiers].always_full` and keep selecting **every** tier.
-  2. **Web-only (`web/**` in `web` and `e2e`)** — selects `unit`, `web`, and
-     `e2e` only (`e2e` still triggers `Build Images` for `gateway`/`fleet`,
-     while skipping integration, system, smoke, Rust, and PR bundle jobs).
-     Files under `web/` read outside `web/` and `tests/e2e/` (the generated API
-     types `web/src/lib/api/schema.d.ts` and `web/src/lib/api/fleet-schema.d.ts`,
-     plus `web/scripts/e2e-container.mjs`) are listed in
-     `[tool.tiers].always_full` and keep selecting **every** tier.
+     `services/bats/src/silvasonic/bats/golden/README.md`) are listed across
+     all eight active tier keys so they keep selecting **every** tier.
+  2. **Web-only (`web/**` in `web`, `smoke`, and `e2e`)** — selects `unit`,
+     `web`, `smoke`, and `e2e` only (`smoke` verifies the Station app in
+     `gateway`, the Console in `fleet`, and native `web/build`; `smoke` and
+     `e2e` trigger `Build Images`, while `integration`, `system`, the `rust`
+     job, PR `release`, and `venv-proof` are skipped). Files under `web/` read
+     outside `web/` and `tests/e2e/` (the generated API types
+     `web/src/lib/api/schema.d.ts` and `web/src/lib/api/fleet-schema.d.ts`,
+     plus `web/scripts/e2e-container.mjs`) are listed across all eight active
+     tier keys so they keep selecting **every** tier.
   3. **`push` to `main` always runs `release`** (enforced in
      `scripts/ci_tier.py`) so every green `main` commit uploads commit-pinned
      tarballs for `scripts/fetch_release.py`, even after a docs-only or
      web-only merge.
 - **Fail-closed fallbacks:** an empty or all-zero `TIERS_BASE`, an unreadable
-  base commit, an empty diff, `--full`, a tag ref (`refs/tags/...`), or any
-  path in `[tool.tiers].always_full` selects **every** tier.
+  base commit, an empty diff, `--full`, or a tag ref (`refs/tags/...`) selects
+  **every** tier.
 
 `scripts/ci.py` (`just ci`, `just ci-push`, `just ci-rest`) obeys `TIERS_BASE`:
-every omitted stage prints one line (`skipped (no changed path needs it)`),
+the static `check --full` stages (including `Containerfile Lint`) always run,
+every omitted tier stage prints one line (`skipped (no changed path needs it)`),
 `Build Images` runs only when a selected stage needs images (`images`, `system`,
 `smoke`, or `e2e`), and `Build Recorder` runs only when `system` or `smoke` is
 selected. Inspect what a diff selects at any time with:
@@ -447,9 +456,10 @@ then emits shared outputs for every downstream job:
   (for `bundle`, plus `release` always runs on `push` to `main` so every green
   `main` commit has a tarball for `scripts/fetch_release.py`). Thus on pull
   requests a docs-only change runs only `fast`, a web-only change runs `fast`,
-  `web`, and the E2E slice of `ci` (without Rust or release builds), and every
-  other change runs every job (attested locally via `just push` or in full on
-  GitHub).
+  `web`, and the `smoke`+`e2e` slice of `ci` (skipping the `rust` matrix,
+  `release`, `venv-proof`, integration, and system suites — and skipping `ci`
+  altogether with `local-ci`), and every other change runs every job (attested
+  locally via `just push` or in full on GitHub).
 
 | Event | `TIERS_BASE` | Jobs run |
 | --- | --- | --- |
