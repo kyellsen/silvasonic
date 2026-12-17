@@ -6746,6 +6746,223 @@ def _patch_inprocess_installer(mod: Any, monkeypatch: pytest.MonkeyPatch) -> Non
     monkeypatch.setattr(mod, "_run_installer", _fast_run_installer)
 
 
+def _patch_inprocess_matrix_tools(
+    mod: Any, fx: Stage1Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Dispatch fake host tools and real ``install.py`` in-process for matrix speed.
+
+    Executes the exact compiled fake-tool scripts in ``fx.bin_dir`` and the exact SQLite
+    helper snippets without per-call Python subprocess startups. Only used in
+    ``TestMigrateStateSpaceMatrix``; all R1-R6 tests keep full subprocess execution.
+    """
+    _patch_inprocess_installer(mod, monkeypatch)
+    compiled_cache: dict[str, Any] = {}
+    orig_run_cmd = mod._run_cmd
+    orig_run_tool = mod._install._run_tool
+
+    def _exec_script(
+        tool_name: str,
+        args: list[str],
+        *,
+        input_text: str | None = None,
+        extra_env: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        code_obj = compiled_cache.get(tool_name)
+        script_path = fx.bin_dir / tool_name
+        if code_obj is None:
+            src = script_path.read_text(encoding="utf-8")
+            code_obj = compile(src, str(script_path), "exec")
+            compiled_cache[tool_name] = code_obj
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        old_argv = sys.argv
+        old_stdin = sys.stdin
+        saved_env: dict[str, str | None] = {}
+        if extra_env:
+            for k, v in extra_env.items():
+                saved_env[k] = os.environ.get(k)
+                os.environ[k] = v
+        rc = 0
+        try:
+            sys.argv = [str(script_path), *args]
+            if input_text is not None:
+                sys.stdin = io.StringIO(input_text)
+            with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                try:
+                    exec(code_obj, {"__name__": "__main__"})
+                except SystemExit as exc:
+                    rc = (
+                        int(exc.code)
+                        if isinstance(exc.code, int)
+                        else (0 if exc.code is None else 1)
+                    )
+        finally:
+            sys.argv = old_argv
+            sys.stdin = old_stdin
+            for k, prev in saved_env.items():
+                if prev is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = prev
+        return subprocess.CompletedProcess(
+            args=[tool_name, *args],
+            returncode=rc,
+            stdout=out_buf.getvalue(),
+            stderr=err_buf.getvalue(),
+        )
+
+    def _dispatch(
+        argv: list[str],
+        *,
+        input_text: str | None = None,
+        env_extra: dict[str, str] | None = None,
+        timeout: float | None = 60.0,
+    ) -> subprocess.CompletedProcess[str] | None:
+        if not argv:
+            return None
+        tool = Path(argv[0]).name
+        args = list(argv[1:])
+        if tool in ("systemctl", "podman", "useradd"):
+            return _exec_script(tool, args, input_text=input_text, extra_env=env_extra)
+        if tool == "caddy":
+            with fx.log_file.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"tool": "caddy", "args": args}) + "\n")
+            out_file = fx.tmp_path / "caddy-output.txt"
+            txt = out_file.read_text(encoding="utf-8") if out_file.is_file() else "v2.9.0\n"
+            return subprocess.CompletedProcess(args=argv, returncode=0, stdout=txt, stderr="")
+        if tool == "ss":
+            with fx.log_file.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"tool": "ss", "args": args}) + "\n")
+            lines_file = fx.tmp_path / "ss-lines.txt"
+            txt = lines_file.read_text(encoding="utf-8") if lines_file.is_file() else ""
+            return subprocess.CompletedProcess(args=argv, returncode=0, stdout=txt, stderr="")
+        if tool in ("udevadm", "systemd-tmpfiles"):
+            with fx.log_file.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"tool": tool, "args": args}) + "\n")
+            return subprocess.CompletedProcess(args=argv, returncode=0, stdout="", stderr="")
+        if tool == "runuser":
+            with fx.log_file.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"tool": "runuser", "args": args}) + "\n")
+            if "--" not in args:
+                return subprocess.CompletedProcess(args=argv, returncode=2, stdout="", stderr="")
+            target_user = ""
+            if "-u" in args:
+                u_idx = args.index("-u")
+                if u_idx + 1 < len(args):
+                    target_user = args[u_idx + 1]
+            inner = args[args.index("--") + 1 :]
+            sub_env: dict[str, str] = dict(env_extra or {})
+            sub_env["SILVASONIC_TEST_VIA_RUNUSER"] = target_user
+            if inner and inner[0] == "env":
+                idx = 1
+                while idx < len(inner) and "=" in inner[idx] and not inner[idx].startswith("-"):
+                    ek, ev = inner[idx].split("=", 1)
+                    sub_env[ek] = ev
+                    idx += 1
+                inner = inner[idx:]
+            if not inner:
+                return subprocess.CompletedProcess(args=argv, returncode=2, stdout="", stderr="")
+            # Run inline Python SQLite helper scripts in-process (same real sqlite3 calls).
+            if inner[0] == sys.executable and "-c" in inner:
+                c_idx = inner.index("-c")
+                if c_idx + 1 < len(inner):
+                    helper_src = inner[c_idx + 1]
+                    h_code = compiled_cache.get(helper_src)
+                    if h_code is None:
+                        h_code = compile(helper_src, "<inline-helper>", "exec")
+                        compiled_cache[helper_src] = h_code
+                    out_buf = io.StringIO()
+                    err_buf = io.StringIO()
+                    old_stdin = sys.stdin
+                    old_argv = sys.argv
+                    saved_env: dict[str, str | None] = {}
+                    for k, v in sub_env.items():
+                        saved_env[k] = os.environ.get(k)
+                        os.environ[k] = v
+                    rc = 0
+                    try:
+                        sys.argv = ["-c", *inner[c_idx + 2 :]]
+                        sys.stdin = io.StringIO(input_text or "")
+                        with (
+                            contextlib.redirect_stdout(out_buf),
+                            contextlib.redirect_stderr(err_buf),
+                        ):
+                            try:
+                                exec(h_code, {"__name__": "__main__"})
+                            except SystemExit as exc:
+                                rc = (
+                                    int(exc.code)
+                                    if isinstance(exc.code, int)
+                                    else (0 if exc.code is None else 1)
+                                )
+                    finally:
+                        sys.argv = old_argv
+                        sys.stdin = old_stdin
+                        for k, prev in saved_env.items():
+                            if prev is None:
+                                os.environ.pop(k, None)
+                            else:
+                                os.environ[k] = prev
+                    return subprocess.CompletedProcess(
+                        args=argv,
+                        returncode=rc,
+                        stdout=out_buf.getvalue(),
+                        stderr=err_buf.getvalue(),
+                    )
+            if Path(inner[0]).name in ("systemctl", "podman"):
+                return _dispatch(inner, input_text=input_text, env_extra=sub_env, timeout=timeout)
+            # Fall back to real subprocess (e.g. release venv/bin/python migration & smoke check).
+            proc_env = dict(os.environ)
+            proc_env.update(sub_env)
+            return subprocess.run(
+                inner,
+                input=input_text,
+                capture_output=True,
+                text=True,
+                env=proc_env,
+                timeout=timeout,
+                check=False,
+            )
+        return None
+
+    def _fast_run_cmd(
+        argv: list[str],
+        *,
+        timeout: float = 60.0,
+        input_text: str | None = None,
+        env_extra: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        mod._assert_no_secret_in_argv(argv)
+        mod._check_interrupted()
+        res = _dispatch(argv, input_text=input_text, env_extra=env_extra, timeout=timeout)
+        if res is not None:
+            return res
+        return orig_run_cmd(argv, timeout=timeout, input_text=input_text, env_extra=env_extra)
+
+    def _fast_run_tool(
+        cmd: list[str],
+        *,
+        check: bool = True,
+        input_text: str | None = None,
+        env_extra: dict[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        res = _dispatch(cmd, input_text=input_text, env_extra=env_extra, timeout=timeout)
+        if res is None:
+            return orig_run_tool(
+                cmd, check=check, input_text=input_text, env_extra=env_extra, timeout=timeout
+            )
+        if check and res.returncode != 0:
+            detail = res.stderr.strip() or res.stdout.strip() or f"exit code {res.returncode}"
+            raise mod._install.InstallerError(
+                mod._install.EXIT_ERROR, f"command {' '.join(cmd)} failed: {detail}"
+            )
+        return res
+
+    monkeypatch.setattr(mod, "_run_cmd", _fast_run_cmd)
+    monkeypatch.setattr(mod._install, "_run_tool", _fast_run_tool)
+
+
 def _run_migrate_in_process(
     mod: Any, fx: Stage1Fixture, argv: list[str], monkeypatch: pytest.MonkeyPatch
 ) -> tuple[int, dict[str, Any]]:
@@ -6884,7 +7101,7 @@ class TestMigrateStateSpaceMatrix:
         stage2_audio_rel: str | None = None
         try:
             mod = _load_migrate_module()
-            _patch_inprocess_installer(mod, monkeypatch)
+            _patch_inprocess_matrix_tools(mod, fx, monkeypatch)
 
             if phase == "rollback":
                 c0, o0 = _run_migrate_in_process(mod, fx, _forward_argv(fx), monkeypatch)
@@ -6939,7 +7156,7 @@ class TestMigrateStateSpaceMatrix:
                 mod.main(kill_argv)
             assert exc_info.value.code == 137
             monkeypatch.undo()
-            _patch_inprocess_installer(mod, monkeypatch)
+            _patch_inprocess_matrix_tools(mod, fx, monkeypatch)
 
             # Execute follow-up and verify all three invariants.
             if follow_up == "forward":
