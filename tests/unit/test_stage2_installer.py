@@ -633,9 +633,7 @@ sys.exit(proc.returncode)
     )
 
     if caddy_version_output is not None:
-        _write_exec(
-            "caddy",
-            f"""
+        caddy_body = f"""#!{sys.executable}
 import json, sys
 from pathlib import Path
 
@@ -647,8 +645,11 @@ if {caddy_exit_code} != 0:
     sys.exit({caddy_exit_code})
 sys.stdout.write({caddy_version_output!r} + "\\n")
 sys.exit(0)
-""",
-        )
+"""
+        root_caddy = root / "usr" / "bin" / "caddy"
+        root_caddy.parent.mkdir(parents=True, exist_ok=True)
+        root_caddy.write_text(caddy_body, encoding="utf-8")
+        root_caddy.chmod(root_caddy.stat().st_mode | stat.S_IEXEC)
 
     return bin_dir, log_file, state_file
 
@@ -779,7 +780,7 @@ class TestStage2DetectionAndPreflightRefusals:
         ("label", "caddy_out"),
         [
             ("missing_caddy", None),
-            ("caddy_2_6_2", "v2.6.2 h1:old"),
+            ("caddy_2_6_1", "v2.6.1 h1:old"),
             ("caddy_garbage", "not-a-version"),
         ],
     )
