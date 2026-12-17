@@ -231,25 +231,27 @@ filterwarnings = [
 [tool.coverage.run]
 omit = ["*/tests/*", "tests/*", "*/test_utils/*"]
 
-# --- PATH-BASED CI TIERS (safe by construction) ---
+# --- PATH-BASED CI TIERS (safe by construction, template vocabulary) ---
 # Default: every changed path selects EVERY tier and stage.
-# Only three narrowings exist in this package, each proved by a unit test from
-# the repository tree (`tests/unit/test_scripts_tiers.py`):
-# 1. `docs/**` and `**/*.md` (outside `always_full`) -> always-on `push` (`unit`) only.
-# 2. `web/**` (outside `always_full`) -> `unit`, `web`, and `e2e` only
-#    (`e2e` still triggers `Build Images` for `gateway` and `fleet`).
+# Uses strictly the copier_repo vocabulary (`[tool.tiers].push`,
+# `[tool.tiers.paths.<tier>]`, and `[tool.tiers.paths].none`):
+# 1. `docs/**` and `**/*.md` (`none`) -> always-on `push` (`unit`) only.
+# 2. `web/**` (`web`, `smoke`, `e2e`) -> `unit`, `web`, `smoke`, and `e2e` only
+#    (`smoke` tests the gateway Station app, fleet Console, and native `web/build`;
+#    `e2e` and `smoke` trigger `Build Images`).
 # 3. `push` to `refs/heads/main` always builds and uploads the `release` artefacts
 #    (enforced in `scripts/ci_tier.py`).
 #
-# Everything else — services, packages, crates, deploy, contracts, scripts,
-# tests, config, workflows, root manifests, and any unclassified path — stays
-# unnamed in `[tool.tiers.paths]` and therefore falls through to every tier.
-# `always_full` overrides the two narrowing globs for files inside `docs/**`,
-# `**/*.md`, or `web/**` that other tiers read.
+# Everything else stays unnamed and falls through to every tier. The eight
+# files under `docs/**`, `**/*.md`, or `web/**` that other tiers read are
+# listed across all eight expensive keys so they keep selecting every tier
+# without introducing any non-template key.
 
 [tool.tiers]
 push = ["unit"]
-always_full = [
+
+[tool.tiers.paths]
+integration = [
     "docs/api/*.yaml",
     "docs/api/*.yml",
     "deploy/native/README.md",
@@ -259,14 +261,77 @@ always_full = [
     "web/src/lib/api/fleet-schema.d.ts",
     "web/scripts/e2e-container.mjs",
 ]
-
-[tool.tiers.paths]
-integration = []
-system = []
-smoke = []
-e2e = ["web/**"]
-rust = []
-web = ["web/**"]
-images = []
-bundle = []
+system = [
+    "docs/api/*.yaml",
+    "docs/api/*.yml",
+    "deploy/native/README.md",
+    "services/bats/models/ATTRIBUTION.md",
+    "services/bats/src/silvasonic/bats/golden/README.md",
+    "web/src/lib/api/schema.d.ts",
+    "web/src/lib/api/fleet-schema.d.ts",
+    "web/scripts/e2e-container.mjs",
+]
+smoke = [
+    "web/**",
+    "docs/api/*.yaml",
+    "docs/api/*.yml",
+    "deploy/native/README.md",
+    "services/bats/models/ATTRIBUTION.md",
+    "services/bats/src/silvasonic/bats/golden/README.md",
+    "web/src/lib/api/schema.d.ts",
+    "web/src/lib/api/fleet-schema.d.ts",
+    "web/scripts/e2e-container.mjs",
+]
+e2e = [
+    "web/**",
+    "docs/api/*.yaml",
+    "docs/api/*.yml",
+    "deploy/native/README.md",
+    "services/bats/models/ATTRIBUTION.md",
+    "services/bats/src/silvasonic/bats/golden/README.md",
+    "web/src/lib/api/schema.d.ts",
+    "web/src/lib/api/fleet-schema.d.ts",
+    "web/scripts/e2e-container.mjs",
+]
+rust = [
+    "docs/api/*.yaml",
+    "docs/api/*.yml",
+    "deploy/native/README.md",
+    "services/bats/models/ATTRIBUTION.md",
+    "services/bats/src/silvasonic/bats/golden/README.md",
+    "web/src/lib/api/schema.d.ts",
+    "web/src/lib/api/fleet-schema.d.ts",
+    "web/scripts/e2e-container.mjs",
+]
+web = [
+    "web/**",
+    "docs/api/*.yaml",
+    "docs/api/*.yml",
+    "deploy/native/README.md",
+    "services/bats/models/ATTRIBUTION.md",
+    "services/bats/src/silvasonic/bats/golden/README.md",
+    "web/src/lib/api/schema.d.ts",
+    "web/src/lib/api/fleet-schema.d.ts",
+    "web/scripts/e2e-container.mjs",
+]
+images = [
+    "docs/api/*.yaml",
+    "docs/api/*.yml",
+    "deploy/native/README.md",
+    "services/bats/models/ATTRIBUTION.md",
+    "services/bats/src/silvasonic/bats/golden/README.md",
+    "web/src/lib/api/schema.d.ts",
+    "web/src/lib/api/fleet-schema.d.ts",
+    "web/scripts/e2e-container.mjs",
+]
+bundle = [
+    "docs/api/*.yaml",
+    "docs/api/*.yml",
+    "deploy/native/README.md",
+    "services/bats/models/ATTRIBUTION.md",
+    "services/bats/src/silvasonic/bats/golden/README.md",
+    "web/src/lib/api/schema.d.ts",
+    "web/src/lib/api/fleet-schema.d.ts",
+    "web/scripts/e2e-container.mjs",
+]
 none = ["docs/**", "**/*.md"]
