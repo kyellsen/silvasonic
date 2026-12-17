@@ -8097,7 +8097,7 @@ class TestMigratePreStopModelFetch:
     def test_recorder_hotplugged_between_fetch_and_stop_recorders_refuses_before_data_move(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """s2-16 R2 M1: Recorder started after fetch_models never stays running across data move."""
+        """s2-16 R3 M1: pre-stop guard refuses exit 1 with default flags, zero stops/rollback."""
         fx = _setup_stage1_station(tmp_path)
         try:
             mod = _load_migrate_module(reload=True)
@@ -8114,12 +8114,29 @@ class TestMigratePreStopModelFetch:
 
             monkeypatch.setattr(mod, "_step_write_credentials", _hotplug_during_creds)
 
-            code, out = _run_migrate_in_process(
-                mod, fx, _forward_argv(fx, "--no-auto-rollback"), monkeypatch
-            )
+            # Default flags (no --no-auto-rollback): must refuse exit 1 before stop_recorders
+            # begins, with no auto-rollback and zero Recorder stop calls.
+            code, out = _run_migrate_in_process(mod, fx, _forward_argv(fx), monkeypatch)
             assert code == 1, out
-            assert out["failed_step"] == "stop_recorders"
+            assert out["ok"] is False
+            assert "rolled_back" not in out, out
+            assert out["recording"] is True, out
             assert not (fx.root / "var" / "lib" / "silvasonic").exists()
+            calls = _read_calls(fx.log_file)
+            recorder_stops = [
+                c["args"]
+                for c in calls
+                if c["tool"] == "systemctl"
+                and c["args"][:1] == ["stop"]
+                and any(a.startswith("silvasonic-recorder@") for a in c["args"][1:])
+            ]
+            assert recorder_stops == [], recorder_stops
+            state_doc = json.loads(
+                (fx.root / "etc" / "silvasonic" / "stage2-migration" / "state.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            assert "stop_recorders" not in state_doc["begun_steps"], state_doc["begun_steps"]
         finally:
             fx.close()
 
