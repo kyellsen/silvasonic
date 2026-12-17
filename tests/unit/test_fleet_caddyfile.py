@@ -16,6 +16,7 @@ import ci
 import pytest
 import yaml
 from fastapi import FastAPI
+from silvasonic.core.schemas.fleet import MAX_REPORT_BYTES
 from silvasonic.fleet.routes import public_router
 from silvasonic.fleet.settings import FleetServerSettings
 
@@ -146,7 +147,8 @@ class TestFleetCaddyfile:
         assert set(handles) == {"handle @station", "handle"}
 
         station_block = handles["handle @station"]
-        assert "max_size 256KiB" in station_block
+        expected_kib = MAX_REPORT_BYTES // 1024
+        assert f"max_size {expected_kib}KiB" in station_block
         assert f"reverse_proxy 127.0.0.1:{public_port}" in station_block
         assert all(not line.startswith("respond ") for line in station_block)
 
