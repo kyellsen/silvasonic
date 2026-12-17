@@ -91,7 +91,8 @@ silvasonic/
 │   ├── analysis/        # silvasonic-analysis: the loop of the analysis workers
 │   ├── core/            # silvasonic-core: service base class, DB, Redis, heartbeat
 │   └── test-utils/      # silvasonic-test-utils: shared testcontainer fixtures
-├── crates/              # Native Rust binaries
+├── crates/              # Rust workspace crates
+│   ├── silvasonic-dsp/      # Pure-Rust bat spectrogram & ultrasonic trigger kernels (ADR-0045)
 │   └── silvasonic-recorder/ # Native ALSA + libsoxr + libFLAC Recorder (ADR-0051)
 ├── services/            # Container service definitions & service READMEs
 │   ├── api/             # Station API (/api/v1, read-only slice)
