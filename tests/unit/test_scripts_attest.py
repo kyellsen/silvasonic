@@ -390,6 +390,36 @@ class TestAttestGuardsAndFlow:
         run_pipeline.assert_called_once_with(repo)
         assert gh_calls == []
 
+    def test_run_attest_strips_inherited_tiers_base_from_pipeline_env(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``just attest`` runs full CI and must not silently narrow via inherited ``TIERS_BASE``."""
+        repo, _ = _init_repo(tmp_path)
+        monkeypatch.setenv("TIERS_BASE", "a" * 40)
+        captured_env: dict[str, str] = {}
+
+        class _FakeProc:
+            def poll(self) -> int:
+                return 0
+
+            def wait(self) -> int:
+                return 0
+
+        def fake_popen(_cmd: list[str], *, cwd: Path, env: dict[str, str]) -> _FakeProc:
+            assert cwd == repo
+            captured_env.update(env)
+            return _FakeProc()
+
+        with patch.object(attest.subprocess, "Popen", side_effect=fake_popen):
+            code = attest.run_attest(
+                cwd=repo,
+                gh_runner=lambda _cmd: _done(0),
+                gh_bin="/usr/bin/gh",
+            )
+
+        assert code == 0
+        assert "TIERS_BASE" not in captured_env
+
     def test_main_propagates_non_zero_exit_code(self) -> None:
         with (
             patch.object(attest, "run_attest", return_value=4) as run_attest_mock,
