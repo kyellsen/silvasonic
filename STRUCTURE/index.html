@@ -5062,7 +5062,10 @@ To prevent documentation drift and maintain the DRY (Don't Repeat Yourself) prin
 </blockquote>
 <hr />
 <h2 id="target-continuous-operation-from-2027-01-01-to-be">Target: Continuous Operation from 2027-01-01 (TO-BE)<a class="headerlink" href="#target-continuous-operation-from-2027-01-01-to-be" title="Permanent link">&para;</a></h2>
-<p>Two stations and the fleet view run without interruption from 2027-01-01 and collect a year of data. Until then the stations run at the desk, or outside for some hours, and losing data is accepted.</p>
+<p>One station and the fleet view run without interruption from 2027-01-01 and collect a year of data. Until then the station runs at the desk, or outside for some hours, and losing data is accepted: with no archive connected, its ring buffer deletes the oldest analysed recordings from 70 % of the disk (<a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0040-storage-classes.md">ADR-0040</a>), first on 2026-12-17.</p>
+<blockquote>
+<p><strong>Changed on 2026-12-17 (owner):</strong> the target was two stations. No second station is bought in 2026; the fleet server and the release bundle are built for several stations and proved with one, and the second station is provisioned from the bundle when it exists.</p>
+</blockquote>
 <p>When time is short the order is data before interface before fleet: identifiers, model provenance, migrations and the storage rule cannot be repaired once continuous operation has begun, while the supervisor, the operating system image, roles and HTTPS can follow during operation. One part of the supervisor does not wait: the recording path. Segment names and the layout of the disk stay in a year of data, and a change to how the Recorder is started is safer before that year than within it.</p>
 <table>
 <thead>
@@ -5096,7 +5099,7 @@ To prevent documentation drift and maintain the DRY (Don't Repeat Yourself) prin
 <tr>
 <td>Fleet stage 1: stations report, a silence, stall or station critical alert reaches a person (<code>ntfy</code> + e-mail)</td>
 <td>Fleet Stage 1</td>
-<td>Phases 1–6b built; live at <code>fleet.silvasonic.de</code> since 2026-12-13 with the first station reporting (<a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0047-fleet-stage-1-status-reports.md#27-server-and-console">ADR-0047 §2.7</a>); the Console in the Station app's standard (Phase 6c) by 2026-12-18</td>
+<td>Phases 1–6b built; live at <code>fleet.silvasonic.de</code> since 2026-12-13 with the first station reporting (<a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0047-fleet-stage-1-status-reports.md#27-server-and-console">ADR-0047 §2.7</a>); the Console in the Station app's standard (Phase 6c) by 2026-12-20</td>
 </tr>
 <tr>
 <td>Bats: the worker switched on, with a trigger that stays quiet in a quiet room and a budget for clips</td>
@@ -5116,7 +5119,7 @@ To prevent documentation drift and maintain the DRY (Don't Repeat Yourself) prin
 <tr>
 <td>The second station (Raspberry Pi 5, 4 GB)</td>
 <td>—</td>
-<td>Expected in mid-December 2026; provisioned cleanly from the ADR-0042 release bundle in Stage 4</td>
+<td>Not in 2026 (owner, 2026-12-17); provisioned cleanly from the ADR-0042 release bundle once it exists</td>
 </tr>
 </tbody>
 </table>
@@ -5144,17 +5147,17 @@ To prevent documentation drift and maintain the DRY (Don't Repeat Yourself) prin
 <tr>
 <td><strong>Stage 2</strong></td>
 <td>Container-free station stack: CI-built target Python venv proved first (B-8), Controller rebuilt once natively (B-10), all station services as native systemd system units without root lifecycle code (B-9), Redis and Podman retired, native process harness replacing station <code>compose.yml</code> (B-11), full release-bundle rollout with rollback and acceptance in final layout</td>
-<td>2026-12-18</td>
+<td>2026-12-23 <em>(moved from 2026-12-18: the cut-over tool is in rework after an independent review)</em></td>
 </tr>
 <tr>
 <td><strong>Stage 3</strong> <em>(parallel from Stage 1)</em></td>
 <td>Authentication in small slices (ADR-0034), web app fixes and live events, ultrasonic bat trigger and DSP in Rust (meets ADR-0045 admission rule), negative test, bat module re-enabled</td>
-<td>2026-12-22</td>
+<td>2026-12-28 <em>(moved from 2026-12-22: enforcement of sign-in follows Stage 2)</em></td>
 </tr>
 <tr>
 <td><strong>Stage 3b</strong></td>
-<td>The fleet Console in the Station app's standard: theme and language switchable, phone and desktop clean (<a href="https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_fleet_stage_1.md#phase-6c-the-console-in-the-station-apps-standard-to-be-by-2026-12-18">Fleet Stage 1, Phase 6c</a>)</td>
-<td>2026-12-18</td>
+<td>The fleet Console in the Station app's standard: theme and language switchable, phone and desktop clean (<a href="https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_fleet_stage_1.md#phase-6c-the-console-in-the-station-apps-standard-to-be-by-2026-12-20">Fleet Stage 1, Phase 6c</a>)</td>
+<td>2026-12-20</td>
 </tr>
 <tr>
 <td><strong>Stage 3c</strong></td>
@@ -5163,12 +5166,12 @@ To prevent documentation drift and maintain the DRY (Don't Repeat Yourself) prin
 </tr>
 <tr>
 <td><strong>Stage 4</strong></td>
-<td>Fleet server operational with fixed alarms (ADR-0047), second station provisioned fresh from the release bundle</td>
+<td>Fleet server operational with fixed alarms (ADR-0047; live since 2026-12-13, the alarm channel still to be set), the station provisioned fresh from the release bundle once, as the proof for any further station</td>
 <td>2026-12-28</td>
 </tr>
 <tr>
 <td><strong>Stage 5</strong></td>
-<td>Continuous soak run of both stations, final cleanup before 2027-01-01</td>
+<td>Continuous soak run of the station, final cleanup before 2027-01-01</td>
 <td>2026-12-31</td>
 </tr>
 <tr>
