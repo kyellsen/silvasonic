@@ -49,6 +49,7 @@ let pending = $derived(report.status?.sync?.pending_count ?? null);
 let zone = $derived(zoneOf(station));
 let clockText = $derived(formatClockSummary(station, i18n.locale));
 let today = $derived(detectionsToday(station, now));
+let stateId = $derived(`station-state-${station.id}`);
 
 /** What the last report said, as such while the station is out of contact or the list is old. */
 function reported(text: string): string {
@@ -69,15 +70,16 @@ function silentSince(since: string): string {
   <header class="relative flex items-start gap-3">
     <StateDot tone={past ? "unknown" : stateTone(station.state)} class="mt-2" />
     <div class="min-w-0 flex-1">
-      <h2 class="truncate text-base font-semibold">
+      <h2 class="min-w-0 text-base font-semibold">
         <a
           href="/stations/{station.id}"
-          class="hover:underline focus-visible:underline pointer-coarse:after:absolute pointer-coarse:after:inset-0 pointer-coarse:after:content-['']"
+          aria-describedby={stateId}
+          class="block max-w-full rounded-sm hover:underline focus-visible:underline pointer-coarse:after:absolute pointer-coarse:after:inset-0 pointer-coarse:after:content-['']"
         >
-          {station.name}
+          <span class="block truncate">{station.name}</span>
         </a>
       </h2>
-      <p class="text-sm text-muted-foreground">
+      <p id={stateId} class="text-sm text-muted-foreground">
         {reportedLabel(stationStateLabel(station.state), past)} · {m.fleet_last_contact()}: {formatRelative(
           new Date(station.last_report_at),
           now,

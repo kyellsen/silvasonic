@@ -16,6 +16,7 @@ import QueryView from "#lib/components/QueryView.svelte";
 import SelectField from "#lib/components/SelectField.svelte";
 import StateDot from "#lib/components/StateDot.svelte";
 import FleetAlertsPanel from "#lib/fleet/FleetAlertsPanel.svelte";
+import { consoleHead } from "#lib/fleet/head.svelte.ts";
 import RemoveStationPanel from "#lib/fleet/RemoveStationPanel.svelte";
 import { canRemoveStation } from "#lib/fleet/remove.ts";
 import {
@@ -52,6 +53,7 @@ import {
 } from "#lib/labels.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { station as appStation, REFRESH_MS } from "#lib/shell/station.svelte.ts";
+import { viewport } from "#lib/shell/viewport.svelte.ts";
 import { cleanupForecast } from "#lib/station/forecast.ts";
 import StorageCard from "#lib/station/StorageCard.svelte";
 import { goto } from "$app/navigation";
@@ -142,6 +144,13 @@ function setBucket(value: string): void {
 let currentStation = $derived(stationQuery.data);
 let zone = $derived(currentStation ? (zoneOf(currentStation) ?? "UTC") : "UTC");
 
+$effect(() => {
+  consoleHead.detailTitle = currentStation?.name ?? null;
+  return () => {
+    consoleHead.detailTitle = null;
+  };
+});
+
 function timelineOption(
   items: FleetSchemas["DetectionTimeline"]["items"],
   tz: string,
@@ -180,15 +189,17 @@ function storageState(storage: FleetSchemas["Storage"]): QueryState<FleetSchemas
   </title>
 </svelte:head>
 
-<div class="mb-4">
-  <a
-    href="/stations"
-    class="inline-flex items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground"
-    data-testid="fleet-back"
-  >
-    ← {m.fleet_back_to_stations()}
-  </a>
-</div>
+{#if viewport.wide}
+  <div class="mb-4">
+    <a
+      href="/stations"
+      class="inline-flex min-h-11 items-center gap-1.5 rounded-md text-sm text-muted-foreground hover:text-foreground"
+      data-testid="fleet-back"
+    >
+      ← {m.fleet_back_to_stations()}
+    </a>
+  </div>
+{/if}
 
 {#if stationNotFound && stationQuery.state.kind === "unavailable"}
   <EmptyState
@@ -445,7 +456,7 @@ function storageState(storage: FleetSchemas["Storage"]): QueryState<FleetSchemas
                     />
                     <ul class="mt-3 divide-y text-sm" data-testid="fleet-timeline-days">
                       {#each timeline.items.toReversed() as day (day.start)}
-                        <li class="flex items-baseline justify-between gap-4 py-1.5">
+                        <li class="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-0.5 py-1.5">
                           <span class="text-muted-foreground">
                             {formatDay(new Date(day.start), i18n.locale, zone)}
                           </span>
