@@ -803,6 +803,214 @@ class TestStage2DetectionAndPreflightRefusals:
         assert "caddy" in out["error"].lower()
         assert _tree_digest(root) == before
 
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            ("2.6.2", (2, 6, 2)),
+            ("v2.6.2-13+deb13u1", (2, 6, 2)),
+            ("2.6.2+dfsg1-1 h1:debian", (2, 6, 2)),
+            ("v2.7.6 h1:abc", (2, 7, 6)),
+            ("v2.8.0", (2, 8, 0)),
+            ("v2.10.2 h1:current==", (2, 10, 2)),
+            ("v2.6.1", (2, 6, 1)),
+        ],
+    )
+    def test_c1_parse_caddy_version_covers_floor_debian_suffix_and_current(
+        self, raw: str, expected: tuple[int, int, int]
+    ) -> None:
+        """C1: parse 2.6.1, 2.6.2, 2.7.6, 2.8.0, current, and Debian-suffixed outputs."""
+        inst = _load_module("silvasonic_install_c1_parse", _INSTALL_SCRIPT)
+        assert inst.parse_caddy_version(raw) == expected
+
+    @pytest.mark.parametrize(
+        ("version_out", "expected_directive"),
+        [
+            ("v2.6.2 h1:debian", "basicauth"),
+            ("2.6.2-13+deb13u1", "basicauth"),
+            ("2.6.2+dfsg1-1 h1:debian", "basicauth"),
+            ("v2.7.6 h1:mid", "basicauth"),
+            ("v2.8.0 h1:new", "basic_auth"),
+            ("v2.10.2 h1:current", "basic_auth"),
+        ],
+    )
+    def test_c1_stage2_renders_caddy_auth_directive_by_version(
+        self, tmp_path: Path, version_out: str, expected_directive: str
+    ) -> None:
+        """C1: Caddy 2.6.2..2.7.x gets basicauth; Caddy >= 2.8.0 gets basic_auth."""
+        root, _ = _setup_station_root(tmp_path)
+        bin_dir, _, _ = _install_fake_tools(tmp_path, root=root, caddy_version_output=None)
+        caddy_bin = root / "usr" / "bin" / "caddy"
+        caddy_bin.parent.mkdir(parents=True, exist_ok=True)
+        caddy_bin.write_text(
+            f"#!{sys.executable}\nimport sys\nsys.stdout.write({version_out!r} + '\\n')\n",
+            encoding="utf-8",
+        )
+        caddy_bin.chmod(0o755)
+        _init_station_env(bin_dir, root)
+        tb, _ = _build_stage2_tarball(tmp_path, stage=2)
+
+        code, out = _run_installer(
+            bin_dir,
+            ["--root", str(root), "install", "--skip-models", str(tb)],
+            isolated_path=True,
+        )
+        assert code == 0, out
+        rendered = (root / "etc" / "caddy" / "Caddyfile").read_text(encoding="utf-8")
+        active_lines = [
+            ln.strip() for ln in rendered.splitlines() if ln.strip() and not ln.strip().startswith("#")
+        ]
+        other_directive = "basic_auth" if expected_directive == "basicauth" else "basicauth"
+        assert any(ln.startswith(f"{expected_directive} ") for ln in active_lines), active_lines
+        assert not any(ln.startswith(f"{other_directive} ") for ln in active_lines), active_lines
+
+    def test_c1_refuses_caddy_2_6_1_quoting_found_and_minimum_and_garbage_first_line(
+        self, tmp_path: Path
+    ) -> None:
+        """C1: < 2.6.2 refuses naming found & minimum; garbage refuses quoting first line only."""
+        c_old = tmp_path / "old_261"
+        c_old.mkdir()
+        root_old, _ = _setup_station_root(c_old)
+        bin_old, _, _ = _install_fake_tools(c_old, root=root_old, caddy_version_output=None)
+        caddy_old = root_old / "usr" / "bin" / "caddy"
+        caddy_old.parent.mkdir(parents=True, exist_ok=True)
+        caddy_old.write_text(
+            f"#!{sys.executable}\nimport sys\nsys.stdout.write('v2.6.1 h1:tooold\\n')\n",
+            encoding="utf-8",
+        )
+        caddy_old.chmod(0o755)
+        _init_station_env(bin_old, root_old)
+        tb_old, _ = _build_stage2_tarball(c_old, stage=2)
+        before_old = _tree_digest(root_old)
+
+        rc_old, out_old = _run_installer(
+            bin_old,
+            ["--root", str(root_old), "install", "--skip-models", str(tb_old)],
+            isolated_path=True,
+        )
+        assert rc_old == 3, out_old
+        assert "2.6.1" in out_old["error"] and "2.6.2" in out_old["error"], out_old
+        assert _tree_digest(root_old) == before_old
+
+        c_bad = tmp_path / "garbage_multiline"
+        c_bad.mkdir()
+        root_bad, _ = _setup_station_root(c_bad)
+        bin_bad, _, _ = _install_fake_tools(c_bad, root=root_bad, caddy_version_output=None)
+        caddy_bad = root_bad / "usr" / "bin" / "caddy"
+        caddy_bad.parent.mkdir(parents=True, exist_ok=True)
+        caddy_bad.write_text(
+            f"#!{sys.executable}\n"
+            "import sys\n"
+            "sys.stdout.write('unparsable-first-line-token\\nsecond-line-extra-detail\\n')\n",
+            encoding="utf-8",
+        )
+        caddy_bad.chmod(0o755)
+        _init_station_env(bin_bad, root_bad)
+        tb_bad, _ = _build_stage2_tarball(c_bad, stage=2)
+        before_bad = _tree_digest(root_bad)
+
+        rc_bad, out_bad = _run_installer(
+            bin_bad,
+            ["--root", str(root_bad), "install", "--skip-models", str(tb_bad)],
+            isolated_path=True,
+        )
+        assert rc_bad == 3, out_bad
+        assert "unparsable-first-line-token" in out_bad["error"], out_bad
+        assert "second-line-extra-detail" not in out_bad["error"], out_bad
+        assert _tree_digest(root_bad) == before_bad
+
+    def test_c2_probed_caddy_binary_matches_dropin_execstart_and_ignores_path_decoy(
+        self, tmp_path: Path
+    ) -> None:
+        """C2 (L2): probe uses the exact binary named by caddy drop-in ExecStart=, never PATH."""
+        inst = _load_module("silvasonic_install_c2", _INSTALL_SCRIPT)
+        dropin_text = (
+            _NATIVE_DIR / "stage2" / "caddy" / "caddy.service.d" / "silvasonic.conf"
+        ).read_text(encoding="utf-8")
+        dropin_exec_lines = [
+            ln.split("=", 1)[1].strip()
+            for ln in dropin_text.splitlines()
+            if ln.strip().startswith("ExecStart=") and ln.split("=", 1)[1].strip()
+        ]
+        assert dropin_exec_lines, "shipped caddy drop-in must declare a non-empty ExecStart="
+        expected_binary = dropin_exec_lines[-1].split()[0]
+        assert inst._caddy_binary_from_dropin(dropin_text) == expected_binary
+
+        # Case 1: newer caddy (2.10.2) on PATH must NOT mask an older 2.6.1 at /usr/bin/caddy.
+        c1 = tmp_path / "path_decoy"
+        c1.mkdir()
+        root1, _ = _setup_station_root(c1)
+        bin1, _, _ = _install_fake_tools(
+            c1, root=root1, caddy_version_output="v2.10.2 h1:pathdecoy"
+        )
+        # Put a newer decoy directly on PATH (bin1/caddy) and old 2.6.1 at <root>/usr/bin/caddy.
+        decoy = bin1 / "caddy"
+        decoy.write_text(
+            f"#!{sys.executable}\nimport sys\nsys.stdout.write('v2.10.2 h1:pathdecoy\\n')\n",
+            encoding="utf-8",
+        )
+        decoy.chmod(0o755)
+        real_target = root1 / expected_binary.lstrip("/")
+        real_target.parent.mkdir(parents=True, exist_ok=True)
+        real_target.write_text(
+            f"#!{sys.executable}\nimport sys\nsys.stdout.write('v2.6.1 h1:oldreal\\n')\n",
+            encoding="utf-8",
+        )
+        real_target.chmod(0o755)
+        _init_station_env(bin1, root1)
+        tb1, _ = _build_stage2_tarball(c1, stage=2)
+        rc1, out1 = _run_installer(
+            bin1, ["--root", str(root1), "install", "--skip-models", str(tb1)]
+        )
+        assert rc1 == 3, out1
+        assert "2.6.1" in out1["error"], out1
+
+        # Case 2: if the drop-in ExecStart= points to /usr/local/bin/caddy, probing /usr/bin/caddy
+        # alone must fail because the probe follows the drop-in's binary path.
+        c2 = tmp_path / "custom_dropin_bin"
+        c2.mkdir()
+        root2, _ = _setup_station_root(c2)
+        bin2, _, _ = _install_fake_tools(c2, root=root2, caddy_version_output=None)
+        usr_bin_caddy = root2 / "usr" / "bin" / "caddy"
+        usr_bin_caddy.parent.mkdir(parents=True, exist_ok=True)
+        usr_bin_caddy.write_text(
+            f"#!{sys.executable}\nimport sys\nsys.stdout.write('v2.10.2 h1:wrongpath\\n')\n",
+            encoding="utf-8",
+        )
+        usr_bin_caddy.chmod(0o755)
+        _init_station_env(bin2, root2)
+        custom_dropin = dropin_text.replace(
+            f"ExecStart={expected_binary} ",
+            "ExecStart=/usr/local/bin/caddy ",
+        ).encode("utf-8")
+        tb2, _ = _build_stage2_tarball(
+            c2,
+            stage=2,
+            extra_files={"deploy/native/stage2/caddy/caddy.service.d/silvasonic.conf": (custom_dropin, False)},
+        )
+        rc2, out2 = _run_installer(
+            bin2,
+            ["--root", str(root2), "install", "--skip-models", str(tb2)],
+            isolated_path=True,
+        )
+        assert rc2 == 3, out2
+        assert "/usr/local/bin/caddy" in out2["error"], out2
+
+        # Once /usr/local/bin/caddy exists under root, the same tarball installs and renders from it.
+        local_caddy = root2 / "usr" / "local" / "bin" / "caddy"
+        local_caddy.parent.mkdir(parents=True, exist_ok=True)
+        local_caddy.write_text(
+            f"#!{sys.executable}\nimport sys\nsys.stdout.write('v2.6.2 h1:localbin\\n')\n",
+            encoding="utf-8",
+        )
+        local_caddy.chmod(0o755)
+        rc2_ok, out2_ok = _run_installer(
+            bin2,
+            ["--root", str(root2), "install", "--skip-models", str(tb2)],
+            isolated_path=True,
+        )
+        assert rc2_ok == 0, out2_ok
+        assert "basicauth /* {" in (root2 / "etc" / "caddy" / "Caddyfile").read_text(encoding="utf-8")
+
     def test_stage1_install_never_checks_caddy_or_touches_stage2_files(
         self, tmp_path: Path
     ) -> None:
