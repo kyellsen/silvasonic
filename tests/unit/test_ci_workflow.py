@@ -18,6 +18,8 @@ Verifies R5:
 
 from __future__ import annotations
 
+import ast
+import itertools
 import re
 from pathlib import Path
 from typing import Any
@@ -28,6 +30,90 @@ import yaml
 _ROOT = Path(__file__).resolve().parents[2]
 _CI_WORKFLOW = _ROOT / ".github" / "workflows" / "ci.yml"
 _HEAVY_CMD_RE = re.compile(r"\b(podman|pull_images\.py|just\s+setup|just\s+build)\b")
+_JOB_RESULTS: tuple[str, ...] = ("success", "failure", "cancelled", "skipped")
+
+
+def _eval_gha_expr(
+    raw_expr: str,
+    *,
+    need_results: dict[str, str],
+    need_outputs: dict[str, dict[str, str]] | None = None,
+    workflow_cancelled: bool = False,
+    step_level: bool = False,
+) -> bool:
+    """Safely evaluate a GitHub Actions boolean ``if:`` expression via ``ast``.
+
+    Supports ``!``, ``&&``, ``||``, ``==``, ``!=``, ``cancelled()``, ``success()``,
+    ``needs.<job>.result``, and ``needs.<job>.outputs.<key>``. Applies GitHub's
+    implicit ``success() && (...)`` wrapper when no status check function appears.
+    """
+    text = raw_expr.strip()
+    if text.startswith("${{") and text.endswith("}}"):
+        text = text[3:-2].strip()
+
+    has_status_fn = bool(re.search(r"\b(?:always|success|failure|cancelled)\s*\(\s*\)", text))
+    if not has_status_fn:
+        text = f"success() && ({text})"
+
+    # Translate GitHub Actions operators to Python boolean syntax for AST parsing.
+    py_expr = re.sub(r"\bcancelled\s*\(\s*\)", "_cancelled()", text)
+    py_expr = re.sub(r"\bsuccess\s*\(\s*\)", "_success()", py_expr)
+    py_expr = py_expr.replace("&&", " and ").replace("||", " or ")
+    py_expr = re.sub(r"!(?!=)", " not ", py_expr)
+    py_expr = " ".join(py_expr.split())
+
+    tree = ast.parse(py_expr, mode="eval")
+    outputs = need_outputs or {}
+
+    def _attr_chain(node: ast.AST) -> list[str]:
+        parts: list[str] = []
+        cur = node
+        while isinstance(cur, ast.Attribute):
+            parts.append(cur.attr)
+            cur = cur.value
+        if isinstance(cur, ast.Name):
+            parts.append(cur.id)
+            return list(reversed(parts))
+        raise AssertionError(f"Unsupported attribute expression: {ast.dump(node)}")
+
+    def _visit(node: ast.AST) -> object:
+        if isinstance(node, ast.Expression):
+            return _visit(node.body)
+        if isinstance(node, ast.Constant):
+            return node.value
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            return not bool(_visit(node.operand))
+        if isinstance(node, ast.BoolOp):
+            if isinstance(node.op, ast.And):
+                return all(bool(_visit(v)) for v in node.values)
+            if isinstance(node.op, ast.Or):
+                return any(bool(_visit(v)) for v in node.values)
+        if isinstance(node, ast.Compare) and len(node.ops) == 1 and len(node.comparators) == 1:
+            left = _visit(node.left)
+            right = _visit(node.comparators[0])
+            op = node.ops[0]
+            if isinstance(op, ast.Eq):
+                return left == right
+            if isinstance(op, ast.NotEq):
+                return left != right
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and not node.args:
+            if node.func.id == "_cancelled":
+                return workflow_cancelled
+            if node.func.id == "_success":
+                if step_level:
+                    return not workflow_cancelled
+                return (not workflow_cancelled) and all(
+                    res not in ("failure", "cancelled") for res in need_results.values()
+                )
+        if isinstance(node, ast.Attribute):
+            chain = _attr_chain(node)
+            if len(chain) == 3 and chain[0] == "needs" and chain[2] == "result":
+                return need_results[chain[1]]
+            if len(chain) == 4 and chain[0] == "needs" and chain[2] == "outputs":
+                return outputs.get(chain[1], {}).get(chain[3], "")
+        raise AssertionError(f"Unsupported GHA expression node: {ast.dump(node)} in {raw_expr!r}")
+
+    return bool(_visit(tree))
 
 
 def _load_ci() -> dict[Any, Any]:
@@ -137,16 +223,64 @@ class TestCiWorkflowTiers:
         assert web_job["name"] == "Station app (web gate)"
 
         assert ci_job["needs"] == ["plan", "fast"]
-        ci_if = " ".join(str(ci_job.get("if", "")).split())
-        assert "needs.plan.outputs.run_full == 'true'" in ci_if
-        assert "needs.fast.result == 'failure'" in ci_if
-        assert "needs.plan.result == 'failure'" in ci_if
+        ci_if = str(ci_job.get("if", ""))
+        guard_step = ci_job["steps"][0]
+        guard_if = str(guard_step.get("if", ""))
+
+        # M1 + L4: evaluate the real ci job `if:` and guard step over the full result matrix.
+        for plan_res, fast_res, run_full, wf_cancelled in itertools.product(
+            _JOB_RESULTS, _JOB_RESULTS, ("true", "false", ""), (False, True)
+        ):
+            job_runs = _eval_gha_expr(
+                ci_if,
+                need_results={"plan": plan_res, "fast": fast_res},
+                need_outputs={"plan": {"run_full": run_full}},
+                workflow_cancelled=wf_cancelled,
+            )
+            if wf_cancelled:
+                expected_runs = False
+            elif plan_res != "success" or fast_res != "success":
+                expected_runs = True
+            else:
+                expected_runs = run_full == "true"
+
+            assert job_runs is expected_runs, (
+                f"ci.if mismatch for plan={plan_res}, fast={fast_res}, "
+                f"run_full={run_full!r}, cancelled={wf_cancelled}: "
+                f"got {job_runs}, expected {expected_runs}"
+            )
+            if job_runs:
+                guard_runs = _eval_gha_expr(
+                    guard_if,
+                    need_results={"plan": plan_res, "fast": fast_res},
+                    workflow_cancelled=wf_cancelled,
+                    step_level=True,
+                )
+                expected_guard = plan_res != "success" or fast_res != "success"
+                assert guard_runs is expected_guard, (
+                    f"ci guard step mismatch for plan={plan_res}, fast={fast_res}"
+                )
 
         ci_lines = [line for step in ci_job["steps"] for line in _run_lines(step)]
         assert "just ci-rest" in ci_lines
 
         assert web_job["needs"] == "plan"
-        assert web_job.get("if") == "needs.plan.outputs.run_web == 'true'"
+        web_if = str(web_job.get("if", ""))
+        for plan_res, run_web, wf_cancelled in itertools.product(
+            _JOB_RESULTS, ("true", "false", ""), (False, True)
+        ):
+            runs = _eval_gha_expr(
+                web_if,
+                need_results={"plan": plan_res},
+                need_outputs={"plan": {"run_web": run_web}},
+                workflow_cancelled=wf_cancelled,
+            )
+            expected = (
+                (not wf_cancelled)
+                and plan_res not in ("failure", "cancelled")
+                and run_web == "true"
+            )
+            assert runs is expected, f"web.if mismatch for plan={plan_res}, run_web={run_web!r}"
 
         web_steps = {step["name"]: step for step in web_job["steps"] if "name" in step}
         assert _run_lines(web_steps["Run the web gate"]) == ["pnpm run gate"]
@@ -158,12 +292,79 @@ class TestCiWorkflowTiers:
         jobs = _load_ci()["jobs"]
 
         assert jobs["rust"]["needs"] == "plan"
-        assert jobs["rust"]["if"] == "needs.plan.outputs.run_rust == 'true'"
+        rust_if = str(jobs["rust"]["if"])
+        for plan_res, run_rust, wf_cancelled in itertools.product(
+            _JOB_RESULTS, ("true", "false", ""), (False, True)
+        ):
+            runs = _eval_gha_expr(
+                rust_if,
+                need_results={"plan": plan_res},
+                need_outputs={"plan": {"run_rust": run_rust}},
+                workflow_cancelled=wf_cancelled,
+            )
+            expected = (
+                (not wf_cancelled)
+                and plan_res not in ("failure", "cancelled")
+                and run_rust == "true"
+            )
+            assert runs is expected, f"rust.if mismatch for plan={plan_res}, run_rust={run_rust!r}"
 
-        release_if = " ".join(str(jobs["release"].get("if", "")).split())
-        assert "needs.plan.outputs.run_release == 'true'" in release_if
-        assert "needs.ci.result == 'skipped'" in release_if
+        # L4: evaluate release.if over the full prerequisite result matrix.
+        release_if = str(jobs["release"]["if"])
+        for plan_r, fast_r, ci_r, web_r, rust_r, run_rel, wf_c in itertools.product(
+            _JOB_RESULTS,
+            ("success", "failure", "cancelled"),
+            _JOB_RESULTS,
+            ("success", "skipped", "failure"),
+            ("success", "skipped", "cancelled"),
+            ("true", "false"),
+            (False, True),
+        ):
+            runs = _eval_gha_expr(
+                release_if,
+                need_results={
+                    "plan": plan_r,
+                    "fast": fast_r,
+                    "ci": ci_r,
+                    "web": web_r,
+                    "rust": rust_r,
+                },
+                need_outputs={"plan": {"run_release": run_rel}},
+                workflow_cancelled=wf_c,
+            )
+            expected = (
+                (not wf_c)
+                and plan_r == "success"
+                and fast_r == "success"
+                and ci_r in ("success", "skipped")
+                and web_r in ("success", "skipped")
+                and rust_r in ("success", "skipped")
+                and run_rel == "true"
+            )
+            assert runs is expected, (
+                f"release.if mismatch for plan={plan_r}, fast={fast_r}, ci={ci_r}, "
+                f"web={web_r}, rust={rust_r}, run_release={run_rel!r}, cancelled={wf_c}"
+            )
 
-        venv_if = " ".join(str(jobs["venv-proof"].get("if", "")).split())
-        assert "needs.plan.outputs.run_venv_proof == 'true'" in venv_if
-        assert "needs.ci.result == 'skipped'" in venv_if
+        # L4: evaluate venv-proof.if over the full prerequisite result matrix.
+        venv_if = str(jobs["venv-proof"]["if"])
+        for plan_r, fast_r, ci_r, run_vp, wf_c in itertools.product(
+            _JOB_RESULTS, _JOB_RESULTS, _JOB_RESULTS, ("true", "false"), (False, True)
+        ):
+            runs = _eval_gha_expr(
+                venv_if,
+                need_results={"plan": plan_r, "fast": fast_r, "ci": ci_r},
+                need_outputs={"plan": {"run_venv_proof": run_vp}},
+                workflow_cancelled=wf_c,
+            )
+            expected = (
+                (not wf_c)
+                and plan_r == "success"
+                and fast_r == "success"
+                and ci_r in ("success", "skipped")
+                and run_vp == "true"
+            )
+            assert runs is expected, (
+                f"venv-proof.if mismatch for plan={plan_r}, fast={fast_r}, ci={ci_r}, "
+                f"run_venv_proof={run_vp!r}, cancelled={wf_c}"
+            )
