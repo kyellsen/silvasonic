@@ -1350,10 +1350,21 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#10-open-points" class="md-nav__link">
+  <a href="#10-console-as-is" class="md-nav__link">
     <span class="md-ellipsis">
       
-        10. Open Points
+        10. Console (AS-IS)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#11-open-points" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        11. Open Points
       
     </span>
   </a>
@@ -4740,10 +4751,21 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#10-open-points" class="md-nav__link">
+  <a href="#10-console-as-is" class="md-nav__link">
     <span class="md-ellipsis">
       
-        10. Open Points
+        10. Console (AS-IS)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#11-open-points" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        11. Open Points
       
     </span>
   </a>
@@ -5161,7 +5183,17 @@
 <li><strong>Open in the prototype:</strong> bars, heat-map cells and dots can only be selected with a pointer. The implementation gives them keyboard access.</li>
 <li>Touch targets are at least 44 px.</li>
 </ul>
-<h2 id="10-open-points">10. Open Points<a class="headerlink" href="#10-open-points" title="Permanent link">&para;</a></h2>
+<h2 id="10-console-as-is">10. Console (AS-IS)<a class="headerlink" href="#10-console-as-is" title="Permanent link">&para;</a></h2>
+<p>The fleet Console (<code>web/src/routes/(fleet)/**</code>, <a href="../../adr/0047-fleet-stage-1-status-reports/">ADR-0047</a>) is built from the same SvelteKit application and shared shell components, narrowed to what applies to a fleet server:</p>
+<ul>
+<li><strong>§2 Header (wide shell):</strong> Shows the shared logo tile and app name (linking to <code>/stations</code>), followed on the right by the Station app's language menu and theme button. Station-scoped elements (menu toggle, station menu, search, time range, notifications, inspector toggle) do not appear. The rule that every status dot is paired with words applies to every station card and station detail header.</li>
+<li><strong>§3 Panels, §4 Inspector, §5 Time range:</strong> Do not apply; the Console has no side menu, no inspector, no global time range and no player bar.</li>
+<li><strong>§6 Theme and language:</strong> Applies in full (automatic theme by default, one-click toggle returning to automatic when matching the device; Paraglide catalogues in English and German). Because the Console has no Settings page, the language menu and theme button stay directly in the wide header and in the phone head (one tap away in both shells).</li>
+<li><strong>§7 Phone shell:</strong> Uses the same wide-shell threshold (<code>768 px</code>, <code>1024 px</code> on touch devices). Below it, the wide header becomes a phone head with a back link where a page has a parent (station detail → <code>/stations</code>) or the logo tile on <code>/stations</code>, the current page title, and the language menu and theme button. There is no tab bar, bottom sheet or mini player.</li>
+<li><strong>§8 Area colour and content width:</strong> Uses the <code>silvasonic-station</code> (slate) area colour and the Station app's maximum content width (<code>1280 px</code>), with multi-column card and detail grids on desktop viewports.</li>
+<li><strong>§9 Accessibility:</strong> Applies in full — <code>arbo_design</code> contrast tokens, keyboard navigation with visible focus, skip-to-content link, state dots paired with words, no horizontal scroll at <code>360 px</code>, and <code>44 px</code> minimum touch targets on coarse pointers.</li>
+</ul>
+<h2 id="11-open-points">11. Open Points<a class="headerlink" href="#11-open-points" title="Permanent link">&para;</a></h2>
 <table>
 <thead>
 <tr>
