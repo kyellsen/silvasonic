@@ -5260,6 +5260,20 @@ def _cmd_forward_locked(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                     state["failed_step"] = None
                     state["last_error"] = None
                 _save_state(root, state)
+                if step_name == "verify_stage2":
+                    default_cache = root / STATE_DIR_REL / "models-cache"
+                    if (
+                        effective_models_cache == default_cache
+                        and default_cache.is_dir()
+                        and not default_cache.is_symlink()
+                    ):
+                        try:
+                            shutil.rmtree(default_cache)
+                        except OSError as rm_exc:
+                            warnings.append(
+                                f"failed to remove default internal model cache "
+                                f"{default_cache}: {rm_exc}"
+                            )
                 completed[:] = next_completed
                 completed_ref[:] = completed
             except (Exception, KeyboardInterrupt) as exc:
