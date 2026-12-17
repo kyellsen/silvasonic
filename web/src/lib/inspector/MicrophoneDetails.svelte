@@ -5,7 +5,9 @@
 // microphone as the newest list has it, and its state as last reported while
 // the list could not be read again (under the list's quiet line), or while
 // the list has it no longer (with a note): an old green is never shown.
-import type { Schemas } from "#lib/api/client.ts";
+import { untrack } from "svelte";
+import { api, call, type Schemas } from "#lib/api/client.ts";
+import { Query } from "#lib/api/query.svelte.ts";
 import { auth } from "#lib/auth/session.svelte.ts";
 import Facts from "#lib/components/Facts.svelte";
 import StaleLine from "#lib/components/StaleLine.svelte";
@@ -25,6 +27,8 @@ import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import { station } from "#lib/shell/station.svelte.ts";
 import MicrophoneForm from "#lib/station/MicrophoneForm.svelte";
+import ProfileFacts from "#lib/station/ProfileFacts.svelte";
+import { findProfile, inspectedProfileChoice } from "#lib/station/profile-facts.ts";
 
 let {
   microphone: selected,
@@ -52,6 +56,43 @@ let past = $derived(stale !== null || listed === null);
 let activity = $derived(microphone.recording);
 let capture = $derived(microphone.capture ?? null);
 let writable = $derived(auth.can("operator"));
+
+const profilesQuery = new Query<Schemas["MicrophoneProfilePage"]>();
+let formProfileSlug = $state<string | null>(null);
+let editable = $derived(writable && listed !== null);
+
+// Reset the form's reported profile choice whenever switching microphones or leaving edit mode.
+$effect(() => {
+  void selected.id;
+  if (!editable) {
+    untrack(() => {
+      formProfileSlug = null;
+    });
+    return;
+  }
+  untrack(() => {
+    formProfileSlug = null;
+  });
+});
+
+// Read the profiles list for the selected microphone, and refresh when its
+// assigned profile changes so `in_use` reflects saved edits.
+$effect(() => {
+  void microphone.id;
+  void microphone.profile_slug;
+  untrack(() => {
+    void profilesQuery.load((signal) => call(api.GET("/microphone-profiles", { signal })));
+  });
+  return () => profilesQuery.abort();
+});
+
+let profiles = $derived(profilesQuery.state.kind === "ok" ? profilesQuery.state.data.items : null);
+let shownChoice = $derived(
+  inspectedProfileChoice(microphone.profile_slug, formProfileSlug, editable),
+);
+let shownProfile = $derived(
+  profiles !== null && shownChoice.slug ? findProfile(profiles, shownChoice.slug) : null,
+);
 
 function time(value: string | null | undefined): string | null {
   return value ? formatDateTime(new Date(value), i18n.locale, range.zone) : null;
@@ -112,34 +153,80 @@ function time(value: string | null | undefined): string | null {
     ]}
   />
 
-  {#if writable && listed !== null}
-    <MicrophoneForm microphoneId={microphone.id} focusRequest={focusEdit} />
+  {#if editable}
+    <MicrophoneForm
+      microphoneId={microphone.id}
+      focusRequest={focusEdit}
+      onProfileChange={(slug) => (formProfileSlug = slug)}
+    />
   {/if}
 
-  <section>
+  <section data-testid="microphone-capture-section">
     <h4 class="mb-1 text-sm font-medium">{m.microphone_capture()}</h4>
-    <Facts
-      rows={[
-        { term: m.microphone_profile(), value: microphone.profile_slug, mono: true },
-        {
-          term: m.microphone_sample_rate(),
-          value: capture ? formatSampleRate(capture.sample_rate_hz, i18n.locale) : null,
-        },
-        { term: m.microphone_channels(), value: capture ? String(capture.channels) : null },
-        { term: m.microphone_format(), value: capture?.sample_format, mono: true },
-        {
-          term: m.microphone_segment(),
-          value: capture ? formatDuration(capture.segment_duration_s, i18n.locale) : null,
-        },
-        {
-          term: m.microphone_gain(),
-          value:
-            capture?.gain_db === undefined
-              ? null
-              : `${formatNumber(capture.gain_db, i18n.locale, 1)} dB`,
-        },
-      ]}
-    />
+    {#if shownChoice.previewing}
+      <p
+        class="mb-2 text-xs text-muted-foreground"
+        role="status"
+        data-testid="profile-preview-note"
+      >
+        {m.fu_profile_preview_note()}
+      </p>
+    {/if}
+    {#if shownChoice.slug && profiles !== null}
+      <ProfileFacts slug={shownChoice.slug} profile={shownProfile} />
+      {#if shownProfile === null && !shownChoice.previewing && capture !== null}
+        <div class="mt-2">
+          <Facts
+            rows={[
+              {
+                term: m.microphone_sample_rate(),
+                value: formatSampleRate(capture.sample_rate_hz, i18n.locale),
+              },
+              { term: m.microphone_channels(), value: String(capture.channels) },
+              { term: m.microphone_format(), value: capture.sample_format, mono: true },
+              {
+                term: m.microphone_segment(),
+                value: formatDuration(capture.segment_duration_s, i18n.locale),
+              },
+              {
+                term: m.microphone_gain(),
+                value:
+                  capture.gain_db === undefined
+                    ? null
+                    : `${formatNumber(capture.gain_db, i18n.locale, 1)}\u00a0dB`,
+              },
+            ]}
+          />
+        </div>
+      {/if}
+    {:else if shownChoice.previewing && shownChoice.slug === ""}
+      <p class="text-sm text-muted-foreground" data-testid="profile-none-preview">
+        {m.settings_microphone_profile_none()}
+      </p>
+    {:else}
+      <Facts
+        rows={[
+          { term: m.microphone_profile(), value: shownChoice.slug || null, mono: true },
+          {
+            term: m.microphone_sample_rate(),
+            value: capture ? formatSampleRate(capture.sample_rate_hz, i18n.locale) : null,
+          },
+          { term: m.microphone_channels(), value: capture ? String(capture.channels) : null },
+          { term: m.microphone_format(), value: capture?.sample_format, mono: true },
+          {
+            term: m.microphone_segment(),
+            value: capture ? formatDuration(capture.segment_duration_s, i18n.locale) : null,
+          },
+          {
+            term: m.microphone_gain(),
+            value:
+              capture?.gain_db === undefined
+                ? null
+                : `${formatNumber(capture.gain_db, i18n.locale, 1)}\u00a0dB`,
+          },
+        ]}
+      />
+    {/if}
   </section>
 
   <section>

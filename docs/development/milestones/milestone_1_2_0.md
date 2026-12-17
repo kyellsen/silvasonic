@@ -2,7 +2,7 @@
 
 > **Target:** v1.2.0 — Environmental data: the measurements of weather services and of sensors at the station, beside the detections
 >
-> **Status:** ⏳ Planned (a proposal of 2026-12-10, written with [ADR-0053](../../adr/0053-environmental-data-model-and-sources.md), which is *Proposed*. Nothing is built. `ROADMAP.md` does not link this plan yet; whether parts of it are built before v1.2.0 is the chief session's and Kyell's to decide)
+> **Status:** 🧩 Begun ([ADR-0053](../../adr/0053-environmental-data-model-and-sources.md) accepted on 2026-12-13 with its recommended answers; Phase 2 data contract and Phase 4 read operations built and switched off; Phase 1 measurements, Phase 3, Phase 4 UI/detection join and Phases 5–6 pending)
 >
 > **References:** [ADR-0053](../../adr/0053-environmental-data-model-and-sources.md), [ADR-0020](../../adr/0020-resource-limits-qos.md), [ADR-0032](../../adr/0032-api-first-station-contract.md), [ADR-0034](../../adr/0034-authentication-and-authorization.md), [ADR-0039](../../adr/0039-schema-migrations.md), [ADR-0041](../../adr/0041-service-status-and-logs-without-redis.md), [ADR-0045](../../adr/0045-rust-signal-kernels.md), [Weather service spec](../../services/weather.md), [ROADMAP.md](https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md)
 >
@@ -41,7 +41,8 @@ Weather does not compete with the target of 2027-01-01: a weather service's meas
 
 ### Tasks
 
-- [ ] Kyell decides the questions of [ADR-0053](../../adr/0053-environmental-data-model-and-sources.md) §4, the ADR is accepted, and the documents it names are changed
+- [x] Kyell decides the questions of [ADR-0053](../../adr/0053-environmental-data-model-and-sources.md) §4 and the ADR is accepted *(decided and accepted on 2026-12-13; `docs/glossary.md`, ADR-0033, ADR-0032, `docs/api/openapi.yaml` and `ROADMAP.md` updated in Phase 2)*
+- [ ] Update the remaining documents named in [ADR-0053](../../adr/0053-environmental-data-model-and-sources.md) §4: [ADR-0034](../../adr/0034-authentication-and-authorization.md), [ADR-0020](../../adr/0020-resource-limits-qos.md), `AGENTS.md` §5, `VISION.md` and [Frontend Features](../../arch/frontend_features.md)
 - [ ] The first live fetch from the DWD through wetterdienst, for the coordinates of both stations: the five datasets of ADR-0053 §2.5 over three days. Record which weather station serves which dataset and at what distance, how old the newest value is, and keep the answer as the recorded source of the tests
 - [ ] On the Raspberry Pi 5 with 4 GB, beside a running Recorder: wheels of PyArrow and Polars for the station's Python on aarch64; the time and peak memory of the import and of one hourly run; what the library writes to disk and how its cache is kept off the storage medium
 - [ ] Set the job's memory limit and its place in the out-of-memory order from that measurement ([ADR-0020](../../adr/0020-resource-limits-qos.md))
@@ -56,13 +57,13 @@ Weather does not compete with the target of 2027-01-01: a weather service's meas
 
 ### Tasks
 
-- [ ] The quantity catalogue in `silvasonic.core.schemas`: key, storage unit, CF standard name, labels; keys and units as Arbosphere's catalogue has them
-- [ ] `ObservationBatch` and the record of a fetch as schemas of core
-- [ ] A migration that drops `weather_observations` and creates the four tables of ADR-0053 §2.2; the ORM models; the fixture of the new schema version
-- [ ] The writer module in core: a sensor's batch adds and ignores what exists, a provider's batch replaces its window, a unit that is not the catalogue's is refused, every batch in short transactions
-- [ ] The gate: the writer as the only entry of the four tables in `TABLE_WRITERS`; the models against the schema the migrations build
-- [ ] `docs/api/openapi.yaml`: the `/environment` operations in place of the reserved `/weather` ones, still `planned`; the schemas in core; `pnpm run gen:api` in the same change
-- [ ] The glossary and [ADR-0033](../../adr/0033-unified-naming-and-global-identifiers.md) name the new terms
+- [x] The quantity catalogue in `silvasonic.core.schemas`: key, storage unit, CF standard name, labels; keys and units as Arbosphere's catalogue has them
+- [x] `ObservationBatch` and the record of a fetch as schemas of core
+- [x] A migration that drops `weather_observations` and creates the four tables of ADR-0053 §2.2; the ORM models; the fixture of the new schema version
+- [x] The writer module in core: a sensor's batch adds and ignores what exists, a provider's batch replaces its window, a unit that is not the catalogue's is refused, every batch in short transactions
+- [x] The gate: the writer as the only entry of the four tables in `TABLE_WRITERS`; the models against the schema the migrations build
+- [x] `docs/api/openapi.yaml`: the `/environment` operations in place of the reserved `/weather` ones, still `planned`; the schemas in core; `pnpm run gen:api` in the same change
+- [x] The glossary and [ADR-0033](../../adr/0033-unified-naming-and-global-identifiers.md) name the new terms
 
 ---
 
@@ -91,7 +92,7 @@ Weather does not compete with the target of 2027-01-01: a weather service's meas
 
 ### Tasks
 
-- [ ] The read operations served: the newest value of each quantity with source and age; values over time; the sources
+- [x] The read operations served: the newest value of each quantity with source and age; values over time; the sources *(served by `silvasonic-api` when the `weather` module exists and is enabled in `modules`; returns `404 module_unavailable` while absent or disabled)*
 - [ ] The join by time of a detection with the value whose interval contains it, in one module of the API
 - [ ] The dashboard shows the current conditions with the source of each value
 - [ ] One chart: detections over time against temperature, wind and rain

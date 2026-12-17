@@ -3,11 +3,21 @@
 // serves. Stage 1 has one page, so a header names the app and nothing more;
 // none of the Station app's shell starts here. The root layout renders it
 // only in front of a fleet server (mode.svelte.ts).
-import type { Snippet } from "svelte";
+import { type Snippet, untrack } from "svelte";
+import { auth } from "#lib/auth/session.svelte.ts";
 import { i18n } from "#lib/i18n/locale.svelte.ts";
 import { m } from "#lib/paraglide/messages.js";
 
 let { children }: { children: Snippet } = $props();
+
+// Resolve the signed-in session once when a fleet server advertises ADR-0034 auth.
+$effect(() => {
+  if (auth.active && auth.status === "unknown") {
+    untrack(() => {
+      void auth.check();
+    });
+  }
+});
 </script>
 
 <svelte:head>

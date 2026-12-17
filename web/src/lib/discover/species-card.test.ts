@@ -130,4 +130,35 @@ describe("SpeciesCard", () => {
     expect(translatedSound).not.toContain("Fire");
     expect(translatedSound).not.toMatch(/\bitalic\b/);
   });
+
+  it("marks a species that is new in the chosen period with a text label outside the link", () => {
+    const marked = render(SpeciesCard, {
+      props: {
+        href: "/discover/species/turdus-merula?range=season",
+        species: speciesOf({
+          id: "turdus-merula",
+          common_name: "Eurasian Blackbird",
+          scientific_name: "Turdus merula",
+          category: "bird",
+        }),
+        isNew: true,
+      },
+    }).body;
+    expect(marked).toMatch(/data-testid="species-new-badge"[^>]*>\s*New\s*<\/span>/);
+    expect(marked).toMatch(/<a\b[^>]*>\s*Eurasian Blackbird\s*<\/a>/);
+
+    const returning = render(SpeciesCard, {
+      props: {
+        href: "/discover/species/turdus-merula?range=season",
+        species: speciesOf({
+          id: "turdus-merula",
+          common_name: "Eurasian Blackbird",
+          scientific_name: "Turdus merula",
+          category: "bird",
+        }),
+        isNew: false,
+      },
+    }).body;
+    expect(returning).not.toContain('data-testid="species-new-badge"');
+  });
 });

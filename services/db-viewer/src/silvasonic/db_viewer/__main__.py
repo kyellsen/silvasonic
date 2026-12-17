@@ -28,9 +28,17 @@ TABLES = [
     "settings",
     "microphone_profiles",
     "species",
-    "weather_observations",
+    "environment_sources",
+    "environment_series",
+    "environment_observations",
+    "environment_fetches",
     "users",
 ]
+
+# Default sort column for WITHOUT ROWID tables listed in TABLES (all others use rowid).
+DEFAULT_SORT: dict[str, str] = {
+    "environment_observations": "observed_at",
+}
 
 # Configure minimal logging
 logger = logging.getLogger("silvasonic.db_viewer")
@@ -183,13 +191,14 @@ async def get_table_snippet(
         order_dir = "ASC" if sort_order.lower() == "asc" else "DESC"
 
         # Sort by sort_by only if it looks like a valid identifier (basic
-        # protection). Otherwise sort by insertion order: every station table
-        # is a rowid table, so the default DESC shows the newest rows and the
-        # auto refresh shows new ones as they arrive.
+        # protection). Otherwise sort by rowid on rowid tables, or by the
+        # declared default column for WITHOUT ROWID tables, so DESC shows the
+        # newest rows as they arrive.
         if sort_by and sort_by.isidentifier():
             query_str += f" ORDER BY {sort_by} {order_dir}"
         else:
-            query_str += f" ORDER BY rowid {order_dir}"
+            default_sort = DEFAULT_SORT.get(table_name, "rowid")
+            query_str += f" ORDER BY {default_sort} {order_dir}"
 
         # Ensure limit is a positive integer
         safe_limit = limit if isinstance(limit, int) and limit > 0 else 50

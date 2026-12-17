@@ -38,6 +38,12 @@ from pydantic import (
 )
 from pydantic_core import PydanticCustomError
 from silvasonic.core.schemas.alerts import Severity
+from silvasonic.core.schemas.environment import (
+    Aggregation,
+    FetchOutcome,
+    ObservationQuality,
+    SourceKind,
+)
 from silvasonic.core.schemas.microphones import MicrophoneProfile as ProfileConfig
 from silvasonic.core.schemas.species import SpeciesRecordType
 
@@ -65,6 +71,10 @@ Role = Literal["viewer", "operator", "admin"]
 TokenScope = Literal["read"]
 AuditActorType = Literal["user", "token", "system", "fleet"]
 AuditOutcome = Literal["success", "denied", "failed"]
+EnvironmentSourceKind = SourceKind
+EnvironmentAggregation = Aggregation
+EnvironmentQuality = ObservationQuality
+EnvironmentFetchOutcome = FetchOutcome
 
 
 def _is_none(value: object) -> bool:
@@ -996,3 +1006,77 @@ class AuditEntry(BaseModel):
     client_ip: str | None = None
     request_id: str | None = None
     changes: dict[str, Any] | None = None
+
+
+# --- Environment (ADR-0053, planned) -------------------------------------------
+
+
+class EnvironmentSource(BaseModel):
+    """One environmental source with its distance and attribution (``EnvironmentSource``)."""
+
+    id: uuid.UUID
+    kind: EnvironmentSourceKind
+    provider: str
+    provider_id: str
+    name: str
+    location: Location | None = None
+    distance_m: float | None = Field(ge=0)
+    attribution: str | None
+    last_observed_at: AwareDatetime | None = None
+    last_fetched_at: AwareDatetime | None = None
+
+
+class EnvironmentCurrentValue(BaseModel):
+    """Newest reading of one quantity with source and age (``EnvironmentCurrentValue``)."""
+
+    quantity: str
+    labels: dict[str, str]
+    unit: str
+    value: float
+    observed_at: AwareDatetime
+    age_s: float = Field(ge=0)
+    quality: EnvironmentQuality
+    aggregation: EnvironmentAggregation
+    interval_s: int | None = Field(default=None, ge=1)
+    height_m: float | None = None
+    source_id: uuid.UUID
+    source_kind: EnvironmentSourceKind
+
+
+class EnvironmentCurrent(BaseModel):
+    """Current conditions at the station and its sources (``EnvironmentCurrent``)."""
+
+    time: AwareDatetime
+    items: list[EnvironmentCurrentValue]
+    sources: list[EnvironmentSource]
+
+
+class EnvironmentObservationPoint(BaseModel):
+    """One observation in a time series (``EnvironmentObservationPoint``)."""
+
+    observed_at: AwareDatetime
+    value: float
+    quality: EnvironmentQuality
+
+
+class EnvironmentSeries(BaseModel):
+    """One environmental quantity over time from one source (``EnvironmentSeries``)."""
+
+    id: uuid.UUID
+    source_id: uuid.UUID
+    quantity: str
+    labels: dict[str, str]
+    unit: str
+    aggregation: EnvironmentAggregation
+    interval_s: int | None = Field(default=None, ge=1)
+    height_m: float | None = None
+    items: list[EnvironmentObservationPoint]
+
+
+class EnvironmentObservations(BaseModel):
+    """Environmental observations over time for charts (``EnvironmentObservations``)."""
+
+    bucket: str
+    timezone: str
+    sources: list[EnvironmentSource]
+    series: list[EnvironmentSeries]

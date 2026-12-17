@@ -21,6 +21,7 @@ import json
 import os
 import platform
 import shutil
+import signal
 import sqlite3
 import stat
 import subprocess
@@ -633,9 +634,7 @@ sys.exit(proc.returncode)
     )
 
     if caddy_version_output is not None:
-        _write_exec(
-            "caddy",
-            f"""
+        caddy_body = f"""#!{sys.executable}
 import json, sys
 from pathlib import Path
 
@@ -647,8 +646,11 @@ if {caddy_exit_code} != 0:
     sys.exit({caddy_exit_code})
 sys.stdout.write({caddy_version_output!r} + "\\n")
 sys.exit(0)
-""",
-        )
+"""
+        root_caddy = root / "usr" / "bin" / "caddy"
+        root_caddy.parent.mkdir(parents=True, exist_ok=True)
+        root_caddy.write_text(caddy_body, encoding="utf-8")
+        root_caddy.chmod(root_caddy.stat().st_mode | stat.S_IEXEC)
 
     return bin_dir, log_file, state_file
 
@@ -779,7 +781,7 @@ class TestStage2DetectionAndPreflightRefusals:
         ("label", "caddy_out"),
         [
             ("missing_caddy", None),
-            ("caddy_2_6_2", "v2.6.2 h1:old"),
+            ("caddy_2_6_1", "v2.6.1 h1:old"),
             ("caddy_garbage", "not-a-version"),
         ],
     )
@@ -802,6 +804,307 @@ class TestStage2DetectionAndPreflightRefusals:
         assert out["ok"] is False
         assert "caddy" in out["error"].lower()
         assert _tree_digest(root) == before
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            ("2.6.2", (2, 6, 2)),
+            ("v2.6.2-13+deb13u1", (2, 6, 2)),
+            ("2.6.2+dfsg1-1 h1:debian", (2, 6, 2)),
+            ("v2.7.6 h1:abc", (2, 7, 6)),
+            ("v2.8.0", (2, 8, 0)),
+            ("v2.10.2 h1:current==", (2, 10, 2)),
+            ("v2.6.1", (2, 6, 1)),
+        ],
+    )
+    def test_c1_parse_caddy_version_covers_floor_debian_suffix_and_current(
+        self, raw: str, expected: tuple[int, int, int]
+    ) -> None:
+        """C1: parse 2.6.1, 2.6.2, 2.7.6, 2.8.0, current, and Debian-suffixed outputs."""
+        inst = _load_module("silvasonic_install_c1_parse", _INSTALL_SCRIPT)
+        assert inst.parse_caddy_version(raw) == expected
+
+    def test_r2_l4_parse_caddy_version_accepts_debian_tilde_revision_refuses_prerelease_tilde(
+        self,
+    ) -> None:
+        """Review 2 L4: Debian revision tilde (2.6.2-1~bpo12+1) parses; 2.6.2~rc1 stays refused."""
+        inst = _load_module("silvasonic_install_r2_l4", _INSTALL_SCRIPT)
+        assert inst.parse_caddy_version("2.6.2-1~bpo12+1") == (2, 6, 2)
+        assert inst.parse_caddy_version("2.6.2+dfsg1-1~deb12u1 h1:abc") == (2, 6, 2)
+        for prerelease in ("2.6.2~rc1", "v2.6.2~beta.1"):
+            with pytest.raises(ValueError):
+                inst.parse_caddy_version(prerelease)
+
+    @pytest.mark.parametrize(
+        ("version_out", "expected_directive"),
+        [
+            ("v2.6.2 h1:debian", "basicauth"),
+            ("2.6.2-13+deb13u1", "basicauth"),
+            ("2.6.2+dfsg1-1 h1:debian", "basicauth"),
+            ("v2.7.6 h1:mid", "basicauth"),
+            ("v2.8.0 h1:new", "basic_auth"),
+            ("v2.10.2 h1:current", "basic_auth"),
+        ],
+    )
+    def test_c1_stage2_renders_caddy_auth_directive_by_version(
+        self, tmp_path: Path, version_out: str, expected_directive: str
+    ) -> None:
+        """C1: Caddy 2.6.2..2.7.x gets basicauth; Caddy >= 2.8.0 gets basic_auth."""
+        root, _ = _setup_station_root(tmp_path)
+        bin_dir, _, _ = _install_fake_tools(tmp_path, root=root, caddy_version_output=None)
+        caddy_bin = root / "usr" / "bin" / "caddy"
+        caddy_bin.parent.mkdir(parents=True, exist_ok=True)
+        caddy_bin.write_text(
+            f"#!{sys.executable}\nimport sys\nsys.stdout.write({version_out!r} + '\\n')\n",
+            encoding="utf-8",
+        )
+        caddy_bin.chmod(0o755)
+        _init_station_env(bin_dir, root)
+        tb, _ = _build_stage2_tarball(tmp_path, stage=2)
+
+        code, out = _run_installer(
+            bin_dir,
+            ["--root", str(root), "install", "--skip-models", str(tb)],
+            isolated_path=True,
+        )
+        assert code == 0, out
+        rendered = (root / "etc" / "caddy" / "Caddyfile").read_text(encoding="utf-8")
+        active_lines = [
+            ln.strip()
+            for ln in rendered.splitlines()
+            if ln.strip() and not ln.strip().startswith("#")
+        ]
+        other_directive = "basic_auth" if expected_directive == "basicauth" else "basicauth"
+        assert any(ln.startswith(f"{expected_directive} ") for ln in active_lines), active_lines
+        assert not any(ln.startswith(f"{other_directive} ") for ln in active_lines), active_lines
+
+    def test_c1_refuses_caddy_2_6_1_quoting_found_and_minimum_and_garbage_first_line(
+        self, tmp_path: Path
+    ) -> None:
+        """C1: < 2.6.2 refuses naming found & minimum; garbage refuses quoting first line only."""
+        c_old = tmp_path / "old_261"
+        c_old.mkdir()
+        root_old, _ = _setup_station_root(c_old)
+        bin_old, _, _ = _install_fake_tools(c_old, root=root_old, caddy_version_output=None)
+        caddy_old = root_old / "usr" / "bin" / "caddy"
+        caddy_old.parent.mkdir(parents=True, exist_ok=True)
+        caddy_old.write_text(
+            f"#!{sys.executable}\nimport sys\nsys.stdout.write('v2.6.1 h1:tooold\\n')\n",
+            encoding="utf-8",
+        )
+        caddy_old.chmod(0o755)
+        _init_station_env(bin_old, root_old)
+        tb_old, _ = _build_stage2_tarball(c_old, stage=2)
+        before_old = _tree_digest(root_old)
+
+        rc_old, out_old = _run_installer(
+            bin_old,
+            ["--root", str(root_old), "install", "--skip-models", str(tb_old)],
+            isolated_path=True,
+        )
+        assert rc_old == 3, out_old
+        assert "2.6.1" in out_old["error"] and "2.6.2" in out_old["error"], out_old
+        assert _tree_digest(root_old) == before_old
+
+        c_bad = tmp_path / "garbage_multiline"
+        c_bad.mkdir()
+        root_bad, _ = _setup_station_root(c_bad)
+        bin_bad, _, _ = _install_fake_tools(c_bad, root=root_bad, caddy_version_output=None)
+        caddy_bad = root_bad / "usr" / "bin" / "caddy"
+        caddy_bad.parent.mkdir(parents=True, exist_ok=True)
+        caddy_bad.write_text(
+            f"#!{sys.executable}\n"
+            "import sys\n"
+            "sys.stdout.write('unparsable-first-line-token\\nsecond-line-extra-detail\\n')\n",
+            encoding="utf-8",
+        )
+        caddy_bad.chmod(0o755)
+        _init_station_env(bin_bad, root_bad)
+        tb_bad, _ = _build_stage2_tarball(c_bad, stage=2)
+        before_bad = _tree_digest(root_bad)
+
+        rc_bad, out_bad = _run_installer(
+            bin_bad,
+            ["--root", str(root_bad), "install", "--skip-models", str(tb_bad)],
+            isolated_path=True,
+        )
+        assert rc_bad == 3, out_bad
+        assert "unparsable-first-line-token" in out_bad["error"], out_bad
+        assert "second-line-extra-detail" not in out_bad["error"], out_bad
+        assert _tree_digest(root_bad) == before_bad
+
+    def test_c2_probed_caddy_binary_matches_dropin_execstart_and_ignores_path_decoy(
+        self, tmp_path: Path
+    ) -> None:
+        """C2 (L2): probe uses the exact binary named by caddy drop-in ExecStart=, never PATH."""
+        inst = _load_module("silvasonic_install_c2", _INSTALL_SCRIPT)
+        dropin_text = (
+            _NATIVE_DIR / "stage2" / "caddy" / "caddy.service.d" / "silvasonic.conf"
+        ).read_text(encoding="utf-8")
+        dropin_exec_lines = [
+            ln.split("=", 1)[1].strip()
+            for ln in dropin_text.splitlines()
+            if ln.strip().startswith("ExecStart=") and ln.split("=", 1)[1].strip()
+        ]
+        assert dropin_exec_lines, "shipped caddy drop-in must declare a non-empty ExecStart="
+        expected_binary = dropin_exec_lines[-1].split()[0]
+        assert inst._caddy_binary_from_dropin(dropin_text) == expected_binary
+
+        # Case 1: newer caddy (2.10.2) on PATH must NOT mask an older 2.6.1 at /usr/bin/caddy.
+        c1 = tmp_path / "path_decoy"
+        c1.mkdir()
+        root1, _ = _setup_station_root(c1)
+        bin1, _, _ = _install_fake_tools(
+            c1, root=root1, caddy_version_output="v2.10.2 h1:pathdecoy"
+        )
+        # Put a newer decoy directly on PATH (bin1/caddy) and old 2.6.1 at <root>/usr/bin/caddy.
+        decoy = bin1 / "caddy"
+        decoy.write_text(
+            f"#!{sys.executable}\nimport sys\nsys.stdout.write('v2.10.2 h1:pathdecoy\\n')\n",
+            encoding="utf-8",
+        )
+        decoy.chmod(0o755)
+        real_target = root1 / expected_binary.lstrip("/")
+        real_target.parent.mkdir(parents=True, exist_ok=True)
+        real_target.write_text(
+            f"#!{sys.executable}\nimport sys\nsys.stdout.write('v2.6.1 h1:oldreal\\n')\n",
+            encoding="utf-8",
+        )
+        real_target.chmod(0o755)
+        _init_station_env(bin1, root1)
+        tb1, _ = _build_stage2_tarball(c1, stage=2)
+        rc1, out1 = _run_installer(
+            bin1, ["--root", str(root1), "install", "--skip-models", str(tb1)]
+        )
+        assert rc1 == 3, out1
+        assert "2.6.1" in out1["error"], out1
+
+        # Case 2: if the drop-in ExecStart= points to /usr/local/bin/caddy, probing /usr/bin/caddy
+        # alone must fail because the probe follows the drop-in's binary path.
+        c2 = tmp_path / "custom_dropin_bin"
+        c2.mkdir()
+        root2, _ = _setup_station_root(c2)
+        bin2, _, _ = _install_fake_tools(c2, root=root2, caddy_version_output=None)
+        usr_bin_caddy = root2 / "usr" / "bin" / "caddy"
+        usr_bin_caddy.parent.mkdir(parents=True, exist_ok=True)
+        usr_bin_caddy.write_text(
+            f"#!{sys.executable}\nimport sys\nsys.stdout.write('v2.10.2 h1:wrongpath\\n')\n",
+            encoding="utf-8",
+        )
+        usr_bin_caddy.chmod(0o755)
+        _init_station_env(bin2, root2)
+        custom_dropin = dropin_text.replace(
+            f"ExecStart={expected_binary} ",
+            "ExecStart=/usr/local/bin/caddy ",
+        ).encode("utf-8")
+        dropin_rel = "deploy/native/stage2/caddy/caddy.service.d/silvasonic.conf"
+        tb2, _ = _build_stage2_tarball(
+            c2,
+            stage=2,
+            extra_files={dropin_rel: (custom_dropin, False)},
+        )
+        rc2, out2 = _run_installer(
+            bin2,
+            ["--root", str(root2), "install", "--skip-models", str(tb2)],
+            isolated_path=True,
+        )
+        assert rc2 == 3, out2
+        assert "/usr/local/bin/caddy" in out2["error"], out2
+
+        # Once /usr/local/bin/caddy exists under root, the same tarball installs and renders.
+        local_caddy = root2 / "usr" / "local" / "bin" / "caddy"
+        local_caddy.parent.mkdir(parents=True, exist_ok=True)
+        local_caddy.write_text(
+            f"#!{sys.executable}\nimport sys\nsys.stdout.write('v2.6.2 h1:localbin\\n')\n",
+            encoding="utf-8",
+        )
+        local_caddy.chmod(0o755)
+        rc2_ok, out2_ok = _run_installer(
+            bin2,
+            ["--root", str(root2), "install", "--skip-models", str(tb2)],
+            isolated_path=True,
+        )
+        assert rc2_ok == 0, out2_ok
+        caddy_text = (root2 / "etc" / "caddy" / "Caddyfile").read_text(encoding="utf-8")
+        assert "basicauth /* {" in caddy_text
+
+    def test_r2_l3_caddy_probe_honors_effective_dropin_merge_order_including_host_dropins(
+        self, tmp_path: Path
+    ) -> None:
+        """Review 2 L3: probe follows effective systemd drop-in merge order by filename."""
+        # Case 1: /etc/systemd/system/caddy.service.d/zz-local.conf overrides silvasonic.conf.
+        c1 = tmp_path / "etc_override"
+        c1.mkdir()
+        root1, _ = _setup_station_root(c1)
+        bin1, _, _ = _install_fake_tools(c1, root=root1, caddy_version_output="v2.10.2 h1:distro")
+        opt_x = root1 / "opt" / "x" / "caddy"
+        opt_x.parent.mkdir(parents=True, exist_ok=True)
+        opt_x.write_text(
+            f"#!{sys.executable}\nimport sys\nsys.stdout.write('v2.6.1 h1:oldlocal\\n')\n",
+            encoding="utf-8",
+        )
+        opt_x.chmod(0o755)
+        zz_etc = root1 / "etc" / "systemd" / "system" / "caddy.service.d" / "zz-local.conf"
+        zz_etc.parent.mkdir(parents=True, exist_ok=True)
+        zz_etc.write_text(
+            "[Service]\nExecStart=\nExecStart=/opt/x/caddy run --config /etc/caddy/Caddyfile\n",
+            encoding="utf-8",
+        )
+        _init_station_env(bin1, root1)
+        tb1, _ = _build_stage2_tarball(c1, stage=2)
+        before1 = _tree_digest(root1)
+
+        rc1, out1 = _run_installer(
+            bin1, ["--root", str(root1), "install", "--skip-models", str(tb1)]
+        )
+        assert rc1 == 3, out1
+        assert "/opt/x/caddy" in out1["error"] and "2.6.1" in out1["error"], out1
+        assert _tree_digest(root1) == before1
+
+        # Case 2: /run/systemd/system/caddy.service.d/zz-runtime.conf sorts after silvasonic.conf
+        # and selects a 2.6.2 binary -> installer renders basicauth (not basic_auth).
+        c2 = tmp_path / "run_override"
+        c2.mkdir()
+        root2, _ = _setup_station_root(c2)
+        bin2, _, _ = _install_fake_tools(c2, root=root2, caddy_version_output="v2.10.2 h1:distro")
+        opt_y = root2 / "opt" / "y" / "caddy"
+        opt_y.parent.mkdir(parents=True, exist_ok=True)
+        opt_y.write_text(
+            f"#!{sys.executable}\nimport sys\nsys.stdout.write('v2.6.2 h1:runbin\\n')\n",
+            encoding="utf-8",
+        )
+        opt_y.chmod(0o755)
+        zz_run = root2 / "run" / "systemd" / "system" / "caddy.service.d" / "zz-runtime.conf"
+        zz_run.parent.mkdir(parents=True, exist_ok=True)
+        zz_run.write_text(
+            "[Service]\nExecStart=\nExecStart=/opt/y/caddy run --config /etc/caddy/Caddyfile\n",
+            encoding="utf-8",
+        )
+        # Also place 00-before.conf sorting BEFORE silvasonic.conf -> must NOT win over silvasonic.
+        early_etc = root2 / "etc" / "systemd" / "system" / "caddy.service.d" / "00-before.conf"
+        early_etc.parent.mkdir(parents=True, exist_ok=True)
+        early_etc.write_text(
+            "[Service]\nExecStart=\nExecStart=/opt/missing/caddy run\n",
+            encoding="utf-8",
+        )
+        _init_station_env(bin2, root2)
+        tb2, _ = _build_stage2_tarball(c2, stage=2)
+
+        rc2, out2 = _run_installer(
+            bin2, ["--root", str(root2), "install", "--skip-models", str(tb2)]
+        )
+        assert rc2 == 0, out2
+        caddy_text2 = (root2 / "etc" / "caddy" / "Caddyfile").read_text(encoding="utf-8")
+        assert "basicauth /* {" in caddy_text2
+
+        # Case 3: 00-before.conf alone (without zz-runtime.conf) is overridden by silvasonic.conf.
+        zz_run.unlink()
+        rc3, out3 = _run_installer(
+            bin2, ["--root", str(root2), "install", "--skip-models", str(tb2)]
+        )
+        assert rc3 == 0, out3
+        caddy_text3 = (root2 / "etc" / "caddy" / "Caddyfile").read_text(encoding="utf-8")
+        assert "basic_auth /* {" in caddy_text3
 
     def test_stage1_install_never_checks_caddy_or_touches_stage2_files(
         self, tmp_path: Path
@@ -1383,6 +1686,28 @@ class TestStage2InstallHostFilesDropinsAndBoundary:
         assert (b_svc["MemoryHigh"][-1], b_svc["MemoryMax"][-1]) == expected_birdnet
         assert (t_svc["MemoryHigh"][-1], t_svc["MemoryMax"][-1]) == expected_bats
 
+    def test_c4_l5_stage2_under_root_without_meminfo_refuses_exit_3_before_any_change(
+        self, tmp_path: Path
+    ) -> None:
+        """C4 (L5): --root without <root>/proc/meminfo never falls back to host /proc/meminfo."""
+        root, _ = _setup_station_root(tmp_path)
+        meminfo = root / "proc" / "meminfo"
+        meminfo.unlink()
+        bin_dir, log_file, _ = _install_fake_tools(tmp_path, root=root)
+        _init_station_env(bin_dir, root)
+        tb, _ = _build_stage2_tarball(tmp_path, stage=2)
+        before = _tree_digest(root)
+
+        code, out = _run_installer(
+            bin_dir, ["--root", str(root), "install", "--skip-models", str(tb)]
+        )
+        assert code == 3, out
+        assert out["ok"] is False
+        assert "meminfo" in out["error"].lower(), out
+        assert _tree_digest(root) == before
+        calls = [c for c in _read_calls(log_file) if c["tool"] == "systemctl"]
+        assert not calls, calls
+
     @pytest.mark.parametrize(
         ("data_root", "expect_protect_home", "expect_rw_rewrite"),
         [
@@ -1656,6 +1981,42 @@ class TestStage2InstallHostFilesDropinsAndBoundary:
         )
         assert code2 == 0, out2
         assert key_path.read_text(encoding="ascii").strip() == raw_key
+
+    def test_c4_l4_existing_credentials_dir_tightened_to_0700_without_overwriting_key(
+        self, tmp_path: Path
+    ) -> None:
+        """C4 (L4): pre-existing 0755 credentials dir with a key is tightened to 0700."""
+        root, _ = _setup_station_root(tmp_path)
+        bin_dir, _, _ = _install_fake_tools(tmp_path, root=root)
+        _init_station_env(bin_dir, root)
+        tb, _ = _build_stage2_tarball(tmp_path, stage=2)
+
+        cred_dir = root / "etc" / "silvasonic" / "credentials"
+        cred_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(cred_dir, 0o755)
+        existing_key = base64.urlsafe_b64encode(b"A" * 32).decode("ascii")
+        key_path = cred_dir / "encryption-key"
+        key_path.write_text(existing_key, encoding="ascii")
+        os.chmod(key_path, 0o600)
+        fleet_token = cred_dir / "fleet-token"
+        fleet_token.write_text("sft_preexisting_token_001\n", encoding="ascii")
+        os.chmod(fleet_token, 0o600)
+
+        # Dry run must NOT chmod the directory.
+        rc_dry, out_dry = _run_installer(
+            bin_dir, ["--root", str(root), "--dry-run", "install", "--skip-models", str(tb)]
+        )
+        assert rc_dry == 0, out_dry
+        assert (cred_dir.stat().st_mode & 0o777) == 0o755
+
+        # Live install tightens credentials dir to 0700 while preserving existing key & token.
+        rc, out = _run_installer(
+            bin_dir, ["--root", str(root), "install", "--skip-models", str(tb)]
+        )
+        assert rc == 0, out
+        assert (cred_dir.stat().st_mode & 0o777) == 0o700
+        assert key_path.read_text(encoding="ascii") == existing_key
+        assert fleet_token.read_text(encoding="ascii") == "sft_preexisting_token_001\n"
 
     def test_no_start_target_suppresses_all_stage2_service_starts_and_restarts(
         self, tmp_path: Path
@@ -5170,6 +5531,186 @@ class TestStage2RollbackAndDataMonotonicity:
         assert ver_b == 2, f"expected v2 restored, got v{ver_b}"
         assert (2, "v2-kept-data") in rows_b
 
+    def test_c3_rerun_adopts_own_interrupted_migration_record_after_kill_before_switch(
+        self, tmp_path: Path
+    ) -> None:
+        """C3 (L1): killing v1->v2 after migration & before switch is adopted cleanly on re-run."""
+        rec1 = "silvasonic-recorder@0869-0389-00000001.service"
+
+        def _setup_killed_upgrade(case_dir: Path) -> tuple[Path, Path, Path, Path, Path, str, str]:
+            case_dir.mkdir()
+            root, data_dir = _setup_station_root(case_dir)
+            db_path = data_dir / "database" / "silvasonic.db"
+            _create_station_sqlite_db(db_path, schema_version=1, station_name="c3-v1-orig")
+            bin_dir, _, state_file = _install_fake_tools(case_dir, root=root, active_units=[rec1])
+            _init_station_env(bin_dir, root)
+
+            tb_v1, rel_v1 = _build_stage2_tarball(
+                case_dir,
+                version="0.13.0",
+                commit="1" * 40,
+                stage=2,
+                min_schema_version=1,
+                venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=1),
+            )
+            rc1, out1 = _run_installer(
+                bin_dir,
+                [
+                    "--root",
+                    str(root),
+                    "install",
+                    "--containers-stopped",
+                    "--check-timeout",
+                    "3",
+                    str(tb_v1),
+                ],
+            )
+            assert rc1 == 0, out1
+            assert not (root / "opt" / "silvasonic" / "previous").exists()
+
+            tb_v2, rel_v2 = _build_stage2_tarball(
+                case_dir,
+                version="0.14.0",
+                commit="2" * 40,
+                stage=2,
+                min_schema_version=2,
+                venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=2),
+            )
+
+            # Kill the first v1->v2 run with SIGKILL right after pre-switch migration and
+            # immediately before switching previous/current symlinks (L1 scenario).
+            kill_harness = (
+                "import importlib.util, os, signal, sys\n"
+                f"script_path = {str(_INSTALL_SCRIPT)!r}\n"
+                "spec = importlib.util.spec_from_file_location('inst_kill', script_path)\n"
+                "assert spec and spec.loader\n"
+                "inst = importlib.util.module_from_spec(spec)\n"
+                "sys.modules['inst_kill'] = inst\n"
+                "spec.loader.exec_module(inst)\n"
+                "def _kill_before_switch(*args, **kwargs):\n"
+                "    os.kill(os.getpid(), signal.SIGKILL)\n"
+                "inst._atomic_symlink = _kill_before_switch\n"
+                f"argv = ['--root', {str(root)!r}, 'install', '--check-timeout', '3', "
+                f"{str(tb_v2)!r}]\n"
+                "inst.main(argv)\n"
+            )
+            env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"}
+            proc = subprocess.run(
+                [sys.executable, "-c", kill_harness],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            assert proc.returncode == -signal.SIGKILL, (
+                f"expected SIGKILL (-9), got {proc.returncode}, stderr={proc.stderr!r}"
+            )
+            assert (root / "opt" / "silvasonic" / "current").resolve().name == rel_v1
+            assert not (root / "opt" / "silvasonic" / "previous").exists()
+            ver_mid, _, _ = _read_db_summary(db_path)
+            assert ver_mid == 2
+            mig_rec = json.loads(
+                (root / "opt" / "silvasonic" / "last-migration.json").read_text(encoding="utf-8")
+            )
+            assert mig_rec["completed"] is False
+            assert mig_rec["from_release"] == rel_v1
+            assert mig_rec["to_release"] == rel_v2
+            return root, db_path, bin_dir, state_file, tb_v2, rel_v1, rel_v2
+
+        # Sub-case A: second run fails Recorder check -> adopts incomplete migration record,
+        # rolls back DB to schema 1 non-destructively, preserves schema-2 set-aside, restarts v1.
+        root_a, db_a, bin_a, state_a, tb_a2, rel_a1, _ = _setup_killed_upgrade(
+            tmp_path / "c3_rollback"
+        )
+        st_a = json.loads(state_a.read_text(encoding="utf-8"))
+        st_a["fail_modes"][rec1] = "wrong_version"
+        state_a.write_text(json.dumps(st_a), encoding="utf-8")
+
+        rc_a, out_a = _run_installer(
+            bin_a, ["--root", str(root_a), "install", "--check-timeout", "0.5", str(tb_a2)]
+        )
+        assert rc_a == 5, out_a
+        assert out_a["rolled_back"] is True, out_a
+        assert out_a["database_restored"] is True, out_a
+        assert out_a["rollback"]["database_rollback"]["performed"] is True, out_a
+        assert out_a["stage2_services_started"] is True, out_a
+        assert (root_a / "opt" / "silvasonic" / "current").resolve().name == rel_a1
+        ver_a, _, rows_a = _read_db_summary(db_a)
+        assert ver_a == 1, f"expected DB restored to schema 1, got {ver_a}"
+        assert (1, "c3-v1-orig") in rows_a
+        set_aside = list(db_a.parent.glob("silvasonic.db.rollback-*"))
+        assert len(set_aside) == 1, set_aside
+        ver_aside, _, rows_aside = _read_db_summary(set_aside[0])
+        assert ver_aside == 2
+        assert (1, "c3-v1-orig") in rows_aside
+        assert not (root_a / "opt" / "silvasonic" / "last-migration.json").exists()
+
+        # Sub-case B: second run with healthy Recorder finishes cleanly with zero manual steps.
+        root_b, db_b, bin_b, _, tb_b2, _, rel_b2 = _setup_killed_upgrade(tmp_path / "c3_succeed")
+        rc_b, out_b = _run_installer(
+            bin_b, ["--root", str(root_b), "install", "--check-timeout", "3", str(tb_b2)]
+        )
+        assert rc_b == 0, out_b
+        assert (root_b / "opt" / "silvasonic" / "current").resolve().name == rel_b2
+        ver_b, _, rows_b = _read_db_summary(db_b)
+        assert ver_b == 2
+        assert (1, "c3-v1-orig") in rows_b
+        final_rec = json.loads(
+            (root_b / "opt" / "silvasonic" / "last-migration.json").read_text(encoding="utf-8")
+        )
+        assert final_rec["completed"] is True, final_rec
+
+    def test_l1_explicit_rollback_with_broken_caddy_refuses_before_switching_current(
+        self, tmp_path: Path
+    ) -> None:
+        """Review 1 L1: broken/missing Caddy probe on rollback refuses before switching current."""
+        root, _ = _setup_station_root(tmp_path)
+        bin_dir, log_file, _ = _install_fake_tools(tmp_path, root=root)
+        _init_station_env(bin_dir, root)
+
+        tb_v1, rel_v1 = _build_stage2_tarball(
+            tmp_path / "v1", version="0.13.0", commit="1" * 40, stage=2
+        )
+        tb_v2, rel_v2 = _build_stage2_tarball(
+            tmp_path / "v2", version="0.14.0", commit="2" * 40, stage=2
+        )
+        assert (
+            _run_installer(bin_dir, ["--root", str(root), "install", "--skip-models", str(tb_v1)])[
+                0
+            ]
+            == 0
+        )
+        assert (
+            _run_installer(bin_dir, ["--root", str(root), "install", "--skip-models", str(tb_v2)])[
+                0
+            ]
+            == 0
+        )
+        assert (root / "opt" / "silvasonic" / "current").resolve().name == rel_v2
+        assert (root / "opt" / "silvasonic" / "previous").resolve().name == rel_v1
+
+        # Break Caddy binary so its version output is unparsable.
+        caddy_bin = root / "usr" / "bin" / "caddy"
+        caddy_bin.write_text(
+            f"#!{sys.executable}\nimport sys\nsys.stdout.write('corrupt-caddy-output\\n')\n",
+            encoding="utf-8",
+        )
+        caddy_bin.chmod(0o755)
+
+        log_file.write_text("", encoding="utf-8")
+        before_rb = _tree_digest(root)
+
+        rc, out = _run_installer(bin_dir, ["--root", str(root), "rollback"])
+        assert rc == 3, out
+        assert out["ok"] is False
+        assert "caddy" in out["error"].lower(), out
+        assert (root / "opt" / "silvasonic" / "current").resolve().name == rel_v2, (
+            f"rollback switched current before probing Caddy: {out}"
+        )
+        assert (root / "opt" / "silvasonic" / "previous").resolve().name == rel_v1
+        assert _tree_digest(root) == before_rb
+        assert not any(c["tool"] == "systemctl" for c in _read_calls(log_file))
+
     def test_c4_f2_d5_explicit_rollback_refuses_completed_or_missing_and_supports_flags(
         self, tmp_path: Path
     ) -> None:
@@ -7432,3 +7973,246 @@ class TestStage2IsolationZstdAndDocstring:
         assert "database" in epilog_lower and "stopped" in epilog_lower, (
             "_HELP_EPILOG missing D1 database rollback outcome under exit code 5"
         )
+
+    @pytest.mark.parametrize(
+        ("label", "raw_bytes"),
+        [
+            ("truncated_json", b'{"files": ['),
+            ("list_instead_of_object", b'["etc/systemd/system/silvasonic.target"]'),
+            ("missing_files_key", b'{"release": "0.13.0+11111111", "stage2_start_pending": false}'),
+            ("wrong_type_files", b'{"files": "not-a-list"}'),
+            ("wrong_type_pending", b'{"files": [], "stage2_start_pending": "yes"}'),
+            ("invalid_utf8", b"\xff\xfe\x00"),
+            ("symlink", None),
+        ],
+    )
+    def test_c5_corrupt_managed_host_files_raises_named_error_in_every_reader(
+        self, tmp_path: Path, label: str, raw_bytes: bytes | None
+    ) -> None:
+        """C5 (accept L2): every reader raises ManagedHostStateError with path on corrupt state."""
+        inst = _load_module("silvasonic_install_c5", _INSTALL_SCRIPT)
+        root = tmp_path / label
+        state_path = root / "opt" / "silvasonic" / "managed-host-files.json"
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        if raw_bytes is None:
+            decoy = tmp_path / f"{label}_decoy.json"
+            decoy.write_text('{"files": []}\n', encoding="utf-8")
+            state_path.symlink_to(decoy)
+        else:
+            state_path.write_bytes(raw_bytes)
+
+        for reader in (
+            lambda: inst._load_managed_host_state(root),
+            lambda: inst._load_managed_host_files(root),
+            lambda: inst._load_preserved_host_files(root),
+            lambda: inst._is_stage2_start_pending(root),
+            lambda: inst._set_stage2_start_pending(root, False),
+        ):
+            with pytest.raises(inst.ManagedHostStateError) as exc_info:
+                reader()
+            assert str(state_path) in str(exc_info.value), str(exc_info.value)
+
+    def test_c5_cli_install_reports_named_error_on_corrupt_managed_host_files(
+        self, tmp_path: Path
+    ) -> None:
+        """C5: CLI install surfaces ManagedHostStateError naming the corrupt state file."""
+        root, _ = _setup_station_root(tmp_path)
+        bin_dir, _, _ = _install_fake_tools(tmp_path, root=root)
+        _init_station_env(bin_dir, root)
+        tb, _ = _build_stage2_tarball(tmp_path, stage=2)
+        state_path = root / "opt" / "silvasonic" / "managed-host-files.json"
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        state_path.write_bytes(b'{"files": [')
+
+        code, out = _run_installer(
+            bin_dir, ["--root", str(root), "install", "--skip-models", str(tb)]
+        )
+        assert code == 1, out
+        assert out["ok"] is False
+        assert str(state_path) in out["error"], out
+
+    def test_m1_corrupt_managed_state_on_upgrade_and_fresh_install_refused_before_any_change(
+        self, tmp_path: Path
+    ) -> None:
+        """Review 1 M1: corrupt managed-host-files.json refuses in preflight with zero mutations."""
+        # Case 1: Stage 2 v1->v2 upgrade with truncated managed-host-files.json must NOT migrate
+        # the DB, must NOT switch current, and must leave the tree digest and systemctl untouched.
+        c_up = tmp_path / "upgrade"
+        c_up.mkdir()
+        root, data_dir = _setup_station_root(c_up)
+        db_path = data_dir / "database" / "silvasonic.db"
+        _create_station_sqlite_db(db_path, schema_version=1, station_name="m1-v1")
+        bin_dir, log_file, _ = _install_fake_tools(c_up, root=root)
+        _init_station_env(bin_dir, root)
+
+        tb_v1, rel_v1 = _build_stage2_tarball(
+            c_up,
+            version="0.13.0",
+            commit="1" * 40,
+            stage=2,
+            min_schema_version=1,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=1),
+        )
+        rc1, out1 = _run_installer(
+            bin_dir,
+            ["--root", str(root), "install", "--containers-stopped", "--skip-models", str(tb_v1)],
+        )
+        assert rc1 == 0, out1
+
+        state_path = root / "opt" / "silvasonic" / "managed-host-files.json"
+        state_path.write_bytes(b'{"files": [')
+        tb_v2, _ = _build_stage2_tarball(
+            c_up,
+            version="0.14.0",
+            commit="2" * 40,
+            stage=2,
+            min_schema_version=2,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=2),
+        )
+        log_file.write_text("", encoding="utf-8")
+        before_upgrade = _tree_digest(root)
+
+        rc2, out2 = _run_installer(
+            bin_dir, ["--root", str(root), "install", "--skip-models", str(tb_v2)]
+        )
+        assert rc2 == 1, out2
+        assert out2["ok"] is False
+        assert str(state_path) in out2["error"], out2
+        assert (root / "opt" / "silvasonic" / "current").resolve().name == rel_v1
+        ver_after, _, _ = _read_db_summary(db_path)
+        assert ver_after == 1, f"DB was migrated to schema {ver_after} despite corrupt state file!"
+        assert _tree_digest(root) == before_upgrade
+        assert not any(c["tool"] == "systemctl" for c in _read_calls(log_file))
+
+        # Case 2: Fresh install with pre-existing corrupt managed-host-files.json leaves zero
+        # mutations under --root (no lock file, no unpacked release, no current symlink).
+        c_fresh = tmp_path / "fresh"
+        c_fresh.mkdir()
+        root_f, _ = _setup_station_root(c_fresh)
+        bin_f, log_f, _ = _install_fake_tools(c_fresh, root=root_f)
+        _init_station_env(bin_f, root_f)
+        tb_f, _ = _build_stage2_tarball(c_fresh, stage=2)
+        state_f = root_f / "opt" / "silvasonic" / "managed-host-files.json"
+        state_f.parent.mkdir(parents=True, exist_ok=True)
+        state_f.write_bytes(b'["not-an-object"]')
+        log_f.write_text("", encoding="utf-8")
+        before_fresh = _tree_digest(root_f)
+
+        rc_f, out_f = _run_installer(
+            bin_f, ["--root", str(root_f), "install", "--skip-models", str(tb_f)]
+        )
+        assert rc_f == 1, out_f
+        assert out_f["ok"] is False
+        assert str(state_f) in out_f["error"], out_f
+        assert not (root_f / "opt" / "silvasonic" / "current").exists()
+        assert _tree_digest(root_f) == before_fresh
+        assert not any(c["tool"] == "systemctl" for c in _read_calls(log_f))
+
+    @pytest.mark.parametrize(
+        ("label", "payload"),
+        [
+            ("non_string_release", {"release": 123, "files": []}),
+            ("unsafe_file_path", {"files": ["../../etc/passwd"]}),
+            (
+                "preserved_entry_not_object",
+                {"files": [], "preserved": {"etc/caddy/Caddyfile": "x"}},
+            ),
+            (
+                "preserved_backup_not_string",
+                {"files": [], "preserved": {"etc/caddy/Caddyfile": {"backup": 42}}},
+            ),
+            (
+                "preserved_backup_missing",
+                {"files": [], "preserved": {"etc/caddy/Caddyfile": {"mode": 420}}},
+            ),
+            (
+                "preserved_backup_unsafe",
+                {"files": [], "preserved": {"etc/caddy/Caddyfile": {"backup": "../escape"}}},
+            ),
+            (
+                "preserved_key_unsafe",
+                {"files": [], "preserved": {"../escape": {"backup": "safe.bak"}}},
+            ),
+            (
+                "preserved_mode_wrong_type",
+                {
+                    "files": [],
+                    "preserved": {"etc/caddy/Caddyfile": {"backup": "safe.bak", "mode": "0644"}},
+                },
+            ),
+            (
+                "preserved_uid_negative",
+                {
+                    "files": [],
+                    "preserved": {"etc/caddy/Caddyfile": {"backup": "safe.bak", "uid": -1}},
+                },
+            ),
+        ],
+    )
+    def test_r2_l2_nested_corrupt_managed_host_files_raises_named_error_in_every_reader(
+        self, tmp_path: Path, label: str, payload: dict[str, Any]
+    ) -> None:
+        """Review 2 L2: wrong-typed or unsafe nested fields raise ManagedHostStateError."""
+        inst = _load_module("silvasonic_install_r2_l2", _INSTALL_SCRIPT)
+        root = tmp_path / label
+        state_path = root / "opt" / "silvasonic" / "managed-host-files.json"
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        state_path.write_text(json.dumps(payload), encoding="utf-8")
+
+        for reader in (
+            lambda: inst._load_managed_host_state(root),
+            lambda: inst._load_managed_host_files(root),
+            lambda: inst._load_preserved_host_files(root),
+            lambda: inst._is_stage2_start_pending(root),
+            lambda: inst._set_stage2_start_pending(root, False),
+        ):
+            with pytest.raises(inst.ManagedHostStateError) as exc_info:
+                reader()
+            assert str(state_path) in str(exc_info.value), str(exc_info.value)
+
+    def test_r2_l2_rollback_with_corrupt_managed_state_refuses_before_lock_or_switch(
+        self, tmp_path: Path
+    ) -> None:
+        """Review 2: explicit rollback with corrupt managed state refuses before lock or switch."""
+        root, _ = _setup_station_root(tmp_path)
+        bin_dir, log_file, _ = _install_fake_tools(tmp_path, root=root)
+        _init_station_env(bin_dir, root)
+
+        tb_v1, _ = _build_stage2_tarball(
+            tmp_path / "v1", version="0.13.0", commit="1" * 40, stage=2
+        )
+        tb_v2, rel_v2 = _build_stage2_tarball(
+            tmp_path / "v2", version="0.14.0", commit="2" * 40, stage=2
+        )
+        assert (
+            _run_installer(bin_dir, ["--root", str(root), "install", "--skip-models", str(tb_v1)])[
+                0
+            ]
+            == 0
+        )
+        assert (
+            _run_installer(bin_dir, ["--root", str(root), "install", "--skip-models", str(tb_v2)])[
+                0
+            ]
+            == 0
+        )
+        # Remove install lock so we prove rollback refuses before creating one.
+        lock_file = root / "opt" / "silvasonic" / ".install.lock"
+        if lock_file.exists():
+            lock_file.unlink()
+        state_path = root / "opt" / "silvasonic" / "managed-host-files.json"
+        state_path.write_text(
+            json.dumps({"files": [], "preserved": {"etc/caddy/Caddyfile": {"backup": 99}}}),
+            encoding="utf-8",
+        )
+        log_file.write_text("", encoding="utf-8")
+        before = _tree_digest(root)
+
+        rc, out = _run_installer(bin_dir, ["--root", str(root), "rollback"])
+        assert rc == 1, out
+        assert out["ok"] is False
+        assert str(state_path) in out["error"], out
+        assert (root / "opt" / "silvasonic" / "current").resolve().name == rel_v2
+        assert not lock_file.exists()
+        assert _tree_digest(root) == before
+        assert not any(c["tool"] == "systemctl" for c in _read_calls(log_file))
