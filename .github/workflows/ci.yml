@@ -124,15 +124,14 @@ jobs:
     # Required check in the repository's ruleset:
     # - When plan and fast succeed and run_full != 'true', this job is skipped at
     #   job level (GitHub treats a skipped required check as passing).
-    # - When plan or fast fails, this job enters its guard step and exits 1 so
-    #   the required check blocks merge even before `fast` is added to the ruleset.
+    # - When plan or fast does not succeed (failure, cancelled, or skipped),
+    #   this job enters its guard step and exits 1 so the required check blocks
+    #   merge even before `fast` is added to the ruleset.
     if: >-
       !cancelled()
-      && (needs.plan.result == 'failure'
-          || needs.fast.result == 'failure'
-          || (needs.plan.result == 'success'
-              && needs.fast.result == 'success'
-              && needs.plan.outputs.run_full == 'true'))
+      && (needs.plan.result != 'success'
+          || needs.fast.result != 'success'
+          || needs.plan.outputs.run_full == 'true')
     permissions:
       contents: read
     # Pinned, not ubuntu-latest: on ubuntu-26.04 (the latest since 2026-11)
