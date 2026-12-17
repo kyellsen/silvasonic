@@ -151,6 +151,61 @@ class TestStationStatus:
         assert components["indexing"] == ("failed", "no_heartbeat")
         assert components["birdnet"] == ("stopped", None)
 
+    async def test_enabled_enrolled_disconnected_mic_degrades_with_reason_and_no_critical_alert(
+        self, client: httpx.AsyncClient, station: Station, status: StaticStatus
+    ) -> None:
+        """F3: unplugged enrolled+enabled mic degrades with named reason, no critical alert."""
+        await station.identity(latitude=53.55, longitude=9.99)
+        await station.add(SettingsSection(section="storage", value=CALM_STORAGE))
+        await station.modules(birdnet=False, cloud_sync=False)
+        await station.add(profile())
+        connected_mic = microphone(hardware_id="0869-0389-CONN1", profile_slug="ultramic_384_evo")
+        unplugged_mic = microphone(
+            hardware_id="0869-0389-DISC1",
+            profile_slug="ultramic_384_evo",
+            enabled=True,
+            enrollment_state="enrolled",
+            connection_state="disconnected",
+        )
+        await station.add(connected_mic, unplugged_mic)
+        status.beats += [
+            recorder_heartbeat(connected_mic),
+            processor_heartbeat(indexer=(True, "idle"), janitor=(True, "housekeeping")),
+            heartbeat("controller"),
+        ]
+
+        body = (await client.get("/api/v1/station/status")).json()
+        assert body["state"] == "degraded"
+        assert body["recording"]["recording_count"] == 1
+        assert body["recording"]["expected_count"] == 1
+        assert body["alerts"] == {"critical_count": 0, "warning_count": 0}
+        components = _components(body)
+        assert components[f"capture:{connected_mic.id}"] == ("running", None)
+        assert components[f"capture:{unplugged_mic.id}"] == ("stopped", "microphone_not_connected")
+
+    async def test_one_of_two_connected_microphones_not_recording_is_error(
+        self, client: httpx.AsyncClient, station: Station, status: StaticStatus
+    ) -> None:
+        """F3: a connected, enrolled, enabled mic that does not record puts the station in error."""
+        await station.identity(latitude=53.55, longitude=9.99)
+        await station.add(SettingsSection(section="storage", value=CALM_STORAGE))
+        await station.modules(birdnet=False, cloud_sync=False)
+        await station.add(profile())
+        good_mic = microphone(hardware_id="0869-0389-GOOD1", profile_slug="ultramic_384_evo")
+        bad_mic = microphone(hardware_id="0869-0389-BAD1", profile_slug="ultramic_384_evo")
+        await station.add(good_mic, bad_mic)
+        status.beats += [
+            recorder_heartbeat(good_mic),
+            processor_heartbeat(indexer=(True, "idle"), janitor=(True, "housekeeping")),
+            heartbeat("controller"),
+        ]
+
+        body = (await client.get("/api/v1/station/status")).json()
+        assert body["state"] == "error"
+        assert body["recording"]["recording_count"] == 1
+        assert body["recording"]["expected_count"] == 2
+        assert body["alerts"]["critical_count"] == 1
+
     async def test_without_microphones_or_status(
         self, client: httpx.AsyncClient, station: Station, status: StaticStatus
     ) -> None:

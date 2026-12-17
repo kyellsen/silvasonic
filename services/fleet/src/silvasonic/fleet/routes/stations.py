@@ -15,6 +15,7 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Query, Request, Response
 from fastapi.responses import JSONResponse
+from pydantic import ValidationError
 from silvasonic.apikit.pagination import SortOrder, fetch_page
 from silvasonic.apikit.params import (
     DEFAULT_LIMIT,
@@ -29,10 +30,10 @@ from silvasonic.apikit.params import (
 from silvasonic.apikit.problems import ApiError, invalid_parameter, not_found
 from silvasonic.core.schemas import api as v1
 from silvasonic.core.schemas.alerts import AlertCode
-from silvasonic.core.schemas.fleet import AlertCounts, FleetStationHead
+from silvasonic.core.schemas.fleet import AlertCounts, FleetStationHead, StationReport
 from silvasonic.fleet import models
 from silvasonic.fleet.deps import ListeningSince, Now, Session, Settings, WriteSession
-from silvasonic.fleet.judgement import SILENT, STATES, SilenceRule
+from silvasonic.fleet.judgement import DEGRADED, SILENT, STATES, SilenceRule, degraded_reasons
 from silvasonic.fleet.reports import timezone_of
 from sqlalchemy import (
     ColumnElement,
@@ -109,14 +110,27 @@ def state_condition(states: list[str], rule: SilenceRule) -> ColumnElement[bool]
     return or_(*conditions)
 
 
+def _degraded_reasons_of(station: models.Station, *, state: str) -> list[str]:
+    """Server-side reasons when ``state`` is ``degraded``; empty otherwise."""
+    if state != DEGRADED:
+        return []
+    try:
+        parsed = StationReport.model_validate(station.report)
+    except ValidationError:
+        return []
+    return degraded_reasons(parsed, clock_offset_s=station.clock_offset_s)
+
+
 def station_document(row: Any, rule: SilenceRule) -> dict[str, Any]:
     """``FleetStation`` as JSON: the server's own fields and the report as stored."""
     station: models.Station = row.Station
     silent = rule.shown(station.last_report_at, alerted=bool(row.silent_alert))
+    state = SILENT if silent else station.report_state
     head = FleetStationHead(
         id=station.id,
         name=station.name,
-        state=SILENT if silent else station.report_state,
+        state=state,
+        degraded_reasons=_degraded_reasons_of(station, state=state),
         first_report_at=station.first_report_at,
         last_report_at=station.last_report_at,
         silent_since=station.last_report_at if silent else None,

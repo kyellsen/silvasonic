@@ -10,8 +10,9 @@
 # Before the first start:
 #   - the image, for the machine's architecture, under the name in Image=
 #   - the data directory in Volume=, empty or holding a moved fleet.db
-#   - the environment file in EnvironmentFile=, from .env.example, mode 0600:
-#     its NOTIFY_URLS hold the channels' secrets
+#   - the environment file in EnvironmentFile=, from .env.example, mode 0600
+#   - optionally, the second EnvironmentFile= (mode 0600) holding
+#     SILVASONIC_FLEET_SERVER_NOTIFY_URLS with the channels' secrets
 # ==============================================================================
 
 [Unit]
@@ -31,9 +32,19 @@ Network=host
 
 EnvironmentFile=/etc/silvasonic-fleet/fleet.env
 Environment=SILVASONIC_FLEET_SERVER_DB_PATH=/data/fleet/fleet.db
+# Forward notification channel URLs from [Service] EnvironmentFile=- below when
+# that optional file is present; Podman omits a value-less --env key when unset.
+Environment=SILVASONIC_FLEET_SERVER_NOTIFY_URLS
 
 # The database: station tokens, stations, alerts, history.
 Volume=/var/lib/silvasonic-fleet:/data/fleet:Z
+
+# Hardening: the server writes only to /data/fleet (and /tmp for SQLite/Python
+# scratch) and needs no Linux capabilities or privilege escalation.
+DropCapability=ALL
+NoNewPrivileges=true
+ReadOnly=true
+Tmpfs=/tmp
 
 # 503 when the watch has stopped or alarms have not left for 15 minutes.
 # Asks the public listener on loopback, which answers while
@@ -48,14 +59,21 @@ HealthStartPeriod=15s
 
 # Limits for a machine with other duties: measured with two stations
 # (services/fleet/README.md §4), the same as compose.yml.
-PodmanArgs=--memory=256m --cpus=0.5
-
-# The server closes its database and ends its watch on SIGTERM; give it time.
-StopTimeout=30
+# The server closes its database and ends its watch on SIGTERM; --stop-timeout=30
+# lives in PodmanArgs= rather than [Container] StopTimeout= so the unit loads on
+# Podman 4.9 Quadlet (Ubuntu 24.04 / Debian) as well as Podman 5/6.
+PodmanArgs=--memory=256m --cpus=0.5 --stop-timeout=30
 
 [Service]
 Restart=always
-# Above StopTimeout, so systemd does not kill what Podman is still stopping.
+# Optional file for notification channel URLs (mode 0600): systemd's leading '-'
+# ignores a missing file cleanly (Quadlet [Container] EnvironmentFile= has no
+# '-' prefix and treats '-/...' as a relative path). Loaded into the unit's env
+# and forwarded selectively via [Container] Environment=SILVASONIC_FLEET_SERVER_NOTIFY_URLS.
+EnvironmentFile=-/etc/silvasonic-fleet/notify.env
+# Allow time for pulling a newly tagged image before systemd times out start.
+TimeoutStartSec=300
+# Above --stop-timeout, so systemd does not kill what Podman is still stopping.
 TimeoutStopSec=60
 
 [Install]

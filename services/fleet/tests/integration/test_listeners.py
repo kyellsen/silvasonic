@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import json
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -9,6 +10,7 @@ from typing import Any
 import httpx
 import pytest
 from fastapi import FastAPI
+from silvasonic.core.schemas.fleet import MAX_REPORT_BYTES
 from silvasonic.fleet import listeners as listeners_module
 from silvasonic.fleet.app import FleetServer, public_app
 from silvasonic.fleet.listeners import PUBLIC_MAX_HEADER_BYTES, Listeners
@@ -343,3 +345,87 @@ class TestTwoSockets:
                 pass
 
         assert "fleet.admin_on_every_address" in [entry["event"] for entry in logs]
+
+    async def test_public_listener_enforces_exact_256kib_body_limit_with_valid_token(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        example: dict[str, Any],
+        contract: Contract,
+    ) -> None:
+        """F6: over real TCP on the public listener, MAX_REPORT_BYTES+1 is refused 413."""
+        settings = _settings(tmp_path, monkeypatch, HOST="127.0.0.1")
+        clock = FakeClock()
+        listeners = Listeners(FleetServer(settings, clock=clock, notifier=Outbox()))
+        task = await _started(listeners)
+        try:
+            public_host, public_port = Listeners.address(listeners.public)
+            admin_host, admin_port = Listeners.address(listeners.admin)
+            public_url = f"http://{public_host}:{public_port}{PREFIX}/reports"
+            admin_base = f"http://{admin_host}:{admin_port}{PREFIX}"
+
+            async with httpx.AsyncClient(trust_env=False) as http:
+                created_over = await http.post(
+                    f"{admin_base}/station-tokens",
+                    json={"name": "limit-over"},
+                    headers={"X-Silvasonic-Csrf": "1"},
+                )
+                assert created_over.status_code == 201
+                token_over = created_over.json()["token"]
+
+                created_ok = await http.post(
+                    f"{admin_base}/station-tokens",
+                    json={"name": "limit-exact"},
+                    headers={"X-Silvasonic-Csrf": "1"},
+                )
+                assert created_ok.status_code == 201
+                token_ok = created_ok.json()["token"]
+
+                # Exact MAX_REPORT_BYTES + 1 bytes -> 413 payload_too_large.
+                over_report = build_report(example, clock())
+                over_report["station"]["padding"] = ""
+                overhead = len(json.dumps(over_report).encode())
+                over_report["station"]["padding"] = "x" * (MAX_REPORT_BYTES - overhead + 1)
+                over_body = json.dumps(over_report).encode()
+                assert len(over_body) == MAX_REPORT_BYTES + 1
+
+                with capture_logs() as logs:
+                    refused = await http.post(
+                        public_url,
+                        content=over_body,
+                        headers={
+                            **bearer(token_over),
+                            "Content-Type": "application/json",
+                        },
+                    )
+                assert refused.status_code == 413
+                assert refused.headers["content-type"] == "application/problem+json"
+                assert refused.json()["code"] == "payload_too_large"
+                assert refused.headers.get("connection", "").lower() == "close"
+                contract.assert_conforms(refused)
+                refusal_logs = [e for e in logs if e.get("event") == "fleet.report_refused"]
+                assert len(refusal_logs) == 1
+                assert refusal_logs[0]["status"] == 413
+
+                # Exact MAX_REPORT_BYTES bytes -> 204 accepted.
+                exact_report = build_report(example, clock())
+                exact_report["station"]["padding"] = ""
+                exact_overhead = len(json.dumps(exact_report).encode())
+                exact_report["station"]["padding"] = "x" * (MAX_REPORT_BYTES - exact_overhead)
+                exact_body = json.dumps(exact_report).encode()
+                assert len(exact_body) == MAX_REPORT_BYTES
+
+                accepted = await http.post(
+                    public_url,
+                    content=exact_body,
+                    headers={
+                        **bearer(token_ok),
+                        "Content-Type": "application/json",
+                    },
+                )
+                assert accepted.status_code == 204
+                stations = (await http.get(f"{admin_base}/stations")).json()["items"]
+                assert [s["id"] for s in stations] == [exact_report["station"]["id"]]
+        finally:
+            listeners.stop()
+            await task

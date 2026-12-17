@@ -366,16 +366,20 @@ services:
     restart: unless-stopped
     # No env_file: the one container that connects to the internet gets its
     # own variables, not the station's keys and passwords in .env.
+    # Operator-settable keys are pass-through (no value, no ${VAR:-default}):
+    # Compose forwards a key only when set, and the agent's own settings supply
+    # every default. Avoids podman-compose 1.3.0 passing unset ${VAR:-default}
+    # literally.
     environment:
-      SILVASONIC_FLEET_URL: ${SILVASONIC_FLEET_URL:-}
-      SILVASONIC_FLEET_TOKEN: ${SILVASONIC_FLEET_TOKEN:-}
-      SILVASONIC_FLEET_REPORT_INTERVAL_S: ${SILVASONIC_FLEET_REPORT_INTERVAL_S:-60}
-      SILVASONIC_FLEET_ALLOW_HTTP: ${SILVASONIC_FLEET_ALLOW_HTTP:-false}
+      SILVASONIC_FLEET_URL:
+      SILVASONIC_FLEET_TOKEN:
+      SILVASONIC_FLEET_REPORT_INTERVAL_S:
+      SILVASONIC_FLEET_ALLOW_HTTP:
       SILVASONIC_FLEET_STATION_API_URL: http://api:8000
       SILVASONIC_FLEET_AGENT_PORT: "9300"  # Container port of the health endpoint
       SILVASONIC_REDIS_URL: redis://redis:6379/0
-      SILVASONIC_HEARTBEAT_INTERVAL_S: ${SILVASONIC_HEARTBEAT_INTERVAL_S:-10}
-      SILVASONIC_DEVELOPMENT_MODE: ${SILVASONIC_DEVELOPMENT_MODE:-false}
+      SILVASONIC_HEARTBEAT_INTERVAL_S:
+      SILVASONIC_DEVELOPMENT_MODE:
       SILVASONIC_RUNTIME_PATH: /run/silvasonic
     volumes:
       - ${SILVASONIC_RUNTIME_PATH}/fleet-agent:/run/silvasonic/fleet-agent:z

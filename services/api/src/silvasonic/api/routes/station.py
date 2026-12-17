@@ -20,7 +20,7 @@ from typing import Annotated, Any
 
 import structlog
 from fastapi import APIRouter, Header, Response
-from silvasonic.api.activity import activity_of, clock_synced, expected_to_record
+from silvasonic.api.activity import activity_of, clock_synced
 from silvasonic.api.alerts import (
     ANALYSIS_STALL,
     ANALYSIS_WINDOW,
@@ -68,6 +68,7 @@ from silvasonic.core.database.models import Microphone, Module, Recording, Setti
 from silvasonic.core.database.types import from_epoch_us, to_epoch_us
 from silvasonic.core.schemas import api as v1
 from silvasonic.core.schemas.analysis import ANALYZER_MODULES
+from silvasonic.core.schemas.microphone_judgement import judge_microphone
 from silvasonic.core.schemas.settings import StationSettings
 from sqlalchemy import ColumnElement, Integer, String, and_, case, func, or_, select, type_coerce
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -469,10 +470,22 @@ async def get_station_status(
     facts, enabled, station = reading.facts, reading.enabled, reading.station
     storage, rows, sync, synced = facts.storage, facts.rows, facts.sync, facts.clock_synced
 
-    expected = [row for row in rows if expected_to_record(row.microphone)]
+    activities = [
+        (row, activity_of(row.microphone, row.last_segment_at, heartbeats)) for row in rows
+    ]
+    judgements = [
+        judge_microphone(
+            enabled=row.microphone.enabled,
+            enrollment_state=row.microphone.enrollment_state,
+            connection_state=row.microphone.connection_state,
+            recording_state=activity.state,
+        )
+        for row, activity in activities
+    ]
+    expected_count = sum(judgement.expected for judgement in judgements)
     recording_count = sum(
-        activity_of(row.microphone, row.last_segment_at, heartbeats).state == "recording"
-        for row in expected
+        judgement.expected and activity.state == "recording"
+        for (_, activity), judgement in zip(activities, judgements, strict=True)
     )
     last_segment_at = max(
         (row.last_segment_at for row in rows if row.last_segment_at is not None), default=None
@@ -495,10 +508,11 @@ async def get_station_status(
         state=overall_state(
             heartbeats_available=heartbeats.available,
             recording_count=recording_count,
-            expected_count=len(expected),
+            expected_count=expected_count,
             components=components,
             retention_level=storage.retention_level,
             clock_synced=synced,
+            microphone_judgements=judgements,
         ),
         time=now,
         clock=v1.ClockStatus(synced=synced),
@@ -507,7 +521,7 @@ async def get_station_status(
         storage=storage,
         recording=v1.RecordingSummary(
             recording_count=recording_count,
-            expected_count=len(expected),
+            expected_count=expected_count,
             last_segment_at=last_segment_at,
         ),
         analysis=v1.AnalysisSummary(pending_count=reading.analysis.pending_count),
