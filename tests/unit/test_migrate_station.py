@@ -3039,7 +3039,7 @@ class TestMigrateFailuresAndResume:
             assert out["ok"] is False
             assert out["failed_step"] == "snapshot_database"
             assert out["recording"] is True
-            assert out["completed_steps"] == ["preflight_check", "stop_containers"]
+            assert out["completed_steps"] == ["preflight_check", "fetch_models", "stop_containers"]
             assert fx.old_data_dir.is_dir()
             calls = _read_calls(fx.log_file)
             assert not any(
@@ -7480,13 +7480,14 @@ class TestMigratePreStopModelFetch:
             assert out_dry["ok"] is True
             plan = out_dry["plan"]
             fetch_idx = next(i for i, s in enumerate(plan) if "fetch" in s.lower())
+            stop_ctr_idx = next(i for i, s in enumerate(plan) if "silvasonic.service" in s.lower())
             snap_idx = next(i for i, s in enumerate(plan) if "snapshot" in s.lower())
             stop_rec_idx = next(
                 i
                 for i, s in enumerate(plan)
                 if "active recorder" in s.lower() and "stop" in s.lower()
             )
-            assert snap_idx < fetch_idx < stop_rec_idx, plan
+            assert fetch_idx < stop_ctr_idx < snap_idx < stop_rec_idx, plan
             assert _tree_digest(fx.root) == before
         finally:
             fx.close()
@@ -7575,8 +7576,9 @@ class TestMigratePreStopModelFetch:
             assert out["ok"] is True
             steps = out["completed_steps"]
             assert (
-                steps.index("snapshot_database")
-                < steps.index("fetch_models")
+                steps.index("fetch_models")
+                < steps.index("stop_containers")
+                < steps.index("snapshot_database")
                 < steps.index("stop_recorders")
             ), steps
 

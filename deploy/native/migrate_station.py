@@ -129,9 +129,9 @@ _WILDCARD_HOSTS: frozenset[str] = frozenset({"", "*", "0.0.0.0", "::", "[::]"})
 
 FORWARD_STEPS: tuple[str, ...] = (
     "preflight_check",
+    "fetch_models",
     "stop_containers",
     "snapshot_database",
-    "fetch_models",
     "move_leftovers",
     "ensure_station_user",
     "write_credentials",
@@ -1383,20 +1383,20 @@ def _build_forward_plan(
     )
     if ctx.missing_models:
         fetch_line = (
-            f"4. Fetch and hash-verify {len(ctx.missing_models)} missing model asset(s) "
-            f"({ctx.missing_models_total_bytes} bytes) into {cache_label} before stopping Recorders"
+            f"2. Fetch and hash-verify {len(ctx.missing_models)} missing model asset(s) "
+            f"({ctx.missing_models_total_bytes} bytes) into {cache_label} before stopping Stage 1"
         )
     else:
         fetch_line = (
-            f"4. Verify {ctx.total_models} manifest model asset(s) locally "
+            f"2. Verify {ctx.total_models} manifest model asset(s) locally "
             "(cache complete; no download needed)"
         )
     plan = [
         "1. Verify all preconditions and record Stage 1 state in state.json",
-        f"2. Disable/stop user silvasonic.service and any silvasonic-* containers as "
-        f"{ctx.container_user or '<container-user>'}",
-        f"3. Snapshot {ctx.old_data_host or '<old-data>'}/database/silvasonic.db with VACUUM INTO",
         fetch_line,
+        f"3. Disable/stop user silvasonic.service and any silvasonic-* containers as "
+        f"{ctx.container_user or '<container-user>'}",
+        f"4. Snapshot {ctx.old_data_host or '<old-data>'}/database/silvasonic.db with VACUUM INTO",
         f"5. Move Stage 1 leftovers into /{STATE_DIR_REL}/leftovers/ ({len(ctx.leftovers)} found)",
         (
             f"6. Create system user and group '{ctx.station_user_info.get('name', 'silvasonic')}'"
@@ -1436,19 +1436,19 @@ def _build_resume_plan(
     )
     ordered_steps: list[tuple[str, str]] = [
         (
+            "fetch_models",
+            f"2. Fetch and hash-verify any missing manifest model asset(s) into {cache_label} "
+            "before stopping Stage 1",
+        ),
+        (
             "stop_containers",
-            f"2. Disable/stop user silvasonic.service and any silvasonic-* containers as "
+            f"3. Disable/stop user silvasonic.service and any silvasonic-* containers as "
             f"{state.get('container_user') or '<container-user>'}",
         ),
         (
             "snapshot_database",
-            f"3. Snapshot {state.get('old_data_host') or '<old-data>'}/database/silvasonic.db "
+            f"4. Snapshot {state.get('old_data_host') or '<old-data>'}/database/silvasonic.db "
             "with VACUUM INTO",
-        ),
-        (
-            "fetch_models",
-            f"4. Fetch and hash-verify any missing manifest model asset(s) into {cache_label} "
-            "before stopping Recorders",
         ),
         ("move_leftovers", f"5. Move Stage 1 leftovers into /{STATE_DIR_REL}/leftovers/"),
         (
@@ -3428,7 +3428,7 @@ def _step_fetch_models(
     models_cache: Path,
     timeout_s: float = _install._MODEL_DOWNLOAD_TIMEOUT_S,
 ) -> None:
-    """R1 Step 4: fetch and hash-verify every missing manifest model before stopping Recorders."""
+    """R1 Step 2: fetch and hash-verify every missing manifest model before stopping Stage 1."""
     try:
         manifest, _files, _release_id = _install._read_and_verify_tarball(tarball)
         raw_models = manifest.get("models")
@@ -4725,10 +4725,8 @@ def _cmd_forward_locked(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     _register_structural_argv([effective_models_cache])
 
     step_runners: list[tuple[int, str, Any]] = [
-        (2, "stop_containers", lambda: _step_stop_containers(state)),
-        (3, "snapshot_database", lambda: _step_snapshot_database(root, state)),
         (
-            4,
+            2,
             "fetch_models",
             lambda: _step_fetch_models(
                 root,
@@ -4737,6 +4735,8 @@ def _cmd_forward_locked(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 models_cache=effective_models_cache,
             ),
         ),
+        (3, "stop_containers", lambda: _step_stop_containers(state)),
+        (4, "snapshot_database", lambda: _step_snapshot_database(root, state)),
         (5, "move_leftovers", lambda: _step_move_leftovers(root, state)),
         (6, "ensure_station_user", lambda: _step_ensure_station_user(root, state)),
         (
