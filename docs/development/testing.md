@@ -93,7 +93,7 @@ just attest --dry-run  # Same run, prints the `gh api` call without posting
 ```
 
 > [!NOTE]
-> The versioned Git hooks in `scripts/git-hooks/` (configured via `just install-hooks` / `core.hooksPath`) run `commit-msg` (Conventional Commits), `pre-commit` (`just fix` on staged Python files, `just check` — static gate only, no tests — and, only when files under `web/` are staged, Biome lint + `svelte-check` via `scripts/web_check.py`), and `pre-push` (`just check` followed by `TIERS_BASE=<upstream> just test`, honouring `[tool.tiers.paths]` against the upstream commit; skips tag-only pushes `refs/tags/...` and skips redundant local checks when invoked from `just push`, while global hooks such as `private-address-guard` still run).
+> The versioned Git hooks in `scripts/git-hooks/` (configured via `just install-hooks` / `core.hooksPath`) run `commit-msg` (Conventional Commits), `pre-commit` (`just fix` on staged Python files, `just check` — static gate only, no tests — and, only when files under `web/` are staged, Biome lint + `svelte-check` via `scripts/web_check.py`), and `pre-push` (`just check` followed by `just test`, narrowing via `TIERS_BASE=<upstream>` only when pushing a single non-tag ref at `HEAD` and falling back to an unnarrowed `just test` otherwise; skips tag-only pushes `refs/tags/...` and skips redundant local checks when invoked from `just push`, while global hooks such as `private-address-guard` still run).
 
 ### When to Run What
 
@@ -133,7 +133,7 @@ by search.
 
 ### Memory and Runtime Cap
 
-Every pytest stage of `just test-*`, `just c`, `just v` and `just ci` runs in
+Every pytest stage of `just test-*`, `just v` and `just ci` runs in
 its own systemd user scope (`scripts/memory_cap.py`): `MemoryMax`
 `SILVASONIC_TEST_MEMORY_MAX` (default `8G`, swap off) and `RuntimeMaxSec`
 `SILVASONIC_TEST_RUNTIME_MAX_S` (default `3600`). The scope is stopped when
@@ -373,32 +373,43 @@ when none is present).
 
 ### Path-Based Tiers (`[tool.tiers]` in `pyproject.toml`, AS-IS)
 
-Silvasonic selects only the test tiers and build stages that a change's modified
-paths actually need, using the `[tool.tiers]` and `[tool.tiers.paths]` tables in
-`pyproject.toml` and the resolver in `scripts/tiers.py`:
+Silvasonic uses a **safe-by-construction** tier table in `[tool.tiers]` and
+`[tool.tiers.paths]` (`pyproject.toml`, resolved by `scripts/tiers.py`):
 
+- **Default: every changed path selects every tier and stage.** Services,
+  packages, Rust crates, deploy units, contracts, scripts, tests, config,
+  workflows, root manifests, and any newly added file stay unnamed in
+  `[tool.tiers.paths]` and therefore run every tier (attested locally via
+  `just push` or in full on GitHub). Further narrowing belongs to a later
+  package backed by measurements and automated dependency guards.
 - **`[tool.tiers].push = ["unit"]`**: always-on tier executed after the static
   gate on every pull request, every push to `main`, `just ci` / `just ci-push`,
   and the `pre-push` hook (`just test`), **never narrowed away** regardless of
-  changed paths (docs, contracts, and tests feed the unit suite directly).
-- **`[tool.tiers.paths]`**: root-anchored globs (`**` spans zero or more
-  directories) narrowing **only** the eight expensive tiers (`integration`,
-  `system`, `smoke`, `e2e`, `rust`, `web`, `images`, `bundle`) plus `none`
-  (paths that need no expensive tier beyond the static gate and always-on
-  `unit` tier). Because `unit` is always on, it is intentionally omitted from
-  `[tool.tiers.paths]`.
-- **Fail-closed rules (a doubt selects more, never less):**
-  - If a path matches both an active expensive tier and `none` (e.g.
-    `docs/api/openapi.yaml` matches `docs/**` in `none` and `docs/api/*.yaml` /
-    `docs/api/openapi.yaml` in `integration`, `web`, `images`, `system`,
-    `smoke`, `e2e`), the active tier(s) win (alongside always-on `unit`).
-  - A path matched by no glob in any key (including `pyproject.toml`, `uv.lock`,
-    `.python-version`, `justfile`, `.github/workflows/ci.yml`, core CI/pipeline
-    scripts such as `scripts/check.py`, `scripts/ci.py`, `scripts/common.py`,
-    `scripts/pipeline.py`, and `scripts/test.py`, or any brand-new unclassified
-    file) selects **every** tier.
-  - An empty or all-zero `TIERS_BASE`, an unreadable base commit, an empty diff,
-    `--full`, or a tag ref (`refs/tags/...`) selects **every** tier.
+  changed paths (docs and tests feed the unit suite directly).
+- **Only three narrowings exist**, each proved against the live tree by unit
+  tests in `tests/unit/test_scripts_tiers.py`:
+  1. **Docs-only (`docs/**` and `**/*.md` in `none`)** — selects `unit` only
+     (static gate + unit tests + `mkdocs build --strict`, skipping containers,
+     Rust, web, and PR bundle jobs). Files under `docs/` or `*.md` that a
+     non-unit tier, Rust test, or Containerfile reads (`docs/api/*.yaml`,
+     `docs/api/*.yml`, `deploy/native/README.md`,
+     `services/bats/models/ATTRIBUTION.md`,
+     `services/bats/src/silvasonic/bats/golden/README.md`) are listed in
+     `[tool.tiers].always_full` and keep selecting **every** tier.
+  2. **Web-only (`web/**` in `web` and `e2e`)** — selects `unit`, `web`, and
+     `e2e` only (`e2e` still triggers `Build Images` for `gateway`/`fleet`,
+     while skipping integration, system, smoke, Rust, and PR bundle jobs).
+     Files under `web/` read outside `web/` and `tests/e2e/` (the generated API
+     types `web/src/lib/api/schema.d.ts` and `web/src/lib/api/fleet-schema.d.ts`,
+     plus `web/scripts/e2e-container.mjs`) are listed in
+     `[tool.tiers].always_full` and keep selecting **every** tier.
+  3. **`push` to `main` always runs `release`** (enforced in
+     `scripts/ci_tier.py`) so every green `main` commit uploads commit-pinned
+     tarballs for `scripts/fetch_release.py`, even after a docs-only or
+     web-only merge.
+- **Fail-closed fallbacks:** an empty or all-zero `TIERS_BASE`, an unreadable
+  base commit, an empty diff, `--full`, a tag ref (`refs/tags/...`), or any
+  path in `[tool.tiers].always_full` selects **every** tier.
 
 `scripts/ci.py` (`just ci`, `just ci-push`, `just ci-rest`) obeys `TIERS_BASE`:
 every omitted stage prints one line (`skipped (no changed path needs it)`),
@@ -435,8 +446,10 @@ then emits shared outputs for every downstream job:
   `run_rust == 'true'` (for `rust`) or `run_release` / `run_venv_proof == 'true'`
   (for `bundle`, plus `release` always runs on `push` to `main` so every green
   `main` commit has a tarball for `scripts/fetch_release.py`). Thus on pull
-  requests a web-only change builds no Recorder, a Rust-only change runs no
-  browser, and an installer change skips containers, web, and Rust.
+  requests a docs-only change runs only `fast`, a web-only change runs `fast`,
+  `web`, and the E2E slice of `ci` (without Rust or release builds), and every
+  other change runs every job (attested locally via `just push` or in full on
+  GitHub).
 
 | Event | `TIERS_BASE` | Jobs run |
 | --- | --- | --- |
