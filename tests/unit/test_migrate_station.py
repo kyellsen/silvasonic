@@ -5856,7 +5856,8 @@ class TestMigrateSecretsBoundaryAndDryRun:
             # Guard must still refuse non-structural args carrying a runtime secret and
             # refuse active credentials in any arg.
             mod = _load_migrate_module()
-            mod._reset_runtime_secrets()
+            mod._RUNTIME_SECRETS.clear()
+            mod._ACTIVE_CREDENTIAL_SECRETS.clear()
             mod._register_secret("active", active_credential=False)
             mod._register_secret(_TEST_ENCRYPTION_KEY, active_credential=True)
             with pytest.raises(mod.MigrateError):

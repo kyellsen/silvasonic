@@ -289,6 +289,10 @@ class MigrateError(RuntimeError):
         self.extra: dict[str, Any] = extra or {}
 
 
+class _ArgvSecretGuardError(MigrateError):
+    """Raised when the internal argv secret guard blocks a child command."""
+
+
 class _MigrationInterruptedError(Exception):
     """Raised at safe checkpoints when SIGINT or SIGTERM arrives during ``forward``."""
 
@@ -482,7 +486,102 @@ def _redact_json(obj: Any, *, root: Path | None = None) -> Any:
     return _walk(obj)
 
 
+_TOOL_FIXED_ARGV_TOKENS: frozenset[str] = frozenset(
+    {
+        "systemctl",
+        "is-active",
+        "is-enabled",
+        "list-units",
+        "stop",
+        "start",
+        "restart",
+        "enable",
+        "disable",
+        "reenable",
+        "daemon-reload",
+        "show",
+        "--user",
+        "--now",
+        "--no-legend",
+        "--no-pager",
+        "--plain",
+        "--type=service",
+        "--state=activating,reloading,deactivating,failed",
+        "silvasonic-recorder@*.service",
+        "silvasonic.target",
+        "silvasonic.service",
+        "caddy.service",
+        "silvasonic-network-helper.service",
+        "silvasonic-controller.service",
+        "silvasonic-database-migrate.service",
+        "systemd-journald",
+        "ss",
+        "-tlnpH",
+        "runuser",
+        "-u",
+        "--",
+        "env",
+        "podman",
+        "ps",
+        "-a",
+        "-q",
+        "--format",
+        "{{.Names}}",
+        "{{.ID}}",
+        "{{.Names}}\t{{.Ports}}",
+        "useradd",
+        "--root",
+        "--system",
+        "-g",
+        "--user-group",
+        "--no-create-home",
+        "--home-dir",
+        STAGE2_DATA_ROOT,
+        "--shell",
+        "/usr/sbin/nologin",
+        "-I",
+        "-B",
+        "-c",
+        "install",
+        "rollback",
+        "start-all",
+        "--no-start",
+        "--no-start-target",
+        "--containers-stopped",
+        "--models-cache",
+        "--allow-model-download",
+        "--check-timeout",
+        "--install-timeout",
+        "--station-user",
+        "--json",
+        "-p",
+        "MainPID",
+        "ActiveState",
+        "SubState",
+        "ExecStart",
+    }
+)
+_NUMERIC_ARG_RE = re.compile(r"^\d+(?:\.\d+)?$")
+
+
 def _is_structural_arg(arg: str) -> bool:
+    if arg in _TOOL_FIXED_ARGV_TOKENS:
+        return True
+    if arg in (
+        sys.executable,
+        str(_INSTALL_SCRIPT),
+        _SQLITE_SNAPSHOT_HELPER,
+        _SQLITE_SNAPSHOT_VERIFY_HELPER,
+    ):
+        return True
+    if arg.startswith(
+        ("XDG_RUNTIME_DIR=/run/user/", "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/")
+    ):
+        return True
+    if arg.startswith("silvasonic-recorder@") and arg.endswith(".service"):
+        return True
+    if _NUMERIC_ARG_RE.fullmatch(arg):
+        return True
     if arg in _STRUCTURAL_ARGV_VALUES:
         return True
     for base in _STRUCTURAL_ARGV_VALUES:
@@ -495,7 +594,7 @@ def _assert_no_secret_in_argv(argv: list[str]) -> None:
     for arg in argv:
         for secret in _ACTIVE_CREDENTIAL_SECRETS:
             if secret and secret in arg:
-                raise MigrateError(
+                raise _ArgvSecretGuardError(
                     EXIT_ERROR,
                     "internal guard refused to pass a secret value in child command arguments",
                 )
@@ -503,7 +602,7 @@ def _assert_no_secret_in_argv(argv: list[str]) -> None:
             continue
         for secret in _RUNTIME_SECRETS:
             if secret and secret in arg:
-                raise MigrateError(
+                raise _ArgvSecretGuardError(
                     EXIT_ERROR,
                     "internal guard refused to pass a secret value in child command arguments",
                 )
@@ -1093,7 +1192,7 @@ def _query_user_container_service(container_user: str, container_uid: int) -> di
     enabled = False
     active = False
     if shutil.which("runuser") is not None:
-        with contextlib.suppress(MigrateError):
+        try:
             en_proc = _run_user_session(
                 container_user,
                 container_uid,
@@ -1111,6 +1210,10 @@ def _query_user_container_service(container_user: str, container_uid: int) -> di
                 timeout=15.0,
             )
             active = ac_proc.returncode == 0 and ac_proc.stdout.strip() == "active"
+        except _ArgvSecretGuardError:
+            raise
+        except MigrateError:
+            pass
     return {
         "unit": "silvasonic.service",
         "user": container_user,
@@ -1517,8 +1620,12 @@ def _evaluate_check(
         _fail("caddy_and_address", str(exc))
     else:
         caddy_active_now = False
-        with contextlib.suppress(MigrateError):
+        try:
             caddy_active_now = _is_unit_active("caddy.service")
+        except _ArgvSecretGuardError:
+            raise
+        except MigrateError:
+            caddy_active_now = False
         conflicts, caddy_on_addr = _check_listening_conflicts(
             gw_addr,
             container_user=ctx.container_user,
@@ -1860,11 +1967,15 @@ def _evaluate_check(
             "directly for Cloud-Sync uploads (install rclone if Cloud-Sync is used)"
         )
 
-    with contextlib.suppress(MigrateError):
+    try:
         ctx.network_helper_enabled = _is_unit_enabled("silvasonic-network-helper.service")
         ctx.network_helper_active = _is_unit_active("silvasonic-network-helper.service")
         ctx.caddy_enabled = _is_unit_enabled("caddy.service")
         ctx.caddy_active = _is_unit_active("caddy.service")
+    except _ArgvSecretGuardError:
+        raise
+    except MigrateError:
+        pass
 
     return ctx
 
@@ -3371,6 +3482,7 @@ def _step_install_stage2_nostart(
     ]
     if models_cache is not None:
         argv.extend(["--models-cache", str(models_cache)])
+    _register_structural_argv([tarball, models_cache])
     _verify_stage2_key_before_installer(root, state, require_stage2_env=False)
     rc, _parsed, detail = _run_installer(root, argv, timeout=install_timeout)
     if rc != 0:
@@ -3484,6 +3596,7 @@ def _step_activate_stage2_services(
     ]
     if models_cache is not None:
         argv.extend(["--models-cache", str(models_cache)])
+    _register_structural_argv([tarball, models_cache])
     _verify_stage2_key_before_installer(root, state, require_stage2_env=False)
     rc, _parsed, detail = _run_installer(root, argv, timeout=install_timeout)
     if rc != 0:
