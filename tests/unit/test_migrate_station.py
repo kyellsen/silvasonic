@@ -7846,6 +7846,51 @@ class TestMigratePreStopModelFetch:
         finally:
             fx.close()
 
+    def test_forward_fetch_failure_leaves_stage1_stack_enabled_active_and_nothing_to_roll_back(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """s2-16 M1: failed fetch_models leaves Stage 1 container stack & Recorders untouched."""
+        fx = _setup_stage1_station(
+            tmp_path,
+            include_model_in_data=False,
+            exec_stop_removes_containers=True,
+        )
+        try:
+            cache_dir = tmp_path / "m1-cache"
+            mod = _load_migrate_module(reload=True)
+            orig_urlopen = mod.urllib.request.urlopen
+
+            def _failing_urlopen(req: Any, timeout: float = 30.0) -> Any:
+                url = req.full_url if hasattr(req, "full_url") else str(req)
+                if "127.0.0.1" in url or "localhost" in url:
+                    return orig_urlopen(req, timeout=timeout)
+                raise urllib.error.URLError("simulated network failure")
+
+            monkeypatch.setattr(mod.urllib.request, "urlopen", _failing_urlopen)
+
+            code, out = _run_migrate_in_process(
+                mod,
+                fx,
+                _forward_argv(fx, "--models-cache", str(cache_dir)),
+                monkeypatch,
+            )
+            assert code == 1, out
+            assert out["ok"] is False
+            assert out["failed_step"] == "fetch_models"
+            assert out["recording"] is True
+            assert "rolled_back" not in out
+            assert out["completed_steps"] == ["preflight_check"], out
+
+            # Stage 1 user service and containers remain untouched — nothing to roll back.
+            sc_state = json.loads(fx.systemctl_state.read_text(encoding="utf-8"))
+            assert sc_state["user_units"]["silvasonic.service"]["enabled"] is True
+            assert sc_state["user_units"]["silvasonic.service"]["active"] is True
+            p_state = json.loads((fx.tmp_path / "podman-state.json").read_text(encoding="utf-8"))
+            assert len(p_state["containers"]) == 3
+            assert all(c["running"] for c in p_state["containers"])
+        finally:
+            fx.close()
+
 
 @pytest.mark.unit
 class TestMigrateStage1ImagesAndRollback:
