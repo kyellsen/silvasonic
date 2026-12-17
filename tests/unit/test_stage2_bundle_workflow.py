@@ -23,10 +23,18 @@ Verifies:
 from __future__ import annotations
 
 import ast
+import hashlib
+import importlib
+import io
+import json
+import os
 import re
 import shlex
+import shutil
 import stat
 import subprocess
+import sys
+import tarfile
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +42,13 @@ import pytest
 import yaml
 
 _ROOT = Path(__file__).resolve().parents[2]
+_SCRIPTS = _ROOT / "scripts"
+if str(_SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS))
+
+import build_release  # noqa: E402
+import build_venv  # noqa: E402
+
 _WORKFLOWS = _ROOT / ".github" / "workflows"
 _WORKFLOW = _WORKFLOWS / "stage2-bundle.yml"
 _CI_WORKFLOW = _WORKFLOWS / "ci.yml"
@@ -86,17 +101,139 @@ _PIN_UV_AARCH64_URL = (
     "https://github.com/astral-sh/uv/releases/download/0.13.13/uv-aarch64-unknown-linux-gnu.tar.gz"
 )
 _PIN_UV_AARCH64_SHA256 = "0fde2c32458c8679c6abfd391a99a3c313527d777859ac2331aa9882bff0aa9e"
-
-_STAGE2_ENTRY_MODULES: tuple[str, ...] = (
-    "silvasonic.api.__main__",
-    "silvasonic.bats.__main__",
-    "silvasonic.birdnet.__main__",
-    "silvasonic.controller.__main__",
-    "silvasonic.core.database.migrate",
-    "silvasonic.fleet_agent.__main__",
-    "silvasonic.network_helper.__main__",
-    "silvasonic.processor.__main__",
+_EXEC_START_PY_MOD_RE = re.compile(
+    r"^ExecStart=/opt/silvasonic/current/venv/bin/python\s+-m\s+(\S+)"
 )
+_PROOF3_PY_SNIPPET_RE = re.compile(
+    r'\$RELEASE_DIR/venv/bin/python"\s+-I\s+-B\s+-c\s+"(.*?)"',
+    re.DOTALL,
+)
+
+
+def _derive_stage2_entry_modules() -> set[str]:
+    """Derive every Stage 2 Python service entry module from the Stage 2 systemd units."""
+    modules: set[str] = set()
+    stage2_units = [
+        rel
+        for rel in build_release.REQUIRED_STAGE2_FILES
+        if rel.startswith("deploy/native/stage2/systemd/") and rel.endswith(".service")
+    ]
+    assert stage2_units, "expected Stage 2 systemd service units in REQUIRED_STAGE2_FILES"
+    for rel in stage2_units:
+        unit_text = (_ROOT / rel).read_text(encoding="utf-8")
+        matches = [
+            m.group(1)
+            for line in unit_text.splitlines()
+            if (m := _EXEC_START_PY_MOD_RE.match(line.strip()))
+        ]
+        assert len(matches) == 1, f"expected one Python ExecStart in {rel}, found {matches!r}"
+        mod = matches[0]
+        rel_main = Path(*mod.split(".")) / "__main__.py"
+        if any((_ROOT / "services").glob(f"*/src/{rel_main.as_posix()}")):
+            modules.add(f"{mod}.__main__")
+        else:
+            modules.add(mod)
+    return modules
+
+
+def _compress_zstd_bytes(raw: bytes) -> bytes:
+    try:
+        stdlib_zstd = importlib.import_module("compression.zstd")
+    except ImportError:
+        stdlib_zstd = None
+    if stdlib_zstd is not None:
+        compressed: bytes = stdlib_zstd.compress(raw)
+        return compressed
+    zstd_bin = shutil.which("zstd")
+    assert zstd_bin is not None, "zstd CLI required on Python <3.14"
+    proc = subprocess.run([zstd_bin, "-q", "-c"], input=raw, capture_output=True, check=True)
+    return proc.stdout
+
+
+def _build_synthetic_bundle(
+    dest: Path,
+    *,
+    commit: str,
+    version: str = "0.13.0",
+    target_arch: str = "aarch64",
+    include_python_env: bool = True,
+    extra_unlisted_member: tuple[str, bytes] | None = None,
+    flip_exec_bit: bool = False,
+    tamper_member_bytes: bool = False,
+    tamper_same_size: bool = False,
+) -> Path:
+    """Write a minimal synthetic ``.tar.zst`` release bundle for Proof 1 behavioural tests."""
+    files: dict[str, tuple[bytes, bool, str]] = {
+        "bin/silvasonic-recorder": (b"#!/bin/sh\necho ok\n", True, "binary"),
+        "release.env": (
+            f"SILVASONIC_RELEASE_VERSION={version}+{commit[:8]}\n".encode(),
+            False,
+            "config",
+        ),
+    }
+    if include_python_env:
+        files["venv/bin/python"] = (b"#!/bin/sh\necho py\n", True, "python_env")
+
+    artifacts: list[dict[str, Any]] = []
+    tar_entries: list[tuple[str, bytes, int]] = []
+    for rel, (data, is_exec, kind) in sorted(files.items()):
+        artifacts.append(
+            {
+                "path": rel,
+                "kind": kind,
+                "size_bytes": len(data),
+                "sha256": hashlib.sha256(data).hexdigest(),
+                "executable": is_exec,
+            }
+        )
+        if tamper_member_bytes and rel == "release.env":
+            tar_data = data + b"!"
+        elif tamper_same_size and rel == "release.env":
+            tar_data = b"X" + data[1:]
+        else:
+            tar_data = data
+        effective_exec = (
+            (not is_exec) if (flip_exec_bit and rel == "bin/silvasonic-recorder") else is_exec
+        )
+        tar_entries.append((rel, tar_data, 0o755 if effective_exec else 0o644))
+
+    if extra_unlisted_member is not None:
+        tar_entries.append((extra_unlisted_member[0], extra_unlisted_member[1], 0o644))
+
+    manifest: dict[str, Any] = {
+        "contract_version": 1,
+        "version": version,
+        "commit": commit,
+        "built_at": "2026-12-17T00:00:00Z",
+        "target_arch": target_arch,
+        "target_os": "debian-13",
+        "min_schema_version": 5,
+        "contracts": {"release-manifest": "1.1.0"},
+        "artifacts": artifacts,
+        "models": [
+            {
+                "id": "m1",
+                "path": "models/m1.bin",
+                "source_url": "https://example.invalid/m1",
+                "sha256": "0" * 64,
+                "license": "MIT",
+            }
+        ],
+    }
+    tar_entries.append(
+        ("manifest.json", (json.dumps(manifest, indent=2) + "\n").encode("utf-8"), 0o644)
+    )
+    tar_entries.sort(key=lambda item: item[0])
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w", format=tarfile.PAX_FORMAT) as tf:
+        for rel, payload, mode in tar_entries:
+            info = tarfile.TarInfo(name=rel)
+            info.size = len(payload)
+            info.mode = mode
+            tf.addfile(info, io.BytesIO(payload))
+    dest.write_bytes(_compress_zstd_bytes(buf.getvalue()))
+    return dest
 
 
 def _load(path: Path) -> dict[Any, Any]:
@@ -416,8 +553,20 @@ class TestStage2BundleWorkflow:
         assert "verify_self_contained" in proof_run
         assert "verify_console_scripts" in proof_run
         assert "manifest.json" in proof_run
-        for mod in _STAGE2_ENTRY_MODULES:
-            assert mod in proof_run, f"proof step must import service entry module {mod}"
+
+        derived_modules = _derive_stage2_entry_modules()
+        assert derived_modules <= set(build_venv.BASE_REQUIRED_IMPORTS)
+        proof3_match = _PROOF3_PY_SNIPPET_RE.search(proof_run)
+        assert proof3_match is not None, "could not extract Proof 3 Python import snippet"
+        proof3_tree = ast.parse(proof3_match.group(1), filename="stage2-bundle.yml:Proof3")
+        imported_modules = {
+            alias.name
+            for node in ast.walk(proof3_tree)
+            if isinstance(node, ast.Import)
+            for alias in node.names
+        }
+        assert imported_modules == derived_modules
+
         assert "/usr/bin/caddy validate" in proof_run
         assert "deploy/native/stage2/caddy/Caddyfile" in proof_run
         assert "install.py" in proof_run
@@ -430,6 +579,167 @@ class TestStage2BundleWorkflow:
         assert len(py_blocks) >= 3, "expected embedded Python proof blocks"
         for idx, block in enumerate(py_blocks):
             ast.parse(block, filename=f"stage2-bundle.yml:PYEOF[{idx}]")
+
+    def test_proof1_manifest_verifier_behaviour(self, tmp_path: Path) -> None:
+        """L3: execute embedded Proof 1 script against valid and tampered synthetic bundles."""
+        steps: list[dict[str, Any]] = _load(_WORKFLOW)["jobs"]["bundle"]["steps"]
+        proof_run = str(next(step for step in steps if step.get("id") == "prove")["run"])
+        py_blocks = _PYEOF_BLOCK_RE.findall(proof_run)
+        proof1_script = py_blocks[0]
+
+        commit = "a" * 40
+        env_base = {
+            **os.environ,
+            "SILVASONIC_PROOF_RELEASES_ROOT": str(tmp_path / "releases"),
+            "SILVASONIC_PROOF_TMP_TAR": str(tmp_path / "proof.tar"),
+        }
+
+        def _run(tarball: Path, expected_commit: str = commit) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                [sys.executable, "-B", "-", str(tarball), expected_commit],
+                input=proof1_script,
+                env=env_base,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+        good = _build_synthetic_bundle(tmp_path / "good.tar.zst", commit=commit)
+        res_good = _run(good)
+        assert res_good.returncode == 0, res_good.stderr
+        assert res_good.stdout.strip() == f"0.13.0+{commit[:8]}"
+
+        bad_cases: list[tuple[str, Path, str, str]] = [
+            (
+                "wrong_commit",
+                _build_synthetic_bundle(tmp_path / "wrong-commit.tar.zst", commit="b" * 40),
+                commit,
+                "manifest commit",
+            ),
+            (
+                "wrong_arch",
+                _build_synthetic_bundle(
+                    tmp_path / "wrong-arch.tar.zst", commit=commit, target_arch="x86_64"
+                ),
+                commit,
+                "target_arch",
+            ),
+            (
+                "stage1_manifest",
+                _build_synthetic_bundle(
+                    tmp_path / "stage1.tar.zst", commit=commit, include_python_env=False
+                ),
+                commit,
+                "python_env",
+            ),
+            (
+                "unlisted_file",
+                _build_synthetic_bundle(
+                    tmp_path / "unlisted.tar.zst",
+                    commit=commit,
+                    extra_unlisted_member=("sneaky.txt", b"extra"),
+                ),
+                commit,
+                "unlisted files",
+            ),
+            (
+                "exec_bit_mismatch",
+                _build_synthetic_bundle(
+                    tmp_path / "exec-bit.tar.zst", commit=commit, flip_exec_bit=True
+                ),
+                commit,
+                "executable bit mismatch",
+            ),
+            (
+                "tampered_size",
+                _build_synthetic_bundle(
+                    tmp_path / "tampered-size.tar.zst", commit=commit, tamper_member_bytes=True
+                ),
+                commit,
+                "size mismatch",
+            ),
+            (
+                "tampered_sha256",
+                _build_synthetic_bundle(
+                    tmp_path / "tampered-sha.tar.zst", commit=commit, tamper_same_size=True
+                ),
+                commit,
+                "sha256 mismatch",
+            ),
+        ]
+        for label, tarball, exp_commit, expected_err in bad_cases:
+            res = _run(tarball, exp_commit)
+            assert res.returncode != 0, f"{label} unexpectedly passed"
+            assert expected_err in res.stderr, (
+                f"{label}: expected {expected_err!r} in {res.stderr!r}"
+            )
+
+    def test_proof4_result_validator_behaviour(self, tmp_path: Path) -> None:
+        """L3: execute embedded Proof 4 validator against valid and failing installer outputs."""
+        steps: list[dict[str, Any]] = _load(_WORKFLOW)["jobs"]["bundle"]["steps"]
+        proof_run = str(next(step for step in steps if step.get("id") == "prove")["run"])
+        proof4_validator = _PYEOF_BLOCK_RE.findall(proof_run)[2]
+
+        release_id = "0.13.0+aaaaaaaa"
+        fake_root = tmp_path / "fake-root"
+        expected_files = (
+            "opt/silvasonic/current/bin/silvasonic-recorder",
+            "etc/systemd/system/silvasonic.target",
+            "etc/systemd/system/silvasonic-api.service",
+            "etc/systemd/system/silvasonic-birdnet.service.d/20-silvasonic-ram.conf",
+            "etc/caddy/Caddyfile",
+            "etc/caddy/caddy.service.d/silvasonic.conf",
+            "etc/systemd/journald.conf.d/50-silvasonic.conf",
+            "etc/silvasonic/credentials/encryption-key",
+        )
+        for rel in expected_files:
+            p = fake_root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("ok\n", encoding="utf-8")
+
+        install_json = tmp_path / "install-result.json"
+        status_json = tmp_path / "status-result.json"
+        install_json.write_text(
+            json.dumps({"ok": True, "stage": 2, "release_id": release_id, "no_start_target": True}),
+            encoding="utf-8",
+        )
+        status_json.write_text(
+            json.dumps({"ok": True, "current": release_id}),
+            encoding="utf-8",
+        )
+
+        env = {
+            **os.environ,
+            "SILVASONIC_PROOF_INSTALL_JSON": str(install_json),
+            "SILVASONIC_PROOF_STATUS_JSON": str(status_json),
+        }
+
+        def _run() -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                [sys.executable, "-B", "-", str(fake_root), release_id],
+                input=proof4_validator,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+        ok_res = _run()
+        assert ok_res.returncode == 0, ok_res.stderr
+
+        # Missing required host file fails loudly.
+        (fake_root / "etc/caddy/Caddyfile").unlink()
+        missing_res = _run()
+        assert missing_res.returncode != 0
+        assert "missing installed host file" in missing_res.stderr
+        (fake_root / "etc/caddy/Caddyfile").write_text("ok\n", encoding="utf-8")
+
+        # Non-matching current release fails loudly.
+        status_json.write_text(
+            json.dumps({"ok": True, "current": "0.13.0+bbbbbbbb"}), encoding="utf-8"
+        )
+        wrong_res = _run()
+        assert wrong_res.returncode != 0
 
     @pytest.mark.parametrize(
         "result_file",
