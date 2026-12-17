@@ -8123,6 +8123,72 @@ class TestMigratePreStopModelFetch:
         finally:
             fx.close()
 
+    def test_oversized_archive_download_is_bounded_and_aborted_early(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """s2-16 R2 L3: archive downloads must enforce an upper size cap before exhausting disk."""
+        member_bytes = b"M" * 100
+        archive_url = "https://example.invalid/wheels/huge-1.0.whl"
+        models = [
+            {
+                "id": "archive-bounded-v1",
+                "path": "birdnet/bounded.tflite",
+                "source_url": archive_url,
+                "size_bytes": len(member_bytes),
+                "sha256": hashlib.sha256(member_bytes).hexdigest(),
+                "license": "MIT",
+                "archive_url": archive_url,
+                "archive_sha256": "b" * 64,
+                "archive_member": "pkg/bounded.tflite",
+            }
+        ]
+        fx = _setup_stage1_station(tmp_path, include_model_in_data=False)
+        try:
+            s2_tb, s2_rel = _build_release_tarball(
+                tmp_path / "s2-l3",
+                version="0.13.0",
+                commit="55555555" * 5,
+                stage=2,
+                models=models,
+            )
+            fx.stage2_tarball = s2_tb
+            fx.stage2_release = s2_rel
+
+            cache_dir = tmp_path / "bounded-cache"
+            mod = _load_migrate_module(reload=True)
+            monkeypatch.setattr(mod, "_ARCHIVE_MAX_EXTRA_BYTES", 1024, raising=False)
+            orig_urlopen = mod.urllib.request.urlopen
+
+            oversized_body = b"X" * (64 * 1024)
+            bytes_served = [0]
+
+            class _CountingResp(_FakeHttpResponse):
+                def read(self, n: int = -1) -> bytes:
+                    chunk = super().read(min(n, 512) if n and n > 0 else 512)
+                    bytes_served[0] += len(chunk)
+                    return chunk
+
+            def _oversized_urlopen(req: Any, timeout: float = 30.0) -> Any:
+                url = req.full_url if hasattr(req, "full_url") else str(req)
+                if "127.0.0.1" in url or "localhost" in url:
+                    return orig_urlopen(req, timeout=timeout)
+                return _CountingResp(oversized_body, status=200)
+
+            monkeypatch.setattr(mod.urllib.request, "urlopen", _oversized_urlopen)
+
+            code, out = _run_migrate_in_process(
+                mod, fx, _forward_argv(fx, "--models-cache", str(cache_dir)), monkeypatch
+            )
+            assert code == 1, out
+            assert out["failed_step"] == "fetch_models"
+            assert out["recording"] is True
+            assert "maximum allowed size" in out["error"].lower(), out
+            # Must abort shortly past 100 + 1024 = 1124 bytes, long before reading all 64 KiB.
+            assert bytes_served[0] <= 2048, bytes_served[0]
+            assert not (cache_dir / ".huge-1.0.whl.part").exists()
+        finally:
+            fx.close()
+
 
 @pytest.mark.unit
 class TestMigrateStage1ImagesAndRollback:
