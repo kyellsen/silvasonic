@@ -393,8 +393,9 @@ paths actually need, using the `[tool.tiers]` and `[tool.tiers.paths]` tables in
     `docs/api/openapi.yaml` in `integration`, `web`, `images`, `system`,
     `smoke`, `e2e`), the active tier(s) win (alongside always-on `unit`).
   - A path matched by no glob in any key (including `pyproject.toml`, `uv.lock`,
-    `.python-version`, `.github/workflows/ci.yml`, or any brand-new unclassified
-    file) selects **every** tier.
+    `.python-version`, `.github/workflows/ci.yml`, core CI/pipeline scripts such
+    as `scripts/ci.py`, `scripts/common.py`, `scripts/pipeline.py`, and
+    `scripts/test.py`, or any brand-new unclassified file) selects **every** tier.
   - An empty or all-zero `TIERS_BASE`, an unreadable base commit, an empty diff,
     `--full`, or a tag ref (`refs/tags/...`) selects **every** tier.
 
@@ -442,12 +443,14 @@ then emits shared outputs for every downstream job:
 | `pull_request` | `pull_request.base.sha` | `plan`, `fast`, plus only the jobs selected by `[tool.tiers.paths]`; `ci` is also skipped when `local-ci=success` |
 | `push` to `main` | `github.event.before` | `plan`, `fast`, `release` (always, for rollouts), plus only the other jobs selected by `[tool.tiers.paths]` (`local-ci` is never used to skip on `main`) |
 
-The nightly `schedule` trigger was retired. Previously it covered two things:
+The nightly `schedule` trigger was retired. Previously it covered three things:
 catching integration/system/E2E clashes between locally attested PR heads and
 newer commits on `main` (because pushes to `main` ran only the old `fast` tier),
-and providing a periodic full run on a neutral runner. Now every push to `main`
-runs the tiers its diff selects directly on GitHub's runners, and release tags
-(`v*`) plus manual `workflow_dispatch` are the complete runs.
+providing a periodic full run on a neutral runner, and running `Dep Audit`
+(`pip-audit`) daily even against an unchanged `uv.lock`. Now every push to
+`main` runs the tiers its diff selects directly on GitHub's runners, `Dep Audit`
+runs whenever `Full Pipeline (ci)` executes, and release tags (`v*`) plus
+manual `workflow_dispatch` are the complete runs.
 
 #### Local Push & Attestation (`just push` and `just attest`)
 
