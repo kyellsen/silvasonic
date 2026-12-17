@@ -931,6 +931,7 @@ class TestPipelineAndCiFiltering:
         with (
             patch.object(ci, "ensure_initialized"),
             patch.object(ci, "configure_podman_env"),
+            patch.object(tiers, "tags_at_commit", return_value=()),
             patch.object(tiers, "changed_paths", return_value=("docs/development/notes.md",)),
             patch("pipeline.run_pipeline", side_effect=fake_pipeline),
         ):
@@ -979,6 +980,7 @@ class TestPipelineAndCiFiltering:
         with (
             patch.object(ci, "ensure_initialized"),
             patch.object(ci, "configure_podman_env"),
+            patch.object(tiers, "tags_at_commit", return_value=()),
             patch.object(tiers, "changed_paths", return_value=("web/src/App.svelte",)),
             patch("pipeline.run_pipeline", side_effect=fake_pipeline),
         ):

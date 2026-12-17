@@ -293,6 +293,27 @@ def changed_paths(
     return tuple(line.strip() for line in res.stdout.splitlines() if line.strip())
 
 
+def tags_at_commit(
+    head: str = "HEAD",
+    *,
+    cwd: Path = PROJECT_ROOT,
+) -> tuple[str, ...]:
+    """Return local Git tag names pointing at ``head``, or ``()`` if none/unavailable."""
+    try:
+        res = subprocess.run(
+            ["git", "tag", "--points-at", head],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return ()
+    if res.returncode != 0:
+        return ()
+    return tuple(line.strip() for line in res.stdout.splitlines() if line.strip())
+
+
 def resolve_change_tiers(
     *,
     base: str | None = None,
@@ -311,6 +332,14 @@ def resolve_change_tiers(
             all_selected=True,
             reason=f"tag ref {cleaned_ref!r} selects all tiers",
         )
+    if not cleaned_ref:
+        local_tags = tags_at_commit(head, cwd=cwd)
+        if local_tags:
+            return TierSelection(
+                tiers=cfg.all_tiers,
+                all_selected=True,
+                reason=f"local tag {local_tags[0]!r} at {head} selects all tiers",
+            )
 
     cleaned_base = (base or "").strip()
     if not cleaned_base or cleaned_base == ZERO_SHA:
