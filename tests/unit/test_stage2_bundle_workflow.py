@@ -86,6 +86,12 @@ def _ci_action_pins() -> set[str]:
     return pins
 
 
+def _find_unpinned_images(workflow: dict[Any, Any]) -> list[str]:
+    """Return any container image references in ``workflow`` lacking a ``@sha256:`` digest."""
+    raw = yaml.safe_dump(workflow)
+    return [img for img in _IMAGE_DIGEST_RE.findall(raw) if not _DIGEST_SUFFIX_RE.search(img)]
+
+
 @pytest.mark.unit
 class TestStage2BundleWorkflow:
     """Contract tests for ``.github/workflows/stage2-bundle.yml``."""
@@ -165,11 +171,70 @@ class TestStage2BundleWorkflow:
 
         images = _IMAGE_DIGEST_RE.findall(raw)
         assert images, "workflow must reference pinned container images"
-        for image in images:
-            assert _DIGEST_SUFFIX_RE.search(image), f"unpinned container image: {image}"
+        assert _find_unpinned_images(_load(_WORKFLOW)) == []
 
         assert "for attempt" not in raw
         assert "until docker pull" not in raw
+
+    def test_image_pin_audit_flags_floating_short_and_non_dockerio_images(self) -> None:
+        """L1: image-pin audit catches short names, non-docker.io registries, and *_IMAGE envs."""
+        floating_cases: list[tuple[str, dict[Any, Any]]] = [
+            (
+                "debian:trixie-slim",
+                {
+                    "jobs": {
+                        "j": {
+                            "steps": [
+                                {"run": "docker run --rm -v /a:/b debian:trixie-slim true"},
+                            ]
+                        }
+                    }
+                },
+            ),
+            (
+                "ghcr.io/example/app:latest",
+                {
+                    "jobs": {
+                        "j": {
+                            "steps": [
+                                {"run": "docker pull ghcr.io/example/app:latest"},
+                            ]
+                        }
+                    }
+                },
+            ),
+            (
+                "ubuntu:24.04",
+                {
+                    "jobs": {
+                        "j": {
+                            "steps": [
+                                {
+                                    "env": {"CUSTOM_IMAGE": "ubuntu:24.04"},
+                                    "run": 'docker run --rm "$CUSTOM_IMAGE" true',
+                                },
+                            ]
+                        }
+                    }
+                },
+            ),
+            (
+                "alpine:3.21",
+                {
+                    "jobs": {
+                        "j": {
+                            "container": {"image": "alpine:3.21"},
+                            "steps": [{"run": "true"}],
+                        }
+                    }
+                },
+            ),
+        ]
+        for expected_ref, doc in floating_cases:
+            flagged = _find_unpinned_images(doc)
+            assert any(expected_ref in item for item in flagged), (
+                f"expected image-pin audit to flag {expected_ref!r}, got {flagged!r}"
+            )
 
     def test_builds_web_and_stage2_bundle_on_arm64_then_uploads_with_summary(self) -> None:
         workflow = _load(_WORKFLOW)
