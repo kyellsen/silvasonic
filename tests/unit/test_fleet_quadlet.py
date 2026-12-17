@@ -13,6 +13,8 @@ by hand with ``quadlet -dryrun`` (docs/deployment/fleet_server.md §1).
 from __future__ import annotations
 
 import re
+import shutil
+import subprocess
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
@@ -21,6 +23,7 @@ import pytest
 import yaml
 
 _DEPLOY = Path(__file__).resolve().parents[2] / "deploy" / "fleet"
+_QUADLET_BIN = Path("/usr/libexec/podman/quadlet")
 
 
 def _unit() -> dict[str, dict[str, list[str]]]:
@@ -74,7 +77,7 @@ class TestFleetQuadlet:
         compose = _compose_fleet()
         path = compose["environment"]["SILVASONIC_FLEET_SERVER_DB_PATH"]
 
-        assert _one(unit, "Container", "Environment") == f"SILVASONIC_FLEET_SERVER_DB_PATH={path}"
+        assert f"SILVASONIC_FLEET_SERVER_DB_PATH={path}" in unit["Container"].get("Environment", [])
         target = _one(unit, "Container", "Volume").split(":")[1]
         assert [volume.split(":")[1] for volume in compose["volumes"]] == [target]
         assert path.startswith(f"{target}/")
@@ -121,9 +124,60 @@ class TestFleetQuadlet:
         assert int(_one(unit, "Service", "TimeoutStartSec")) == 300
 
     def test_second_optional_environment_file_for_notification_channels(self) -> None:
-        """F5: main env file plus an optional ('-') second env file for notification channels."""
-        env_files = _unit()["Container"].get("EnvironmentFile", [])
-        assert len(env_files) == 2
-        assert not env_files[0].startswith("-")
-        assert env_files[1].startswith("-")
-        assert "notify" in env_files[1].lower()
+        """F5 (H1): optional notify.env uses systemd [Service] '-' + [Container] env pass-through.
+
+        Quadlet's [Container] EnvironmentFile= has no '-' optional prefix and
+        treats '-/...' as a relative path; systemd's [Service] EnvironmentFile=-
+        combined with [Container] Environment=SILVASONIC_FLEET_SERVER_NOTIFY_URLS
+        makes the notification file genuinely optional without leaking host env.
+        """
+        unit = _unit()
+        container_env_files = unit["Container"].get("EnvironmentFile", [])
+        assert len(container_env_files) == 1
+        assert container_env_files[0].startswith("/")
+
+        service_env_files = unit["Service"].get("EnvironmentFile", [])
+        assert len(service_env_files) == 1
+        assert service_env_files[0].startswith("-/")
+        assert "notify" in service_env_files[0].lower()
+
+        assert "SILVASONIC_FLEET_SERVER_NOTIFY_URLS" in unit["Container"].get("Environment", [])
+
+    def test_quadlet_dryrun_accepts_unit_and_emits_valid_hardened_execstart(
+        self, tmp_path: Path
+    ) -> None:
+        """F5 (H1): real quadlet -dryrun produces absolute --env-file paths and hardening flags."""
+        quadlet = str(_QUADLET_BIN) if _QUADLET_BIN.is_file() else shutil.which("quadlet")
+        if not quadlet:
+            pytest.skip("quadlet generator binary not installed")
+
+        unit_dir = tmp_path / "quadlet"
+        unit_dir.mkdir()
+        src = _DEPLOY / "silvasonic-fleet.container"
+        (unit_dir / src.name).write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
+
+        result = subprocess.run(
+            [quadlet, "-dryrun", "-user"],
+            env={"QUADLET_UNIT_DIRS": str(unit_dir), "PATH": "/usr/bin:/bin"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, f"quadlet -dryrun failed:\n{result.stderr}"
+        output = result.stdout
+
+        assert "EnvironmentFile=-/etc/silvasonic-fleet/notify.env" in output
+        exec_lines = [line for line in output.splitlines() if line.startswith("ExecStart=")]
+        assert len(exec_lines) == 1, f"Expected one ExecStart line, got:\n{output}"
+        exec_start = exec_lines[0]
+
+        env_files = re.findall(r"--env-file\s+(\S+)", exec_start)
+        assert env_files == ["/etc/silvasonic-fleet/fleet.env"], (
+            f"Unexpected --env-file args in ExecStart: {env_files!r}"
+        )
+        assert "/-/" not in exec_start
+        assert "--env SILVASONIC_FLEET_SERVER_NOTIFY_URLS" in exec_start
+        assert "--cap-drop all" in exec_start
+        assert "--security-opt=no-new-privileges" in exec_start
+        assert "--read-only" in exec_start
+        assert "--tmpfs /tmp" in exec_start
