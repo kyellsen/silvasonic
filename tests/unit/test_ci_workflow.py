@@ -76,9 +76,14 @@ class TestCiWorkflowTiers:
         assert workflow["permissions"] == {"contents": "read"}
         assert jobs["plan"]["permissions"] == {"contents": "read", "statuses": "read"}
         for job_id, job in jobs.items():
-            if job_id == "plan":
-                continue
-            assert job.get("permissions") in (None, {"contents": "read"}), job_id
+            if job_id != "plan":
+                assert job.get("permissions") in (None, {"contents": "read"}), job_id
+
+    def test_no_job_or_step_sets_continue_on_error(self) -> None:
+        """L3: neither plan nor any downstream required/optional job or step may continue-on-error."""
+        jobs = _load_ci()["jobs"]
+        assert {"plan", "fast", "ci", "web", "rust", "release", "venv-proof"} <= set(jobs)
+        for job_id, job in jobs.items():
             assert job.get("continue-on-error") in (None, False), job_id
             for step in job["steps"]:
                 assert step.get("continue-on-error") in (None, False), (
