@@ -51,7 +51,7 @@ just deploy-dev gateway
 just deploy-dev api
 ```
 
-`just deploy-dev <service>` (`scripts/deploy_dev.py`) reads the target Pi from `deploy/prototype/inventory.yml` (or `--host user@host` / `SILVASONIC_DEV_PI_HOST`), builds **only** that service for `linux/arm64` from your current working tree using the shared `/var/tmp/silvasonic-pi4` Podman cache (`services/gateway/Containerfile` builds the Svelte app natively via `$BUILDPLATFORM` without QEMU), transfers **only** that image via `transfer_image.sh` (with content-digest skip and tmpfs RAM load), updates `:latest` for that service alone, and recreates **only** that container via `compose up -d --no-deps --force-recreate --no-build <service>`. Native Recorders run outside Podman and are never stopped by a Tier 1 container recreate.
+`just deploy-dev <service>` (`scripts/deploy_dev.py`) reads the target Pi from `deploy/prototype/inventory.yml` (or `--host user@host` / `SILVASONIC_DEV_PI_HOST`), builds **only** that service for `linux/arm64` from your current working tree using the shared `/var/tmp/silvasonic-pi4` Podman cache (`services/gateway/Containerfile` builds the Svelte app natively via `$BUILDPLATFORM` without QEMU), transfers **only** that image via `transfer_image.sh` (with content-digest skip and tmpfs RAM load), updates `:latest` for that service alone, and recreates **only** that container via `python3 scripts/compose.py recreate <service>` (plain Podman, touching no other container; refuses services other containers depend on, such as `api` when `fleet-agent` is enrolled — use `station.yml` for those). Native Recorders run outside Podman and are never stopped by a Tier 1 container recreate.
 
 Safety guards (Data Capture Integrity):
 
