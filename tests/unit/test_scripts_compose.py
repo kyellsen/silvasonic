@@ -665,3 +665,107 @@ class TestRecreateSingleService:
 
         assert rc == 1
         assert calls == [["podman", "image", "exists", "localhost/silvasonic_fleet-agent:latest"]]
+
+    @pytest.mark.parametrize(
+        ("service", "expected_dependents"),
+        [
+            ("api", ("fleet-agent",)),
+            ("controller", ("api", "processor")),
+            ("redis", ("api", "controller", "processor")),
+        ],
+    )
+    def test_recreate_refuses_service_with_dependents_and_names_them(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        service: str,
+        expected_dependents: tuple[str, ...],
+    ) -> None:
+        """F2 (finding 6): recreate refuses non-leaf services and names every dependent."""
+        root = Path(__file__).resolve().parents[2]
+        work = tmp_path / "station"
+        work.mkdir()
+        (work / "compose.yml").write_text(
+            (root / "compose.yml").read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        (work / ".env").write_text(
+            f"SILVASONIC_WORKSPACE_PATH={work / 'ws'}\n"
+            f"SILVASONIC_RUNTIME_PATH={work / 'rt'}\n"
+            "SILVASONIC_FLEET_URL=https://fleet.silvasonic.de\n"
+            f"SILVASONIC_FLEET_TOKEN=sft_{'e' * 43}\n",
+            encoding="utf-8",
+        )
+        for key in list(os.environ):
+            if key.startswith("SILVASONIC_"):
+                monkeypatch.delenv(key, raising=False)
+
+        with pytest.raises(ValueError) as exc_info:
+            compose_mod.build_recreate_plan(service, project_root=work)
+
+        message = str(exc_info.value)
+        assert "depend" in message.lower()
+        for dependent in expected_dependents:
+            assert dependent in message, f"Expected dependent {dependent!r} in {message!r}"
+
+    def test_build_recreate_plan_sets_podman_compose_config_hash_label(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """F2 (finding 5): recreate sets io.podman.compose.config-hash so compose up keeps it."""
+        root = Path(__file__).resolve().parents[2]
+        work = tmp_path / "station"
+        work.mkdir()
+        (work / "compose.yml").write_text(
+            (root / "compose.yml").read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        (work / ".env").write_text(
+            f"SILVASONIC_WORKSPACE_PATH={work / 'ws'}\n"
+            f"SILVASONIC_RUNTIME_PATH={work / 'rt'}\n"
+            "SILVASONIC_FLEET_URL=https://fleet.silvasonic.de\n"
+            f"SILVASONIC_FLEET_TOKEN=sft_{'f' * 43}\n",
+            encoding="utf-8",
+        )
+        for key in list(os.environ):
+            if key.startswith("SILVASONIC_"):
+                monkeypatch.delenv(key, raising=False)
+
+        plan = compose_mod.build_recreate_plan("fleet-agent", project_root=work)
+        labels = [
+            plan.run_cmd[i + 1]
+            for i, tok in enumerate(plan.run_cmd)
+            if tok == "--label" and i + 1 < len(plan.run_cmd)
+        ]
+        hash_labels = [lbl for lbl in labels if lbl.startswith("io.podman.compose.config-hash=")]
+        assert len(hash_labels) == 1, f"Missing config-hash label in {labels!r}"
+        digest = hash_labels[0].split("=", 1)[1]
+        assert re.fullmatch(r"[0-9a-f]{64}", digest), f"Unexpected config-hash: {digest!r}"
+
+    def test_build_recreate_plan_omits_config_hash_when_podman_compose_unavailable(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Older podman-compose (e.g. 1.3.0) or missing binary omits the label cleanly."""
+        root = Path(__file__).resolve().parents[2]
+        work = tmp_path / "station"
+        work.mkdir()
+        (work / "compose.yml").write_text(
+            (root / "compose.yml").read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        (work / ".env").write_text(
+            f"SILVASONIC_WORKSPACE_PATH={work / 'ws'}\n"
+            f"SILVASONIC_RUNTIME_PATH={work / 'rt'}\n"
+            "SILVASONIC_FLEET_URL=https://fleet.silvasonic.de\n"
+            f"SILVASONIC_FLEET_TOKEN=sft_{'g' * 43}\n",
+            encoding="utf-8",
+        )
+        for key in list(os.environ):
+            if key.startswith("SILVASONIC_"):
+                monkeypatch.delenv(key, raising=False)
+
+        with patch.object(compose_mod, "_podman_compose_config_hash", return_value=None):
+            plan = compose_mod.build_recreate_plan("fleet-agent", project_root=work)
+
+        labels = [
+            plan.run_cmd[i + 1]
+            for i, tok in enumerate(plan.run_cmd)
+            if tok == "--label" and i + 1 < len(plan.run_cmd)
+        ]
+        assert not any(lbl.startswith("io.podman.compose.config-hash=") for lbl in labels)
