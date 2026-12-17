@@ -2259,15 +2259,25 @@ components:
             detail; the client owns the wording. `no_heartbeat`: the component is expected but
             sends no heartbeat. `no_location`: on `birdnet` while it is switched on, the station
             has no latitude or longitude, so BirdNET considers every species it knows instead of
-            those of the place and season; `state` and the overall state are unchanged. New
-            codes may appear.
+            those of the place and season; `state` and the overall state are unchanged.
+            `microphone_not_connected`: on a `capture` component, an enabled, enrolled microphone
+            is disconnected; the station is `degraded` with no critical alert. New codes may appear.
         microphone_id: {anyOf: [{$ref: '#/components/schemas/Uuid'}, {type: 'null'}]}
         updated_at: {$ref: '#/components/schemas/Timestamp'}
     StationStatus:
       type: object
       required: [state, time, clock, uptime_s, resources, storage, recording, analysis, alerts, components]
       properties:
-        state: {type: string, enum: [ok, degraded, error], description: '`ok`: every expected microphone records and no critical alert is active'}
+        state:
+          type: string
+          enum: [ok, degraded, error]
+          description: >-
+            `ok`: every expected microphone records, no enabled enrolled microphone is
+            disconnected, and no critical alert is active. `error`: a connected, enrolled,
+            enabled microphone does not record (`stopped` or `failed`). `degraded`: an enabled,
+            enrolled microphone is disconnected (`microphone_not_connected`, raising no critical
+            alert), no microphone is expected, status is unreadable, a component failed, storage
+            is `critical` or worse, or the clock is unsynchronised.
         time: {$ref: '#/components/schemas/Timestamp', description: The station clock}
         clock:
           type: object
@@ -2290,7 +2300,12 @@ components:
           required: [recording_count, expected_count]
           properties:
             recording_count: {type: integer, description: Microphones recording right now}
-            expected_count: {type: integer, description: 'Microphones that are connected, enrolled and enabled'}
+            expected_count:
+              type: integer
+              description: >-
+                Microphones that are connected, enrolled and enabled. An enabled, enrolled
+                microphone that is disconnected is not counted as expected; it makes the station
+                `degraded` with reason `microphone_not_connected` and raises no critical alert.
             last_segment_at: {$ref: '#/components/schemas/NullableTimestamp'}
         analysis:
           type: object

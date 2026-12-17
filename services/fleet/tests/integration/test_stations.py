@@ -1,5 +1,6 @@
 """Stations as the Console reads them: none, one and several (ADR-0047 §2.6)."""
 
+import copy
 import uuid
 from datetime import datetime, timedelta
 from typing import Any
@@ -306,6 +307,67 @@ class TestStationState:
 
         assert _names(silent) == []
         assert _names(degraded) == ["Garten Nord"]
+
+    async def test_degraded_reasons_named_for_disconnected_mic_from_older_station(
+        self,
+        client: httpx.AsyncClient,
+        fleet: Fleet,
+        example: dict[str, Any],
+        contract: Contract,
+    ) -> None:
+        """F3: server names ``microphone_not_connected`` even when an older station sent ``ok``."""
+        mics = copy.deepcopy(example["microphones"])
+        mics[1]["enabled"] = True
+        mics[1]["enrollment_state"] = "enrolled"
+        mics[1]["connection_state"] = "disconnected"
+        mics[1]["recording"]["state"] = "stopped"
+        status = copy.deepcopy(example["status"])
+        status["state"] = "ok"
+
+        station = await fleet.add("Garten Nord", status=status, microphones=mics)
+
+        list_response = await client.get(STATIONS)
+        single_response = await client.get(f"{STATIONS}/{station.id}")
+
+        assert list_response.status_code == 200
+        assert single_response.status_code == 200
+        contract.assert_conforms(list_response)
+        contract.assert_conforms(single_response)
+        [listed] = list_response.json()["items"]
+        single = single_response.json()
+        assert listed["state"] == "degraded"
+        assert listed["degraded_reasons"] == ["microphone_not_connected"]
+        assert single["state"] == "degraded"
+        assert single["degraded_reasons"] == ["microphone_not_connected"]
+
+    async def test_degraded_reasons_empty_for_ok_error_and_silent_stations(
+        self,
+        client: httpx.AsyncClient,
+        fleet: Fleet,
+        clock: FakeClock,
+    ) -> None:
+        ok_station = await fleet.add("a ok")
+        err_station = await fleet.add("b error", segment_age=timedelta(minutes=20))
+        silent_station = await fleet.add("c silent", storage=None)
+
+        clock.advance(minutes=14)
+        await fleet.report(ok_station)
+        await fleet.report(err_station, segment_age=timedelta(minutes=20))
+        clock.advance(minutes=1)
+
+        items = {item["id"]: item for item in (await client.get(STATIONS)).json()["items"]}
+        assert (items[ok_station.id]["state"], items[ok_station.id]["degraded_reasons"]) == (
+            "ok",
+            [],
+        )
+        assert (items[err_station.id]["state"], items[err_station.id]["degraded_reasons"]) == (
+            "error",
+            [],
+        )
+        assert (
+            items[silent_station.id]["state"],
+            items[silent_station.id]["degraded_reasons"],
+        ) == ("silent", [])
 
 
 @pytest.mark.integration
