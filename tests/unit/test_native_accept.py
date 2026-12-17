@@ -2099,6 +2099,8 @@ class TestNativeAcceptRecorder:
                     "999999999",
                 ]
             )
+        assert err_buf.getvalue() == "", err_buf.getvalue()
+        assert out_buf.getvalue().strip()
         # Round 1 sleeps 120s window, then sleeps 180s (300 - 120) so round 2 starts at +300s (5m),
         # then round 2 sleeps 120s window — NEVER sleeping a full 300s after a 120s window!
         assert sleeps == [120.0, 180.0, 120.0], sleeps
