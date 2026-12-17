@@ -416,6 +416,85 @@ def run_attest(
     return 0
 
 
+_PUSH_VALUE_OPTIONS: frozenset[str] = frozenset(
+    {"-o", "--push-option", "--repo", "--receive-pack", "--exec"}
+)
+_PUSH_FORBIDDEN_OPTIONS: frozenset[str] = frozenset(
+    {"--all", "--branches", "--mirror", "--delete", "-d", "--tags"}
+)
+
+
+def _split_push_positionals(push_args: Sequence[str]) -> tuple[list[str], list[str]]:
+    """Return ``(flags, positionals)`` from ``git push`` arguments."""
+    flags: list[str] = []
+    positionals: list[str] = []
+    after_double_dash = False
+    skip_next = False
+    for arg in push_args:
+        if skip_next:
+            skip_next = False
+            continue
+        if after_double_dash:
+            positionals.append(arg)
+            continue
+        if arg == "--":
+            after_double_dash = True
+            continue
+        if arg.startswith("-"):
+            flags.append(arg)
+            if arg in _PUSH_VALUE_OPTIONS:
+                skip_next = True
+            continue
+        positionals.append(arg)
+    return flags, positionals
+
+
+def validate_push_args_for_head(
+    push_args: Sequence[str],
+    expected_sha: str,
+    *,
+    cwd: Path = PROJECT_ROOT,
+) -> None:
+    """Ensure ``just push`` only pushes commits matching ``expected_sha`` (HEAD).
+
+    Raises ``ValueError`` if ``push_args`` would delete refs, push multiple
+    branches/tags, or push a refspec whose source does not resolve to HEAD.
+    """
+    flags, positionals = _split_push_positionals(push_args)
+    for flag in flags:
+        flag_name = flag.split("=", 1)[0]
+        if flag_name in _PUSH_FORBIDDEN_OPTIONS:
+            raise ValueError(
+                f"Option {flag!r} cannot be used with 'just push' because it pushes or deletes "
+                "refs other than HEAD; use 'git push' directly."
+            )
+
+    # Zero positionals -> default remote & HEAD; one positional -> remote & HEAD.
+    if len(positionals) <= 1:
+        return
+
+    for refspec in positionals[1:]:
+        cleaned = refspec[1:] if refspec.startswith("+") else refspec
+        src = cleaned.split(":", 1)[0] if ":" in cleaned else cleaned
+        if not src:
+            raise ValueError(
+                f"Refusing to delete remote ref via refspec {refspec!r} in 'just push'; "
+                "use 'git push' directly."
+            )
+        res = _run_git(["rev-parse", "--verify", "--end-of-options", f"{src}^{{commit}}"], cwd)
+        if res.returncode != 0:
+            raise ValueError(
+                f"Refspec {refspec!r} does not resolve to a local commit matching HEAD "
+                f"({expected_sha[:12]})."
+            )
+        resolved = res.stdout.strip()
+        if resolved != expected_sha:
+            raise ValueError(
+                f"Refspec {refspec!r} resolves to {resolved[:12]}, not HEAD "
+                f"({expected_sha[:12]}); 'just push' only verifies and attests HEAD."
+            )
+
+
 def infer_push_remote(
     push_args: Sequence[str],
     *,
@@ -429,12 +508,9 @@ def infer_push_remote(
         if res.returncode == 0
         else set()
     )
-    for arg in push_args:
-        if arg.startswith("-"):
-            continue
-        if arg in remotes:
-            return arg
-        break
+    _, positionals = _split_push_positionals(push_args)
+    if positionals and positionals[0] in remotes:
+        return positionals[0]
     return default
 
 
@@ -468,6 +544,7 @@ def run_push(
     resolved_remote = remote or infer_push_remote(push_args, cwd=cwd)
     try:
         sha_before = head_sha(cwd)
+        validate_push_args_for_head(push_args, sha_before, cwd=cwd)
         owner, repo = origin_owner_repo(remote=resolved_remote, cwd=cwd)
     except (RuntimeError, ValueError) as exc:
         print_error(str(exc))
