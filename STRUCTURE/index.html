@@ -463,6 +463,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="Architecture Work beside the Milestones">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#test-tiers-after-the-container-exit-to-be" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Test tiers after the container exit (TO-BE)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -4747,6 +4764,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="Architecture Work beside the Milestones">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#test-tiers-after-the-container-exit-to-be" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Test tiers after the container exit (TO-BE)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -5147,7 +5181,22 @@ To prevent documentation drift and maintain the DRY (Don't Repeat Yourself) prin
 <tr>
 <td><strong>Stage 2</strong></td>
 <td>Container-free station stack: CI-built target Python venv proved first (B-8), Controller rebuilt once natively (B-10), all station services as native systemd system units without root lifecycle code (B-9), Redis and Podman retired, native process harness replacing station <code>compose.yml</code> (B-11), full release-bundle rollout with rollback and acceptance in final layout</td>
-<td><strong>2026-12-19</strong> <em>(fast path, owner 2026-12-17: the cut-over runs on the test station as soon as the cut-over tool is on main; installer follow-ups and the CI job for a Stage 2 bundle follow beside it, hours of downtime of analysis and web app are accepted, the way back is the container stack)</em></td>
+<td><strong>reached on the test station on 2026-12-17</strong> <em>(target 2026-12-19)</em>: cut over with <code>migrate_station.py</code>, 13 of 13 steps, a recording gap of 15 s, acceptance 9 of 9; follow-ups in Stage 2b</td>
+</tr>
+<tr>
+<td><strong>Stage 2a</strong></td>
+<td><strong>Close the cut-over</strong> (decided 2026-12-17): (1) one follow-up package for what the first real cut-over and the first reboot showed — models are fetched and verified before a Recorder stops, the way back agrees with what really remains of Stage 1 (images, not containers), the memory limits of Processor, API and BirdNET are sized from measurements after a cold start (their soft limits throttled on page cache), leftovers of Stage 1 are named; (2) a reboot of the station brings everything back by itself (proven on 2026-12-17: 18 s boot, Recorder recording 4.4 s after kernel start, a 17 s gap, the last segment rescued); a power cut mid-write is the station VM's test; (3) <strong>one independent architecture review of the whole installation package</strong> — release manifest, builder, bundle layout, installer, cut-over tool, units, the bundle workflow — against <a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0042-native-units-rust-first.md">ADR-0042 §2.8</a> and the A/B slots of <a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0044-rollout-and-updates.md">ADR-0044</a>: what belongs to the image, to <code>/etc</code>, to <code>/var/lib</code>, what survives a slot switch, no state inside a release; its must-change findings land before the next candidate; (4) <strong>release v0.9.4</strong> from a second candidate cut after the full pipeline is green on <code>main</code> again: the station takes it as its first update through the installer, runs two hours, then the final tag and the fleet server's image</td>
+<td>2026-12-21</td>
+</tr>
+<tr>
+<td><strong>Stage 2b</strong></td>
+<td><strong>Tests and code follow the architecture</strong> (decided 2026-12-17; no coverage is removed before its replacement runs): (1) an inventory of every container-era file and test — removed, ported to which tier, or kept; (2) the system tier becomes the <em>station in a box</em>: a Debian 13 container with systemd and the distribution's Caddy, the real release bundle installed by the installer, units up, acceptance check, update to a second bundle, rollback, hard restart; (3) a <em>station VM</em> outside the tiers for the installer from a blank image, device hot-plug on a virtual sound card, a power cut mid-write and, later, the A/B slots (<a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0044-rollout-and-updates.md">ADR-0044</a>); (4) the Controller without Podman management, Redis out of services and tests, an integration tier that needs no socket; (5) removal of the station's <code>compose.yml</code>, the stack scripts, the container play, the Gateway container, the station services' Containerfiles, the container system/smoke/e2e tests and the <code>db-viewer</code> (retired entirely); the fleet server stays a container on its VM; (6) the hardware tests leave the workstation's container stack: what needs a real microphone becomes the station's acceptance run, what needs a hand becomes a scripted operator check. See <a href="#test-tiers-after-the-container-exit-to-be">Test tiers after the container exit</a></td>
+<td>2026-12-28</td>
+</tr>
+<tr>
+<td><strong>Stage 2c</strong></td>
+<td><strong>Onto the repository template</strong> (<code>copier_repo</code>, after Stage 2b's removals): tiers <code>unit</code> / <code>integration</code> / <code>system</code> with the path table, the static gate without tests, <code>just push</code> as the local proof, the two-job pipeline; project stages in <code>scripts/project_checks.py</code>, operator recipes in <code>local.just</code>, the arm64, bundle, image and docs jobs as workflow files of their own. The template itself is not changed for Silvasonic</td>
+<td>2027-01</td>
 </tr>
 <tr>
 <td><strong>Stage 3</strong> <em>(parallel from Stage 1)</em></td>
@@ -5229,7 +5278,7 @@ To prevent documentation drift and maintain the DRY (Don't Repeat Yourself) prin
 <tr>
 <td>The development tools: <code>db-viewer</code> read-only, <code>web-mock</code> retired</td>
 <td>Free SQL on a writing session, started by default</td>
-<td><strong>AS-IS:</strong> <code>web-mock</code> is retired (2026-12-07, R11): no ref after v0.9.1 starts it, and the Gateway no longer waits for it; stations drop it with their next rollout. <strong>TO-BE:</strong> <code>db-viewer</code> read-only</td>
+<td><strong>AS-IS:</strong> <code>web-mock</code> is retired (2026-12-07, R11): no ref after v0.9.1 starts it, and the Gateway no longer waits for it; stations drop it with their next rollout. <strong>TO-BE:</strong> <code>db-viewer</code> read-only <strong>Decided 2026-12-17:</strong> <code>db-viewer</code> is retired entirely, with the container path (Stage 2b).</td>
 </tr>
 <tr>
 <td>One base package for the analysis workers, <code>silvasonic.analysis</code></td>
@@ -5253,6 +5302,58 @@ To prevent documentation drift and maintain the DRY (Don't Repeat Yourself) prin
 </tr>
 </tbody>
 </table>
+<hr />
+<h3 id="test-tiers-after-the-container-exit-to-be">Test tiers after the container exit (TO-BE)<a class="headerlink" href="#test-tiers-after-the-container-exit-to-be" title="Permanent link">&para;</a></h3>
+<p>Decided on 2026-12-17, the day the test station left containers. Until then the upper tiers tested a container stack no station runs any more; four defects of that day showed only when packages met each other or the station. The tiers below are built so that a change runs what its paths need and nothing else, with the mechanisms of the repository template from the first test on. <a href="https://github.com/kyellsen/silvasonic/blob/main/docs/development/testing.md">Testing Guide</a> becomes their source of truth as each tier lands.</p>
+<table>
+<thead>
+<tr>
+<th>Tier</th>
+<th>Proves</th>
+<th>Runs</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>unit</code></td>
+<td>one module, no I/O beyond <code>tmp_path</code></td>
+<td>on every change, in the fast job and before every push</td>
+</tr>
+<tr>
+<td><code>integration</code></td>
+<td>services against a real SQLite file and real processes; no socket, no container engine, no network</td>
+<td>when Python under <code>packages/</code> or <code>services/</code>, a migration or a contract changed</td>
+</tr>
+<tr>
+<td><code>system</code> — the station in a box</td>
+<td>the release bundle on Debian 13 under systemd: install, start, acceptance, update, rollback, restart</td>
+<td>when the bundle's inputs changed; always on a tag</td>
+</tr>
+<tr>
+<td>station VM <em>(outside the tiers, a workflow of its own)</em></td>
+<td>the installer from a blank image, hot-plug on a virtual sound card, a power cut mid-write, later the A/B slots</td>
+<td>when <code>deploy/native/**</code> or the release builder changed; always on a tag</td>
+</tr>
+<tr>
+<td>hardware <em>(outside the tiers, on a station)</em></td>
+<td>a real microphone, real USB, real weather: acceptance, soak, the outdoor check</td>
+<td>by the operator, before a final tag</td>
+</tr>
+<tr>
+<td>fleet</td>
+<td>the fleet server's image with simulated stations</td>
+<td>when the fleet server, the agent or their contract changed</td>
+</tr>
+</tbody>
+</table>
+<p>Rules every new test keeps, so the pipeline can stay short:</p>
+<ul>
+<li><strong>A tier declares its inputs when it is created</strong> (<code>[tool.tiers.paths]</code>): a path nobody named runs everything, a named path runs its tiers only. The table narrows only what a test proves from the tree.</li>
+<li><strong>Nothing depends on the clock or the machine's load:</strong> a test waits for an event, bounds a count, or measures a process of its own; a time bound is a property of a measured child, never of the suite.</li>
+<li><strong>Nothing leaves <code>tmp_path</code>,</strong> binds a fixed port or shares state between tests, so every tier runs in parallel (<code>[tool.tiers.&lt;tier&gt;]</code> sets workers and timeouts in one place).</li>
+<li><strong>One proof per change:</strong> <code>just push</code> runs the tiers the change selects, pushes and marks the commit; the pipeline's full job is skipped for a marked commit and for a change whose paths need none of its tiers. A tag and a manual run always run everything.</li>
+<li><strong>An expensive artefact is built once per content:</strong> the bundle a system run installs is keyed by the hash of its inputs and reused.</li>
+</ul>
 <hr />
 <h2 id="detailed-implementation-plans">Detailed Implementation Plans<a class="headerlink" href="#detailed-implementation-plans" title="Permanent link">&para;</a></h2>
 <p>For concrete, phase-level implementation tasks see:</p>
