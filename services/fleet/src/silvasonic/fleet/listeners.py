@@ -60,6 +60,7 @@ def _server(
     forwarded_allow_ips: str,
     *,
     public: bool = False,
+    access_log: bool = False,
 ) -> _Server:
     bounded: dict[str, Any] = (
         {
@@ -81,9 +82,10 @@ def _server(
             # The Fleet API has no WebSocket route.
             ws="none",
             log_level="info",
-            # The server stores no sender address; the proxy's header only
-            # makes Uvicorn's access log name the client instead of the proxy.
-            # It is believed from the proxy alone (review finding 12).
+            access_log=access_log,
+            # The server stores no sender address; when access_log is switched
+            # on for troubleshooting, the proxy's header makes Uvicorn's access
+            # log name the client instead of the proxy (trusted proxy only).
             proxy_headers=True,
             forwarded_allow_ips=forwarded_allow_ips,
         )
@@ -104,8 +106,15 @@ class Listeners:
             settings.PORT,
             trusted,
             public=True,
+            access_log=settings.ACCESS_LOG,
         )
-        self.admin = _server(admin_app(server), settings.ADMIN_HOST, settings.ADMIN_PORT, trusted)
+        self.admin = _server(
+            admin_app(server),
+            settings.ADMIN_HOST,
+            settings.ADMIN_PORT,
+            trusted,
+            access_log=settings.ACCESS_LOG,
+        )
 
     async def serve(self) -> None:
         """Serve on both until :meth:`stop` is called or one of them ends.
