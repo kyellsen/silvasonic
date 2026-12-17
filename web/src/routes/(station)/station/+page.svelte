@@ -3,14 +3,15 @@
 // Selecting a card opens it in the inspector; users with operator access also
 // get an Edit control that opens and focuses the existing inspector form.
 // When the station knows more than one microphone, the page can be narrowed by
-// `connection_state` via `GET /microphones?connection_state=...`.
+// `connection_state`, and whenever any microphone is not enrolled, also by
+// `enrollment_state`, via `GET /microphones`.
 import { untrack } from "svelte";
 import { api, call, type Schemas } from "#lib/api/client.ts";
 import { Query } from "#lib/api/query.svelte.ts";
 import { auth } from "#lib/auth/session.svelte.ts";
 import QueryView from "#lib/components/QueryView.svelte";
 import SelectField from "#lib/components/SelectField.svelte";
-import { connectionLabel } from "#lib/labels.ts";
+import { connectionLabel, enrollmentLabel } from "#lib/labels.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import { selection } from "#lib/shell/selection.svelte.ts";
@@ -21,8 +22,14 @@ import {
   type ConnectionFilter,
   connectionFilterOf,
   connectionStateParam,
+  ENROLLMENT_FILTERS,
+  type EnrollmentFilter,
+  enrollmentFilterOf,
+  enrollmentStateParam,
   shouldShowConnectionFilter,
+  shouldShowEnrollmentFilter,
   withConnectionFilter,
+  withEnrollmentFilter,
 } from "#lib/station/microphone-filter.ts";
 import { goto } from "$app/navigation";
 import { page } from "$app/state";
@@ -31,31 +38,53 @@ const filtered = new Query<Schemas["MicrophonePage"]>({ within: REFRESH_MS });
 let editToken = 0;
 
 let writable = $derived(auth.can("operator"));
-let filter = $derived(connectionFilterOf(page.url.searchParams));
-let totalCount = $derived(station.microphones.data?.items.length ?? 0);
-let showFilter = $derived(shouldShowConnectionFilter(totalCount, filter));
+let connectionFilter = $derived(connectionFilterOf(page.url.searchParams));
+let enrollmentFilter = $derived(enrollmentFilterOf(page.url.searchParams));
+let allMicrophones = $derived(station.microphones.data?.items ?? []);
+let showConnection = $derived(shouldShowConnectionFilter(allMicrophones.length, connectionFilter));
+let showEnrollment = $derived(shouldShowEnrollmentFilter(allMicrophones, enrollmentFilter));
+let hasFilter = $derived(connectionFilter !== "all" || enrollmentFilter !== "all");
 
-let filterOptions = $derived(
+let connectionOptions = $derived(
   CONNECTION_FILTERS.map((value) => ({
     value,
     label: value === "all" ? m.microphones_filter_all() : connectionLabel(value),
   })),
 );
 
-function setFilter(value: string): void {
-  const next = value as ConnectionFilter;
-  const search = withConnectionFilter(page.url.searchParams, next).toString();
+let enrollmentOptions = $derived(
+  ENROLLMENT_FILTERS.map((value) => ({
+    value,
+    label: value === "all" ? m.sd_enrollment_filter_all() : enrollmentLabel(value),
+  })),
+);
+
+function navigateWith(params: URLSearchParams): void {
+  const search = params.toString();
   void goto(`${page.url.pathname}${search === "" ? "" : `?${search}`}`, { reset: false });
 }
 
+function setConnectionFilter(value: string): void {
+  navigateWith(withConnectionFilter(page.url.searchParams, value as ConnectionFilter));
+}
+
+function setEnrollmentFilter(value: string): void {
+  navigateWith(withEnrollmentFilter(page.url.searchParams, value as EnrollmentFilter));
+}
+
 $effect(() => {
-  const connection_state = connectionStateParam(filter);
-  if (connection_state === undefined) {
+  const connection_state = connectionStateParam(connectionFilter);
+  const enrollment_state = enrollmentStateParam(enrollmentFilter);
+  if (connection_state === undefined && enrollment_state === undefined) {
     untrack(() => filtered.abort());
     return;
   }
+  const query = {
+    ...(connection_state !== undefined ? { connection_state } : {}),
+    ...(enrollment_state !== undefined ? { enrollment_state } : {}),
+  };
   const request = (signal: AbortSignal) =>
-    call(api.GET("/microphones", { params: { query: { connection_state } }, signal }));
+    call(api.GET("/microphones", { params: { query }, signal }));
   untrack(() => {
     void filtered.load(request);
   });
@@ -70,7 +99,7 @@ $effect(() => {
 
 // Keep filtered cards synchronized with edits saved through the inspector form.
 let listedState = $derived.by(() => {
-  if (filter === "all") return station.microphones.state;
+  if (!hasFilter) return station.microphones.state;
   const state = filtered.state;
   const allItems = station.microphones.data?.items;
   if (state.kind !== "ok" || !allItems) return state;
@@ -89,15 +118,29 @@ function editMicrophone(microphone: Schemas["Microphone"]): void {
 }
 </script>
 
-{#if showFilter}
-  <div class="mb-4 max-w-xs" data-testid="microphones-filter">
-    <SelectField
-      label={m.microphones_filter()}
-      value={filter}
-      options={filterOptions}
-      onchange={setFilter}
-      testid="filter-connection"
-    />
+{#if showConnection || showEnrollment}
+  <div
+    class="mb-4 grid gap-3 {showConnection && showEnrollment ? 'max-w-xl sm:grid-cols-2' : 'max-w-xs'}"
+    data-testid="microphones-filter"
+  >
+    {#if showConnection}
+      <SelectField
+        label={m.microphones_filter()}
+        value={connectionFilter}
+        options={connectionOptions}
+        onchange={setConnectionFilter}
+        testid="filter-connection"
+      />
+    {/if}
+    {#if showEnrollment}
+      <SelectField
+        label={m.microphone_enrollment()}
+        value={enrollmentFilter}
+        options={enrollmentOptions}
+        onchange={setEnrollmentFilter}
+        testid="filter-enrollment"
+      />
+    {/if}
   </div>
 {/if}
 
@@ -105,7 +148,7 @@ function editMicrophone(microphone: Schemas["Microphone"]): void {
   {#snippet children(listed, stale)}
     {#if listed.items.length === 0}
       <p class="text-muted-foreground" data-testid="microphones-none">
-        {filter === "all" ? m.microphones_none() : m.microphones_none_filtered()}
+        {!hasFilter ? m.microphones_none() : m.microphones_none_filtered()}
       </p>
     {:else}
       <ul class="grid gap-3.5 md:grid-cols-2" data-testid="microphones">

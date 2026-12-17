@@ -104,6 +104,27 @@ just attest --dry-run  # Same full run, prints the `gh api` call without posting
 | Release test audit     | `just test-cov-all`| Combined coverage map for Changed-Path Audit    |
 | With USB mic connected | `just test-hw-all` | Real hardware detection + native capture        |
 
+### Work Package Gate (AS-IS)
+
+Headless work packages (`workpack.toml`, `scripts/workpack_gate.sh`) run a clone
+gate before blind review using the parent checkout's `.venv` (`ruff`, `ty`,
+`pytest`) with the clone's sources first on `PYTHONPATH` and pytest's
+`--basetemp` outside the clone. Every commit passes Ruff on changed Python
+files, the type-ignore rule, `ty check`, and the repo-wide unit suite invoked
+via the environment's `pytest` script (not `python -m pytest`) with arguments
+derived from `scripts/test.py` (`cmd_unit`). When the package changed Python
+under `packages/` or `services/`, a file under `tests/integration/`, a
+migration, or a file under `fixtures/`, the gate also runs the integration
+suite (`cmd_integration` from `scripts/test.py`) with the user's Podman socket
+(or skips it with one line when no socket exists); `web/`-, `docs/`-, and
+`deploy/`-only changes do not run the integration tier. Rust changes run
+`cargo fmt`, `clippy`, and `test`, and `web/` changes run the web gate plus the
+recorded browser specs via the `pytest` script. Because a work-package clone
+builds no container images, the system and smoke tiers never run here; when a
+migration or database fixture changed, the gate prints a `gate: not run here:`
+block naming the matching tests under `tests/system/` and `tests/smoke/` found
+by search.
+
 ### Memory and Runtime Cap
 
 Every pytest stage of `just test-*`, `just c`, `just v` and `just ci` runs in

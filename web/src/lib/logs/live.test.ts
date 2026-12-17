@@ -9,6 +9,7 @@ import {
   type LogQuery,
   type LogSource,
   logsOf,
+  matchesLogSearch,
   STEADY_MS,
 } from "./live.svelte.ts";
 
@@ -64,18 +65,20 @@ type Answer<T> = ApiResult<T> | "open";
 
 /** Answers the two reads from queues; with an empty queue: no recent lines, a stream that stays open. */
 class FakeSource implements LogSource {
-  recentAnswers: ApiResult<{ items: LogLine[] }>[] = [];
+  recentAnswers: ApiResult<{ items: LogLine[]; next_cursor?: string | null }>[] = [];
   streamAnswers: Answer<ReadableStream<Uint8Array> | null>[] = [];
   recentCalls: LogQuery[] = [];
   streamCalls: LogQuery[] = [];
   pipes: Pipe[] = [];
 
-  async recent(query: LogQuery): Promise<ApiResult<{ items: LogLine[] }>> {
+  async recent(
+    query: LogQuery,
+  ): Promise<ApiResult<{ items: LogLine[]; next_cursor?: string | null }>> {
     this.recentCalls.push(query);
     return (
       this.recentAnswers.shift() ?? {
         kind: "ok",
-        data: { items: [] },
+        data: { items: [], next_cursor: null },
         response: new Response(null),
       }
     );
@@ -315,6 +318,266 @@ describe("LiveLogs", () => {
     expect(source.pipes).toHaveLength(2);
     expect(logs.state).toEqual({ kind: "live" });
   });
+
+  it("stops the live tail and does not open a stream while a past window is set", async () => {
+    logs.start({});
+    await settle();
+    const openPipe = source.pipe;
+    expect(source.streamCalls).toHaveLength(1);
+
+    source.recentAnswers.push({
+      kind: "ok",
+      data: { items: [line(10), line(9)] },
+      response: new Response(null),
+    });
+    const windowQuery: LogQuery = {
+      component_id: ["birdnet"],
+      min_level: "warning",
+      q: "timeout",
+      from: "2026-12-05T17:50:00.000Z",
+      to: "2026-12-05T18:50:00.000Z",
+    };
+    logs.start(windowQuery);
+    await settle();
+
+    expect(openPipe.aborted).toBe(true);
+    expect(logs.state).toEqual({ kind: "window" });
+    expect(source.recentCalls.at(-1)).toEqual(windowQuery);
+    // Stream must NOT be called again while looking back.
+    expect(source.streamCalls).toHaveLength(1);
+    expect(messages(logs)).toEqual(["line 9", "line 10"]);
+
+    // Even after timers advance, no reconnect or stream happens in window mode.
+    await vi.advanceTimersByTimeAsync(120_000);
+    await settle();
+    expect(source.streamCalls).toHaveLength(1);
+
+    // Returning to live (no from/to) restarts the stream.
+    logs.start({ component_id: ["birdnet"], min_level: "warning" });
+    await settle();
+    expect(logs.state).toEqual({ kind: "live" });
+    expect(source.streamCalls).toHaveLength(2);
+    expect(source.streamCalls.at(-1)).toEqual({ component_id: ["birdnet"], min_level: "warning" });
+  });
+
+  it("passes q to /logs, omits q from /logs/stream, and filters live SSE lines case-insensitively", async () => {
+    const matchLine = { ...line(1), message: "Connection TIMEOUT occurred" };
+    const otherLine = { ...line(2), message: "Routine heartbeat" };
+    const liveMatch = { ...line(3), message: "another timeout warning" };
+    source.recentAnswers.push({
+      kind: "ok",
+      data: { items: [matchLine] },
+      response: new Response(null),
+    });
+    logs.start({ component_id: ["birdnet"], q: "timeout" });
+    await settle();
+
+    expect(source.recentCalls.at(-1)).toEqual({ component_id: ["birdnet"], q: "timeout" });
+    expect(source.streamCalls.at(-1)).toEqual({ component_id: ["birdnet"] });
+    expect(messages(logs)).toEqual(["Connection TIMEOUT occurred"]);
+
+    source.pipe.send(sse(otherLine, liveMatch));
+    await settle();
+    expect(messages(logs)).toEqual(["Connection TIMEOUT occurred", "another timeout warning"]);
+  });
+
+  it("reports a window read error without opening a stream or reconnecting", async () => {
+    source.recentAnswers.push(problem("log_source_unavailable", 503, "5"));
+    logs.start({ from: "2026-12-05T17:00:00.000Z", to: "2026-12-05T18:00:00.000Z" });
+    await settle();
+    expect(logs.state).toMatchObject({ kind: "error" });
+    expect(source.streamCalls).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(60_000);
+    await settle();
+    expect(source.recentCalls).toHaveLength(1);
+  });
+
+  it("exposes older pages in a past window via next_cursor and prepends them in chronological order without streaming", async () => {
+    const windowQuery: LogQuery = {
+      component_id: ["birdnet"],
+      q: "timeout",
+      from: "2026-12-05T16:00:00.000Z",
+      to: "2026-12-05T18:50:00.000Z",
+    };
+    source.recentAnswers.push(
+      {
+        kind: "ok",
+        data: { items: [line(4), line(3)], next_cursor: "cursor-page-2" },
+        response: new Response(null),
+      },
+      {
+        kind: "ok",
+        data: { items: [line(2), line(1)], next_cursor: null },
+        response: new Response(null),
+      },
+    );
+
+    logs.start(windowQuery);
+    await settle();
+    expect(logs.state).toEqual({ kind: "window" });
+    expect(messages(logs)).toEqual(["line 3", "line 4"]);
+    expect(logs.hasMore).toBe(true);
+
+    await logs.loadMore();
+    await settle();
+    expect(source.recentCalls.at(-1)).toEqual({ ...windowQuery, cursor: "cursor-page-2" });
+    expect(source.streamCalls).toHaveLength(0);
+    expect(messages(logs)).toEqual(["line 1", "line 2", "line 3", "line 4"]);
+    expect(logs.hasMore).toBe(false);
+  });
+
+  it("keeps loaded window lines and allows retrying when loading older lines fails", async () => {
+    const windowQuery: LogQuery = {
+      from: "2026-12-05T16:00:00.000Z",
+      to: "2026-12-05T18:50:00.000Z",
+    };
+    source.recentAnswers.push(
+      {
+        kind: "ok",
+        data: { items: [line(4), line(3)], next_cursor: "cursor-2" },
+        response: new Response(null),
+      },
+      { kind: "unreachable" },
+    );
+    logs.start(windowQuery);
+    await settle();
+
+    await logs.loadMore();
+    await settle();
+    expect(messages(logs)).toEqual(["line 3", "line 4"]);
+    expect(logs.hasMore).toBe(true);
+    expect(logs.moreFailed).toBe(true);
+  });
+
+  it("reports loaded as false before the first read succeeds and while unreachable, and resets on a new query", async () => {
+    let resolveRecent!: (
+      value: ApiResult<{ items: LogLine[]; next_cursor?: string | null }>,
+    ) => void;
+    const pendingSource: LogSource = {
+      recent: () =>
+        new Promise((resolve) => {
+          resolveRecent = resolve;
+        }),
+      stream: source.stream.bind(source),
+    };
+    const pendingLogs = new LiveLogs(pendingSource, { capacity: 5, schedule: atOnce });
+    expect(pendingLogs.loaded).toBe(false);
+
+    pendingLogs.start({ q: "timeout" });
+    expect(pendingLogs.state).toEqual({ kind: "connecting" });
+    expect(pendingLogs.loaded).toBe(false);
+
+    resolveRecent({ kind: "unreachable" });
+    await settle();
+    expect(pendingLogs.state).toMatchObject({ kind: "waiting" });
+    expect(pendingLogs.loaded).toBe(false);
+
+    pendingLogs.start({ q: "timeout" });
+    resolveRecent({ kind: "ok", data: { items: [], next_cursor: null }, response: new Response() });
+    await settle();
+    expect(pendingLogs.loaded).toBe(true);
+
+    pendingLogs.start({ q: "other" });
+    expect(pendingLogs.loaded).toBe(false);
+    pendingLogs.stop();
+  });
+
+  it("folds Unicode case like server casefold() for German sharp-s in live search", async () => {
+    expect(matchesLogSearch({ ...line(1), message: "Straße" }, "strasse")).toBe(true);
+    expect(matchesLogSearch({ ...line(1), message: "GROẞE Pause" }, "grosse")).toBe(true);
+    expect(matchesLogSearch({ ...line(1), message: "STRASSE" }, "straße")).toBe(true);
+
+    logs.start({ q: "strasse" });
+    await settle();
+    source.pipe.send(sse({ ...line(2), message: "Ahornstraße sensor ready" }));
+    await settle();
+    expect(messages(logs)).toEqual(["Ahornstraße sensor ready"]);
+  });
+
+  it("ignores a frame scheduled by live mode once a past window has replaced the run", async () => {
+    const pendingFrames: (() => void)[] = [];
+    const raced = new LiveLogs(source, {
+      capacity: 10,
+      schedule: (show) => pendingFrames.push(show),
+    });
+    source.recentAnswers.push(
+      { kind: "ok", data: { items: [line(1)], next_cursor: null }, response: new Response(null) },
+      {
+        kind: "ok",
+        data: { items: [line(11), line(10)], next_cursor: null },
+        response: new Response(null),
+      },
+    );
+
+    raced.start({});
+    await settle();
+    pendingFrames.splice(0).forEach((show) => {
+      show();
+    });
+
+    // A live line arrives and queues a frame; before it paints, the user opens a past window.
+    source.pipe.send(sse(line(2)));
+    await settle();
+    expect(pendingFrames).toHaveLength(1);
+
+    raced.start({ from: "2026-12-06T07:00:00Z", to: "2026-12-06T09:00:00Z" });
+    await settle();
+    expect(raced.state).toEqual({ kind: "window" });
+    expect(messages(raced)).toEqual(["line 10", "line 11"]);
+
+    // When the stale live frame finally fires, it must not overwrite the past window's lines.
+    pendingFrames.splice(0).forEach((show) => {
+      show();
+    });
+    expect(messages(raced)).toEqual(["line 10", "line 11"]);
+    raced.stop();
+  });
+
+  it("ignores a frame scheduled by an earlier live run and still schedules the new run's frame", async () => {
+    const pendingFrames: (() => void)[] = [];
+    const raced = new LiveLogs(source, {
+      capacity: 10,
+      schedule: (show) => pendingFrames.push(show),
+    });
+    source.recentAnswers.push(
+      { kind: "ok", data: { items: [line(1)], next_cursor: null }, response: new Response(null) },
+      { kind: "ok", data: { items: [line(20)], next_cursor: null }, response: new Response(null) },
+    );
+
+    raced.start({ min_level: "info" });
+    await settle();
+    pendingFrames.splice(0).forEach((show) => {
+      show();
+    });
+
+    // Queue a live frame from run 1, then switch filters to start run 2 before run 1 paints.
+    source.pipe.send(sse(line(2)));
+    await settle();
+    expect(pendingFrames).toHaveLength(1);
+    const staleFrame = pendingFrames.shift();
+
+    raced.start({ min_level: "error" });
+    await settle();
+    expect(pendingFrames).toHaveLength(1);
+
+    // Run 2's frame paints line 20; run 1's stale frame must not clobber it or break later frames.
+    pendingFrames.splice(0).forEach((show) => {
+      show();
+    });
+    expect(messages(raced)).toEqual(["line 20"]);
+
+    staleFrame?.();
+    expect(messages(raced)).toEqual(["line 20"]);
+
+    source.pipe.send(sse(line(21)));
+    await settle();
+    expect(pendingFrames).toHaveLength(1);
+    pendingFrames.splice(0).forEach((show) => {
+      show();
+    });
+    expect(messages(raced)).toEqual(["line 20", "line 21"]);
+    raced.stop();
+  });
 });
 
 /** A problem document as the station answers with it. */
@@ -395,5 +658,61 @@ describe("LiveLogs through the contract's client", () => {
     logs.start({});
     await settle();
     expect(logs.state).toEqual({ kind: "waiting", seconds: 1, problem: null });
+  });
+
+  it("sends q, from, to, component_id and min_level to /logs over HTTP without touching /logs/stream", async () => {
+    const requestedUrls: URL[] = [];
+    const fetch = async (request: Request): Promise<Response> => {
+      requestedUrls.push(new URL(request.url));
+      return Response.json({ items: [line(1)], next_cursor: null });
+    };
+    const client = createClient<paths>({ baseUrl: "http://station.test/api/v1", fetch });
+    const windowLogs = new LiveLogs(logsOf(client), { capacity: 5, schedule: atOnce });
+    windowLogs.start({
+      component_id: ["birdnet"],
+      min_level: "warning",
+      q: "retry",
+      from: "2026-12-05T17:00:00.000Z",
+      to: "2026-12-05T18:00:00.000Z",
+    });
+    await settle();
+    expect(requestedUrls).toHaveLength(1);
+    const url = requestedUrls[0];
+    expect(url?.pathname).toBe("/api/v1/logs");
+    expect(url?.searchParams.get("component_id")).toBe("birdnet");
+    expect(url?.searchParams.get("min_level")).toBe("warning");
+    expect(url?.searchParams.get("q")).toBe("retry");
+    expect(url?.searchParams.get("from")).toBe("2026-12-05T17:00:00.000Z");
+    expect(url?.searchParams.get("to")).toBe("2026-12-05T18:00:00.000Z");
+    expect(windowLogs.state).toEqual({ kind: "window" });
+    windowLogs.stop();
+  });
+
+  it("forwards cursor over HTTP when loading older pages in a past window", async () => {
+    const requestedUrls: URL[] = [];
+    const fetch = async (request: Request): Promise<Response> => {
+      const url = new URL(request.url);
+      requestedUrls.push(url);
+      if (url.searchParams.get("cursor") === "page-2") {
+        return Response.json({ items: [line(1)], next_cursor: null });
+      }
+      return Response.json({ items: [line(2)], next_cursor: "page-2" });
+    };
+    const client = createClient<paths>({ baseUrl: "http://station.test/api/v1", fetch });
+    const windowLogs = new LiveLogs(logsOf(client), { capacity: 5, schedule: atOnce });
+    windowLogs.start({
+      from: "2026-12-05T17:00:00.000Z",
+      to: "2026-12-05T18:00:00.000Z",
+    });
+    await settle();
+    expect(windowLogs.hasMore).toBe(true);
+    await windowLogs.loadMore();
+    await settle();
+    expect(requestedUrls).toHaveLength(2);
+    expect(requestedUrls[1]?.pathname).toBe("/api/v1/logs");
+    expect(requestedUrls[1]?.searchParams.get("cursor")).toBe("page-2");
+    expect(messages(windowLogs)).toEqual(["line 1", "line 2"]);
+    expect(windowLogs.hasMore).toBe(false);
+    windowLogs.stop();
   });
 });

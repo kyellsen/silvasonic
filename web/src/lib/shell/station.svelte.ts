@@ -17,6 +17,7 @@ class StationState {
   readonly microphones = new Query<Schemas["MicrophonePage"]>({ within: REFRESH_MS });
   readonly status = new Query<Schemas["StationStatus"]>({ within: REFRESH_MS });
   readonly sync = new Query<Schemas["SyncStatus"]>({ within: REFRESH_MS });
+  readonly alerts = new Query<Schemas["AlertPage"]>({ within: REFRESH_MS });
   #timer: ReturnType<typeof setInterval> | null = null;
 
   /** Hollow while the live status could not be read again: an old green is never shown. */
@@ -49,6 +50,14 @@ class StationState {
     };
   }
 
+  /** Reads active alerts once; shared by the header bell, Overview strip, and Analysis tile. */
+  async refreshAlerts(): Promise<void> {
+    if (this.alerts.state.kind === "unavailable") return;
+    await this.alerts.refresh((signal) =>
+      call(api.GET("/alerts", { params: { query: { state: ["active"] } }, signal })),
+    );
+  }
+
   /** Reads the present state again; a read still under way is not asked twice. */
   async refresh(): Promise<void> {
     const reads = [this.microphones.refresh((signal) => call(api.GET("/microphones", { signal })))];
@@ -58,6 +67,7 @@ class StationState {
     if (this.sync.state.kind !== "unavailable") {
       reads.push(this.sync.refresh((signal) => call(api.GET("/sync", { signal }))));
     }
+    reads.push(this.refreshAlerts());
     await Promise.all(reads);
   }
 }

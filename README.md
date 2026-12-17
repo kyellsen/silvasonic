@@ -2,7 +2,7 @@
 
 **Autonomous Bioacoustic Recording Station for Raspberry Pi 5**
 
-> **Status:** v0.9.3 — Review and Groups ✅
+> **Status:** v0.9.4 — Native Recorder ✅
 
 ---
 
