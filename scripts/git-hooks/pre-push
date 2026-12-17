@@ -23,8 +23,9 @@ cd "$(git rev-parse --show-toplevel)"
 
 has_refs=false
 non_tag=false
+all_non_tag_match_verified=true
 remote_sha=""
-while read -r local_ref _local_sha remote_ref r_sha; do
+while read -r local_ref local_sha remote_ref r_sha; do
     [ -z "${local_ref:-}" ] && continue
     has_refs=true
     if [[ "${remote_ref:-}" != refs/tags/* && "$local_ref" != refs/tags/* ]]; then
@@ -32,7 +33,9 @@ while read -r local_ref _local_sha remote_ref r_sha; do
         if [ -z "$remote_sha" ] && [ -n "${r_sha:-}" ]; then
             remote_sha="$r_sha"
         fi
-        break
+        if [ -n "${SILVASONIC_PUSH_VERIFIED_SHA:-}" ] && [ "${local_sha:-}" != "$SILVASONIC_PUSH_VERIFIED_SHA" ]; then
+            all_non_tag_match_verified=false
+        fi
     fi
 done
 
@@ -48,10 +51,13 @@ for _git_var in "${!GIT_@}"; do
     unset "$_git_var"
 done
 
-if [ -n "${SILVASONIC_PUSH_VERIFIED_SHA:-}" ]; then
+if [ -n "${SILVASONIC_PUSH_VERIFIED_SHA:-}" ] \
+    && [ "$has_refs" = true ] \
+    && [ "$non_tag" = true ] \
+    && [ "$all_non_tag_match_verified" = true ]; then
     current_head=$(git rev-parse --verify HEAD 2>/dev/null || true)
     if [ -n "$current_head" ] && [ "$current_head" = "$SILVASONIC_PUSH_VERIFIED_SHA" ]; then
-        echo "Skipping local pre-push check (HEAD already verified by 'just push')."
+        echo "Skipping local pre-push check (pushed commit already verified by 'just push')."
         exit 0
     fi
 fi
