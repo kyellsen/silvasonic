@@ -180,3 +180,13 @@ class TestAccessLog:
         assert settings.ACCESS_LOG is True
         assert listeners.public.config.access_log is True
         assert listeners.admin.config.access_log is True
+
+    def test_unprefixed_access_log_env_var_is_ignored(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """L2: unprefixed ACCESS_LOG in env must not enable IP logging (AGENTS.md §7)."""
+        monkeypatch.delenv("SILVASONIC_FLEET_ACCESS_LOG", raising=False)
+        monkeypatch.delenv("SILVASONIC_FLEET_SERVER_ACCESS_LOG", raising=False)
+        monkeypatch.setenv("ACCESS_LOG", "true")
+        settings = FleetServerSettings(DB_PATH=tmp_path / "unused.db")
+        assert settings.ACCESS_LOG is False
