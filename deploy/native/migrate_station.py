@@ -72,6 +72,10 @@ DEFAULT_INSTALL_TIMEOUT_S = 900.0
 DEFAULT_GATEWAY_ADDRESS = ":80"
 DEFAULT_GATEWAY_USER = "admin"
 FREE_SPACE_MIN_EXTRA_BYTES = 1024 * 1024 * 1024  # 1 GiB
+#: Allowance above declared member bytes for ZIP/wheel archive overhead when bounding downloads.
+_ARCHIVE_MAX_EXTRA_BYTES = 128 * 1024 * 1024  # 128 MiB
+#: Fallback upper cap for an archive download whose manifest members omit ``size_bytes``.
+_ARCHIVE_DEFAULT_MAX_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB
 
 LEFTOVER_RELS: tuple[str, ...] = (
     "etc/systemd/journald.conf.d/60-silvasonic-persistent.conf",
@@ -3562,6 +3566,7 @@ def _download_https_resumable(
     *,
     expected_sha256: str | None,
     expected_size: int | None,
+    max_bytes: int | None = None,
     archive_members: list[Any] | None = None,
     timeout_s: float = _install._MODEL_DOWNLOAD_TIMEOUT_S,
 ) -> None:
@@ -3577,6 +3582,9 @@ def _download_https_resumable(
     if part_path.is_symlink():
         raise MigrateError(EXIT_ERROR, f"refusing symlink partial download file: {part_path}")
 
+    size_cap: int | None = expected_size if expected_size is not None else max_bytes
+    size_label = "manifest size_bytes" if expected_size is not None else "maximum allowed size"
+
     existing_bytes = 0
     if part_path.exists():
         st = os.lstat(part_path)
@@ -3584,7 +3592,7 @@ def _download_https_resumable(
             raise MigrateError(
                 EXIT_ERROR, f"partial download path is not a regular file: {part_path}"
             )
-        if expected_size is not None and st.st_size > expected_size:
+        if size_cap is not None and st.st_size > size_cap:
             part_path.unlink()
         elif expected_size is not None and st.st_size == expected_size:
             ok_prev, _ = _verify_cached_file_integrity(
@@ -3627,6 +3635,7 @@ def _download_https_resumable(
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             raise MigrateError(EXIT_ERROR, f"model download failed for {url}: {exc}") from exc
 
+        oversized = False
         try:
             with response_cm as response:
                 status = getattr(response, "status", None)
@@ -3640,17 +3649,18 @@ def _download_https_resumable(
                         f"bytes {existing_bytes}-"
                     ):
                         resuming_range = False
-                if expected_size is not None and resp_headers is not None:
+                if size_cap is not None and resp_headers is not None:
                     cl_raw = resp_headers.get("Content-Length")
                     if cl_raw is not None:
                         with contextlib.suppress(ValueError):
                             declared = int(str(cl_raw).strip())
                             projected = (existing_bytes + declared) if resuming_range else declared
-                            if projected > expected_size:
+                            if projected > size_cap:
+                                oversized = True
                                 raise MigrateError(
                                     EXIT_ERROR,
-                                    f"declared download size {projected} exceeds manifest "
-                                    f"size_bytes {expected_size} for {url}",
+                                    f"declared download size {projected} exceeds {size_label} "
+                                    f"{size_cap} for {url}",
                                 )
 
                 if resuming_range:
@@ -3673,24 +3683,24 @@ def _download_https_resumable(
                         while True:
                             _check_interrupted()
                             read_len = _install._MODEL_CHUNK_BYTES
-                            if expected_size is not None:
-                                remaining = (expected_size + 1) - total
+                            if size_cap is not None:
+                                remaining = (size_cap + 1) - total
                                 if remaining <= 0:
+                                    oversized = True
                                     raise MigrateError(
                                         EXIT_ERROR,
-                                        f"download for {url} exceeded manifest size_bytes "
-                                        f"{expected_size}",
+                                        f"download for {url} exceeded {size_label} {size_cap}",
                                     )
                                 read_len = min(read_len, remaining)
                             chunk = response.read(read_len)
                             if not chunk:
                                 break
                             total += len(chunk)
-                            if expected_size is not None and total > expected_size:
+                            if size_cap is not None and total > size_cap:
+                                oversized = True
                                 raise MigrateError(
                                     EXIT_ERROR,
-                                    f"download for {url} exceeded manifest size_bytes "
-                                    f"{expected_size}",
+                                    f"download for {url} exceeded {size_label} {size_cap}",
                                 )
                             out_fh.write(chunk)
                         out_fh.flush()
@@ -3702,6 +3712,9 @@ def _download_https_resumable(
         except _MigrationInterruptedError:
             raise
         except MigrateError:
+            if oversized:
+                with contextlib.suppress(OSError):
+                    part_path.unlink()
             raise
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             raise MigrateError(EXIT_ERROR, f"model download failed for {url}: {exc}") from exc
@@ -3863,11 +3876,30 @@ def _step_fetch_models(
             except _install.InstallerError as exc:
                 raise MigrateError(EXIT_ERROR, str(exc)) from exc
             dest_path = models_cache / archive_name
+            member_sizes = [a.size_bytes for a in group_assets]
+            if all(s is not None for s in member_sizes):
+                base_cap = sum(int(s) for s in member_sizes if s is not None) + (
+                    _ARCHIVE_MAX_EXTRA_BYTES
+                )
+            else:
+                base_cap = _ARCHIVE_DEFAULT_MAX_BYTES
+            try:
+                disk_cap = max(0, _disk_free_bytes(models_cache) - FREE_SPACE_MIN_EXTRA_BYTES)
+            except OSError:
+                disk_cap = base_cap
+            archive_max_bytes = min(base_cap, disk_cap)
+            if archive_max_bytes <= 0:
+                raise MigrateError(
+                    EXIT_ERROR,
+                    f"insufficient free space on {models_cache} to download archive {archive_name} "
+                    "while preserving 1 GiB reserve",
+                )
             _download_https_resumable(
                 archive_url,
                 dest_path,
                 expected_sha256=archive_sha256,
                 expected_size=None,
+                max_bytes=archive_max_bytes,
                 archive_members=group_assets,
                 timeout_s=timeout_s,
             )
