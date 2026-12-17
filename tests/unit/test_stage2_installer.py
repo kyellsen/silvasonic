@@ -5586,15 +5586,15 @@ class TestStage2RollbackAndDataMonotonicity:
             tmp_path / "v2", version="0.14.0", commit="2" * 40, stage=2
         )
         assert (
-            _run_installer(
-                bin_dir, ["--root", str(root), "install", "--skip-models", str(tb_v1)]
-            )[0]
+            _run_installer(bin_dir, ["--root", str(root), "install", "--skip-models", str(tb_v1)])[
+                0
+            ]
             == 0
         )
         assert (
-            _run_installer(
-                bin_dir, ["--root", str(root), "install", "--skip-models", str(tb_v2)]
-            )[0]
+            _run_installer(bin_dir, ["--root", str(root), "install", "--skip-models", str(tb_v2)])[
+                0
+            ]
             == 0
         )
         assert (root / "opt" / "silvasonic" / "current").resolve().name == rel_v2
