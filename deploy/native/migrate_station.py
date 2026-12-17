@@ -1888,7 +1888,7 @@ def _validate_resume_tarball(root: Path, tarball: Path, state: dict[str, Any]) -
 
 
 def _validate_resume_options(root: Path, args: argparse.Namespace, state: dict[str, Any]) -> None:
-    """Refuse resuming ``forward`` if ``--station-user`` or post-Step-6 gateway address changed."""
+    """Refuse resuming ``forward`` if ``--station-user`` or post-Step-7 gateway address changed."""
     recorded_user = state.get("station_user")
     if isinstance(recorded_user, str) and recorded_user and args.station_user != recorded_user:
         raise MigrateError(
@@ -2443,7 +2443,7 @@ def _evaluate_check(
     if _lookup_group(root, "audio") is None:
         _fail("station_user_and_audio_group", "required system group 'audio' does not exist")
 
-    # Installer host-file & meminfo preflight checks (wp/s11c C4/C5): catch before Step 10.
+    # Installer host-file & meminfo preflight checks (wp/s11c C4/C5): catch before Step 11.
     try:
         _install._read_host_mem_total_mib(root)
     except _install.InstallerError as exc:
@@ -2941,7 +2941,7 @@ def _tighten_network_helper_dir(nh_dir: Path) -> None:
 
 
 def _backup_recorder_dropins(root: Path, state: dict[str, Any]) -> None:
-    """Copy every file in ``silvasonic-recorder@.service.d/`` before Step 10."""
+    """Copy every file in ``silvasonic-recorder@.service.d/`` before Step 11."""
     if "recorder_dropins_backup" in state:
         return
     state_dir = _ensure_state_dir(root)
@@ -3227,7 +3227,7 @@ def _poll_controller_first_reconcile(
 
 
 def _step_stop_containers(state: dict[str, Any]) -> None:
-    """M5 Step 2: disable/stop user container service and stop silvasonic-* containers."""
+    """M5 Step 3: disable/stop user container service and stop silvasonic-* containers."""
     c_user = str(state["container_user"])
     c_uid = int(state["container_uid"])
     dis = _run_user_session(
@@ -3319,7 +3319,7 @@ def _verify_snapshot_via_runuser(
 
 
 def _step_snapshot_database(root: Path, state: dict[str, Any]) -> None:
-    """M5 Step 3: VACUUM INTO snapshot as database owner beside (not inside) old data dir."""
+    """M5 Step 4: VACUUM INTO snapshot as database owner beside (not inside) old data dir."""
     old_data_dir = _install.under_root(root, state["old_data_host"])
     _verify_dir_identity(
         old_data_dir,
@@ -3912,7 +3912,7 @@ def _step_fetch_models(
 
 
 def _step_move_leftovers(root: Path, state: dict[str, Any]) -> None:
-    """M5 Step 4: move Stage 1 journald/network-helper leftovers into the state directory."""
+    """M5 Step 5: move Stage 1 journald/network-helper leftovers into the state directory."""
     state_dir = _ensure_state_dir(root)
     leftovers_dir = state_dir / "leftovers"
     if not leftovers_dir.exists():
@@ -3969,7 +3969,7 @@ def _step_move_leftovers(root: Path, state: dict[str, Any]) -> None:
 
 
 def _step_ensure_station_user(root: Path, state: dict[str, Any]) -> None:
-    """M5 Step 5: create system user/group if absent, or keep existing station user."""
+    """M5 Step 6: create system user/group if absent, or keep existing station user."""
     station_user = str(state["station_user"])
     existing = _lookup_user(root, station_user)
     if existing is not None:
@@ -4016,7 +4016,7 @@ def _step_write_credentials(
     *,
     gateway_address_arg: str | None,
 ) -> None:
-    """M5 Step 6: write encryption-key, gateway.env, and optional fleet files."""
+    """M5 Step 7: write encryption-key, gateway.env, and optional fleet files."""
     old_repo_dir = _state_old_repo_dir(root, state)
     env_file = old_repo_dir / ".env"
     if env_file.is_symlink() or not env_file.is_file():
@@ -4365,7 +4365,7 @@ def _step_stop_recorders(state: dict[str, Any], *, timeout_s: float) -> None:
 
 
 def _step_move_data_dir(root: Path, state: dict[str, Any]) -> None:
-    """M5 Step 8: rename old data dir to /var/lib/silvasonic and hand ownership safely."""
+    """M5 Step 9: rename old data dir to /var/lib/silvasonic and hand ownership safely."""
     old_data_dir = _install.under_root(root, state["old_data_host"])
     target_dir = root / STAGE2_DATA_ROOT.lstrip("/")
     migrating_nh = root / _NETWORK_HELPER_MIGRATING_REL
@@ -4412,7 +4412,7 @@ def _step_move_data_dir(root: Path, state: dict[str, Any]) -> None:
             and not target_dir.is_symlink()
             and (state.get("move_data_started") or state.get("data_dir_renamed"))
         ):
-            # Resuming after a crash between os.rename and Step 8 completion.
+            # Resuming after a crash between os.rename and Step 9 completion.
             _verify_dir_identity(
                 target_dir,
                 expected_dev=state.get("old_data_dev"),
@@ -4503,7 +4503,7 @@ def _move_live_file_aside(path: Path, state_dir: Path, label: str) -> None:
 
 
 def _step_write_station_env(root: Path, state: dict[str, Any]) -> None:
-    """M5 Step 9: write Stage 2 station.env via install.py init-env + explicit allowlist."""
+    """M5 Step 10: write Stage 2 station.env via install.py init-env + explicit allowlist."""
     state_dir = _ensure_state_dir(root)
     env_path = root / _install._STATION_ENV_REL
     if env_path.exists() and not env_path.is_symlink():
@@ -4596,7 +4596,7 @@ def _step_install_stage2_nostart(
 def _step_start_and_verify_recorders(
     root: Path, state: dict[str, Any], *, timeout_s: float
 ) -> None:
-    """M5 Step 11: start every recorded Recorder and verify recording on the Stage 2 release."""
+    """M5 Step 12: start every recorded Recorder and verify recording on the Stage 2 release."""
     units: list[str] = list(state.get("active_recorders", []))
     target_release = str(state["target_release"])
     stopped_wall = float(state.get("recorders_stopped_wall_s", time.time()))
@@ -4677,7 +4677,7 @@ def _step_activate_stage2_services(
     check_timeout: float,
     install_timeout: float = DEFAULT_INSTALL_TIMEOUT_S,
 ) -> None:
-    """M5 Step 12: second install.py install to activate target/Caddy, plus network helper."""
+    """M5 Step 13: second install.py install to activate target/Caddy, plus network helper."""
     _verify_stage2_key_before_installer(root, state, require_stage2_env=True)
     if "step12_started_wall_s" not in state:
         ctrl_status = _install.under_root(root, STAGE2_RUNTIME_PATH) / "controller" / "status.json"
@@ -4732,7 +4732,7 @@ def _step_activate_stage2_services(
 
 
 def _step_verify_stage2(root: Path, state: dict[str, Any], *, timeout_s: float) -> None:
-    """M5 Step 13: verify Stage 2 target, Caddy, API health, Controller reconcile, Recorders."""
+    """M5 Step 14: verify Stage 2 target, Caddy, API health, Controller reconcile, Recorders."""
     if not _is_unit_active("silvasonic.target"):
         raise MigrateError(EXIT_ERROR, "silvasonic.target is not active")
     if not _is_unit_active("caddy.service"):
@@ -5413,13 +5413,13 @@ def _copy_file_atomic(
         if expected_src_dev is not None and src_st.st_dev != int(expected_src_dev):
             raise MigrateError(
                 EXIT_ERROR,
-                f"snapshot file device changed since Step 3 "
+                f"snapshot file device changed since Step 4 "
                 f"(expected dev={expected_src_dev}, got dev={src_st.st_dev}): {src}",
             )
         if expected_src_ino is not None and src_st.st_ino != int(expected_src_ino):
             raise MigrateError(
                 EXIT_ERROR,
-                f"snapshot file inode changed since Step 3 "
+                f"snapshot file inode changed since Step 4 "
                 f"(expected ino={expected_src_ino}, got ino={src_st.st_ino}): {src}",
             )
     except BaseException:
@@ -5501,7 +5501,7 @@ def _rollback_recorders_touched(
     current_release: str | None,
     stage1_release: str,
 ) -> bool:
-    """Return True if forward touched Step 7+, altered release/data, or a Recorder stopped."""
+    """Return True if forward touched Step 8+, altered release/data, or a Recorder stopped."""
     if touched & _RECORDER_TOUCHING_STEPS:
         return True
     if state.get("move_data_started") or state.get("data_dir_renamed"):
@@ -5655,7 +5655,7 @@ def _check_rollback_snapshot_ready(root: Path, state: dict[str, Any]) -> None:
     if isinstance(exp_dev, int) and snap_st.st_dev != exp_dev:
         raise MigrateError(
             EXIT_PRECONDITION,
-            f"cannot roll back: database snapshot {snap_path} device changed since Step 3",
+            f"cannot roll back: database snapshot {snap_path} device changed since Step 4",
             extra={
                 "failed_step": "rollback_snapshot_preflight",
                 "recording": _measure_recording_now(root, state),
@@ -5664,7 +5664,7 @@ def _check_rollback_snapshot_ready(root: Path, state: dict[str, Any]) -> None:
     if isinstance(exp_ino, int) and snap_st.st_ino != exp_ino:
         raise MigrateError(
             EXIT_PRECONDITION,
-            f"cannot roll back: database snapshot {snap_path} inode changed since Step 3",
+            f"cannot roll back: database snapshot {snap_path} inode changed since Step 4",
             extra={
                 "failed_step": "rollback_snapshot_preflight",
                 "recording": _measure_recording_now(root, state),
@@ -5770,7 +5770,7 @@ def _check_rollback_encryption_key_ready(root: Path, state: dict[str, Any]) -> N
 def _check_rollback_stage1_stack_ready(root: Path, state: dict[str, Any]) -> None:
     """Verify the Stage 1 checkout, ``.env``, and required Podman images before stopping Stage 2.
 
-    Disabling ``silvasonic.service`` in Step 2 runs ``ExecStop=/usr/bin/just stop``, which removes
+    Disabling ``silvasonic.service`` in Step 3 runs ``ExecStop=/usr/bin/just stop``, which removes
     the stopped containers while leaving the images, checkout, and ``.env`` in place.  Starting the
     unit again on rollback recreates the containers from those images, so rollback must refuse
     before stopping anything when the checkout, ``.env``, or any recorded image is missing.
@@ -5936,8 +5936,8 @@ def _build_rollback_plan(root: Path, state: dict[str, Any]) -> list[str]:
         or bool(state.get("moved_leftovers"))
     ):
         plan.append(
-            "4. Restore Stage 1 station.env, move Step 6 credential files into state dir, "
-            "and put Step 4 leftovers back"
+            "4. Restore Stage 1 station.env, move Step 7 credential files into state dir, "
+            "and put Step 5 leftovers back"
         )
     if "installer_rollback_and_recorders" not in rb_done:
         if recorders_touched:
@@ -5958,7 +5958,7 @@ def _build_rollback_plan(root: Path, state: dict[str, Any]) -> list[str]:
 
 
 def _restore_missing_recorder_dropins(root: Path, state: dict[str, Any]) -> list[str]:
-    """Restore any pre-Step-10 Recorder drop-in not brought back by ``install.py rollback``."""
+    """Restore any pre-Step-11 Recorder drop-in not brought back by ``install.py rollback``."""
     backup_entries: list[dict[str, Any]] = list(state.get("recorder_dropins_backup", []))
     if not backup_entries:
         return []
@@ -6074,7 +6074,7 @@ def _execute_rollback(
     _save_state(root, state)
 
     # M6 Step 1: Stop silvasonic.target, Stage 2 network helper, Caddy (if not active before),
-    # and Recorders (only when forward reached Step 7+ or altered release/data).
+    # and Recorders (only when forward reached Step 8+ or altered release/data).
     if "stop_stage2_services" not in rb_done:
         _begin_rb_step("stop_stage2_services")
 
@@ -6383,7 +6383,7 @@ def _execute_rollback(
     set_aside_wal_path = str(final_db_dir / set_aside_wal_name) if set_aside_wal_name else None
     set_aside_shm_path = str(final_db_dir / set_aside_shm_name) if set_aside_shm_name else None
 
-    # M6 Step 4: Restore Stage 1 station.env, move Step 6 files into state dir, put leftovers back.
+    # M6 Step 4: Restore Stage 1 station.env, move Step 7 files into state dir, put leftovers back.
     if "restore_env_and_leftovers" not in rb_done:
         _begin_rb_step("restore_env_and_leftovers")
         backup_name_raw = state.get("stage1_env_backup_name")
