@@ -6,7 +6,7 @@
 #
 # Steps:
 #   1. Auto-fix staged Python files via `just fix`
-#   2. Static analysis via `just check --static` (~2-5 s, no pytest)
+#   2. Static analysis via `just check` (~2-5 s, no tests)
 #   3. Web static checks (Biome + svelte-check) when files under web/ are staged
 #
 # The PATH line is not optional on this machine: Git runs hooks from a
@@ -33,7 +33,7 @@ if [ "${#py_files[@]}" -gt 0 ]; then
     just fix "${py_files[@]}"
 fi
 
-just check --static
+just check
 
 if [ "$has_web" = true ]; then
     python3 scripts/web_check.py

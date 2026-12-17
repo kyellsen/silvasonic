@@ -1,27 +1,29 @@
-"""Fast static analysis and unit-test check.
+"""Fast static quality gate (no tests by default).
 
 Usage:
-    python3 scripts/check.py [--static | --verify] [paths...]
+    python3 scripts/check.py [--full | --static | --verify] [paths...]
 
 Runs (in order):
     1. uv lock --check     - lock-file consistency
-    2. ruff check          - lint (no autofix)
-    3. Type-ignore Syntax  - no ``# type: ignore`` where ty checks
-    4. Test Tiers          - one tier marker per test, in its tier's directory
-    5. Release Consistency - version, ROADMAP.md, README.md, milestone documents
-    6. Workflow Audit      - zizmor offline audit of ``.github/``
-    7. ty check            - static type checking ([tool.ty] in pyproject.toml)
-    8. Rust Static         - ``cargo fmt --check`` and ``cargo clippy -- -D warnings``
-    9. pytest -m unit      - fast isolated tests (skipped with ``--static``)
-   10. Rust Tests          - ``cargo test --workspace`` (skipped with ``--static``)
-   11. pytest -m integration - integration tests (added with ``--verify``)
+    2. Dep Audit           - pip-audit (added with ``--full``)
+    3. Containerfile Lint  - hadolint, ansible-lint, Compose, Caddyfiles (added with ``--full``)
+    4. ruff check          - lint (no autofix)
+    5. Type-ignore Syntax  - no ``# type: ignore`` where ty checks
+    6. Test Tiers          - one tier marker per test, in its tier's directory
+    7. Release Consistency - version, ROADMAP.md, README.md, milestone documents
+    8. Workflow Audit      - zizmor offline audit of ``.github/``
+    9. ty check            - static type checking ([tool.ty] in pyproject.toml)
+   10. Rust Static         - ``cargo fmt --check`` and ``cargo clippy -- -D warnings``
+
+Default ``just check`` (and ``--static``) runs static stages only, with no tests.
+``--verify`` (``just v``) adds Unit Tests, Rust Tests, and Integration Tests.
 
 Paths narrow ruff and ty to those files or folders; without them both
 check the whole workspace (``.``).
 
-Ruff, the type-ignore scan, the tier and release checks and ty always all run so the developer gets
-full lint+type feedback in a single pass.  If any fails the pipeline
-aborts before moving on to the test stages.
+Ruff, the type-ignore scan, the tier and release checks, the workflow audit,
+ty and Rust Static always all run so the developer gets full lint+type feedback
+in a single pass.
 """
 
 from __future__ import annotations
@@ -44,7 +46,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 # Stages that may fail without aborting the pipeline.
 # Their result is still shown in the summary and affects the exit code.
-NON_CRITICAL_STAGES: set[str] = {"Lock-File Check"}
+NON_CRITICAL_STAGES: set[str] = {"Lock-File Check", "Dep Audit", "Containerfile Lint"}
 
 # Stages that always run even if a sibling fails.
 # After all ALWAYS_RUN stages have executed, the pipeline aborts if
@@ -317,50 +319,61 @@ def _run_pytest_stage(cmd_func: Callable[[], list[str]], label: str) -> int:
 
 
 def main() -> None:
-    """Run lock-check, ruff, the type-ignore scan, ty, and optionally test suites.
+    """Run the static quality gate (no tests by default).
 
     Flags:
-        --static  Run only the fast static stages (skips pytest and cargo test).
-                  Used by the pre-commit hook so commits finish in ~2-5 s.
-        --verify  Also run integration tests after unit tests (``just v``).
+        --full    Include non-critical full static checks (Dep Audit and
+                  Containerfile Lint); still runs no tests.
+        --static  Backwards-compatible alias for the default static-only mode.
+        --verify  Also run unit, Rust, and integration tests (``just v``).
 
-    Non-critical stages (Lock-File Check) may fail without aborting
-    the pipeline.  Critical stages abort on first failure.
+    Non-critical stages (Lock-File Check, Dep Audit, Containerfile Lint) may
+    fail without aborting the pipeline.  Critical stages abort on failure.
     """
     ensure_initialized()
 
     is_static = "--static" in sys.argv
+    is_full = "--full" in sys.argv
     is_verify = "--verify" in sys.argv
-    if is_static and is_verify:
-        print("Error: --static and --verify cannot be combined.", file=sys.stderr)
+    if is_verify and (is_static or is_full):
+        print("Error: --verify cannot be combined with --static or --full.", file=sys.stderr)
         sys.exit(2)
 
-    targets: list[str] = [arg for arg in sys.argv[1:] if arg not in ("--verify", "--static")]
+    flags = {"--verify", "--static", "--full"}
+    targets: list[str] = [arg for arg in sys.argv[1:] if arg not in flags]
     if not targets:
         targets = ["."]
 
     all_stages: list[tuple[str, Callable[[], StageReturn]]] = [
         ("Lock-File Check", make_cmd_runner(["uv", "lock", "--check"])),
-        ("Ruff Lint", make_cmd_runner(venv_tool_cmd("ruff", "check", *targets))),
-        ("Type-ignore Syntax", check_type_ignores),
-        ("Test Tiers", check_test_tiers),
-        ("Release Consistency", check_release_consistency),
-        (
-            "Workflow Audit",
-            make_cmd_runner(venv_tool_cmd("zizmor", "--offline", "--quiet", ".github/")),
-        ),
-        # What ty checks and by which rules lives in pyproject.toml ([tool.ty]).
-        ("ty", make_cmd_runner(venv_tool_cmd("ty", "check", *targets))),
-        ("Rust Static", check_rust_static),
     ]
+    if is_full:
+        import ci as ci_module
 
-    if not is_static:
-        all_stages.append(("Unit Tests", lambda: _run_pytest_stage(cmd_unit, "Unit Tests")))
-        all_stages.append(("Rust Tests", run_rust_tests))
+        all_stages.append(("Dep Audit", ci_module._stage_dep_audit))
+        all_stages.append(("Containerfile Lint", ci_module._stage_containerfile_lint))
+
+    all_stages.extend(
+        [
+            ("Ruff Lint", make_cmd_runner(venv_tool_cmd("ruff", "check", *targets))),
+            ("Type-ignore Syntax", check_type_ignores),
+            ("Test Tiers", check_test_tiers),
+            ("Release Consistency", check_release_consistency),
+            (
+                "Workflow Audit",
+                make_cmd_runner(venv_tool_cmd("zizmor", "--offline", "--quiet", ".github/")),
+            ),
+            # What ty checks and by which rules lives in pyproject.toml ([tool.ty]).
+            ("ty", make_cmd_runner(venv_tool_cmd("ty", "check", *targets))),
+            ("Rust Static", check_rust_static),
+        ]
+    )
 
     if is_verify:
         from test import cmd_integration
 
+        all_stages.append(("Unit Tests", lambda: _run_pytest_stage(cmd_unit, "Unit Tests")))
+        all_stages.append(("Rust Tests", run_rust_tests))
         all_stages.append(
             (
                 "Integration Tests",
