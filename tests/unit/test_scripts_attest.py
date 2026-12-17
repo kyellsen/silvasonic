@@ -569,11 +569,32 @@ class TestHeavyWrapperAndPushFlow:
         assert attest.resolve_heavy_wrapper({"SILVASONIC_HEAVY": ""}) == []
         assert attest.resolve_heavy_wrapper({"SILVASONIC_HEAVY": str(tmp_path / "missing")}) == []
         assert attest.resolve_heavy_wrapper({}) == []
+        assert (
+            attest.resolve_heavy_wrapper(
+                {"SILVASONIC_HEAVY": str(wrapper), "SILVASONIC_HEAVY_ACTIVE": "1"}
+            )
+            == []
+        )
+
+    def test_run_full_pipeline_ignores_inherited_heavy_wrapper_by_default(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Inherited SILVASONIC_HEAVY (e.g. in workpack_gate.sh) must not re-enter and deadlock."""
+        trap_wrapper = tmp_path / "trap-heavy"
+        trap_wrapper.write_text("#!/bin/sh\nexit 99\n", encoding="utf-8")
+        trap_wrapper.chmod(0o755)
+        ci_script = tmp_path / "scripts" / "ci.py"
+        ci_script.parent.mkdir(parents=True)
+        ci_script.write_text("import sys\nsys.exit(3)\n", encoding="utf-8")
+
+        monkeypatch.setenv("SILVASONIC_HEAVY", str(trap_wrapper))
+        assert attest.run_full_pipeline(cwd=tmp_path) == 3
 
     def test_run_full_pipeline_wraps_with_silvasonic_heavy_and_exports_tiers_base(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         marker = tmp_path / "heavy_ran.txt"
+        child_env_file = tmp_path / "child_env.txt"
         wrapper = tmp_path / "silvasonic-heavy"
         wrapper.write_text(
             "#!/usr/bin/env bash\n"
@@ -584,12 +605,39 @@ class TestHeavyWrapperAndPushFlow:
         wrapper.chmod(0o755)
         ci_script = tmp_path / "scripts" / "ci.py"
         ci_script.parent.mkdir(parents=True)
-        ci_script.write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
+        ci_script.write_text(
+            "import os, sys\n"
+            "from pathlib import Path\n"
+            f"Path({str(child_env_file)!r}).write_text(\n"
+            "    f\"HEAVY={os.environ.get('SILVASONIC_HEAVY', '')}|"
+            "ACTIVE={os.environ.get('SILVASONIC_HEAVY_ACTIVE', '')}\",\n"
+            '    encoding="utf-8",\n'
+            ")\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
+        )
 
         monkeypatch.setenv("SILVASONIC_HEAVY", str(wrapper))
-        code = attest.run_full_pipeline(cwd=tmp_path, tiers_base="a" * 40)
+        monkeypatch.delenv("SILVASONIC_HEAVY_ACTIVE", raising=False)
+        code = attest.run_full_pipeline(cwd=tmp_path, tiers_base="a" * 40, use_heavy_wrapper=True)
         assert code == 0
         assert marker.read_text(encoding="utf-8").strip() == f"WRAP:{'a' * 40}"
+        assert child_env_file.read_text(encoding="utf-8").strip() == "HEAVY=|ACTIVE=1"
+
+    def test_push_default_pipeline_runner_enables_heavy_wrapper(self, tmp_path: Path) -> None:
+        repo, sha = _init_repo(tmp_path)
+        with patch.object(attest, "run_full_pipeline", return_value=0) as mock_run:
+            code = attest.run_push(
+                [],
+                cwd=repo,
+                tiers_base="b" * 40,
+                push_runner=lambda _cmd, _env: _done(0),
+                gh_runner=lambda _cmd: _done(0),
+                gh_bin="/usr/bin/gh",
+            )
+        assert code == 0
+        mock_run.assert_called_once_with(repo, tiers_base="b" * 40, use_heavy_wrapper=True)
+        assert sha  # keep sha used
 
     def test_push_refuses_dirty_tree_before_pipeline_push_or_status(self, tmp_path: Path) -> None:
         repo, _ = _init_repo(tmp_path)
