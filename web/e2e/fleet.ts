@@ -298,3 +298,23 @@ export const fleetAlertHistory: FleetSchemas["FleetAlert"][] = [
   resolvedNotExpectedAlert,
   resolvedClearedAlert,
 ];
+
+/** Realistic 64-character station token secret for phone wrapping checks. */
+export const LONG_TOKEN_SECRET =
+  "sft_9c1e_0123456789abcdef0123456789abcdef0123456789abcdef01234567";
+
+/** Builds a created station-token response matching the Fleet API schema. */
+export function createdLongToken(
+  name: string,
+  stationId: string,
+): FleetSchemas["StationTokenCreated"] {
+  return {
+    id: "01a2479a-9000-7000-8000-000000000042",
+    name,
+    token_prefix: "sft_9c1e",
+    station_id: stationId,
+    created_at: clock.now,
+    last_used_at: null,
+    token: LONG_TOKEN_SECRET,
+  };
+}

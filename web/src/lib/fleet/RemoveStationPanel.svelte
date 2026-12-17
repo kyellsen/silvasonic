@@ -93,6 +93,7 @@ async function confirmRemove(event: SubmitEvent): Promise<void> {
         type="button"
         variant="destructive"
         size="sm"
+        class="bg-danger-soft text-danger-text hover:bg-danger-soft/80 dark:bg-danger-soft dark:hover:bg-danger-soft/80"
         disabled={removing}
         onclick={openDialog}
         data-testid="fleet-remove-open"
@@ -152,6 +153,7 @@ async function confirmRemove(event: SubmitEvent): Promise<void> {
           <Button
             type="submit"
             variant="destructive"
+            class="bg-danger-soft text-danger-text hover:bg-danger-soft/80 dark:bg-danger-soft dark:hover:bg-danger-soft/80"
             disabled={!nameMatches || removing}
             data-testid="fleet-remove-confirm"
           >
