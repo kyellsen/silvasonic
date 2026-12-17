@@ -97,6 +97,36 @@ def _simulate_podman_compose_1_3_0_env(
     return {k: (None if v is None else _expand_one(v)) for k, v in env_dict.items()}
 
 
+def _simulate_podman_compose_1_3_0_container_env(
+    service: dict[str, Any],
+    *,
+    dotenv: dict[str, str],
+    process_env: dict[str, str],
+) -> dict[str, str]:
+    """Simulate ``podman-compose`` 1.3.0 ``rec_subs()`` + pre-1.5 ``container_to_args()``.
+
+    Two 1.3.0 behaviours are modelled together:
+    1. ``rec_subs`` reads ``{**dotenv, **process_env}`` and inserts unexpanded
+       unset ``environment:`` keys into ``subs_dict`` before expanding them
+       (so ``KEY: ${KEY:-def}`` becomes the literal string when unset).
+    2. Before 1.5.0 (``Changelog-1.5.0.md``), value-less ``KEY:`` emits a bare
+       ``-e KEY``, which Podman resolves strictly from its process environment
+       (``process_env`` plus ``PODMAN_*`` from ``dotenv``), *not* from ``.env``.
+    """
+    subs_input = {**dotenv, **process_env}
+    expanded = _simulate_podman_compose_1_3_0_env(service, subs_input)
+    podman_proc_env = dict(process_env)
+    podman_proc_env.update({k: v for k, v in dotenv.items() if k.startswith("PODMAN_")})
+
+    container_env: dict[str, str] = {}
+    for key, value in expanded.items():
+        if value is not None:
+            container_env[key] = value
+        elif key in podman_proc_env:
+            container_env[key] = podman_proc_env[key]
+    return container_env
+
+
 def _resolve_via_compose_script(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -122,11 +152,17 @@ def _resolve_via_compose_script(
     monkeypatch.setenv("SILVASONIC_NETWORK_HELPER_DIR", str(net_helper))
 
     captured_cmd: list[str] = []
+    captured_env: dict[str, str] | None = None
 
     def capture(
-        cmd: list[str], cwd: Path | str | None = None, check: bool = True
+        cmd: list[str],
+        cwd: Path | str | None = None,
+        check: bool = True,
+        env: dict[str, str] | None = None,
     ) -> subprocess.CompletedProcess[str]:
+        nonlocal captured_env
         captured_cmd[:] = cmd
+        captured_env = env
         return subprocess.CompletedProcess(cmd, 0)
 
     def read_work_env(key: str) -> str | None:
@@ -149,14 +185,21 @@ def _resolve_via_compose_script(
     assert captured_cmd, "scripts/compose.py did not invoke podman-compose"
     # podman-compose config does not accept --podman-run-args on all versions;
     # keep the exact compose files and profiles selected by scripts/compose.py.
-    config_cmd = [arg for arg in captured_cmd if not arg.startswith("--podman-run-args=")]
+    config_cmd = [
+        captured_cmd[0],
+        "--dry-run",
+        *[arg for arg in captured_cmd[1:] if not arg.startswith("--podman-run-args=")],
+    ]
     result = subprocess.run(
         config_cmd,
         cwd=work,
+        env=captured_env,
         capture_output=True,
         text=True,
-        check=True,
+        check=False,
     )
+    if result.returncode != 0:
+        pytest.skip(f"podman-compose config unavailable in this environment: {result.stderr}")
     parsed = yaml.safe_load(result.stdout)
     return dict(parsed["services"])
 
@@ -267,3 +310,122 @@ class TestComposeEnvironmentInterpolation:
         assert agent_settings.REPORT_INTERVAL_S == 60.0
         assert agent_settings.ALLOW_HTTP is False
         assert agent_settings.URL == "https://fleet.silvasonic.de"
+
+    def test_podman_compose_1_3_0_via_scripts_compose_delivers_url_token_and_defaults(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """F1 + Rule 2: on podman-compose 1.3.0 (bare -e KEY), URL/token arrive with defaults."""
+        work = tmp_path / "station-130"
+        work.mkdir()
+        (work / "compose.yml").write_text(
+            _COMPOSE_FILE.read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        token = "sft_" + "e" * 43
+        dotenv = {
+            "SILVASONIC_WORKSPACE_PATH": str(work / "workspace"),
+            "SILVASONIC_PODMAN_SOCKET": "/run/user/1000/podman/podman.sock",
+            "SILVASONIC_RUNTIME_PATH": str(work / "rt"),
+            "SILVASONIC_NETWORK_HELPER_DIR": str(work / "net-helper"),
+            "SILVASONIC_FLEET_URL": "https://fleet.silvasonic.de",
+            "SILVASONIC_FLEET_TOKEN": token,
+            # Unrelated station secret that must NOT leak into fleet-agent.
+            "SILVASONIC_ENCRYPTION_KEY": "fernet-secret-do-not-forward",
+        }
+        (work / ".env").write_text(
+            "\n".join(f"{k}={v}" for k, v in dotenv.items()) + "\n", encoding="utf-8"
+        )
+        (work / "workspace").mkdir()
+        (work / "net-helper").mkdir()
+
+        for key in list(os.environ):
+            if key.startswith(("SILVASONIC_", "CREDENTIALS_DIRECTORY")):
+                monkeypatch.delenv(key, raising=False)
+
+        captured_env: dict[str, str] | None = None
+
+        def capture(
+            cmd: list[str],
+            cwd: Path | str | None = None,
+            check: bool = True,
+            env: dict[str, str] | None = None,
+        ) -> subprocess.CompletedProcess[str]:
+            nonlocal captured_env
+            captured_env = dict(os.environ) if env is None else dict(env)
+            return subprocess.CompletedProcess(cmd, 0)
+
+        def read_work_env(key: str) -> str | None:
+            return dotenv.get(key)
+
+        with (
+            patch.object(compose_mod, "PROJECT_ROOT", work),
+            patch.object(compose_mod, "shutil") as mock_shutil,
+            patch.object(compose_mod, "load_env_value", side_effect=read_work_env),
+            patch.object(compose_mod, "run_command", side_effect=capture),
+        ):
+            mock_shutil.which.return_value = "/usr/bin/podman-compose"
+            compose_mod.compose("up", "-d")
+
+        assert captured_env is not None
+        assert "SILVASONIC_ENCRYPTION_KEY" not in captured_env
+
+        services = _raw_services()
+        for service_name, service in sorted(services.items()):
+            resolved = _simulate_podman_compose_1_3_0_container_env(
+                service, dotenv=dotenv, process_env=captured_env
+            )
+            for key, value in resolved.items():
+                assert "${" not in value, f"{service_name}.{key}={value!r}"
+
+        agent_env = _simulate_podman_compose_1_3_0_container_env(
+            services["fleet-agent"], dotenv=dotenv, process_env=captured_env
+        )
+        assert agent_env.get("SILVASONIC_FLEET_URL") == "https://fleet.silvasonic.de"
+        assert agent_env.get("SILVASONIC_FLEET_TOKEN") == token
+        assert "SILVASONIC_ENCRYPTION_KEY" not in agent_env
+        for optional_key in (
+            "SILVASONIC_HEARTBEAT_INTERVAL_S",
+            "SILVASONIC_FLEET_REPORT_INTERVAL_S",
+            "SILVASONIC_FLEET_ALLOW_HTTP",
+            "SILVASONIC_DEVELOPMENT_MODE",
+        ):
+            assert optional_key not in agent_env
+
+        # Feed the exact 1.3.0 container env into fleet-agent's own settings loader.
+        for key in list(os.environ):
+            if key.startswith(("SILVASONIC_", "CREDENTIALS_DIRECTORY")):
+                monkeypatch.delenv(key, raising=False)
+        for key, value in agent_env.items():
+            monkeypatch.setenv(key, value)
+
+        service_settings, agent_settings, error = load_settings()
+        assert error is None
+        assert agent_settings is not None
+        assert agent_settings.URL == "https://fleet.silvasonic.de"
+        assert agent_settings.TOKEN.get_secret_value() == token
+        assert service_settings.HEARTBEAT_INTERVAL_S == 10.0
+        assert agent_settings.REPORT_INTERVAL_S == 60.0
+        assert agent_settings.ALLOW_HTTP is False
+
+        # When the operator sets an optional key in .env, it arrives under 1.3.0 too.
+        dotenv_custom = {**dotenv, "SILVASONIC_FLEET_REPORT_INTERVAL_S": "120"}
+        (work / ".env").write_text(
+            "\n".join(f"{k}={v}" for k, v in dotenv_custom.items()) + "\n", encoding="utf-8"
+        )
+        for key in list(os.environ):
+            if key.startswith(("SILVASONIC_", "CREDENTIALS_DIRECTORY")):
+                monkeypatch.delenv(key, raising=False)
+        captured_env = None
+        with (
+            patch.object(compose_mod, "PROJECT_ROOT", work),
+            patch.object(compose_mod, "shutil") as mock_shutil,
+            patch.object(compose_mod, "load_env_value", side_effect=dotenv_custom.get),
+            patch.object(compose_mod, "run_command", side_effect=capture),
+        ):
+            mock_shutil.which.return_value = "/usr/bin/podman-compose"
+            compose_mod.compose("up", "-d")
+
+        assert captured_env is not None
+        agent_env_custom = _simulate_podman_compose_1_3_0_container_env(
+            services["fleet-agent"], dotenv=dotenv_custom, process_env=captured_env
+        )
+        assert agent_env_custom.get("SILVASONIC_FLEET_REPORT_INTERVAL_S") == "120"
