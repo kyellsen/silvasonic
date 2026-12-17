@@ -14,6 +14,7 @@ import builtins
 import contextlib
 import dataclasses
 import datetime as dt
+import errno
 import hashlib
 import http.server
 import importlib.util
@@ -4904,6 +4905,40 @@ class TestAcceptExitHelper:
             )
 
         assert stalled[0] is True, "expected the background worker thread to be stalled"
+
+    def test_soak_cadence_does_not_write_to_outer_stdio_or_global_tmp(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """T3 regression: soak cadence test must not touch outer stdio (EDQUOT) or global TMPDIR."""
+
+        class _EdquotStream:
+            def write(self, _text: str) -> int:
+                raise OSError(errno.EDQUOT, "Disk quota exceeded")
+
+            def flush(self) -> None:
+                return None
+
+        forbidden_tmp = tmp_path / "forbidden-global-tmp"
+        forbidden_tmp.mkdir()
+        case_dir = tmp_path / "case"
+        case_dir.mkdir()
+
+        monkeypatch.setattr(sys, "stdout", _EdquotStream())
+        monkeypatch.setattr(sys, "stderr", _EdquotStream())
+        monkeypatch.setenv("TMPDIR", str(forbidden_tmp))
+        monkeypatch.setenv("TEMP", str(forbidden_tmp))
+        monkeypatch.setenv("TMP", str(forbidden_tmp))
+        monkeypatch.setattr(tempfile, "tempdir", str(forbidden_tmp))
+
+        suite = TestNativeAcceptRecorder()
+        suite.test_soak_detects_inter_round_restart_and_subtracts_window_from_interval(
+            case_dir, monkeypatch
+        )
+
+        assert Path(tempfile.gettempdir()).is_relative_to(case_dir), (
+            f"tempfile.gettempdir() escaped tmp_path: {tempfile.gettempdir()}"
+        )
+        assert list(forbidden_tmp.iterdir()) == []
 
     @pytest.mark.timeout(240)
     def test_signal_restore_tests_use_deterministic_hook_without_sleep(

@@ -5145,7 +5145,12 @@ fn m3_startup_journal_completion_memory_stays_bounded_on_long_run() {
     use silvasonic_recorder::ffi_flac::FlacEncoder;
     use std::io::{BufWriter, Write};
 
-    let tmp = tempfile::tempdir().unwrap();
+    // Prefer `/tmp` (tmpfs) over `$TMPDIR` when available: placing 155,520 entries in a single
+    // directory alongside concurrent recorder `fsync` calls stalls on btrfs (385+ s), whereas
+    // tmpfs completes in ~2-5 s and the per-day hard-link seeds below consume only 18 inodes.
+    let tmp = tempfile::tempdir_in("/tmp")
+        .or_else(|_| tempfile::tempdir())
+        .unwrap();
     let data_root = tmp.path().join("data");
     let runtime = tmp.path().join("run");
     let sysfs = tmp.path().join("sys");
@@ -5209,8 +5214,8 @@ fn m3_startup_journal_completion_memory_stays_bounded_on_long_run() {
         if d == DAYS - 1 {
             last_journal_path = jpath.clone();
         }
-        // Share one empty seed inode per day via hard links (18 inodes instead of 155,518,
-        // staying well below btrfs/ext4 LINK_MAX=65,000 and avoiding tmpfs inode exhaustion).
+        // Share one empty seed inode per day via hard links (18 inodes instead of 155,518 on
+        // tmpfs), falling back to distinct empty files if the filesystem refuses hard links.
         // Startup journal completion only lists filenames in `data/raw/` and never opens
         // already-journaled segments; the two unjournaled segments are real distinct FLACs.
         let day_seed = tmp.path().join(format!("seed-day-{d}.flac"));
@@ -5238,7 +5243,9 @@ fn m3_startup_journal_completion_memory_stays_bounded_on_long_run() {
                 continue;
             }
 
-            fs::hard_link(&day_seed, &fpath).unwrap();
+            if fs::hard_link(&day_seed, &fpath).is_err() {
+                let _ = fs::File::create(&fpath).unwrap();
+            }
             writeln!(
                 writer,
                 r#"{{"v":1,"segment":"{stem}","run_id":"{PRIOR_RUN_ID}","sequence":{seq},"started_at":"{started_at}","clock_synced":true,"frames_lost_before":0,"files":{{"raw":{{"name":"{fname}","sample_rate_hz":48000,"channels":1,"frames":480000,"size_bytes":333333,"sha256":"{fake_sha}"}},"processed":{{"name":"{fname}","sample_rate_hz":48000,"channels":1,"frames":480000,"size_bytes":333333,"sha256":"{fake_sha}"}}}}}}"#
@@ -5297,11 +5304,8 @@ fn m3_startup_journal_completion_memory_stays_bounded_on_long_run() {
     }
 
     proc.send_sigterm();
-    // 15 s (up from 5 s) absorbs CPU scheduling stalls during graceful SIGTERM
-    // shutdown (FLAC finalisation + journal fsync) under heavy host load without
-    // weakening the exit_code == 0 or peak_rss_kib < 48 MiB assertions.
     let (exit_code, peak_rss_kib) = proc
-        .wait_with_max_rss_kib(Duration::from_secs(15))
+        .wait_with_max_rss_kib(Duration::from_secs(5))
         .expect("M3: recorder must exit cleanly on SIGTERM");
     assert_eq!(exit_code, 0);
     assert!(
