@@ -7940,6 +7940,74 @@ class TestMigratePreStopModelFetch:
         finally:
             fx.close()
 
+    def test_resume_from_legacy_13_step_state_past_stop_recorders_never_downloads(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """s2-16 L5: resuming legacy state past stop_recorders must refuse rather than download."""
+        fx = _setup_stage1_station(tmp_path, include_model_in_data=False)
+        try:
+            cache_dir = tmp_path / "empty-cache"
+            cache_dir.mkdir()
+            mod = _load_migrate_module(reload=True)
+            orig_urlopen = mod.urllib.request.urlopen
+
+            # Pre-populate cache only long enough to reach stop_recorders with --no-auto-rollback,
+            # then fail at move_data_dir and rewrite state.json to mimic a legacy 13-step run.
+            (cache_dir / "birdnet").mkdir(parents=True)
+            (cache_dir / _TEST_MODEL_REL).write_bytes(_TEST_MODEL_BYTES)
+
+            def _fail_move(_root: Path, _state: dict[str, Any]) -> None:
+                raise mod.MigrateError(mod.EXIT_ERROR, "simulated failure after stop_recorders")
+
+            monkeypatch.setattr(mod, "_step_move_data_dir", _fail_move)
+            c1, o1 = _run_migrate_in_process(
+                mod,
+                fx,
+                _forward_argv(fx, "--no-auto-rollback", "--models-cache", str(cache_dir)),
+                monkeypatch,
+            )
+            assert c1 == 1, o1
+            assert o1["failed_step"] == "move_data_dir"
+            assert "stop_recorders" in o1["completed_steps"]
+
+            # Remove cached model and strip fetch_models from state.json (legacy 13-step state).
+            (cache_dir / _TEST_MODEL_REL).unlink()
+            state_path = fx.root / "etc" / "silvasonic" / "stage2-migration" / "state.json"
+            state_doc = json.loads(state_path.read_text(encoding="utf-8"))
+            state_doc["completed_steps"] = [
+                s for s in state_doc["completed_steps"] if s != "fetch_models"
+            ]
+            state_doc["begun_steps"] = [s for s in state_doc["begun_steps"] if s != "fetch_models"]
+            state_doc.pop("models_cache_path", None)
+            state_path.write_text(json.dumps(state_doc, indent=2) + "\n", encoding="utf-8")
+
+            # Reload cleanly and forbid any network download on resume.
+            mod2 = _load_migrate_module(reload=True)
+            download_attempted: list[str] = []
+
+            def _forbid_urlopen(req: Any, timeout: float = 30.0) -> Any:
+                url = req.full_url if hasattr(req, "full_url") else str(req)
+                if "127.0.0.1" in url or "localhost" in url:
+                    return orig_urlopen(req, timeout=timeout)
+                download_attempted.append(url)
+                raise AssertionError(f"download attempted while Recorders stopped: {url}")
+
+            monkeypatch.setattr(mod2.urllib.request, "urlopen", _forbid_urlopen)
+
+            c2, o2 = _run_migrate_in_process(
+                mod2,
+                fx,
+                _forward_argv(fx, "--models-cache", str(cache_dir)),
+                monkeypatch,
+            )
+            assert download_attempted == [], download_attempted
+            assert c2 == 3, o2
+            assert o2["ok"] is False
+            assert o2["failed_step"] == "legacy_resume_models_missing"
+            assert o2.get("recommended_command") == "rollback"
+        finally:
+            fx.close()
+
 
 @pytest.mark.unit
 class TestMigrateStage1ImagesAndRollback:
