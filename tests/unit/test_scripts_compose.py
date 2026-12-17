@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import collections
+import importlib
 import os
 import re
+import sys
 from pathlib import Path
 from unittest.mock import patch
 
@@ -922,3 +924,24 @@ class TestRecreateSingleService:
             assert "-p" in cmd
         labels = [cmd[i + 1] for i, tok in enumerate(cmd) if tok == "--label" and i + 1 < len(cmd)]
         assert any(lbl.startswith("io.podman.compose.config-hash=") for lbl in labels)
+
+    def test_system_recreate_oom_score_clamp_and_cpu_limit_helpers(self) -> None:
+        """Pure helpers of ``tests/system/test_compose_recreate.py`` model Podman's clamp & CPU."""
+        root = Path(__file__).resolve().parents[2]
+        if str(root) not in sys.path:
+            sys.path.insert(0, str(root))
+        mod = importlib.import_module("tests.system.test_compose_recreate")
+
+        # Rootless Podman clamps lower oom_score_adj requests up to the caller's own score
+        # (ADR-0020 §2.1): SSH/0 -> 300, desktop/200 -> 300, CI runner/500 -> 500.
+        assert mod.expected_oom_score_adj(TIER1_OOM_SCORE_ADJ, 0) == 300
+        assert mod.expected_oom_score_adj(TIER1_OOM_SCORE_ADJ, 200) == 300
+        assert mod.expected_oom_score_adj(TIER1_OOM_SCORE_ADJ, 500) == 500
+        assert mod.expected_oom_score_adj(500, 200) == 500
+        assert mod.expected_oom_score_adj(-999, 200) == 200
+
+        # CPU limit check works for both NanoCpus (Podman 5/6) and CpuQuota/CpuPeriod (Podman 4.9).
+        assert mod.matches_cpu_limit({"NanoCpus": 100_000_000, "CpuQuota": 0, "CpuPeriod": 0}, 0.1)
+        assert mod.matches_cpu_limit({"NanoCpus": 0, "CpuQuota": 10_000, "CpuPeriod": 100_000}, 0.1)
+        assert not mod.matches_cpu_limit({"NanoCpus": 0, "CpuQuota": 0, "CpuPeriod": 0}, 0.1)
+        assert not mod.matches_cpu_limit({"NanoCpus": 500_000_000}, 0.1)
