@@ -15,6 +15,7 @@ import sys
 import textwrap
 import time
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import attest
@@ -393,10 +394,11 @@ class TestAttestGuardsAndFlow:
     def test_run_attest_strips_inherited_tiers_base_from_pipeline_env(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """``just attest`` runs full CI and must not silently narrow via inherited ``TIERS_BASE``."""
+        """``just attest`` runs full CI and must not inherit ``TIERS_BASE``."""
         repo, _ = _init_repo(tmp_path)
         monkeypatch.setenv("TIERS_BASE", "a" * 40)
         captured_env: dict[str, str] = {}
+        real_popen = subprocess.Popen
 
         class _FakeProc:
             def poll(self) -> int:
@@ -405,10 +407,14 @@ class TestAttestGuardsAndFlow:
             def wait(self) -> int:
                 return 0
 
-        def fake_popen(_cmd: list[str], *, cwd: Path, env: dict[str, str]) -> _FakeProc:
-            assert cwd == repo
-            captured_env.update(env)
-            return _FakeProc()
+        def fake_popen(cmd: list[str], *args: Any, **kwargs: Any) -> Any:
+            if any(str(part).endswith("ci.py") for part in cmd):
+                assert kwargs.get("cwd") == repo
+                env_arg = kwargs.get("env")
+                assert isinstance(env_arg, dict)
+                captured_env.update(env_arg)
+                return _FakeProc()
+            return real_popen(cmd, *args, **kwargs)
 
         with patch.object(attest.subprocess, "Popen", side_effect=fake_popen):
             code = attest.run_attest(
