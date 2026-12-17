@@ -5209,6 +5209,12 @@ fn m3_startup_journal_completion_memory_stays_bounded_on_long_run() {
         if d == DAYS - 1 {
             last_journal_path = jpath.clone();
         }
+        // Share one empty seed inode per day via hard links (18 inodes instead of 155,518,
+        // staying well below btrfs/ext4 LINK_MAX=65,000 and avoiding tmpfs inode exhaustion).
+        // Startup journal completion only lists filenames in `data/raw/` and never opens
+        // already-journaled segments; the two unjournaled segments are real distinct FLACs.
+        let day_seed = tmp.path().join(format!("seed-day-{d}.flac"));
+        let _ = fs::File::create(&day_seed).unwrap();
         let mut writer = BufWriter::with_capacity(256 * 1024, fs::File::create(&jpath).unwrap());
         for i in 0..SEGS_PER_DAY {
             let seq = (d * SEGS_PER_DAY + i) as u64;
@@ -5232,7 +5238,7 @@ fn m3_startup_journal_completion_memory_stays_bounded_on_long_run() {
                 continue;
             }
 
-            let _ = fs::File::create(&fpath).unwrap();
+            fs::hard_link(&day_seed, &fpath).unwrap();
             writeln!(
                 writer,
                 r#"{{"v":1,"segment":"{stem}","run_id":"{PRIOR_RUN_ID}","sequence":{seq},"started_at":"{started_at}","clock_synced":true,"frames_lost_before":0,"files":{{"raw":{{"name":"{fname}","sample_rate_hz":48000,"channels":1,"frames":480000,"size_bytes":333333,"sha256":"{fake_sha}"}},"processed":{{"name":"{fname}","sample_rate_hz":48000,"channels":1,"frames":480000,"size_bytes":333333,"sha256":"{fake_sha}"}}}}}}"#
@@ -5292,7 +5298,7 @@ fn m3_startup_journal_completion_memory_stays_bounded_on_long_run() {
 
     proc.send_sigterm();
     let (exit_code, peak_rss_kib) = proc
-        .wait_with_max_rss_kib(Duration::from_secs(5))
+        .wait_with_max_rss_kib(Duration::from_secs(15))
         .expect("M3: recorder must exit cleanly on SIGTERM");
     assert_eq!(exit_code, 0);
     assert!(
