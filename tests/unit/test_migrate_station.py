@@ -8008,6 +8008,121 @@ class TestMigratePreStopModelFetch:
         finally:
             fx.close()
 
+    def test_recorder_started_during_fetch_refuses_before_stopping_stage1_or_moving_data(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """s2-16 R2 M1: Recorder hot-plugged during fetch_models must block cut-over before stop."""
+        fx = _setup_stage1_station(
+            tmp_path, include_model_in_data=False, exec_stop_removes_containers=True
+        )
+        try:
+            cache_dir = tmp_path / "hotplug-cache"
+            mod = _load_migrate_module(reload=True)
+            orig_urlopen = mod.urllib.request.urlopen
+            new_unit = "silvasonic-recorder@0869-0389-00000000BEEF.service"
+
+            def _hotplug_urlopen(req: Any, timeout: float = 30.0) -> Any:
+                url = req.full_url if hasattr(req, "full_url") else str(req)
+                if "127.0.0.1" in url or "localhost" in url:
+                    return orig_urlopen(req, timeout=timeout)
+                sc = json.loads(fx.systemctl_state.read_text(encoding="utf-8"))
+                sc["units"][new_unit] = {"active": True, "enabled": False, "pid": 9999}
+                fx.systemctl_state.write_text(json.dumps(sc), encoding="utf-8")
+                return _FakeHttpResponse(_TEST_MODEL_BYTES, status=200)
+
+            monkeypatch.setattr(mod.urllib.request, "urlopen", _hotplug_urlopen)
+
+            code, out = _run_migrate_in_process(
+                mod, fx, _forward_argv(fx, "--models-cache", str(cache_dir)), monkeypatch
+            )
+            assert code == 1, out
+            assert out["ok"] is False
+            assert out["failed_step"] == "fetch_models"
+            assert out["recording"] is True
+            assert not (fx.root / "var" / "lib" / "silvasonic").exists()
+            # Downloaded model is already safely cached; Stage 1 stack & Recorders untouched.
+            assert (cache_dir / _TEST_MODEL_REL).read_bytes() == _TEST_MODEL_BYTES
+            sc_after = json.loads(fx.systemctl_state.read_text(encoding="utf-8"))
+            assert sc_after["user_units"]["silvasonic.service"]["active"] is True
+            assert sc_after["user_units"]["silvasonic.service"]["enabled"] is True
+            calls = _read_calls(fx.log_file)
+            assert not any(
+                c["tool"] == "systemctl" and c["args"][:1] in (["stop"], ["disable"]) for c in calls
+            ), calls
+        finally:
+            fx.close()
+
+    def test_free_space_exhausted_during_fetch_refuses_before_stopping_stage1(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """s2-16 R2 M1: disk filling up during long fetch_models must refuse before stopping."""
+        fx = _setup_stage1_station(
+            tmp_path, include_model_in_data=False, exec_stop_removes_containers=True
+        )
+        try:
+            cache_dir = tmp_path / "diskfull-cache"
+            mod = _load_migrate_module(reload=True)
+            orig_urlopen = mod.urllib.request.urlopen
+            orig_free = mod._disk_free_bytes
+            disk_dropped = [False]
+
+            def _shrinking_free(path: Path) -> int:
+                if disk_dropped[0]:
+                    return 64 * 1024 * 1024  # 64 MiB < 1 GiB reserve
+                return orig_free(path)
+
+            def _urlopen_drop_disk(req: Any, timeout: float = 30.0) -> Any:
+                url = req.full_url if hasattr(req, "full_url") else str(req)
+                if "127.0.0.1" in url or "localhost" in url:
+                    return orig_urlopen(req, timeout=timeout)
+                disk_dropped[0] = True
+                return _FakeHttpResponse(_TEST_MODEL_BYTES, status=200)
+
+            monkeypatch.setattr(mod, "_disk_free_bytes", _shrinking_free)
+            monkeypatch.setattr(mod.urllib.request, "urlopen", _urlopen_drop_disk)
+
+            code, out = _run_migrate_in_process(
+                mod, fx, _forward_argv(fx, "--models-cache", str(cache_dir)), monkeypatch
+            )
+            assert code == 1, out
+            assert out["failed_step"] == "fetch_models"
+            assert "free space" in out["error"].lower()
+            assert out["recording"] is True
+            sc_after = json.loads(fx.systemctl_state.read_text(encoding="utf-8"))
+            assert sc_after["user_units"]["silvasonic.service"]["active"] is True
+            assert not (fx.root / "var" / "lib" / "silvasonic").exists()
+        finally:
+            fx.close()
+
+    def test_recorder_hotplugged_between_fetch_and_stop_recorders_refuses_before_data_move(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """s2-16 R2 M1: Recorder started after fetch_models never stays running across data move."""
+        fx = _setup_stage1_station(tmp_path)
+        try:
+            mod = _load_migrate_module(reload=True)
+            new_unit = "silvasonic-recorder@0869-0389-00000000FEED.service"
+            orig_write_creds = mod._step_write_credentials
+
+            def _hotplug_during_creds(
+                root: Path, state: dict[str, Any], *, gateway_address_arg: str | None
+            ) -> None:
+                orig_write_creds(root, state, gateway_address_arg=gateway_address_arg)
+                sc = json.loads(fx.systemctl_state.read_text(encoding="utf-8"))
+                sc["units"][new_unit] = {"active": True, "enabled": False, "pid": 9998}
+                fx.systemctl_state.write_text(json.dumps(sc), encoding="utf-8")
+
+            monkeypatch.setattr(mod, "_step_write_credentials", _hotplug_during_creds)
+
+            code, out = _run_migrate_in_process(
+                mod, fx, _forward_argv(fx, "--no-auto-rollback"), monkeypatch
+            )
+            assert code == 1, out
+            assert out["failed_step"] == "stop_recorders"
+            assert not (fx.root / "var" / "lib" / "silvasonic").exists()
+        finally:
+            fx.close()
+
 
 @pytest.mark.unit
 class TestMigrateStage1ImagesAndRollback:
