@@ -267,9 +267,16 @@ jobs:
   web:
     name: Station app (web gate)
     needs: plan
-    if: needs.plan.outputs.run_web == 'true'
     # The Station app's gate (web/, ADR-0036), run in parallel to `fast` / `ci`.
-    # Required check in the ruleset: skipped at job level when no changed path needs `web`.
+    # Required check in the ruleset:
+    # - When plan succeeds and run_web != 'true', skipped at job level (green).
+    # - When plan does not succeed (failure, cancelled, or skipped), enters its
+    #   guard step and exits 1 so a failed or timed-out plan never leaves this
+    #   required check green.
+    if: >-
+      !cancelled()
+      && (needs.plan.result != 'success'
+          || needs.plan.outputs.run_web == 'true')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -279,6 +286,15 @@ jobs:
         working-directory: web
 
     steps:
+      - name: Fail if plan job did not succeed
+        if: needs.plan.result != 'success'
+        working-directory: .
+        env:
+          PLAN_RESULT: ${{ needs.plan.result }}
+        run: |
+          echo "Prerequisite job did not succeed (plan=$PLAN_RESULT)." >&2
+          exit 1
+
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
