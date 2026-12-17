@@ -377,16 +377,21 @@ Silvasonic selects only the test tiers and build stages that a change's modified
 paths actually need, using the `[tool.tiers]` and `[tool.tiers.paths]` tables in
 `pyproject.toml` and the resolver in `scripts/tiers.py`:
 
-- **`[tool.tiers].push = ["unit"]`**: tiers executed by the fast slice (`just ci-push`
-  and the GitHub `Fast gate` job) right after the static gate.
-- **`[tool.tiers.paths]`**: root-anchored globs (`**` spans zero or more directories)
-  for the nine active keys (`unit`, `integration`, `system`, `smoke`, `e2e`, `rust`,
-  `web`, `images`, `bundle`) plus `none`.
+- **`[tool.tiers].push = ["unit"]`**: always-on tier executed after the static
+  gate on every pull request, every push to `main`, `just ci` / `just ci-push`,
+  and the `pre-push` hook (`just test`), **never narrowed away** regardless of
+  changed paths (docs, contracts, and tests feed the unit suite directly).
+- **`[tool.tiers.paths]`**: root-anchored globs (`**` spans zero or more
+  directories) narrowing **only** the eight expensive tiers (`integration`,
+  `system`, `smoke`, `e2e`, `rust`, `web`, `images`, `bundle`) plus `none`
+  (paths that need no expensive tier beyond the static gate and always-on
+  `unit` tier). Because `unit` is always on, it is intentionally omitted from
+  `[tool.tiers.paths]`.
 - **Fail-closed rules (a doubt selects more, never less):**
-  - If a path matches both an active tier and `none` (e.g. `docs/api/openapi.yaml`
-    matches `docs/**` in `none` and `docs/api/*.yaml` / `docs/api/openapi.yaml` in
-    `unit`, `integration`, `web`, `images`, `system`, `smoke`, `e2e`), the active
-    tier(s) win.
+  - If a path matches both an active expensive tier and `none` (e.g.
+    `docs/api/openapi.yaml` matches `docs/**` in `none` and `docs/api/*.yaml` /
+    `docs/api/openapi.yaml` in `integration`, `web`, `images`, `system`,
+    `smoke`, `e2e`), the active tier(s) win (alongside always-on `unit`).
   - A path matched by no glob in any key (including `pyproject.toml`, `uv.lock`,
     `.python-version`, `.github/workflows/ci.yml`, or any brand-new unclassified
     file) selects **every** tier.
@@ -411,7 +416,7 @@ whose changed paths need full-job tiers) the head commit's `local-ci` status,
 then emits shared outputs for every downstream job:
 
 - **`fast` (`Fast gate`, `timeout-minutes: 15`)** — runs on every event: static
-  gate + `[tool.tiers].push` tiers (`just ci-push`, honouring `TIERS_BASE`),
+  gate + always-on `[tool.tiers].push` (`unit`, via `just ci-push`),
   plus `mkdocs build --strict` when documentation changed. No Podman, container
   builds, Rust toolchain, or Playwright image.
 - **`ci` (`Full Pipeline (ci)`, required check)** — runs `just ci-rest` with
