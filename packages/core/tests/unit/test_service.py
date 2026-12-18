@@ -724,16 +724,29 @@ class TestLazySessionInit:
     """Verify that importing session.py does NOT create an engine eagerly."""
 
     def test_import_does_not_create_engine(self) -> None:
-        """Importing session module should not trigger engine creation."""
-        import importlib
+        """Importing session module should not trigger engine creation.
+
+        Loads ``session.py`` into an isolated module object instead of calling
+        ``importlib.reload(session)``: reloading in place replaces
+        ``session._get_engine`` while other modules (e.g. ``maintenance``) keep
+        holding the old ``@lru_cache`` function, so ``dispose_default_engine()``
+        misses engines they later create.
+        """
+        import importlib.util
 
         from silvasonic.core.database import session
 
-        session._get_engine.cache_clear()
-        session._get_session_factory.cache_clear()
-        importlib.reload(session)
-        assert session._get_engine.cache_info().currsize == 0
-        assert session._get_session_factory.cache_info().currsize == 0
+        assert session.__file__ is not None
+        spec = importlib.util.spec_from_file_location(
+            "_silvasonic_test_session_lazy_import", session.__file__
+        )
+        assert spec is not None
+        assert spec.loader is not None
+        fresh = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fresh)
+
+        assert fresh._get_engine.cache_info().currsize == 0
+        assert fresh._get_session_factory.cache_info().currsize == 0
 
     def test_lazy_factories_are_cached(self) -> None:
         """After first call, subsequent calls return the same cached instance."""

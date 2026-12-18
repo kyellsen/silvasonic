@@ -23,8 +23,6 @@ import pytest
 from silvasonic.core.database.maintenance import wal_size_bytes
 from silvasonic.core.database.session import (
     BUSY_TIMEOUT_MS,
-    _get_engine,
-    _get_session_factory,
     create_station_engine,
     dispose_default_engine,
 )
@@ -627,11 +625,12 @@ class TestJanitorWalCheckpoint:
         self, monkeypatch: pytest.MonkeyPatch, station_db: Path
     ) -> AsyncIterator[None]:
         """Point the default engine at the test database, and close it afterwards."""
-        _get_engine.cache_clear()
-        _get_session_factory.cache_clear()
-        monkeypatch.setenv("SILVASONIC_DB_PATH", str(station_db))
-        yield
         await dispose_default_engine()
+        monkeypatch.setenv("SILVASONIC_DB_PATH", str(station_db))
+        try:
+            yield
+        finally:
+            await dispose_default_engine()
 
     async def test_checkpoint_copies_the_station_wal(
         self, engine: AsyncEngine, factory: Factory

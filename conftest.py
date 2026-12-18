@@ -12,8 +12,12 @@ from typing import Any
 
 import pytest
 
-# Fails the integration test that leaves an aiosqlite connection open.
-pytest_plugins = ["silvasonic.test_utils.connection_leaks"]
+# Fails the integration test that leaves an aiosqlite connection open,
+# and restores structlog / stdlib logging state after every test.
+pytest_plugins = [
+    "silvasonic.test_utils.connection_leaks",
+    "silvasonic.test_utils.logging_isolation",
+]
 
 
 def _delegate_container_fixture(name: str, *args: Any, **kwargs: Any) -> Iterator[Any]:
