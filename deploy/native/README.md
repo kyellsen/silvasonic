@@ -210,12 +210,13 @@ Configuration files under `<data-root>/config/recorder/<instance-id>.json` follo
 
 ### Root-Only Staging Before Running `install.py` (TO-BE on device)
 
-Before invoking `install.py` as `root`, copy the script (and optionally sibling `recorder_check.py`; if staged alone, `install.py` loads `recorder_check.py` from the unpacked release or active release tree) and verified release tarball into a `0700` root-owned directory (when running as `root`, `install.py` refuses a script or tarball that is writable by anyone other than `root`, including any ancestor directory):
+Before invoking `install.py` or `migrate_station.py` as `root`, stage every operator-run native script (`install.py`, `migrate_station.py`, `recorder_check.py` — the canonical `OPERATOR_STAGED_FILES` list in `deploy/native/install.py`) together with the verified release tarball in a `0700` root-owned directory (when running as `root`, `install.py` refuses any script, sibling module, or tarball writable by anyone other than `root`, including any ancestor directory):
 
 ```bash
 sudo install -d -m 0700 /root/silvasonic-release
-sudo install -m 0644 /tmp/install.py /root/silvasonic-release/install.py
-sudo install -m 0644 /tmp/recorder_check.py /root/silvasonic-release/recorder_check.py
+for f in install.py migrate_station.py recorder_check.py; do
+  sudo install -m 0644 "/tmp/$f" "/root/silvasonic-release/$f"
+done
 sudo install -m 0644 /tmp/silvasonic-<version>+<sha>-linux-arm64.tar.zst \
   /root/silvasonic-release/silvasonic-<version>+<sha>-linux-arm64.tar.zst
 ```
@@ -477,7 +478,7 @@ After `forward` completes, the Station Gateway moves from the Stage 1 container 
 
 ### Operator Command Sequence (AS-IS)
 
-Stage `install.py`, `recorder_check.py`, `migrate_station.py`, and the verified Stage 2 tarball in a `0700` root-owned directory (e.g. `/root/silvasonic-release/`) first, then run as `root`.
+Stage `install.py`, `migrate_station.py`, `recorder_check.py` (the `OPERATOR_STAGED_FILES` list in `deploy/native/install.py`), and the verified Stage 2 tarball in a `0700` root-owned directory (e.g. `/root/silvasonic-release/`) first, then run as `root`.
 
 A station has **no `tmux` installed by default**. Over SSH, launch `forward` in a disconnect-safe session using either `systemd-run --wait --collect` or `setsid -f nohup` with stdout and stderr redirected to files in the root-owned staging directory, and **record the exit code** in a sibling file so neither the JSON result nor the exit code is lost if SSH drops (`forward` also ignores `SIGHUP`, and `--install-timeout` raises the default `900` s cap on each `install.py` child call):
 
