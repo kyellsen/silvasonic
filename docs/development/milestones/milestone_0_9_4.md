@@ -2,7 +2,7 @@
 
 > **Target:** v0.9.4 — Interim release between two milestones: what `main` gained since v0.9.3, tagged so that a station and the fleet server can be rolled out and rolled back by name
 >
-> **Status:** ✅ Release commit of 2026-12-13 (candidate `v0.9.4-rc.1`, container stack with the native Recorder). **Second candidate `v0.9.4-rc.2` of 2026-12-18:** the release as a station runs it since 2026-12-17 — the whole stack as native units, no containers. The final tag follows that candidate's station run ([Release Checklist](../release_checklist.md) §4).
+> **Status:** ✅ **Released on 2026-12-18 as `v0.9.4`** on the commit of the third candidate `v0.9.4-rc.3`: the station without containers. The first candidate `v0.9.4-rc.1` (2026-12-13) was the container stack with the native Recorder; the second `v0.9.4-rc.2` had no bundle (its proof staged the installer wrongly). The station took the third candidate as its first update through the installer (exit 0, a Recorder stop of 0.24 s, acceptance 9 of 9); the owner released it on the clean night of the release before, without the two-hour run of the [Release Checklist](../release_checklist.md) §4.
 >
 > **References:** [ADR-0042](../../adr/0042-native-units-rust-first.md), [ADR-0051](../../adr/0051-rust-recorder-and-flac-first-storage.md), [ADR-0034](../../adr/0034-authentication-and-authorization.md), [ADR-0047](../../adr/0047-fleet-stage-1-status-reports.md), [ADR-0053](../../adr/0053-environmental-data-model-and-sources.md), [Milestone v0.9.3](milestone_0_9_3.md), [Milestone v0.10.0](milestone_0_10_0.md), [Milestone v0.11.0](milestone_0_11_0.md), [Milestone v0.13.0](milestone_0_13_0.md), [Milestone v1.2.0](milestone_1_2_0.md), [Milestone Fleet Stage 1](milestone_fleet_stage_1.md)
 >
