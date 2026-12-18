@@ -34,6 +34,7 @@ from __future__ import annotations
 import argparse
 import base64
 import contextlib
+import ctypes
 import dataclasses
 import datetime as dt
 import errno
@@ -673,8 +674,9 @@ def _check_no_running_containers(
     if containers_stopped:
         return
 
-    cur_is_stage2 = current_before is not None and is_stage2_release_dir(
-        root / _RELEASES_REL / current_before
+    cur_is_stage2 = current_before is not None and (
+        is_stage2_release_dir(root / _RELEASES_REL / current_before)
+        or "etc/systemd/system/silvasonic.target" in _load_managed_host_files(root)
     )
     native_runtime = under_root(root, env.runtime_path)
     podman_runtime = under_root(root, f"/run/user/{owner.uid}/silvasonic")
@@ -1745,44 +1747,67 @@ def _read_symlink_release(root: Path, rel_link: str) -> str | None:
     return Path(target).name
 
 
+_AT_FDCWD = -100
+_RENAME_EXCHANGE = 2
+
+
+def _atomic_exchange_dirs(dir_a: Path, dir_b: Path) -> None:
+    """Atomically exchange two existing directories via Linux ``renameat2(RENAME_EXCHANGE)``."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    renameat2 = libc.renameat2
+    renameat2.argtypes = [
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_uint,
+    ]
+    renameat2.restype = ctypes.c_int
+    rc = renameat2(
+        _AT_FDCWD,
+        os.fsencode(dir_a),
+        _AT_FDCWD,
+        os.fsencode(dir_b),
+        _RENAME_EXCHANGE,
+    )
+    if rc != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err), str(dir_a), None, str(dir_b))
+
+
 def _check_installed_release_conflict(
     root: Path,
     release_id: str,
     manifest: dict[str, Any],
     incoming_manifest_bytes: bytes,
 ) -> None:
-    """Refuse if ``release_id`` is already installed with a different manifest (O-5)."""
+    """Refuse if ``release_id`` is already installed with a different manifest (O-5).
+
+    If the installed release directory has a missing or torn/unparseable
+    ``manifest.json`` (so the tree does not verify against its manifest), allow
+    the caller to repair it atomically from the verified tarball (F1 / R2).
+    """
     release_dir = root / _RELEASES_REL / release_id
     if not release_dir.exists():
         return
     incoming_sha = hashlib.sha256(incoming_manifest_bytes).hexdigest()
     mf_file = release_dir / "manifest.json"
-    if mf_file.is_file():
-        try:
-            installed_bytes = mf_file.read_bytes()
-            installed_sha = hashlib.sha256(installed_bytes).hexdigest()
-            installed_doc = json.loads(installed_bytes.decode("utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise InstallerError(
-                EXIT_VERIFICATION,
-                f"release {release_id} is already installed with an unreadable manifest "
-                f"(incoming_manifest_sha256={incoming_sha}): {exc}; refusing to overwrite",
-            ) from exc
-        if installed_doc != manifest or installed_sha != incoming_sha:
-            raise InstallerError(
-                EXIT_VERIFICATION,
-                f"release {release_id} is already installed with a different manifest "
-                f"(installed_manifest_sha256={installed_sha}, "
-                f"incoming_manifest_sha256={incoming_sha}); refusing to overwrite",
-            )
+    if not mf_file.is_file():
         return
-    cur = _read_symlink_release(root, _CURRENT_REL)
-    prev = _read_symlink_release(root, _PREVIOUS_REL)
-    if release_id in (cur, prev):
+    try:
+        installed_bytes = mf_file.read_bytes()
+        installed_sha = hashlib.sha256(installed_bytes).hexdigest()
+        installed_doc = json.loads(installed_bytes.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return
+    if not isinstance(installed_doc, dict):
+        return
+    if installed_doc != manifest or installed_sha != incoming_sha:
         raise InstallerError(
             EXIT_VERIFICATION,
-            f"release {release_id} is referenced by current/previous without a valid manifest "
-            f"(incoming_manifest_sha256={incoming_sha}); refusing to replace in place",
+            f"release {release_id} is already installed with a different manifest "
+            f"(installed_manifest_sha256={installed_sha}, "
+            f"incoming_manifest_sha256={incoming_sha}); refusing to overwrite",
         )
 
 
@@ -1793,6 +1818,7 @@ def _unpack_release(
     files: dict[str, bytes],
     *,
     tarball_path: Path | None = None,
+    owner: OwnerInfo | None = None,
 ) -> Path:
     """Unpack verified release files into ``<root>/opt/silvasonic/releases/<release_id>/``."""
     _check_installed_release_conflict(root, release_id, manifest, files["manifest.json"])
@@ -1801,13 +1827,6 @@ def _unpack_release(
     final_dir = releases_root / release_id
     if _release_dir_matches_manifest(final_dir, manifest):
         return final_dir
-    cur = _read_symlink_release(root, _CURRENT_REL)
-    prev = _read_symlink_release(root, _PREVIOUS_REL)
-    if final_dir.exists() and release_id in (cur, prev):
-        raise InstallerError(
-            EXIT_VERIFICATION,
-            f"refusing to replace directory referenced by current/previous in place: {final_dir}",
-        )
 
     expected_artifacts: dict[str, tuple[int, str, bool]] = {
         entry["path"]: (
@@ -1926,19 +1945,21 @@ def _unpack_release(
                 os.chown(dp, 0, 0)
         _fsync_dir_tree(stage_dir)
 
+        if not _release_dir_matches_manifest(stage_dir, manifest):
+            raise InstallerError(
+                EXIT_VERIFICATION,
+                f"staged release directory failed manifest verification before swap: {stage_dir}",
+            )
+
         if final_dir.exists():
-            backup_old = releases_root / f".replaced-{release_id}-{os.getpid()}"
-            if backup_old.exists():
-                shutil.rmtree(backup_old)
-            os.replace(final_dir, backup_old)
-            try:
-                os.replace(stage_dir, final_dir)
-            except OSError:
-                os.replace(backup_old, final_dir)
-                raise
+            if owner is not None:
+                _verify_unpacked_binary_version(stage_dir, release_id, owner)
+            # Atomically exchange the verified, synced staging tree with the torn target so
+            # ``current`` / ``previous`` never dangle or observe an unverified tree (F1 / R2).
+            _atomic_exchange_dirs(stage_dir, final_dir)
             _fsync_dir(final_dir)
             _fsync_dir(releases_root)
-            shutil.rmtree(backup_old)
+            shutil.rmtree(stage_dir)
             _fsync_dir(releases_root)
         else:
             os.replace(stage_dir, final_dir)
@@ -6870,7 +6891,7 @@ def _cmd_install_unlocked(
 
     version_output = ""
     if not dry_run:
-        _unpack_release(root, release_id, manifest, files, tarball_path=tarball_path)
+        _unpack_release(root, release_id, manifest, files, tarball_path=tarball_path, owner=owner)
         version_output = _verify_unpacked_binary_version(release_dir, release_id, owner)
         if is_stage2:
             _verify_unpacked_venv_imports(release_dir, owner)
