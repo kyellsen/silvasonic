@@ -8665,6 +8665,62 @@ class TestS218R1ReleaseAndStateFsync:
             "symlink parent dir not fsynced after rollback current switch"
         )
 
+    def test_l4_reused_verified_release_dir_is_fsynced_before_symlink_switch(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Review 1 L4: fast-path reuse of an existing verified release fsyncs it before switch."""
+        inst = _load_module("silvasonic_install_s218_l4", _INSTALL_SCRIPT)
+        root, _ = _setup_station_root(tmp_path)
+        bin_dir, _, _ = _install_fake_tools(tmp_path, root=root)
+        _init_station_env(bin_dir, root)
+
+        tb_v1, _rel_v1 = _build_stage2_tarball(
+            tmp_path / "v1", version="0.13.0", commit="5" * 40, stage=2
+        )
+        tb_v2, rel_v2 = _build_stage2_tarball(
+            tmp_path / "v2", version="0.14.0", commit="6" * 40, stage=2
+        )
+        monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+        assert inst.main(["--root", str(root), "install", "--skip-models", str(tb_v1)]) == 0
+
+        # Pre-populate releases/<rel_v2> as if an interrupted earlier run unpacked it unsynced.
+        manifest_v2, files_v2, _ = inst._read_and_verify_tarball(tb_v2)
+        inst._unpack_release(root, rel_v2, manifest_v2, files_v2, tarball_path=tb_v2)
+        final_dir = root / "opt" / "silvasonic" / "releases" / rel_v2
+        assert inst._release_dir_matches_manifest(final_dir, manifest_v2)
+        capsys.readouterr()
+
+        events = self._install_fsync_recorder(monkeypatch, inst)
+        rc = inst.main(["--root", str(root), "install", "--skip-models", str(tb_v2)])
+        out = json.loads(capsys.readouterr().out)
+        assert rc == 0, out
+
+        final_str = str(final_dir.resolve())
+        releases_str = str((root / "opt" / "silvasonic" / "releases").resolve())
+        prev_link = str(root / "opt" / "silvasonic" / "previous")
+        cur_link = str(root / "opt" / "silvasonic" / "current")
+        switch_indices = [
+            i
+            for i, ev in enumerate(events)
+            if ev[0] == "replace" and ev[2] in (prev_link, cur_link)
+        ]
+        assert switch_indices, "expected symlink switch"
+        first_switch = switch_indices[0]
+
+        before_switch = events[:first_switch]
+        fsynced_files = {ev[1] for ev in before_switch if ev[0] == "fsync_file"}
+        expected_rels = {entry["path"] for entry in manifest_v2["artifacts"]} | {"manifest.json"}
+        for rel in expected_rels:
+            assert any(p.endswith(f"/{rel}") and final_str in p for p in fsynced_files), (
+                f"reused release file {rel!r} was not fsynced before first symlink switch"
+            )
+        assert ("fsync_dir", final_str) in before_switch, (
+            "reused release dir was not fsynced before first symlink switch"
+        )
+        assert ("fsync_dir", releases_str) in before_switch, (
+            "releases parent dir was not fsynced before first symlink switch"
+        )
+
 
 @pytest.mark.unit
 class TestS218R2TornReleaseRepair:
