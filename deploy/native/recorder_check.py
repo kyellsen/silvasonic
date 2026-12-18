@@ -152,8 +152,7 @@ def evaluate_recorder_status(
         if isinstance(segs, bool) or not isinstance(segs, int) or segs < 1:
             return (
                 False,
-                f"recorder_no_segment_after_switch "
-                f"(state='recording', segments_promoted={segs!r})",
+                f"recorder_no_segment_after_switch (state='recording', segments_promoted={segs!r})",
                 "recording",
             )
         seg_raw = rec.get("last_segment_at")
