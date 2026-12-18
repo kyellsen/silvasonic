@@ -1,23 +1,24 @@
 #!/usr/bin/env python3
-"""Select the GitHub Actions CI tier for ``Full Pipeline (ci)``.
+"""Plan which GitHub Actions CI jobs and tiers run for an event.
 
-Three tiers exist:
+Single planning step for ``.github/workflows/ci.yml`` (job ``plan``).
+Combines the repository path table (``scripts/tiers.py``, ``[tool.tiers]`` in
+``pyproject.toml``) with the GitHub commit status ``local-ci`` posted by
+``just push`` / ``just attest``:
 
-- ``docs``: docs-only pull request (``just check --static`` + strict MkDocs build).
-- ``fast``: static stages and the unit suite (``just check``), without Podman,
-  image pulls, Playwright, or container builds.
-- ``full``: the complete ``just ci`` pipeline.
+- ``workflow_dispatch`` and ``v*`` tag pushes clear ``TIERS_BASE`` and run every
+  job and tier, ignoring ``local-ci``.
+- ``pull_request`` narrows tiers from ``PR_BASE_SHA...HEAD`` and consults the
+  head commit's newest ``local-ci`` status only when ``Full Pipeline (ci)``
+  would otherwise have work to do; a ``local-ci=success`` status skips the full
+  job while keeping ``fast`` and any selected ``web`` / ``rust`` / ``release`` /
+  ``venv-proof`` jobs running.
+- ``push`` to ``main`` narrows tiers from ``PUSH_BEFORE_SHA...HEAD`` (never
+  skipped by ``local-ci``).
+- Any unknown event, unknown path, empty/zero/unreadable base, API error, or
+  malformed status payload fails closed to running more, never less.
 
-The tier is decided purely from ``(event_name, ref, docs_only, statuses)``:
-
-- ``schedule``, ``workflow_dispatch``, and ``v*`` tag pushes always run ``full``.
-- ``pull_request`` runs ``docs`` when docs-only, ``fast`` when the newest
-  ``local-ci`` commit status on the head commit is ``success``, and ``full``
-  otherwise (including any API error or malformed status list).
-- ``push`` to ``refs/heads/main`` runs ``fast`` (the nightly ``schedule`` run is
-  the full check on ``main``).
-
-Strictly relies on the Python Standard Library (no .venv required).
+Strictly relies on the Python Standard Library (Python 3.12+, no .venv required).
 """
 
 from __future__ import annotations
@@ -35,11 +36,12 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Literal
 
-Tier = Literal["docs", "fast", "full"]
+import tiers
 
-#: Commit status context posted by ``just attest`` (``scripts/attest.py``).
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+#: Commit status context posted by ``just push`` / ``just attest`` (``scripts/attest.py``).
 ATTESTATION_CONTEXT = "local-ci"
 
 #: Default GitHub REST API base URL.
@@ -59,20 +61,52 @@ class StatusFetchError(RuntimeError):
 
 
 @dataclass(frozen=True)
-class TierDecision:
-    """Selected CI tier together with a one-line human-readable reason."""
-
-    tier: Tier
-    reason: str
-
-
-@dataclass(frozen=True)
 class _ParsedStatus:
     """Validated ``local-ci`` commit status entry."""
 
     state: str
     timestamp: datetime
     status_id: int | None
+
+
+@dataclass(frozen=True)
+class PlanDecision:
+    """Shared planning outputs emitted by job ``plan`` for all downstream CI jobs."""
+
+    tiers_base: str
+    selected_tiers: frozenset[str]
+    all_selected: bool
+    local_ci: bool
+    run_unit: bool
+    run_docs: bool
+    run_full: bool
+    run_web: bool
+    run_rust: bool
+    run_release: bool
+    run_venv_proof: bool
+    need_images: bool
+    need_recorder: bool
+    need_e2e: bool
+    reason: str
+
+    def github_outputs(self) -> dict[str, str]:
+        """Serialize every planning field as GitHub Actions ``$GITHUB_OUTPUT`` strings."""
+        flag = lambda value: "true" if value else "false"  # noqa: E731
+        return {
+            "tiers_base": self.tiers_base,
+            "selected_tiers": ",".join(sorted(self.selected_tiers)),
+            "local_ci": flag(self.local_ci),
+            "run_unit": flag(self.run_unit),
+            "run_docs": flag(self.run_docs),
+            "run_full": flag(self.run_full),
+            "run_web": flag(self.run_web),
+            "run_rust": flag(self.run_rust),
+            "run_release": flag(self.run_release),
+            "run_venv_proof": flag(self.run_venv_proof),
+            "need_images": flag(self.need_images),
+            "need_recorder": flag(self.need_recorder),
+            "need_e2e": flag(self.need_e2e),
+        }
 
 
 StatusFetcher = Callable[[str, str, str | None, str], object]
@@ -95,7 +129,7 @@ def _parse_local_ci_statuses(statuses: object) -> list[_ParsedStatus] | None:
     """Validate the REST status list and return parsed ``local-ci`` entries.
 
     Returns ``None`` if ``statuses`` or any entry in it is malformed so callers
-    can fail closed to ``full``.
+    fail closed.
     """
     if not isinstance(statuses, list):
         return None
@@ -146,94 +180,134 @@ def _resolve_newest_status(entries: list[_ParsedStatus]) -> tuple[str, bool]:
     return "success", False
 
 
-def decide_tier(
+def _evaluate_local_ci(statuses: object, status_error: str | None = None) -> tuple[bool, str]:
+    """Return ``(attested, note)`` for a pull request's ``local-ci`` commit statuses."""
+    if status_error:
+        return False, f"could not read commit statuses ({status_error})"
+
+    parsed = _parse_local_ci_statuses(statuses)
+    if parsed is None:
+        return False, "malformed commit statuses payload"
+    if not parsed:
+        return False, f"no '{ATTESTATION_CONTEXT}' status"
+
+    newest_state, ambiguous_tie = _resolve_newest_status(parsed)
+    if ambiguous_tie:
+        return (
+            False,
+            f"conflicting '{ATTESTATION_CONTEXT}' statuses share newest timestamp "
+            f"(including {newest_state!r})",
+        )
+    if newest_state == "success":
+        return True, f"newest '{ATTESTATION_CONTEXT}' status is 'success'"
+    return False, f"newest '{ATTESTATION_CONTEXT}' status is {newest_state!r}"
+
+
+def _event_base_sha(
     event_name: str,
     ref: str,
-    docs_only: bool,
-    statuses: object,
-) -> TierDecision:
-    """Choose the ``Full Pipeline (ci)`` tier from workflow metadata and commit statuses.
-
-    Args:
-        event_name: GitHub Actions event name (``GITHUB_EVENT_NAME``).
-        ref: Git ref for the run (``GITHUB_REF``).
-        docs_only: Whether ``changes`` classified the pull request as docs-only.
-        statuses: Commit statuses list as returned by the GitHub REST API.
-
-    Returns:
-        ``TierDecision`` containing ``tier`` (``"docs"``, ``"fast"``, or ``"full"``)
-        and a single-line reason.
-    """
-    if event_name == "schedule":
-        return TierDecision("full", "nightly schedule on main always runs the full pipeline")
-
+    *,
+    pr_base_sha: str,
+    push_before_sha: str,
+) -> tuple[str, bool, str]:
+    """Return ``(tiers_base, force_full, event_note)`` for the triggering event."""
     if event_name == "workflow_dispatch":
-        return TierDecision("full", "workflow_dispatch always runs the full pipeline")
-
+        return "", True, "workflow_dispatch runs everything"
     if event_name == "push":
-        if ref.startswith("refs/tags/v"):
-            return TierDecision("full", f"release tag push ({ref}) always runs the full pipeline")
-        if ref == "refs/heads/main":
-            return TierDecision(
-                "fast",
-                "push to main runs fast tier (the nightly schedule runs the full pipeline)",
-            )
-        shown_ref = ref or "<empty>"
-        return TierDecision(
-            "full",
-            f"push to non-main ref ({shown_ref}) falls back to the full pipeline",
-        )
-
+        if ref.startswith("refs/tags/"):
+            return "", True, f"tag push ({ref}) runs everything"
+        cleaned = push_before_sha.strip()
+        if not cleaned or cleaned == tiers.ZERO_SHA:
+            return "", True, f"push ({ref or '<empty>'}) has no previous SHA; running everything"
+        return cleaned, False, f"push ({ref})"
     if event_name == "pull_request":
-        if docs_only:
-            return TierDecision("docs", "docs-only pull request runs docs checks")
+        cleaned = pr_base_sha.strip()
+        if not cleaned or cleaned == tiers.ZERO_SHA:
+            return "", True, "pull_request has no base SHA; running everything"
+        return cleaned, False, "pull_request"
+    return "", True, f"unhandled event {event_name!r} runs everything"
 
-        parsed = _parse_local_ci_statuses(statuses)
-        if parsed is None:
-            return TierDecision(
-                "full",
-                "malformed commit statuses payload; falling back to the full pipeline",
-            )
-        if not parsed:
-            return TierDecision(
-                "full",
-                f"pull request head commit has no '{ATTESTATION_CONTEXT}' status; "
-                "running the full pipeline",
-            )
 
-        newest_state, ambiguous_tie = _resolve_newest_status(parsed)
-        if ambiguous_tie:
-            return TierDecision(
-                "full",
-                f"conflicting '{ATTESTATION_CONTEXT}' statuses share the newest timestamp "
-                f"(including {newest_state!r}); running the full pipeline",
-            )
-        if newest_state == "success":
-            return TierDecision(
-                "fast",
-                f"pull request head commit carries newest '{ATTESTATION_CONTEXT}' status "
-                "'success'; running fast tier",
-            )
-        return TierDecision(
-            "full",
-            f"pull request head commit newest '{ATTESTATION_CONTEXT}' status is "
-            f"{newest_state!r}; running the full pipeline",
-        )
-
-    return TierDecision(
-        "full",
-        f"unhandled event {event_name!r}; falling back to the full pipeline",
+def plan_ci(
+    event_name: str,
+    ref: str,
+    *,
+    pr_base_sha: str = "",
+    push_before_sha: str = "",
+    selection: tiers.TierSelection | None = None,
+    statuses: object = None,
+    status_error: str | None = None,
+    cwd: Path = PROJECT_ROOT,
+) -> PlanDecision:
+    """Compute all CI job decisions from event metadata, path selection, and statuses."""
+    cfg = tiers.load_tiers_config(cwd)
+    tiers_base, force_full, event_note = _event_base_sha(
+        event_name,
+        ref,
+        pr_base_sha=pr_base_sha,
+        push_before_sha=push_before_sha,
     )
 
+    if force_full:
+        resolved = tiers.TierSelection(
+            tiers=cfg.all_tiers,
+            all_selected=True,
+            reason=event_note,
+        )
+    elif selection is not None:
+        resolved = selection
+    else:
+        resolved = tiers.resolve_change_tiers(
+            base=tiers_base,
+            head="HEAD",
+            ref=ref,
+            config=cfg,
+            cwd=cwd,
+        )
 
-def choose_tier(
-    event_name: str,
-    ref: str,
-    docs_only: bool,
-    statuses: object,
-) -> Tier:
-    """Return only the chosen tier string (``docs``, ``fast``, or ``full``)."""
-    return decide_tier(event_name, ref, docs_only, statuses).tier
+    selected = resolved.tiers
+    full_needed_by_paths = bool(selected & tiers.FULL_JOB_TIERS)
+
+    local_ci = False
+    status_note = ""
+    if event_name == "pull_request" and not force_full and full_needed_by_paths:
+        local_ci, status_note = _evaluate_local_ci(statuses, status_error)
+
+    run_full = full_needed_by_paths and not local_ci
+    run_unit = "unit" in selected
+    run_docs = tiers.docs_touched(resolved.changed_files, all_selected=resolved.all_selected)
+    run_web = "web" in selected
+    run_rust = "rust" in selected
+    # Every commit on main must upload a release tarball so `scripts/fetch_release.py`
+    # can roll out any green main SHA; pull requests still gate `release` on `bundle`.
+    run_release = ("bundle" in selected) or (event_name == "push" and ref == "refs/heads/main")
+    run_venv_proof = "bundle" in selected
+    need_images = run_full and tiers.needs_images(selected)
+    need_recorder = run_full and tiers.needs_recorder(selected)
+    need_e2e = run_full and ("e2e" in selected)
+
+    reason_parts = [event_note, resolved.reason]
+    if status_note:
+        reason_parts.append(status_note)
+    reason = "; ".join(part for part in reason_parts if part)
+
+    return PlanDecision(
+        tiers_base=tiers_base,
+        selected_tiers=selected,
+        all_selected=resolved.all_selected,
+        local_ci=local_ci,
+        run_unit=run_unit,
+        run_docs=run_docs,
+        run_full=run_full,
+        run_web=run_web,
+        run_rust=run_rust,
+        run_release=run_release,
+        run_venv_proof=run_venv_proof,
+        need_images=need_images,
+        need_recorder=need_recorder,
+        need_e2e=need_e2e,
+        reason=reason,
+    )
 
 
 def _next_link(link_header: str | None) -> str | None:
@@ -322,10 +396,11 @@ def _default_fetcher(repo: str, sha: str, token: str | None, api_url: str) -> ob
     return fetch_commit_statuses(repo, sha, token=token, api_url=api_url)
 
 
-def _write_github_output(path: str, tier: Tier) -> None:
-    """Append ``tier=<tier>`` to ``$GITHUB_OUTPUT``."""
+def _write_github_outputs(path: str, outputs: Mapping[str, str]) -> None:
+    """Append key=value lines to ``$GITHUB_OUTPUT``."""
     with Path(path).open("a", encoding="utf-8") as handle:
-        handle.write(f"tier={tier}\n")
+        for key, value in outputs.items():
+            handle.write(f"{key}={value}\n")
 
 
 def parse_args(
@@ -337,13 +412,14 @@ def parse_args(
     source = os.environ if env is None else env
     parser = argparse.ArgumentParser(
         prog="ci_tier.py",
-        description="Choose the GitHub Actions CI tier (docs, fast, or full).",
+        description="Plan GitHub Actions CI jobs from [tool.tiers] and local-ci status.",
     )
     parser.add_argument("--event", default=source.get("GITHUB_EVENT_NAME", ""))
     parser.add_argument("--ref", default=source.get("GITHUB_REF", ""))
-    parser.add_argument("--docs-only", default=source.get("DOCS_ONLY", "false"))
     parser.add_argument("--repo", default=source.get("GITHUB_REPOSITORY", ""))
     parser.add_argument("--sha", default=source.get("HEAD_SHA", ""))
+    parser.add_argument("--pr-base", default=source.get("PR_BASE_SHA", ""))
+    parser.add_argument("--push-before", default=source.get("PUSH_BEFORE_SHA", ""))
     parser.add_argument(
         "--api-url",
         default=source.get("GITHUB_API_URL", DEFAULT_GITHUB_API_URL),
@@ -357,35 +433,68 @@ def main(
     *,
     env: Mapping[str, str] | None = None,
     fetcher: StatusFetcher | None = None,
-) -> TierDecision:
-    """Resolve the CI tier, write ``tier=...`` to ``$GITHUB_OUTPUT``, and log one reason line."""
+    cwd: Path = PROJECT_ROOT,
+) -> PlanDecision:
+    """Resolve the CI plan, write outputs to ``$GITHUB_OUTPUT``, and log one line."""
     source = os.environ if env is None else env
     args = parse_args(argv, env=source)
-    docs_only = str(args.docs_only).strip().lower() == "true"
-
-    if args.event == "pull_request" and not docs_only:
-        token = source.get("GH_TOKEN") or source.get("GITHUB_TOKEN") or None
-        fetch = _default_fetcher if fetcher is None else fetcher
-        try:
-            statuses = fetch(args.repo, args.sha, token, args.api_url)
-        except Exception as exc:
-            decision = TierDecision(
-                "full",
-                f"could not read commit statuses ({exc}); falling back to the full pipeline",
-            )
-        else:
-            decision = decide_tier(args.event, args.ref, docs_only, statuses)
-    else:
-        decision = decide_tier(args.event, args.ref, docs_only, [])
 
     output_path = str(args.github_output).strip()
     if not output_path:
         print("Error: GITHUB_OUTPUT is not set (pass --github-output PATH).", file=sys.stderr)
         sys.exit(1)
 
-    _write_github_output(output_path, decision.tier)
+    tiers_base, force_full, _ = _event_base_sha(
+        args.event,
+        args.ref,
+        pr_base_sha=args.pr_base,
+        push_before_sha=args.push_before,
+    )
+
+    cfg = tiers.load_tiers_config(cwd)
+    selection: tiers.TierSelection | None = None
+    if not force_full:
+        selection = tiers.resolve_change_tiers(
+            base=tiers_base,
+            head="HEAD",
+            ref=args.ref,
+            config=cfg,
+            cwd=cwd,
+        )
+
+    statuses: object = []
+    status_error: str | None = None
+    if (
+        args.event == "pull_request"
+        and not force_full
+        and selection is not None
+        and bool(selection.tiers & tiers.FULL_JOB_TIERS)
+    ):
+        token = source.get("GH_TOKEN") or source.get("GITHUB_TOKEN") or None
+        fetch = _default_fetcher if fetcher is None else fetcher
+        try:
+            statuses = fetch(args.repo, args.sha, token, args.api_url)
+        except Exception as exc:
+            status_error = str(exc)
+
+    decision = plan_ci(
+        args.event,
+        args.ref,
+        pr_base_sha=args.pr_base,
+        push_before_sha=args.push_before,
+        selection=selection,
+        statuses=statuses,
+        status_error=status_error,
+        cwd=cwd,
+    )
+
+    _write_github_outputs(output_path, decision.github_outputs())
     one_line_reason = " ".join(decision.reason.split())
-    print(f"CI tier: {decision.tier} — {one_line_reason}")
+    print(
+        f"CI plan: full={decision.run_full} web={decision.run_web} "
+        f"rust={decision.run_rust} release={decision.run_release} "
+        f"venv={decision.run_venv_proof} — {one_line_reason}"
+    )
     return decision
 
 

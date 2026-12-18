@@ -509,7 +509,7 @@ class TestNoOrphanWithoutSystemd:
 #: The functions that start a pytest stage, per script.
 _PYTEST_RUNNERS = {
     "test.py": {"_pytest"},
-    "check.py": {"_run_pytest_stage"},  # the Git hooks: just check, just v
+    "check.py": {"_run_pytest_stage"},  # just v (verify mode)
     "ci.py": {"_run_pytest_stage", "_stage_e2e_tests"},
 }
 
