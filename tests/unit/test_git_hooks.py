@@ -35,11 +35,29 @@ def _done(
     return subprocess.CompletedProcess(args=[], returncode=returncode, stdout=stdout, stderr=stderr)
 
 
+_MINIMAL_ENV_KEYS: tuple[str, ...] = (
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "LANG",
+    "LC_ALL",
+    "TMPDIR",
+    "TERM",
+    "XDG_RUNTIME_DIR",
+)
+
+
 def _clean_git_env(stub_bin: Path | None = None) -> dict[str, str]:
-    """Return a copy of ``os.environ`` without inherited ``GIT_*`` hook variables."""
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    if stub_bin is not None:
-        env["PATH"] = f"{stub_bin}:{env.get('PATH', '')}"
+    """Build a clean hook/git subprocess environment from scratch.
+
+    Keeps only minimal system keys and ``PATH``, never inheriting ``GIT_*``,
+    ``TIERS_*``, ``GITHUB_*``, or ``SILVASONIC_*`` from a CI runner or outer hook.
+    """
+    env = {k: os.environ[k] for k in _MINIMAL_ENV_KEYS if k in os.environ}
+    base_path = os.environ.get("PATH", "/usr/bin:/bin")
+    env["PATH"] = f"{stub_bin}:{base_path}" if stub_bin is not None else base_path
+    env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
     return env
 
 
@@ -105,6 +123,7 @@ class TestCommitMsgHook:
 
         result = subprocess.run(
             [str(_HOOKS_DIR / "commit-msg"), str(msg_file)],
+            env=_clean_git_env(),
             capture_output=True,
             text=True,
             check=False,
@@ -130,6 +149,7 @@ class TestCommitMsgHook:
 
         result = subprocess.run(
             [str(_HOOKS_DIR / "commit-msg"), str(msg_file)],
+            env=_clean_git_env(),
             capture_output=True,
             text=True,
             check=False,
@@ -199,13 +219,30 @@ class TestPrePushHook:
         assert result.returncode == 0, result.stdout + result.stderr
         assert log_file.read_text(encoding="utf-8").splitlines() == ["check", "test"]
 
+    def test_clean_git_env_strips_runner_tiers_github_git_and_silvasonic_vars(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Hook subprocess environments are built from scratch without CI runner leaks."""
+        monkeypatch.setenv("TIERS_BASE", "bogus-runner-sha")
+        monkeypatch.setenv("TIERS_EXTRA", "1")
+        monkeypatch.setenv("GITHUB_REF", "refs/tags/v9.9.9")
+        monkeypatch.setenv("GITHUB_ACTIONS", "true")
+        monkeypatch.setenv("GIT_DIR", "/tmp/outer-repo/.git")
+        monkeypatch.setenv("SILVASONIC_PUSH_VERIFIED_SHA", "deadbeef")
+
+        env = _clean_git_env(tmp_path)
+        assert not any(k.startswith(("TIERS_", "GITHUB_", "SILVASONIC_")) for k in env), (
+            f"Leaked runner env vars: {sorted(env)}"
+        )
+        assert {k for k in env if k.startswith("GIT_")} == {
+            "GIT_CONFIG_GLOBAL",
+            "GIT_CONFIG_NOSYSTEM",
+        }
+        assert env["PATH"].startswith(f"{tmp_path}:")
+
     def test_passes_remote_sha_as_tiers_base_to_just_test(self, tmp_path: Path) -> None:
         repo, stub_bin, log_file = _init_stub_repo(tmp_path)
-        git_env = {
-            **_clean_git_env(),
-            "GIT_CONFIG_GLOBAL": "/dev/null",
-            "GIT_CONFIG_NOSYSTEM": "1",
-        }
+        git_env = _clean_git_env()
         (repo / "README.md").write_text("base\n", encoding="utf-8")
         subprocess.run(["git", "add", "README.md"], cwd=repo, env=git_env, check=True)
         subprocess.run(
@@ -241,8 +278,6 @@ class TestPrePushHook:
         )
         stub_just.chmod(0o755)
         env = _clean_git_env(stub_bin)
-        env["GIT_CONFIG_GLOBAL"] = "/dev/null"
-        env["GIT_CONFIG_NOSYSTEM"] = "1"
 
         result = subprocess.run(
             [str(_HOOKS_DIR / "pre-push"), "origin", "https://example.invalid/repo.git"],
@@ -268,11 +303,7 @@ class TestPrePushHook:
     ) -> None:
         """L2: pre-push narrows only when the sole non-tag pushed ref matches ``HEAD``."""
         repo, stub_bin, log_file = _init_stub_repo(tmp_path)
-        git_env = {
-            **_clean_git_env(),
-            "GIT_CONFIG_GLOBAL": "/dev/null",
-            "GIT_CONFIG_NOSYSTEM": "1",
-        }
+        git_env = _clean_git_env()
         (repo / "README.md").write_text("base\n", encoding="utf-8")
         subprocess.run(["git", "add", "README.md"], cwd=repo, env=git_env, check=True)
         subprocess.run(
@@ -331,8 +362,6 @@ class TestPrePushHook:
         )
         stub_just.chmod(0o755)
         env = _clean_git_env(stub_bin)
-        env["GIT_CONFIG_GLOBAL"] = "/dev/null"
-        env["GIT_CONFIG_NOSYSTEM"] = "1"
 
         result = subprocess.run(
             [str(_HOOKS_DIR / "pre-push"), "origin", "https://example.invalid/repo.git"],
@@ -353,11 +382,7 @@ class TestPrePushHook:
         self, tmp_path: Path
     ) -> None:
         repo, stub_bin, log_file = _init_stub_repo(tmp_path)
-        git_env = {
-            **_clean_git_env(),
-            "GIT_CONFIG_GLOBAL": "/dev/null",
-            "GIT_CONFIG_NOSYSTEM": "1",
-        }
+        git_env = _clean_git_env()
         (repo / "README.md").write_text("base\n", encoding="utf-8")
         subprocess.run(["git", "add", "README.md"], cwd=repo, env=git_env, check=True)
         subprocess.run(
@@ -373,8 +398,6 @@ class TestPrePushHook:
         ).stdout.strip()
 
         env = _clean_git_env(stub_bin)
-        env["GIT_CONFIG_GLOBAL"] = "/dev/null"
-        env["GIT_CONFIG_NOSYSTEM"] = "1"
         env["SILVASONIC_PUSH_VERIFIED_SHA"] = head_sha
 
         result = subprocess.run(
@@ -398,11 +421,7 @@ class TestPrePushHook:
     ) -> None:
         """``SILVASONIC_PUSH_VERIFIED_SHA`` must never skip a push carrying an unverified SHA."""
         repo, stub_bin, log_file = _init_stub_repo(tmp_path)
-        git_env = {
-            **_clean_git_env(),
-            "GIT_CONFIG_GLOBAL": "/dev/null",
-            "GIT_CONFIG_NOSYSTEM": "1",
-        }
+        git_env = _clean_git_env()
         (repo / "README.md").write_text("base\n", encoding="utf-8")
         subprocess.run(["git", "add", "README.md"], cwd=repo, env=git_env, check=True)
         subprocess.run(
@@ -441,8 +460,6 @@ class TestPrePushHook:
             stdin_data = ""
 
         env = _clean_git_env(stub_bin)
-        env["GIT_CONFIG_GLOBAL"] = "/dev/null"
-        env["GIT_CONFIG_NOSYSTEM"] = "1"
         env["SILVASONIC_PUSH_VERIFIED_SHA"] = head_sha
 
         result = subprocess.run(
