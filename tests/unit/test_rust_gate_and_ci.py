@@ -185,7 +185,7 @@ class TestGateAndRecipeWiring:
         assert "Rust Static" in check.ALWAYS_RUN_STAGES
         assert "Rust Tests" not in stages
 
-    def test_check_default_includes_rust_static_and_tests(
+    def test_check_default_includes_rust_static_without_tests(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         stages: list[str] = []
@@ -202,7 +202,7 @@ class TestGateAndRecipeWiring:
             check.main()
 
         assert "Rust Static" in stages
-        assert "Rust Tests" in stages
+        assert "Rust Tests" not in stages
 
     def test_ci_includes_rust_static_and_tests(self) -> None:
         source = (ci.PROJECT_ROOT / "scripts" / "ci.py").read_text(encoding="utf-8")
@@ -290,7 +290,8 @@ class TestCiWorkflowRustMatrix:
         workflow: dict[str, Any] = yaml.safe_load(_CI_WORKFLOW.read_text(encoding="utf-8"))
         rust_job = workflow["jobs"]["rust"]
 
-        assert rust_job["needs"] == "changes"
+        assert rust_job["needs"] == "plan"
+        assert rust_job["if"] == "needs.plan.outputs.run_rust == 'true'"
         assert rust_job["permissions"] == {"contents": "read"}
         matrix_entries = rust_job["strategy"]["matrix"]["include"]
         runners = {(entry["arch"], entry["runner"]) for entry in matrix_entries}
@@ -334,40 +335,42 @@ class TestCiWorkflowRustMatrix:
         return packages
 
     def test_ci_job_full_tier_installs_rust_job_packages_flac_and_toolchain(self) -> None:
-        """Job ``ci`` (full tier only) installs every ``rust`` job package, ``flac``, and Rust."""
+        """Job ``ci`` installs native audio libs + Rust only when ``need_recorder == 'true'``."""
         workflow: dict[str, Any] = yaml.safe_load(_CI_WORKFLOW.read_text(encoding="utf-8"))
         rust_steps: list[dict[str, Any]] = workflow["jobs"]["rust"]["steps"]
         ci_steps: list[dict[str, Any]] = workflow["jobs"]["ci"]["steps"]
+        fast_steps: list[dict[str, Any]] = workflow["jobs"]["fast"]["steps"]
 
         rust_packages = self._apt_install_packages(rust_steps)
         assert {"libasound2-dev", "libflac-dev", "libsoxr-dev", "flac", "pkg-config"} <= (
             rust_packages
         )
 
-        full_steps = [
+        recorder_steps = [
             step
             for step in ci_steps
-            if " ".join(str(step.get("if", "")).split()) == "steps.tier.outputs.tier == 'full'"
+            if "needs.plan.outputs.need_recorder == 'true'"
+            in " ".join(str(step.get("if", "")).split())
         ]
-        non_full_steps = [step for step in ci_steps if step not in full_steps]
+        assert recorder_steps, "expected recorder-gated install step in ci job"
 
-        ci_full_packages = self._apt_install_packages(full_steps)
-        missing = (rust_packages | {"flac"}) - ci_full_packages
-        assert not missing, f"ci full-tier steps missing packages from rust job: {sorted(missing)}"
-        assert "ffmpeg" not in ci_full_packages
+        ci_recorder_packages = self._apt_install_packages(recorder_steps)
+        missing = (rust_packages | {"flac"}) - ci_recorder_packages
+        assert not missing, f"ci recorder step missing packages from rust job: {sorted(missing)}"
+        assert "ffmpeg" not in ci_recorder_packages
 
-        # Docs and fast tiers never reach Build Recorder or System Tests.
-        non_full_packages = self._apt_install_packages(non_full_steps)
-        assert not (non_full_packages & rust_packages), (
-            f"non-full ci tiers unexpectedly install native build packages: {non_full_packages}"
+        # Fast job never installs native build packages or Rust.
+        fast_packages = self._apt_install_packages(fast_steps)
+        assert not (fast_packages & rust_packages), (
+            f"fast job unexpectedly installs native build packages: {fast_packages}"
         )
-        non_full_runs = "\n".join(str(step.get("run", "")) for step in non_full_steps)
-        assert "rustup" not in non_full_runs
+        fast_runs = "\n".join(str(step.get("run", "")) for step in fast_steps)
+        assert "rustup" not in fast_runs
 
-        full_runs = "\n".join(str(step.get("run", "")) for step in full_steps)
-        assert "https://sh.rustup.rs" in full_runs
-        assert "command -v cargo" in full_runs
-        assert "ffmpeg" not in full_runs
+        recorder_runs = "\n".join(str(step.get("run", "")) for step in recorder_steps)
+        assert "https://sh.rustup.rs" in recorder_runs
+        assert "command -v cargo" in recorder_runs
+        assert "ffmpeg" not in recorder_runs
         # Stale io-cgroup delegation for the deleted write_stall utility must be gone.
         ci_all_runs = "\n".join(str(step.get("run", "")) for step in ci_steps)
         assert "write_stall" not in ci_all_runs
