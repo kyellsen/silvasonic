@@ -1743,6 +1743,16 @@ def _build_forward_plan(
             f"2. Verify {ctx.total_models} manifest model asset(s) locally "
             "(cache complete; no download needed)"
         )
+    step14_line = (
+        "14. Verify silvasonic.target, caddy.service, API /health, Controller first reconcile, "
+        "Recorder configs, and clear pending marker"
+    )
+    if (
+        ctx.container_service.get("linger_enabled")
+        and ctx.container_service.get("other_enabled_user_units") == []
+    ):
+        c_user = ctx.container_user or "<container-user>"
+        step14_line += f"; then disable user lingering for {c_user} (loginctl disable-linger)"
     plan = [
         "1. Verify all preconditions and record Stage 1 state in state.json",
         fetch_line,
@@ -1765,8 +1775,7 @@ def _build_forward_plan(
         "12. Start Recorder unit(s), verify new release recording, and compute recording_gap_s",
         f"13. Run install.py install {tarball} --containers-stopped --offline-models "
         "to enable/start Stage 2",
-        "14. Verify silvasonic.target, caddy.service, API /health, Controller first reconcile, "
-        "Recorder configs, and clear pending marker",
+        step14_line,
     ]
     return plan
 
@@ -1843,7 +1852,15 @@ def _build_resume_plan(
         (
             "verify_stage2",
             "14. Verify silvasonic.target, caddy.service, API /health, Controller first reconcile, "
-            "Recorder configs, and clear pending marker",
+            "Recorder configs, and clear pending marker"
+            + (
+                f"; then disable user lingering for "
+                f"{state.get('container_user') or '<container-user>'} (loginctl disable-linger) "
+                "if no other user unit is enabled"
+                if state.get("container_user_linger_enabled_before")
+                and not state.get("container_user_linger_disabled")
+                else ""
+            ),
         ),
     ]
     return [desc for name, desc in ordered_steps if name not in done]
@@ -2621,8 +2638,12 @@ def _evaluate_check(
     #     plus systemd state of network-helper and caddy.
     if ctx.container_user is not None and ctx.container_uid is not None:
         ctx.container_service = _query_user_container_service(ctx.container_user, ctx.container_uid)
-        ctx.container_service["linger_enabled"] = _query_user_linger_enabled(
-            root, ctx.container_user
+        linger_on = _query_user_linger_enabled(root, ctx.container_user)
+        ctx.container_service["linger_enabled"] = linger_on
+        ctx.container_service["other_enabled_user_units"] = (
+            _list_other_enabled_user_units(ctx.container_user, ctx.container_uid)
+            if linger_on
+            else []
         )
         ctx.stage1_images = _discover_stage1_images(
             ctx.container_user,
@@ -6182,6 +6203,12 @@ def _build_rollback_plan(root: Path, state: dict[str, Any]) -> list[str]:
     )
     target_dir = root / STAGE2_DATA_ROOT.lstrip("/")
     plan: list[str] = []
+    if state.get("container_user_linger_disabled"):
+        c_user = state.get("container_user") or "<container-user>"
+        plan.append(
+            f"0. Re-enable user lingering for {c_user} (loginctl enable-linger) and wait for "
+            "user manager before verifying Stage 1 Podman images"
+        )
     if "stop_stage2_services" not in rb_done:
         if recorders_touched:
             plan.append(
