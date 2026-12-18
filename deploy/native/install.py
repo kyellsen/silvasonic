@@ -1687,6 +1687,20 @@ def _fsync_dir_tree(tree_root: Path) -> None:
         _fsync_dir(Path(dirpath))
 
 
+def _fsync_release_tree(tree_root: Path) -> None:
+    """Fsync every regular file and directory in ``tree_root`` bottom-up (R1 / L4)."""
+    for dirpath, _dirnames, filenames in os.walk(tree_root, topdown=False):
+        dp = Path(dirpath)
+        for fname in filenames:
+            fp = dp / fname
+            fd = os.open(fp, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            try:
+                _fsync_fd(fd)
+            finally:
+                os.close(fd)
+        _fsync_dir(dp)
+
+
 def _atomic_write_bytes(
     dest: Path,
     content: bytes,
@@ -1827,6 +1841,8 @@ def _unpack_release(
     _ensure_dir_mode(releases_root, mode=0o755, root=root)
     final_dir = releases_root / release_id
     if _release_dir_matches_manifest(final_dir, manifest):
+        _fsync_release_tree(final_dir)
+        _fsync_dir(releases_root)
         return final_dir
 
     expected_artifacts: dict[str, tuple[int, str, bool]] = {
