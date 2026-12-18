@@ -2424,8 +2424,20 @@ class TestS11cAcceptReviewFixes:
                 writer.close()
 
             # 3. After writer closes cleanly, sidecars are gone and check creates none.
+            #    With manifest head still 5, DB user_version=6 fails equality (R5) without sidecars;
+            #    once the manifest head matches 6, acceptance passes cleanly without sidecars.
             before_post = sorted(p.name for p in db_dir.iterdir())
             assert before_post == ["silvasonic.db"]
+            res_mismatch = station.run_cli(station.default_argv(extra=["--skip-recorder"]))
+            _assert_only_check_failed(res_mismatch, "database")
+            assert res_mismatch.check("database")["user_version"] == 6
+            assert sorted(p.name for p in db_dir.iterdir()) == before_post
+
+            mf_path = station.release_dir / "manifest.json"
+            mf = json.loads(mf_path.read_text(encoding="utf-8"))
+            mf["min_schema_version"] = 6
+            mf_path.write_text(json.dumps(mf, indent=2), encoding="utf-8")
+
             res_post = station.run_cli(station.default_argv(extra=["--skip-recorder"]))
             after_post = sorted(p.name for p in db_dir.iterdir())
             assert res_post.returncode == 0, res_post.stdout

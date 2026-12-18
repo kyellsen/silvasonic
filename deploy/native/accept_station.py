@@ -1875,7 +1875,7 @@ def _check_api(
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             issues.append(f"GET /api/v1/health returned invalid JSON: {exc}")
         else:
-            if isinstance(h_doc, dict) and h_doc.get("status", "ok") == "ok":
+            if isinstance(h_doc, dict) and h_doc.get("status") == "ok":
                 health_ok = True
             else:
                 issues.append(f"GET /api/v1/health returned unexpected body: {h_doc!r}")
@@ -2166,7 +2166,7 @@ def _read_sqlite_user_version_ro(db_path: Path) -> tuple[int | None, str | None,
 
 
 def _check_database(*, data_root_dir: Path, manifest: dict[str, Any]) -> dict[str, Any]:
-    """A9 ``database``: read-only owner ``PRAGMA user_version >= min_schema_version``."""
+    """A9 ``database``: read-only owner ``PRAGMA user_version == min_schema_version``."""
     issues: list[str] = []
     db_path = data_root_dir / "database" / "silvasonic.db"
 
@@ -2186,11 +2186,12 @@ def _check_database(*, data_root_dir: Path, manifest: dict[str, Any]) -> dict[st
     elif (
         min_schema_version is not None
         and user_version is not None
-        and user_version < min_schema_version
+        and user_version != min_schema_version
     ):
+        op = "<" if user_version < min_schema_version else ">"
         issues.append(
-            f"database user_version ({user_version}) < release min_schema_version "
-            f"({min_schema_version})"
+            f"database user_version ({user_version}) {op} release head schema version "
+            f"({min_schema_version}, expected equality)"
         )
 
     return {
