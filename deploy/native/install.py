@@ -34,6 +34,7 @@ from __future__ import annotations
 import argparse
 import base64
 import contextlib
+import ctypes
 import dataclasses
 import datetime as dt
 import errno
@@ -41,6 +42,7 @@ import fcntl
 import grp
 import hashlib
 import importlib
+import importlib.util
 import json
 import math
 import os
@@ -673,8 +675,9 @@ def _check_no_running_containers(
     if containers_stopped:
         return
 
-    cur_is_stage2 = current_before is not None and is_stage2_release_dir(
-        root / _RELEASES_REL / current_before
+    cur_is_stage2 = current_before is not None and (
+        is_stage2_release_dir(root / _RELEASES_REL / current_before)
+        or "etc/systemd/system/silvasonic.target" in _load_managed_host_files(root)
     )
     native_runtime = under_root(root, env.runtime_path)
     podman_runtime = under_root(root, f"/run/user/{owner.uid}/silvasonic")
@@ -1664,6 +1667,40 @@ def _ensure_data_root_dir_as_owner(
         os.close(cur_fd)
 
 
+def _fsync_fd(fd: int) -> None:
+    """Flush file descriptor ``fd`` to durable storage."""
+    os.fsync(fd)
+
+
+def _fsync_dir(dir_path: Path) -> None:
+    """Fsync directory ``dir_path`` so renames, links, and unlinks inside it are durable."""
+    fd = os.open(dir_path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        _fsync_fd(fd)
+    finally:
+        os.close(fd)
+
+
+def _fsync_dir_tree(tree_root: Path) -> None:
+    """Fsync every directory under ``tree_root`` bottom-up, ending with ``tree_root`` itself."""
+    for dirpath, _dirnames, _filenames in os.walk(tree_root, topdown=False):
+        _fsync_dir(Path(dirpath))
+
+
+def _fsync_release_tree(tree_root: Path) -> None:
+    """Fsync every regular file and directory in ``tree_root`` bottom-up (R1 / L4)."""
+    for dirpath, _dirnames, filenames in os.walk(tree_root, topdown=False):
+        dp = Path(dirpath)
+        for fname in filenames:
+            fp = dp / fname
+            fd = os.open(fp, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            try:
+                _fsync_fd(fd)
+            finally:
+                os.close(fd)
+        _fsync_dir(dp)
+
+
 def _atomic_write_bytes(
     dest: Path,
     content: bytes,
@@ -1686,11 +1723,12 @@ def _atomic_write_bytes(
         with tmp.open("wb") as fh:
             fh.write(content)
             fh.flush()
-            os.fsync(fh.fileno())
-        os.chmod(tmp, mode)
-        if os.geteuid() == 0 and uid is not None and gid is not None:
-            os.chown(tmp, uid, gid)
+            os.fchmod(fh.fileno(), mode)
+            if os.geteuid() == 0 and uid is not None and gid is not None:
+                os.fchown(fh.fileno(), uid, gid)
+            _fsync_fd(fh.fileno())
         os.replace(tmp, dest)
+        _fsync_dir(dest.parent)
     finally:
         if tmp.exists():
             tmp.unlink()
@@ -1708,6 +1746,7 @@ def _atomic_symlink(link_path: Path, target: str, *, root: Path | None = None) -
             tmp.unlink()
         os.symlink(target, tmp)
         os.replace(tmp, link_path)
+        _fsync_dir(link_path.parent)
     finally:
         if tmp.exists() or tmp.is_symlink():
             tmp.unlink()
@@ -1723,44 +1762,67 @@ def _read_symlink_release(root: Path, rel_link: str) -> str | None:
     return Path(target).name
 
 
+_AT_FDCWD = -100
+_RENAME_EXCHANGE = 2
+
+
+def _atomic_exchange_dirs(dir_a: Path, dir_b: Path) -> None:
+    """Atomically exchange two existing directories via Linux ``renameat2(RENAME_EXCHANGE)``."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    renameat2 = libc.renameat2
+    renameat2.argtypes = [
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_uint,
+    ]
+    renameat2.restype = ctypes.c_int
+    rc = renameat2(
+        _AT_FDCWD,
+        os.fsencode(dir_a),
+        _AT_FDCWD,
+        os.fsencode(dir_b),
+        _RENAME_EXCHANGE,
+    )
+    if rc != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err), str(dir_a), None, str(dir_b))
+
+
 def _check_installed_release_conflict(
     root: Path,
     release_id: str,
     manifest: dict[str, Any],
     incoming_manifest_bytes: bytes,
 ) -> None:
-    """Refuse if ``release_id`` is already installed with a different manifest (O-5)."""
+    """Refuse if ``release_id`` is already installed with a different manifest (O-5).
+
+    If the installed release directory has a missing or torn/unparseable
+    ``manifest.json`` (so the tree does not verify against its manifest), allow
+    the caller to repair it atomically from the verified tarball (F1 / R2).
+    """
     release_dir = root / _RELEASES_REL / release_id
     if not release_dir.exists():
         return
     incoming_sha = hashlib.sha256(incoming_manifest_bytes).hexdigest()
     mf_file = release_dir / "manifest.json"
-    if mf_file.is_file():
-        try:
-            installed_bytes = mf_file.read_bytes()
-            installed_sha = hashlib.sha256(installed_bytes).hexdigest()
-            installed_doc = json.loads(installed_bytes.decode("utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise InstallerError(
-                EXIT_VERIFICATION,
-                f"release {release_id} is already installed with an unreadable manifest "
-                f"(incoming_manifest_sha256={incoming_sha}): {exc}; refusing to overwrite",
-            ) from exc
-        if installed_doc != manifest or installed_sha != incoming_sha:
-            raise InstallerError(
-                EXIT_VERIFICATION,
-                f"release {release_id} is already installed with a different manifest "
-                f"(installed_manifest_sha256={installed_sha}, "
-                f"incoming_manifest_sha256={incoming_sha}); refusing to overwrite",
-            )
+    if not mf_file.is_file():
         return
-    cur = _read_symlink_release(root, _CURRENT_REL)
-    prev = _read_symlink_release(root, _PREVIOUS_REL)
-    if release_id in (cur, prev):
+    try:
+        installed_bytes = mf_file.read_bytes()
+        installed_sha = hashlib.sha256(installed_bytes).hexdigest()
+        installed_doc = json.loads(installed_bytes.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as _exc:
+        return
+    if not isinstance(installed_doc, dict):
+        return
+    if installed_doc != manifest or installed_sha != incoming_sha:
         raise InstallerError(
             EXIT_VERIFICATION,
-            f"release {release_id} is referenced by current/previous without a valid manifest "
-            f"(incoming_manifest_sha256={incoming_sha}); refusing to replace in place",
+            f"release {release_id} is already installed with a different manifest "
+            f"(installed_manifest_sha256={installed_sha}, "
+            f"incoming_manifest_sha256={incoming_sha}); refusing to overwrite",
         )
 
 
@@ -1771,6 +1833,7 @@ def _unpack_release(
     files: dict[str, bytes],
     *,
     tarball_path: Path | None = None,
+    owner: OwnerInfo | None = None,
 ) -> Path:
     """Unpack verified release files into ``<root>/opt/silvasonic/releases/<release_id>/``."""
     _check_installed_release_conflict(root, release_id, manifest, files["manifest.json"])
@@ -1778,14 +1841,9 @@ def _unpack_release(
     _ensure_dir_mode(releases_root, mode=0o755, root=root)
     final_dir = releases_root / release_id
     if _release_dir_matches_manifest(final_dir, manifest):
+        _fsync_release_tree(final_dir)
+        _fsync_dir(releases_root)
         return final_dir
-    cur = _read_symlink_release(root, _CURRENT_REL)
-    prev = _read_symlink_release(root, _PREVIOUS_REL)
-    if final_dir.exists() and release_id in (cur, prev):
-        raise InstallerError(
-            EXIT_VERIFICATION,
-            f"refusing to replace directory referenced by current/previous in place: {final_dir}",
-        )
 
     expected_artifacts: dict[str, tuple[int, str, bool]] = {
         entry["path"]: (
@@ -1804,6 +1862,7 @@ def _unpack_release(
         shutil.rmtree(stage_dir)
 
     try:
+        is_root = os.geteuid() == 0
         stage_dir.mkdir(mode=0o755)
         if tarball_path is not None:
             extracted: set[str] = set()
@@ -1846,6 +1905,7 @@ def _unpack_release(
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     hasher = hashlib.sha256()
                     written = 0
+                    mode = 0o755 if is_exec else 0o644
                     with dest.open("wb") as out_fh:
                         while True:
                             chunk = fh.read(_TAR_STREAM_CHUNK_BYTES)
@@ -1860,14 +1920,18 @@ def _unpack_release(
                                 )
                             hasher.update(chunk)
                             out_fh.write(chunk)
-                    actual_sha = hasher.hexdigest()
-                    if written != exp_size or actual_sha != exp_sha:
-                        raise InstallerError(
-                            EXIT_VERIFICATION,
-                            f"tarball changed during unpack: checksum/size mismatch for "
-                            f"{member.name}",
-                        )
-                    os.chmod(dest, 0o755 if is_exec else 0o644)
+                        actual_sha = hasher.hexdigest()
+                        if written != exp_size or actual_sha != exp_sha:
+                            raise InstallerError(
+                                EXIT_VERIFICATION,
+                                f"tarball changed during unpack: checksum/size mismatch for "
+                                f"{member.name}",
+                            )
+                        out_fh.flush()
+                        os.fchmod(out_fh.fileno(), mode)
+                        if is_root:
+                            os.fchown(out_fh.fileno(), 0, 0)
+                        _fsync_fd(out_fh.fileno())
                     extracted.add(member.name)
             expected_all = set(expected_artifacts) | {"manifest.json"}
             missing = sorted(expected_all - extracted)
@@ -1880,37 +1944,44 @@ def _unpack_release(
             for rel_path in sorted(files):
                 dest = stage_dir / rel_path
                 dest.parent.mkdir(parents=True, exist_ok=True)
-                dest.write_bytes(files[rel_path])
                 mode = 0o755 if rel_path in exec_paths else 0o644
-                os.chmod(dest, mode)
+                with dest.open("wb") as out_fh:
+                    out_fh.write(files[rel_path])
+                    out_fh.flush()
+                    os.fchmod(out_fh.fileno(), mode)
+                    if is_root:
+                        os.fchown(out_fh.fileno(), 0, 0)
+                    _fsync_fd(out_fh.fileno())
 
-        # Ensure root ownership and non-group/world writability on every directory and file.
-        is_root = os.geteuid() == 0
-        for dirpath, _dirnames, filenames in os.walk(stage_dir):
+        # Ensure root ownership and non-group/world writability on every directory, then fsync
+        # every directory bottom-up so the entire staged tree is durable before renaming.
+        for dirpath, _dirnames, _filenames in os.walk(stage_dir):
             dp = Path(dirpath)
             os.chmod(dp, 0o755)
             if is_root:
                 os.chown(dp, 0, 0)
-            for fname in filenames:
-                fp = dp / fname
-                cur_mode = fp.stat().st_mode & 0o777
-                os.chmod(fp, cur_mode & ~0o022)
-                if is_root:
-                    os.chown(fp, 0, 0)
+        _fsync_dir_tree(stage_dir)
+
+        if not _release_dir_matches_manifest(stage_dir, manifest):
+            raise InstallerError(
+                EXIT_VERIFICATION,
+                f"staged release directory failed manifest verification before swap: {stage_dir}",
+            )
 
         if final_dir.exists():
-            backup_old = releases_root / f".replaced-{release_id}-{os.getpid()}"
-            if backup_old.exists():
-                shutil.rmtree(backup_old)
-            os.replace(final_dir, backup_old)
-            try:
-                os.replace(stage_dir, final_dir)
-            except OSError:
-                os.replace(backup_old, final_dir)
-                raise
-            shutil.rmtree(backup_old)
+            if owner is not None:
+                _verify_unpacked_binary_version(stage_dir, release_id, owner)
+            # Atomically exchange the verified, synced staging tree with the torn target so
+            # ``current`` / ``previous`` never dangle or observe an unverified tree (F1 / R2).
+            _atomic_exchange_dirs(stage_dir, final_dir)
+            _fsync_dir(final_dir)
+            _fsync_dir(releases_root)
+            shutil.rmtree(stage_dir)
+            _fsync_dir(releases_root)
         else:
             os.replace(stage_dir, final_dir)
+            _fsync_dir(final_dir)
+            _fsync_dir(releases_root)
     finally:
         if stage_dir.exists():
             shutil.rmtree(stage_dir)
@@ -3503,10 +3574,11 @@ def _ensure_encryption_key(
             if os.geteuid() == 0:
                 os.fchown(fd, 0, 0)
             os.write(fd, raw_key.encode("ascii"))
-            os.fsync(fd)
+            _fsync_fd(fd)
         finally:
             os.close(fd)
         os.replace(tmp_path, key_path)
+        _fsync_dir(key_path.parent)
     finally:
         if tmp_path.exists() or tmp_path.is_symlink():
             with contextlib.suppress(OSError):
@@ -3905,11 +3977,12 @@ def _write_preserved_bytes_strict(
         with os.fdopen(fd, "wb") as fh:
             fh.write(content)
             fh.flush()
-            os.fsync(fh.fileno())
             if os.geteuid() == 0:
                 os.fchown(fh.fileno(), uid, gid)
             os.fchmod(fh.fileno(), clean_mode)
+            _fsync_fd(fh.fileno())
         os.replace(tmp, dest)
+        _fsync_dir(dest.parent)
     except BaseException:
         with contextlib.suppress(OSError):
             tmp.unlink()
@@ -4611,10 +4684,84 @@ def _exe_in_release(root: Path, exe_path: str | None, release_id: str) -> bool:
     return any(cand.startswith(prefix) for cand in candidates for prefix in expected_prefixes)
 
 
+_RECORDER_CHECK_MOD_NAME = "_silvasonic_recorder_check"
+
+
+def _load_recorder_check_module(
+    root: Path | None = None,
+    release_id: str | None = None,
+    *,
+    fallback_release_id: str | None = None,
+) -> Any:
+    """Load the shared ``deploy/native/recorder_check.py`` module cleanly under ``python3 -I``.
+
+    Search order:
+    1. Sibling ``recorder_check.py`` next to this ``install.py`` (standard repo/bundle layout).
+    2. ``<root>/opt/silvasonic/releases/<release_id>/deploy/native/recorder_check.py`` when
+       ``install.py`` was staged standalone and the target release is already unpacked.
+    3. ``<root>/opt/silvasonic/current/deploy/native/recorder_check.py`` if ``current`` exists.
+    4. ``<root>/opt/silvasonic/releases/<fallback_release_id>/deploy/native/recorder_check.py``
+       (for example, the release being rolled back from when rolling back to a pre-helper release).
+    5. ``<root>/opt/silvasonic/previous/deploy/native/recorder_check.py`` if ``previous`` exists.
+    6. An already-loaded module in ``sys.modules`` from earlier in the same installer process.
+    """
+    candidates: list[Path] = [Path(__file__).resolve().with_name("recorder_check.py")]
+    if root is not None:
+        if release_id:
+            candidates.append(
+                root / _RELEASES_REL / release_id / "deploy" / "native" / "recorder_check.py"
+            )
+        candidates.append(root / _CURRENT_REL / "deploy" / "native" / "recorder_check.py")
+        if fallback_release_id and fallback_release_id != release_id:
+            candidates.append(
+                root
+                / _RELEASES_REL
+                / fallback_release_id
+                / "deploy"
+                / "native"
+                / "recorder_check.py"
+            )
+        candidates.append(root / _PREVIOUS_REL / "deploy" / "native" / "recorder_check.py")
+
+    script_path: Path | None = None
+    for cand in candidates:
+        if cand.is_file():
+            script_path = cand.resolve()
+            break
+    existing = sys.modules.get(_RECORDER_CHECK_MOD_NAME)
+    if script_path is None:
+        if existing is not None:
+            return existing
+        searched = ", ".join(str(c) for c in candidates)
+        raise InstallerError(
+            EXIT_ERROR,
+            f"cannot locate shared recorder_check.py helper (searched: {searched})",
+        )
+
+    _verify_root_only_writable(script_path, label="recorder_check.py")
+    if existing is not None:
+        mod_file = getattr(existing, "__file__", None)
+        if mod_file and Path(mod_file).resolve() == script_path:
+            return existing
+
+    spec = importlib.util.spec_from_file_location(_RECORDER_CHECK_MOD_NAME, script_path)
+    if spec is None or spec.loader is None:
+        raise InstallerError(EXIT_ERROR, f"cannot load shared helper at {script_path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[_RECORDER_CHECK_MOD_NAME] = module
+    prev_dwb = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        if __name__ != "__main__":
+            sys.dont_write_bytecode = prev_dwb
+    return module
+
+
 def _unit_matches_release(root: Path, env: StationEnv, unit: str, release_id: str) -> bool:
-    """Return True iff active ``unit`` runs ``release_id`` with a healthy matching status.json."""
-    active_proc = _run_tool(["systemctl", "is-active", unit], check=False)
-    if active_proc.returncode != 0 or active_proc.stdout.strip() != "active":
+    """Return True iff active ``unit`` already runs ``release_id`` (recording or standby)."""
+    if not _is_systemd_unit_active(unit):
         return False
     pid = _unit_main_pid(unit)
     exe = _read_proc_exe(root, pid)
@@ -4623,12 +4770,10 @@ def _unit_matches_release(root: Path, env: StationEnv, unit: str, release_id: st
     instance_id = _instance_from_unit(unit)
     status_path = under_root(root, env.runtime_path) / instance_id / "status.json"
     doc, _st, _err = read_and_validate_status(status_path, expected_instance_id=instance_id)
-    if doc is None:
-        return False
-    if doc.get("version") != release_id:
+    if doc is None or doc.get("version") != release_id:
         return False
     rec = doc.get("recorder")
-    return not (isinstance(rec, dict) and rec.get("state") == "stopped")
+    return isinstance(rec, dict) and rec.get("state") in ("recording", "standby")
 
 
 def _release_from_exe(root: Path, exe_path: str | None) -> str | None:
@@ -4738,6 +4883,48 @@ def read_and_validate_status(
     return doc, st, None
 
 
+def _verify_restarted_unit_with_state(
+    root: Path,
+    env: StationEnv,
+    unit: str,
+    release_id: str,
+    *,
+    before_mtime_ns: int,
+    before_wall_s: float,
+    timeout_s: float,
+    before_state: Any | None = None,
+    fallback_release_id: str | None = None,
+) -> tuple[bool, str, str | None]:
+    """Wait up to ``timeout_s`` for a restarted Recorder to satisfy the shared recording check."""
+    rc_mod = _load_recorder_check_module(
+        root=root, release_id=release_id, fallback_release_id=fallback_release_id
+    )
+    instance_id = _instance_from_unit(unit)
+    status_path = under_root(root, env.runtime_path) / instance_id / "status.json"
+    config_path = under_root(root, env.data_root) / "config" / "recorder" / f"{instance_id}.json"
+    effective_timeout_s = rc_mod.effective_recorder_check_timeout_s(timeout_s, config_path)
+    ok, reason, _rec_ts, obs_state = rc_mod.verify_recorder_after_switch(
+        unit=unit,
+        instance_id=instance_id,
+        status_path=status_path,
+        expected_release=release_id,
+        before_mtime_ns=before_mtime_ns,
+        switch_wall_s=before_wall_s,
+        timeout_s=effective_timeout_s,
+        is_unit_active=_is_systemd_unit_active,
+        unit_main_pid=_unit_main_pid,
+        read_proc_exe=lambda pid: _read_proc_exe(root, pid),
+        exe_in_release=lambda exe, rel: _exe_in_release(root, exe, rel),
+        read_and_validate_status=lambda p, inst: read_and_validate_status(
+            p, expected_instance_id=inst
+        ),
+        before_state=before_state,
+        stale_reason="status_not_updated_after_restart",
+        poll_sleep=lambda: time.sleep(_CHECK_POLL_S),
+    )
+    return bool(ok), str(reason), obs_state
+
+
 def _verify_restarted_unit(
     root: Path,
     env: StationEnv,
@@ -4747,52 +4934,20 @@ def _verify_restarted_unit(
     before_mtime_ns: int,
     before_wall_s: float,
     timeout_s: float,
+    before_state: Any | None = None,
 ) -> tuple[bool, str]:
     """Wait up to ``timeout_s`` for a restarted Recorder unit to prove the target release."""
-    instance_id = _instance_from_unit(unit)
-    status_path = under_root(root, env.runtime_path) / instance_id / "status.json"
-    deadline = time.monotonic() + timeout_s
-    last_reason = "status_not_updated"
-
-    while True:
-        active_proc = _run_tool(["systemctl", "is-active", unit], check=False)
-        if active_proc.returncode != 0 or active_proc.stdout.strip() != "active":
-            last_reason = "unit_not_active"
-        else:
-            pid = _unit_main_pid(unit)
-            exe = _read_proc_exe(root, pid)
-            if not _exe_in_release(root, exe, release_id):
-                last_reason = f"exe_outside_release (pid={pid}, exe={exe!r})"
-            else:
-                doc, st, err = read_and_validate_status(
-                    status_path, expected_instance_id=instance_id
-                )
-                if doc is None or st is None:
-                    last_reason = err or "status_invalid"
-                else:
-                    ts_val = float(doc["timestamp"])
-                    written_after = (
-                        st.st_mtime_ns > before_mtime_ns
-                        if before_mtime_ns > 0
-                        else ts_val >= before_wall_s - 2.0 or st.st_mtime >= before_wall_s - 2.0
-                    )
-                    if not written_after:
-                        last_reason = "status_not_updated_after_restart"
-                    elif doc.get("version") != release_id:
-                        last_reason = (
-                            f"version_mismatch (got={doc.get('version')!r}, "
-                            f"expected={release_id!r})"
-                        )
-                    else:
-                        rec = doc.get("recorder")
-                        if isinstance(rec, dict) and rec.get("state") == "stopped":
-                            last_reason = f"recorder_stopped (reason={rec.get('reason')!r})"
-                        else:
-                            return True, "ok"
-
-        if time.monotonic() >= deadline:
-            return False, last_reason
-        time.sleep(_CHECK_POLL_S)
+    ok, reason, _obs_state = _verify_restarted_unit_with_state(
+        root,
+        env,
+        unit,
+        release_id,
+        before_mtime_ns=before_mtime_ns,
+        before_wall_s=before_wall_s,
+        timeout_s=timeout_s,
+        before_state=before_state,
+    )
+    return ok, reason
 
 
 def _restart_recorders_rolling(
@@ -4804,19 +4959,40 @@ def _restart_recorders_rolling(
     check_timeout_s: float,
     dry_run: bool,
     actions: list[str],
-) -> tuple[list[str], tuple[str, str] | None]:
+    before_states_override: dict[str, Any] | None = None,
+    before_states_out: dict[str, Any] | None = None,
+    fallback_release_id: str | None = None,
+) -> tuple[list[str], tuple[str, str, str | None] | None]:
     """Restart ``units`` one at a time, checking each before the next (P-5).
 
     Returns ``(attempted_units, failure)`` where ``failure`` is ``None`` on
-    success or ``(unit_name, failing_check_reason)`` on the first failed check.
+    success or ``(unit_name, failing_check_reason, observed_recorder_state)``
+    on the first failed check.
     """
+    rc_mod = (
+        _load_recorder_check_module(
+            root=root, release_id=release_id, fallback_release_id=fallback_release_id
+        )
+        if (units and not dry_run)
+        else None
+    )
     attempted: list[str] = []
     for unit in units:
         instance_id = _instance_from_unit(unit)
         status_path = under_root(root, env.runtime_path) / instance_id / "status.json"
-        _, before_st, _ = _read_status_file_safe(status_path)
+        before_doc, before_st, _ = read_and_validate_status(
+            status_path, expected_instance_id=instance_id
+        )
         before_mtime_ns = before_st.st_mtime_ns if before_st is not None else 0
         before_wall_s = time.time()
+
+        before_state: Any = None
+        if before_states_override is not None and unit in before_states_override:
+            before_state = before_states_override[unit]
+        elif rc_mod is not None:
+            before_state = rc_mod.capture_pre_switch_state(before_doc)
+        if before_states_out is not None and before_state is not None:
+            before_states_out[unit] = before_state
 
         actions.append(f"restart {unit} and verify release {release_id}")
         if dry_run:
@@ -4827,9 +5003,9 @@ def _restart_recorders_rolling(
         proc = _run_tool(["systemctl", "restart", unit], check=False)
         if proc.returncode != 0:
             detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
-            return attempted, (unit, f"restart_failed ({detail})")
+            return attempted, (unit, f"restart_failed ({detail})", None)
 
-        ok, reason = _verify_restarted_unit(
+        ok, reason, obs_state = _verify_restarted_unit_with_state(
             root,
             env,
             unit,
@@ -4837,9 +5013,11 @@ def _restart_recorders_rolling(
             before_mtime_ns=before_mtime_ns,
             before_wall_s=before_wall_s,
             timeout_s=check_timeout_s,
+            before_state=before_state,
+            fallback_release_id=fallback_release_id,
         )
         if not ok:
-            return attempted, (unit, reason)
+            return attempted, (unit, reason, obs_state)
 
     return attempted, None
 
@@ -5298,6 +5476,7 @@ def _clear_last_migration_record(root: Path) -> None:
     if path.exists() or path.is_symlink():
         with contextlib.suppress(OSError):
             path.unlink()
+            _fsync_dir(path.parent)
 
 
 def _read_release_manifest_dict(release_dir: Path) -> dict[str, Any] | None:
@@ -6049,6 +6228,7 @@ def _execute_rollback(
     automatic: bool = False,
     db_mode: str = "auto",
     caddy_version: tuple[int, int, int] | None = None,
+    recorder_before_states: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Unified code-first rollback (D1, D4, D5): code/host -> Recorders -> DB -> Stage 2."""
     prev_id = _read_symlink_release(root, _PREVIOUS_REL)
@@ -6074,6 +6254,19 @@ def _execute_rollback(
             prev_caddy_exec = _resolve_caddy_binary_path_from_release(prev_dir, root=root)
             effective_caddy_version, _ = _check_caddy_version(root, prev_caddy_exec)
         _read_host_mem_total_mib(root)
+
+    # Preload recorder_check.py BEFORE switching `current` so rolling back from a release that
+    # ships the helper to a pre-s2-18 release without it succeeds even with standalone install.py,
+    # and missing helpers fail before mutating `current` or `/etc` (H1).
+    if not dry_run and (target_units is None or len(target_units) > 0):
+        try:
+            _load_recorder_check_module(root=root, release_id=prev_id, fallback_release_id=cur_id)
+        except InstallerError:
+            pending_check_units = (
+                target_units if target_units is not None else _list_active_recorder_units()
+            )
+            if pending_check_units:
+                raise
 
     # D4: Automatic rollbacks restore the DB ONLY when THIS process ran the migration.
     # D5: Explicit rollback to Stage 1 NEVER reads or restores the database.
@@ -6115,6 +6308,7 @@ def _execute_rollback(
                 prev_link = root / _PREVIOUS_REL
                 if prev_link.exists() or prev_link.is_symlink():
                     prev_link.unlink()
+                    _fsync_dir(prev_link.parent)
 
     rb_apply_changes: dict[str, Any] = {}
     host_changed = apply_host_files(
@@ -6147,6 +6341,8 @@ def _execute_rollback(
         check_timeout_s=check_timeout_s,
         dry_run=dry_run,
         actions=actions,
+        before_states_override=recorder_before_states,
+        fallback_release_id=cur_id,
     )
 
     # F2: preserve base Stage 1 exit code (1) and JSON error payload when a pure
@@ -6155,13 +6351,14 @@ def _execute_rollback(
         not cur_is_stage2 and not prev_is_stage2 and not managed_has_target and not needs_db_check
     )
     if pure_stage1_rollback and recorder_failure is not None:
-        unit_name, reason = recorder_failure
+        unit_name, reason, obs_state = recorder_failure
         raise InstallerError(
             EXIT_ERROR,
             f"rollback verification failed for {unit_name}: {reason}",
             extra={
                 "failed_unit": unit_name,
                 "failed_check": reason,
+                **({"failed_recorder_state": obs_state} if obs_state is not None else {}),
                 "restarted_units": restarted,
             },
         )
@@ -6264,6 +6461,8 @@ def _execute_rollback(
                     restart_caddy=restart_caddy,
                     dry_run=dry_run,
                     actions=actions,
+                    release_dir=prev_dir,
+                    check_timeout_s=check_timeout_s,
                 )
                 if not dry_run:
                     _set_stage2_start_pending(root, False)
@@ -6318,6 +6517,8 @@ def _execute_rollback(
     if recorder_failure is not None:
         res_rb["rollback_failed_unit"] = recorder_failure[0]
         res_rb["rollback_failed_check"] = recorder_failure[1]
+        if recorder_failure[2] is not None:
+            res_rb["rollback_failed_recorder_state"] = recorder_failure[2]
     if stage2_restart_error is not None:
         res_rb["stage2_restart_error"] = stage2_restart_error
         if stage2_restart_failed_unit is not None:
@@ -6403,14 +6604,126 @@ def _web_bundle_changed(
     return prev_web != new_web
 
 
+def _systemd_unit_active_state(unit: str) -> str:
+    """Return the systemd ActiveState reported by ``systemctl is-active <unit>``."""
+    proc = _run_tool(["systemctl", "is-active", unit], check=False)
+    lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+    if lines:
+        return lines[0]
+    return "active" if proc.returncode == 0 else "unknown"
+
+
+def _release_stage2_service_units(
+    release_dir: Path | None,
+    *,
+    include_caddy: bool = False,
+) -> list[str]:
+    """Return sorted non-template ``.service`` units shipped by a Stage 2 release."""
+    units: set[str] = set()
+    if release_dir is not None:
+        stage2_systemd = release_dir / "deploy" / "native" / "stage2" / "systemd"
+        if stage2_systemd.is_dir():
+            for entry in stage2_systemd.iterdir():
+                if (
+                    entry.is_file()
+                    and entry.name.endswith(".service")
+                    and not entry.name.endswith("@.service")
+                ):
+                    units.add(entry.name)
+        if not units:
+            mf = _read_release_manifest_dict(release_dir)
+            if mf is not None:
+                for item in mf.get("artifacts", []):
+                    if not isinstance(item, dict):
+                        continue
+                    rel = str(item.get("path", ""))
+                    if (
+                        rel.startswith("deploy/native/stage2/systemd/")
+                        and rel.endswith(".service")
+                        and not rel.endswith("@.service")
+                    ):
+                        units.add(Path(rel).name)
+    if include_caddy:
+        units.add("caddy.service")
+    return sorted(units)
+
+
+def _verify_stage2_services_active(
+    release_dir: Path | None,
+    *,
+    include_caddy: bool,
+    timeout_s: float,
+) -> None:
+    """Wait until ``silvasonic.target`` is active and no release service unit is ``failed``.
+
+    Treats a failed unit or an unsettled target as an acceptance failure
+    (``EXIT_ROLLBACK``) naming the failing unit so the caller triggers automatic
+    rollback (R4).
+    """
+    unit_list = _release_stage2_service_units(release_dir, include_caddy=include_caddy)
+    deadline = time.monotonic() + timeout_s
+    last_failed_unit = "silvasonic.target"
+    last_reason = "target_not_active"
+
+    while True:
+        target_state = _systemd_unit_active_state("silvasonic.target")
+        if target_state == "failed":
+            raise InstallerError(
+                EXIT_ROLLBACK,
+                "Stage 2 acceptance check failed: silvasonic.target entered failed state",
+                extra={
+                    "failed_unit": "silvasonic.target",
+                    "failed_check": "unit_failed (state='failed')",
+                },
+            )
+
+        pending_unit: tuple[str, str] | None = None
+        for unit in unit_list:
+            u_state = _systemd_unit_active_state(unit)
+            if u_state == "failed":
+                raise InstallerError(
+                    EXIT_ROLLBACK,
+                    f"Stage 2 acceptance check failed: {unit} entered failed state",
+                    extra={
+                        "failed_unit": unit,
+                        "failed_check": "unit_failed (state='failed')",
+                    },
+                )
+            if u_state in ("activating", "reloading", "deactivating") and pending_unit is None:
+                pending_unit = (unit, u_state)
+
+        if target_state == "active" and pending_unit is None:
+            return
+
+        if target_state != "active":
+            last_failed_unit = "silvasonic.target"
+            last_reason = f"target_not_active (state={target_state!r})"
+        elif pending_unit is not None:
+            last_failed_unit = pending_unit[0]
+            last_reason = f"unit_not_settled (state={pending_unit[1]!r})"
+
+        if time.monotonic() >= deadline:
+            raise InstallerError(
+                EXIT_ROLLBACK,
+                f"Stage 2 acceptance check failed for {last_failed_unit}: {last_reason}",
+                extra={
+                    "failed_unit": last_failed_unit,
+                    "failed_check": last_reason,
+                },
+            )
+        time.sleep(_CHECK_POLL_S)
+
+
 def _restart_stage2_services(
     *,
     restart_caddy: bool,
     dry_run: bool,
     actions: list[str],
     enable_target: bool = True,
+    release_dir: Path | None = None,
+    check_timeout_s: float = DEFAULT_CHECK_TIMEOUT_S,
 ) -> list[str]:
-    """Enable ``silvasonic.target`` (D3) and restart Stage 2 station units in order."""
+    """Enable ``silvasonic.target`` (D3), restart Stage 2 units, and verify none failed (R4)."""
     if enable_target:
         actions.append("run systemctl enable silvasonic.target")
         if not dry_run:
@@ -6432,6 +6745,12 @@ def _restart_stage2_services(
                 raise InstallerError(
                     exc.code, str(exc), extra={**exc.extra, "failed_unit": unit}
                 ) from exc
+    if not dry_run:
+        _verify_stage2_services_active(
+            release_dir,
+            include_caddy=restart_caddy,
+            timeout_s=check_timeout_s,
+        )
     return units
 
 
@@ -6439,8 +6758,10 @@ def _start_stage2_target(
     *,
     dry_run: bool,
     actions: list[str],
+    release_dir: Path | None = None,
+    check_timeout_s: float = DEFAULT_CHECK_TIMEOUT_S,
 ) -> list[str]:
-    """Enable (D3) and start ``silvasonic.target`` when inactive with a clear marker (D2)."""
+    """Enable (D3), start ``silvasonic.target``, and verify target/units settled (R4)."""
     actions.append("run systemctl enable silvasonic.target")
     actions.append("run systemctl start silvasonic.target")
     if not dry_run:
@@ -6451,6 +6772,11 @@ def _start_stage2_target(
             raise InstallerError(
                 exc.code, str(exc), extra={**exc.extra, "failed_unit": "silvasonic.target"}
             ) from exc
+        _verify_stage2_services_active(
+            release_dir,
+            include_caddy=False,
+            timeout_s=check_timeout_s,
+        )
     return ["silvasonic.target"]
 
 
@@ -6666,6 +6992,8 @@ def _cmd_install_unlocked(
                         restart_caddy=restart_caddy_conv,
                         dry_run=dry_run,
                         actions=actions,
+                        release_dir=release_dir,
+                        check_timeout_s=check_timeout_s,
                     )
                     if not dry_run:
                         _set_stage2_start_pending(root, False)
@@ -6673,6 +7001,8 @@ def _cmd_install_unlocked(
                     started_stage2_conv = _start_stage2_target(
                         dry_run=dry_run,
                         actions=actions,
+                        release_dir=release_dir,
+                        check_timeout_s=check_timeout_s,
                     )
             except InstallerError as exc:
                 # D4a: A Stage 2 re-run of the current release never rolls back by itself.
@@ -6693,6 +7023,7 @@ def _cmd_install_unlocked(
             unit for unit in active_units if not _unit_matches_release(root, env, unit, release_id)
         ]
         if units_to_restart:
+            conv_before_states: dict[str, Any] = {}
             attempted, failure = _restart_recorders_rolling(
                 root,
                 env,
@@ -6701,9 +7032,10 @@ def _cmd_install_unlocked(
                 check_timeout_s=check_timeout_s,
                 dry_run=dry_run,
                 actions=actions,
+                before_states_out=conv_before_states,
             )
             if failure is not None and not dry_run:
-                failed_unit, failed_check = failure
+                failed_unit, failed_check, failed_state = failure
                 if is_stage2:
                     # D4a: Stage 2 re-run of current release reports failure without rollback;
                     # current, host files, and database stay as they are.
@@ -6717,6 +7049,11 @@ def _cmd_install_unlocked(
                             "already_current": True,
                             "failed_unit": failed_unit,
                             "failed_check": failed_check,
+                            **(
+                                {"failed_recorder_state": failed_state}
+                                if failed_state is not None
+                                else {}
+                            ),
                             "rolled_back": False,
                             "actions": actions,
                         },
@@ -6741,6 +7078,7 @@ def _cmd_install_unlocked(
                         restore_previous_on_failure=True,
                         previous_before=previous_before,
                         automatic=True,
+                        recorder_before_states=conv_before_states,
                     )
                     rolled_back = True
                 raise InstallerError(
@@ -6750,6 +7088,11 @@ def _cmd_install_unlocked(
                         "release_id": release_id,
                         "failed_unit": failed_unit,
                         "failed_check": failed_check,
+                        **(
+                            {"failed_recorder_state": failed_state}
+                            if failed_state is not None
+                            else {}
+                        ),
                         "rolled_back": rolled_back,
                         "rollback": rollback_info,
                         **(
@@ -6833,7 +7176,9 @@ def _cmd_install_unlocked(
 
     version_output = ""
     if not dry_run:
-        _unpack_release(root, release_id, manifest, files, tarball_path=tarball_path)
+        _unpack_release(root, release_id, manifest, files, tarball_path=tarball_path, owner=owner)
+        if (release_dir / "deploy" / "native" / "recorder_check.py").is_file():
+            _load_recorder_check_module(root=root, release_id=release_id)
         version_output = _verify_unpacked_binary_version(release_dir, release_id, owner)
         if is_stage2:
             _verify_unpacked_venv_imports(release_dir, owner)
@@ -7004,6 +7349,8 @@ def _cmd_install_unlocked(
                 restart_caddy=restart_caddy,
                 dry_run=False,
                 actions=actions,
+                release_dir=release_dir,
+                check_timeout_s=check_timeout_s,
             )
             _set_stage2_start_pending(root, False)
         active_units = _list_active_recorder_units()
@@ -7065,6 +7412,7 @@ def _cmd_install_unlocked(
                 cur_link = root / _CURRENT_REL
                 if cur_link.exists() or cur_link.is_symlink():
                     cur_link.unlink()
+                    _fsync_dir(cur_link.parent)
                 restored_fresh: list[str] = []
                 _remove_all_managed_host_files(root, actions=actions, restored_out=restored_fresh)
                 if active_preserved_fresh:
@@ -7127,6 +7475,7 @@ def _cmd_install_unlocked(
             },
         ) from exc
 
+    live_before_states: dict[str, Any] = {}
     attempted, failure = _restart_recorders_rolling(
         root,
         env,
@@ -7135,9 +7484,10 @@ def _cmd_install_unlocked(
         check_timeout_s=check_timeout_s,
         dry_run=False,
         actions=actions,
+        before_states_out=live_before_states,
     )
     if failure is not None:
-        failed_unit, failed_check = failure
+        failed_unit, failed_check, failed_state = failure
         rolled_back = False
         rollback_info: dict[str, Any] | None = None
         rollback_err_parts: list[str] = []
@@ -7155,6 +7505,7 @@ def _cmd_install_unlocked(
                     previous_before=previous_before,
                     migration_record=migration_record,
                     automatic=True,
+                    recorder_before_states=live_before_states,
                 )
                 rolled_back = True
             except Exception as rb_exc:
@@ -7185,6 +7536,7 @@ def _cmd_install_unlocked(
                 "release_id": release_id,
                 "failed_unit": failed_unit,
                 "failed_check": failed_check,
+                **({"failed_recorder_state": failed_state} if failed_state is not None else {}),
                 "rolled_back": rolled_back,
                 "rollback": rollback_info,
                 **(
