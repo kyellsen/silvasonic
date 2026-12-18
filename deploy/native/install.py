@@ -8116,10 +8116,20 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+#: Single source of truth for the native scripts an operator must stage together
+#: in a root-owned ``0700`` directory before running ``install.py`` or
+#: ``migrate_station.py`` as ``root``.
+OPERATOR_STAGED_FILES: tuple[str, ...] = (
+    "install.py",
+    "migrate_station.py",
+    "recorder_check.py",
+)
+
+_STAGE_FILES_CLI = " ".join(OPERATOR_STAGED_FILES)
 _STAGE_HINT = (
-    "stage install.py in a root-owned directory first: "
+    f"stage {_STAGE_FILES_CLI} in a root-owned directory first: "
     "sudo install -d -m 0700 /root/silvasonic-release && "
-    "sudo install -m 0644 install.py /root/silvasonic-release/ && "
+    f"sudo install -m 0644 {_STAGE_FILES_CLI} /root/silvasonic-release/ && "
     "sudo python3 -I /root/silvasonic-release/install.py ..."
 )
 
