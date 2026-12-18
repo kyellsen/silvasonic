@@ -4531,6 +4531,50 @@ def _verify_recorders_before_stop(state: dict[str, Any]) -> None:
         )
 
 
+def _verify_models_cached_before_stop(
+    root: Path,
+    state: dict[str, Any],
+    *,
+    tarball: Path,
+    models_cache: Path,
+) -> None:
+    """Read-only guard before ``stop_recorders``: verify every manifest model is still local."""
+    try:
+        manifest, _files, _release_id = _install._read_and_verify_tarball(tarball)
+        raw_models = manifest.get("models")
+        assets = _install._validate_manifest_models(raw_models if raw_models is not None else [])
+    except _install.InstallerError as exc:
+        raise MigrateError(
+            EXIT_ERROR, f"failed to re-verify manifest models before stop_recorders: {exc}"
+        ) from exc
+
+    if not assets:
+        return
+
+    old_data_dir = _install.under_root(root, state["old_data_host"])
+    missing_ids: list[str] = []
+    for asset in assets:
+        present_in_data = False
+        try:
+            present_in_data = bool(_install._check_existing_model(old_data_dir, asset))
+        except _install.InstallerError as _exc:
+            present_in_data = False
+        if present_in_data:
+            continue
+        if _verify_cached_model_readonly(models_cache, asset):
+            continue
+        missing_ids.append(asset.id)
+    if missing_ids:
+        shown = ", ".join(missing_ids[:10])
+        if len(missing_ids) > 10:
+            shown += f", ... (+{len(missing_ids) - 10} more)"
+        raise MigrateError(
+            EXIT_ERROR,
+            f"model cache is missing {len(missing_ids)} manifest asset(s) before stop_recorders "
+            f"({shown}); refusing to stop Recorders without a complete local model cache",
+        )
+
+
 def _step_stop_recorders(state: dict[str, Any], *, timeout_s: float) -> None:
     """M5 Step 8: stop every recorded Recorder instance and verify zero Recorders remain active."""
     units: list[str] = list(state.get("active_recorders", []))
@@ -5444,6 +5488,12 @@ def _cmd_forward_locked(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             if step_name == "stop_recorders":
                 try:
                     _verify_recorders_before_stop(state)
+                    _verify_models_cached_before_stop(
+                        root,
+                        state,
+                        tarball=args.tarball,
+                        models_cache=effective_models_cache,
+                    )
                 except MigrateError as guard_exc:
                     safe_err = _redact_text(str(guard_exc), root=root) or type(guard_exc).__name__
                     state["completed_steps"] = list(completed)
