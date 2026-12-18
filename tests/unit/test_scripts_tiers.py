@@ -8,6 +8,7 @@ import re
 import subprocess
 import tomllib
 from pathlib import Path
+from typing import Any
 
 import pytest
 import tiers
@@ -1234,3 +1235,311 @@ class TestPipelineAndCiFiltering:
             doc_stages.append(cells[0])
 
         assert doc_stages == actual_stages
+
+
+@pytest.mark.unit
+class TestRestPipelineSubprocessArgv:
+    """Exact subprocess argv emitted by full-job stages and ``start`` (selected vs unselected).
+
+    Guards against ``scripts/ci.py`` CLI flags (``--mode rest``, ``--full``, ``--base``)
+    leaking via ``sys.argv`` into in-process stage helpers such as ``build.main()``
+    or ``clear.main()``.
+    """
+
+    @staticmethod
+    def _expected_build_compose_argvs() -> list[list[str]]:
+        prefix = [
+            "podman-compose",
+            "--podman-run-args=--oom-score-adj=300",
+            "-f",
+            "compose.yml",
+            "--profile",
+            "db-viewer",
+        ]
+        return [
+            [*prefix, "build", "controller"],
+            [*prefix, "build", "database-migrate"],
+            [*prefix, "build", "processor"],
+            [*prefix, "build", "api"],
+            [*prefix, "build", "gateway"],
+            [*prefix, "build", "db-viewer"],
+            [*prefix, "--profile", "fleet", "build", "fleet-agent"],
+            [*prefix, "--profile", "managed", "build", "birdnet"],
+            [*prefix, "--profile", "managed", "build", "bats"],
+        ]
+
+    @staticmethod
+    def _run_rest_with_spies(
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        changed: tuple[str, ...],
+        ci_argv: list[str],
+    ) -> dict[str, Any]:
+        import sys
+        from unittest.mock import patch
+
+        import build
+        import ci
+        import clear
+        import compose as compose_mod
+        import rust_gate
+
+        monkeypatch.setattr(sys, "argv", ["scripts/ci.py", *ci_argv])
+        monkeypatch.setenv("TIERS_BASE", "a" * 40)
+        monkeypatch.delenv("GITHUB_REF", raising=False)
+        monkeypatch.setenv("GITHUB_ACTIONS", "true")
+        monkeypatch.setenv("SILVASONIC_WEB_GATE", "skip")
+        monkeypatch.delenv("SILVASONIC_FLEET_URL", raising=False)
+        monkeypatch.delenv("SILVASONIC_DB_VIEWER_RUN", raising=False)
+        monkeypatch.delenv("SILVASONIC_DEVELOPMENT_MODE", raising=False)
+        monkeypatch.delenv(build.BUILD_ID_VAR, raising=False)
+        monkeypatch.delenv(build.BUILT_SERVICES_VAR, raising=False)
+
+        recorded: dict[str, Any] = {
+            "compose_cmds": [],
+            "podman_build_cmds": [],
+            "recorder_cmds": [],
+            "capped_by_stage": {},
+            "clear_dry_runs": [],
+            "built_services_env": None,
+        }
+
+        def fake_compose_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            recorded["compose_cmds"].append(list(cmd))
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+        def fake_build_subprocess(
+            cmd: list[str], **_kwargs: object
+        ) -> subprocess.CompletedProcess[str]:
+            if cmd[:2] == ["podman", "build"]:
+                recorded["podman_build_cmds"].append(list(cmd))
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+        def fake_rust_capped(
+            cmd: list[str], *, stage: str, **_kwargs: object
+        ) -> subprocess.CompletedProcess[str]:
+            if stage == "Build Recorder":
+                recorded["recorder_cmds"].append(list(cmd))
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+        def fake_ci_capped(
+            cmd: list[str], *, stage: str, **_kwargs: object
+        ) -> subprocess.CompletedProcess[str]:
+            recorded["capped_by_stage"].setdefault(stage, []).append(list(cmd))
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+        def fake_quarantine(*, dry_run: bool = False) -> None:
+            recorded["clear_dry_runs"].append(dry_run)
+
+        def fake_remove_caches(*, dry_run: bool = False) -> None:
+            recorded["clear_dry_runs"].append(dry_run)
+
+        with (
+            patch.object(ci, "ensure_initialized"),
+            patch.object(ci, "configure_podman_env"),
+            patch.object(ci, "configure_blas_env"),
+            patch.object(ci, "_stage_dep_audit"),
+            patch.object(ci, "_stage_containerfile_lint"),
+            patch.object(tiers, "tags_at_commit", return_value=()),
+            patch.object(tiers, "changed_paths", return_value=changed),
+            patch.object(clear, "quarantine_root", side_effect=fake_quarantine),
+            patch.object(clear, "remove_cache_dirs", side_effect=fake_remove_caches),
+            patch.object(build, "ensure_initialized"),
+            patch.object(build, "load_env_value", return_value=None),
+            patch.object(build.subprocess, "run", side_effect=fake_build_subprocess),
+            patch.object(compose_mod.shutil, "which", return_value="/usr/bin/podman-compose"),
+            patch.object(compose_mod, "load_env_value", return_value=None),
+            patch.object(compose_mod, "prepare_runtime_dir", return_value=Path("/tmp/rt")),
+            patch.object(compose_mod, "prepare_network_helper_dir", return_value=Path("/tmp/nh")),
+            patch.object(compose_mod, "prepare_workspace_dirs"),
+            patch.object(compose_mod, "run_command", side_effect=fake_compose_run),
+            patch.object(rust_gate, "find_tool", return_value="/usr/bin/cargo"),
+            patch.object(rust_gate, "run_capped", side_effect=fake_rust_capped),
+            patch.object(ci, "run_capped", side_effect=fake_ci_capped),
+        ):
+            ci.main(ci_argv)
+
+        recorded["built_services_env"] = os.environ.get(build.BUILT_SERVICES_VAR)
+        recorded["build_id_env"] = os.environ.get(build.BUILD_ID_VAR)
+        return recorded
+
+    @pytest.mark.parametrize(
+        "ci_argv",
+        [["--mode", "rest"], ["--mode", "rest", "--full"]],
+        ids=["mode-rest", "mode-rest-full"],
+    )
+    def test_selected_full_job_stages_emit_exact_argv_without_ci_flag_leak(
+        self, monkeypatch: pytest.MonkeyPatch, ci_argv: list[str]
+    ) -> None:
+        """Selected rest stages pass exact expected argv for build, recorder, system, smoke, e2e."""
+        import build
+        import test as test_mod
+
+        rec = self._run_rest_with_spies(
+            monkeypatch,
+            changed=("services/api/src/silvasonic/api/app.py",),
+            ci_argv=ci_argv,
+        )
+
+        # Build Images: exact compose build commands + fleet server podman build (no --mode/--full)
+        assert rec["compose_cmds"] == self._expected_build_compose_argvs()
+        build_id = rec["build_id_env"]
+        assert isinstance(build_id, str) and len(build_id) == 32
+        assert rec["podman_build_cmds"] == [
+            [
+                "podman",
+                "build",
+                "--tag",
+                build.FLEET_SERVER_IMAGE,
+                "--file",
+                build.FLEET_SERVER_CONTAINERFILE,
+                "--label",
+                f"{build.BUILD_LABEL}={build_id}",
+                ".",
+            ]
+        ]
+        assert rec["built_services_env"] == (
+            "controller,database-migrate,processor,api,gateway,"
+            "db-viewer,fleet-agent,birdnet,bats,fleet"
+        )
+
+        # Build Recorder
+        assert rec["recorder_cmds"] == [
+            ["/usr/bin/cargo", "build", "--bin", "silvasonic-recorder", "--locked"]
+        ]
+
+        # Integration, System, Smoke, E2E exact pytest argvs
+        assert rec["capped_by_stage"]["Integration Tests"] == [
+            [
+                *test_mod.cmd_integration(),
+                f"--junitxml={_ROOT / '.tmp/junit_integration_tests.xml'}",
+            ]
+        ]
+        assert rec["capped_by_stage"]["System Tests"] == [
+            [
+                *test_mod.cmd_system(),
+                f"--junitxml={_ROOT / '.tmp/junit_system_tests.xml'}",
+            ]
+        ]
+        assert rec["capped_by_stage"]["Smoke Tests"] == [
+            [
+                *test_mod.cmd_smoke(),
+                f"--junitxml={_ROOT / '.tmp/junit_smoke_tests.xml'}",
+            ]
+        ]
+        assert rec["capped_by_stage"]["E2E Tests"] == [test_mod.cmd_e2e()]
+
+        # Clear ran with dry_run=False
+        assert rec["clear_dry_runs"] == [False, False]
+
+    def test_unselected_docs_only_emits_no_stage_subprocesses(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Unselected docs-only change skips build, recorder, int, system, smoke, and e2e."""
+        rec = self._run_rest_with_spies(
+            monkeypatch,
+            changed=("docs/development/notes.md",),
+            ci_argv=["--mode", "rest"],
+        )
+        assert rec["compose_cmds"] == []
+        assert rec["podman_build_cmds"] == []
+        assert rec["recorder_cmds"] == []
+        assert rec["capped_by_stage"] == {}
+        assert rec["clear_dry_runs"] == []
+
+    def test_web_only_selected_vs_unselected_emits_exact_argv_for_smoke_and_e2e_only(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Web-only selects build/recorder/smoke/e2e with exact argv and skips int/system."""
+        import test as test_mod
+
+        rec = self._run_rest_with_spies(
+            monkeypatch,
+            changed=("web/src/routes/+page.svelte",),
+            ci_argv=["--mode", "rest"],
+        )
+        assert rec["compose_cmds"] == self._expected_build_compose_argvs()
+        assert len(rec["podman_build_cmds"]) == 1
+        assert rec["recorder_cmds"] == [
+            ["/usr/bin/cargo", "build", "--bin", "silvasonic-recorder", "--locked"]
+        ]
+        assert "Integration Tests" not in rec["capped_by_stage"]
+        assert "System Tests" not in rec["capped_by_stage"]
+        assert rec["capped_by_stage"]["Smoke Tests"] == [
+            [
+                *test_mod.cmd_smoke(),
+                f"--junitxml={_ROOT / '.tmp/junit_smoke_tests.xml'}",
+            ]
+        ]
+        assert rec["capped_by_stage"]["E2E Tests"] == [test_mod.cmd_e2e()]
+
+    def test_clear_stage_never_inherits_dry_run_from_sys_argv(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``_stage_clear`` calls ``clear.main(dry_run=False)`` regardless of ``sys.argv``."""
+        import sys
+        from unittest.mock import patch
+
+        import ci
+        import clear
+
+        monkeypatch.setattr(sys, "argv", ["scripts/ci.py", "--dry-run"])
+        seen: list[bool] = []
+        with (
+            patch.object(
+                clear, "quarantine_root", side_effect=lambda *, dry_run=False: seen.append(dry_run)
+            ),
+            patch.object(
+                clear,
+                "remove_cache_dirs",
+                side_effect=lambda *, dry_run=False: seen.append(dry_run),
+            ),
+        ):
+            ci._stage_clear()
+        assert seen == [False, False]
+
+    def test_start_script_emits_exact_compose_up_argv_regardless_of_sys_argv(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``scripts/start.py`` hands exact ``compose up -d`` argv and ignores ``sys.argv``."""
+        import sys
+        from unittest.mock import patch
+
+        import compose as compose_mod
+        import start
+
+        monkeypatch.setattr(sys, "argv", ["scripts/start.py", "--mode", "rest"])
+        monkeypatch.delenv("SILVASONIC_FLEET_URL", raising=False)
+        monkeypatch.delenv("SILVASONIC_DB_VIEWER_RUN", raising=False)
+        monkeypatch.delenv("SILVASONIC_DEVELOPMENT_MODE", raising=False)
+
+        cmds: list[list[str]] = []
+
+        def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            cmds.append(list(cmd))
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+        with (
+            patch.object(start, "ensure_initialized"),
+            patch.object(start, "ensure_gateway_credentials"),
+            patch.object(compose_mod.shutil, "which", return_value="/usr/bin/podman-compose"),
+            patch.object(compose_mod, "load_env_value", return_value=None),
+            patch.object(compose_mod, "prepare_runtime_dir", return_value=Path("/tmp/rt")),
+            patch.object(compose_mod, "prepare_network_helper_dir", return_value=Path("/tmp/nh")),
+            patch.object(compose_mod, "prepare_workspace_dirs"),
+            patch.object(compose_mod, "run_command", side_effect=fake_run),
+        ):
+            start.main()
+
+        assert cmds == [
+            [
+                "podman-compose",
+                "--podman-run-args=--oom-score-adj=300",
+                "-f",
+                "compose.yml",
+                "--profile",
+                "db-viewer",
+                "up",
+                "-d",
+            ]
+        ]
