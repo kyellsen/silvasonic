@@ -117,8 +117,22 @@ def _extract_rust_repo_paths(source: str) -> list[str]:
     return list(dict.fromkeys(found))
 
 
+_MINIMAL_ENV_KEYS: tuple[str, ...] = (
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "LANG",
+    "LC_ALL",
+    "TMPDIR",
+    "TERM",
+    "XDG_RUNTIME_DIR",
+)
+
+
 def _clean_git_env() -> dict[str, str]:
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    """Build a clean git subprocess environment from scratch (no runner/hook leaks)."""
+    env = {k: os.environ[k] for k in _MINIMAL_ENV_KEYS if k in os.environ}
+    env["PATH"] = os.environ.get("PATH", "/usr/bin:/bin")
     env["GIT_CONFIG_GLOBAL"] = "/dev/null"
     env["GIT_CONFIG_NOSYSTEM"] = "1"
     return env

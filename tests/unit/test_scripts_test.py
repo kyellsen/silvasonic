@@ -238,6 +238,8 @@ class TestOptInCoverage:
             captured.append(cmd)
             return 0
 
+        monkeypatch.delenv("TIERS_BASE", raising=False)
+        monkeypatch.delenv("GITHUB_REF", raising=False)
         monkeypatch.setattr(test_runner.sys, "argv", argv)
         with (
             patch.object(test_runner, "ensure_initialized"),
@@ -580,6 +582,7 @@ class TestTierFilteredJustTest:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.delenv("TIERS_BASE", raising=False)
+        monkeypatch.delenv("GITHUB_REF", raising=False)
         with (
             patch.object(test_runner, "_pytest", return_value=0) as mock_pytest,
             patch.object(test_runner, "run_rust", return_value=0) as mock_rust,
@@ -596,7 +599,18 @@ class TestTierFilteredJustTest:
         """L2: ``just test`` with ``TIERS_BASE`` at a local annotated tag runs all dev suites."""
         repo = tmp_path / "repo"
         repo.mkdir()
-        git_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        minimal_keys = (
+            "HOME",
+            "USER",
+            "LOGNAME",
+            "LANG",
+            "LC_ALL",
+            "TMPDIR",
+            "TERM",
+            "XDG_RUNTIME_DIR",
+        )
+        git_env = {k: os.environ[k] for k in minimal_keys if k in os.environ}
+        git_env["PATH"] = os.environ.get("PATH", "/usr/bin:/bin")
         git_env["GIT_CONFIG_GLOBAL"] = "/dev/null"
         git_env["GIT_CONFIG_NOSYSTEM"] = "1"
 
