@@ -24,3 +24,30 @@ read = ["/home/linuxbrew"]
 # profiles `light` and `deep`: `workpack profiles` prints them, and the
 # measurements behind them are in workpack's docs/models.md.
 # Which package gets which profile is a rule of AGENTS.md (section 9).
+
+# The everyday reviewer reads at `medium`: the Claude window is the scarce one
+# (98 % to 46 % in one day of packages, 2026-12-17), Gemini's is not. A brief
+# that lists the checks the builder runs before it hands in saves a round.
+[[reviewer]]
+harness = "claude"
+model = "opus"
+effort = "medium"
+
+[[reviewer]] # asked only when the one above leaves no review
+harness = "agy"
+model = "gemini-4-neon-high"
+
+# A design document (ADR, amendment, plan of packages): written by Claude Fable,
+# reviewed by Gemini Neon - the other family, on the other account.
+[profile.plan]
+for = "a design document written by Claude Fable and reviewed by Gemini Neon; nothing that runs changes"
+
+[profile.plan.builder]
+harness = "claude"
+model = "fable"
+effort = "high"
+
+[[profile.plan.reviewer]]
+harness = "agy"
+model = "gemini-4-neon-high"
+

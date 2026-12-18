@@ -61,7 +61,7 @@ Full details: **[ADR-0010](https://github.com/kyellsen/silvasonic/blob/main/docs
 | DB       | `sqlalchemy` 2.0+ async, `aiosqlite` (SQLite, ADR-0037)                   |
 | Redis    | `redis-py` async (ADR-0019)                                               |
 | System   | `psutil` (process + host resource monitoring, ADR-0019)                   |
-| Web      | `fastapi` (Station API, ADR-0032); `jinja2`, `htmx`, `alpine.js`, `daisyui` only in the dev tool `db-viewer` until retired |
+| Web      | `fastapi` (Station API, ADR-0032) |
 | Frontend | SvelteKit (Svelte 5, TypeScript, static build), `tailwindcss` (v4), `shadcn-svelte` on `bits-ui`, Biome, Paraglide, `echarts`, `wavesurfer.js` (v7) (ADR-0036) |
 | Notify   | `apprise`, in the fleet server (`services/fleet`) only: every channel is one URL (ADR-0047) |
 | Agents   | `mcp` (the official MCP Python SDK): the MCP endpoint of the Station API and the fleet server, a projection of their contracts, never its own queries (ADR-0055) |
@@ -94,6 +94,7 @@ A package built by a headless model runs through `workpack run <id>`; who builds
 | `--profile deep` | is one of the few where a defect is costly and would not show: it changes how the capture path records or keeps audio (the Recorder); it designs a contract or breaks one (`contracts/`, the core schemas); it deletes or rewrites stored data (a migration that does); it decides who gets in (sign-in, tokens) |
 | none (the default) | is a feature or a fix, also where it adds a field to a contract, adds a migration or changes the installer, a systemd unit or `deploy/` |
 | `--profile light` | changes wording, documentation, layout or tests only, and nothing that runs |
+| `--profile plan` | is a design document — an ADR, an amendment, a plan of packages — written by Claude Fable and reviewed by Gemini Neon, the reverse of a code package; nothing that runs changes |
 
 *   **In doubt, the default.** That a package touches a contract, a migration or privileged code does not make it `deep`. A continued run (`--resume`) keeps the profile it started with.
 *   **Why:** `deep` costs three to four times the default review and a third round, and under the first wording of this table 49 of the first 96 packages ran as `deep` (2026-12-10 to 2026-12-13). A missed defect on the capture path still costs far more than that; one in an added column does not.
