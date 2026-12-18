@@ -6408,6 +6408,8 @@ def _execute_rollback(
                     restart_caddy=restart_caddy,
                     dry_run=dry_run,
                     actions=actions,
+                    release_dir=prev_dir,
+                    check_timeout_s=check_timeout_s,
                 )
                 if not dry_run:
                     _set_stage2_start_pending(root, False)
@@ -6549,14 +6551,126 @@ def _web_bundle_changed(
     return prev_web != new_web
 
 
+def _systemd_unit_active_state(unit: str) -> str:
+    """Return the systemd ActiveState reported by ``systemctl is-active <unit>``."""
+    proc = _run_tool(["systemctl", "is-active", unit], check=False)
+    lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+    if lines:
+        return lines[0]
+    return "active" if proc.returncode == 0 else "unknown"
+
+
+def _release_stage2_service_units(
+    release_dir: Path | None,
+    *,
+    include_caddy: bool = False,
+) -> list[str]:
+    """Return sorted non-template ``.service`` units shipped by a Stage 2 release."""
+    units: set[str] = set()
+    if release_dir is not None:
+        stage2_systemd = release_dir / "deploy" / "native" / "stage2" / "systemd"
+        if stage2_systemd.is_dir():
+            for entry in stage2_systemd.iterdir():
+                if (
+                    entry.is_file()
+                    and entry.name.endswith(".service")
+                    and not entry.name.endswith("@.service")
+                ):
+                    units.add(entry.name)
+        if not units:
+            mf = _read_release_manifest_dict(release_dir)
+            if mf is not None:
+                for item in mf.get("artifacts", []):
+                    if not isinstance(item, dict):
+                        continue
+                    rel = str(item.get("path", ""))
+                    if (
+                        rel.startswith("deploy/native/stage2/systemd/")
+                        and rel.endswith(".service")
+                        and not rel.endswith("@.service")
+                    ):
+                        units.add(Path(rel).name)
+    if include_caddy:
+        units.add("caddy.service")
+    return sorted(units)
+
+
+def _verify_stage2_services_active(
+    release_dir: Path | None,
+    *,
+    include_caddy: bool,
+    timeout_s: float,
+) -> None:
+    """Wait until ``silvasonic.target`` is active and no release service unit is ``failed``.
+
+    Treats a failed unit or an unsettled target as an acceptance failure
+    (``EXIT_ROLLBACK``) naming the failing unit so the caller triggers automatic
+    rollback (R4).
+    """
+    unit_list = _release_stage2_service_units(release_dir, include_caddy=include_caddy)
+    deadline = time.monotonic() + timeout_s
+    last_failed_unit = "silvasonic.target"
+    last_reason = "target_not_active"
+
+    while True:
+        target_state = _systemd_unit_active_state("silvasonic.target")
+        if target_state == "failed":
+            raise InstallerError(
+                EXIT_ROLLBACK,
+                "Stage 2 acceptance check failed: silvasonic.target entered failed state",
+                extra={
+                    "failed_unit": "silvasonic.target",
+                    "failed_check": "unit_failed (state='failed')",
+                },
+            )
+
+        pending_unit: tuple[str, str] | None = None
+        for unit in unit_list:
+            u_state = _systemd_unit_active_state(unit)
+            if u_state == "failed":
+                raise InstallerError(
+                    EXIT_ROLLBACK,
+                    f"Stage 2 acceptance check failed: {unit} entered failed state",
+                    extra={
+                        "failed_unit": unit,
+                        "failed_check": "unit_failed (state='failed')",
+                    },
+                )
+            if u_state in ("activating", "reloading", "deactivating") and pending_unit is None:
+                pending_unit = (unit, u_state)
+
+        if target_state == "active" and pending_unit is None:
+            return
+
+        if target_state != "active":
+            last_failed_unit = "silvasonic.target"
+            last_reason = f"target_not_active (state={target_state!r})"
+        elif pending_unit is not None:
+            last_failed_unit = pending_unit[0]
+            last_reason = f"unit_not_settled (state={pending_unit[1]!r})"
+
+        if time.monotonic() >= deadline:
+            raise InstallerError(
+                EXIT_ROLLBACK,
+                f"Stage 2 acceptance check failed for {last_failed_unit}: {last_reason}",
+                extra={
+                    "failed_unit": last_failed_unit,
+                    "failed_check": last_reason,
+                },
+            )
+        time.sleep(_CHECK_POLL_S)
+
+
 def _restart_stage2_services(
     *,
     restart_caddy: bool,
     dry_run: bool,
     actions: list[str],
     enable_target: bool = True,
+    release_dir: Path | None = None,
+    check_timeout_s: float = DEFAULT_CHECK_TIMEOUT_S,
 ) -> list[str]:
-    """Enable ``silvasonic.target`` (D3) and restart Stage 2 station units in order."""
+    """Enable ``silvasonic.target`` (D3), restart Stage 2 units, and verify none failed (R4)."""
     if enable_target:
         actions.append("run systemctl enable silvasonic.target")
         if not dry_run:
@@ -6578,6 +6692,12 @@ def _restart_stage2_services(
                 raise InstallerError(
                     exc.code, str(exc), extra={**exc.extra, "failed_unit": unit}
                 ) from exc
+    if not dry_run:
+        _verify_stage2_services_active(
+            release_dir,
+            include_caddy=restart_caddy,
+            timeout_s=check_timeout_s,
+        )
     return units
 
 
@@ -6585,8 +6705,10 @@ def _start_stage2_target(
     *,
     dry_run: bool,
     actions: list[str],
+    release_dir: Path | None = None,
+    check_timeout_s: float = DEFAULT_CHECK_TIMEOUT_S,
 ) -> list[str]:
-    """Enable (D3) and start ``silvasonic.target`` when inactive with a clear marker (D2)."""
+    """Enable (D3), start ``silvasonic.target``, and verify target/units settled (R4)."""
     actions.append("run systemctl enable silvasonic.target")
     actions.append("run systemctl start silvasonic.target")
     if not dry_run:
@@ -6597,6 +6719,11 @@ def _start_stage2_target(
             raise InstallerError(
                 exc.code, str(exc), extra={**exc.extra, "failed_unit": "silvasonic.target"}
             ) from exc
+        _verify_stage2_services_active(
+            release_dir,
+            include_caddy=False,
+            timeout_s=check_timeout_s,
+        )
     return ["silvasonic.target"]
 
 
@@ -6812,6 +6939,8 @@ def _cmd_install_unlocked(
                         restart_caddy=restart_caddy_conv,
                         dry_run=dry_run,
                         actions=actions,
+                        release_dir=release_dir,
+                        check_timeout_s=check_timeout_s,
                     )
                     if not dry_run:
                         _set_stage2_start_pending(root, False)
@@ -6819,6 +6948,8 @@ def _cmd_install_unlocked(
                     started_stage2_conv = _start_stage2_target(
                         dry_run=dry_run,
                         actions=actions,
+                        release_dir=release_dir,
+                        check_timeout_s=check_timeout_s,
                     )
             except InstallerError as exc:
                 # D4a: A Stage 2 re-run of the current release never rolls back by itself.
@@ -7163,6 +7294,8 @@ def _cmd_install_unlocked(
                 restart_caddy=restart_caddy,
                 dry_run=False,
                 actions=actions,
+                release_dir=release_dir,
+                check_timeout_s=check_timeout_s,
             )
             _set_stage2_start_pending(root, False)
         active_units = _list_active_recorder_units()
