@@ -4941,32 +4941,32 @@ You suffer from a known VS Code shell integration bug where reading stdout direc
 <li><strong>No Duplication:</strong> <strong>Never</strong> hardcode or duplicate these payloads inside individual Tier 2 services. Before writing code that exchanges data between services, check the core schemas first.</li>
 </ul>
 <h2 id="9-work-packages-workpack">9. Work Packages (<code>workpack</code>)<a class="headerlink" href="#9-work-packages-workpack" title="Permanent link">&para;</a></h2>
-<p>A package built by a headless model runs through <code>workpack run &lt;id&gt;</code>; the profiles are in <a href="https://github.com/kyellsen/silvasonic/blob/main/workpack.toml"><code>workpack.toml</code></a>. The session that writes the brief picks the profile by what a defect in the package would cost:</p>
+<p>A package built by a headless model runs through <code>workpack run &lt;id&gt;</code>; who builds and who reviews under each profile is <code>workpack</code>'s own default, printed by <code>workpack profiles</code>; <a href="https://github.com/kyellsen/silvasonic/blob/main/workpack.toml"><code>workpack.toml</code></a> holds only this project's paths and gate. The session that writes the brief picks the profile by what a defect in the package would cost and whether the gate or the first use would show it:</p>
 <table>
 <thead>
 <tr>
 <th>Profile</th>
-<th>The package touches</th>
+<th>The package</th>
 </tr>
 </thead>
 <tbody>
 <tr>
 <td><code>--profile deep</code></td>
-<td>architecture or a contract (<code>contracts/</code>, the core schemas, a database migration); sign-in, secrets or tokens; the Recorder or anything else on the capture path; privileged code (network helper, installer, systemd units, <code>deploy/</code>)</td>
+<td>is one of the few where a defect is costly and would not show: it changes how the capture path records or keeps audio (the Recorder); it designs a contract or breaks one (<code>contracts/</code>, the core schemas); it deletes or rewrites stored data (a migration that does); it decides who gets in (sign-in, tokens)</td>
 </tr>
 <tr>
 <td>none (the default)</td>
-<td>a feature or a fix inside one service or the web app</td>
+<td>is a feature or a fix, also where it adds a field to a contract, adds a migration or changes the installer, a systemd unit or <code>deploy/</code></td>
 </tr>
 <tr>
 <td><code>--profile light</code></td>
-<td>wording, documentation, layout or tests only, with no change to what runs</td>
+<td>changes wording, documentation, layout or tests only, and nothing that runs</td>
 </tr>
 </tbody>
 </table>
 <ul>
-<li><strong>In doubt, the stronger profile.</strong> A package that fits two rows gets the upper one, and a continued run (<code>--resume</code>) keeps the profile it started with.</li>
-<li><strong>Why:</strong> a review costs tokens and time, and a missed defect in sign-in or on the capture path costs far more than one in a label.</li>
+<li><strong>In doubt, the default.</strong> That a package touches a contract, a migration or privileged code does not make it <code>deep</code>. A continued run (<code>--resume</code>) keeps the profile it started with.</li>
+<li><strong>Why:</strong> <code>deep</code> costs three to four times the default review and a third round, and under the first wording of this table 49 of the first 96 packages ran as <code>deep</code> (2026-12-10 to 2026-12-13). A missed defect on the capture path still costs far more than that; one in an added column does not.</li>
 </ul>
 <hr />
 <h2 id="see-also">See Also<a class="headerlink" href="#see-also" title="Permanent link">&para;</a></h2>
