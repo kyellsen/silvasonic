@@ -34,6 +34,9 @@ import sys
 import tarfile
 import threading
 import time
+import urllib.error
+import urllib.request
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -490,8 +493,14 @@ def _install_fake_tools(
     include_rclone: bool = True,
     ss_lines: list[str] | None = None,
     podman_containers: list[dict[str, Any]] | None = None,
+    podman_images: list[str] | None = None,
+    exec_stop_removes_containers: bool = False,
     user_service_enabled: bool = True,
     user_service_active: bool = True,
+    user_linger_user: str | None = None,
+    user_linger_enabled: bool = True,
+    other_enabled_user_units: list[str] | None = None,
+    require_linger_for_user_session: bool = False,
     network_helper_enabled: bool = False,
     network_helper_active: bool = False,
     caddy_enabled: bool = False,
@@ -508,6 +517,7 @@ def _install_fake_tools(
     systemctl_state = tmp_path / "systemctl-state.json"
     podman_state = tmp_path / "podman-state.json"
     ss_state = tmp_path / "ss-state.json"
+    loginctl_state = tmp_path / "loginctl-state.json"
 
     units: dict[str, dict[str, Any]] = {
         "caddy.service": {"active": caddy_active, "enabled": caddy_enabled},
@@ -532,6 +542,7 @@ def _install_fake_tools(
                         "enabled": user_service_enabled,
                     }
                 },
+                "other_enabled_user_units": list(other_enabled_user_units or []),
                 "next_pid": pid_counter + 1,
                 "fail_modes": fail_recorder_modes or {},
                 "fail_cmds": fail_systemctl_cmd or {},
@@ -548,14 +559,34 @@ def _install_fake_tools(
         podman_containers = [
             {
                 "name": "silvasonic-gateway",
+                "image": "localhost/silvasonic_gateway:latest",
                 "running": True,
                 "ports": "0.0.0.0:8080->80/tcp",
             },
-            {"name": "silvasonic-controller", "running": True, "ports": ""},
-            {"name": "silvasonic-api", "running": True, "ports": "127.0.0.1:8000->8000/tcp"},
+            {
+                "name": "silvasonic-controller",
+                "image": "localhost/silvasonic_controller:latest",
+                "running": True,
+                "ports": "",
+            },
+            {
+                "name": "silvasonic-api",
+                "image": "localhost/silvasonic_api:latest",
+                "running": True,
+                "ports": "127.0.0.1:8000->8000/tcp",
+            },
         ]
+    if podman_images is None:
+        podman_images = sorted({str(c["image"]) for c in podman_containers if c.get("image")})
     podman_state.write_text(
-        json.dumps({"containers": podman_containers, "refuse_stop": []}),
+        json.dumps(
+            {
+                "containers": podman_containers,
+                "images": podman_images,
+                "refuse_stop": [],
+                "exec_stop_removes_containers": exec_stop_removes_containers,
+            }
+        ),
         encoding="utf-8",
     )
 
@@ -565,6 +596,18 @@ def _install_fake_tools(
             'LISTEN 0 4096 127.0.0.1:8000 0.0.0.0:* users:(("rootlessport",pid=2223,fd=8))',
         ]
     ss_state.write_text(json.dumps({"lines": ss_lines, "exit_code": 0}), encoding="utf-8")
+    linger_map: dict[str, bool] = {}
+    if user_linger_user:
+        linger_map[user_linger_user] = bool(user_linger_enabled)
+    loginctl_state.write_text(
+        json.dumps(
+            {
+                "linger": linger_map,
+                "require_linger_for_user_session": bool(require_linger_for_user_session),
+            }
+        ),
+        encoding="utf-8",
+    )
 
     def _write_exec(name: str, body: str) -> None:
         p = bin_dir / name
@@ -836,6 +879,21 @@ if verb == "list-units":
             print(f"{{name}} loaded {{u_state}} running Silvasonic Recorder")
     sys.exit(0)
 
+if verb == "list-unit-files":
+    wanted_states = None
+    for a in clean_args[1:]:
+        if a.startswith("--state="):
+            wanted_states = set(a.split("=", 1)[1].split(","))
+    if is_user:
+        for name, info in sorted(bucket.items()):
+            u_state = "enabled" if info.get("enabled") else "disabled"
+            if wanted_states is None or u_state in wanted_states:
+                print(f"{{name}} {{u_state}}")
+        for extra_name in sorted(state.get("other_enabled_user_units", [])):
+            if wanted_states is None or "enabled" in wanted_states:
+                print(f"{{extra_name}} enabled")
+    sys.exit(0)
+
 if verb == "is-active":
     unit = clean_args[-1]
     if unit in bucket and bucket[unit].get("active"):
@@ -864,6 +922,20 @@ if verb in ("enable", "reenable"):
     bucket.setdefault(unit, {{}})["enabled"] = True
     if now_flag:
         bucket[unit]["active"] = True
+        if is_user and unit == "silvasonic.service":
+            p_path = Path({str(podman_state)!r})
+            p_doc = json.loads(p_path.read_text(encoding="utf-8"))
+            if p_doc.get("exec_stop_removes_containers"):
+                p_doc["containers"] = [
+                    {{
+                        "name": f"silvasonic-recreated-{{idx}}",
+                        "image": img,
+                        "running": True,
+                        "ports": "",
+                    }}
+                    for idx, img in enumerate(p_doc.get("images", []))
+                ]
+                p_path.write_text(json.dumps(p_doc), encoding="utf-8")
     state_file.write_text(json.dumps(state), encoding="utf-8")
     sys.exit(0)
 
@@ -873,6 +945,12 @@ if verb == "disable":
     bucket.setdefault(unit, {{}})["enabled"] = False
     if now_flag:
         bucket[unit]["active"] = False
+        if is_user and unit == "silvasonic.service":
+            p_path = Path({str(podman_state)!r})
+            p_doc = json.loads(p_path.read_text(encoding="utf-8"))
+            if p_doc.get("exec_stop_removes_containers"):
+                p_doc["containers"] = []
+                p_path.write_text(json.dumps(p_doc), encoding="utf-8")
     state_file.write_text(json.dumps(state), encoding="utf-8")
     sys.exit(0)
 
@@ -935,6 +1013,25 @@ if "-u" in args:
     u_idx = args.index("-u")
     if u_idx + 1 < len(args):
         target_user = args[u_idx + 1]
+lc_path = Path({str(loginctl_state)!r})
+if lc_path.is_file():
+    lc_doc = json.loads(lc_path.read_text(encoding="utf-8"))
+    if (
+        lc_doc.get("require_linger_for_user_session")
+        and any(a.startswith("XDG_RUNTIME_DIR=/run/user/") for a in args)
+        and lc_doc.get("linger", {{}}).get(target_user) is False
+    ):
+        sys.stderr.write(
+            "Failed to obtain podman configuration: "
+            "lstat /run/user/1000: no such file or directory\\n"
+        )
+        sys.exit(125)
+    delay = int(lc_doc.get("user_manager_bus_delay_calls", 0))
+    if delay > 0 and any(a.startswith("XDG_RUNTIME_DIR=/run/user/") for a in args):
+        lc_doc["user_manager_bus_delay_calls"] = delay - 1
+        lc_path.write_text(json.dumps(lc_doc), encoding="utf-8")
+        sys.stderr.write("Failed to connect to bus: No such file or directory\\n")
+        sys.exit(1)
 cmd = args[args.index("--") + 1 :]
 child_env = dict(os.environ)
 child_env["SILVASONIC_TEST_VIA_RUNUSER"] = target_user
@@ -962,14 +1059,33 @@ with log_file.open("a", encoding="utf-8") as fh:
 
 state = json.loads(state_file.read_text(encoding="utf-8"))
 if args and args[0] == "ps":
+    include_all = "-a" in args or "--all" in args
     fmt = "{{{{.Names}}}}"
     if "--format" in args:
         fmt = args[args.index("--format") + 1]
     for c in state["containers"]:
-        if not c.get("running"):
+        if not include_all and not c.get("running"):
             continue
         line = fmt.replace("{{{{.Names}}}}", c["name"])
         line = line.replace("{{{{.Ports}}}}", c.get("ports", ""))
+        line = line.replace("{{{{.Image}}}}", c.get("image", ""))
+        print(line)
+    sys.exit(0)
+
+if args and args[0] == "images":
+    import hashlib as _hl
+    fmt = "{{{{.Repository}}}}:{{{{.Tag}}}}"
+    if "--format" in args:
+        fmt = args[args.index("--format") + 1]
+    for img in state.get("images", []):
+        if ":" in img.rsplit("/", 1)[-1]:
+            repo, tag = img.rsplit(":", 1)
+        else:
+            repo, tag = img, "latest"
+        img_id = _hl.sha256(img.encode("utf-8")).hexdigest()[:12]
+        line = fmt.replace("{{{{.Repository}}}}", repo)
+        line = line.replace("{{{{.Tag}}}}", tag)
+        line = line.replace("{{{{.ID}}}}", img_id)
         print(line)
     sys.exit(0)
 
@@ -1106,6 +1222,43 @@ exit 0
 """,
         )
 
+    _write_exec(
+        "loginctl",
+        f"""
+import json, sys
+from pathlib import Path
+
+log_file = Path({str(log_file)!r})
+state_file = Path({str(loginctl_state)!r})
+args = sys.argv[1:]
+with log_file.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"tool": "loginctl", "args": args}}) + "\\n")
+
+doc = json.loads(state_file.read_text(encoding="utf-8"))
+linger = doc.setdefault("linger", {{}})
+if not args:
+    sys.exit(0)
+verb = args[0]
+if verb == "show-user":
+    user = args[1] if len(args) > 1 else ""
+    print("yes" if linger.get(user, False) else "no")
+    sys.exit(0)
+if verb == "disable-linger":
+    user = args[-1]
+    linger[user] = False
+    state_file.write_text(json.dumps(doc), encoding="utf-8")
+    sys.exit(0)
+if verb == "enable-linger":
+    user = args[-1]
+    linger[user] = True
+    if doc.get("bus_delay_on_enable_linger"):
+        doc["user_manager_bus_delay_calls"] = int(doc["bus_delay_on_enable_linger"])
+    state_file.write_text(json.dumps(doc), encoding="utf-8")
+    sys.exit(0)
+sys.exit(0)
+""",
+    )
+
     return bin_dir, log_file, systemctl_state, ss_state
 
 
@@ -1230,6 +1383,11 @@ def _setup_stage1_station(
     include_station_user_in_passwd: bool = False,
     ss_lines: list[str] | None = None,
     podman_containers: list[dict[str, Any]] | None = None,
+    podman_images: list[str] | None = None,
+    exec_stop_removes_containers: bool = False,
+    user_linger_enabled: bool = True,
+    other_enabled_user_units: list[str] | None = None,
+    require_linger_for_user_session: bool = False,
     recorder_status_state: str = "recording",
     extra_env_lines: list[str] | None = None,
     network_helper_enabled: bool = False,
@@ -1383,6 +1541,12 @@ def _setup_stage1_station(
         include_rclone=include_rclone,
         ss_lines=ss_lines,
         podman_containers=podman_containers,
+        podman_images=podman_images,
+        exec_stop_removes_containers=exec_stop_removes_containers,
+        user_linger_user=user,
+        user_linger_enabled=user_linger_enabled,
+        other_enabled_user_units=other_enabled_user_units,
+        require_linger_for_user_session=require_linger_for_user_session,
         network_helper_enabled=network_helper_enabled,
         network_helper_active=network_helper_active,
         controller_reconcile_mode=controller_reconcile_mode,
@@ -1966,21 +2130,22 @@ class TestMigrateCheck:
         finally:
             fx.close()
 
-    def test_precondition_7_fails_on_missing_model_and_passes_with_cache_or_allow_flag(
+    def test_precondition_7_warns_on_missing_model_and_clears_with_cache(
         self, tmp_path: Path
     ) -> None:
         fx = _setup_stage1_station(tmp_path, include_model_in_data=False)
         try:
             before = _tree_digest(fx.root)
             code, out, _ = fx.run_migrate(_check_argv(fx))
-            assert code == 3, out
-            names = [p["name"] for p in out["failed_preconditions"]]
-            assert names == ["models_available"]
+            assert code == 0, out
+            assert out["failed_preconditions"] == []
             assert len(out["missing_models"]) == 1
             assert out["missing_models"][0]["id"] == "birdnet-synth-v1"
+            assert out["missing_models_total_bytes"] == len(_TEST_MODEL_BYTES)
+            assert any("birdnet-synth-v1" in w for w in out["warnings"]), out["warnings"]
             assert _tree_digest(fx.root) == before
 
-            # With --allow-model-download: passes with missing_models still listed.
+            # --allow-model-download remains accepted for backwards compatibility.
             code2, out2, _ = fx.run_migrate(_check_argv(fx, "--allow-model-download"))
             assert code2 == 0, out2
             assert len(out2["missing_models"]) == 1
@@ -1993,6 +2158,7 @@ class TestMigrateCheck:
             code3, out3, _ = fx.run_migrate(_check_argv(fx, "--models-cache", str(cache_dir)))
             assert code3 == 0, out3
             assert out3["missing_models"] == []
+            assert out3["missing_models_total_bytes"] == 0
             assert _tree_digest(fx.root) == before
         finally:
             fx.close()
@@ -2049,10 +2215,11 @@ class TestMigrateCheck:
             names = {p["name"] for p in out["failed_preconditions"]}
             assert names == {
                 "caddy_and_address",
-                "models_available",
                 "recorders_recording",
                 "station_user_and_audio_group",
             }
+            assert len(out["missing_models"]) == 1
+            assert any("birdnet-synth-v1" in w for w in out["warnings"])
             assert _tree_digest(fx.root) == before
         finally:
             fx.close()
@@ -2271,7 +2438,7 @@ class TestMigrateForwardAndFleet:
             assert out["failed_step"] is None
             assert isinstance(out["recording_gap_s"], (int, float))
             assert out["recording_gap_s"] >= 0.0
-            assert len(out["completed_steps"]) == 13
+            assert len(out["completed_steps"]) == 14
             assert out["completed_steps"][-1] == "verify_stage2"
 
             calls = _read_calls(fx.log_file)
@@ -2968,7 +3135,7 @@ class TestMigrateFailuresAndResume:
             assert out["ok"] is False
             assert out["failed_step"] == "snapshot_database"
             assert out["recording"] is True
-            assert out["completed_steps"] == ["preflight_check", "stop_containers"]
+            assert out["completed_steps"] == ["preflight_check", "fetch_models", "stop_containers"]
             assert fx.old_data_dir.is_dir()
             calls = _read_calls(fx.log_file)
             assert not any(
@@ -3121,7 +3288,7 @@ class TestMigrateFailuresAndResume:
                 )
             )
             assert state_doc["completed_steps"][-1] == "move_data_dir"
-            assert len(state_doc["completed_steps"]) == 8
+            assert len(state_doc["completed_steps"]) == 9
 
             # Snapshot Step 4/6 file identities before resuming to verify neither step repeats.
             enc_key_path = fx.root / "etc" / "silvasonic" / "credentials" / "encryption-key"
@@ -3137,8 +3304,8 @@ class TestMigrateFailuresAndResume:
             assert code == 0, out
             assert out["ok"] is True
             assert out["recording"] is True
-            assert len(out["completed_steps"]) == 13
-            assert len(set(out["completed_steps"])) == 13
+            assert len(out["completed_steps"]) == 14
+            assert len(set(out["completed_steps"])) == 14
 
             resume_calls = _read_calls(fx.log_file)
             assert not any(c["tool"] == "podman" for c in resume_calls)
@@ -3350,7 +3517,7 @@ class TestMigrateFailuresAndResume:
             assert code == 0, out
             assert out["ok"] is True
             assert out["recording"] is True
-            assert len(out["completed_steps"]) == 13
+            assert len(out["completed_steps"]) == 14
             assert (
                 fx.root / "var" / "lib" / "silvasonic" / "network-helper" / "last_trial.json"
             ).read_text(encoding="utf-8") == '{"trial": 7}\n'
@@ -3593,7 +3760,7 @@ class TestMigrateFailuresAndResume:
             parsed = json.loads(stdout_text.strip())
             assert parsed["ok"] is True
             assert parsed["recording"] is True
-            assert len(parsed["completed_steps"]) == 13
+            assert len(parsed["completed_steps"]) == 14
         finally:
             fx.close()
 
@@ -3673,10 +3840,10 @@ class TestMigrateFailuresAndResume:
             assert o_dry["ok"] is True
             assert o_dry["dry_run"] is True
             assert o_dry["resuming"] is True
-            assert len(o_dry["completed_steps"]) == 8
+            assert len(o_dry["completed_steps"]) == 9
             assert len(o_dry["plan"]) == 5
             assert all(
-                not item.startswith(("1.", "2.", "3.", "4.", "5.", "6.", "7.", "8."))
+                not item.startswith(("1.", "2.", "3.", "4.", "5.", "6.", "7.", "8.", "9."))
                 for item in o_dry["plan"]
             )
             assert _tree_digest(fx.root) == before_dry
@@ -6447,6 +6614,7 @@ class TestMigrateSecretsBoundaryAndDryRun:
             "is-active",
             "is-enabled",
             "show",
+            "show-environment",
             "cat",
             "status",
             "list-unit-files",
@@ -6456,8 +6624,10 @@ class TestMigrateSecretsBoundaryAndDryRun:
             bad: list[Any] = []
             for c in _read_calls(log_path):
                 a = [x for x in c["args"] if x != "--user"]
-                if (c["tool"] == "systemctl" and (not a or a[0] not in ro_systemctl)) or (
-                    c["tool"] == "podman" and (not a or a[0] != "ps")
+                if (
+                    (c["tool"] == "systemctl" and (not a or a[0] not in ro_systemctl))
+                    or (c["tool"] == "podman" and (not a or a[0] not in {"ps", "images"}))
+                    or (c["tool"] == "loginctl" and (not a or a[0] != "show-user"))
                 ):
                     bad.append(c["args"])
                 elif c["tool"] in ("useradd", "udevadm", "systemd-tmpfiles"):
@@ -6504,8 +6674,10 @@ class TestMigrateSecretsBoundaryAndDryRun:
         try:
             (fx_m.old_data_dir / "models" / _TEST_MODEL_REL).write_bytes(b"tampered-weights")
             c2, o2, _ = fx_m.run_migrate(_check_argv(fx_m))
-            assert c2 == 3, o2
-            assert [p["name"] for p in o2["failed_preconditions"]] == ["models_available"]
+            assert c2 == 0, o2
+            assert len(o2["missing_models"]) == 1
+            assert o2["missing_models"][0]["id"] == "birdnet-synth-v1"
+            assert any("birdnet-synth-v1" in w for w in o2["warnings"])
         finally:
             fx_m.close()
 
@@ -7336,3 +7508,1365 @@ class TestMigrateStateSpaceMatrix:
                 )
         finally:
             fx.close()
+
+
+class _FakeHttpResponse:
+    """Minimal context-manager HTTP response supporting 200 and 206 Range slices."""
+
+    def __init__(
+        self,
+        data: bytes,
+        *,
+        status: int = 200,
+        headers: dict[str, str] | None = None,
+        fail_after: int | None = None,
+    ) -> None:
+        self._data = data
+        self._pos = 0
+        self.status = status
+        self.headers = headers or {"Content-Length": str(len(data))}
+        self._fail_after = fail_after
+
+    def getcode(self) -> int:
+        return self.status
+
+    def read(self, n: int = -1) -> bytes:
+        if self._fail_after is not None and self._pos >= self._fail_after:
+            raise urllib.error.URLError("simulated mid-stream connection reset")
+        if self._pos >= len(self._data):
+            return b""
+        end = len(self._data) if n is None or n < 0 else min(len(self._data), self._pos + n)
+        if self._fail_after is not None:
+            end = min(end, self._fail_after)
+        chunk = self._data[self._pos : end]
+        self._pos = end
+        return chunk
+
+    def __enter__(self) -> _FakeHttpResponse:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        return None
+
+
+@pytest.mark.unit
+class TestMigratePreStopModelFetch:
+    """s2-16 R1: pre-stop resumable model fetch, check warning with total size, offline step 10."""
+
+    def test_check_warns_missing_models_with_total_size_and_dry_run_shows_fetch_step(
+        self, tmp_path: Path
+    ) -> None:
+        fx = _setup_stage1_station(tmp_path, include_model_in_data=False)
+        try:
+            before = _tree_digest(fx.root)
+            code, out, _ = fx.run_migrate(_check_argv(fx))
+            assert code == 0, out
+            assert out["ok"] is True
+            assert out["failed_preconditions"] == []
+            assert len(out["missing_models"]) == 1
+            assert out["missing_models"][0]["id"] == "birdnet-synth-v1"
+            assert out["missing_models"][0]["size_bytes"] == len(_TEST_MODEL_BYTES)
+            assert out["missing_models_total_bytes"] == len(_TEST_MODEL_BYTES)
+            assert any(
+                "birdnet-synth-v1" in w and str(len(_TEST_MODEL_BYTES)) in w and "1" in w
+                for w in out["warnings"]
+            ), out["warnings"]
+            assert any("fetch" in step.lower() for step in out["plan"]), out["plan"]
+            assert _tree_digest(fx.root) == before
+
+            code_dry, out_dry, _ = fx.run_migrate(_forward_argv(fx, "--dry-run"))
+            assert code_dry == 0, out_dry
+            assert out_dry["ok"] is True
+            plan = out_dry["plan"]
+            fetch_idx = next(i for i, s in enumerate(plan) if "fetch" in s.lower())
+            stop_ctr_idx = next(i for i, s in enumerate(plan) if "silvasonic.service" in s.lower())
+            snap_idx = next(i for i, s in enumerate(plan) if "snapshot" in s.lower())
+            stop_rec_idx = next(
+                i
+                for i, s in enumerate(plan)
+                if "active recorder" in s.lower() and "stop" in s.lower()
+            )
+            assert fetch_idx < stop_ctr_idx < snap_idx < stop_rec_idx, plan
+            assert _tree_digest(fx.root) == before
+        finally:
+            fx.close()
+
+    def test_forward_fetches_missing_direct_and_archive_before_stopping_recorders(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        direct_bytes = b"PRE-STOP-DIRECT-MODEL-" * 32
+        member_bytes = b"PRE-STOP-ARCHIVE-MEMBER-" * 24
+        zip_buf = io.BytesIO()
+        with zipfile.ZipFile(zip_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("pkg/weights.tflite", member_bytes)
+        archive_bytes = zip_buf.getvalue()
+
+        direct_url = "https://example.invalid/models/direct.onnx"
+        archive_url = "https://example.invalid/wheels/pkg-1.0.whl"
+        models = [
+            {
+                "id": "direct-v1",
+                "path": "birdnet/direct.onnx",
+                "source_url": direct_url,
+                "size_bytes": len(direct_bytes),
+                "sha256": hashlib.sha256(direct_bytes).hexdigest(),
+                "license": "MIT",
+            },
+            {
+                "id": "archive-v1",
+                "path": "birdnet/weights.tflite",
+                "source_url": archive_url,
+                "size_bytes": len(member_bytes),
+                "sha256": hashlib.sha256(member_bytes).hexdigest(),
+                "license": "MIT",
+                "archive_url": archive_url,
+                "archive_sha256": hashlib.sha256(archive_bytes).hexdigest(),
+                "archive_member": "pkg/weights.tflite",
+            },
+        ]
+        fx = _setup_stage1_station(tmp_path, include_model_in_data=False)
+        try:
+            # Replace Stage 2 tarball with one pinning both direct & archive models.
+            s2_tb, s2_rel = _build_release_tarball(
+                tmp_path / "s2-multi",
+                version="0.13.0",
+                commit="22222222" * 5,
+                stage=2,
+                models=models,
+            )
+            fx.stage2_tarball = s2_tb
+            fx.stage2_release = s2_rel
+
+            cache_dir = tmp_path / "models-cache"
+            mod = _load_migrate_module(reload=True)
+            payloads = {direct_url: direct_bytes, archive_url: archive_bytes}
+            orig_urlopen = mod.urllib.request.urlopen
+
+            def _fake_urlopen(req: Any, timeout: float = 30.0) -> Any:
+                url = req.full_url if hasattr(req, "full_url") else str(req)
+                if "127.0.0.1" in url or "localhost" in url:
+                    return orig_urlopen(req, timeout=timeout)
+                if url not in payloads:
+                    raise urllib.error.URLError(f"unexpected URL {url}")
+                with fx.log_file.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"tool": "fetch", "url": url}) + "\n")
+                return _FakeHttpResponse(payloads[url], status=200)
+
+            monkeypatch.setattr(mod.urllib.request, "urlopen", _fake_urlopen)
+            # Capture argv passed to install.py to assert --offline-models is always passed.
+            seen_installer_argvs: list[list[str]] = []
+            orig_run_installer = mod._run_installer
+
+            def _spy_run_installer(
+                root: Path, sub_argv: list[str], *, timeout: float = mod.DEFAULT_INSTALL_TIMEOUT_S
+            ) -> tuple[int, dict[str, Any] | None, str]:
+                seen_installer_argvs.append(list(sub_argv))
+                return orig_run_installer(root, sub_argv, timeout=timeout)
+
+            monkeypatch.setattr(mod, "_run_installer", _spy_run_installer)
+
+            code, out = _run_migrate_in_process(
+                mod,
+                fx,
+                _forward_argv(fx, "--models-cache", str(cache_dir)),
+                monkeypatch,
+            )
+            assert code == 0, out
+            assert out["ok"] is True
+            steps = out["completed_steps"]
+            assert (
+                steps.index("fetch_models")
+                < steps.index("stop_containers")
+                < steps.index("snapshot_database")
+                < steps.index("stop_recorders")
+            ), steps
+
+            calls = _read_calls(fx.log_file)
+            fetch_indices = [i for i, c in enumerate(calls) if c["tool"] == "fetch"]
+            stop_rec_indices = [
+                i
+                for i, c in enumerate(calls)
+                if c["tool"] == "systemctl" and c["args"] == ["stop", _TEST_RECORDER_UNIT]
+            ]
+            assert len(fetch_indices) == 2, calls
+            assert stop_rec_indices, calls
+            assert max(fetch_indices) < min(stop_rec_indices), (
+                f"model fetch happened after Recorder stop: "
+                f"fetch={fetch_indices}, stop={stop_rec_indices}"
+            )
+
+            install_calls = [a for a in seen_installer_argvs if a and a[0] == "install"]
+            assert install_calls, seen_installer_argvs
+            for inst_argv in install_calls:
+                assert "--offline-models" in inst_argv, inst_argv
+                assert "--models-cache" in inst_argv, inst_argv
+
+            models_root = fx.root / "var" / "lib" / "silvasonic" / "models"
+            assert (models_root / "birdnet" / "direct.onnx").read_bytes() == direct_bytes
+            assert (models_root / "birdnet" / "weights.tflite").read_bytes() == member_bytes
+        finally:
+            fx.close()
+
+    def test_forward_fetch_failure_stops_recording_untouched_and_resumes_from_partial(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        fx = _setup_stage1_station(tmp_path, include_model_in_data=False)
+        try:
+            cache_dir = tmp_path / "resumable-cache"
+            mod = _load_migrate_module(reload=True)
+            cut_point = len(_TEST_MODEL_BYTES) // 2
+            attempts: list[dict[str, Any]] = []
+            orig_urlopen = mod.urllib.request.urlopen
+
+            def _flaky_urlopen(req: Any, timeout: float = 30.0) -> Any:
+                url = req.full_url if hasattr(req, "full_url") else str(req)
+                if "127.0.0.1" in url or "localhost" in url:
+                    return orig_urlopen(req, timeout=timeout)
+                rng = req.get_header("Range") if hasattr(req, "get_header") else None
+                attempts.append({"url": url, "range": rng})
+                if len(attempts) == 1:
+                    return _FakeHttpResponse(
+                        _TEST_MODEL_BYTES,
+                        status=200,
+                        headers={"Content-Length": str(len(_TEST_MODEL_BYTES))},
+                        fail_after=cut_point,
+                    )
+                assert rng == f"bytes={cut_point}-", f"expected Range resume header, got {rng!r}"
+                rest = _TEST_MODEL_BYTES[cut_point:]
+                total_len = len(_TEST_MODEL_BYTES)
+                return _FakeHttpResponse(
+                    rest,
+                    status=206,
+                    headers={
+                        "Content-Length": str(len(rest)),
+                        "Content-Range": f"bytes {cut_point}-{total_len - 1}/{total_len}",
+                    },
+                )
+
+            monkeypatch.setattr(mod.urllib.request, "urlopen", _flaky_urlopen)
+
+            # First run fails mid-download -> exit 1, Recorders untouched & still recording.
+            code1, out1 = _run_migrate_in_process(
+                mod,
+                fx,
+                _forward_argv(fx, "--models-cache", str(cache_dir)),
+                monkeypatch,
+            )
+            assert code1 == 1, out1
+            assert out1["ok"] is False
+            assert out1["failed_step"] == "fetch_models"
+            assert out1["recording"] is True
+            assert "rolled_back" not in out1
+            calls1 = _read_calls(fx.log_file)
+            assert not any(
+                c["tool"] == "systemctl" and c["args"] == ["stop", _TEST_RECORDER_UNIT]
+                for c in calls1
+            ), "Recorder must not be stopped when fetch_models fails"
+            # Partial file is kept for resume.
+            part_file = cache_dir / "birdnet" / f".{Path(_TEST_MODEL_REL).name}.part"
+            assert part_file.is_file() and part_file.stat().st_size == cut_point
+
+            # Second run resumes from partial via HTTP Range 206 and completes cut-over.
+            code2, out2 = _run_migrate_in_process(
+                mod,
+                fx,
+                _forward_argv(fx, "--models-cache", str(cache_dir)),
+                monkeypatch,
+            )
+            assert code2 == 0, out2
+            assert out2["ok"] is True
+            assert len(attempts) == 2
+            assert not part_file.exists()
+            assert (cache_dir / _TEST_MODEL_REL).read_bytes() == _TEST_MODEL_BYTES
+            assert (
+                fx.root / "var" / "lib" / "silvasonic" / "models" / _TEST_MODEL_REL
+            ).read_bytes() == _TEST_MODEL_BYTES
+        finally:
+            fx.close()
+
+    def test_forward_complete_cache_makes_zero_network_calls(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        fx = _setup_stage1_station(tmp_path, include_model_in_data=False)
+        try:
+            cache_dir = tmp_path / "complete-cache"
+            (cache_dir / "birdnet").mkdir(parents=True)
+            (cache_dir / _TEST_MODEL_REL).write_bytes(_TEST_MODEL_BYTES)
+
+            mod = _load_migrate_module(reload=True)
+            fetch_calls: list[str] = []
+            orig_urlopen = mod.urllib.request.urlopen
+
+            def _forbid_urlopen(req: Any, timeout: float = 30.0) -> Any:
+                url = req.full_url if hasattr(req, "full_url") else str(req)
+                if "127.0.0.1" in url or "localhost" in url:
+                    return orig_urlopen(req, timeout=timeout)
+                fetch_calls.append(url)
+                raise AssertionError(f"unexpected network download for {url}")
+
+            monkeypatch.setattr(mod.urllib.request, "urlopen", _forbid_urlopen)
+
+            code, out = _run_migrate_in_process(
+                mod,
+                fx,
+                _forward_argv(fx, "--models-cache", str(cache_dir)),
+                monkeypatch,
+            )
+            assert code == 0, out
+            assert out["ok"] is True
+            assert fetch_calls == []
+        finally:
+            fx.close()
+
+    def test_step11_install_offline_refuses_and_rolls_back_if_cache_removed_after_fetch(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        fx = _setup_stage1_station(tmp_path, include_model_in_data=False)
+        try:
+            cache_dir = tmp_path / "tampered-cache"
+            (cache_dir / "birdnet").mkdir(parents=True)
+            (cache_dir / _TEST_MODEL_REL).write_bytes(_TEST_MODEL_BYTES)
+
+            mod = _load_migrate_module(reload=True)
+            orig_write_env = mod._step_write_station_env
+
+            def _remove_cached_model_before_install(root: Path, state: dict[str, Any]) -> None:
+                orig_write_env(root, state)
+                # Remove the cached model after fetch_models completed; Step 11 must refuse offline!
+                (cache_dir / _TEST_MODEL_REL).unlink()
+
+            monkeypatch.setattr(mod, "_step_write_station_env", _remove_cached_model_before_install)
+
+            code, out = _run_migrate_in_process(
+                mod,
+                fx,
+                _forward_argv(fx, "--models-cache", str(cache_dir)),
+                monkeypatch,
+            )
+            # Step 11 fails offline (never downloads) -> auto-rollback -> exit 5, Stage 1 recording.
+            assert code == 5, out
+            assert out["failed_step"] == "install_stage2_nostart"
+            assert out["rolled_back"] is True
+            assert out["recording"] is True
+            assert "offline" in out["error"].lower()
+        finally:
+            fx.close()
+
+    def test_check_on_legacy_13_step_migrated_station_still_says_already_migrated(
+        self, tmp_path: Path
+    ) -> None:
+        """Rule 3: a station already migrated by the 13-step version stays already_migrated."""
+        fx = _setup_stage1_station(tmp_path)
+        try:
+            code, out, _ = fx.run_migrate(_forward_argv(fx))
+            assert code == 0, out
+            state_path = fx.root / "etc" / "silvasonic" / "stage2-migration" / "state.json"
+            doc = json.loads(state_path.read_text(encoding="utf-8"))
+            # Mimic prior 13-step state.json (no fetch_models, no models_cache_path).
+            doc["completed_steps"] = [s for s in doc["completed_steps"] if s != "fetch_models"]
+            doc["begun_steps"] = [s for s in doc["begun_steps"] if s != "fetch_models"]
+            doc.pop("models_cache_path", None)
+            state_path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+
+            c_chk, o_chk, _ = fx.run_migrate(_check_argv(fx))
+            assert c_chk == 0, o_chk
+            assert o_chk["already_migrated"] is True
+            assert o_chk["failed_preconditions"] == []
+        finally:
+            fx.close()
+
+    def test_archive_backed_asset_with_only_extracted_member_in_cache_is_fetched_as_archive(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """s2-16 H1: extracted member in --models-cache must not mask a missing archive."""
+        member_bytes = b"ARCHIVE-MEMBER-PAYLOAD-" * 24
+        zip_buf = io.BytesIO()
+        with zipfile.ZipFile(zip_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("pkg/model.tflite", member_bytes)
+        archive_bytes = zip_buf.getvalue()
+        archive_url = "https://example.invalid/wheels/model-1.0.whl"
+        models = [
+            {
+                "id": "archive-only-v1",
+                "path": "birdnet/model.tflite",
+                "source_url": archive_url,
+                "size_bytes": len(member_bytes),
+                "sha256": hashlib.sha256(member_bytes).hexdigest(),
+                "license": "MIT",
+                "archive_url": archive_url,
+                "archive_sha256": hashlib.sha256(archive_bytes).hexdigest(),
+                "archive_member": "pkg/model.tflite",
+            }
+        ]
+        fx = _setup_stage1_station(tmp_path, include_model_in_data=False)
+        try:
+            s2_tb, s2_rel = _build_release_tarball(
+                tmp_path / "s2-h1",
+                version="0.13.0",
+                commit="33333333" * 5,
+                stage=2,
+                models=models,
+            )
+            fx.stage2_tarball = s2_tb
+            fx.stage2_release = s2_rel
+
+            # Operator pre-filled the extracted member file rather than the .whl archive.
+            cache_dir = tmp_path / "extracted-only-cache"
+            (cache_dir / "birdnet").mkdir(parents=True)
+            (cache_dir / "birdnet" / "model.tflite").write_bytes(member_bytes)
+
+            c_chk, o_chk, _ = fx.run_migrate(_check_argv(fx, "--models-cache", str(cache_dir)))
+            assert c_chk == 0, o_chk
+            assert [m["id"] for m in o_chk["missing_models"]] == ["archive-only-v1"], o_chk
+            assert o_chk["missing_models_total_bytes"] == len(member_bytes)
+
+            mod = _load_migrate_module(reload=True)
+            orig_urlopen = mod.urllib.request.urlopen
+
+            def _fake_urlopen(req: Any, timeout: float = 30.0) -> Any:
+                url = req.full_url if hasattr(req, "full_url") else str(req)
+                if "127.0.0.1" in url or "localhost" in url:
+                    return orig_urlopen(req, timeout=timeout)
+                assert url == archive_url, url
+                return _FakeHttpResponse(archive_bytes, status=200)
+
+            monkeypatch.setattr(mod.urllib.request, "urlopen", _fake_urlopen)
+
+            code, out = _run_migrate_in_process(
+                mod,
+                fx,
+                _forward_argv(fx, "--models-cache", str(cache_dir)),
+                monkeypatch,
+            )
+            assert code == 0, out
+            assert out["ok"] is True
+            assert (cache_dir / "model-1.0.whl").is_file()
+            assert (
+                fx.root / "var" / "lib" / "silvasonic" / "models" / "birdnet" / "model.tflite"
+            ).read_bytes() == member_bytes
+        finally:
+            fx.close()
+
+    def test_forward_fetch_failure_leaves_stage1_stack_enabled_active_and_nothing_to_roll_back(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """s2-16 M1: failed fetch_models leaves Stage 1 container stack & Recorders untouched."""
+        fx = _setup_stage1_station(
+            tmp_path,
+            include_model_in_data=False,
+            exec_stop_removes_containers=True,
+        )
+        try:
+            cache_dir = tmp_path / "m1-cache"
+            mod = _load_migrate_module(reload=True)
+            orig_urlopen = mod.urllib.request.urlopen
+
+            def _failing_urlopen(req: Any, timeout: float = 30.0) -> Any:
+                url = req.full_url if hasattr(req, "full_url") else str(req)
+                if "127.0.0.1" in url or "localhost" in url:
+                    return orig_urlopen(req, timeout=timeout)
+                raise urllib.error.URLError("simulated network failure")
+
+            monkeypatch.setattr(mod.urllib.request, "urlopen", _failing_urlopen)
+
+            code, out = _run_migrate_in_process(
+                mod,
+                fx,
+                _forward_argv(fx, "--models-cache", str(cache_dir)),
+                monkeypatch,
+            )
+            assert code == 1, out
+            assert out["ok"] is False
+            assert out["failed_step"] == "fetch_models"
+            assert out["recording"] is True
+            assert "rolled_back" not in out
+            assert out["completed_steps"] == ["preflight_check"], out
+
+            # Stage 1 user service and containers remain untouched — nothing to roll back.
+            sc_state = json.loads(fx.systemctl_state.read_text(encoding="utf-8"))
+            assert sc_state["user_units"]["silvasonic.service"]["enabled"] is True
+            assert sc_state["user_units"]["silvasonic.service"]["active"] is True
+            p_state = json.loads((fx.tmp_path / "podman-state.json").read_text(encoding="utf-8"))
+            assert len(p_state["containers"]) == 3
+            assert all(c["running"] for c in p_state["containers"])
+        finally:
+            fx.close()
+
+    def test_check_free_space_precondition_includes_missing_models_size(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """s2-16 L4: free_space check must reserve room for missing models to download & install."""
+        declared_model_bytes = 200 * 1024 * 1024  # 200 MiB declared missing model
+        models = [
+            {
+                "id": "large-model-v1",
+                "path": "birdnet/large.onnx",
+                "source_url": "https://example.invalid/models/large.onnx",
+                "size_bytes": declared_model_bytes,
+                "sha256": "a" * 64,
+                "license": "MIT",
+            }
+        ]
+        fx = _setup_stage1_station(tmp_path, include_model_in_data=False)
+        try:
+            s2_tb, s2_rel = _build_release_tarball(
+                tmp_path / "s2-l4",
+                version="0.13.0",
+                commit="44444444" * 5,
+                stage=2,
+                models=models,
+            )
+            fx.stage2_tarball = s2_tb
+            fx.stage2_release = s2_rel
+
+            mod = _load_migrate_module(reload=True)
+            db_bytes = mod._database_total_bytes(fx.old_data_dir / "database" / "silvasonic.db")
+            one_gib = 1024 * 1024 * 1024
+            # Enough for 2*db + 1 GiB, but NOT enough for 2*db + 1 GiB + 2*missing_models.
+            tight_free = one_gib + 2 * db_bytes + declared_model_bytes
+            monkeypatch.setattr(mod, "_disk_free_bytes", lambda _p: tight_free)
+
+            code, out = _run_migrate_in_process(mod, fx, _check_argv(fx), monkeypatch)
+            assert code == 3, out
+            names = [p["name"] for p in out["failed_preconditions"]]
+            assert "free_space" in names, out
+
+            # Exact boundary (2*db + 1 GiB + 2*missing_models on same fs) passes.
+            exact_free = one_gib + 2 * db_bytes + 2 * declared_model_bytes
+            monkeypatch.setattr(mod, "_disk_free_bytes", lambda _p: exact_free)
+            code_ok, out_ok = _run_migrate_in_process(mod, fx, _check_argv(fx), monkeypatch)
+            assert code_ok == 0, out_ok
+        finally:
+            fx.close()
+
+    def test_resume_from_legacy_13_step_state_past_stop_recorders_never_downloads(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """s2-16 L5: resuming legacy state past stop_recorders must refuse rather than download."""
+        fx = _setup_stage1_station(tmp_path, include_model_in_data=False)
+        try:
+            cache_dir = tmp_path / "empty-cache"
+            cache_dir.mkdir()
+            mod = _load_migrate_module(reload=True)
+            orig_urlopen = mod.urllib.request.urlopen
+
+            # Pre-populate cache only long enough to reach stop_recorders with --no-auto-rollback,
+            # then fail at move_data_dir and rewrite state.json to mimic a legacy 13-step run.
+            (cache_dir / "birdnet").mkdir(parents=True)
+            (cache_dir / _TEST_MODEL_REL).write_bytes(_TEST_MODEL_BYTES)
+
+            def _fail_move(_root: Path, _state: dict[str, Any]) -> None:
+                raise mod.MigrateError(mod.EXIT_ERROR, "simulated failure after stop_recorders")
+
+            monkeypatch.setattr(mod, "_step_move_data_dir", _fail_move)
+            c1, o1 = _run_migrate_in_process(
+                mod,
+                fx,
+                _forward_argv(fx, "--no-auto-rollback", "--models-cache", str(cache_dir)),
+                monkeypatch,
+            )
+            assert c1 == 1, o1
+            assert o1["failed_step"] == "move_data_dir"
+            assert "stop_recorders" in o1["completed_steps"]
+
+            # Remove cached model and strip fetch_models from state.json (legacy 13-step state).
+            (cache_dir / _TEST_MODEL_REL).unlink()
+            state_path = fx.root / "etc" / "silvasonic" / "stage2-migration" / "state.json"
+            state_doc = json.loads(state_path.read_text(encoding="utf-8"))
+            state_doc["completed_steps"] = [
+                s for s in state_doc["completed_steps"] if s != "fetch_models"
+            ]
+            state_doc["begun_steps"] = [s for s in state_doc["begun_steps"] if s != "fetch_models"]
+            state_doc.pop("models_cache_path", None)
+            state_path.write_text(json.dumps(state_doc, indent=2) + "\n", encoding="utf-8")
+
+            # Reload cleanly and forbid any network download on resume.
+            mod2 = _load_migrate_module(reload=True)
+            download_attempted: list[str] = []
+
+            def _forbid_urlopen(req: Any, timeout: float = 30.0) -> Any:
+                url = req.full_url if hasattr(req, "full_url") else str(req)
+                if "127.0.0.1" in url or "localhost" in url:
+                    return orig_urlopen(req, timeout=timeout)
+                download_attempted.append(url)
+                raise AssertionError(f"download attempted while Recorders stopped: {url}")
+
+            monkeypatch.setattr(mod2.urllib.request, "urlopen", _forbid_urlopen)
+
+            c2, o2 = _run_migrate_in_process(
+                mod2,
+                fx,
+                _forward_argv(fx, "--models-cache", str(cache_dir)),
+                monkeypatch,
+            )
+            assert download_attempted == [], download_attempted
+            assert c2 == 3, o2
+            assert o2["ok"] is False
+            assert o2["failed_step"] == "legacy_resume_models_missing"
+            assert o2.get("recommended_command") == "rollback"
+        finally:
+            fx.close()
+
+    def test_recorder_started_during_fetch_refuses_before_stopping_stage1_or_moving_data(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """s2-16 R2 M1: Recorder hot-plugged during fetch_models must block cut-over before stop."""
+        fx = _setup_stage1_station(
+            tmp_path, include_model_in_data=False, exec_stop_removes_containers=True
+        )
+        try:
+            cache_dir = tmp_path / "hotplug-cache"
+            mod = _load_migrate_module(reload=True)
+            orig_urlopen = mod.urllib.request.urlopen
+            new_unit = "silvasonic-recorder@0869-0389-00000000BEEF.service"
+
+            def _hotplug_urlopen(req: Any, timeout: float = 30.0) -> Any:
+                url = req.full_url if hasattr(req, "full_url") else str(req)
+                if "127.0.0.1" in url or "localhost" in url:
+                    return orig_urlopen(req, timeout=timeout)
+                sc = json.loads(fx.systemctl_state.read_text(encoding="utf-8"))
+                sc["units"][new_unit] = {"active": True, "enabled": False, "pid": 9999}
+                fx.systemctl_state.write_text(json.dumps(sc), encoding="utf-8")
+                return _FakeHttpResponse(_TEST_MODEL_BYTES, status=200)
+
+            monkeypatch.setattr(mod.urllib.request, "urlopen", _hotplug_urlopen)
+
+            code, out = _run_migrate_in_process(
+                mod, fx, _forward_argv(fx, "--models-cache", str(cache_dir)), monkeypatch
+            )
+            assert code == 1, out
+            assert out["ok"] is False
+            assert out["failed_step"] == "fetch_models"
+            assert out["recording"] is True
+            assert not (fx.root / "var" / "lib" / "silvasonic").exists()
+            # Downloaded model is already safely cached; Stage 1 stack & Recorders untouched.
+            assert (cache_dir / _TEST_MODEL_REL).read_bytes() == _TEST_MODEL_BYTES
+            sc_after = json.loads(fx.systemctl_state.read_text(encoding="utf-8"))
+            assert sc_after["user_units"]["silvasonic.service"]["active"] is True
+            assert sc_after["user_units"]["silvasonic.service"]["enabled"] is True
+            calls = _read_calls(fx.log_file)
+            assert not any(
+                c["tool"] == "systemctl" and c["args"][:1] in (["stop"], ["disable"]) for c in calls
+            ), calls
+        finally:
+            fx.close()
+
+    def test_free_space_exhausted_during_fetch_refuses_before_stopping_stage1(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """s2-16 R2 M1: disk filling up during long fetch_models must refuse before stopping."""
+        fx = _setup_stage1_station(
+            tmp_path, include_model_in_data=False, exec_stop_removes_containers=True
+        )
+        try:
+            cache_dir = tmp_path / "diskfull-cache"
+            mod = _load_migrate_module(reload=True)
+            orig_urlopen = mod.urllib.request.urlopen
+            orig_free = mod._disk_free_bytes
+            disk_dropped = [False]
+
+            def _shrinking_free(path: Path) -> int:
+                if disk_dropped[0]:
+                    return 64 * 1024 * 1024  # 64 MiB < 1 GiB reserve
+                return orig_free(path)
+
+            def _urlopen_drop_disk(req: Any, timeout: float = 30.0) -> Any:
+                url = req.full_url if hasattr(req, "full_url") else str(req)
+                if "127.0.0.1" in url or "localhost" in url:
+                    return orig_urlopen(req, timeout=timeout)
+                disk_dropped[0] = True
+                return _FakeHttpResponse(_TEST_MODEL_BYTES, status=200)
+
+            monkeypatch.setattr(mod, "_disk_free_bytes", _shrinking_free)
+            monkeypatch.setattr(mod.urllib.request, "urlopen", _urlopen_drop_disk)
+
+            code, out = _run_migrate_in_process(
+                mod, fx, _forward_argv(fx, "--models-cache", str(cache_dir)), monkeypatch
+            )
+            assert code == 1, out
+            assert out["failed_step"] == "fetch_models"
+            assert "free space" in out["error"].lower()
+            assert out["recording"] is True
+            sc_after = json.loads(fx.systemctl_state.read_text(encoding="utf-8"))
+            assert sc_after["user_units"]["silvasonic.service"]["active"] is True
+            assert not (fx.root / "var" / "lib" / "silvasonic").exists()
+        finally:
+            fx.close()
+
+    def test_recorder_hotplugged_between_fetch_and_stop_recorders_refuses_before_data_move(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """s2-16 R3 M1: pre-stop guard refuses exit 1 with default flags, zero stops/rollback."""
+        fx = _setup_stage1_station(tmp_path)
+        try:
+            mod = _load_migrate_module(reload=True)
+            new_unit = "silvasonic-recorder@0869-0389-00000000FEED.service"
+            orig_write_creds = mod._step_write_credentials
+
+            def _hotplug_during_creds(
+                root: Path, state: dict[str, Any], *, gateway_address_arg: str | None
+            ) -> None:
+                orig_write_creds(root, state, gateway_address_arg=gateway_address_arg)
+                sc = json.loads(fx.systemctl_state.read_text(encoding="utf-8"))
+                sc["units"][new_unit] = {"active": True, "enabled": False, "pid": 9998}
+                fx.systemctl_state.write_text(json.dumps(sc), encoding="utf-8")
+
+            monkeypatch.setattr(mod, "_step_write_credentials", _hotplug_during_creds)
+
+            # Default flags (no --no-auto-rollback): must refuse exit 1 before stop_recorders
+            # begins, with no auto-rollback and zero Recorder stop calls.
+            code, out = _run_migrate_in_process(mod, fx, _forward_argv(fx), monkeypatch)
+            assert code == 1, out
+            assert out["ok"] is False
+            assert "rolled_back" not in out, out
+            assert out["recording"] is True, out
+            assert not (fx.root / "var" / "lib" / "silvasonic").exists()
+            calls = _read_calls(fx.log_file)
+            recorder_stops = [
+                c["args"]
+                for c in calls
+                if c["tool"] == "systemctl"
+                and c["args"][:1] == ["stop"]
+                and any(a.startswith("silvasonic-recorder@") for a in c["args"][1:])
+            ]
+            assert recorder_stops == [], recorder_stops
+            state_doc = json.loads(
+                (fx.root / "etc" / "silvasonic" / "stage2-migration" / "state.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            assert "stop_recorders" not in state_doc["begun_steps"], state_doc["begun_steps"]
+        finally:
+            fx.close()
+
+    def test_oversized_archive_download_is_bounded_and_aborted_early(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """s2-16 R2 L3: archive downloads must enforce an upper size cap before exhausting disk."""
+        member_bytes = b"M" * 100
+        archive_url = "https://example.invalid/wheels/huge-1.0.whl"
+        models = [
+            {
+                "id": "archive-bounded-v1",
+                "path": "birdnet/bounded.tflite",
+                "source_url": archive_url,
+                "size_bytes": len(member_bytes),
+                "sha256": hashlib.sha256(member_bytes).hexdigest(),
+                "license": "MIT",
+                "archive_url": archive_url,
+                "archive_sha256": "b" * 64,
+                "archive_member": "pkg/bounded.tflite",
+            }
+        ]
+        fx = _setup_stage1_station(tmp_path, include_model_in_data=False)
+        try:
+            s2_tb, s2_rel = _build_release_tarball(
+                tmp_path / "s2-l3",
+                version="0.13.0",
+                commit="55555555" * 5,
+                stage=2,
+                models=models,
+            )
+            fx.stage2_tarball = s2_tb
+            fx.stage2_release = s2_rel
+
+            cache_dir = tmp_path / "bounded-cache"
+            mod = _load_migrate_module(reload=True)
+            monkeypatch.setattr(mod, "_ARCHIVE_MAX_EXTRA_BYTES", 1024, raising=False)
+            orig_urlopen = mod.urllib.request.urlopen
+
+            oversized_body = b"X" * (64 * 1024)
+            bytes_served = [0]
+
+            class _CountingResp(_FakeHttpResponse):
+                def read(self, n: int = -1) -> bytes:
+                    chunk = super().read(min(n, 512) if n and n > 0 else 512)
+                    bytes_served[0] += len(chunk)
+                    return chunk
+
+            def _oversized_urlopen(req: Any, timeout: float = 30.0) -> Any:
+                url = req.full_url if hasattr(req, "full_url") else str(req)
+                if "127.0.0.1" in url or "localhost" in url:
+                    return orig_urlopen(req, timeout=timeout)
+                return _CountingResp(oversized_body, status=200)
+
+            monkeypatch.setattr(mod.urllib.request, "urlopen", _oversized_urlopen)
+
+            code, out = _run_migrate_in_process(
+                mod, fx, _forward_argv(fx, "--models-cache", str(cache_dir)), monkeypatch
+            )
+            assert code == 1, out
+            assert out["failed_step"] == "fetch_models"
+            assert out["recording"] is True
+            assert "maximum allowed size" in out["error"].lower(), out
+            # Must abort shortly past 100 + 1024 = 1124 bytes, long before reading all 64 KiB.
+            assert bytes_served[0] <= 2048, bytes_served[0]
+            assert not (cache_dir / ".huge-1.0.whl.part").exists()
+        finally:
+            fx.close()
+
+    def test_default_internal_models_cache_is_cleaned_up_after_verify_stage2(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """s2-16 R2 L4: default /etc/.../models-cache is removed once Stage 2 verifies cleanly."""
+        fx = _setup_stage1_station(tmp_path, include_model_in_data=False)
+        try:
+            mod = _load_migrate_module(reload=True)
+            orig_urlopen = mod.urllib.request.urlopen
+
+            def _serve_model(req: Any, timeout: float = 30.0) -> Any:
+                url = req.full_url if hasattr(req, "full_url") else str(req)
+                if "127.0.0.1" in url or "localhost" in url:
+                    return orig_urlopen(req, timeout=timeout)
+                return _FakeHttpResponse(_TEST_MODEL_BYTES, status=200)
+
+            monkeypatch.setattr(mod.urllib.request, "urlopen", _serve_model)
+
+            # Omit --models-cache so forward uses the default internal cache under state dir.
+            code, out = _run_migrate_in_process(mod, fx, _forward_argv(fx), monkeypatch)
+            assert code == 0, out
+            assert (
+                fx.root / "var" / "lib" / "silvasonic" / "models" / _TEST_MODEL_REL
+            ).read_bytes() == _TEST_MODEL_BYTES
+            default_cache = fx.root / "etc" / "silvasonic" / "stage2-migration" / "models-cache"
+            assert not default_cache.exists(), "default internal models-cache must be cleaned up"
+        finally:
+            fx.close()
+
+    def test_check_and_forward_agree_on_free_space_when_models_are_prefilled_in_cache(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """s2-16 R3 L5: check and forward must reserve the exact same model install space."""
+        model_bytes = b"P" * (4 * 1024 * 1024)  # 4 MiB pre-filled in --models-cache
+        models = [
+            {
+                "id": "prefilled-4m-v1",
+                "path": "birdnet/prefilled.onnx",
+                "source_url": "https://example.invalid/models/prefilled.onnx",
+                "size_bytes": len(model_bytes),
+                "sha256": hashlib.sha256(model_bytes).hexdigest(),
+                "license": "MIT",
+            }
+        ]
+        fx = _setup_stage1_station(tmp_path, include_model_in_data=False)
+        try:
+            s2_tb, s2_rel = _build_release_tarball(
+                tmp_path / "s2-l5",
+                version="0.13.0",
+                commit="66666666" * 5,
+                stage=2,
+                models=models,
+            )
+            fx.stage2_tarball = s2_tb
+            fx.stage2_release = s2_rel
+
+            cache_dir = tmp_path / "prefilled-cache"
+            (cache_dir / "birdnet").mkdir(parents=True)
+            (cache_dir / "birdnet" / "prefilled.onnx").write_bytes(model_bytes)
+
+            mod = _load_migrate_module(reload=True)
+            db_bytes = mod._database_total_bytes(fx.old_data_dir / "database" / "silvasonic.db")
+            one_gib = 1024 * 1024 * 1024
+
+            # Free space covers 2*db + 1 GiB + 1 MiB, which is below the 4 MiB install requirement.
+            tight_free = one_gib + 2 * db_bytes + (1 * 1024 * 1024)
+            monkeypatch.setattr(mod, "_disk_free_bytes", lambda _p: tight_free)
+            c_chk, o_chk = _run_migrate_in_process(
+                mod, fx, _check_argv(fx, "--models-cache", str(cache_dir)), monkeypatch
+            )
+            assert c_chk == 3, o_chk
+            assert "free_space" in [p["name"] for p in o_chk["failed_preconditions"]], o_chk
+
+            # At exact boundary (2*db + 1 GiB + 4 MiB), both check and forward agree and pass.
+            exact_free = one_gib + 2 * db_bytes + len(model_bytes)
+            monkeypatch.setattr(mod, "_disk_free_bytes", lambda _p: exact_free)
+            c_ok, o_ok = _run_migrate_in_process(
+                mod, fx, _check_argv(fx, "--models-cache", str(cache_dir)), monkeypatch
+            )
+            assert c_ok == 0, o_ok
+            c_fwd, o_fwd = _run_migrate_in_process(
+                mod, fx, _forward_argv(fx, "--models-cache", str(cache_dir)), monkeypatch
+            )
+            assert c_fwd == 0, o_fwd
+        finally:
+            fx.close()
+
+    def test_cache_deleted_before_stop_recorders_refuses_exit_1_without_stopping_recorders(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """s2-16 rv1 L6: cache lost before Step 8 refuses exit 1 without stopping Recorders."""
+        fx = _setup_stage1_station(tmp_path, include_model_in_data=False)
+        try:
+            cache_dir = tmp_path / "l6-cache"
+            (cache_dir / "birdnet").mkdir(parents=True)
+            (cache_dir / _TEST_MODEL_REL).write_bytes(_TEST_MODEL_BYTES)
+
+            mod = _load_migrate_module(reload=True)
+            orig_write_creds = mod._step_write_credentials
+
+            def _delete_cache_at_step7(
+                root: Path, state: dict[str, Any], *, gateway_address_arg: str | None
+            ) -> None:
+                orig_write_creds(root, state, gateway_address_arg=gateway_address_arg)
+                (cache_dir / _TEST_MODEL_REL).unlink()
+
+            monkeypatch.setattr(mod, "_step_write_credentials", _delete_cache_at_step7)
+
+            code, out = _run_migrate_in_process(
+                mod, fx, _forward_argv(fx, "--models-cache", str(cache_dir)), monkeypatch
+            )
+            assert code == 1, out
+            assert out["ok"] is False
+            assert "rolled_back" not in out, out
+            assert out["recording"] is True, out
+            assert not (fx.root / "var" / "lib" / "silvasonic").exists()
+            calls = _read_calls(fx.log_file)
+            recorder_stops = [
+                c["args"]
+                for c in calls
+                if c["tool"] == "systemctl"
+                and c["args"][:1] == ["stop"]
+                and any(a.startswith("silvasonic-recorder@") for a in c["args"][1:])
+            ]
+            assert recorder_stops == [], recorder_stops
+            state_doc = json.loads(
+                (fx.root / "etc" / "silvasonic" / "stage2-migration" / "state.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            assert "stop_recorders" not in state_doc["begun_steps"], state_doc["begun_steps"]
+        finally:
+            fx.close()
+
+
+@pytest.mark.unit
+class TestMigrateStage1ImagesAndRollback:
+    """s2-16 R2: ExecStop removes containers while images remain; rollback guards missing images."""
+
+    def test_forward_leaves_podman_ps_a_empty_and_rollback_restores_stack_and_recorders(
+        self, tmp_path: Path
+    ) -> None:
+        fx = _setup_stage1_station(tmp_path, exec_stop_removes_containers=True)
+        try:
+            expected_images = [
+                "localhost/silvasonic_api:latest",
+                "localhost/silvasonic_controller:latest",
+                "localhost/silvasonic_gateway:latest",
+            ]
+            c_chk, o_chk, _ = fx.run_migrate(_check_argv(fx))
+            assert c_chk == 0, o_chk
+            assert o_chk["stage1_images"] == expected_images
+
+            c_fwd, o_fwd, _ = fx.run_migrate(_forward_argv(fx))
+            assert c_fwd == 0, o_fwd
+            assert o_fwd["ok"] is True
+
+            state_path = fx.root / "etc" / "silvasonic" / "stage2-migration" / "state.json"
+            state_doc = json.loads(state_path.read_text(encoding="utf-8"))
+            assert state_doc["stage1_images"] == expected_images
+
+            # After forward, ExecStop removed every container (`podman ps -a` is empty).
+            p_state = json.loads((fx.tmp_path / "podman-state.json").read_text(encoding="utf-8"))
+            assert p_state["containers"] == []
+            assert p_state["images"] == expected_images
+
+            # Rollback still succeeds from images + checkout + .env, bringing unit + Recorders up.
+            c_rb, o_rb, _ = fx.run_migrate(_rollback_argv(fx))
+            assert c_rb == 0, o_rb
+            assert o_rb["ok"] is True
+            assert o_rb["recording"] is True
+            sc_state = json.loads(fx.systemctl_state.read_text(encoding="utf-8"))
+            assert sc_state["user_units"]["silvasonic.service"]["enabled"] is True
+            assert sc_state["user_units"]["silvasonic.service"]["active"] is True
+            p_after = json.loads((fx.tmp_path / "podman-state.json").read_text(encoding="utf-8"))
+            assert len(p_after["containers"]) == len(expected_images)
+        finally:
+            fx.close()
+
+    def test_rollback_refuses_exit_3_when_required_image_missing_leaving_stage2_active(
+        self, tmp_path: Path
+    ) -> None:
+        fx = _setup_stage1_station(tmp_path, exec_stop_removes_containers=True)
+        try:
+            c_fwd, o_fwd, _ = fx.run_migrate(_forward_argv(fx))
+            assert c_fwd == 0, o_fwd
+
+            # Remove one required Stage 1 image from Podman's local store.
+            p_path = fx.tmp_path / "podman-state.json"
+            p_state = json.loads(p_path.read_text(encoding="utf-8"))
+            missing_img = "localhost/silvasonic_api:latest"
+            p_state["images"] = [img for img in p_state["images"] if img != missing_img]
+            p_path.write_text(json.dumps(p_state), encoding="utf-8")
+
+            fx.log_file.unlink()
+            c_rb, o_rb, _ = fx.run_migrate(_rollback_argv(fx))
+            assert c_rb == 3, o_rb
+            assert o_rb["ok"] is False
+            assert o_rb["failed_step"] == "rollback_stage1_images_preflight"
+            assert missing_img in o_rb["error"]
+            assert o_rb["missing_images"] == [missing_img]
+            assert o_rb["recording"] is True
+
+            # Station stays untouched on Stage 2: nothing was stopped.
+            rb_calls = _read_calls(fx.log_file)
+            assert not any(
+                c["tool"] == "systemctl" and c["args"][:1] == ["stop"] for c in rb_calls
+            ), rb_calls
+            sc_state = json.loads(fx.systemctl_state.read_text(encoding="utf-8"))
+            assert sc_state["units"]["silvasonic.target"]["active"] is True
+            cur_rel = (fx.root / "opt" / "silvasonic" / "current").resolve().name
+            assert cur_rel == fx.stage2_release
+        finally:
+            fx.close()
+
+    def test_rollback_refuses_exit_3_when_old_checkout_missing_leaving_stage2_active(
+        self, tmp_path: Path
+    ) -> None:
+        fx = _setup_stage1_station(tmp_path, exec_stop_removes_containers=True)
+        try:
+            c_fwd, o_fwd, _ = fx.run_migrate(_forward_argv(fx))
+            assert c_fwd == 0, o_fwd
+
+            # Remove the old Stage 1 checkout directory.
+            shutil.rmtree(fx.old_repo_dir)
+            fx.log_file.unlink()
+
+            c_rb, o_rb, _ = fx.run_migrate(_rollback_argv(fx))
+            assert c_rb == 3, o_rb
+            assert o_rb["ok"] is False
+            assert o_rb["recording"] is True
+            rb_calls = _read_calls(fx.log_file)
+            assert not any(
+                c["tool"] == "systemctl" and c["args"][:1] == ["stop"] for c in rb_calls
+            ), rb_calls
+            cur_rel = (fx.root / "opt" / "silvasonic" / "current").resolve().name
+            assert cur_rel == fx.stage2_release
+        finally:
+            fx.close()
+
+    def test_empty_containers_derives_images_from_compose_yml_and_guards_rollback(
+        self, tmp_path: Path
+    ) -> None:
+        """s2-16 M2: compose.yml supplies stage1_images when podman ps -a is empty at check time."""
+        compose_images = [
+            "docker.io/library/redis:8-alpine",
+            "localhost/silvasonic_controller:latest",
+            "localhost/silvasonic_gateway:latest",
+        ]
+        fx = _setup_stage1_station(
+            tmp_path,
+            podman_containers=[],
+            podman_images=list(compose_images),
+            exec_stop_removes_containers=True,
+        )
+        try:
+            (fx.old_repo_dir / "compose.yml").write_text(
+                "\n".join(
+                    [
+                        "name: silvasonic",
+                        "services:",
+                        "  gateway:",
+                        "    build:",
+                        "      context: .",
+                        "      dockerfile: services/gateway/Containerfile",
+                        "  controller:",
+                        "    build:",
+                        "      context: .",
+                        "  redis:",
+                        "    image: docker.io/library/redis:8-alpine",
+                        "  birdnet:",
+                        '    profiles: ["managed"]',
+                        "    build:",
+                        "      context: .",
+                        "  fleet-agent:",
+                        "    profiles:",
+                        "      - fleet",
+                        "    build:",
+                        "      context: .",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            c_chk, o_chk, _ = fx.run_migrate(_check_argv(fx))
+            assert c_chk == 0, o_chk
+            assert o_chk["stage1_images"] == compose_images, o_chk
+
+            c_fwd, o_fwd, _ = fx.run_migrate(_forward_argv(fx))
+            assert c_fwd == 0, o_fwd
+
+            p_path = fx.tmp_path / "podman-state.json"
+            p_state = json.loads(p_path.read_text(encoding="utf-8"))
+            p_state["images"] = [
+                img for img in p_state["images"] if img != "docker.io/library/redis:8-alpine"
+            ]
+            p_path.write_text(json.dumps(p_state), encoding="utf-8")
+
+            fx.log_file.unlink()
+            c_rb, o_rb, _ = fx.run_migrate(_rollback_argv(fx))
+            assert c_rb == 3, o_rb
+            assert o_rb["failed_step"] == "rollback_stage1_images_preflight"
+            assert o_rb["missing_images"] == ["docker.io/library/redis:8-alpine"]
+            assert o_rb["recording"] is True
+            rb_calls = _read_calls(fx.log_file)
+            assert not any(
+                c["tool"] == "systemctl" and c["args"][:1] == ["stop"] for c in rb_calls
+            ), rb_calls
+        finally:
+            fx.close()
+
+    def test_empty_containers_and_no_compose_yml_still_guards_empty_podman_store_on_rollback(
+        self, tmp_path: Path
+    ) -> None:
+        """s2-16 M2: rollback refuses exit 3 when image store is empty even without containers."""
+        fx = _setup_stage1_station(
+            tmp_path,
+            podman_containers=[],
+            podman_images=["localhost/silvasonic_api:latest"],
+            exec_stop_removes_containers=True,
+        )
+        try:
+            # With no containers and no compose.yml, check falls back to local podman images.
+            c_chk, o_chk, _ = fx.run_migrate(_check_argv(fx))
+            assert c_chk == 0, o_chk
+            assert o_chk["stage1_images"] == ["localhost/silvasonic_api:latest"], o_chk
+
+            c_fwd, o_fwd, _ = fx.run_migrate(_forward_argv(fx))
+            assert c_fwd == 0, o_fwd
+
+            # Wipe Podman's local store and also clear stage1_images to test the empty-store guard.
+            p_path = fx.tmp_path / "podman-state.json"
+            p_state = json.loads(p_path.read_text(encoding="utf-8"))
+            p_state["images"] = []
+            p_path.write_text(json.dumps(p_state), encoding="utf-8")
+
+            state_path = fx.root / "etc" / "silvasonic" / "stage2-migration" / "state.json"
+            state_doc = json.loads(state_path.read_text(encoding="utf-8"))
+            state_doc["stage1_images"] = []
+            state_path.write_text(json.dumps(state_doc, indent=2) + "\n", encoding="utf-8")
+
+            fx.log_file.unlink()
+            c_rb, o_rb, _ = fx.run_migrate(_rollback_argv(fx))
+            assert c_rb == 3, o_rb
+            assert o_rb["failed_step"] == "rollback_stage1_images_preflight"
+            assert o_rb["recording"] is True
+            rb_calls = _read_calls(fx.log_file)
+            assert not any(
+                c["tool"] == "systemctl" and c["args"][:1] == ["stop"] for c in rb_calls
+            ), rb_calls
+        finally:
+            fx.close()
+
+    def test_native_readme_documents_real_cutover_facts_and_what_stays(self) -> None:
+        """s2-16 R2 & R4: deploy/native/README.md matches facts from the first station cut-over."""
+        readme = (_NATIVE_DIR / "README.md").read_text(encoding="utf-8")
+        cutover_section = readme.split("## Moving a Stage 1 station to Stage 2", 1)[1]
+        assert "not yet been run on a physical station" not in cutover_section
+        assert "15 s" in cutover_section
+        assert "9 of 9" in cutover_section or "9/9" in cutover_section
+        assert "systemd-run --wait --collect" in cutover_section
+        assert "setsid" in cutover_section and "nohup" in cutover_section
+        assert "exit code" in cutover_section.lower()
+        assert "rclone" in cutover_section
+        assert ":80" in cutover_section and "8080" in cutover_section
+        assert "--offline-models" in cutover_section
+        assert "stopped Stage 1 container stack" not in cutover_section
+        assert "containers" in cutover_section and "images" in cutover_section
+        assert "sha256" in cutover_section.lower() or "SHA-256" in cutover_section
+
+
+@pytest.mark.unit
+class TestMigrateUserLingering:
+    """s2-16 R3 (c): disable container-user lingering after forward if no other user unit exists."""
+
+    def test_forward_disables_user_linger_when_no_other_unit_enabled_and_rollback_reenables_it(
+        self, tmp_path: Path
+    ) -> None:
+        fx = _setup_stage1_station(
+            tmp_path,
+            user_linger_enabled=True,
+            other_enabled_user_units=[],
+        )
+        try:
+            c_chk, o_chk, _ = fx.run_migrate(_check_argv(fx))
+            assert c_chk == 0, o_chk
+            assert o_chk["container_service"]["linger_enabled"] is True, o_chk
+
+            c_fwd, o_fwd, _ = fx.run_migrate(_forward_argv(fx))
+            assert c_fwd == 0, o_fwd
+
+            state_path = fx.root / "etc" / "silvasonic" / "stage2-migration" / "state.json"
+            state_doc = json.loads(state_path.read_text(encoding="utf-8"))
+            assert state_doc["container_user_linger_enabled_before"] is True
+            assert state_doc["container_user_linger_disabled"] is True
+
+            c_user = state_doc["container_user"]
+            lc_path = fx.tmp_path / "loginctl-state.json"
+            lc_after_fwd = json.loads(lc_path.read_text(encoding="utf-8"))
+            assert lc_after_fwd["linger"][c_user] is False
+
+            c_rb, o_rb, _ = fx.run_migrate(_rollback_argv(fx))
+            assert c_rb == 0, o_rb
+            lc_after_rb = json.loads(lc_path.read_text(encoding="utf-8"))
+            assert lc_after_rb["linger"][c_user] is True
+            state_after_rb = json.loads(state_path.read_text(encoding="utf-8"))
+            assert state_after_rb["container_user_linger_disabled"] is False
+        finally:
+            fx.close()
+
+    def test_forward_keeps_user_linger_enabled_when_other_user_unit_is_enabled(
+        self, tmp_path: Path
+    ) -> None:
+        fx = _setup_stage1_station(
+            tmp_path,
+            user_linger_enabled=True,
+            other_enabled_user_units=["backup.timer"],
+        )
+        try:
+            c_fwd, o_fwd, _ = fx.run_migrate(_forward_argv(fx))
+            assert c_fwd == 0, o_fwd
+
+            state_path = fx.root / "etc" / "silvasonic" / "stage2-migration" / "state.json"
+            state_doc = json.loads(state_path.read_text(encoding="utf-8"))
+            assert state_doc["container_user_linger_enabled_before"] is True
+            assert state_doc["container_user_linger_disabled"] is False
+
+            c_user = state_doc["container_user"]
+            lc_path = fx.tmp_path / "loginctl-state.json"
+            lc_after_fwd = json.loads(lc_path.read_text(encoding="utf-8"))
+            assert lc_after_fwd["linger"][c_user] is True
+            calls = _read_calls(fx.log_file)
+            assert not any(
+                c["tool"] == "loginctl" and c["args"][:1] == ["disable-linger"] for c in calls
+            ), calls
+        finally:
+            fx.close()
+
+    def test_rollback_reenables_linger_before_podman_precheck_and_reverts_on_refusal(
+        self, tmp_path: Path
+    ) -> None:
+        """s2-16 rv1 H1: rollback must re-enable lingering before running podman images."""
+        fx = _setup_stage1_station(
+            tmp_path,
+            exec_stop_removes_containers=True,
+            user_linger_enabled=True,
+            other_enabled_user_units=[],
+            require_linger_for_user_session=True,
+        )
+        try:
+            c_fwd, o_fwd, _ = fx.run_migrate(_forward_argv(fx))
+            assert c_fwd == 0, o_fwd
+            state_path = fx.root / "etc" / "silvasonic" / "stage2-migration" / "state.json"
+            state_doc = json.loads(state_path.read_text(encoding="utf-8"))
+            assert state_doc["container_user_linger_disabled"] is True
+            c_user = state_doc["container_user"]
+            lc_path = fx.tmp_path / "loginctl-state.json"
+            assert json.loads(lc_path.read_text(encoding="utf-8"))["linger"][c_user] is False
+
+            # 1. rollback --dry-run must NOT mutate lingering and must still succeed with warning.
+            fx.log_file.unlink(missing_ok=True)
+            c_dry, o_dry, _ = fx.run_migrate(_rollback_argv(fx, "--dry-run"))
+            assert c_dry == 0, o_dry
+            assert json.loads(lc_path.read_text(encoding="utf-8"))["linger"][c_user] is False
+            assert any("linger" in w.lower() for w in o_dry["warnings"]), o_dry["warnings"]
+            assert not any(
+                c["tool"] == "loginctl" and c["args"][:1] in (["enable-linger"], ["disable-linger"])
+                for c in _read_calls(fx.log_file)
+            )
+
+            # 2. Missing image on live rollback -> refuses exit 3 and restores linger back to off.
+            p_path = fx.tmp_path / "podman-state.json"
+            p_orig = json.loads(p_path.read_text(encoding="utf-8"))
+            p_missing = dict(p_orig)
+            p_missing["images"] = [
+                img for img in p_orig["images"] if img != "localhost/silvasonic_api:latest"
+            ]
+            p_path.write_text(json.dumps(p_missing), encoding="utf-8")
+
+            c_ref, o_ref, _ = fx.run_migrate(_rollback_argv(fx))
+            assert c_ref == 3, o_ref
+            assert o_ref["failed_step"] == "rollback_stage1_images_preflight"
+            assert o_ref["missing_images"] == ["localhost/silvasonic_api:latest"]
+            assert json.loads(lc_path.read_text(encoding="utf-8"))["linger"][c_user] is False
+            assert (
+                json.loads(state_path.read_text(encoding="utf-8"))["container_user_linger_disabled"]
+                is True
+            )
+
+            # 3. Restore missing image -> live rollback re-enables linger, inspects Podman, exits 0.
+            p_path.write_text(json.dumps(p_orig), encoding="utf-8")
+            c_rb, o_rb, _ = fx.run_migrate(_rollback_argv(fx))
+            assert c_rb == 0, o_rb
+            assert o_rb["recording"] is True
+            assert json.loads(lc_path.read_text(encoding="utf-8"))["linger"][c_user] is True
+            assert (
+                json.loads(state_path.read_text(encoding="utf-8"))["container_user_linger_disabled"]
+                is False
+            )
+        finally:
+            fx.close()
+
+    def test_rollback_waits_for_user_manager_bus_after_enable_linger(self, tmp_path: Path) -> None:
+        """s2-16 rv1 L1: rollback polls until user@<uid>.service bus responds after linger."""
+        fx = _setup_stage1_station(
+            tmp_path,
+            exec_stop_removes_containers=True,
+            user_linger_enabled=True,
+            other_enabled_user_units=[],
+            require_linger_for_user_session=True,
+        )
+        try:
+            c_fwd, o_fwd, _ = fx.run_migrate(_forward_argv(fx))
+            assert c_fwd == 0, o_fwd
+
+            # Simulate async user@<uid>.service startup: first 2 user-session calls after
+            # loginctl enable-linger fail with "Failed to connect to bus".
+            lc_path = fx.tmp_path / "loginctl-state.json"
+            lc_doc = json.loads(lc_path.read_text(encoding="utf-8"))
+            lc_doc["bus_delay_on_enable_linger"] = 2
+            lc_path.write_text(json.dumps(lc_doc), encoding="utf-8")
+
+            c_rb, o_rb, _ = fx.run_migrate(_rollback_argv(fx))
+            assert c_rb == 0, o_rb
+            assert o_rb["recording"] is True
+            assert (
+                json.loads(lc_path.read_text(encoding="utf-8"))["user_manager_bus_delay_calls"] == 0
+            )
+        finally:
+            fx.close()
+
+    def test_dry_run_plans_announce_linger_disable_and_enable(self, tmp_path: Path) -> None:
+        """s2-16 rv1 L2: forward/rollback dry-run plans must announce linger changes (intent)."""
+        # Case A: linger enabled and no other user unit -> forward plan names disable-linger,
+        # and after forward, rollback --dry-run plan names enable-linger.
+        fx_a = _setup_stage1_station(
+            tmp_path / "case-a",
+            user_linger_enabled=True,
+            other_enabled_user_units=[],
+        )
+        try:
+            c_fd, o_fd, _ = fx_a.run_migrate(_forward_argv(fx_a, "--dry-run"))
+            assert c_fd == 0, o_fd
+            assert any("disable-linger" in step for step in o_fd["plan"]), o_fd["plan"]
+
+            c_fwd, o_fwd, _ = fx_a.run_migrate(_forward_argv(fx_a))
+            assert c_fwd == 0, o_fwd
+
+            c_rd, o_rd, _ = fx_a.run_migrate(_rollback_argv(fx_a, "--dry-run"))
+            assert c_rd == 0, o_rd
+            assert any("enable-linger" in step for step in o_rd["plan"]), o_rd["plan"]
+        finally:
+            fx_a.close()
+
+        # Case B: another enabled user unit exists -> forward plan must NOT announce disable-linger.
+        fx_b = _setup_stage1_station(
+            tmp_path / "case-b",
+            user_linger_enabled=True,
+            other_enabled_user_units=["backup.timer"],
+        )
+        try:
+            c_fdb, o_fdb, _ = fx_b.run_migrate(_forward_argv(fx_b, "--dry-run"))
+            assert c_fdb == 0, o_fdb
+            assert not any("disable-linger" in step for step in o_fdb["plan"]), o_fdb["plan"]
+        finally:
+            fx_b.close()

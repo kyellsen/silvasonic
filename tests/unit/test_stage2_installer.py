@@ -3512,6 +3512,136 @@ class TestStage2ModelStaging:
         assert victim.stat().st_nlink == 1, "root victim file was hard-linked into models/!"
         assert list(dir_b.glob("model.onnx.replaced-*")) == []
 
+    def test_offline_models_stages_from_cache_and_refuses_missing_without_network(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """s2-16 R1: --offline-models stages verified cache assets and refuses missing assets."""
+        root, data_dir = _setup_station_root(tmp_path)
+        bin_dir, _, _ = _install_fake_tools(tmp_path, root=root)
+        _init_station_env(bin_dir, root)
+
+        cache_dir = tmp_path / "models-cache"
+        (cache_dir / "birdnet").mkdir(parents=True)
+        direct_bytes = b"OFFLINE-DIRECT-WEIGHTS" * 16
+        (cache_dir / "birdnet" / "direct.onnx").write_bytes(direct_bytes)
+
+        member_bytes = b"OFFLINE-ZIP-MEMBER" * 16
+        whl_path, whl_sha = _make_zip_file(
+            cache_dir / "pkg-1.0.whl",
+            {"pkg/model.tflite": member_bytes},
+        )
+        _ = whl_path
+        whl_url = "https://example.invalid/wheels/pkg-1.0.whl"
+        models = [
+            {
+                "id": "direct-model",
+                "path": "birdnet/direct.onnx",
+                "source_url": "https://example.invalid/models/direct.onnx",
+                "size_bytes": len(direct_bytes),
+                "sha256": hashlib.sha256(direct_bytes).hexdigest(),
+                "license": "MIT",
+            },
+            {
+                "id": "archive-model",
+                "path": "birdnet/model.tflite",
+                "source_url": whl_url,
+                "size_bytes": len(member_bytes),
+                "sha256": hashlib.sha256(member_bytes).hexdigest(),
+                "license": "MIT",
+                "archive_url": whl_url,
+                "archive_sha256": whl_sha,
+                "archive_member": "pkg/model.tflite",
+            },
+        ]
+        tb, rel_id = _build_stage2_tarball(tmp_path, stage=2, models=models)
+
+        # 1. Missing direct asset with --offline-models fails with EXIT_VERIFICATION (4).
+        empty_cache = tmp_path / "empty-cache"
+        empty_cache.mkdir()
+        code_miss, out_miss = _run_installer(
+            bin_dir,
+            [
+                "--root",
+                str(root),
+                "install",
+                "--offline-models",
+                "--models-cache",
+                str(empty_cache),
+                "--no-start-target",
+                str(tb),
+            ],
+        )
+        assert code_miss == 4, out_miss
+        assert out_miss["ok"] is False
+        assert "offline" in out_miss["error"].lower()
+
+        # 2. Dry-run with --offline-models and missing asset also refuses with exit 4.
+        code_dry_miss, out_dry_miss = _run_installer(
+            bin_dir,
+            [
+                "--root",
+                str(root),
+                "--dry-run",
+                "install",
+                "--offline-models",
+                "--models-cache",
+                str(empty_cache),
+                "--no-start-target",
+                str(tb),
+            ],
+        )
+        assert code_dry_miss == 4, out_dry_miss
+        assert "offline" in out_dry_miss["error"].lower()
+
+        # 3. Missing archive asset with --offline-models fails with exit 4, zero network calls.
+        inst = _load_module("silvasonic_install_offline_r1", _INSTALL_SCRIPT)
+        monkeypatch.setattr(
+            inst.urllib.request,
+            "urlopen",
+            lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("unexpected network call")),
+        )
+        partial_cache = tmp_path / "partial-cache"
+        (partial_cache / "birdnet").mkdir(parents=True)
+        (partial_cache / "birdnet" / "direct.onnx").write_bytes(direct_bytes)
+        env_obj = inst.read_station_env(root)
+        owner_obj = inst.resolve_data_root_owner(root, env_obj.data_root)
+        with pytest.raises(inst.InstallerError) as exc_arch:
+            inst._stage_models(
+                root,
+                env_obj,
+                owner_obj,
+                models,
+                models_cache=partial_cache,
+                dry_run=False,
+                actions=[],
+                offline_models=True,
+            )
+        assert exc_arch.value.code == inst.EXIT_VERIFICATION
+        assert "offline" in str(exc_arch.value).lower()
+
+        # 4. Complete cache with --offline-models succeeds and stages both models offline.
+        shutil.rmtree(data_dir / "models")
+        code_ok, out_ok = _run_installer(
+            bin_dir,
+            [
+                "--root",
+                str(root),
+                "install",
+                "--offline-models",
+                "--models-cache",
+                str(cache_dir),
+                "--no-start-target",
+                str(tb),
+            ],
+        )
+        assert code_ok == 0, out_ok
+        assert out_ok["ok"] is True
+        assert out_ok["release_id"] == rel_id
+        assert out_ok["models"]["fetched"] == 2
+        assert out_ok["models"]["offline"] is True
+        assert (data_dir / "models" / "birdnet" / "direct.onnx").read_bytes() == direct_bytes
+        assert (data_dir / "models" / "birdnet" / "model.tflite").read_bytes() == member_bytes
+
 
 def _create_station_sqlite_db(
     db_path: Path,

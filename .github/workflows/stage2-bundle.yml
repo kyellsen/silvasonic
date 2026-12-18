@@ -444,6 +444,228 @@ jobs:
             /usr/bin/caddy validate \
               --config "$FAKE_ROOT/etc/caddy/Caddyfile" \
               --adapter caddyfile
+
+          echo "=== Proof 6: Offline model-cache install proof (--offline-models) ==="
+          OFFLINE_WORK="/tmp/silvasonic-offline-proof"
+          OFFLINE_ROOT="$OFFLINE_WORK/empty-root"
+          EMPTY_CACHE="$OFFLINE_WORK/empty-cache"
+          CACHE_ROOT="$OFFLINE_WORK/cache-root"
+          POPULATED_CACHE="$OFFLINE_WORK/populated-cache"
+          CACHE_TARBALL="/root/silvasonic-stage2-proof/offline-cache-proof.tar.zst"
+          rm -rf "$OFFLINE_WORK" "$CACHE_TARBALL"
+          install -d -m 0755 \
+            "$OFFLINE_ROOT/proc" "$OFFLINE_ROOT/usr/bin" "$OFFLINE_ROOT/var/lib" \
+            "$CACHE_ROOT/proc" "$CACHE_ROOT/usr/bin" "$CACHE_ROOT/var/lib"
+          install -d -m 0755 -o silvasonic -g silvasonic \
+            "$OFFLINE_ROOT/var/lib/silvasonic" "$OFFLINE_ROOT/var/lib/silvasonic/recorder" \
+            "$CACHE_ROOT/var/lib/silvasonic" "$CACHE_ROOT/var/lib/silvasonic/recorder"
+          install -d -m 0700 "$EMPTY_CACHE" "$POPULATED_CACHE"
+          printf 'MemTotal:        4194304 kB\nMemFree:          512000 kB\nMemAvailable:    1024000 kB\n' \
+            > "$OFFLINE_ROOT/proc/meminfo"
+          cp "$OFFLINE_ROOT/proc/meminfo" "$CACHE_ROOT/proc/meminfo"
+          install -m 0755 /usr/bin/caddy "$OFFLINE_ROOT/usr/bin/caddy"
+          install -m 0755 /usr/bin/caddy "$CACHE_ROOT/usr/bin/caddy"
+
+          # 6a. Real bundle against an empty cache with --offline-models must refuse (exit 4, no download).
+          PATH="$INSTALL_PATH" python3 -I /root/silvasonic-stage2-proof/install.py \
+            --root "$OFFLINE_ROOT" init-env \
+            --data-root /var/lib/silvasonic \
+            --runtime-path /run/silvasonic
+          rc_empty=0
+          PATH="$INSTALL_PATH" python3 -I /root/silvasonic-stage2-proof/install.py \
+            --root "$OFFLINE_ROOT" install \
+            --offline-models --models-cache "$EMPTY_CACHE" --no-start-target \
+            "/root/silvasonic-stage2-proof/${TARBALL_NAME}" \
+            > "$OFFLINE_WORK/empty-cache.json" || rc_empty=$?
+          test "$rc_empty" -eq 4
+
+          # 6b. Build a cache-backed Stage 2 proof tarball reusing the real bundle's host files
+          #     and unreachable https://127.0.0.1:1/ model URLs; populate cache with verified files.
+          PYTHONDONTWRITEBYTECODE=1 python3 -B - \
+            "/root/silvasonic-stage2-proof/${TARBALL_NAME}" \
+            "$CACHE_TARBALL" \
+            "$POPULATED_CACHE" \
+            "$OFFLINE_WORK/empty-cache.json" <<'PYEOF'
+          import hashlib
+          import io
+          import json
+          import os
+          import subprocess
+          import sys
+          import tarfile
+          import zipfile
+          from pathlib import Path
+
+          real_tb = Path(sys.argv[1])
+          out_tb = Path(sys.argv[2])
+          cache_dir = Path(sys.argv[3])
+          empty_res_path = Path(sys.argv[4])
+
+          empty_res = json.loads(empty_res_path.read_text(encoding="utf-8"))
+          assert empty_res.get("ok") is False, empty_res
+          assert "offline" in str(empty_res.get("error", "")).lower(), empty_res
+
+          raw_tar_proc = subprocess.run(
+              ["zstd", "-q", "-d", "-c", str(real_tb)],
+              capture_output=True,
+              check=True,
+          )
+          entries: dict[str, tuple[bytes, bool, str]] = {}
+          with tarfile.open(fileobj=io.BytesIO(raw_tar_proc.stdout), mode="r:") as tf:
+              mf = json.loads(tf.extractfile("manifest.json").read().decode("utf-8"))
+              orig_by_path = {a["path"]: a for a in mf["artifacts"]}
+              for member in tf.getmembers():
+                  if not member.isfile():
+                      continue
+                  if member.name.startswith("deploy/native/") or member.name.startswith("web/"):
+                      fh = tf.extractfile(member)
+                      assert fh is not None
+                      meta = orig_by_path.get(member.name, {})
+                      entries[member.name] = (
+                          fh.read(),
+                          bool(meta.get("executable", bool(member.mode & 0o111))),
+                          str(meta.get("kind", "config")),
+                      )
+
+          rel_version = "0.13.0"
+          rel_commit = "d" * 40
+          rel_id = f"{rel_version}+{rel_commit[:8]}"
+          entries["bin/silvasonic-recorder"] = (
+              f"#!/bin/sh\necho 'silvasonic-recorder {rel_id}'\n".encode("utf-8"),
+              True,
+              "binary",
+          )
+          entries["venv/bin/python"] = (
+              b"#!/bin/sh\nexit 0\n",
+              True,
+              "python_env",
+          )
+          entries["release.env"] = (
+              f"SILVASONIC_RELEASE_VERSION={rel_id}\n".encode("utf-8"),
+              False,
+              "config",
+          )
+
+          direct_bytes = b"STAGE2-PROOF6-DIRECT-MODEL\n" * 16
+          member_bytes = b"STAGE2-PROOF6-ARCHIVE-MEMBER\n" * 16
+          (cache_dir / "birdnet").mkdir(parents=True, exist_ok=True)
+          (cache_dir / "birdnet" / "offline-direct.onnx").write_bytes(direct_bytes)
+
+          whl_path = cache_dir / "offline-pkg-1.0.whl"
+          with zipfile.ZipFile(whl_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+              zf.writestr("pkg/offline-member.tflite", member_bytes)
+          whl_sha = hashlib.sha256(whl_path.read_bytes()).hexdigest()
+          whl_url = "https://127.0.0.1:1/wheels/offline-pkg-1.0.whl"
+
+          artifacts = []
+          tar_rows = []
+          for rel, (data, is_exec, kind) in sorted(entries.items()):
+              artifacts.append(
+                  {
+                      "path": rel,
+                      "kind": kind,
+                      "size_bytes": len(data),
+                      "sha256": hashlib.sha256(data).hexdigest(),
+                      "executable": is_exec,
+                  }
+              )
+              tar_rows.append((rel, data, 0o755 if is_exec else 0o644))
+
+          new_manifest = {
+              "contract_version": 1,
+              "version": rel_version,
+              "commit": rel_commit,
+              "built_at": "2026-12-17T00:00:00Z",
+              "target_arch": mf["target_arch"],
+              "target_os": mf.get("target_os", "debian-13"),
+              "min_schema_version": 1,
+              "contracts": mf.get("contracts", {"release-manifest": "1.1.0"}),
+              "artifacts": artifacts,
+              "models": [
+                  {
+                      "id": "proof6-direct",
+                      "path": "birdnet/offline-direct.onnx",
+                      "source_url": "https://127.0.0.1:1/models/offline-direct.onnx",
+                      "size_bytes": len(direct_bytes),
+                      "sha256": hashlib.sha256(direct_bytes).hexdigest(),
+                      "license": "MIT",
+                  },
+                  {
+                      "id": "proof6-archive",
+                      "path": "birdnet/offline-member.tflite",
+                      "source_url": whl_url,
+                      "size_bytes": len(member_bytes),
+                      "sha256": hashlib.sha256(member_bytes).hexdigest(),
+                      "license": "MIT",
+                      "archive_url": whl_url,
+                      "archive_sha256": whl_sha,
+                      "archive_member": "pkg/offline-member.tflite",
+                  },
+              ],
+          }
+          tar_rows.append(
+              ("manifest.json", (json.dumps(new_manifest, indent=2) + "\n").encode("utf-8"), 0o644)
+          )
+          tar_rows.sort(key=lambda item: item[0])
+
+          buf = io.BytesIO()
+          with tarfile.open(fileobj=buf, mode="w", format=tarfile.PAX_FORMAT) as out_tf:
+              for rel, payload, mode in tar_rows:
+                  info = tarfile.TarInfo(name=rel)
+                  info.size = len(payload)
+                  info.mode = mode
+                  out_tf.addfile(info, io.BytesIO(payload))
+          comp = subprocess.run(
+              ["zstd", "-q", "-c"],
+              input=buf.getvalue(),
+              capture_output=True,
+              check=True,
+          )
+          out_tb.write_bytes(comp.stdout)
+          os.chmod(out_tb, 0o644)
+          PYEOF
+
+          PATH="$INSTALL_PATH" python3 -I /root/silvasonic-stage2-proof/install.py \
+            --root "$CACHE_ROOT" init-env \
+            --data-root /var/lib/silvasonic \
+            --runtime-path /run/silvasonic
+          PATH="$INSTALL_PATH" python3 -I /root/silvasonic-stage2-proof/install.py \
+            --root "$CACHE_ROOT" install \
+            --offline-models --models-cache "$POPULATED_CACHE" --no-start-target \
+            "$CACHE_TARBALL" \
+            > "$OFFLINE_WORK/cache-ok.json"
+          test -f "$CACHE_ROOT/var/lib/silvasonic/models/birdnet/offline-direct.onnx"
+          test -f "$CACHE_ROOT/var/lib/silvasonic/models/birdnet/offline-member.tflite"
+
+          # 6c. Remove one cached model and retry on a clean models/ dir -> must fail offline (exit 4).
+          rm -f "$POPULATED_CACHE/birdnet/offline-direct.onnx"
+          rm -rf "$CACHE_ROOT/var/lib/silvasonic/models"
+          rc_missing=0
+          PATH="$INSTALL_PATH" python3 -I /root/silvasonic-stage2-proof/install.py \
+            --root "$CACHE_ROOT" install \
+            --offline-models --models-cache "$POPULATED_CACHE" --no-start-target \
+            "$CACHE_TARBALL" \
+            > "$OFFLINE_WORK/cache-miss.json" || rc_missing=$?
+          test "$rc_missing" -eq 4
+
+          PYTHONDONTWRITEBYTECODE=1 python3 -B - \
+            "$OFFLINE_WORK/cache-ok.json" \
+            "$OFFLINE_WORK/cache-miss.json" <<'PYEOF'
+          import json
+          import sys
+          from pathlib import Path
+
+          ok_res = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          miss_res = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
+
+          assert ok_res.get("ok") is True, ok_res
+          assert ok_res.get("models", {}).get("offline") is True, ok_res
+          assert ok_res.get("models", {}).get("fetched") == 2, ok_res
+          assert miss_res.get("ok") is False, miss_res
+          assert "offline" in str(miss_res.get("error", "")).lower(), miss_res
+          print("Verified offline model-cache install and missing-asset refusal")
+          PYEOF
+          rm -rf "$OFFLINE_WORK" "$CACHE_TARBALL"
           PROOF_EOF
 
       - name: Upload Stage 2 bundle
