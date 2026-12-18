@@ -157,6 +157,7 @@ def podman_run(
     network: str,
     network_aliases: list[str] | None = None,
     labels: dict[str, str] | None = None,
+    extra_args: list[str] | None = None,
 ) -> str:
     """Start a container via podman run. Returns container ID.
 
@@ -175,6 +176,8 @@ def podman_run(
         network_aliases: DNS aliases for the container on the network.
         labels: Container labels, e.g. the ``io.silvasonic.*`` labels the
             Controller sets.
+        extra_args: Additional ``podman run`` arguments inserted before the
+            image name (e.g. ``--read-only``, ``--cap-drop=all``).
     """
     cmd = [
         "podman",
@@ -210,6 +213,8 @@ def podman_run(
     if volumes:
         for vol in volumes:
             cmd.extend(["-v", vol])
+    if extra_args:
+        cmd.extend(extra_args)
     cmd.append(image)
 
     result = subprocess.run(cmd, capture_output=True, text=True, timeout=PODMAN_RUN_TIMEOUT_S)
