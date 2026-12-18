@@ -308,3 +308,44 @@ class TestCollectorAgainstRealStationApi:
             "timezone": "Asia/Kolkata",
             "items": [],
         }
+
+    async def test_timeline_breaks_same_hour_tie_using_latest_detection(
+        self, seeded: tuple[_SeededStation, httpx.AsyncClient]
+    ) -> None:
+        """When two models both ran in the latest UTC hour, the newest detection breaks the tie."""
+        station, client = seeded
+        await station.identity(timezone="UTC")
+        old_model = await station.register_model(
+            other_test_model("2.4").model_copy(
+                update={"name": "BirdNET", "weights_sha256": "f" * 64}
+            )
+        )
+        new_model = await station.register_model(
+            other_test_model("3.0").model_copy(
+                update={"name": "BirdNET Global 12K", "weights_sha256": "1" * 64}
+            )
+        )
+
+        mic = _microphone()
+        blackbird = _species("Turdus merula", "Common Blackbird")
+        robin = _species("Erithacus rubecula", "European Robin")
+        await station.add(mic, blackbird, robin)
+
+        # Both models ran in the same hour (11:00 UTC); new_model ran later in that hour.
+        rec_early = _recording(mic, datetime(2026, 12, 18, 11, 5, tzinfo=UTC))
+        rec_late = _recording(mic, datetime(2026, 12, 18, 11, 25, tzinfo=UTC))
+        await station.add(rec_early, rec_late)
+        await station.detect(
+            _detection(rec_early, blackbird, model_id=old_model, offset_s=1.0),
+            _detection(rec_early, robin, model_id=old_model, offset_s=5.0),
+            _detection(rec_late, blackbird, model_id=new_model, offset_s=1.0),
+        )
+
+        parts = await Collector(client).collect(NOW)
+
+        assert parts is not None
+        timeline = parts["detection_timeline"]
+        assert timeline is not None
+        assert timeline["items"] == [
+            {"start": "2026-12-18T00:00:00Z", "detection_count": 1, "species_count": 1},
+        ]
