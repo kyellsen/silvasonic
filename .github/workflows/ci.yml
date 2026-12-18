@@ -84,7 +84,9 @@ jobs:
     name: Fast gate
     needs: plan
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    # Measured on ubuntu-24.04: ~9m 19s for the always-on unit suite (~9m 31s total
+    # `just ci-push`), plus setup/docs. 25 min gives comfortable runner-jitter headroom.
+    timeout-minutes: 25
     permissions:
       contents: read
     steps:
@@ -105,6 +107,13 @@ jobs:
         uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
         with:
           just-version: "1.59.0"
+
+      - name: Install podman-compose
+        run: |
+          # podman-compose >=1.5.0 (apt ships 1.0.6 which lacks --profile, --quiet,
+          # and config_hash; unit tests in test_scripts_compose.py and
+          # test_compose_environment.py read its Python package / CLI).
+          pip install podman-compose
 
       - name: Run static gate and push tiers
         env:

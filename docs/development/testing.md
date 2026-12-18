@@ -439,10 +439,11 @@ In `.github/workflows/ci.yml`, one planning job (`plan`, running
 whose changed paths need full-job tiers) the head commit's `local-ci` status,
 then emits shared outputs for every downstream job:
 
-- **`fast` (`Fast gate`, `timeout-minutes: 15`)** — runs on every event: static
-  gate + always-on `[tool.tiers].push` (`unit`, via `just ci-push`),
-  plus `mkdocs build --strict` when documentation changed. No Podman, container
-  builds, Rust toolchain, or Playwright image.
+- **`fast` (`Fast gate`, `timeout-minutes: 25`)** — runs on every event: static
+  gate + always-on `[tool.tiers].push` (`unit`, via `just ci-push`, ~9.5 min on
+  GitHub's `ubuntu-24.04` runner), plus `mkdocs build --strict` when
+  documentation changed. Installs `podman-compose` for compose unit tests, with
+  no Podman daemon, container builds, Rust toolchain, or Playwright image.
 - **`ci` (`Full Pipeline (ci)`, required check)** — runs `just ci-rest` with
   `TIERS_BASE` (installing Rust/audio tools only when `need_recorder == 'true'`
   and Node/pnpm/Playwright only when `need_e2e == 'true'`). Skipped at job level
