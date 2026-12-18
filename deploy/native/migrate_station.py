@@ -3224,6 +3224,10 @@ def _verify_recorder_recording(
     rc_mod = _load_recorder_check_module(root=root, release_id=expected_release)
     instance_id = _install._instance_from_unit(unit)
     status_path = _install.under_root(root, runtime_path) / instance_id / "status.json"
+    config_path = (
+        _install.under_root(root, STAGE2_DATA_ROOT) / "config" / "recorder" / f"{instance_id}.json"
+    )
+    effective_timeout_s = rc_mod.effective_recorder_check_timeout_s(timeout_s, config_path)
     ok, reason, rec_ts, _obs_state = rc_mod.verify_recorder_after_switch(
         unit=unit,
         instance_id=instance_id,
@@ -3231,7 +3235,7 @@ def _verify_recorder_recording(
         expected_release=expected_release,
         before_mtime_ns=before_mtime_ns,
         switch_wall_s=started_wall_s,
-        timeout_s=timeout_s,
+        timeout_s=effective_timeout_s,
         is_unit_active=_is_unit_active,
         unit_main_pid=_install._unit_main_pid,
         read_proc_exe=lambda pid: _install._read_proc_exe(root, pid),
