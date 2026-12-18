@@ -5941,13 +5941,24 @@ def _check_rollback_encryption_key_ready(root: Path, state: dict[str, Any]) -> N
         )
 
 
-def _check_rollback_stage1_stack_ready(root: Path, state: dict[str, Any]) -> None:
+def _check_rollback_stage1_stack_ready(
+    root: Path,
+    state: dict[str, Any],
+    *,
+    dry_run: bool = False,
+    warnings: list[str] | None = None,
+) -> None:
     """Verify the Stage 1 checkout, ``.env``, and required Podman images before stopping Stage 2.
 
     Disabling ``silvasonic.service`` in Step 3 runs ``ExecStop=/usr/bin/just stop``, which removes
     the stopped containers while leaving the images, checkout, and ``.env`` in place.  Starting the
     unit again on rollback recreates the containers from those images, so rollback must refuse
     before stopping anything when the checkout, ``.env``, or any recorded image is missing.
+
+    If ``forward`` switched off user lingering for the container user, ``/run/user/<uid>`` may not
+    exist and rootless Podman cannot open its libpod database without a running user manager.  On a
+    live rollback, lingering is re-enabled before inspecting Podman (and reverted if preflight
+    refuses so a refused rollback leaves host state unchanged); ``--dry-run`` never mutates linger.
     """
     if _rollback_is_incomplete(state):
         return
@@ -6008,64 +6019,113 @@ def _check_rollback_stage1_stack_ready(root: Path, state: dict[str, Any]) -> Non
                 "recording": _measure_recording_now(root, state),
             },
         )
-    proc = _run_user_session(
-        c_user,
-        c_uid,
-        ["podman", "images", "--format", "{{.Repository}}:{{.Tag}}\t{{.ID}}"],
-        timeout=30.0,
+
+    linger_disabled = bool(state.get("container_user_linger_disabled"))
+    linger_off_for_check = linger_disabled or (
+        bool(state.get("container_user_linger_enabled_before"))
+        and not _query_user_linger_enabled(root, c_user)
     )
-    if proc.returncode != 0:
-        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
-        raise MigrateError(
-            EXIT_PRECONDITION,
-            f"cannot roll back: failed to inspect Stage 1 Podman images as {c_user}: {detail}",
-            extra={
-                "failed_step": "rollback_stage1_images_preflight",
-                "recording": _measure_recording_now(root, state),
-            },
-        )
-
-    available_refs: set[str] = set()
-    available_ids: set[str] = set()
-    for raw_line in proc.stdout.splitlines():
-        parts = raw_line.split("\t", 1)
-        ref = parts[0].strip()
-        if ref and ref != "<none>:<none>":
-            available_refs.update(_normalize_image_variants(ref))
-        if len(parts) > 1:
-            img_id = parts[1].strip().lower()
-            if img_id:
-                available_ids.add(img_id)
-
-    if required_images:
-        missing_images = [
-            img
-            for img in required_images
-            if not _image_matches_available(img, available_refs, available_ids)
-        ]
-        if missing_images:
+    temporarily_reenabled_linger = False
+    if not dry_run and linger_off_for_check:
+        if shutil.which("loginctl") is None:
             raise MigrateError(
                 EXIT_PRECONDITION,
-                f"cannot roll back: required Stage 1 Podman image(s) missing from {c_user}'s "
-                f"local store: {', '.join(missing_images)}; restore the missing image(s) before "
-                "running rollback",
+                f"cannot roll back: 'loginctl' is missing; cannot re-enable user lingering for "
+                f"{c_user} before inspecting Stage 1 Podman images",
                 extra={
                     "failed_step": "rollback_stage1_images_preflight",
-                    "missing_images": missing_images,
                     "recording": _measure_recording_now(root, state),
                 },
             )
-    elif not available_refs and not available_ids:
-        raise MigrateError(
-            EXIT_PRECONDITION,
-            f"cannot roll back: {c_user}'s local Podman image store is empty; restore the "
-            "Stage 1 images before running rollback",
-            extra={
-                "failed_step": "rollback_stage1_images_preflight",
-                "missing_images": [],
-                "recording": _measure_recording_now(root, state),
-            },
+        _register_structural_argv([c_user])
+        en_proc = _run_cmd(["loginctl", "enable-linger", c_user], timeout=30.0)
+        if en_proc.returncode != 0:
+            detail = (
+                en_proc.stderr.strip() or en_proc.stdout.strip() or f"exit {en_proc.returncode}"
+            )
+            raise MigrateError(
+                EXIT_PRECONDITION,
+                f"cannot roll back: failed to re-enable user lingering for {c_user} before "
+                f"inspecting Stage 1 Podman images: {detail}",
+                extra={
+                    "failed_step": "rollback_stage1_images_preflight",
+                    "recording": _measure_recording_now(root, state),
+                },
+            )
+        temporarily_reenabled_linger = True
+
+    try:
+        proc = _run_user_session(
+            c_user,
+            c_uid,
+            ["podman", "images", "--format", "{{.Repository}}:{{.Tag}}\t{{.ID}}"],
+            timeout=30.0,
         )
+        if proc.returncode != 0:
+            detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+            if dry_run and linger_off_for_check:
+                if warnings is not None:
+                    warnings.append(
+                        f"cannot inspect Stage 1 Podman images for {c_user} in --dry-run while "
+                        f"user lingering is disabled ({detail}); live rollback will re-enable "
+                        "lingering before verifying images"
+                    )
+                return
+            raise MigrateError(
+                EXIT_PRECONDITION,
+                f"cannot roll back: failed to inspect Stage 1 Podman images as {c_user}: {detail}",
+                extra={
+                    "failed_step": "rollback_stage1_images_preflight",
+                    "recording": _measure_recording_now(root, state),
+                },
+            )
+
+        available_refs: set[str] = set()
+        available_ids: set[str] = set()
+        for raw_line in proc.stdout.splitlines():
+            parts = raw_line.split("\t", 1)
+            ref = parts[0].strip()
+            if ref and ref != "<none>:<none>":
+                available_refs.update(_normalize_image_variants(ref))
+            if len(parts) > 1:
+                img_id = parts[1].strip().lower()
+                if img_id:
+                    available_ids.add(img_id)
+
+        if required_images:
+            missing_images = [
+                img
+                for img in required_images
+                if not _image_matches_available(img, available_refs, available_ids)
+            ]
+            if missing_images:
+                raise MigrateError(
+                    EXIT_PRECONDITION,
+                    f"cannot roll back: required Stage 1 Podman image(s) missing from {c_user}'s "
+                    f"local store: {', '.join(missing_images)}; restore the missing image(s) "
+                    "before running rollback",
+                    extra={
+                        "failed_step": "rollback_stage1_images_preflight",
+                        "missing_images": missing_images,
+                        "recording": _measure_recording_now(root, state),
+                    },
+                )
+        elif not available_refs and not available_ids:
+            raise MigrateError(
+                EXIT_PRECONDITION,
+                f"cannot roll back: {c_user}'s local Podman image store is empty; restore the "
+                "Stage 1 images before running rollback",
+                extra={
+                    "failed_step": "rollback_stage1_images_preflight",
+                    "missing_images": [],
+                    "recording": _measure_recording_now(root, state),
+                },
+            )
+    except BaseException:
+        if temporarily_reenabled_linger:
+            with contextlib.suppress(MigrateError, OSError):
+                _run_cmd(["loginctl", "disable-linger", c_user], timeout=30.0)
+        raise
 
 
 def _build_rollback_plan(root: Path, state: dict[str, Any]) -> list[str]:
@@ -7019,7 +7079,7 @@ def _cmd_rollback_locked(args: argparse.Namespace) -> tuple[int, dict[str, Any]]
     _check_rollback_managed_host_state(root, state)
     _check_rollback_snapshot_ready(root, state)
     _check_rollback_encryption_key_ready(root, state)
-    _check_rollback_stage1_stack_ready(root, state)
+    _check_rollback_stage1_stack_ready(root, state, dry_run=dry_run, warnings=warnings)
 
     if dry_run:
         return EXIT_OK, {
