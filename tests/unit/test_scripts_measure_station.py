@@ -1239,14 +1239,14 @@ class TestNativeFlacAndJournal:
 
         entries: list[dict[str, object]] = []
         t_a0 = datetime(2026, 12, 17, 22, 28, 41, 560_000, tzinfo=UTC)
-        for i in range(18):
+        for i in range(14):
             dt = datetime.fromtimestamp(t_a0.timestamp() + i * 10.0, tz=UTC)
             entries.append(
                 _journal_line(
                     stamp=dt.strftime("%Y-%m-%dT%H-%M-%SZ"),
                     started_at=dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
                     run_id="46207b52",
-                    seq=98 + i,
+                    seq=102 + i,
                     raw_size=64,
                     proc_frames=None,
                     clock_synced=True,
@@ -1290,4 +1290,5 @@ class TestNativeFlacAndJournal:
         since_all = datetime(2026, 12, 17, 22, 28, 0, tzinfo=UTC).timestamp()
         report = scan_streams(tmp_path, since=since_all, elapsed_s=300.0)["pi5-legacy-mic/raw"]
         assert report.restarts == 1
+        assert report.restart_gap_s == pytest.approx(33.4, abs=0.1)
         assert report.lost_s == pytest.approx(0.0)

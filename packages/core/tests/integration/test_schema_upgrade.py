@@ -930,10 +930,60 @@ class TestUpgrade:
     async def test_0007_migrates_v6_recordings_with_synced_and_unsynced_rows(
         self, tmp_path: Path
     ) -> None:
-        """Migration 0007 upgrades a v6 database with synced and unsynced rows in place."""
+        """Migration 0007 upgrades v6 recordings and backfills run_id/sequence from raw_path."""
         path = tmp_path / "station_v6.db"
-        before = build(path, 6)
+        build(path, 6)
         assert schema_version(path) == 6
+
+        # Add canonical Recorder filenames (synced and unsynced) alongside v0006's legacy rows.
+        connection = connect(path)
+        try:
+            mic_id = connection.execute("SELECT id FROM microphones LIMIT 1").fetchone()[0]
+            canonical_unsynced_id = "01940000-0000-7000-8000-00000000c001"
+            canonical_synced_id = "01940000-0000-7000-8000-00000000c002"
+            connection.execute(
+                """
+                INSERT INTO recordings (
+                    id, microphone_id, raw_path, started_at, duration_s,
+                    sample_rate_hz, channels, raw_size_bytes, clock_synced
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    canonical_unsynced_id,
+                    mic_id,
+                    "mic-1/data/raw/2026-12-17T22-28-47Z_10s_145e560c_00000000_unsynced.flac",
+                    1797546527114000,
+                    10.0,
+                    384000,
+                    1,
+                    123456,
+                    0,
+                ),
+            )
+            connection.execute(
+                """
+                INSERT INTO recordings (
+                    id, microphone_id, raw_path, started_at, duration_s,
+                    sample_rate_hz, channels, raw_size_bytes, clock_synced
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    canonical_synced_id,
+                    mic_id,
+                    "mic-1/data/raw/2026-12-17T22-32-04Z_10s_145e560c_00000003.flac",
+                    1797546724990000,
+                    10.0,
+                    384000,
+                    1,
+                    123456,
+                    1,
+                ),
+            )
+            connection.commit()
+            before = table_rows(connection)
+        finally:
+            connection.close()
+
         assert {row["clock_synced"] for row in before["recordings"]} == {0, 1}
 
         result = step.run(path, lock_timeout_s=5)
@@ -948,11 +998,17 @@ class TestUpgrade:
                 migrated_row = by_id[old["id"]]
                 assert migrated_row["started_at"] == old["started_at"]
                 assert migrated_row["original_started_at"] is None
-                assert migrated_row["run_id"] is None
-                assert migrated_row["sequence"] is None
                 assert migrated_row["time_quality"] == (
                     "synced" if old["clock_synced"] else "unsynced"
                 )
+            assert by_id[canonical_unsynced_id]["run_id"] == "145e560c"
+            assert by_id[canonical_unsynced_id]["sequence"] == 0
+            assert by_id[canonical_synced_id]["run_id"] == "145e560c"
+            assert by_id[canonical_synced_id]["sequence"] == 3
+            for old in before["recordings"]:
+                if old["id"] not in {canonical_unsynced_id, canonical_synced_id}:
+                    assert by_id[old["id"]]["run_id"] is None
+                    assert by_id[old["id"]]["sequence"] is None
             with pytest.raises(sqlite3.IntegrityError):
                 connection.execute(
                     "UPDATE recordings SET time_quality = 'bogus' WHERE id = ?",
