@@ -398,6 +398,60 @@ class TestDetectionRollups:
         assert await _detection_count(session_factory) == 0
         assert await _rollups(session_factory) == [(NOON, recording.microphone_id, BLACKBIRD, 3)]
 
+    async def test_seam_detection_after_small_correction_is_never_falsely_shifted(
+        self, session_factory: SessionFactory
+    ) -> None:
+        """A BirdNET seam detection (-1.5 s) claimed after a +5 s correction must not shift."""
+        recording = await _seed_recording(session_factory, name="seam-after-corr")
+        orig = datetime(2026, 12, 17, 22, 28, 47, tzinfo=UTC)
+        corr = orig + timedelta(seconds=5)
+        async with session_factory() as session:
+            rec = await session.get(Recording, recording.id)
+            assert rec is not None
+            rec.original_started_at = orig
+            rec.started_at = corr
+            rec.duration_s = 10.0
+            rec.clock_synced = False
+            rec.time_quality = "corrected"
+            await session.commit()
+
+        # BirdNET claimed after correction (corr) and found a call in the 1.5 s seam window.
+        seam_start = corr - timedelta(seconds=1.5)
+        det = _detection(recording.id, seam_start)
+        await _store(session_factory, [det])
+
+        async with session_factory() as session:
+            stored = (await session.execute(select(Detection))).scalar_one()
+        assert stored.started_at == seam_start
+        assert stored.ended_at == seam_start + timedelta(seconds=3)
+
+    async def test_mid_segment_stale_detection_with_small_offset_shifts_by_exact_delta(
+        self, session_factory: SessionFactory
+    ) -> None:
+        """A stale-claim mid-segment detection shifts even when |offset| < duration_s."""
+        recording = await _seed_recording(session_factory, name="mid-stale-small-offset")
+        orig = datetime(2026, 12, 17, 22, 28, 47, tzinfo=UTC)
+        corr = orig + timedelta(seconds=2)
+        async with session_factory() as session:
+            rec = await session.get(Recording, recording.id)
+            assert rec is not None
+            rec.original_started_at = orig
+            rec.started_at = corr
+            rec.duration_s = 10.0
+            rec.clock_synced = False
+            rec.time_quality = "corrected"
+            await session.commit()
+
+        # Analyzer claimed before re-anchor (orig) and built a detection at +3..+6 s.
+        stale_start = orig + timedelta(seconds=3)
+        det = _detection(recording.id, stale_start)
+        await _store(session_factory, [det])
+
+        async with session_factory() as session:
+            stored = (await session.execute(select(Detection))).scalar_one()
+        assert stored.started_at == corr + timedelta(seconds=3)
+        assert stored.ended_at == corr + timedelta(seconds=6)
+
 
 @pytest.mark.integration
 class TestDetectionRollupsTable:
