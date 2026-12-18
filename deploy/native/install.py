@@ -2535,6 +2535,7 @@ def _obtain_verified_archive(
     staging: _ModelsArchiveStaging,
     verified_archives: dict[str, tuple[Any, str, str | None]],
     timeout_s: float,
+    offline_models: bool = False,
 ) -> tuple[Any, str]:
     """Resolve and verify an archive at most once per ``archive_url`` via open fd (H1)."""
     cached_entry = verified_archives.get(archive_url)
@@ -2599,6 +2600,18 @@ def _obtain_verified_archive(
         local_fh.seek(0)
         verified_archives[archive_url] = (local_fh, local_cached.name, actual_sha)
         return local_fh, local_cached.name
+
+    if offline_models:
+        cache_desc = (
+            f"cache {cache_dir}"
+            if cache_dir is not None
+            else "local cache (no --models-cache given)"
+        )
+        raise InstallerError(
+            EXIT_VERIFICATION,
+            f"offline mode: model archive {archive_name!r} for {archive_url} "
+            f"is missing from {cache_desc}",
+        )
 
     out_fh, staged_name = staging.open_new_archive()
     try:
@@ -2806,11 +2819,20 @@ def _stage_models(
     dry_run: bool,
     actions: list[str],
     timeout_s: float = _MODEL_DOWNLOAD_TIMEOUT_S,
+    offline_models: bool = False,
 ) -> dict[str, Any]:
     """Verify and atomically stage all Stage 2 ML model assets (stdlib only, R2(c), F5-F7)."""
     assets = _validate_manifest_models(raw_models)
     if not assets:
-        return {"skipped_all": False, "fetched": 0, "skipped": 0, "total": 0}
+        empty_summary: dict[str, Any] = {
+            "skipped_all": False,
+            "fetched": 0,
+            "skipped": 0,
+            "total": 0,
+        }
+        if offline_models:
+            empty_summary["offline"] = True
+        return empty_summary
 
     data_root_dir = under_root(root, env.data_root)
     fetched = 0
@@ -2827,6 +2849,41 @@ def _stage_models(
                 continue
 
             if dry_run:
+                if offline_models:
+                    if asset.archive_url is None:
+                        cached_dry = _find_cached_direct(models_cache, asset)
+                        if cached_dry is None:
+                            cache_desc = (
+                                f" and cache {models_cache}"
+                                if models_cache is not None
+                                else " (no --models-cache given)"
+                            )
+                            raise InstallerError(
+                                EXIT_VERIFICATION,
+                                f"offline mode: model {asset.path!r} is missing from "
+                                f"{data_root_dir / 'models'}{cache_desc}",
+                            )
+                        actions.append(f"stage model {asset.path} from cache {cached_dry}")
+                    else:
+                        arch_name_dry = _archive_filename(asset.archive_url)
+                        cached_arch_dry = _find_cached_archive(models_cache, arch_name_dry)
+                        if cached_arch_dry is None:
+                            cache_desc = (
+                                f"cache {models_cache}"
+                                if models_cache is not None
+                                else "local cache (no --models-cache given)"
+                            )
+                            raise InstallerError(
+                                EXIT_VERIFICATION,
+                                f"offline mode: model archive {arch_name_dry!r} for "
+                                f"{asset.path!r} is missing from {cache_desc}",
+                            )
+                        actions.append(
+                            f"stage model {asset.path} from cached archive {cached_arch_dry} "
+                            f"({asset.archive_member})"
+                        )
+                    planned += 1
+                    continue
                 planned += 1
                 if asset.archive_url is None:
                     actions.append(f"stage model {asset.path} from {asset.source_url}")
@@ -2878,6 +2935,17 @@ def _stage_models(
                         actions=actions,
                     )
                 else:
+                    if offline_models:
+                        cache_desc = (
+                            f" and cache {models_cache}"
+                            if models_cache is not None
+                            else " (no --models-cache given)"
+                        )
+                        raise InstallerError(
+                            EXIT_VERIFICATION,
+                            f"offline mode: model {asset.path!r} is missing from "
+                            f"{data_root_dir / 'models'}{cache_desc}",
+                        )
                     actions.append(f"stage model {asset.path} from {asset.source_url}")
                     sa = _install_verified_model_file(
                         data_root_dir,
@@ -2906,6 +2974,7 @@ def _stage_models(
                 staging=staging,
                 verified_archives=verified_archives,
                 timeout_s=timeout_s,
+                offline_models=offline_models,
             )
             try:
                 archive_fh.seek(0)
@@ -2975,6 +3044,8 @@ def _stage_models(
         "skipped": skipped,
         "total": len(assets),
     }
+    if offline_models:
+        summary["offline"] = True
     if set_aside_paths:
         summary["set_aside"] = set_aside_paths
     if dry_run:
@@ -2990,10 +3061,13 @@ def _stage_or_skip_models(
     *,
     models_cache: Path | None,
     skip_models: bool,
+    offline_models: bool = False,
     dry_run: bool,
     actions: list[str],
 ) -> dict[str, Any]:
     """Handle Stage 2 model staging or ``--skip-models`` consistently."""
+    if skip_models and offline_models:
+        raise InstallerError(EXIT_USAGE, "--skip-models and --offline-models cannot be combined")
     raw_models = manifest.get("models")
     model_list: list[dict[str, Any]] = raw_models if isinstance(raw_models, list) else []
     if skip_models:
@@ -3013,6 +3087,7 @@ def _stage_or_skip_models(
         models_cache=models_cache,
         dry_run=dry_run,
         actions=actions,
+        offline_models=offline_models,
     )
 
 
@@ -6387,9 +6462,13 @@ def cmd_install(args: argparse.Namespace) -> dict[str, Any]:
     check_timeout_s: float = args.check_timeout
     models_cache: Path | None = getattr(args, "models_cache", None)
     skip_models: bool = bool(getattr(args, "skip_models", False))
+    offline_models: bool = bool(getattr(args, "offline_models", False))
     no_start_target: bool = bool(getattr(args, "no_start_target", False))
     containers_stopped: bool = bool(getattr(args, "containers_stopped", False))
     completed_steps: list[str] | None = getattr(args, "_completed_steps", None)
+
+    if skip_models and offline_models:
+        raise InstallerError(EXIT_USAGE, "--skip-models and --offline-models cannot be combined")
 
     _verify_root_only_writable(tarball_path, label="tarball")
 
@@ -6401,6 +6480,7 @@ def cmd_install(args: argparse.Namespace) -> dict[str, Any]:
             dry_run=True,
             models_cache=models_cache,
             skip_models=skip_models,
+            offline_models=offline_models,
             no_start_target=no_start_target,
             containers_stopped=containers_stopped,
             actions_out=completed_steps,
@@ -6416,6 +6496,7 @@ def cmd_install(args: argparse.Namespace) -> dict[str, Any]:
                 dry_run=False,
                 models_cache=models_cache,
                 skip_models=skip_models,
+                offline_models=offline_models,
                 no_start_target=no_start_target,
                 containers_stopped=containers_stopped,
                 actions_out=completed_steps,
@@ -6456,6 +6537,7 @@ def cmd_install(args: argparse.Namespace) -> dict[str, Any]:
             preloaded=(env, owner, manifest, files, release_id),
             models_cache=models_cache,
             skip_models=skip_models,
+            offline_models=offline_models,
             no_start_target=no_start_target,
             containers_stopped=containers_stopped,
             actions_out=completed_steps,
@@ -6471,6 +6553,7 @@ def _cmd_install_unlocked(
     preloaded: tuple[StationEnv, OwnerInfo, dict[str, Any], dict[str, bytes], str] | None = None,
     models_cache: Path | None = None,
     skip_models: bool = False,
+    offline_models: bool = False,
     no_start_target: bool = False,
     containers_stopped: bool = False,
     actions_out: list[str] | None = None,
@@ -6529,6 +6612,7 @@ def _cmd_install_unlocked(
                 manifest,
                 models_cache=models_cache,
                 skip_models=skip_models,
+                offline_models=offline_models,
                 dry_run=dry_run,
                 actions=actions,
             )
@@ -6763,6 +6847,7 @@ def _cmd_install_unlocked(
             manifest,
             models_cache=models_cache,
             skip_models=skip_models,
+            offline_models=offline_models,
             dry_run=dry_run,
             actions=actions,
         )
@@ -7600,6 +7685,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--skip-models",
         action="store_true",
         help="Skip Stage 2 ML model verification/fetching (for offline testing).",
+    )
+    p_inst.add_argument(
+        "--offline-models",
+        action="store_true",
+        help=(
+            "Stage 2: require every manifest ML model asset to be verified locally "
+            "(<data_root>/models or --models-cache); fail instead of downloading."
+        ),
     )
     p_inst.add_argument(
         "--no-start-target",
