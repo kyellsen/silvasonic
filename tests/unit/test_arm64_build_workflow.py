@@ -77,29 +77,33 @@ class TestArm64BuildWorkflow:
 class TestCiWorkflowMainOnly:
     """Silvasonic CI targets main only (single-branch + PR auto-merge model)."""
 
-    def test_triggers_on_main_tags_pull_request_schedule_and_dispatch(self) -> None:
+    def test_triggers_on_main_tags_pull_request_and_dispatch_without_schedule(self) -> None:
         triggers = _triggers(_load(_CI_WORKFLOW))
 
-        assert sorted(triggers) == ["pull_request", "push", "schedule", "workflow_dispatch"]
+        assert sorted(triggers) == ["pull_request", "push", "workflow_dispatch"]
         assert triggers["push"] == {"branches": ["main"], "tags": ["v*"]}
         assert triggers["pull_request"] == {"branches": ["main"]}
-        assert triggers["schedule"] == [{"cron": "30 2 * * *"}]
+        assert "schedule" not in triggers
 
     def test_exposes_the_two_required_status_check_jobs(self) -> None:
         jobs = _load(_CI_WORKFLOW)["jobs"]
 
         assert jobs["ci"]["name"] == "Full Pipeline (ci)"
         assert jobs["web"]["name"] == "Station app (web gate)"
-        assert jobs["ci"]["needs"] == "changes"
-        assert jobs["web"]["needs"] == "changes"
+        assert jobs["ci"]["needs"] == ["plan", "fast"]
+        assert jobs["web"]["needs"] == "plan"
 
-    def test_docs_only_fast_path_is_ruleset_safe_and_excludes_openapi(self) -> None:
+    def test_path_filtering_is_ruleset_safe_and_selects_tiers_for_openapi(self) -> None:
+        import tiers
+
         workflow = _load(_CI_WORKFLOW)
         triggers = _triggers(workflow)
 
+        assert "paths" not in triggers["pull_request"]
         assert "paths-ignore" not in triggers["pull_request"]
-        changes = workflow["jobs"]["changes"]
-        assert "docs_only" in changes["outputs"]
-        detect_script = "\n".join(step.get("run", "") for step in changes["steps"])
-        assert "docs/api/" in detect_script
-        assert "ya?ml" in detect_script
+        plan = workflow["jobs"]["plan"]
+        assert "run_full" in plan["outputs"]
+        assert "run_web" in plan["outputs"]
+
+        cfg = tiers.load_tiers_config(_ROOT)
+        assert tiers.select_tiers_for_paths(["docs/api/openapi.yaml"], cfg).tiers == cfg.all_tiers

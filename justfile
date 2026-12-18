@@ -102,7 +102,7 @@ lint:
 loc:
     @uv run scripts/loc.py
 
-# 🔍 Nur statische Analyse & Unit Tests -> < 10s
+# 🔍 Static quality gate (no tests; pass --full for Dep Audit + Containerfile Lint)
 alias c := check
 check *targets:
     @{{ BOOTSTRAP_PYTHON }} scripts/check.py {{targets}}
@@ -111,14 +111,27 @@ check *targets:
 check-rust:
     @{{ BOOTSTRAP_PYTHON }} scripts/rust_gate.py static
 
-# 🕵️ Verify (Code Quality + Integration Tests) -> ~35s
+# 🕵️ Verify (Code Quality + Unit, Rust & Integration Tests) -> ~35s
 alias v := verify
 verify *targets:
     @{{ BOOTSTRAP_PYTHON }} scripts/check.py --verify {{targets}}
 
-# 🧬 Full CI Pipeline: Lint → Type → Unit → Int → Containerfile → Build → System → Smoke → E2E
-ci:
-    @{{ BOOTSTRAP_PYTHON }} scripts/ci.py
+# 🧬 CI Pipeline (obeys TIERS_BASE; pass --full to run every stage)
+ci *args:
+    @{{ BOOTSTRAP_PYTHON }} scripts/ci.py {{args}}
+
+# ⚡ Fast CI slice: static gate + push tiers ([tool.tiers].push; obeys TIERS_BASE)
+ci-push *args:
+    @{{ BOOTSTRAP_PYTHON }} scripts/ci.py --mode push {{args}}
+
+# 🏭 Remaining CI slice: every tier after ci-push (obeys TIERS_BASE)
+ci-rest *args:
+    @{{ BOOTSTRAP_PYTHON }} scripts/ci.py --mode rest {{args}}
+
+# 🚀 Run selected CI tiers on a clean tree, push, and mark HEAD with local-ci
+[positional-arguments]
+push *args:
+    @{{ BOOTSTRAP_PYTHON }} scripts/attest.py --push "$@"
 
 # 🔏 Run full CI locally on a clean tree and attest HEAD via GitHub commit status (local-ci)
 [positional-arguments]
