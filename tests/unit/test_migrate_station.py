@@ -1026,6 +1026,12 @@ if lc_path.is_file():
             "lstat /run/user/1000: no such file or directory\\n"
         )
         sys.exit(125)
+    delay = int(lc_doc.get("user_manager_bus_delay_calls", 0))
+    if delay > 0 and any(a.startswith("XDG_RUNTIME_DIR=/run/user/") for a in args):
+        lc_doc["user_manager_bus_delay_calls"] = delay - 1
+        lc_path.write_text(json.dumps(lc_doc), encoding="utf-8")
+        sys.stderr.write("Failed to connect to bus: No such file or directory\\n")
+        sys.exit(1)
 cmd = args[args.index("--") + 1 :]
 child_env = dict(os.environ)
 child_env["SILVASONIC_TEST_VIA_RUNUSER"] = target_user
@@ -1245,6 +1251,8 @@ if verb == "disable-linger":
 if verb == "enable-linger":
     user = args[-1]
     linger[user] = True
+    if doc.get("bus_delay_on_enable_linger"):
+        doc["user_manager_bus_delay_calls"] = int(doc["bus_delay_on_enable_linger"])
     state_file.write_text(json.dumps(doc), encoding="utf-8")
     sys.exit(0)
 sys.exit(0)
@@ -6606,6 +6614,7 @@ class TestMigrateSecretsBoundaryAndDryRun:
             "is-active",
             "is-enabled",
             "show",
+            "show-environment",
             "cat",
             "status",
             "list-unit-files",
@@ -8746,6 +8755,35 @@ class TestMigrateUserLingering:
             assert (
                 json.loads(state_path.read_text(encoding="utf-8"))["container_user_linger_disabled"]
                 is False
+            )
+        finally:
+            fx.close()
+
+    def test_rollback_waits_for_user_manager_bus_after_enable_linger(self, tmp_path: Path) -> None:
+        """s2-16 rv1 L1: rollback polls until user@<uid>.service bus responds after linger."""
+        fx = _setup_stage1_station(
+            tmp_path,
+            exec_stop_removes_containers=True,
+            user_linger_enabled=True,
+            other_enabled_user_units=[],
+            require_linger_for_user_session=True,
+        )
+        try:
+            c_fwd, o_fwd, _ = fx.run_migrate(_forward_argv(fx))
+            assert c_fwd == 0, o_fwd
+
+            # Simulate async user@<uid>.service startup: first 2 user-session calls after
+            # loginctl enable-linger fail with "Failed to connect to bus".
+            lc_path = fx.tmp_path / "loginctl-state.json"
+            lc_doc = json.loads(lc_path.read_text(encoding="utf-8"))
+            lc_doc["bus_delay_on_enable_linger"] = 2
+            lc_path.write_text(json.dumps(lc_doc), encoding="utf-8")
+
+            c_rb, o_rb, _ = fx.run_migrate(_rollback_argv(fx))
+            assert c_rb == 0, o_rb
+            assert o_rb["recording"] is True
+            assert (
+                json.loads(lc_path.read_text(encoding="utf-8"))["user_manager_bus_delay_calls"] == 0
             )
         finally:
             fx.close()
