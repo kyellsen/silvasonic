@@ -159,6 +159,7 @@ _AUTO_ROLLBACK_STEPS: frozenset[str] = frozenset(
 )
 
 _INSTALL_SCRIPT = Path(__file__).resolve().with_name("install.py")
+_RECORDER_CHECK_SCRIPT = Path(__file__).resolve().with_name("recorder_check.py")
 
 
 def _load_install_module() -> Any:
@@ -181,6 +182,14 @@ def _load_install_module() -> Any:
         if __name__ != "__main__":
             sys.dont_write_bytecode = prev_dwb
     return module
+
+
+def _load_recorder_check_module(
+    root: Path | None = None,
+    release_id: str | None = None,
+) -> Any:
+    """Lazily import shared ``deploy/native/recorder_check.py`` under ``python3 -I``."""
+    return _install._load_recorder_check_module(root=root, release_id=release_id)
 
 
 _install = _load_install_module()
@@ -3185,29 +3194,17 @@ def _backup_recorder_dropins(root: Path, state: dict[str, Any]) -> None:
 
 def _parse_iso_utc_epoch(raw: Any) -> float | None:
     """Parse an ISO-8601 timestamp with timezone into Unix epoch seconds, or None."""
-    if not isinstance(raw, str) or not raw.strip():
-        return None
-    text = raw.strip()
-    if text.endswith(("Z", "z")):
-        text = text[:-1] + "+00:00"
-    try:
-        parsed = dt.datetime.fromisoformat(text)
-    except ValueError:
-        return None
-    if parsed.tzinfo is None:
-        return None
-    return parsed.timestamp()
+    result: float | None = _load_recorder_check_module().parse_iso_utc_epoch(raw)
+    return result
 
 
 def _extract_recorder_recording_wall_s(doc: dict[str, Any], *, stopped_wall_s: float) -> float:
     """Return the Recorder's own wall-clock timestamp for its first new segment/recording."""
-    ts_val = float(doc["timestamp"])
-    rec = doc.get("recorder")
-    if isinstance(rec, dict):
-        seg_ts = _parse_iso_utc_epoch(rec.get("last_segment_at"))
-        if seg_ts is not None and seg_ts >= stopped_wall_s:
-            return min(seg_ts, ts_val)
-    return ts_val
+    return float(
+        _load_recorder_check_module().extract_recorder_recording_wall_s(
+            doc, stopped_wall_s=stopped_wall_s
+        )
+    )
 
 
 def _verify_recorder_recording(
@@ -3221,60 +3218,39 @@ def _verify_recorder_recording(
     timeout_s: float,
     stopped_wall_s: float = 0.0,
     expected_uid: int | None = None,
+    before_state: Any | None = None,
 ) -> tuple[bool, str, float | None]:
-    """Wait until ``unit`` is active on ``expected_release`` and reporting ``recording``."""
+    """Wait until ``unit`` is active on ``expected_release`` and satisfies the shared check."""
+    rc_mod = _load_recorder_check_module(root=root, release_id=expected_release)
     instance_id = _install._instance_from_unit(unit)
     status_path = _install.under_root(root, runtime_path) / instance_id / "status.json"
-    deadline = time.monotonic() + timeout_s
-    last_reason = "status_not_updated"
-
-    while True:
-        if not _is_unit_active(unit):
-            last_reason = "unit_not_active"
-        else:
-            pid = _install._unit_main_pid(unit)
-            exe = _install._read_proc_exe(root, pid)
-            actual_uid = _read_proc_uid(root, pid) if expected_uid is not None else None
-            if not _install._exe_in_release(root, exe, expected_release):
-                last_reason = f"exe_outside_release (pid={pid}, exe={exe!r})"
-            elif expected_uid is not None and actual_uid != expected_uid:
-                last_reason = (
-                    f"uid_mismatch (pid={pid}, expected={expected_uid}, got={actual_uid!r})"
-                )
-            else:
-                doc, st, err = _install.read_and_validate_status(
-                    status_path, expected_instance_id=instance_id
-                )
-                if doc is None or st is None:
-                    last_reason = err or "status_invalid"
-                else:
-                    ts_val = float(doc["timestamp"])
-                    written_after = (
-                        st.st_mtime_ns > before_mtime_ns
-                        if before_mtime_ns > 0
-                        else ts_val >= started_wall_s - 2.0 or st.st_mtime >= started_wall_s - 2.0
-                    )
-                    if not written_after:
-                        last_reason = "status_not_updated_after_start"
-                    elif doc.get("version") != expected_release:
-                        last_reason = (
-                            f"version_mismatch (got={doc.get('version')!r}, "
-                            f"expected={expected_release!r})"
-                        )
-                    else:
-                        rec = doc.get("recorder")
-                        rec_state = rec.get("state") if isinstance(rec, dict) else None
-                        if rec_state != "recording":
-                            last_reason = f"recorder_state={rec_state!r} (expected 'recording')"
-                        else:
-                            rec_ts = _extract_recorder_recording_wall_s(
-                                doc, stopped_wall_s=stopped_wall_s
-                            )
-                            return True, "ok", rec_ts
-
-        if time.monotonic() >= deadline:
-            return False, last_reason, None
-        _poll_sleep()
+    config_path = (
+        _install.under_root(root, STAGE2_DATA_ROOT) / "config" / "recorder" / f"{instance_id}.json"
+    )
+    effective_timeout_s = rc_mod.effective_recorder_check_timeout_s(timeout_s, config_path)
+    ok, reason, rec_ts, _obs_state = rc_mod.verify_recorder_after_switch(
+        unit=unit,
+        instance_id=instance_id,
+        status_path=status_path,
+        expected_release=expected_release,
+        before_mtime_ns=before_mtime_ns,
+        switch_wall_s=started_wall_s,
+        timeout_s=effective_timeout_s,
+        is_unit_active=_is_unit_active,
+        unit_main_pid=_install._unit_main_pid,
+        read_proc_exe=lambda pid: _install._read_proc_exe(root, pid),
+        exe_in_release=lambda exe, rel: _install._exe_in_release(root, exe, rel),
+        read_and_validate_status=lambda p, inst: _install.read_and_validate_status(
+            p, expected_instance_id=inst
+        ),
+        before_state=before_state,
+        stopped_wall_s=stopped_wall_s,
+        read_proc_uid=lambda pid: _read_proc_uid(root, pid),
+        expected_uid=expected_uid,
+        stale_reason="status_not_updated_after_start",
+        poll_sleep=_poll_sleep,
+    )
+    return bool(ok), str(reason), rec_ts
 
 
 def _check_recorder_still_recording(
@@ -3286,31 +3262,25 @@ def _check_recorder_still_recording(
     expected_uid: int | None = None,
 ) -> tuple[bool, str]:
     """Single-shot check that ``unit`` is still active and reporting ``recording``."""
-    if not _is_unit_active(unit):
-        return False, "unit_not_active"
-    pid = _install._unit_main_pid(unit)
-    exe = _install._read_proc_exe(root, pid)
-    if not _install._exe_in_release(root, exe, expected_release):
-        return False, f"exe_outside_release (pid={pid}, exe={exe!r})"
-    if expected_uid is not None:
-        actual_uid = _read_proc_uid(root, pid)
-        if actual_uid != expected_uid:
-            return (
-                False,
-                f"uid_mismatch (pid={pid}, expected={expected_uid}, got={actual_uid!r})",
-            )
+    rc_mod = _load_recorder_check_module(root=root, release_id=expected_release)
     instance_id = _install._instance_from_unit(unit)
     status_path = _install.under_root(root, runtime_path) / instance_id / "status.json"
-    doc, _st, err = _install.read_and_validate_status(status_path, expected_instance_id=instance_id)
-    if doc is None:
-        return False, err or "status_invalid"
-    if doc.get("version") != expected_release:
-        return False, f"version_mismatch (got={doc.get('version')!r})"
-    rec = doc.get("recorder")
-    rec_state = rec.get("state") if isinstance(rec, dict) else None
-    if rec_state != "recording":
-        return False, f"recorder_state={rec_state!r}"
-    return True, "ok"
+    ok, reason = rc_mod.check_recorder_running(
+        unit=unit,
+        instance_id=instance_id,
+        status_path=status_path,
+        expected_release=expected_release,
+        is_unit_active=_is_unit_active,
+        unit_main_pid=_install._unit_main_pid,
+        read_proc_exe=lambda pid: _install._read_proc_exe(root, pid),
+        exe_in_release=lambda exe, rel: _install._exe_in_release(root, exe, rel),
+        read_and_validate_status=lambda p, inst: _install.read_and_validate_status(
+            p, expected_instance_id=inst
+        ),
+        read_proc_uid=lambda pid: _read_proc_uid(root, pid),
+        expected_uid=expected_uid,
+    )
+    return bool(ok), str(reason)
 
 
 def _poll_api_health(url: str, *, timeout_s: float) -> tuple[bool, str]:
