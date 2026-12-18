@@ -1247,6 +1247,260 @@ class TestClockReanchorCorrection:
         finally:
             await engine.dispose()
 
+    async def test_reanchor_shifts_existing_detections_and_rebuckets_rollups(
+        self, station_db: Path, tmp_path: Path
+    ) -> None:
+        """Re-anchoring shifts pre-existing detections and re-buckets detection_rollups."""
+        from silvasonic.core.database.models.analysis import AnalysisModel
+        from silvasonic.core.database.models.detections import Detection, DetectionRollup
+        from silvasonic.core.database.models.species import Species
+        from silvasonic.core.database.rollups import store_detections
+
+        engine = create_station_engine(station_db)
+        try:
+            factory = async_sessionmaker(engine, expire_on_commit=False)
+            ws_name = "mic-rc5-det"
+            mic = Microphone(
+                hardware_id="hw-rc5-det",
+                name="RC5 Detections Mic",
+                serial_number="SN-RC5-DET",
+                model="Test",
+                hardware={},
+                workspace_name=ws_name,
+            )
+            model = AnalysisModel(
+                id="birdnet-2.4-rc5test",
+                analyzer="birdnet",
+                name="BirdNET",
+                version="2.4",
+                weights_sha256="a" * 64,
+                license="MIT",
+                label_set="birdnet-2.4",
+            )
+            sp_robin = Species(
+                id="erithacus-rubecula",
+                analyzer="birdnet",
+                label_set="birdnet-2.4",
+                label="Erithacus rubecula_European Robin",
+                scientific_name="Erithacus rubecula",
+                common_names={"en": "European Robin"},
+                descriptions={"en": "Robin"},
+            )
+            sp_blackbird = Species(
+                id="turdus-merula",
+                analyzer="birdnet",
+                label_set="birdnet-2.4",
+                label="Turdus merula_Eurasian Blackbird",
+                scientific_name="Turdus merula",
+                common_names={"en": "Eurasian Blackbird"},
+                descriptions={"en": "Blackbird"},
+            )
+            async with factory() as session:
+                session.add_all([mic, model, sp_robin, sp_blackbird])
+                await session.commit()
+
+            raw_dir = tmp_path / ws_name / "data" / "raw"
+            raw_dir.mkdir(parents=True)
+            jdir = tmp_path / ws_name / "journal"
+            jdir.mkdir(parents=True)
+            jpath = jdir / "segments-2026-12-17.jsonl"
+
+            # Two unsynced 10 s segments near the 22:00 -> 23:00 UTC boundary.
+            # After +167.876 s:
+            #   seq 0: 22:57:00.000 -> 22:59:47.876 (det at +2.0s stays in 22:00 UTC hour)
+            #   seq 1: 22:57:10.000 -> 22:59:57.876 (det at +5.0s crosses into 23:00 UTC hour)
+            stem_0 = "2026-12-17T22-57-00Z_10s_d37ec701_00000000_unsynced"
+            stem_1 = "2026-12-17T22-57-10Z_10s_d37ec701_00000001_unsynced"
+            for stem in (stem_0, stem_1):
+                (raw_dir / f"{stem}.flac").write_bytes(b"d" * 64)
+            self._append_entry(
+                jpath,
+                stem=stem_0,
+                run_id="d37ec701",
+                sequence=0,
+                started_at="2026-12-17T22:57:00.000000Z",
+                clock_synced=False,
+            )
+            self._append_entry(
+                jpath,
+                stem=stem_1,
+                run_id="d37ec701",
+                sequence=1,
+                started_at="2026-12-17T22:57:10.000000Z",
+                clock_synced=False,
+            )
+
+            state = indexer.IndexerState()
+            async with factory() as session:
+                await indexer.index_recordings(session, tmp_path, state=state)
+
+            async with factory() as session:
+                recs = (
+                    (
+                        await session.execute(
+                            select(Recording)
+                            .where(Recording.run_id == "d37ec701")
+                            .order_by(Recording.sequence)
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                assert len(recs) == 2
+                det_same_hour = Detection(
+                    recording_id=recs[0].id,
+                    started_at=datetime(2026, 12, 17, 22, 57, 2, tzinfo=UTC),
+                    ended_at=datetime(2026, 12, 17, 22, 57, 5, tzinfo=UTC),
+                    analyzer="birdnet",
+                    model_id=model.id,
+                    confidence=0.82,
+                    label=sp_robin.label,
+                    species_id=sp_robin.id,
+                )
+                det_no_species = Detection(
+                    recording_id=recs[0].id,
+                    started_at=datetime(2026, 12, 17, 22, 57, 6, tzinfo=UTC),
+                    ended_at=datetime(2026, 12, 17, 22, 57, 8, tzinfo=UTC),
+                    analyzer="birdnet",
+                    model_id=model.id,
+                    confidence=0.55,
+                    label="Unknown",
+                    species_id=None,
+                )
+                det_cross_hour_robin = Detection(
+                    recording_id=recs[1].id,
+                    started_at=datetime(2026, 12, 17, 22, 57, 15, tzinfo=UTC),
+                    ended_at=datetime(2026, 12, 17, 22, 57, 18, tzinfo=UTC),
+                    analyzer="birdnet",
+                    model_id=model.id,
+                    confidence=0.84,
+                    label=sp_robin.label,
+                    species_id=sp_robin.id,
+                )
+                det_cross_hour_blackbird = Detection(
+                    recording_id=recs[1].id,
+                    started_at=datetime(2026, 12, 17, 22, 57, 16, tzinfo=UTC),
+                    ended_at=datetime(2026, 12, 17, 22, 57, 19, tzinfo=UTC),
+                    analyzer="birdnet",
+                    model_id=model.id,
+                    confidence=0.91,
+                    label=sp_blackbird.label,
+                    species_id=sp_blackbird.id,
+                )
+                await store_detections(
+                    session,
+                    [
+                        det_same_hour,
+                        det_no_species,
+                        det_cross_hour_robin,
+                        det_cross_hour_blackbird,
+                    ],
+                )
+                await session.commit()
+                det_ids = {
+                    "same_hour": det_same_hour.id,
+                    "no_species": det_no_species.id,
+                    "cross_robin": det_cross_hour_robin.id,
+                    "cross_blackbird": det_cross_hour_blackbird.id,
+                }
+
+            # Now NTP syncs at seq 2 with offset +167.876 s
+            stem_2 = "2026-12-17T23-00-07Z_10s_d37ec701_00000002"
+            (raw_dir / f"{stem_2}.flac").write_bytes(b"d" * 64)
+            self._append_entry(
+                jpath,
+                stem=stem_2,
+                run_id="d37ec701",
+                sequence=2,
+                started_at="2026-12-17T23:00:07.876000Z",
+                clock_synced=True,
+                clock_reanchor={
+                    "run_id": "d37ec701",
+                    "at_sequence": 2,
+                    "offset_s": 167.876,
+                },
+            )
+
+            async with factory() as session:
+                await indexer.index_recordings(session, tmp_path, state=state)
+
+            async with factory() as session:
+                recs_after = {
+                    r.sequence: r
+                    for r in (
+                        await session.execute(
+                            select(Recording).where(Recording.run_id == "d37ec701")
+                        )
+                    )
+                    .scalars()
+                    .all()
+                }
+                dets_after = {
+                    d.id: d for d in (await session.execute(select(Detection))).scalars().all()
+                }
+                rollups_after = (await session.execute(select(DetectionRollup))).scalars().all()
+
+            # Relative offsets (det.started_at - rec.started_at) must remain positive & exact
+            d_same = dets_after[det_ids["same_hour"]]
+            d_none = dets_after[det_ids["no_species"]]
+            d_cross_r = dets_after[det_ids["cross_robin"]]
+            d_cross_b = dets_after[det_ids["cross_blackbird"]]
+
+            assert (d_same.started_at - recs_after[0].started_at).total_seconds() == pytest.approx(
+                2.0
+            )
+            assert (d_same.ended_at - d_same.started_at).total_seconds() == pytest.approx(3.0)
+            assert (d_none.started_at - recs_after[0].started_at).total_seconds() == pytest.approx(
+                6.0
+            )
+            assert (d_none.ended_at - d_none.started_at).total_seconds() == pytest.approx(2.0)
+            assert (
+                d_cross_r.started_at - recs_after[1].started_at
+            ).total_seconds() == pytest.approx(5.0)
+            assert (d_cross_r.ended_at - d_cross_r.started_at).total_seconds() == pytest.approx(3.0)
+            assert (
+                d_cross_b.started_at - recs_after[1].started_at
+            ).total_seconds() == pytest.approx(6.0)
+            assert (d_cross_b.ended_at - d_cross_b.started_at).total_seconds() == pytest.approx(3.0)
+
+            # Rollups: robin moved 1 of 2 counts from 22:00 to 23:00; blackbird moved its only
+            # count from 22:00 to 23:00 (deleting the empty 22:00 blackbird bucket).
+            rollup_map = {
+                (r.hour_started_at, r.species_id, r.clock_synced, r.confidence_band): (
+                    r.detection_count
+                )
+                for r in rollups_after
+            }
+            h22 = datetime(2026, 12, 17, 22, 0, 0, tzinfo=UTC)
+            h23 = datetime(2026, 12, 17, 23, 0, 0, tzinfo=UTC)
+            assert rollup_map == {
+                (h22, sp_robin.id, False, 8): 1,
+                (h23, sp_robin.id, False, 8): 1,
+                (h23, sp_blackbird.id, False, 9): 1,
+            }
+
+            # Subsequent cycle + fresh restart must remain strictly idempotent
+            async with factory() as session:
+                await indexer.index_recordings(session, tmp_path, state=state)
+            async with factory() as session:
+                await indexer.index_recordings(session, tmp_path, state=indexer.IndexerState())
+            async with factory() as session:
+                d_same_again = (
+                    await session.execute(
+                        select(Detection).where(Detection.id == det_ids["same_hour"])
+                    )
+                ).scalar_one()
+                rollups_again = {
+                    (r.hour_started_at, r.species_id, r.clock_synced, r.confidence_band): (
+                        r.detection_count
+                    )
+                    for r in (await session.execute(select(DetectionRollup))).scalars().all()
+                }
+            assert d_same_again.started_at == d_same.started_at
+            assert rollups_again == rollup_map
+        finally:
+            await engine.dispose()
+
     async def test_end_to_end_fake_clock_power_cut_through_indexer_coverage_and_measure_station(
         self, station_db: Path, tmp_path: Path
     ) -> None:
