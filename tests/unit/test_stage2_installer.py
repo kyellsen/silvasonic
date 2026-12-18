@@ -526,28 +526,64 @@ if args and args[0] == "restart":
             exe_link.symlink_to(release_dir / "bin" / "silvasonic-recorder")
 
         if fail_mode != "stale_status":
+            import datetime as _dt
+
             status_dir = runtime_dir / instance_id
             status_dir.mkdir(parents=True, exist_ok=True)
             status_file = status_dir / "status.json"
             time.sleep(0.02)
+            now_ts = time.time()
             reported = "0.0.0+wrongver" if fail_mode == "wrong_version" else release_id
+            if isinstance(fail_mode, str) and fail_mode.startswith("standby:"):
+                sb_reason = fail_mode.split(":", 1)[1]
+                rec_payload = {{
+                    "state": "standby",
+                    "reason": sb_reason,
+                    "start_count": 1,
+                    "frames_dropped": 0,
+                    "segments_promoted": 0,
+                }}
+                act_label = "standby"
+            elif fail_mode == "no_segment":
+                rec_payload = {{
+                    "state": "recording",
+                    "start_count": 1,
+                    "frames_dropped": 0,
+                    "segments_promoted": 0,
+                }}
+                act_label = "recording"
+            elif fail_mode == "stale_segment":
+                old_dt = _dt.datetime.fromtimestamp(now_ts - 60.0, tz=_dt.UTC)
+                rec_payload = {{
+                    "state": "recording",
+                    "start_count": 1,
+                    "frames_dropped": 0,
+                    "segments_promoted": 1,
+                    "last_segment_at": old_dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                }}
+                act_label = "recording"
+            else:
+                seg_dt = _dt.datetime.fromtimestamp(now_ts, tz=_dt.UTC)
+                rec_payload = {{
+                    "state": "recording",
+                    "start_count": 1,
+                    "frames_dropped": 0,
+                    "segments_promoted": 1,
+                    "last_segment_at": seg_dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                }}
+                act_label = "recording"
             status_file.write_text(
                 json.dumps({{
                     "contract_version": 1,
                     "service": "recorder",
                     "instance_id": instance_id,
-                    "timestamp": time.time(),
+                    "timestamp": now_ts,
                     "health": {{"status": "ok", "live": True, "components": {{}}}},
-                    "activity": "recording",
+                    "activity": act_label,
                     "meta": {{}},
                     "interval_s": 10.0,
                     "version": reported,
-                    "recorder": {{
-                        "state": "recording",
-                        "start_count": 1,
-                        "frames_dropped": 0,
-                        "segments_promoted": 1,
-                    }},
+                    "recorder": rec_payload,
                 }}),
                 encoding="utf-8",
             )
@@ -8737,5 +8773,258 @@ class TestS218R2TornReleaseRepair:
         assert rc_conf == 4, out_conf
         assert out_conf["ok"] is False
         assert "different manifest" in out_conf["error"]
+
+
+@pytest.mark.unit
+class TestS218R3RecorderRecordingRollbackTrigger:
+    """s2-18 R3 (F2): shared recording-again definition and standby rollback trigger."""
+
+    def test_r3_standby_after_recording_triggers_rollback_naming_unit_and_state(
+        self, tmp_path: Path
+    ) -> None:
+        """R3: a Recorder that recorded before and lands in standby triggers auto-rollback."""
+        root, _ = _setup_station_root(tmp_path)
+        rec_unit = "silvasonic-recorder@0869-0389-00000001.service"
+        bin_dir, _, state_file = _install_fake_tools(tmp_path, root=root, active_units=[rec_unit])
+        _init_station_env(bin_dir, root)
+
+        tb_v1, rel_v1 = _build_stage2_tarball(
+            tmp_path / "v1", version="0.13.0", commit="1" * 40, stage=2
+        )
+        tb_v2, _rel_v2 = _build_stage2_tarball(
+            tmp_path / "v2", version="0.14.0", commit="2" * 40, stage=2
+        )
+        v1_cmd = [
+            "--root",
+            str(root),
+            "install",
+            "--skip-models",
+            "--check-timeout",
+            "2",
+            str(tb_v1),
+        ]
+        assert _run_installer(bin_dir, v1_cmd)[0] == 0
+
+        # Next restart on v2 lands in standby(device_busy) instead of recording.
+        st = json.loads(state_file.read_text(encoding="utf-8"))
+        st["fail_modes"][rec_unit] = "standby:device_busy"
+        state_file.write_text(json.dumps(st), encoding="utf-8")
+
+        rc, out = _run_installer(
+            bin_dir,
+            ["--root", str(root), "install", "--skip-models", "--check-timeout", "0.4", str(tb_v2)],
+        )
+        assert rc == 5, out
+        assert out["ok"] is False
+        assert out["rolled_back"] is True
+        assert out["failed_unit"] == rec_unit
+        assert "standby" in out["failed_check"], out
+        assert out.get("failed_recorder_state") == "standby", out
+        assert (root / "opt" / "silvasonic" / "current").resolve().name == rel_v1
+
+    def test_r3_standby_same_reason_passes_and_different_reason_rolls_back(
+        self, tmp_path: Path
+    ) -> None:
+        """R3: standby before and after with same reason passes; changed reason rolls back."""
+        root, _ = _setup_station_root(tmp_path)
+        rec_unit = "silvasonic-recorder@0869-0389-00000001.service"
+        inst_id = "0869-0389-00000001"
+        bin_dir, _, state_file = _install_fake_tools(tmp_path, root=root, active_units=[rec_unit])
+        _init_station_env(bin_dir, root)
+
+        tb_v1, rel_v1 = _build_stage2_tarball(
+            tmp_path / "v1", version="0.13.0", commit="3" * 40, stage=2
+        )
+        tb_v2, rel_v2 = _build_stage2_tarball(
+            tmp_path / "v2", version="0.14.0", commit="4" * 40, stage=2
+        )
+        tb_v3, _rel_v3 = _build_stage2_tarball(
+            tmp_path / "v3", version="0.15.0", commit="5" * 40, stage=2
+        )
+        v1_cmd = [
+            "--root",
+            str(root),
+            "install",
+            "--skip-models",
+            "--check-timeout",
+            "2",
+            str(tb_v1),
+        ]
+        assert _run_installer(bin_dir, v1_cmd)[0] == 0
+
+        # Put Recorder into standby(device_missing) before upgrading to v2.
+        status_file = root / "run" / "silvasonic" / inst_id / "status.json"
+        status_file.write_text(
+            json.dumps(
+                {
+                    "contract_version": 1,
+                    "service": "recorder",
+                    "instance_id": inst_id,
+                    "timestamp": time.time(),
+                    "health": {"status": "ok", "live": True, "components": {}},
+                    "activity": "standby",
+                    "meta": {},
+                    "interval_s": 10.0,
+                    "version": rel_v1,
+                    "recorder": {
+                        "state": "standby",
+                        "reason": "device_missing",
+                        "start_count": 1,
+                        "frames_dropped": 0,
+                        "segments_promoted": 0,
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        st = json.loads(state_file.read_text(encoding="utf-8"))
+        st["fail_modes"][rec_unit] = "standby:device_missing"
+        state_file.write_text(json.dumps(st), encoding="utf-8")
+
+        rc_v2, out_v2 = _run_installer(
+            bin_dir,
+            ["--root", str(root), "install", "--skip-models", "--check-timeout", "0.6", str(tb_v2)],
+        )
+        assert rc_v2 == 0, out_v2
+        assert out_v2["ok"] is True
+        assert (root / "opt" / "silvasonic" / "current").resolve().name == rel_v2
+
+        # Standby(device_missing) before v3, but v3 reports standby(config_rejected) -> rollback!
+        st2 = json.loads(state_file.read_text(encoding="utf-8"))
+        st2["fail_modes"][rec_unit] = "standby:config_rejected"
+        state_file.write_text(json.dumps(st2), encoding="utf-8")
+        # Rollback back to v2 will restart the unit; let it stay standby:device_missing or record.
+        rc_v3, out_v3 = _run_installer(
+            bin_dir,
+            ["--root", str(root), "install", "--skip-models", "--check-timeout", "0.4", str(tb_v3)],
+        )
+        assert rc_v3 == 5, out_v3
+        assert out_v3["ok"] is False
+        assert out_v3["rolled_back"] is True
+        assert out_v3["failed_unit"] == rec_unit
+        assert "standby" in out_v3["failed_check"], out_v3
+        assert out_v3.get("failed_recorder_state") == "standby", out_v3
+        assert (root / "opt" / "silvasonic" / "current").resolve().name == rel_v2
+
+    @pytest.mark.parametrize("fail_mode", ["no_segment", "stale_segment"])
+    def test_r3_recording_without_new_segment_triggers_rollback(
+        self, tmp_path: Path, fail_mode: str
+    ) -> None:
+        """R3: recording without a segment newer than the switch triggers automatic rollback."""
+        root, _ = _setup_station_root(tmp_path)
+        rec_unit = "silvasonic-recorder@0869-0389-00000001.service"
+        bin_dir, _, state_file = _install_fake_tools(tmp_path, root=root, active_units=[rec_unit])
+        _init_station_env(bin_dir, root)
+
+        tb_v1, rel_v1 = _build_stage2_tarball(
+            tmp_path / "v1", version="0.13.0", commit="6" * 40, stage=2
+        )
+        tb_v2, _rel_v2 = _build_stage2_tarball(
+            tmp_path / "v2", version="0.14.0", commit="7" * 40, stage=2
+        )
+        v1_cmd = [
+            "--root",
+            str(root),
+            "install",
+            "--skip-models",
+            "--check-timeout",
+            "2",
+            str(tb_v1),
+        ]
+        assert _run_installer(bin_dir, v1_cmd)[0] == 0
+
+        st = json.loads(state_file.read_text(encoding="utf-8"))
+        st["fail_modes"][rec_unit] = fail_mode
+        state_file.write_text(json.dumps(st), encoding="utf-8")
+
+        rc, out = _run_installer(
+            bin_dir,
+            ["--root", str(root), "install", "--skip-models", "--check-timeout", "0.4", str(tb_v2)],
+        )
+        assert rc == 5, out
+        assert out["ok"] is False
+        assert out["rolled_back"] is True
+        assert out["failed_unit"] == rec_unit
+        assert "recording" in out["failed_check"], out
+        assert out.get("failed_recorder_state") == "recording", out
+        assert (root / "opt" / "silvasonic" / "current").resolve().name == rel_v1
+
+    @pytest.mark.parametrize("fail_mode", ["wrong_version", "stale_status"])
+    def test_r3_version_mismatch_and_stale_status_still_trigger_rollback(
+        self, tmp_path: Path, fail_mode: str
+    ) -> None:
+        """R3: version mismatch and stale status continue to trigger automatic rollback."""
+        root, _ = _setup_station_root(tmp_path)
+        rec_unit = "silvasonic-recorder@0869-0389-00000001.service"
+        bin_dir, _, state_file = _install_fake_tools(tmp_path, root=root, active_units=[rec_unit])
+        _init_station_env(bin_dir, root)
+
+        tb_v1, rel_v1 = _build_stage2_tarball(
+            tmp_path / "v1", version="0.13.0", commit="8" * 40, stage=2
+        )
+        tb_v2, _rel_v2 = _build_stage2_tarball(
+            tmp_path / "v2", version="0.14.0", commit="9" * 40, stage=2
+        )
+        v1_cmd = [
+            "--root",
+            str(root),
+            "install",
+            "--skip-models",
+            "--check-timeout",
+            "2",
+            str(tb_v1),
+        ]
+        assert _run_installer(bin_dir, v1_cmd)[0] == 0
+
+        st = json.loads(state_file.read_text(encoding="utf-8"))
+        st["fail_modes"][rec_unit] = fail_mode
+        state_file.write_text(json.dumps(st), encoding="utf-8")
+
+        rc, out = _run_installer(
+            bin_dir,
+            ["--root", str(root), "install", "--skip-models", "--check-timeout", "0.4", str(tb_v2)],
+        )
+        assert rc == 5, out
+        assert out["ok"] is False
+        assert out["rolled_back"] is True
+        assert out["failed_unit"] == rec_unit
+        assert (root / "opt" / "silvasonic" / "current").resolve().name == rel_v1
+
+    def test_r3_shared_recorder_check_module_exists_stdlib_only_and_is_bundled(self) -> None:
+        """R3: shared module lives in deploy/native/, uses stdlib only, and is bundled."""
+        shared_path = _NATIVE_DIR / "recorder_check.py"
+        assert shared_path.is_file(), f"missing shared module: {shared_path}"
+        source = shared_path.read_text(encoding="utf-8")
+        assert "# type: ignore" not in source
+        tree = ast.parse(source, filename=str(shared_path))
+        stdlib = sys.stdlib_module_names
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    top = alias.name.split(".")[0]
+                    assert top in stdlib, f"non-stdlib import {top!r} in recorder_check.py"
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                top = node.module.split(".")[0]
+                assert top in stdlib, f"non-stdlib import {top!r} in recorder_check.py"
+
+        # Both install.py and migrate_station.py load the shared recorder_check module.
+        install_src = (_NATIVE_DIR / "install.py").read_text(encoding="utf-8")
+        migrate_src = (_NATIVE_DIR / "migrate_station.py").read_text(encoding="utf-8")
+        assert "recorder_check.py" in install_src
+        assert "recorder_check.py" in migrate_src
+
+        # Release builder collects deploy/native/recorder_check.py into the bundle automatically.
+        scripts_dir = _ROOT / "scripts"
+        spec = importlib.util.spec_from_file_location(
+            "silvasonic_build_release_r3", scripts_dir / "build_release.py"
+        )
+        assert spec is not None and spec.loader is not None
+        br_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(br_mod)
+        native_rels = {rel for rel, _ in br_mod._collect_native_files(_ROOT)}
+        assert "deploy/native/recorder_check.py" in native_rels
+        assert "deploy/native/install.py" in native_rels
+        assert "deploy/native/migrate_station.py" in native_rels
+
 
 

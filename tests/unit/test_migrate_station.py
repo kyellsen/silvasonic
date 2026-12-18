@@ -8870,3 +8870,95 @@ class TestMigrateUserLingering:
             assert not any("disable-linger" in step for step in o_fdb["plan"]), o_fdb["plan"]
         finally:
             fx_b.close()
+
+    def test_s218_r3_verify_recorder_recording_uses_shared_segment_and_standby_rules(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """s2-18 R3: migrate_station shares recorder_check.py (segment freshness + standby)."""
+        fx = _setup_stage1_station(tmp_path)
+        try:
+            monkeypatch.setenv("PATH", f"{fx.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+            mig = _load_migrate_module()
+            assert hasattr(mig, "_recorder_check"), "migrate_station must load recorder_check.py"
+
+            now_ts = time.time()
+            inst_id = _TEST_INSTANCE_ID
+            status_path = fx.root / "run" / "silvasonic" / inst_id / "status.json"
+            status_path.parent.mkdir(parents=True, exist_ok=True)
+
+            # 1. Recording with segments_promoted == 0 (no segment yet) MUST be rejected.
+            status_path.write_text(
+                json.dumps(
+                    {
+                        "contract_version": 1,
+                        "service": "recorder",
+                        "instance_id": inst_id,
+                        "timestamp": now_ts + 0.5,
+                        "health": {"status": "ok", "live": True, "components": {}},
+                        "activity": "recording",
+                        "meta": {},
+                        "interval_s": 10.0,
+                        "version": fx.stage1_release,
+                        "recorder": {
+                            "state": "recording",
+                            "start_count": 2,
+                            "frames_dropped": 0,
+                            "segments_promoted": 0,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            ok_no_seg, reason_no_seg, _ = mig._verify_recorder_recording(
+                fx.root,
+                "/run/silvasonic",
+                _TEST_RECORDER_UNIT,
+                fx.stage1_release,
+                before_mtime_ns=0,
+                started_wall_s=now_ts,
+                timeout_s=0.05,
+            )
+            assert ok_no_seg is False, reason_no_seg
+            assert "segment" in reason_no_seg
+
+            # 2. Recording with last_segment_at older than switch MUST be rejected.
+            old_iso = dt.datetime.fromtimestamp(now_ts - 60.0, tz=dt.UTC).strftime(
+                "%Y-%m-%dT%H:%M:%S.%fZ"
+            )
+            status_path.write_text(
+                json.dumps(
+                    {
+                        "contract_version": 1,
+                        "service": "recorder",
+                        "instance_id": inst_id,
+                        "timestamp": now_ts + 0.5,
+                        "health": {"status": "ok", "live": True, "components": {}},
+                        "activity": "recording",
+                        "meta": {},
+                        "interval_s": 10.0,
+                        "version": fx.stage1_release,
+                        "recorder": {
+                            "state": "recording",
+                            "start_count": 2,
+                            "frames_dropped": 0,
+                            "segments_promoted": 1,
+                            "last_segment_at": old_iso,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            ok_stale_seg, reason_stale_seg, _ = mig._verify_recorder_recording(
+                fx.root,
+                "/run/silvasonic",
+                _TEST_RECORDER_UNIT,
+                fx.stage1_release,
+                before_mtime_ns=0,
+                started_wall_s=now_ts,
+                timeout_s=0.05,
+            )
+            assert ok_stale_seg is False, reason_stale_seg
+            assert "segment" in reason_stale_seg
+        finally:
+            fx.close()
+
