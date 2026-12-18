@@ -184,31 +184,15 @@ def _load_install_module() -> Any:
     return module
 
 
-def _load_recorder_check_module() -> Any:
-    """Import sibling ``deploy/native/recorder_check.py`` cleanly under ``python3 -I``."""
-    mod_name = "_silvasonic_recorder_check"
-    existing = sys.modules.get(mod_name)
-    if existing is not None:
-        mod_file = getattr(existing, "__file__", None)
-        if mod_file and Path(mod_file).resolve() == _RECORDER_CHECK_SCRIPT:
-            return existing
-    spec = importlib.util.spec_from_file_location(mod_name, _RECORDER_CHECK_SCRIPT)
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"cannot load sibling recorder_check at {_RECORDER_CHECK_SCRIPT}")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[mod_name] = module
-    prev_dwb = sys.dont_write_bytecode
-    sys.dont_write_bytecode = True
-    try:
-        spec.loader.exec_module(module)
-    finally:
-        if __name__ != "__main__":
-            sys.dont_write_bytecode = prev_dwb
-    return module
+def _load_recorder_check_module(
+    root: Path | None = None,
+    release_id: str | None = None,
+) -> Any:
+    """Lazily import shared ``deploy/native/recorder_check.py`` under ``python3 -I``."""
+    return _install._load_recorder_check_module(root=root, release_id=release_id)
 
 
 _install = _load_install_module()
-_recorder_check = _load_recorder_check_module()
 
 #: Process-local set of secret literals seen in this run so none can leak.
 _RUNTIME_SECRETS: set[str] = set()
@@ -3210,14 +3194,16 @@ def _backup_recorder_dropins(root: Path, state: dict[str, Any]) -> None:
 
 def _parse_iso_utc_epoch(raw: Any) -> float | None:
     """Parse an ISO-8601 timestamp with timezone into Unix epoch seconds, or None."""
-    result: float | None = _recorder_check.parse_iso_utc_epoch(raw)
+    result: float | None = _load_recorder_check_module().parse_iso_utc_epoch(raw)
     return result
 
 
 def _extract_recorder_recording_wall_s(doc: dict[str, Any], *, stopped_wall_s: float) -> float:
     """Return the Recorder's own wall-clock timestamp for its first new segment/recording."""
     return float(
-        _recorder_check.extract_recorder_recording_wall_s(doc, stopped_wall_s=stopped_wall_s)
+        _load_recorder_check_module().extract_recorder_recording_wall_s(
+            doc, stopped_wall_s=stopped_wall_s
+        )
     )
 
 
@@ -3235,9 +3221,10 @@ def _verify_recorder_recording(
     before_state: Any | None = None,
 ) -> tuple[bool, str, float | None]:
     """Wait until ``unit`` is active on ``expected_release`` and satisfies the shared check."""
+    rc_mod = _load_recorder_check_module(root=root, release_id=expected_release)
     instance_id = _install._instance_from_unit(unit)
     status_path = _install.under_root(root, runtime_path) / instance_id / "status.json"
-    ok, reason, rec_ts, _obs_state = _recorder_check.verify_recorder_after_switch(
+    ok, reason, rec_ts, _obs_state = rc_mod.verify_recorder_after_switch(
         unit=unit,
         instance_id=instance_id,
         status_path=status_path,
@@ -3271,9 +3258,10 @@ def _check_recorder_still_recording(
     expected_uid: int | None = None,
 ) -> tuple[bool, str]:
     """Single-shot check that ``unit`` is still active and reporting ``recording``."""
+    rc_mod = _load_recorder_check_module(root=root, release_id=expected_release)
     instance_id = _install._instance_from_unit(unit)
     status_path = _install.under_root(root, runtime_path) / instance_id / "status.json"
-    ok, reason = _recorder_check.check_recorder_running(
+    ok, reason = rc_mod.check_recorder_running(
         unit=unit,
         instance_id=instance_id,
         status_path=status_path,
