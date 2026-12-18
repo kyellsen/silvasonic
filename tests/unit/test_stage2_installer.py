@@ -8346,3 +8346,201 @@ class TestStage2IsolationZstdAndDocstring:
         assert not lock_file.exists()
         assert _tree_digest(root) == before
         assert not any(c["tool"] == "systemctl" for c in _read_calls(log_file))
+
+
+@pytest.mark.unit
+class TestS218R1ReleaseAndStateFsync:
+    """s2-18 R1 (F1): release tree, symlinks, and state files are fsynced in strict order."""
+
+    @staticmethod
+    def _install_fsync_recorder(
+        monkeypatch: pytest.MonkeyPatch,
+        inst: Any,
+    ) -> list[tuple[str, ...]]:
+        """Record fsync/sync/replace/symlink calls with their resolved paths in order."""
+        events: list[tuple[str, ...]] = []
+        real_fsync = os.fsync
+        real_sync = os.sync
+        real_replace = os.replace
+        real_symlink = os.symlink
+
+        def _rec_fsync(fd: int) -> None:
+            st = os.fstat(fd)
+            try:
+                path_str = os.readlink(f"/proc/self/fd/{fd}")
+            except OSError:
+                path_str = f"<fd:{fd}>"
+            kind = "fsync_dir" if stat.S_ISDIR(st.st_mode) else "fsync_file"
+            events.append((kind, path_str))
+            real_fsync(fd)
+
+        def _rec_sync() -> None:
+            events.append(("sync",))
+            real_sync()
+
+        def _rec_replace(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
+            events.append(("replace", str(src), str(dst)))
+            real_replace(src, dst, *args, **kwargs)
+
+        def _rec_symlink(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
+            events.append(("symlink", str(src), str(dst)))
+            real_symlink(src, dst, *args, **kwargs)
+
+        monkeypatch.setattr(inst.os, "fsync", _rec_fsync)
+        monkeypatch.setattr(inst.os, "sync", _rec_sync)
+        monkeypatch.setattr(inst.os, "replace", _rec_replace)
+        monkeypatch.setattr(inst.os, "symlink", _rec_symlink)
+        return events
+
+    def test_r1_install_fsyncs_release_and_dirs_before_symlink_switch_and_syncs_state(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """R1: install under --root fsyncs every release file + dir before symlink, and parent after."""
+        inst = _load_module("silvasonic_install_s218_r1_install", _INSTALL_SCRIPT)
+        root, data_root = _setup_station_root(tmp_path)
+        db_path = data_root / "database" / "silvasonic.db"
+        _create_station_sqlite_db(db_path, schema_version=1, station_name="r1-sync")
+        bin_dir, _, _ = _install_fake_tools(tmp_path, root=root)
+        _init_station_env(bin_dir, root)
+
+        tb_v1, rel_v1 = _build_stage2_tarball(
+            tmp_path / "v1",
+            version="0.13.0",
+            commit="1" * 40,
+            stage=2,
+            min_schema_version=1,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=1),
+        )
+        tb_v2, rel_v2 = _build_stage2_tarball(
+            tmp_path / "v2",
+            version="0.14.0",
+            commit="2" * 40,
+            stage=2,
+            min_schema_version=2,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=2),
+        )
+
+        monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+        assert (
+            inst.main(
+                ["--root", str(root), "install", "--skip-models", "--containers-stopped", str(tb_v1)]
+            )
+            == 0
+        )
+        capsys.readouterr()
+
+        events = self._install_fsync_recorder(monkeypatch, inst)
+        rc = inst.main(["--root", str(root), "install", "--skip-models", str(tb_v2)])
+        out = json.loads(capsys.readouterr().out)
+        assert rc == 0, out
+        assert out["ok"] is True
+
+        opt_dir = str((root / "opt" / "silvasonic").resolve())
+        releases_dir = str((root / "opt" / "silvasonic" / "releases").resolve())
+        final_dir = str((root / "opt" / "silvasonic" / "releases" / rel_v2).resolve())
+        prev_link = str(root / "opt" / "silvasonic" / "previous")
+        cur_link = str(root / "opt" / "silvasonic" / "current")
+
+        # Locate the release rename and the symlink switches.
+        rename_indices = [
+            i for i, ev in enumerate(events) if ev[0] == "replace" and ev[2] == final_dir
+        ]
+        assert rename_indices, f"missing release dir rename to {final_dir}"
+        rename_idx = rename_indices[0]
+
+        prev_switch_indices = [
+            i for i, ev in enumerate(events) if ev[0] == "replace" and ev[2] == prev_link
+        ]
+        cur_switch_indices = [
+            i for i, ev in enumerate(events) if ev[0] == "replace" and ev[2] == cur_link
+        ]
+        assert prev_switch_indices, "expected previous symlink switch"
+        assert cur_switch_indices, "expected current symlink switch"
+        prev_switch_idx = prev_switch_indices[0]
+        cur_switch_idx = cur_switch_indices[0]
+        first_switch_idx = min(prev_switch_idx, cur_switch_idx)
+        assert rename_idx < first_switch_idx
+
+        # Every artifact file in manifest.json + manifest.json itself was fsynced before rename.
+        mf = json.loads((Path(final_dir) / "manifest.json").read_text(encoding="utf-8"))
+        expected_rels = {entry["path"] for entry in mf["artifacts"]} | {"manifest.json"}
+        fsynced_before_rename = [
+            ev[1] for ev in events[:rename_idx] if ev[0] == "fsync_file" and f".staging-{rel_v2}-" in ev[1]
+        ]
+        for rel in expected_rels:
+            assert any(p.endswith(f"/{rel}") for p in fsynced_before_rename), (
+                f"release file {rel!r} was not fsynced before rename"
+            )
+
+        # Staging directory was fsynced before rename.
+        stage_dir_fsyncs = [
+            i
+            for i, ev in enumerate(events[:rename_idx])
+            if ev[0] == "fsync_dir" and f".staging-{rel_v2}-" in ev[1]
+        ]
+        assert stage_dir_fsyncs, "release staging directory was not fsynced before rename"
+
+        # Release dir and its parent (`releases/`) were fsynced after rename and before first symlink switch.
+        between_rename_and_switch = events[rename_idx + 1 : first_switch_idx]
+        assert ("fsync_dir", final_dir) in between_rename_and_switch, (
+            f"release dir {final_dir} not fsynced after rename before symlink switch"
+        )
+        assert ("fsync_dir", releases_dir) in between_rename_and_switch, (
+            f"releases parent dir {releases_dir} not fsynced after rename before symlink switch"
+        )
+
+        # Parent dir of symlinks (`/opt/silvasonic`) fsynced after EACH symlink switch.
+        between_prev_and_cur = events[prev_switch_idx + 1 : cur_switch_idx]
+        assert ("fsync_dir", opt_dir) in between_prev_and_cur, (
+            "symlink parent dir not fsynced after previous symlink switch"
+        )
+        after_cur = events[cur_switch_idx + 1 :]
+        assert ("fsync_dir", opt_dir) in after_cur, (
+            "symlink parent dir not fsynced after current symlink switch"
+        )
+
+        # Migration record and managed-host-files state/pending marker each synced file + parent dir.
+        for state_rel in ("opt/silvasonic/last-migration.json", "opt/silvasonic/managed-host-files.json"):
+            target_str = str(root / state_rel)
+            replaces = [i for i, ev in enumerate(events) if ev[0] == "replace" and ev[2] == target_str]
+            assert replaces, f"expected atomic replace for {state_rel}"
+            for rep_idx in replaces:
+                assert any(
+                    ev == ("fsync_dir", opt_dir) for ev in events[rep_idx + 1 : rep_idx + 5]
+                ), f"parent dir not fsynced immediately after atomic write of {state_rel}"
+
+    def test_r1_rollback_fsyncs_symlink_parent_and_state_under_root(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """R1: rollback under --root fsyncs symlink parent dir after switching current back."""
+        inst = _load_module("silvasonic_install_s218_r1_rb", _INSTALL_SCRIPT)
+        root, _ = _setup_station_root(tmp_path)
+        bin_dir, _, _ = _install_fake_tools(tmp_path, root=root)
+        _init_station_env(bin_dir, root)
+
+        tb_v1, rel_v1 = _build_stage2_tarball(
+            tmp_path / "v1", version="0.13.0", commit="3" * 40, stage=2
+        )
+        tb_v2, _ = _build_stage2_tarball(
+            tmp_path / "v2", version="0.14.0", commit="4" * 40, stage=2
+        )
+        monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+        assert inst.main(["--root", str(root), "install", "--skip-models", str(tb_v1)]) == 0
+        assert inst.main(["--root", str(root), "install", "--skip-models", str(tb_v2)]) == 0
+        capsys.readouterr()
+
+        events = self._install_fsync_recorder(monkeypatch, inst)
+        rc = inst.main(["--root", str(root), "rollback"])
+        out = json.loads(capsys.readouterr().out)
+        assert rc == 0, out
+        assert out["current"] == rel_v1
+
+        opt_dir = str((root / "opt" / "silvasonic").resolve())
+        cur_link = str(root / "opt" / "silvasonic" / "current")
+        cur_switches = [i for i, ev in enumerate(events) if ev[0] == "replace" and ev[2] == cur_link]
+        assert cur_switches, "expected current symlink switch during rollback"
+        sw_idx = cur_switches[0]
+        assert any(
+            ev == ("fsync_dir", opt_dir) for ev in events[sw_idx + 1 : sw_idx + 5]
+        ), "symlink parent dir not fsynced after rollback current switch"
+
