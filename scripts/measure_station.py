@@ -29,6 +29,7 @@ written since that moment, which is how a rollout counts what it cost:
 import argparse
 import itertools
 import json
+import math
 import os
 import platform
 import re
@@ -318,6 +319,10 @@ class Segment:
     # this segment inside its run (frames_lost_before / raw_sample_rate_hz).
     # None when this segment was discovered from disk without a journal line.
     journal_gap_before_s: float | None = None
+    # Whether the system clock was synchronised at segment start.
+    clock_synced: bool = True
+    # Monotonic order in which this entry appeared in the segment journal, if any.
+    journal_order: int | None = None
 
 
 @dataclass
@@ -361,6 +366,7 @@ def parse_segment(name: str, size: int) -> Segment | None:
         run=match["run"],
         seq=int(match["seq"]),
         size=size,
+        clock_synced=not name.rsplit(".", 1)[0].endswith("_unsynced"),
     )
 
 
@@ -474,21 +480,39 @@ def _journal_file_date(name: str) -> date | None:
         return None
 
 
-def read_journal_segments(
-    workspace_dir: Path, *, since: float | None = None
-) -> dict[tuple[str, str], Segment]:
-    """Read complete v1 segment-journal lines for one microphone workspace.
+def _parse_clock_reanchor(
+    entry: dict[str, Any], *, run_id: str, sequence: int, clock_synced: bool
+) -> tuple[int, float] | None:
+    """Validate optional v1.1.0 ``clock_reanchor`` field, returning ``(at_sequence, offset_s)``."""
+    raw = entry.get("clock_reanchor")
+    if raw is None or not isinstance(raw, dict) or not clock_synced:
+        return None
+    if raw.get("run_id") != run_id:
+        return None
+    at_seq = _strict_int(raw.get("at_sequence"), min_value=1)
+    if at_seq is None or at_seq != sequence:
+        return None
+    offset = raw.get("offset_s")
+    if isinstance(offset, bool) or not isinstance(offset, int | float) or not math.isfinite(offset):
+        return None
+    return at_seq, float(offset)
 
-    Returns a mapping from ``(stream_name, filename)`` to :class:`Segment`.
-    Incomplete trailing lines without a newline, malformed or undecodable lines,
-    entries with a higher major version (``v > 1``), and daily files dated
-    before the UTC day of ``since`` are ignored.
+
+def _read_journal_segments_all(
+    workspace_dir: Path, *, since: float | None = None
+) -> tuple[dict[tuple[str, str], Segment], set[tuple[str, str]]]:
+    """Read v1 segment-journal lines, applying v1.1.0 ``clock_reanchor`` before ``since`` filtering.
+
+    Returns ``(matched_segments, all_journal_keys)`` so callers do not fall back to
+    raw filename timestamps for entries whose corrected time precedes ``since``.
     """
     journal_dir = workspace_dir / "journal"
     if not journal_dir.is_dir():
-        return {}
+        return {}, set()
     since_day = datetime.fromtimestamp(since, tz=UTC).date() if since is not None else None
-    found: dict[tuple[str, str], Segment] = {}
+    raw_found: dict[tuple[str, str], Segment] = {}
+    reanchors: dict[str, tuple[int, float]] = {}
+    line_order = 0
     for jpath in sorted(journal_dir.glob("segments-*.jsonl")):
         if since_day is not None:
             file_day = _journal_file_date(jpath.name)
@@ -530,16 +554,27 @@ def read_journal_segments(
                         or not isinstance(files_obj, dict)
                     ):
                         continue
-                    if since is not None and start_ts < since:
-                        continue
                     raw_info = files_obj.get("raw")
                     if not isinstance(raw_info, dict):
                         continue
                     raw_rate = _strict_int(raw_info.get("sample_rate_hz"), min_value=1)
                     if raw_rate is None:
                         continue
+                    clock_synced_raw = entry.get("clock_synced")
+                    clock_synced = (
+                        clock_synced_raw
+                        if isinstance(clock_synced_raw, bool)
+                        else not stem.endswith("_unsynced")
+                    )
+                    reanchor = _parse_clock_reanchor(
+                        entry, run_id=run_id, sequence=sequence, clock_synced=clock_synced
+                    )
+                    if reanchor is not None and run_id not in reanchors:
+                        reanchors[run_id] = reanchor
                     duration_s = int(stem_match["duration"])
                     gap_before_s = frames_lost / raw_rate
+                    current_order = line_order
+                    line_order += 1
                     for stream_name, finfo in files_obj.items():
                         if not isinstance(stream_name, str) or not isinstance(finfo, dict):
                             continue
@@ -551,7 +586,7 @@ def read_journal_segments(
                             continue
                         if size_bytes is None:
                             continue
-                        found[(stream_name, fname)] = Segment(
+                        raw_found[(stream_name, fname)] = Segment(
                             start=start_ts,
                             duration_s=duration_s,
                             run=run_id,
@@ -559,10 +594,89 @@ def read_journal_segments(
                             size=size_bytes,
                             audio_s=frames / sr,
                             journal_gap_before_s=gap_before_s,
+                            clock_synced=clock_synced,
+                            journal_order=current_order,
                         )
         except OSError:
             continue
-    return found
+
+    # Apply per-run clock_reanchor offsets to unsynced segments before the re-anchor.
+    if reanchors:
+        for seg in raw_found.values():
+            reanchor_info = reanchors.get(seg.run)
+            if reanchor_info is not None and not seg.clock_synced:
+                at_seq, offset_s = reanchor_info
+                if seg.seq < at_seq:
+                    seg.start += offset_s
+
+    all_keys = set(raw_found)
+    if since is None:
+        return raw_found, all_keys
+    filtered = {key: seg for key, seg in raw_found.items() if seg.start >= since}
+    return filtered, all_keys
+
+
+def read_journal_segments(
+    workspace_dir: Path, *, since: float | None = None
+) -> dict[tuple[str, str], Segment]:
+    """Read complete v1 segment-journal lines for one microphone workspace.
+
+    Returns a mapping from ``(stream_name, filename)`` to :class:`Segment`,
+    with v1.1.0 ``clock_reanchor`` offsets already applied to pre-sync
+    segments of re-anchored runs.  Incomplete trailing lines without a newline,
+    malformed or undecodable lines, entries with a higher major version
+    (``v > 1``), and daily files dated before the UTC day of ``since`` are
+    ignored.
+    """
+    matched, _ = _read_journal_segments_all(workspace_dir, since=since)
+    return matched
+
+
+def _order_segments(segments: list[Segment]) -> list[Segment]:
+    """Order segments by run and sequence so backward clock jumps never interleave runs."""
+    by_run: dict[str, list[Segment]] = {}
+    for seg in segments:
+        by_run.setdefault(seg.run, []).append(seg)
+    for run_segs in by_run.values():
+        run_segs.sort(key=lambda s: (s.seq, s.start))
+
+    def _run_est_start(run_segs: list[Segment]) -> float | None:
+        for seg in run_segs:
+            if seg.clock_synced:
+                return seg.start - (seg.seq - run_segs[0].seq) * seg.duration_s
+        return None
+
+    def _run_journal_order(run_segs: list[Segment]) -> int | None:
+        orders = [s.journal_order for s in run_segs if s.journal_order is not None]
+        return min(orders) if orders else None
+
+    run_items = [
+        (run_id, run_segs, _run_est_start(run_segs), _run_journal_order(run_segs))
+        for run_id, run_segs in by_run.items()
+    ]
+    all_have_synced = all(est is not None for _, _, est, _ in run_items)
+    all_have_journal = all(order is not None for _, _, _, order in run_items)
+    if all_have_synced:
+        run_items.sort(
+            key=lambda item: (
+                item[2] if item[2] is not None else item[1][0].start,
+                item[3] if item[3] is not None else 0,
+                item[0],
+            )
+        )
+    elif all_have_journal:
+        run_items.sort(key=lambda item: (item[3] if item[3] is not None else 0, item[0]))
+    else:
+        run_items.sort(
+            key=lambda item: (
+                item[2] if item[2] is not None else item[1][0].start,
+                item[0],
+            )
+        )
+    ordered: list[Segment] = []
+    for _, run_segs, _, _ in run_items:
+        ordered.extend(run_segs)
+    return ordered
 
 
 @dataclass
@@ -605,7 +719,7 @@ def analyse_stream(segments: list[Segment], elapsed_s: float) -> StreamReport:
     holding no audio, so an empty file left by a power loss is lost audio.
     """
     report = StreamReport(segments=len(segments))
-    ordered = sorted(segments, key=lambda s: (s.start, s.seq))
+    ordered = _order_segments(segments)
     report.unreadable = sum(1 for s in ordered if s.audio_s is None)
     if ordered and ordered[0].journal_gap_before_s:
         report.lost_s += ordered[0].journal_gap_before_s
@@ -641,7 +755,8 @@ def analyse_stream(segments: list[Segment], elapsed_s: float) -> StreamReport:
                 stretch = None
             gap_before = current.journal_gap_before_s
             wall_gap = took - held
-            if wall_gap - gap_before > JOURNAL_TIMELINE_TOLERANCE_S:
+            ntp_step = not previous.clock_synced and current.clock_synced
+            if not ntp_step and wall_gap - gap_before > JOURNAL_TIMELINE_TOLERANCE_S:
                 effective_gap = wall_gap
                 report.lost_s += effective_gap
                 report.max_gap_s = max(report.max_gap_s, effective_gap)
@@ -714,7 +829,7 @@ def scan_streams(workspace: Path, since: float, elapsed_s: float) -> dict[str, S
     for ws_dir in sorted(recorder_root.iterdir()):
         if not ws_dir.is_dir():
             continue
-        journal_map = read_journal_segments(ws_dir, since=since)
+        journal_map, journal_all_keys = _read_journal_segments_all(ws_dir, since=since)
         seen: set[tuple[str, str]] = set()
         for path in ws_dir.glob("data/*/*"):
             if path.suffix.lower() not in (".wav", ".flac"):
@@ -743,8 +858,13 @@ def scan_streams(workspace: Path, since: float, elapsed_s: float) -> dict[str, S
                                 size=stat.st_size,
                                 audio_s=None,
                                 journal_gap_before_s=jseg.journal_gap_before_s,
+                                clock_synced=jseg.clock_synced,
+                                journal_order=jseg.journal_order,
                             )
                         )
+                continue
+            if jkey in journal_all_keys:
+                # Journaled segment whose (corrected) start precedes `since`: skip fallback.
                 continue
             segment = parse_segment(path.name, stat.st_size)
             # A segment belongs to the run if it started after the run did.
@@ -762,7 +882,7 @@ def scan_streams(workspace: Path, since: float, elapsed_s: float) -> dict[str, S
         report = analyse_stream(found, elapsed_s)
         absent = missing_journaled.get(key)
         if absent:
-            ordered = sorted(found, key=lambda s: (s.start, s.seq))
+            ordered = _order_segments(found)
             covered_ranges = [
                 (prev.run, prev.seq, curr.seq)
                 for prev, curr in itertools.pairwise(ordered)
