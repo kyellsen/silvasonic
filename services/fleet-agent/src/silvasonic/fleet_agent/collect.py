@@ -13,10 +13,11 @@ API gains reaches the fleet without a change here.
 *   **The location is coarse.**  Latitude and longitude leave rounded to two
     decimals and without the elevation; the exact position stays here.
 *   **The days are read every 15 minutes,** not every minute: they change
-    slowly and cost the API the most.  ``from`` is always aligned to a whole
+    slowly and cost the API the most.  ``from`` is always ceiled to a whole
     UTC hour.  When rollups in the 7-day window contain more than one model
     of an analyzer (HTTP ``422`` on ``model_id``), the agent resolves the
-    active model and sends that model's daily timeline.
+    active model of each conflicting analyzer and combines it with the other
+    analyzers' daily timelines.
 *   **Station API authentication (ADR-0034 §5.2).**  When a token file is
     configured, the agent reads it safely, caches the Bearer token in memory,
     and on HTTP ``401`` re-reads the file once to pick up an atomic rotation.
@@ -35,6 +36,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import httpx
 import structlog
 from pydantic import TypeAdapter, ValidationError
+from silvasonic.core.schemas.analysis import ANALYZER_MODULES
 from silvasonic.core.schemas.fleet import StationReport
 
 logger = structlog.get_logger()
@@ -96,15 +98,92 @@ def coarse(station: dict[str, Any]) -> dict[str, Any]:
     return {**station, "location": rounded}
 
 
+def _ceil_utc_hour(moment: datetime) -> datetime:
+    """Round ``moment`` up to the next whole UTC hour (unchanged if already on one)."""
+    utc = moment.astimezone(UTC)
+    floored = utc.replace(minute=0, second=0, microsecond=0)
+    if utc == floored:
+        return floored
+    return floored + timedelta(hours=1)
+
+
 def timeline_start(timezone: str, now: datetime) -> datetime:
-    """Midnight :data:`TIMELINE_DAYS` days before today, floored to a whole UTC hour."""
+    """Midnight :data:`TIMELINE_DAYS` days before today, ceiled to a whole UTC hour."""
     try:
         zone: Any = ZoneInfo(timezone)
     except ZoneInfoNotFoundError, ValueError:
         zone = UTC
     today = now.astimezone(zone).date()
     midnight = datetime.combine(today - timedelta(days=TIMELINE_DAYS), time(), tzinfo=zone)
-    return midnight.astimezone(UTC).replace(minute=0, second=0, microsecond=0)
+    return _ceil_utc_hour(midnight)
+
+
+def _analyzers_from_status(status: Any) -> set[str]:
+    """Analyzer ids advertised by ``StationStatus.components`` (``kind == 'analysis'``)."""
+    if not isinstance(status, dict):
+        return set()
+    components = status.get("components")
+    if not isinstance(components, list):
+        return set()
+    return {
+        str(component["id"])
+        for component in components
+        if isinstance(component, dict)
+        and component.get("kind") == "analysis"
+        and isinstance(component.get("id"), str)
+        and component["id"]
+    }
+
+
+def _merge_timelines(timelines: list[dict[str, Any]]) -> dict[str, Any]:
+    """Merge per-analyzer ``DetectionTimeline`` documents into one timeline by bucket start."""
+    primary = timelines[0]
+    if len(timelines) == 1:
+        return primary
+    counts: dict[str, int] = {}
+    species: dict[str, int] = {}
+    order: dict[str, datetime] = {}
+    for doc in timelines:
+        items = doc.get("items")
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            start = item.get("start")
+            det = item.get("detection_count")
+            sp = item.get("species_count")
+            if (
+                not isinstance(start, str)
+                or isinstance(det, bool)
+                or not isinstance(det, int)
+                or isinstance(sp, bool)
+                or not isinstance(sp, int)
+            ):
+                continue
+            try:
+                parsed = datetime.fromisoformat(start)
+            except ValueError:
+                continue
+            if parsed.tzinfo is None:
+                continue
+            key = utc_text(parsed)
+            order.setdefault(key, parsed.astimezone(UTC))
+            counts[key] = counts.get(key, 0) + det
+            species[key] = species.get(key, 0) + sp
+    merged_items = [
+        {
+            "start": key,
+            "detection_count": counts[key],
+            "species_count": species[key],
+        }
+        for key in sorted(order, key=order.__getitem__)
+    ]
+    return {
+        "bucket": primary.get("bucket"),
+        "timezone": primary.get("timezone"),
+        "items": merged_items,
+    }
 
 
 def _error_detail(response: httpx.Response) -> str | None:
@@ -299,7 +378,7 @@ class Collector:
         self._station: dict[str, Any] | None = None
         self._timeline: dict[str, Any] | None = None
         self._timeline_read_at: datetime | None = None
-        self._timeline_model_id: str | None = None
+        self._timeline_models: dict[str, str] = {}
         self._failing: set[str] = set()
         self._logged_4xx: set[str] = set()
 
@@ -457,19 +536,31 @@ class Collector:
                     return matches[0]
         return max(leaders, key=lambda entry: (entry[1], entry[2]))[2]
 
-    async def _fetch_timeline(self, start_param: str) -> Any:
-        """Read the daily timeline, falling back to the active model on mixed-model ``422``."""
+    async def _fetch_analyzer_timeline(
+        self,
+        analyzer: str,
+        params: dict[str, str],
+        start_param: str,
+        *,
+        mixed_candidates: list[str] | None = None,
+        initial_response: httpx.Response | None = None,
+    ) -> tuple[dict[str, Any], tuple[str, list[str]] | None] | None:
+        """Read one analyzer's daily timeline, resolving its active model if mixed."""
         path = "/stats/detections/timeline"
-        params = {"bucket": "day", "from": start_param}
-        try:
-            response = await self._send(path, params)
-        except httpx.HTTPError:
-            self._record_failure(path)
-            return None
+        candidates = mixed_candidates
+        response = initial_response
 
-        selected: tuple[str, str, list[str]] | None = None
-        if response.status_code == 422 and (mixed := _mixed_model_candidates(response)) is not None:
-            analyzer, candidates = mixed
+        if candidates is None:
+            try:
+                response = await self._send(path, {**params, "analyzer": analyzer})
+            except httpx.HTTPError:
+                self._record_failure(path)
+                return None
+            if response.status_code == 422 and (mixed := _mixed_model_candidates(response)):
+                _, candidates = mixed
+
+        chosen: tuple[str, list[str]] | None = None
+        if candidates is not None:
             active = await self._resolve_active_model(analyzer, candidates, start_param)
             if active is None:
                 self._record_failure(path, response)
@@ -479,7 +570,72 @@ class Collector:
             except httpx.HTTPError:
                 self._record_failure(path)
                 return None
-            selected = (analyzer, active, candidates)
+            chosen = (active, candidates)
+
+        assert response is not None
+        try:
+            response.raise_for_status()
+            document = response.json()
+        except httpx.HTTPStatusError as exc:
+            self._record_failure(path, exc.response)
+            return None
+        except ValueError:
+            self._record_failure(path)
+            return None
+        if not isinstance(document, dict):
+            self._record_failure(path)
+            return None
+        return document, chosen
+
+    async def _fetch_timeline(self, start_param: str, analyzers: set[str]) -> Any:
+        """Read the daily timeline, falling back per analyzer on mixed-model ``422``."""
+        path = "/stats/detections/timeline"
+        params = {"bucket": "day", "from": start_param}
+        try:
+            response = await self._send(path, params)
+        except httpx.HTTPError:
+            self._record_failure(path)
+            return None
+
+        if response.status_code == 422 and (mixed := _mixed_model_candidates(response)) is not None:
+            conflicting, candidates = mixed
+            primary = await self._fetch_analyzer_timeline(
+                conflicting,
+                params,
+                start_param,
+                mixed_candidates=candidates,
+                initial_response=response,
+            )
+            if primary is None:
+                return None
+            primary_doc, primary_choice = primary
+            docs: list[dict[str, Any]] = [primary_doc]
+            selected: dict[str, tuple[str, list[str]]] = {}
+            if primary_choice is not None:
+                selected[conflicting] = primary_choice
+
+            others = sorted((analyzers | set(ANALYZER_MODULES)) - {conflicting})
+            for other in others:
+                other_result = await self._fetch_analyzer_timeline(other, params, start_param)
+                if other_result is None:
+                    return None
+                other_doc, other_choice = other_result
+                docs.append(other_doc)
+                if other_choice is not None:
+                    selected[other] = other_choice
+
+            new_models = {analyzer: choice[0] for analyzer, choice in selected.items()}
+            for analyzer, (active, cand_list) in selected.items():
+                if self._timeline_models.get(analyzer) != active:
+                    logger.info(
+                        "fleet_agent.timeline_model_selected",
+                        analyzer=analyzer,
+                        model_id=active,
+                        candidates=cand_list,
+                    )
+            self._timeline_models = new_models
+            self._record_recovery(path)
+            return _merge_timelines(docs)
 
         try:
             response.raise_for_status()
@@ -490,26 +646,17 @@ class Collector:
         except ValueError:
             self._record_failure(path)
             return None
-        if selected is not None:
-            analyzer, active, candidates = selected
-            if self._timeline_model_id != active:
-                logger.info(
-                    "fleet_agent.timeline_model_selected",
-                    analyzer=analyzer,
-                    model_id=active,
-                    candidates=candidates,
-                )
-                self._timeline_model_id = active
-        else:
-            self._timeline_model_id = None
+        self._timeline_models = {}
         self._record_recovery(path)
         return document
 
-    async def _detection_timeline(self, timezone: str, now: datetime) -> Any:
+    async def _detection_timeline(self, timezone: str, now: datetime, analyzers: set[str]) -> Any:
         due = self._timeline_read_at is None or now - self._timeline_read_at >= TIMELINE_EVERY
         if due:
             start = timeline_start(timezone, now)
-            document = _shaped("detection_timeline", await self._fetch_timeline(utc_text(start)))
+            document = _shaped(
+                "detection_timeline", await self._fetch_timeline(utc_text(start), analyzers)
+            )
             if document is not None:
                 self._timeline, self._timeline_read_at = document, now
             else:
@@ -525,13 +672,16 @@ class Collector:
             self._station = coarse(station)
         if self._station is None:
             return None
+        status = _shaped("status", await self._get("/station/status"))
         return {
             "station": self._station,
-            "status": _shaped("status", await self._get("/station/status")),
+            "status": status,
             "microphones": _shaped("microphones", await self._microphones()),
             "storage": _shaped("storage", await self._get("/storage")),
             "detection_timeline": await self._detection_timeline(
-                str(self._station.get("timezone") or "UTC"), now
+                str(self._station.get("timezone") or "UTC"),
+                now,
+                _analyzers_from_status(status),
             ),
             "alerts": _shaped("alerts", await self._alerts()),
         }

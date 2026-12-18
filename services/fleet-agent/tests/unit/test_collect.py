@@ -196,29 +196,41 @@ class TestTimeline:
     def test_a_zone_nobody_knows_is_read_as_utc(self) -> None:
         assert timeline_start("Mars/Olympus", NOW) == datetime(2026, 12, 25, tzinfo=UTC)
 
-    def test_half_hour_zone_and_microseconds_align_to_whole_utc_hour(self) -> None:
+    def test_half_hour_zones_and_microseconds_ceil_to_whole_utc_hour(self) -> None:
         now_with_us = NOW.replace(microsecond=987654)
         kolkata = timeline_start("Asia/Kolkata", now_with_us)
+        st_johns = timeline_start("America/St_Johns", now_with_us)
         utc = timeline_start("UTC", now_with_us)
 
-        assert kolkata == datetime(2026, 12, 24, 18, 0, tzinfo=UTC)
+        # 2026-12-25 00:00+05:30 == 2026-12-24 18:30Z -> ceiled to 19:00Z
+        assert kolkata == datetime(2026, 12, 24, 19, 0, tzinfo=UTC)
         assert (kolkata.minute, kolkata.second, kolkata.microsecond) == (0, 0, 0)
+        # 2026-12-25 00:00-03:30 == 2026-12-25 03:30Z -> ceiled to 04:00Z
+        assert st_johns == datetime(2026, 12, 25, 4, 0, tzinfo=UTC)
+        assert (st_johns.minute, st_johns.second, st_johns.microsecond) == (0, 0, 0)
         assert utc == datetime(2026, 12, 25, 0, 0, tzinfo=UTC)
         assert (utc.minute, utc.second, utc.microsecond) == (0, 0, 0)
 
-    async def test_collector_sends_whole_utc_hour_from_for_half_hour_zone(
-        self, station_api: StationApi
+    @pytest.mark.parametrize(
+        ("zone", "expected_from"),
+        [
+            ("Asia/Kolkata", "2026-12-24T19:00:00Z"),
+            ("America/St_Johns", "2026-12-25T04:00:00Z"),
+        ],
+    )
+    async def test_collector_sends_ceiled_utc_hour_from_for_half_hour_zones(
+        self, station_api: StationApi, zone: str, expected_from: str
     ) -> None:
-        station_api.documents["station"]["timezone"] = "Asia/Kolkata"
+        station_api.documents["station"]["timezone"] = zone
         now_with_us = NOW.replace(microsecond=654321)
 
         await _collect(station_api, now=now_with_us)
 
         [request] = station_api.asked("detection_timeline")
         assert request.url.params["bucket"] == "day"
-        assert request.url.params["from"] == "2026-12-24T18:00:00Z"
+        assert request.url.params["from"] == expected_from
 
-    async def test_mixed_model_422_selects_active_model_and_logs_selection_once(
+    async def test_mixed_model_422_selects_active_model_and_merges_other_analyzers(
         self, station_api: StationApi
     ) -> None:
         old_id = "birdnet-2-4-55f3e405"
@@ -229,7 +241,23 @@ class TestTimeline:
             if request.url.path == "/api/v1/stats/detections/timeline":
                 station_api.requests.append(request)
                 model_id = request.url.params.get("model_id")
+                analyzer = request.url.params.get("analyzer")
                 bucket = request.url.params.get("bucket")
+                if analyzer == "bats":
+                    return httpx.Response(
+                        200,
+                        json={
+                            "bucket": "day",
+                            "timezone": "UTC",
+                            "items": [
+                                {
+                                    "start": "2026-12-29T00:00:00Z",
+                                    "detection_count": 2,
+                                    "species_count": 1,
+                                }
+                            ],
+                        },
+                    )
                 if model_id is None:
                     return httpx.Response(
                         422,
@@ -295,7 +323,10 @@ class TestTimeline:
                 second = await collector.collect(NOW + timedelta(minutes=15))
 
         assert first is not None and first["detection_timeline"] is not None
-        assert first["detection_timeline"]["items"][0]["detection_count"] == 3
+        assert first["detection_timeline"]["items"] == [
+            {"start": "2026-12-29T00:00:00Z", "detection_count": 2, "species_count": 1},
+            {"start": "2027-01-01T00:00:00Z", "detection_count": 3, "species_count": 1},
+        ]
         assert second is not None and second["detection_timeline"] is not None
         selected = [
             entry for entry in logs if entry["event"] == "fleet_agent.timeline_model_selected"

@@ -32,6 +32,7 @@ from silvasonic.core.schemas.analysis_models import AnalysisModelInfo
 from silvasonic.fleet_agent.collect import Collector
 from silvasonic.test_utils.analysis_models import TEST_LABEL_SET, add_test_model, other_test_model
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
+from structlog.testing import capture_logs
 
 #: Report time matching the observed incident window (2026-12-18 11:42 UTC).
 NOW = datetime(2026, 12, 18, 11, 42, 15, 654321, tzinfo=UTC)
@@ -293,21 +294,174 @@ class TestCollectorAgainstRealStationApi:
             {"start": "2026-12-18T00:00:00Z", "detection_count": 2, "species_count": 1},
         ]
 
-    async def test_timeline_from_is_whole_utc_hour_for_half_hour_timezone_and_microseconds(
+    async def test_half_hour_timezones_ceil_from_for_hour_alignment_and_log_local_hour_422(
         self, seeded: tuple[_SeededStation, httpx.AsyncClient]
     ) -> None:
-        """A +05:30 timezone and microsecond ``now`` still send a whole UTC hour ``from``."""
+        """+05:30 passes ``hour_aligned('from')`` on empty rollups; rows hit ``local_hour`` 422."""
         station, client = seeded
         await station.identity(timezone="Asia/Kolkata")
+
+        # On an empty database, local_hour does not run: only hour_aligned("from") is exercised.
+        empty_parts = await Collector(client).collect(NOW)
+        assert empty_parts is not None
+        assert empty_parts["detection_timeline"] == {
+            "bucket": "day",
+            "timezone": "Asia/Kolkata",
+            "items": [],
+        }
+
+        # Once rollups exist, the Station API refuses non-whole-hour zones at local_hour
+        # (pointer="timezone", not pointer="from"); out of scope for fa1, logged once per cycle.
+        model_id = await station.register_model(
+            other_test_model("3.0").model_copy(
+                update={"name": "BirdNET Global 12K", "weights_sha256": "2" * 64}
+            )
+        )
+        mic = _microphone()
+        blackbird = _species("Turdus merula", "Common Blackbird")
+        rec = _recording(mic, datetime(2026, 12, 18, 9, 0, tzinfo=UTC))
+        await station.add(mic, blackbird)
+        await station.add(rec)
+        await station.detect(_detection(rec, blackbird, model_id=model_id))
+
+        direct = await client.get(
+            "/api/v1/stats/detections/timeline",
+            params={"bucket": "day", "from": "2026-12-10T19:00:00Z"},
+        )
+        assert direct.status_code == 422
+        assert direct.json()["errors"][0]["pointer"] == "timezone"
+
+        with capture_logs() as logs:
+            populated_parts = await Collector(client).collect(NOW)
+        assert populated_parts is not None
+        assert populated_parts["detection_timeline"] is None
+        failures = [e for e in logs if e["event"] == "fleet_agent.read_failed"]
+        assert len(failures) == 1
+        assert failures[0]["status"] == 422
+        assert "Asia/Kolkata" in failures[0]["detail"]
+
+    async def test_negative_half_hour_timezone_ceils_from_on_empty_rollups(
+        self, seeded: tuple[_SeededStation, httpx.AsyncClient]
+    ) -> None:
+        """A -03:30 station (America/St_Johns) passes ``hour_aligned('from')`` on empty rollups."""
+        station, client = seeded
+        await station.identity(timezone="America/St_Johns")
 
         parts = await Collector(client).collect(NOW)
 
         assert parts is not None
         assert parts["detection_timeline"] == {
             "bucket": "day",
-            "timezone": "Asia/Kolkata",
+            "timezone": "America/St_Johns",
             "items": [],
         }
+
+    async def test_bats_in_window_survive_birdnet_switch(
+        self, seeded: tuple[_SeededStation, httpx.AsyncClient]
+    ) -> None:
+        """A second analyzer inside the window stays present when BirdNET's model changed."""
+        station, client = seeded
+        await station.identity(timezone="UTC")
+        old_birdnet = await station.register_model(
+            other_test_model("2.4").model_copy(
+                update={"name": "BirdNET", "weights_sha256": "3" * 64}
+            )
+        )
+        new_birdnet = await station.register_model(
+            other_test_model("3.0").model_copy(
+                update={"name": "BirdNET Global 12K", "weights_sha256": "4" * 64}
+            )
+        )
+        bats_model = await station.register_model(
+            other_test_model("0.21").model_copy(
+                update={"analyzer": "bats", "name": "BSG-BAT", "weights_sha256": "5" * 64}
+            )
+        )
+
+        mic = _microphone()
+        blackbird = _species("Turdus merula", "Common Blackbird")
+        pipistrelle = _species("Pipistrellus pipistrellus", "Common Pipistrelle", analyzer="bats")
+        await station.add(mic, blackbird, pipistrelle)
+
+        rec_old = _recording(mic, datetime(2026, 12, 16, 10, 0, tzinfo=UTC))
+        rec_old_same_day = _recording(mic, datetime(2026, 12, 18, 8, 0, tzinfo=UTC))
+        rec_new = _recording(mic, datetime(2026, 12, 18, 9, 0, tzinfo=UTC))
+        rec_bat_only = _recording(mic, datetime(2026, 12, 15, 22, 0, tzinfo=UTC))
+        rec_bat_shared_day = _recording(mic, datetime(2026, 12, 18, 2, 0, tzinfo=UTC))
+        await station.add(rec_old, rec_old_same_day, rec_new, rec_bat_only, rec_bat_shared_day)
+        await station.detect(
+            _detection(rec_old, blackbird, model_id=old_birdnet, offset_s=1.0),
+            _detection(rec_old_same_day, blackbird, model_id=old_birdnet, offset_s=1.0),
+            _detection(rec_new, blackbird, model_id=new_birdnet, offset_s=1.0),
+            _detection(rec_bat_only, pipistrelle, model_id=bats_model, analyzer="bats"),
+            _detection(rec_bat_shared_day, pipistrelle, model_id=bats_model, analyzer="bats"),
+        )
+
+        parts = await Collector(client).collect(NOW)
+
+        assert parts is not None
+        timeline = parts["detection_timeline"]
+        assert timeline is not None
+        # 12-15 bat-only day is present; 12-16 old BirdNET is excluded;
+        # 12-18 combines active BirdNET (1) + bats (1) without summing old BirdNET.
+        assert timeline["items"] == [
+            {"start": "2026-12-15T00:00:00Z", "detection_count": 1, "species_count": 1},
+            {"start": "2026-12-18T00:00:00Z", "detection_count": 2, "species_count": 2},
+        ]
+
+    async def test_two_analyzers_both_switching_models_in_window(
+        self, seeded: tuple[_SeededStation, httpx.AsyncClient]
+    ) -> None:
+        """If both BirdNET and bats switched models in the window, each keeps its active model."""
+        station, client = seeded
+        await station.identity(timezone="UTC")
+        bird_old = await station.register_model(
+            other_test_model("2.4").model_copy(
+                update={"name": "BirdNET", "weights_sha256": "6" * 64}
+            )
+        )
+        bird_new = await station.register_model(
+            other_test_model("3.0").model_copy(
+                update={"name": "BirdNET Global 12K", "weights_sha256": "7" * 64}
+            )
+        )
+        bat_old = await station.register_model(
+            other_test_model("0.20").model_copy(
+                update={"analyzer": "bats", "name": "BSG-BAT", "weights_sha256": "8" * 64}
+            )
+        )
+        bat_new = await station.register_model(
+            other_test_model("0.21").model_copy(
+                update={"analyzer": "bats", "name": "BSG-BAT", "weights_sha256": "9" * 64}
+            )
+        )
+
+        mic = _microphone()
+        blackbird = _species("Turdus merula", "Common Blackbird")
+        pipistrelle = _species("Pipistrellus pipistrellus", "Common Pipistrelle", analyzer="bats")
+        await station.add(mic, blackbird, pipistrelle)
+
+        r_b_old = _recording(mic, datetime(2026, 12, 14, 10, 0, tzinfo=UTC))
+        r_b_new = _recording(mic, datetime(2026, 12, 18, 9, 0, tzinfo=UTC))
+        r_bat_old = _recording(mic, datetime(2026, 12, 13, 22, 0, tzinfo=UTC))
+        r_bat_new = _recording(mic, datetime(2026, 12, 17, 22, 0, tzinfo=UTC))
+        await station.add(r_b_old, r_b_new, r_bat_old, r_bat_new)
+        await station.detect(
+            _detection(r_b_old, blackbird, model_id=bird_old),
+            _detection(r_b_new, blackbird, model_id=bird_new),
+            _detection(r_bat_old, pipistrelle, model_id=bat_old, analyzer="bats"),
+            _detection(r_bat_new, pipistrelle, model_id=bat_new, analyzer="bats"),
+        )
+
+        parts = await Collector(client).collect(NOW)
+
+        assert parts is not None
+        timeline = parts["detection_timeline"]
+        assert timeline is not None
+        assert timeline["items"] == [
+            {"start": "2026-12-17T00:00:00Z", "detection_count": 1, "species_count": 1},
+            {"start": "2026-12-18T00:00:00Z", "detection_count": 1, "species_count": 1},
+        ]
 
     async def test_timeline_breaks_same_hour_tie_using_latest_detection(
         self, seeded: tuple[_SeededStation, httpx.AsyncClient]
