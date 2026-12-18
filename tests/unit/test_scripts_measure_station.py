@@ -22,6 +22,7 @@ from measure_station import (
     parse_disk_stat,
     parse_key_values,
     parse_segment,
+    read_journal_segments,
     scan_streams,
     summarise_containers,
     wav_audio_seconds,
@@ -1292,3 +1293,71 @@ class TestNativeFlacAndJournal:
         assert report.restarts == 1
         assert report.restart_gap_s == pytest.approx(33.4, abs=0.1)
         assert report.lost_s == pytest.approx(0.0)
+
+    def test_reanchor_overlapping_prior_run_is_rejected_by_measure_station(
+        self, tmp_path: Path
+    ) -> None:
+        """An offset that overlaps another run is rejected here just as the Indexer rejects it."""
+        ws = tmp_path / "recorder" / "pi5-overlap-mic"
+        (ws / "journal").mkdir(parents=True)
+
+        entries: list[dict[str, object]] = [
+            _journal_line(
+                stamp="2026-12-17T22-30-51Z",
+                started_at="2026-12-17T22:30:51.560000Z",
+                run_id="46207b52",
+                seq=115,
+                raw_size=64,
+                proc_frames=None,
+                clock_synced=True,
+            ),
+            _journal_line(
+                stamp="2026-12-17T22-28-47Z",
+                started_at="2026-12-17T22:28:47.000000Z",
+                run_id="bad0beef",
+                seq=0,
+                raw_size=64,
+                proc_frames=None,
+                clock_synced=False,
+            ),
+            _journal_line(
+                stamp="2026-12-17T22-28-57Z",
+                started_at="2026-12-17T22:28:57.000000Z",
+                run_id="bad0beef",
+                seq=1,
+                raw_size=64,
+                proc_frames=None,
+                clock_synced=False,
+            ),
+        ]
+        line_b2 = _journal_line(
+            stamp="2026-12-17T22-31-07Z",
+            started_at="2026-12-17T22:31:07.000000Z",
+            run_id="bad0beef",
+            seq=2,
+            raw_size=64,
+            proc_frames=None,
+            clock_synced=True,
+        )
+        # +120.0 s shifts seq 0 to 22:30:47..22:30:57, overlapping Run A (22:30:51.56..22:31:01.56)
+        line_b2["clock_reanchor"] = {
+            "run_id": "bad0beef",
+            "at_sequence": 2,
+            "offset_s": 120.0,
+        }
+        entries.append(line_b2)
+
+        _write_journaled_files(ws, entries)
+        (ws / "journal" / "segments-2026-12-17.jsonl").write_text(
+            "".join(json.dumps(e) + "\n" for e in entries), encoding="utf-8"
+        )
+
+        segs = read_journal_segments(ws)
+        seq0_name = "2026-12-17T22-28-47Z_10s_bad0beef_00000000_unsynced.flac"
+        assert segs[("raw", seq0_name)].start == pytest.approx(
+            datetime(2026, 12, 17, 22, 28, 47, tzinfo=UTC).timestamp(), abs=1e-3
+        )
+
+        since_all = datetime(2026, 12, 17, 22, 28, 0, tzinfo=UTC).timestamp()
+        report = scan_streams(tmp_path, since=since_all, elapsed_s=300.0)["pi5-overlap-mic/raw"]
+        assert report.restarts == 1
