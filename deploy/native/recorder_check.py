@@ -26,8 +26,10 @@ from __future__ import annotations
 
 import dataclasses
 import datetime as dt
+import json
 import math
 import os
+import stat
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -35,6 +37,70 @@ from typing import Any
 
 #: Default polling cadence when waiting for a restarted Recorder to settle.
 DEFAULT_POLL_INTERVAL_S = 0.1
+#: Recorder contract defaults used when deriving a per-Recorder check timeout floor (M1).
+DEFAULT_SEGMENT_DURATION_S = 10.0
+DEFAULT_HEARTBEAT_INTERVAL_S = 10.0
+DEFAULT_TIMEOUT_MARGIN_S = 10.0
+_MAX_RECORDER_CONFIG_BYTES = 64 * 1024
+
+
+def _positive_finite_number(raw: Any) -> float | None:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    val = float(raw)
+    return val if math.isfinite(val) and val > 0 else None
+
+
+def effective_recorder_check_timeout_s(
+    base_timeout_s: float,
+    config_path: Path | None,
+    *,
+    margin_s: float = DEFAULT_TIMEOUT_MARGIN_S,
+) -> float:
+    """Derive a per-Recorder check timeout floor from ``config/recorder/<id>.json`` (M1).
+
+    Because ``segments_promoted`` and ``last_segment_at`` advance only when one
+    full segment rotates and ``status.json`` refreshes at most every
+    ``heartbeat_interval_s``, a configured ``stream.segment_duration_s`` or
+    ``heartbeat_interval_s`` requires waiting at least
+    ``segment_duration_s + heartbeat_interval_s + margin_s``.  Returns
+    ``base_timeout_s`` unchanged when ``config_path`` is missing, unreadable,
+    not a regular non-symlink file, or declares neither field.
+    """
+    if config_path is None:
+        return base_timeout_s
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        fd = os.open(config_path, flags)
+    except OSError:
+        return base_timeout_s
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_RECORDER_CONFIG_BYTES:
+            return base_timeout_s
+        raw = os.read(fd, _MAX_RECORDER_CONFIG_BYTES + 1)
+        if len(raw) > _MAX_RECORDER_CONFIG_BYTES:
+            return base_timeout_s
+        doc = json.loads(raw.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as _exc:
+        return base_timeout_s
+    finally:
+        os.close(fd)
+
+    if not isinstance(doc, dict):
+        return base_timeout_s
+    stream_obj = doc.get("stream")
+    seg_s = (
+        _positive_finite_number(stream_obj.get("segment_duration_s"))
+        if isinstance(stream_obj, dict)
+        else None
+    )
+    hb_s = _positive_finite_number(doc.get("heartbeat_interval_s"))
+    if seg_s is None and hb_s is None:
+        return base_timeout_s
+    eff_seg = seg_s if seg_s is not None else DEFAULT_SEGMENT_DURATION_S
+    eff_hb = hb_s if hb_s is not None else DEFAULT_HEARTBEAT_INTERVAL_S
+    return max(base_timeout_s, eff_seg + eff_hb + margin_s)
 
 
 @dataclasses.dataclass(frozen=True)
