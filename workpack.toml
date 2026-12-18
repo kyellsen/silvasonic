@@ -6,7 +6,6 @@
 # public repository), so they live in the git-ignored .tmp/.
 briefs = ".tmp/work"
 base = "origin/main"
-fix_rounds = 2
 # The gate runs in the package's clone, on the commit, before a review is spent:
 # Ruff on changed Python, the type-ignore rule, ty check, the unit suite via
 # the environment's pytest script (derived from scripts/test.py), the
@@ -21,53 +20,7 @@ gate = "env SILVASONIC_HEAVY=/var/tmp/silvasonic-heavy bash scripts/workpack_gat
 # Homebrew holds cargo, pnpm and the pkg-config files of ALSA, FLAC and soxr.
 read = ["/home/linuxbrew"]
 
-# The default: a feature or a fix inside one service or the web app. The
-# builder's effort follows the profile: a deeper level costs more of the
-# account's quota per token, so xhigh is kept for the deep profile.
-[builder]
-harness = "agy"
-model = "gemini-4-neon-high"
-
-[[reviewer]]
-harness = "claude"
-model = "opus"
-effort = "high"
-
-[[reviewer]] # asked only when the one above leaves no review
-harness = "agy"
-model = "gemini-4-neon-high"
-
-# Profiles: `workpack run <id> --profile <name>`. A profile replaces what it
-# names and keeps the rest; without the flag the tables above apply. Which
-# package gets which profile is a rule of AGENTS.md (section 9).
-
-# light: wording, documentation, layout, tests only.
-[profile.light.builder]
-harness = "agy"
-model = "gemini-4-neon-medium"
-
-[[profile.light.reviewer]]
-harness = "claude"
-model = "sonnet"
-
-[[profile.light.reviewer]] # asked only when the one above leaves no review
-harness = "agy"
-model = "gemini-4-neon-medium"
-
-# deep: architecture and contracts, sign-in and secrets, the capture path,
-# privileged code.
-[profile.deep]
-fix_rounds = 3
-
-[profile.deep.builder]
-harness = "agy"
-model = "gemini-4-neon-xhigh"
-
-[[profile.deep.reviewer]]
-harness = "claude"
-model = "opus"
-effort = "xhigh"
-
-[[profile.deep.reviewer]] # asked only when the one above leaves no review
-harness = "agy"
-model = "gemini-4-neon-xhigh"
+# Who builds and who reviews is workpack's own default, and so are the
+# profiles `light` and `deep`: `workpack profiles` prints them, and the
+# measurements behind them are in workpack's docs/models.md.
+# Which package gets which profile is a rule of AGENTS.md (section 9).

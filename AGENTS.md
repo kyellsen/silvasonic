@@ -87,16 +87,16 @@ Full testing guide (anti-patterns, CI stages, writing rules, isolation): **[Test
 *   **No Duplication:** **Never** hardcode or duplicate these payloads inside individual Tier 2 services. Before writing code that exchanges data between services, check the core schemas first.
 
 ## 9. Work Packages (`workpack`)
-A package built by a headless model runs through `workpack run <id>`; the profiles are in [`workpack.toml`](https://github.com/kyellsen/silvasonic/blob/main/workpack.toml). The session that writes the brief picks the profile by what a defect in the package would cost:
+A package built by a headless model runs through `workpack run <id>`; who builds and who reviews under each profile is `workpack`'s own default, printed by `workpack profiles`; [`workpack.toml`](https://github.com/kyellsen/silvasonic/blob/main/workpack.toml) holds only this project's paths and gate. The session that writes the brief picks the profile by what a defect in the package would cost and whether the gate or the first use would show it:
 
-| Profile | The package touches |
+| Profile | The package |
 | ------- | ------------------- |
-| `--profile deep` | architecture or a contract (`contracts/`, the core schemas, a database migration); sign-in, secrets or tokens; the Recorder or anything else on the capture path; privileged code (network helper, installer, systemd units, `deploy/`) |
-| none (the default) | a feature or a fix inside one service or the web app |
-| `--profile light` | wording, documentation, layout or tests only, with no change to what runs |
+| `--profile deep` | is one of the few where a defect is costly and would not show: it changes how the capture path records or keeps audio (the Recorder); it designs a contract or breaks one (`contracts/`, the core schemas); it deletes or rewrites stored data (a migration that does); it decides who gets in (sign-in, tokens) |
+| none (the default) | is a feature or a fix, also where it adds a field to a contract, adds a migration or changes the installer, a systemd unit or `deploy/` |
+| `--profile light` | changes wording, documentation, layout or tests only, and nothing that runs |
 
-*   **In doubt, the stronger profile.** A package that fits two rows gets the upper one, and a continued run (`--resume`) keeps the profile it started with.
-*   **Why:** a review costs tokens and time, and a missed defect in sign-in or on the capture path costs far more than one in a label.
+*   **In doubt, the default.** That a package touches a contract, a migration or privileged code does not make it `deep`. A continued run (`--resume`) keeps the profile it started with.
+*   **Why:** `deep` costs three to four times the default review and a third round, and under the first wording of this table 49 of the first 96 packages ran as `deep` (2026-12-10 to 2026-12-13). A missed defect on the capture path still costs far more than that; one in an added column does not.
 
 ---
 
