@@ -29,6 +29,7 @@ Smoke tests are self-contained via testcontainers — no need to
 start/stop the real compose stack.
 """
 
+import argparse
 import os
 import shutil
 import subprocess
@@ -38,11 +39,14 @@ import uuid
 from collections.abc import Callable
 from pathlib import Path
 
+import tiers
 from check import (
     check_release_consistency,
     check_test_tiers,
     check_type_ignores,
     exit_on_pytest_failure,
+    make_cmd_runner,
+    venv_tool_cmd,
 )
 from common import Colors, configure_podman_env, ensure_initialized
 from compose import RUNTIME_VAR
@@ -73,8 +77,33 @@ ALWAYS_RUN_STAGES: set[str] = {
     "Type-ignore Syntax",
     "Test Tiers",
     "Release Consistency",
+    "Workflow Audit",
     "ty",
     "Rust Static",
+}
+
+# Static gate stages included in ``just ci-push`` (beside ``[tool.tiers].push``).
+_PUSH_GATE_STAGES: frozenset[str] = frozenset(
+    {
+        "Lock-File Check",
+        "Ruff Lint",
+        "Type-ignore Syntax",
+        "Test Tiers",
+        "Release Consistency",
+        "Workflow Audit",
+        "ty",
+        "Rust Static",
+    }
+)
+
+_TIER_TO_STAGE: dict[str, str] = {
+    "unit": "Unit Tests",
+    "integration": "Integration Tests",
+    "system": "System Tests",
+    "smoke": "Smoke Tests",
+    "e2e": "E2E Tests",
+    "rust": "Rust Tests",
+    "web": "Web Gate",
 }
 
 # Stages that are skipped by default (dev convenience).
@@ -402,7 +431,7 @@ def _stage_clear() -> None:
     """Stage 8: Clear caches and build artifacts."""
     import clear
 
-    clear.main()
+    clear.main(dry_run=False)
 
 
 def _stage_build() -> None:
@@ -435,8 +464,36 @@ def _stage_e2e_tests() -> None:
 # ── Main Pipeline ─────────────────────────────────────────────────────────────
 
 
-def main() -> None:
-    """Run the full CI pipeline with unified summary."""
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse CLI flags for ``scripts/ci.py``."""
+    parser = argparse.ArgumentParser(
+        prog="ci.py",
+        description="Run the Silvasonic CI pipeline (full, push, or rest; obeys TIERS_BASE).",
+    )
+    parser.add_argument(
+        "--full",
+        action="store_true",
+        help="Ignore TIERS_BASE and run every stage of the selected mode.",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=("all", "push", "rest"),
+        default="all",
+        help=(
+            "Which slice of the pipeline to run: all (default), push (gate + push tiers), or rest."
+        ),
+    )
+    parser.add_argument(
+        "--base",
+        default=None,
+        help=f"Override ${tiers.TIERS_BASE_VAR} for path-based stage selection.",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> None:
+    """Run the CI pipeline with unified summary and optional ``TIERS_BASE`` filtering."""
+    args = parse_args([] if argv is None else argv)
     ensure_initialized()
     configure_podman_env()
 
@@ -448,6 +505,10 @@ def main() -> None:
         ("Type-ignore Syntax", check_type_ignores),
         ("Test Tiers", check_test_tiers),
         ("Release Consistency", check_release_consistency),
+        (
+            "Workflow Audit",
+            make_cmd_runner(venv_tool_cmd("zizmor", "--offline", "--quiet", ".github/")),
+        ),
         ("ty", _stage_ty),
         ("Rust Static", check_rust_static),
         ("Web Gate", _stage_web_gate),
@@ -462,6 +523,36 @@ def main() -> None:
         ("E2E Tests", _stage_e2e_tests),
     ]
 
+    cfg = tiers.load_tiers_config(PROJECT_ROOT)
+    push_stage_names = _PUSH_GATE_STAGES | {
+        _TIER_TO_STAGE[tier] for tier in cfg.push if tier in _TIER_TO_STAGE
+    }
+
+    if args.mode == "push":
+        mode_stages = [stage for stage in all_stages if stage[0] in push_stage_names]
+    elif args.mode == "rest":
+        mode_stages = [stage for stage in all_stages if stage[0] not in push_stage_names]
+    else:
+        mode_stages = all_stages
+
+    skipped_reasons: dict[str, str] = {}
+    if not args.full:
+        raw_base = args.base if args.base is not None else os.environ.get(tiers.TIERS_BASE_VAR, "")
+        ref = os.environ.get("GITHUB_REF", "")
+        if raw_base.strip():
+            selection = tiers.resolve_change_tiers(
+                base=raw_base,
+                head="HEAD",
+                ref=ref,
+                config=cfg,
+                cwd=PROJECT_ROOT,
+            )
+            print(f"  🎯 Tier selection ({raw_base.strip()[:12]}..HEAD): {selection.reason}")
+            skipped_reasons = tiers.stage_skip_reasons(
+                [name for name, _ in mode_stages],
+                selection,
+            )
+
     from pipeline import run_pipeline
 
     footer_msg = (
@@ -471,10 +562,11 @@ def main() -> None:
     )
 
     passed = run_pipeline(
-        all_stages=all_stages,
+        all_stages=mode_stages,
         non_critical_stages=NON_CRITICAL_STAGES,
         always_run_stages=ALWAYS_RUN_STAGES,
         skipped_by_default=SKIPPED_BY_DEFAULT,
+        skipped_reasons=skipped_reasons,
         footer_msg=footer_msg,
     )
 
@@ -483,4 +575,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    main(sys.argv[1:])
