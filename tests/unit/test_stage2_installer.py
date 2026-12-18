@@ -9229,3 +9229,169 @@ class TestS218R4Stage2ServiceStartVerification:
             assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
         finally:
             conn.close()
+
+
+@pytest.mark.unit
+class TestS218Review1H1StandaloneRollbackToPreHelperRelease:
+    """Review 1 H1: standalone install.py rolls back cleanly to a release lacking recorder_check."""
+
+    @staticmethod
+    def _run_staged_installer(
+        staged_install_py: Path, bin_dir: Path, argv: list[str]
+    ) -> tuple[int, dict[str, Any]]:
+        env = os.environ.copy()
+        env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
+        proc = subprocess.run(
+            [sys.executable, "-I", str(staged_install_py), *argv],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        assert proc.stdout.strip(), f"empty stdout; stderr={proc.stderr!r}"
+        return proc.returncode, json.loads(proc.stdout)
+
+    def test_h1_standalone_install_auto_rollback_to_pre_s218_release_completes(
+        self, tmp_path: Path
+    ) -> None:
+        """H1: standalone install.py auto-rolls back to a v1 release without recorder_check.py."""
+        root, _ = _setup_station_root(tmp_path)
+        rec_unit = "silvasonic-recorder@0869-0389-00000001.service"
+        bin_dir, _, state_file = _install_fake_tools(tmp_path, root=root, active_units=[rec_unit])
+        _init_station_env(bin_dir, root)
+
+        # v1 simulates a pre-s2-18 release (no deploy/native/recorder_check.py in its tree).
+        tb_v1, rel_v1 = _build_stage2_tarball(
+            tmp_path / "v1", version="0.13.0", commit="1" * 40, stage=2
+        )
+        # v2 is a post-s2-18 release shipping deploy/native/recorder_check.py.
+        helper_bytes = (_NATIVE_DIR / "recorder_check.py").read_bytes()
+        tb_v2, rel_v2 = _build_stage2_tarball(
+            tmp_path / "v2",
+            version="0.14.0",
+            commit="2" * 40,
+            stage=2,
+            extra_files={"deploy/native/recorder_check.py": (helper_bytes, True)},
+        )
+
+        # Install v1 normally (e.g. from repo/previous installer), then verify v1 has no helper.
+        assert (
+            _run_installer(
+                bin_dir,
+                [
+                    "--root",
+                    str(root),
+                    "install",
+                    "--skip-models",
+                    "--check-timeout",
+                    "2",
+                    str(tb_v1),
+                ],
+            )[0]
+            == 0
+        )
+        assert not (
+            root
+            / "opt"
+            / "silvasonic"
+            / "releases"
+            / rel_v1
+            / "deploy"
+            / "native"
+            / "recorder_check.py"
+        ).exists()
+
+        # Stage install.py ALONE (as README prescribes) and trigger standby failure on v2.
+        stage_dir = tmp_path / "silvasonic-release"
+        stage_dir.mkdir(mode=0o700)
+        staged_install = stage_dir / "install.py"
+        shutil.copy2(_INSTALL_SCRIPT, staged_install)
+
+        st = json.loads(state_file.read_text(encoding="utf-8"))
+        st["fail_modes"][rec_unit] = "standby:device_busy"
+        state_file.write_text(json.dumps(st), encoding="utf-8")
+
+        rc, out = self._run_staged_installer(
+            staged_install,
+            bin_dir,
+            ["--root", str(root), "install", "--skip-models", "--check-timeout", "0.4", str(tb_v2)],
+        )
+        assert rc == 5, out
+        assert out["ok"] is False
+        assert out["rolled_back"] is True
+        assert "rollback_error" not in out, out
+        assert out["rollback"] is not None, out
+        assert out["rollback"]["current"] == rel_v1
+        assert out["rollback"]["restarted_units"] == [rec_unit]
+        assert out["rollback"]["stage2_services_started"] is True
+        assert (root / "opt" / "silvasonic" / "current").resolve().name == rel_v1
+        assert (
+            root
+            / "opt"
+            / "silvasonic"
+            / "releases"
+            / rel_v2
+            / "deploy"
+            / "native"
+            / "recorder_check.py"
+        ).is_file()
+
+    def test_h1_standalone_manual_rollback_to_pre_s218_release_completes(
+        self, tmp_path: Path
+    ) -> None:
+        """H1: standalone install.py rollback from v2 to pre-s2-18 v1 completes cleanly."""
+        root, _ = _setup_station_root(tmp_path)
+        rec_unit = "silvasonic-recorder@0869-0389-00000001.service"
+        bin_dir, _, _ = _install_fake_tools(tmp_path, root=root, active_units=[rec_unit])
+        _init_station_env(bin_dir, root)
+
+        tb_v1, rel_v1 = _build_stage2_tarball(
+            tmp_path / "v1", version="0.13.0", commit="3" * 40, stage=2
+        )
+        helper_bytes = (_NATIVE_DIR / "recorder_check.py").read_bytes()
+        tb_v2, rel_v2 = _build_stage2_tarball(
+            tmp_path / "v2",
+            version="0.14.0",
+            commit="4" * 40,
+            stage=2,
+            extra_files={"deploy/native/recorder_check.py": (helper_bytes, True)},
+        )
+        assert (
+            _run_installer(
+                bin_dir,
+                [
+                    "--root",
+                    str(root),
+                    "install",
+                    "--skip-models",
+                    "--check-timeout",
+                    "2",
+                    str(tb_v1),
+                ],
+            )[0]
+            == 0
+        )
+
+        stage_dir = tmp_path / "silvasonic-release"
+        stage_dir.mkdir(mode=0o700)
+        staged_install = stage_dir / "install.py"
+        shutil.copy2(_INSTALL_SCRIPT, staged_install)
+
+        rc_v2, out_v2 = self._run_staged_installer(
+            staged_install,
+            bin_dir,
+            ["--root", str(root), "install", "--skip-models", "--check-timeout", "2", str(tb_v2)],
+        )
+        assert rc_v2 == 0, out_v2
+        assert (root / "opt" / "silvasonic" / "current").resolve().name == rel_v2
+
+        rc_rb, out_rb = self._run_staged_installer(
+            staged_install,
+            bin_dir,
+            ["--root", str(root), "rollback", "--check-timeout", "2"],
+        )
+        assert rc_rb == 0, out_rb
+        assert out_rb["ok"] is True
+        assert out_rb["current"] == rel_v1
+        assert out_rb["restarted_units"] == [rec_unit]
+        assert (root / "opt" / "silvasonic" / "current").resolve().name == rel_v1
