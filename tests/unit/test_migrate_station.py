@@ -500,6 +500,7 @@ def _install_fake_tools(
     user_linger_user: str | None = None,
     user_linger_enabled: bool = True,
     other_enabled_user_units: list[str] | None = None,
+    require_linger_for_user_session: bool = False,
     network_helper_enabled: bool = False,
     network_helper_active: bool = False,
     caddy_enabled: bool = False,
@@ -598,7 +599,15 @@ def _install_fake_tools(
     linger_map: dict[str, bool] = {}
     if user_linger_user:
         linger_map[user_linger_user] = bool(user_linger_enabled)
-    loginctl_state.write_text(json.dumps({"linger": linger_map}), encoding="utf-8")
+    loginctl_state.write_text(
+        json.dumps(
+            {
+                "linger": linger_map,
+                "require_linger_for_user_session": bool(require_linger_for_user_session),
+            }
+        ),
+        encoding="utf-8",
+    )
 
     def _write_exec(name: str, body: str) -> None:
         p = bin_dir / name
@@ -1004,6 +1013,19 @@ if "-u" in args:
     u_idx = args.index("-u")
     if u_idx + 1 < len(args):
         target_user = args[u_idx + 1]
+lc_path = Path({str(loginctl_state)!r})
+if lc_path.is_file():
+    lc_doc = json.loads(lc_path.read_text(encoding="utf-8"))
+    if (
+        lc_doc.get("require_linger_for_user_session")
+        and any(a.startswith("XDG_RUNTIME_DIR=/run/user/") for a in args)
+        and lc_doc.get("linger", {{}}).get(target_user) is False
+    ):
+        sys.stderr.write(
+            "Failed to obtain podman configuration: "
+            "lstat /run/user/1000: no such file or directory\\n"
+        )
+        sys.exit(125)
 cmd = args[args.index("--") + 1 :]
 child_env = dict(os.environ)
 child_env["SILVASONIC_TEST_VIA_RUNUSER"] = target_user
@@ -1357,6 +1379,7 @@ def _setup_stage1_station(
     exec_stop_removes_containers: bool = False,
     user_linger_enabled: bool = True,
     other_enabled_user_units: list[str] | None = None,
+    require_linger_for_user_session: bool = False,
     recorder_status_state: str = "recording",
     extra_env_lines: list[str] | None = None,
     network_helper_enabled: bool = False,
@@ -1515,6 +1538,7 @@ def _setup_stage1_station(
         user_linger_user=user,
         user_linger_enabled=user_linger_enabled,
         other_enabled_user_units=other_enabled_user_units,
+        require_linger_for_user_session=require_linger_for_user_session,
         network_helper_enabled=network_helper_enabled,
         network_helper_active=network_helper_active,
         controller_reconcile_mode=controller_reconcile_mode,
@@ -8659,5 +8683,69 @@ class TestMigrateUserLingering:
             assert not any(
                 c["tool"] == "loginctl" and c["args"][:1] == ["disable-linger"] for c in calls
             ), calls
+        finally:
+            fx.close()
+
+    def test_rollback_reenables_linger_before_podman_precheck_and_reverts_on_refusal(
+        self, tmp_path: Path
+    ) -> None:
+        """s2-16 rv1 H1: rollback must re-enable lingering before running podman images."""
+        fx = _setup_stage1_station(
+            tmp_path,
+            exec_stop_removes_containers=True,
+            user_linger_enabled=True,
+            other_enabled_user_units=[],
+            require_linger_for_user_session=True,
+        )
+        try:
+            c_fwd, o_fwd, _ = fx.run_migrate(_forward_argv(fx))
+            assert c_fwd == 0, o_fwd
+            state_path = fx.root / "etc" / "silvasonic" / "stage2-migration" / "state.json"
+            state_doc = json.loads(state_path.read_text(encoding="utf-8"))
+            assert state_doc["container_user_linger_disabled"] is True
+            c_user = state_doc["container_user"]
+            lc_path = fx.tmp_path / "loginctl-state.json"
+            assert json.loads(lc_path.read_text(encoding="utf-8"))["linger"][c_user] is False
+
+            # 1. rollback --dry-run must NOT mutate lingering and must still succeed with warning.
+            fx.log_file.unlink(missing_ok=True)
+            c_dry, o_dry, _ = fx.run_migrate(_rollback_argv(fx, "--dry-run"))
+            assert c_dry == 0, o_dry
+            assert json.loads(lc_path.read_text(encoding="utf-8"))["linger"][c_user] is False
+            assert any("linger" in w.lower() for w in o_dry["warnings"]), o_dry["warnings"]
+            assert not any(
+                c["tool"] == "loginctl" and c["args"][:1] in (["enable-linger"], ["disable-linger"])
+                for c in _read_calls(fx.log_file)
+            )
+
+            # 2. Missing image on live rollback -> refuses exit 3 and restores linger back to off.
+            p_path = fx.tmp_path / "podman-state.json"
+            p_orig = json.loads(p_path.read_text(encoding="utf-8"))
+            p_missing = dict(p_orig)
+            p_missing["images"] = [
+                img for img in p_orig["images"] if img != "localhost/silvasonic_api:latest"
+            ]
+            p_path.write_text(json.dumps(p_missing), encoding="utf-8")
+
+            c_ref, o_ref, _ = fx.run_migrate(_rollback_argv(fx))
+            assert c_ref == 3, o_ref
+            assert o_ref["failed_step"] == "rollback_stage1_images_preflight"
+            assert o_ref["missing_images"] == ["localhost/silvasonic_api:latest"]
+            assert json.loads(lc_path.read_text(encoding="utf-8"))["linger"][c_user] is False
+            assert (
+                json.loads(state_path.read_text(encoding="utf-8"))["container_user_linger_disabled"]
+                is True
+            )
+
+            # 3. Restore missing image -> live rollback re-enables linger, inspects Podman, exits 0.
+            p_path.write_text(json.dumps(p_orig), encoding="utf-8")
+            c_rb, o_rb, _ = fx.run_migrate(_rollback_argv(fx))
+            assert c_rb == 0, o_rb
+            assert o_rb["recording"] is True
+            assert json.loads(lc_path.read_text(encoding="utf-8"))["linger"][c_user] is True
+            assert (
+                json.loads(state_path.read_text(encoding="utf-8"))["container_user_linger_disabled"]
+                is False
+            )
         finally:
             fx.close()
