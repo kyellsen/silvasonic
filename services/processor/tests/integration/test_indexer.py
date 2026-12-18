@@ -1408,14 +1408,34 @@ class TestClockReanchorCorrection:
             jdir.mkdir(parents=True)
             jpath = jdir / "segments-2026-12-17.jsonl"
 
+            # An earlier synced run and an unrelated unsynced run in the same 22:00 UTC hour
+            # must remain completely untouched when run d37ec701 re-anchors.
+            stem_synced_other = "2026-12-17T22-40-00Z_10s_a1a1a1a1_00000000"
+            stem_unsynced_other = "2026-12-17T22-50-00Z_10s_b2b2b2b2_00000000_unsynced"
             # Two unsynced 10 s segments near the 22:00 -> 23:00 UTC boundary.
             # After +167.876 s:
             #   seq 0: 22:57:00.000 -> 22:59:47.876 (det at +2.0s stays in 22:00 UTC hour)
             #   seq 1: 22:57:10.000 -> 22:59:57.876 (det at +5.0s crosses into 23:00 UTC hour)
             stem_0 = "2026-12-17T22-57-00Z_10s_d37ec701_00000000_unsynced"
             stem_1 = "2026-12-17T22-57-10Z_10s_d37ec701_00000001_unsynced"
-            for stem in (stem_0, stem_1):
+            for stem in (stem_synced_other, stem_unsynced_other, stem_0, stem_1):
                 (raw_dir / f"{stem}.flac").write_bytes(b"d" * 64)
+            self._append_entry(
+                jpath,
+                stem=stem_synced_other,
+                run_id="a1a1a1a1",
+                sequence=0,
+                started_at="2026-12-17T22:40:00.000000Z",
+                clock_synced=True,
+            )
+            self._append_entry(
+                jpath,
+                stem=stem_unsynced_other,
+                run_id="b2b2b2b2",
+                sequence=0,
+                started_at="2026-12-17T22:50:00.000000Z",
+                clock_synced=False,
+            )
             self._append_entry(
                 jpath,
                 stem=stem_0,
@@ -1438,6 +1458,12 @@ class TestClockReanchorCorrection:
                 await indexer.index_recordings(session, tmp_path, state=state)
 
             async with factory() as session:
+                rec_synced_other = (
+                    await session.execute(select(Recording).where(Recording.run_id == "a1a1a1a1"))
+                ).scalar_one()
+                rec_unsynced_other = (
+                    await session.execute(select(Recording).where(Recording.run_id == "b2b2b2b2"))
+                ).scalar_one()
                 recs = (
                     (
                         await session.execute(
@@ -1450,6 +1476,26 @@ class TestClockReanchorCorrection:
                     .all()
                 )
                 assert len(recs) == 2
+                det_synced_other = Detection(
+                    recording_id=rec_synced_other.id,
+                    started_at=datetime(2026, 12, 17, 22, 40, 3, tzinfo=UTC),
+                    ended_at=datetime(2026, 12, 17, 22, 40, 6, tzinfo=UTC),
+                    analyzer="birdnet",
+                    model_id=model.id,
+                    confidence=0.88,
+                    label=sp_robin.label,
+                    species_id=sp_robin.id,
+                )
+                det_unsynced_other = Detection(
+                    recording_id=rec_unsynced_other.id,
+                    started_at=datetime(2026, 12, 17, 22, 50, 4, tzinfo=UTC),
+                    ended_at=datetime(2026, 12, 17, 22, 50, 7, tzinfo=UTC),
+                    analyzer="birdnet",
+                    model_id=model.id,
+                    confidence=0.81,
+                    label=sp_robin.label,
+                    species_id=sp_robin.id,
+                )
                 det_same_hour = Detection(
                     recording_id=recs[0].id,
                     started_at=datetime(2026, 12, 17, 22, 57, 2, tzinfo=UTC),
@@ -1459,6 +1505,7 @@ class TestClockReanchorCorrection:
                     confidence=0.82,
                     label=sp_robin.label,
                     species_id=sp_robin.id,
+                    details={"band": "bird"},
                 )
                 det_no_species = Detection(
                     recording_id=recs[0].id,
@@ -1493,6 +1540,8 @@ class TestClockReanchorCorrection:
                 await store_detections(
                     session,
                     [
+                        det_synced_other,
+                        det_unsynced_other,
                         det_same_hour,
                         det_no_species,
                         det_cross_hour_robin,
@@ -1501,6 +1550,8 @@ class TestClockReanchorCorrection:
                 )
                 await session.commit()
                 det_ids = {
+                    "synced_other": det_synced_other.id,
+                    "unsynced_other": det_unsynced_other.id,
                     "same_hour": det_same_hour.id,
                     "no_species": det_no_species.id,
                     "cross_robin": det_cross_hour_robin.id,
@@ -1538,12 +1589,35 @@ class TestClockReanchorCorrection:
                     .scalars()
                     .all()
                 }
+                rec_synced_other_after = (
+                    await session.execute(select(Recording).where(Recording.run_id == "a1a1a1a1"))
+                ).scalar_one()
+                rec_unsynced_other_after = (
+                    await session.execute(select(Recording).where(Recording.run_id == "b2b2b2b2"))
+                ).scalar_one()
                 dets_after = {
                     d.id: d for d in (await session.execute(select(Detection))).scalars().all()
                 }
                 rollups_after = (await session.execute(select(DetectionRollup))).scalars().all()
 
-            # Relative offsets (det.started_at - rec.started_at) must remain positive & exact
+            # Unrelated recordings and their detections must be completely untouched
+            assert rec_synced_other_after.started_at == datetime(
+                2026, 12, 17, 22, 40, 0, tzinfo=UTC
+            )
+            assert rec_synced_other_after.time_quality == "synced"
+            assert rec_unsynced_other_after.started_at == datetime(
+                2026, 12, 17, 22, 50, 0, tzinfo=UTC
+            )
+            assert rec_unsynced_other_after.time_quality == "unsynced"
+            d_synced_other = dets_after[det_ids["synced_other"]]
+            d_unsynced_other = dets_after[det_ids["unsynced_other"]]
+            assert d_synced_other.started_at == datetime(2026, 12, 17, 22, 40, 3, tzinfo=UTC)
+            assert d_synced_other.ended_at == datetime(2026, 12, 17, 22, 40, 6, tzinfo=UTC)
+            assert d_unsynced_other.started_at == datetime(2026, 12, 17, 22, 50, 4, tzinfo=UTC)
+            assert d_unsynced_other.ended_at == datetime(2026, 12, 17, 22, 50, 7, tzinfo=UTC)
+
+            # Relative offsets (det.started_at - rec.started_at) must remain positive & exact,
+            # and non-timestamp fields on shifted detections must stay unchanged
             d_same = dets_after[det_ids["same_hour"]]
             d_none = dets_after[det_ids["no_species"]]
             d_cross_r = dets_after[det_ids["cross_robin"]]
@@ -1553,6 +1627,11 @@ class TestClockReanchorCorrection:
                 2.0
             )
             assert (d_same.ended_at - d_same.started_at).total_seconds() == pytest.approx(3.0)
+            assert d_same.recording_id == recs_after[0].id
+            assert d_same.confidence == pytest.approx(0.82)
+            assert d_same.species_id == sp_robin.id
+            assert d_same.review_state == "unreviewed"
+            assert d_same.details == {"band": "bird"}
             assert (d_none.started_at - recs_after[0].started_at).total_seconds() == pytest.approx(
                 6.0
             )
@@ -1566,8 +1645,10 @@ class TestClockReanchorCorrection:
             ).total_seconds() == pytest.approx(6.0)
             assert (d_cross_b.ended_at - d_cross_b.started_at).total_seconds() == pytest.approx(3.0)
 
-            # Rollups: robin moved 1 of 2 counts from 22:00 to 23:00; blackbird moved its only
-            # count from 22:00 to 23:00 (deleting the empty 22:00 blackbird bucket).
+            # Rollups: robin moved 1 unsynced count from 22:00 to 23:00 (leaving 2 in 22:00:
+            # 1 from seq 0 + 1 from untouched unsynced run b2b2b2b2); blackbird moved its only
+            # count from 22:00 to 23:00 (deleting the empty 22:00 blackbird bucket);
+            # synced run a1a1a1a1 rollup in 22:00 (clock_synced=True) is untouched.
             rollup_map = {
                 (r.hour_started_at, r.species_id, r.clock_synced, r.confidence_band): (
                     r.detection_count
@@ -1577,7 +1658,8 @@ class TestClockReanchorCorrection:
             h22 = datetime(2026, 12, 17, 22, 0, 0, tzinfo=UTC)
             h23 = datetime(2026, 12, 17, 23, 0, 0, tzinfo=UTC)
             assert rollup_map == {
-                (h22, sp_robin.id, False, 8): 1,
+                (h22, sp_robin.id, True, 8): 1,
+                (h22, sp_robin.id, False, 8): 2,
                 (h23, sp_robin.id, False, 8): 1,
                 (h23, sp_blackbird.id, False, 9): 1,
             }
