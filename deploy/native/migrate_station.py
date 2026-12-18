@@ -525,6 +525,7 @@ _TOOL_FIXED_ARGV_TOKENS: frozenset[str] = frozenset(
         "reenable",
         "daemon-reload",
         "show",
+        "show-environment",
         "--user",
         "--now",
         "--no-legend",
@@ -1308,6 +1309,36 @@ def _list_other_enabled_user_units(container_user: str, container_uid: int) -> l
         if unit_name and unit_name != "silvasonic.service":
             others.add(unit_name)
     return sorted(others)
+
+
+def _wait_for_user_manager(
+    container_user: str,
+    container_uid: int,
+    *,
+    timeout_s: float = 30.0,
+) -> tuple[bool, str]:
+    """Wait until ``user@<uid>.service`` responds on its bus after ``loginctl enable-linger``."""
+    deadline = time.monotonic() + max(1.0, timeout_s)
+    last_err = "user manager not ready"
+    while True:
+        remaining = max(1.0, deadline - time.monotonic())
+        try:
+            proc = _run_user_session(
+                container_user,
+                container_uid,
+                ["systemctl", "--user", "show-environment"],
+                timeout=min(10.0, remaining),
+            )
+            if proc.returncode == 0:
+                return True, "ok"
+            last_err = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+        except _ArgvSecretGuardError:
+            raise
+        except MigrateError as exc:
+            last_err = str(exc)
+        if time.monotonic() >= deadline:
+            return False, last_err
+        _poll_sleep()
 
 
 def _disable_user_linger_if_unused(
@@ -5947,6 +5978,7 @@ def _check_rollback_stage1_stack_ready(
     *,
     dry_run: bool = False,
     warnings: list[str] | None = None,
+    check_timeout: float = 30.0,
 ) -> None:
     """Verify the Stage 1 checkout, ``.env``, and required Podman images before stopping Stage 2.
 
@@ -6055,6 +6087,18 @@ def _check_rollback_stage1_stack_ready(
         temporarily_reenabled_linger = True
 
     try:
+        if temporarily_reenabled_linger:
+            bus_ok, bus_err = _wait_for_user_manager(c_user, c_uid, timeout_s=check_timeout)
+            if not bus_ok:
+                raise MigrateError(
+                    EXIT_PRECONDITION,
+                    f"cannot roll back: user manager for {c_user} did not become ready after "
+                    f"loginctl enable-linger: {bus_err}",
+                    extra={
+                        "failed_step": "rollback_stage1_images_preflight",
+                        "recording": _measure_recording_now(root, state),
+                    },
+                )
         proc = _run_user_session(
             c_user,
             c_uid,
@@ -6862,19 +6906,29 @@ def _execute_rollback(
         _begin_rb_step("restore_container_service")
         _restore_and_verify_stage1_encryption_key(root, state, verify_env_key=True)
         if state.get("container_user_linger_disabled"):
-            if shutil.which("loginctl") is None:
+            if not _query_user_linger_enabled(root, c_user):
+                if shutil.which("loginctl") is None:
+                    raise MigrateError(
+                        EXIT_ERROR,
+                        f"failed to re-enable user lingering for {c_user}: 'loginctl' not found",
+                    )
+                _register_structural_argv([c_user])
+                l_proc = _run_cmd(["loginctl", "enable-linger", c_user], timeout=30.0)
+                if l_proc.returncode != 0:
+                    detail = (
+                        l_proc.stderr.strip()
+                        or l_proc.stdout.strip()
+                        or f"exit {l_proc.returncode}"
+                    )
+                    raise MigrateError(
+                        EXIT_ERROR, f"failed to re-enable user lingering for {c_user}: {detail}"
+                    )
+            bus_ok, bus_err = _wait_for_user_manager(c_user, c_uid, timeout_s=check_timeout)
+            if not bus_ok:
                 raise MigrateError(
                     EXIT_ERROR,
-                    f"failed to re-enable user lingering for {c_user}: 'loginctl' not found",
-                )
-            _register_structural_argv([c_user])
-            l_proc = _run_cmd(["loginctl", "enable-linger", c_user], timeout=30.0)
-            if l_proc.returncode != 0:
-                detail = (
-                    l_proc.stderr.strip() or l_proc.stdout.strip() or f"exit {l_proc.returncode}"
-                )
-                raise MigrateError(
-                    EXIT_ERROR, f"failed to re-enable user lingering for {c_user}: {detail}"
+                    f"user manager for {c_user} did not become ready after enable-linger: "
+                    f"{bus_err}",
                 )
             state["container_user_linger_disabled"] = False
         cur_svc = _query_user_container_service(c_user, c_uid)
@@ -7079,7 +7133,13 @@ def _cmd_rollback_locked(args: argparse.Namespace) -> tuple[int, dict[str, Any]]
     _check_rollback_managed_host_state(root, state)
     _check_rollback_snapshot_ready(root, state)
     _check_rollback_encryption_key_ready(root, state)
-    _check_rollback_stage1_stack_ready(root, state, dry_run=dry_run, warnings=warnings)
+    _check_rollback_stage1_stack_ready(
+        root,
+        state,
+        dry_run=dry_run,
+        warnings=warnings,
+        check_timeout=args.check_timeout,
+    )
 
     if dry_run:
         return EXIT_OK, {
