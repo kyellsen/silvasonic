@@ -154,13 +154,83 @@ def rollup_upsert(counts: Mapping[RollupKey, int]) -> Insert:
     )
 
 
+#: Sub-millisecond tolerance when matching a detection against its recording's
+#: pre-correction vs corrected time span during concurrent re-anchor races.
+_DETECTION_WINDOW_SLACK_US = 1_000
+
+
+def _realign_stale_pre_reanchor_detections(
+    detections: Sequence[Detection],
+    rows: Iterable[object],
+) -> bool:
+    """Shift detections built from a stale pre-reanchor claim onto the corrected time base.
+
+    An analyzer claims a recording before running inference and releases the
+    write lock while its model runs.  If the Indexer applies a ``clock_reanchor``
+    to that recording in the meantime, ``recordings.started_at`` moves from
+    ``original_started_at`` to the corrected UTC start while the analyzer's
+    in-flight detections still carry times derived from ``original_started_at``.
+    Detecting and shifting them here inside the analyzer's own write transaction
+    keeps both ``detections`` and ``detection_rollups`` aligned with the
+    corrected recording.
+    """
+    by_recording: dict[uuid.UUID, list[Detection]] = {}
+    for det in detections:
+        by_recording.setdefault(det.recording_id, []).append(det)
+
+    shifted = False
+    for row in rows:
+        if getattr(row, "time_quality", None) != "corrected":
+            continue
+        orig_dt = getattr(row, "original_started_at", None)
+        corr_dt = getattr(row, "started_at", None)
+        duration_s = getattr(row, "duration_s", None)
+        rec_id = getattr(row, "id", None)
+        if orig_dt is None or corr_dt is None or duration_s is None or rec_id is None:
+            continue
+        rec_dets = by_recording.get(rec_id)
+        if not rec_dets:
+            continue
+
+        orig_us = to_epoch_us(orig_dt)
+        corr_us = to_epoch_us(corr_dt)
+        offset_us = corr_us - orig_us
+        if offset_us == 0:
+            continue
+        dur_us = round(float(duration_s) * 1_000_000)
+        slack = _DETECTION_WINDOW_SLACK_US
+
+        fits_orig = all(
+            orig_us - slack <= to_epoch_us(d.started_at) <= orig_us + dur_us + slack
+            for d in rec_dets
+        )
+        outside_corr = any(
+            not (
+                corr_us - slack <= to_epoch_us(d.started_at) <= corr_us + dur_us + slack
+                and to_epoch_us(d.ended_at) <= corr_us + dur_us + slack
+            )
+            for d in rec_dets
+        )
+        if not (fits_orig and outside_corr):
+            continue
+
+        for d in rec_dets:
+            d.started_at = from_epoch_us(to_epoch_us(d.started_at) + offset_us)
+            d.ended_at = from_epoch_us(to_epoch_us(d.ended_at) + offset_us)
+        shifted = True
+
+    return shifted
+
+
 async def store_detections(session: AsyncSession, detections: Sequence[Detection]) -> None:
     """Insert ``detections`` and count them in the hourly rollups.
 
     Both happen in the transaction ``session`` has open, and the caller
     commits it: a rollback takes the detections and their counts with it.
     The detections are inserted first, so a detection the database refuses
-    never reaches a counter.
+    never reaches a counter.  If a recording was retroactively re-anchored
+    between claim and finish, stale pre-correction timestamps on its incoming
+    detections are shifted to the corrected time base before counting rollups.
 
     Args:
         session: A session inside its (short) write transaction.
@@ -172,11 +242,22 @@ async def store_detections(session: AsyncSession, detections: Sequence[Detection
     await session.flush()
 
     recording_ids = {detection.recording_id for detection in detections}
-    rows = await session.execute(
-        select(Recording.id, Recording.microphone_id, Recording.clock_synced).where(
-            Recording.id.in_(recording_ids)
+    rows = list(
+        await session.execute(
+            select(
+                Recording.id,
+                Recording.microphone_id,
+                Recording.clock_synced,
+                Recording.time_quality,
+                Recording.started_at,
+                Recording.original_started_at,
+                Recording.duration_s,
+            ).where(Recording.id.in_(recording_ids))
         )
     )
+    if _realign_stale_pre_reanchor_detections(detections, rows):
+        await session.flush()
+
     counts = count_detections(
         detections,
         {row.id: RecordingFacts(row.microphone_id, bool(row.clock_synced)) for row in rows},
