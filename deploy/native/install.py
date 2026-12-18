@@ -42,6 +42,7 @@ import fcntl
 import grp
 import hashlib
 import importlib
+import importlib.util
 import json
 import math
 import os
@@ -4667,24 +4668,82 @@ def _exe_in_release(root: Path, exe_path: str | None, release_id: str) -> bool:
     return any(cand.startswith(prefix) for cand in candidates for prefix in expected_prefixes)
 
 
+_RECORDER_CHECK_MOD_NAME = "_silvasonic_recorder_check"
+
+
+def _load_recorder_check_module(
+    root: Path | None = None,
+    release_id: str | None = None,
+) -> Any:
+    """Load the shared ``deploy/native/recorder_check.py`` module cleanly under ``python3 -I``.
+
+    Search order:
+    1. Sibling ``recorder_check.py`` next to this ``install.py`` (standard repo/bundle layout).
+    2. ``<root>/opt/silvasonic/releases/<release_id>/deploy/native/recorder_check.py`` when
+       ``install.py`` was staged standalone and the target release is already unpacked.
+    3. ``<root>/opt/silvasonic/current/deploy/native/recorder_check.py`` if ``current`` exists.
+    """
+    candidates: list[Path] = [Path(__file__).resolve().with_name("recorder_check.py")]
+    if root is not None:
+        if release_id:
+            candidates.append(
+                root / _RELEASES_REL / release_id / "deploy" / "native" / "recorder_check.py"
+            )
+        candidates.append(root / _CURRENT_REL / "deploy" / "native" / "recorder_check.py")
+
+    script_path: Path | None = None
+    for cand in candidates:
+        if cand.is_file():
+            script_path = cand.resolve()
+            break
+    if script_path is None:
+        searched = ", ".join(str(c) for c in candidates)
+        raise InstallerError(
+            EXIT_ERROR,
+            f"cannot locate shared recorder_check.py helper (searched: {searched})",
+        )
+
+    _verify_root_only_writable(script_path, label="recorder_check.py")
+    existing = sys.modules.get(_RECORDER_CHECK_MOD_NAME)
+    if existing is not None:
+        mod_file = getattr(existing, "__file__", None)
+        if mod_file and Path(mod_file).resolve() == script_path:
+            return existing
+
+    spec = importlib.util.spec_from_file_location(_RECORDER_CHECK_MOD_NAME, script_path)
+    if spec is None or spec.loader is None:
+        raise InstallerError(EXIT_ERROR, f"cannot load shared helper at {script_path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[_RECORDER_CHECK_MOD_NAME] = module
+    prev_dwb = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        if __name__ != "__main__":
+            sys.dont_write_bytecode = prev_dwb
+    return module
+
+
 def _unit_matches_release(root: Path, env: StationEnv, unit: str, release_id: str) -> bool:
-    """Return True iff active ``unit`` runs ``release_id`` with a healthy matching status.json."""
-    active_proc = _run_tool(["systemctl", "is-active", unit], check=False)
-    if active_proc.returncode != 0 or active_proc.stdout.strip() != "active":
-        return False
-    pid = _unit_main_pid(unit)
-    exe = _read_proc_exe(root, pid)
-    if not _exe_in_release(root, exe, release_id):
-        return False
+    """Return True iff active ``unit`` runs ``release_id`` and satisfies the shared check."""
+    rc_mod = _load_recorder_check_module(root=root, release_id=release_id)
     instance_id = _instance_from_unit(unit)
     status_path = under_root(root, env.runtime_path) / instance_id / "status.json"
-    doc, _st, _err = read_and_validate_status(status_path, expected_instance_id=instance_id)
-    if doc is None:
-        return False
-    if doc.get("version") != release_id:
-        return False
-    rec = doc.get("recorder")
-    return not (isinstance(rec, dict) and rec.get("state") == "stopped")
+    ok, _reason = rc_mod.check_recorder_running(
+        unit=unit,
+        instance_id=instance_id,
+        status_path=status_path,
+        expected_release=release_id,
+        is_unit_active=_is_systemd_unit_active,
+        unit_main_pid=_unit_main_pid,
+        read_proc_exe=lambda pid: _read_proc_exe(root, pid),
+        exe_in_release=lambda exe, rel: _exe_in_release(root, exe, rel),
+        read_and_validate_status=lambda p, inst: read_and_validate_status(
+            p, expected_instance_id=inst
+        ),
+    )
+    return bool(ok)
 
 
 def _release_from_exe(root: Path, exe_path: str | None) -> str | None:
@@ -4794,6 +4853,43 @@ def read_and_validate_status(
     return doc, st, None
 
 
+def _verify_restarted_unit_with_state(
+    root: Path,
+    env: StationEnv,
+    unit: str,
+    release_id: str,
+    *,
+    before_mtime_ns: int,
+    before_wall_s: float,
+    timeout_s: float,
+    before_state: Any | None = None,
+) -> tuple[bool, str, str | None]:
+    """Wait up to ``timeout_s`` for a restarted Recorder to satisfy the shared recording check."""
+    rc_mod = _load_recorder_check_module(root=root, release_id=release_id)
+    instance_id = _instance_from_unit(unit)
+    status_path = under_root(root, env.runtime_path) / instance_id / "status.json"
+    ok, reason, _rec_ts, obs_state = rc_mod.verify_recorder_after_switch(
+        unit=unit,
+        instance_id=instance_id,
+        status_path=status_path,
+        expected_release=release_id,
+        before_mtime_ns=before_mtime_ns,
+        switch_wall_s=before_wall_s,
+        timeout_s=timeout_s,
+        is_unit_active=_is_systemd_unit_active,
+        unit_main_pid=_unit_main_pid,
+        read_proc_exe=lambda pid: _read_proc_exe(root, pid),
+        exe_in_release=lambda exe, rel: _exe_in_release(root, exe, rel),
+        read_and_validate_status=lambda p, inst: read_and_validate_status(
+            p, expected_instance_id=inst
+        ),
+        before_state=before_state,
+        stale_reason="status_not_updated_after_restart",
+        poll_sleep=lambda: time.sleep(_CHECK_POLL_S),
+    )
+    return bool(ok), str(reason), obs_state
+
+
 def _verify_restarted_unit(
     root: Path,
     env: StationEnv,
@@ -4803,52 +4899,20 @@ def _verify_restarted_unit(
     before_mtime_ns: int,
     before_wall_s: float,
     timeout_s: float,
+    before_state: Any | None = None,
 ) -> tuple[bool, str]:
     """Wait up to ``timeout_s`` for a restarted Recorder unit to prove the target release."""
-    instance_id = _instance_from_unit(unit)
-    status_path = under_root(root, env.runtime_path) / instance_id / "status.json"
-    deadline = time.monotonic() + timeout_s
-    last_reason = "status_not_updated"
-
-    while True:
-        active_proc = _run_tool(["systemctl", "is-active", unit], check=False)
-        if active_proc.returncode != 0 or active_proc.stdout.strip() != "active":
-            last_reason = "unit_not_active"
-        else:
-            pid = _unit_main_pid(unit)
-            exe = _read_proc_exe(root, pid)
-            if not _exe_in_release(root, exe, release_id):
-                last_reason = f"exe_outside_release (pid={pid}, exe={exe!r})"
-            else:
-                doc, st, err = read_and_validate_status(
-                    status_path, expected_instance_id=instance_id
-                )
-                if doc is None or st is None:
-                    last_reason = err or "status_invalid"
-                else:
-                    ts_val = float(doc["timestamp"])
-                    written_after = (
-                        st.st_mtime_ns > before_mtime_ns
-                        if before_mtime_ns > 0
-                        else ts_val >= before_wall_s - 2.0 or st.st_mtime >= before_wall_s - 2.0
-                    )
-                    if not written_after:
-                        last_reason = "status_not_updated_after_restart"
-                    elif doc.get("version") != release_id:
-                        last_reason = (
-                            f"version_mismatch (got={doc.get('version')!r}, "
-                            f"expected={release_id!r})"
-                        )
-                    else:
-                        rec = doc.get("recorder")
-                        if isinstance(rec, dict) and rec.get("state") == "stopped":
-                            last_reason = f"recorder_stopped (reason={rec.get('reason')!r})"
-                        else:
-                            return True, "ok"
-
-        if time.monotonic() >= deadline:
-            return False, last_reason
-        time.sleep(_CHECK_POLL_S)
+    ok, reason, _obs_state = _verify_restarted_unit_with_state(
+        root,
+        env,
+        unit,
+        release_id,
+        before_mtime_ns=before_mtime_ns,
+        before_wall_s=before_wall_s,
+        timeout_s=timeout_s,
+        before_state=before_state,
+    )
+    return ok, reason
 
 
 def _restart_recorders_rolling(
@@ -4860,19 +4924,37 @@ def _restart_recorders_rolling(
     check_timeout_s: float,
     dry_run: bool,
     actions: list[str],
-) -> tuple[list[str], tuple[str, str] | None]:
+    before_states_override: dict[str, Any] | None = None,
+    before_states_out: dict[str, Any] | None = None,
+) -> tuple[list[str], tuple[str, str, str | None] | None]:
     """Restart ``units`` one at a time, checking each before the next (P-5).
 
     Returns ``(attempted_units, failure)`` where ``failure`` is ``None`` on
-    success or ``(unit_name, failing_check_reason)`` on the first failed check.
+    success or ``(unit_name, failing_check_reason, observed_recorder_state)``
+    on the first failed check.
     """
+    rc_mod = (
+        _load_recorder_check_module(root=root, release_id=release_id)
+        if (units and not dry_run)
+        else None
+    )
     attempted: list[str] = []
     for unit in units:
         instance_id = _instance_from_unit(unit)
         status_path = under_root(root, env.runtime_path) / instance_id / "status.json"
-        _, before_st, _ = _read_status_file_safe(status_path)
+        before_doc, before_st, _ = read_and_validate_status(
+            status_path, expected_instance_id=instance_id
+        )
         before_mtime_ns = before_st.st_mtime_ns if before_st is not None else 0
         before_wall_s = time.time()
+
+        before_state: Any = None
+        if before_states_override is not None and unit in before_states_override:
+            before_state = before_states_override[unit]
+        elif rc_mod is not None:
+            before_state = rc_mod.capture_pre_switch_state(before_doc)
+        if before_states_out is not None and before_state is not None:
+            before_states_out[unit] = before_state
 
         actions.append(f"restart {unit} and verify release {release_id}")
         if dry_run:
@@ -4883,9 +4965,9 @@ def _restart_recorders_rolling(
         proc = _run_tool(["systemctl", "restart", unit], check=False)
         if proc.returncode != 0:
             detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
-            return attempted, (unit, f"restart_failed ({detail})")
+            return attempted, (unit, f"restart_failed ({detail})", None)
 
-        ok, reason = _verify_restarted_unit(
+        ok, reason, obs_state = _verify_restarted_unit_with_state(
             root,
             env,
             unit,
@@ -4893,9 +4975,10 @@ def _restart_recorders_rolling(
             before_mtime_ns=before_mtime_ns,
             before_wall_s=before_wall_s,
             timeout_s=check_timeout_s,
+            before_state=before_state,
         )
         if not ok:
-            return attempted, (unit, reason)
+            return attempted, (unit, reason, obs_state)
 
     return attempted, None
 
@@ -6106,6 +6189,7 @@ def _execute_rollback(
     automatic: bool = False,
     db_mode: str = "auto",
     caddy_version: tuple[int, int, int] | None = None,
+    recorder_before_states: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Unified code-first rollback (D1, D4, D5): code/host -> Recorders -> DB -> Stage 2."""
     prev_id = _read_symlink_release(root, _PREVIOUS_REL)
@@ -6205,6 +6289,7 @@ def _execute_rollback(
         check_timeout_s=check_timeout_s,
         dry_run=dry_run,
         actions=actions,
+        before_states_override=recorder_before_states,
     )
 
     # F2: preserve base Stage 1 exit code (1) and JSON error payload when a pure
@@ -6213,13 +6298,14 @@ def _execute_rollback(
         not cur_is_stage2 and not prev_is_stage2 and not managed_has_target and not needs_db_check
     )
     if pure_stage1_rollback and recorder_failure is not None:
-        unit_name, reason = recorder_failure
+        unit_name, reason, obs_state = recorder_failure
         raise InstallerError(
             EXIT_ERROR,
             f"rollback verification failed for {unit_name}: {reason}",
             extra={
                 "failed_unit": unit_name,
                 "failed_check": reason,
+                **({"failed_recorder_state": obs_state} if obs_state is not None else {}),
                 "restarted_units": restarted,
             },
         )
@@ -6376,6 +6462,8 @@ def _execute_rollback(
     if recorder_failure is not None:
         res_rb["rollback_failed_unit"] = recorder_failure[0]
         res_rb["rollback_failed_check"] = recorder_failure[1]
+        if recorder_failure[2] is not None:
+            res_rb["rollback_failed_recorder_state"] = recorder_failure[2]
     if stage2_restart_error is not None:
         res_rb["stage2_restart_error"] = stage2_restart_error
         if stage2_restart_failed_unit is not None:
@@ -6751,6 +6839,7 @@ def _cmd_install_unlocked(
             unit for unit in active_units if not _unit_matches_release(root, env, unit, release_id)
         ]
         if units_to_restart:
+            conv_before_states: dict[str, Any] = {}
             attempted, failure = _restart_recorders_rolling(
                 root,
                 env,
@@ -6759,9 +6848,10 @@ def _cmd_install_unlocked(
                 check_timeout_s=check_timeout_s,
                 dry_run=dry_run,
                 actions=actions,
+                before_states_out=conv_before_states,
             )
             if failure is not None and not dry_run:
-                failed_unit, failed_check = failure
+                failed_unit, failed_check, failed_state = failure
                 if is_stage2:
                     # D4a: Stage 2 re-run of current release reports failure without rollback;
                     # current, host files, and database stay as they are.
@@ -6775,6 +6865,11 @@ def _cmd_install_unlocked(
                             "already_current": True,
                             "failed_unit": failed_unit,
                             "failed_check": failed_check,
+                            **(
+                                {"failed_recorder_state": failed_state}
+                                if failed_state is not None
+                                else {}
+                            ),
                             "rolled_back": False,
                             "actions": actions,
                         },
@@ -6799,6 +6894,7 @@ def _cmd_install_unlocked(
                         restore_previous_on_failure=True,
                         previous_before=previous_before,
                         automatic=True,
+                        recorder_before_states=conv_before_states,
                     )
                     rolled_back = True
                 raise InstallerError(
@@ -6808,6 +6904,11 @@ def _cmd_install_unlocked(
                         "release_id": release_id,
                         "failed_unit": failed_unit,
                         "failed_check": failed_check,
+                        **(
+                            {"failed_recorder_state": failed_state}
+                            if failed_state is not None
+                            else {}
+                        ),
                         "rolled_back": rolled_back,
                         "rollback": rollback_info,
                         **(
@@ -7186,6 +7287,7 @@ def _cmd_install_unlocked(
             },
         ) from exc
 
+    live_before_states: dict[str, Any] = {}
     attempted, failure = _restart_recorders_rolling(
         root,
         env,
@@ -7194,9 +7296,10 @@ def _cmd_install_unlocked(
         check_timeout_s=check_timeout_s,
         dry_run=False,
         actions=actions,
+        before_states_out=live_before_states,
     )
     if failure is not None:
-        failed_unit, failed_check = failure
+        failed_unit, failed_check, failed_state = failure
         rolled_back = False
         rollback_info: dict[str, Any] | None = None
         rollback_err_parts: list[str] = []
@@ -7214,6 +7317,7 @@ def _cmd_install_unlocked(
                     previous_before=previous_before,
                     migration_record=migration_record,
                     automatic=True,
+                    recorder_before_states=live_before_states,
                 )
                 rolled_back = True
             except Exception as rb_exc:
@@ -7244,6 +7348,7 @@ def _cmd_install_unlocked(
                 "release_id": release_id,
                 "failed_unit": failed_unit,
                 "failed_check": failed_check,
+                **({"failed_recorder_state": failed_state} if failed_state is not None else {}),
                 "rolled_back": rolled_back,
                 "rollback": rollback_info,
                 **(

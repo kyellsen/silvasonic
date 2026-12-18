@@ -9015,12 +9015,7 @@ class TestS218R3RecorderRecordingRollbackTrigger:
 
         # Release builder collects deploy/native/recorder_check.py into the bundle automatically.
         scripts_dir = _ROOT / "scripts"
-        spec = importlib.util.spec_from_file_location(
-            "silvasonic_build_release_r3", scripts_dir / "build_release.py"
-        )
-        assert spec is not None and spec.loader is not None
-        br_mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(br_mod)
+        br_mod = _load_module("silvasonic_build_release_r3", scripts_dir / "build_release.py")
         native_rels = {rel for rel, _ in br_mod._collect_native_files(_ROOT)}
         assert "deploy/native/recorder_check.py" in native_rels
         assert "deploy/native/install.py" in native_rels
