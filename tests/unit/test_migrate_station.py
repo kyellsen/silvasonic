@@ -840,9 +840,10 @@ def _start_recorder(unit: str) -> None:
             "segments_promoted": 1,
         }}
         seg_offset = state.get("recorder_last_segment_offsets", {{}}).get(unit)
-        if seg_offset is not None:
+        if seg_offset is not None or rec_state == "recording":
             import datetime as _dt
-            seg_dt = _dt.datetime.fromtimestamp(now_ts + float(seg_offset), tz=_dt.UTC)
+            offset_val = float(seg_offset) if seg_offset is not None else 0.0
+            seg_dt = _dt.datetime.fromtimestamp(now_ts + offset_val, tz=_dt.UTC)
             rec_payload["last_segment_at"] = seg_dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
         (status_dir / "status.json").write_text(
             json.dumps({{
