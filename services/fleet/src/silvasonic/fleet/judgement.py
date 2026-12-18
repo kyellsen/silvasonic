@@ -4,12 +4,13 @@ Pure functions of a report and of times handed in: nothing here reads a
 clock or a database, so every rule can be tested with a set time.
 
 *   ``silent``: no report within the silence period.
-*   ``error``: an enrolled, enabled microphone does not record, or the
-    station calls itself ``error``.
-*   ``degraded``: the station calls itself ``degraded``, a part of the
-    report is missing, the clock is not synchronised or off by more than
-    ``CLOCK_OFFSET_LIMIT_S``, or the disk is at retention level
-    ``critical`` or above.
+*   ``error``: a connected, enrolled, enabled microphone does not record (or
+    is stalled), or the station calls itself ``error``.
+*   ``degraded``: an enabled, enrolled microphone is disconnected
+    (``microphone_not_connected``, raising no critical alert), the station
+    calls itself ``degraded``, a part of the report is missing, the clock is
+    not synchronised or off by more than ``CLOCK_OFFSET_LIMIT_S``, or the disk
+    is at retention level ``critical`` or above.
 *   ``ok`` otherwise.
 """
 
@@ -19,6 +20,11 @@ from typing import Any
 
 from silvasonic.core.schemas import api as v1
 from silvasonic.core.schemas.fleet import JUDGED_MICROPHONES, StationReport
+from silvasonic.core.schemas.microphone_judgement import (
+    MICROPHONE_NOT_CONNECTED,
+    MicrophoneJudgement,
+    judge_microphone,
+)
 
 SILENT = "silent"
 ERROR = "error"
@@ -31,11 +37,15 @@ STATES = (OK, DEGRADED, ERROR, SILENT)
 #: Seconds between the station's clock and the server's from which a station is degraded.
 CLOCK_OFFSET_LIMIT_S = 30.0
 
-#: Recording states of a microphone that say it does not record.
-_NOT_RECORDING = frozenset({"stopped", "failed"})
-
 #: Retention levels at which the disk makes a station degraded.
 _DISK_PRESSURE = frozenset({"critical", "emergency"})
+
+#: Open-enum codes reported in ``FleetStation.degraded_reasons`` (ADR-0047 §2.6).
+REPORT_INCOMPLETE = "report_incomplete"
+CLOCK_UNSYNCED = "clock_unsynced"
+CLOCK_OFFSET = "clock_offset"
+DISK_PRESSURE = "disk_pressure"
+STATION_DEGRADED = "station_degraded"
 
 
 @dataclass(frozen=True)
@@ -85,9 +95,19 @@ class SilenceRule:
         return alerted if silent is None else silent
 
 
+def _microphone_judgement(microphone: v1.Microphone) -> MicrophoneJudgement:
+    """Evaluate ``microphone`` via the shared core rule."""
+    return judge_microphone(
+        enabled=microphone.enabled,
+        enrollment_state=microphone.enrollment_state,
+        connection_state=microphone.connection_state,
+        recording_state=microphone.recording.state,
+    )
+
+
 def expected_to_record(microphone: v1.Microphone) -> bool:
     """Whether the station is meant to record with this microphone."""
-    return microphone.enabled and microphone.enrollment_state == "enrolled"
+    return _microphone_judgement(microphone).expected
 
 
 def judged_microphones(report: StationReport) -> list[v1.Microphone]:
@@ -99,6 +119,15 @@ def judged_microphones(report: StationReport) -> list[v1.Microphone]:
     """
     return [
         microphone for microphone in report.microphones or [] if expected_to_record(microphone)
+    ][:JUDGED_MICROPHONES]
+
+
+def disconnected_microphones(report: StationReport) -> list[v1.Microphone]:
+    """The first :data:`JUDGED_MICROPHONES` enabled, enrolled microphones that are disconnected."""
+    return [
+        microphone
+        for microphone in report.microphones or []
+        if _microphone_judgement(microphone).reason == MICROPHONE_NOT_CONNECTED
     ][:JUDGED_MICROPHONES]
 
 
@@ -128,27 +157,45 @@ def dig(document: dict[str, Any] | None, *path: str) -> Any:
     return node
 
 
+def degraded_reasons(report: StationReport, *, clock_offset_s: float | None = None) -> list[str]:
+    """Why the server judges ``report`` as ``degraded``; empty when no degraded condition holds.
+
+    Evaluated directly from the report so older stations that do not yet
+    populate component-level messages still carry a named reason on the
+    fleet server (ADR-0047 §2.6).
+    """
+    reasons: list[str] = []
+    if disconnected_microphones(report):
+        reasons.append(MICROPHONE_NOT_CONNECTED)
+    if None in (
+        report.status,
+        report.microphones,
+        report.storage,
+        report.detection_timeline,
+    ):
+        reasons.append(REPORT_INCOMPLETE)
+    status = report.status
+    if status is not None and status.clock.synced is False:
+        reasons.append(CLOCK_UNSYNCED)
+    if clock_offset_s is not None and abs(clock_offset_s) > CLOCK_OFFSET_LIMIT_S:
+        reasons.append(CLOCK_OFFSET)
+    if report.storage is not None and report.storage.retention_level in _DISK_PRESSURE:
+        reasons.append(DISK_PRESSURE)
+    if status is not None and status.state == DEGRADED and not reasons:
+        reasons.append(STATION_DEGRADED)
+    return reasons
+
+
 def report_state(report: StationReport, *, clock_offset_s: float, stalled_after: timedelta) -> str:
     """What a report says about its station: ``ok``, ``degraded`` or ``error``."""
     status = report.status
     own_state = status.state if status is not None else None
     not_recording = any(
-        microphone.recording.state in _NOT_RECORDING for microphone in judged_microphones(report)
+        _microphone_judgement(microphone).state == ERROR
+        for microphone in judged_microphones(report)
     )
     if own_state == ERROR or not_recording or stalled_microphones(report, stalled_after):
         return ERROR
-    part_missing = None in (
-        report.status,
-        report.microphones,
-        report.storage,
-        report.detection_timeline,
-    )
-    if (
-        own_state == DEGRADED
-        or part_missing
-        or (status is not None and status.clock.synced is False)
-        or abs(clock_offset_s) > CLOCK_OFFSET_LIMIT_S
-        or (report.storage is not None and report.storage.retention_level in _DISK_PRESSURE)
-    ):
+    if degraded_reasons(report, clock_offset_s=clock_offset_s):
         return DEGRADED
     return OK

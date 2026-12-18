@@ -76,8 +76,9 @@ export interface paths {
          *       the body, is refused with `422` (`validation_failed`); so is a time
          *       outside 1970 to 2200 and a body nested deeper than 64 levels. Of a
          *       list with invalid items, `errors` names those of the first.
-         *     - Of `microphones`, the server judges the first 32 that are enrolled
-         *       and enabled; a report with more is taken.
+         *     - Of `microphones`, the server judges the first 32 that are connected,
+         *       enrolled and enabled (and degrades on enabled, enrolled, disconnected
+         *       microphones); a report with more is taken.
          *     - Of `detection_timeline`, the server keeps the days that start at
          *       midnight in its zone, from nine days before the server's clock to
          *       one day after, at most ten. Other items are left out; the report
@@ -310,11 +311,13 @@ export interface components {
         };
         /**
          * @description Open enum; the server's judgement of the last report.
-         *     `silent`: no report within the silence period. `error`: an enrolled,
-         *     enabled microphone does not record, or the station calls itself
-         *     `error`. `degraded`: the station calls itself `degraded`, a part of
-         *     the report is `null`, the clock is not synchronised or off by more
-         *     than 30 s, or the disk is at retention level `critical` or above.
+         *     `silent`: no report within the silence period. `error`: a connected,
+         *     enrolled, enabled microphone does not record (or is stalled), or the
+         *     station calls itself `error`. `degraded`: an enabled, enrolled
+         *     microphone is disconnected (`microphone_not_connected`, raising no
+         *     critical alert), the station calls itself `degraded`, a part of the
+         *     report is `null`, the clock is not synchronised or off by more than
+         *     30 s, or the disk is at retention level `critical` or above.
          * @enum {string}
          */
         FleetStationState: "ok" | "degraded" | "error" | "silent";
@@ -331,6 +334,8 @@ export interface components {
              */
             name: string;
             state: components["schemas"]["FleetStationState"];
+            /** @description Open enum; server-side reasons when `state` is `degraded` (`microphone_not_connected`, `report_incomplete`, `clock_unsynced`, `clock_offset`, `disk_pressure`, `station_degraded`), empty otherwise */
+            degraded_reasons?: string[];
             /** @description Server clock */
             first_report_at: components["schemas"]["Timestamp"];
             /** @description Server clock; the last contact */
@@ -600,14 +605,14 @@ export interface components {
             kind: "capture" | "indexing" | "retention" | "sync" | "analysis" | "orchestration" | "database" | "api" | "weather" | "live_audio";
             /** @enum {string} */
             state: "running" | "idle" | "starting" | "stopped" | "failed" | "unknown";
-            /** @description A stable code where the station has one, otherwise the component's own health detail; the client owns the wording. `no_heartbeat`: the component is expected but sends no heartbeat. `no_location`: on `birdnet` while it is switched on, the station has no latitude or longitude, so BirdNET considers every species it knows instead of those of the place and season; `state` and the overall state are unchanged. New codes may appear. */
+            /** @description A stable code where the station has one, otherwise the component's own health detail; the client owns the wording. `no_heartbeat`: the component is expected but sends no heartbeat. `no_location`: on `birdnet` while it is switched on, the station has no latitude or longitude, so BirdNET considers every species it knows instead of those of the place and season; `state` and the overall state are unchanged. `microphone_not_connected`: on a `capture` component, an enabled, enrolled microphone is disconnected; the station is `degraded` with no critical alert. New codes may appear. */
             message?: string | null;
             microphone_id?: components["schemas"]["Uuid"] | null;
             updated_at: components["schemas"]["Timestamp"];
         };
         StationStatus: {
             /**
-             * @description `ok`: every expected microphone records and no critical alert is active
+             * @description `ok`: every expected microphone records, no enabled enrolled microphone is disconnected, and no critical alert is active. `error`: a connected, enrolled, enabled microphone does not record (`stopped` or `failed`). `degraded`: an enabled, enrolled microphone is disconnected (`microphone_not_connected`, raising no critical alert), no microphone is expected, status is unreadable, a component failed, storage is `critical` or worse, or the clock is unsynchronised.
              * @enum {string}
              */
             state: "ok" | "degraded" | "error";
@@ -631,7 +636,7 @@ export interface components {
             recording: {
                 /** @description Microphones recording right now */
                 recording_count: number;
-                /** @description Microphones that are connected, enrolled and enabled */
+                /** @description Microphones that are connected, enrolled and enabled. An enabled, enrolled microphone that is disconnected is not counted as expected; it makes the station `degraded` with reason `microphone_not_connected` and raises no critical alert. */
                 expected_count: number;
                 last_segment_at?: components["schemas"]["NullableTimestamp"];
             };

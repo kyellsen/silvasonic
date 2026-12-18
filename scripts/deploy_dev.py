@@ -375,8 +375,10 @@ def build_remote_restart_script(
 ) -> str:
     """Build the remote shell command that retags and recreates ONLY ``service``.
 
-    Uses ``compose("up", "-d", "--no-deps", "--force-recreate", "--no-build", service)``
-    so linked services and running Tier 2 Recorder containers are never touched.
+    Preflights ``compose.build_recreate_plan`` / ``compose.recreate_service``
+    BEFORE ``podman tag`` moves ``:latest`` so older station checkouts (which
+    lack ``recreate_service``) and non-leaf services with active dependents fail
+    loudly without leaving ``:latest`` out of sync with the running container.
     """
     if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", service):
         raise ValueError(f"Invalid service name: {service!r}")
@@ -388,19 +390,29 @@ def build_remote_restart_script(
     else:
         cd_target = shlex.quote(station_dir)
 
-    py_snippet = (
-        "import sys; sys.path.insert(0, './scripts'); "
-        "from compose import compose; "
-        f"compose('up', '-d', '--no-deps', '--force-recreate', '--no-build', {service!r})"
+    preflight_py = (
+        "import sys; sys.path.insert(0, './scripts'); import compose; "
+        "plan_fn = getattr(compose, 'build_recreate_plan', None); "
+        "rec_fn = getattr(compose, 'recreate_service', None); "
+        "sys.exit('Station checkout predates scripts/compose.py recreate_service; "
+        "run station.yml once to update ~/silvasonic.') "
+        "if (plan_fn is None or rec_fn is None) else None; "
+        "plan_fn(sys.argv[1])"
     )
+    recreate_py = (
+        "import sys; sys.path.insert(0, './scripts'); import compose; "
+        "sys.exit(compose.recreate_service(sys.argv[1], check=False))"
+    )
+    quoted_service = shlex.quote(service)
     return "\n".join(
         [
             "set -euo pipefail",
             'export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"',
             'export XDG_RUNTIME_DIR="/run/user/$(id -u)"',
-            f"podman tag {shlex.quote(image_tag)} {shlex.quote(latest_tag)}",
             f"cd {cd_target}",
-            f"python3 -c {shlex.quote(py_snippet)}",
+            f"python3 -c {shlex.quote(preflight_py)} {quoted_service}",
+            f"podman tag {shlex.quote(image_tag)} {shlex.quote(latest_tag)}",
+            f"python3 -c {shlex.quote(recreate_py)} {quoted_service}",
         ]
     )
 

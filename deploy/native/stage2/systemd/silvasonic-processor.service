@@ -36,10 +36,11 @@ LoadCredential=encryption-key:/etc/silvasonic/credentials/encryption-key
 
 ExecStart=/opt/silvasonic/current/venv/bin/python -m silvasonic.processor
 
-# Resource Limits & QoS (ADR-0020, ADR-0042 §2.10; raised to 208M/256M for observed
-# baseline RSS + portraits/uploads while keeping the 4 GB total at 2528 MiB <= 2560 MiB).
-MemoryHigh=208M
-MemoryMax=256M
+# Resource Limits & QoS (ADR-0020, ADR-0042 §2.10; raised from 208M/256M to 240M/288M on
+# 2026-12-17 after first Stage 2 cut-over showed 199-201 MiB steady state and 103 MemoryHigh
+# events on startup with ~90,000 recordings, keeping the 4 GB total at 2560 MiB <= 2560 MiB).
+MemoryHigh=240M
+MemoryMax=288M
 CPUWeight=80
 CPUQuota=100%
 IOWeight=80

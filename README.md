@@ -91,7 +91,8 @@ silvasonic/
 │   ├── analysis/        # silvasonic-analysis: the loop of the analysis workers
 │   ├── core/            # silvasonic-core: service base class, DB, Redis, heartbeat
 │   └── test-utils/      # silvasonic-test-utils: shared testcontainer fixtures
-├── crates/              # Native Rust binaries
+├── crates/              # Rust workspace crates
+│   ├── silvasonic-dsp/      # Pure-Rust bat spectrogram & ultrasonic trigger kernels (ADR-0045)
 │   └── silvasonic-recorder/ # Native ALSA + libsoxr + libFLAC Recorder (ADR-0051)
 ├── services/            # Container service definitions & service READMEs
 │   ├── api/             # Station API (/api/v1, read-only slice)
@@ -139,9 +140,11 @@ Here are the most common daily commands:
 | `just stop`             | Stop all services                                              |
 | `just logs`             | Show aggregated service logs                                   |
 | `just status`           | Show service status                                            |
-| `just check` (`c`)      | Static analysis & unit tests (fast check)                      |
-| `just verify` (`v`)     | Code quality & integration tests                               |
-| `just ci`               | Full CI pipeline (Lint → Type → Unit → Int → System → E2E)     |
+| `just check` (`c`)      | Static quality gate only (no tests; `--full` adds audit + containerfile lint) |
+| `just test`             | Dev tests: Unit + Integration + Rust (honours `TIERS_BASE`)    |
+| `just verify` (`v`)     | Static gate + Unit, Rust & Integration tests                   |
+| `just ci`               | CI pipeline (obeys `TIERS_BASE`; `--full` runs every stage)    |
+| `just push`             | Clean-tree selected `just ci`, `git push`, and `local-ci`      |
 | `just pr`               | Push feature branch, open/reuse PR to `main` with auto-merge   |
 | `just deploy-dev <svc>` | Fast arm64 single-service deploy to desk test Pi (0 s gap)     |
 | `just docs`             | Start MkDocs live server (`localhost:8085`)                    |
