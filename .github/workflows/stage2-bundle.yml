@@ -344,7 +344,9 @@ jobs:
 
           echo "=== Proof 4: deploy/native/install.py checks without systemd (--root fake host layout) ==="
           install -d -m 0700 /root/silvasonic-stage2-proof
-          install -m 0644 "$RELEASE_DIR/deploy/native/install.py" /root/silvasonic-stage2-proof/install.py
+          for f in install.py migrate_station.py recorder_check.py; do
+            install -m 0644 "$RELEASE_DIR/deploy/native/$f" "/root/silvasonic-stage2-proof/$f"
+          done
           install -m 0644 "$TARBALL" "/root/silvasonic-stage2-proof/${TARBALL_NAME}"
 
           FAKE_ROOT="/tmp/silvasonic-fake-root"
