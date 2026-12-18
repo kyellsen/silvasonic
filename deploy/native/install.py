@@ -4674,6 +4674,8 @@ _RECORDER_CHECK_MOD_NAME = "_silvasonic_recorder_check"
 def _load_recorder_check_module(
     root: Path | None = None,
     release_id: str | None = None,
+    *,
+    fallback_release_id: str | None = None,
 ) -> Any:
     """Load the shared ``deploy/native/recorder_check.py`` module cleanly under ``python3 -I``.
 
@@ -4682,6 +4684,10 @@ def _load_recorder_check_module(
     2. ``<root>/opt/silvasonic/releases/<release_id>/deploy/native/recorder_check.py`` when
        ``install.py`` was staged standalone and the target release is already unpacked.
     3. ``<root>/opt/silvasonic/current/deploy/native/recorder_check.py`` if ``current`` exists.
+    4. ``<root>/opt/silvasonic/releases/<fallback_release_id>/deploy/native/recorder_check.py``
+       (for example, the release being rolled back from when rolling back to a pre-helper release).
+    5. ``<root>/opt/silvasonic/previous/deploy/native/recorder_check.py`` if ``previous`` exists.
+    6. An already-loaded module in ``sys.modules`` from earlier in the same installer process.
     """
     candidates: list[Path] = [Path(__file__).resolve().with_name("recorder_check.py")]
     if root is not None:
@@ -4690,13 +4696,26 @@ def _load_recorder_check_module(
                 root / _RELEASES_REL / release_id / "deploy" / "native" / "recorder_check.py"
             )
         candidates.append(root / _CURRENT_REL / "deploy" / "native" / "recorder_check.py")
+        if fallback_release_id and fallback_release_id != release_id:
+            candidates.append(
+                root
+                / _RELEASES_REL
+                / fallback_release_id
+                / "deploy"
+                / "native"
+                / "recorder_check.py"
+            )
+        candidates.append(root / _PREVIOUS_REL / "deploy" / "native" / "recorder_check.py")
 
     script_path: Path | None = None
     for cand in candidates:
         if cand.is_file():
             script_path = cand.resolve()
             break
+    existing = sys.modules.get(_RECORDER_CHECK_MOD_NAME)
     if script_path is None:
+        if existing is not None:
+            return existing
         searched = ", ".join(str(c) for c in candidates)
         raise InstallerError(
             EXIT_ERROR,
@@ -4704,7 +4723,6 @@ def _load_recorder_check_module(
         )
 
     _verify_root_only_writable(script_path, label="recorder_check.py")
-    existing = sys.modules.get(_RECORDER_CHECK_MOD_NAME)
     if existing is not None:
         mod_file = getattr(existing, "__file__", None)
         if mod_file and Path(mod_file).resolve() == script_path:
@@ -4859,9 +4877,12 @@ def _verify_restarted_unit_with_state(
     before_wall_s: float,
     timeout_s: float,
     before_state: Any | None = None,
+    fallback_release_id: str | None = None,
 ) -> tuple[bool, str, str | None]:
     """Wait up to ``timeout_s`` for a restarted Recorder to satisfy the shared recording check."""
-    rc_mod = _load_recorder_check_module(root=root, release_id=release_id)
+    rc_mod = _load_recorder_check_module(
+        root=root, release_id=release_id, fallback_release_id=fallback_release_id
+    )
     instance_id = _instance_from_unit(unit)
     status_path = under_root(root, env.runtime_path) / instance_id / "status.json"
     ok, reason, _rec_ts, obs_state = rc_mod.verify_recorder_after_switch(
@@ -4922,6 +4943,7 @@ def _restart_recorders_rolling(
     actions: list[str],
     before_states_override: dict[str, Any] | None = None,
     before_states_out: dict[str, Any] | None = None,
+    fallback_release_id: str | None = None,
 ) -> tuple[list[str], tuple[str, str, str | None] | None]:
     """Restart ``units`` one at a time, checking each before the next (P-5).
 
@@ -4930,7 +4952,9 @@ def _restart_recorders_rolling(
     on the first failed check.
     """
     rc_mod = (
-        _load_recorder_check_module(root=root, release_id=release_id)
+        _load_recorder_check_module(
+            root=root, release_id=release_id, fallback_release_id=fallback_release_id
+        )
         if (units and not dry_run)
         else None
     )
@@ -4972,6 +4996,7 @@ def _restart_recorders_rolling(
             before_wall_s=before_wall_s,
             timeout_s=check_timeout_s,
             before_state=before_state,
+            fallback_release_id=fallback_release_id,
         )
         if not ok:
             return attempted, (unit, reason, obs_state)
@@ -6212,6 +6237,19 @@ def _execute_rollback(
             effective_caddy_version, _ = _check_caddy_version(root, prev_caddy_exec)
         _read_host_mem_total_mib(root)
 
+    # Preload recorder_check.py BEFORE switching `current` so rolling back from a release that
+    # ships the helper to a pre-s2-18 release without it succeeds even with standalone install.py,
+    # and missing helpers fail before mutating `current` or `/etc` (H1).
+    if not dry_run and (target_units is None or len(target_units) > 0):
+        try:
+            _load_recorder_check_module(root=root, release_id=prev_id, fallback_release_id=cur_id)
+        except InstallerError:
+            pending_check_units = (
+                target_units if target_units is not None else _list_active_recorder_units()
+            )
+            if pending_check_units:
+                raise
+
     # D4: Automatic rollbacks restore the DB ONLY when THIS process ran the migration.
     # D5: Explicit rollback to Stage 1 NEVER reads or restores the database.
     allow_disk_record = not automatic
@@ -6286,6 +6324,7 @@ def _execute_rollback(
         dry_run=dry_run,
         actions=actions,
         before_states_override=recorder_before_states,
+        fallback_release_id=cur_id,
     )
 
     # F2: preserve base Stage 1 exit code (1) and JSON error payload when a pure
@@ -7120,6 +7159,8 @@ def _cmd_install_unlocked(
     version_output = ""
     if not dry_run:
         _unpack_release(root, release_id, manifest, files, tarball_path=tarball_path, owner=owner)
+        if (release_dir / "deploy" / "native" / "recorder_check.py").is_file():
+            _load_recorder_check_module(root=root, release_id=release_id)
         version_output = _verify_unpacked_binary_version(release_dir, release_id, owner)
         if is_stage2:
             _verify_unpacked_venv_imports(release_dir, owner)
