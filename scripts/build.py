@@ -10,6 +10,7 @@ import os
 import subprocess
 import sys
 import time
+from collections.abc import Sequence
 
 from common import (
     ensure_initialized,
@@ -146,11 +147,17 @@ def _check_dangling_images() -> None:
         )
 
 
-def main() -> None:
-    """Build all images via compose with per-service timing."""
+def main(services: Sequence[str] | None = None) -> None:
+    """Build all images via compose with per-service timing.
+
+    Args:
+        services: Explicit service names to build. ``None`` or empty builds the
+            full default/CI service set without reading ``sys.argv``; CLI runs
+            pass ``sys.argv[1:]`` explicitly.
+    """
     ensure_initialized()
 
-    target_services = sys.argv[1:]
+    target_services = [] if services is None else list(services)
 
     if target_services:
         print_header(f"Building Services: {', '.join(target_services)}")
@@ -214,4 +221,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    main(sys.argv[1:])

@@ -6,19 +6,15 @@ on:
     tags: ["v*"]
   pull_request:
     branches: [main]
-  schedule:
-    # Nightly full pipeline on main at 02:30 UTC (neutral test bench).
-    - cron: "30 2 * * *"
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# One run per ref, cancelling superseded pull-request runs. The nightly
-# schedule uses its own group and non-PR runs never cancel in-progress work,
-# so a push to main cannot cancel a tag run or the nightly run.
+# One run per ref, cancelling superseded pull-request runs. Non-PR runs
+# (pushes to main, release tags, manual dispatches) never cancel in-progress work.
 concurrency:
-  group: ci-${{ github.event_name == 'schedule' && 'nightly' || github.ref }}
+  group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -27,61 +23,126 @@ env:
   SILVASONIC_SYSTEM_WORKERS: "2"
 
 jobs:
-  changes:
-    name: Detect docs-only PR
+  plan:
+    name: Plan CI tiers
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: read
+      statuses: read
     outputs:
-      docs_only: ${{ steps.detect.outputs.docs_only }}
+      tiers_base: ${{ steps.plan.outputs.tiers_base }}
+      selected_tiers: ${{ steps.plan.outputs.selected_tiers }}
+      local_ci: ${{ steps.plan.outputs.local_ci }}
+      run_unit: ${{ steps.plan.outputs.run_unit }}
+      run_docs: ${{ steps.plan.outputs.run_docs }}
+      run_full: ${{ steps.plan.outputs.run_full }}
+      run_web: ${{ steps.plan.outputs.run_web }}
+      run_rust: ${{ steps.plan.outputs.run_rust }}
+      run_release: ${{ steps.plan.outputs.run_release }}
+      run_venv_proof: ${{ steps.plan.outputs.run_venv_proof }}
+      need_images: ${{ steps.plan.outputs.need_images }}
+      need_recorder: ${{ steps.plan.outputs.need_recorder }}
+      need_e2e: ${{ steps.plan.outputs.need_e2e }}
     steps:
       - name: Checkout repository
-        if: github.event_name == 'pull_request'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Classify changed files
-        id: detect
+      - name: Plan tiers from path table and local-ci status
+        id: plan
+        # Safe for fork pull requests: local-ci can only be created by an account
+        # with write access to this repository (no attestation file, label, or PR
+        # text is read). The workflow, scripts/ci_tier.py, and scripts/tiers.py
+        # come from the PR merge commit, so review must still inspect changes to
+        # .github/, pyproject.toml, and scripts/.
         env:
-          EVENT_NAME: ${{ github.event_name }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci_tier.py
+
+      - name: Verify plan outputs
+        env:
+          RUN_FULL: ${{ steps.plan.outputs.run_full }}
+          RUN_WEB: ${{ steps.plan.outputs.run_web }}
+          RUN_RUST: ${{ steps.plan.outputs.run_rust }}
+          RUN_RELEASE: ${{ steps.plan.outputs.run_release }}
+          RUN_VENV_PROOF: ${{ steps.plan.outputs.run_venv_proof }}
         run: |
-          if [ "$EVENT_NAME" != "pull_request" ]; then
-            echo "docs_only=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          mapfile -t changed < <(git diff --name-only "$BASE_SHA...$HEAD_SHA")
-          if [ "${#changed[@]}" -eq 0 ]; then
-            echo "docs_only=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          docs_only=true
-          for file in "${changed[@]}"; do
-            if [[ "$file" =~ ^docs/api/.*\.ya?ml$ ]]; then
-              docs_only=false
-              break
-            fi
-            if ! [[ "$file" =~ ^(docs/|mkdocs\.yml$|.*\.md$) ]]; then
-              docs_only=false
-              break
+          for val in "$RUN_FULL" "$RUN_WEB" "$RUN_RUST" "$RUN_RELEASE" "$RUN_VENV_PROOF"; do
+            if [ "$val" != "true" ] && [ "$val" != "false" ]; then
+              echo "Unexpected or empty plan boolean output: '$val'" >&2
+              exit 1
             fi
           done
-          echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
+
+  fast:
+    name: Fast gate
+    needs: plan
+    runs-on: ubuntu-24.04
+    # Measured on ubuntu-24.04: ~9m 19s for the always-on unit suite (~9m 31s total
+    # `just ci-push`), plus setup/docs. 25 min gives comfortable runner-jitter headroom.
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup uv
+        # zizmor: ignore[cache-poisoning] -- ci.yml is read-only and publishes no artifacts
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "latest"
+          enable-cache: true
+
+      - name: Setup just
+        uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
+        with:
+          just-version: "1.59.0"
+
+      - name: Install podman-compose
+        run: |
+          # podman-compose >=1.5.0 (apt ships 1.0.6 which lacks --profile, --quiet,
+          # and config_hash; unit tests in test_scripts_compose.py and
+          # test_compose_environment.py read its Python package / CLI).
+          pip install podman-compose
+
+      - name: Run static gate and push tiers
+        env:
+          TIERS_BASE: ${{ needs.plan.outputs.tiers_base }}
+        run: |
+          uv sync --locked
+          just install-hooks
+          just ci-push
+
+      - name: Check documentation build
+        if: needs.plan.outputs.run_docs == 'true'
+        run: NO_MKDOCS_2_WARNING=1 uv run mkdocs build --strict -d /tmp/silvasonic-mkdocs-ci
 
   ci:
     name: Full Pipeline (ci)
-    needs: changes
-    outputs:
-      tier: ${{ steps.tier.outputs.tier }}
+    needs: [plan, fast]
+    # Required check in the repository's ruleset:
+    # - When plan and fast succeed and run_full != 'true', this job is skipped at
+    #   job level (GitHub treats a skipped required check as passing).
+    # - When plan or fast does not succeed (failure, cancelled, or skipped),
+    #   this job enters its guard step and exits 1 so the required check blocks
+    #   merge even before `fast` is added to the ruleset.
+    if: >-
+      !cancelled()
+      && (needs.plan.result != 'success'
+          || needs.fast.result != 'success'
+          || needs.plan.outputs.run_full == 'true')
     permissions:
       contents: read
-      statuses: read
     # Pinned, not ubuntu-latest: on ubuntu-26.04 (the latest since 2026-11)
     # rootless Podman cannot tear down a testcontainer's network ("rootless
     # netns: kill network process: permission denied"), and the integration
@@ -99,38 +160,23 @@ jobs:
       # main_protection ruleset requires both jobs before a PR can merge.
       # Locally the variable is unset and `just ci` runs the web gate itself.
       SILVASONIC_WEB_GATE: skip
+      TIERS_BASE: ${{ needs.plan.outputs.tiers_base }}
 
     steps:
+      - name: Fail if prerequisite job failed
+        if: needs.plan.result != 'success' || needs.fast.result != 'success'
+        env:
+          PLAN_RESULT: ${{ needs.plan.result }}
+          FAST_RESULT: ${{ needs.fast.result }}
+        run: |
+          echo "Prerequisite job did not succeed (plan=$PLAN_RESULT, fast=$FAST_RESULT)." >&2
+          exit 1
+
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
-
-      - name: Select CI tier
-        id: tier
-        # Safe for fork pull requests: the attestation itself cannot be forged
-        # by a pull request, because only an account with write access to this
-        # repository can create a commit status (no attestation file, label, or
-        # PR text is read). The workflow, scripts/ci_tier.py, and the tests
-        # come from the PR merge commit as in every pull_request run, so review
-        # must still inspect changes to .github/ and scripts/.
-        env:
-          DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/ci_tier.py
-
-      - name: Verify CI tier output
-        if: >-
-          steps.tier.outputs.tier != 'docs'
-          && steps.tier.outputs.tier != 'fast'
-          && steps.tier.outputs.tier != 'full'
-        env:
-          TIER: ${{ steps.tier.outputs.tier }}
-        run: |
-          echo "Unexpected or empty CI tier: '$TIER'" >&2
-          exit 1
 
       - name: Setup uv
         # zizmor: ignore[cache-poisoning] -- ci.yml is read-only and publishes no artifacts
@@ -139,42 +185,12 @@ jobs:
           version: "latest"
           enable-cache: true
 
-      - name: Setup just (docs and fast tiers)
-        if: steps.tier.outputs.tier == 'docs' || steps.tier.outputs.tier == 'fast'
-        uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
-        with:
-          just-version: "1.59.0"
-
-      - name: Run Docs-Only Checks
-        if: steps.tier.outputs.tier == 'docs'
-        run: |
-          uv sync --locked
-          just install-hooks
-          just check --static
-          NO_MKDOCS_2_WARNING=1 uv run mkdocs build --strict -d /tmp/silvasonic-mkdocs-ci
-
-      - name: Run Fast Checks
-        if: steps.tier.outputs.tier == 'fast'
-        run: |
-          uv sync --locked
-          just install-hooks
-          just check
-
       - name: Install system tools
-        if: steps.tier.outputs.tier == 'full'
         run: |
-          # rclone (processor integration tests), native audio headers and flac CLI
-          # (Build Recorder and system tests; matches the rust job's package list)
+          # rclone (processor integration tests)
           sudo apt-get update -qq
-          sudo apt-get install -y -qq \
-            rclone build-essential libasound2-dev libflac-dev libsoxr-dev flac pkg-config
-          # Rust toolchain for Build Recorder (same setup as the rust job)
-          if ! command -v cargo >/dev/null; then
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-              | sh -s -- -y --profile minimal
-            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          fi
-          # podman-compose ≥1.5.0 (apt ships 1.0.6 which lacks --profile and --quiet)
+          sudo apt-get install -y -qq rclone
+          # podman-compose >=1.5.0 (apt ships 1.0.6 which lacks --profile and --quiet)
           pip install podman-compose
           # just (command runner), pinned to the developer machines' version.
           # Without --tag the script asks api.github.com for the latest release,
@@ -189,12 +205,26 @@ jobs:
           # machines' version. The runner image has Ansible but not this.
           pipx install ansible-lint==26.11.1
 
+      - name: Install native audio libraries and Rust toolchain
+        if: needs.plan.outputs.need_recorder == 'true'
+        run: |
+          # Native audio headers and flac CLI (Build Recorder and system/smoke tests;
+          # matches the rust job's package list).
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            build-essential libasound2-dev libflac-dev libsoxr-dev flac pkg-config
+          # Rust toolchain for Build Recorder (same setup as the rust job)
+          if ! command -v cargo >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+
       - name: Configure Rootless Podman
-        if: steps.tier.outputs.tier == 'full'
         run: |
           # Ensure XDG_RUNTIME_DIR is set for rootless Podman
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
-          echo "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR" >> $GITHUB_ENV
+          echo "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR" >> "$GITHUB_ENV"
 
           # Enable lingering so user services survive without active login
           loginctl enable-linger "$(whoami)" || true
@@ -203,13 +233,12 @@ jobs:
           systemctl --user start podman.socket
 
           # Set DOCKER_HOST for testcontainers compatibility
-          echo "DOCKER_HOST=unix://$XDG_RUNTIME_DIR/podman/podman.sock" >> $GITHUB_ENV
+          echo "DOCKER_HOST=unix://$XDG_RUNTIME_DIR/podman/podman.sock" >> "$GITHUB_ENV"
 
           # Verify Podman is reachable
           podman info --format '{{.Host.RemoteSocket.Path}}'
 
       - name: Create CI Environment
-        if: steps.tier.outputs.tier == 'full'
         run: |
           # Generate .env with CI-appropriate values (NOT the dev defaults).
           # Lines must NOT have leading whitespace — dotenv and podman-compose
@@ -233,7 +262,6 @@ jobs:
           sed -i 's/^[[:space:]]*//' .env
 
       - name: Pre-pull Test Container Images
-        if: steps.tier.outputs.tier == 'full'
         run: |
           # Pull base, build-tool and test-service images upfront with retries
           # so image builds and testcontainers fixtures do not fail on a
@@ -241,13 +269,13 @@ jobs:
           python3 scripts/pull_images.py --no-browser
 
       - name: Setup pnpm
-        if: steps.tier.outputs.tier == 'full'
+        if: needs.plan.outputs.need_e2e == 'true'
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           package_json_file: web/package.json
 
       - name: Setup Node
-        if: steps.tier.outputs.tier == 'full'
+        if: needs.plan.outputs.need_e2e == 'true'
         # zizmor: ignore[cache-poisoning] -- ci.yml is read-only and publishes no artifacts
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -256,7 +284,7 @@ jobs:
           cache-dependency-path: web/pnpm-lock.yaml
 
       - name: Install the Station app's dependencies
-        if: steps.tier.outputs.tier == 'full'
+        if: needs.plan.outputs.need_e2e == 'true'
         # The stage E2E Tests runs web/'s stack specs with web/node_modules,
         # which the skipped Web Gate stage would install on a developer
         # machine. The job `web` below runs the gate itself.
@@ -264,11 +292,10 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Initialize Project
-        if: steps.tier.outputs.tier == 'full'
         run: just setup
 
       - name: Pull the e2e browser image
-        if: steps.tier.outputs.tier == 'full'
+        if: needs.plan.outputs.need_e2e == 'true'
         # The Playwright image web/scripts/e2e-container.mjs pins, about
         # 2.6 GB. The stage E2E Tests never pulls: without the image it fails
         # and names this command (tests/e2e/_browser.py, which prints the pin).
@@ -277,70 +304,73 @@ jobs:
           python3 scripts/pull_images.py "$image"
           df -h "$HOME"
 
-      - name: Run Full Pipeline
-        if: steps.tier.outputs.tier == 'full'
-        run: just ci
+      - name: Run Remaining CI Tiers
+        run: just ci-rest
 
   web:
     name: Station app (web gate)
-    needs: changes
-    # The Station app's gate (web/, ADR-0036), the one `just ci` runs as its
-    # stage Web Gate on the developer machines. Here it runs as a job of its
-    # own, in parallel to `ci`, which skips that stage.
+    needs: plan
+    # The Station app's gate (web/, ADR-0036), run in parallel to `fast` / `ci`.
+    # Required check in the ruleset:
+    # - When plan succeeds and run_web != 'true', skipped at job level (green).
+    # - When plan does not succeed (failure, cancelled, or skipped), enters its
+    #   guard step and exits 1 so a failed or timed-out plan never leaves this
+    #   required check green.
+    if: >-
+      !cancelled()
+      && (needs.plan.result != 'success'
+          || needs.plan.outputs.run_web == 'true')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    permissions:
+      contents: read
     defaults:
       run:
         working-directory: web
 
     steps:
-      - name: Skip web gate on docs-only PR
-        if: needs.changes.outputs.docs_only == 'true'
+      - name: Fail if plan job did not succeed
+        if: needs.plan.result != 'success'
         working-directory: .
-        run: echo "Docs-only PR (no web/ or OpenAPI changes) — skipping web gate"
+        env:
+          PLAN_RESULT: ${{ needs.plan.result }}
+        run: |
+          echo "Prerequisite job did not succeed (plan=$PLAN_RESULT)." >&2
+          exit 1
 
       - name: Checkout repository
-        if: needs.changes.outputs.docs_only != 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Setup pnpm
-        if: needs.changes.outputs.docs_only != 'true'
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
-          # The version comes from the packageManager field.
           package_json_file: web/package.json
 
       - name: Setup Node
-        if: needs.changes.outputs.docs_only != 'true'
         # zizmor: ignore[cache-poisoning] -- ci.yml is read-only and publishes no artifacts
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          # The gateway image builds the app with node:26-alpine.
           node-version-file: .node-version
           cache: pnpm
           cache-dependency-path: web/pnpm-lock.yaml
 
       - name: Install dependencies
-        if: needs.changes.outputs.docs_only != 'true'
         run: pnpm install --frozen-lockfile
 
       - name: Run the web gate
-        if: needs.changes.outputs.docs_only != 'true'
         # Lint, design-token copy, generated API types against
         # docs/api/openapi.yaml, svelte-check, unit tests. No network needed.
         run: pnpm run gate
 
       - name: Check that the gate changed no tracked file
-        if: needs.changes.outputs.docs_only != 'true'
-        # A fresh checkout: any change is the install's or the gate's. `just ci`
-        # compares only web/'s manifests, since its checkout may be shared.
         run: git diff --exit-code -- .
 
   rust:
     name: Rust recorder (${{ matrix.arch }})
-    needs: changes
+    needs: plan
+    if: needs.plan.outputs.run_rust == 'true'
     permissions:
       contents: read
     strategy:
@@ -355,18 +385,12 @@ jobs:
     timeout-minutes: 20
 
     steps:
-      - name: Skip Rust gate on docs-only PR
-        if: needs.changes.outputs.docs_only == 'true'
-        run: echo "Docs-only PR (no crates/ changes) — skipping Rust gate"
-
       - name: Checkout repository
-        if: needs.changes.outputs.docs_only != 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Install native audio libraries and Rust toolchain
-        if: needs.changes.outputs.docs_only != 'true'
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq \
@@ -380,21 +404,25 @@ jobs:
           fi
 
       - name: Check Rust formatting
-        if: needs.changes.outputs.docs_only != 'true'
         run: cargo fmt --check
 
       - name: Lint Rust with clippy
-        if: needs.changes.outputs.docs_only != 'true'
         run: cargo clippy --workspace --locked --all-targets -- -D warnings
 
       - name: Run Rust tests
-        if: needs.changes.outputs.docs_only != 'true'
         run: cargo test --workspace --locked
 
   release:
     name: Native release (${{ matrix.arch }})
-    needs: [changes, ci, web, rust]
-    if: needs.changes.outputs.docs_only != 'true'
+    needs: [plan, fast, ci, web, rust]
+    if: >-
+      !cancelled()
+      && needs.plan.result == 'success'
+      && needs.fast.result == 'success'
+      && (needs.ci.result == 'success' || needs.ci.result == 'skipped')
+      && (needs.web.result == 'success' || needs.web.result == 'skipped')
+      && (needs.rust.result == 'success' || needs.rust.result == 'skipped')
+      && needs.plan.outputs.run_release == 'true'
     permissions:
       contents: read
     strategy:
@@ -417,10 +445,6 @@ jobs:
       - name: Build and package release in Debian 13 userland
         env:
           TARGET_ARCH: ${{ matrix.arch }}
-          # Always label the release with the exact commit checked out in the
-          # workspace (github.sha). On pull_request events this builds the tested
-          # merge commit as build proof; scripts/fetch_release.py accepts only
-          # completed green `push` runs on `main` for station rollouts.
           COMMIT_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
@@ -462,8 +486,13 @@ jobs:
 
   venv-proof:
     name: Target Python venv proof (arm64)
-    needs: ci
-    if: needs.ci.outputs.tier == 'full'
+    needs: [plan, fast, ci]
+    if: >-
+      !cancelled()
+      && needs.plan.result == 'success'
+      && needs.fast.result == 'success'
+      && (needs.ci.result == 'success' || needs.ci.result == 'skipped')
+      && needs.plan.outputs.run_venv_proof == 'true'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     permissions:

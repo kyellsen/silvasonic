@@ -6,7 +6,7 @@ summary output used by `just ci`, `just check`, and `just verify`.
 
 import sys
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 
 from common import Colors, fmt_duration, print_error, print_success, print_warning
@@ -107,7 +107,8 @@ def _print_summary(
     passed_count = 0
     failed_count = 0
     warned_count = 0
-    skipped_count_total = 0
+    abort_skipped_count = 0
+    planned_skipped_count = 0
 
     # Find max elapsed for bar normalization (longest stage = full bar)
     max_elapsed = max((e for _, p, e, _c, _s, _n in stages if p is not None), default=1.0) or 1.0
@@ -125,9 +126,15 @@ def _print_summary(
             label_display = f"{label} ({note.text})"
             bar_str = f"  {'·' * bar_width}"
             time_str = f"  {fmt_duration(elapsed)}"
+        elif passed is None and note is not None:
+            icon = f"{Colors.OKCYAN}⏭️  SKIP{Colors.ENDC}"
+            planned_skipped_count += 1
+            bar_str = f"  {'·' * bar_width}"
+            time_str = ""
+            label_display = f"{label} ({note.text})"
         elif passed is None:
             icon = f"{Colors.WARNING}⏭️  SKIP{Colors.ENDC}"
-            skipped_count_total += 1
+            abort_skipped_count += 1
             bar_str = f"  {'·' * bar_width}"
             time_str = ""
             label_display = label
@@ -171,23 +178,36 @@ def _print_summary(
     total_time = f"{Colors.BOLD}{fmt_duration(total_elapsed)}{Colors.ENDC}"
     print(f"\n  {total_label}{total_bar}  {total_time}")
 
-    if failed_count == 0 and warned_count == 0 and skipped_count_total == 0:
+    if (
+        failed_count == 0
+        and warned_count == 0
+        and abort_skipped_count == 0
+        and planned_skipped_count == 0
+    ):
         print(
             f"\n  {Colors.OKGREEN}{Colors.BOLD}🎉 All {total_stages} stages passed!{Colors.ENDC}\n"
         )
     elif failed_count > 0:
         print(f"\n  {Colors.FAIL}{Colors.BOLD}💥 {failed_count} stage(s) failed!{Colors.ENDC}\n")
-    elif warned_count > 0 and skipped_count_total == 0:
+    elif abort_skipped_count > 0:
+        print(
+            f"\n  {Colors.WARNING}{Colors.BOLD}"
+            f"⚠️  {abort_skipped_count} stage(s) skipped due to earlier failures."
+            f"{Colors.ENDC}\n"
+        )
+    elif warned_count > 0:
+        skip_suffix = f", {planned_skipped_count} skipped" if planned_skipped_count > 0 else ""
         print(
             f"\n  {Colors.OKGREEN}{Colors.BOLD}"
             f"✅ Pipeline passed"
             f"{Colors.ENDC}"
-            f" {Colors.WARNING}({warned_count} non-critical warning(s)){Colors.ENDC}\n"
+            f" {Colors.WARNING}({warned_count} non-critical warning(s){skip_suffix}){Colors.ENDC}\n"
         )
     else:
+        ran_count = total_stages - planned_skipped_count
         print(
-            f"\n  {Colors.WARNING}{Colors.BOLD}"
-            f"⚠️  {skipped_count_total} stage(s) skipped due to earlier failures."
+            f"\n  {Colors.OKGREEN}{Colors.BOLD}"
+            f"✅ Pipeline passed ({ran_count} stage(s) run, {planned_skipped_count} skipped)"
             f"{Colors.ENDC}\n"
         )
 
@@ -213,6 +233,7 @@ def run_pipeline(
     non_critical_stages: set[str] | None = None,
     always_run_stages: set[str] | None = None,
     skipped_by_default: set[str] | None = None,
+    skipped_reasons: Mapping[str, str] | None = None,
     footer_msg: str | None = None,
 ) -> bool:
     """Run a pipeline of stages, handling skip/failure logic, and print summary.
@@ -225,6 +246,8 @@ def run_pipeline(
         always_run_stages = set()
     if skipped_by_default is None:
         skipped_by_default = set()
+    if skipped_reasons is None:
+        skipped_reasons = {}
 
     line_buffer_stdout()
     pipeline_start = time.monotonic()
@@ -241,6 +264,19 @@ def run_pipeline(
     always_run_failed = False
     for idx, (label, func) in enumerate(all_stages):
         num = idx + 1
+        if label in skipped_reasons:
+            reason = skipped_reasons[label]
+            print(f"  ⏭️  [{num}/{total_stages}]  {label} — skipped ({reason})")
+            stages.append((label, None, 0.0, True, 0, StageNote(reason, elsewhere=True)))
+            if (
+                label in always_run_stages
+                and always_run_failed
+                and (idx + 1 >= len(all_stages) or all_stages[idx + 1][0] not in always_run_stages)
+            ):
+                for skip_label, _ in all_stages[idx + 1 :]:
+                    stages.append((skip_label, None, 0.0, True, 0, None))
+                break
+            continue
         if label in skipped_by_default:
             _stage_header(num, label, total_stages)
             print(f"  ⏩  {label} skipped by default (SKIPPED_BY_DEFAULT).")
