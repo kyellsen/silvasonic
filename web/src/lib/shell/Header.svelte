@@ -2,22 +2,20 @@
 // The header of the wide shell (web_interface_shell.md §2): where the user
 // is, and the tools that serve every page. It carries no status pills; the
 // station's dot says whether it records, and its menu says the rest.
-import AudioLines from "@lucide/svelte/icons/audio-lines";
-import Moon from "@lucide/svelte/icons/moon";
 import Search from "@lucide/svelte/icons/search";
-import Sun from "@lucide/svelte/icons/sun";
 import PanelIcon from "#lib/components/PanelIcon.svelte";
 import { Button, buttonVariants } from "#lib/components/ui/button/index.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
-import { theme } from "#lib/theme/theme.svelte.ts";
 import AccountMenu from "./AccountMenu.svelte";
 import LanguageMenu from "./LanguageMenu.svelte";
+import LogoTile from "./LogoTile.svelte";
 import Notifications from "./Notifications.svelte";
 import { overlays } from "./overlays.svelte.ts";
 import { panels } from "./panels.svelte.ts";
 import RangeControl from "./RangeControl.svelte";
 import StationMenu from "./StationMenu.svelte";
+import ThemeToggle from "./ThemeToggle.svelte";
 </script>
 
 <header
@@ -39,9 +37,7 @@ import StationMenu from "./StationMenu.svelte";
     class="flex items-center gap-2 rounded-lg pr-1"
     aria-label={m.shell_home()}
   >
-    <span class="flex size-9 items-center justify-center rounded-lg bg-area-soft text-area-text">
-      <AudioLines class="size-5" aria-hidden="true" />
-    </span>
+    <LogoTile />
     <span class="text-base font-semibold max-[900px]:hidden">Silvasonic</span>
   </a>
   <StationMenu />
@@ -64,15 +60,7 @@ import StationMenu from "./StationMenu.svelte";
   <Notifications />
   <LanguageMenu />
   <AccountMenu />
-  <Button
-    variant="ghost"
-    size="icon"
-    aria-label={theme.scheme === "dark" ? m.theme_to_light() : m.theme_to_dark()}
-    onclick={() => theme.toggle()}
-    data-testid="theme-toggle"
-  >
-    {#if theme.scheme === "dark"}<Sun aria-hidden="true" />{:else}<Moon aria-hidden="true" />{/if}
-  </Button>
+  <ThemeToggle />
   <Button
     variant="ghost"
     size="icon"

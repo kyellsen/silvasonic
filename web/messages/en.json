@@ -369,6 +369,7 @@
   "fleet_last_contact": "Last contact",
   "fleet_microphones_none": "Its last report names no microphone.",
   "fleet_microphones_unreported": "Its last report has no list of microphones.",
+  "fleet_shell_home": "Silvasonic Console, to the stations",
   "fleet_silent_since": "No contact since {time} ({zone})",
   "fleet_silent_since_utc": "No contact since {time} UTC; the station names no time zone this browser knows",
   "fleet_station_alerts_title": "Station alerts",

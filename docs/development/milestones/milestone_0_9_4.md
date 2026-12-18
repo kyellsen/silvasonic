@@ -2,7 +2,7 @@
 
 > **Target:** v0.9.4 — Interim release between two milestones: what `main` gained since v0.9.3, tagged so that a station and the fleet server can be rolled out and rolled back by name
 >
-> **Status:** ✅ Released as v0.9.4 (release commit of 2026-12-13, candidate `v0.9.4-rc.1`; the final tag follows the candidate's station run, [Release Checklist](../release_checklist.md) §4). See the [release notes](#release-notes)
+> **Status:** ✅ Release commit of 2026-12-13 (candidate `v0.9.4-rc.1`, container stack with the native Recorder). **Second candidate `v0.9.4-rc.2` of 2026-12-18:** the release as a station runs it since 2026-12-17 — the whole stack as native units, no containers. The final tag follows that candidate's station run ([Release Checklist](../release_checklist.md) §4).
 >
 > **References:** [ADR-0042](../../adr/0042-native-units-rust-first.md), [ADR-0051](../../adr/0051-rust-recorder-and-flac-first-storage.md), [ADR-0034](../../adr/0034-authentication-and-authorization.md), [ADR-0047](../../adr/0047-fleet-stage-1-status-reports.md), [ADR-0053](../../adr/0053-environmental-data-model-and-sources.md), [Milestone v0.9.3](milestone_0_9_3.md), [Milestone v0.10.0](milestone_0_10_0.md), [Milestone v0.11.0](milestone_0_11_0.md), [Milestone v0.13.0](milestone_0_13_0.md), [Milestone v1.2.0](milestone_1_2_0.md), [Milestone Fleet Stage 1](milestone_fleet_stage_1.md)
 >
@@ -93,7 +93,7 @@ v0.9.3 was released on 2026-12-10. Since then the Recorder changed hands: the FF
 
 ## Release Notes
 
-> **AS-IS:** the state of the release commit of v0.9.4, 2026-12-13, the commit of the candidate `v0.9.4-rc.1`.
+> **AS-IS:** the first two sections describe the release commit of 2026-12-13 (candidate `v0.9.4-rc.1`); "Since the first candidate" describes what the second candidate `v0.9.4-rc.2` of 2026-12-18 adds. The version number is the same; a station tells the two apart by the release id (`0.9.4+<commit>`).
 
 ### Upgrading from v0.9.3
 
@@ -103,11 +103,28 @@ v0.9.3 was released on 2026-12-10. Since then the Recorder changed hands: the FF
 - **Nothing asks for sign-in.** The routes are served, enforcement is off, and the gateway's own login stays the station's only door, as before.
 - **The fleet server** takes this release before its stations do. Its report format is unchanged since v0.9.3.
 
+### Since the first candidate (`v0.9.4-rc.2`, 2026-12-18)
+
+- **A station runs without containers.** On 2026-12-17 the test station moved from the container stack to the release bundle with `deploy/native/migrate_station.py`: thirteen of thirteen steps, a recording gap of about 15 s, the acceptance check nine of nine. Podman and Redis are gone from it; the Gateway is the distribution's Caddy (from 2.6.2) on port 80, no longer the container's port 8080.
+- **The bundle is built by the pipeline.** The workflow `stage2-bundle.yml` builds `silvasonic-<version>+<commit>-linux-arm64.tar.zst`, proves it in a fresh Debian 13 container and publishes it as an artifact with its SHA-256; a tag builds one by itself. See [Native Station Deployment](https://github.com/kyellsen/silvasonic/blob/main/deploy/native/README.md).
+- **The installer protects capture.** A release is synced to disk before `current` points at it; the automatic rollback triggers when a Recorder that recorded before the update does not record after it, or when a unit of the release fails; the acceptance check needs an explicit `ok` and the release's exact schema version.
+- **The cut-over tool** fetches and verifies the models before it stops a Recorder, refuses without stopping anything when a Recorder appears in between, and checks the images its way back needs.
+- **A reboot and a power cut** of the station were tried on 2026-12-17: both times every unit came back by itself (boot in about 20 s, the Recorder recording within seconds, started by udev). A power cut costs the segment that was being written.
+- **Fleet:** a station whose enabled microphone is unplugged is `degraded` with a reason on the station and on the fleet server alike, no longer `error` on the server; the fleet agent gets its settings on every version of the compose tool; the server's access log is off by default.
+- **Pipeline:** `just check` is the static gate and runs no test; a change runs the tiers its paths need (documentation and the web app narrow, everything else runs everything); `just push` is the local proof.
+- **The fleet Console** has the Station app's header, theme and language switches and a phone head.
+
+### Upgrading a native station to this candidate
+
+- The station takes the bundle with `deploy/native/install.py install` (from inside the bundle), which keeps the Recorder's gap to its restart and rolls back by itself when recording does not resume. No migration of the database is part of it: the schema stays at version 6.
+- A station still on containers moves with `migrate_station.py` as the guide describes; fill the model cache first.
+
 ### Known gaps
 
 - **Sign-in is not enforced**, and `GET /info` reports no sign-in method. See [v0.10.0](milestone_0_10_0.md).
-- **No station has run the native stage in full.** The installer and the acceptance check are tested on the workstation and in CI only; the tool that moves a station from containers to the native stage is not in this release. See [v0.13.0](milestone_0_13_0.md).
+- **One station runs the native stage; no fresh station has been installed from the bundle alone.** The user, the Gateway login and the fleet token of a station come from the cut-over tool today. An architecture review of the installation package (2026-12-18) found it sound with changes; what it asks for before v1.0.0 — where a station's state lives for A/B updates, an update that does not restart an unchanged Recorder, a restore at boot after an interrupted update — is planned in the [Roadmap](https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md). See [v0.13.0](milestone_0_13_0.md).
 - **Environmental data is a model without a source.** Nothing fetches weather, the `weather` module is seeded nowhere, and the app has no page for it. See [v1.2.0](milestone_1_2_0.md).
+- **A clock without a battery.** After a power cut a Raspberry Pi 5 without an RTC battery boots at its last saved time; segments recorded before the clock is synchronised are marked, and re-anchored once it is, but their start times in the database are not corrected yet.
 - **Bat detection stays off by default.** See [v0.15.0](milestone_0_15_0.md).
 - **The Fleet Console has no address of its own on a server that follows the deployment guide** until the tailnet serves it; alerts cannot be acknowledged.
 - **Dated migration backups are not pruned yet.**

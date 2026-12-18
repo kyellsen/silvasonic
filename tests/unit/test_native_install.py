@@ -451,13 +451,17 @@ if args and args[0] == "restart":
                 encoding="utf-8",
             )
         else:
+            import datetime as _dt
+
+            now_ts = time.time()
             reported = "0.0.0+wrongver" if fail_mode == "wrong_version" else release_id
+            seg_dt = _dt.datetime.fromtimestamp(now_ts, tz=_dt.UTC)
             status_file.write_text(
                 json.dumps({{
                     "contract_version": 1,
                     "service": "recorder",
                     "instance_id": instance_id,
-                    "timestamp": time.time(),
+                    "timestamp": now_ts,
                     "health": {{"status": "ok", "live": True, "components": {{}}}},
                     "activity": "recording",
                     "meta": {{}},
@@ -468,6 +472,7 @@ if args and args[0] == "restart":
                         "start_count": 1,
                         "frames_dropped": 0,
                         "segments_promoted": 1,
+                        "last_segment_at": seg_dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
                     }},
                 }}),
                 encoding="utf-8",

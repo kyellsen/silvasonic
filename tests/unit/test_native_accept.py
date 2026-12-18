@@ -14,6 +14,7 @@ import builtins
 import contextlib
 import dataclasses
 import datetime as dt
+import errno
 import hashlib
 import http.server
 import importlib.util
@@ -27,6 +28,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import tomllib
@@ -174,6 +176,9 @@ def _spawn_accept_with_mutation_hook(
     proc_env = {
         **os.environ,
         "PATH": f"{env.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+        "TMPDIR": str(env.tmp_dir),
+        "TEMP": str(env.tmp_dir),
+        "TMP": str(env.tmp_dir),
         "SILVASONIC_TEST_HOOK_OP": hook_op,
         "SILVASONIC_TEST_HOOK_MARKER": str(ready_marker),
         "SILVASONIC_TEST_HOOK_RELEASE": str(release_marker) if release_marker is not None else "",
@@ -662,6 +667,8 @@ class _FakeStationEnv:
         self.tmp_path = tmp_path
         self.root = tmp_path / "root"
         self.root.mkdir(parents=True, exist_ok=True)
+        self.tmp_dir = self.root / "tmp"
+        self.tmp_dir.mkdir(parents=True, exist_ok=True)
         self.release_id = release_id
         self.instance_id = instance_id
         self.workspace_name = workspace_name
@@ -919,6 +926,9 @@ sys.exit(0)
         env = {
             **os.environ,
             "PATH": f"{self.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+            "TMPDIR": str(self.tmp_dir),
+            "TEMP": str(self.tmp_dir),
+            "TMP": str(self.tmp_dir),
             **(extra_env or {}),
         }
         proc = subprocess.run(
@@ -2066,23 +2076,32 @@ class TestNativeAcceptRecorder:
             ),
         )
         monkeypatch.setenv("PATH", f"{env2.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+        monkeypatch.setenv("TMPDIR", str(env2.tmp_dir))
+        monkeypatch.setenv("TEMP", str(env2.tmp_dir))
+        monkeypatch.setenv("TMP", str(env2.tmp_dir))
+        monkeypatch.setattr(tempfile, "tempdir", str(env2.tmp_dir))
 
-        accept_mod.main(
-            [
-                "--root",
-                str(env2.root),
-                "--window",
-                "120",
-                "--soak",
-                "1",
-                "--soak-interval",
-                "300",
-                "--soak-rounds",
-                "2",
-                "--index-grace",
-                "999999999",
-            ]
-        )
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            accept_mod.main(
+                [
+                    "--root",
+                    str(env2.root),
+                    "--window",
+                    "120",
+                    "--soak",
+                    "1",
+                    "--soak-interval",
+                    "300",
+                    "--soak-rounds",
+                    "2",
+                    "--index-grace",
+                    "999999999",
+                ]
+            )
+        assert err_buf.getvalue() == "", err_buf.getvalue()
+        assert out_buf.getvalue().strip()
         # Round 1 sleeps 120s window, then sleeps 180s (300 - 120) so round 2 starts at +300s (5m),
         # then round 2 sleeps 120s window — NEVER sleeping a full 300s after a 120s window!
         assert sleeps == [120.0, 180.0, 120.0], sleeps
@@ -4886,6 +4905,40 @@ class TestAcceptExitHelper:
             )
 
         assert stalled[0] is True, "expected the background worker thread to be stalled"
+
+    def test_soak_cadence_does_not_write_to_outer_stdio_or_global_tmp(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """T3 regression: soak cadence test must not touch outer stdio (EDQUOT) or global TMPDIR."""
+
+        class _EdquotStream:
+            def write(self, _text: str) -> int:
+                raise OSError(errno.EDQUOT, "Disk quota exceeded")
+
+            def flush(self) -> None:
+                return None
+
+        forbidden_tmp = tmp_path / "forbidden-global-tmp"
+        forbidden_tmp.mkdir()
+        case_dir = tmp_path / "case"
+        case_dir.mkdir()
+
+        monkeypatch.setattr(sys, "stdout", _EdquotStream())
+        monkeypatch.setattr(sys, "stderr", _EdquotStream())
+        monkeypatch.setenv("TMPDIR", str(forbidden_tmp))
+        monkeypatch.setenv("TEMP", str(forbidden_tmp))
+        monkeypatch.setenv("TMP", str(forbidden_tmp))
+        monkeypatch.setattr(tempfile, "tempdir", str(forbidden_tmp))
+
+        suite = TestNativeAcceptRecorder()
+        suite.test_soak_detects_inter_round_restart_and_subtracts_window_from_interval(
+            case_dir, monkeypatch
+        )
+
+        assert Path(tempfile.gettempdir()).is_relative_to(case_dir), (
+            f"tempfile.gettempdir() escaped tmp_path: {tempfile.gettempdir()}"
+        )
+        assert list(forbidden_tmp.iterdir()) == []
 
     @pytest.mark.timeout(240)
     def test_signal_restore_tests_use_deterministic_hook_without_sleep(

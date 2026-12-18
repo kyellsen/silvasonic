@@ -178,10 +178,19 @@ class TestHeartbeatPublisher:
         pub, redis_mock = self._make_publisher()
         collector = MagicMock()
         collector.collect.return_value = {"cpu_percent": 5.0}
+        published = asyncio.Event()
+
+        async def _on_set(*_args: Any, **_kwargs: Any) -> bool:
+            published.set()
+            return True
+
+        redis_mock.set.side_effect = _on_set
 
         pub.start(collector)
-        await asyncio.sleep(0.05)
-        await pub.stop()
+        try:
+            await asyncio.wait_for(published.wait(), timeout=5.0)
+        finally:
+            await pub.stop()
 
         collector.collect.assert_called()
         redis_mock.set.assert_called()
@@ -190,16 +199,23 @@ class TestHeartbeatPublisher:
         """_loop continues after a non-cancellation exception."""
         pub, _ = self._make_publisher()
         collector = MagicMock()
-        collector.collect.side_effect = [
-            RuntimeError("oops"),
-            {"cpu": 1.0},
-        ]
+        recovered = asyncio.Event()
+
+        def _collect() -> dict[str, float]:
+            if collector.collect.call_count == 1:
+                raise RuntimeError("oops")
+            recovered.set()
+            return {"cpu": 1.0}
+
+        collector.collect.side_effect = _collect
 
         pub.start(collector)
-        await asyncio.sleep(0.05)
-        await pub.stop()
+        try:
+            await asyncio.wait_for(recovered.wait(), timeout=5.0)
+        finally:
+            await pub.stop()
 
-        assert collector.collect.call_count >= 1
+        assert collector.collect.call_count >= 2
 
     def test_build_payload_health_fn_raises_known_error(self) -> None:
         """Known error types (ValueError etc.) trigger warning branch (lines 133-135)."""
@@ -231,19 +247,23 @@ class TestHeartbeatPublisher:
         collector = MagicMock()
 
         call_count = 0
+        second_call = asyncio.Event()
 
         def side_effect() -> dict[str, Any]:
             nonlocal call_count
             call_count += 1
             if call_count == 1:
                 raise ValueError("oops")
+            second_call.set()
             return {"cpu": 1.0}
 
         collector.collect = side_effect
 
         pub.start(collector)
-        await asyncio.sleep(0.05)
-        await pub.stop()
+        try:
+            await asyncio.wait_for(second_call.wait(), timeout=5.0)
+        finally:
+            await pub.stop()
 
         assert call_count >= 2, "Loop must survive the first error"
 
