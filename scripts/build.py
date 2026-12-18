@@ -151,13 +151,13 @@ def main(services: Sequence[str] | None = None) -> None:
     """Build all images via compose with per-service timing.
 
     Args:
-        services: Explicit service names to build. ``None`` reads ``sys.argv[1:]``
-            (CLI mode, ``just build [services...]``); an empty sequence builds the
-            full default/CI service set without reading ``sys.argv``.
+        services: Explicit service names to build. ``None`` or empty builds the
+            full default/CI service set without reading ``sys.argv``; CLI runs
+            pass ``sys.argv[1:]`` explicitly.
     """
     ensure_initialized()
 
-    target_services = list(sys.argv[1:]) if services is None else list(services)
+    target_services = [] if services is None else list(services)
 
     if target_services:
         print_header(f"Building Services: {', '.join(target_services)}")
@@ -221,4 +221,4 @@ def main(services: Sequence[str] | None = None) -> None:
 
 
 if __name__ == "__main__":
-    main()
+    main(sys.argv[1:])

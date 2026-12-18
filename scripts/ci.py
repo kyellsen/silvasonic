@@ -443,7 +443,7 @@ def _stage_build() -> None:
     import build
 
     os.environ[build.BUILD_ID_VAR] = uuid.uuid4().hex
-    build.main(services=[])
+    build.main()
 
 
 def _stage_smoke_tests() -> int:
