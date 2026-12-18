@@ -4178,4 +4178,102 @@ mod tests {
             reanchor.offset_s
         );
     }
+
+    #[test]
+    fn rc5_sync_failure_on_reanchor_segment_omits_offset_and_keeps_recording() {
+        use crate::contracts::parse_segment_journal_entry;
+        use crate::journal::{complete_last_run_journal, list_journal_files};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        init_workspace(&ws).unwrap();
+
+        let base_s: i64 = 1_797_546_527;
+        let base_us: u32 = 114_000;
+        let clock_fn: ClockFn = Arc::new(move |seq: u64| {
+            if seq < 3 {
+                (base_s + seq as i64, base_us, false)
+            } else {
+                (base_s + seq as i64 + 167, 990_000, true)
+            }
+        });
+
+        // Inject an fsync failure specifically on the at_sequence (seq 3) raw file.
+        let sync_fn: SyncFn = Arc::new(|path: &Path, is_dir: bool| {
+            if !is_dir
+                && path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.contains("_00000003."))
+            {
+                return Err("injected fsync failure on at_sequence".to_string());
+            }
+            fsync_path(path, is_dir)
+        });
+
+        let cfg = RecorderConfig {
+            workspace: ws.clone(),
+            device: "mock".to_string(),
+            mock_source: true,
+            fast_mock: true,
+            sample_rate_hz: 48_000,
+            capture_channels: 1,
+            output_channels: 1,
+            sample_format: SampleFormat::S16LE,
+            output_format: OutputFormat::Flac,
+            flac_compression_level: 0,
+            segment_duration_s: 1,
+            raw_enabled: true,
+            processed_enabled: false,
+            oneshot_segments: Some(5),
+            ring_buffer_s: 4,
+            ..RecorderConfig::default()
+        };
+
+        let status = StatusTracker::new("test-mic".to_string(), 1);
+        let stats = Arc::new(RecordingStats::new(300.0, 300.0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let outcome = run_pipeline_session_with_workspace(
+            &cfg,
+            &status,
+            &stats,
+            &stop,
+            Some(&stop),
+            None,
+            None,
+            None,
+            None,
+            None,
+            &[],
+            true,
+            None,
+            Some("f51c0001".to_string()),
+            Some(sync_fn),
+            None,
+            None,
+            Some(clock_fn),
+        );
+        assert_eq!(outcome, PipelineOutcome::CleanStop);
+
+        // Live journal skipped seq 3 (R5) without blocking seq 4 and emitted no clock_reanchor.
+        let jfiles = list_journal_files(&ws).unwrap();
+        assert_eq!(jfiles.len(), 1);
+        let raw_before = std::fs::read_to_string(&jfiles[0]).unwrap();
+        let entries_before: Vec<SegmentJournalEntry> = raw_before
+            .lines()
+            .map(|l| parse_segment_journal_entry(l).expect("valid journal entry"))
+            .collect();
+        let seqs_before: Vec<u64> = entries_before.iter().map(|e| e.sequence).collect();
+        assert_eq!(seqs_before, vec![0, 1, 2, 4]);
+        assert!(entries_before.iter().all(|e| e.clock_reanchor.is_none()));
+
+        // Startup journal completion leaves the run fail-safe unsynced (no clock_reanchor).
+        complete_last_run_journal(&ws).expect("startup completion should succeed");
+        let raw_after = std::fs::read_to_string(&jfiles[0]).unwrap();
+        let entries_after: Vec<SegmentJournalEntry> = raw_after
+            .lines()
+            .map(|l| parse_segment_journal_entry(l).expect("valid journal entry"))
+            .collect();
+        assert!(entries_after.iter().all(|e| e.clock_reanchor.is_none()));
+    }
 }
