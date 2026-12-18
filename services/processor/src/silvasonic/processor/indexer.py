@@ -58,7 +58,7 @@ import re
 import stat
 import time
 import uuid
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
@@ -68,13 +68,20 @@ from typing import Any, NamedTuple, cast
 import soundfile as sf
 import structlog
 from pydantic import ValidationError
+from silvasonic.core.database.models.detections import Detection, DetectionRollup
 from silvasonic.core.database.models.recordings import Recording
 from silvasonic.core.database.models.system import Microphone
+from silvasonic.core.database.rollups import (
+    RollupKey,
+    confidence_band,
+    hour_bucket,
+    rollup_upsert,
+)
 from silvasonic.core.database.schema import SchemaVersionError
 from silvasonic.core.database.types import from_epoch_us, to_epoch_us
 from silvasonic.core.schemas.segment_journal import SegmentJournalEntry
 from silvasonic.processor.modules.indexer_stats import IndexerStats
-from sqlalchemy import Integer, bindparam, or_, select, text, type_coerce, update
+from sqlalchemy import Integer, bindparam, delete, or_, select, text, type_coerce, update
 from sqlalchemy import cast as sql_cast
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import CursorResult
@@ -1744,16 +1751,28 @@ async def _apply_clock_reanchors(
             )
             continue
 
+        updated_ids: list[uuid.UUID] = []
         for cand_id, orig_dt, corr_dt, _cs, _ce in proposed:
-            await session.execute(
-                update(Recording)
-                .where(Recording.id == cand_id, Recording.time_quality == "unsynced")
-                .values(
-                    original_started_at=orig_dt,
-                    started_at=corr_dt,
-                    time_quality="corrected",
-                )
+            res = cast(
+                CursorResult[Any],
+                await session.execute(
+                    update(Recording)
+                    .where(Recording.id == cand_id, Recording.time_quality == "unsynced")
+                    .values(
+                        original_started_at=orig_dt,
+                        started_at=corr_dt,
+                        time_quality="corrected",
+                    )
+                ),
             )
+            if res.rowcount:
+                updated_ids.append(cand_id)
+
+        shifted_detections = (
+            await _shift_detections_for_reanchor(session, microphone_id, updated_ids, offset_us)
+            if updated_ids
+            else 0
+        )
         await session.commit()
         state._clear_pending_reanchor(reanchor.workspace, reanchor.run_id)
         log.info(
@@ -1762,8 +1781,112 @@ async def _apply_clock_reanchors(
             run_id=reanchor.run_id,
             at_sequence=reanchor.at_sequence,
             offset_s=reanchor.offset_s,
-            corrected_rows=len(proposed),
+            corrected_rows=len(updated_ids),
+            shifted_detections=shifted_detections,
         )
+
+
+async def _shift_detections_for_reanchor(
+    session: AsyncSession,
+    microphone_id: uuid.UUID,
+    recording_ids: list[uuid.UUID],
+    offset_us: int,
+) -> int:
+    """Shift existing detections and re-bucket hourly rollups inside the re-anchor transaction.
+
+    Analyzers compute each detection's ``started_at`` / ``ended_at`` from the
+    recording's ``started_at`` at analysis time.  When a pre-NTP recording is
+    retroactively re-anchored, shifting its detections by the same ``offset_us``
+    keeps ``detection.started_at - recording.started_at`` accurate and moves
+    ``detection_rollups`` counts that crossed a UTC hour boundary.
+    """
+    det_rows = (
+        await session.execute(
+            select(
+                Detection.id,
+                Detection.started_at,
+                Detection.ended_at,
+                Detection.species_id,
+                Detection.model_id,
+                Detection.confidence,
+            ).where(Detection.recording_id.in_(recording_ids))
+        )
+    ).all()
+    if not det_rows:
+        return 0
+
+    rollup_decs: Counter[RollupKey] = Counter()
+    rollup_incs: Counter[RollupKey] = Counter()
+    for det_id, det_start, det_end, species_id, model_id, confidence in det_rows:
+        new_start = from_epoch_us(to_epoch_us(det_start) + offset_us)
+        new_end = from_epoch_us(to_epoch_us(det_end) + offset_us)
+        await session.execute(
+            update(Detection)
+            .where(Detection.id == det_id)
+            .values(started_at=new_start, ended_at=new_end)
+        )
+        if species_id is None:
+            continue
+        old_hour = hour_bucket(det_start)
+        new_hour = hour_bucket(new_start)
+        if old_hour == new_hour:
+            continue
+        band = confidence_band(float(confidence))
+        old_key = RollupKey(
+            hour_started_at=old_hour,
+            microphone_id=microphone_id,
+            species_id=species_id,
+            model_id=model_id,
+            clock_synced=False,
+            confidence_band=band,
+        )
+        new_key = RollupKey(
+            hour_started_at=new_hour,
+            microphone_id=microphone_id,
+            species_id=species_id,
+            model_id=model_id,
+            clock_synced=False,
+            confidence_band=band,
+        )
+        rollup_decs[old_key] += 1
+        rollup_incs[new_key] += 1
+
+    net_incs: dict[RollupKey, int] = {}
+    net_decs: dict[RollupKey, int] = {}
+    for key in set(rollup_incs) | set(rollup_decs):
+        delta = rollup_incs[key] - rollup_decs[key]
+        if delta > 0:
+            net_incs[key] = delta
+        elif delta < 0:
+            net_decs[key] = -delta
+
+    if net_incs:
+        await session.execute(rollup_upsert(net_incs))
+
+    for key, dec_count in net_decs.items():
+        pk_cond = (
+            DetectionRollup.hour_started_at == key.hour_started_at,
+            DetectionRollup.microphone_id == key.microphone_id,
+            DetectionRollup.species_id == key.species_id,
+            DetectionRollup.model_id == key.model_id,
+            DetectionRollup.clock_synced == key.clock_synced,
+            DetectionRollup.confidence_band == key.confidence_band,
+        )
+        existing = (
+            await session.execute(select(DetectionRollup.detection_count).where(*pk_cond))
+        ).scalar_one_or_none()
+        if existing is None:
+            continue
+        if existing <= dec_count:
+            await session.execute(delete(DetectionRollup).where(*pk_cond))
+        else:
+            await session.execute(
+                update(DetectionRollup)
+                .where(*pk_cond)
+                .values(detection_count=DetectionRollup.detection_count - dec_count)
+            )
+
+    return len(det_rows)
 
 
 async def _complete(
