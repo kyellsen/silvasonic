@@ -8665,6 +8665,17 @@ class TestS218R1ReleaseAndStateFsync:
             "symlink parent dir not fsynced after rollback current switch"
         )
 
+        # L1: managed-host-files.json written during rollback must also fsync its parent dir.
+        managed_state = str(root / "opt" / "silvasonic" / "managed-host-files.json")
+        state_replaces = [
+            i for i, ev in enumerate(events) if ev[0] == "replace" and ev[2] == managed_state
+        ]
+        assert state_replaces, "expected atomic replace of managed-host-files.json during rollback"
+        for rep_idx in state_replaces:
+            assert any(ev == ("fsync_dir", opt_dir) for ev in events[rep_idx + 1 : rep_idx + 5]), (
+                "parent dir not fsynced immediately after managed-host-files.json write on rollback"
+            )
+
     def test_l4_reused_verified_release_dir_is_fsynced_before_symlink_switch(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
     ) -> None:
@@ -9135,11 +9146,17 @@ class TestS218R3RecorderRecordingRollbackTrigger:
                 top = node.module.split(".")[0]
                 assert top in stdlib, f"non-stdlib import {top!r} in recorder_check.py"
 
-        # Both install.py and migrate_station.py load the shared recorder_check module.
-        install_src = (_NATIVE_DIR / "install.py").read_text(encoding="utf-8")
-        migrate_src = (_NATIVE_DIR / "migrate_station.py").read_text(encoding="utf-8")
-        assert "recorder_check.py" in install_src
-        assert "recorder_check.py" in migrate_src
+        # L6: behaviourally verify both install.py and migrate_station.py load the exact same
+        # deploy/native/recorder_check.py module (no source string-matching).
+        inst_mod = _load_module("silvasonic_install_l6", _INSTALL_SCRIPT)
+        mig_mod = _load_module("silvasonic_migrate_l6", _NATIVE_DIR / "migrate_station.py")
+        inst_rc = inst_mod._load_recorder_check_module()
+        mig_rc = mig_mod._load_recorder_check_module()
+        assert Path(inst_rc.__file__).resolve() == shared_path.resolve()
+        assert Path(mig_rc.__file__).resolve() == shared_path.resolve()
+        assert inst_rc is mig_rc
+        assert callable(inst_rc.evaluate_recorder_status)
+        assert callable(inst_rc.verify_recorder_after_switch)
 
         # Release builder collects deploy/native/recorder_check.py into the bundle automatically.
         scripts_dir = _ROOT / "scripts"
@@ -9148,6 +9165,92 @@ class TestS218R3RecorderRecordingRollbackTrigger:
         assert "deploy/native/recorder_check.py" in native_rels
         assert "deploy/native/install.py" in native_rels
         assert "deploy/native/migrate_station.py" in native_rels
+
+    def test_l2_convergence_skips_standby_on_current_release_and_restarts_unknown_state(
+        self, tmp_path: Path
+    ) -> None:
+        """Review 1 L2: convergence skips current-release standby but restarts unknown states."""
+        root, _ = _setup_station_root(tmp_path)
+        inst_id = "0869-0389-00000001"
+        rec_unit = f"silvasonic-recorder@{inst_id}.service"
+        bin_dir, log_file, _ = _install_fake_tools(tmp_path, root=root, active_units=[rec_unit])
+        _init_station_env(bin_dir, root)
+
+        tb_v1, rel_v1 = _build_stage2_tarball(
+            tmp_path / "v1", version="0.13.0", commit="a" * 40, stage=2
+        )
+        v1_cmd = [
+            "--root",
+            str(root),
+            "install",
+            "--skip-models",
+            "--check-timeout",
+            "2",
+            str(tb_v1),
+        ]
+        assert _run_installer(bin_dir, v1_cmd)[0] == 0
+
+        # 1. Recorder already on current release in standby(device_missing) -> no restart.
+        status_file = root / "run" / "silvasonic" / inst_id / "status.json"
+        status_file.write_text(
+            json.dumps(
+                {
+                    "contract_version": 1,
+                    "service": "recorder",
+                    "instance_id": inst_id,
+                    "timestamp": time.time(),
+                    "health": {"status": "ok", "live": True, "components": {}},
+                    "activity": "standby",
+                    "meta": {},
+                    "interval_s": 10.0,
+                    "version": rel_v1,
+                    "recorder": {
+                        "state": "standby",
+                        "reason": "device_missing",
+                        "start_count": 1,
+                        "frames_dropped": 0,
+                        "segments_promoted": 0,
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        log_file.write_text("", encoding="utf-8")
+        rc_sb, out_sb = _run_installer(bin_dir, v1_cmd)
+        assert rc_sb == 0, out_sb
+        assert out_sb["restarted_units"] == []
+        assert not any(
+            c["tool"] == "systemctl" and c["args"] == ["restart", rec_unit]
+            for c in _read_calls(log_file)
+        )
+
+        # 2. Same Recorder reporting an unknown state -> convergence MUST restart it.
+        status_file.write_text(
+            json.dumps(
+                {
+                    "contract_version": 1,
+                    "service": "recorder",
+                    "instance_id": inst_id,
+                    "timestamp": time.time(),
+                    "health": {"status": "ok", "live": True, "components": {}},
+                    "activity": "unknown",
+                    "meta": {},
+                    "interval_s": 10.0,
+                    "version": rel_v1,
+                    "recorder": {
+                        "state": "unknown",
+                        "start_count": 1,
+                        "frames_dropped": 0,
+                        "segments_promoted": 0,
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        log_file.write_text("", encoding="utf-8")
+        rc_unk, out_unk = _run_installer(bin_dir, v1_cmd)
+        assert rc_unk == 0, out_unk
+        assert out_unk["restarted_units"] == [rec_unit]
 
 
 @pytest.mark.unit
