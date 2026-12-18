@@ -180,6 +180,7 @@ def _init_station_db(db_path: Path, *, user_version: int = 5) -> None:
 @dataclasses.dataclass
 class _ApiServerState:
     health_status: int = 200
+    health_body: Any = dataclasses.field(default_factory=lambda: {"status": "ok"})
     status_code: int = 200
     recording_count: int = 1
     expected_count: int = 1
@@ -226,7 +227,7 @@ def _start_api_server(state: _ApiServerState) -> _LocalHttpServer:
             parsed = urlparse(self.path)
             path = parsed.path
             if path == "/api/v1/health":
-                self._send_json(state.health_status, {"status": "ok"})
+                self._send_json(state.health_status, state.health_body)
             elif path == "/api/v1/station/status":
                 body: dict[str, Any] = {
                     "state": "ok",
@@ -2704,3 +2705,51 @@ class TestS11cAcceptReviewFixes:
         finally:
             st_bad.close()
         _assert_only_check_failed(res_bad, "database")
+
+
+@pytest.mark.unit
+class TestS218R5AcceptStationHealthAndSchema:
+    """s2-18 R5 (F16): health requires explicit status=='ok'; schema checks exact equality."""
+
+    @pytest.mark.parametrize(
+        "health_body",
+        [
+            {},
+            {"live": True},
+            {"status": None},
+            {"status": "degraded"},
+            {"status": "error"},
+        ],
+    )
+    def test_r5_health_requires_explicit_status_ok(
+        self, tmp_path: Path, health_body: dict[str, Any]
+    ) -> None:
+        """R5: /api/v1/health body without explicit status=='ok' must fail the api check."""
+        station = _FakeStage2Station(tmp_path, include_recorder=False)
+        try:
+            station.api_state.health_body = health_body
+            res = station.run_cli(station.default_argv(extra=["--skip-recorder"]))
+        finally:
+            station.close()
+        _assert_only_check_failed(res, "api")
+        assert res.check("api")["health"]["ok"] is False
+
+    def test_r5_database_user_version_above_release_head_fails_database_only(
+        self, tmp_path: Path
+    ) -> None:
+        """R5: database user_version > release head schema version fails A9 (equality check)."""
+        station = _FakeStage2Station(
+            tmp_path,
+            include_recorder=False,
+            min_schema_version=5,
+            db_user_version=6,
+        )
+        try:
+            res = station.run_cli(station.default_argv(extra=["--skip-recorder"]))
+        finally:
+            station.close()
+        _assert_only_check_failed(res, "database")
+        db_chk = res.check("database")
+        assert db_chk["user_version"] == 6
+        assert db_chk["min_schema_version"] == 5
+
