@@ -5056,15 +5056,23 @@
 </tr>
 <tr>
 <td><code>just check</code> (<code>c</code>)</td>
-<td>Static analysis &amp; unit tests (fast check)</td>
+<td>Static quality gate only (no tests; <code>--full</code> adds audit + containerfile lint)</td>
+</tr>
+<tr>
+<td><code>just test</code></td>
+<td>Dev tests: Unit + Integration + Rust (honours <code>TIERS_BASE</code>)</td>
 </tr>
 <tr>
 <td><code>just verify</code> (<code>v</code>)</td>
-<td>Code quality &amp; integration tests</td>
+<td>Static gate + Unit, Rust &amp; Integration tests</td>
 </tr>
 <tr>
 <td><code>just ci</code></td>
-<td>Full CI pipeline (Lint → Type → Unit → Int → System → E2E)</td>
+<td>CI pipeline (obeys <code>TIERS_BASE</code>; <code>--full</code> runs every stage)</td>
+</tr>
+<tr>
+<td><code>just push</code></td>
+<td>Clean-tree selected <code>just ci</code>, <code>git push</code>, and <code>local-ci</code></td>
 </tr>
 <tr>
 <td><code>just pr</code></td>

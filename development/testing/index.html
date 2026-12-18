@@ -4261,22 +4261,33 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
-  <a href="#github-actions-ci-tiers-as-is" class="md-nav__link">
+  <a href="#path-based-tiers-tooltiers-in-pyprojecttoml-as-is" class="md-nav__link">
     <span class="md-ellipsis">
       
-        GitHub Actions CI Tiers (AS-IS)
+        Path-Based Tiers ([tool.tiers] in pyproject.toml, AS-IS)
       
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="GitHub Actions CI Tiers (AS-IS)">
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#github-actions-two-job-pipeline-as-is" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        GitHub Actions Two-Job Pipeline (AS-IS)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="GitHub Actions Two-Job Pipeline (AS-IS)">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
-  <a href="#local-attestation-just-attest" class="md-nav__link">
+  <a href="#local-push-attestation-just-push-and-just-attest" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Local Attestation (just attest)
+        Local Push &amp; Attestation (just push and just attest)
       
     </span>
   </a>
@@ -5241,22 +5252,33 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
-  <a href="#github-actions-ci-tiers-as-is" class="md-nav__link">
+  <a href="#path-based-tiers-tooltiers-in-pyprojecttoml-as-is" class="md-nav__link">
     <span class="md-ellipsis">
       
-        GitHub Actions CI Tiers (AS-IS)
+        Path-Based Tiers ([tool.tiers] in pyproject.toml, AS-IS)
       
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="GitHub Actions CI Tiers (AS-IS)">
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#github-actions-two-job-pipeline-as-is" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        GitHub Actions Two-Job Pipeline (AS-IS)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="GitHub Actions Two-Job Pipeline (AS-IS)">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
-  <a href="#local-attestation-just-attest" class="md-nav__link">
+  <a href="#local-push-attestation-just-push-and-just-attest" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Local Attestation (just attest)
+        Local Push &amp; Attestation (just push and just attest)
       
     </span>
   </a>
@@ -5558,20 +5580,25 @@ a test stage that collects no test fails instead of passing empty.</p>
 <a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a>just<span class="w"> </span>test-cov-all<span class="w">    </span><span class="c1"># Combined coverage map (Unit+Int+System+Smoke+E2E)</span>
 </code></pre></div>
 <h3 id="quality-gates">Quality Gates<a class="headerlink" href="#quality-gates" title="Permanent link">&para;</a></h3>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a>just<span class="w"> </span>c<span class="w">               </span><span class="c1"># Fast dev check (~25s, run by pre-push on branch pushes):</span>
-<a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a><span class="w">                     </span><span class="c1">#   Lock + Ruff + Type-ignore + Tiers + Release + ty + Unit Tests</span>
-<a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a>just<span class="w"> </span>c<span class="w"> </span>--static<span class="w">      </span><span class="c1"># Static checks only (~2–5s, run by the pre-commit hook)</span>
-<a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a>just<span class="w"> </span>v<span class="w">               </span><span class="c1"># Manual local verification:</span>
-<a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a><span class="w">                     </span><span class="c1">#   Fast Check + DB-Integration Tests (Podman / Testcontainers)</span>
-<a id="__codelineno-1-6" name="__codelineno-1-6" href="#__codelineno-1-6"></a>just<span class="w"> </span>ci<span class="w">              </span><span class="c1"># Full CI pipeline (&gt; 4m):</span>
-<a id="__codelineno-1-7" name="__codelineno-1-7" href="#__codelineno-1-7"></a><span class="w">                     </span><span class="c1">#   Lock → Audit → Lint → Type → Rust → Web → Unit → Int</span>
-<a id="__codelineno-1-8" name="__codelineno-1-8" href="#__codelineno-1-8"></a><span class="w">                     </span><span class="c1">#   → Containerfile → Build → Build Recorder → System → Smoke → E2E</span>
-<a id="__codelineno-1-9" name="__codelineno-1-9" href="#__codelineno-1-9"></a>just<span class="w"> </span>attest<span class="w">          </span><span class="c1"># Run `just ci` on a clean tree and post the `local-ci` commit status</span>
-<a id="__codelineno-1-10" name="__codelineno-1-10" href="#__codelineno-1-10"></a>just<span class="w"> </span>attest<span class="w"> </span>--dry-run<span class="w">  </span><span class="c1"># Same full run, prints the `gh api` call without posting</span>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a>just<span class="w"> </span>c<span class="w">               </span><span class="c1"># Static quality gate only (~2-5s, no tests; run by pre-commit):</span>
+<a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a><span class="w">                     </span><span class="c1">#   Lock + Ruff + Type-ignore + Tiers + Release + Workflow Audit + ty + Rust Static</span>
+<a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a>just<span class="w"> </span>c<span class="w"> </span>--full<span class="w">        </span><span class="c1"># Static gate + Dep Audit + Containerfile Lint (still no tests)</span>
+<a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a>just<span class="w"> </span><span class="nb">test</span><span class="w">            </span><span class="c1"># Dev tests: Unit + Integration + Rust (honours TIERS_BASE; run by pre-push)</span>
+<a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a>just<span class="w"> </span>v<span class="w">               </span><span class="c1"># Manual local verification:</span>
+<a id="__codelineno-1-6" name="__codelineno-1-6" href="#__codelineno-1-6"></a><span class="w">                     </span><span class="c1">#   Static gate + Unit + Rust + DB-Integration Tests (Podman / Testcontainers)</span>
+<a id="__codelineno-1-7" name="__codelineno-1-7" href="#__codelineno-1-7"></a>just<span class="w"> </span>ci<span class="w">              </span><span class="c1"># Full CI pipeline (obeys TIERS_BASE; pass --full to run every stage):</span>
+<a id="__codelineno-1-8" name="__codelineno-1-8" href="#__codelineno-1-8"></a><span class="w">                     </span><span class="c1">#   Lock → Audit → Containerfile → Lint → Tiers → Release → Workflow Audit</span>
+<a id="__codelineno-1-9" name="__codelineno-1-9" href="#__codelineno-1-9"></a><span class="w">                     </span><span class="c1">#   → ty → Rust Static → Web → Unit → Rust Tests → Int → Clear → Build Images</span>
+<a id="__codelineno-1-10" name="__codelineno-1-10" href="#__codelineno-1-10"></a><span class="w">                     </span><span class="c1">#   → Build Recorder → System → Smoke → E2E</span>
+<a id="__codelineno-1-11" name="__codelineno-1-11" href="#__codelineno-1-11"></a>just<span class="w"> </span>ci-push<span class="w">         </span><span class="c1"># Fast slice: static gate + [tool.tiers].push tiers (obeys TIERS_BASE)</span>
+<a id="__codelineno-1-12" name="__codelineno-1-12" href="#__codelineno-1-12"></a>just<span class="w"> </span>ci-rest<span class="w">         </span><span class="c1"># Remaining slice: every tier after ci-push (obeys TIERS_BASE)</span>
+<a id="__codelineno-1-13" name="__codelineno-1-13" href="#__codelineno-1-13"></a>just<span class="w"> </span>push<span class="w"> </span><span class="o">[</span>args...<span class="o">]</span><span class="w">  </span><span class="c1"># Clean tree → selected `just ci` (via SILVASONIC_HEAVY) → git push → `local-ci`</span>
+<a id="__codelineno-1-14" name="__codelineno-1-14" href="#__codelineno-1-14"></a>just<span class="w"> </span>attest<span class="w">          </span><span class="c1"># Marking half: clean-tree `just ci` + `local-ci` commit status (no git push)</span>
+<a id="__codelineno-1-15" name="__codelineno-1-15" href="#__codelineno-1-15"></a>just<span class="w"> </span>attest<span class="w"> </span>--dry-run<span class="w">  </span><span class="c1"># Same run, prints the `gh api` call without posting</span>
 </code></pre></div>
 <blockquote>
 <p>[!NOTE]
-The versioned Git hooks in <code>scripts/git-hooks/</code> (configured via <code>just install-hooks</code> / <code>core.hooksPath</code>) run <code>commit-msg</code> (Conventional Commits), <code>pre-commit</code> (<code>just fix</code> on staged Python files, <code>just check --static</code>, and — only when files under <code>web/</code> are staged — Biome lint + <code>svelte-check</code> via <code>scripts/web_check.py</code>), and <code>pre-push</code> (<code>just check</code>, ~25 s, Podman-free, on branch pushes; skips tag-only pushes <code>refs/tags/...</code>). On GitHub Actions, <code>Full Pipeline (ci)</code> runs in three tiers (<code>docs</code>, <code>fast</code>, or <code>full</code>; see <em>GitHub Actions CI Tiers</em> below) while <code>just check</code> (<code>just c</code>), <code>just verify</code> (<code>just v</code>), and <code>just ci</code> keep their full local suites.</p>
+The versioned Git hooks in <code>scripts/git-hooks/</code> (configured via <code>just install-hooks</code> / <code>core.hooksPath</code>) run <code>commit-msg</code> (Conventional Commits), <code>pre-commit</code> (<code>just fix</code> on staged Python files, <code>just check</code> — static gate only, no tests — and, only when files under <code>web/</code> are staged, Biome lint + <code>svelte-check</code> via <code>scripts/web_check.py</code>), and <code>pre-push</code> (<code>just check</code> followed by <code>just test</code>, narrowing via <code>TIERS_BASE=&lt;upstream&gt;</code> only when pushing a single non-tag ref at <code>HEAD</code> and falling back to an unnarrowed <code>just test</code> otherwise; skips tag-only pushes <code>refs/tags/...</code> and skips redundant local checks when invoked from <code>just push</code>, while global hooks such as <code>private-address-guard</code> still run).</p>
 </blockquote>
 <h3 id="when-to-run-what">When to Run What<a class="headerlink" href="#when-to-run-what" title="Permanent link">&para;</a></h3>
 <table>
@@ -5584,19 +5611,24 @@ The versioned Git hooks in <code>scripts/git-hooks/</code> (configured via <code
 </thead>
 <tbody>
 <tr>
+<td>Before every commit</td>
+<td><code>just c</code></td>
+<td>Static gate only, no tests (pre-commit)</td>
+</tr>
+<tr>
 <td>During development</td>
 <td><code>just test</code></td>
-<td>Unit + Integration (quick feedback)</td>
+<td>Unit + Integration + Rust (honours <code>TIERS_BASE</code>)</td>
 </tr>
 <tr>
 <td>Before every push / PR</td>
-<td><code>just c</code></td>
-<td>Lint, types, unit tests (no containers; pre-push)</td>
+<td><code>just push</code></td>
+<td>Clean-tree selected <code>just ci</code>, <code>git push</code>, <code>local-ci</code></td>
 </tr>
 <tr>
 <td>Local DB/Redis check</td>
 <td><code>just v</code></td>
-<td>Code Quality + Integration Tests (Podman)</td>
+<td>Static gate + Unit + Rust + Integration (Podman)</td>
 </tr>
 <tr>
 <td>Thorough test run</td>
@@ -5605,17 +5637,17 @@ The versioned Git hooks in <code>scripts/git-hooks/</code> (configured via <code
 </tr>
 <tr>
 <td>Verify Full CI</td>
-<td><code>just ci</code></td>
-<td>Full pipeline incl. build</td>
+<td><code>just ci --full</code></td>
+<td>Full pipeline incl. container builds (ignores <code>TIERS_BASE</code>)</td>
 </tr>
 <tr>
-<td>Attest PR head locally</td>
+<td>Mark HEAD without push</td>
 <td><code>just attest</code></td>
 <td>Clean-tree <code>just ci</code> + <code>local-ci</code> commit status</td>
 </tr>
 <tr>
 <td>Before release</td>
-<td><code>just ci</code></td>
+<td><code>just ci --full</code></td>
 <td>All automated gates (see Release Checklist)</td>
 </tr>
 <tr>
@@ -5650,7 +5682,7 @@ migration or database fixture changed, the gate prints a <code>gate: not run her
 block naming the matching tests under <code>tests/system/</code> and <code>tests/smoke/</code> found
 by search.</p>
 <h3 id="memory-and-runtime-cap">Memory and Runtime Cap<a class="headerlink" href="#memory-and-runtime-cap" title="Permanent link">&para;</a></h3>
-<p>Every pytest stage of <code>just test-*</code>, <code>just c</code>, <code>just v</code> and <code>just ci</code> runs in
+<p>Every pytest stage of <code>just test-*</code>, <code>just v</code> and <code>just ci</code> runs in
 its own systemd user scope (<code>scripts/memory_cap.py</code>): <code>MemoryMax</code>
 <code>SILVASONIC_TEST_MEMORY_MAX</code> (default <code>8G</code>, swap off) and <code>RuntimeMaxSec</code>
 <code>SILVASONIC_TEST_RUNTIME_MAX_S</code> (default <code>3600</code>). The scope is stopped when
@@ -5676,7 +5708,7 @@ by hand the same way:</p>
 </ul>
 <h3 id="architecture-rules">Architecture Rules<a class="headerlink" href="#architecture-rules" title="Permanent link">&para;</a></h3>
 <p>Unit tests in <code>tests/unit/test_gate_*.py</code> hold module boundaries that no
-single service's tests see, so <code>just c</code> fails when one is crossed. Each lists
+single service's tests see, so <code>just test-unit</code> / <code>just ci-push</code> fail when one is crossed. Each lists
 today's deviations by name with the reason; a new deviation is an edit to
 that list, visible in review.</p>
 <table>
@@ -5847,9 +5879,19 @@ This section defines the qualitative boundaries for tests. It is especially crit
 <td>Version, ROADMAP, README, milestone statuses</td>
 </tr>
 <tr>
+<td>Workflow Audit</td>
+<td>Yes</td>
+<td><code>zizmor --offline --quiet .github/</code></td>
+</tr>
+<tr>
 <td>ty</td>
 <td>Yes</td>
 <td>Static type checking (<code>[tool.ty]</code>)</td>
+</tr>
+<tr>
+<td>Rust Static</td>
+<td>Yes</td>
+<td><code>cargo fmt --check</code> + <code>cargo clippy</code></td>
 </tr>
 <tr>
 <td>Web Gate</td>
@@ -5860,6 +5902,11 @@ This section defines the qualitative boundaries for tests. It is especially crit
 <td>Unit Tests</td>
 <td>Yes</td>
 <td><code>@pytest.mark.unit</code> (parallel)</td>
+</tr>
+<tr>
+<td>Rust Tests</td>
+<td>Yes</td>
+<td><code>cargo test --workspace</code></td>
 </tr>
 <tr>
 <td>Integration Tests</td>
@@ -5877,6 +5924,11 @@ This section defines the qualitative boundaries for tests. It is especially crit
 <td><code>just build</code></td>
 </tr>
 <tr>
+<td>Build Recorder</td>
+<td>Yes</td>
+<td><code>cargo build</code> native <code>silvasonic-recorder</code></td>
+</tr>
+<tr>
 <td>System Tests</td>
 <td>Yes</td>
 <td><code>@pytest.mark.system</code> (native binary + Podman)</td>
@@ -5884,7 +5936,7 @@ This section defines the qualitative boundaries for tests. It is especially crit
 <tr>
 <td>Smoke Tests</td>
 <td>Yes</td>
-<td><code>@pytest.mark.smoke</code> (testcontainers)</td>
+<td><code>@pytest.mark.smoke</code> (testcontainers + native)</td>
 </tr>
 <tr>
 <td>E2E Tests</td>
@@ -5958,98 +6010,178 @@ container's live address, and from the gateway container both the container's
 <code>/etc/hosts</code> entry (<code>getent hosts api</code>) and one direct query against the
 network's name service using whichever DNS tool the image carries (or a note
 when none is present).</p>
-<h3 id="github-actions-ci-tiers-as-is">GitHub Actions CI Tiers (AS-IS)<a class="headerlink" href="#github-actions-ci-tiers-as-is" title="Permanent link">&para;</a></h3>
-<p>In <code>.github/workflows/ci.yml</code>, the required job <code>Full Pipeline (ci)</code> keeps its
-name for branch ruleset compatibility and runs in one of three tiers chosen by
-<code>scripts/ci_tier.py</code> before any heavy runner setup runs. The required job
-<code>Station app (web gate)</code> is unchanged (it runs on every non-docs-only run).</p>
+<h3 id="path-based-tiers-tooltiers-in-pyprojecttoml-as-is">Path-Based Tiers (<code>[tool.tiers]</code> in <code>pyproject.toml</code>, AS-IS)<a class="headerlink" href="#path-based-tiers-tooltiers-in-pyprojecttoml-as-is" title="Permanent link">&para;</a></h3>
+<p>Silvasonic uses a <strong>safe-by-construction</strong> tier table in <code>[tool.tiers]</code> and
+<code>[tool.tiers.paths]</code> (<code>pyproject.toml</code>, resolved by <code>scripts/tiers.py</code>) using
+strictly the template's binding vocabulary (<code>push</code>, <code>paths.&lt;tier&gt;</code>, and
+<code>paths.none</code>):</p>
 <ul>
-<li><strong><code>docs</code></strong> — docs-only pull request: <code>just check --static</code> and strict MkDocs
-  build (<code>mkdocs build --strict</code>).</li>
-<li><strong><code>fast</code></strong> — static stages and unit suite (<code>just check</code>): no Podman setup, no
-  container image pulls, no Playwright browser image, and no container builds.</li>
-<li><strong><code>full</code></strong> — full pipeline (<code>just ci</code>), with every stage in the same order as
-  locally.</li>
+<li><strong>Default: every changed path selects every tier and stage.</strong> By project
+  ruling, only docs-only and web-only changes narrow here; services, packages,
+  Rust crates, deploy units, contracts, scripts, tests, config, workflows, root
+  manifests, and any newly added file stay unnamed in <code>[tool.tiers.paths]</code> and
+  therefore run every tier (attested locally via <code>just push</code> or in full on
+  GitHub). Further narrowing belongs to a later package backed by measurements
+  and automated dependency guards.</li>
+<li><strong><code>[tool.tiers].push = ["unit"]</code></strong>: always-on tier executed after the static
+  gate on every pull request, every push to <code>main</code>, <code>just ci</code> / <code>just ci-push</code>,
+  and the <code>pre-push</code> hook (<code>just test</code>), <strong>never narrowed away</strong> regardless of
+  changed paths (docs and tests feed the unit suite directly).</li>
+<li><strong>Only three narrowings exist</strong>, each proved against the live tree by unit
+  tests in <code>tests/unit/test_scripts_tiers.py</code>:</li>
+<li><strong>Docs-only (<code>docs/**</code> and <code>**/*.md</code> in <code>none</code>)</strong> — selects <code>unit</code> only
+     (static gate + always-on unit tests + <code>mkdocs build --strict</code>, skipping
+     containers, Rust, web, and PR bundle jobs; because <code>unit</code> is always on,
+     docs-only PRs take ~9 min on GitHub rather than the earlier static-only
+     ~2–3 min check). Files under <code>docs/</code> or <code>*.md</code> that a
+     non-unit tier, Rust test, or Containerfile reads (<code>docs/api/*.yaml</code>,
+     <code>docs/api/*.yml</code>, <code>deploy/native/README.md</code>,
+     <code>services/bats/models/ATTRIBUTION.md</code>,
+     <code>services/bats/src/silvasonic/bats/golden/README.md</code>) are listed across
+     all eight active tier keys so they keep selecting <strong>every</strong> tier.</li>
+<li><strong>Web-only (<code>web/**</code> in <code>web</code>, <code>smoke</code>, and <code>e2e</code>)</strong> — selects <code>unit</code>,
+     <code>web</code>, <code>smoke</code>, and <code>e2e</code> only (<code>smoke</code> verifies the Station app in
+     <code>gateway</code>, the Console in <code>fleet</code>, and native <code>web/build</code>; <code>smoke</code> and
+     <code>e2e</code> trigger <code>Build Images</code>, while <code>integration</code>, <code>system</code>, the <code>rust</code>
+     job, PR <code>release</code>, and <code>venv-proof</code> are skipped). Files under <code>web/</code> read
+     outside <code>web/</code> and <code>tests/e2e/</code> (the generated API types
+     <code>web/src/lib/api/schema.d.ts</code> and <code>web/src/lib/api/fleet-schema.d.ts</code>,
+     plus <code>web/scripts/e2e-container.mjs</code>) are listed across all eight active
+     tier keys so they keep selecting <strong>every</strong> tier.</li>
+<li><strong><code>push</code> to <code>main</code> always runs <code>release</code></strong> (enforced in
+     <code>scripts/ci_tier.py</code>) so every green <code>main</code> commit uploads commit-pinned
+     tarballs for <code>scripts/fetch_release.py</code>, even after a docs-only or
+     web-only merge.</li>
+<li><strong>Fail-closed fallbacks:</strong> an empty or all-zero <code>TIERS_BASE</code>, an unreadable
+  base commit, an empty diff, <code>--full</code>, a tag ref (<code>refs/tags/...</code>), or a local
+  Git tag pointing at <code>HEAD</code> (when <code>GITHUB_REF</code> is unset) selects <strong>every</strong> tier.</li>
+</ul>
+<p><code>scripts/ci.py</code> (<code>just ci</code>, <code>just ci-push</code>, <code>just ci-rest</code>) obeys <code>TIERS_BASE</code>:
+the Python, YAML, workflow, and Containerfile static stages of <code>check --full</code>
+always run (while <code>Rust Static</code> follows the <code>rust</code> tier), every omitted tier
+stage prints one line (<code>skipped (no changed path needs it)</code>),
+<code>Build Images</code> runs only when a selected stage needs images (<code>images</code>, <code>system</code>,
+<code>smoke</code>, or <code>e2e</code>), and <code>Build Recorder</code> runs only when <code>system</code> or <code>smoke</code> is
+selected. Inspect what a diff selects at any time with:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a>python3<span class="w"> </span>scripts/tiers.py<span class="w"> </span>--base<span class="w"> </span>origin/main
+</code></pre></div>
+<h3 id="github-actions-two-job-pipeline-as-is">GitHub Actions Two-Job Pipeline (AS-IS)<a class="headerlink" href="#github-actions-two-job-pipeline-as-is" title="Permanent link">&para;</a></h3>
+<p>In <code>.github/workflows/ci.yml</code>, one planning job (<code>plan</code>, running
+<code>scripts/ci_tier.py</code>) inspects the diff from <code>TIERS_BASE</code> and (for pull requests
+whose changed paths need full-job tiers) the head commit's <code>local-ci</code> status,
+then emits shared outputs for every downstream job:</p>
+<ul>
+<li><strong><code>fast</code> (<code>Fast gate</code>, <code>timeout-minutes: 25</code>)</strong> — runs on every event: static
+  gate + always-on <code>[tool.tiers].push</code> (<code>unit</code>, via <code>just ci-push</code>, ~9.5 min on
+  GitHub's <code>ubuntu-24.04</code> runner), plus <code>mkdocs build --strict</code> when
+  documentation changed. Installs <code>podman-compose</code> for compose unit tests, with
+  no Podman daemon, container builds, Rust toolchain, or Playwright image.</li>
+<li><strong><code>ci</code> (<code>Full Pipeline (ci)</code>, required check)</strong> — runs <code>just ci-rest</code> with
+  <code>TIERS_BASE</code> (installing Rust/audio tools only when <code>need_recorder == 'true'</code>
+  and Node/pnpm/Playwright only when <code>need_e2e == 'true'</code>). Skipped at job level
+  only when both <code>plan</code> and <code>fast</code> succeeded and <code>run_full != 'true'</code>
+  (<code>local-ci=success</code> on the PR head or no full-job tier selected). Whenever
+  <code>plan</code> or <code>fast</code> ends in any non-<code>success</code> state (<code>failure</code>, <code>cancelled</code>, or
+  <code>skipped</code>), <code>ci</code> enters its fail-closed guard step and exits <code>1</code> so the
+  required check blocks merge even before <code>Fast gate</code> is required by the
+  ruleset.</li>
+<li><strong><code>web</code> (<code>Station app (web gate)</code>, required check)</strong> — skipped at job level
+  only when <code>plan</code> succeeded and <code>run_web != 'true'</code>; whenever <code>plan</code> does not
+  succeed (<code>failure</code>, <code>cancelled</code>, or <code>skipped</code>), <code>web</code> enters its fail-closed
+  guard step and exits <code>1</code> so a failed or timed-out <code>plan</code> never leaves this
+  required check green.</li>
+<li><strong><code>rust</code></strong>, <strong><code>release</code></strong>, <strong><code>venv-proof</code></strong> — job-level skip unless
+  <code>run_rust == 'true'</code> (for <code>rust</code>) or <code>run_release</code> / <code>run_venv_proof == 'true'</code>
+  (for <code>bundle</code>, plus <code>release</code> always runs on <code>push</code> to <code>main</code> so every green
+  <code>main</code> commit has a tarball for <code>scripts/fetch_release.py</code>). Thus on pull
+  requests a docs-only change runs only <code>fast</code>, a web-only change runs <code>fast</code>,
+  <code>web</code>, and the <code>smoke</code>+<code>e2e</code> slice of <code>ci</code> (skipping the <code>rust</code> matrix,
+  <code>release</code>, <code>venv-proof</code>, integration, and system suites — and skipping <code>ci</code>
+  altogether with <code>local-ci</code>), and every other change runs every job (attested
+  locally via <code>just push</code> or in full on GitHub).</li>
 </ul>
 <table>
 <thead>
 <tr>
 <th>Event</th>
-<th>Tier</th>
+<th><code>TIERS_BASE</code></th>
+<th>Jobs run</th>
 </tr>
 </thead>
 <tbody>
 <tr>
-<td><code>schedule</code> (nightly at 02:30 UTC on <code>main</code>), <code>workflow_dispatch</code>, push of a tag <code>v*</code></td>
-<td><code>full</code>, always</td>
+<td><code>workflow_dispatch</code>, push of tag <code>v*</code></td>
+<td><em>(empty — full run)</em></td>
+<td><code>plan</code>, <code>fast</code>, <code>ci</code>, <code>web</code>, <code>rust</code>, <code>release</code>, <code>venv-proof</code> (ignores <code>local-ci</code>)</td>
 </tr>
 <tr>
-<td><code>pull_request</code>, docs-only</td>
-<td><code>docs</code></td>
-</tr>
-<tr>
-<td><code>pull_request</code>, head commit carries a newest <code>local-ci</code> commit status of <code>success</code></td>
-<td><code>fast</code></td>
-</tr>
-<tr>
-<td><code>pull_request</code>, otherwise</td>
-<td><code>full</code></td>
+<td><code>pull_request</code></td>
+<td><code>pull_request.base.sha</code></td>
+<td><code>plan</code>, <code>fast</code>, plus only the jobs selected by <code>[tool.tiers.paths]</code>; <code>ci</code> is also skipped when <code>local-ci=success</code></td>
 </tr>
 <tr>
 <td><code>push</code> to <code>main</code></td>
-<td><code>fast</code> (the nightly <code>schedule</code> run is the full one)</td>
+<td><code>github.event.before</code></td>
+<td><code>plan</code>, <code>fast</code>, <code>release</code> (always, for rollouts), plus only the other jobs selected by <code>[tool.tiers.paths]</code> (<code>local-ci</code> is never used to skip on <code>main</code>)</td>
 </tr>
 </tbody>
 </table>
-<h4 id="local-attestation-just-attest">Local Attestation (<code>just attest</code>)<a class="headerlink" href="#local-attestation-just-attest" title="Permanent link">&para;</a></h4>
-<p>A maintainer can run and attest the full pipeline for the current commit with
-<code>just attest</code> (<code>scripts/attest.py</code>). It always executes the pipeline itself and
-ignores any earlier run:</p>
+<p>The nightly <code>schedule</code> trigger was retired. Previously it covered three things:
+catching integration/system/E2E clashes between locally attested PR heads and
+newer commits on <code>main</code> (because pushes to <code>main</code> ran only the old <code>fast</code> tier),
+providing a periodic full run on a neutral runner, and running <code>Dep Audit</code>
+(<code>pip-audit</code>) daily even against an unchanged <code>uv.lock</code>. Now every push to
+<code>main</code> runs the tiers its diff selects directly on GitHub's runners, <code>Dep Audit</code>
+runs whenever <code>Full Pipeline (ci)</code> executes, and release tags (<code>v*</code>) plus
+manual <code>workflow_dispatch</code> are the complete runs.</p>
+<h4 id="local-push-attestation-just-push-and-just-attest">Local Push &amp; Attestation (<code>just push</code> and <code>just attest</code>)<a class="headerlink" href="#local-push-attestation-just-push-and-just-attest" title="Permanent link">&para;</a></h4>
+<p>Use <code>just push [git-push-args...]</code> (<code>scripts/attest.py --push</code>) as the single
+command to verify, push, and mark <code>HEAD</code>:</p>
 <ol>
-<li>Refuses any working tree with uncommitted or untracked-unignored changes.</li>
-<li>Records <code>HEAD</code> and resolves <code>owner/repo</code> from the <code>origin</code> remote.</li>
-<li>Runs the full pipeline (<code>scripts/ci.py</code>, identically to <code>just ci</code>).</li>
-<li>Only when the pipeline exits <code>0</code>, <code>HEAD</code> is still the same commit, and the
-   working tree is still clean, posts the commit status <code>local-ci</code> = <code>success</code>
-   for that SHA via <code>gh api</code> (<code>repos/{owner}/{repo}/statuses/{sha}</code>) with
-   description <code>full pipeline green locally in &lt;mm:ss&gt;</code> (free of host name,
-   user name, or local paths). On failure, nothing is posted and the pipeline's
-   exit code is preserved.</li>
+<li>Refuses any working tree with uncommitted or untracked-unignored changes,
+   as well as flags or refspecs (<code>--delete</code>, <code>--all</code>, <code>--mirror</code>, <code>--tags</code>,
+   <code>:branch</code>, or <code>&lt;other&gt;:&lt;target&gt;</code>) that would push or delete anything other
+   than <code>HEAD</code>.</li>
+<li>Records <code>HEAD</code>, resolves <code>owner/repo</code> from the target Git remote, and
+   computes <code>TIERS_BASE</code> strictly from the merge-base with <code>&lt;remote&gt;/main</code>
+   (ignoring any inherited <code>TIERS_BASE</code> in the environment so a narrowed run
+   cannot under-verify a PR before posting <code>local-ci</code>; runs full CI if no
+   merge-base is available).</li>
+<li>Runs <code>scripts/ci.py</code> for the selected tiers on <code>HEAD</code>, wrapping it with
+   <code>SILVASONIC_HEAVY</code> only when that environment variable is explicitly set and
+   points to a user-owned, non-world-writable executable (no default path is
+   assumed).</li>
+<li>Only when the pipeline exits <code>0</code>, <code>HEAD</code> did not move, and the working tree
+   is still clean, runs <code>git push [args...]</code> (exporting
+   <code>SILVASONIC_PUSH_VERIFIED_SHA</code> so <code>scripts/git-hooks/pre-push</code> does not
+   repeat the local test run while global hooks such as <code>private-address-guard</code>
+   still run).</li>
+<li>Only after <code>git push</code> exits <code>0</code>, posts the commit status <code>local-ci=success</code>
+   for <code>HEAD</code> via <code>gh api</code> (<code>repos/{owner}/{repo}/statuses/{sha}</code>) with a
+   clean duration description (naming <code>selected tiers</code> + base SHA when narrowed,
+   or <code>full pipeline</code> when run without a base; free of host name, user name, or
+   local paths).</li>
 </ol>
-<p><code>just attest --dry-run</code> runs the full pipeline with the same guards and prints
-the <code>gh api</code> command without posting.</p>
-<p><strong>Order of steps to get the <code>fast</code> tier:</strong> GitHub accepts a commit status only
-for a commit that is already on the remote, and <code>scripts/ci_tier.py</code> reads
-statuses once when the workflow run starts (posting a status does not trigger a
-run):</p>
-<ul>
-<li><strong>Before opening a PR:</strong> push the branch (<code>git push -u origin &lt;branch&gt;</code>), run
-  <code>just attest</code>, then open the PR (<code>just pr</code>). Running <code>just attest</code> before
-  pushing runs the whole pipeline locally and then fails when <code>gh api</code> posts to
-  an unknown commit; running <code>just pr</code> first starts an unattested <code>full</code> run.</li>
-<li><strong>On an already open PR:</strong> push the commit, run <code>just attest</code>, and if an
-  unattested <code>Full Pipeline (ci)</code> run is already in progress on GitHub, cancel
-  it first and then re-run the workflow.</li>
-</ul>
+<p><code>just attest</code> stays as the marking half without running <code>git push</code> (for cases
+where <code>HEAD</code> was already pushed). Both support <code>--dry-run</code>.</p>
 <h4 id="trust-model-neutral-proof">Trust Model &amp; Neutral Proof<a class="headerlink" href="#trust-model-neutral-proof" title="Permanent link">&para;</a></h4>
 <ul>
-<li><strong>Why the attestation is trustworthy for fork PRs:</strong> GitHub commit statuses
-  can only be created by an account with write access to this repository, so a
-  pull request cannot forge <code>local-ci</code> (no attestation file in the tree, label,
-  or PR title/body is consulted). The workflow reads statuses for
-  <code>github.event.pull_request.head.sha</code> with the job's own token
-  (<code>statuses: read</code>, nothing wider). The newest <code>local-ci</code> status by timestamp
-  decides, so a later <code>failure</code> or <code>error</code> withdraws an earlier <code>success</code>; any
-  malformed payload or error while reading statuses falls back to <code>full</code>. As in
-  every <code>pull_request</code> run, <code>.github/workflows/ci.yml</code>, <code>scripts/ci_tier.py</code>,
-  and the tests themselves are checked out from the pull request's merge
-  commit, so code review must still inspect edits to <code>.github/</code> and <code>scripts/</code>.</li>
-<li><strong>Neutral test bench on GitHub:</strong> Local attestation covers the PR's head
-  commit (while the <code>fast</code> tier tests the merge commit), so an integration,
-  system, or E2E clash with a newer <code>main</code> is caught by the nightly run. Local
-  attestation only speeds up pull requests from maintainers: the nightly
-  <code>schedule</code> run on <code>main</code> (02:30 UTC) and every release tag (<code>v*</code>) always
-  execute the <code>full</code> tier on GitHub's runners and are never cancelled by pushes.</li>
+<li><strong>Why <code>local-ci</code> is trustworthy for fork PRs:</strong> GitHub commit statuses can
+  only be created by an account with write access to this repository, so a fork
+  pull request cannot forge <code>local-ci</code> (no file in the tree, label, or PR text
+  is consulted). Only job <code>plan</code> holds <code>statuses: read</code>. The newest <code>local-ci</code>
+  status by timestamp (tie-broken by status ID, failing closed on ties without
+  IDs) decides, so a later <code>failure</code>, <code>error</code>, or <code>pending</code> withdraws an earlier
+  <code>success</code>; any API error or malformed payload fails closed to running <code>ci</code>.
+  As in every <code>pull_request</code> run, <code>.github/workflows/ci.yml</code>, <code>pyproject.toml</code>,
+  <code>scripts/tiers.py</code>, <code>scripts/ci_tier.py</code>, and the tests come from the PR merge
+  commit, so review must inspect edits to <code>.github/</code>, <code>pyproject.toml</code>, and
+  <code>scripts/</code>.</li>
+<li><strong>Neutral proof on GitHub:</strong> <code>local-ci</code> skips only the <code>ci</code> job on pull
+  requests; <code>fast</code>, <code>web</code>, <code>rust</code>, <code>release</code>, and <code>venv-proof</code> still run on
+  GitHub whenever the change touches their paths, pushes to <code>main</code> never skip
+  <code>ci</code> via <code>local-ci</code>, and <code>v*</code> tags plus <code>workflow_dispatch</code> always run the
+  entire workflow.</li>
 </ul>
 <hr />
 <h2 id="7-test-infrastructure">7. Test Infrastructure<a class="headerlink" href="#7-test-infrastructure" title="Permanent link">&para;</a></h2>
