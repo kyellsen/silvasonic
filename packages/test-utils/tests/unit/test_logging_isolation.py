@@ -104,6 +104,40 @@ def test_configure_logging_forces_cache_false_and_keeps_other_args():
     assert cfg["wrapper_class"] is structlog.stdlib.BoundLogger
 """
 
+_CONFTEST_EARLY_IMPORT = """
+from structlog import configure as EARLY_CONFIGURE
+
+pytest_plugins = ["silvasonic.test_utils.logging_isolation"]
+"""
+
+_TESTS_EARLY_CONFIGURE_IMPORT = """
+import structlog
+import structlog.testing
+from conftest import EARLY_CONFIGURE
+from silvasonic.core.logging import configure_logging
+
+STATION_LOGGER = structlog.get_logger("silvasonic.api.station_settings")
+
+
+def test_early_imported_configure_cannot_enable_caching():
+    EARLY_CONFIGURE(
+        processors=[structlog.dev.ConsoleRenderer()],
+        cache_logger_on_first_use=True,
+    )
+    assert structlog.get_config()["cache_logger_on_first_use"] is False
+    STATION_LOGGER.warning("api.station_settings_invalid", fields=["latitude"])
+
+
+def test_second_service_configures_logging():
+    configure_logging("pubsub-lifecycle")
+
+
+def test_capture_logs_still_sees_station_logger_after_early_configure():
+    with structlog.testing.capture_logs() as logs:
+        STATION_LOGGER.warning("api.station_settings_invalid", fields=["latitude"])
+    assert any(entry.get("event") == "api.station_settings_invalid" for entry in logs)
+"""
+
 
 def _run_inner_pytest(
     pytester: pytest.Pytester,
@@ -182,3 +216,14 @@ class TestLoggingIsolationPlugin:
             conftest_source=_CONFTEST_WITH_PLUGIN,
         )
         result.assert_outcomes(passed=1)
+
+    def test_early_from_structlog_import_configure_cannot_enable_caching(
+        self, pytester: pytest.Pytester
+    ) -> None:
+        """A `from structlog import configure` bound before install() still cannot cache."""
+        result = _run_inner_pytest(
+            pytester,
+            _TESTS_EARLY_CONFIGURE_IMPORT,
+            conftest_source=_CONFTEST_EARLY_IMPORT,
+        )
+        result.assert_outcomes(passed=3)
