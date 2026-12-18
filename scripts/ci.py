@@ -431,7 +431,7 @@ def _stage_clear() -> None:
     """Stage 8: Clear caches and build artifacts."""
     import clear
 
-    clear.main()
+    clear.main(dry_run=False)
 
 
 def _stage_build() -> None:
@@ -443,7 +443,7 @@ def _stage_build() -> None:
     import build
 
     os.environ[build.BUILD_ID_VAR] = uuid.uuid4().hex
-    build.main()
+    build.main(services=[])
 
 
 def _stage_smoke_tests() -> int:
