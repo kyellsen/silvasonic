@@ -8391,6 +8391,53 @@ class TestMigratePreStopModelFetch:
         finally:
             fx.close()
 
+    def test_cache_deleted_before_stop_recorders_refuses_exit_1_without_stopping_recorders(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """s2-16 rv1 L6: cache lost before Step 8 refuses exit 1 without stopping Recorders."""
+        fx = _setup_stage1_station(tmp_path, include_model_in_data=False)
+        try:
+            cache_dir = tmp_path / "l6-cache"
+            (cache_dir / "birdnet").mkdir(parents=True)
+            (cache_dir / _TEST_MODEL_REL).write_bytes(_TEST_MODEL_BYTES)
+
+            mod = _load_migrate_module(reload=True)
+            orig_write_creds = mod._step_write_credentials
+
+            def _delete_cache_at_step7(
+                root: Path, state: dict[str, Any], *, gateway_address_arg: str | None
+            ) -> None:
+                orig_write_creds(root, state, gateway_address_arg=gateway_address_arg)
+                (cache_dir / _TEST_MODEL_REL).unlink()
+
+            monkeypatch.setattr(mod, "_step_write_credentials", _delete_cache_at_step7)
+
+            code, out = _run_migrate_in_process(
+                mod, fx, _forward_argv(fx, "--models-cache", str(cache_dir)), monkeypatch
+            )
+            assert code == 1, out
+            assert out["ok"] is False
+            assert "rolled_back" not in out, out
+            assert out["recording"] is True, out
+            assert not (fx.root / "var" / "lib" / "silvasonic").exists()
+            calls = _read_calls(fx.log_file)
+            recorder_stops = [
+                c["args"]
+                for c in calls
+                if c["tool"] == "systemctl"
+                and c["args"][:1] == ["stop"]
+                and any(a.startswith("silvasonic-recorder@") for a in c["args"][1:])
+            ]
+            assert recorder_stops == [], recorder_stops
+            state_doc = json.loads(
+                (fx.root / "etc" / "silvasonic" / "stage2-migration" / "state.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            assert "stop_recorders" not in state_doc["begun_steps"], state_doc["begun_steps"]
+        finally:
+            fx.close()
+
 
 @pytest.mark.unit
 class TestMigrateStage1ImagesAndRollback:
