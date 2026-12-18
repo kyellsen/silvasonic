@@ -1191,9 +1191,14 @@ class TestClockReanchorCorrection:
             assert rows[2].time_quality == "synced"
 
             overlap_warnings = [
-                e for e in logs if e.get("log_level") == "warning" and e.get("run_id") == "bad0beef"
+                e
+                for e in logs
+                if e.get("log_level") == "warning"
+                and e.get("event") == "indexer.clock_reanchor_overlap"
+                and e.get("run_id") == "bad0beef"
+                and e.get("conflicting_run_id") == "46207b52"
             ]
-            assert len(overlap_warnings) >= 1
+            assert len(overlap_warnings) == 1
         finally:
             await engine.dispose()
 
@@ -1602,9 +1607,8 @@ class TestClockReanchorCorrection:
     async def test_end_to_end_fake_clock_power_cut_through_indexer_coverage_and_measure_station(
         self, station_db: Path, tmp_path: Path
     ) -> None:
-        """Fake clock drives Recorder journal -> Indexer -> SQLite -> coverage & measure_station."""
+        """Rust-verified Recorder journal drives Indexer -> SQLite -> coverage & measure_station."""
         import importlib.util
-        from datetime import timedelta
         from zoneinfo import ZoneInfo
 
         from silvasonic.api.coverage import recording_coverage
@@ -1617,17 +1621,14 @@ class TestClockReanchorCorrection:
         measure_station_mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(measure_station_mod)
 
-        class _FakeClock:
-            def __init__(self, initial_utc: datetime, *, synced: bool) -> None:
-                self.now = initial_utc
-                self.synced = synced
-
-            def advance(self, seconds: float) -> None:
-                self.now = self.now + timedelta(seconds=seconds)
-
-            def jump(self, offset_s: float, *, synced: bool) -> None:
-                self.now = self.now + timedelta(seconds=offset_s)
-                self.synced = synced
+        # Shared journal produced and byte-verified by the Rust Recorder test
+        # `rc5_shared_power_cut_journal_fixture_matches_recorder_output`
+        # (no hand-computed offset_s in Python).
+        fixture_path = (
+            Path(__file__).resolve().parents[1] / "fixtures" / "rc5_power_cut_journal.jsonl"
+        )
+        fixture_lines = fixture_path.read_text(encoding="utf-8").splitlines()
+        assert len(fixture_lines) == 20
 
         engine = create_station_engine(station_db)
         try:
@@ -1660,50 +1661,17 @@ class TestClockReanchorCorrection:
             jdir.mkdir(parents=True)
             jpath = jdir / "segments-2026-12-17.jsonl"
 
-            def _emit_segment(
-                clock: _FakeClock,
-                *,
-                run_id: str,
-                seq: int,
-                reanchor_offset_s: float | None = None,
-            ) -> None:
-                suffix = "" if clock.synced else "_unsynced"
-                stamp = clock.now.strftime("%Y-%m-%dT%H-%M-%SZ")
-                stem = f"{stamp}_10s_{run_id}_{seq:08d}{suffix}"
-                (raw_dir / f"{stem}.flac").write_bytes(b"\x00" * 64)
-                reanchor_obj = (
-                    {
-                        "run_id": run_id,
-                        "at_sequence": seq,
-                        "offset_s": reanchor_offset_s,
-                    }
-                    if reanchor_offset_s is not None
-                    else None
-                )
-                self._append_entry(
-                    jpath,
-                    stem=stem,
-                    run_id=run_id,
-                    sequence=seq,
-                    started_at=clock.now.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
-                    clock_synced=clock.synced,
-                    clock_reanchor=reanchor_obj,
-                )
+            def _deliver_lines(lines: list[str]) -> None:
+                with jpath.open("a", encoding="utf-8") as fh:
+                    for raw_line in lines:
+                        parsed = json.loads(raw_line)
+                        raw_name = parsed["files"]["raw"]["name"]
+                        raw_size = int(parsed["files"]["raw"]["size_bytes"])
+                        (raw_dir / raw_name).write_bytes(b"\x00" * raw_size)
+                        fh.write(raw_line + "\n")
 
-            # Phase 1: Run A records 14 synced segments (22:28:41.560 .. 22:31:01.560)
-            clock = _FakeClock(t_start, synced=True)
-            for seq in range(102, 116):
-                _emit_segment(clock, run_id="46207b52", seq=seq)
-                clock.advance(10.0)
-            # Power cut at 22:31:01.560 -> 33.430 s off -> true boot start 22:31:34.990
-            # Without RTC battery, fake clock boots 167.876 s behind (22:28:47.114), unsynced.
-            clock.advance(33.430)
-            clock.jump(-167.876, synced=False)
-
-            # Phase 2: Run B records seq 0..2 before NTP syncs
-            for seq in range(3):
-                _emit_segment(clock, run_id="145e560c", seq=seq)
-                clock.advance(10.0)
+            # Phase 1+2 (lines 0..17): Run A (14 synced segments) + Run B seq 0..2 (unsynced)
+            _deliver_lines(fixture_lines[:17])
 
             # Indexer Cycle 1 books Run A (synced) and Run B seq 0..2 (unsynced)
             state = indexer.IndexerState()
@@ -1711,16 +1679,8 @@ class TestClockReanchorCorrection:
                 r1 = await indexer.index_recordings(session, recorder_root, state=state)
             assert r1.new == 17
 
-            # Phase 3: Fake clock jumps +167.876 s on NTP sync at seq 3
-            nominal_s3 = clock.now
-            clock.jump(167.876, synced=True)
-            measured_offset = round((clock.now - nominal_s3).total_seconds(), 6)
-            assert measured_offset == pytest.approx(167.876)
-            _emit_segment(clock, run_id="145e560c", seq=3, reanchor_offset_s=measured_offset)
-            clock.advance(10.0)
-            _emit_segment(clock, run_id="145e560c", seq=4)
-            clock.advance(10.0)
-            _emit_segment(clock, run_id="145e560c", seq=5)
+            # Phase 3 (lines 17..20): Run B seq 3 (with Rust-emitted clock_reanchor) + seq 4..5
+            _deliver_lines(fixture_lines[17:])
 
             # Indexer Cycle 2 books seq 3..5 and retroactively corrects seq 0..2
             async with factory() as session:

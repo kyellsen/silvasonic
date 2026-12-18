@@ -1414,3 +1414,122 @@ fn rc5_fake_clock_ntp_reanchor_writes_offset_once_and_verifies() {
         "verify failed: {report:#?}"
     );
 }
+
+#[test]
+fn rc5_shared_power_cut_journal_fixture_matches_recorder_output() {
+    use silvasonic_recorder::clock::format_rfc3339;
+    use silvasonic_recorder::config::OutputFormat;
+    use silvasonic_recorder::contracts::{ClockReanchor, SegmentFileEntry, SegmentFiles};
+    use silvasonic_recorder::durable::{build_segment_filename, init_workspace};
+    use silvasonic_recorder::journal::{append_journal_entry, list_journal_files};
+    use silvasonic_recorder::pipeline::SegmentMetaRegistry;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    init_workspace(&ws).unwrap();
+
+    let append_from_reg = |reg: &mut SegmentMetaRegistry,
+                           run_id: &str,
+                           seq: u64,
+                           wall_s: i64,
+                           wall_us: u32,
+                           synced: bool| {
+        let (sec, us, is_synced, reanchor_offset) =
+            reg.resolve_with_reanchor_and_gap(seq, 10, wall_s, wall_us, 0.0, synced, false, 0.0);
+        reg.record_closed_duration_us(seq, 10_000_000);
+        let final_name =
+            build_segment_filename(sec, 10, run_id, seq, is_synced, OutputFormat::Flac);
+        let stem = final_name
+            .strip_suffix(".flac")
+            .expect("flac suffix")
+            .to_string();
+        let started_at = format_rfc3339(sec, us);
+        let clock_reanchor = reanchor_offset.map(|offset_s| ClockReanchor {
+            run_id: run_id.to_string(),
+            at_sequence: seq,
+            offset_s,
+        });
+        let entry = SegmentJournalEntry {
+            v: 1,
+            segment: stem,
+            run_id: run_id.to_string(),
+            sequence: seq,
+            started_at,
+            clock_synced: is_synced,
+            frames_lost_before: 0,
+            files: SegmentFiles {
+                raw: SegmentFileEntry {
+                    name: final_name,
+                    sample_rate_hz: 384_000,
+                    channels: 1,
+                    frames: 3_840_000,
+                    size_bytes: 64,
+                    sha256: "a".repeat(64),
+                },
+                processed: None,
+            },
+            clock_reanchor,
+        };
+        append_journal_entry(&ws, &entry).expect("append journal entry");
+    };
+
+    // Run A (46207b52): 14 synced 10 s segments, 2026-12-17T22:28:41.560000Z .. 22:31:01.560000Z
+    let t_a0_s: i64 = 1_797_546_521;
+    let t_a0_us: u32 = 560_000;
+    let mut reg_a = SegmentMetaRegistry::new_deferred(false);
+    for i in 0..14u64 {
+        append_from_reg(
+            &mut reg_a,
+            "46207b52",
+            102 + i,
+            t_a0_s + (i as i64) * 10,
+            t_a0_us,
+            true,
+        );
+    }
+
+    // Power cut (33.430 s off). Run B (145e560c) boots 167.876 s behind real UTC:
+    // seq 0..2 unsynced at 22:28:47.114 / 22:28:57.114 / 22:29:07.114.
+    let t_b0_s: i64 = 1_797_546_527;
+    let t_b0_us: u32 = 114_000;
+    let mut reg_b = SegmentMetaRegistry::new_deferred(false);
+    for seq in 0..3u64 {
+        append_from_reg(
+            &mut reg_b,
+            "145e560c",
+            seq,
+            t_b0_s + (seq as i64) * 10,
+            t_b0_us,
+            false,
+        );
+    }
+
+    // NTP syncs at seq 3: true UTC 22:32:04.990000Z (+167.876 s shift), then seq 4..5 synced.
+    let t_b3_s: i64 = 1_797_546_724;
+    let t_b3_us: u32 = 990_000;
+    for offset_idx in 0..3u64 {
+        append_from_reg(
+            &mut reg_b,
+            "145e560c",
+            3 + offset_idx,
+            t_b3_s + (offset_idx as i64) * 10,
+            t_b3_us,
+            true,
+        );
+    }
+
+    let jfiles = list_journal_files(&ws).unwrap();
+    assert_eq!(jfiles.len(), 1);
+    let generated = fs::read_to_string(&jfiles[0]).unwrap();
+
+    let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../services/processor/tests/fixtures/rc5_power_cut_journal.jsonl");
+    let committed = fs::read_to_string(&fixture_path)
+        .unwrap_or_else(|e| panic!("missing shared fixture {}: {e}", fixture_path.display()));
+    assert_eq!(
+        generated,
+        committed,
+        "Recorder journal output drifted from shared Python/Rust fixture {}",
+        fixture_path.display()
+    );
+}
