@@ -3771,6 +3771,28 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#since-the-first-candidate-v094-rc2-2026-12-18" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Since the first candidate (v0.9.4-rc.2, 2026-12-18)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#upgrading-a-native-station-to-this-candidate" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Upgrading a native station to this candidate
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#known-gaps" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -4951,6 +4973,28 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#since-the-first-candidate-v094-rc2-2026-12-18" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Since the first candidate (v0.9.4-rc.2, 2026-12-18)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#upgrading-a-native-station-to-this-candidate" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Upgrading a native station to this candidate
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#known-gaps" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -4989,7 +5033,7 @@
 <h1 id="milestone-v094-native-recorder">Milestone v0.9.4 — Native Recorder<a class="headerlink" href="#milestone-v094-native-recorder" title="Permanent link">&para;</a></h1>
 <blockquote>
 <p><strong>Target:</strong> v0.9.4 — Interim release between two milestones: what <code>main</code> gained since v0.9.3, tagged so that a station and the fleet server can be rolled out and rolled back by name</p>
-<p><strong>Status:</strong> ✅ Released as v0.9.4 (release commit of 2026-12-13, candidate <code>v0.9.4-rc.1</code>; the final tag follows the candidate's station run, <a href="../../release_checklist/">Release Checklist</a> §4). See the <a href="#release-notes">release notes</a></p>
+<p><strong>Status:</strong> ✅ Release commit of 2026-12-13 (candidate <code>v0.9.4-rc.1</code>, container stack with the native Recorder). <strong>Second candidate <code>v0.9.4-rc.2</code> of 2026-12-18:</strong> the release as a station runs it since 2026-12-17 — the whole stack as native units, no containers. The final tag follows that candidate's station run (<a href="../../release_checklist/">Release Checklist</a> §4).</p>
 <p><strong>References:</strong> <a href="../../../adr/0042-native-units-rust-first/">ADR-0042</a>, <a href="../../../adr/0051-rust-recorder-and-flac-first-storage/">ADR-0051</a>, <a href="../../../adr/0034-authentication-and-authorization/">ADR-0034</a>, <a href="../../../adr/0047-fleet-stage-1-status-reports/">ADR-0047</a>, <a href="../../../adr/0053-environmental-data-model-and-sources/">ADR-0053</a>, <a href="../milestone_0_9_3/">Milestone v0.9.3</a>, <a href="../milestone_0_10_0/">Milestone v0.10.0</a>, <a href="../milestone_0_11_0/">Milestone v0.11.0</a>, <a href="../milestone_0_13_0/">Milestone v0.13.0</a>, <a href="../milestone_1_2_0/">Milestone v1.2.0</a>, <a href="../milestone_fleet_stage_1/">Milestone Fleet Stage 1</a></p>
 <p><strong>User Stories:</strong> <code>n/a</code> (interim release; the stories belong to the milestones named under References)</p>
 </blockquote>
@@ -5057,7 +5101,7 @@
 <hr />
 <h2 id="release-notes">Release Notes<a class="headerlink" href="#release-notes" title="Permanent link">&para;</a></h2>
 <blockquote>
-<p><strong>AS-IS:</strong> the state of the release commit of v0.9.4, 2026-12-13, the commit of the candidate <code>v0.9.4-rc.1</code>.</p>
+<p><strong>AS-IS:</strong> the first two sections describe the release commit of 2026-12-13 (candidate <code>v0.9.4-rc.1</code>); "Since the first candidate" describes what the second candidate <code>v0.9.4-rc.2</code> of 2026-12-18 adds. The version number is the same; a station tells the two apart by the release id (<code>0.9.4+&lt;commit&gt;</code>).</p>
 </blockquote>
 <h3 id="upgrading-from-v093">Upgrading from v0.9.3<a class="headerlink" href="#upgrading-from-v093" title="Permanent link">&para;</a></h3>
 <ul>
@@ -5067,11 +5111,28 @@
 <li><strong>Nothing asks for sign-in.</strong> The routes are served, enforcement is off, and the gateway's own login stays the station's only door, as before.</li>
 <li><strong>The fleet server</strong> takes this release before its stations do. Its report format is unchanged since v0.9.3.</li>
 </ul>
+<h3 id="since-the-first-candidate-v094-rc2-2026-12-18">Since the first candidate (<code>v0.9.4-rc.2</code>, 2026-12-18)<a class="headerlink" href="#since-the-first-candidate-v094-rc2-2026-12-18" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>A station runs without containers.</strong> On 2026-12-17 the test station moved from the container stack to the release bundle with <code>deploy/native/migrate_station.py</code>: thirteen of thirteen steps, a recording gap of about 15 s, the acceptance check nine of nine. Podman and Redis are gone from it; the Gateway is the distribution's Caddy (from 2.6.2) on port 80, no longer the container's port 8080.</li>
+<li><strong>The bundle is built by the pipeline.</strong> The workflow <code>stage2-bundle.yml</code> builds <code>silvasonic-&lt;version&gt;+&lt;commit&gt;-linux-arm64.tar.zst</code>, proves it in a fresh Debian 13 container and publishes it as an artifact with its SHA-256; a tag builds one by itself. See <a href="https://github.com/kyellsen/silvasonic/blob/main/deploy/native/README.md">Native Station Deployment</a>.</li>
+<li><strong>The installer protects capture.</strong> A release is synced to disk before <code>current</code> points at it; the automatic rollback triggers when a Recorder that recorded before the update does not record after it, or when a unit of the release fails; the acceptance check needs an explicit <code>ok</code> and the release's exact schema version.</li>
+<li><strong>The cut-over tool</strong> fetches and verifies the models before it stops a Recorder, refuses without stopping anything when a Recorder appears in between, and checks the images its way back needs.</li>
+<li><strong>A reboot and a power cut</strong> of the station were tried on 2026-12-17: both times every unit came back by itself (boot in about 20 s, the Recorder recording within seconds, started by udev). A power cut costs the segment that was being written.</li>
+<li><strong>Fleet:</strong> a station whose enabled microphone is unplugged is <code>degraded</code> with a reason on the station and on the fleet server alike, no longer <code>error</code> on the server; the fleet agent gets its settings on every version of the compose tool; the server's access log is off by default.</li>
+<li><strong>Pipeline:</strong> <code>just check</code> is the static gate and runs no test; a change runs the tiers its paths need (documentation and the web app narrow, everything else runs everything); <code>just push</code> is the local proof.</li>
+<li><strong>The fleet Console</strong> has the Station app's header, theme and language switches and a phone head.</li>
+</ul>
+<h3 id="upgrading-a-native-station-to-this-candidate">Upgrading a native station to this candidate<a class="headerlink" href="#upgrading-a-native-station-to-this-candidate" title="Permanent link">&para;</a></h3>
+<ul>
+<li>The station takes the bundle with <code>deploy/native/install.py install</code> (from inside the bundle), which keeps the Recorder's gap to its restart and rolls back by itself when recording does not resume. No migration of the database is part of it: the schema stays at version 6.</li>
+<li>A station still on containers moves with <code>migrate_station.py</code> as the guide describes; fill the model cache first.</li>
+</ul>
 <h3 id="known-gaps">Known gaps<a class="headerlink" href="#known-gaps" title="Permanent link">&para;</a></h3>
 <ul>
 <li><strong>Sign-in is not enforced</strong>, and <code>GET /info</code> reports no sign-in method. See <a href="../milestone_0_10_0/">v0.10.0</a>.</li>
-<li><strong>No station has run the native stage in full.</strong> The installer and the acceptance check are tested on the workstation and in CI only; the tool that moves a station from containers to the native stage is not in this release. See <a href="../milestone_0_13_0/">v0.13.0</a>.</li>
+<li><strong>One station runs the native stage; no fresh station has been installed from the bundle alone.</strong> The user, the Gateway login and the fleet token of a station come from the cut-over tool today. An architecture review of the installation package (2026-12-18) found it sound with changes; what it asks for before v1.0.0 — where a station's state lives for A/B updates, an update that does not restart an unchanged Recorder, a restore at boot after an interrupted update — is planned in the <a href="https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md">Roadmap</a>. See <a href="../milestone_0_13_0/">v0.13.0</a>.</li>
 <li><strong>Environmental data is a model without a source.</strong> Nothing fetches weather, the <code>weather</code> module is seeded nowhere, and the app has no page for it. See <a href="../milestone_1_2_0/">v1.2.0</a>.</li>
+<li><strong>A clock without a battery.</strong> After a power cut a Raspberry Pi 5 without an RTC battery boots at its last saved time; segments recorded before the clock is synchronised are marked, and re-anchored once it is, but their start times in the database are not corrected yet.</li>
 <li><strong>Bat detection stays off by default.</strong> See <a href="../milestone_0_15_0/">v0.15.0</a>.</li>
 <li><strong>The Fleet Console has no address of its own on a server that follows the deployment guide</strong> until the tailnet serves it; alerts cannot be acknowledged.</li>
 <li><strong>Dated migration backups are not pruned yet.</strong></li>
