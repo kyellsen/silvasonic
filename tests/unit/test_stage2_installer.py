@@ -572,6 +572,54 @@ if args and args[0] == "restart":
                     "last_segment_at": old_dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
                 }}
                 act_label = "recording"
+            elif isinstance(fail_mode, str) and fail_mode.startswith("delayed_segment:"):
+                delay_s = float(fail_mode.split(":", 1)[1])
+                rec_payload = {{
+                    "state": "recording",
+                    "start_count": 1,
+                    "frames_dropped": 0,
+                    "segments_promoted": 0,
+                }}
+                act_label = "recording"
+                import subprocess as _sp
+
+                _upd_code = (
+                    "import datetime, json, sys, time; from pathlib import Path; "
+                    "time.sleep(float(sys.argv[1])); p = Path(sys.argv[2]); "
+                    "doc = json.loads(p.read_text(encoding='utf-8')); "
+                    "now = time.time(); doc['timestamp'] = now; "
+                    "doc['recorder']['segments_promoted'] = 1; "
+                    "doc['recorder']['last_segment_at'] = "
+                    "datetime.datetime.fromtimestamp(now, tz=datetime.UTC)"
+                    ".strftime('%Y-%m-%dT%H:%M:%S.%fZ'); "
+                    "tmp = p.with_suffix('.tmp'); "
+                    "tmp.write_text(json.dumps(doc), encoding='utf-8'); "
+                    "tmp.replace(p)"
+                )
+                status_file.write_text(
+                    json.dumps({{
+                        "contract_version": 1,
+                        "service": "recorder",
+                        "instance_id": instance_id,
+                        "timestamp": now_ts,
+                        "health": {{"status": "ok", "live": True, "components": {{}}}},
+                        "activity": act_label,
+                        "meta": {{}},
+                        "interval_s": 10.0,
+                        "version": reported,
+                        "recorder": rec_payload,
+                    }}),
+                    encoding="utf-8",
+                )
+                _sp.Popen(
+                    [sys.executable, "-c", _upd_code, str(delay_s), str(status_file)],
+                    stdin=_sp.DEVNULL,
+                    stdout=_sp.DEVNULL,
+                    stderr=_sp.DEVNULL,
+                    close_fds=True,
+                    start_new_session=True,
+                )
+                sys.exit(0)
             else:
                 seg_dt = _dt.datetime.fromtimestamp(now_ts, tz=_dt.UTC)
                 rec_payload = {{
@@ -9395,3 +9443,123 @@ class TestS218Review1H1StandaloneRollbackToPreHelperRelease:
         assert out_rb["current"] == rel_v1
         assert out_rb["restarted_units"] == [rec_unit]
         assert (root / "opt" / "silvasonic" / "current").resolve().name == rel_v1
+
+
+@pytest.mark.unit
+class TestS218Review1M1DerivedRecorderCheckTimeout:
+    """Review 1 M1: per-Recorder check timeout derives a floor from segment + heartbeat config."""
+
+    def test_m1_install_derives_recorder_timeout_from_segment_and_heartbeat_config(
+        self, tmp_path: Path
+    ) -> None:
+        """M1: Recorder promoting after --check-timeout succeeds when config needs longer wait."""
+        root, data_root = _setup_station_root(tmp_path)
+        inst_id = "0869-0389-00000001"
+        rec_unit = f"silvasonic-recorder@{inst_id}.service"
+        bin_dir, _, state_file = _install_fake_tools(tmp_path, root=root, active_units=[rec_unit])
+        _init_station_env(bin_dir, root)
+
+        # Configure a Recorder with segment_duration_s=2 and heartbeat_interval_s=1.0.
+        cfg_dir = data_root / "config" / "recorder"
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        (cfg_dir / f"{inst_id}.json").write_text(
+            json.dumps(
+                {
+                    "contract_version": 1,
+                    "revision": 1,
+                    "instance_id": inst_id,
+                    "profile_slug": "ultramic-384-evo",
+                    "workspace_name": "ultramic-384-evo-01",
+                    "stream": {
+                        "raw_enabled": True,
+                        "processed_enabled": True,
+                        "segment_duration_s": 2,
+                    },
+                    "heartbeat_interval_s": 1.0,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        tb_v1, _rel_v1 = _build_stage2_tarball(
+            tmp_path / "v1", version="0.13.0", commit="5" * 40, stage=2
+        )
+        tb_v2, rel_v2 = _build_stage2_tarball(
+            tmp_path / "v2", version="0.14.0", commit="6" * 40, stage=2
+        )
+        v1_cmd = [
+            "--root",
+            str(root),
+            "install",
+            "--skip-models",
+            "--check-timeout",
+            "2",
+            str(tb_v1),
+        ]
+        assert _run_installer(bin_dir, v1_cmd)[0] == 0
+
+        # Simulate first segment promotion at 0.7 s (> --check-timeout 0.4 s, but well within
+        # the config-derived wait of segment_duration_s + heartbeat_interval_s + margin).
+        st = json.loads(state_file.read_text(encoding="utf-8"))
+        st["fail_modes"][rec_unit] = "delayed_segment:0.7"
+        state_file.write_text(json.dumps(st), encoding="utf-8")
+
+        rc, out = _run_installer(
+            bin_dir,
+            ["--root", str(root), "install", "--skip-models", "--check-timeout", "0.4", str(tb_v2)],
+        )
+        assert rc == 0, out
+        assert out["ok"] is True
+        assert (root / "opt" / "silvasonic" / "current").resolve().name == rel_v2
+
+    def test_m1_effective_timeout_helper_handles_defaults_long_configs_and_corrupt_files(
+        self, tmp_path: Path
+    ) -> None:
+        """M1: recorder_check.effective_recorder_check_timeout_s derives safe per-Recorder wait."""
+        rc_mod = _load_module("silvasonic_rc_m1", _NATIVE_DIR / "recorder_check.py")
+        fn = rc_mod.effective_recorder_check_timeout_s
+
+        # Missing or minimal config -> keeps base_timeout_s unchanged.
+        assert fn(30.0, tmp_path / "missing.json") == 30.0
+        minimal = tmp_path / "minimal.json"
+        minimal.write_text(json.dumps({"instance_id": "x"}), encoding="utf-8")
+        assert fn(30.0, minimal) == 30.0
+
+        # Default 10s segment + 10s heartbeat + 10s margin == 30s.
+        default_cfg = tmp_path / "default.json"
+        default_cfg.write_text(
+            json.dumps({"stream": {"segment_duration_s": 10}, "heartbeat_interval_s": 10.0}),
+            encoding="utf-8",
+        )
+        assert fn(30.0, default_cfg) == 30.0
+
+        # 30s segment + 10s heartbeat + 10s margin == 50s (> 30s default).
+        seg30 = tmp_path / "seg30.json"
+        seg30.write_text(
+            json.dumps({"stream": {"segment_duration_s": 30}, "heartbeat_interval_s": 10.0}),
+            encoding="utf-8",
+        )
+        assert fn(30.0, seg30) == 50.0
+        # Explicit higher --check-timeout is never lowered.
+        assert fn(120.0, seg30) == 120.0
+
+        # 10s segment + 60s heartbeat + 10s margin == 80s.
+        hb60 = tmp_path / "hb60.json"
+        hb60.write_text(
+            json.dumps({"stream": {"segment_duration_s": 10}, "heartbeat_interval_s": 60.0}),
+            encoding="utf-8",
+        )
+        assert fn(30.0, hb60) == 80.0
+
+        # 120s segment with omitted heartbeat (schema default 10s) + 10s margin == 140s.
+        seg120 = tmp_path / "seg120.json"
+        seg120.write_text(json.dumps({"stream": {"segment_duration_s": 120}}), encoding="utf-8")
+        assert fn(30.0, seg120) == 140.0
+
+        # Corrupt JSON or symlink -> safely falls back to base_timeout_s.
+        corrupt = tmp_path / "corrupt.json"
+        corrupt.write_text("{not-json", encoding="utf-8")
+        assert fn(30.0, corrupt) == 30.0
+        sym = tmp_path / "sym.json"
+        sym.symlink_to(seg120)
+        assert fn(30.0, sym) == 30.0
