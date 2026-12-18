@@ -263,9 +263,12 @@ class TestRunAllSeedersIntegration:
     async def test_default_config_dir_is_isolated_from_checkout_override(
         self,
         station_db: Path,
+        tmp_path: Path,
         tmp_path_factory: pytest.TempPathFactory,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """Shared fixture points ConfigSeeder at a clean tmp dir without defaults.override.yml."""
+        """Shared fixture points ConfigSeeder at a clean tmp dir and ignores checkout overrides."""
+        from silvasonic.controller import seeder as seeder_mod
         from silvasonic.controller.seeder import _get_config_dir, _resolve_default_config_dir
 
         cfg_dir = _get_config_dir().resolve()
@@ -276,16 +279,33 @@ class TestRunAllSeedersIntegration:
         assert (cfg_dir / "profiles").is_dir()
         assert not (cfg_dir / "defaults.override.yml").exists()
 
+        # Plant a decoy defaults.override.yml in a fake checkout config dir and
+        # verify ConfigSeeder() never loads it while _isolated_config_dir is active.
+        fake_checkout_cfg = tmp_path / "fake-checkout-config"
+        fake_checkout_cfg.mkdir()
+        (fake_checkout_cfg / "defaults.yml").write_text(
+            "station:\n  name: FromFakeCheckout\n", encoding="utf-8"
+        )
+        (fake_checkout_cfg / "defaults.override.yml").write_text(
+            "station:\n  name: DECOY_LOCAL_OVERRIDE\n", encoding="utf-8"
+        )
+        monkeypatch.setattr(seeder_mod, "_resolve_default_config_dir", lambda: fake_checkout_cfg)
+
         engine = create_station_engine(station_db)
         session_factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
         try:
             async with session_factory() as session:
                 await ConfigSeeder().seed(session)
                 await session.commit()
-                count = (await session.execute(text("SELECT count(*) FROM settings"))).scalar_one()
+                station_val = (
+                    await session.execute(
+                        text("SELECT value FROM settings WHERE section = 'station'")
+                    )
+                ).scalar_one()
         finally:
             await engine.dispose()
-        assert count >= 1
+        assert "DECOY_LOCAL_OVERRIDE" not in str(station_val)
+        assert "FromFakeCheckout" not in str(station_val)
 
     async def test_run_all_seeders_leaves_users_table_empty(
         self,

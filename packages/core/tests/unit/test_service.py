@@ -748,6 +748,15 @@ class TestLazySessionInit:
         assert fresh._get_engine.cache_info().currsize == 0
         assert fresh._get_session_factory.cache_info().currsize == 0
 
+    def test_import_check_keeps_session_and_maintenance_sharing_get_engine(self) -> None:
+        """Regression: lazy-import check must not split session._get_engine from maintenance."""
+        from silvasonic.core.database import maintenance, session
+
+        before = session._get_engine
+        self.test_import_does_not_create_engine()
+        assert session._get_engine is before
+        assert maintenance._get_engine is session._get_engine
+
     def test_lazy_factories_are_cached(self) -> None:
         """After first call, subsequent calls return the same cached instance."""
         from unittest.mock import patch as _patch

@@ -670,3 +670,9 @@ class TestMainGuard:
         finally:
             if saved is not None:
                 sys.modules["silvasonic.processor.__main__"] = saved
+
+    def test_main_guard_preserves_module_identity_for_subsequent_patches(self) -> None:
+        """Regression: test_main_guard must keep sys.modules['silvasonic.processor.__main__']."""
+        before = sys.modules["silvasonic.processor.__main__"]
+        self.test_main_guard()
+        assert sys.modules.get("silvasonic.processor.__main__") is before
