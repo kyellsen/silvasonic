@@ -206,7 +206,7 @@ _NON_ROOT_BASELINE_HARDENING: dict[str, str] = {
 }
 
 _FOUR_GB_BUDGET_CAP_MIB = 2560
-_EXPECTED_FOUR_GB_SUM_MIB = 2528
+_EXPECTED_FOUR_GB_SUM_MIB = 2560
 _RECORDERS_ON_DEFAULT_STATION = 2
 
 
@@ -1121,7 +1121,7 @@ class TestStationUserRenderingViaInstaller:
 
 @pytest.mark.unit
 class TestNativeMemoryBudgetAndQos:
-    """R2: ADR-0020 4 GB Pi 5 memory budget (2528 MiB <= 2560 MiB) and OOM priority hierarchy."""
+    """R2: ADR-0020 4 GB Pi 5 memory budget (2560 MiB <= 2560 MiB) and OOM priority hierarchy."""
 
     def test_four_gb_memory_budget_sum_fits_adr_0020_cap(self) -> None:
         caddy_max = _mib(_parse_unit(_CADDY_DROPIN)["Service"]["MemoryMax"][-1])
@@ -1174,7 +1174,7 @@ class TestNativeMemoryBudgetAndQos:
         assert breakdown == {
             "caddy": 64,
             "controller": 160,
-            "processor": 256,
+            "processor": 288,
             "api": 256,
             "fleet-agent": 128,
             "network-helper": 128,
@@ -1197,7 +1197,7 @@ class TestNativeMemoryBudgetAndQos:
             "caddy.service.d/silvasonic.conf": (48, 64, "50", "50%", "50", 300, 0),
             "silvasonic-database-migrate.service": (192, 256, None, "50%", "100", 300, 0),
             "silvasonic-controller.service": (128, 160, "100", "100%", "100", 300, 0),
-            "silvasonic-processor.service": (208, 256, "80", "100%", "80", 300, 5),
+            "silvasonic-processor.service": (240, 288, "80", "100%", "80", 300, 5),
             "silvasonic-api.service": (192, 256, "100", "50%", "100", 300, 0),
             "silvasonic-birdnet.service": (448, 512, "50", "100%", "50", 500, 10),
             "silvasonic-bats.service": (448, 512, "50", "100%", "50", 500, 10),
