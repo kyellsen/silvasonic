@@ -15,6 +15,7 @@ import sys
 import textwrap
 import time
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import attest
@@ -23,9 +24,22 @@ import pytest
 _ROOT = Path(__file__).resolve().parents[2]
 
 
+_MINIMAL_ENV_KEYS: tuple[str, ...] = (
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "LANG",
+    "LC_ALL",
+    "TMPDIR",
+    "TERM",
+    "XDG_RUNTIME_DIR",
+)
+
+
 def _clean_git_env() -> dict[str, str]:
-    """Environment isolated from inherited ``GIT_*`` hook vars and host gitconfig."""
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    """Build a clean git subprocess environment from scratch (no runner/hook leaks)."""
+    env = {k: os.environ[k] for k in _MINIMAL_ENV_KEYS if k in os.environ}
+    env["PATH"] = os.environ.get("PATH", "/usr/bin:/bin")
     env["GIT_CONFIG_GLOBAL"] = "/dev/null"
     env["GIT_CONFIG_NOSYSTEM"] = "1"
     return env
@@ -75,9 +89,9 @@ def _done(
 
 @pytest.fixture(autouse=True)
 def _strip_inherited_git_vars(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Ensure ``git`` subprocesses inside tests never inherit outer hook ``GIT_*`` vars."""
+    """Strip inherited ``GIT_*``, ``TIERS_*``, ``GITHUB_*``, and push-verified vars."""
     for key in list(os.environ):
-        if key.startswith("GIT_"):
+        if key.startswith(("GIT_", "TIERS_", "GITHUB_")) or key == "SILVASONIC_PUSH_VERIFIED_SHA":
             monkeypatch.delenv(key, raising=False)
 
 
@@ -390,6 +404,41 @@ class TestAttestGuardsAndFlow:
         run_pipeline.assert_called_once_with(repo)
         assert gh_calls == []
 
+    def test_run_attest_strips_inherited_tiers_base_from_pipeline_env(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``just attest`` runs full CI and must not inherit ``TIERS_BASE``."""
+        repo, _ = _init_repo(tmp_path)
+        monkeypatch.setenv("TIERS_BASE", "a" * 40)
+        captured_env: dict[str, str] = {}
+        real_popen = subprocess.Popen
+
+        class _FakeProc:
+            def poll(self) -> int:
+                return 0
+
+            def wait(self) -> int:
+                return 0
+
+        def fake_popen(cmd: list[str], *args: Any, **kwargs: Any) -> Any:
+            if any(str(part).endswith("ci.py") for part in cmd):
+                assert kwargs.get("cwd") == repo
+                env_arg = kwargs.get("env")
+                assert isinstance(env_arg, dict)
+                captured_env.update(env_arg)
+                return _FakeProc()
+            return real_popen(cmd, *args, **kwargs)
+
+        with patch.object(attest.subprocess, "Popen", side_effect=fake_popen):
+            code = attest.run_attest(
+                cwd=repo,
+                gh_runner=lambda _cmd: _done(0),
+                gh_bin="/usr/bin/gh",
+            )
+
+        assert code == 0
+        assert "TIERS_BASE" not in captured_env
+
     def test_main_propagates_non_zero_exit_code(self) -> None:
         with (
             patch.object(attest, "run_attest", return_value=4) as run_attest_mock,
@@ -530,7 +579,7 @@ class TestAttestSignalHandling:
 
 @pytest.mark.unit
 class TestJustfileAttestRecipe:
-    """``justfile`` exposes ``just attest`` delegating to ``scripts/attest.py``."""
+    """``justfile`` exposes ``attest``, ``push``, ``ci-push``, and ``ci-rest``."""
 
     def test_attest_recipe_forwards_args_with_comment(self) -> None:
         text = (_ROOT / "justfile").read_text(encoding="utf-8")
@@ -542,3 +591,425 @@ class TestJustfileAttestRecipe:
             re.MULTILINE,
         )
         assert pattern.search(text) is not None
+
+    def test_push_and_ci_split_recipes_exist_in_justfile(self) -> None:
+        text = (_ROOT / "justfile").read_text(encoding="utf-8")
+        assert "ci-push *args:" in text
+        assert "scripts/ci.py --mode push" in text
+        assert "ci-rest *args:" in text
+        assert "scripts/ci.py --mode rest" in text
+        # L2: `just push` takes SILVASONIC_HEAVY from the environment only (no /var/tmp default).
+        push_pattern = re.compile(
+            r"^# [^\n]+\n"
+            r"\[positional-arguments\]\n"
+            r"push \*args:\n"
+            r'    @\{\{ BOOTSTRAP_PYTHON \}\} scripts/attest\.py --push "\$@"$',
+            re.MULTILINE,
+        )
+        assert push_pattern.search(text) is not None
+        assert "/var/tmp/silvasonic-heavy" not in text
+
+
+@pytest.mark.unit
+class TestHeavyWrapperAndPushFlow:
+    """R4: ``just push`` runs selected CI via ``SILVASONIC_HEAVY``, pushes, and attests."""
+
+    def test_resolve_heavy_wrapper_uses_executable_and_ignores_missing_or_empty(
+        self, tmp_path: Path
+    ) -> None:
+        wrapper = tmp_path / "silvasonic-heavy"
+        wrapper.write_text('#!/bin/sh\nexec "$@"\n', encoding="utf-8")
+        wrapper.chmod(0o755)
+        assert attest.resolve_heavy_wrapper({"SILVASONIC_HEAVY": str(wrapper)}) == [str(wrapper)]
+        assert attest.resolve_heavy_wrapper({"SILVASONIC_HEAVY": ""}) == []
+        assert attest.resolve_heavy_wrapper({"SILVASONIC_HEAVY": str(tmp_path / "missing")}) == []
+        assert attest.resolve_heavy_wrapper({}) == []
+        assert (
+            attest.resolve_heavy_wrapper(
+                {"SILVASONIC_HEAVY": str(wrapper), "SILVASONIC_HEAVY_ACTIVE": "1"}
+            )
+            == []
+        )
+
+    def test_resolve_heavy_wrapper_refuses_foreign_owner_or_world_writable(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """L2: ignore a wrapper in /var/tmp owned by another user or writable by others."""
+        wrapper = tmp_path / "silvasonic-heavy"
+        wrapper.write_text('#!/bin/sh\nexec "$@"\n', encoding="utf-8")
+        wrapper.chmod(0o777)
+        assert attest.resolve_heavy_wrapper({"SILVASONIC_HEAVY": str(wrapper)}) == []
+
+        wrapper.chmod(0o755)
+        real_stat = wrapper.stat()
+        foreign_stat = os.stat_result(
+            (
+                real_stat.st_mode,
+                real_stat.st_ino,
+                real_stat.st_dev,
+                real_stat.st_nlink,
+                os.getuid() + 1,
+                real_stat.st_gid,
+                real_stat.st_size,
+                real_stat.st_atime,
+                real_stat.st_mtime,
+                real_stat.st_ctime,
+            )
+        )
+        orig_stat = Path.stat
+
+        def fake_stat(self: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+            if self == wrapper:
+                return foreign_stat
+            return orig_stat(self, follow_symlinks=follow_symlinks)
+
+        monkeypatch.setattr(Path, "stat", fake_stat)
+        assert attest.resolve_heavy_wrapper({"SILVASONIC_HEAVY": str(wrapper)}) == []
+
+    def test_run_full_pipeline_ignores_inherited_heavy_wrapper_by_default(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Inherited SILVASONIC_HEAVY (e.g. in workpack_gate.sh) must not re-enter and deadlock."""
+        trap_wrapper = tmp_path / "trap-heavy"
+        trap_wrapper.write_text("#!/bin/sh\nexit 99\n", encoding="utf-8")
+        trap_wrapper.chmod(0o755)
+        ci_script = tmp_path / "scripts" / "ci.py"
+        ci_script.parent.mkdir(parents=True)
+        ci_script.write_text("import sys\nsys.exit(3)\n", encoding="utf-8")
+
+        monkeypatch.setenv("SILVASONIC_HEAVY", str(trap_wrapper))
+        assert attest.run_full_pipeline(cwd=tmp_path) == 3
+
+    def test_run_full_pipeline_wraps_with_silvasonic_heavy_and_exports_tiers_base(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        marker = tmp_path / "heavy_ran.txt"
+        child_env_file = tmp_path / "child_env.txt"
+        wrapper = tmp_path / "silvasonic-heavy"
+        wrapper.write_text(
+            "#!/usr/bin/env bash\n"
+            f'printf "WRAP:%s\\n" "${{TIERS_BASE:-}}" > "{marker}"\n'
+            'exec "$@"\n',
+            encoding="utf-8",
+        )
+        wrapper.chmod(0o755)
+        ci_script = tmp_path / "scripts" / "ci.py"
+        ci_script.parent.mkdir(parents=True)
+        ci_script.write_text(
+            "import os, sys\n"
+            "from pathlib import Path\n"
+            f"Path({str(child_env_file)!r}).write_text(\n"
+            "    f\"HEAVY={os.environ.get('SILVASONIC_HEAVY', '')}|"
+            "ACTIVE={os.environ.get('SILVASONIC_HEAVY_ACTIVE', '')}\",\n"
+            '    encoding="utf-8",\n'
+            ")\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
+        )
+
+        monkeypatch.setenv("SILVASONIC_HEAVY", str(wrapper))
+        monkeypatch.delenv("SILVASONIC_HEAVY_ACTIVE", raising=False)
+        code = attest.run_full_pipeline(cwd=tmp_path, tiers_base="a" * 40, use_heavy_wrapper=True)
+        assert code == 0
+        assert marker.read_text(encoding="utf-8").strip() == f"WRAP:{'a' * 40}"
+        assert child_env_file.read_text(encoding="utf-8").strip() == "HEAVY=|ACTIVE=1"
+
+    def test_push_default_pipeline_runner_enables_heavy_wrapper(self, tmp_path: Path) -> None:
+        repo, sha = _init_repo(tmp_path)
+        with patch.object(attest, "run_full_pipeline", return_value=0) as mock_run:
+            code = attest.run_push(
+                [],
+                cwd=repo,
+                tiers_base="b" * 40,
+                push_runner=lambda _cmd, _env: _done(0),
+                gh_runner=lambda _cmd: _done(0),
+                gh_bin="/usr/bin/gh",
+            )
+        assert code == 0
+        mock_run.assert_called_once_with(repo, tiers_base="b" * 40, use_heavy_wrapper=True)
+        assert sha  # keep sha used
+
+    def test_push_refuses_dirty_tree_before_pipeline_push_or_status(self, tmp_path: Path) -> None:
+        repo, _ = _init_repo(tmp_path)
+        (repo / "tracked.txt").write_text("dirty\n", encoding="utf-8")
+        events: list[str] = []
+
+        code = attest.run_push(
+            ["-u", "origin", "feat/x"],
+            cwd=repo,
+            pipeline_runner=lambda _base: (events.append("ci"), 0)[1],
+            push_runner=lambda _cmd, _env: (events.append("push"), _done(0))[1],
+            gh_runner=lambda _cmd: (events.append("gh"), _done(0))[1],
+            gh_bin="/usr/bin/gh",
+        )
+        assert code == 1
+        assert events == []
+
+    def test_push_runs_ci_then_pushes_with_args_and_verified_sha_then_attests(
+        self, tmp_path: Path
+    ) -> None:
+        repo, base_sha = _init_repo(tmp_path)
+        _git(repo, "update-ref", "refs/remotes/origin/main", base_sha)
+        _git(repo, "checkout", "-q", "-b", "feat/x")
+        (repo / "tracked.txt").write_text("next\n", encoding="utf-8")
+        _git(repo, "add", "--", "tracked.txt")
+        _git(repo, "commit", "-q", "-m", "chore: next")
+        head_sha = _git(repo, "rev-parse", "HEAD")
+
+        events: list[str] = []
+        seen_base: list[str] = []
+        push_calls: list[tuple[list[str], dict[str, str]]] = []
+        gh_calls: list[list[str]] = []
+        ticks = iter([10.0, 75.0])
+
+        def fake_ci(tiers_base: str) -> int:
+            events.append("ci")
+            seen_base.append(tiers_base)
+            return 0
+
+        def fake_push(cmd: list[str], env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+            events.append("push")
+            push_calls.append((cmd, env))
+            return _done(0)
+
+        def fake_gh(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+            events.append("gh")
+            gh_calls.append(cmd)
+            return _done(0)
+
+        code = attest.run_push(
+            ["-u", "origin", "feat/x"],
+            cwd=repo,
+            pipeline_runner=fake_ci,
+            push_runner=fake_push,
+            gh_runner=fake_gh,
+            gh_bin="/usr/bin/gh",
+            clock=lambda: next(ticks),
+        )
+        assert code == 0
+        assert events == ["ci", "push", "gh"]
+        assert seen_base == [base_sha]
+        assert push_calls[0][0] == ["git", "push", "-u", "origin", "feat/x"]
+        assert push_calls[0][1].get("SILVASONIC_PUSH_VERIFIED_SHA") == head_sha
+        assert f"repos/example-org/silvasonic/statuses/{head_sha}" in gh_calls[0]
+
+    def test_push_aborts_before_attest_when_git_push_fails(self, tmp_path: Path) -> None:
+        repo, _ = _init_repo(tmp_path)
+        gh_calls: list[list[str]] = []
+
+        code = attest.run_push(
+            [],
+            cwd=repo,
+            pipeline_runner=lambda _base: 0,
+            push_runner=lambda _cmd, _env: _done(128, stderr="rejected"),
+            gh_runner=lambda cmd: (gh_calls.append(cmd), _done(0))[1],
+            gh_bin="/usr/bin/gh",
+        )
+        assert code == 128
+        assert gh_calls == []
+
+    def test_push_aborts_before_push_when_head_moves_during_ci(self, tmp_path: Path) -> None:
+        repo, _ = _init_repo(tmp_path)
+        push_called = False
+        gh_called = False
+
+        def moving_ci(_base: str) -> int:
+            _git(repo, "commit", "-q", "--allow-empty", "-m", "chore: moved")
+            return 0
+
+        def fake_push(_cmd: list[str], _env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+            nonlocal push_called
+            push_called = True
+            return _done(0)
+
+        def fake_gh(_cmd: list[str]) -> subprocess.CompletedProcess[str]:
+            nonlocal gh_called
+            gh_called = True
+            return _done(0)
+
+        code = attest.run_push(
+            [],
+            cwd=repo,
+            pipeline_runner=moving_ci,
+            push_runner=fake_push,
+            gh_runner=fake_gh,
+            gh_bin="/usr/bin/gh",
+        )
+        assert code == 1
+        assert not push_called
+        assert not gh_called
+
+    def test_push_dry_run_prints_push_and_gh_without_executing_either(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        repo, sha = _init_repo(tmp_path)
+        _git(repo, "checkout", "-q", "-b", "feat/x")
+        ticks = iter([0.0, 30.0])
+        push_called = False
+        gh_called = False
+
+        code = attest.run_push(
+            ["-u", "origin", "feat/x"],
+            dry_run=True,
+            cwd=repo,
+            pipeline_runner=lambda _base: 0,
+            push_runner=lambda _c, _e: (_ for _ in ()).throw(AssertionError("must not push")),
+            gh_runner=lambda _c: (_ for _ in ()).throw(AssertionError("must not attest")),
+            clock=lambda: next(ticks),
+        )
+        assert code == 0
+        assert not push_called
+        assert not gh_called
+        out = capsys.readouterr().out
+        assert "git push -u origin feat/x" in out
+        assert f"repos/example-org/silvasonic/statuses/{sha}" in out
+
+    def test_push_refuses_non_head_refspec_before_ci_push_or_attest(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        repo, _base = _init_repo(tmp_path)
+        _git(repo, "branch", "other")
+        (repo / "tracked.txt").write_text("newer\n", encoding="utf-8")
+        _git(repo, "add", "--", "tracked.txt")
+        _git(repo, "commit", "-q", "-m", "chore: head ahead of other")
+
+        events: list[str] = []
+        code = attest.run_push(
+            ["origin", "other:main"],
+            cwd=repo,
+            pipeline_runner=lambda _base: (events.append("ci"), 0)[1],
+            push_runner=lambda _cmd, _env: (events.append("push"), _done(0))[1],
+            gh_runner=lambda _cmd: (events.append("gh"), _done(0))[1],
+            gh_bin="/usr/bin/gh",
+        )
+        assert code == 1
+        assert events == []
+        err = capsys.readouterr().err
+        assert "other:main" in err
+        assert "HEAD" in err
+
+    @pytest.mark.parametrize(
+        "push_args",
+        [
+            ["origin", ":old-branch"],
+            ["--delete", "origin", "old-branch"],
+            ["-d", "origin", "old-branch"],
+            ["--all"],
+            ["--mirror"],
+            ["--tags"],
+            ["-n"],
+            ["-n", "origin", "HEAD"],
+            ["--dry-run"],
+            ["-un", "origin", "HEAD"],
+        ],
+    )
+    def test_push_refuses_delete_or_multi_ref_flags_before_ci_push_or_attest(
+        self, tmp_path: Path, push_args: list[str]
+    ) -> None:
+        repo, _ = _init_repo(tmp_path)
+        events: list[str] = []
+        code = attest.run_push(
+            push_args,
+            cwd=repo,
+            pipeline_runner=lambda _base: (events.append("ci"), 0)[1],
+            push_runner=lambda _cmd, _env: (events.append("push"), _done(0))[1],
+            gh_runner=lambda _cmd: (events.append("gh"), _done(0))[1],
+            gh_bin="/usr/bin/gh",
+        )
+        assert code == 1
+        assert events == []
+
+    def test_split_push_argv_treats_short_n_as_dry_run_and_keeps_post_dash_dry_run_forwarded(
+        self,
+    ) -> None:
+        """L4: ``just push -n`` triggers dry-run; ``-- --dry-run`` stays forwarded to be refused."""
+        dry_n, fwd_n = attest._split_push_argv(["-n", "origin"])
+        assert dry_n is True
+        assert fwd_n == ["origin"]
+
+        dry_after, fwd_after = attest._split_push_argv(["--", "--dry-run", "origin"])
+        assert dry_after is False
+        assert fwd_after == ["--dry-run", "origin"]
+
+    @pytest.mark.parametrize(
+        "push_args",
+        [
+            ["origin", "HEAD:main"],
+            ["origin", "+HEAD:refs/heads/feat/x"],
+        ],
+    )
+    def test_push_allows_explicit_head_refspecs(self, tmp_path: Path, push_args: list[str]) -> None:
+        repo, _ = _init_repo(tmp_path)
+        code = attest.run_push(
+            push_args,
+            cwd=repo,
+            pipeline_runner=lambda _base: 0,
+            push_runner=lambda _cmd, _env: _done(0),
+            gh_runner=lambda _cmd: _done(0),
+            gh_bin="/usr/bin/gh",
+        )
+        assert code == 0
+
+    def test_push_ignores_inherited_tiers_base_env_and_labels_narrowed_status(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Inherited ``TIERS_BASE`` must never narrow ``just push`` past ``<remote>/main``."""
+        repo, base_sha = _init_repo(tmp_path)
+        _git(repo, "update-ref", "refs/remotes/origin/main", base_sha)
+
+        api_file = repo / "services" / "api" / "src" / "silvasonic" / "api" / "x.py"
+        api_file.parent.mkdir(parents=True, exist_ok=True)
+        api_file.write_text("x = 1\n", encoding="utf-8")
+        _git(repo, "add", "--", str(api_file.relative_to(repo)))
+        _git(repo, "commit", "-q", "-m", "feat: api change")
+        api_sha = _git(repo, "rev-parse", "HEAD")
+
+        (repo / "README.md").write_text("docs follow-up\n", encoding="utf-8")
+        _git(repo, "add", "--", "README.md")
+        _git(repo, "commit", "-q", "-m", "docs: note")
+
+        # Stale TIERS_BASE pointing at api_sha would hide the API commit if honoured.
+        monkeypatch.setenv("TIERS_BASE", api_sha)
+        seen_base: list[str] = []
+        gh_calls: list[list[str]] = []
+        ticks = iter([0.0, 42.0])
+
+        code = attest.run_push(
+            [],
+            cwd=repo,
+            pipeline_runner=lambda base: (seen_base.append(base), 0)[1],
+            push_runner=lambda _cmd, _env: _done(0),
+            gh_runner=lambda cmd: (gh_calls.append(cmd), _done(0))[1],
+            gh_bin="/usr/bin/gh",
+            clock=lambda: next(ticks),
+        )
+        assert code == 0
+        assert seen_base == [base_sha]
+        desc_args = [arg for arg in gh_calls[0] if arg.startswith("description=")]
+        assert len(desc_args) == 1
+        desc = desc_args[0].removeprefix("description=")
+        assert "selected tiers" in desc
+        assert base_sha[:12] in desc
+        assert "full pipeline" not in desc
+
+    def test_push_description_says_full_pipeline_when_base_is_empty(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Without a merge-base, ``just push`` runs full CI and labels it as full pipeline."""
+        repo, _ = _init_repo(tmp_path)
+        monkeypatch.delenv("TIERS_BASE", raising=False)
+        gh_calls: list[list[str]] = []
+        ticks = iter([0.0, 15.0])
+
+        code = attest.run_push(
+            [],
+            cwd=repo,
+            pipeline_runner=lambda _base: 0,
+            push_runner=lambda _cmd, _env: _done(0),
+            gh_runner=lambda cmd: (gh_calls.append(cmd), _done(0))[1],
+            gh_bin="/usr/bin/gh",
+            clock=lambda: next(ticks),
+        )
+        assert code == 0
+        desc_args = [arg for arg in gh_calls[0] if arg.startswith("description=")]
+        assert desc_args == ["description=full pipeline green locally in 00:15"]
