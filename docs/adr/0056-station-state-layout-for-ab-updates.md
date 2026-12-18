@@ -1,0 +1,321 @@
+# ADR-0056: The State Layout of a Station for A/B Updates
+
+> **Status:** Proposed • **Date:** 2026-12-18 • **Decision:** open, the owner decides (questions in §5)
+> **Adds fact notes to:** ADR-0042 (§2.4, §2.8) and ADR-0044 (§2.1, §2.3); their decisions stay
+> **Related:** [ADR-0020](0020-resource-limits-qos.md), [ADR-0037](0037-sqlite-station-database.md), [ADR-0039](0039-schema-migrations.md), [ADR-0049](0049-reference-hardware-media-and-platforms.md)
+
+This is a design. It changes no code, no test and no unit file. Line numbers are those of commit `7ee18234`; `install.py`, `migrate_station.py` and the unit files are the ones under `deploy/native/`.
+
+## 1. Context & Problem
+
+**AS-IS (2026-12-18).** A station is updated by a release tarball that `install.py` unpacks into `/opt/silvasonic/releases/<id>/` and activates by switching the symlink `/opt/silvasonic/current` (ADR-0042 §2.8). Read-only A/B operating system images (RAUC, [ADR-0044](0044-rollout-and-updates.md)) are deferred until after the MVP. Under A/B no installer runs on the device: whatever `install.py` does today must then be in the image, or be done at boot by a unit that is in the image, or lie on a partition both slots share.
+
+An independent architecture review of the installation package (2026-12-18, verdict *sound with changes*) found that the release tree is immutable and reached through one path, and that the state around it is in the wrong places for that rule. Its findings F3 to F12 were read again against the code for this decision:
+
+| Finding | At `7ee18234` | Read at |
+| --- | --- | --- |
+| F3 installer records beside the releases | **Confirmed.** `managed-host-files.json`, `preserved-host-files/` and `last-migration.json` lie in `/opt/silvasonic/` next to `releases/`, `current` and `previous`. | `install.py:154-156`, `:161-163` |
+| F4 the active release is defined twice | **Confirmed.** One function maps release files to `/etc` paths, renders three kinds of file into one list (verbatim files, files derived from the host, foreign files it displaced), and they are written one by one after `current` has switched. | `install.py:3632-3713`, `:4436-4440`, `:7233-7234`, `:7305` |
+| F5 (a) the way back for the database exists only in the installer | **Confirmed by reading, not run.** The migration step exits 4 on a database newer than its files; five units require the migration unit; the restore is a function of `install.py`. | `migrate.py:91`, `:401-402`; `silvasonic-api.service:12`; `install.py:5719-5795`, `:6141-6212` |
+| F5 (b) the record is written after the migration | **Confirmed.** The migration runs, then the record is saved; without a recorded backup path no backup is selected. | `install.py:5561-5578`, `:5615`, `:5810-5811` |
+| F6 migration beside running services | **Partly confirmed.** The installer runs the step through `runuser` while the old services run, so the unit's sandbox and limits do not apply. **Not confirmed:** rows lost between backup and migration. The backup is taken inside the migrating transaction's write lock, and a service refuses the database at its next transaction once the version differs. | `install.py:5561-5578`, `:7213-7234`; `schema.py:449`, `:457-458`, `:476-486`; `session.py:176-200` |
+| F7 every update restarts every Recorder | **Confirmed.** A Recorder matches a release only if its executable lies in that release's directory and reports its identifier, which is compiled in; the main path restarts every active unit. | `install.py:4762-4776`, `:7356`, `:7479-7488`; `scripts/build_release.py:634`; `crates/silvasonic-recorder/build.rs:5` |
+| F8 one schema field, several meanings | **Confirmed, one part changed.** The contract calls it a minimum, the builder writes the head, the installer uses the previous release's value as a ceiling. Acceptance now requires equality (it accepted a newer database when the review was written). | `release.py:219-226`; `scripts/build_release.py:302-326`; `install.py:6020-6044`; `accept_station.py:2169-2194` |
+| F9 the manifest cannot install a bundle without the installer's code | **Confirmed.** `target_os` is checked for being a non-empty string only; the path mapping, the unit names and the Caddy floor are code; the virtual environment is tied to an absolute prefix. | `install.py:1240-1243`, `:3645-3688`, `:6736`, `:82`; `scripts/build_release.py:985-991` |
+| F10 authenticity | **Not re-read.** The workflow and `fetch_release.py` were not opened for this decision; authenticity stays with ADR-0044's signing (§2.11). | — |
+| F11 no path from the bundle to a fresh station | **Confirmed.** The user is created by the cut-over tool with `useradd --system` and no fixed number; the Gateway login and the fleet files are written only there; data directories come from the units' `ReadWritePaths=`; no `sysusers.d` file exists in the repository; the Wi-Fi watchdog is installed by the prototype playbook into `/usr/local/sbin`. | `migrate_station.py:4149-4161`, `:4184-4320`; `install.py:3347-3371`, `:4270-4289`; `deploy/prototype/station.yml:2814-2833`; `deploy/wifi-watchdog/silvasonic-wifi-watchdog.service:13` |
+| F12 models keyed by path | **Confirmed, one consequence corrected.** A differing file at the same path is replaced (the old one kept as `.replaced-<stamp>`), before the migration and the switch; a rollback stages no models; download and archive parsing run in the root installer. **Not confirmed:** that the older release then analyses with the newer bytes. Both workers check their pinned SHA-256 before loading and stop on a difference, so the older worker does not start. | `install.py:2742-2762`, `:2857-2861`, `:7186-7198`, `:6215-6529`, `:2320`, `:3052`; `services/birdnet/.../models.py:56-66`, `service.py:850`; `services/bats/.../model.py:128-137` |
+
+Three more facts of the code shape the decision:
+
+- **A service accepts exactly one schema version.** `check_version` raises on any difference between `PRAGMA user_version` and the code's head, at connect and at every transaction (`schema.py:476-486`, `session.py:153`, `:176-200`). No code path lets an older release run on a newer schema.
+- **The station identifier lives in the database.** The Controller's seeder generates a UUIDv7 into the `station` settings row when the row has none (`services/controller/.../seeder.py:105-113`, `:208-214`). A station whose database is recreated is a new station to the fleet.
+- **The Recorder reads nothing but its binary, its configuration file and its data directory.** `station.env` is optional for it, it has no ordering on the service target, the network or time (`silvasonic-recorder@.service:25`, `:39-43`, `:123`).
+
+Measured on the first native station (2026-12-17/18): the cut-over cost one recording gap of 15 s; a reboot and a power cut came back by themselves (boot about 20 s, the Recorder started by udev, a gap of about 17 s); the first update through the installer took 96 s with a Recorder stop of 0.24 s. A Raspberry Pi 5 without an RTC battery boots at its last saved time. Today the operating system and the data share one ext4 file system; the default station is a Pi 5 with 4 GB and an SD card ([ADR-0049](0049-reference-hardware-media-and-platforms.md)).
+
+**The problem.** A second station is about to be provisioned from the bundle ([ADR-0042 §2.9](0042-native-units-rust-first.md), Stage 4). Every station built on today's layout carries a user with a number of its own, identity mixed with other files, records beside the code and a database whose way back depends on an operator. Each of these is a migration per station later, and one of them (F5) is a defect today, with or without A/B.
+
+## 2. Decision
+
+**TO-BE. We chose:** every file a station holds belongs to exactly one of four classes, each class has one place, and the pieces that are in the wrong place today move now, on the single-partition station, in seven packages (§6). RAUC, partitions and images are not built; §2.11 says what waits for them.
+
+### 2.1 Four classes
+
+| Class | What it is | Who writes it | Where it lives |
+| --- | --- | --- | --- |
+| **image** | Code, units, default configuration. The same bytes on every station of one release. | The release build. Never written on the station after it is verified. | `/opt/silvasonic/releases/<id>/`, reached only through `/opt/silvasonic/current`. Under A/B: the slot. |
+| **identity** | What makes this station this station and nothing else: identifier, keys, credentials, logins, network. Small, rarely written. | Provisioning and the owner's commands, as root. No service writes it. | `/etc/silvasonic/`, and nothing else lives there. Under A/B: a root-owned directory both slots share, mounted at that path (on which partition: §5, question 4). |
+| **data** | What the station produces and what an update needs to remember: database, recordings, models, the migration journal and its backups, the installer's records. | The services (unprivileged) and the installer (root), each in its own directory. | `/var/lib/silvasonic/` (services) and `/var/lib/silvasonic-install/` (installer). Under A/B: the data partition. |
+| **derived** | What can be made again from image, identity, data and the host at every boot. | A unit of the release or `tmpfiles.d`, at boot. | `/run`. Never `/etc`. |
+
+Three rules follow, and every later package is checked against them:
+
+1. **Nothing but a release lies under `/opt/silvasonic`.** No record, no marker, no preserved file.
+2. **A file in `/etc/silvasonic` is identity or it is not there.**
+3. **The Recorder depends on the image and on its own data directory, and on nothing else of any class.** No identity file, no record, no derived file and no unit of this ADR is ordered before it.
+
+### 2.2 The inventory
+
+"Tarball only" means: needed by `install.py` on a mutable operating system, absent in an image.
+
+| Item | Class | Today | Target |
+| --- | --- | --- | --- |
+| Release tree (binary, interpreter, virtual environment, web build, `share/`, `deploy/`, `manifest.json`, `release.env`) | image | `/opt/silvasonic/releases/<id>/` (`install.py:161`; `scripts/build_release.py:1352`) | unchanged |
+| `current` | image | symlink in `/opt/silvasonic` (`install.py:162`) | unchanged; a fixed link in an image |
+| `previous` | image, tarball only | symlink (`install.py:163`) | unchanged; the other slot under A/B |
+| Default configuration (`share/config`, `share/openapi.yaml`) | image | read from `current` (`silvasonic-controller.service:29`, `silvasonic-api.service:31`) | unchanged |
+| Unit, target, slice, udev, journald and Caddy drop-in files | image (verbatim) | copies in `/etc` (`install.py:3649-3688`) | reached through `current` (§2.7) |
+| `tmpfiles.d/silvasonic.conf` | image (verbatim) | rendered with owner and runtime path (`install.py:3606-3629`) | verbatim once the user is fixed (§2.6) |
+| `sysusers.d/silvasonic.conf` | image (verbatim) | does not exist; user from `useradd` (`migrate_station.py:4149-4161`) | new (§2.6) |
+| Enablement of `silvasonic.target` | image | link in `/etc` through `systemctl enable` (`install.py:6731`) | a link the image ships; the installer keeps `systemctl enable` |
+| `station.env` (data root, runtime path) | image default | `/etc/silvasonic/station.env`, written by `init-env` (`install.py:6532-6561`), required by two units (`silvasonic-database-migrate.service:23`, `silvasonic-fleet-agent.service:34`) | the units' built-in defaults; the file is an optional override on a host that deviates, tarball only |
+| `10-silvasonic-station.conf` drop-ins | host override, tarball only | rendered for every unit (`install.py:3215-3297`, `:3589-3603`, `:3696-3701`) | written only where user or data root deviate from the defaults; none on a standard station |
+| `20-silvasonic-ram.conf` | derived | rendered once from `/proc/meminfo` into `/etc` (`install.py:3703-3711`) | set at every boot (§2.7) |
+| `/etc/caddy/Caddyfile` | derived from the Caddy version | rendered at install (`install.py:437-449`, `:3675-3676`) | unchanged on a tarball station; fixed at image build under A/B |
+| Encryption key | identity | `/etc/silvasonic/credentials/encryption-key` (`install.py:3515-3586`) | unchanged |
+| Fleet token, `fleet.env` | identity | `/etc/silvasonic/credentials/fleet-token`, `/etc/silvasonic/fleet.env`, written by the cut-over tool only (`migrate_station.py:4297-4320`) | unchanged path; a command of the installer sets them (§2.6) |
+| Gateway login | identity | `/etc/silvasonic/gateway.env`, cut-over tool only (`migrate_station.py:4270-4281`) | unchanged path; a command of the installer sets it |
+| Station identifier | identity | database row only (`seeder.py:208-214`) | `/etc/silvasonic/station-id`; the database row stays the copy the services read (§2.6) |
+| Network-helper opt-in | identity | enablement link of its own `[Install]` (`silvasonic.target:5-6`, `silvasonic-network-helper.service:76-77`) | marker `/etc/silvasonic/network-helper.enabled` with `ConditionPathExists=`, as the fleet agent does (`silvasonic-fleet-agent.service:11`) |
+| Wi-Fi profiles and country, host name, machine id, SSH host keys, remote-access node state, later TLS keys | identity, outside the package | the operating system's own paths; not written by this repository's installer | named here so the image design persists them (§2.11) |
+| Cut-over state | none | `/etc/silvasonic/stage2-migration/**` (`migrate_station.py:65`) | deleted when the fallback window closes; until then the one exception to rule 2 |
+| Database, `-wal`, `-shm` | data | `<data_root>/database/` (`silvasonic-database-migrate.service:26`, `:59`) | unchanged |
+| Pre-migration backups, set-aside databases | data | beside the database, three backups kept (`install.py:157-158`, `:5373-5434`, `:5719-5732`) | unchanged; named by the journal (§2.3) |
+| Migration record | data | `/opt/silvasonic/last-migration.json` (`install.py:156`) | `<data_root>/database/migration-journal.json`, written by the migration step (§2.3) |
+| Recordings, segment journals | data | `<data_root>/recorder/` (`silvasonic-recorder@.service:123`) | unchanged |
+| Recorder configuration, module markers | data | `<data_root>/config/` (`silvasonic-controller.service:74`) | unchanged |
+| Worker and service state | data | `<data_root>/{controller,processor,birdnet,bats}/` (`silvasonic-processor.service:73`) | unchanged |
+| Network-helper state | data | `<data_root>/network-helper/`, root-owned `0700` (`silvasonic-network-helper.service:26-27`, `:35`) | unchanged |
+| Models | data | `<data_root>/models/<path>` (`install.py:2817-2821`) | `<data_root>/models/sha256/` by content (§2.8) |
+| Host-file list, pending markers, preserved foreign files | data, tarball only | `/opt/silvasonic/managed-host-files.json`, `preserved-host-files/` (`install.py:154-155`, `:3831`) | `/var/lib/silvasonic-install/` (§2.3) |
+| Journal of systemd, saved clock, Caddy state | data, outside the package | `Storage=persistent` (`50-silvasonic.conf:8`), `ReadWritePaths=/var/lib/caddy` (`caddy.service.d/silvasonic.conf:45`); the saved clock is the time-sync daemon's own file | named here; must be on the data partition, or a slot boots at its build time |
+| Runtime directories, status files, start counters | derived | `/run/silvasonic/**` by `tmpfiles.d` (`tmpfiles/silvasonic.conf:13-22`) | unchanged |
+| Locks, staging directories | derived / transient | `/run/silvasonic-install.lock` (`install.py:164`), `.staging-*` (`install.py:1860`) | unchanged; stale staging directories are removed at the start of an install |
+
+### 2.3 Records, and the intent before a migration
+
+**The migration journal.** The step that migrates (`python -m silvasonic.core.database.migrate`) writes its own record, because every migration passes through it: the installer calls it (`install.py:5561-5578`) and the unit calls it at boot (`silvasonic-database-migrate.service:26`). The step already has the place for it: a hook that runs after the backup is written and before the first statement, inside the write lock (`migrate.py:269-271`, `:285-290`; `schema.py:457-458`).
+
+- File: `<data_root>/database/migration-journal.json`, owned by the station user, beside the database it describes. It is a new contract, `migration-journal`, with its model in `packages/core` and tolerant reading as every contract (ADR-0042 §2.7).
+- One entry per run that had something to apply: version before, version the run goes to, the backup's file name (a bare name in the same directory), the release that ran it, the time, and a state: `intent`, then `applied`.
+- **Invariant:** the entry in state `intent`, naming the backup, is durable (written to a temporary file, synced, renamed, directory synced) before the migrating transaction commits. A reader treats an `intent` whose target version equals the database's version as applied. There is then no moment at which a migrated database has no recorded backup, whoever started the step and wherever the power fails.
+- Entries are kept as long as their backup exists and are removed with it.
+
+**The installer's records.** They are trusted by a root process that deletes the files they list, so they cannot lie in a directory the station user owns. They move to `/var/lib/silvasonic-install/` (`root:root`, `0700`): the host-file list with its pending markers, the preserved foreign files, and the release switch in progress (from, to). `last-migration.json` is not moved; the journal replaces its schema half and the switch record its release half. `/opt/silvasonic` then holds releases only.
+
+**Pending markers need no reader at boot.** A boot rebuilds the service manager's state and starts the enabled target, which is what `reloads_pending` and `stage2_start_pending` ask for. Each marker is stored with the boot identifier under which it was set; the installer treats a marker from an earlier boot as satisfied and re-applies host files, which is idempotent. What a boot cannot repair by itself is unit files of two releases side by side; §2.7 removes that state instead of repairing it.
+
+### 2.4 What restores a consistent state at boot
+
+**A unit in every release: `silvasonic-database-recover.service`.** A oneshot with `RemainAfterExit=yes`, run as the station user with the sandbox of the migration unit and write access to the database directory only. The migration unit requires it and is ordered after it; the five database clients require the migration unit as today. It is the "early one-shot boot unit" of [ADR-0044 §2.3](0044-rollout-and-updates.md) step 6, built for the tarball path first. No code of ours runs as root for it.
+
+It compares the head `H` of the release it belongs to with the version `V` of the database and reads the journal.
+
+| Found | It does | Result |
+| --- | --- | --- |
+| no database file | nothing; the first connection builds the schema | success |
+| `V <= H` | nothing, whatever the journal holds: an open `intent` is then a migration that did not commit, or one that committed and was not marked, and neither is undone; going forward is the migration unit's job | success |
+| `V > H`, and the journal holds an entry whose run carried the database from a version `<= H` beyond `H`, whose backup is a regular file in the database directory and reports the entry's version | sets the database, its `-wal` and `-shm` aside under dated names, copies the backup into place (temporary file, sync, rename, directory sync), checks the version, appends a `restore` entry naming what was set aside | success; the migration unit then finds `V <= H` |
+| anything else with `V > H` | nothing | failure |
+
+**What it refuses**, each with an exit code of its own and one log line that says what resolves it:
+
+- a database newer than the code for which no journal entry names a backup. It never substitutes an unrecorded backup, the installer's rule today (`install.py:5805-5811`, `:6064-6076`);
+- a recorded backup that is missing, a symbolic link, outside the database directory, of another version than recorded, or without the station's `application_id`;
+- a journal entry marked `hold`, which `rollback --keep-database` sets: the operator chose to keep the newer database and services stopped (`install.py:6373-6400`);
+- too little free space for the copy by the migration step's own rule (ADR-0039 §2: nothing may take room the recordings need);
+- a database another process holds the write lock on.
+
+It never deletes a file, never runs a migration, never downgrades a schema, never touches a recording, a Recorder or its configuration, never changes `current` or a slot, never needs the network.
+
+On refusal the database clients stay down, as they do today when the migration step exits 4, and the Recorder records. The difference to today is that the common cases restore by themselves: a power cut between migration and switch (F5 a), a migration whose record was never written (F5 b, closed by §2.3), and later a slot that rolled back.
+
+**One chain for tarball and slot.** `install.py rollback` and the installer's automatic rollback stop the service target, switch `current`, and restart the recover unit, the migration unit and the target. The restore inside `install.py` stays only for a rollback to a release that does not ship the unit, and goes when no such release can be `previous` any more.
+
+### 2.5 The schema range of a release
+
+The manifest states two numbers (release-manifest 1.2.0, added fields):
+
+- **`schema_version`**, the head: the `user_version` this release's migration step produces and its services require. It replaces `min_schema_version`, whose value is the head already (`scripts/build_release.py:302-326`). Readers take `schema_version` and fall back to `min_schema_version` for a release built before the change; the builder writes both for as long as an installer without the new name can meet the bundle.
+- **`min_compatible_schema_version`**: the lowest head of an older release that may run against this release's schema without a restore. Default and only value for now: equal to `schema_version`, meaning no older release may. The migration step copies it into its journal entry, because under A/B the older slot cannot read the newer slot's manifest.
+
+| Who | When | Checks |
+| --- | --- | --- |
+| Release build | build | `schema_version` equals the number of migration files; the minimum is not above it |
+| Installer | before it unpacks | refuses an install whose `schema_version` is below `V`, and names `rollback`; today this fails later, in the migration step (`install.py:5587-5593`) |
+| Migration step | every run | refuses `V > H` with exit 4 (`migrate.py:401-402`), unchanged |
+| Recover unit | every boot, every rollback | `V > H`: restore or refuse (§2.4) |
+| Every database client | every connection and transaction | `V == H` (`schema.py:476-486`), unchanged |
+| Acceptance | after an update | `V == schema_version` (`accept_station.py:2169-2194`) |
+| Rollback planner (installer; later the update control) | before a rollback | says whether the database will be restored and from which time, before anything changes (`install.py:5876`) |
+
+A minimum below the head would let a rollback keep the database. No code can use that today, because a service accepts one version only. Whether to build it is the owner's (§5, question 2); the field exists so that a later release can state it without a new contract.
+
+### 2.6 Users, directories and mounts
+
+- **`sysusers.d/silvasonic.conf`** in every release creates user and group `silvasonic` with the **fixed number 450** for both, home `/var/lib/silvasonic`, no login shell. Two images built on different days then agree on who owns the data partition. Supplementary groups stay per unit (`silvasonic-recorder@.service:87`). The number is taken from the middle of the system range; which numbers the distribution's tools hand out first was not checked (§7). It can be changed until the first image ships and never after. A station whose user exists is meant to keep its number: the first station keeps the one `useradd` gave it until it is reflashed.
+- **`tmpfiles.d/silvasonic.conf`** gains the data root and its directories (`recorder`, `config`, `config/recorder`, `database`, `models`, `controller`, `processor`, `birdnet`, `bats` for the station user; `network-helper` `0700 root`), beside the runtime lines it has. The installer stops deriving directories from `ReadWritePaths=` (`install.py:3347-3371`).
+- **`RequiresMountsFor=/var/lib/silvasonic`** on every unit that reads or writes there, the Recorder included. No unit has it today (searched: no match in the repository's units). The leading `-` on the Recorder's data path (`silvasonic-recorder@.service:123`) goes with it: a Recorder that starts without its data directory records nothing and says so nowhere.
+- **`station.env` becomes optional in every unit.** A standard station has none.
+- **Identity gets commands of its own:** `install.py init-identity` (station identifier, encryption key), `set-gateway-login`, `set-fleet`. They are what a fresh station needs instead of the cut-over tool. `init-identity` writes `/etc/silvasonic/station-id` from the database row when the station has one, and generates it otherwise; the Controller's seeder takes the file's value when it creates the row. A database that already holds an identifier is never rewritten.
+
+### 2.7 Host files: verbatim and derived
+
+**Verbatim** files are the same bytes on every station of a release: units, target, slices, the udev rule, `tmpfiles.d`, `sysusers.d`, the journald drop-in, the Caddy drop-in. **An image can ship every one of them**, under the operating system's vendor directories.
+
+On a tarball station they stop being copies. The installer places a symbolic link per file in the host directory, pointing into `/opt/silvasonic/current/deploy/…`. The set of links changes only when a release adds or removes a host file; the content changes with `current`. **The switch of `current` is then the only switch**, followed by one reload of the service manager. A power cut at any point leaves the unit files of exactly one release, and the boot loads them. This is the mechanism the Recorder already depends on: its unit and the udev rule call `/opt/silvasonic/current/bin/silvasonic-recorder` (`silvasonic-recorder@.service:43`, `90-silvasonic-recorder.rules:27`).
+
+That the service manager of Debian 13 loads linked unit files, a linked template unit and linked drop-ins through `current` is **not verified**; package P6 proves it in the station in a box before anything else. If it does not hold, the copies stay and the cost named in §2.10 stays with them.
+
+**Derived** files depend on the host:
+
+| File | Depends on | Made | An image ships |
+| --- | --- | --- | --- |
+| Worker memory class | the board's RAM | at every boot, by a oneshot of the release ordered before the two workers and before nothing else, through the service manager's own runtime properties under a memory condition; the units carry the 4 GB values, so a station where the oneshot fails runs with the safe class | the oneshot |
+| `Caddyfile` | the Caddy version (`install.py:432-449`) | at install on a tarball station; at image build under A/B | the rendered file |
+| Runtime directories | nothing | at boot by `tmpfiles.d` | the `tmpfiles.d` file |
+| `10-silvasonic-station.conf` | a user or data root that deviates | at install, tarball only | nothing |
+
+A generator of the service manager is not used for the memory class: generators run before any unit is loaded, so their run time would be added to the time before the Recorder starts, at every boot.
+
+The manifest lists every host file with its source, its destination and its class (§2.9). The installer's path table (`install.py:3645-3688`) becomes data.
+
+### 2.8 Models by content hash
+
+- **Store:** `<data_root>/models/sha256/<first two hex digits>/<sha256>`, one file per content, never replaced. The manifest's `models` list already carries each file's `sha256`; the workers already carry the same pins (`services/birdnet/.../models.py:48-66`, `services/bats/.../model.py:128-137`).
+- **Lookup:** a worker opens the file for its pinned hash and checks it as today. Where a runtime needs a file name, the worker links the name to the store in its own runtime directory, which is derived.
+- **Fetch:** one fetcher in `packages/core`, given a manifest, run as the station user. The installer calls it through `runuser`, as it calls the migration step; no download and no archive is opened by root. Because nothing is replaced, the models of the next release can be fetched while the current one runs.
+- **Across a rollback:** both releases find their own bytes; nothing is staged back.
+- **References:** the fetcher writes `<data_root>/models/refs/<release-id>.json`, a copy of that release's list. Contents named by none of the newest references are removed by the installer after a completed update, never at boot and never by a worker.
+- **Adoption:** the first install with the store links the existing verified files into it; no model is fetched again.
+
+### 2.9 Host requirements in the manifest
+
+Added to release-manifest 1.2.0, each optional for a reader and required of the builder:
+
+- `host.os`: identifier and version as `/etc/os-release` states them. The installer compares; today `target_os` is never compared with the host (`install.py:1240-1243`).
+- `host.packages`: name, minimum version where one matters, and which unit needs it (Caddy 2.6.2, the audio and codec libraries, the cloud-sync tool; the list ADR-0042 §4 names as a consequence).
+- `host.python`: the interpreter's version and the absolute prefix the virtual environment is tied to (`scripts/build_release.py:985-991`).
+- `host_files`: for each, the path in the bundle, the destination, `verbatim` or `derived`.
+- `units`: the target, the migration unit, the recover unit, the Recorder template, by name, instead of literals in the installer (`install.py:6736`).
+- `schema_version`, `min_compatible_schema_version` (§2.5).
+
+The installer checks the host part before it unpacks and refuses with the list of what is missing. An image builder reads the same fields and needs no line of `install.py`.
+
+### 2.10 What each decision costs in recording time
+
+The Recorder has no database, no identity file and no ordering on any unit named here (rule 3), so most rows are zero by construction. "Not measured" is said where it is.
+
+| Decision | During an update | During a rollback | At boot |
+| --- | --- | --- | --- |
+| Journal written by the migration step (§2.3) | none; one small synced write on the medium the audio is written to | none | none |
+| Installer records under `/var/lib/silvasonic-install` (§2.3) | none | none | none |
+| Recover unit (§2.4) | none | none; the Recorders restart as today | none for the Recorder. Database clients start later by one interpreter start (not measured on the board), and by the copy of the database when it restores |
+| Schema range (§2.5) | none | none | none |
+| Fixed user (§2.6) | none | none | none; it removes the case in which a new image cannot write recordings at all |
+| Identity in `/etc/silvasonic` only, set by its own commands; `station.env` optional (§2.2, §2.6) | none | none | none: the Recorder reads no identity file, and a missing one cannot stop it |
+| `RequiresMountsFor=` on the Recorder (§2.6) | none | none | on one partition the path is on the root file system, which is mounted before any service: expected none, to be measured. With a data partition the Recorder starts when the partition is mounted, which is when it can write |
+| Verbatim files through `current` (§2.7) | none; removes the window in which a power cut leaves unit files of two releases. A Recorder unit that does not fit its binary is restarted without end (`silvasonic-recorder@.service:27`, `:52`) and records nothing until someone logs in | same | none |
+| Memory class at boot (§2.7) | none | none | none: ordered before the workers only |
+| Models by content (§2.8) | none; the fetch competes for the medium at a lower I/O weight than capture, as today | none | none |
+| Host requirements checked first (§2.9) | saves the two Recorder restarts of an install that would fail and roll back | none | none |
+| **Today's tarball update, kept** | 0.24 s per microphone, measured | the same again | about 17 s gap per reboot, measured |
+| **A/B as ADR-0044 describes it, later** | one reboot per update: about 17 s | one more reboot | the same |
+
+The last two rows are the largest numbers on this page and are not decided here: question 1 in §5.
+
+### 2.11 What changes now, and what waits for RAUC
+
+**Now**, on the single-partition station, in this order (§6): the migration journal and the recover unit; the installer's records out of `/opt`; fixed user, directories and mount dependency; identity with its own commands; the manifest's new fields; verbatim files through `current` and the memory class at boot; models by content.
+
+**Waits for RAUC**, and is not designed here:
+
+- the partition table, and how the data partition backs `/var/lib/silvasonic`, `/var/lib/silvasonic-install` and `/etc/silvasonic`; its mount options, and what a station does when it does not mount;
+- the read-only root, and how the identity and data items marked "outside the package" in §2.2 are persisted;
+- the image build that consumes the manifest; signing and the trust anchor (review finding F10);
+- `tryboot`, the watchdog, the health check, `pending_upgrade.json` and the update audit log. The recover unit decides from the database version and the journal, not from that marker, so it needs none of them;
+- whether the application is part of the slot (§5, question 1);
+- turning the first station, with its own user number, into an image station;
+- the end of the tarball-only parts: `previous`, the host-file list, the preserved files, the restore inside `install.py`.
+
+## 3. Options Considered
+
+* **Keep today's layout and solve A/B with RAUC:** Rejected. The second station would be built with a user number of its own, a login only the cut-over tool can write and records beside the code, and so would every station after it; each is then a migration per station. The defect of F5 costs today, without A/B: after a power cut between migration and switch the station runs without API, indexing and analysis until someone logs in. And the image would be designed around the misplaced state instead of the state being placed for it.
+* **Move to RAUC now:** Rejected. ADR-0044 is deferred to be decided again with operating experience, and that experience is two days old. It needs an image pipeline, an offline root certificate, `tryboot` and watchdog integration and a reflash of the running station, none of it measured, and the test tiers that would prove an image (the station in a box, the station VM) are planned, not built. It would also make every update a reboot, about 17 s of gap where the installer costs 0.24 s per microphone. Every change of this ADR is needed by an image as well, so nothing here is thrown away.
+* **An overlay file system over `/` or `/etc`, upper layer on the data partition:** Rejected. It makes every path writable again, so no file has a class. A file once changed is copied up and from then on hides the file of every later image: the second source of truth of F4, invisible. A slot rollback does not roll the upper layer back. An upper layer in memory instead loses identity at every boot. And the overlay is one more mount that must succeed before the Recorder's unit file can be read. System extension images are the same mechanism applied to `/usr` and `/opt` and replace the tree under running processes.
+* **Keep the restore in the installer and call it from a boot unit:** Rejected. It runs the installer, a root tool of 8,000 lines, unattended at every boot. The recover unit is unprivileged and can reach one directory.
+* **Repair half-applied host files at boot:** Rejected. A repair must finish before the Recorder's unit is loaded, so it would be ordered before the Recorder at every boot. Removing the state (§2.7) costs nothing at boot.
+* **Installer records inside the data root:** Rejected. The station user owns that directory, and root deletes the files the list names.
+* **`StateDirectory=` and dynamic users instead of `sysusers.d` and `tmpfiles.d`:** Rejected. Several units share the directories, the Recorder's instances appear on hot-plug, and a dynamic user has no number two images can agree on.
+* **Down migrations instead of restore:** Rejected in ADR-0039 §3; nothing here changes that.
+
+## 4. Consequences
+
+* **Positive:**
+    * A station that loses power during an update, or a slot that rolls back, returns to a database its code accepts without an operator, and says why when it cannot.
+    * A fresh station can be built from the bundle alone; the second station needs no cut-over tool.
+    * The switch of `current` is the whole switch.
+    * An image builder can consume the bundle through its manifest; the installer shrinks to what a mutable host needs.
+    * Tarball rollback and slot rollback are the same code and are tested once.
+* **Negative:**
+    * The migration step gains a duty and a contract; a defect in it is a defect in the one path every migration takes.
+    * One more oneshot before the database clients at every boot.
+    * Until the first station is reflashed, two user numbers exist in the field.
+    * The installer grows before it shrinks: one-time moves of records and models, and the old restore for releases without the unit.
+    * Linked unit files are unproven on the target's service manager; the proof is the first task of P6 and its failure keeps the copies.
+    * Most proofs need the station in a box and two need the station VM. Neither exists (ROADMAP, Stage 2b). A package whose proof is a box test lands with its unit tests and names the box test it owes.
+* **Documents that change with the packages, not with this ADR:** ADR-0042 §2.4, §2.8 and §2.10, `docs/arch/contracts/release_manifest.md`, a new `docs/arch/contracts/migration_journal.md`, `deploy/native/README.md`.
+
+## 5. Open for the Owner
+
+1. **Under A/B, is the application part of the slot?** Every update is then a reboot: about 17 s without recording, and the same again for a rollback, where the installer today costs 0.24 s per microphone.
+    * (a) One image, as ADR-0044 §2.2 decides: one tested combination, one mechanism, a reboot for every update.
+    * (b) Slots for the operating system, the release tree beside them: a reboot only when the operating system changes. ADR-0044 §3 rejected separate update paths for their untested combinations; one signed bundle that carries both parts and applies the one that changed would keep one tested combination. It needs the release tree readable before udev's first pass over the sound cards, which is unproven.
+    * (c) Decide in the revisit of ADR-0044, with the reboot gap and the update frequency of some weeks.
+    * **Recommendation: (c), with (b) kept possible.** (b) is the option that records more, by about 17 s for every update that leaves the operating system alone. Nothing in §2 prefers one: the layout reaches everything through `current` in both, and no package of §6 may close (b). The number that decides is how often a station is updated.
+2. **May a rollback keep the database when the newer schema only added to it?** Today and under §2.5 every rollback across a schema change restores the backup. Recordings are indexed again from their journals; reviews, settings and detections written since are in the set-aside file only. After an automatic rollback that is minutes; after "boot previous version" (ADR-0044 §2.5) it can be days.
+    * (a) Always restore. No new code; the loss is stated before the rollback.
+    * (b) Let a release declare a lower minimum, and let services accept a newer database down to it. A wrong declaration lets old code write rows no later migration visits (ADR-0039 §2).
+    * **Recommendation: (a) for the MVP;** decide (b) before a rollback days later becomes a button.
+3. **Should an update leave a Recorder running when the Recorder did not change (F7)?**
+    * (a) Restart every Recorder at every update, as today: 0.24 s per microphone and update.
+    * (b) Restart a Recorder only when its binary or its unit changed. It records more: the 0.24 s on every update that does not touch the Recorder, on the tarball path; nothing under a reboot. It needs a Recorder version of its own instead of the release identifier (ruling B-5a), a build that produces the same binary from the same source, and a release directory that is not pruned while a process runs from it.
+    * **Recommendation: (b), built after the seven packages and only if question 1 leaves updates without a reboot.** Until then the cost of (a) is known and small; nothing in §2 stands in the way of (b).
+4. **Does identity lie on the data medium or on a partition of its own?** On a card station there is one medium either way. Where the data is on an SSD and the system on a card, a replaced SSD is a new station to the fleet unless identity lies with the system.
+    * **Recommendation: a directory of the data partition.** A new token binds a station again; a fifth partition is fixed for the life of the image.
+5. **How long are set-aside databases kept?** A restore never deletes (ADR-0042 §2.8), so each one leaves a copy of the database that the Janitor cannot free, out of the space the recordings use.
+    * (a) For ever, as today. (b) The newest one; older ones are removed after the next completed update. (c) For a number of days.
+    * **Recommendation: (b).**
+6. **The Wi-Fi watchdog** runs on the first station from the prototype playbook, outside the manifest. Into the bundle as a verbatim host file, or retired with the playbook?
+    * **Recommendation: into the bundle with P4** if the station still needs it after the network helper ([ADR-0048](0048-network-setup-wifi.md)); the owner knows whether it does.
+
+## 6. Implementation
+
+Seven packages, built one after the other: each touches `deploy/native/**`, so none runs beside another. The profile is the one AGENTS.md §9 gives. "Box" is the planned station in a box (a Debian 13 container with systemd), "VM" the planned station VM; where a tier does not exist when a package lands, the package names the test it owes.
+
+| # | Package | Scope in files | What it proves | Tier | Depends on |
+| --- | --- | --- | --- | --- | --- |
+| P1 | **Migration journal and recover unit** (`deep`: a contract, and it restores stored data) | `packages/core/src/silvasonic/core/schemas/`, `contracts/migration-journal/`, `packages/core/src/silvasonic/core/database/{migrate,recover}.py`, `deploy/native/stage2/systemd/silvasonic-database-{recover,migrate}.service`, `docs/arch/contracts/` | The invariant of §2.3 at every point a process can die; every row and every refusal of §2.4 | unit (the decision table; a fault hook at each write); integration (real database files); box (boot with a database newer than the code: restored before a client starts; without an entry: refused, clients down, Recorder unit unaffected) | — |
+| P2 | **The installer uses journal and unit; records leave `/opt`** | `deploy/native/install.py`, `deploy/native/accept_station.py`, their tests, `deploy/native/README.md` | A kill at each step, then a re-run or a reboot, ends in one release with a database it accepts; `/opt/silvasonic` holds releases only; rollback to a release without the unit still restores | unit; box (kill at each step, container restart, update with a schema change, rollback) | P1 |
+| P3 | **User, directories, mounts** | `deploy/native/sysusers/`, `deploy/native/tmpfiles/`, every unit under `deploy/native/systemd/` and `deploy/native/stage2/systemd/`, `deploy/native/install.py` | An empty root gets user 450 and every directory without the installer creating one; an existing user keeps its number; the Recorder's start is not later than before | box (empty root; `systemd-analyze` on the Recorder's chain); VM (a data partition that mounts late, and one that does not mount) | P2 |
+| P4 | **Identity and the fresh station** (`deep`: it writes the Gateway login and the fleet token) | `deploy/native/install.py` (`init-identity`, `set-gateway-login`, `set-fleet`), `deploy/native/stage2/systemd/silvasonic-network-helper.service`, `services/controller/src/silvasonic/controller/seeder.py`, `deploy/native/README.md` | A station from the bundle alone: sign-in through the Gateway works, the fleet agent starts with its token, a recreated database keeps the station identifier; `/etc/silvasonic` holds identity only | unit; box (empty root to an authenticated request) | P3 |
+| P5 | **Manifest 1.2.0** (`deep`: a contract) | `packages/core/src/silvasonic/core/schemas/release.py`, `contracts/release-manifest/`, `scripts/build_release.py`, `deploy/native/install.py`, `deploy/native/accept_station.py`, `docs/arch/contracts/release_manifest.md` | A host tree built from the manifest's `host_files` alone equals the one the installer builds; an install on a host that lacks a package, or onto a newer database, is refused before anything changes; a bundle of the previous manifest version still installs and rolls back | unit; box | P4 |
+| P6 | **Verbatim files through `current`, memory class at boot** | `deploy/native/install.py` (the apply function), `deploy/native/stage2/systemd/` (the oneshot), `deploy/native/ram_dropin.py` | First: the service manager loads linked units, the linked template and linked drop-ins through `current`. Then: the switch plus one reload is the whole update; a power cut between switch and reload boots one release; both memory classes get their limits | box (unit loading, switch, restart); VM (power cut between switch and reload; the Recorder started by udev from a linked unit; a 4 GB and an 8 GB machine) | P5, P3 |
+| P7 | **Models by content, one unprivileged fetcher** | `packages/core/src/silvasonic/core/` (store, fetcher, `paths.py`), `services/birdnet/`, `services/bats/`, `deploy/native/install.py`, `deploy/native/migrate_station.py` (its second fetcher goes) | Two releases with different bytes for one model name each load their own, after the update and after the rollback; an interrupted fetch resumes; no download runs as root; existing models are adopted without a fetch | unit; box (a local server, update, rollback) | P6 |
+
+P1 and P2 close the defect that exists today and come first. P3 and P4 come before the second station is provisioned. P7 is last because a path collision needs an upstream model to be re-released under its old name.
+
+## 7. What Was Verified and What Was Not
+
+**Read for this decision, at `7ee18234`:** `install.py` for constants, unpack and sync, models, host files and their state, the Recorder check, the migration record, the pre-switch migration, backup selection, rollback, the service restart and the install command (about half of its 8,259 lines); the cited lines of `migrate_station.py`, `scripts/build_release.py`, `accept_station.py`, `migrate.py`, `schema.py`, `session.py`, the seeder and the workers' model checks; the service target, the migration unit, the udev rule, the `tmpfiles.d` file and the journald and Caddy drop-ins in full; of the other units the dependency, user, environment, credential, path and install lines, found by search, not their hardening blocks; of the `Caddyfile` the lines found by search.
+
+**Not verified:**
+
+- Nothing was executed. Every statement about behaviour is from reading.
+- The service manager's behaviour on Debian 13: linked unit files through a symlinked directory, a memory condition with runtime properties, how `sysusers.d` treats a user that exists or a number that is taken, which system numbers the distribution's tools allocate first, what `RequiresMountsFor=` adds on one partition. Each is the first proof of the package that relies on it.
+- The time of one interpreter start and of a database copy on the board, and the size of the station's database.
+- Where the time-sync daemon keeps its saved clock, and the operating system's paths for network profiles: taken from the documentation of those programs, not from this repository.
+- What the Recorder does when its data directory is on a file system that is not mounted.
+- Review findings F10 (not re-read) and the parts of F6 and F12 marked "not confirmed" in §1, where the code read says otherwise.
+- `migrate_station.py`, `scripts/build_release.py` and `accept_station.py` beyond the cited lines; the bundle workflow; `fetch_release.py`.

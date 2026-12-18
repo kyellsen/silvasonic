@@ -3,6 +3,9 @@
 > **Status:** Deferred until after MVP (amended 2026-12-10 by [ADR-0042](0042-native-units-rust-first.md), B-12) • **Date:** 2026-12-09
 >
 > **Amended 2026-12-10 ([ADR-0042](0042-native-units-rust-first.md), B-12):** Read-only A/B OS images (RAUC + Pi 5 `tryboot`) are deferred until after the MVP to be decided again with operating experience; for the MVP, the `/opt/silvasonic/releases/<version>+<sha>/` release tarball switched via `/opt/silvasonic/current` is the station update path ([ADR-0042 §2.8](0042-native-units-rust-first.md#28-releases-installer-and-acceptance-d-9-d-10-b-1-b-8-b-10-b-12)).
+>
+> **Fact note 2026-12-18 ([ADR-0056](0056-station-state-layout-for-ab-updates.md), proposed):** The first native station, on the tarball path of ADR-0042 §2.8, measured a recording gap of about 17 s for a reboot and a Recorder stop of 0.24 s for an update through the installer; its operating system and its data share one file system. The early one-shot boot unit of §2.3 step 6 does not exist yet: after a rollback across a schema change the previous release's migration step exits 4 and the database clients stay down, while the Recorder records. ADR-0056 proposes the state layout that the partitions of §2.1 need, and that unit for tarball releases; this ADR's decisions and its deferral are unchanged.
+>
 > **Related:** [ADR-0011](0011-audio-recording-strategy.md), [ADR-0037](0037-sqlite-station-database.md), [ADR-0038](0038-connection-classes-and-upload-path.md), [ADR-0039](0039-schema-migrations.md), [ADR-0042](0042-native-units-rust-first.md), [ADR-0047](0047-fleet-stage-1-status-reports.md), [ADR-0048](0048-network-setup-wifi.md), [ADR-0049](0049-reference-hardware-media-and-platforms.md)
 
 ## 1. Context & Problem
