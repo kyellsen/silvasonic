@@ -4,11 +4,12 @@ Verifies:
 - ``scripts/git-hooks/{commit-msg,pre-commit,pre-push}`` exist and are executable,
   and legacy ``.pre-commit-config.yaml`` is removed.
 - ``commit-msg`` enforces Conventional Commits 1.0.0 rules.
-- ``pre-commit`` runs ``just fix`` on staged Python files, ``just check --static``,
-  and ``scripts/web_check.py`` only when ``web/`` files are staged.
-- ``pre-push`` skips ``just check`` on tag-only pushes (``refs/tags/...``) via Git
-  stdin, and runs ``just check`` on branch pushes or empty stdin.
-- ``just check`` (without ``--static``) keeps running unit tests as documented.
+- ``pre-commit`` runs ``just fix`` on staged Python files, ``just check`` (static
+  gate only, no tests), and ``scripts/web_check.py`` only when ``web/`` files are staged.
+- ``pre-push`` skips checks on tag-only pushes (``refs/tags/...``) via Git stdin,
+  and runs ``just check`` followed by ``just test`` with ``TIERS_BASE`` derived
+  from the upstream commit on branch pushes or empty stdin.
+- ``just check`` (default and ``--full``) runs static stages only, with no tests.
 """
 
 from __future__ import annotations
@@ -139,7 +140,7 @@ class TestCommitMsgHook:
 
 @pytest.mark.unit
 class TestPrePushHook:
-    """``scripts/git-hooks/pre-push`` skips tag-only pushes and runs ``just check`` otherwise."""
+    """``scripts/git-hooks/pre-push`` skips tag-only pushes and runs check + path-filtered test."""
 
     @pytest.mark.parametrize(
         "stdin",
@@ -180,7 +181,9 @@ class TestPrePushHook:
             "",
         ],
     )
-    def test_runs_just_check_on_branch_or_empty_push(self, tmp_path: Path, stdin: str) -> None:
+    def test_runs_just_check_then_test_on_branch_or_empty_push(
+        self, tmp_path: Path, stdin: str
+    ) -> None:
         repo, stub_bin, log_file = _init_stub_repo(tmp_path)
         env = _clean_git_env(stub_bin)
 
@@ -194,7 +197,265 @@ class TestPrePushHook:
             check=False,
         )
         assert result.returncode == 0, result.stdout + result.stderr
-        assert log_file.read_text(encoding="utf-8").splitlines() == ["check"]
+        assert log_file.read_text(encoding="utf-8").splitlines() == ["check", "test"]
+
+    def test_passes_remote_sha_as_tiers_base_to_just_test(self, tmp_path: Path) -> None:
+        repo, stub_bin, log_file = _init_stub_repo(tmp_path)
+        git_env = {
+            **_clean_git_env(),
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_CONFIG_NOSYSTEM": "1",
+        }
+        (repo / "README.md").write_text("base\n", encoding="utf-8")
+        subprocess.run(["git", "add", "README.md"], cwd=repo, env=git_env, check=True)
+        subprocess.run(
+            ["git", "commit", "-q", "-m", "chore: base"], cwd=repo, env=git_env, check=True
+        )
+        base_sha = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=repo,
+            env=git_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        (repo / "README.md").write_text("next\n", encoding="utf-8")
+        subprocess.run(["git", "add", "README.md"], cwd=repo, env=git_env, check=True)
+        subprocess.run(
+            ["git", "commit", "-q", "-m", "docs: update"], cwd=repo, env=git_env, check=True
+        )
+        head_sha = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=repo,
+            env=git_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+
+        stub_just = stub_bin / "just"
+        stub_just.write_text(
+            "#!/usr/bin/env bash\n"
+            f'printf "%s|TIERS_BASE=%s\\n" "$*" "${{TIERS_BASE:-}}" >> "{log_file}"\n',
+            encoding="utf-8",
+        )
+        stub_just.chmod(0o755)
+        env = _clean_git_env(stub_bin)
+        env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+        env["GIT_CONFIG_NOSYSTEM"] = "1"
+
+        result = subprocess.run(
+            [str(_HOOKS_DIR / "pre-push"), "origin", "https://example.invalid/repo.git"],
+            cwd=repo,
+            env=env,
+            input=f"refs/heads/main {head_sha} refs/heads/main {base_sha}\n",
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert log_file.read_text(encoding="utf-8").splitlines() == [
+            "check|TIERS_BASE=",
+            f"test|TIERS_BASE={base_sha}",
+        ]
+
+    @pytest.mark.parametrize(
+        "push_kind",
+        ["other_branch", "mixed_head_and_other", "delete_ref"],
+    )
+    def test_falls_back_to_unnarrowed_test_when_pushed_ref_is_not_head(
+        self, tmp_path: Path, push_kind: str
+    ) -> None:
+        """L2: pre-push narrows only when the sole non-tag pushed ref matches ``HEAD``."""
+        repo, stub_bin, log_file = _init_stub_repo(tmp_path)
+        git_env = {
+            **_clean_git_env(),
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_CONFIG_NOSYSTEM": "1",
+        }
+        (repo / "README.md").write_text("base\n", encoding="utf-8")
+        subprocess.run(["git", "add", "README.md"], cwd=repo, env=git_env, check=True)
+        subprocess.run(
+            ["git", "commit", "-q", "-m", "chore: base"], cwd=repo, env=git_env, check=True
+        )
+        base_sha = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=repo,
+            env=git_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        (repo / "README.md").write_text("other\n", encoding="utf-8")
+        subprocess.run(["git", "add", "README.md"], cwd=repo, env=git_env, check=True)
+        subprocess.run(
+            ["git", "commit", "-q", "-m", "docs: other"], cwd=repo, env=git_env, check=True
+        )
+        other_sha = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=repo,
+            env=git_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        (repo / "README.md").write_text("head\n", encoding="utf-8")
+        subprocess.run(["git", "add", "README.md"], cwd=repo, env=git_env, check=True)
+        subprocess.run(
+            ["git", "commit", "-q", "-m", "docs: head"], cwd=repo, env=git_env, check=True
+        )
+        head_sha = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=repo,
+            env=git_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+
+        if push_kind == "other_branch":
+            stdin_data = f"refs/heads/other {other_sha} refs/heads/other {base_sha}\n"
+        elif push_kind == "mixed_head_and_other":
+            stdin_data = (
+                f"refs/heads/main {head_sha} refs/heads/main {other_sha}\n"
+                f"refs/heads/other {other_sha} refs/heads/other {base_sha}\n"
+            )
+        else:
+            stdin_data = f"(delete) {'0' * 40} refs/heads/old {base_sha}\n"
+
+        stub_just = stub_bin / "just"
+        stub_just.write_text(
+            "#!/usr/bin/env bash\n"
+            f'printf "%s|TIERS_BASE=%s\\n" "$*" "${{TIERS_BASE:-}}" >> "{log_file}"\n',
+            encoding="utf-8",
+        )
+        stub_just.chmod(0o755)
+        env = _clean_git_env(stub_bin)
+        env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+        env["GIT_CONFIG_NOSYSTEM"] = "1"
+
+        result = subprocess.run(
+            [str(_HOOKS_DIR / "pre-push"), "origin", "https://example.invalid/repo.git"],
+            cwd=repo,
+            env=env,
+            input=stdin_data,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert log_file.read_text(encoding="utf-8").splitlines() == [
+            "check|TIERS_BASE=",
+            "test|TIERS_BASE=",
+        ]
+
+    def test_skips_redundant_local_check_when_push_verified_sha_matches_head(
+        self, tmp_path: Path
+    ) -> None:
+        repo, stub_bin, log_file = _init_stub_repo(tmp_path)
+        git_env = {
+            **_clean_git_env(),
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_CONFIG_NOSYSTEM": "1",
+        }
+        (repo / "README.md").write_text("base\n", encoding="utf-8")
+        subprocess.run(["git", "add", "README.md"], cwd=repo, env=git_env, check=True)
+        subprocess.run(
+            ["git", "commit", "-q", "-m", "chore: base"], cwd=repo, env=git_env, check=True
+        )
+        head_sha = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=repo,
+            env=git_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+
+        env = _clean_git_env(stub_bin)
+        env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+        env["GIT_CONFIG_NOSYSTEM"] = "1"
+        env["SILVASONIC_PUSH_VERIFIED_SHA"] = head_sha
+
+        result = subprocess.run(
+            [str(_HOOKS_DIR / "pre-push"), "origin", "https://example.invalid/repo.git"],
+            cwd=repo,
+            env=env,
+            input=f"refs/heads/main {head_sha} refs/heads/main {'0' * 40}\n",
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert not log_file.exists()
+
+    @pytest.mark.parametrize(
+        "stdin_kind",
+        ["other_commit", "mixed_head_and_other", "empty_stdin"],
+    )
+    def test_does_not_skip_when_pushed_ref_differs_from_verified_head(
+        self, tmp_path: Path, stdin_kind: str
+    ) -> None:
+        """``SILVASONIC_PUSH_VERIFIED_SHA`` must never skip a push carrying an unverified SHA."""
+        repo, stub_bin, log_file = _init_stub_repo(tmp_path)
+        git_env = {
+            **_clean_git_env(),
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_CONFIG_NOSYSTEM": "1",
+        }
+        (repo / "README.md").write_text("base\n", encoding="utf-8")
+        subprocess.run(["git", "add", "README.md"], cwd=repo, env=git_env, check=True)
+        subprocess.run(
+            ["git", "commit", "-q", "-m", "chore: base"], cwd=repo, env=git_env, check=True
+        )
+        other_sha = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=repo,
+            env=git_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        (repo / "README.md").write_text("head\n", encoding="utf-8")
+        subprocess.run(["git", "add", "README.md"], cwd=repo, env=git_env, check=True)
+        subprocess.run(
+            ["git", "commit", "-q", "-m", "chore: head"], cwd=repo, env=git_env, check=True
+        )
+        head_sha = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=repo,
+            env=git_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+
+        if stdin_kind == "other_commit":
+            stdin_data = f"refs/heads/other {other_sha} refs/heads/main {'0' * 40}\n"
+        elif stdin_kind == "mixed_head_and_other":
+            stdin_data = (
+                f"refs/heads/main {head_sha} refs/heads/main {'0' * 40}\n"
+                f"refs/heads/other {other_sha} refs/heads/other {'0' * 40}\n"
+            )
+        else:
+            stdin_data = ""
+
+        env = _clean_git_env(stub_bin)
+        env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+        env["GIT_CONFIG_NOSYSTEM"] = "1"
+        env["SILVASONIC_PUSH_VERIFIED_SHA"] = head_sha
+
+        result = subprocess.run(
+            [str(_HOOKS_DIR / "pre-push"), "origin", "https://example.invalid/repo.git"],
+            cwd=repo,
+            env=env,
+            input=stdin_data,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert log_file.read_text(encoding="utf-8").splitlines() == ["check", "test"]
 
     def test_clears_inherited_git_dir_before_just_check(self, tmp_path: Path) -> None:
         """``pre-push`` must unset ``GIT_DIR`` so child git commands never touch the outer repo."""
@@ -202,7 +463,7 @@ class TestPrePushHook:
         marker = tmp_path / "git_dir_seen"
         stub_just = stub_bin / "just"
         stub_just.write_text(
-            f'#!/usr/bin/env bash\nprintf "%s" "${{GIT_DIR:-UNSET}}" > "{marker}"\n',
+            f'#!/usr/bin/env bash\nprintf "%s\\n" "${{GIT_DIR:-UNSET}}" >> "{marker}"\n',
             encoding="utf-8",
         )
         stub_just.chmod(0o755)
@@ -219,12 +480,12 @@ class TestPrePushHook:
             check=False,
         )
         assert result.returncode == 0, result.stdout + result.stderr
-        assert marker.read_text(encoding="utf-8") == "UNSET"
+        assert marker.read_text(encoding="utf-8").splitlines() == ["UNSET", "UNSET"]
 
 
 @pytest.mark.unit
 class TestPreCommitHook:
-    """``scripts/git-hooks/pre-commit`` runs fix, static check, and scoped web check."""
+    """``scripts/git-hooks/pre-commit`` runs fix, static ``just check``, and scoped web check."""
 
     def test_runs_fix_on_staged_python_and_static_check(self, tmp_path: Path) -> None:
         repo, stub_bin, log_file = _init_stub_repo(tmp_path)
@@ -243,7 +504,7 @@ class TestPreCommitHook:
         assert result.returncode == 0, result.stdout + result.stderr
         assert log_file.read_text(encoding="utf-8").splitlines() == [
             "fix sample.py",
-            "check --static",
+            "check",
         ]
 
     def test_runs_web_check_only_when_web_files_are_staged(self, tmp_path: Path) -> None:
@@ -268,22 +529,25 @@ class TestPreCommitHook:
             check=False,
         )
         assert result.returncode == 0, result.stdout + result.stderr
-        assert log_file.read_text(encoding="utf-8").splitlines() == ["check --static"]
+        assert log_file.read_text(encoding="utf-8").splitlines() == ["check"]
         assert web_marker.read_text(encoding="utf-8") == "ok"
 
 
 @pytest.mark.unit
 class TestCheckStaticMode:
-    """``scripts/check.py --static`` skips unit tests while default mode keeps them."""
+    """R3: ``scripts/check.py`` is static-only by default (and with ``--full`` / ``--static``)."""
 
-    def test_static_mode_omits_unit_tests(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    @pytest.mark.parametrize("argv", [["scripts/check.py"], ["scripts/check.py", "--static"]])
+    def test_default_and_static_mode_omit_all_tests(
+        self, monkeypatch: pytest.MonkeyPatch, argv: list[str]
+    ) -> None:
         captured: list[str] = []
 
         def fake_pipeline(all_stages: list[tuple[str, Any]], **_kwargs: Any) -> bool:
             captured.extend(name for name, _ in all_stages)
             return True
 
-        monkeypatch.setattr(check_script.sys, "argv", ["scripts/check.py", "--static"])
+        monkeypatch.setattr(check_script.sys, "argv", argv)
         with (
             patch.object(check_script, "ensure_initialized"),
             patch.object(check_script, "run_pipeline", side_effect=fake_pipeline),
@@ -293,17 +557,43 @@ class TestCheckStaticMode:
         assert "Ruff Lint" in captured
         assert "Workflow Audit" in captured
         assert "ty" in captured
+        assert "Rust Static" in captured
         assert "Unit Tests" not in captured
+        assert "Rust Tests" not in captured
         assert "Integration Tests" not in captured
 
-    def test_default_mode_still_includes_unit_tests(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_full_mode_adds_dep_audit_and_containerfile_lint_without_tests(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         captured: list[str] = []
 
         def fake_pipeline(all_stages: list[tuple[str, Any]], **_kwargs: Any) -> bool:
             captured.extend(name for name, _ in all_stages)
             return True
 
-        monkeypatch.setattr(check_script.sys, "argv", ["scripts/check.py"])
+        monkeypatch.setattr(check_script.sys, "argv", ["scripts/check.py", "--full"])
+        with (
+            patch.object(check_script, "ensure_initialized"),
+            patch.object(check_script, "run_pipeline", side_effect=fake_pipeline),
+        ):
+            check_script.main()
+
+        assert "Dep Audit" in captured
+        assert "Containerfile Lint" in captured
+        assert "Unit Tests" not in captured
+        assert "Rust Tests" not in captured
+        assert "Integration Tests" not in captured
+
+    def test_verify_mode_includes_unit_rust_and_integration_tests(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        captured: list[str] = []
+
+        def fake_pipeline(all_stages: list[tuple[str, Any]], **_kwargs: Any) -> bool:
+            captured.extend(name for name, _ in all_stages)
+            return True
+
+        monkeypatch.setattr(check_script.sys, "argv", ["scripts/check.py", "--verify"])
         with (
             patch.object(check_script, "ensure_initialized"),
             patch.object(check_script, "run_pipeline", side_effect=fake_pipeline),
@@ -311,10 +601,20 @@ class TestCheckStaticMode:
             check_script.main()
 
         assert "Unit Tests" in captured
-        assert "Integration Tests" not in captured
+        assert "Rust Tests" in captured
+        assert "Integration Tests" in captured
 
-    def test_static_and_verify_together_are_rejected(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(check_script.sys, "argv", ["scripts/check.py", "--static", "--verify"])
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            ["scripts/check.py", "--static", "--verify"],
+            ["scripts/check.py", "--full", "--verify"],
+        ],
+    )
+    def test_conflicting_flags_are_rejected(
+        self, monkeypatch: pytest.MonkeyPatch, argv: list[str]
+    ) -> None:
+        monkeypatch.setattr(check_script.sys, "argv", argv)
         with (
             patch.object(check_script, "ensure_initialized"),
             pytest.raises(SystemExit, match="2"),

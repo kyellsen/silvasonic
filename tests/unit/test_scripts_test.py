@@ -496,3 +496,150 @@ class TestHardwarePreflightRecorderBinary:
         monkeypatch.setitem(sys.modules, "silvasonic.test_utils.recorder_binary", None)
 
         assert test_runner._find_recorder_binary() == tmp_path / "target/debug/silvasonic-recorder"
+
+
+@pytest.mark.unit
+class TestTierFilteredJustTest:
+    """R3/F2: ``scripts/test.py test`` always runs unit tests and narrows integration/Rust."""
+
+    def test_docs_only_change_runs_unit_and_skips_integration_and_rust(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        import tiers
+
+        monkeypatch.setenv("TIERS_BASE", "a" * 40)
+        monkeypatch.delenv("GITHUB_REF", raising=False)
+        ran: list[str] = []
+
+        def fake_pytest(marker: str, _cmd: list[str]) -> int:
+            ran.append(marker)
+            return 0
+
+        with (
+            patch.object(tiers, "tags_at_commit", return_value=()),
+            patch.object(tiers, "changed_paths", return_value=("README.md",)),
+            patch.object(test_runner, "_pytest", side_effect=fake_pytest),
+            patch.object(test_runner, "run_rust") as mock_rust,
+        ):
+            code = test_runner.run_test()
+
+        assert code == 0
+        assert ran == ["Unit"]
+        mock_rust.assert_not_called()
+        out = capsys.readouterr().out
+        assert out.count(tiers.SKIP_REASON_NO_PATH) == 2
+
+    def test_web_only_change_runs_unit_and_skips_integration_and_rust(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import tiers
+
+        monkeypatch.setenv("TIERS_BASE", "a" * 40)
+        monkeypatch.delenv("GITHUB_REF", raising=False)
+        ran: list[str] = []
+
+        def fake_pytest(marker: str, _cmd: list[str]) -> int:
+            ran.append(marker)
+            return 0
+
+        with (
+            patch.object(tiers, "tags_at_commit", return_value=()),
+            patch.object(tiers, "changed_paths", return_value=("web/src/routes/+page.svelte",)),
+            patch.object(test_runner, "_pytest", side_effect=fake_pytest),
+            patch.object(test_runner, "run_rust") as mock_rust,
+        ):
+            code = test_runner.run_test()
+
+        assert code == 0
+        assert ran == ["Unit"]
+        mock_rust.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "changed_path",
+        ["deploy/native/install.py", "crates/silvasonic-dsp/src/lib.rs"],
+    )
+    def test_non_narrowed_change_runs_full_dev_test_suite(
+        self, monkeypatch: pytest.MonkeyPatch, changed_path: str
+    ) -> None:
+        import tiers
+
+        monkeypatch.setenv("TIERS_BASE", "a" * 40)
+        monkeypatch.delenv("GITHUB_REF", raising=False)
+        with (
+            patch.object(tiers, "changed_paths", return_value=(changed_path,)),
+            patch.object(test_runner, "_pytest", return_value=0) as mock_pytest,
+            patch.object(test_runner, "run_rust", return_value=0) as mock_rust,
+        ):
+            code = test_runner.run_test()
+
+        assert code == 0
+        mock_pytest.assert_called_once()
+        mock_rust.assert_called_once()
+
+    def test_unset_tiers_base_runs_full_dev_test_suite(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("TIERS_BASE", raising=False)
+        with (
+            patch.object(test_runner, "_pytest", return_value=0) as mock_pytest,
+            patch.object(test_runner, "run_rust", return_value=0) as mock_rust,
+        ):
+            code = test_runner.run_test()
+
+        assert code == 0
+        mock_pytest.assert_called_once()
+        mock_rust.assert_called_once()
+
+    def test_local_tag_at_head_runs_full_dev_test_suite_without_github_ref(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """L2: ``just test`` with ``TIERS_BASE`` at a local annotated tag runs all dev suites."""
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        git_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        git_env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+        git_env["GIT_CONFIG_NOSYSTEM"] = "1"
+
+        def run_git(*args: str) -> str:
+            res = subprocess.run(
+                ["git", *args],
+                cwd=repo,
+                env=git_env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            return res.stdout.strip()
+
+        run_git("init", "-q")
+        run_git("config", "user.email", "test@example.com")
+        run_git("config", "user.name", "Test")
+        run_git("config", "commit.gpgsign", "false")
+        run_git("config", "core.hooksPath", "/dev/null")
+        (repo / "pyproject.toml").write_text(
+            (_ROOT / "pyproject.toml").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        run_git("add", "--", "pyproject.toml")
+        run_git("commit", "-q", "-m", "chore: base")
+        base = run_git("rev-parse", "HEAD")
+
+        (repo / "README.md").write_text("# release note\n", encoding="utf-8")
+        run_git("add", "--", "README.md")
+        run_git("commit", "-q", "-m", "docs: release note")
+        run_git("tag", "-a", "v0.9.5", "-m", "release v0.9.5")
+        run_git("checkout", "-q", "v0.9.5")
+
+        monkeypatch.setenv("TIERS_BASE", base)
+        monkeypatch.delenv("GITHUB_REF", raising=False)
+        with (
+            patch.object(test_runner, "PROJECT_ROOT", repo),
+            patch.object(test_runner, "_pytest", return_value=0) as mock_pytest,
+            patch.object(test_runner, "run_rust", return_value=0) as mock_rust,
+        ):
+            code = test_runner.run_test()
+
+        assert code == 0
+        mock_pytest.assert_called_once()
+        assert mock_pytest.call_args.args[0] == "Test"
+        mock_rust.assert_called_once()

@@ -581,10 +581,51 @@ def run_rust() -> int:
 
 
 def run_test(*, cov: bool = False) -> int:
-    """Run quick dev tests (unit + integration + Rust)."""
-    py_code = _pytest("Test", cmd_test(cov=cov))
-    rust_code = run_rust()
-    return py_code if py_code != 0 else rust_code
+    """Run quick dev tests (unit + integration + Rust), honouring ``TIERS_BASE``."""
+    import tiers
+
+    raw_base = os.environ.get(tiers.TIERS_BASE_VAR, "").strip()
+    if not raw_base:
+        py_code = _pytest("Test", cmd_test(cov=cov))
+        rust_code = run_rust()
+        return py_code if py_code != 0 else rust_code
+
+    selection = tiers.resolve_change_tiers(
+        base=raw_base,
+        head="HEAD",
+        ref=os.environ.get("GITHUB_REF", ""),
+        cwd=PROJECT_ROOT,
+    )
+    print(f"  🎯 Tier selection ({raw_base[:12]}..HEAD): {selection.reason}")
+
+    need_unit = selection.all_selected or "unit" in selection.tiers
+    need_int = selection.all_selected or "integration" in selection.tiers
+    need_rust = selection.all_selected or "rust" in selection.tiers
+
+    exit_code = 0
+    if need_unit and need_int:
+        exit_code = _pytest("Test", cmd_test(cov=cov))
+    else:
+        if need_unit:
+            exit_code = _pytest("Unit", cmd_unit(cov=cov))
+        else:
+            print(f"  ⏭️  Unit Tests — skipped ({tiers.SKIP_REASON_NO_PATH})")
+
+        if need_int:
+            int_code = _pytest("Integration", cmd_integration(cov=cov))
+            if exit_code == 0:
+                exit_code = int_code
+        else:
+            print(f"  ⏭️  Integration Tests — skipped ({tiers.SKIP_REASON_NO_PATH})")
+
+    if need_rust:
+        rust_code = run_rust()
+        if exit_code == 0:
+            exit_code = rust_code
+    else:
+        print(f"  ⏭️  Rust Tests — skipped ({tiers.SKIP_REASON_NO_PATH})")
+
+    return exit_code
 
 
 def run_all(*, cov: bool = False) -> int:

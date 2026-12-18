@@ -501,27 +501,29 @@ class TestPackagingAndCiVenvProof:
         test_py = (_SCRIPTS / "test.py").read_text(encoding="utf-8")
         assert 'os.environ.get("SILVASONIC_INTEGRATION_WORKERS", "6")' in test_py
 
-    def test_ci_exposes_tier_and_conditions_venv_proof_on_full_tier_only(self) -> None:
+    def test_plan_exposes_venv_proof_decision_and_conditions_venv_proof_job(self) -> None:
         workflow: dict[str, Any] = yaml.safe_load(_CI_WORKFLOW.read_text(encoding="utf-8"))
         jobs = workflow["jobs"]
 
-        # Job `ci` exposes its computed tier without changing existing jobs' needs.
-        assert jobs["ci"]["outputs"] == {"tier": "${{ steps.tier.outputs.tier }}"}
-        for existing_job in ("changes", "ci", "web", "rust", "release"):
+        # Job `plan` exposes `run_venv_proof` and no other job depends on `venv-proof`.
+        assert "run_venv_proof" in jobs["plan"]["outputs"]
+        for existing_job in ("plan", "fast", "ci", "web", "rust", "release"):
             needs = jobs[existing_job].get("needs", [])
             if isinstance(needs, str):
                 needs = [needs]
             assert "venv-proof" not in needs
 
-        # Standalone venv-proof job runs directly on ubuntu-24.04-arm on full tier only.
+        # Standalone venv-proof job runs directly on ubuntu-24.04-arm when `bundle` is selected.
         assert "venv-proof" in jobs
         vp = jobs["venv-proof"]
         assert "container" not in vp
         assert vp["runs-on"] == "ubuntu-24.04-arm"
         assert vp["permissions"] == {"contents": "read"}
         vp_needs = vp["needs"] if isinstance(vp["needs"], list) else [vp["needs"]]
+        assert "plan" in vp_needs
         assert "ci" in vp_needs
-        assert vp["if"] == "needs.ci.outputs.tier == 'full'"
+        vp_if = " ".join(str(vp.get("if", "")).split())
+        assert "needs.plan.outputs.run_venv_proof == 'true'" in vp_if
 
         steps: list[dict[str, Any]] = vp["steps"]
         for step in steps:
