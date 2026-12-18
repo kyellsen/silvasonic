@@ -5,7 +5,9 @@ Verifies R5:
   shared decisions consumed by ``fast``, ``ci``, ``web``, ``rust``, ``release``,
   and ``venv-proof``.
 - Job ``fast`` runs the static gate + ``push`` tiers (``just ci-push``) with
-  ``timeout-minutes: 15`` and no Podman/container/Rust/Node setup.
+  ``podman-compose`` installed (for compose unit tests), ``timeout-minutes: 25``
+  (headroom above the measured 9m 31s runner duration), and no Podman daemon,
+  container build, Rust, or Node setup.
 - Required check job names ``Full Pipeline (ci)`` and ``Station app (web gate)``
   remain intact, are never path-filtered at workflow trigger level, and use
   job-level skips; ``Full Pipeline (ci)`` fails closed if ``plan`` or ``fast``
@@ -29,7 +31,9 @@ import yaml
 
 _ROOT = Path(__file__).resolve().parents[2]
 _CI_WORKFLOW = _ROOT / ".github" / "workflows" / "ci.yml"
-_HEAVY_CMD_RE = re.compile(r"\b(podman|pull_images\.py|just\s+setup|just\s+build)\b")
+_HEAVY_CMD_RE = re.compile(
+    r"\b(podman(?!-compose\b)|podman\.socket|pull_images\.py|just\s+setup|just\s+build)\b"
+)
 _JOB_RESULTS: tuple[str, ...] = ("success", "failure", "cancelled", "skipped")
 
 
@@ -203,14 +207,19 @@ class TestCiWorkflowTiers:
         ):
             assert key in outputs, f"missing plan output: {key}"
 
-    def test_fast_job_runs_ci_push_with_15_min_timeout_and_no_heavy_tools(self) -> None:
+    def test_fast_job_runs_ci_push_with_podman_compose_headroom_timeout_and_no_heavy_tools(
+        self,
+    ) -> None:
         fast = _load_ci()["jobs"]["fast"]
         assert fast["needs"] == "plan"
         assert "if" not in fast
-        assert fast["timeout-minutes"] == 15
+        # Real unit tier took 9m 19s (9m 31s total ci-push) on ubuntu-24.04; keep >=25m headroom.
+        assert fast["timeout-minutes"] >= 25
 
         all_lines = [line for step in fast["steps"] for line in _run_lines(step)]
         assert "just ci-push" in all_lines
+        assert "pip install podman-compose" in all_lines
+        assert all_lines.index("pip install podman-compose") < all_lines.index("just ci-push")
         assert not any(_HEAVY_CMD_RE.search(line) for line in all_lines)
         assert any("mkdocs build --strict" in line for line in all_lines)
 
