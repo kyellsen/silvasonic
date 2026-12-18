@@ -8787,3 +8787,39 @@ class TestMigrateUserLingering:
             )
         finally:
             fx.close()
+
+    def test_dry_run_plans_announce_linger_disable_and_enable(self, tmp_path: Path) -> None:
+        """s2-16 rv1 L2: forward/rollback dry-run plans must announce linger changes (intent)."""
+        # Case A: linger enabled and no other user unit -> forward plan names disable-linger,
+        # and after forward, rollback --dry-run plan names enable-linger.
+        fx_a = _setup_stage1_station(
+            tmp_path / "case-a",
+            user_linger_enabled=True,
+            other_enabled_user_units=[],
+        )
+        try:
+            c_fd, o_fd, _ = fx_a.run_migrate(_forward_argv(fx_a, "--dry-run"))
+            assert c_fd == 0, o_fd
+            assert any("disable-linger" in step for step in o_fd["plan"]), o_fd["plan"]
+
+            c_fwd, o_fwd, _ = fx_a.run_migrate(_forward_argv(fx_a))
+            assert c_fwd == 0, o_fwd
+
+            c_rd, o_rd, _ = fx_a.run_migrate(_rollback_argv(fx_a, "--dry-run"))
+            assert c_rd == 0, o_rd
+            assert any("enable-linger" in step for step in o_rd["plan"]), o_rd["plan"]
+        finally:
+            fx_a.close()
+
+        # Case B: another enabled user unit exists -> forward plan must NOT announce disable-linger.
+        fx_b = _setup_stage1_station(
+            tmp_path / "case-b",
+            user_linger_enabled=True,
+            other_enabled_user_units=["backup.timer"],
+        )
+        try:
+            c_fdb, o_fdb, _ = fx_b.run_migrate(_forward_argv(fx_b, "--dry-run"))
+            assert c_fdb == 0, o_fdb
+            assert not any("disable-linger" in step for step in o_fdb["plan"]), o_fdb["plan"]
+        finally:
+            fx_b.close()
