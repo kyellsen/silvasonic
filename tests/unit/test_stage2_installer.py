@@ -488,6 +488,16 @@ if args and args[0] == "list-units":
 
 if args and args[0] == "is-active":
     unit = args[-1]
+    seq_map = state.get("unit_is_active_sequence", {{}})
+    if unit in seq_map and seq_map[unit]:
+        st_val = seq_map[unit].pop(0) if len(seq_map[unit]) > 1 else seq_map[unit][0]
+        state_file.write_text(json.dumps(state), encoding="utf-8")
+        print(st_val)
+        sys.exit(0 if st_val == "active" else 3)
+    if unit in units and units[unit].get("state"):
+        st_val = str(units[unit]["state"])
+        print(st_val)
+        sys.exit(0 if st_val == "active" else 3)
     if unit in units and units[unit].get("active"):
         print("active")
         sys.exit(0)
@@ -589,6 +599,7 @@ if args and args[0] == "restart":
             )
     else:
         units.setdefault(unit, {{}})["active"] = True
+        units[unit].pop("state", None)
         if unit == "silvasonic.target":
             for svc in (
                 "silvasonic-controller.service",
@@ -598,12 +609,19 @@ if args and args[0] == "restart":
                 "silvasonic-bats.service",
             ):
                 units.setdefault(svc, {{}})["active"] = True
+                units[svc].pop("state", None)
+            post_states = state.pop("post_target_unit_states", None)
+            if isinstance(post_states, dict):
+                for s_unit, s_val in post_states.items():
+                    units.setdefault(s_unit, {{}})["state"] = s_val
+                    units[s_unit]["active"] = s_val == "active"
         state_file.write_text(json.dumps(state), encoding="utf-8")
     sys.exit(0)
 
 if args and args[0] == "start":
     unit = args[-1]
     units.setdefault(unit, {{}})["active"] = True
+    units[unit].pop("state", None)
     if unit == "silvasonic.target":
         for svc in (
             "silvasonic-controller.service",
@@ -613,6 +631,12 @@ if args and args[0] == "start":
             "silvasonic-bats.service",
         ):
             units.setdefault(svc, {{}})["active"] = True
+            units[svc].pop("state", None)
+        post_states = state.pop("post_target_unit_states", None)
+        if isinstance(post_states, dict):
+            for s_unit, s_val in post_states.items():
+                units.setdefault(s_unit, {{}})["state"] = s_val
+                units[s_unit]["active"] = s_val == "active"
     state_file.write_text(json.dumps(state), encoding="utf-8")
     sys.exit(0)
 
@@ -9020,6 +9044,192 @@ class TestS218R3RecorderRecordingRollbackTrigger:
         assert "deploy/native/recorder_check.py" in native_rels
         assert "deploy/native/install.py" in native_rels
         assert "deploy/native/migrate_station.py" in native_rels
+
+
+@pytest.mark.unit
+class TestS218R4Stage2ServiceStartVerification:
+    """s2-18 R4: verify silvasonic.target active and no release unit failed after start."""
+
+    def test_r4_failed_release_unit_after_target_restart_rolls_back_and_names_unit(
+        self, tmp_path: Path
+    ) -> None:
+        """R4: a release unit entering failed after target restart rolls back before Recorders."""
+        root, _ = _setup_station_root(tmp_path)
+        rec_unit = "silvasonic-recorder@0869-0389-00000001.service"
+        bin_dir, log_file, state_file = _install_fake_tools(
+            tmp_path, root=root, active_units=[rec_unit]
+        )
+        _init_station_env(bin_dir, root)
+
+        tb_v1, rel_v1 = _build_stage2_tarball(
+            tmp_path / "v1", version="0.13.0", commit="1" * 40, stage=2
+        )
+        tb_v2, _rel_v2 = _build_stage2_tarball(
+            tmp_path / "v2", version="0.14.0", commit="2" * 40, stage=2
+        )
+        v1_cmd = [
+            "--root",
+            str(root),
+            "install",
+            "--skip-models",
+            "--check-timeout",
+            "2",
+            str(tb_v1),
+        ]
+        assert _run_installer(bin_dir, v1_cmd)[0] == 0
+        log_file.write_text("", encoding="utf-8")
+
+        st = json.loads(state_file.read_text(encoding="utf-8"))
+        st["post_target_unit_states"] = {"silvasonic-api.service": "failed"}
+        state_file.write_text(json.dumps(st), encoding="utf-8")
+
+        rc, out = _run_installer(
+            bin_dir,
+            ["--root", str(root), "install", "--skip-models", "--check-timeout", "0.6", str(tb_v2)],
+        )
+        assert rc == 5, out
+        assert out["ok"] is False
+        assert out["rolled_back"] is True
+        assert out["failed_unit"] == "silvasonic-api.service"
+        assert "failed" in out.get("failed_check", ""), out
+        assert (root / "opt" / "silvasonic" / "current").resolve().name == rel_v1
+        # Recorder was never restarted because target verification failed before Recorder restarts.
+        rec_restarts = [
+            c
+            for c in _read_calls(log_file)
+            if c["tool"] == "systemctl" and c["args"] == ["restart", rec_unit]
+        ]
+        assert not rec_restarts, (
+            f"Recorder was restarted despite Stage 2 unit failure: {rec_restarts}"
+        )
+
+    def test_r4_target_not_active_within_timeout_triggers_rollback(self, tmp_path: Path) -> None:
+        """R4: silvasonic.target stuck activating beyond --check-timeout triggers rollback."""
+        root, _ = _setup_station_root(tmp_path)
+        bin_dir, _, state_file = _install_fake_tools(tmp_path, root=root)
+        _init_station_env(bin_dir, root)
+
+        tb_v1, rel_v1 = _build_stage2_tarball(
+            tmp_path / "v1", version="0.13.0", commit="3" * 40, stage=2
+        )
+        tb_v2, _rel_v2 = _build_stage2_tarball(
+            tmp_path / "v2", version="0.14.0", commit="4" * 40, stage=2
+        )
+        assert (
+            _run_installer(bin_dir, ["--root", str(root), "install", "--skip-models", str(tb_v1)])[
+                0
+            ]
+            == 0
+        )
+
+        st = json.loads(state_file.read_text(encoding="utf-8"))
+        st["post_target_unit_states"] = {"silvasonic.target": "activating"}
+        state_file.write_text(json.dumps(st), encoding="utf-8")
+
+        rc, out = _run_installer(
+            bin_dir,
+            ["--root", str(root), "install", "--skip-models", "--check-timeout", "0.3", str(tb_v2)],
+        )
+        assert rc == 5, out
+        assert out["ok"] is False
+        assert out["rolled_back"] is True
+        assert out["failed_unit"] == "silvasonic.target"
+        assert (root / "opt" / "silvasonic" / "current").resolve().name == rel_v1
+
+    def test_r4_activating_units_settling_and_optional_inactive_units_pass(
+        self, tmp_path: Path
+    ) -> None:
+        """R4: units that settle from activating -> active pass; optional inactive units pass."""
+        root, _ = _setup_station_root(tmp_path)
+        bin_dir, _, state_file = _install_fake_tools(tmp_path, root=root)
+        _init_station_env(bin_dir, root)
+
+        tb_v1, _rel_v1 = _build_stage2_tarball(
+            tmp_path / "v1", version="0.13.0", commit="5" * 40, stage=2
+        )
+        tb_v2, rel_v2 = _build_stage2_tarball(
+            tmp_path / "v2", version="0.14.0", commit="6" * 40, stage=2
+        )
+        assert (
+            _run_installer(bin_dir, ["--root", str(root), "install", "--skip-models", str(tb_v1)])[
+                0
+            ]
+            == 0
+        )
+
+        st = json.loads(state_file.read_text(encoding="utf-8"))
+        st["unit_is_active_sequence"] = {
+            "silvasonic.target": ["activating", "active"],
+            "silvasonic-api.service": ["activating", "active"],
+            "silvasonic-fleet-agent.service": ["inactive"],
+            "silvasonic-network-helper.service": ["inactive"],
+        }
+        state_file.write_text(json.dumps(st), encoding="utf-8")
+
+        rc, out = _run_installer(
+            bin_dir,
+            ["--root", str(root), "install", "--skip-models", "--check-timeout", "2", str(tb_v2)],
+        )
+        assert rc == 0, out
+        assert out["ok"] is True
+        assert (root / "opt" / "silvasonic" / "current").resolve().name == rel_v2
+
+    def test_r4_failed_unit_after_db_migration_rolls_back_code_and_restores_db(
+        self, tmp_path: Path
+    ) -> None:
+        """R4: failed release unit after schema migration restores DB via existing rollback path."""
+        root, data_root = _setup_station_root(tmp_path)
+        db_path = data_root / "database" / "silvasonic.db"
+        _create_station_sqlite_db(db_path, schema_version=1, station_name="r4-db")
+        bin_dir, _, state_file = _install_fake_tools(tmp_path, root=root)
+        _init_station_env(bin_dir, root)
+
+        tb_v1, rel_v1 = _build_stage2_tarball(
+            tmp_path / "v1",
+            version="0.13.0",
+            commit="7" * 40,
+            stage=2,
+            min_schema_version=1,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=1),
+        )
+        tb_v2, _rel_v2 = _build_stage2_tarball(
+            tmp_path / "v2",
+            version="0.14.0",
+            commit="8" * 40,
+            stage=2,
+            min_schema_version=2,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=2),
+        )
+        v1_cmd = [
+            "--root",
+            str(root),
+            "install",
+            "--skip-models",
+            "--containers-stopped",
+            str(tb_v1),
+        ]
+        assert _run_installer(bin_dir, v1_cmd)[0] == 0
+
+        st = json.loads(state_file.read_text(encoding="utf-8"))
+        st["post_target_unit_states"] = {"silvasonic-processor.service": "failed"}
+        state_file.write_text(json.dumps(st), encoding="utf-8")
+
+        rc, out = _run_installer(
+            bin_dir,
+            ["--root", str(root), "install", "--skip-models", "--check-timeout", "0.6", str(tb_v2)],
+        )
+        assert rc == 5, out
+        assert out["ok"] is False
+        assert out["rolled_back"] is True
+        assert out["failed_unit"] == "silvasonic-processor.service"
+        assert out.get("database_restored") is True, out
+        assert (root / "opt" / "silvasonic" / "current").resolve().name == rel_v1
+        conn = sqlite3.connect(db_path)
+        try:
+            assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+        finally:
+            conn.close()
+
 
 
 
