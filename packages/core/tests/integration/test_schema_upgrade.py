@@ -19,6 +19,7 @@ older fixtures.  It never edits an older fixture.
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -169,16 +170,23 @@ def expected_at_head(rows: Rows, version: int) -> Rows:
         ):
             rows.setdefault(table, [])
     if version < 7:
-        rows["recordings"] = [
-            {
-                **row,
-                "original_started_at": None,
-                "time_quality": "synced" if row["clock_synced"] else "unsynced",
-                "run_id": None,
-                "sequence": None,
-            }
-            for row in rows["recordings"]
-        ]
+        canonical_re = re.compile(
+            r"(?:^|/)\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}Z_\d+s_"
+            r"(?P<run_id>[0-9a-f]{8})_(?P<seq>\d{8})(?:_unsynced)?\.(?:flac|wav)$"
+        )
+        migrated_recordings = []
+        for row in rows["recordings"]:
+            match = canonical_re.search(str(row["raw_path"]))
+            migrated_recordings.append(
+                {
+                    **row,
+                    "original_started_at": None,
+                    "time_quality": "synced" if row["clock_synced"] else "unsynced",
+                    "run_id": match.group("run_id") if match else None,
+                    "sequence": int(match.group("seq")) if match else None,
+                }
+            )
+        rows["recordings"] = migrated_recordings
     return rows
 
 

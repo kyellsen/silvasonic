@@ -600,6 +600,26 @@ def _read_journal_segments_all(
         except OSError:
             continue
 
+    # Fallback for legacy v1.0.0 journals (no clock_reanchor field): if a run
+    # transitions contiguously from unsynced (seq k) to synced (seq k + 1),
+    # infer its wall-clock shift from the exact step across that boundary.
+    by_run_probe: dict[str, dict[int, Segment]] = {}
+    for (stream_name, _fname), seg in raw_found.items():
+        if seg.run in reanchors:
+            continue
+        run_map = by_run_probe.setdefault(seg.run, {})
+        if stream_name == "raw" or seg.seq not in run_map:
+            run_map[seg.seq] = seg
+    for run_id, seq_map in by_run_probe.items():
+        ordered_run = [seq_map[s] for s in sorted(seq_map)]
+        for prev, curr in itertools.pairwise(ordered_run):
+            if not prev.clock_synced and curr.clock_synced:
+                if curr.seq == prev.seq + 1 and prev.audio_s is not None:
+                    gap_s = curr.journal_gap_before_s or 0.0
+                    inferred_offset_s = curr.start - (prev.start + prev.audio_s + gap_s)
+                    reanchors[run_id] = (curr.seq, inferred_offset_s)
+                break
+
     # Apply per-run clock_reanchor offsets to unsynced segments before the re-anchor.
     if reanchors:
         for seg in raw_found.values():
