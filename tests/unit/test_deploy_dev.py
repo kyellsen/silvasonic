@@ -3,7 +3,7 @@
 Covers:
 - stdlib compose.yml & inventory.yml parsers (checked against PyYAML),
 - service safety guards (refusing DB migrations and Recorder disruption),
-- isolated arm64 build command and single-container ``--no-deps --force-recreate``
+- isolated arm64 build command and single-container ``scripts/compose.py recreate``
   remote restart script,
 - Recorder continuity check (0 s gap),
 - ``deploy/prototype/station.yml`` content-digest skip structure, and
@@ -155,16 +155,92 @@ class TestFastDeployCommands:
             latest_tag="localhost/silvasonic_gateway:latest",
             station_dir="~/silvasonic",
         )
-        assert (
-            "podman tag localhost/silvasonic_gateway:dev localhost/silvasonic_gateway:latest"
-            in script
-        )
-        assert "--no-deps" in script
-        assert "--force-recreate" in script
-        assert "--no-build" in script
-        assert "'gateway'" in script
+        tag_cmd = "podman tag localhost/silvasonic_gateway:dev localhost/silvasonic_gateway:latest"
+        assert tag_cmd in script
+        assert "build_recreate_plan" in script
+        assert "recreate_service" in script
+        assert script.index("build_recreate_plan") < script.index(tag_cmd)
+        assert script.index(tag_cmd) < script.rindex("recreate_service")
+        assert script.splitlines()[-1].endswith(" gateway")
+        assert "--no-deps" not in script
+        assert "--force-recreate" not in script
         assert "just stop" not in script
         assert "compose down" not in script
+
+    def test_remote_restart_script_fails_loudly_when_station_compose_lacks_recreate(
+        self, tmp_path: Path
+    ) -> None:
+        """M1: on an older station checkout without recreate_service, fail loudly before tagging."""
+        station = tmp_path / "station"
+        (station / "scripts").mkdir(parents=True)
+        # Mirrors base scripts/compose.py: defines compose(), no recreate_service, no __main__.
+        (station / "scripts" / "compose.py").write_text(
+            "def compose(*args, **kwargs):\n    return 0\n",
+            encoding="utf-8",
+        )
+        fake_bin = tmp_path / "bin"
+        fake_bin.mkdir()
+        tag_marker = tmp_path / "podman_tagged"
+        fake_podman = fake_bin / "podman"
+        fake_podman.write_text(
+            f"#!/bin/sh\necho called > {tag_marker}\nexit 0\n",
+            encoding="utf-8",
+        )
+        fake_podman.chmod(0o755)
+
+        script = deploy_dev.build_remote_restart_script(
+            service="gateway",
+            image_tag="localhost/silvasonic_gateway:dev",
+            latest_tag="localhost/silvasonic_gateway:latest",
+            station_dir=str(station),
+        )
+        # Prepend fake_bin after the script's PATH export so our fake podman intercepts any call.
+        wrapped = script.replace(
+            'export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"',
+            f'export PATH="{fake_bin}:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"',
+        )
+        result = subprocess.run(
+            ["bash", "-c", wrapped], capture_output=True, text=True, check=False
+        )
+
+        assert result.returncode != 0, (
+            "Remote script must not exit 0 when station's compose.py lacks recreate_service"
+        )
+        assert "recreate_service" in result.stderr or "recreate" in result.stderr
+        assert not tag_marker.exists(), "podman tag must not run before recreate preflight succeeds"
+
+    def test_every_safe_service_yields_a_recreate_plan_in_its_profile(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """M2: every SAFE_SERVICES entry builds a valid recreate plan in its target profile."""
+        import compose as compose_mod
+
+        for service in sorted(deploy_dev.SAFE_SERVICES):
+            work = tmp_path / f"station-{service}"
+            work.mkdir()
+            (work / "compose.yml").write_text(
+                (_ROOT / "compose.yml").read_text(encoding="utf-8"), encoding="utf-8"
+            )
+            env_lines = [
+                f"SILVASONIC_WORKSPACE_PATH={work / 'ws'}",
+                f"SILVASONIC_RUNTIME_PATH={work / 'rt'}",
+                "SILVASONIC_DB_VIEWER_RUN=true",
+            ]
+            # api is a leaf when fleet-agent is not enrolled; fleet-agent needs fleet profile.
+            if service == "fleet-agent":
+                env_lines.extend(
+                    [
+                        "SILVASONIC_FLEET_URL=https://fleet.silvasonic.de",
+                        f"SILVASONIC_FLEET_TOKEN=sft_{'k' * 43}",
+                    ]
+                )
+            (work / ".env").write_text("\n".join(env_lines) + "\n", encoding="utf-8")
+            for key in list(os.environ):
+                if key.startswith("SILVASONIC_"):
+                    monkeypatch.delenv(key, raising=False)
+
+            plan = compose_mod.build_recreate_plan(service, project_root=work)
+            assert plan.service == service
 
     def test_recorder_continuity_check_detects_untouched_and_restarted(self) -> None:
         r1 = deploy_dev.RecorderSnapshot(
@@ -277,7 +353,9 @@ class TestFastDeployMainFlow:
         assert ran[0][0] == "podman" and "linux/arm64" in ran[0]
         assert ran[1] == [str(_TRANSFER_SH), "localhost/silvasonic_gateway:dev"]
         assert ran[2][:3] == ["ssh", "-o", "BatchMode=yes"]
-        assert "--no-deps" in ran[2][-1] and "--force-recreate" in ran[2][-1]
+        assert "recreate_service" in ran[2][-1]
+        assert "--no-deps" not in ran[2][-1]
+        assert "--force-recreate" not in ran[2][-1]
 
     def test_warns_when_no_active_native_recorders_found(
         self, capsys: pytest.CaptureFixture[str]

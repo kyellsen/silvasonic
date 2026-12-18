@@ -1528,3 +1528,100 @@ class TestAlertIntakeBounds:
         finally:
             conn.close()
         assert len(raw_params.encode("utf-8")) <= 2048
+
+
+@pytest.mark.integration
+class TestStructuredReportLogging:
+    """F4: every accepted or refused report logs station id, status and bytes, never an address."""
+
+    async def test_accepted_report_logs_station_id_status_and_bytes_without_address(
+        self,
+        client: httpx.AsyncClient,
+        clock: FakeClock,
+        secret: str,
+        example: dict[str, Any],
+    ) -> None:
+        report = build_report(example, clock())
+        payload = json.dumps(report).encode()
+        headers = {
+            **bearer(secret),
+            "Content-Type": "application/json",
+            "X-Forwarded-For": "203.0.113.42",
+        }
+        with capture_logs() as logs:
+            response = await client.post(REPORTS, content=payload, headers=headers)
+
+        assert response.status_code == 204
+        accepted = [entry for entry in logs if entry.get("event") == "fleet.report_accepted"]
+        assert len(accepted) == 1
+        entry = accepted[0]
+        assert entry["log_level"] == "info"
+        assert str(entry["station_id"]) == report["station"]["id"]
+        assert entry["status"] == 204
+        assert entry["bytes"] == len(payload)
+        assert "203.0.113.42" not in str(entry)
+        assert "127.0.0.1" not in str(entry)
+        assert secret not in str(entry)
+
+    async def test_refused_reports_log_status_bytes_and_known_station_id_without_address(
+        self,
+        client: httpx.AsyncClient,
+        clock: FakeClock,
+        secret: str,
+        example: dict[str, Any],
+    ) -> None:
+        # 1) Unknown token -> 401 before body, station_id=None, bytes=0.
+        bad_token = "sft_" + "z" * 43
+        with capture_logs() as logs:
+            r401 = await client.post(
+                REPORTS,
+                json=build_report(example, clock()),
+                headers={**bearer(bad_token), "X-Forwarded-For": "203.0.113.42"},
+            )
+        assert r401.status_code == 401
+        refused_401 = [entry for entry in logs if entry.get("event") == "fleet.report_refused"]
+        assert len(refused_401) == 1
+        assert refused_401[0]["log_level"] == "info"
+        assert refused_401[0]["station_id"] is None
+        assert refused_401[0]["status"] == 401
+        assert refused_401[0]["bytes"] == 0
+        assert "203.0.113.42" not in str(refused_401[0])
+        assert bad_token not in str(refused_401[0])
+
+        # 2) Bind token with a valid report, then trigger 429 and 422.
+        first = build_report(example, clock())
+        assert (await client.post(REPORTS, json=first, headers=bearer(secret))).status_code == 204
+
+        with capture_logs() as logs:
+            r429 = await client.post(
+                REPORTS,
+                json=build_report(example, clock()),
+                headers={**bearer(secret), "X-Forwarded-For": "203.0.113.42"},
+            )
+        assert r429.status_code == 429
+        refused_429 = [entry for entry in logs if entry.get("event") == "fleet.report_refused"]
+        assert len(refused_429) == 1
+        assert str(refused_429[0]["station_id"]) == first["station"]["id"]
+        assert refused_429[0]["status"] == 429
+        assert refused_429[0]["bytes"] == 0
+        assert "203.0.113.42" not in str(refused_429[0])
+
+        clock.advance(seconds=15)
+        bad_body = b'{"not": "a report"}'
+        with capture_logs() as logs:
+            r422 = await client.post(
+                REPORTS,
+                content=bad_body,
+                headers={
+                    **bearer(secret),
+                    "Content-Type": "application/json",
+                    "X-Forwarded-For": "203.0.113.42",
+                },
+            )
+        assert r422.status_code == 422
+        refused_422 = [entry for entry in logs if entry.get("event") == "fleet.report_refused"]
+        assert len(refused_422) == 1
+        assert str(refused_422[0]["station_id"]) == first["station"]["id"]
+        assert refused_422[0]["status"] == 422
+        assert refused_422[0]["bytes"] == len(bad_body)
+        assert "203.0.113.42" not in str(refused_422[0])

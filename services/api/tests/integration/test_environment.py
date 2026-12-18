@@ -11,6 +11,7 @@ from typing import Any
 import httpx
 import pytest
 from silvasonic.core.database.environment import write_observation_batch
+from silvasonic.core.database.types import to_epoch_us
 from silvasonic.core.schemas.environment import (
     Aggregation,
     FetchRecord,
@@ -19,6 +20,8 @@ from silvasonic.core.schemas.environment import (
     ObservationSource,
     ObservationValue,
 )
+from sqlalchemy import event, text
+from sqlalchemy.engine import Engine
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ._factories import Station
@@ -1192,68 +1195,28 @@ class TestEnvironmentBoundedPerformance:
     async def test_year_of_five_10min_series_reads_within_bounds(
         self, client: httpx.AsyncClient, station: Station
     ) -> None:
-        """Seed 365 days x 5 series (262,800 rows) via core's writer and check read latency."""
+        """Seed 365 days x 5 series (262,800 rows) and verify bounded reads and PK plans."""
         await station.modules(weather=True)
         sf = _session_factory(station)
 
         year_start = datetime(2026, 1, 1, 0, 0, tzinfo=UTC)
         steps = 365 * 24 * 6  # 52,560 10-minute observations per series
         year_end = year_start + timedelta(minutes=10 * steps)
-        timestamps = [year_start + timedelta(minutes=10 * (i + 1)) for i in range(steps)]
+        start_us = to_epoch_us(year_start)
+        step_us = 10 * 60 * 1_000_000
+        first_ts = year_start + timedelta(minutes=10)
 
-        series_specs: list[tuple[str, str, Aggregation, list[ObservationValue]]] = [
-            (
-                "air_temperature",
-                "Cel",
-                "mean",
-                [
-                    ObservationValue(observed_at=ts, value=10.0 + (i % 15), quality="checked")
-                    for i, ts in enumerate(timestamps)
-                ],
-            ),
-            (
-                "wind_speed",
-                "m/s",
-                "mean",
-                [
-                    ObservationValue(observed_at=ts, value=2.0 + (i % 8) * 0.5, quality="checked")
-                    for i, ts in enumerate(timestamps)
-                ],
-            ),
-            (
-                "wind_direction",
-                "deg",
-                "mean",
-                [
-                    ObservationValue(
-                        observed_at=ts, value=float((350 + (i % 20)) % 360), quality="checked"
-                    )
-                    for i, ts in enumerate(timestamps)
-                ],
-            ),
-            (
-                "wind_gust_maximum",
-                "m/s",
-                "max",
-                [
-                    ObservationValue(observed_at=ts, value=5.0 + (i % 12), quality="checked")
-                    for i, ts in enumerate(timestamps)
-                ],
-            ),
-            (
-                "precipitation_amount",
-                "mm",
-                "sum",
-                [
-                    ObservationValue(
-                        observed_at=ts, value=0.2 if i % 6 == 0 else 0.0, quality="checked"
-                    )
-                    for i, ts in enumerate(timestamps)
-                ],
-            ),
+        # Register source, 5 series, and fetch provenance via core's writer (1 row per series),
+        # then bulk-insert the remaining 262,795 rows in one SQLite transaction via executemany
+        # so the fixture takes ~0.2 s instead of 12-30+ s on a 2-core runner.
+        series_meta: list[tuple[str, str, Aggregation, float]] = [
+            ("air_temperature", "Cel", "mean", 10.0),
+            ("wind_speed", "m/s", "mean", 2.0),
+            ("wind_direction", "deg", "mean", 350.0),
+            ("wind_gust_maximum", "m/s", "max", 5.0),
+            ("precipitation_amount", "mm", "sum", 0.2),
         ]
-
-        batch = ObservationBatch(
+        seed_batch = ObservationBatch(
             source=_provider_source(),
             series=[
                 ObservationSeries(
@@ -1261,9 +1224,11 @@ class TestEnvironmentBoundedPerformance:
                     unit=unit,
                     aggregation=agg,
                     interval_s=600,
-                    observations=values,
+                    observations=[
+                        ObservationValue(observed_at=first_ts, value=v0, quality="checked")
+                    ],
                 )
-                for qty, unit, agg, values in series_specs
+                for qty, unit, agg, v0 in series_meta
             ],
             fetch=FetchRecord(
                 window_from_at=year_start,
@@ -1274,58 +1239,209 @@ class TestEnvironmentBoundedPerformance:
                 library="fixture_lib",
                 library_version="1.0.0",
                 options={},
-                row_count=steps * len(series_specs),
+                row_count=len(series_meta),
                 outcome="success",
             ),
         )
-        result = await write_observation_batch(sf, batch, pause_s=0.0)
-        assert result.rows_inserted == 262_800
+        result = await write_observation_batch(sf, seed_batch, pause_s=0.0)
+        assert result.rows_inserted == 5
+        assert result.fetch_id is not None
+        fetch_hex = result.fetch_id.hex
+        series_hexes = [sid.hex for sid in result.series_ids]
 
-        # 1. A day's native request (5 x 144 = 720 points).
-        t0 = time.perf_counter()
-        native_resp = await client.get(
-            f"{PREFIX}/environment/observations",
-            params={
-                "from": "2026-07-15T00:00:00Z",
-                "to": "2026-07-16T00:00:00Z",
-                "bucket": "native",
-            },
+        insert_sql = (
+            "INSERT INTO environment_observations "
+            "(series_id, observed_at, value, quality, fetch_id) "
+            "VALUES (?, ?, ?, ?, ?)"
         )
-        native_elapsed = time.perf_counter() - t0
+        async with station.engine.begin() as conn:
+            raw_conn = await conn.get_raw_connection()
+            driver_conn = raw_conn.driver_connection
+            assert driver_conn is not None
+            await driver_conn.executemany(
+                insert_sql,
+                (
+                    (
+                        series_hexes[0],
+                        start_us + step_us * (i + 1),
+                        10.0 + (i % 15),
+                        "checked",
+                        fetch_hex,
+                    )
+                    for i in range(1, steps)
+                ),
+            )
+            await driver_conn.executemany(
+                insert_sql,
+                (
+                    (
+                        series_hexes[1],
+                        start_us + step_us * (i + 1),
+                        2.0 + (i % 8) * 0.5,
+                        "checked",
+                        fetch_hex,
+                    )
+                    for i in range(1, steps)
+                ),
+            )
+            await driver_conn.executemany(
+                insert_sql,
+                (
+                    (
+                        series_hexes[2],
+                        start_us + step_us * (i + 1),
+                        float((350 + (i % 20)) % 360),
+                        "checked",
+                        fetch_hex,
+                    )
+                    for i in range(1, steps)
+                ),
+            )
+            await driver_conn.executemany(
+                insert_sql,
+                (
+                    (
+                        series_hexes[3],
+                        start_us + step_us * (i + 1),
+                        5.0 + (i % 12),
+                        "checked",
+                        fetch_hex,
+                    )
+                    for i in range(1, steps)
+                ),
+            )
+            await driver_conn.executemany(
+                insert_sql,
+                (
+                    (
+                        series_hexes[4],
+                        start_us + step_us * (i + 1),
+                        0.2 if i % 6 == 0 else 0.0,
+                        "checked",
+                        fetch_hex,
+                    )
+                    for i in range(1, steps)
+                ),
+            )
+            await conn.execute(
+                text("UPDATE environment_fetches SET row_count = :total WHERE id = :fid"),
+                {"total": steps * len(series_meta), "fid": fetch_hex},
+            )
+            total_rows = (
+                await conn.execute(text("SELECT COUNT(*) FROM environment_observations"))
+            ).scalar_one()
+            fetch_row_count = (
+                await conn.execute(
+                    text("SELECT row_count FROM environment_fetches WHERE id = :fid"),
+                    {"fid": fetch_hex},
+                )
+            ).scalar_one()
+        assert total_rows == 262_800
+        assert fetch_row_count == 262_800
+
+        executed: list[tuple[str, Any]] = []
+
+        def _record_query(
+            _conn: Any,
+            _cursor: Any,
+            statement: str,
+            parameters: Any,
+            _context: Any,
+            _executemany: bool,
+        ) -> None:
+            if "environment_observations" in statement:
+                executed.append((statement, parameters))
+
+        event.listen(Engine, "before_cursor_execute", _record_query)
+        try:
+            # 1. A day's native request (5 x 144 = 720 points).
+            executed.clear()
+            t0 = time.perf_counter()
+            native_resp = await client.get(
+                f"{PREFIX}/environment/observations",
+                params={
+                    "from": "2026-07-15T00:00:00Z",
+                    "to": "2026-07-16T00:00:00Z",
+                    "bucket": "native",
+                },
+            )
+            native_elapsed = time.perf_counter() - t0
+            native_queries = list(executed)
+
+            # 2. A month's day request (31 days, 22,320 rows -> 155 points) in Europe/Berlin.
+            executed.clear()
+            t0 = time.perf_counter()
+            month_resp = await client.get(
+                f"{PREFIX}/environment/observations",
+                params={
+                    "from": "2026-06-30T22:00:00Z",
+                    "to": "2026-07-31T22:00:00Z",
+                    "bucket": "day",
+                    "timezone": "Europe/Berlin",
+                },
+            )
+            month_elapsed = time.perf_counter() - t0
+            month_queries = list(executed)
+
+            # 3. Current conditions on the 262,800-row table.
+            executed.clear()
+            t0 = time.perf_counter()
+            current_resp = await client.get(f"{PREFIX}/environment/current")
+            current_elapsed = time.perf_counter() - t0
+            current_queries = list(executed)
+        finally:
+            event.remove(Engine, "before_cursor_execute", _record_query)
+
         assert native_resp.status_code == 200
         native_body = native_resp.json()
         assert len(native_body["series"]) == 5
         assert all(len(s["items"]) == 144 for s in native_body["series"])
+        assert 1 <= len(native_queries) <= 6, (
+            f"expected 1..6 observation queries, got {len(native_queries)}"
+        )
         assert native_elapsed < self.NATIVE_DAY_BOUND_S, (
             f"1-day native read took {native_elapsed:.3f}s (bound {self.NATIVE_DAY_BOUND_S}s)"
         )
 
-        # 2. A month's day request (31 days, 22,320 rows -> 5 x 31 = 155 points) in Europe/Berlin.
-        t0 = time.perf_counter()
-        month_resp = await client.get(
-            f"{PREFIX}/environment/observations",
-            params={
-                "from": "2026-06-30T22:00:00Z",
-                "to": "2026-07-31T22:00:00Z",
-                "bucket": "day",
-                "timezone": "Europe/Berlin",
-            },
-        )
-        month_elapsed = time.perf_counter() - t0
         assert month_resp.status_code == 200
         month_body = month_resp.json()
         assert len(month_body["series"]) == 5
         assert all(len(s["items"]) == 31 for s in month_body["series"])
+        assert 1 <= len(month_queries) <= 6, (
+            f"expected 1..6 observation queries, got {len(month_queries)}"
+        )
         assert month_elapsed < self.DAY_MONTH_BOUND_S, (
             f"1-month day read took {month_elapsed:.3f}s (bound {self.DAY_MONTH_BOUND_S}s)"
         )
 
-        # 3. Current conditions on the 262,800-row table.
-        t0 = time.perf_counter()
-        current_resp = await client.get(f"{PREFIX}/environment/current")
-        current_elapsed = time.perf_counter() - t0
         assert current_resp.status_code == 200
         assert len(current_resp.json()["items"]) == 5
+        assert 1 <= len(current_queries) <= 2, (
+            f"expected 1..2 observation queries, got {len(current_queries)}"
+        )
         assert current_elapsed < self.CURRENT_BOUND_S, (
             f"current read took {current_elapsed:.3f}s (bound {self.CURRENT_BOUND_S}s)"
         )
+
+        # Verify SQLite uses PRIMARY KEY seeks (never a full table scan of 262,800 rows)
+        # for every query that touches environment_observations.
+        async with station.engine.connect() as conn:
+            raw_conn = await conn.get_raw_connection()
+            driver_conn = raw_conn.driver_connection
+            assert driver_conn is not None
+            for label, queries in (
+                ("native", native_queries),
+                ("month", month_queries),
+                ("current", current_queries),
+            ):
+                for stmt, params in queries:
+                    cursor = await driver_conn.execute(f"EXPLAIN QUERY PLAN {stmt}", params)
+                    plan_lines = [row[3] for row in await cursor.fetchall()]
+                    await cursor.close()
+                    assert any(
+                        "SEARCH environment_observations USING PRIMARY KEY" in line
+                        for line in plan_lines
+                    ), f"{label} query did not seek PK: {plan_lines}"
+                    assert not any(
+                        "SCAN environment_observations" in line for line in plan_lines
+                    ), f"{label} query scanned environment_observations: {plan_lines}"
