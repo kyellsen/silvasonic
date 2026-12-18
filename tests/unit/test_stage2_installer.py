@@ -8557,3 +8557,185 @@ class TestS218R1ReleaseAndStateFsync:
             ev == ("fsync_dir", opt_dir) for ev in events[sw_idx + 1 : sw_idx + 5]
         ), "symlink parent dir not fsynced after rollback current switch"
 
+
+@pytest.mark.unit
+class TestS218R2TornReleaseRepair:
+    """s2-18 R2 (F1): torn current/previous releases are repaired atomically; conflicts refuse."""
+
+    @pytest.mark.parametrize(
+        "damage_mode",
+        ["corrupt_bytes", "truncated", "missing_file", "corrupt_manifest"],
+    )
+    def test_r2_torn_current_release_repaired_atomically_with_recorder_restart(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        damage_mode: str,
+    ) -> None:
+        """R2: torn file in current is repaired atomically without exposing an unverified tree."""
+        inst = _load_module(f"silvasonic_install_s218_r2_{damage_mode}", _INSTALL_SCRIPT)
+        root, _ = _setup_station_root(tmp_path)
+        rec_unit = "silvasonic-recorder@0869-0389-00000001.service"
+        bin_dir, log_file, _ = _install_fake_tools(tmp_path, root=root, active_units=[rec_unit])
+        _init_station_env(bin_dir, root)
+
+        tb_v1, rel_v1 = _build_stage2_tarball(
+            tmp_path / "v1", version="0.13.0", commit="a" * 40, stage=2
+        )
+        monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+        assert inst.main(["--root", str(root), "install", "--skip-models", str(tb_v1)]) == 0
+        capsys.readouterr()
+
+        final_dir = root / "opt" / "silvasonic" / "releases" / rel_v1
+        manifest = json.loads((final_dir / "manifest.json").read_text(encoding="utf-8"))
+        assert inst._release_dir_matches_manifest(final_dir, manifest)
+
+        # Simulate a power-cut torn release in `current`.
+        victim = final_dir / "release.env"
+        if damage_mode == "corrupt_bytes":
+            victim.write_bytes(b"CORRUPTED-RELEASE-ENV\n")
+        elif damage_mode == "truncated":
+            victim.write_bytes(b"")
+        elif damage_mode == "missing_file":
+            victim.unlink()
+        elif damage_mode == "corrupt_manifest":
+            (final_dir / "manifest.json").write_bytes(b"{truncated")
+
+        assert not inst._release_dir_matches_manifest(final_dir, manifest)
+        log_file.write_text("", encoding="utf-8")
+
+        # Record fsync, replace, symlink, and directory-exchange order.
+        order_log: list[tuple[str, Any]] = []
+        real_fsync = os.fsync
+        real_replace = os.replace
+        real_symlink = os.symlink
+        cur_link = root / "opt" / "silvasonic" / "current"
+
+        def _rec_fsync(fd: int) -> None:
+            st = os.fstat(fd)
+            try:
+                p = os.readlink(f"/proc/self/fd/{fd}")
+            except OSError:
+                p = f"<fd:{fd}>"
+            order_log.append(("fsync_dir" if stat.S_ISDIR(st.st_mode) else "fsync_file", p))
+            real_fsync(fd)
+
+        def _rec_replace(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
+            src_s, dst_s = str(src), str(dst)
+            order_log.append(("replace", (src_s, dst_s)))
+            # Must NEVER move final_dir away leaving `current` dangling!
+            assert src_s != str(final_dir), (
+                f"non-atomic rename moved live release {final_dir} out from under current"
+            )
+            if dst_s == str(cur_link):
+                # Target symlink must point to an already-verified tree.
+                target_rel = os.readlink(src_s)
+                target_dir = (cur_link.parent / target_rel).resolve()
+                assert inst._release_dir_matches_manifest(target_dir, manifest), (
+                    f"current switched to unverified tree {target_dir}"
+                )
+            real_replace(src, dst, *args, **kwargs)
+
+        def _rec_symlink(target: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
+            order_log.append(("symlink", (str(target), str(dst))))
+            real_symlink(target, dst, *args, **kwargs)
+
+        monkeypatch.setattr(inst.os, "fsync", _rec_fsync)
+        monkeypatch.setattr(inst.os, "replace", _rec_replace)
+        monkeypatch.setattr(inst.os, "symlink", _rec_symlink)
+
+        if hasattr(inst, "_atomic_exchange_dirs"):
+            real_exchange = inst._atomic_exchange_dirs
+
+            def _rec_exchange(stage_d: Path, target_d: Path) -> None:
+                # Stage tree MUST verify against manifest BEFORE atomic swap!
+                assert inst._release_dir_matches_manifest(stage_d, manifest), (
+                    f"stage tree {stage_d} was not verified before atomic exchange"
+                )
+                order_log.append(("exchange", (str(stage_d), str(target_d))))
+                real_exchange(stage_d, target_d)
+                # Immediately after exchange, `current` resolves to a verified tree!
+                assert inst._release_dir_matches_manifest(cur_link.resolve(), manifest), (
+                    "current did not resolve to a verified tree immediately after exchange"
+                )
+
+            monkeypatch.setattr(inst, "_atomic_exchange_dirs", _rec_exchange)
+
+        rc = inst.main(["--root", str(root), "install", "--skip-models", str(tb_v1)])
+        out = json.loads(capsys.readouterr().out)
+        assert rc == 0, out
+        assert out["ok"] is True
+        assert out["changed"] is True
+        assert out["release_id"] == rel_v1
+        assert inst._release_dir_matches_manifest(final_dir, manifest)
+        assert cur_link.resolve() == final_dir.resolve()
+        assert out["restarted_units"] == [rec_unit]
+
+        # Assert every release file was fsynced BEFORE the atomic exchange happened.
+        ex_indices = [i for i, ev in enumerate(order_log) if ev[0] == "exchange"]
+        assert ex_indices, f"expected atomic directory exchange during repair, got {order_log[:10]}"
+        ex_idx = ex_indices[0]
+        fsynced_before = [
+            ev[1]
+            for ev in order_log[:ex_idx]
+            if ev[0] == "fsync_file" and f".staging-{rel_v1}-" in ev[1]
+        ]
+        for entry in manifest["artifacts"]:
+            assert any(p.endswith(f"/{entry['path']}") for p in fsynced_before), (
+                f"repaired file {entry['path']!r} not fsynced before atomic swap"
+            )
+
+    def test_r2_torn_previous_repaired_while_intact_different_manifest_still_refused(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """R2: torn previous is repaired; intact release with conflicting manifest still refuses."""
+        inst = _load_module("silvasonic_install_s218_r2_prev", _INSTALL_SCRIPT)
+        root, _ = _setup_station_root(tmp_path)
+        bin_dir, _, _ = _install_fake_tools(tmp_path, root=root)
+        _init_station_env(bin_dir, root)
+
+        tb_v1, rel_v1 = _build_stage2_tarball(
+            tmp_path / "v1", version="0.13.0", commit="b" * 40, stage=2
+        )
+        tb_v2, rel_v2 = _build_stage2_tarball(
+            tmp_path / "v2", version="0.14.0", commit="c" * 40, stage=2
+        )
+        tb_v2_conflict, rel_v2_conflict = _build_stage2_tarball(
+            tmp_path / "v2_conflict",
+            version="0.14.0",
+            commit="c" * 40,
+            stage=2,
+            min_schema_version=99,
+        )
+        assert rel_v2_conflict == rel_v2
+
+        monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+        assert inst.main(["--root", str(root), "install", "--skip-models", str(tb_v1)]) == 0
+        assert inst.main(["--root", str(root), "install", "--skip-models", str(tb_v2)]) == 0
+        capsys.readouterr()
+
+        # Corrupt a file in `previous` (rel_v1), then install tb_v1 -> must repair and succeed.
+        prev_dir = root / "opt" / "silvasonic" / "releases" / rel_v1
+        prev_manifest = json.loads((prev_dir / "manifest.json").read_text(encoding="utf-8"))
+        (prev_dir / "release.env").write_bytes(b"TORN")
+        assert not inst._release_dir_matches_manifest(prev_dir, prev_manifest)
+
+        rc_rep = inst.main(["--root", str(root), "install", "--skip-models", str(tb_v1)])
+        out_rep = json.loads(capsys.readouterr().out)
+        assert rc_rep == 0, out_rep
+        assert inst._release_dir_matches_manifest(prev_dir, prev_manifest)
+        assert (root / "opt" / "silvasonic" / "current").resolve().name == rel_v1
+        assert (root / "opt" / "silvasonic" / "previous").resolve().name == rel_v2
+
+        # Intact `previous` (rel_v2) with a conflicting manifest MUST still be refused (exit 4).
+        rc_conf = inst.main(["--root", str(root), "install", "--skip-models", str(tb_v2_conflict)])
+        out_conf = json.loads(capsys.readouterr().out)
+        assert rc_conf == 4, out_conf
+        assert out_conf["ok"] is False
+        assert "different manifest" in out_conf["error"]
+
+
