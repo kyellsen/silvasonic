@@ -91,6 +91,20 @@ def test_capture_logs_sees_events_despite_module_scoped_configure():
 """
 
 
+_TESTS_FORCE_NO_CACHE = """
+import structlog
+from silvasonic.core.logging import configure_logging
+
+
+def test_configure_logging_forces_cache_false_and_keeps_other_args():
+    configure_logging("api")
+    cfg = structlog.get_config()
+    assert cfg["cache_logger_on_first_use"] is False
+    assert isinstance(cfg["logger_factory"], structlog.stdlib.LoggerFactory)
+    assert cfg["wrapper_class"] is structlog.stdlib.BoundLogger
+"""
+
+
 def _run_inner_pytest(
     pytester: pytest.Pytester,
     test_source: str,
@@ -154,6 +168,17 @@ class TestLoggingIsolationPlugin:
         result = _run_inner_pytest(
             pytester,
             _TESTS_OUTSIDE_FUNCTION_SCOPE,
+            conftest_source=_CONFTEST_WITH_PLUGIN,
+        )
+        result.assert_outcomes(passed=1)
+
+    def test_configure_logging_forces_cache_false_and_preserves_other_args(
+        self, pytester: pytest.Pytester
+    ) -> None:
+        """structlog.configure wrapper forces cache_logger_on_first_use=False only."""
+        result = _run_inner_pytest(
+            pytester,
+            _TESTS_FORCE_NO_CACHE,
             conftest_source=_CONFTEST_WITH_PLUGIN,
         )
         result.assert_outcomes(passed=1)

@@ -1,44 +1,35 @@
-"""Restore structlog and stdlib logging state around every test.
+"""Disable structlog logger caching for the test session and restore logging per test.
 
 Production entry points (``configure_logging()``, ``configure_uvicorn_logging()``,
 ``ServiceContext``) mutate process-global logging state:
 
-1. ``structlog.configure(..., cache_logger_on_first_use=True)`` installs a new
-   processors list and causes any ``BoundLoggerLazyProxy`` used while it is
-   active to overwrite its own ``bind`` method with a closure holding that
-   processors list.  A later ``structlog.configure(...)`` (or teardown restore)
-   replaces ``_CONFIG.default_processors`` with a *new* list, leaving already
-   cached proxies pinned to the old list so ``structlog.testing.capture_logs()``
-   in a later test captures nothing.
+1. ``configure_logging()`` calls ``structlog.configure(..., cache_logger_on_first_use=True)``.
+   Once any module-level ``BoundLoggerLazyProxy`` logs while caching is enabled,
+   it pins its ``bind`` closure to that processors list and bypasses later
+   ``structlog.testing.capture_logs()`` calls on the same xdist worker.
 2. ``root_logger.handlers.clear()`` removes pytest's ``LogCaptureHandler`` and
    replaces it with a stdout handler; ``configure_uvicorn_logging()`` also
    mutates ``uvicorn.*`` loggers (setting ``uvicorn.access.propagate = False``).
 3. ``structlog.contextvars`` bindings leak across tests if not cleared.
 
-This plugin resets ``structlog`` to clean defaults (both before and after each
-test, so mutations from non-function-scoped fixtures, import side effects, or
-background threads can never poison the baseline), clears every cached
-``BoundLoggerLazyProxy`` (both tracked via ``WeakSet`` and swept across loaded
-``silvasonic.*`` modules), clears ``structlog.contextvars``, strips leaked
-``ProcessorFormatter`` root handlers on setup, and restores root/named stdlib
-loggers on teardown.  Loaded via ``pytest_plugins`` in the root ``conftest.py``.
+At ``pytest_configure`` (before any service module is imported), this plugin
+wraps ``structlog.configure`` so every call during the session forces
+``cache_logger_on_first_use=False`` while preserving all other arguments, and
+calls ``structlog.reset_defaults()`` once.  An autouse fixture then resets
+``structlog`` config, ``structlog.contextvars``, and stdlib root/named loggers
+around every test.  Loaded via ``pytest_plugins`` in the root ``conftest.py``.
 """
 
 from __future__ import annotations
 
 import logging
-import sys
-import weakref
 from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
 
 import pytest
 import structlog
-from structlog._config import BoundLoggerLazyProxy
-
-#: Proxies that replaced their own ``bind`` method while caching was enabled.
-_cached_proxies: weakref.WeakSet[BoundLoggerLazyProxy] = weakref.WeakSet()
+import structlog._config
 
 _installed: bool = False
 
@@ -59,7 +50,7 @@ class _StdlibSnapshot:
 
 
 def install() -> None:
-    """Wrap ``BoundLoggerLazyProxy.bind`` once to track cached proxies.
+    """Wrap ``structlog.configure`` once so logger caching stays disabled in tests.
 
     Idempotent: safe to call from both ``pytest_configure`` and fixtures.
     """
@@ -67,62 +58,33 @@ def install() -> None:
     if _installed:
         return
 
-    original_bind = BoundLoggerLazyProxy.bind
+    original_configure = structlog.configure
 
-    def tracking_bind(self: BoundLoggerLazyProxy, **new_values: Any) -> Any:
-        result = original_bind(self, **new_values)
-        if "bind" in self.__dict__:
-            _cached_proxies.add(self)
-        return result
+    def _no_cache_configure(
+        processors: Any = None,
+        wrapper_class: Any = None,
+        context_class: Any = None,
+        logger_factory: Any = None,
+        cache_logger_on_first_use: bool | None = None,
+    ) -> None:
+        del cache_logger_on_first_use
+        original_configure(
+            processors=processors,
+            wrapper_class=wrapper_class,
+            context_class=context_class,
+            logger_factory=logger_factory,
+            cache_logger_on_first_use=False,
+        )
 
-    setattr(BoundLoggerLazyProxy, "bind", tracking_bind)  # noqa: B010 - patching the class
+    setattr(structlog, "configure", _no_cache_configure)  # noqa: B010 - patching module
+    setattr(structlog._config, "configure", _no_cache_configure)  # noqa: B010 - patching module
     _installed = True
 
 
-def _clear_module_proxies() -> int:
-    """Un-cache any ``BoundLoggerLazyProxy`` held at module scope in loaded modules."""
-    cleared = 0
-    for name, mod in list(sys.modules.items()):
-        if not (name.startswith(("silvasonic", "test_")) or ".test_" in name):
-            continue
-        mod_dict = getattr(mod, "__dict__", None)
-        if not mod_dict:
-            continue
-        for value in list(mod_dict.values()):
-            if (
-                isinstance(value, BoundLoggerLazyProxy)
-                and value.__dict__.pop("bind", None) is not None
-            ):
-                cleared += 1
-    return cleared
-
-
-def clear_cached_loggers(*, sweep_modules: bool = False) -> int:
-    """Reset every tracked ``BoundLoggerLazyProxy`` back to its lazy state.
-
-    Args:
-        sweep_modules: Also scan loaded ``silvasonic.*`` and test modules for
-            proxies that may have been cached outside ``tracking_bind``.
-
-    Returns:
-        Number of proxies whose cached ``bind`` closure was cleared.
-    """
-    cleared = 0
-    for proxy in list(_cached_proxies):
-        if proxy.__dict__.pop("bind", None) is not None:
-            cleared += 1
-    _cached_proxies.clear()
-    if sweep_modules:
-        cleared += _clear_module_proxies()
-    return cleared
-
-
 def reset_structlog() -> None:
-    """Reset structlog global config, cached proxies, and contextvars to defaults."""
-    needs_sweep = bool(_cached_proxies) or structlog.is_configured()
+    """Reset structlog global config and contextvars to clean defaults."""
     if structlog.is_configured():
         structlog.reset_defaults()
-    clear_cached_loggers(sweep_modules=needs_sweep)
     structlog.contextvars.clear_contextvars()
 
 
@@ -187,10 +149,10 @@ def _restore_stdlib(snapshot: _StdlibSnapshot) -> None:
 
 
 def pytest_configure(config: pytest.Config) -> None:
-    """Install the proxy-caching tracker before any test module runs."""
+    """Disable logger caching before any service module is imported."""
     del config
     install()
-    clear_cached_loggers(sweep_modules=True)
+    structlog.reset_defaults()
 
 
 @pytest.fixture(autouse=True)
