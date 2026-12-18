@@ -62,7 +62,7 @@ CONTRACTS: tuple[ContractSpec, ...] = (
     ),
     ContractSpec(
         name="segment-journal",
-        version="1.0.0",
+        version="1.1.0",
         model=SegmentJournalEntry,
         prose_doc="docs/arch/contracts/segment_journal.md",
     ),

@@ -918,6 +918,7 @@ pub fn run_lifecycle_with_hooks(
             None,
             Some(session_mover_handles),
             Some(Arc::clone(&shared_exit_deadline)),
+            None,
         );
         if let Some(ref mut ws_rt) = active_ws {
             ws_rt

@@ -2449,6 +2449,7 @@ fn d1_startup_completes_last_run_candidates_off_capture_path_and_verifies() {
             },
             processed: None,
         },
+        clock_reanchor: None,
     };
     append_journal_entry(&ws, &e0).unwrap();
 
@@ -2750,6 +2751,7 @@ fn r4_f3_journal_completion_thread_sets_absolute_nice_10() {
                 },
                 processed: None,
             },
+            clock_reanchor: None,
         },
     )
     .unwrap();
@@ -2917,6 +2919,7 @@ fn r4_f7_first_watchdog_ping_strictly_precedes_first_journal_read_and_candidate_
                 },
                 processed: None,
             },
+            clock_reanchor: None,
         },
     )
     .unwrap();
@@ -3523,6 +3526,7 @@ fn r11_5_reload_to_different_workspace_rescues_orphans_and_updates_status_while_
                 },
                 processed: None,
             },
+            clock_reanchor: None,
         },
     )
     .unwrap();
@@ -4305,6 +4309,7 @@ fn f4_rescued_orphan_from_prior_run_behind_later_journaled_run_gets_journaled() 
                 },
                 processed: None,
             },
+            clock_reanchor: None,
         },
     )
     .unwrap();

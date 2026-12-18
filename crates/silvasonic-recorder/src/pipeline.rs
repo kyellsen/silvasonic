@@ -16,7 +16,8 @@ use crate::capture::{
 use crate::clock::{format_rfc3339, is_clock_synced, now_utc_parts};
 use crate::config::{OutputFormat, RecorderConfig, SampleFormat, PROCESSED_SAMPLE_RATE_HZ};
 use crate::contracts::{
-    parse_rfc3339_utc_to_unix_ns, SegmentFileEntry, SegmentFiles, SegmentJournalEntry,
+    parse_rfc3339_utc_to_unix_ns, ClockReanchor, SegmentFileEntry, SegmentFiles,
+    SegmentJournalEntry,
 };
 use crate::dsp::{select_channels, ProcessedDsp};
 use crate::durable::{
@@ -40,17 +41,22 @@ use crate::wav::WavWriter;
 /// compensated by `buffered_s`).
 const REANCHOR_DRIFT_THRESHOLD_S: i64 = 2;
 
+/// Injectable wall-clock + sync-state callback for deterministic tests (`seq -> (secs, micros, synced)`).
+pub type ClockFn = Arc<dyn Fn(u64) -> (i64, u32, bool) + Send + Sync>;
+
 /// Shared per-sequence segment metadata registry ensuring `raw` and `processed`
-/// streams always receive identical microsecond-precision timestamps and
-/// `_unsynced` flags, anchoring lazily when the first audio frames arrive (C-6)
-/// and re-anchoring on NTP sync transitions, XRUN/overrun gaps, or wall drift
-/// `>= REANCHOR_DRIFT_THRESHOLD_S` (2 s).
+/// streams always receive identical microsecond-precision timestamps,
+/// `_unsynced` flags, and initial NTP re-anchor offset, anchoring lazily when
+/// the first audio frames arrive (C-6) and re-anchoring on NTP sync transitions,
+/// XRUN/overrun gaps, or wall drift `>= REANCHOR_DRIFT_THRESHOLD_S` (2 s).
 pub struct SegmentMetaRegistry {
     anchor: Option<(i64, u32)>,
     anchor_seq: u64,
     last_synced: bool,
+    had_unsynced: bool,
+    reanchor_emitted: bool,
     fast_mock: bool,
-    by_seq: HashMap<u64, (i64, u32, bool)>,
+    by_seq: HashMap<u64, (i64, u32, bool, Option<f64>)>,
 }
 
 impl SegmentMetaRegistry {
@@ -59,6 +65,8 @@ impl SegmentMetaRegistry {
             anchor: Some((anchor_unix_secs, 0)),
             anchor_seq: 0,
             last_synced: initial_synced,
+            had_unsynced: false,
+            reanchor_emitted: initial_synced,
             fast_mock,
             by_seq: HashMap::new(),
         }
@@ -71,14 +79,21 @@ impl SegmentMetaRegistry {
             anchor: None,
             anchor_seq: 0,
             last_synced: false,
+            had_unsynced: false,
+            reanchor_emitted: false,
             fast_mock,
             by_seq: HashMap::new(),
         }
     }
 
-    /// Resolve `(start_unix_secs, start_micros, clock_synced)` for `seq`.
+    /// Resolve `(start_unix_secs, start_micros, clock_synced, reanchor_offset_s)` for `seq`.
+    ///
+    /// `reanchor_offset_s` is `Some(offset_s)` at most once per run, on the first
+    /// synchronised segment (`seq >= 1`) following one or more unsynchronised
+    /// segments, carrying the exact measured wall-clock shift
+    /// `(cap_us - nominal_us) / 1e6` in seconds.
     #[allow(clippy::too_many_arguments)]
-    pub fn resolve_precise(
+    pub fn resolve_with_reanchor(
         &mut self,
         seq: u64,
         segment_duration_s: u32,
@@ -87,7 +102,7 @@ impl SegmentMetaRegistry {
         buffered_s: f64,
         clock_synced: bool,
         gap_occurred: bool,
-    ) -> (i64, u32, bool) {
+    ) -> (i64, u32, bool, Option<f64>) {
         if let Some(&cached) = self.by_seq.get(&seq) {
             return cached;
         }
@@ -99,11 +114,16 @@ impl SegmentMetaRegistry {
         let cap_secs = cap_us.div_euclid(1_000_000) as i64;
         let cap_micros = cap_us.rem_euclid(1_000_000) as u32;
 
-        let (seg_secs, seg_micros) = match self.anchor {
+        let (seg_secs, seg_micros, reanchor_offset_s) = match self.anchor {
             None => {
                 self.anchor = Some((cap_secs, cap_micros));
                 self.anchor_seq = seq;
-                (cap_secs, cap_micros)
+                if clock_synced {
+                    self.reanchor_emitted = true;
+                } else {
+                    self.had_unsynced = true;
+                }
+                (cap_secs, cap_micros, None)
             }
             Some((anchor_secs, anchor_micros)) => {
                 let nominal_secs = anchor_secs
@@ -137,21 +157,65 @@ impl SegmentMetaRegistry {
                     );
                     self.anchor = Some((cap_secs, cap_micros));
                     self.anchor_seq = seq;
-                    (cap_secs, cap_micros)
+                    let offset_opt = if ntp_just_synced
+                        && self.had_unsynced
+                        && !self.reanchor_emitted
+                        && seq >= 1
+                    {
+                        self.reanchor_emitted = true;
+                        Some(drift_us as f64 / 1_000_000.0)
+                    } else {
+                        if clock_synced {
+                            self.reanchor_emitted = true;
+                        } else {
+                            self.had_unsynced = true;
+                        }
+                        None
+                    };
+                    (cap_secs, cap_micros, offset_opt)
                 } else {
-                    (nominal_secs, anchor_micros)
+                    if !clock_synced {
+                        self.had_unsynced = true;
+                    } else {
+                        self.reanchor_emitted = true;
+                    }
+                    (nominal_secs, anchor_micros, None)
                 }
             }
         };
 
         self.last_synced = clock_synced;
         self.by_seq
-            .insert(seq, (seg_secs, seg_micros, clock_synced));
+            .insert(seq, (seg_secs, seg_micros, clock_synced, reanchor_offset_s));
         if self.by_seq.len() > 64 {
             let cutoff = seq.saturating_sub(16);
             self.by_seq.retain(|&k, _| k >= cutoff);
         }
-        (seg_secs, seg_micros, clock_synced)
+        (seg_secs, seg_micros, clock_synced, reanchor_offset_s)
+    }
+
+    /// Resolve `(start_unix_secs, start_micros, clock_synced)` for `seq`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_precise(
+        &mut self,
+        seq: u64,
+        segment_duration_s: u32,
+        wall_now_secs: i64,
+        wall_now_micros: u32,
+        buffered_s: f64,
+        clock_synced: bool,
+        gap_occurred: bool,
+    ) -> (i64, u32, bool) {
+        let (secs, micros, synced, _reanchor) = self.resolve_with_reanchor(
+            seq,
+            segment_duration_s,
+            wall_now_secs,
+            wall_now_micros,
+            buffered_s,
+            clock_synced,
+            gap_occurred,
+        );
+        (secs, micros, synced)
     }
 
     /// Resolve whole-second `(start_unix_secs, clock_synced)` for `seq`.
@@ -328,6 +392,7 @@ struct OpenSegment {
     stem: String,
     started_at_rfc3339: String,
     clock_synced: bool,
+    reanchor_offset_s: Option<f64>,
     target_frames: u64,
     frames_lost_before: u64,
 }
@@ -337,6 +402,7 @@ struct EnqueuedStreamMeta {
     stem: String,
     started_at_rfc3339: String,
     clock_synced: bool,
+    reanchor_offset_s: Option<f64>,
     frames_lost_before: u64,
     entry: SegmentFileEntry,
 }
@@ -354,6 +420,7 @@ struct PendingSegmentJournal {
     stem: String,
     started_at_rfc3339: String,
     clock_synced: bool,
+    reanchor_offset_s: Option<f64>,
     frames_lost_before: u64,
     raw_entry: Option<SegmentFileEntry>,
     proc_entry: Option<SegmentFileEntry>,
@@ -676,12 +743,16 @@ impl SegmentJournalAccumulator {
                 stem: meta.stem.clone(),
                 started_at_rfc3339: meta.started_at_rfc3339.clone(),
                 clock_synced: meta.clock_synced,
+                reanchor_offset_s: meta.reanchor_offset_s,
                 frames_lost_before: meta.frames_lost_before,
                 raw_entry: None,
                 proc_entry: None,
                 raw_state: StreamResolution::Pending,
                 proc_state: StreamResolution::Pending,
             });
+        if slot.reanchor_offset_s.is_none() {
+            slot.reanchor_offset_s = meta.reanchor_offset_s;
+        }
         match stream {
             "raw" => {
                 slot.frames_lost_before = meta.frames_lost_before;
@@ -711,6 +782,7 @@ impl SegmentJournalAccumulator {
                 stem: String::new(),
                 started_at_rfc3339: String::new(),
                 clock_synced: false,
+                reanchor_offset_s: None,
                 frames_lost_before: 0,
                 raw_entry: None,
                 proc_entry: None,
@@ -778,6 +850,11 @@ impl SegmentJournalAccumulator {
 
             let check_inter_run_gap = !self.inter_run_checked;
             self.inter_run_checked = true;
+            let clock_reanchor = done.reanchor_offset_s.map(|offset_s| ClockReanchor {
+                run_id: self.run_id.clone(),
+                at_sequence: seq,
+                offset_s,
+            });
             let entry = SegmentJournalEntry {
                 v: 1,
                 segment: done.stem,
@@ -787,6 +864,7 @@ impl SegmentJournalAccumulator {
                 clock_synced: done.clock_synced,
                 frames_lost_before: done.frames_lost_before,
                 files: SegmentFiles { raw, processed },
+                clock_reanchor,
             };
             let run_guard = self.active_runs.as_ref().map(|s| s.acquire(&self.run_id));
             ready.push(JournalWork::Append {
@@ -1024,6 +1102,7 @@ struct StreamWriter {
     open: Option<OpenSegment>,
     pending_frames_lost_before: u64,
     registry: Arc<Mutex<SegmentMetaRegistry>>,
+    clock_fn: Option<ClockFn>,
     mover: StreamMover,
     inject_write_delay_ms: u64,
     delay_injected: bool,
@@ -1057,6 +1136,7 @@ impl StreamWriter {
         journal_writer: JournalWriterHandle,
         session_fatal: Arc<SessionFatal>,
         written_frames: Arc<AtomicU64>,
+        clock_fn: Option<ClockFn>,
     ) -> Result<Self, WriterError> {
         let rename_fn: Option<RenameFn> = if injected_fault == Some(WriterFaultKind::RenameFailed) {
             Some(Arc::new(|_src, _dst| {
@@ -1184,6 +1264,7 @@ impl StreamWriter {
             open: None,
             pending_frames_lost_before: 0,
             registry,
+            clock_fn,
             mover,
             inject_write_delay_ms,
             delay_injected: false,
@@ -1208,11 +1289,16 @@ impl StreamWriter {
     }
 
     fn open_next(&mut self, buffered_s: f64, gap_occurred: bool) -> Result<(), WriterError> {
-        let (wall_now_secs, wall_now_micros) = now_utc_parts();
-        let clock_synced = is_clock_synced();
-        let (seg_start_secs, seg_start_micros, synced) = {
+        let (wall_now_secs, wall_now_micros, clock_synced) = match &self.clock_fn {
+            Some(f) => f(self.seq),
+            None => {
+                let (secs, micros) = now_utc_parts();
+                (secs, micros, is_clock_synced())
+            }
+        };
+        let (seg_start_secs, seg_start_micros, synced, reanchor_offset_s) = {
             let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
-            reg.resolve_precise(
+            reg.resolve_with_reanchor(
                 self.seq,
                 self.segment_duration_s,
                 wall_now_secs,
@@ -1295,6 +1381,7 @@ impl StreamWriter {
             stem,
             started_at_rfc3339,
             clock_synced: synced,
+            reanchor_offset_s,
             target_frames,
             frames_lost_before,
         });
@@ -1466,6 +1553,7 @@ impl StreamWriter {
                     stem: seg.stem,
                     started_at_rfc3339: seg.started_at_rfc3339,
                     clock_synced: seg.clock_synced,
+                    reanchor_offset_s: seg.reanchor_offset_s,
                     frames_lost_before: seg.frames_lost_before,
                     entry: file_entry,
                 },
@@ -1626,6 +1714,7 @@ pub fn run_pipeline_session_with_options(
         sync_fn_override,
         None,
         None,
+        None,
     )
 }
 
@@ -1650,6 +1739,7 @@ pub(crate) fn run_pipeline_session_with_workspace(
     sync_fn_override: Option<SyncFn>,
     shared_movers: Option<SessionMoverHandles>,
     shared_exit_deadline: Option<Arc<Mutex<Option<Instant>>>>,
+    clock_fn: Option<ClockFn>,
 ) -> PipelineOutcome {
     let run_id = run_id_override.unwrap_or_else(generate_run_id);
     let sync_fn = sync_fn_override;
@@ -1770,6 +1860,7 @@ pub(crate) fn run_pipeline_session_with_workspace(
                 writer_written_frames,
                 writer_drain_deadline,
                 shared_movers,
+                clock_fn,
             )
         }) {
         Ok(h) => h,
@@ -2135,6 +2226,44 @@ pub fn run_pipeline_once_with_fault(
     run_pipeline_once_with_hooks(cfg, status, stats, global_stop, fault, &[])
 }
 
+/// Like [`run_pipeline_once`], with an injectable clock source (`seq -> (secs, micros, synced)`)
+/// and optional `run_id_override` for deterministic clock-reanchor tests.
+pub fn run_pipeline_once_with_clock(
+    cfg: &RecorderConfig,
+    status: &Arc<StatusTracker>,
+    stats: &Arc<RecordingStats>,
+    global_stop: &Arc<AtomicBool>,
+    run_id_override: Option<String>,
+    clock_fn: ClockFn,
+) -> Result<(), String> {
+    match run_pipeline_session_with_workspace(
+        cfg,
+        status,
+        stats,
+        global_stop,
+        Some(global_stop),
+        None,
+        None,
+        None,
+        None,
+        None,
+        &[],
+        true,
+        None,
+        run_id_override,
+        None,
+        None,
+        None,
+        Some(clock_fn),
+    ) {
+        PipelineOutcome::CleanStop => Ok(()),
+        other => Err(other
+            .message()
+            .unwrap_or("pipeline stopped unexpectedly")
+            .to_string()),
+    }
+}
+
 /// Like [`run_pipeline_once`], with injectable writer faults and/or deterministic mock XRUNs.
 pub fn run_pipeline_once_with_hooks(
     cfg: &RecorderConfig,
@@ -2207,6 +2336,7 @@ fn run_writer_loop(
         Arc::new(AtomicU64::new(0)),
         Arc::new(Mutex::new(None)),
         None,
+        None,
     )
 }
 
@@ -2228,6 +2358,7 @@ fn run_writer_loop_with_opts(
     written_frames: Arc<AtomicU64>,
     drain_deadline: Arc<Mutex<Option<Instant>>>,
     shared_movers: Option<SessionMoverHandles>,
+    clock_fn: Option<ClockFn>,
 ) -> Result<(), WriterError> {
     let cap_ch = cfg.capture_channels as usize;
     let out_ch = cfg.output_channels as usize;
@@ -2324,6 +2455,7 @@ fn run_writer_loop_with_opts(
             journal_writer_handle.clone(),
             Arc::clone(&session_fatal),
             Arc::clone(&written_frames),
+            clock_fn.clone(),
         )?)
     } else {
         None
@@ -2367,6 +2499,7 @@ fn run_writer_loop_with_opts(
             journal_writer_handle,
             Arc::clone(&session_fatal),
             written_frames,
+            clock_fn,
         )?)
     } else {
         None
@@ -3665,6 +3798,7 @@ mod tests {
             journal_writer.handle(),
             session_fatal,
             written_frames,
+            None,
         )
         .expect("spawn StreamWriter");
 
@@ -3812,5 +3946,76 @@ mod tests {
                 && v.unjournaled_files == 0,
             "L3/R2: verify failed: {v:#?}"
         );
+    }
+
+    #[test]
+    fn rc5_reanchor_offset_emitted_once_at_first_synced_segment_after_unsynced() {
+        // Simulates a Raspberry Pi 5 booting 167.876 s behind real time:
+        // seq 0..2 are unsynced, NTP syncs at seq 3 with +167.876 s offset.
+        let mut reg = SegmentMetaRegistry::new_deferred(false);
+        let t0_secs: i64 = 1_797_546_527; // 2026-12-17T22:28:47Z
+        let t0_us: u32 = 114_000;
+
+        let (_, _, s0, r0) = reg.resolve_with_reanchor(0, 10, t0_secs, t0_us, 0.0, false, false);
+        assert!(!s0 && r0.is_none());
+        let (_, _, s1, r1) =
+            reg.resolve_with_reanchor(1, 10, t0_secs + 10, t0_us, 0.0, false, false);
+        assert!(!s1 && r1.is_none());
+        let (_, _, s2, r2) =
+            reg.resolve_with_reanchor(2, 10, t0_secs + 20, t0_us, 0.0, false, false);
+        assert!(!s2 && r2.is_none());
+
+        // At seq 3, nominal is t0 + 30.000 s (t0_secs + 30, 114_000 us).
+        // Wall clock jumped +167.876 s -> t0_secs + 197, 990_000 us.
+        let (sec3, us3, s3, r3) =
+            reg.resolve_with_reanchor(3, 10, t0_secs + 197, 990_000, 0.0, true, false);
+        assert!(s3);
+        assert_eq!((sec3, us3), (t0_secs + 197, 990_000));
+        let offset = r3.expect("first synced segment after unsynced must carry reanchor offset");
+        assert!((offset - 167.876).abs() < 1e-6, "got offset {offset}");
+
+        // Second stream resolving the same seq gets the exact cached reanchor offset.
+        let (sec3_b, us3_b, s3_b, r3_b) =
+            reg.resolve_with_reanchor(3, 10, t0_secs + 198, 500_000, 0.0, true, false);
+        assert_eq!((sec3_b, us3_b, s3_b, r3_b), (sec3, us3, s3, r3));
+
+        // Subsequent synced segment carries None.
+        let (_, _, s4, r4) =
+            reg.resolve_with_reanchor(4, 10, t0_secs + 207, 990_000, 0.0, true, false);
+        assert!(s4 && r4.is_none());
+
+        // Later flap synced -> unsynced -> synced does NOT emit a second reanchor.
+        let (_, _, s5, r5) =
+            reg.resolve_with_reanchor(5, 10, t0_secs + 217, 990_000, 0.0, false, false);
+        assert!(!s5 && r5.is_none());
+        let (_, _, s6, r6) =
+            reg.resolve_with_reanchor(6, 10, t0_secs + 228, 990_000, 0.0, true, false);
+        assert!(s6 && r6.is_none());
+    }
+
+    #[test]
+    fn rc5_reanchor_offset_absent_when_run_starts_synced_and_supports_negative_offset() {
+        // Run starting synced never emits clock_reanchor, even after a later flap.
+        let mut synced_reg = SegmentMetaRegistry::new_deferred(false);
+        let (_, _, s0, r0) =
+            synced_reg.resolve_with_reanchor(0, 10, 1_797_546_500, 0, 0.0, true, false);
+        assert!(s0 && r0.is_none());
+        let (_, _, s1, r1) =
+            synced_reg.resolve_with_reanchor(1, 10, 1_797_546_510, 0, 0.0, false, false);
+        assert!(!s1 && r1.is_none());
+        let (_, _, s2, r2) =
+            synced_reg.resolve_with_reanchor(2, 10, 1_797_546_525, 0, 0.0, true, false);
+        assert!(s2 && r2.is_none());
+
+        // Run starting ahead of real UTC emits a negative offset_s when NTP steps back.
+        let mut ahead_reg = SegmentMetaRegistry::new_deferred(false);
+        let (_, _, _, r0) =
+            ahead_reg.resolve_with_reanchor(0, 10, 1_797_547_000, 0, 0.0, false, false);
+        assert!(r0.is_none());
+        let (_, _, s1, r1) =
+            ahead_reg.resolve_with_reanchor(1, 10, 1_797_546_950, 500_000, 0.0, true, false);
+        assert!(s1);
+        let offset = r1.expect("negative offset must be emitted on first synced segment");
+        assert!((offset - (-59.5)).abs() < 1e-6, "got offset {offset}");
     }
 }

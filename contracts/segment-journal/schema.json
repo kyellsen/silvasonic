@@ -2,10 +2,39 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://silvasonic.de/contracts/segment-journal/v1.schema.json",
   "x-contract-name": "segment-journal",
-  "x-contract-version": "1.0.0",
+  "x-contract-version": "1.1.0",
   "x-source-model": "silvasonic.core.schemas.segment_journal.SegmentJournalEntry",
   "x-spec-doc": "docs/arch/contracts/segment_journal.md",
   "$defs": {
+    "ClockReanchor": {
+      "description": "Measured wall-clock offset when NTP synchronises a run that began unsynced.\n\nEmitted once per run on the first synchronised :class:`SegmentJournalEntry`\nafter one or more ``clock_synced: false`` segments.  Adding ``offset_s`` to\nthe pre-sync ``started_at`` of every unsynced segment with\n``sequence < at_sequence`` yields its corrected UTC start time.",
+      "properties": {
+        "run_id": {
+          "description": "8-character lowercase hex Recorder run identifier whose unsynced segments are re-anchored (matches the enclosing entry's run_id)",
+          "pattern": "^[0-9a-f]{8}$",
+          "title": "Run Id",
+          "type": "string"
+        },
+        "at_sequence": {
+          "description": "Zero-based segment sequence within run_id at which the clock became synchronised (matches the enclosing entry's sequence; segments with sequence < at_sequence were recorded before synchronisation)",
+          "minimum": 1,
+          "title": "At Sequence",
+          "type": "integer"
+        },
+        "offset_s": {
+          "description": "Signed wall-clock correction in seconds measured at re-anchor (reanchored_time - nominal_unsynced_time; positive when the unsynced clock was behind real UTC)",
+          "title": "Offset S",
+          "type": "number"
+        }
+      },
+      "required": [
+        "run_id",
+        "at_sequence",
+        "offset_s"
+      ],
+      "title": "ClockReanchor",
+      "type": "object"
+    },
     "SegmentFileEntry": {
       "description": "Metadata for one promoted audio stream file belonging to a segment.",
       "properties": {
@@ -135,6 +164,18 @@
     "files": {
       "$ref": "#/$defs/SegmentFiles",
       "description": "Promoted audio files belonging to this segment, keyed by stream ('raw', optional 'processed')"
+    },
+    "clock_reanchor": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ClockReanchor"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Optional clock re-anchor offset emitted once on the first synchronised entry of a run that began with an unsynchronised clock"
     }
   },
   "required": [
