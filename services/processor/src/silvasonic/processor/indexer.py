@@ -81,7 +81,7 @@ from silvasonic.core.database.schema import SchemaVersionError
 from silvasonic.core.database.types import from_epoch_us, to_epoch_us
 from silvasonic.core.schemas.segment_journal import SegmentJournalEntry
 from silvasonic.processor.modules.indexer_stats import IndexerStats
-from sqlalchemy import Integer, bindparam, delete, or_, select, text, type_coerce, update
+from sqlalchemy import Integer, and_, bindparam, delete, or_, select, text, type_coerce, update
 from sqlalchemy import cast as sql_cast
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import CursorResult
@@ -142,6 +142,9 @@ _MAX_RUN_REANCHORS = 256
 
 #: Maximum segment length assumed when bounding overlap-guard index seeks.
 _OVERLAP_LOOKBACK_US = 3600 * 1_000_000
+# Sub-millisecond rounding tolerance when checking corrected seq < at_sequence
+# against the same run's synced suffix (sequence >= at_sequence).
+_SAME_RUN_BOUNDARY_TOLERANCE_US = 1_000
 
 
 @dataclass(slots=True)
@@ -1718,7 +1721,17 @@ async def _apply_clock_reanchors(
                     ended_us_col.label("end_us"),
                 ).where(
                     Recording.microphone_id == microphone_id,
-                    or_(Recording.run_id.is_(None), Recording.run_id != reanchor.run_id),
+                    or_(
+                        Recording.run_id.is_(None),
+                        Recording.run_id != reanchor.run_id,
+                        and_(
+                            Recording.run_id == reanchor.run_id,
+                            or_(
+                                Recording.sequence.is_(None),
+                                Recording.sequence >= reanchor.at_sequence,
+                            ),
+                        ),
+                    ),
                     started_us_col < max_end_us,
                     started_us_col >= min_start_us - _OVERLAP_LOOKBACK_US,
                     ended_us_col > min_start_us,
@@ -1730,7 +1743,11 @@ async def _apply_clock_reanchors(
         has_overlap = False
         for _cand_id, _orig_dt, _corr_dt, cand_start, cand_end in proposed:
             for other_run_id, other_start, other_end in other_rows:
-                if cand_start < int(other_end) and int(other_start) < cand_end:
+                overlap_us = min(cand_end, int(other_end)) - max(cand_start, int(other_start))
+                threshold_us = (
+                    _SAME_RUN_BOUNDARY_TOLERANCE_US if other_run_id == reanchor.run_id else 0
+                )
+                if overlap_us > threshold_us:
                     has_overlap = True
                     conflict_run_id = other_run_id
                     break

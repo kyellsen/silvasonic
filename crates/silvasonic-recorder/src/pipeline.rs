@@ -56,6 +56,7 @@ pub struct SegmentMetaRegistry {
     had_unsynced: bool,
     reanchor_emitted: bool,
     fast_mock: bool,
+    prev_closed_end_us: Option<(u64, i128)>,
     by_seq: HashMap<u64, (i64, u32, bool, Option<f64>)>,
 }
 
@@ -68,6 +69,7 @@ impl SegmentMetaRegistry {
             had_unsynced: false,
             reanchor_emitted: initial_synced,
             fast_mock,
+            prev_closed_end_us: None,
             by_seq: HashMap::new(),
         }
     }
@@ -82,7 +84,21 @@ impl SegmentMetaRegistry {
             had_unsynced: false,
             reanchor_emitted: false,
             fast_mock,
+            prev_closed_end_us: None,
             by_seq: HashMap::new(),
+        }
+    }
+
+    /// Record the actual audio duration of a just-closed segment so that an
+    /// NTP re-anchor at `seq + 1` measures pure clock shift rather than a
+    /// short-segment deficit (for example after an XRUN cut).
+    pub fn record_closed_duration_us(&mut self, seq: u64, duration_us: i128) {
+        if self.prev_closed_end_us.is_some_and(|(s, _)| s == seq) {
+            return;
+        }
+        if let Some(&(seg_secs, seg_micros, _, _)) = self.by_seq.get(&seq) {
+            let start_us = i128::from(seg_secs) * 1_000_000 + i128::from(seg_micros);
+            self.prev_closed_end_us = Some((seq, start_us + duration_us.max(0)));
         }
     }
 
@@ -90,8 +106,9 @@ impl SegmentMetaRegistry {
     ///
     /// `reanchor_offset_s` is `Some(offset_s)` at most once per run, on the first
     /// synchronised segment (`seq >= 1`) following one or more unsynchronised
-    /// segments, carrying the exact measured wall-clock shift
-    /// `(cap_us - nominal_us) / 1e6` in seconds.
+    /// segments, carrying the exact measured wall-clock shift in seconds
+    /// (excluding any audio lost immediately before `seq` and any short-segment
+    /// deficit of `seq - 1`).
     #[allow(clippy::too_many_arguments)]
     pub fn resolve_with_reanchor(
         &mut self,
@@ -102,6 +119,33 @@ impl SegmentMetaRegistry {
         buffered_s: f64,
         clock_synced: bool,
         gap_occurred: bool,
+    ) -> (i64, u32, bool, Option<f64>) {
+        self.resolve_with_reanchor_and_gap(
+            seq,
+            segment_duration_s,
+            wall_now_secs,
+            wall_now_micros,
+            buffered_s,
+            clock_synced,
+            gap_occurred,
+            0.0,
+        )
+    }
+
+    /// Like [`Self::resolve_with_reanchor`], subtracting `gap_lost_s` (audio
+    /// dropped immediately before `seq`) from the reported `clock_reanchor`
+    /// offset so lost audio is never folded into the wall-clock shift.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_with_reanchor_and_gap(
+        &mut self,
+        seq: u64,
+        segment_duration_s: u32,
+        wall_now_secs: i64,
+        wall_now_micros: u32,
+        buffered_s: f64,
+        clock_synced: bool,
+        gap_occurred: bool,
+        gap_lost_s: f64,
     ) -> (i64, u32, bool, Option<f64>) {
         if let Some(&cached) = self.by_seq.get(&seq) {
             return cached;
@@ -163,7 +207,13 @@ impl SegmentMetaRegistry {
                         && seq >= 1
                     {
                         self.reanchor_emitted = true;
-                        Some(drift_us as f64 / 1_000_000.0)
+                        let base_unsynced_us = match self.prev_closed_end_us {
+                            Some((prev_seq, prev_end_us)) if prev_seq + 1 == seq => prev_end_us,
+                            _ => nominal_us,
+                        };
+                        let gap_lost_us = (gap_lost_s.max(0.0) * 1_000_000.0).round() as i128;
+                        let clock_offset_us = cap_us - (base_unsynced_us + gap_lost_us);
+                        Some(clock_offset_us as f64 / 1_000_000.0)
                     } else {
                         if clock_synced {
                             self.reanchor_emitted = true;
@@ -1296,9 +1346,10 @@ impl StreamWriter {
                 (secs, micros, is_clock_synced())
             }
         };
+        let gap_lost_s = (self.pending_frames_lost_before as f64) / f64::from(self.sample_rate_hz);
         let (seg_start_secs, seg_start_micros, synced, reanchor_offset_s) = {
             let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
-            reg.resolve_with_reanchor(
+            reg.resolve_with_reanchor_and_gap(
                 self.seq,
                 self.segment_duration_s,
                 wall_now_secs,
@@ -1306,6 +1357,7 @@ impl StreamWriter {
                 buffered_s,
                 clock_synced,
                 gap_occurred,
+                gap_lost_s,
             )
         };
         let final_name = build_segment_filename(
@@ -1534,6 +1586,12 @@ impl StreamWriter {
 
         let promoted_seq = self.seq;
         self.seq += 1;
+        let duration_us =
+            ((frames as f64 / f64::from(self.sample_rate_hz)) * 1_000_000.0).round() as i128;
+        {
+            let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+            reg.record_closed_duration_us(promoted_seq, duration_us);
+        }
 
         let file_entry = SegmentFileEntry {
             name: seg.final_name.clone(),
