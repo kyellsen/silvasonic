@@ -4018,4 +4018,106 @@ mod tests {
         let offset = r1.expect("negative offset must be emitted on first synced segment");
         assert!((offset - (-59.5)).abs() < 1e-6, "got offset {offset}");
     }
+
+    #[test]
+    fn rc5_reanchor_offset_excludes_audio_lost_at_same_boundary() {
+        use crate::contracts::parse_segment_journal_entry;
+        use crate::journal::list_journal_files;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        init_workspace(&ws).unwrap();
+
+        // 48 kHz, 1 s segments:
+        // seq 0 = 1.0 s (frames 0..48_000), seq 1 = 1.0 s (48_000..96_000),
+        // seq 2 is cut short at 0.5 s (24_000 frames) by an XRUN losing 4.0 s (192_000 frames),
+        // and NTP syncs on the very next segment (seq 3) with a +167.876 s wall-clock jump.
+        let base_s: i64 = 1_797_546_527;
+        let base_us: u32 = 114_000;
+        let clock_fn: ClockFn = Arc::new(move |seq: u64| {
+            if seq < 3 {
+                (base_s + seq as i64, base_us, false)
+            } else {
+                // seq 3 true wall-clock start = base + 2.5s (audio) + 4.0s (lost) + 167.876s (NTP)
+                // = base_s + 174 s + 490_000 us
+                let extra_s = (seq - 3) as i64;
+                (base_s + 174 + extra_s, 490_000, true)
+            }
+        });
+
+        let cfg = RecorderConfig {
+            workspace: ws.clone(),
+            device: "mock".to_string(),
+            mock_source: true,
+            fast_mock: true,
+            sample_rate_hz: 48_000,
+            capture_channels: 1,
+            output_channels: 1,
+            sample_format: SampleFormat::S16LE,
+            output_format: OutputFormat::Flac,
+            flac_compression_level: 0,
+            segment_duration_s: 1,
+            raw_enabled: true,
+            processed_enabled: false,
+            oneshot_segments: Some(9),
+            ring_buffer_s: 4,
+            ..RecorderConfig::default()
+        };
+
+        let status = StatusTracker::new("test-mic".to_string(), 1);
+        let stats = Arc::new(RecordingStats::new(300.0, 300.0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let xruns = [InjectedXrun {
+            at_frame: 2 * 48_000 + 24_000,
+            lost_frames: 4 * 48_000,
+        }];
+        let outcome = run_pipeline_session_with_workspace(
+            &cfg,
+            &status,
+            &stats,
+            &stop,
+            Some(&stop),
+            None,
+            None,
+            None,
+            None,
+            None,
+            &xruns,
+            true,
+            None,
+            Some("9a9b0001".to_string()),
+            None,
+            None,
+            None,
+            Some(clock_fn),
+        );
+        assert_eq!(outcome, PipelineOutcome::CleanStop);
+
+        let jfiles = list_journal_files(&ws).unwrap();
+        assert_eq!(jfiles.len(), 1);
+        let raw = std::fs::read_to_string(&jfiles[0]).unwrap();
+        let entries: Vec<SegmentJournalEntry> = raw
+            .lines()
+            .map(|l| parse_segment_journal_entry(l).expect("valid journal entry"))
+            .collect();
+        assert!(entries.len() >= 5);
+        assert_eq!(entries[2].files.raw.frames, 24_000);
+        assert_eq!(entries[3].frames_lost_before, 4 * 48_000);
+
+        let reanchor = entries[3]
+            .clock_reanchor
+            .as_ref()
+            .expect("seq 3 must carry clock_reanchor");
+        let s2_ns = parse_rfc3339_utc_to_unix_ns(&entries[2].started_at).unwrap();
+        let s3_ns = parse_rfc3339_utc_to_unix_ns(&entries[3].started_at).unwrap();
+        let s2_dur_s =
+            entries[2].files.raw.frames as f64 / f64::from(entries[2].files.raw.sample_rate_hz);
+        let corrected_s2_end_s = (s2_ns as f64 / 1e9) + reanchor.offset_s + s2_dur_s;
+        let gap_between_s2_and_s3_s = (s3_ns as f64 / 1e9) - corrected_s2_end_s;
+        assert!(
+            (gap_between_s2_and_s3_s - 4.0).abs() < 1e-3,
+            "clock_reanchor.offset_s must exclude lost audio and short-segment deficit; expected 4.0 s gap between corrected seq 2 and seq 3, got {gap_between_s2_and_s3_s:.6} s (offset_s={})",
+            reanchor.offset_s
+        );
+    }
 }

@@ -1197,6 +1197,104 @@ class TestClockReanchorCorrection:
         finally:
             await engine.dispose()
 
+    async def test_reanchor_same_run_overlap_keeps_unsynced_and_warns(
+        self, station_db: Path, tmp_path: Path
+    ) -> None:
+        """An inflated offset that overlaps same-run synced segments stays unsynced and warns."""
+        engine = create_station_engine(station_db)
+        try:
+            factory = async_sessionmaker(engine, expire_on_commit=False)
+            ws_name = "mic-rc5-same-overlap"
+            mic = Microphone(
+                hardware_id="hw-rc5-same-overlap",
+                name="RC5 Same-Run Overlap Mic",
+                serial_number="SN-RC5-SAME",
+                model="Test",
+                hardware={},
+                workspace_name=ws_name,
+            )
+            async with factory() as session:
+                session.add(mic)
+                await session.commit()
+
+            raw_dir = tmp_path / ws_name / "data" / "raw"
+            raw_dir.mkdir(parents=True)
+            jdir = tmp_path / ws_name / "journal"
+            jdir.mkdir(parents=True)
+            jpath = jdir / "segments-2026-12-17.jsonl"
+
+            # No prior run exists at all; seq 0..1 are unsynced, seq 2 starts at 22:31:07Z.
+            # Inflated offset +125.0 s shifts seq 1 (22:28:57..22:29:07) to 22:31:02..22:31:12,
+            # overlapping same-run seq 2 (22:31:07..22:31:17) by 5 seconds!
+            stem_0 = "2026-12-17T22-28-47Z_10s_5a3e0001_00000000_unsynced"
+            stem_1 = "2026-12-17T22-28-57Z_10s_5a3e0001_00000001_unsynced"
+            stem_2 = "2026-12-17T22-31-07Z_10s_5a3e0001_00000002"
+            for stem in (stem_0, stem_1, stem_2):
+                (raw_dir / f"{stem}.flac").write_bytes(b"s" * 64)
+            self._append_entry(
+                jpath,
+                stem=stem_0,
+                run_id="5a3e0001",
+                sequence=0,
+                started_at="2026-12-17T22:28:47.000000Z",
+                clock_synced=False,
+            )
+            self._append_entry(
+                jpath,
+                stem=stem_1,
+                run_id="5a3e0001",
+                sequence=1,
+                started_at="2026-12-17T22:28:57.000000Z",
+                clock_synced=False,
+            )
+            self._append_entry(
+                jpath,
+                stem=stem_2,
+                run_id="5a3e0001",
+                sequence=2,
+                started_at="2026-12-17T22:31:07.000000Z",
+                clock_synced=True,
+                clock_reanchor={
+                    "run_id": "5a3e0001",
+                    "at_sequence": 2,
+                    "offset_s": 125.0,
+                },
+            )
+
+            with structlog.testing.capture_logs() as logs:
+                async with factory() as session:
+                    await indexer.index_recordings(session, tmp_path, state=indexer.IndexerState())
+
+            async with factory() as session:
+                rows = (
+                    (
+                        await session.execute(
+                            select(Recording)
+                            .where(Recording.run_id == "5a3e0001")
+                            .order_by(Recording.sequence)
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+            assert len(rows) == 3
+            assert rows[0].time_quality == "unsynced"
+            assert rows[0].original_started_at is None
+            assert rows[1].time_quality == "unsynced"
+            assert rows[1].original_started_at is None
+            assert rows[2].time_quality == "synced"
+
+            overlap_warnings = [
+                e
+                for e in logs
+                if e.get("event") == "indexer.clock_reanchor_overlap"
+                and e.get("run_id") == "5a3e0001"
+                and e.get("conflicting_run_id") == "5a3e0001"
+            ]
+            assert len(overlap_warnings) == 1
+        finally:
+            await engine.dispose()
+
     async def test_run_without_reanchor_stays_unsynced(
         self, station_db: Path, tmp_path: Path
     ) -> None:
