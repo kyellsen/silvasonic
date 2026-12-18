@@ -8395,7 +8395,7 @@ class TestS218R1ReleaseAndStateFsync:
     def test_r1_install_fsyncs_release_and_dirs_before_symlink_switch_and_syncs_state(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
     ) -> None:
-        """R1: install under --root fsyncs every release file + dir before symlink, and parent after."""
+        """R1: install under --root fsyncs release files + dirs before symlink and parent after."""
         inst = _load_module("silvasonic_install_s218_r1_install", _INSTALL_SCRIPT)
         root, data_root = _setup_station_root(tmp_path)
         db_path = data_root / "database" / "silvasonic.db"
@@ -8403,7 +8403,7 @@ class TestS218R1ReleaseAndStateFsync:
         bin_dir, _, _ = _install_fake_tools(tmp_path, root=root)
         _init_station_env(bin_dir, root)
 
-        tb_v1, rel_v1 = _build_stage2_tarball(
+        tb_v1, _rel_v1 = _build_stage2_tarball(
             tmp_path / "v1",
             version="0.13.0",
             commit="1" * 40,
@@ -8421,12 +8421,15 @@ class TestS218R1ReleaseAndStateFsync:
         )
 
         monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
-        assert (
-            inst.main(
-                ["--root", str(root), "install", "--skip-models", "--containers-stopped", str(tb_v1)]
-            )
-            == 0
-        )
+        v1_argv = [
+            "--root",
+            str(root),
+            "install",
+            "--skip-models",
+            "--containers-stopped",
+            str(tb_v1),
+        ]
+        assert inst.main(v1_argv) == 0
         capsys.readouterr()
 
         events = self._install_fsync_recorder(monkeypatch, inst)
@@ -8465,7 +8468,9 @@ class TestS218R1ReleaseAndStateFsync:
         mf = json.loads((Path(final_dir) / "manifest.json").read_text(encoding="utf-8"))
         expected_rels = {entry["path"] for entry in mf["artifacts"]} | {"manifest.json"}
         fsynced_before_rename = [
-            ev[1] for ev in events[:rename_idx] if ev[0] == "fsync_file" and f".staging-{rel_v2}-" in ev[1]
+            ev[1]
+            for ev in events[:rename_idx]
+            if ev[0] == "fsync_file" and f".staging-{rel_v2}-" in ev[1]
         ]
         for rel in expected_rels:
             assert any(p.endswith(f"/{rel}") for p in fsynced_before_rename), (
@@ -8480,7 +8485,7 @@ class TestS218R1ReleaseAndStateFsync:
         ]
         assert stage_dir_fsyncs, "release staging directory was not fsynced before rename"
 
-        # Release dir and its parent (`releases/`) were fsynced after rename and before first symlink switch.
+        # Release dir and `releases/` parent fsynced after rename and before first symlink switch.
         between_rename_and_switch = events[rename_idx + 1 : first_switch_idx]
         assert ("fsync_dir", final_dir) in between_rename_and_switch, (
             f"release dir {final_dir} not fsynced after rename before symlink switch"
@@ -8499,10 +8504,16 @@ class TestS218R1ReleaseAndStateFsync:
             "symlink parent dir not fsynced after current symlink switch"
         )
 
-        # Migration record and managed-host-files state/pending marker each synced file + parent dir.
-        for state_rel in ("opt/silvasonic/last-migration.json", "opt/silvasonic/managed-host-files.json"):
+        # Migration record and managed-host-files marker each synced file + parent dir.
+        state_rels = (
+            "opt/silvasonic/last-migration.json",
+            "opt/silvasonic/managed-host-files.json",
+        )
+        for state_rel in state_rels:
             target_str = str(root / state_rel)
-            replaces = [i for i, ev in enumerate(events) if ev[0] == "replace" and ev[2] == target_str]
+            replaces = [
+                i for i, ev in enumerate(events) if ev[0] == "replace" and ev[2] == target_str
+            ]
             assert replaces, f"expected atomic replace for {state_rel}"
             for rep_idx in replaces:
                 assert any(
@@ -8537,7 +8548,9 @@ class TestS218R1ReleaseAndStateFsync:
 
         opt_dir = str((root / "opt" / "silvasonic").resolve())
         cur_link = str(root / "opt" / "silvasonic" / "current")
-        cur_switches = [i for i, ev in enumerate(events) if ev[0] == "replace" and ev[2] == cur_link]
+        cur_switches = [
+            i for i, ev in enumerate(events) if ev[0] == "replace" and ev[2] == cur_link
+        ]
         assert cur_switches, "expected current symlink switch during rollback"
         sw_idx = cur_switches[0]
         assert any(

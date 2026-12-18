@@ -1664,6 +1664,26 @@ def _ensure_data_root_dir_as_owner(
         os.close(cur_fd)
 
 
+def _fsync_fd(fd: int) -> None:
+    """Flush file descriptor ``fd`` to durable storage."""
+    os.fsync(fd)
+
+
+def _fsync_dir(dir_path: Path) -> None:
+    """Fsync directory ``dir_path`` so renames, links, and unlinks inside it are durable."""
+    fd = os.open(dir_path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        _fsync_fd(fd)
+    finally:
+        os.close(fd)
+
+
+def _fsync_dir_tree(tree_root: Path) -> None:
+    """Fsync every directory under ``tree_root`` bottom-up, ending with ``tree_root`` itself."""
+    for dirpath, _dirnames, _filenames in os.walk(tree_root, topdown=False):
+        _fsync_dir(Path(dirpath))
+
+
 def _atomic_write_bytes(
     dest: Path,
     content: bytes,
@@ -1686,11 +1706,12 @@ def _atomic_write_bytes(
         with tmp.open("wb") as fh:
             fh.write(content)
             fh.flush()
-            os.fsync(fh.fileno())
-        os.chmod(tmp, mode)
-        if os.geteuid() == 0 and uid is not None and gid is not None:
-            os.chown(tmp, uid, gid)
+            os.fchmod(fh.fileno(), mode)
+            if os.geteuid() == 0 and uid is not None and gid is not None:
+                os.fchown(fh.fileno(), uid, gid)
+            _fsync_fd(fh.fileno())
         os.replace(tmp, dest)
+        _fsync_dir(dest.parent)
     finally:
         if tmp.exists():
             tmp.unlink()
@@ -1708,6 +1729,7 @@ def _atomic_symlink(link_path: Path, target: str, *, root: Path | None = None) -
             tmp.unlink()
         os.symlink(target, tmp)
         os.replace(tmp, link_path)
+        _fsync_dir(link_path.parent)
     finally:
         if tmp.exists() or tmp.is_symlink():
             tmp.unlink()
@@ -1804,6 +1826,7 @@ def _unpack_release(
         shutil.rmtree(stage_dir)
 
     try:
+        is_root = os.geteuid() == 0
         stage_dir.mkdir(mode=0o755)
         if tarball_path is not None:
             extracted: set[str] = set()
@@ -1846,6 +1869,7 @@ def _unpack_release(
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     hasher = hashlib.sha256()
                     written = 0
+                    mode = 0o755 if is_exec else 0o644
                     with dest.open("wb") as out_fh:
                         while True:
                             chunk = fh.read(_TAR_STREAM_CHUNK_BYTES)
@@ -1860,14 +1884,18 @@ def _unpack_release(
                                 )
                             hasher.update(chunk)
                             out_fh.write(chunk)
-                    actual_sha = hasher.hexdigest()
-                    if written != exp_size or actual_sha != exp_sha:
-                        raise InstallerError(
-                            EXIT_VERIFICATION,
-                            f"tarball changed during unpack: checksum/size mismatch for "
-                            f"{member.name}",
-                        )
-                    os.chmod(dest, 0o755 if is_exec else 0o644)
+                        actual_sha = hasher.hexdigest()
+                        if written != exp_size or actual_sha != exp_sha:
+                            raise InstallerError(
+                                EXIT_VERIFICATION,
+                                f"tarball changed during unpack: checksum/size mismatch for "
+                                f"{member.name}",
+                            )
+                        out_fh.flush()
+                        os.fchmod(out_fh.fileno(), mode)
+                        if is_root:
+                            os.fchown(out_fh.fileno(), 0, 0)
+                        _fsync_fd(out_fh.fileno())
                     extracted.add(member.name)
             expected_all = set(expected_artifacts) | {"manifest.json"}
             missing = sorted(expected_all - extracted)
@@ -1880,23 +1908,23 @@ def _unpack_release(
             for rel_path in sorted(files):
                 dest = stage_dir / rel_path
                 dest.parent.mkdir(parents=True, exist_ok=True)
-                dest.write_bytes(files[rel_path])
                 mode = 0o755 if rel_path in exec_paths else 0o644
-                os.chmod(dest, mode)
+                with dest.open("wb") as out_fh:
+                    out_fh.write(files[rel_path])
+                    out_fh.flush()
+                    os.fchmod(out_fh.fileno(), mode)
+                    if is_root:
+                        os.fchown(out_fh.fileno(), 0, 0)
+                    _fsync_fd(out_fh.fileno())
 
-        # Ensure root ownership and non-group/world writability on every directory and file.
-        is_root = os.geteuid() == 0
-        for dirpath, _dirnames, filenames in os.walk(stage_dir):
+        # Ensure root ownership and non-group/world writability on every directory, then fsync
+        # every directory bottom-up so the entire staged tree is durable before renaming.
+        for dirpath, _dirnames, _filenames in os.walk(stage_dir):
             dp = Path(dirpath)
             os.chmod(dp, 0o755)
             if is_root:
                 os.chown(dp, 0, 0)
-            for fname in filenames:
-                fp = dp / fname
-                cur_mode = fp.stat().st_mode & 0o777
-                os.chmod(fp, cur_mode & ~0o022)
-                if is_root:
-                    os.chown(fp, 0, 0)
+        _fsync_dir_tree(stage_dir)
 
         if final_dir.exists():
             backup_old = releases_root / f".replaced-{release_id}-{os.getpid()}"
@@ -1908,9 +1936,14 @@ def _unpack_release(
             except OSError:
                 os.replace(backup_old, final_dir)
                 raise
+            _fsync_dir(final_dir)
+            _fsync_dir(releases_root)
             shutil.rmtree(backup_old)
+            _fsync_dir(releases_root)
         else:
             os.replace(stage_dir, final_dir)
+            _fsync_dir(final_dir)
+            _fsync_dir(releases_root)
     finally:
         if stage_dir.exists():
             shutil.rmtree(stage_dir)
@@ -3503,10 +3536,11 @@ def _ensure_encryption_key(
             if os.geteuid() == 0:
                 os.fchown(fd, 0, 0)
             os.write(fd, raw_key.encode("ascii"))
-            os.fsync(fd)
+            _fsync_fd(fd)
         finally:
             os.close(fd)
         os.replace(tmp_path, key_path)
+        _fsync_dir(key_path.parent)
     finally:
         if tmp_path.exists() or tmp_path.is_symlink():
             with contextlib.suppress(OSError):
@@ -3905,11 +3939,12 @@ def _write_preserved_bytes_strict(
         with os.fdopen(fd, "wb") as fh:
             fh.write(content)
             fh.flush()
-            os.fsync(fh.fileno())
             if os.geteuid() == 0:
                 os.fchown(fh.fileno(), uid, gid)
             os.fchmod(fh.fileno(), clean_mode)
+            _fsync_fd(fh.fileno())
         os.replace(tmp, dest)
+        _fsync_dir(dest.parent)
     except BaseException:
         with contextlib.suppress(OSError):
             tmp.unlink()
@@ -5298,6 +5333,7 @@ def _clear_last_migration_record(root: Path) -> None:
     if path.exists() or path.is_symlink():
         with contextlib.suppress(OSError):
             path.unlink()
+            _fsync_dir(path.parent)
 
 
 def _read_release_manifest_dict(release_dir: Path) -> dict[str, Any] | None:
@@ -6115,6 +6151,7 @@ def _execute_rollback(
                 prev_link = root / _PREVIOUS_REL
                 if prev_link.exists() or prev_link.is_symlink():
                     prev_link.unlink()
+                    _fsync_dir(prev_link.parent)
 
     rb_apply_changes: dict[str, Any] = {}
     host_changed = apply_host_files(
@@ -7065,6 +7102,7 @@ def _cmd_install_unlocked(
                 cur_link = root / _CURRENT_REL
                 if cur_link.exists() or cur_link.is_symlink():
                     cur_link.unlink()
+                    _fsync_dir(cur_link.parent)
                 restored_fresh: list[str] = []
                 _remove_all_managed_host_files(root, actions=actions, restored_out=restored_fresh)
                 if active_preserved_fresh:
