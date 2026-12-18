@@ -396,8 +396,10 @@ strictly the template's binding vocabulary (`push`, `paths.<tier>`, and
 - **Only three narrowings exist**, each proved against the live tree by unit
   tests in `tests/unit/test_scripts_tiers.py`:
   1. **Docs-only (`docs/**` and `**/*.md` in `none`)** — selects `unit` only
-     (static gate + unit tests + `mkdocs build --strict`, skipping containers,
-     Rust, web, and PR bundle jobs). Files under `docs/` or `*.md` that a
+     (static gate + always-on unit tests + `mkdocs build --strict`, skipping
+     containers, Rust, web, and PR bundle jobs; because `unit` is always on,
+     docs-only PRs take ~9 min on GitHub rather than the earlier static-only
+     ~2–3 min check). Files under `docs/` or `*.md` that a
      non-unit tier, Rust test, or Containerfile reads (`docs/api/*.yaml`,
      `docs/api/*.yml`, `deploy/native/README.md`,
      `services/bats/models/ATTRIBUTION.md`,
