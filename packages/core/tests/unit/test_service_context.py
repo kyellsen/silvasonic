@@ -581,6 +581,13 @@ class TestServiceContextNativeMode:
         monkeypatch.delenv("WATCHDOG_PID", raising=False)
 
         events: list[str] = []
+        first_watchdog = asyncio.Event()
+
+        def _on_watchdog() -> bool:
+            events.append("WATCHDOG")
+            first_watchdog.set()
+            return True
+
         with (
             patch(
                 "silvasonic.core.service_context.sd_notify.ready",
@@ -588,7 +595,7 @@ class TestServiceContextNativeMode:
             ),
             patch(
                 "silvasonic.core.service_context.sd_notify.watchdog",
-                side_effect=lambda: events.append("WATCHDOG") or True,
+                side_effect=_on_watchdog,
             ),
             patch(
                 "silvasonic.core.service_context.sd_notify.stopping",
@@ -604,7 +611,7 @@ class TestServiceContextNativeMode:
             await ctx.setup()
             try:
                 assert events[0] == "READY"
-                await asyncio.sleep(0.08)
+                await asyncio.wait_for(first_watchdog.wait(), timeout=5.0)
                 before_unhealthy = events.count("WATCHDOG")
                 assert before_unhealthy >= 1
 
@@ -771,9 +778,17 @@ class TestServiceContextNativeMode:
         monkeypatch.delenv("WATCHDOG_PID", raising=False)
 
         ticks: list[str] = []
+        second_tick = asyncio.Event()
+
+        def _on_watchdog() -> bool:
+            ticks.append("WATCHDOG")
+            if len(ticks) >= 2:
+                second_tick.set()
+            return True
+
         with patch(
             "silvasonic.core.service_context.sd_notify.watchdog",
-            side_effect=lambda: ticks.append("WATCHDOG") or True,
+            side_effect=_on_watchdog,
         ):
             ctx = ServiceContext(
                 service_name="controller",
@@ -783,7 +798,7 @@ class TestServiceContextNativeMode:
             )
             await ctx.setup()
             try:
-                await asyncio.sleep(0.14)
+                await asyncio.wait_for(second_tick.wait(), timeout=5.0)
             finally:
                 await ctx.teardown()
 
