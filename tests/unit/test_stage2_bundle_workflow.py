@@ -580,10 +580,13 @@ class TestStage2BundleWorkflow:
         assert "--root" in proof_run
         assert "init-env" in proof_run
         assert "--skip-models" in proof_run
+        assert "--offline-models" in proof_run
+        assert "--models-cache" in proof_run
         assert "--no-start-target" in proof_run
+        assert "=== Proof 6:" in proof_run
 
         py_blocks = _PYEOF_BLOCK_RE.findall(proof_run)
-        assert len(py_blocks) >= 3, "expected embedded Python proof blocks"
+        assert len(py_blocks) >= 4, "expected embedded Python proof blocks including Proof 6"
         for idx, block in enumerate(py_blocks):
             ast.parse(block, filename=f"stage2-bundle.yml:PYEOF[{idx}]")
 
@@ -807,6 +810,106 @@ class TestStage2BundleWorkflow:
             check=False,
         )
         assert wrong_res.returncode != 0
+
+    def test_proof6_offline_models_cache_runs_end_to_end_against_real_install_py(
+        self, tmp_path: Path
+    ) -> None:
+        """s2-16 R5: Proof 6 runs real install.py --offline-models on cache and fails on miss."""
+        installer_tests_path = _ROOT / "tests" / "unit" / "test_stage2_installer.py"
+        spec = importlib.util.spec_from_file_location(
+            "_stage2_installer_fixture_p6", installer_tests_path
+        )
+        assert spec is not None and spec.loader is not None
+        installer_fixture = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(installer_fixture)
+
+        model_bytes = b"PROOF6-REAL-BUNDLE-MODEL" * 8
+        tarball_path, release_id = installer_fixture._build_stage2_tarball(
+            tmp_path,
+            stage=2,
+            models=[
+                {
+                    "id": "proof6-bundle-model",
+                    "path": "birdnet/real-bundle.onnx",
+                    "source_url": "https://127.0.0.1:1/unreachable-bundle.onnx",
+                    "size_bytes": len(model_bytes),
+                    "sha256": hashlib.sha256(model_bytes).hexdigest(),
+                    "license": "MIT",
+                }
+            ],
+        )
+
+        steps: list[dict[str, Any]] = _load(_WORKFLOW)["jobs"]["bundle"]["steps"]
+        proof_run = str(next(step for step in steps if step.get("id") == "prove")["run"])
+        start_marker = 'echo "=== Proof 6:'
+        start_idx = proof_run.index(start_marker)
+        end_idx = proof_run.index("PROOF_EOF", start_idx)
+        proof6_section = proof_run[start_idx:end_idx]
+
+        stage_dir = tmp_path / "stage"
+        stage_dir.mkdir(mode=0o700)
+        shutil.copy2(_ROOT / "deploy" / "native" / "install.py", stage_dir / "install.py")
+        shutil.copy2(tarball_path, stage_dir / tarball_path.name)
+
+        fake_bin = tmp_path / "fake-bin"
+        fake_bin.mkdir()
+        for tool_name, body in (
+            (
+                "systemctl",
+                '#!/bin/sh\nif [ "$1" = "is-active" ]; then echo inactive; exit 3; fi\nexit 0\n',
+            ),
+            ("udevadm", "#!/bin/sh\nexit 0\n"),
+            ("systemd-tmpfiles", "#!/bin/sh\nexit 0\n"),
+        ):
+            t = fake_bin / tool_name
+            t.write_text(body, encoding="utf-8")
+            t.chmod(0o755)
+
+        extra_bin = tmp_path / "extra-bin"
+        extra_bin.mkdir()
+        runuser_shim = extra_bin / "runuser"
+        runuser_shim.write_text(
+            f"#!{sys.executable}\n"
+            "import subprocess, sys\n"
+            "args = sys.argv[1:]\n"
+            "cmd = args[args.index('--') + 1:]\n"
+            "sys.exit(subprocess.run(cmd, check=False).returncode)\n",
+            encoding="utf-8",
+        )
+        runuser_shim.chmod(0o755)
+        (extra_bin / "python3").symlink_to(sys.executable)
+        caddy_standin = extra_bin / "caddy-2.6.2"
+        caddy_standin.write_text(
+            "#!/bin/sh\necho 'v2.6.2 h1:synthetic'\nexit 0\n", encoding="utf-8"
+        )
+        caddy_standin.chmod(0o755)
+
+        offline_work = tmp_path / "offline-proof"
+        adapted = (
+            proof6_section.replace("/root/silvasonic-stage2-proof", str(stage_dir))
+            .replace("/tmp/silvasonic-offline-proof", str(offline_work))
+            .replace(" -o silvasonic -g silvasonic", "")
+            .replace(
+                'install -m 0755 /usr/bin/caddy "$OFFLINE_ROOT/usr/bin/caddy"',
+                f'install -m 0755 "{caddy_standin}" "$OFFLINE_ROOT/usr/bin/caddy"',
+            )
+            .replace(
+                'install -m 0755 /usr/bin/caddy "$CACHE_ROOT/usr/bin/caddy"',
+                f'install -m 0755 "{caddy_standin}" "$CACHE_ROOT/usr/bin/caddy"',
+            )
+        )
+
+        script = (
+            "set -euo pipefail\n"
+            f'TARBALL_NAME="{tarball_path.name}"\n'
+            f'RELEASE_ID="{release_id}"\n'
+            f'INSTALL_PATH="{fake_bin}:{extra_bin}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"\n'
+            f'export PATH="{extra_bin}:$PATH"\n'
+            f"{adapted}\n"
+        )
+        res = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
+        assert res.returncode == 0, f"Proof 6 failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+        assert "Verified offline model-cache install" in res.stdout
 
     @pytest.mark.parametrize(
         "result_file",
