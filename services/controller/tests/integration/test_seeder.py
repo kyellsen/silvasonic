@@ -260,6 +260,33 @@ class TestRunAllSeedersIntegration:
         assert user_count == 0, "users table must remain empty after seeding (ADR-0034)"
         assert modules == {"birdnet": True, "bats": False, "cloud_sync": False}
 
+    async def test_default_config_dir_is_isolated_from_checkout_override(
+        self,
+        station_db: Path,
+        tmp_path_factory: pytest.TempPathFactory,
+    ) -> None:
+        """Shared fixture points ConfigSeeder at a clean tmp dir without defaults.override.yml."""
+        from silvasonic.controller.seeder import _get_config_dir, _resolve_default_config_dir
+
+        cfg_dir = _get_config_dir().resolve()
+        basetemp = tmp_path_factory.getbasetemp().resolve()
+        assert cfg_dir.is_relative_to(basetemp)
+        assert cfg_dir != _resolve_default_config_dir().resolve()
+        assert (cfg_dir / "defaults.yml").exists()
+        assert (cfg_dir / "profiles").is_dir()
+        assert not (cfg_dir / "defaults.override.yml").exists()
+
+        engine = create_station_engine(station_db)
+        session_factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+        try:
+            async with session_factory() as session:
+                await ConfigSeeder().seed(session)
+                await session.commit()
+                count = (await session.execute(text("SELECT count(*) FROM settings"))).scalar_one()
+        finally:
+            await engine.dispose()
+        assert count >= 1
+
     async def test_run_all_seeders_leaves_users_table_empty(
         self,
         station_db: Path,

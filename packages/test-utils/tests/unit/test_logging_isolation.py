@@ -64,6 +64,32 @@ def test_sees_clean_logging_and_caplog_works(caplog):
     assert "visible_after_configure" in caplog.text
 """
 
+_TESTS_OUTSIDE_FUNCTION_SCOPE = """
+import pytest
+import structlog
+import structlog.testing
+from silvasonic.core.logging import configure_logging
+
+CONTROLLER_LOGGER = structlog.get_logger("silvasonic.controller.native_reconciler")
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _dirty_module_setup():
+    configure_logging("api")
+    CONTROLLER_LOGGER.info("module_setup.event")
+
+
+def test_capture_logs_sees_events_despite_module_scoped_configure():
+    assert not structlog.is_configured()
+    with structlog.testing.capture_logs() as captured:
+        CONTROLLER_LOGGER.warning("worker_markers.module_row_missing", worker="birdnet")
+    assert any(
+        entry.get("event") == "worker_markers.module_row_missing"
+        and entry.get("worker") == "birdnet"
+        for entry in captured
+    )
+"""
+
 
 def _run_inner_pytest(
     pytester: pytest.Pytester,
@@ -120,3 +146,14 @@ class TestLoggingIsolationPlugin:
             conftest_source=_CONFTEST_WITH_PLUGIN,
         )
         result.assert_outcomes(passed=2)
+
+    def test_resets_structlog_dirtied_by_module_scoped_fixture(
+        self, pytester: pytest.Pytester
+    ) -> None:
+        """A module-scoped fixture calling configure_logging() does not poison tests."""
+        result = _run_inner_pytest(
+            pytester,
+            _TESTS_OUTSIDE_FUNCTION_SCOPE,
+            conftest_source=_CONFTEST_WITH_PLUGIN,
+        )
+        result.assert_outcomes(passed=1)

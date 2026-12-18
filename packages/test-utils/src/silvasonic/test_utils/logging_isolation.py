@@ -1,4 +1,4 @@
-"""Restore structlog and stdlib logging state after every test.
+"""Restore structlog and stdlib logging state around every test.
 
 Production entry points (``configure_logging()``, ``configure_uvicorn_logging()``,
 ``ServiceContext``) mutate process-global logging state:
@@ -15,15 +15,19 @@ Production entry points (``configure_logging()``, ``configure_uvicorn_logging()`
    mutates ``uvicorn.*`` loggers (setting ``uvicorn.access.propagate = False``).
 3. ``structlog.contextvars`` bindings leak across tests if not cleared.
 
-This plugin tracks every ``BoundLoggerLazyProxy`` that caches itself during a
-test and restores structlog configuration, cached proxies, contextvars, the
-root logger, and mutated named loggers in teardown.  Loaded via
-``pytest_plugins`` in the root ``conftest.py``.
+This plugin resets ``structlog`` to clean defaults (both before and after each
+test, so mutations from non-function-scoped fixtures, import side effects, or
+background threads can never poison the baseline), clears every cached
+``BoundLoggerLazyProxy`` (both tracked via ``WeakSet`` and swept across loaded
+``silvasonic.*`` modules), clears ``structlog.contextvars``, strips leaked
+``ProcessorFormatter`` root handlers on setup, and restores root/named stdlib
+loggers on teardown.  Loaded via ``pytest_plugins`` in the root ``conftest.py``.
 """
 
 from __future__ import annotations
 
 import logging
+import sys
 import weakref
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -49,9 +53,7 @@ class _LoggerState:
 
 
 @dataclass(frozen=True)
-class _LoggingSnapshot:
-    structlog_config: dict[str, Any]
-    contextvars: dict[str, Any]
+class _StdlibSnapshot:
     root: _LoggerState
     named: dict[str, _LoggerState]
 
@@ -77,8 +79,30 @@ def install() -> None:
     _installed = True
 
 
-def clear_cached_loggers() -> int:
+def _clear_module_proxies() -> int:
+    """Un-cache any ``BoundLoggerLazyProxy`` held at module scope in loaded modules."""
+    cleared = 0
+    for name, mod in list(sys.modules.items()):
+        if not (name.startswith(("silvasonic", "test_")) or ".test_" in name):
+            continue
+        mod_dict = getattr(mod, "__dict__", None)
+        if not mod_dict:
+            continue
+        for value in list(mod_dict.values()):
+            if (
+                isinstance(value, BoundLoggerLazyProxy)
+                and value.__dict__.pop("bind", None) is not None
+            ):
+                cleared += 1
+    return cleared
+
+
+def clear_cached_loggers(*, sweep_modules: bool = False) -> int:
     """Reset every tracked ``BoundLoggerLazyProxy`` back to its lazy state.
+
+    Args:
+        sweep_modules: Also scan loaded ``silvasonic.*`` and test modules for
+            proxies that may have been cached outside ``tracking_bind``.
 
     Returns:
         Number of proxies whose cached ``bind`` closure was cleared.
@@ -88,7 +112,18 @@ def clear_cached_loggers() -> int:
         if proxy.__dict__.pop("bind", None) is not None:
             cleared += 1
     _cached_proxies.clear()
+    if sweep_modules:
+        cleared += _clear_module_proxies()
     return cleared
+
+
+def reset_structlog() -> None:
+    """Reset structlog global config, cached proxies, and contextvars to defaults."""
+    needs_sweep = bool(_cached_proxies) or structlog.is_configured()
+    if structlog.is_configured():
+        structlog.reset_defaults()
+    clear_cached_loggers(sweep_modules=needs_sweep)
+    structlog.contextvars.clear_contextvars()
 
 
 def _capture_logger(logger: logging.Logger) -> _LoggerState:
@@ -114,30 +149,30 @@ def _apply_logger(logger: logging.Logger, state: _LoggerState) -> None:
         logger.disabled = state.disabled
 
 
-def _snapshot_logging() -> _LoggingSnapshot:
-    cfg = structlog.get_config()
-    cfg["processors"] = list(cfg["processors"])
+def _strip_leaked_structlog_handlers(root: logging.Logger) -> None:
+    """Drop handlers carrying ``ProcessorFormatter`` left behind outside a test."""
+    leaked = [
+        handler
+        for handler in root.handlers
+        if isinstance(handler.formatter, structlog.stdlib.ProcessorFormatter)
+    ]
+    for handler in leaked:
+        root.removeHandler(handler)
+
+
+def _snapshot_stdlib() -> _StdlibSnapshot:
     root = logging.getLogger()
     named: dict[str, _LoggerState] = {}
     for name, obj in list(logging.Logger.manager.loggerDict.items()):
         if isinstance(obj, logging.Logger):
             named[name] = _capture_logger(obj)
-    return _LoggingSnapshot(
-        structlog_config=cfg,
-        contextvars=dict(structlog.contextvars.get_contextvars()),
+    return _StdlibSnapshot(
         root=_capture_logger(root),
         named=named,
     )
 
 
-def _restore_logging(snapshot: _LoggingSnapshot) -> None:
-    structlog.configure(**snapshot.structlog_config)
-    clear_cached_loggers()
-
-    structlog.contextvars.clear_contextvars()
-    if snapshot.contextvars:
-        structlog.contextvars.bind_contextvars(**snapshot.contextvars)
-
+def _restore_stdlib(snapshot: _StdlibSnapshot) -> None:
     root = logging.getLogger()
     _apply_logger(root, snapshot.root)
 
@@ -155,14 +190,18 @@ def pytest_configure(config: pytest.Config) -> None:
     """Install the proxy-caching tracker before any test module runs."""
     del config
     install()
+    clear_cached_loggers(sweep_modules=True)
 
 
 @pytest.fixture(autouse=True)
 def _isolate_logging() -> Iterator[None]:
-    """Snapshot structlog and stdlib logging before each test and restore after."""
+    """Reset structlog and stdlib logging before and after each test."""
     install()
-    snapshot = _snapshot_logging()
+    reset_structlog()
+    _strip_leaked_structlog_handlers(logging.getLogger())
+    stdlib_snapshot = _snapshot_stdlib()
     try:
         yield
     finally:
-        _restore_logging(snapshot)
+        reset_structlog()
+        _restore_stdlib(stdlib_snapshot)
