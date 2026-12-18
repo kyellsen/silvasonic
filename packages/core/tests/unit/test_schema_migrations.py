@@ -31,6 +31,7 @@ RELEASED_SHA256 = {
     4: "ca36366287cb53a65ff543d75ea30d5a49947e0c8f8aece2cbebdc0fba7d62ee",
     5: "6e8aee2040352a1d95a1b9af01aa9d2ec90ad6cd24fe832545b376526a28bbf7",
     6: "e9efb5407dd2b3807d087c2b0a8dab174cd84bd8a61b9d75d9b3bd5e9754ee01",
+    7: "becb9a9ea3e86fc464484ea42ace10c80c0f6af936fa5a32db80439044f210ad",
 }
 
 

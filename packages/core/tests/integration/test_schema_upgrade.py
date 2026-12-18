@@ -168,6 +168,17 @@ def expected_at_head(rows: Rows, version: int) -> Rows:
             "environment_observations",
         ):
             rows.setdefault(table, [])
+    if version < 7:
+        rows["recordings"] = [
+            {
+                **row,
+                "original_started_at": None,
+                "time_quality": "synced" if row["clock_synced"] else "unsynced",
+                "run_id": None,
+                "sequence": None,
+            }
+            for row in rows["recordings"]
+        ]
     return rows
 
 
@@ -727,20 +738,24 @@ class TestUpgrade:
 
         # Legacy bcrypt admin is removed so setup_required becomes True; no locked-out user remains.
         assert after["users"] == []
-        # Every non-auth, non-settings, non-environment table is untouched byte-for-byte.
+        # Every table untouched by migrations 0003..0007 stays identical byte-for-byte.
         for table in (
             "microphone_profiles",
             "microphones",
             "modules",
             "analysis_models",
             "species",
-            "recordings",
             "detections",
             "detection_rollups",
             "uploads",
             "switches",
         ):
             assert after[table] == before[table], f"{table} changed during upgrade"
+        # Recordings keeps every v2 column byte-for-byte and gains migration 0007's columns.
+        assert [
+            {col: row[col] for col in old}
+            for row, old in zip(after["recordings"], before["recordings"], strict=True)
+        ] == before["recordings"]
         assert "weather_observations" not in after
         for table in (
             "environment_sources",
@@ -911,3 +926,39 @@ class TestUpgrade:
         output = capsys.readouterr().out
         assert "weather_observations is not empty" in output
         assert schema_version(path) == version
+
+    async def test_0007_migrates_v6_recordings_with_synced_and_unsynced_rows(
+        self, tmp_path: Path
+    ) -> None:
+        """Migration 0007 upgrades a v6 database with synced and unsynced rows in place."""
+        path = tmp_path / "station_v6.db"
+        before = build(path, 6)
+        assert schema_version(path) == 6
+        assert {row["clock_synced"] for row in before["recordings"]} == {0, 1}
+
+        result = step.run(path, lock_timeout_s=5)
+        assert (result.before, result.after) == (6, SCHEMA_VERSION)
+        assert list(tmp_path.glob("*.pre-migration*"))
+
+        connection = connect(path)
+        try:
+            after = table_rows(connection)
+            by_id = {row["id"]: row for row in after["recordings"]}
+            for old in before["recordings"]:
+                migrated_row = by_id[old["id"]]
+                assert migrated_row["started_at"] == old["started_at"]
+                assert migrated_row["original_started_at"] is None
+                assert migrated_row["run_id"] is None
+                assert migrated_row["sequence"] is None
+                assert migrated_row["time_quality"] == (
+                    "synced" if old["clock_synced"] else "unsynced"
+                )
+            with pytest.raises(sqlite3.IntegrityError):
+                connection.execute(
+                    "UPDATE recordings SET time_quality = 'bogus' WHERE id = ?",
+                    (before["recordings"][0]["id"],),
+                )
+        finally:
+            connection.close()
+
+        assert await problems_at_head(path, expected_at_head(before, 6)) == []
