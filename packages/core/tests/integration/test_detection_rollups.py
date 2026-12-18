@@ -418,19 +418,29 @@ class TestDetectionRollups:
         # BirdNET claimed after correction (corr) and found a call in the 1.5 s seam window.
         seam_start = corr - timedelta(seconds=1.5)
         det = _detection(recording.id, seam_start)
-        await _store(session_factory, [det])
+        async with session_factory() as session:
+            await store_detections(session, [det], recording_started_at=corr)
+            await session.commit()
+
+        # Calling store_detections with recording_started_at=None also never guesses/shifts.
+        det_direct = _detection(recording.id, seam_start)
+        await _store(session_factory, [det_direct])
 
         async with session_factory() as session:
-            stored = (await session.execute(select(Detection))).scalar_one()
-        assert stored.started_at == seam_start
-        assert stored.ended_at == seam_start + timedelta(seconds=3)
+            stored = (
+                (await session.execute(select(Detection).order_by(Detection.id))).scalars().all()
+            )
+        assert len(stored) == 2
+        for row in stored:
+            assert row.started_at == seam_start
+            assert row.ended_at == seam_start + timedelta(seconds=3)
 
     async def test_mid_segment_stale_detection_with_small_offset_shifts_by_exact_delta(
         self, session_factory: SessionFactory
     ) -> None:
         """A stale-claim mid-segment detection shifts even when |offset| < duration_s."""
         recording = await _seed_recording(session_factory, name="mid-stale-small-offset")
-        orig = datetime(2026, 12, 17, 22, 28, 47, tzinfo=UTC)
+        orig = datetime(2026, 12, 17, 22, 59, 56, tzinfo=UTC)
         corr = orig + timedelta(seconds=2)
         async with session_factory() as session:
             rec = await session.get(Recording, recording.id)
@@ -442,15 +452,21 @@ class TestDetectionRollups:
             rec.time_quality = "corrected"
             await session.commit()
 
-        # Analyzer claimed before re-anchor (orig) and built a detection at +3..+6 s.
+        # Analyzer claimed before re-anchor (orig) and built a detection at +3..+6 s
+        # (22:59:59 -> shifts +2 s to 23:00:01, crossing the UTC hour boundary!).
         stale_start = orig + timedelta(seconds=3)
         det = _detection(recording.id, stale_start)
-        await _store(session_factory, [det])
+        async with session_factory() as session:
+            await store_detections(session, [det], recording_started_at=orig)
+            await session.commit()
 
         async with session_factory() as session:
             stored = (await session.execute(select(Detection))).scalar_one()
         assert stored.started_at == corr + timedelta(seconds=3)
         assert stored.ended_at == corr + timedelta(seconds=6)
+        assert await _rollups(session_factory) == [
+            (datetime(2026, 12, 17, 23, 0, 0, tzinfo=UTC), recording.microphone_id, BLACKBIRD, 1)
+        ]
 
 
 @pytest.mark.integration

@@ -1818,7 +1818,11 @@ class TestClockReanchorCorrection:
                     label=sp_robin.label,
                     species_id=sp_robin.id,
                 )
-                await store_detections(session, [det_stay_h22, det_cross_h23])
+                await store_detections(
+                    session,
+                    [det_stay_h22, det_cross_h23],
+                    recording_started_at=stale_started_at,
+                )
                 await session.commit()
                 stale_ids = (det_stay_h22.id, det_cross_h23.id)
 
@@ -1838,7 +1842,11 @@ class TestClockReanchorCorrection:
                     label=sp_robin.label,
                     species_id=sp_robin.id,
                 )
-                await store_detections(session, [det_fresh])
+                await store_detections(
+                    session,
+                    [det_fresh],
+                    recording_started_at=rec_corrected.started_at,
+                )
                 await session.commit()
                 fresh_id = det_fresh.id
 
