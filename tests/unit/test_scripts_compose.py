@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import collections
+import importlib
 import os
 import re
+import sys
 from pathlib import Path
 from unittest.mock import patch
 
@@ -484,3 +486,462 @@ class TestStationPathsConsistency:
             compose("down")
 
         run.assert_called_once()
+
+
+@pytest.mark.unit
+class TestRecreateSingleService:
+    """F2: recreating one Tier 1 container uses plain podman and touches nothing else."""
+
+    def test_build_recreate_plan_for_fleet_agent_applies_limits_oom_and_passthrough_env(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Plain podman plan sets limits, oom_score_adj=300, healthcheck, and omits unset keys."""
+        root = Path(__file__).resolve().parents[2]
+        work = tmp_path / "station"
+        work.mkdir()
+        (work / "compose.yml").write_text(
+            (root / "compose.yml").read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        token = "sft_" + "b" * 43
+        (work / ".env").write_text(
+            f"SILVASONIC_WORKSPACE_PATH={work / 'ws'}\n"
+            f"SILVASONIC_RUNTIME_PATH={work / 'rt'}\n"
+            f"SILVASONIC_PODMAN_SOCKET=/run/user/1000/podman/podman.sock\n"
+            f"SILVASONIC_FLEET_URL=https://fleet.silvasonic.de\n"
+            f"SILVASONIC_FLEET_TOKEN={token}\n",
+            encoding="utf-8",
+        )
+        for key in list(os.environ):
+            if key.startswith("SILVASONIC_"):
+                monkeypatch.delenv(key, raising=False)
+
+        plan = compose_mod.build_recreate_plan("fleet-agent", project_root=work)
+
+        assert plan.container_name == "silvasonic-fleet-agent"
+        assert plan.image == "localhost/silvasonic_fleet-agent:latest"
+        assert plan.networks == ("silvasonic-net",)
+        cmd = plan.run_cmd
+        assert cmd[:3] == ["podman", "run", "-d"]
+        assert "--name" in cmd and cmd[cmd.index("--name") + 1] == "silvasonic-fleet-agent"
+        assert f"--oom-score-adj={TIER1_OOM_SCORE_ADJ}" in cmd
+        assert "--memory" in cmd and cmd[cmd.index("--memory") + 1] == "128m"
+        assert "--cpus" in cmd and cmd[cmd.index("--cpus") + 1] == "0.1"
+        assert "--restart" in cmd and cmd[cmd.index("--restart") + 1] == "unless-stopped"
+        assert "--network" in cmd and cmd[cmd.index("--network") + 1] == "silvasonic-net"
+        assert "--network-alias" in cmd and cmd[cmd.index("--network-alias") + 1] == "fleet-agent"
+        assert "--health-cmd" in cmd
+        assert "--env-file" not in cmd
+
+        # Secret token passed via subprocess env, NEVER on argv.
+        assert token not in " ".join(cmd)
+        assert "-e" in cmd
+        env_flags = [cmd[i + 1] for i, tok in enumerate(cmd) if tok == "-e"]
+        assert "SILVASONIC_FLEET_URL" in env_flags
+        assert "SILVASONIC_FLEET_TOKEN" in env_flags
+        assert plan.run_env["SILVASONIC_FLEET_TOKEN"] == token
+        assert plan.run_env["SILVASONIC_FLEET_URL"] == "https://fleet.silvasonic.de"
+        # Unset optional keys are omitted completely so fleet-agent's own settings supply defaults.
+        for absent in (
+            "SILVASONIC_HEARTBEAT_INTERVAL_S",
+            "SILVASONIC_FLEET_REPORT_INTERVAL_S",
+            "SILVASONIC_FLEET_ALLOW_HTTP",
+            "SILVASONIC_DEVELOPMENT_MODE",
+        ):
+            assert all(not f.startswith(absent) for f in env_flags), f"{absent} leaked: {env_flags}"
+        # Fixed container vars stay set.
+        assert "SILVASONIC_FLEET_AGENT_PORT=9300" in env_flags
+        assert "SILVASONIC_FLEET_STATION_API_URL=http://api:8000" in env_flags
+        assert "SILVASONIC_RUNTIME_PATH=/run/silvasonic" in env_flags
+
+    def test_recreate_refuses_inactive_profile_managed_worker_and_one_shot(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Inactive profile, Tier 2 managed workers, one-shots and unknown services are refused."""
+        root = Path(__file__).resolve().parents[2]
+        work = tmp_path / "station"
+        work.mkdir()
+        (work / "compose.yml").write_text(
+            (root / "compose.yml").read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        (work / ".env").write_text(
+            f"SILVASONIC_WORKSPACE_PATH={work / 'ws'}\n"
+            f"SILVASONIC_RUNTIME_PATH={work / 'rt'}\n"
+            "SILVASONIC_DB_VIEWER_RUN=false\n",
+            encoding="utf-8",
+        )
+        for key in list(os.environ):
+            if key.startswith("SILVASONIC_"):
+                monkeypatch.delenv(key, raising=False)
+
+        with pytest.raises(ValueError, match="profile"):
+            compose_mod.build_recreate_plan("fleet-agent", project_root=work)
+        with pytest.raises(ValueError, match="profile"):
+            compose_mod.build_recreate_plan("db-viewer", project_root=work)
+        with pytest.raises(ValueError, match="managed"):
+            compose_mod.build_recreate_plan("birdnet", project_root=work)
+        with pytest.raises(ValueError, match="one-shot"):
+            compose_mod.build_recreate_plan("database-migrate", project_root=work)
+        with pytest.raises(ValueError, match="Unknown service"):
+            compose_mod.build_recreate_plan("nonexistent", project_root=work)
+
+    def test_recreate_service_checks_image_before_removing_and_never_calls_podman_compose(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Only podman image exists, network check, rm -f --ignore <one>, and run -d execute."""
+        root = Path(__file__).resolve().parents[2]
+        work = tmp_path / "station"
+        work.mkdir()
+        (work / "compose.yml").write_text(
+            (root / "compose.yml").read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        (work / ".env").write_text(
+            f"SILVASONIC_WORKSPACE_PATH={work / 'ws'}\n"
+            f"SILVASONIC_RUNTIME_PATH={work / 'rt'}\n"
+            f"SILVASONIC_FLEET_URL=https://fleet.silvasonic.de\n"
+            f"SILVASONIC_FLEET_TOKEN=sft_{'c' * 43}\n",
+            encoding="utf-8",
+        )
+        for key in list(os.environ):
+            if key.startswith("SILVASONIC_"):
+                monkeypatch.delenv(key, raising=False)
+
+        calls: list[list[str]] = []
+
+        def fake_run(cmd: list[str], **kwargs: object) -> object:
+            calls.append(list(cmd))
+
+            class _Res:
+                returncode = 0
+
+            return _Res()
+
+        with (
+            patch("compose.shutil.which", return_value="/usr/bin/podman"),
+            patch("compose.subprocess.run", side_effect=fake_run),
+        ):
+            rc = compose_mod.recreate_service("fleet-agent", project_root=work)
+
+        assert rc == 0
+        assert all(c[0] == "podman" for c in calls)
+        assert calls[0] == ["podman", "image", "exists", "localhost/silvasonic_fleet-agent:latest"]
+        assert calls[1] == ["podman", "network", "exists", "silvasonic-net"]
+        assert calls[2] == ["podman", "rm", "-f", "--ignore", "silvasonic-fleet-agent"]
+        assert calls[3][:3] == ["podman", "run", "-d"]
+
+    def test_recreate_service_aborts_before_rm_when_image_missing(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A missing image leaves the existing container untouched."""
+        root = Path(__file__).resolve().parents[2]
+        work = tmp_path / "station"
+        work.mkdir()
+        (work / "compose.yml").write_text(
+            (root / "compose.yml").read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        (work / ".env").write_text(
+            f"SILVASONIC_WORKSPACE_PATH={work / 'ws'}\n"
+            f"SILVASONIC_RUNTIME_PATH={work / 'rt'}\n"
+            f"SILVASONIC_FLEET_URL=https://fleet.silvasonic.de\n"
+            f"SILVASONIC_FLEET_TOKEN=sft_{'d' * 43}\n",
+            encoding="utf-8",
+        )
+        for key in list(os.environ):
+            if key.startswith("SILVASONIC_"):
+                monkeypatch.delenv(key, raising=False)
+
+        calls: list[list[str]] = []
+
+        def fake_run(cmd: list[str], **kwargs: object) -> object:
+            calls.append(list(cmd))
+
+            class _Res:
+                returncode = 1
+
+            return _Res()
+
+        with (
+            patch("compose.shutil.which", return_value="/usr/bin/podman"),
+            patch("compose.subprocess.run", side_effect=fake_run),
+        ):
+            rc = compose_mod.recreate_service("fleet-agent", project_root=work, check=False)
+
+        assert rc == 1
+        assert calls == [["podman", "image", "exists", "localhost/silvasonic_fleet-agent:latest"]]
+
+    @pytest.mark.parametrize(
+        ("service", "expected_dependents"),
+        [
+            ("api", ("fleet-agent",)),
+            ("controller", ("api", "processor")),
+            ("redis", ("api", "controller", "processor")),
+        ],
+    )
+    def test_recreate_refuses_service_with_dependents_and_names_them(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        service: str,
+        expected_dependents: tuple[str, ...],
+    ) -> None:
+        """F2 (finding 6): recreate refuses non-leaf services and names every dependent."""
+        root = Path(__file__).resolve().parents[2]
+        work = tmp_path / "station"
+        work.mkdir()
+        (work / "compose.yml").write_text(
+            (root / "compose.yml").read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        (work / ".env").write_text(
+            f"SILVASONIC_WORKSPACE_PATH={work / 'ws'}\n"
+            f"SILVASONIC_RUNTIME_PATH={work / 'rt'}\n"
+            "SILVASONIC_FLEET_URL=https://fleet.silvasonic.de\n"
+            f"SILVASONIC_FLEET_TOKEN=sft_{'e' * 43}\n",
+            encoding="utf-8",
+        )
+        for key in list(os.environ):
+            if key.startswith("SILVASONIC_"):
+                monkeypatch.delenv(key, raising=False)
+
+        with pytest.raises(ValueError) as exc_info:
+            compose_mod.build_recreate_plan(service, project_root=work)
+
+        message = str(exc_info.value)
+        assert "depend" in message.lower()
+        for dependent in expected_dependents:
+            assert dependent in message, f"Expected dependent {dependent!r} in {message!r}"
+
+    def test_build_recreate_plan_sets_podman_compose_config_hash_label(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """F2 (finding 5): recreate sets io.podman.compose.config-hash so compose up keeps it."""
+        root = Path(__file__).resolve().parents[2]
+        work = tmp_path / "station"
+        work.mkdir()
+        (work / "compose.yml").write_text(
+            (root / "compose.yml").read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        (work / ".env").write_text(
+            f"SILVASONIC_WORKSPACE_PATH={work / 'ws'}\n"
+            f"SILVASONIC_RUNTIME_PATH={work / 'rt'}\n"
+            "SILVASONIC_FLEET_URL=https://fleet.silvasonic.de\n"
+            f"SILVASONIC_FLEET_TOKEN=sft_{'f' * 43}\n",
+            encoding="utf-8",
+        )
+        for key in list(os.environ):
+            if key.startswith("SILVASONIC_"):
+                monkeypatch.delenv(key, raising=False)
+
+        plan = compose_mod.build_recreate_plan("fleet-agent", project_root=work)
+        labels = [
+            plan.run_cmd[i + 1]
+            for i, tok in enumerate(plan.run_cmd)
+            if tok == "--label" and i + 1 < len(plan.run_cmd)
+        ]
+        hash_labels = [lbl for lbl in labels if lbl.startswith("io.podman.compose.config-hash=")]
+        assert len(hash_labels) == 1, f"Missing config-hash label in {labels!r}"
+        digest = hash_labels[0].split("=", 1)[1]
+        assert re.fullmatch(r"[0-9a-f]{64}", digest), f"Unexpected config-hash: {digest!r}"
+
+    def test_build_recreate_plan_omits_config_hash_when_podman_compose_unavailable(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Older podman-compose (e.g. 1.3.0) or missing binary omits the label cleanly."""
+        root = Path(__file__).resolve().parents[2]
+        work = tmp_path / "station"
+        work.mkdir()
+        (work / "compose.yml").write_text(
+            (root / "compose.yml").read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        (work / ".env").write_text(
+            f"SILVASONIC_WORKSPACE_PATH={work / 'ws'}\n"
+            f"SILVASONIC_RUNTIME_PATH={work / 'rt'}\n"
+            "SILVASONIC_FLEET_URL=https://fleet.silvasonic.de\n"
+            f"SILVASONIC_FLEET_TOKEN=sft_{'g' * 43}\n",
+            encoding="utf-8",
+        )
+        for key in list(os.environ):
+            if key.startswith("SILVASONIC_"):
+                monkeypatch.delenv(key, raising=False)
+
+        with patch.object(compose_mod, "_podman_compose_config_hash", return_value=None):
+            plan = compose_mod.build_recreate_plan("fleet-agent", project_root=work)
+
+        labels = [
+            plan.run_cmd[i + 1]
+            for i, tok in enumerate(plan.run_cmd)
+            if tok == "--label" and i + 1 < len(plan.run_cmd)
+        ]
+        assert not any(lbl.startswith("io.podman.compose.config-hash=") for lbl in labels)
+
+    def test_recreate_allows_api_when_fleet_profile_inactive(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """M2: api is a leaf when fleet-agent's profile is inactive (no SILVASONIC_FLEET_URL)."""
+        root = Path(__file__).resolve().parents[2]
+        work = tmp_path / "station"
+        work.mkdir()
+        (work / "compose.yml").write_text(
+            (root / "compose.yml").read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        (work / ".env").write_text(
+            f"SILVASONIC_WORKSPACE_PATH={work / 'ws'}\nSILVASONIC_RUNTIME_PATH={work / 'rt'}\n",
+            encoding="utf-8",
+        )
+        for key in list(os.environ):
+            if key.startswith("SILVASONIC_"):
+                monkeypatch.delenv(key, raising=False)
+
+        plan = compose_mod.build_recreate_plan("api", project_root=work)
+        assert plan.container_name == "silvasonic-api"
+        assert plan.service == "api"
+
+        # Non-leaf services whose dependents are always active stay refused.
+        with pytest.raises(ValueError, match="api"):
+            compose_mod.build_recreate_plan("controller", project_root=work)
+        with pytest.raises(ValueError, match="controller"):
+            compose_mod.build_recreate_plan("redis", project_root=work)
+
+    @pytest.mark.parametrize(
+        ("extra_key", "extra_val"),
+        [
+            ("cap_add", ["NET_ADMIN"]),
+            ("security_opt", ["no-new-privileges:true"]),
+            ("read_only", True),
+            ("tmpfs", ["/tmp"]),
+            ("devices", ["/dev/snd:/dev/snd"]),
+            ("user", "1000:1000"),
+        ],
+    )
+    def test_recreate_refuses_unsupported_compose_keys(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        extra_key: str,
+        extra_val: object,
+    ) -> None:
+        """L1: untranslated compose runtime keys raise ValueError instead of silent drop."""
+        root = Path(__file__).resolve().parents[2]
+        work = tmp_path / "station"
+        work.mkdir()
+        doc = yaml.safe_load((root / "compose.yml").read_text(encoding="utf-8"))
+        doc["services"]["gateway"][extra_key] = extra_val
+        (work / "compose.yml").write_text(yaml.safe_dump(doc), encoding="utf-8")
+        (work / ".env").write_text(
+            f"SILVASONIC_WORKSPACE_PATH={work / 'ws'}\nSILVASONIC_RUNTIME_PATH={work / 'rt'}\n",
+            encoding="utf-8",
+        )
+        for key in list(os.environ):
+            if key.startswith("SILVASONIC_"):
+                monkeypatch.delenv(key, raising=False)
+
+        with pytest.raises(ValueError, match=extra_key):
+            compose_mod.build_recreate_plan("gateway", project_root=work)
+
+    def test_recreate_parses_env_file_with_dotenv_quote_stripping(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """L1: env_file entries use dotenv quote-stripping via -e KEY, not raw --env-file."""
+        root = Path(__file__).resolve().parents[2]
+        work = tmp_path / "station"
+        work.mkdir()
+        (work / "compose.yml").write_text(
+            (root / "compose.yml").read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        (work / ".env").write_text(
+            f"SILVASONIC_WORKSPACE_PATH={work / 'ws'}\n"
+            f"SILVASONIC_RUNTIME_PATH={work / 'rt'}\n"
+            'SILVASONIC_QUOTED="hello world"\n'
+            "SILVASONIC_SINGLE='abc'\n",
+            encoding="utf-8",
+        )
+        for key in list(os.environ):
+            if key.startswith("SILVASONIC_"):
+                monkeypatch.delenv(key, raising=False)
+
+        plan = compose_mod.build_recreate_plan("gateway", project_root=work)
+        assert "--env-file" not in plan.run_cmd
+        env_flags = [
+            plan.run_cmd[i + 1]
+            for i, tok in enumerate(plan.run_cmd)
+            if tok == "-e" and i + 1 < len(plan.run_cmd)
+        ]
+        assert "SILVASONIC_QUOTED" in env_flags
+        assert "SILVASONIC_SINGLE" in env_flags
+        assert plan.run_env["SILVASONIC_QUOTED"] == "hello world"
+        assert plan.run_env["SILVASONIC_SINGLE"] == "abc"
+        assert "hello world" not in " ".join(plan.run_cmd)
+
+    @pytest.mark.parametrize(
+        ("service", "enable_fleet"),
+        [
+            ("gateway", True),
+            ("processor", True),
+            ("fleet-agent", True),
+            ("db-viewer", True),
+            ("api", False),
+        ],
+    )
+    def test_recreate_leaf_services_match_compose_parity(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        service: str,
+        enable_fleet: bool,
+    ) -> None:
+        """L1: every leaf service plan matches compose.yml limits, oom, ports and config-hash."""
+        root = Path(__file__).resolve().parents[2]
+        work = tmp_path / "station"
+        work.mkdir()
+        raw_text = (root / "compose.yml").read_text(encoding="utf-8")
+        (work / "compose.yml").write_text(raw_text, encoding="utf-8")
+        svc_cfg = yaml.safe_load(raw_text)["services"][service]
+        env_lines = [
+            f"SILVASONIC_WORKSPACE_PATH={work / 'ws'}",
+            f"SILVASONIC_RUNTIME_PATH={work / 'rt'}",
+            "SILVASONIC_DB_VIEWER_RUN=true",
+        ]
+        if enable_fleet:
+            env_lines.extend(
+                [
+                    "SILVASONIC_FLEET_URL=https://fleet.silvasonic.de",
+                    f"SILVASONIC_FLEET_TOKEN=sft_{'h' * 43}",
+                ]
+            )
+        (work / ".env").write_text("\n".join(env_lines) + "\n", encoding="utf-8")
+        for key in list(os.environ):
+            if key.startswith("SILVASONIC_"):
+                monkeypatch.delenv(key, raising=False)
+
+        plan = compose_mod.build_recreate_plan(service, project_root=work)
+        cmd = plan.run_cmd
+        assert plan.container_name == svc_cfg["container_name"]
+        assert f"--oom-score-adj={TIER1_OOM_SCORE_ADJ}" in cmd
+        assert cmd[cmd.index("--memory") + 1] == str(svc_cfg["mem_limit"])
+        assert cmd[cmd.index("--cpus") + 1] == str(svc_cfg["cpus"])
+        assert cmd[cmd.index("--restart") + 1] == str(svc_cfg["restart"])
+        if svc_cfg.get("healthcheck"):
+            assert "--health-cmd" in cmd
+        if svc_cfg.get("ports"):
+            assert "-p" in cmd
+        labels = [cmd[i + 1] for i, tok in enumerate(cmd) if tok == "--label" and i + 1 < len(cmd)]
+        assert any(lbl.startswith("io.podman.compose.config-hash=") for lbl in labels)
+
+    def test_system_recreate_oom_score_clamp_and_cpu_limit_helpers(self) -> None:
+        """Pure helpers of ``tests/system/test_compose_recreate.py`` model Podman's clamp & CPU."""
+        root = Path(__file__).resolve().parents[2]
+        if str(root) not in sys.path:
+            sys.path.insert(0, str(root))
+        mod = importlib.import_module("tests.system.test_compose_recreate")
+
+        # Rootless Podman clamps lower oom_score_adj requests up to the caller's own score
+        # (ADR-0020 §2.1): SSH/0 -> 300, desktop/200 -> 300, CI runner/500 -> 500.
+        assert mod.expected_oom_score_adj(TIER1_OOM_SCORE_ADJ, 0) == 300
+        assert mod.expected_oom_score_adj(TIER1_OOM_SCORE_ADJ, 200) == 300
+        assert mod.expected_oom_score_adj(TIER1_OOM_SCORE_ADJ, 500) == 500
+        assert mod.expected_oom_score_adj(500, 200) == 500
+        assert mod.expected_oom_score_adj(-999, 200) == 200
+
+        # CPU limit check works for both NanoCpus (Podman 5/6) and CpuQuota/CpuPeriod (Podman 4.9).
+        assert mod.matches_cpu_limit({"NanoCpus": 100_000_000, "CpuQuota": 0, "CpuPeriod": 0}, 0.1)
+        assert mod.matches_cpu_limit({"NanoCpus": 0, "CpuQuota": 10_000, "CpuPeriod": 100_000}, 0.1)
+        assert not mod.matches_cpu_limit({"NanoCpus": 0, "CpuQuota": 0, "CpuPeriod": 0}, 0.1)
+        assert not mod.matches_cpu_limit({"NanoCpus": 500_000_000}, 0.1)

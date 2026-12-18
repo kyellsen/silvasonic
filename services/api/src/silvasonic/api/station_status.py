@@ -14,11 +14,17 @@
     ``no_location`` — state unchanged, overall state unchanged — unless it
     has a failure of its own to report.
 *   **The overall state** follows the contract's ``ok`` — every expected
-    microphone records and no critical alert is active — and is stricter
-    where the contract is silent: a station with no microphone to record
-    with, an unreadable status, a failed component, a storage level of
-    ``critical`` or worse, or an unsynchronised clock is ``degraded``.  It is
-    ``error`` when microphones are expected and none records.
+    (connected, enrolled, enabled) microphone records and no degraded
+    condition holds — and shares its per-microphone judgement with the fleet
+    server (:func:`~silvasonic.core.schemas.microphone_judgement.judge_microphone`).
+    It is ``error`` when heartbeats are available and any connected, enrolled,
+    enabled microphone is ``stopped`` or ``failed`` (or, when no per-microphone
+    judgements are passed, when microphones are expected and none records).
+    It is ``degraded`` for an enabled, enrolled microphone that is disconnected
+    (``microphone_not_connected``), a connected expected microphone still in
+    ``starting`` or ``unknown``, a station with no microphone to record with,
+    an unreadable status, a failed component, a storage level of ``critical``
+    or worse, or an unsynchronised clock.
 
 The alert counts come from ``silvasonic.api.alerts``, as ``GET /alerts`` does.
 """
@@ -30,7 +36,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
-from silvasonic.api.activity import RECORDER_SERVICE, activity_of, expected_to_record, recorder_beat
+from silvasonic.api.activity import RECORDER_SERVICE, activity_of, recorder_beat
 from silvasonic.api.heartbeats import (
     Heartbeats,
     components_of,
@@ -41,6 +47,10 @@ from silvasonic.api.heartbeats import (
 from silvasonic.core.database.models import Microphone
 from silvasonic.core.heartbeat import HeartbeatPayload
 from silvasonic.core.schemas import api as v1
+from silvasonic.core.schemas.microphone_judgement import (
+    MicrophoneJudgement,
+    judge_microphone,
+)
 
 #: ``message`` of an expected component without a heartbeat.
 NO_HEARTBEAT = "no_heartbeat"
@@ -139,22 +149,28 @@ def service_component(
 def capture_components(
     rows: Sequence[MicrophoneRow], heartbeats: Heartbeats, now: datetime
 ) -> list[v1.ComponentStatus]:
-    """One ``capture`` component per microphone that should record or has a Recorder."""
+    """One ``capture`` component per expected, disconnected-enrolled, or reporting microphone."""
     result: list[v1.ComponentStatus] = []
     known: set[str] = set()
     for row in rows:
         microphone = row.microphone
         known.add(microphone.hardware_id)
         beat = recorder_beat(heartbeats, microphone)
-        if not expected_to_record(microphone) and beat is None:
-            continue
         activity = activity_of(microphone, row.last_segment_at, heartbeats)
+        judgement = judge_microphone(
+            enabled=microphone.enabled,
+            enrollment_state=microphone.enrollment_state,
+            connection_state=microphone.connection_state,
+            recording_state=activity.state,
+        )
+        if not judgement.expected and judgement.state == "ok" and beat is None:
+            continue
         result.append(
             v1.ComponentStatus(
                 id=f"capture:{microphone.id}",
                 kind="capture",
                 state=_ACTIVITY_TO_COMPONENT[activity.state],
-                message=activity.failure_reason,
+                message=activity.failure_reason or judgement.reason,
                 microphone_id=microphone.id,
                 updated_at=reported_at(beat) if beat is not None else now,
             )
@@ -265,14 +281,19 @@ def overall_state(
     components: Sequence[v1.ComponentStatus],
     retention_level: v1.RetentionLevel,
     clock_synced: bool | None,
+    microphone_judgements: Sequence[MicrophoneJudgement] = (),
 ) -> v1.StationState:
     """``ok``, ``degraded`` or ``error`` (see the module docstring)."""
-    if heartbeats_available and expected_count > 0 and recording_count == 0:
-        return "error"
+    if heartbeats_available:
+        if any(judgement.state == "error" for judgement in microphone_judgements):
+            return "error"
+        if not microphone_judgements and expected_count > 0 and recording_count == 0:
+            return "error"
     if (
         not heartbeats_available
         or expected_count == 0
         or recording_count < expected_count
+        or any(judgement.state == "degraded" for judgement in microphone_judgements)
         or any(component.state == "failed" for component in components)
         or retention_level in ("critical", "emergency")
         or clock_synced is False
