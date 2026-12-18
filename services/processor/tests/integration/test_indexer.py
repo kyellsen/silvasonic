@@ -1686,6 +1686,194 @@ class TestClockReanchorCorrection:
         finally:
             await engine.dispose()
 
+    async def test_stale_claim_detections_written_after_reanchor_align_with_corrected_recording(
+        self, station_db: Path, tmp_path: Path
+    ) -> None:
+        """Detections built from a pre-reanchor claim align to the corrected recording on store."""
+        from datetime import timedelta
+
+        from silvasonic.core.database.models.analysis import AnalysisModel
+        from silvasonic.core.database.models.detections import Detection, DetectionRollup
+        from silvasonic.core.database.models.species import Species
+        from silvasonic.core.database.rollups import store_detections
+
+        engine = create_station_engine(station_db)
+        try:
+            factory = async_sessionmaker(engine, expire_on_commit=False)
+            ws_name = "mic-rc5-race"
+            mic = Microphone(
+                hardware_id="hw-rc5-race",
+                name="RC5 Analyzer Race Mic",
+                serial_number="SN-RC5-RACE",
+                model="Test",
+                hardware={},
+                workspace_name=ws_name,
+            )
+            model = AnalysisModel(
+                id="birdnet-2.4-rc5race",
+                analyzer="birdnet",
+                name="BirdNET",
+                version="2.4",
+                weights_sha256="b" * 64,
+                license="MIT",
+                label_set="birdnet-2.4",
+            )
+            sp_robin = Species(
+                id="erithacus-rubecula",
+                analyzer="birdnet",
+                label_set="birdnet-2.4",
+                label="Erithacus rubecula_European Robin",
+                scientific_name="Erithacus rubecula",
+                common_names={"en": "European Robin"},
+                descriptions={"en": "Robin"},
+            )
+            sp_blackbird = Species(
+                id="turdus-merula",
+                analyzer="birdnet",
+                label_set="birdnet-2.4",
+                label="Turdus merula_Eurasian Blackbird",
+                scientific_name="Turdus merula",
+                common_names={"en": "Eurasian Blackbird"},
+                descriptions={"en": "Blackbird"},
+            )
+            async with factory() as session:
+                session.add_all([mic, model, sp_robin, sp_blackbird])
+                await session.commit()
+
+            raw_dir = tmp_path / ws_name / "data" / "raw"
+            raw_dir.mkdir(parents=True)
+            jdir = tmp_path / ws_name / "journal"
+            jdir.mkdir(parents=True)
+            jpath = jdir / "segments-2026-12-17.jsonl"
+
+            # Unsynced seq 0 at 22:57:10Z (duration 10s).
+            # After +167.876 s re-anchor it becomes 22:59:57.876Z..23:00:07.876Z.
+            stem_0 = "2026-12-17T22-57-10Z_10s_c1a10001_00000000_unsynced"
+            (raw_dir / f"{stem_0}.flac").write_bytes(b"r" * 64)
+            self._append_entry(
+                jpath,
+                stem=stem_0,
+                run_id="c1a10001",
+                sequence=0,
+                started_at="2026-12-17T22:57:10.000000Z",
+                clock_synced=False,
+            )
+
+            state = indexer.IndexerState()
+            async with factory() as session:
+                await indexer.index_recordings(session, tmp_path, state=state)
+
+            # Analyzer claims seq 0 BEFORE re-anchor and caches its stale started_at.
+            async with factory() as session:
+                claimed_rec = (
+                    await session.execute(
+                        select(Recording).where(
+                            Recording.run_id == "c1a10001", Recording.sequence == 0
+                        )
+                    )
+                ).scalar_one()
+            stale_started_at = claimed_rec.started_at
+            assert stale_started_at == datetime(2026, 12, 17, 22, 57, 10, tzinfo=UTC)
+
+            # While inference runs, NTP syncs at seq 1 with +167.876 s; Indexer corrects seq 0.
+            stem_1 = "2026-12-17T23-00-07Z_10s_c1a10001_00000001"
+            (raw_dir / f"{stem_1}.flac").write_bytes(b"r" * 64)
+            self._append_entry(
+                jpath,
+                stem=stem_1,
+                run_id="c1a10001",
+                sequence=1,
+                started_at="2026-12-17T23:00:07.876000Z",
+                clock_synced=True,
+                clock_reanchor={
+                    "run_id": "c1a10001",
+                    "at_sequence": 1,
+                    "offset_s": 167.876,
+                },
+            )
+            async with factory() as session:
+                await indexer.index_recordings(session, tmp_path, state=state)
+
+            # Analyzer now commits detections computed from stale_started_at:
+            # - +1.0s..+2.0s stays in 22:00 UTC hour (22:59:58.876..22:59:59.876)
+            # - +5.0s..+8.0s crosses into 23:00 UTC hour (23:00:02.876..23:00:05.876)
+            async with factory() as session:
+                det_stay_h22 = Detection(
+                    recording_id=claimed_rec.id,
+                    started_at=stale_started_at + timedelta(seconds=1.0),
+                    ended_at=stale_started_at + timedelta(seconds=2.0),
+                    analyzer="birdnet",
+                    model_id=model.id,
+                    confidence=0.91,
+                    label=sp_blackbird.label,
+                    species_id=sp_blackbird.id,
+                )
+                det_cross_h23 = Detection(
+                    recording_id=claimed_rec.id,
+                    started_at=stale_started_at + timedelta(seconds=5.0),
+                    ended_at=stale_started_at + timedelta(seconds=8.0),
+                    analyzer="birdnet",
+                    model_id=model.id,
+                    confidence=0.84,
+                    label=sp_robin.label,
+                    species_id=sp_robin.id,
+                )
+                await store_detections(session, [det_stay_h22, det_cross_h23])
+                await session.commit()
+                stale_ids = (det_stay_h22.id, det_cross_h23.id)
+
+            # A second analyzer claiming AFTER re-anchor uses the corrected started_at
+            # and must NOT be double-shifted.
+            async with factory() as session:
+                rec_corrected = (
+                    await session.execute(select(Recording).where(Recording.id == claimed_rec.id))
+                ).scalar_one()
+                det_fresh = Detection(
+                    recording_id=rec_corrected.id,
+                    started_at=rec_corrected.started_at + timedelta(seconds=4.0),
+                    ended_at=rec_corrected.started_at + timedelta(seconds=6.0),
+                    analyzer="bats",
+                    model_id=model.id,
+                    confidence=0.85,
+                    label=sp_robin.label,
+                    species_id=sp_robin.id,
+                )
+                await store_detections(session, [det_fresh])
+                await session.commit()
+                fresh_id = det_fresh.id
+
+            async with factory() as session:
+                rec_final = (
+                    await session.execute(select(Recording).where(Recording.id == claimed_rec.id))
+                ).scalar_one()
+                dets = {d.id: d for d in (await session.execute(select(Detection))).scalars().all()}
+                rollups = {
+                    (r.hour_started_at, r.species_id, r.clock_synced, r.confidence_band): (
+                        r.detection_count
+                    )
+                    for r in (await session.execute(select(DetectionRollup))).scalars().all()
+                }
+
+            d_stay = dets[stale_ids[0]]
+            d_cross = dets[stale_ids[1]]
+            d_fresh = dets[fresh_id]
+
+            assert (d_stay.started_at - rec_final.started_at).total_seconds() == pytest.approx(1.0)
+            assert (d_stay.ended_at - d_stay.started_at).total_seconds() == pytest.approx(1.0)
+            assert (d_cross.started_at - rec_final.started_at).total_seconds() == pytest.approx(5.0)
+            assert (d_cross.ended_at - d_cross.started_at).total_seconds() == pytest.approx(3.0)
+            assert (d_fresh.started_at - rec_final.started_at).total_seconds() == pytest.approx(4.0)
+            assert (d_fresh.ended_at - d_fresh.started_at).total_seconds() == pytest.approx(2.0)
+
+            h22 = datetime(2026, 12, 17, 22, 0, 0, tzinfo=UTC)
+            h23 = datetime(2026, 12, 17, 23, 0, 0, tzinfo=UTC)
+            assert rollups == {
+                (h22, sp_blackbird.id, False, 9): 1,
+                (h23, sp_robin.id, False, 8): 2,
+            }
+        finally:
+            await engine.dispose()
+
     async def test_end_to_end_fake_clock_power_cut_through_indexer_coverage_and_measure_station(
         self, station_db: Path, tmp_path: Path
     ) -> None:
