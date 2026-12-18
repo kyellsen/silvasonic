@@ -620,10 +620,47 @@ def _read_journal_segments_all(
                     reanchors[run_id] = (curr.seq, inferred_offset_s)
                 break
 
-    # Apply per-run clock_reanchor offsets to unsynced segments before the re-anchor.
+    # Apply per-run clock_reanchor offsets to unsynced segments before the re-anchor,
+    # rejecting any offset that would overlap another run or the same run's synced suffix
+    # (matching the Indexer's overlap guard).
     if reanchors:
+        probe_by_run_seq: dict[tuple[str, int], Segment] = {}
+        for (stream_name, _fname), seg in raw_found.items():
+            rk = (seg.run, seg.seq)
+            if stream_name == "raw" or rk not in probe_by_run_seq:
+                probe_by_run_seq[rk] = seg
+
+        accepted: dict[str, tuple[int, float]] = {}
+        for run_id, (at_seq, offset_s) in reanchors.items():
+            candidates = [
+                seg
+                for (r, s), seg in probe_by_run_seq.items()
+                if r == run_id and not seg.clock_synced and s < at_seq
+            ]
+            if not candidates:
+                continue
+            others = [seg for (r, s), seg in probe_by_run_seq.items() if r != run_id or s >= at_seq]
+            has_overlap = False
+            for cand in candidates:
+                c_start = cand.start + offset_s
+                c_end = c_start + (cand.audio_s if cand.audio_s is not None else cand.duration_s)
+                for other in others:
+                    o_start = other.start
+                    o_end = o_start + (
+                        other.audio_s if other.audio_s is not None else other.duration_s
+                    )
+                    overlap_s = min(c_end, o_end) - max(c_start, o_start)
+                    threshold_s = 0.001 if other.run == run_id else 0.0
+                    if overlap_s > threshold_s:
+                        has_overlap = True
+                        break
+                if has_overlap:
+                    break
+            if not has_overlap:
+                accepted[run_id] = (at_seq, offset_s)
+
         for seg in raw_found.values():
-            reanchor_info = reanchors.get(seg.run)
+            reanchor_info = accepted.get(seg.run)
             if reanchor_info is not None and not seg.clock_synced:
                 at_seq, offset_s = reanchor_info
                 if seg.seq < at_seq:
@@ -643,10 +680,18 @@ def read_journal_segments(
 
     Returns a mapping from ``(stream_name, filename)`` to :class:`Segment`,
     with v1.1.0 ``clock_reanchor`` offsets already applied to pre-sync
-    segments of re-anchored runs.  Incomplete trailing lines without a newline,
-    malformed or undecodable lines, entries with a higher major version
-    (``v > 1``), and daily files dated before the UTC day of ``since`` are
-    ignored.
+    segments of re-anchored runs whenever the shifted interval does not
+    overlap another run or the same run's synced suffix (matching the
+    Indexer's overlap guard).  For legacy v1.0.0 journals lacking
+    ``clock_reanchor``, the wall-clock step across a contiguous
+    ``unsynced -> synced`` boundary is inferred under the same overlap guard
+    so historical gap reports stay accurate; note that the Indexer does not
+    infer offsets for v1.0.0 journals and leaves those rows ``unsynced`` in
+    SQLite, so this diagnostic script and the database can differ on a
+    legacy v1.0.0 run's pre-sync timestamps.  Incomplete trailing lines
+    without a newline, malformed or undecodable lines, entries with a higher
+    major version (``v > 1``), and daily files dated before the UTC day of
+    ``since`` are ignored.
     """
     matched, _ = _read_journal_segments_all(workspace_dir, since=since)
     return matched
