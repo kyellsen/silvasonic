@@ -30,6 +30,7 @@ from typing import Any
 import pytest
 import structlog
 import structlog._config
+import structlog.testing
 
 _installed: bool = False
 
@@ -78,6 +79,15 @@ def install() -> None:
 
     setattr(structlog, "configure", _no_cache_configure)  # noqa: B010 - patching module
     setattr(structlog._config, "configure", _no_cache_configure)  # noqa: B010 - patching module
+    setattr(structlog.testing, "configure", _no_cache_configure)  # noqa: B010 - patching module
+    # Also pin _Configuration.cache_logger_on_first_use to False so even a
+    # `from structlog import configure` bound before install() cannot enable caching.
+    structlog._config._CONFIG.__dict__.pop("cache_logger_on_first_use", None)
+    setattr(  # noqa: B010 - patching class descriptor
+        structlog._config._Configuration,
+        "cache_logger_on_first_use",
+        property(lambda _self: False, lambda _self, _value: None),
+    )
     _installed = True
 
 
@@ -153,6 +163,14 @@ def pytest_configure(config: pytest.Config) -> None:
     del config
     install()
     structlog.reset_defaults()
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_runtest_teardown(item: pytest.Item) -> None:
+    """Guarantee clean structlog and root handlers even after outer-fixture failures."""
+    del item
+    reset_structlog()
+    _strip_leaked_structlog_handlers(logging.getLogger())
 
 
 @pytest.fixture(autouse=True)
