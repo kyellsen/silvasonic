@@ -8962,4 +8962,3 @@ class TestMigrateUserLingering:
             assert "segment" in reason_stale_seg
         finally:
             fx.close()
-

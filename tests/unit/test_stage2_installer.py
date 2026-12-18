@@ -8613,9 +8613,9 @@ class TestS218R1ReleaseAndStateFsync:
         ]
         assert cur_switches, "expected current symlink switch during rollback"
         sw_idx = cur_switches[0]
-        assert any(
-            ev == ("fsync_dir", opt_dir) for ev in events[sw_idx + 1 : sw_idx + 5]
-        ), "symlink parent dir not fsynced after rollback current switch"
+        assert any(ev == ("fsync_dir", opt_dir) for ev in events[sw_idx + 1 : sw_idx + 5]), (
+            "symlink parent dir not fsynced after rollback current switch"
+        )
 
 
 @pytest.mark.unit
@@ -9229,7 +9229,3 @@ class TestS218R4Stage2ServiceStartVerification:
             assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
         finally:
             conn.close()
-
-
-
-

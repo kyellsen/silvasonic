@@ -1799,7 +1799,7 @@ def _check_installed_release_conflict(
         installed_bytes = mf_file.read_bytes()
         installed_sha = hashlib.sha256(installed_bytes).hexdigest()
         installed_doc = json.loads(installed_bytes.decode("utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as _exc:
         return
     if not isinstance(installed_doc, dict):
         return

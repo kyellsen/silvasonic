@@ -2764,4 +2764,3 @@ class TestS218R5AcceptStationHealthAndSchema:
         db_chk = res.check("database")
         assert db_chk["user_version"] == 6
         assert db_chk["min_schema_version"] == 5
-
