@@ -4726,24 +4726,20 @@ def _load_recorder_check_module(
 
 
 def _unit_matches_release(root: Path, env: StationEnv, unit: str, release_id: str) -> bool:
-    """Return True iff active ``unit`` runs ``release_id`` and satisfies the shared check."""
-    rc_mod = _load_recorder_check_module(root=root, release_id=release_id)
+    """Return True iff active ``unit`` already runs ``release_id`` (recording or standby)."""
+    if not _is_systemd_unit_active(unit):
+        return False
+    pid = _unit_main_pid(unit)
+    exe = _read_proc_exe(root, pid)
+    if not _exe_in_release(root, exe, release_id):
+        return False
     instance_id = _instance_from_unit(unit)
     status_path = under_root(root, env.runtime_path) / instance_id / "status.json"
-    ok, _reason = rc_mod.check_recorder_running(
-        unit=unit,
-        instance_id=instance_id,
-        status_path=status_path,
-        expected_release=release_id,
-        is_unit_active=_is_systemd_unit_active,
-        unit_main_pid=_unit_main_pid,
-        read_proc_exe=lambda pid: _read_proc_exe(root, pid),
-        exe_in_release=lambda exe, rel: _exe_in_release(root, exe, rel),
-        read_and_validate_status=lambda p, inst: read_and_validate_status(
-            p, expected_instance_id=inst
-        ),
-    )
-    return bool(ok)
+    doc, _st, _err = read_and_validate_status(status_path, expected_instance_id=instance_id)
+    if doc is None or doc.get("version") != release_id:
+        return False
+    rec = doc.get("recorder")
+    return isinstance(rec, dict) and rec.get("state") in ("recording", "standby")
 
 
 def _release_from_exe(root: Path, exe_path: str | None) -> str | None:

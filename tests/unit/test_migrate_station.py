@@ -8880,7 +8880,8 @@ class TestMigrateUserLingering:
         try:
             monkeypatch.setenv("PATH", f"{fx.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
             mig = _load_migrate_module()
-            assert hasattr(mig, "_recorder_check"), "migrate_station must load recorder_check.py"
+            rc_mod = mig._load_recorder_check_module()
+            assert Path(rc_mod.__file__).name == "recorder_check.py"
 
             now_ts = time.time()
             inst_id = _TEST_INSTANCE_ID
