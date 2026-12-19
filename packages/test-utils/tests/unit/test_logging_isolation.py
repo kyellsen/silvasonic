@@ -277,6 +277,33 @@ def test_victim_sees_dirty_root_at_call(dirty_root_without_configure):
     assert True
 """
 
+_TESTS_BOUND_SINGLETON_ACROSS_RESET = """
+from functools import lru_cache
+
+import structlog
+import structlog.testing
+from silvasonic.core.logging import configure_logging
+
+
+@lru_cache(maxsize=1)
+def singleton():
+    class S:
+        log = structlog.get_logger("silvasonic.fleet.x").bind(component="s")
+
+    return S()
+
+
+def test_a_creates_singleton_under_configured_logging():
+    configure_logging("api")
+    singleton()
+
+
+def test_b_victim_capture_logs_sees_singletons_logger():
+    with structlog.testing.capture_logs() as logs:
+        singleton().log.warning("fleet.alert_dropped")
+    assert any(e["event"] == "fleet.alert_dropped" for e in logs)
+"""
+
 
 def _run_inner_pytest(
     pytester: pytest.Pytester,
@@ -505,3 +532,14 @@ class TestLoggingIsolationPlugin:
         out = result.stdout.str()
         assert "test_victim_sees_dirty_root_at_call" in out
         assert "ProcessorFormatter" in out
+
+    def test_bound_logger_in_lru_cache_singleton_still_captured_by_capture_logs(
+        self, pytester: pytest.Pytester
+    ) -> None:
+        """A logger bound under an earlier configure_logging() still feeds later capture_logs()."""
+        result = _run_inner_pytest(
+            pytester,
+            _TESTS_BOUND_SINGLETON_ACROSS_RESET,
+            conftest_source=_CONFTEST_WITH_PLUGIN,
+        )
+        result.assert_outcomes(passed=2)
