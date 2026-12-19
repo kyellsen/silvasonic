@@ -1020,6 +1020,7 @@ pub fn complete_last_run_journal_counted_with_active_runs(
                 raw: raw_entry,
                 processed,
             },
+            clock_reanchor: None,
         };
 
         {

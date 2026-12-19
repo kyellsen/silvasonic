@@ -7,18 +7,23 @@ verifies ``recordings`` rows in the database.
 
 from __future__ import annotations
 
+import json
 import wave
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
+import structlog.testing
+from silvasonic.core.database.models.recordings import Recording
+from silvasonic.core.database.models.system import Microphone
 from silvasonic.core.database.session import (
     _get_engine,
     _get_session_factory,
     create_station_engine,
 )
 from silvasonic.processor import indexer
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 
@@ -871,5 +876,1144 @@ class TestSegmentJournalIntegration:
             warn_events = [e for e in logs_offline if e.get("event") == "indexer.cross_run_gap"]
             assert len(warn_events) == 1
             assert warn_events[0]["run_id"] == "cccc3333"
+        finally:
+            await engine.dispose()
+
+
+@pytest.mark.integration
+class TestClockReanchorCorrection:
+    """R2: Indexer corrects pre-NTP segments once clock_reanchor arrives."""
+
+    @staticmethod
+    def _append_entry(
+        jpath: Path,
+        *,
+        stem: str,
+        run_id: str,
+        sequence: int,
+        started_at: str,
+        clock_synced: bool,
+        frames: int = 480_000,
+        sample_rate_hz: int = 48_000,
+        size_bytes: int = 64,
+        clock_reanchor: dict[str, Any] | None = None,
+    ) -> None:
+        entry: dict[str, Any] = {
+            "v": 1,
+            "segment": stem,
+            "run_id": run_id,
+            "sequence": sequence,
+            "started_at": started_at,
+            "clock_synced": clock_synced,
+            "frames_lost_before": 0,
+            "files": {
+                "raw": {
+                    "name": f"{stem}.flac",
+                    "sample_rate_hz": sample_rate_hz,
+                    "channels": 1,
+                    "frames": frames,
+                    "size_bytes": size_bytes,
+                    "sha256": "a" * 64,
+                }
+            },
+        }
+        if clock_reanchor is not None:
+            entry["clock_reanchor"] = clock_reanchor
+        with jpath.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, separators=(",", ":")) + "\n")
+
+    async def test_reanchor_corrects_previously_booked_unsynced_rows_idempotently(
+        self, station_db: Path, tmp_path: Path
+    ) -> None:
+        """Previously booked unsynced segments get corrected on reanchor, idempotently."""
+        engine = create_station_engine(station_db)
+        try:
+            factory = async_sessionmaker(engine, expire_on_commit=False)
+            ws_name = "mic-rc5-reanchor"
+            mic = Microphone(
+                hardware_id="hw-rc5-reanchor",
+                name="RC5 Reanchor Mic",
+                serial_number="SN-RC5-1",
+                model="Test",
+                hardware={},
+                workspace_name=ws_name,
+            )
+            async with factory() as session:
+                session.add(mic)
+                await session.commit()
+
+            raw_dir = tmp_path / ws_name / "data" / "raw"
+            raw_dir.mkdir(parents=True)
+            jdir = tmp_path / ws_name / "journal"
+            jdir.mkdir(parents=True)
+            jpath = jdir / "segments-2026-12-17.jsonl"
+
+            # Run A (before power cut): seq 115 ends at 22:31:01.560000Z
+            stem_a = "2026-12-17T22-30-51Z_10s_46207b52_00000115"
+            (raw_dir / f"{stem_a}.flac").write_bytes(b"a" * 64)
+            self._append_entry(
+                jpath,
+                stem=stem_a,
+                run_id="46207b52",
+                sequence=115,
+                started_at="2026-12-17T22:30:51.560000Z",
+                clock_synced=True,
+            )
+
+            # Run B (after power cut): seq 0..2 booked BEFORE NTP syncs (167.876 s behind)
+            unsynced_stems = [
+                (
+                    "2026-12-17T22-28-47Z_10s_145e560c_00000000_unsynced",
+                    0,
+                    "2026-12-17T22:28:47.114000Z",
+                ),
+                (
+                    "2026-12-17T22-28-57Z_10s_145e560c_00000001_unsynced",
+                    1,
+                    "2026-12-17T22:28:57.114000Z",
+                ),
+                (
+                    "2026-12-17T22-29-07Z_10s_145e560c_00000002_unsynced",
+                    2,
+                    "2026-12-17T22:29:07.114000Z",
+                ),
+            ]
+            for stem, seq, ts in unsynced_stems:
+                (raw_dir / f"{stem}.flac").write_bytes(b"b" * 64)
+                self._append_entry(
+                    jpath,
+                    stem=stem,
+                    run_id="145e560c",
+                    sequence=seq,
+                    started_at=ts,
+                    clock_synced=False,
+                )
+
+            state = indexer.IndexerState()
+            async with factory() as session:
+                r1 = await indexer.index_recordings(session, tmp_path, state=state)
+            assert r1.new == 4
+
+            # Before reanchor: Run A is synced, Run B seq 0..2 are unsynced with original=None
+            async with factory() as session:
+                rows_before = (
+                    (
+                        await session.execute(
+                            select(Recording).order_by(Recording.run_id, Recording.sequence)
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+            by_seq_b = {r.sequence: r for r in rows_before if r.run_id == "145e560c"}
+            assert set(by_seq_b) == {0, 1, 2}
+            for row in by_seq_b.values():
+                assert row.time_quality == "unsynced"
+                assert row.clock_synced is False
+                assert row.original_started_at is None
+
+            # Cycle 2: NTP syncs at seq 3 with clock_reanchor offset +167.876 s
+            stem_b3 = "2026-12-17T22-32-04Z_10s_145e560c_00000003"
+            (raw_dir / f"{stem_b3}.flac").write_bytes(b"c" * 64)
+            self._append_entry(
+                jpath,
+                stem=stem_b3,
+                run_id="145e560c",
+                sequence=3,
+                started_at="2026-12-17T22:32:04.990000Z",
+                clock_synced=True,
+                clock_reanchor={
+                    "run_id": "145e560c",
+                    "at_sequence": 3,
+                    "offset_s": 167.876,
+                },
+            )
+            async with factory() as session:
+                r2 = await indexer.index_recordings(session, tmp_path, state=state)
+            assert r2.new == 1
+
+            async with factory() as session:
+                rows_after = (
+                    (
+                        await session.execute(
+                            select(Recording).order_by(Recording.run_id, Recording.sequence)
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+            by_seq_b = {r.sequence: r for r in rows_after if r.run_id == "145e560c"}
+            assert set(by_seq_b) == {0, 1, 2, 3}
+            assert by_seq_b[0].time_quality == "corrected"
+            assert by_seq_b[0].clock_synced is False
+            assert by_seq_b[0].original_started_at == datetime(
+                2026, 12, 17, 22, 28, 47, 114000, tzinfo=UTC
+            )
+            assert by_seq_b[0].started_at == datetime(2026, 12, 17, 22, 31, 34, 990000, tzinfo=UTC)
+            assert by_seq_b[1].started_at == datetime(2026, 12, 17, 22, 31, 44, 990000, tzinfo=UTC)
+            assert by_seq_b[2].started_at == datetime(2026, 12, 17, 22, 31, 54, 990000, tzinfo=UTC)
+            assert by_seq_b[3].time_quality == "synced"
+            assert by_seq_b[3].clock_synced is True
+            assert by_seq_b[3].original_started_at is None
+
+            # Cycle 3 + fresh restart: must NOT write to already corrected rows a second time
+            async with factory() as session:
+                await session.execute(text("CREATE TEMP TABLE _update_log (recording_id TEXT);"))
+            # Verify via a persistent trigger on the DB file that zero UPDATEs hit recordings
+            async with factory() as session:
+                await session.execute(text("CREATE TABLE _rc5_updates (rid TEXT) STRICT"))
+                await session.execute(
+                    text(
+                        "CREATE TRIGGER _rc5_track_update AFTER UPDATE ON recordings "
+                        "BEGIN INSERT INTO _rc5_updates (rid) VALUES (NEW.id); END"
+                    )
+                )
+                await session.commit()
+
+            async with factory() as session:
+                await indexer.index_recordings(session, tmp_path, state=state)
+            async with factory() as session:
+                await indexer.index_recordings(session, tmp_path, state=indexer.IndexerState())
+
+            async with factory() as session:
+                update_count = (
+                    await session.execute(text("SELECT count(*) FROM _rc5_updates"))
+                ).scalar_one()
+                row0 = (
+                    await session.execute(
+                        select(Recording).where(
+                            Recording.run_id == "145e560c", Recording.sequence == 0
+                        )
+                    )
+                ).scalar_one()
+            assert update_count == 0
+            assert row0.started_at == datetime(2026, 12, 17, 22, 31, 34, 990000, tzinfo=UTC)
+        finally:
+            await engine.dispose()
+
+    async def test_reanchor_overlap_guard_keeps_unsynced_and_warns_run(
+        self, station_db: Path, tmp_path: Path
+    ) -> None:
+        """An offset that would overlap the previous run leaves rows unsynced and logs a warning."""
+        engine = create_station_engine(station_db)
+        try:
+            factory = async_sessionmaker(engine, expire_on_commit=False)
+            ws_name = "mic-rc5-overlap"
+            mic = Microphone(
+                hardware_id="hw-rc5-overlap",
+                name="RC5 Overlap Mic",
+                serial_number="SN-RC5-2",
+                model="Test",
+                hardware={},
+                workspace_name=ws_name,
+            )
+            async with factory() as session:
+                session.add(mic)
+                await session.commit()
+
+            raw_dir = tmp_path / ws_name / "data" / "raw"
+            raw_dir.mkdir(parents=True)
+            jdir = tmp_path / ws_name / "journal"
+            jdir.mkdir(parents=True)
+            jpath = jdir / "segments-2026-12-17.jsonl"
+
+            # Previous run ends at 22:31:01.560000Z
+            stem_a = "2026-12-17T22-30-51Z_10s_46207b52_00000115"
+            (raw_dir / f"{stem_a}.flac").write_bytes(b"a" * 64)
+            self._append_entry(
+                jpath,
+                stem=stem_a,
+                run_id="46207b52",
+                sequence=115,
+                started_at="2026-12-17T22:30:51.560000Z",
+                clock_synced=True,
+            )
+
+            # New run starts at 22:28:47Z, but bad offset +120.0s puts seq 0 at
+            # 22:30:47..22:30:57 (overlapping Run A!).
+            stem_b0 = "2026-12-17T22-28-47Z_10s_bad0beef_00000000_unsynced"
+            stem_b1 = "2026-12-17T22-28-57Z_10s_bad0beef_00000001_unsynced"
+            stem_b2 = "2026-12-17T22-31-07Z_10s_bad0beef_00000002"
+            for stem in (stem_b0, stem_b1, stem_b2):
+                (raw_dir / f"{stem}.flac").write_bytes(b"b" * 64)
+            self._append_entry(
+                jpath,
+                stem=stem_b0,
+                run_id="bad0beef",
+                sequence=0,
+                started_at="2026-12-17T22:28:47.000000Z",
+                clock_synced=False,
+            )
+            self._append_entry(
+                jpath,
+                stem=stem_b1,
+                run_id="bad0beef",
+                sequence=1,
+                started_at="2026-12-17T22:28:57.000000Z",
+                clock_synced=False,
+            )
+            self._append_entry(
+                jpath,
+                stem=stem_b2,
+                run_id="bad0beef",
+                sequence=2,
+                started_at="2026-12-17T22:31:07.000000Z",
+                clock_synced=True,
+                clock_reanchor={
+                    "run_id": "bad0beef",
+                    "at_sequence": 2,
+                    "offset_s": 120.0,
+                },
+            )
+
+            with structlog.testing.capture_logs() as logs:
+                async with factory() as session:
+                    await indexer.index_recordings(session, tmp_path, state=indexer.IndexerState())
+
+            async with factory() as session:
+                rows = (
+                    (
+                        await session.execute(
+                            select(Recording)
+                            .where(Recording.run_id == "bad0beef")
+                            .order_by(Recording.sequence)
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+            assert len(rows) == 3
+            assert rows[0].time_quality == "unsynced"
+            assert rows[0].original_started_at is None
+            assert rows[0].started_at == datetime(2026, 12, 17, 22, 28, 47, tzinfo=UTC)
+            assert rows[1].time_quality == "unsynced"
+            assert rows[1].original_started_at is None
+            assert rows[2].time_quality == "synced"
+
+            overlap_warnings = [
+                e
+                for e in logs
+                if e.get("log_level") == "warning"
+                and e.get("event") == "indexer.clock_reanchor_overlap"
+                and e.get("run_id") == "bad0beef"
+                and e.get("conflicting_run_id") == "46207b52"
+            ]
+            assert len(overlap_warnings) == 1
+        finally:
+            await engine.dispose()
+
+    async def test_reanchor_same_run_overlap_keeps_unsynced_and_warns(
+        self, station_db: Path, tmp_path: Path
+    ) -> None:
+        """An inflated offset that overlaps same-run synced segments stays unsynced and warns."""
+        engine = create_station_engine(station_db)
+        try:
+            factory = async_sessionmaker(engine, expire_on_commit=False)
+            ws_name = "mic-rc5-same-overlap"
+            mic = Microphone(
+                hardware_id="hw-rc5-same-overlap",
+                name="RC5 Same-Run Overlap Mic",
+                serial_number="SN-RC5-SAME",
+                model="Test",
+                hardware={},
+                workspace_name=ws_name,
+            )
+            async with factory() as session:
+                session.add(mic)
+                await session.commit()
+
+            raw_dir = tmp_path / ws_name / "data" / "raw"
+            raw_dir.mkdir(parents=True)
+            jdir = tmp_path / ws_name / "journal"
+            jdir.mkdir(parents=True)
+            jpath = jdir / "segments-2026-12-17.jsonl"
+
+            # No prior run exists at all; seq 0..1 are unsynced, seq 2 starts at 22:31:07Z.
+            # Inflated offset +125.0 s shifts seq 1 (22:28:57..22:29:07) to 22:31:02..22:31:12,
+            # overlapping same-run seq 2 (22:31:07..22:31:17) by 5 seconds!
+            stem_0 = "2026-12-17T22-28-47Z_10s_5a3e0001_00000000_unsynced"
+            stem_1 = "2026-12-17T22-28-57Z_10s_5a3e0001_00000001_unsynced"
+            stem_2 = "2026-12-17T22-31-07Z_10s_5a3e0001_00000002"
+            for stem in (stem_0, stem_1, stem_2):
+                (raw_dir / f"{stem}.flac").write_bytes(b"s" * 64)
+            self._append_entry(
+                jpath,
+                stem=stem_0,
+                run_id="5a3e0001",
+                sequence=0,
+                started_at="2026-12-17T22:28:47.000000Z",
+                clock_synced=False,
+            )
+            self._append_entry(
+                jpath,
+                stem=stem_1,
+                run_id="5a3e0001",
+                sequence=1,
+                started_at="2026-12-17T22:28:57.000000Z",
+                clock_synced=False,
+            )
+            self._append_entry(
+                jpath,
+                stem=stem_2,
+                run_id="5a3e0001",
+                sequence=2,
+                started_at="2026-12-17T22:31:07.000000Z",
+                clock_synced=True,
+                clock_reanchor={
+                    "run_id": "5a3e0001",
+                    "at_sequence": 2,
+                    "offset_s": 125.0,
+                },
+            )
+
+            with structlog.testing.capture_logs() as logs:
+                async with factory() as session:
+                    await indexer.index_recordings(session, tmp_path, state=indexer.IndexerState())
+
+            async with factory() as session:
+                rows = (
+                    (
+                        await session.execute(
+                            select(Recording)
+                            .where(Recording.run_id == "5a3e0001")
+                            .order_by(Recording.sequence)
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+            assert len(rows) == 3
+            assert rows[0].time_quality == "unsynced"
+            assert rows[0].original_started_at is None
+            assert rows[1].time_quality == "unsynced"
+            assert rows[1].original_started_at is None
+            assert rows[2].time_quality == "synced"
+
+            overlap_warnings = [
+                e
+                for e in logs
+                if e.get("event") == "indexer.clock_reanchor_overlap"
+                and e.get("run_id") == "5a3e0001"
+                and e.get("conflicting_run_id") == "5a3e0001"
+            ]
+            assert len(overlap_warnings) == 1
+        finally:
+            await engine.dispose()
+
+    async def test_run_without_reanchor_stays_unsynced(
+        self, station_db: Path, tmp_path: Path
+    ) -> None:
+        """A run that never re-anchors keeps time_quality='unsynced' and original unset."""
+        engine = create_station_engine(station_db)
+        try:
+            factory = async_sessionmaker(engine, expire_on_commit=False)
+            ws_name = "mic-rc5-offline"
+            mic = Microphone(
+                hardware_id="hw-rc5-offline",
+                name="RC5 Offline Mic",
+                serial_number="SN-RC5-3",
+                model="Test",
+                hardware={},
+                workspace_name=ws_name,
+            )
+            async with factory() as session:
+                session.add(mic)
+                await session.commit()
+
+            raw_dir = tmp_path / ws_name / "data" / "raw"
+            raw_dir.mkdir(parents=True)
+            jdir = tmp_path / ws_name / "journal"
+            jdir.mkdir(parents=True)
+            jpath = jdir / "segments-2026-12-17.jsonl"
+
+            stem = "2026-12-17T22-28-47Z_10s_0ff1111e_00000000_unsynced"
+            (raw_dir / f"{stem}.flac").write_bytes(b"o" * 64)
+            self._append_entry(
+                jpath,
+                stem=stem,
+                run_id="0ff1111e",
+                sequence=0,
+                started_at="2026-12-17T22:28:47.000000Z",
+                clock_synced=False,
+            )
+
+            async with factory() as session:
+                await indexer.index_recordings(session, tmp_path, state=indexer.IndexerState())
+
+            async with factory() as session:
+                row = (await session.execute(select(Recording))).scalar_one()
+            assert row.time_quality == "unsynced"
+            assert row.clock_synced is False
+            assert row.original_started_at is None
+            assert row.run_id == "0ff1111e"
+            assert row.sequence == 0
+        finally:
+            await engine.dispose()
+
+    async def test_reanchor_shifts_existing_detections_and_rebuckets_rollups(
+        self, station_db: Path, tmp_path: Path
+    ) -> None:
+        """Re-anchoring shifts pre-existing detections and re-buckets detection_rollups."""
+        from silvasonic.core.database.models.analysis import AnalysisModel
+        from silvasonic.core.database.models.detections import Detection, DetectionRollup
+        from silvasonic.core.database.models.species import Species
+        from silvasonic.core.database.rollups import store_detections
+
+        engine = create_station_engine(station_db)
+        try:
+            factory = async_sessionmaker(engine, expire_on_commit=False)
+            ws_name = "mic-rc5-det"
+            mic = Microphone(
+                hardware_id="hw-rc5-det",
+                name="RC5 Detections Mic",
+                serial_number="SN-RC5-DET",
+                model="Test",
+                hardware={},
+                workspace_name=ws_name,
+            )
+            model = AnalysisModel(
+                id="birdnet-2.4-rc5test",
+                analyzer="birdnet",
+                name="BirdNET",
+                version="2.4",
+                weights_sha256="a" * 64,
+                license="MIT",
+                label_set="birdnet-2.4",
+            )
+            sp_robin = Species(
+                id="erithacus-rubecula",
+                analyzer="birdnet",
+                label_set="birdnet-2.4",
+                label="Erithacus rubecula_European Robin",
+                scientific_name="Erithacus rubecula",
+                common_names={"en": "European Robin"},
+                descriptions={"en": "Robin"},
+            )
+            sp_blackbird = Species(
+                id="turdus-merula",
+                analyzer="birdnet",
+                label_set="birdnet-2.4",
+                label="Turdus merula_Eurasian Blackbird",
+                scientific_name="Turdus merula",
+                common_names={"en": "Eurasian Blackbird"},
+                descriptions={"en": "Blackbird"},
+            )
+            async with factory() as session:
+                session.add_all([mic, model, sp_robin, sp_blackbird])
+                await session.commit()
+
+            raw_dir = tmp_path / ws_name / "data" / "raw"
+            raw_dir.mkdir(parents=True)
+            jdir = tmp_path / ws_name / "journal"
+            jdir.mkdir(parents=True)
+            jpath = jdir / "segments-2026-12-17.jsonl"
+
+            # An earlier synced run and an unrelated unsynced run in the same 22:00 UTC hour
+            # must remain completely untouched when run d37ec701 re-anchors.
+            stem_synced_other = "2026-12-17T22-40-00Z_10s_a1a1a1a1_00000000"
+            stem_unsynced_other = "2026-12-17T22-50-00Z_10s_b2b2b2b2_00000000_unsynced"
+            # Two unsynced 10 s segments near the 22:00 -> 23:00 UTC boundary.
+            # After +167.876 s:
+            #   seq 0: 22:57:00.000 -> 22:59:47.876 (det at +2.0s stays in 22:00 UTC hour)
+            #   seq 1: 22:57:10.000 -> 22:59:57.876 (det at +5.0s crosses into 23:00 UTC hour)
+            stem_0 = "2026-12-17T22-57-00Z_10s_d37ec701_00000000_unsynced"
+            stem_1 = "2026-12-17T22-57-10Z_10s_d37ec701_00000001_unsynced"
+            for stem in (stem_synced_other, stem_unsynced_other, stem_0, stem_1):
+                (raw_dir / f"{stem}.flac").write_bytes(b"d" * 64)
+            self._append_entry(
+                jpath,
+                stem=stem_synced_other,
+                run_id="a1a1a1a1",
+                sequence=0,
+                started_at="2026-12-17T22:40:00.000000Z",
+                clock_synced=True,
+            )
+            self._append_entry(
+                jpath,
+                stem=stem_unsynced_other,
+                run_id="b2b2b2b2",
+                sequence=0,
+                started_at="2026-12-17T22:50:00.000000Z",
+                clock_synced=False,
+            )
+            self._append_entry(
+                jpath,
+                stem=stem_0,
+                run_id="d37ec701",
+                sequence=0,
+                started_at="2026-12-17T22:57:00.000000Z",
+                clock_synced=False,
+            )
+            self._append_entry(
+                jpath,
+                stem=stem_1,
+                run_id="d37ec701",
+                sequence=1,
+                started_at="2026-12-17T22:57:10.000000Z",
+                clock_synced=False,
+            )
+
+            state = indexer.IndexerState()
+            async with factory() as session:
+                await indexer.index_recordings(session, tmp_path, state=state)
+
+            async with factory() as session:
+                rec_synced_other = (
+                    await session.execute(select(Recording).where(Recording.run_id == "a1a1a1a1"))
+                ).scalar_one()
+                rec_unsynced_other = (
+                    await session.execute(select(Recording).where(Recording.run_id == "b2b2b2b2"))
+                ).scalar_one()
+                recs = (
+                    (
+                        await session.execute(
+                            select(Recording)
+                            .where(Recording.run_id == "d37ec701")
+                            .order_by(Recording.sequence)
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                assert len(recs) == 2
+                det_synced_other = Detection(
+                    recording_id=rec_synced_other.id,
+                    started_at=datetime(2026, 12, 17, 22, 40, 3, tzinfo=UTC),
+                    ended_at=datetime(2026, 12, 17, 22, 40, 6, tzinfo=UTC),
+                    analyzer="birdnet",
+                    model_id=model.id,
+                    confidence=0.88,
+                    label=sp_robin.label,
+                    species_id=sp_robin.id,
+                )
+                det_unsynced_other = Detection(
+                    recording_id=rec_unsynced_other.id,
+                    started_at=datetime(2026, 12, 17, 22, 50, 4, tzinfo=UTC),
+                    ended_at=datetime(2026, 12, 17, 22, 50, 7, tzinfo=UTC),
+                    analyzer="birdnet",
+                    model_id=model.id,
+                    confidence=0.81,
+                    label=sp_robin.label,
+                    species_id=sp_robin.id,
+                )
+                det_same_hour = Detection(
+                    recording_id=recs[0].id,
+                    started_at=datetime(2026, 12, 17, 22, 57, 2, tzinfo=UTC),
+                    ended_at=datetime(2026, 12, 17, 22, 57, 5, tzinfo=UTC),
+                    analyzer="birdnet",
+                    model_id=model.id,
+                    confidence=0.82,
+                    label=sp_robin.label,
+                    species_id=sp_robin.id,
+                    details={"band": "bird"},
+                )
+                det_no_species = Detection(
+                    recording_id=recs[0].id,
+                    started_at=datetime(2026, 12, 17, 22, 57, 6, tzinfo=UTC),
+                    ended_at=datetime(2026, 12, 17, 22, 57, 8, tzinfo=UTC),
+                    analyzer="birdnet",
+                    model_id=model.id,
+                    confidence=0.55,
+                    label="Unknown",
+                    species_id=None,
+                )
+                det_cross_hour_robin = Detection(
+                    recording_id=recs[1].id,
+                    started_at=datetime(2026, 12, 17, 22, 57, 15, tzinfo=UTC),
+                    ended_at=datetime(2026, 12, 17, 22, 57, 18, tzinfo=UTC),
+                    analyzer="birdnet",
+                    model_id=model.id,
+                    confidence=0.84,
+                    label=sp_robin.label,
+                    species_id=sp_robin.id,
+                )
+                det_cross_hour_blackbird = Detection(
+                    recording_id=recs[1].id,
+                    started_at=datetime(2026, 12, 17, 22, 57, 16, tzinfo=UTC),
+                    ended_at=datetime(2026, 12, 17, 22, 57, 19, tzinfo=UTC),
+                    analyzer="birdnet",
+                    model_id=model.id,
+                    confidence=0.91,
+                    label=sp_blackbird.label,
+                    species_id=sp_blackbird.id,
+                )
+                await store_detections(
+                    session,
+                    [
+                        det_synced_other,
+                        det_unsynced_other,
+                        det_same_hour,
+                        det_no_species,
+                        det_cross_hour_robin,
+                        det_cross_hour_blackbird,
+                    ],
+                )
+                await session.commit()
+                det_ids = {
+                    "synced_other": det_synced_other.id,
+                    "unsynced_other": det_unsynced_other.id,
+                    "same_hour": det_same_hour.id,
+                    "no_species": det_no_species.id,
+                    "cross_robin": det_cross_hour_robin.id,
+                    "cross_blackbird": det_cross_hour_blackbird.id,
+                }
+
+            # Now NTP syncs at seq 2 with offset +167.876 s
+            stem_2 = "2026-12-17T23-00-07Z_10s_d37ec701_00000002"
+            (raw_dir / f"{stem_2}.flac").write_bytes(b"d" * 64)
+            self._append_entry(
+                jpath,
+                stem=stem_2,
+                run_id="d37ec701",
+                sequence=2,
+                started_at="2026-12-17T23:00:07.876000Z",
+                clock_synced=True,
+                clock_reanchor={
+                    "run_id": "d37ec701",
+                    "at_sequence": 2,
+                    "offset_s": 167.876,
+                },
+            )
+
+            async with factory() as session:
+                await indexer.index_recordings(session, tmp_path, state=state)
+
+            async with factory() as session:
+                recs_after = {
+                    r.sequence: r
+                    for r in (
+                        await session.execute(
+                            select(Recording).where(Recording.run_id == "d37ec701")
+                        )
+                    )
+                    .scalars()
+                    .all()
+                }
+                rec_synced_other_after = (
+                    await session.execute(select(Recording).where(Recording.run_id == "a1a1a1a1"))
+                ).scalar_one()
+                rec_unsynced_other_after = (
+                    await session.execute(select(Recording).where(Recording.run_id == "b2b2b2b2"))
+                ).scalar_one()
+                dets_after = {
+                    d.id: d for d in (await session.execute(select(Detection))).scalars().all()
+                }
+                rollups_after = (await session.execute(select(DetectionRollup))).scalars().all()
+
+            # Unrelated recordings and their detections must be completely untouched
+            assert rec_synced_other_after.started_at == datetime(
+                2026, 12, 17, 22, 40, 0, tzinfo=UTC
+            )
+            assert rec_synced_other_after.time_quality == "synced"
+            assert rec_unsynced_other_after.started_at == datetime(
+                2026, 12, 17, 22, 50, 0, tzinfo=UTC
+            )
+            assert rec_unsynced_other_after.time_quality == "unsynced"
+            d_synced_other = dets_after[det_ids["synced_other"]]
+            d_unsynced_other = dets_after[det_ids["unsynced_other"]]
+            assert d_synced_other.started_at == datetime(2026, 12, 17, 22, 40, 3, tzinfo=UTC)
+            assert d_synced_other.ended_at == datetime(2026, 12, 17, 22, 40, 6, tzinfo=UTC)
+            assert d_unsynced_other.started_at == datetime(2026, 12, 17, 22, 50, 4, tzinfo=UTC)
+            assert d_unsynced_other.ended_at == datetime(2026, 12, 17, 22, 50, 7, tzinfo=UTC)
+
+            # Relative offsets (det.started_at - rec.started_at) must remain positive & exact,
+            # and non-timestamp fields on shifted detections must stay unchanged
+            d_same = dets_after[det_ids["same_hour"]]
+            d_none = dets_after[det_ids["no_species"]]
+            d_cross_r = dets_after[det_ids["cross_robin"]]
+            d_cross_b = dets_after[det_ids["cross_blackbird"]]
+
+            assert (d_same.started_at - recs_after[0].started_at).total_seconds() == pytest.approx(
+                2.0
+            )
+            assert (d_same.ended_at - d_same.started_at).total_seconds() == pytest.approx(3.0)
+            assert d_same.recording_id == recs_after[0].id
+            assert d_same.confidence == pytest.approx(0.82)
+            assert d_same.species_id == sp_robin.id
+            assert d_same.review_state == "unreviewed"
+            assert d_same.details == {"band": "bird"}
+            assert (d_none.started_at - recs_after[0].started_at).total_seconds() == pytest.approx(
+                6.0
+            )
+            assert (d_none.ended_at - d_none.started_at).total_seconds() == pytest.approx(2.0)
+            assert (
+                d_cross_r.started_at - recs_after[1].started_at
+            ).total_seconds() == pytest.approx(5.0)
+            assert (d_cross_r.ended_at - d_cross_r.started_at).total_seconds() == pytest.approx(3.0)
+            assert (
+                d_cross_b.started_at - recs_after[1].started_at
+            ).total_seconds() == pytest.approx(6.0)
+            assert (d_cross_b.ended_at - d_cross_b.started_at).total_seconds() == pytest.approx(3.0)
+
+            # Rollups: robin moved 1 unsynced count from 22:00 to 23:00 (leaving 2 in 22:00:
+            # 1 from seq 0 + 1 from untouched unsynced run b2b2b2b2); blackbird moved its only
+            # count from 22:00 to 23:00 (deleting the empty 22:00 blackbird bucket);
+            # synced run a1a1a1a1 rollup in 22:00 (clock_synced=True) is untouched.
+            rollup_map = {
+                (r.hour_started_at, r.species_id, r.clock_synced, r.confidence_band): (
+                    r.detection_count
+                )
+                for r in rollups_after
+            }
+            h22 = datetime(2026, 12, 17, 22, 0, 0, tzinfo=UTC)
+            h23 = datetime(2026, 12, 17, 23, 0, 0, tzinfo=UTC)
+            assert rollup_map == {
+                (h22, sp_robin.id, True, 8): 1,
+                (h22, sp_robin.id, False, 8): 2,
+                (h23, sp_robin.id, False, 8): 1,
+                (h23, sp_blackbird.id, False, 9): 1,
+            }
+
+            # Subsequent cycle + fresh restart must remain strictly idempotent
+            async with factory() as session:
+                await indexer.index_recordings(session, tmp_path, state=state)
+            async with factory() as session:
+                await indexer.index_recordings(session, tmp_path, state=indexer.IndexerState())
+            async with factory() as session:
+                d_same_again = (
+                    await session.execute(
+                        select(Detection).where(Detection.id == det_ids["same_hour"])
+                    )
+                ).scalar_one()
+                rollups_again = {
+                    (r.hour_started_at, r.species_id, r.clock_synced, r.confidence_band): (
+                        r.detection_count
+                    )
+                    for r in (await session.execute(select(DetectionRollup))).scalars().all()
+                }
+            assert d_same_again.started_at == d_same.started_at
+            assert rollups_again == rollup_map
+        finally:
+            await engine.dispose()
+
+    async def test_stale_claim_detections_written_after_reanchor_align_with_corrected_recording(
+        self, station_db: Path, tmp_path: Path
+    ) -> None:
+        """Detections built from a pre-reanchor claim align to the corrected recording on store."""
+        from datetime import timedelta
+
+        from silvasonic.core.database.models.analysis import AnalysisModel
+        from silvasonic.core.database.models.detections import Detection, DetectionRollup
+        from silvasonic.core.database.models.species import Species
+        from silvasonic.core.database.rollups import store_detections
+
+        engine = create_station_engine(station_db)
+        try:
+            factory = async_sessionmaker(engine, expire_on_commit=False)
+            ws_name = "mic-rc5-race"
+            mic = Microphone(
+                hardware_id="hw-rc5-race",
+                name="RC5 Analyzer Race Mic",
+                serial_number="SN-RC5-RACE",
+                model="Test",
+                hardware={},
+                workspace_name=ws_name,
+            )
+            model = AnalysisModel(
+                id="birdnet-2.4-rc5race",
+                analyzer="birdnet",
+                name="BirdNET",
+                version="2.4",
+                weights_sha256="b" * 64,
+                license="MIT",
+                label_set="birdnet-2.4",
+            )
+            sp_robin = Species(
+                id="erithacus-rubecula",
+                analyzer="birdnet",
+                label_set="birdnet-2.4",
+                label="Erithacus rubecula_European Robin",
+                scientific_name="Erithacus rubecula",
+                common_names={"en": "European Robin"},
+                descriptions={"en": "Robin"},
+            )
+            sp_blackbird = Species(
+                id="turdus-merula",
+                analyzer="birdnet",
+                label_set="birdnet-2.4",
+                label="Turdus merula_Eurasian Blackbird",
+                scientific_name="Turdus merula",
+                common_names={"en": "Eurasian Blackbird"},
+                descriptions={"en": "Blackbird"},
+            )
+            async with factory() as session:
+                session.add_all([mic, model, sp_robin, sp_blackbird])
+                await session.commit()
+
+            raw_dir = tmp_path / ws_name / "data" / "raw"
+            raw_dir.mkdir(parents=True)
+            jdir = tmp_path / ws_name / "journal"
+            jdir.mkdir(parents=True)
+            jpath = jdir / "segments-2026-12-17.jsonl"
+
+            # Unsynced seq 0 at 22:57:10Z (duration 10s).
+            # After +167.876 s re-anchor it becomes 22:59:57.876Z..23:00:07.876Z.
+            stem_0 = "2026-12-17T22-57-10Z_10s_c1a10001_00000000_unsynced"
+            (raw_dir / f"{stem_0}.flac").write_bytes(b"r" * 64)
+            self._append_entry(
+                jpath,
+                stem=stem_0,
+                run_id="c1a10001",
+                sequence=0,
+                started_at="2026-12-17T22:57:10.000000Z",
+                clock_synced=False,
+            )
+
+            state = indexer.IndexerState()
+            async with factory() as session:
+                await indexer.index_recordings(session, tmp_path, state=state)
+
+            # Analyzer claims seq 0 BEFORE re-anchor and caches its stale started_at.
+            async with factory() as session:
+                claimed_rec = (
+                    await session.execute(
+                        select(Recording).where(
+                            Recording.run_id == "c1a10001", Recording.sequence == 0
+                        )
+                    )
+                ).scalar_one()
+            stale_started_at = claimed_rec.started_at
+            assert stale_started_at == datetime(2026, 12, 17, 22, 57, 10, tzinfo=UTC)
+
+            # While inference runs, NTP syncs at seq 1 with +167.876 s; Indexer corrects seq 0.
+            stem_1 = "2026-12-17T23-00-07Z_10s_c1a10001_00000001"
+            (raw_dir / f"{stem_1}.flac").write_bytes(b"r" * 64)
+            self._append_entry(
+                jpath,
+                stem=stem_1,
+                run_id="c1a10001",
+                sequence=1,
+                started_at="2026-12-17T23:00:07.876000Z",
+                clock_synced=True,
+                clock_reanchor={
+                    "run_id": "c1a10001",
+                    "at_sequence": 1,
+                    "offset_s": 167.876,
+                },
+            )
+            async with factory() as session:
+                await indexer.index_recordings(session, tmp_path, state=state)
+
+            # Analyzer now commits detections computed from stale_started_at:
+            # - +1.0s..+2.0s stays in 22:00 UTC hour (22:59:58.876..22:59:59.876)
+            # - +5.0s..+8.0s crosses into 23:00 UTC hour (23:00:02.876..23:00:05.876)
+            async with factory() as session:
+                det_stay_h22 = Detection(
+                    recording_id=claimed_rec.id,
+                    started_at=stale_started_at + timedelta(seconds=1.0),
+                    ended_at=stale_started_at + timedelta(seconds=2.0),
+                    analyzer="birdnet",
+                    model_id=model.id,
+                    confidence=0.91,
+                    label=sp_blackbird.label,
+                    species_id=sp_blackbird.id,
+                )
+                det_cross_h23 = Detection(
+                    recording_id=claimed_rec.id,
+                    started_at=stale_started_at + timedelta(seconds=5.0),
+                    ended_at=stale_started_at + timedelta(seconds=8.0),
+                    analyzer="birdnet",
+                    model_id=model.id,
+                    confidence=0.84,
+                    label=sp_robin.label,
+                    species_id=sp_robin.id,
+                )
+                await store_detections(
+                    session,
+                    [det_stay_h22, det_cross_h23],
+                    recording_started_at=stale_started_at,
+                )
+                await session.commit()
+                stale_ids = (det_stay_h22.id, det_cross_h23.id)
+
+            # A second analyzer claiming AFTER re-anchor uses the corrected started_at
+            # and must NOT be double-shifted.
+            async with factory() as session:
+                rec_corrected = (
+                    await session.execute(select(Recording).where(Recording.id == claimed_rec.id))
+                ).scalar_one()
+                det_fresh = Detection(
+                    recording_id=rec_corrected.id,
+                    started_at=rec_corrected.started_at + timedelta(seconds=4.0),
+                    ended_at=rec_corrected.started_at + timedelta(seconds=6.0),
+                    analyzer="bats",
+                    model_id=model.id,
+                    confidence=0.85,
+                    label=sp_robin.label,
+                    species_id=sp_robin.id,
+                )
+                await store_detections(
+                    session,
+                    [det_fresh],
+                    recording_started_at=rec_corrected.started_at,
+                )
+                await session.commit()
+                fresh_id = det_fresh.id
+
+            async with factory() as session:
+                rec_final = (
+                    await session.execute(select(Recording).where(Recording.id == claimed_rec.id))
+                ).scalar_one()
+                dets = {d.id: d for d in (await session.execute(select(Detection))).scalars().all()}
+                rollups = {
+                    (r.hour_started_at, r.species_id, r.clock_synced, r.confidence_band): (
+                        r.detection_count
+                    )
+                    for r in (await session.execute(select(DetectionRollup))).scalars().all()
+                }
+
+            d_stay = dets[stale_ids[0]]
+            d_cross = dets[stale_ids[1]]
+            d_fresh = dets[fresh_id]
+
+            assert (d_stay.started_at - rec_final.started_at).total_seconds() == pytest.approx(1.0)
+            assert (d_stay.ended_at - d_stay.started_at).total_seconds() == pytest.approx(1.0)
+            assert (d_cross.started_at - rec_final.started_at).total_seconds() == pytest.approx(5.0)
+            assert (d_cross.ended_at - d_cross.started_at).total_seconds() == pytest.approx(3.0)
+            assert (d_fresh.started_at - rec_final.started_at).total_seconds() == pytest.approx(4.0)
+            assert (d_fresh.ended_at - d_fresh.started_at).total_seconds() == pytest.approx(2.0)
+
+            h22 = datetime(2026, 12, 17, 22, 0, 0, tzinfo=UTC)
+            h23 = datetime(2026, 12, 17, 23, 0, 0, tzinfo=UTC)
+            assert rollups == {
+                (h22, sp_blackbird.id, False, 9): 1,
+                (h23, sp_robin.id, False, 8): 2,
+            }
+        finally:
+            await engine.dispose()
+
+    async def test_end_to_end_fake_clock_power_cut_through_indexer_coverage_and_measure_station(
+        self, station_db: Path, tmp_path: Path
+    ) -> None:
+        """Rust-verified Recorder journal drives Indexer -> SQLite -> coverage & measure_station."""
+        import importlib.util
+        from zoneinfo import ZoneInfo
+
+        from silvasonic.api.coverage import recording_coverage
+
+        repo_root = Path(__file__).resolve().parents[4]
+        spec = importlib.util.spec_from_file_location(
+            "measure_station_rc5_e2e", repo_root / "scripts" / "measure_station.py"
+        )
+        assert spec is not None and spec.loader is not None
+        measure_station_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(measure_station_mod)
+
+        # Shared journal produced and byte-verified by the Rust Recorder test
+        # `rc5_shared_power_cut_journal_fixture_matches_recorder_output`
+        # (no hand-computed offset_s in Python).
+        fixture_path = (
+            Path(__file__).resolve().parents[1] / "fixtures" / "rc5_power_cut_journal.jsonl"
+        )
+        fixture_lines = fixture_path.read_text(encoding="utf-8").splitlines()
+        assert len(fixture_lines) == 20
+
+        engine = create_station_engine(station_db)
+        try:
+            factory = async_sessionmaker(engine, expire_on_commit=False)
+            ws_name = "mic-rc5-e2e"
+            t_start = datetime(2026, 12, 17, 22, 28, 41, 560_000, tzinfo=UTC)
+            mic = Microphone(
+                hardware_id="hw-rc5-e2e",
+                name="RC5 E2E Mic",
+                serial_number="SN-RC5-E2E",
+                model="UltraMic 384K EVO",
+                connection_state="connected",
+                enrollment_state="enrolled",
+                enabled=True,
+                first_seen_at=t_start,
+                last_seen_at=t_start,
+                hardware={},
+                workspace_name=ws_name,
+            )
+            async with factory() as session:
+                session.add(mic)
+                await session.commit()
+
+            # measure_station expects <workspace>/recorder/<ws_name>/...
+            recorder_root = tmp_path / "recorder"
+            ws_dir = recorder_root / ws_name
+            raw_dir = ws_dir / "data" / "raw"
+            raw_dir.mkdir(parents=True)
+            jdir = ws_dir / "journal"
+            jdir.mkdir(parents=True)
+            jpath = jdir / "segments-2026-12-17.jsonl"
+
+            def _deliver_lines(lines: list[str]) -> None:
+                with jpath.open("a", encoding="utf-8") as fh:
+                    for raw_line in lines:
+                        parsed = json.loads(raw_line)
+                        raw_name = parsed["files"]["raw"]["name"]
+                        raw_size = int(parsed["files"]["raw"]["size_bytes"])
+                        (raw_dir / raw_name).write_bytes(b"\x00" * raw_size)
+                        fh.write(raw_line + "\n")
+
+            # Phase 1+2 (lines 0..17): Run A (14 synced segments) + Run B seq 0..2 (unsynced)
+            _deliver_lines(fixture_lines[:17])
+
+            # Indexer Cycle 1 books Run A (synced) and Run B seq 0..2 (unsynced)
+            state = indexer.IndexerState()
+            async with factory() as session:
+                r1 = await indexer.index_recordings(session, recorder_root, state=state)
+            assert r1.new == 17
+
+            # Phase 3 (lines 17..20): Run B seq 3 (with Rust-emitted clock_reanchor) + seq 4..5
+            _deliver_lines(fixture_lines[17:])
+
+            # Indexer Cycle 2 books seq 3..5 and retroactively corrects seq 0..2
+            async with factory() as session:
+                r2 = await indexer.index_recordings(session, recorder_root, state=state)
+            assert r2.new == 3
+
+            async with factory() as session:
+                rows_b = (
+                    (
+                        await session.execute(
+                            select(Recording)
+                            .where(Recording.run_id == "145e560c")
+                            .order_by(Recording.sequence)
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+            assert [r.time_quality for r in rows_b] == [
+                "corrected",
+                "corrected",
+                "corrected",
+                "synced",
+                "synced",
+                "synced",
+            ]
+            assert rows_b[0].started_at == datetime(2026, 12, 17, 22, 31, 34, 990_000, tzinfo=UTC)
+            assert rows_b[0].original_started_at == datetime(
+                2026, 12, 17, 22, 28, 47, 114_000, tzinfo=UTC
+            )
+
+            # Reader 1: scripts/measure_station.py reports 1 restart & 33.4 s gap (not 7 restarts)
+            ms_report = measure_station_mod.scan_streams(
+                tmp_path,
+                since=datetime(2026, 12, 17, 22, 28, 0, tzinfo=UTC).timestamp(),
+                elapsed_s=300.0,
+            )[f"{ws_name}/raw"]
+            assert ms_report.segments == 20
+            assert ms_report.restarts == 1
+            assert ms_report.restart_gap_s == pytest.approx(33.4, abs=0.1)
+            assert ms_report.lost_s == pytest.approx(0.0)
+
+            # Reader 2: Station API coverage reports 1 gap (33.43 s) and exact 200.0 s recorded
+            async with factory() as session:
+                cov = await recording_coverage(
+                    session,
+                    bucket="hour",
+                    start=t_start,
+                    end=datetime(2026, 12, 17, 22, 32, 34, 990_000, tzinfo=UTC),
+                    zone=ZoneInfo("UTC"),
+                    microphone_ids=[mic.id],
+                    now=datetime(2026, 12, 17, 23, 0, 0, tzinfo=UTC),
+                )
+            assert cov is not None and len(cov) == 1
+            assert cov[0].recorded_s == pytest.approx(200.0, abs=0.01)
+            assert cov[0].gap_count == 1
         finally:
             await engine.dispose()

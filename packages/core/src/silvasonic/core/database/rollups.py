@@ -154,17 +154,76 @@ def rollup_upsert(counts: Mapping[RollupKey, int]) -> Insert:
     )
 
 
-async def store_detections(session: AsyncSession, detections: Sequence[Detection]) -> None:
+def _align_detections_to_current_recording_start(
+    detections: Sequence[Detection],
+    rows: Iterable[object],
+    recording_started_at: Mapping[uuid.UUID, datetime] | datetime,
+) -> bool:
+    """Shift detections when a recording's ``started_at`` changed between claim and finish.
+
+    An analyzer claims a recording before running inference and releases the
+    write lock while its model runs.  If the Indexer retroactively re-anchors
+    that recording in the meantime, ``recordings.started_at`` moves from the
+    pre-sync timestamp the analyzer claimed to the corrected UTC start.
+    Comparing the claimed base timestamp directly against the live row's
+    ``started_at`` shifts incoming detections by the exact delta (positive or
+    negative, of any magnitude) with no position heuristic — so seam windows
+    starting before the recording are never falsely shifted and small offsets
+    inside the segment are never missed.
+    """
+    by_recording: dict[uuid.UUID, list[Detection]] = {}
+    for det in detections:
+        by_recording.setdefault(det.recording_id, []).append(det)
+
+    shifted = False
+    for row in rows:
+        rec_id = getattr(row, "id", None)
+        corr_dt = getattr(row, "started_at", None)
+        if rec_id is None or corr_dt is None:
+            continue
+        claimed_dt = (
+            recording_started_at
+            if isinstance(recording_started_at, datetime)
+            else recording_started_at.get(rec_id)
+        )
+        if claimed_dt is None:
+            continue
+        shift_us = to_epoch_us(corr_dt) - to_epoch_us(claimed_dt)
+        if shift_us == 0:
+            continue
+        rec_dets = by_recording.get(rec_id)
+        if not rec_dets:
+            continue
+        for det in rec_dets:
+            det.started_at = from_epoch_us(to_epoch_us(det.started_at) + shift_us)
+            det.ended_at = from_epoch_us(to_epoch_us(det.ended_at) + shift_us)
+        shifted = True
+
+    return shifted
+
+
+async def store_detections(
+    session: AsyncSession,
+    detections: Sequence[Detection],
+    *,
+    recording_started_at: Mapping[uuid.UUID, datetime] | datetime | None = None,
+) -> None:
     """Insert ``detections`` and count them in the hourly rollups.
 
     Both happen in the transaction ``session`` has open, and the caller
     commits it: a rollback takes the detections and their counts with it.
     The detections are inserted first, so a detection the database refuses
-    never reaches a counter.
+    never reaches a counter.  When ``recording_started_at`` is given (the
+    ``recordings.started_at`` the analyzer claimed before inference), any
+    difference against the live row's ``started_at`` is applied to the
+    incoming detections before flushing and counting rollups.
 
     Args:
         session: A session inside its (short) write transaction.
         detections: New ``Detection`` objects, not yet in a session.
+        recording_started_at: The ``recordings.started_at`` timestamp(s) the
+            caller used when computing ``detections``; pass ``None`` when the
+            timestamps are already on the current row's time base.
     """
     if not detections:
         return
@@ -172,11 +231,21 @@ async def store_detections(session: AsyncSession, detections: Sequence[Detection
     await session.flush()
 
     recording_ids = {detection.recording_id for detection in detections}
-    rows = await session.execute(
-        select(Recording.id, Recording.microphone_id, Recording.clock_synced).where(
-            Recording.id.in_(recording_ids)
+    rows = list(
+        await session.execute(
+            select(
+                Recording.id,
+                Recording.microphone_id,
+                Recording.clock_synced,
+                Recording.started_at,
+            ).where(Recording.id.in_(recording_ids))
         )
     )
+    if recording_started_at is not None and _align_detections_to_current_recording_start(
+        detections, rows, recording_started_at
+    ):
+        await session.flush()
+
     counts = count_detections(
         detections,
         {row.id: RecordingFacts(row.microphone_id, bool(row.clock_synced)) for row in rows},

@@ -1761,3 +1761,73 @@ class TestCrossRunGapEdgeCases:
         assert r1.cross_run_gaps[0].gap_s == pytest.approx(-10.0)
         assert [(g.prev_run_id, g.run_id) for g in r2.cross_run_gaps] == [("bbbb2222", "cccc3333")]
         assert r2.cross_run_gaps[0].gap_s == pytest.approx(4 * 3600 - 40.0)
+
+
+@pytest.mark.unit
+class TestJournalClockReanchorParsing:
+    """Unit tests for v1.1.0 clock_reanchor journal parsing and state tracking."""
+
+    def test_parse_run_and_sequence_extracts_canonical_and_ignores_legacy(self) -> None:
+        assert indexer.parse_run_and_sequence(
+            "2026-12-17T22-28-47Z_10s_145e560c_00000003_unsynced.flac"
+        ) == ("145e560c", 3)
+        assert indexer.parse_run_and_sequence("2026-12-17T22-32-05Z_10s_145e560c_00000004.wav") == (
+            "145e560c",
+            4,
+        )
+        assert indexer.parse_run_and_sequence("2025-12-01T12-00-00Z_10s.wav") == (None, None)
+
+    def test_state_records_reanchor_and_adjusts_same_batch_cross_run_gap(
+        self, tmp_path: Path
+    ) -> None:
+        ws = tmp_path / "mic-reanchor"
+        (ws / "data" / "raw").mkdir(parents=True)
+        jdir = ws / "journal"
+        jdir.mkdir(parents=True)
+        jpath = jdir / "segments-2026-12-17.jsonl"
+
+        lines = [
+            _make_journal_entry(
+                stem="2026-12-17T22-30-51Z_10s_46207b52_00000115",
+                run_id="46207b52",
+                sequence=115,
+                started_at="2026-12-17T22:30:51.560000Z",
+                clock_synced=True,
+                include_processed=False,
+            ),
+            _make_journal_entry(
+                stem="2026-12-17T22-28-47Z_10s_145e560c_00000000_unsynced",
+                run_id="145e560c",
+                sequence=0,
+                started_at="2026-12-17T22:28:47.114000Z",
+                clock_synced=False,
+                include_processed=False,
+            ),
+            _make_journal_entry(
+                stem="2026-12-17T22-31-44Z_10s_145e560c_00000001",
+                run_id="145e560c",
+                sequence=1,
+                started_at="2026-12-17T22:31:44.990000Z",
+                clock_synced=True,
+                include_processed=False,
+                extra_top={
+                    "clock_reanchor": {
+                        "run_id": "145e560c",
+                        "at_sequence": 1,
+                        "offset_s": 167.876,
+                    }
+                },
+            ),
+        ]
+        for line in lines:
+            _append_journal_line(jpath, line)
+
+        state = indexer.IndexerState()
+        state.refresh(tmp_path)
+
+        reanchor = state.run_reanchor("mic-reanchor", "145e560c")
+        assert reanchor is not None
+        assert (reanchor.at_sequence, reanchor.offset_s) == (1, pytest.approx(167.876))
+        gaps = state.drain_cross_run_gaps()
+        assert len(gaps) == 1
+        assert gaps[0].gap_s == pytest.approx(33.43, abs=0.01)

@@ -182,13 +182,20 @@ async def islands_by_microphone(
     if microphones:
         # A range per microphone on ix_recordings_microphone_id_started_at.
         conditions.append(Recording.microphone_id.in_(microphones))
-    ordering = (started, Recording.id)
+    run_group = func.coalesce(Recording.run_id, "").label("run_group")
+    ordering = (Recording.sequence, started, Recording.id)
     window = select(
         Recording.microphone_id.label("microphone_id"),
+        run_group,
+        Recording.sequence.label("sequence"),
         started.label("start_us"),
         ended.label("end_us"),
-        func.lag(ended)
-        .over(partition_by=Recording.microphone_id, order_by=ordering)
+        func.max(ended)
+        .over(
+            partition_by=(Recording.microphone_id, run_group),
+            order_by=ordering,
+            rows=(None, -1),
+        )
         .label("previous_end_us"),
         Recording.id.label("id"),
     ).where(*conditions)
@@ -205,12 +212,13 @@ async def islands_by_microphone(
     )
     numbered = select(
         ordered.c.microphone_id,
+        ordered.c.run_group,
         ordered.c.start_us,
         ordered.c.end_us,
         func.sum(new_island)
         .over(
-            partition_by=ordered.c.microphone_id,
-            order_by=(ordered.c.start_us, ordered.c.id),
+            partition_by=(ordered.c.microphone_id, ordered.c.run_group),
+            order_by=(ordered.c.sequence, ordered.c.start_us, ordered.c.id),
             rows=(None, 0),
         )
         .label("island"),
@@ -222,7 +230,7 @@ async def islands_by_microphone(
             func.max(numbered.c.end_us),
             func.sum(numbered.c.end_us - numbered.c.start_us),
         )
-        .group_by(numbered.c.microphone_id, numbered.c.island)
+        .group_by(numbered.c.microphone_id, numbered.c.run_group, numbered.c.island)
         .order_by(numbered.c.microphone_id, func.min(numbered.c.start_us))
     )
     result: dict[uuid.UUID, list[Island]] = {}

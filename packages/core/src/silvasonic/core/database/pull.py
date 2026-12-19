@@ -331,6 +331,7 @@ async def finish(
     detections: Sequence[Detection] = (),
     *,
     claimed_at: str,
+    recording_started_at: datetime | None = None,
 ) -> None:
     """Store the result of one recording and its detections, in one transaction.
 
@@ -341,7 +342,9 @@ async def finish(
     (``claimed_at``, see :func:`claim_stamp`): the entry is written first,
     under that condition, and the detections only when it matched. After a
     takeover a second worker could otherwise store the recording again,
-    with its detections and rollup counts twice.
+    with its detections and rollup counts twice.  When ``recording_started_at``
+    is supplied, :func:`store_detections` shifts ``detections`` by any
+    ``clock_reanchor`` change to ``recordings.started_at`` since the claim.
 
     Raises:
         ClaimLostError: If the stored entry is no longer the caller's claim;
@@ -361,7 +364,7 @@ async def finish(
             await session.rollback()
             raise ClaimLostError(analyzer, recording_id)
         if detections:
-            await store_detections(session, detections)
+            await store_detections(session, detections, recording_started_at=recording_started_at)
         await session.commit()
 
 

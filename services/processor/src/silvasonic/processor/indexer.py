@@ -58,7 +58,7 @@ import re
 import stat
 import time
 import uuid
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
@@ -68,12 +68,21 @@ from typing import Any, NamedTuple, cast
 import soundfile as sf
 import structlog
 from pydantic import ValidationError
+from silvasonic.core.database.models.detections import Detection, DetectionRollup
 from silvasonic.core.database.models.recordings import Recording
 from silvasonic.core.database.models.system import Microphone
+from silvasonic.core.database.rollups import (
+    RollupKey,
+    confidence_band,
+    hour_bucket,
+    rollup_upsert,
+)
 from silvasonic.core.database.schema import SchemaVersionError
+from silvasonic.core.database.types import from_epoch_us, to_epoch_us
 from silvasonic.core.schemas.segment_journal import SegmentJournalEntry
 from silvasonic.processor.modules.indexer_stats import IndexerStats
-from sqlalchemy import bindparam, select, text, update
+from sqlalchemy import Integer, and_, bindparam, delete, or_, select, text, type_coerce, update
+from sqlalchemy import cast as sql_cast
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import DBAPIError, SQLAlchemyError
@@ -128,6 +137,26 @@ _MAX_JOURNAL_LINE_BYTES = 1024 * 1024
 #: of how many days of journal history or on-disk files exist.
 _MAX_UNMATERIALIZED_JOURNAL_ENTRIES = 1024
 
+#: Upper bound on remembered per-run clock re-anchors (O(1) RAM).
+_MAX_RUN_REANCHORS = 256
+
+#: Maximum segment length assumed when bounding overlap-guard index seeks.
+_OVERLAP_LOOKBACK_US = 3600 * 1_000_000
+# Sub-millisecond rounding tolerance when checking corrected seq < at_sequence
+# against the same run's synced suffix (sequence >= at_sequence).
+_SAME_RUN_BOUNDARY_TOLERANCE_US = 1_000
+
+
+@dataclass(slots=True)
+class _RunReanchor:
+    """Clock re-anchor offset observed for one Recorder run (segment-journal v1.1.0)."""
+
+    workspace: str
+    run_id: str
+    at_sequence: int
+    offset_s: float
+    rejected: bool = False
+
 
 class _JournalRecord(NamedTuple):
     """Compact metadata extracted from a validated ``SegmentJournalEntry``.
@@ -152,12 +181,15 @@ class _JournalRecord(NamedTuple):
     processed_channels: int
     processed_frames: int
     processed_size_bytes: int
+    reanchor_at_sequence: int | None = None
+    reanchor_offset_s: float | None = None
 
     @classmethod
     def from_entry(cls, entry: SegmentJournalEntry) -> _JournalRecord:
         """Build a compact record from a validated :class:`SegmentJournalEntry`."""
         raw = entry.files.raw
         proc = entry.files.processed
+        reanchor = entry.clock_reanchor
         return cls(
             segment=entry.segment,
             run_id=entry.run_id,
@@ -175,6 +207,8 @@ class _JournalRecord(NamedTuple):
             processed_channels=proc.channels if proc is not None else 0,
             processed_frames=proc.frames if proc is not None else 0,
             processed_size_bytes=proc.size_bytes if proc is not None else 0,
+            reanchor_at_sequence=reanchor.at_sequence if reanchor is not None else None,
+            reanchor_offset_s=reanchor.offset_s if reanchor is not None else None,
         )
 
 
@@ -622,6 +656,10 @@ class IndexerState:
         self._reading_initial_journal: bool = False
         #: Workspaces whose initial cold-start journal scan has completed.
         self._journal_scanned_workspaces: set[str] = set()
+        #: Bounded cache of per-run clock re-anchors seen in journals.
+        self._run_reanchors: OrderedDict[tuple[str, str], _RunReanchor] = OrderedDict()
+        #: Re-anchors awaiting DB correction pass in ``index_recordings``.
+        self._pending_reanchors: OrderedDict[tuple[str, str], _RunReanchor] = OrderedDict()
 
     def _is_entry_cacheable(self, workspace: str, raw_name: str) -> bool:
         """Return whether *raw_name* should enter the bounded in-memory journal cache.
@@ -888,6 +926,47 @@ class IndexerState:
                 wm.max_end_at = entry_end
                 wm.latest_segment = record.segment
                 wm.clock_synced = record.clock_synced
+
+        if record.reanchor_at_sequence is not None and record.reanchor_offset_s is not None:
+            rkey = (workspace, record.run_id)
+            existing_reanchor = self._run_reanchors.get(rkey)
+            if existing_reanchor is None:
+                reanchor = _RunReanchor(
+                    workspace=workspace,
+                    run_id=record.run_id,
+                    at_sequence=record.reanchor_at_sequence,
+                    offset_s=record.reanchor_offset_s,
+                )
+                self._run_reanchors[rkey] = reanchor
+                while len(self._run_reanchors) > _MAX_RUN_REANCHORS:
+                    self._run_reanchors.popitem(last=False)
+                self._pending_reanchors[rkey] = reanchor
+            else:
+                self._run_reanchors.move_to_end(rkey)
+                if not existing_reanchor.rejected:
+                    self._pending_reanchors[rkey] = existing_reanchor
+
+            # If this run was just parked as a tentative earlier-timestamped run in the
+            # same refresh batch, adjust its pending cross-run gap with the measured offset.
+            wm_now = self._run_watermarks.get(workspace)
+            if (
+                wm_now is not None
+                and wm_now.tentative is not None
+                and wm_now.tentative.run.run_id == record.run_id
+            ):
+                pg = wm_now.tentative.pending_gap
+                wm_now.tentative.pending_gap = _PendingCrossRunGap(
+                    gap=CrossRunGap(
+                        workspace=pg.gap.workspace,
+                        prev_run_id=pg.gap.prev_run_id,
+                        run_id=pg.gap.run_id,
+                        prev_segment=pg.gap.prev_segment,
+                        segment=pg.gap.segment,
+                        gap_s=pg.gap.gap_s + record.reanchor_offset_s,
+                    ),
+                    curr_raw_path=pg.curr_raw_path,
+                    check_db_replay=pg.check_db_replay,
+                )
 
         if record.frames_lost_before > 0:
             if len(self._pending_frames_lost) >= _MAX_PENDING_FRAMES_LOST:
@@ -1164,6 +1243,23 @@ class IndexerState:
         """Clear queued frame-loss alerts once DB replay checking has succeeded."""
         self._pending_frames_lost.clear()
 
+    def run_reanchor(self, workspace: str, run_id: str) -> _RunReanchor | None:
+        """Return the observed clock re-anchor for ``(workspace, run_id)``, if any."""
+        return self._run_reanchors.get((workspace, run_id))
+
+    def _enqueue_reanchor(self, reanchor: _RunReanchor) -> None:
+        """Mark a known re-anchor for a DB correction pass."""
+        if not reanchor.rejected:
+            self._pending_reanchors[(reanchor.workspace, reanchor.run_id)] = reanchor
+
+    def _peek_pending_reanchors(self) -> list[_RunReanchor]:
+        """Return pending clock re-anchors awaiting DB correction without clearing them."""
+        return list(self._pending_reanchors.values())
+
+    def _clear_pending_reanchor(self, workspace: str, run_id: str) -> None:
+        """Mark ``(workspace, run_id)`` as processed for this correction cycle."""
+        self._pending_reanchors.pop((workspace, run_id), None)
+
     def _drain_pending_cross_run_gaps(self) -> list[_PendingCrossRunGap]:
         """Return and clear pending cross-run gap records (with DB-replay flags)."""
         pending = self._pending_cross_run_gaps
@@ -1297,6 +1393,14 @@ def is_clock_synced(filename: str) -> bool:
     if not match:
         raise ValueError(f"Filename does not match expected pattern: {filename}")
     return match.group("unsynced") is None
+
+
+def parse_run_and_sequence(filename: str) -> tuple[str | None, int | None]:
+    """Extract ``(run_id, sequence)`` from a canonical Recorder segment filename."""
+    match = _FILENAME_REGEX.match(filename)
+    if not match:
+        return None, None
+    return match.group("run_id"), int(match.group("seq"))
 
 
 def extract_metadata(wav_path: Path) -> WavMeta:
@@ -1458,6 +1562,8 @@ async def _insert(
     started_at: datetime | None = None,
     clock_synced: bool | None = None,
     duration_s: float | None = None,
+    run_id: str | None = None,
+    sequence: int | None = None,
 ) -> bool:
     """Register ``segment`` with the files in ``meta``; ``False`` if its row exists.
 
@@ -1476,6 +1582,14 @@ async def _insert(
         clock_synced if clock_synced is not None else is_clock_synced(segment.name)
     )
     resolved_duration_s = duration_s if duration_s is not None else (processed or native).duration_s
+    if run_id is None or sequence is None:
+        parsed_run_id, parsed_seq = parse_run_and_sequence(segment.name)
+        resolved_run_id = run_id if run_id is not None else parsed_run_id
+        resolved_sequence = sequence if sequence is not None else parsed_seq
+    else:
+        resolved_run_id = run_id
+        resolved_sequence = sequence
+    resolved_time_quality = "synced" if resolved_clock_synced else "unsynced"
     statement = (
         sqlite_insert(Recording)
         .values(
@@ -1489,12 +1603,307 @@ async def _insert(
             raw_size_bytes=raw.size_bytes if raw is not None else 0,
             processed_size_bytes=processed.size_bytes if processed is not None else 0,
             clock_synced=resolved_clock_synced,
+            original_started_at=None,
+            time_quality=resolved_time_quality,
+            run_id=resolved_run_id,
+            sequence=resolved_sequence,
         )
         .on_conflict_do_nothing(index_elements=["raw_path"])
     )
     result = await session.execute(statement)
     await session.commit()
     return cast("CursorResult[Any]", result).rowcount != 0
+
+
+async def _apply_clock_reanchors(
+    session: AsyncSession,
+    state: IndexerState,
+    microphone_ids: dict[str, uuid.UUID | None],
+) -> None:
+    """Apply pending ``clock_reanchor`` offsets to pre-sync rows of each run (rc5 R2).
+
+    For each pending re-anchor, updates all ``recordings`` rows of that microphone
+    and ``run_id`` with ``sequence < at_sequence``, ``clock_synced = 0``, and
+    ``time_quality = 'unsynced'``: preserves the pre-sync timestamp in
+    ``original_started_at``, shifts ``started_at`` by ``offset_s``, and marks
+    ``time_quality = 'corrected'``.
+
+    Overlap guard: if any corrected interval would overlap a recording of another
+    run on the same microphone (or overflow timestamp bounds), none of the run's
+    rows are updated — they stay ``unsynced`` and a warning names the run.
+    Already-corrected rows are never selected or written a second time.
+    """
+    pending = state._peek_pending_reanchors()
+    if not pending:
+        return
+
+    started_us_col = type_coerce(Recording.started_at, Integer())
+    ended_us_col = started_us_col + sql_cast(Recording.duration_s * 1_000_000, Integer())
+
+    for reanchor in pending:
+        if reanchor.rejected:
+            state._clear_pending_reanchor(reanchor.workspace, reanchor.run_id)
+            continue
+
+        workspace_name = reanchor.workspace
+        if workspace_name not in microphone_ids:
+            mic_row = await session.execute(
+                select(Microphone.id).where(Microphone.workspace_name == workspace_name).limit(1)
+            )
+            found = mic_row.fetchone()
+            microphone_ids[workspace_name] = found[0] if found is not None else None
+            await session.rollback()
+        microphone_id = microphone_ids[workspace_name]
+        if microphone_id is None:
+            # Wait until the microphone is registered before attempting correction.
+            continue
+
+        candidates = (
+            await session.execute(
+                select(
+                    Recording.id,
+                    Recording.started_at,
+                    Recording.duration_s,
+                    Recording.sequence,
+                )
+                .where(
+                    Recording.microphone_id == microphone_id,
+                    Recording.run_id == reanchor.run_id,
+                    Recording.sequence.is_not(None),
+                    Recording.sequence < reanchor.at_sequence,
+                    Recording.clock_synced.is_(False),
+                    Recording.time_quality == "unsynced",
+                )
+                .order_by(Recording.sequence)
+            )
+        ).all()
+
+        if not candidates:
+            await session.rollback()
+            state._clear_pending_reanchor(reanchor.workspace, reanchor.run_id)
+            continue
+
+        offset_us = round(reanchor.offset_s * 1_000_000)
+        proposed: list[tuple[uuid.UUID, datetime, datetime, int, int]] = []
+        overflow = False
+        for cand_id, orig_dt, duration_s, _seq in candidates:
+            orig_us = to_epoch_us(orig_dt)
+            corr_us = orig_us + offset_us
+            corr_end_us = corr_us + round(float(duration_s) * 1_000_000)
+            try:
+                corr_dt = from_epoch_us(corr_us)
+            except OverflowError, ValueError:
+                overflow = True
+                break
+            proposed.append((cand_id, orig_dt, corr_dt, corr_us, corr_end_us))
+
+        if overflow:
+            await session.rollback()
+            reanchor.rejected = True
+            state._clear_pending_reanchor(reanchor.workspace, reanchor.run_id)
+            log.warning(
+                "indexer.clock_reanchor_overlap",
+                workspace=reanchor.workspace,
+                run_id=reanchor.run_id,
+                at_sequence=reanchor.at_sequence,
+                offset_s=reanchor.offset_s,
+                reason="timestamp_overflow",
+            )
+            continue
+
+        min_start_us = min(item[3] for item in proposed)
+        max_end_us = max(item[4] for item in proposed)
+        other_rows = (
+            await session.execute(
+                select(
+                    Recording.run_id,
+                    started_us_col.label("start_us"),
+                    ended_us_col.label("end_us"),
+                ).where(
+                    Recording.microphone_id == microphone_id,
+                    or_(
+                        Recording.run_id.is_(None),
+                        Recording.run_id != reanchor.run_id,
+                        and_(
+                            Recording.run_id == reanchor.run_id,
+                            or_(
+                                Recording.sequence.is_(None),
+                                Recording.sequence >= reanchor.at_sequence,
+                            ),
+                        ),
+                    ),
+                    started_us_col < max_end_us,
+                    started_us_col >= min_start_us - _OVERLAP_LOOKBACK_US,
+                    ended_us_col > min_start_us,
+                )
+            )
+        ).all()
+
+        conflict_run_id: str | None = None
+        has_overlap = False
+        for _cand_id, _orig_dt, _corr_dt, cand_start, cand_end in proposed:
+            for other_run_id, other_start, other_end in other_rows:
+                overlap_us = min(cand_end, int(other_end)) - max(cand_start, int(other_start))
+                threshold_us = (
+                    _SAME_RUN_BOUNDARY_TOLERANCE_US if other_run_id == reanchor.run_id else 0
+                )
+                if overlap_us > threshold_us:
+                    has_overlap = True
+                    conflict_run_id = other_run_id
+                    break
+            if has_overlap:
+                break
+
+        if has_overlap:
+            await session.rollback()
+            reanchor.rejected = True
+            state._clear_pending_reanchor(reanchor.workspace, reanchor.run_id)
+            log.warning(
+                "indexer.clock_reanchor_overlap",
+                workspace=reanchor.workspace,
+                run_id=reanchor.run_id,
+                at_sequence=reanchor.at_sequence,
+                offset_s=reanchor.offset_s,
+                conflicting_run_id=conflict_run_id,
+            )
+            continue
+
+        updated_ids: list[uuid.UUID] = []
+        for cand_id, orig_dt, corr_dt, _cs, _ce in proposed:
+            res = cast(
+                CursorResult[Any],
+                await session.execute(
+                    update(Recording)
+                    .where(Recording.id == cand_id, Recording.time_quality == "unsynced")
+                    .values(
+                        original_started_at=orig_dt,
+                        started_at=corr_dt,
+                        time_quality="corrected",
+                    )
+                ),
+            )
+            if res.rowcount:
+                updated_ids.append(cand_id)
+
+        shifted_detections = (
+            await _shift_detections_for_reanchor(session, microphone_id, updated_ids, offset_us)
+            if updated_ids
+            else 0
+        )
+        await session.commit()
+        state._clear_pending_reanchor(reanchor.workspace, reanchor.run_id)
+        log.info(
+            "indexer.clock_reanchor_applied",
+            workspace=reanchor.workspace,
+            run_id=reanchor.run_id,
+            at_sequence=reanchor.at_sequence,
+            offset_s=reanchor.offset_s,
+            corrected_rows=len(updated_ids),
+            shifted_detections=shifted_detections,
+        )
+
+
+async def _shift_detections_for_reanchor(
+    session: AsyncSession,
+    microphone_id: uuid.UUID,
+    recording_ids: list[uuid.UUID],
+    offset_us: int,
+) -> int:
+    """Shift existing detections and re-bucket hourly rollups inside the re-anchor transaction.
+
+    Analyzers compute each detection's ``started_at`` / ``ended_at`` from the
+    recording's ``started_at`` at analysis time.  When a pre-NTP recording is
+    retroactively re-anchored, shifting its detections by the same ``offset_us``
+    keeps ``detection.started_at - recording.started_at`` accurate and moves
+    ``detection_rollups`` counts that crossed a UTC hour boundary.
+    """
+    det_rows = (
+        await session.execute(
+            select(
+                Detection.id,
+                Detection.started_at,
+                Detection.ended_at,
+                Detection.species_id,
+                Detection.model_id,
+                Detection.confidence,
+            ).where(Detection.recording_id.in_(recording_ids))
+        )
+    ).all()
+    if not det_rows:
+        return 0
+
+    rollup_decs: Counter[RollupKey] = Counter()
+    rollup_incs: Counter[RollupKey] = Counter()
+    for det_id, det_start, det_end, species_id, model_id, confidence in det_rows:
+        new_start = from_epoch_us(to_epoch_us(det_start) + offset_us)
+        new_end = from_epoch_us(to_epoch_us(det_end) + offset_us)
+        await session.execute(
+            update(Detection)
+            .where(Detection.id == det_id)
+            .values(started_at=new_start, ended_at=new_end)
+        )
+        if species_id is None:
+            continue
+        old_hour = hour_bucket(det_start)
+        new_hour = hour_bucket(new_start)
+        if old_hour == new_hour:
+            continue
+        band = confidence_band(float(confidence))
+        old_key = RollupKey(
+            hour_started_at=old_hour,
+            microphone_id=microphone_id,
+            species_id=species_id,
+            model_id=model_id,
+            clock_synced=False,
+            confidence_band=band,
+        )
+        new_key = RollupKey(
+            hour_started_at=new_hour,
+            microphone_id=microphone_id,
+            species_id=species_id,
+            model_id=model_id,
+            clock_synced=False,
+            confidence_band=band,
+        )
+        rollup_decs[old_key] += 1
+        rollup_incs[new_key] += 1
+
+    net_incs: dict[RollupKey, int] = {}
+    net_decs: dict[RollupKey, int] = {}
+    for key in set(rollup_incs) | set(rollup_decs):
+        delta = rollup_incs[key] - rollup_decs[key]
+        if delta > 0:
+            net_incs[key] = delta
+        elif delta < 0:
+            net_decs[key] = -delta
+
+    if net_incs:
+        await session.execute(rollup_upsert(net_incs))
+
+    for key, dec_count in net_decs.items():
+        pk_cond = (
+            DetectionRollup.hour_started_at == key.hour_started_at,
+            DetectionRollup.microphone_id == key.microphone_id,
+            DetectionRollup.species_id == key.species_id,
+            DetectionRollup.model_id == key.model_id,
+            DetectionRollup.clock_synced == key.clock_synced,
+            DetectionRollup.confidence_band == key.confidence_band,
+        )
+        existing = (
+            await session.execute(select(DetectionRollup.detection_count).where(*pk_cond))
+        ).scalar_one_or_none()
+        if existing is None:
+            continue
+        if existing <= dec_count:
+            await session.execute(delete(DetectionRollup).where(*pk_cond))
+        else:
+            await session.execute(
+                update(DetectionRollup)
+                .where(*pk_cond)
+                .values(detection_count=DetectionRollup.detection_count - dec_count)
+            )
+
+    return len(det_rows)
 
 
 async def _complete(
@@ -1597,6 +2006,20 @@ async def index_recordings(
             result.cross_run_gaps.append(item.gap)
         for fl_item in pending_frames_lost:
             _log_frames_lost(fl_item)
+        if state._peek_pending_reanchors():
+            try:
+                await _apply_clock_reanchors(session, state, {})
+            except (SQLAlchemyError, SchemaVersionError) as exc:
+                await _rollback_quietly(session)
+                result.errors += 1
+                result.database_error = type(exc).__name__
+                log.warning(
+                    "indexer.database_error",
+                    raw_path="<clock_reanchor>",
+                    error_type=result.database_error,
+                    error=str(exc.orig) if isinstance(exc, DBAPIError) else str(exc),
+                    detail="Clock re-anchor correction stops for this cycle and resumes next.",
+                )
         return result
 
     lookup_paths = [segment.raw_path for segment in segments]
@@ -1646,6 +2069,20 @@ async def index_recordings(
         _log_frames_lost(fl_item)
 
     if not segments:
+        if state._peek_pending_reanchors():
+            try:
+                await _apply_clock_reanchors(session, state, {})
+            except (SQLAlchemyError, SchemaVersionError) as exc:
+                await _rollback_quietly(session)
+                result.errors += 1
+                result.database_error = type(exc).__name__
+                log.warning(
+                    "indexer.database_error",
+                    raw_path="<clock_reanchor>",
+                    error_type=result.database_error,
+                    error=str(exc.orig) if isinstance(exc, DBAPIError) else str(exc),
+                    detail="Clock re-anchor correction stops for this cycle and resumes next.",
+                )
         return result
     microphone_ids: dict[str, uuid.UUID | None] = {}
     on_demand_day_cache: dict[tuple[str, str], dict[str, _JournalRecord]] = {}
@@ -1743,6 +2180,8 @@ async def index_recordings(
                 meta = journal_meta
                 insert_started_at: datetime | None = journal_record.started_at
                 insert_clock_synced: bool | None = journal_record.clock_synced
+                insert_run_id: str | None = journal_record.run_id
+                insert_sequence: int | None = journal_record.sequence
                 insert_duration_s: float | None = (
                     journal_meta[RAW].duration_s
                     if RAW in journal_meta
@@ -1752,6 +2191,8 @@ async def index_recordings(
                 meta = await asyncio.to_thread(_read_metadata, recordings_dir, segment, streams)
                 insert_started_at = None
                 insert_clock_synced = None
+                insert_run_id = None
+                insert_sequence = None
                 insert_duration_s = None
 
             if row is None and microphone_id is not None:
@@ -1770,8 +2211,31 @@ async def index_recordings(
                     started_at=insert_started_at,
                     clock_synced=insert_clock_synced,
                     duration_s=insert_duration_s,
+                    run_id=insert_run_id,
+                    sequence=insert_sequence,
                 ):
                     result.new += 1
+                    # If this newly inserted unsynced segment belongs to a run whose
+                    # re-anchor was already seen, queue it for the correction pass below.
+                    eff_synced = (
+                        insert_clock_synced
+                        if insert_clock_synced is not None
+                        else is_clock_synced(segment.name)
+                    )
+                    if not eff_synced:
+                        eff_run_id, eff_seq = (
+                            (insert_run_id, insert_sequence)
+                            if insert_run_id is not None and insert_sequence is not None
+                            else parse_run_and_sequence(segment.name)
+                        )
+                        if eff_run_id is not None and eff_seq is not None:
+                            known_reanchor = state.run_reanchor(segment.workspace, eff_run_id)
+                            if (
+                                known_reanchor is not None
+                                and not known_reanchor.rejected
+                                and eff_seq < known_reanchor.at_sequence
+                            ):
+                                state._enqueue_reanchor(known_reanchor)
                     if stats:
                         stats.record_indexed(
                             rel_path=segment.raw_path,
@@ -1832,5 +2296,20 @@ async def index_recordings(
                 stats.record_error(broken[0])
             else:
                 log.exception("indexer.error", file=broken[0])
+
+    if result.database_error is None and state._peek_pending_reanchors():
+        try:
+            await _apply_clock_reanchors(session, state, microphone_ids)
+        except (SQLAlchemyError, SchemaVersionError) as exc:
+            await _rollback_quietly(session)
+            result.errors += 1
+            result.database_error = type(exc).__name__
+            log.warning(
+                "indexer.database_error",
+                raw_path="<clock_reanchor>",
+                error_type=result.database_error,
+                error=str(exc.orig) if isinstance(exc, DBAPIError) else str(exc),
+                detail="Clock re-anchor correction stops for this cycle and resumes next.",
+            )
 
     return result

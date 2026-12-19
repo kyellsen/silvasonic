@@ -332,7 +332,14 @@ pub struct SegmentFiles {
     pub processed: Option<SegmentFileEntry>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClockReanchor {
+    pub run_id: String,
+    pub at_sequence: u64,
+    pub offset_s: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SegmentJournalEntry {
     #[serde(default = "default_contract_version")]
     pub v: u64,
@@ -343,6 +350,8 @@ pub struct SegmentJournalEntry {
     pub clock_synced: bool,
     pub frames_lost_before: u64,
     pub files: SegmentFiles,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock_reanchor: Option<ClockReanchor>,
 }
 
 // ============================================================================
@@ -816,6 +825,39 @@ pub fn validate_segment_journal_entry(entry: &SegmentJournalEntry) -> Result<(),
     validate_segment_file_entry(&entry.files.raw, &entry.segment)?;
     if let Some(proc_file) = &entry.files.processed {
         validate_segment_file_entry(proc_file, &entry.segment)?;
+    }
+    if let Some(reanchor) = &entry.clock_reanchor {
+        if !is_lower_hex_len(&reanchor.run_id, 8) {
+            return Err(ContractError::new(format!(
+                "invalid clock_reanchor.run_id '{}'",
+                reanchor.run_id
+            )));
+        }
+        if reanchor.at_sequence == 0 {
+            return Err(ContractError::new(
+                "clock_reanchor.at_sequence must be >= 1",
+            ));
+        }
+        if !reanchor.offset_s.is_finite() {
+            return Err(ContractError::new("clock_reanchor.offset_s must be finite"));
+        }
+        if !entry.clock_synced {
+            return Err(ContractError::new(
+                "clock_reanchor is only valid when clock_synced is true",
+            ));
+        }
+        if reanchor.run_id != entry.run_id {
+            return Err(ContractError::new(format!(
+                "clock_reanchor.run_id '{}' does not match entry run_id '{}'",
+                reanchor.run_id, entry.run_id
+            )));
+        }
+        if reanchor.at_sequence != entry.sequence {
+            return Err(ContractError::new(format!(
+                "clock_reanchor.at_sequence {} does not match entry sequence {}",
+                reanchor.at_sequence, entry.sequence
+            )));
+        }
     }
     Ok(())
 }

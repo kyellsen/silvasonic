@@ -441,13 +441,24 @@ class AnalysisWorker[ModelT, StatsT: WorkerStats](SilvaService, ABC):
 
         # From here on every error is the database's: it is not caught here
         await self.before_finish(outcome)
-        await finish(
-            self.analyzer,
-            recording.id,
-            outcome.state,
-            list(outcome.detections),
-            claimed_at=claimed_at,
-        )
+        claimed_started_at = getattr(recording, "started_at", None)
+        if claimed_started_at is not None:
+            await finish(
+                self.analyzer,
+                recording.id,
+                outcome.state,
+                list(outcome.detections),
+                claimed_at=claimed_at,
+                recording_started_at=claimed_started_at,
+            )
+        else:
+            await finish(
+                self.analyzer,
+                recording.id,
+                outcome.state,
+                list(outcome.detections),
+                claimed_at=claimed_at,
+            )
         self.after_finish(recording, outcome, time.perf_counter() - started)
 
     async def _finish_fault(

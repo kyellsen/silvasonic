@@ -95,6 +95,7 @@
 - [ADR-0051: Native Rust Recorder Binary and FLAC-First Local Storage](adr/0051-rust-recorder-and-flac-first-storage.md) *(accepted)*
 - [ADR-0053: Environmental Data — One Model for Sensors, Weather Stations and Weather Models](adr/0053-environmental-data-model-and-sources.md) *(proposed)*
 - [ADR-0055: Agent-Native Access — MCP for the Station and the Fleet Server](adr/0055-agent-native-access-mcp.md) *(accepted: direction)*
+- [ADR-0056: The State Layout of a Station for A/B Updates](adr/0056-station-state-layout-for-ab-updates.md) *(accepted)*
 
 ## Development
 

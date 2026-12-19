@@ -651,7 +651,9 @@ async def _main():
         claimed = True
         return rec
 
-    async def _finish(_rec, _analyzer, _state, detections=(), *, claimed_at):
+    async def _finish(
+        _rec, _analyzer, _state, detections=(), *, claimed_at, recording_started_at=None
+    ):
         recorded_detections.extend(detections)
         finished.set()
 

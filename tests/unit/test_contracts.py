@@ -1459,3 +1459,154 @@ class TestReleaseManifestV11ModelAsset:
         with pytest.raises(ValidationError) as exc_info:
             ModelAsset.model_validate(model_entry)
         assert exc_info.value.error_count() == 1
+
+
+@pytest.mark.unit
+class TestSegmentJournalV11ClockReanchor:
+    """segment-journal v1.1.0 additive optional clock_reanchor field (rc5 R1)."""
+
+    def test_segment_journal_version_is_1_1_0_across_schema_and_docs(self) -> None:
+        schema = _load_json(CONTRACTS_DIR / "segment-journal" / "schema.json")
+        assert schema["x-contract-version"] == "1.1.0"
+        assert schema["$id"].endswith("/segment-journal/v1.schema.json")
+
+        contracts_readme = (CONTRACTS_DIR / "README.md").read_text(encoding="utf-8")
+        journal_row = next(
+            line for line in contracts_readme.splitlines() if "`segment-journal`" in line
+        )
+        assert "`1.1.0`" in journal_row
+
+        prose_spec = (ROOT / "docs" / "arch" / "contracts" / "segment_journal.md").read_text(
+            encoding="utf-8"
+        )
+        assert "**Version:** `1.1.0`" in prose_spec
+
+    def test_clock_reanchor_is_optional_and_tolerates_absence(self) -> None:
+        schema = _load_json(CONTRACTS_DIR / "segment-journal" / "schema.json")
+        assert "clock_reanchor" in schema["properties"]
+        assert "clock_reanchor" not in schema["required"]
+        assert "ClockReanchor" in schema["$defs"]
+        assert not SegmentJournalEntry.model_fields["clock_reanchor"].is_required()
+
+        old_payload = _load_json(
+            CONTRACTS_DIR
+            / "segment-journal"
+            / "examples"
+            / "valid_dual_stream_flac_first_segment.json"
+        )
+        assert "clock_reanchor" not in old_payload
+        parsed = SegmentJournalEntry.model_validate(old_payload)
+        assert parsed.clock_reanchor is None
+
+    def test_valid_clock_reanchor_example_passes_schema_and_model(self) -> None:
+        schema = _load_json(CONTRACTS_DIR / "segment-journal" / "schema.json")
+        fixture = CONTRACTS_DIR / "segment-journal" / "examples" / "valid_clock_reanchor.json"
+        assert fixture.is_file(), "Missing v1.1.0 valid_clock_reanchor.json example"
+        payload = _load_json(fixture)
+        assert list(_schema_validator(schema).iter_errors(payload)) == []
+        parsed = SegmentJournalEntry.model_validate(payload)
+        assert parsed.clock_reanchor is not None
+        assert parsed.clock_reanchor.run_id == parsed.run_id
+        assert parsed.clock_reanchor.at_sequence == parsed.sequence
+        assert parsed.clock_reanchor.offset_s == pytest.approx(167.876)
+
+    @pytest.mark.parametrize(
+        "fixture_name",
+        [
+            "invalid_clock_reanchor_zero_sequence.json",
+            "invalid_clock_reanchor_bad_run_id.json",
+        ],
+    )
+    def test_invalid_clock_reanchor_examples_fail_schema_and_model(self, fixture_name: str) -> None:
+        schema = _load_json(CONTRACTS_DIR / "segment-journal" / "schema.json")
+        fixture = CONTRACTS_DIR / "segment-journal" / "examples" / fixture_name
+        assert fixture.is_file(), f"Missing v1.1.0 invalid fixture: {fixture_name}"
+        payload = _load_json(fixture)
+        assert len(list(_schema_validator(schema).iter_errors(payload))) == 1
+        with pytest.raises(ValidationError) as exc_info:
+            SegmentJournalEntry.model_validate(payload)
+        assert exc_info.value.error_count() == 1
+
+    @pytest.mark.parametrize(
+        ("patch", "match"),
+        [
+            (
+                {
+                    "segment": "2027-01-01T06-30-30Z_10s_1a2b3c4d_00000003_unsynced",
+                    "clock_synced": False,
+                    "files": {
+                        "raw": {
+                            "name": "2027-01-01T06-30-30Z_10s_1a2b3c4d_00000003_unsynced.flac",
+                            "sample_rate_hz": 384000,
+                            "channels": 1,
+                            "frames": 3840000,
+                            "size_bytes": 3921024,
+                            "sha256": "0123456789abcdef" * 4,
+                        }
+                    },
+                    "clock_reanchor": {
+                        "run_id": "1a2b3c4d",
+                        "at_sequence": 3,
+                        "offset_s": 167.876,
+                    },
+                },
+                "clock_synced",
+            ),
+            (
+                {
+                    "clock_reanchor": {
+                        "run_id": "deadbeef",
+                        "at_sequence": 3,
+                        "offset_s": 167.876,
+                    }
+                },
+                "run_id",
+            ),
+            (
+                {
+                    "clock_reanchor": {
+                        "run_id": "1a2b3c4d",
+                        "at_sequence": 2,
+                        "offset_s": 167.876,
+                    }
+                },
+                "at_sequence",
+            ),
+            (
+                {
+                    "clock_reanchor": {
+                        "run_id": "1a2b3c4d",
+                        "at_sequence": 3,
+                        "offset_s": float("nan"),
+                    }
+                },
+                "finite",
+            ),
+        ],
+        ids=["unsynced_entry", "run_id_mismatch", "sequence_mismatch", "nan_offset"],
+    )
+    def test_clock_reanchor_cross_field_rules_rejected(
+        self, patch: dict[str, Any], match: str
+    ) -> None:
+        base = {
+            "v": 1,
+            "segment": "2027-01-01T06-30-30Z_10s_1a2b3c4d_00000003",
+            "run_id": "1a2b3c4d",
+            "sequence": 3,
+            "started_at": "2027-01-01T06:30:30.000000Z",
+            "clock_synced": True,
+            "frames_lost_before": 0,
+            "files": {
+                "raw": {
+                    "name": "2027-01-01T06-30-30Z_10s_1a2b3c4d_00000003.flac",
+                    "sample_rate_hz": 384000,
+                    "channels": 1,
+                    "frames": 3840000,
+                    "size_bytes": 3921024,
+                    "sha256": "0123456789abcdef" * 4,
+                }
+            },
+            **patch,
+        }
+        with pytest.raises(ValidationError, match=match):
+            SegmentJournalEntry.model_validate(base)

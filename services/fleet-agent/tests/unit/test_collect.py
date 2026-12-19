@@ -196,6 +196,303 @@ class TestTimeline:
     def test_a_zone_nobody_knows_is_read_as_utc(self) -> None:
         assert timeline_start("Mars/Olympus", NOW) == datetime(2026, 12, 25, tzinfo=UTC)
 
+    def test_half_hour_zones_and_microseconds_ceil_to_whole_utc_hour(self) -> None:
+        now_with_us = NOW.replace(microsecond=987654)
+        kolkata = timeline_start("Asia/Kolkata", now_with_us)
+        st_johns = timeline_start("America/St_Johns", now_with_us)
+        utc = timeline_start("UTC", now_with_us)
+
+        # 2026-12-25 00:00+05:30 == 2026-12-24 18:30Z -> ceiled to 19:00Z
+        assert kolkata == datetime(2026, 12, 24, 19, 0, tzinfo=UTC)
+        assert (kolkata.minute, kolkata.second, kolkata.microsecond) == (0, 0, 0)
+        # 2026-12-25 00:00-03:30 == 2026-12-25 03:30Z -> ceiled to 04:00Z
+        assert st_johns == datetime(2026, 12, 25, 4, 0, tzinfo=UTC)
+        assert (st_johns.minute, st_johns.second, st_johns.microsecond) == (0, 0, 0)
+        assert utc == datetime(2026, 12, 25, 0, 0, tzinfo=UTC)
+        assert (utc.minute, utc.second, utc.microsecond) == (0, 0, 0)
+
+    @pytest.mark.parametrize(
+        ("zone", "expected_from"),
+        [
+            ("Asia/Kolkata", "2026-12-24T19:00:00Z"),
+            ("America/St_Johns", "2026-12-25T04:00:00Z"),
+        ],
+    )
+    async def test_collector_sends_ceiled_utc_hour_from_for_half_hour_zones(
+        self, station_api: StationApi, zone: str, expected_from: str
+    ) -> None:
+        station_api.documents["station"]["timezone"] = zone
+        now_with_us = NOW.replace(microsecond=654321)
+
+        await _collect(station_api, now=now_with_us)
+
+        [request] = station_api.asked("detection_timeline")
+        assert request.url.params["bucket"] == "day"
+        assert request.url.params["from"] == expected_from
+
+    async def test_mixed_model_422_selects_active_model_and_merges_other_analyzers(
+        self, station_api: StationApi
+    ) -> None:
+        old_id = "birdnet-2-4-55f3e405"
+        new_id = "birdnet-global-12k-3-0-1486452f"
+        original_handle = station_api.handle
+
+        def mixed_handle(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/api/v1/stats/detections/timeline":
+                station_api.requests.append(request)
+                model_id = request.url.params.get("model_id")
+                analyzer = request.url.params.get("analyzer")
+                bucket = request.url.params.get("bucket")
+                if analyzer == "bats":
+                    return httpx.Response(
+                        200,
+                        json={
+                            "bucket": "day",
+                            "timezone": "UTC",
+                            "items": [
+                                {
+                                    "start": "2026-12-29T00:00:00Z",
+                                    "detection_count": 2,
+                                    "species_count": 1,
+                                }
+                            ],
+                        },
+                    )
+                if model_id is None:
+                    return httpx.Response(
+                        422,
+                        json={
+                            "code": "validation_failed",
+                            "detail": "The request has an invalid parameter.",
+                            "errors": [
+                                {
+                                    "pointer": "model_id",
+                                    "code": "not_supported",
+                                    "detail": (
+                                        f"These counts come from 2 models of birdnet "
+                                        f"({old_id}, {new_id}); they are not added up. "
+                                        "Choose with model_id."
+                                    ),
+                                }
+                            ],
+                        },
+                    )
+                if bucket == "hour":
+                    items = (
+                        [
+                            {
+                                "start": "2026-12-30T20:00:00Z",
+                                "detection_count": 5,
+                                "species_count": 2,
+                            }
+                        ]
+                        if model_id == old_id
+                        else [
+                            {
+                                "start": "2027-01-01T06:00:00Z",
+                                "detection_count": 3,
+                                "species_count": 1,
+                            }
+                        ]
+                    )
+                    return httpx.Response(
+                        200, json={"bucket": "hour", "timezone": "UTC", "items": items}
+                    )
+                return httpx.Response(
+                    200,
+                    json={
+                        "bucket": "day",
+                        "timezone": "UTC",
+                        "items": [
+                            {
+                                "start": "2027-01-01T00:00:00Z",
+                                "detection_count": 3,
+                                "species_count": 1,
+                            }
+                        ],
+                    },
+                )
+            return original_handle(request)
+
+        with capture_logs() as logs:
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(mixed_handle), base_url="http://api:8000"
+            ) as client:
+                collector = Collector(client)
+                first = await collector.collect(NOW)
+                second = await collector.collect(NOW + timedelta(minutes=15))
+
+        assert first is not None and first["detection_timeline"] is not None
+        assert first["detection_timeline"]["items"] == [
+            {"start": "2026-12-29T00:00:00Z", "detection_count": 2, "species_count": 1},
+            {"start": "2027-01-01T00:00:00Z", "detection_count": 3, "species_count": 1},
+        ]
+        assert second is not None and second["detection_timeline"] is not None
+        selected = [
+            entry for entry in logs if entry["event"] == "fleet_agent.timeline_model_selected"
+        ]
+        assert len(selected) == 1
+        assert selected[0]["model_id"] == new_id
+        assert [entry for entry in logs if entry["event"] == "fleet_agent.read_failed"] == []
+
+    async def test_mixed_model_422_logs_failure_when_probes_fail(
+        self, station_api: StationApi
+    ) -> None:
+        original_handle = station_api.handle
+
+        def broken_mixed_handle(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/api/v1/stats/detections/timeline":
+                station_api.requests.append(request)
+                if request.url.params.get("model_id") is None:
+                    return httpx.Response(
+                        422,
+                        json={
+                            "code": "validation_failed",
+                            "detail": "The request has an invalid parameter.",
+                            "errors": [
+                                {
+                                    "pointer": "model_id",
+                                    "code": "not_supported",
+                                    "detail": (
+                                        "These counts come from 2 models of birdnet "
+                                        "(m-a, m-b); they are not added up. Choose with model_id."
+                                    ),
+                                }
+                            ],
+                        },
+                    )
+                return httpx.Response(500, json={"detail": "boom"})
+            return original_handle(request)
+
+        with capture_logs() as logs:
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(broken_mixed_handle), base_url="http://api:8000"
+            ) as client:
+                parts = await Collector(client).collect(NOW)
+
+        assert parts is not None and parts["detection_timeline"] is None
+        failures = [entry for entry in logs if entry["event"] == "fleet_agent.read_failed"]
+        assert len(failures) == 1
+        assert failures[0]["status"] == 422
+        assert "Choose with model_id." in failures[0]["detail"]
+
+
+@pytest.mark.unit
+class TestClientErrorLogging:
+    """Every 4xx from the Station API is logged once per cycle with status and truncated detail."""
+
+    @pytest.mark.parametrize(
+        ("part", "expected_path"),
+        [(part, path) for part, path in PATHS.items()],
+    )
+    async def test_4xx_from_any_endpoint_is_logged_once_per_cycle_with_status_and_detail(
+        self, station_api: StationApi, part: str, expected_path: str
+    ) -> None:
+        original_handle = station_api.handle
+
+        def handle_4xx(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/api/v1" + expected_path:
+                station_api.requests.append(request)
+                return httpx.Response(422, json={"detail": f"bad request for {part}"})
+            return original_handle(request)
+
+        with capture_logs() as logs:
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(handle_4xx), base_url="http://api:8000"
+            ) as client:
+                collector = Collector(client)
+                await collector.collect(NOW)
+                await collector.collect(NOW + timedelta(minutes=1))
+
+        failures = [entry for entry in logs if entry["event"] == "fleet_agent.read_failed"]
+        assert len(failures) == 2
+        for entry in failures:
+            assert entry["path"] == expected_path
+            assert entry["status"] == 422
+            assert entry["detail"] == f"bad request for {part}"
+
+    async def test_4xx_detail_is_truncated_to_300_characters(self, station_api: StationApi) -> None:
+        long_detail = "x" * 500
+        original_handle = station_api.handle
+
+        def handle_long_4xx(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/api/v1/storage":
+                station_api.requests.append(request)
+                return httpx.Response(400, json={"detail": long_detail})
+            return original_handle(request)
+
+        with capture_logs() as logs:
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(handle_long_4xx), base_url="http://api:8000"
+            ) as client:
+                parts = await Collector(client).collect(NOW)
+
+        assert parts is not None and parts["storage"] is None
+        [entry] = [log for log in logs if log["event"] == "fleet_agent.read_failed"]
+        assert entry["path"] == "/storage"
+        assert entry["status"] == 400
+        assert entry["detail"] == "x" * 300
+        assert len(entry["detail"]) == 300
+
+    async def test_4xx_validation_errors_include_field_detail_capped_at_300_chars(
+        self, station_api: StationApi
+    ) -> None:
+        original_handle = station_api.handle
+
+        def handle_422(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/api/v1/stats/detections/timeline":
+                station_api.requests.append(request)
+                return httpx.Response(
+                    422,
+                    json={
+                        "detail": "The request has an invalid parameter.",
+                        "errors": [
+                            {
+                                "pointer": "timezone",
+                                "code": "not_supported",
+                                "detail": "Asia/Kolkata is not a whole number of hours from UTC.",
+                            }
+                        ],
+                    },
+                )
+            return original_handle(request)
+
+        with capture_logs() as logs:
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(handle_422), base_url="http://api:8000"
+            ) as client:
+                parts = await Collector(client).collect(NOW)
+
+        assert parts is not None and parts["detection_timeline"] is None
+        [entry] = [log for log in logs if log["event"] == "fleet_agent.read_failed"]
+        assert entry["status"] == 422
+        assert "Asia/Kolkata" in entry["detail"]
+        assert len(entry["detail"]) <= 300
+
+    async def test_4xx_recovery_logs_read_recovered_while_5xx_stays_deduplicated(
+        self, station_api: StationApi
+    ) -> None:
+        async with station_api.client() as client:
+            collector = Collector(client)
+            station_api.failing["storage"] = 500
+            station_api.failing["alerts"] = 403
+            with capture_logs() as logs:
+                await collector.collect(NOW)
+                await collector.collect(NOW + timedelta(minutes=1))
+                del station_api.failing["alerts"]
+                await collector.collect(NOW + timedelta(minutes=2))
+
+        storage_logs = [e for e in logs if e.get("path") == "/storage"]
+        alerts_logs = [e for e in logs if e.get("path") == "/alerts"]
+        assert len(storage_logs) == 1
+        assert [e["event"] for e in alerts_logs] == [
+            "fleet_agent.read_failed",
+            "fleet_agent.read_failed",
+            "fleet_agent.read_recovered",
+        ]
+        assert alerts_logs[0]["status"] == 403
+        assert alerts_logs[1]["status"] == 403
+
 
 _TOKEN_A = "sst_" + "a1b2c3d4" * 5 + "xyz"
 _TOKEN_B = "sst_" + "e5f6g7h8" * 5 + "uvw"

@@ -1,0 +1,24 @@
+{
+  "v": 1,
+  "segment": "2027-01-01T06-32-05Z_10s_1a2b3c4d_00000003",
+  "run_id": "1a2b3c4d",
+  "sequence": 3,
+  "started_at": "2027-01-01T06:32:05.000000Z",
+  "clock_synced": true,
+  "frames_lost_before": 0,
+  "files": {
+    "raw": {
+      "name": "2027-01-01T06-32-05Z_10s_1a2b3c4d_00000003.flac",
+      "sample_rate_hz": 384000,
+      "channels": 1,
+      "frames": 3840000,
+      "size_bytes": 3921024,
+      "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    }
+  },
+  "clock_reanchor": {
+    "run_id": "1a2b3c4d",
+    "at_sequence": 3,
+    "offset_s": 167.876
+  }
+}
