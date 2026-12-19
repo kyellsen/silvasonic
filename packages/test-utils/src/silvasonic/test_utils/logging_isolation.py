@@ -32,10 +32,14 @@ root ``conftest.py``.
 from __future__ import annotations
 
 import logging
+import os
+import sys
 import threading
 import traceback
 from collections.abc import Generator, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -47,7 +51,11 @@ _installed: bool = False
 _main_thread_id: int = threading.get_ident()
 _current_test: str | None = None
 _in_isolation_reset: bool = False
+_in_capture_logs_internal: int = 0
+_capture_frames: list[tuple[Any, list[str]]] = []
 _violations: list[str] = []
+_record_order: bool = False
+_order_log_path: Path | None = None
 _THREAD_ORIGIN_ATTR = "_silvasonic_origin_test"
 
 
@@ -71,9 +79,9 @@ def _short_stack(limit: int = 8) -> str:
     return " -> ".join(f"{f.filename}:{f.lineno}({f.name})" for f in frames)
 
 
-def _check_configure_tripwire() -> None:
-    """Record a violation if structlog.configure runs off the main thread or outside a test."""
-    if _in_isolation_reset:
+def _check_configure_tripwire(processors: Any = None) -> None:
+    """Record a violation on off-thread, out-of-test, or mid-capture_logs configure calls."""
+    if _in_isolation_reset or _in_capture_logs_internal > 0:
         return
     tid = threading.get_ident()
     thread = threading.current_thread()
@@ -89,10 +97,18 @@ def _check_configure_tripwire() -> None:
             f"structlog.configure() called outside any test on thread {thread.name!r}: "
             f"{_short_stack()}"
         )
+    if _capture_frames and processors is not None:
+        expected_procs, frame_violations = _capture_frames[-1]
+        if processors is not expected_procs:
+            frame_violations.append(
+                f"structlog.configure() replaced processors during capture_logs() "
+                f"on thread {thread.name!r} in {_current_test or 'no test'}: "
+                f"{_short_stack()}"
+            )
 
 
 def install() -> None:
-    """Wrap ``structlog.configure`` and ``threading.Thread.__init__`` once.
+    """Wrap ``structlog.configure``, ``capture_logs``, and ``threading.Thread.__init__`` once.
 
     Idempotent: safe to call from both ``pytest_configure`` and fixtures.
     """
@@ -102,6 +118,7 @@ def install() -> None:
 
     _main_thread_id = threading.get_ident()
     original_configure = structlog.configure
+    original_capture_logs = structlog.testing.capture_logs
     original_thread_init = threading.Thread.__init__
 
     def _tracking_thread_init(self: threading.Thread, *args: Any, **kwargs: Any) -> None:
@@ -116,7 +133,7 @@ def install() -> None:
         cache_logger_on_first_use: bool | None = None,
     ) -> None:
         del cache_logger_on_first_use
-        _check_configure_tripwire()
+        _check_configure_tripwire(processors=processors)
         original_configure(
             processors=processors,
             wrapper_class=wrapper_class,
@@ -125,10 +142,52 @@ def install() -> None:
             cache_logger_on_first_use=False,
         )
 
+    @contextmanager
+    def _guarded_capture_logs(processors: Any = ()) -> Generator[list[Any]]:
+        global _in_capture_logs_internal
+        _in_capture_logs_internal += 1
+        cm = original_capture_logs(processors=processors)
+        try:
+            entries = cm.__enter__()
+        finally:
+            _in_capture_logs_internal -= 1
+        expected_procs = structlog.get_config()["processors"]
+        frame_violations: list[str] = []
+        _capture_frames.append((expected_procs, frame_violations))
+        exc_info: tuple[Any, Any, Any] = (None, None, None)
+        try:
+            yield entries
+        except BaseException:
+            exc_info = sys.exc_info()
+            raise
+        finally:
+            _capture_frames.pop()
+            current_procs = structlog.get_config()["processors"]
+            if current_procs is not expected_procs and not frame_violations:
+                frame_violations.append(
+                    f"structlog processors replaced during capture_logs() in "
+                    f"{_current_test or 'no test'} (origin unknown)"
+                )
+            _in_capture_logs_internal += 1
+            try:
+                cm.__exit__(*exc_info)
+            finally:
+                _in_capture_logs_internal -= 1
+            if frame_violations:
+                _violations.extend(frame_violations)
+                if exc_info[0] is None:
+                    details = "\n  - ".join(frame_violations)
+                    pytest.fail(
+                        f"Logging isolation tripwire fired during capture_logs() "
+                        f"({len(frame_violations)} violation(s)):\n  - {details}",
+                        pytrace=False,
+                    )
+
     setattr(threading.Thread, "__init__", _tracking_thread_init)  # noqa: B010 - patching class
     setattr(structlog, "configure", _no_cache_configure)  # noqa: B010 - patching module
     setattr(structlog._config, "configure", _no_cache_configure)  # noqa: B010 - patching module
     setattr(structlog.testing, "configure", _no_cache_configure)  # noqa: B010 - patching module
+    setattr(structlog.testing, "capture_logs", _guarded_capture_logs)  # noqa: B010 - patching module
     # Also pin _Configuration.cache_logger_on_first_use to False so even a
     # `from structlog import configure` bound before install() cannot enable caching.
     structlog._config._CONFIG.__dict__.pop("cache_logger_on_first_use", None)
@@ -212,11 +271,44 @@ def _restore_stdlib(snapshot: _StdlibSnapshot) -> None:
             obj.propagate = True
 
 
+def pytest_addoption(parser: pytest.Parser) -> None:
+    """Register ``--record-worker-order`` for deterministic xdist worker replay."""
+    parser.addoption(
+        "--record-worker-order",
+        action="store_true",
+        default=False,
+        help=(
+            "Write each worker's executed nodeids in order to <basetemp>/worker_order_<worker>.txt."
+        ),
+    )
+
+
 def pytest_configure(config: pytest.Config) -> None:
     """Disable logger caching and install the tripwire before any service module is imported."""
-    del config
+    global _record_order, _order_log_path
+    _record_order = bool(
+        config.getoption("--record-worker-order", default=False)
+    ) or os.environ.get("SILVASONIC_RECORD_WORKER_ORDER", "").lower() in ("1", "true", "yes")
+    _order_log_path = None
     install()
     reset_structlog()
+
+
+def _append_worker_order(item: pytest.Item) -> None:
+    """Append ``item.nodeid`` to this worker's order log under basetemp."""
+    global _order_log_path
+    if not _record_order:
+        return
+    if _order_log_path is None:
+        factory = getattr(item.config, "_tmp_path_factory", None)
+        if factory is None:
+            return
+        basetemp: Path = factory.getbasetemp()
+        target_dir = basetemp.parent if basetemp.name.startswith("popen-") else basetemp
+        worker_id = os.environ.get("PYTEST_XDIST_WORKER", "main")
+        _order_log_path = target_dir / f"worker_order_{worker_id}.txt"
+    with _order_log_path.open("a", encoding="utf-8") as handle:
+        handle.write(f"{item.nodeid}\n")
 
 
 @pytest.hookimpl(wrapper=True)
@@ -225,6 +317,7 @@ def pytest_runtest_protocol(item: pytest.Item, nextitem: pytest.Item | None) -> 
     global _current_test
     del nextitem
     _current_test = item.nodeid
+    _append_worker_order(item)
     try:
         return (yield)
     finally:

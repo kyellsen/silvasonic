@@ -216,6 +216,26 @@ def test_wrapper_alone_forces_cache_false():
         setattr(structlog._config._Configuration, "cache_logger_on_first_use", saved)
 """
 
+_TESTS_SAME_THREAD_CAPTURE_LOGS_TRIPWIRE = """
+import structlog
+
+from silvasonic.core.logging import configure_logging
+
+
+def test_same_thread_reconfigure_inside_capture_logs_trips_guard():
+    with structlog.testing.capture_logs():
+        configure_logging("mid-capture-svc")
+"""
+
+_TESTS_WORKER_ORDER_RECORDING = """
+def test_first():
+    assert True
+
+
+def test_second():
+    assert True
+"""
+
 
 def _run_inner_pytest(
     pytester: pytest.Pytester,
@@ -352,3 +372,46 @@ class TestLoggingIsolationPlugin:
             conftest_source=_CONFTEST_WITH_PLUGIN,
         )
         result.assert_outcomes(passed=1)
+
+    def test_tripwire_fails_when_same_thread_reconfigures_inside_capture_logs(
+        self, pytester: pytest.Pytester
+    ) -> None:
+        """Replacing structlog processors inside capture_logs() fails with the replacing stack."""
+        result = _run_inner_pytest(
+            pytester,
+            _TESTS_SAME_THREAD_CAPTURE_LOGS_TRIPWIRE,
+            conftest_source=_CONFTEST_WITH_PLUGIN,
+        )
+        result.assert_outcomes(failed=1, errors=1)
+        out = result.stdout.str()
+        assert "replaced processors during capture_logs()" in out
+        assert "configure_logging" in out
+
+    def test_record_worker_order_writes_nodeids_under_basetemp(
+        self, pytester: pytest.Pytester
+    ) -> None:
+        """--record-worker-order writes executed nodeids in order under basetemp."""
+        basetemp = pytester.path / "bt"
+        pytester.makepyfile(
+            conftest=_CONFTEST_WITH_PLUGIN,
+            test_order=_TESTS_WORKER_ORDER_RECORDING,
+        )
+        ini = pytester.makefile(".ini", pytest="[pytest]\n")
+        result = pytester.runpytest_subprocess(
+            "-p",
+            "no:cacheprovider",
+            "-c",
+            str(ini),
+            f"--rootdir={pytester.path}",
+            f"--basetemp={basetemp}",
+            "--record-worker-order",
+            "test_order.py",
+        )
+        result.assert_outcomes(passed=2)
+        order_file = basetemp / "worker_order_main.txt"
+        assert order_file.exists()
+        lines = order_file.read_text(encoding="utf-8").splitlines()
+        assert lines == [
+            "test_order.py::test_first",
+            "test_order.py::test_second",
+        ]
