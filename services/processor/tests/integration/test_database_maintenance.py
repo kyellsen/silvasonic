@@ -666,3 +666,18 @@ class TestJanitorWalCheckpoint:
 
         # The WAL restarts from its beginning after a complete checkpoint.
         assert max(sizes_after_checkpoint) <= sizes_after_checkpoint[0] * 1.5
+
+
+async def test_station_engine_fixture_rejects_split_session_get_engine(
+    monkeypatch: pytest.MonkeyPatch, station_db: Path
+) -> None:
+    """station_engine fails loudly if session._get_engine and maintenance._get_engine diverge."""
+    import inspect
+
+    from silvasonic.core.database import maintenance
+
+    monkeypatch.setattr(maintenance, "_get_engine", lambda: None)
+    fixture_fn = inspect.unwrap(TestJanitorWalCheckpoint.station_engine)
+    agen = fixture_fn(TestJanitorWalCheckpoint(), monkeypatch, station_db)
+    with pytest.raises(AssertionError, match="_get_engine"):
+        await agen.__anext__()
