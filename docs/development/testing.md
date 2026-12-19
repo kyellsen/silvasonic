@@ -617,6 +617,16 @@ This helper dynamically queries the database for all application tables and trun
 
 An aiosqlite connection belongs to the event loop that opened it. An integration test closes every engine it builds before its loop closes: `await engine.dispose()` (the synchronous `engine.sync_engine.dispose()` leaves the connections open), and `await dispose_default_engine()` for the engine behind `get_session` it pointed at a database of its own. A connection left open is collected later, during another test, and its worker thread then fails against a closed loop. The plugin `silvasonic.test_utils.connection_leaks`, loaded by the root `conftest.py`, collects the young generations after every integration test and fails the teardown of the test that left one open, naming its file and line. A connection that outlives that collection is found by one full collection after a worker's last test: the error then lands on that last test, but it names the test that created the connection.
 
+### Logging Isolation & Order Diagnostics
+
+Production entry points (`configure_logging()`, `configure_uvicorn_logging()`, `ServiceContext`) mutate process-global `structlog` and stdlib logging state and pass `cache_logger_on_first_use=True`. The plugin `silvasonic.test_utils.logging_isolation`, loaded by the root `conftest.py`, isolates tests on shared xdist workers:
+
+- **No cross-test logger caching:** at `pytest_configure`, it wraps `structlog.configure` (and pins `_Configuration.cache_logger_on_first_use` to `False`) so module-level `BoundLoggerLazyProxy` instances cannot pin themselves to an earlier test's processor chain and bypass later `structlog.testing.capture_logs()` calls. Production's `cache_logger_on_first_use=True` request is verified by `packages/core/tests/unit/test_logging.py`.
+- **Per-test reset & tripwires:** an autouse fixture resets `structlog`, `contextvars`, and stdlib loggers around each test; `pytest_runtest_call` checks that logging state is clean at call entry; and a tripwire fails loudly (naming the thread, spawning test, active test, and stack) if `structlog.configure()` is called from a background thread, outside any test, or replaces processors during an active `capture_logs()` block.
+- **Order-debugging CLI options:**
+  - `--record-worker-order` (or `SILVASONIC_RECORD_WORKER_ORDER=1`) writes each xdist worker's executed nodeids in order to `<basetemp>/worker_order_<worker>.txt` (`main` without xdist) for single-process replay and bisection.
+  - `--shuffle-seed <int>` deterministically shuffles collected test items via `random.Random(seed).shuffle(items)` for order-independence sweeps without an external plugin.
+
 ---
 
 ## See Also
