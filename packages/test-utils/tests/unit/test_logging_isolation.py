@@ -388,9 +388,10 @@ class TestLoggingIsolationPlugin:
         assert "configure_logging" in out
 
     def test_record_worker_order_writes_nodeids_under_basetemp(
-        self, pytester: pytest.Pytester
+        self, pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """--record-worker-order writes executed nodeids in order under basetemp."""
+        monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
         basetemp = pytester.path / "bt"
         pytester.makepyfile(
             conftest=_CONFTEST_WITH_PLUGIN,
