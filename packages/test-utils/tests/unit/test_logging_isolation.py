@@ -257,6 +257,26 @@ def test_e():
     assert True
 """
 
+_TESTS_CALL_PHASE_DIRTY_ROOT = """
+import logging
+
+import pytest
+import structlog
+
+
+@pytest.fixture
+def dirty_root_without_configure():
+    handler = logging.StreamHandler()
+    handler.setFormatter(
+        structlog.stdlib.ProcessorFormatter(processor=structlog.dev.ConsoleRenderer())
+    )
+    logging.getLogger().addHandler(handler)
+
+
+def test_victim_sees_dirty_root_at_call(dirty_root_without_configure):
+    assert True
+"""
+
 
 def _run_inner_pytest(
     pytester: pytest.Pytester,
@@ -397,13 +417,13 @@ class TestLoggingIsolationPlugin:
     def test_tripwire_fails_when_same_thread_reconfigures_inside_capture_logs(
         self, pytester: pytest.Pytester
     ) -> None:
-        """Replacing structlog processors inside capture_logs() fails with the replacing stack."""
+        """Replacing structlog processors inside capture_logs() fails once with replacing stack."""
         result = _run_inner_pytest(
             pytester,
             _TESTS_SAME_THREAD_CAPTURE_LOGS_TRIPWIRE,
             conftest_source=_CONFTEST_WITH_PLUGIN,
         )
-        result.assert_outcomes(failed=1, errors=1)
+        result.assert_outcomes(failed=1)
         out = result.stdout.str()
         assert "replaced processors during capture_logs()" in out
         assert "configure_logging" in out
@@ -471,3 +491,17 @@ class TestLoggingIsolationPlugin:
         assert order_seed1_a == order_seed1_b
         assert order_seed1_a != order_seed2
         assert sorted(order_seed1_a) == sorted(order_seed2)
+
+    def test_call_phase_fails_when_root_has_leaked_processor_formatter(
+        self, pytester: pytest.Pytester
+    ) -> None:
+        """pytest_runtest_call fails naming the test if a ProcessorFormatter is on root."""
+        result = _run_inner_pytest(
+            pytester,
+            _TESTS_CALL_PHASE_DIRTY_ROOT,
+            conftest_source=_CONFTEST_WITH_PLUGIN,
+        )
+        result.assert_outcomes(failed=1)
+        out = result.stdout.str()
+        assert "test_victim_sees_dirty_root_at_call" in out
+        assert "ProcessorFormatter" in out
