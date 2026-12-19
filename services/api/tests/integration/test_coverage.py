@@ -243,3 +243,103 @@ class TestRecordingCoverage:
             response = await client.get(URL, params=params)
             assert response.status_code == 422, params
             assert response.json()["errors"][0]["code"] == "range_too_large"
+
+    async def test_coverage_uses_corrected_times_and_orders_run_by_sequence(
+        self, client: httpx.AsyncClient, station: Station
+    ) -> None:
+        """Corrected post-power-cut segments report one gap and exact recorded seconds."""
+        mic = microphone(first_seen_at=T0)
+        await station.add(mic)
+
+        # Run A: 06:00:00 .. 06:01:00 (6 x 10s, synced)
+        run_a = [
+            recording(
+                mic,
+                T0 + timedelta(seconds=10 * i),
+                run_id="46207b52",
+                sequence=i,
+                clock_synced=True,
+                time_quality="synced",
+            )
+            for i in range(6)
+        ]
+        # Power cut of 33.4 s. Run B seq 0..2 were corrected by +167.876 s (original overlapped
+        # Run A), and seq 3..5 were synced.
+        b_start = T0 + timedelta(seconds=93, microseconds=400_000)
+        run_b_corrected = [
+            recording(
+                mic,
+                b_start + timedelta(seconds=10 * i),
+                original_started_at=b_start + timedelta(seconds=10 * i - 167.876),
+                run_id="145e560c",
+                sequence=i,
+                clock_synced=False,
+                time_quality="corrected",
+            )
+            for i in range(3)
+        ]
+        run_b_synced = [
+            recording(
+                mic,
+                b_start + timedelta(seconds=10 * i),
+                run_id="145e560c",
+                sequence=i,
+                clock_synced=True,
+                time_quality="synced",
+            )
+            for i in range(3, 6)
+        ]
+        await station.add(*run_a, *run_b_corrected, *run_b_synced)
+
+        params = {
+            "bucket": "hour",
+            "from": "2026-11-09T06:00:00Z",
+            "to": "2026-11-09T06:03:00Z",
+        }
+        response = await client.get(URL, params=params)
+        assert response.status_code == 200, response.text
+        [item] = response.json()["items"]
+        assert item["recorded_s"] == pytest.approx(120.0, abs=0.01)
+        assert item["expected_s"] == pytest.approx(180.0, abs=0.01)
+        # Gap 1: 06:01:00 .. 06:01:33.4 (power cut), Gap 2: 06:02:33.4 .. 06:03:00 (window tail)
+        assert item["gap_count"] == 2
+
+    async def test_islands_order_within_run_by_sequence_across_backward_step(
+        self, station: Station
+    ) -> None:
+        """Within a run, segments are ordered by sequence rather than wall clock."""
+        mic = microphone(first_seen_at=T0)
+        await station.add(mic)
+        # Run A: continuous 30 s (seq 0..2: 06:00:00..06:00:30).
+        # Run B: a short unsynced segment (2 s at 06:00:11..06:00:13) overlapping Run A.
+        # Under wall-clock LAG(ended) without run partitioning, Run B's end (06:00:13)
+        # becomes previous_end_us for Run A seq 2 (06:00:20), producing a false 7 s gap!
+        await station.add(
+            recording(mic, T0, run_id="aaaa1111", sequence=0, duration_s=10.0),
+            recording(
+                mic, T0 + timedelta(seconds=10), run_id="aaaa1111", sequence=1, duration_s=10.0
+            ),
+            recording(
+                mic, T0 + timedelta(seconds=20), run_id="aaaa1111", sequence=2, duration_s=10.0
+            ),
+            recording(
+                mic,
+                T0 + timedelta(seconds=11),
+                run_id="bbbb2222",
+                sequence=0,
+                duration_s=2.0,
+                clock_synced=False,
+                time_quality="unsynced",
+            ),
+        )
+        async with AsyncSession(station.engine) as session:
+            islands = await coverage.islands_by_microphone(
+                session, to_epoch_us(T0), to_epoch_us(T0 + timedelta(minutes=1)), [mic.id]
+            )
+        mic_islands = islands[mic.id]
+        # Must remain ONE continuous island [06:00:00..06:00:30], not split at 06:00:20
+        assert len(mic_islands) == 1
+        assert (mic_islands[0].start_us, mic_islands[0].end_us) == (
+            to_epoch_us(T0),
+            to_epoch_us(T0 + timedelta(seconds=30)),
+        )

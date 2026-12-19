@@ -190,6 +190,29 @@ class TestHandle:
         assert (recording_id, outcome) == (RECORDING_ID, result)
         assert elapsed_s >= 0
 
+    async def test_claimed_started_at_is_forwarded_to_finish(
+        self, worker: FakeWorker, pull: SimpleNamespace
+    ) -> None:
+        from datetime import UTC, datetime
+
+        claimed_start = datetime(2026, 12, 17, 22, 28, 47, tzinfo=UTC)
+        detection: Any = SimpleNamespace(label="x")
+        result = AnalysisOutcome(AnalysisState.done(1), [detection])
+        worker.result = result
+        rec = _recording()
+        rec.started_at = claimed_start
+
+        await worker._handle(rec, "model-a")
+
+        pull.finish.assert_awaited_once_with(
+            "fake",
+            RECORDING_ID,
+            result.state,
+            [detection],
+            claimed_at=CLAIMED_AT,
+            recording_started_at=claimed_start,
+        )
+
     async def test_the_audio_is_read_where_the_analyzer_says(
         self, worker: FakeWorker, pull: SimpleNamespace
     ) -> None:

@@ -65,3 +65,23 @@ class TestRecordingModel:
         """Analysis_state column has a server_default for raw SQL inserts."""
         col = Recording.__table__.columns["analysis_state"]
         assert col.server_default is not None
+
+    def test_time_quality_and_original_started_at_columns(self) -> None:
+        """Migration 0007 adds time_quality, original_started_at, run_id, and sequence."""
+        tq = Recording.__table__.columns["time_quality"]
+        assert tq.nullable is False
+        assert tq.default is not None
+        assert tq.default.arg == "synced"
+        assert tq.server_default is not None
+
+        orig = Recording.__table__.columns["original_started_at"]
+        assert orig.nullable is True
+        assert orig.default is None
+
+        run_id = Recording.__table__.columns["run_id"]
+        assert run_id.nullable is True
+        assert run_id.default is None
+
+        seq = Recording.__table__.columns["sequence"]
+        assert seq.nullable is True
+        assert seq.default is None

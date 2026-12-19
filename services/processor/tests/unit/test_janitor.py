@@ -2108,6 +2108,9 @@ class TestClosedJournalPruningEfficiency:
             assert spy_validate.call_count == 0
             assert session.execute.call_count == 0
 
+    # Asserts memory, not speed: 8640 segments take ~10 s locally and 22-30+ s
+    # on a shared CI runner, so the default 30 s limit made it flaky.
+    @pytest.mark.timeout(120)
     async def test_e3_prune_many_closed_dual_stream_journals_stays_memory_bounded(
         self, tmp_path: Path
     ) -> None:

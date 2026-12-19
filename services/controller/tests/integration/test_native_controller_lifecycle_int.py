@@ -56,7 +56,6 @@ class TestNativeControllerLifecycleIntegration:
         monkeypatch.delenv("SILVASONIC_RECORDER_CONFIG_DIR", raising=False)
         monkeypatch.delenv("SILVASONIC_RECORDINGS_DIR", raising=False)
         monkeypatch.delenv("SILVASONIC_WORKER_MARKERS_DIR", raising=False)
-        monkeypatch.delenv("SILVASONIC_CONFIG_DIR", raising=False)
 
         notifications: list[str] = []
         cfg = ControllerSettings(

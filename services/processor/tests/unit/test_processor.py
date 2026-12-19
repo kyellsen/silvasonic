@@ -655,13 +655,24 @@ class TestMainGuard:
         """The if __name__ == '__main__' guard calls ProcessorService().start()."""
         import runpy
 
-        # Remove cached module to prevent "found in sys.modules" RuntimeWarning
-        sys.modules.pop("silvasonic.processor.__main__", None)
+        # Remove cached module to prevent "found in sys.modules" RuntimeWarning,
+        # and restore it afterwards so later tests patching silvasonic.processor.__main__
+        # target the same module object that ProcessorService was imported from.
+        saved = sys.modules.pop("silvasonic.processor.__main__", None)
+        try:
+            with (
+                patch("silvasonic.core.service.SilvaService.start", MagicMock()) as mock_start,
+                warnings.catch_warnings(),
+            ):
+                warnings.simplefilter("ignore", RuntimeWarning)
+                runpy.run_module("silvasonic.processor.__main__", run_name="__main__")
+                mock_start.assert_called_once()
+        finally:
+            if saved is not None:
+                sys.modules["silvasonic.processor.__main__"] = saved
 
-        with (
-            patch("silvasonic.core.service.SilvaService.start", MagicMock()) as mock_start,
-            warnings.catch_warnings(),
-        ):
-            warnings.simplefilter("ignore", RuntimeWarning)
-            runpy.run_module("silvasonic.processor.__main__", run_name="__main__")
-            mock_start.assert_called_once()
+    def test_main_guard_preserves_module_identity_for_subsequent_patches(self) -> None:
+        """Regression: test_main_guard must keep sys.modules['silvasonic.processor.__main__']."""
+        before = sys.modules["silvasonic.processor.__main__"]
+        self.test_main_guard()
+        assert sys.modules.get("silvasonic.processor.__main__") is before

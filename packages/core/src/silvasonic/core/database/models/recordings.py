@@ -78,6 +78,19 @@ class Recording(Base):
         Boolean, default=True, server_default=text("1"), nullable=False
     )
 
+    # Pre-correction timestamp when ``time_quality == 'corrected'``; NULL otherwise.
+    original_started_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+
+    # How ``started_at`` was obtained: ``synced`` | ``corrected`` | ``unsynced``.
+    time_quality: Mapped[str] = mapped_column(
+        Text, default="synced", server_default=text("'synced'"), nullable=False
+    )
+
+    # Recorder run identifier (8-char hex) and 0-based segment sequence within the run;
+    # NULL for legacy or synthetic rows without run metadata.
+    run_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    sequence: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
 
 class Upload(Base):
     """Immutable audit log of all upload attempts."""

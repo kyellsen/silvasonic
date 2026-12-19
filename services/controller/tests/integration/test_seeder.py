@@ -260,6 +260,90 @@ class TestRunAllSeedersIntegration:
         assert user_count == 0, "users table must remain empty after seeding (ADR-0034)"
         assert modules == {"birdnet": True, "bats": False, "cloud_sync": False}
 
+    async def test_default_config_dir_is_isolated_from_checkout_override(
+        self,
+        station_db: Path,
+        tmp_path: Path,
+        tmp_path_factory: pytest.TempPathFactory,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Shared fixture points ConfigSeeder at a clean tmp dir and ignores checkout overrides."""
+        from silvasonic.controller import seeder as seeder_mod
+        from silvasonic.controller.seeder import _get_config_dir, _resolve_default_config_dir
+
+        cfg_dir = _get_config_dir().resolve()
+        basetemp = tmp_path_factory.getbasetemp().resolve()
+        assert cfg_dir.is_relative_to(basetemp)
+        assert cfg_dir != _resolve_default_config_dir().resolve()
+        assert (cfg_dir / "defaults.yml").exists()
+        assert (cfg_dir / "profiles").is_dir()
+        assert not (cfg_dir / "defaults.override.yml").exists()
+
+        # Plant a decoy defaults.override.yml in a fake checkout config dir and
+        # verify ConfigSeeder() never loads it while _isolated_config_dir is active.
+        fake_checkout_cfg = tmp_path / "fake-checkout-config"
+        fake_checkout_cfg.mkdir()
+        (fake_checkout_cfg / "defaults.yml").write_text(
+            "station:\n  name: FromFakeCheckout\n", encoding="utf-8"
+        )
+        (fake_checkout_cfg / "defaults.override.yml").write_text(
+            "station:\n  name: DECOY_LOCAL_OVERRIDE\n", encoding="utf-8"
+        )
+        monkeypatch.setattr(seeder_mod, "_resolve_default_config_dir", lambda: fake_checkout_cfg)
+
+        engine = create_station_engine(station_db)
+        session_factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+        try:
+            async with session_factory() as session:
+                await session.execute(text("DELETE FROM settings WHERE section = 'station'"))
+                await ConfigSeeder().seed(session)
+                await session.commit()
+                station_val = (
+                    await session.execute(
+                        text("SELECT value FROM settings WHERE section = 'station'")
+                    )
+                ).scalar_one()
+        finally:
+            await engine.dispose()
+        assert "DECOY_LOCAL_OVERRIDE" not in str(station_val)
+        assert "FromFakeCheckout" not in str(station_val)
+
+    async def test_envless_default_config_dir_loads_override_from_resolved_dir(
+        self,
+        station_db: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """With SILVASONIC_CONFIG_DIR unset, ConfigSeeder resolves default dir and its override."""
+        from silvasonic.controller import seeder as seeder_mod
+
+        fake_default_cfg = tmp_path / "fake-default-config"
+        fake_default_cfg.mkdir()
+        (fake_default_cfg / "defaults.yml").write_text(
+            "station:\n  name: FromResolvedDefault\n", encoding="utf-8"
+        )
+        (fake_default_cfg / "defaults.override.yml").write_text(
+            "station:\n  name: FromResolvedOverride\n", encoding="utf-8"
+        )
+        monkeypatch.delenv("SILVASONIC_CONFIG_DIR", raising=False)
+        monkeypatch.setattr(seeder_mod, "_resolve_default_config_dir", lambda: fake_default_cfg)
+
+        engine = create_station_engine(station_db)
+        session_factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+        try:
+            async with session_factory() as session:
+                await session.execute(text("DELETE FROM settings WHERE section = 'station'"))
+                await ConfigSeeder().seed(session)
+                await session.commit()
+                station_val = (
+                    await session.execute(
+                        text("SELECT value FROM settings WHERE section = 'station'")
+                    )
+                ).scalar_one()
+        finally:
+            await engine.dispose()
+        assert "FromResolvedOverride" in str(station_val)
+
     async def test_run_all_seeders_leaves_users_table_empty(
         self,
         station_db: Path,

@@ -1,6 +1,6 @@
 # Contract: `segment-journal`
 
-> **Status:** Normative (**TO-BE**, Stage 1–2) · **Version:** `1.0.0`
+> **Status:** Normative (**AS-IS**) · **Version:** `1.1.0`
 > **Source Model:** `silvasonic.core.schemas.segment_journal.SegmentJournalEntry`
 > **JSON Schema:** [`contracts/segment-journal/schema.json`](https://github.com/kyellsen/silvasonic/blob/main/contracts/segment-journal/schema.json)
 > **Name Vectors:** [`contracts/segment-journal/examples/segment_name_vectors.json`](https://github.com/kyellsen/silvasonic/blob/main/contracts/segment-journal/examples/segment_name_vectors.json)
@@ -65,7 +65,12 @@ Both streams of a dual-stream segment carry the exact same `segment` stem and fi
     *   `raw` (**required**, [ADR-0011](../../adr/0011-audio-recording-strategy.md)): `SegmentFileEntry` for `data/raw/<name>`.
     *   `processed` (optional / nullable): `SegmentFileEntry` for `data/processed/<name>` when enabled.
     *   Each `SegmentFileEntry` carries `name` (filename with `.flac` or `.wav`), `sample_rate_hz` (`>= 1`), `channels` (`>= 1`), `frames` (`>= 1`), `size_bytes` (`>= 1`, empty files are never promoted), and `sha256` (64 lowercase hex digits).
+*   **`clock_reanchor`** (optional / nullable object, added in `1.1.0`): Emitted **once per run** on the first synchronised entry (`clock_synced: true`) of a run that started with one or more unsynchronised (`clock_synced: false`) segments (for example, on a Raspberry Pi 5 without an RTC battery after a power cut before NTP synchronises). Omitted when a run starts already synchronised, on every subsequent segment of the run, or whenever the `at_sequence` entry was not appended live (for example, a power cut before append or a failed `fsync` on `at_sequence` under ADR-0051 R5, where startup journal completion backfills from disk without `clock_reanchor`).
+    *   `run_id`: 8-character lowercase hex run identifier; **cross-field rule:** must equal the enclosing entry's `run_id`.
+    *   `at_sequence`: integer `>= 1`; **cross-field rule:** must equal the enclosing entry's `sequence`. Every unsynced segment of `run_id` with `sequence < at_sequence` was recorded before NTP synchronisation.
+    *   `offset_s`: finite signed number of seconds (`reanchored_time - expected_unsynced_time`, positive when the unsynced clock was behind real UTC, negative when ahead; excludes any audio lost immediately before `at_sequence` and any short-segment deficit of `at_sequence - 1`). Adding `offset_s` to each earlier unsynced segment's `started_at` recovers its corrected UTC timestamp.
+    *   **Cross-field rule:** `clock_reanchor` is only valid when the enclosing entry has `clock_synced: true`.
 
 ## 5. Compatibility (B-2)
 
-Each line is an independent JSON object. Within major version `1`, readers in both Python and Rust ignore unknown fields at every level (`SegmentJournalEntry`, `files`, and each `SegmentFileEntry`) and refuse only `v > 1`. Both languages validate `valid_unknown_top_level_field.json` and `valid_unknown_nested_field.json`.
+Each line is an independent JSON object. Within major version `1`, readers in both Python and Rust ignore unknown fields at every level (`SegmentJournalEntry`, `files`, each `SegmentFileEntry`, and `clock_reanchor`), tolerate the absence of `clock_reanchor` in pre-`1.1.0` journals, and refuse only `v > 1`. Both languages validate `valid_unknown_top_level_field.json` and `valid_unknown_nested_field.json`.
