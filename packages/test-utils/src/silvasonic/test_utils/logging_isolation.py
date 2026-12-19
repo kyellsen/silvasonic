@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import logging
 import os
+import random
 import sys
 import threading
 import traceback
@@ -272,7 +273,7 @@ def _restore_stdlib(snapshot: _StdlibSnapshot) -> None:
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
-    """Register ``--record-worker-order`` for deterministic xdist worker replay."""
+    """Register ``--record-worker-order`` and ``--shuffle-seed`` for order testing/replay."""
     parser.addoption(
         "--record-worker-order",
         action="store_true",
@@ -281,6 +282,20 @@ def pytest_addoption(parser: pytest.Parser) -> None:
             "Write each worker's executed nodeids in order to <basetemp>/worker_order_<worker>.txt."
         ),
     )
+    parser.addoption(
+        "--shuffle-seed",
+        action="store",
+        type=int,
+        default=None,
+        help="Deterministically shuffle collected tests with random.Random(seed).",
+    )
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    """Deterministically shuffle collected test items when ``--shuffle-seed`` is passed."""
+    seed = config.getoption("--shuffle-seed", default=None)
+    if seed is not None:
+        random.Random(seed).shuffle(items)
 
 
 def pytest_configure(config: pytest.Config) -> None:

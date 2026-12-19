@@ -236,6 +236,27 @@ def test_second():
     assert True
 """
 
+_TESTS_SHUFFLE_ORDER = """
+def test_a():
+    assert True
+
+
+def test_b():
+    assert True
+
+
+def test_c():
+    assert True
+
+
+def test_d():
+    assert True
+
+
+def test_e():
+    assert True
+"""
+
 
 def _run_inner_pytest(
     pytester: pytest.Pytester,
@@ -416,3 +437,37 @@ class TestLoggingIsolationPlugin:
             "test_order.py::test_first",
             "test_order.py::test_second",
         ]
+
+    def test_shuffle_seed_varies_order_deterministically(
+        self, pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """--shuffle-seed deterministically reorders collected tests per seed."""
+        monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
+        pytester.makepyfile(
+            conftest=_CONFTEST_WITH_PLUGIN,
+            test_shuf=_TESTS_SHUFFLE_ORDER,
+        )
+        ini = pytester.makefile(".ini", pytest="[pytest]\n")
+
+        def _run(seed: int, tag: str) -> list[str]:
+            basetemp = pytester.path / f"bt_{tag}"
+            result = pytester.runpytest_subprocess(
+                "-p",
+                "no:cacheprovider",
+                "-c",
+                str(ini),
+                f"--rootdir={pytester.path}",
+                f"--basetemp={basetemp}",
+                "--record-worker-order",
+                f"--shuffle-seed={seed}",
+                "test_shuf.py",
+            )
+            result.assert_outcomes(passed=5)
+            return (basetemp / "worker_order_main.txt").read_text(encoding="utf-8").splitlines()
+
+        order_seed1_a = _run(1, "1a")
+        order_seed1_b = _run(1, "1b")
+        order_seed2 = _run(2, "2")
+        assert order_seed1_a == order_seed1_b
+        assert order_seed1_a != order_seed2
+        assert sorted(order_seed1_a) == sorted(order_seed2)

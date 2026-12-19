@@ -295,6 +295,7 @@ class TestRunAllSeedersIntegration:
         session_factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
         try:
             async with session_factory() as session:
+                await session.execute(text("DELETE FROM settings WHERE section = 'station'"))
                 await ConfigSeeder().seed(session)
                 await session.commit()
                 station_val = (
