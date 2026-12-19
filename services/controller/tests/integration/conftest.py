@@ -37,6 +37,33 @@ from silvasonic.test_utils.helpers import clean_database
 CONTAINER_ONLY = ("SILVASONIC_WORKER_WORKSPACE_LOCAL",)
 
 
+@pytest.fixture(scope="session")
+def _clean_config_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Provide a clean config directory with tracked defaults/profiles only.
+
+    Excludes any git-ignored developer ``config/defaults.override.yml`` in the
+    real checkout so integration tests never read local developer overrides.
+    """
+    from silvasonic.controller.seeder import _resolve_default_config_dir
+
+    source_dir = _resolve_default_config_dir()
+    clean_dir = tmp_path_factory.mktemp("controller-config")
+    defaults = source_dir / "defaults.yml"
+    if defaults.exists():
+        (clean_dir / "defaults.yml").symlink_to(defaults)
+    profiles = source_dir / "profiles"
+    if profiles.is_dir():
+        (clean_dir / "profiles").symlink_to(profiles, target_is_directory=True)
+    return clean_dir
+
+
+@pytest.fixture(autouse=True)
+def _isolated_config_dir(_clean_config_dir: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Point ``SILVASONIC_CONFIG_DIR`` at the clean temp config directory."""
+    monkeypatch.setenv("SILVASONIC_CONFIG_DIR", str(_clean_config_dir))
+    return _clean_config_dir
+
+
 @pytest.fixture(autouse=True)
 def _own_workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """Point the workspace at this test's ``tmp_path``; returns that directory."""

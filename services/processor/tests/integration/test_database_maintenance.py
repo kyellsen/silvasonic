@@ -23,8 +23,6 @@ import pytest
 from silvasonic.core.database.maintenance import wal_size_bytes
 from silvasonic.core.database.session import (
     BUSY_TIMEOUT_MS,
-    _get_engine,
-    _get_session_factory,
     create_station_engine,
     dispose_default_engine,
 )
@@ -627,11 +625,18 @@ class TestJanitorWalCheckpoint:
         self, monkeypatch: pytest.MonkeyPatch, station_db: Path
     ) -> AsyncIterator[None]:
         """Point the default engine at the test database, and close it afterwards."""
-        _get_engine.cache_clear()
-        _get_session_factory.cache_clear()
-        monkeypatch.setenv("SILVASONIC_DB_PATH", str(station_db))
-        yield
+        from silvasonic.core.database import maintenance, session
+
+        assert maintenance._get_engine is session._get_engine, (
+            "silvasonic.core.database.maintenance._get_engine diverged from "
+            "session._get_engine (an earlier test likely called importlib.reload(session))"
+        )
         await dispose_default_engine()
+        monkeypatch.setenv("SILVASONIC_DB_PATH", str(station_db))
+        try:
+            yield
+        finally:
+            await dispose_default_engine()
 
     async def test_checkpoint_copies_the_station_wal(
         self, engine: AsyncEngine, factory: Factory
@@ -667,3 +672,18 @@ class TestJanitorWalCheckpoint:
 
         # The WAL restarts from its beginning after a complete checkpoint.
         assert max(sizes_after_checkpoint) <= sizes_after_checkpoint[0] * 1.5
+
+
+async def test_station_engine_fixture_rejects_split_session_get_engine(
+    monkeypatch: pytest.MonkeyPatch, station_db: Path
+) -> None:
+    """station_engine fails loudly if session._get_engine and maintenance._get_engine diverge."""
+    import inspect
+
+    from silvasonic.core.database import maintenance
+
+    monkeypatch.setattr(maintenance, "_get_engine", lambda: None)
+    fixture_fn = inspect.unwrap(TestJanitorWalCheckpoint.station_engine)
+    agen = fixture_fn(TestJanitorWalCheckpoint(), monkeypatch, station_db)
+    with pytest.raises(AssertionError, match="_get_engine"):
+        await agen.__anext__()

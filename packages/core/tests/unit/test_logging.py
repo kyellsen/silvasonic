@@ -32,6 +32,19 @@ class TestConfigureLogging:
         log = structlog.get_logger()
         assert log is not None
 
+    def test_requests_cache_logger_on_first_use_true(self) -> None:
+        """Production configure_logging() passes cache_logger_on_first_use=True to structlog."""
+        from silvasonic.core.logging import configure_logging
+
+        with (
+            patch.dict(os.environ, {"SILVASONIC_DEVELOPMENT_MODE": "false"}, clear=False),
+            patch("silvasonic.core.logging.structlog.configure") as mock_configure,
+        ):
+            configure_logging("prod-svc")
+
+        mock_configure.assert_called_once()
+        assert mock_configure.call_args.kwargs["cache_logger_on_first_use"] is True
+
     def test_service_name_injected(self) -> None:
         """The service name processor adds the service key to event dict."""
         from silvasonic.core.logging import configure_logging
