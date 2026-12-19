@@ -6,6 +6,8 @@ without the plugin and the pass with the plugin are both exercised end-to-end.
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 pytest_plugins = ["pytester"]
@@ -138,23 +140,25 @@ def test_capture_logs_still_sees_station_logger_after_early_configure():
     assert any(entry.get("event") == "api.station_settings_invalid" for entry in logs)
 """
 
-_TESTS_BACKGROUND_THREAD_TRIPWIRE = """
+_TESTS_BACKGROUND_THREAD_MID_CAPTURE_TRIPWIRE = """
 import threading
 
+import structlog
 from silvasonic.core.logging import configure_logging
 
 
-def test_background_thread_calling_configure_logging_trips_guard():
+def test_background_thread_reconfiguring_inside_capture_logs_trips_guard():
     done = threading.Event()
 
     def _worker():
         configure_logging("leaked-thread-svc")
         done.set()
 
-    t = threading.Thread(target=_worker, name="leaky-bg-thread")
-    t.start()
-    assert done.wait(timeout=5.0)
-    t.join(timeout=5.0)
+    with structlog.testing.capture_logs():
+        t = threading.Thread(target=_worker, name="leaky-bg-thread")
+        t.start()
+        assert done.wait(timeout=5.0)
+        t.join(timeout=5.0)
 """
 
 _TESTS_OUTER_TEARDOWN_HANDLER_LEAK_MOD1 = """
@@ -394,20 +398,20 @@ class TestLoggingIsolationPlugin:
         )
         result.assert_outcomes(passed=3)
 
-    def test_tripwire_fails_when_background_thread_reconfigures_logging(
+    def test_tripwire_fails_when_background_thread_reconfigures_inside_capture_logs(
         self, pytester: pytest.Pytester
     ) -> None:
-        """A background thread calling configure_logging() fails teardown naming thread & test."""
+        """A background thread calling configure_logging() mid-capture_logs() trips the guard."""
         result = _run_inner_pytest(
             pytester,
-            _TESTS_BACKGROUND_THREAD_TRIPWIRE,
+            _TESTS_BACKGROUND_THREAD_MID_CAPTURE_TRIPWIRE,
             conftest_source=_CONFTEST_WITH_PLUGIN,
         )
-        result.assert_outcomes(passed=1, errors=1)
+        result.assert_outcomes(failed=1)
         out = result.stdout.str()
-        assert "Logging isolation tripwire fired" in out
+        assert "replaced processors during capture_logs()" in out
         assert "leaky-bg-thread" in out
-        assert "test_background_thread_calling_configure_logging_trips_guard" in out
+        assert "configure_logging" in out
 
     def test_teardown_strips_processor_formatter_leaked_by_outer_fixture(
         self, pytester: pytest.Pytester
@@ -543,3 +547,60 @@ class TestLoggingIsolationPlugin:
             conftest_source=_CONFTEST_WITH_PLUGIN,
         )
         result.assert_outcomes(passed=2)
+
+    def test_real_four_test_auth_setup_order_isolated_with_plugin(self, tmp_path: Path) -> None:
+        """The real 4-test repo sequence fails without logging_isolation and passes with it."""
+        import subprocess
+        import sys
+
+        repo_root = Path(__file__).resolve().parents[4]
+        four_tests = [
+            "packages/core/tests/unit/test_logging.py::TestConfigureLogging::test_dev_mode_no_tty",
+            (
+                "services/api/tests/integration/test_auth_setup.py::"
+                "TestStationClaimAndRace::"
+                "test_claim_rechecks_spent_code_under_write_lock_after_hashing"
+            ),
+            (
+                "packages/core/tests/unit/test_logging.py::"
+                "TestConfigureLogging::test_service_name_injected"
+            ),
+            (
+                "services/api/tests/integration/test_auth_setup.py::"
+                "TestSetupStateAndVerification::"
+                "test_setup_status_reports_missing_not_configured_unreadable_and_ready"
+            ),
+        ]
+
+        def _run_real(extra_args: list[str], tag: str) -> subprocess.CompletedProcess[str]:
+            cmd = [
+                sys.executable,
+                "-m",
+                "pytest",
+                "-n",
+                "0",
+                "-p",
+                "no:cov",
+                "-p",
+                "no:cacheprovider",
+                f"--basetemp={tmp_path / tag}",
+                "--tb=short",
+                "-q",
+                *extra_args,
+                *four_tests,
+            ]
+            return subprocess.run(
+                cmd,
+                cwd=repo_root,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+        without_plugin = _run_real(["-p", "no:silvasonic.test_utils.logging_isolation"], "without")
+        assert without_plugin.returncode == 1, without_plugin.stdout + without_plugin.stderr
+        assert "1 failed, 3 passed" in without_plugin.stdout
+
+        with_plugin = _run_real([], "with")
+        assert with_plugin.returncode == 0, with_plugin.stdout + with_plugin.stderr
+        assert "4 passed" in with_plugin.stdout
