@@ -138,6 +138,25 @@ def test_capture_logs_still_sees_station_logger_after_early_configure():
     assert any(entry.get("event") == "api.station_settings_invalid" for entry in logs)
 """
 
+_TESTS_BACKGROUND_THREAD_TRIPWIRE = """
+import threading
+
+from silvasonic.core.logging import configure_logging
+
+
+def test_background_thread_calling_configure_logging_trips_guard():
+    done = threading.Event()
+
+    def _worker():
+        configure_logging("leaked-thread-svc")
+        done.set()
+
+    t = threading.Thread(target=_worker, name="leaky-bg-thread")
+    t.start()
+    assert done.wait(timeout=5.0)
+    t.join(timeout=5.0)
+"""
+
 
 def _run_inner_pytest(
     pytester: pytest.Pytester,
@@ -227,3 +246,18 @@ class TestLoggingIsolationPlugin:
             conftest_source=_CONFTEST_EARLY_IMPORT,
         )
         result.assert_outcomes(passed=3)
+
+    def test_tripwire_fails_when_background_thread_reconfigures_logging(
+        self, pytester: pytest.Pytester
+    ) -> None:
+        """A background thread calling configure_logging() fails teardown naming thread & test."""
+        result = _run_inner_pytest(
+            pytester,
+            _TESTS_BACKGROUND_THREAD_TRIPWIRE,
+            conftest_source=_CONFTEST_WITH_PLUGIN,
+        )
+        result.assert_outcomes(passed=1, errors=1)
+        out = result.stdout.str()
+        assert "Logging isolation tripwire fired" in out
+        assert "leaky-bg-thread" in out
+        assert "test_background_thread_calling_configure_logging_trips_guard" in out
