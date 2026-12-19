@@ -4,10 +4,10 @@ use serde_json::Value;
 use silvasonic_recorder::contracts::{
     format_segment_filename, format_segment_stem, parse_recorder_config, parse_segment_filename,
     parse_segment_journal_entry, parse_segment_stem, parse_service_status, AlsaDeviceSelector,
-    DeviceSelector, OutputFormatKind, ParsedSegmentName, RecorderAudioConfig, RecorderConfigDoc,
-    RecorderProcessingConfig, RecorderState, RecorderStatus, RecorderStatusReason,
-    RecorderStreamConfig, SegmentFileEntry, SegmentFiles, SegmentJournalEntry, ServiceStatusDoc,
-    UsbPortSelector, UsbSerialSelector,
+    ClockReanchor, DeviceSelector, OutputFormatKind, ParsedSegmentName, RecorderAudioConfig,
+    RecorderConfigDoc, RecorderProcessingConfig, RecorderState, RecorderStatus,
+    RecorderStatusReason, RecorderStreamConfig, SegmentFileEntry, SegmentFiles,
+    SegmentJournalEntry, ServiceStatusDoc, UsbPortSelector, UsbSerialSelector,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -248,7 +248,7 @@ fn schema_property_parity_segment_journal() {
     let schema = read_json(&repo_root().join("contracts/segment-journal/schema.json"));
     let defs = schema["$defs"].as_object().expect("$defs object");
 
-    let expected_defs: BTreeSet<String> = ["SegmentFileEntry", "SegmentFiles"]
+    let expected_defs: BTreeSet<String> = ["ClockReanchor", "SegmentFileEntry", "SegmentFiles"]
         .into_iter()
         .map(String::from)
         .collect();
@@ -270,6 +270,11 @@ fn schema_property_parity_segment_journal() {
         raw: file_entry.clone(),
         processed: Some(file_entry.clone()),
     };
+    let reanchor = ClockReanchor {
+        run_id: "1a2b3c4d".to_string(),
+        at_sequence: 3,
+        offset_s: 167.876,
+    };
     let entry = SegmentJournalEntry {
         v: 1,
         segment: "2027-01-01T06-30-00Z_10s_1a2b3c4d_00000000".to_string(),
@@ -279,12 +284,18 @@ fn schema_property_parity_segment_journal() {
         clock_synced: true,
         frames_lost_before: 0,
         files: files.clone(),
+        clock_reanchor: Some(reanchor.clone()),
     };
 
     assert_eq!(
         object_keys(&serde_json::to_value(&entry).unwrap()),
         schema_property_keys(&schema),
         "SegmentJournalEntry properties must match schema.json"
+    );
+    assert_eq!(
+        object_keys(&serde_json::to_value(&reanchor).unwrap()),
+        schema_property_keys(&defs["ClockReanchor"]),
+        "ClockReanchor properties must match schema.json"
     );
     assert_eq!(
         object_keys(&serde_json::to_value(&files).unwrap()),
@@ -382,6 +393,39 @@ fn segment_journal_examples_valid_and_invalid() {
     let mut v: Value = serde_json::from_str(&valid_raw).unwrap();
     v["v"] = Value::from(2);
     assert!(parse_segment_journal_entry(&v.to_string()).is_err());
+
+    // Cross-field rules on clock_reanchor (v1.1.0)
+    let reanchor_raw = fs::read_to_string(dir.join("valid_clock_reanchor.json")).unwrap();
+    let parsed_reanchor = parse_segment_journal_entry(&reanchor_raw).unwrap();
+    assert_eq!(
+        parsed_reanchor.clock_reanchor,
+        Some(ClockReanchor {
+            run_id: "1a2b3c4d".to_string(),
+            at_sequence: 3,
+            offset_s: 167.876,
+        })
+    );
+
+    // Mismatched run_id in clock_reanchor must fail
+    let mut bad_run: Value = serde_json::from_str(&reanchor_raw).unwrap();
+    bad_run["clock_reanchor"]["run_id"] = Value::from("deadbeef");
+    assert!(parse_segment_journal_entry(&bad_run.to_string()).is_err());
+
+    // Mismatched at_sequence in clock_reanchor must fail
+    let mut bad_seq: Value = serde_json::from_str(&reanchor_raw).unwrap();
+    bad_seq["clock_reanchor"]["at_sequence"] = Value::from(2);
+    assert!(parse_segment_journal_entry(&bad_seq.to_string()).is_err());
+
+    // clock_reanchor on an unsynced entry must fail
+    let unsynced_raw =
+        fs::read_to_string(dir.join("valid_raw_only_wav_unsynced_with_loss.json")).unwrap();
+    let mut unsynced_with_reanchor: Value = serde_json::from_str(&unsynced_raw).unwrap();
+    unsynced_with_reanchor["clock_reanchor"] = serde_json::json!({
+        "run_id": "1a2b3c4d",
+        "at_sequence": 42,
+        "offset_s": 167.876,
+    });
+    assert!(parse_segment_journal_entry(&unsynced_with_reanchor.to_string()).is_err());
 }
 
 #[test]

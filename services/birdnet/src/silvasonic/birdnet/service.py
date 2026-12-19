@@ -759,6 +759,7 @@ class BirdNETService(SilvaService):
             state,
             detections or (),
             claimed_at=claim_stamp(recording.analysis_state, ANALYZER_KEY),
+            recording_started_at=recording.started_at,
         )
 
     async def _give_up_if_exhausted(self, recording: Recording) -> bool:

@@ -10,7 +10,7 @@ one ``recordings`` row in SQLite.
 
 from __future__ import annotations
 
-from pydantic import AwareDatetime, BaseModel, Field, PositiveInt
+from pydantic import AwareDatetime, BaseModel, Field, PositiveInt, model_validator
 
 from .analysis_models import SHA256_PATTERN
 
@@ -82,6 +82,40 @@ class SegmentFiles(BaseModel):
     )
 
 
+class ClockReanchor(BaseModel):
+    """Measured wall-clock offset when NTP synchronises a run that began unsynced.
+
+    Emitted once per run on the first synchronised :class:`SegmentJournalEntry`
+    after one or more ``clock_synced: false`` segments.  Adding ``offset_s`` to
+    the pre-sync ``started_at`` of every unsynced segment with
+    ``sequence < at_sequence`` yields its corrected UTC start time.
+    """
+
+    run_id: str = Field(
+        pattern=RUN_ID_PATTERN,
+        description=(
+            "8-character lowercase hex Recorder run identifier whose unsynced segments "
+            "are re-anchored (matches the enclosing entry's run_id)"
+        ),
+    )
+    at_sequence: int = Field(
+        ge=1,
+        description=(
+            "Zero-based segment sequence within run_id at which the clock became "
+            "synchronised (matches the enclosing entry's sequence; segments with "
+            "sequence < at_sequence were recorded before synchronisation)"
+        ),
+    )
+    offset_s: float = Field(
+        allow_inf_nan=False,
+        description=(
+            "Signed wall-clock correction in seconds measured at re-anchor "
+            "(reanchored_time - nominal_unsynced_time; positive when the unsynced "
+            "clock was behind real UTC)"
+        ),
+    )
+
+
 class SegmentJournalEntry(BaseModel):
     """One promoted audio segment recorded in ``journal/segments-YYYY-MM-DD.jsonl`` (B-7).
 
@@ -137,3 +171,31 @@ class SegmentJournalEntry(BaseModel):
             "('raw', optional 'processed')"
         ),
     )
+    clock_reanchor: ClockReanchor | None = Field(
+        default=None,
+        description=(
+            "Optional clock re-anchor offset emitted once on the first synchronised "
+            "entry of a run that began with an unsynchronised clock"
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _validate_clock_reanchor(self) -> SegmentJournalEntry:
+        if self.clock_reanchor is None:
+            return self
+        if not self.clock_synced:
+            msg = "clock_reanchor is only valid on a synchronised entry (clock_synced=true)"
+            raise ValueError(msg)
+        if self.clock_reanchor.run_id != self.run_id:
+            msg = (
+                f"clock_reanchor.run_id ({self.clock_reanchor.run_id!r}) must match "
+                f"entry run_id ({self.run_id!r})"
+            )
+            raise ValueError(msg)
+        if self.clock_reanchor.at_sequence != self.sequence:
+            msg = (
+                f"clock_reanchor.at_sequence ({self.clock_reanchor.at_sequence}) must match "
+                f"entry sequence ({self.sequence})"
+            )
+            raise ValueError(msg)
+        return self

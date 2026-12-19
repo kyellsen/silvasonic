@@ -2449,6 +2449,7 @@ fn d1_startup_completes_last_run_candidates_off_capture_path_and_verifies() {
             },
             processed: None,
         },
+        clock_reanchor: None,
     };
     append_journal_entry(&ws, &e0).unwrap();
 
@@ -2750,6 +2751,7 @@ fn r4_f3_journal_completion_thread_sets_absolute_nice_10() {
                 },
                 processed: None,
             },
+            clock_reanchor: None,
         },
     )
     .unwrap();
@@ -2917,6 +2919,7 @@ fn r4_f7_first_watchdog_ping_strictly_precedes_first_journal_read_and_candidate_
                 },
                 processed: None,
             },
+            clock_reanchor: None,
         },
     )
     .unwrap();
@@ -3523,6 +3526,7 @@ fn r11_5_reload_to_different_workspace_rescues_orphans_and_updates_status_while_
                 },
                 processed: None,
             },
+            clock_reanchor: None,
         },
     )
     .unwrap();
@@ -4305,6 +4309,7 @@ fn f4_rescued_orphan_from_prior_run_behind_later_journaled_run_gets_journaled() 
                 },
                 processed: None,
             },
+            clock_reanchor: None,
         },
     )
     .unwrap();
@@ -5148,13 +5153,34 @@ fn m3_startup_journal_completion_memory_stays_bounded_on_long_run() {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
 
-    let tmp = tempfile::tempdir().unwrap();
-    let is_tmpfs = CString::new(tmp.path().as_os_str().as_bytes())
-        .ok()
-        .is_some_and(|c_path| {
-            let mut st: libc::statfs = unsafe { std::mem::zeroed() };
-            unsafe { libc::statfs(c_path.as_ptr(), &mut st) == 0 && st.f_type == libc::TMPFS_MAGIC }
-        });
+    const DAYS: usize = 18;
+    const SEGS_PER_DAY: usize = 8_640;
+    const PRIOR_RUN_ID: &str = "abcdef01";
+    const REQUIRED_TMPFS_INODES: u64 = (DAYS * SEGS_PER_DAY + 4_096) as u64;
+
+    let statfs_tmpfs_ffree = |path: &Path| -> Option<u64> {
+        let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+        let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statfs(c_path.as_ptr(), &mut st) } == 0 && st.f_type == libc::TMPFS_MAGIC
+        {
+            Some(st.f_ffree as u64)
+        } else {
+            None
+        }
+    };
+
+    // On Linux tmpfs, `shmem_link()` still reserves one inode slot per hard link, so
+    // creating 155,520 entries in `/tmp` fails with ENOSPC whenever the shared tmpfs has
+    // fewer free inodes left. Fall back to Cargo's on-disk target tmpdir in that case.
+    let tmp = match statfs_tmpfs_ffree(&std::env::temp_dir()) {
+        Some(ffree) if ffree < REQUIRED_TMPFS_INODES => {
+            let disk_tmp = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+            fs::create_dir_all(&disk_tmp).unwrap();
+            tempfile::tempdir_in(&disk_tmp).unwrap()
+        }
+        _ => tempfile::tempdir().unwrap(),
+    };
+    let is_tmpfs = statfs_tmpfs_ffree(tmp.path()).is_some();
     let data_root = tmp.path().join("data");
     let runtime = tmp.path().join("run");
     let sysfs = tmp.path().join("sys");
@@ -5175,9 +5201,6 @@ fn m3_startup_journal_completion_memory_stays_bounded_on_long_run() {
     // one early hole on Day 0 and one trailing segment on Day 17 — so startup completion
     // MUST scan across the entire multi-day run and backfill both while keeping peak
     // anonymous memory bounded far below MemoryHigh=192M / MemoryMax=256M (M3).
-    const DAYS: usize = 18;
-    const SEGS_PER_DAY: usize = 8_640;
-    const PRIOR_RUN_ID: &str = "abcdef01";
     let (now_secs, _) = now_utc_parts();
     let today_midnight = now_secs - now_secs.rem_euclid(86_400);
 

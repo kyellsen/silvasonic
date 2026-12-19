@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import struct
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +22,7 @@ from measure_station import (
     parse_disk_stat,
     parse_key_values,
     parse_segment,
+    read_journal_segments,
     scan_streams,
     summarise_containers,
     wav_audio_seconds,
@@ -1139,3 +1141,223 @@ class TestNativeFlacAndJournal:
         ]
         assert rep_first.lost_s == pytest.approx(0.5)
         assert rep_first.max_gap_s == pytest.approx(0.5)
+
+    def test_backward_clock_jump_168s_with_reanchor_reads_as_one_gap_not_seven_restarts(
+        self, tmp_path: Path
+    ) -> None:
+        """R3/R4: 168 s backward jump with clock_reanchor reports 1 restart and true 33.4 s gap."""
+        ws = tmp_path / "recorder" / "pi5-powercut-mic"
+        (ws / "journal").mkdir(parents=True)
+
+        entries: list[dict[str, object]] = []
+        # Run A: 14 segments (seq 102..115), 22:28:41.560 .. 22:31:01.560 UTC
+        t_a0 = datetime(2026, 12, 17, 22, 28, 41, 560_000, tzinfo=UTC)
+        for i in range(14):
+            dt = datetime.fromtimestamp(t_a0.timestamp() + i * 10.0, tz=UTC)
+            entries.append(
+                _journal_line(
+                    stamp=dt.strftime("%Y-%m-%dT%H-%M-%SZ"),
+                    started_at=dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                    run_id="46207b52",
+                    seq=102 + i,
+                    raw_size=64,
+                    proc_frames=None,
+                    clock_synced=True,
+                )
+            )
+
+        # Power cut (~33.43 s gap). Run B boots 167.876 s behind real UTC:
+        # seq 0..2 unsynced at 22:28:47.114 / :57.114 / 22:29:07.114 (overlapping Run A!)
+        t_b0_raw = datetime(2026, 12, 17, 22, 28, 47, 114_000, tzinfo=UTC)
+        for seq in range(3):
+            dt = datetime.fromtimestamp(t_b0_raw.timestamp() + seq * 10.0, tz=UTC)
+            entries.append(
+                _journal_line(
+                    stamp=dt.strftime("%Y-%m-%dT%H-%M-%SZ"),
+                    started_at=dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                    run_id="145e560c",
+                    seq=seq,
+                    raw_size=64,
+                    proc_frames=None,
+                    clock_synced=False,
+                )
+            )
+
+        # NTP syncs at seq 3 -> 22:32:04.990 with clock_reanchor offset_s = 167.876
+        t_b3 = datetime(2026, 12, 17, 22, 32, 4, 990_000, tzinfo=UTC)
+        for offset_idx in range(3):
+            seq = 3 + offset_idx
+            dt = datetime.fromtimestamp(t_b3.timestamp() + offset_idx * 10.0, tz=UTC)
+            line = _journal_line(
+                stamp=dt.strftime("%Y-%m-%dT%H-%M-%SZ"),
+                started_at=dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                run_id="145e560c",
+                seq=seq,
+                raw_size=64,
+                proc_frames=None,
+                clock_synced=True,
+            )
+            if seq == 3:
+                line["clock_reanchor"] = {
+                    "run_id": "145e560c",
+                    "at_sequence": 3,
+                    "offset_s": 167.876,
+                }
+            entries.append(line)
+
+        _write_journaled_files(ws, entries)
+        (ws / "journal" / "segments-2026-12-17.jsonl").write_text(
+            "".join(json.dumps(e) + "\n" for e in entries), encoding="utf-8"
+        )
+
+        # Window covering both runs
+        since_all = datetime(2026, 12, 17, 22, 28, 0, tzinfo=UTC).timestamp()
+        report = scan_streams(tmp_path, since=since_all, elapsed_s=300.0)["pi5-powercut-mic/raw"]
+        assert report.segments == 20
+        assert report.restarts == 1
+        assert report.restart_gap_s == pytest.approx(33.4, abs=0.1)
+        assert report.lost_s == pytest.approx(0.0)
+        assert report.irregular == 0
+        assert report.missing == 0
+
+        # Window starting at 22:30:00 (after raw unsynced 22:28:47, before corrected 22:31:34.99):
+        # corrected unsynced segments must STILL be included!
+        since_mid = datetime(2026, 12, 17, 22, 30, 0, tzinfo=UTC).timestamp()
+        report_mid = scan_streams(tmp_path, since=since_mid, elapsed_s=180.0)[
+            "pi5-powercut-mic/raw"
+        ]
+        assert report_mid.restarts == 1
+        assert report_mid.restart_gap_s == pytest.approx(33.4, abs=0.1)
+        assert report_mid.lost_s == pytest.approx(0.0)
+        assert report_mid.missing == 0
+
+    def test_backward_clock_jump_168s_without_reanchor_still_one_restart(
+        self, tmp_path: Path
+    ) -> None:
+        """An old v1.0.0 journal with a 168 s backward jump never interleaves into 7 restarts."""
+        ws = tmp_path / "recorder" / "pi5-legacy-mic"
+        (ws / "journal").mkdir(parents=True)
+
+        entries: list[dict[str, object]] = []
+        t_a0 = datetime(2026, 12, 17, 22, 28, 41, 560_000, tzinfo=UTC)
+        for i in range(14):
+            dt = datetime.fromtimestamp(t_a0.timestamp() + i * 10.0, tz=UTC)
+            entries.append(
+                _journal_line(
+                    stamp=dt.strftime("%Y-%m-%dT%H-%M-%SZ"),
+                    started_at=dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                    run_id="46207b52",
+                    seq=102 + i,
+                    raw_size=64,
+                    proc_frames=None,
+                    clock_synced=True,
+                )
+            )
+        t_b0_raw = datetime(2026, 12, 17, 22, 28, 47, 114_000, tzinfo=UTC)
+        for seq in range(3):
+            dt = datetime.fromtimestamp(t_b0_raw.timestamp() + seq * 10.0, tz=UTC)
+            entries.append(
+                _journal_line(
+                    stamp=dt.strftime("%Y-%m-%dT%H-%M-%SZ"),
+                    started_at=dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                    run_id="145e560c",
+                    seq=seq,
+                    raw_size=64,
+                    proc_frames=None,
+                    clock_synced=False,
+                )
+            )
+        t_b3 = datetime(2026, 12, 17, 22, 32, 4, 990_000, tzinfo=UTC)
+        for offset_idx in range(2):
+            seq = 3 + offset_idx
+            dt = datetime.fromtimestamp(t_b3.timestamp() + offset_idx * 10.0, tz=UTC)
+            entries.append(
+                _journal_line(
+                    stamp=dt.strftime("%Y-%m-%dT%H-%M-%SZ"),
+                    started_at=dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                    run_id="145e560c",
+                    seq=seq,
+                    raw_size=64,
+                    proc_frames=None,
+                    clock_synced=True,
+                )
+            )
+
+        _write_journaled_files(ws, entries)
+        (ws / "journal" / "segments-2026-12-17.jsonl").write_text(
+            "".join(json.dumps(e) + "\n" for e in entries), encoding="utf-8"
+        )
+
+        since_all = datetime(2026, 12, 17, 22, 28, 0, tzinfo=UTC).timestamp()
+        report = scan_streams(tmp_path, since=since_all, elapsed_s=300.0)["pi5-legacy-mic/raw"]
+        assert report.restarts == 1
+        assert report.restart_gap_s == pytest.approx(33.4, abs=0.1)
+        assert report.lost_s == pytest.approx(0.0)
+
+    def test_reanchor_overlapping_prior_run_is_rejected_by_measure_station(
+        self, tmp_path: Path
+    ) -> None:
+        """An offset that overlaps another run is rejected here just as the Indexer rejects it."""
+        ws = tmp_path / "recorder" / "pi5-overlap-mic"
+        (ws / "journal").mkdir(parents=True)
+
+        entries: list[dict[str, object]] = [
+            _journal_line(
+                stamp="2026-12-17T22-30-51Z",
+                started_at="2026-12-17T22:30:51.560000Z",
+                run_id="46207b52",
+                seq=115,
+                raw_size=64,
+                proc_frames=None,
+                clock_synced=True,
+            ),
+            _journal_line(
+                stamp="2026-12-17T22-28-47Z",
+                started_at="2026-12-17T22:28:47.000000Z",
+                run_id="bad0beef",
+                seq=0,
+                raw_size=64,
+                proc_frames=None,
+                clock_synced=False,
+            ),
+            _journal_line(
+                stamp="2026-12-17T22-28-57Z",
+                started_at="2026-12-17T22:28:57.000000Z",
+                run_id="bad0beef",
+                seq=1,
+                raw_size=64,
+                proc_frames=None,
+                clock_synced=False,
+            ),
+        ]
+        line_b2 = _journal_line(
+            stamp="2026-12-17T22-31-07Z",
+            started_at="2026-12-17T22:31:07.000000Z",
+            run_id="bad0beef",
+            seq=2,
+            raw_size=64,
+            proc_frames=None,
+            clock_synced=True,
+        )
+        # +120.0 s shifts seq 0 to 22:30:47..22:30:57, overlapping Run A (22:30:51.56..22:31:01.56)
+        line_b2["clock_reanchor"] = {
+            "run_id": "bad0beef",
+            "at_sequence": 2,
+            "offset_s": 120.0,
+        }
+        entries.append(line_b2)
+
+        _write_journaled_files(ws, entries)
+        (ws / "journal" / "segments-2026-12-17.jsonl").write_text(
+            "".join(json.dumps(e) + "\n" for e in entries), encoding="utf-8"
+        )
+
+        segs = read_journal_segments(ws)
+        seq0_name = "2026-12-17T22-28-47Z_10s_bad0beef_00000000_unsynced.flac"
+        assert segs[("raw", seq0_name)].start == pytest.approx(
+            datetime(2026, 12, 17, 22, 28, 47, tzinfo=UTC).timestamp(), abs=1e-3
+        )
+
+        since_all = datetime(2026, 12, 17, 22, 28, 0, tzinfo=UTC).timestamp()
+        report = scan_streams(tmp_path, since=since_all, elapsed_s=300.0)["pi5-overlap-mic/raw"]
+        assert report.restarts == 1

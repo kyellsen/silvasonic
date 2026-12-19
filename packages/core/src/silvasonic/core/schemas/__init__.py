@@ -55,7 +55,12 @@ from .recorder import (
     UsbSerialSelector,
 )
 from .release import ModelAsset, ReleaseArtifact, ReleaseManifest
-from .segment_journal import SegmentFileEntry, SegmentFiles, SegmentJournalEntry
+from .segment_journal import (
+    ClockReanchor,
+    SegmentFileEntry,
+    SegmentFiles,
+    SegmentJournalEntry,
+)
 from .settings import (
     BirdnetSettings,
     RecordingSettings,
@@ -78,6 +83,7 @@ __all__ = [
     "BatsDetectionDetails",
     "BatsSettings",
     "BirdnetSettings",
+    "ClockReanchor",
     "DeviceSelector",
     "DriveConfig",
     "FetchOutcome",

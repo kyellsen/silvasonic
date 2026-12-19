@@ -67,16 +67,20 @@ TABLE_WRITERS: dict[str, frozenset[str]] = {
     # api.auth.retention prunes stale throttle buckets (24 h) and enforces the row cap.
     "auth_throttle": frozenset({"api.auth.retention", "api.auth.throttle"}),
     "daily_counts": frozenset({"fleet.reports"}),
-    "detection_rollups": frozenset({"core.database.rollups"}),
+    # core.database.rollups adds counts on analysis;
+    # processor.indexer: time correction of segments recorded with an unsynced clock (rc5).
+    "detection_rollups": frozenset({"core.database.rollups", "processor.indexer"}),
     # The analyzers build the rows; core.database.rollups adds them in the
     # transaction that marks the recording analyzed (core.database.pull).
     # The Station API writes only the review columns (PATCH /detections/{id}).
+    # processor.indexer: time correction of segments recorded with an unsynced clock (rc5).
     "detections": frozenset(
         {
             "api.routes.detections",
             "bats.detections",
             "birdnet.service",
             "processor.database_maintenance",
+            "processor.indexer",
             "processor.janitor",
         }
     ),

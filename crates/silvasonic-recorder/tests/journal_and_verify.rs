@@ -100,6 +100,7 @@ fn normal_dual_stream_flac_run_and_wrong_format_rejection() {
                 raw: make_file_entry(&raw_path, 48_000, 1, 96_000),
                 processed: Some(make_file_entry(&proc_path, 48_000, 1, 96_000)),
             },
+            clock_reanchor: None,
         };
         append_journal_entry(ws, &entry).unwrap();
     }
@@ -136,6 +137,7 @@ fn normal_wav_run_and_renamed_file_wrong_format_fails() {
             raw: make_file_entry(&raw_path, 48_000, 1, 96_000),
             processed: None,
         },
+        clock_reanchor: None,
     };
     append_journal_entry(ws, &entry).unwrap();
 
@@ -182,6 +184,7 @@ fn crash_between_promotion_and_journal_line_is_backfilled_once() {
             raw: make_file_entry(&raw0, 48_000, 1, 96_000),
             processed: Some(make_file_entry(&proc0, 48_000, 1, 96_000)),
         },
+        clock_reanchor: None,
     };
     append_journal_entry(ws, &e0).unwrap();
 
@@ -246,6 +249,7 @@ fn utc_day_change_splits_daily_journal_files_and_verifies() {
                 raw: make_file_entry(&raw_path, 48_000, 1, 96_000),
                 processed: None,
             },
+            clock_reanchor: None,
         };
         append_journal_entry(ws, &entry).unwrap();
     }
@@ -285,6 +289,7 @@ fn recorded_gap_is_verified_and_tampered_gap_or_truncated_file_or_edited_line_fa
             raw: make_file_entry(&raw0, 48_000, 1, 96_000),
             processed: None,
         },
+        clock_reanchor: None,
     };
     let e1 = SegmentJournalEntry {
         v: 1,
@@ -298,6 +303,7 @@ fn recorded_gap_is_verified_and_tampered_gap_or_truncated_file_or_edited_line_fa
             raw: make_file_entry(&raw1, 48_000, 1, 96_000),
             processed: None,
         },
+        clock_reanchor: None,
     };
     append_journal_entry(ws, &e0).unwrap();
     let jpath = append_journal_entry(ws, &e1).unwrap();
@@ -378,6 +384,7 @@ fn finding11_verify_emits_audio_corrupt_once_per_corrupt_file() {
             raw: make_file_entry(&raw_path, 48_000, 1, 96_000),
             processed: None,
         },
+        clock_reanchor: None,
     };
     append_journal_entry(ws, &entry).unwrap();
 
@@ -421,6 +428,7 @@ fn d3_validate_and_verify_reject_started_at_mismatch_single_and_shifted_pair() {
             raw: make_file_entry(&p0, 48_000, 1, 96_000),
             processed: None,
         },
+        clock_reanchor: None,
     };
     assert!(
         validate_segment_journal_entry(&entry0).is_ok(),
@@ -491,6 +499,7 @@ fn d3_validate_and_verify_reject_started_at_mismatch_single_and_shifted_pair() {
             raw: make_file_entry(&pa, 48_000, 1, 96_000),
             processed: None,
         },
+        clock_reanchor: None,
     };
     let entry_b = SegmentJournalEntry {
         v: 1,
@@ -504,6 +513,7 @@ fn d3_validate_and_verify_reject_started_at_mismatch_single_and_shifted_pair() {
             raw: make_file_entry(&pb, 48_000, 1, 96_000),
             processed: None,
         },
+        clock_reanchor: None,
     };
     let jpath_pair = ws_pair.join("journal/segments-2027-01-01.jsonl");
     fs::write(
@@ -741,6 +751,7 @@ fn d1_last_run_completion_opens_only_candidates_amid_5000_older_files() {
             raw: make_file_entry(&p8, 48_000, 1, 48_000),
             processed: None,
         },
+        clock_reanchor: None,
     };
     append_journal_entry(&ws, &e8).unwrap();
 
@@ -766,6 +777,7 @@ fn d1_last_run_completion_opens_only_candidates_amid_5000_older_files() {
             raw: make_file_entry(&p10, 48_000, 1, 48_000),
             processed: None,
         },
+        clock_reanchor: None,
     };
     append_journal_entry(&ws, &e10).unwrap();
 
@@ -831,6 +843,7 @@ fn r4_f2_utc_midnight_rollover_completes_previous_day_run_after_new_run_writes_t
                 raw: make_file_entry(&p_old, 48_000, 1, 48_000),
                 processed: None,
             },
+            clock_reanchor: None,
         },
     )
     .unwrap();
@@ -853,6 +866,7 @@ fn r4_f2_utc_midnight_rollover_completes_previous_day_run_after_new_run_writes_t
                 raw: make_file_entry(&p0, 48_000, 1, 48_000),
                 processed: None,
             },
+            clock_reanchor: None,
         },
     )
     .unwrap();
@@ -880,6 +894,7 @@ fn r4_f2_utc_midnight_rollover_completes_previous_day_run_after_new_run_writes_t
                 raw: make_file_entry(&p_new, 48_000, 1, 48_000),
                 processed: None,
             },
+            clock_reanchor: None,
         },
     )
     .unwrap();
@@ -934,6 +949,7 @@ fn r11_1a_completion_trims_unterminated_crash_tail_before_append() {
             raw: make_file_entry(&p0, 48_000, 1, 48_000),
             processed: None,
         },
+        clock_reanchor: None,
     };
     let jpath = append_journal_entry(&ws, &e0).unwrap();
 
@@ -1005,6 +1021,7 @@ fn r11_1b_live_append_trims_unterminated_crash_tail_before_append() {
             raw: make_file_entry(&p0, 48_000, 1, 48_000),
             processed: None,
         },
+        clock_reanchor: None,
     };
     append_journal_entry(&ws, &e0).unwrap();
 
@@ -1049,6 +1066,7 @@ fn r11_2a_utc_rollover_truncated_only_new_day_journal_completes_and_detects_gap(
                 raw: make_file_entry(&p_old, 48_000, 1, 48_000),
                 processed: None,
             },
+            clock_reanchor: None,
         },
     )
     .unwrap();
@@ -1075,6 +1093,7 @@ fn r11_2a_utc_rollover_truncated_only_new_day_journal_completes_and_detects_gap(
                 raw: make_file_entry(&p0, 48_000, 1, 48_000),
                 processed: None,
             },
+            clock_reanchor: None,
         },
     )
     .unwrap();
@@ -1147,6 +1166,7 @@ fn r11_2b_utc_rollover_new_run_only_and_stops_at_one_file_back() {
                 raw: make_file_entry(&p0, 48_000, 1, 48_000),
                 processed: None,
             },
+            clock_reanchor: None,
         },
     )
     .unwrap();
@@ -1168,6 +1188,7 @@ fn r11_2b_utc_rollover_new_run_only_and_stops_at_one_file_back() {
                 raw: make_file_entry(&p_new, 48_000, 1, 48_000),
                 processed: None,
             },
+            clock_reanchor: None,
         },
     )
     .unwrap();
@@ -1199,6 +1220,7 @@ fn r11_2b_utc_rollover_new_run_only_and_stops_at_one_file_back() {
                 raw: make_file_entry(&p_d2, 48_000, 1, 48_000),
                 processed: None,
             },
+            clock_reanchor: None,
         },
     )
     .unwrap();
@@ -1256,6 +1278,7 @@ fn r11_3_verify_emits_single_format_mismatch_per_file() {
                 raw: make_file_entry(&p0, 48_000, 1, 48_000),
                 processed: None,
             },
+            clock_reanchor: None,
         },
     )
     .unwrap();
@@ -1271,5 +1294,242 @@ fn r11_3_verify_emits_single_format_mismatch_per_file() {
         fmt_errs.len(),
         1,
         "R11.3: verify must emit exactly one format_mismatch per mismatched file, got: {fmt_errs:#?}"
+    );
+}
+
+#[test]
+fn rc5_fake_clock_ntp_reanchor_writes_offset_once_and_verifies() {
+    use silvasonic_recorder::config::{OutputFormat, RecorderConfig, SampleFormat};
+    use silvasonic_recorder::contracts::parse_segment_journal_entry;
+    use silvasonic_recorder::durable::init_workspace;
+    use silvasonic_recorder::journal::list_journal_files;
+    use silvasonic_recorder::pipeline::{run_pipeline_once_with_clock, ClockFn};
+    use silvasonic_recorder::stats::RecordingStats;
+    use silvasonic_recorder::status::StatusTracker;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    init_workspace(&ws).unwrap();
+
+    // 5 segments of 1 s each (fast_mock) with a deterministic fake clock:
+    // seq 0..2 are unsynced 167.876 s behind; seq 3..4 are synced after NTP jump.
+    let base_unsynced_s: i64 = 1_797_546_527; // 2026-12-17T22:28:47Z
+    let base_unsynced_us: u32 = 114_000;
+    let clock_fn: ClockFn = Arc::new(move |seq: u64| {
+        if seq < 3 {
+            (base_unsynced_s + seq as i64, base_unsynced_us, false)
+        } else {
+            // Exact +167.876 s jump: (seq + 167) s + (114_000 + 876_000) us = (seq + 167) s + 990_000 us
+            (base_unsynced_s + seq as i64 + 167, 990_000, true)
+        }
+    });
+
+    let cfg = RecorderConfig {
+        workspace: ws.clone(),
+        device: "mock".to_string(),
+        mock_source: true,
+        fast_mock: true,
+        sample_rate_hz: 48_000,
+        capture_channels: 1,
+        output_channels: 1,
+        sample_format: SampleFormat::S16LE,
+        output_format: OutputFormat::Flac,
+        flac_compression_level: 0,
+        segment_duration_s: 1,
+        raw_enabled: true,
+        processed_enabled: false,
+        oneshot_segments: Some(5),
+        ring_buffer_s: 4,
+        ..RecorderConfig::default()
+    };
+
+    let status = StatusTracker::new("test-mic".to_string(), 1);
+    let stats = Arc::new(RecordingStats::new(300.0, 300.0));
+    let stop = Arc::new(AtomicBool::new(false));
+    run_pipeline_once_with_clock(
+        &cfg,
+        &status,
+        &stats,
+        &stop,
+        Some("145e560c".to_string()),
+        clock_fn,
+    )
+    .expect("pipeline with fake clock should succeed");
+
+    let jfiles = list_journal_files(&ws).unwrap();
+    assert_eq!(jfiles.len(), 1);
+    let raw = fs::read_to_string(&jfiles[0]).unwrap();
+    let entries: Vec<SegmentJournalEntry> = raw
+        .lines()
+        .map(|l| parse_segment_journal_entry(l).expect("valid v1.1.0 journal line"))
+        .collect();
+    assert_eq!(entries.len(), 5);
+
+    // Seq 0..2: unsynced, no clock_reanchor field in JSON
+    for (idx, line) in raw.lines().enumerate().take(3) {
+        assert!(!entries[idx].clock_synced);
+        assert!(entries[idx].clock_reanchor.is_none());
+        assert!(!line.contains("clock_reanchor"));
+    }
+
+    // Seq 3: first synced segment carries clock_reanchor with run_id, at_sequence=3, offset_s
+    assert!(entries[3].clock_synced);
+    let reanchor = entries[3]
+        .clock_reanchor
+        .as_ref()
+        .expect("seq 3 must carry clock_reanchor");
+    assert_eq!(reanchor.run_id, "145e560c");
+    assert_eq!(reanchor.at_sequence, 3);
+    // In fast_mock the ring buffer holds up to `ring_buffer_s` (4 s) of pre-filled frames ahead
+    // of the writer, so `cap_us = wall_us - buf_us` shifts `offset_s` by the buffered_s delta.
+    assert!(
+        (reanchor.offset_s - 167.876).abs() < 4.5,
+        "unexpected offset_s: {}",
+        reanchor.offset_s
+    );
+    // Exact consistency: seq 0's started_at + offset_s + 3s == seq 3's started_at
+    let s0_ns =
+        silvasonic_recorder::contracts::parse_rfc3339_utc_to_unix_ns(&entries[0].started_at)
+            .unwrap();
+    let s3_ns =
+        silvasonic_recorder::contracts::parse_rfc3339_utc_to_unix_ns(&entries[3].started_at)
+            .unwrap();
+    let expected_s3_s = (s0_ns as f64 / 1e9) + 3.0 + reanchor.offset_s;
+    assert!(
+        (expected_s3_s - (s3_ns as f64 / 1e9)).abs() < 1e-4,
+        "seq 0 + 3s + offset_s ({expected_s3_s}) must match seq 3 ({})",
+        s3_ns as f64 / 1e9
+    );
+
+    // Seq 4: synced, no second clock_reanchor
+    assert!(entries[4].clock_synced);
+    assert!(entries[4].clock_reanchor.is_none());
+
+    // verify_paths passes cleanly on the whole workspace
+    let report = verify_paths(OutputFormatKind::Flac, std::slice::from_ref(&ws));
+    assert!(
+        report.ok && report.errors.is_empty(),
+        "verify failed: {report:#?}"
+    );
+}
+
+#[test]
+fn rc5_shared_power_cut_journal_fixture_matches_recorder_output() {
+    use silvasonic_recorder::clock::format_rfc3339;
+    use silvasonic_recorder::config::OutputFormat;
+    use silvasonic_recorder::contracts::{ClockReanchor, SegmentFileEntry, SegmentFiles};
+    use silvasonic_recorder::durable::{build_segment_filename, init_workspace};
+    use silvasonic_recorder::journal::{append_journal_entry, list_journal_files};
+    use silvasonic_recorder::pipeline::SegmentMetaRegistry;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    init_workspace(&ws).unwrap();
+
+    let append_from_reg = |reg: &mut SegmentMetaRegistry,
+                           run_id: &str,
+                           seq: u64,
+                           wall_s: i64,
+                           wall_us: u32,
+                           synced: bool| {
+        let (sec, us, is_synced, reanchor_offset) =
+            reg.resolve_with_reanchor_and_gap(seq, 10, wall_s, wall_us, 0.0, synced, false, 0.0);
+        reg.record_closed_duration_us(seq, 10_000_000);
+        let final_name =
+            build_segment_filename(sec, 10, run_id, seq, is_synced, OutputFormat::Flac);
+        let stem = final_name
+            .strip_suffix(".flac")
+            .expect("flac suffix")
+            .to_string();
+        let started_at = format_rfc3339(sec, us);
+        let clock_reanchor = reanchor_offset.map(|offset_s| ClockReanchor {
+            run_id: run_id.to_string(),
+            at_sequence: seq,
+            offset_s,
+        });
+        let entry = SegmentJournalEntry {
+            v: 1,
+            segment: stem,
+            run_id: run_id.to_string(),
+            sequence: seq,
+            started_at,
+            clock_synced: is_synced,
+            frames_lost_before: 0,
+            files: SegmentFiles {
+                raw: SegmentFileEntry {
+                    name: final_name,
+                    sample_rate_hz: 384_000,
+                    channels: 1,
+                    frames: 3_840_000,
+                    size_bytes: 64,
+                    sha256: "a".repeat(64),
+                },
+                processed: None,
+            },
+            clock_reanchor,
+        };
+        append_journal_entry(&ws, &entry).expect("append journal entry");
+    };
+
+    // Run A (46207b52): 14 synced 10 s segments, 2026-12-17T22:28:41.560000Z .. 22:31:01.560000Z
+    let t_a0_s: i64 = 1_797_546_521;
+    let t_a0_us: u32 = 560_000;
+    let mut reg_a = SegmentMetaRegistry::new_deferred(false);
+    for i in 0..14u64 {
+        append_from_reg(
+            &mut reg_a,
+            "46207b52",
+            102 + i,
+            t_a0_s + (i as i64) * 10,
+            t_a0_us,
+            true,
+        );
+    }
+
+    // Power cut (33.430 s off). Run B (145e560c) boots 167.876 s behind real UTC:
+    // seq 0..2 unsynced at 22:28:47.114 / 22:28:57.114 / 22:29:07.114.
+    let t_b0_s: i64 = 1_797_546_527;
+    let t_b0_us: u32 = 114_000;
+    let mut reg_b = SegmentMetaRegistry::new_deferred(false);
+    for seq in 0..3u64 {
+        append_from_reg(
+            &mut reg_b,
+            "145e560c",
+            seq,
+            t_b0_s + (seq as i64) * 10,
+            t_b0_us,
+            false,
+        );
+    }
+
+    // NTP syncs at seq 3: true UTC 22:32:04.990000Z (+167.876 s shift), then seq 4..5 synced.
+    let t_b3_s: i64 = 1_797_546_724;
+    let t_b3_us: u32 = 990_000;
+    for offset_idx in 0..3u64 {
+        append_from_reg(
+            &mut reg_b,
+            "145e560c",
+            3 + offset_idx,
+            t_b3_s + (offset_idx as i64) * 10,
+            t_b3_us,
+            true,
+        );
+    }
+
+    let jfiles = list_journal_files(&ws).unwrap();
+    assert_eq!(jfiles.len(), 1);
+    let generated = fs::read_to_string(&jfiles[0]).unwrap();
+
+    let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../services/processor/tests/fixtures/rc5_power_cut_journal.jsonl");
+    let committed = fs::read_to_string(&fixture_path)
+        .unwrap_or_else(|e| panic!("missing shared fixture {}: {e}", fixture_path.display()));
+    assert_eq!(
+        generated,
+        committed,
+        "Recorder journal output drifted from shared Python/Rust fixture {}",
+        fixture_path.display()
     );
 }
