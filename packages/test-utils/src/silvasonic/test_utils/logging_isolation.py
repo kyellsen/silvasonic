@@ -11,9 +11,8 @@ Production entry points (``configure_logging()``, ``configure_uvicorn_logging()`
    replaces it with a stdout handler; ``configure_uvicorn_logging()`` also
    mutates ``uvicorn.*`` loggers (setting ``uvicorn.access.propagate = False``).
 3. ``structlog.contextvars`` bindings leak across tests if not cleared.
-4. A leaked background thread from an earlier test calling ``structlog.configure``
-   or ``configure_logging`` during a later test overwrites global logging config
-   mid-``capture_logs()``.
+4. As a defensive guard, any ``structlog.configure`` call originating from a
+   non-main thread or outside any test is caught and failed loudly at teardown.
 
 At ``pytest_configure`` (before any service module is imported), this plugin:
 - wraps ``structlog.configure`` (plus ``_config.configure`` and ``testing.configure``)

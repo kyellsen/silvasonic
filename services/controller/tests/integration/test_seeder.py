@@ -307,6 +307,42 @@ class TestRunAllSeedersIntegration:
         assert "DECOY_LOCAL_OVERRIDE" not in str(station_val)
         assert "FromFakeCheckout" not in str(station_val)
 
+    async def test_envless_default_config_dir_loads_override_from_resolved_dir(
+        self,
+        station_db: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """With SILVASONIC_CONFIG_DIR unset, ConfigSeeder resolves default dir and its override."""
+        from silvasonic.controller import seeder as seeder_mod
+
+        fake_default_cfg = tmp_path / "fake-default-config"
+        fake_default_cfg.mkdir()
+        (fake_default_cfg / "defaults.yml").write_text(
+            "station:\n  name: FromResolvedDefault\n", encoding="utf-8"
+        )
+        (fake_default_cfg / "defaults.override.yml").write_text(
+            "station:\n  name: FromResolvedOverride\n", encoding="utf-8"
+        )
+        monkeypatch.delenv("SILVASONIC_CONFIG_DIR", raising=False)
+        monkeypatch.setattr(seeder_mod, "_resolve_default_config_dir", lambda: fake_default_cfg)
+
+        engine = create_station_engine(station_db)
+        session_factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+        try:
+            async with session_factory() as session:
+                await session.execute(text("DELETE FROM settings WHERE section = 'station'"))
+                await ConfigSeeder().seed(session)
+                await session.commit()
+                station_val = (
+                    await session.execute(
+                        text("SELECT value FROM settings WHERE section = 'station'")
+                    )
+                ).scalar_one()
+        finally:
+            await engine.dispose()
+        assert "FromResolvedOverride" in str(station_val)
+
     async def test_run_all_seeders_leaves_users_table_empty(
         self,
         station_db: Path,

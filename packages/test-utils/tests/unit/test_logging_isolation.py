@@ -157,6 +157,65 @@ def test_background_thread_calling_configure_logging_trips_guard():
     t.join(timeout=5.0)
 """
 
+_TESTS_OUTER_TEARDOWN_HANDLER_LEAK_MOD1 = """
+import logging
+
+import pytest
+import structlog
+
+
+@pytest.fixture(scope="module")
+def outer_leaky_fixture():
+    yield
+    handler = logging.StreamHandler()
+    handler.setFormatter(
+        structlog.stdlib.ProcessorFormatter(processor=structlog.dev.ConsoleRenderer())
+    )
+    logging.getLogger().addHandler(handler)
+
+
+def test_leaks_processor_formatter_in_outer_teardown(outer_leaky_fixture):
+    pass
+"""
+
+_TESTS_OUTER_TEARDOWN_HANDLER_LEAK_MOD2 = """
+import logging
+
+import pytest
+import structlog
+
+
+@pytest.fixture(scope="module")
+def assert_root_clean_before_function_fixtures():
+    leaked = [
+        h
+        for h in logging.getLogger().handlers
+        if isinstance(h.formatter, structlog.stdlib.ProcessorFormatter)
+    ]
+    assert leaked == [], f"leaked ProcessorFormatter handler(s) survived teardown: {leaked}"
+
+
+def test_sees_clean_root_in_module_setup(assert_root_clean_before_function_fixtures):
+    pass
+"""
+
+_TESTS_WRAPPER_FORCES_FALSE_WITHOUT_PIN = """
+import structlog
+import structlog._config
+
+
+def test_wrapper_alone_forces_cache_false():
+    # Temporarily restore a plain class attribute so only the configure() wrapper
+    # (not the _Configuration property pin) is under test.
+    saved = structlog._config._Configuration.cache_logger_on_first_use
+    try:
+        setattr(structlog._config._Configuration, "cache_logger_on_first_use", False)
+        structlog.configure(cache_logger_on_first_use=True)
+        assert structlog.get_config()["cache_logger_on_first_use"] is False
+    finally:
+        setattr(structlog._config._Configuration, "cache_logger_on_first_use", saved)
+"""
+
 
 def _run_inner_pytest(
     pytester: pytest.Pytester,
@@ -261,3 +320,35 @@ class TestLoggingIsolationPlugin:
         assert "Logging isolation tripwire fired" in out
         assert "leaky-bg-thread" in out
         assert "test_background_thread_calling_configure_logging_trips_guard" in out
+
+    def test_teardown_strips_processor_formatter_leaked_by_outer_fixture(
+        self, pytester: pytest.Pytester
+    ) -> None:
+        """Teardown hook strips ProcessorFormatter handlers added after _isolate_logging."""
+        pytester.makepyfile(
+            conftest=_CONFTEST_WITH_PLUGIN,
+            test_a_leak=_TESTS_OUTER_TEARDOWN_HANDLER_LEAK_MOD1,
+            test_b_check=_TESTS_OUTER_TEARDOWN_HANDLER_LEAK_MOD2,
+        )
+        ini = pytester.makefile(".ini", pytest="[pytest]\n")
+        result = pytester.runpytest_subprocess(
+            "-p",
+            "no:cacheprovider",
+            "-c",
+            str(ini),
+            f"--rootdir={pytester.path}",
+            "test_a_leak.py",
+            "test_b_check.py",
+        )
+        result.assert_outcomes(passed=2)
+
+    def test_configure_wrapper_forces_false_even_without_class_pin(
+        self, pytester: pytest.Pytester
+    ) -> None:
+        """The configure() wrapper forces cache_logger_on_first_use=False independent of the pin."""
+        result = _run_inner_pytest(
+            pytester,
+            _TESTS_WRAPPER_FORCES_FALSE_WITHOUT_PIN,
+            conftest_source=_CONFTEST_WITH_PLUGIN,
+        )
+        result.assert_outcomes(passed=1)
