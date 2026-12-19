@@ -3160,6 +3160,34 @@
 
               
             
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0056-station-state-layout-for-ab-updates/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0056: Station State Layout for A/B Updates
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
           </ul>
         </nav>
       
@@ -4664,7 +4692,7 @@
 
 <h1 id="contract-segment-journal">Contract: <code>segment-journal</code><a class="headerlink" href="#contract-segment-journal" title="Permanent link">&para;</a></h1>
 <blockquote>
-<p><strong>Status:</strong> Normative (<strong>TO-BE</strong>, Stage 1–2) · <strong>Version:</strong> <code>1.0.0</code>
+<p><strong>Status:</strong> Normative (<strong>AS-IS</strong>) · <strong>Version:</strong> <code>1.1.0</code>
 <strong>Source Model:</strong> <code>silvasonic.core.schemas.segment_journal.SegmentJournalEntry</code>
 <strong>JSON Schema:</strong> <a href="https://github.com/kyellsen/silvasonic/blob/main/contracts/segment-journal/schema.json"><code>contracts/segment-journal/schema.json</code></a>
 <strong>Name Vectors:</strong> <a href="https://github.com/kyellsen/silvasonic/blob/main/contracts/segment-journal/examples/segment_name_vectors.json"><code>contracts/segment-journal/examples/segment_name_vectors.json</code></a>
@@ -4726,9 +4754,16 @@
 <li>Each <code>SegmentFileEntry</code> carries <code>name</code> (filename with <code>.flac</code> or <code>.wav</code>), <code>sample_rate_hz</code> (<code>&gt;= 1</code>), <code>channels</code> (<code>&gt;= 1</code>), <code>frames</code> (<code>&gt;= 1</code>), <code>size_bytes</code> (<code>&gt;= 1</code>, empty files are never promoted), and <code>sha256</code> (64 lowercase hex digits).</li>
 </ul>
 </li>
+<li><strong><code>clock_reanchor</code></strong> (optional / nullable object, added in <code>1.1.0</code>): Emitted <strong>once per run</strong> on the first synchronised entry (<code>clock_synced: true</code>) of a run that started with one or more unsynchronised (<code>clock_synced: false</code>) segments (for example, on a Raspberry Pi 5 without an RTC battery after a power cut before NTP synchronises). Omitted when a run starts already synchronised, on every subsequent segment of the run, or whenever the <code>at_sequence</code> entry was not appended live (for example, a power cut before append or a failed <code>fsync</code> on <code>at_sequence</code> under ADR-0051 R5, where startup journal completion backfills from disk without <code>clock_reanchor</code>).<ul>
+<li><code>run_id</code>: 8-character lowercase hex run identifier; <strong>cross-field rule:</strong> must equal the enclosing entry's <code>run_id</code>.</li>
+<li><code>at_sequence</code>: integer <code>&gt;= 1</code>; <strong>cross-field rule:</strong> must equal the enclosing entry's <code>sequence</code>. Every unsynced segment of <code>run_id</code> with <code>sequence &lt; at_sequence</code> was recorded before NTP synchronisation.</li>
+<li><code>offset_s</code>: finite signed number of seconds (<code>reanchored_time - expected_unsynced_time</code>, positive when the unsynced clock was behind real UTC, negative when ahead; excludes any audio lost immediately before <code>at_sequence</code> and any short-segment deficit of <code>at_sequence - 1</code>). Adding <code>offset_s</code> to each earlier unsynced segment's <code>started_at</code> recovers its corrected UTC timestamp.</li>
+<li><strong>Cross-field rule:</strong> <code>clock_reanchor</code> is only valid when the enclosing entry has <code>clock_synced: true</code>.</li>
+</ul>
+</li>
 </ul>
 <h2 id="5-compatibility-b-2">5. Compatibility (B-2)<a class="headerlink" href="#5-compatibility-b-2" title="Permanent link">&para;</a></h2>
-<p>Each line is an independent JSON object. Within major version <code>1</code>, readers in both Python and Rust ignore unknown fields at every level (<code>SegmentJournalEntry</code>, <code>files</code>, and each <code>SegmentFileEntry</code>) and refuse only <code>v &gt; 1</code>. Both languages validate <code>valid_unknown_top_level_field.json</code> and <code>valid_unknown_nested_field.json</code>.</p>
+<p>Each line is an independent JSON object. Within major version <code>1</code>, readers in both Python and Rust ignore unknown fields at every level (<code>SegmentJournalEntry</code>, <code>files</code>, each <code>SegmentFileEntry</code>, and <code>clock_reanchor</code>), tolerate the absence of <code>clock_reanchor</code> in pre-<code>1.1.0</code> journals, and refuse only <code>v &gt; 1</code>. Both languages validate <code>valid_unknown_top_level_field.json</code> and <code>valid_unknown_nested_field.json</code>.</p>
 
 
 

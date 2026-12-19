@@ -3054,6 +3054,34 @@
 
               
             
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../adr/0056-station-state-layout-for-ab-updates/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0056: Station State Layout for A/B Updates
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
           </ul>
         </nav>
       
@@ -4421,6 +4449,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#logging-isolation-order-diagnostics" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Logging Isolation &amp; Order Diagnostics
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -5412,6 +5451,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#logging-isolation-order-diagnostics" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Logging Isolation &amp; Order Diagnostics
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -6337,6 +6387,15 @@ See <code>scripts/test.py</code> for current limits.</p>
 <p>This helper dynamically queries the database for all application tables and truncates them using <code>RESTART IDENTITY CASCADE</code>. This automatically respects foreign key relationships and entirely removes the need to manually maintain cleanup lists when adding new tables to the schema.</p>
 <h3 id="open-database-connections">Open Database Connections<a class="headerlink" href="#open-database-connections" title="Permanent link">&para;</a></h3>
 <p>An aiosqlite connection belongs to the event loop that opened it. An integration test closes every engine it builds before its loop closes: <code>await engine.dispose()</code> (the synchronous <code>engine.sync_engine.dispose()</code> leaves the connections open), and <code>await dispose_default_engine()</code> for the engine behind <code>get_session</code> it pointed at a database of its own. A connection left open is collected later, during another test, and its worker thread then fails against a closed loop. The plugin <code>silvasonic.test_utils.connection_leaks</code>, loaded by the root <code>conftest.py</code>, collects the young generations after every integration test and fails the teardown of the test that left one open, naming its file and line. A connection that outlives that collection is found by one full collection after a worker's last test: the error then lands on that last test, but it names the test that created the connection.</p>
+<h3 id="logging-isolation-order-diagnostics">Logging Isolation &amp; Order Diagnostics<a class="headerlink" href="#logging-isolation-order-diagnostics" title="Permanent link">&para;</a></h3>
+<p>Production entry points (<code>configure_logging()</code>, <code>configure_uvicorn_logging()</code>, <code>ServiceContext</code>) mutate process-global <code>structlog</code> and stdlib logging state and pass <code>cache_logger_on_first_use=True</code>. The plugin <code>silvasonic.test_utils.logging_isolation</code>, loaded by the root <code>conftest.py</code>, isolates tests on shared xdist workers:</p>
+<ul>
+<li><strong>One session-wide processors list &amp; no cross-test caching:</strong> at <code>pytest_configure</code>, it installs a single session-wide <code>structlog</code> processors list and mutates it in place on every <code>structlog.configure()</code> and <code>structlog.reset_defaults()</code> call (while forcing <code>cache_logger_on_first_use=False</code> and pinning <code>_Configuration.cache_logger_on_first_use</code> to <code>False</code>). Because <code>structlog.testing.capture_logs()</code> mutates the current processors list in place, every logger bound anywhere in the session—including long-lived <code>lru_cache</code>d singletons—sees later captures. Production's <code>cache_logger_on_first_use=True</code> request is verified by <code>packages/core/tests/unit/test_logging.py</code>.</li>
+<li><strong>Per-test reset &amp; tripwires:</strong> an autouse fixture restores <code>structlog</code> defaults in place and resets <code>contextvars</code> and stdlib loggers around each test; <code>pytest_runtest_call</code> checks that logging state is clean at call entry; and a capture-block guard fails loudly (naming the thread, active test, and stack) if any thread replaces or overwrites processors during an active <code>capture_logs()</code> block.</li>
+<li><strong>Order-debugging CLI options:</strong></li>
+<li><code>--record-worker-order</code> (or <code>SILVASONIC_RECORD_WORKER_ORDER=1</code>) writes each xdist worker's executed nodeids in order to <code>&lt;root-basetemp&gt;/worker_order_&lt;worker&gt;.txt</code> (<code>main</code> without xdist) for single-process replay and bisection.</li>
+<li><code>--shuffle-seed &lt;int&gt;</code> deterministically shuffles collected test items via <code>random.Random(seed).shuffle(items)</code> for order-independence sweeps without an external plugin.</li>
+</ul>
 <hr />
 <h2 id="see-also">See Also<a class="headerlink" href="#see-also" title="Permanent link">&para;</a></h2>
 <ul>

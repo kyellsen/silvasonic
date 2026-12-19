@@ -3330,6 +3330,34 @@
 
               
             
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0056-station-state-layout-for-ab-updates/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0056: Station State Layout for A/B Updates
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
           </ul>
         </nav>
       
@@ -5180,6 +5208,7 @@
 <li>The Station API listens strictly on loopback (<code>127.0.0.1:8000</code>).</li>
 <li>Only the Gateway (system-package Caddy) faces the network (port <code>80</code>, and <code>443</code> with v0.12.0 if <a href="../0035-https-and-certificates/">ADR-0035</a> is accepted by the owner), serving <code>/opt/silvasonic/current/web</code> and reverse-proxying <code>/api/*</code> to <code>127.0.0.1:8000</code>.</li>
 </ul>
+<p><em>Fact note (2026-12-18, <a href="../0056-station-state-layout-for-ab-updates/">ADR-0056</a>, accepted):</em> On the first native station the roots above hold more than the table names. <code>deploy/native/install.py</code> keeps <code>managed-host-files.json</code>, <code>preserved-host-files/</code> and <code>last-migration.json</code> in <code>/opt/silvasonic/</code> beside <code>releases/</code>, and copies the release's host files into <code>/etc</code> after <code>current</code> has switched. The cut-over tool keeps its state under <code>/etc/silvasonic/stage2-migration/</code> and is the only writer of <code>gateway.env</code>, <code>fleet.env</code> and the fleet token. The station user is created by <code>useradd</code> without a fixed number, the station identifier is a row of the database, and <code>&lt;data_root&gt;/models/</code> is keyed by path. An independent architecture review of the installation package (2026-12-18, <em>sound with changes</em>) sorted these by what a read-only A/B slot can hold. ADR-0056 decides a class and a place for each, and a unit that restores the database at boot; until its implementation packages land, this section and §2.8 stand as written.</p>
 <h3 id="25-reduced-controller-workers-journald-logging-d-5-b-6-b-9">2.5 Reduced Controller, Workers &amp; Journald Logging (D-5, B-6, B-9)<a class="headerlink" href="#25-reduced-controller-workers-journald-logging-d-5-b-6-b-9" title="Permanent link">&para;</a></h3>
 <p>The Controller is rebuilt <strong>once, natively only, in Stage 2</strong> (B-10), shedding all container orchestration and all restart/backoff management:</p>
 <ul>

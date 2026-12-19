@@ -3225,6 +3225,34 @@
 
               
             
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0056-station-state-layout-for-ab-updates/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0056: Station State Layout for A/B Updates
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
           </ul>
         </nav>
       
@@ -4826,7 +4854,7 @@
 <li><code>SIGXFSZ</code> is ignored so <code>RLIMIT_FSIZE</code> surfaces <code>EFBIG</code> to the writer thread instead of killing the process silently.</li>
 <li>Any fatal writer (<code>ENOSPC</code>, <code>EFBIG</code>, <code>EIO</code>, <code>rename</code> failure) or capture error wakes the supervisor immediately via a condition variable, stops the sibling thread, logs a single <code>pipeline.writer_failed</code> (carrying <code>stream</code> when known) or <code>pipeline.capture_failed</code> error, flushes final <code>status.json</code>, and exits non-zero (<code>EXIT_STALL=10</code>, <code>EXIT_CAPTURE_FAILED=11</code>, <code>EXIT_WRITE_FAILED=12</code>, <code>EXIT_INTERNAL=13</code>) so systemd handles restart backoff (<code>Restart=always</code>, <code>RestartSec=2s</code>, <code>RestartSteps=5</code>, <code>RestartMaxDelaySec=60s</code>, <code>StartLimitIntervalSec=0</code>).</li>
 <li><strong>Sync-first durable promotion &amp; lossless startup orphan rescue (Ruling S-1):</strong></li>
-<li>Same v0.6+ filename scheme (<code>YYYY-MM-DDTHH-MM-SSZ_{dur}s_{run_id}_{seq:08d}[_unsynced].{flac|wav}</code>), coordinated across <code>raw</code> and <code>processed</code> via a shared <code>SegmentMetaRegistry</code>. The first anchor is taken lazily when the first audio frames arrive (<code>wall_now - buffered_s</code>, not before ALSA opens), and <code>SILVASONIC_STARTED_AT</code> carries full microsecond precision. Subsequent segments advance by <code>segment_duration_s</code> and re-anchor on NTP <code>unsynced → synced</code> transitions, audio gaps, or when capture wall-clock drift reaches <code>2 s</code> (<code>REANCHOR_DRIFT_THRESHOLD_S</code>). Segment start times are therefore accurate to <strong>±2 s</strong> relative to wall clock (~2×/day <code>clock.reanchored</code> steps of ~2 s under ±50 ppm crystal drift without an audio gap).</li>
+<li>Same v0.6+ filename scheme (<code>YYYY-MM-DDTHH-MM-SSZ_{dur}s_{run_id}_{seq:08d}[_unsynced].{flac|wav}</code>), coordinated across <code>raw</code> and <code>processed</code> via a shared <code>SegmentMetaRegistry</code>. The first anchor is taken lazily when the first audio frames arrive (<code>wall_now - buffered_s</code>, not before ALSA opens), and <code>SILVASONIC_STARTED_AT</code> carries full microsecond precision. Subsequent segments advance by <code>segment_duration_s</code> and re-anchor on NTP <code>unsynced → synced</code> transitions, audio gaps, or when capture wall-clock drift reaches <code>2 s</code> (<code>REANCHOR_DRIFT_THRESHOLD_S</code>). Segment start times are therefore accurate to <strong>±2 s</strong> relative to wall clock (~2×/day <code>clock.reanchored</code> steps of ~2 s under ±50 ppm crystal drift without an audio gap). <em>Fact note (2026-12-18):</em> When a run starts before NTP sync (such as a Pi 5 without an RTC battery after a power cut), the first synchronised journal entry emits an optional <code>clock_reanchor</code> (<code>run_id</code>, <code>at_sequence</code>, <code>offset_s</code>, <code>segment-journal</code> v1.1.0) so the Indexer shifts earlier unsynced segments' <code>started_at</code> in SQLite (keeping <code>original_started_at</code> and marking <code>time_quality = 'corrected'</code>) without touching capture or file names.</li>
 <li>Read-only <code>adjtimex(2)</code> clock sync check and <code>.buffer/{raw,processed}/</code> staging with <code>user.silvasonic.target</code> xattr written on segment open. When a segment closes, the writer thread hashes it and hands it immediately (non-blocking) to that stream's dedicated persistent workspace-lived mover thread (<code>silva-mover-{raw,processed}</code>) and moves on to the next segment without waiting for <code>fsync</code>. Workspace movers and the workspace's ordered journal writer (<code>silva-journal-wr</code>) outlive individual capture sessions across in-process reloads, config removals, and unplugs/replugs (with <code>ActiveRunSet</code> protecting all live and queued <code>run_id</code>s from rescue and <code>.recorder.lock</code> held until idle or process exit), so a promotion stall never forces an exit during a reload or disconnect. Failed mover or journal-writer thread spawns surface <code>pipeline.internal_error</code> and exit <code>EXIT_INTERNAL</code> (<code>13</code>).</li>
 <li>Each mover thread drains an unbounded FIFO queue strictly in order (no cap, no dropped items, no sync timeout, no leaked helper threads): it runs <code>fsync(src)</code> first, atomically renames <code>src</code> into <code>data/{stream}/{final_name}</code> <strong>only</strong> after <code>fsync(src)</code> returned success in this process, and then runs <code>fsync(data/{stream}/)</code>. No code path renames an unsynced file into <code>data/</code>.</li>
 <li><strong>Failed <code>fsync</code> &amp; stated limit:</strong> If <code>fsync</code> returns an error — during either live promotion or orphan rescue — the file stays in <code>.buffer/{stream}/</code>, the error is logged (<code>segment.sync_failed</code> or <code>workspace.orphan_rescue_io_error</code>), <code>meta.recording.failed_syncs</code> increments, the orphan/source path is recorded in the process-wide <code>FailedSyncSet</code>, and the process moves on without syncing that file again (including across device replugs, config remove/restore, or workspace switches; no journal line is emitted for it in this run, and later segments' journal lines are not blocked). At the next process start, orphan rescue promotes it and background journal completion fills in the missing line. <strong>Known limit:</strong> After a failed <code>fsync</code>, the kernel may report success for a later <code>fsync</code> on the same file, so such a file is judged at the next start by decoding what the kernel returns; a card that produces such errors is reported by <code>meta.recording.failed_syncs</code>.</li>
