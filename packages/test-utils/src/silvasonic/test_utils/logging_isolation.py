@@ -51,6 +51,7 @@ import structlog.testing
 _installed: bool = False
 _main_thread_id: int = threading.get_ident()
 _current_test: str | None = None
+_configured_during_current_test: bool = False
 _in_isolation_reset: bool = False
 _in_capture_logs_internal: int = 0
 _capture_frames: list[tuple[Any, list[str]]] = []
@@ -82,6 +83,7 @@ def _short_stack(limit: int = 8) -> str:
 
 def _check_configure_tripwire(processors: Any = None) -> None:
     """Record a violation on off-thread, out-of-test, or mid-capture_logs configure calls."""
+    global _configured_during_current_test
     if _in_isolation_reset or _in_capture_logs_internal > 0:
         return
     tid = threading.get_ident()
@@ -98,6 +100,8 @@ def _check_configure_tripwire(processors: Any = None) -> None:
             f"structlog.configure() called outside any test on thread {thread.name!r}: "
             f"{_short_stack()}"
         )
+    else:
+        _configured_during_current_test = True
     if _capture_frames and processors is not None:
         expected_procs, frame_violations = _capture_frames[-1]
         if processors is not expected_procs:
@@ -175,7 +179,6 @@ def install() -> None:
             finally:
                 _in_capture_logs_internal -= 1
             if frame_violations:
-                _violations.extend(frame_violations)
                 if exc_info[0] is None:
                     details = "\n  - ".join(frame_violations)
                     pytest.fail(
@@ -183,6 +186,7 @@ def install() -> None:
                         f"({len(frame_violations)} violation(s)):\n  - {details}",
                         pytrace=False,
                     )
+                _violations.extend(frame_violations)
 
     setattr(threading.Thread, "__init__", _tracking_thread_init)  # noqa: B010 - patching class
     setattr(structlog, "configure", _no_cache_configure)  # noqa: B010 - patching module
@@ -329,14 +333,37 @@ def _append_worker_order(item: pytest.Item) -> None:
 @pytest.hookimpl(wrapper=True)
 def pytest_runtest_protocol(item: pytest.Item, nextitem: pytest.Item | None) -> Generator[None]:
     """Track the currently running test nodeid for the configure tripwire."""
-    global _current_test
+    global _current_test, _configured_during_current_test
     del nextitem
     _current_test = item.nodeid
+    _configured_during_current_test = False
     _append_worker_order(item)
     try:
         return (yield)
     finally:
         _current_test = None
+        _configured_during_current_test = False
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_call(item: pytest.Item) -> Generator[None]:
+    """Fail at call entry if logging state is dirty without this test configuring it."""
+    if not _configured_during_current_test:
+        root = logging.getLogger()
+        leaked = [
+            handler
+            for handler in root.handlers
+            if isinstance(handler.formatter, structlog.stdlib.ProcessorFormatter)
+        ]
+        if leaked or structlog.is_configured():
+            pytest.fail(
+                f"Logging isolation violation at call start of {item.nodeid}: "
+                f"structlog.is_configured()={structlog.is_configured()}, "
+                f"leaked ProcessorFormatter handlers={leaked!r}, "
+                f"structlog_config={structlog.get_config()!r}",
+                pytrace=False,
+            )
+    return (yield)
 
 
 @pytest.hookimpl(wrapper=True, trylast=True)
