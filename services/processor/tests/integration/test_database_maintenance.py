@@ -625,6 +625,12 @@ class TestJanitorWalCheckpoint:
         self, monkeypatch: pytest.MonkeyPatch, station_db: Path
     ) -> AsyncIterator[None]:
         """Point the default engine at the test database, and close it afterwards."""
+        from silvasonic.core.database import maintenance, session
+
+        assert maintenance._get_engine is session._get_engine, (
+            "silvasonic.core.database.maintenance._get_engine diverged from "
+            "session._get_engine (an earlier test likely called importlib.reload(session))"
+        )
         await dispose_default_engine()
         monkeypatch.setenv("SILVASONIC_DB_PATH", str(station_db))
         try:
