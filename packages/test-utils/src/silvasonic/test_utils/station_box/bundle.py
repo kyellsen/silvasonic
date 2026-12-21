@@ -860,6 +860,8 @@ def ensure_stage2_bundle(
     arch: str | None = None,
     env: Mapping[str, str] | None = None,
     builder_image: str | None = None,
+    podman_bin: str = "podman",
+    build_timeout: float = 1800.0,
 ) -> Path:
     """Return a Stage 2 bundle tarball, building once per input content inside Debian 13.
 
@@ -901,7 +903,7 @@ def ensure_stage2_bundle(
         uv_cache.mkdir(parents=True, exist_ok=True)
 
         cmd = [
-            "podman",
+            podman_bin,
             "run",
             "--rm",
             "--platform",
@@ -933,7 +935,16 @@ def ensure_stage2_bundle(
                 "--verify-debian13-abi"
             ),
         ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=build_timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise BoxError(f"Stage 2 bundle build timed out after {build_timeout}s") from exc
         if proc.returncode != 0:
             raise BoxError(
                 f"Stage 2 bundle build failed (exit {proc.returncode}):\n"

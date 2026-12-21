@@ -52,6 +52,7 @@ _BOX_IMAGE_FILES: tuple[str, ...] = (
     "Containerfile.box",
     "udevadm_shim.sh",
     "box_event_wait.py",
+    "box_db_continuity.py",
     "standin_recorder.py",
 )
 
@@ -174,6 +175,7 @@ def run_container_cmd(
     name: str,
     owner_label: str,
     arch: str | None = None,
+    podman_bin: str = "podman",
 ) -> list[str]:
     """Build the ``podman run`` command for one isolated host-arch systemd station box.
 
@@ -184,7 +186,7 @@ def run_container_cmd(
     """
     target_arch = _normalize_arch(arch) if arch else host_arch()
     return [
-        "podman",
+        podman_bin,
         "run",
         "-d",
         "--platform",
@@ -210,9 +212,10 @@ def exec_cmd(
     cmd: Sequence[str],
     *,
     env: Mapping[str, str] | None = None,
+    podman_bin: str = "podman",
 ) -> list[str]:
     """Build a ``podman exec`` command for ``container_name``."""
-    args: list[str] = ["podman", "exec"]
+    args: list[str] = [podman_bin, "exec"]
     if env:
         for key, value in sorted(env.items()):
             args.extend(["-e", f"{key}={value}"])
@@ -221,30 +224,41 @@ def exec_cmd(
     return args
 
 
-def cp_to_cmd(host_path: Path, container_name: str, container_path: str) -> list[str]:
+def cp_to_cmd(
+    host_path: Path,
+    container_name: str,
+    container_path: str,
+    *,
+    podman_bin: str = "podman",
+) -> list[str]:
     """Build a ``podman cp`` command copying ``host_path`` into ``container_name``."""
-    return ["podman", "cp", str(host_path), f"{container_name}:{container_path}"]
+    return [podman_bin, "cp", str(host_path), f"{container_name}:{container_path}"]
 
 
-def kill_cmd(container_name: str) -> list[str]:
+def kill_cmd(container_name: str, *, podman_bin: str = "podman") -> list[str]:
     """Build the hard-kill (``SIGKILL``) command for ``container_name``."""
-    return ["podman", "kill", "--signal=SIGKILL", container_name]
+    return [podman_bin, "kill", "--signal=SIGKILL", container_name]
 
 
-def start_cmd(container_name: str) -> list[str]:
+def start_cmd(container_name: str, *, podman_bin: str = "podman") -> list[str]:
     """Build the ``podman start`` command for ``container_name``."""
-    return ["podman", "start", container_name]
+    return [podman_bin, "start", container_name]
 
 
-def rm_cmd(container_name: str) -> list[str]:
+def rm_cmd(container_name: str, *, podman_bin: str = "podman") -> list[str]:
     """Build the unconditional removal command for ``container_name``."""
-    return ["podman", "rm", "-f", container_name]
+    return [podman_bin, "rm", "-f", container_name]
 
 
-def journal_cmd(container_name: str, *, lines: int = 300) -> list[str]:
+def journal_cmd(
+    container_name: str,
+    *,
+    lines: int = 300,
+    podman_bin: str = "podman",
+) -> list[str]:
     """Build the command that dumps the last ``lines`` of the box's journal."""
     return [
-        "podman",
+        podman_bin,
         "exec",
         container_name,
         "journalctl",
@@ -349,14 +363,66 @@ def classify_accept_station_result(
     )
 
 
-def _inspect_image_arch(image_ref: str, *, podman_bin: str = "podman") -> str | None:
+def verify_standin_recorder_state(
+    props: Mapping[str, str],
+    status_doc: Mapping[str, Any],
+    *,
+    expected_release_id: str,
+    exe_path: str | None = None,
+) -> int:
+    """Validate that a stand-in Recorder unit is active, has MainPID > 0, and records on release.
+
+    Prevents false passes where a stopped unit (``MainPID=0``) looks like a PID
+    change or an older release's status file is left behind (R3, M2).
+    """
+    active = props.get("ActiveState", "")
+    if active != "active":
+        raise BoxError(f"stand-in Recorder ActiveState={active!r}, expected 'active'")
+    raw_pid = props.get("MainPID", "")
+    if not raw_pid.isdigit() or int(raw_pid) <= 0:
+        raise BoxError(f"stand-in Recorder MainPID={raw_pid!r}, expected positive integer")
+    pid = int(raw_pid)
+
+    rec_block = status_doc.get("recorder")
+    state = rec_block.get("state") if isinstance(rec_block, Mapping) else None
+    if state != "recording":
+        raise BoxError(
+            f"stand-in Recorder status.json state={state!r}, expected 'recording' ({status_doc!r})"
+        )
+
+    version = status_doc.get("version")
+    if version != expected_release_id:
+        raise BoxError(
+            f"stand-in Recorder status.json version={version!r}, expected {expected_release_id!r}"
+        )
+
+    if exe_path is not None:
+        expected_prefix = f"/opt/silvasonic/releases/{expected_release_id}/"
+        if expected_prefix not in exe_path:
+            raise BoxError(
+                f"stand-in Recorder /proc/{pid}/exe={exe_path!r} does not belong to "
+                f"{expected_prefix!r}"
+            )
+    return pid
+
+
+def _inspect_image_arch(
+    image_ref: str,
+    *,
+    podman_bin: str = "podman",
+    timeout: float = 30.0,
+) -> str | None:
     """Return the normalized architecture of a local image, or ``None`` if absent."""
-    proc = subprocess.run(
-        [podman_bin, "image", "inspect", "--format", "{{.Architecture}}", image_ref],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            [podman_bin, "image", "inspect", "--format", "{{.Architecture}}", image_ref],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise BoxError(f"podman image inspect timed out after {timeout}s for {image_ref}") from exc
     if proc.returncode != 0:
         return None
     raw = proc.stdout.strip()
@@ -368,26 +434,39 @@ def _manifest_has_arch(
     *,
     target_arch: str,
     podman_bin: str = "podman",
+    timeout: float = 30.0,
 ) -> bool:
     """Return True iff ``image_ref`` is a local manifest list containing ``linux/<target_arch>``.
 
     Checks ``podman manifest exists`` first so we never trigger Podman's remote
     registry fallback in ``podman manifest inspect`` (H1).
     """
-    exists = subprocess.run(
-        [podman_bin, "manifest", "exists", image_ref],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        exists = subprocess.run(
+            [podman_bin, "manifest", "exists", image_ref],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise BoxError(
+            f"podman manifest exists timed out after {timeout}s for {image_ref}"
+        ) from exc
     if exists.returncode != 0:
         return False
-    proc = subprocess.run(
-        [podman_bin, "manifest", "inspect", image_ref],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            [podman_bin, "manifest", "inspect", image_ref],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise BoxError(
+            f"podman manifest inspect timed out after {timeout}s for {image_ref}"
+        ) from exc
     if proc.returncode != 0:
         return False
     try:
@@ -460,12 +539,13 @@ def _ensure_cached_image(
     arch: str,
     base_images: Sequence[str],
     podman_bin: str = "podman",
+    build_timeout: float = 900.0,
 ) -> str:
     if image_exists_for_arch(image_tag, arch=arch, podman_bin=podman_bin):
         return image_tag
     lock_dir.mkdir(parents=True, exist_ok=True)
     with (lock_dir / lock_name).open("w", encoding="utf-8") as fh:
-        acquire_lock_bounded(fh, timeout_s=900.0, label=f"image-build:{image_tag}")
+        acquire_lock_bounded(fh, timeout_s=build_timeout, label=f"image-build:{image_tag}")
         if image_exists_for_arch(image_tag, arch=arch, podman_bin=podman_bin):
             return image_tag
         for base_ref in base_images:
@@ -477,7 +557,18 @@ def _ensure_cached_image(
             arch=arch,
             podman_bin=podman_bin,
         )
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=build_timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise BoxError(
+                f"podman build timed out after {build_timeout}s for {image_tag}"
+            ) from exc
         if proc.returncode != 0:
             raise BoxError(
                 f"failed to build image {image_tag} (exit {proc.returncode}):\n"
@@ -498,6 +589,7 @@ def ensure_box_image(
     cache_root: Path | None = None,
     assets_dir: Path = ASSETS_DIR,
     podman_bin: str = "podman",
+    build_timeout: float = 900.0,
 ) -> str:
     """Build the host-arch Debian 13 + systemd + Caddy box image once per content (D1, D2)."""
     target_arch = _normalize_arch(arch) if arch else host_arch()
@@ -513,6 +605,7 @@ def ensure_box_image(
         arch=target_arch,
         base_images=(DEBIAN13_IMAGE,),
         podman_bin=podman_bin,
+        build_timeout=build_timeout,
     )
 
 
@@ -522,6 +615,7 @@ def ensure_builder_image(
     cache_root: Path | None = None,
     assets_dir: Path = ASSETS_DIR,
     podman_bin: str = "podman",
+    build_timeout: float = 900.0,
 ) -> str:
     """Build the host-arch Debian 13 Rust + uv bundle builder image once per content (D1, D2)."""
     target_arch = _normalize_arch(arch) if arch else host_arch()
@@ -537,6 +631,7 @@ def ensure_builder_image(
         arch=target_arch,
         base_images=(RUST_DEBIAN13_IMAGE, UV_IMAGE),
         podman_bin=podman_bin,
+        build_timeout=build_timeout,
     )
 
 
@@ -593,12 +688,16 @@ class StationBox:
         *,
         case_name: str = "box",
         arch: str | None = None,
+        podman_bin: str = "podman",
+        cmd_timeout: float = 60.0,
     ) -> None:
         """Create a handle for one isolated box container (not yet started)."""
         slug = "".join(ch if ch.isalnum() else "-" for ch in case_name.lower()).strip("-")[:24]
         run_id = uuid.uuid4().hex[:10]
         self.image = image
         self.arch = _normalize_arch(arch) if arch else host_arch()
+        self.podman_bin = podman_bin
+        self.cmd_timeout = cmd_timeout
         self.run_id = run_id
         self.name = f"silvasonic-box-{slug or 'case'}-{run_id}"
         self._started = False
@@ -625,8 +724,20 @@ class StationBox:
             name=self.name,
             owner_label=self.run_id,
             arch=self.arch,
+            podman_bin=self.podman_bin,
         )
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=self.cmd_timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise BoxError(
+                f"podman run timed out after {self.cmd_timeout}s starting {self.name}"
+            ) from exc
         if proc.returncode != 0:
             raise BoxError(f"failed to start {self.name}: {proc.stderr.strip()}")
         self._started = True
@@ -644,7 +755,13 @@ class StationBox:
         """Force-remove the container so no state survives a test."""
         if not self._started:
             return
-        subprocess.run(rm_cmd(self.name), capture_output=True, check=False)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            subprocess.run(
+                rm_cmd(self.name, podman_bin=self.podman_bin),
+                capture_output=True,
+                timeout=min(30.0, self.cmd_timeout),
+                check=False,
+            )
         self._started = False
 
     def exec(
@@ -657,7 +774,7 @@ class StationBox:
         input_text: str | None = None,
     ) -> BoxCommandResult:
         """Run ``cmd`` inside the box with a bounded timeout."""
-        full = exec_cmd(self.name, cmd, env=env)
+        full = exec_cmd(self.name, cmd, env=env, podman_bin=self.podman_bin)
         try:
             proc = subprocess.run(
                 full,
@@ -697,7 +814,7 @@ class StationBox:
     ) -> subprocess.Popen[str]:
         """Start a background ``podman exec`` process inside the box."""
         return subprocess.Popen(
-            exec_cmd(self.name, cmd, env=env),
+            exec_cmd(self.name, cmd, env=env, podman_bin=self.podman_bin),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -705,12 +822,19 @@ class StationBox:
 
     def copy_in(self, host_path: Path, container_path: str) -> None:
         """Copy ``host_path`` into ``container_path`` inside the box."""
-        proc = subprocess.run(
-            cp_to_cmd(host_path, self.name, container_path),
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        cp_timeout = max(120.0, self.cmd_timeout)
+        try:
+            proc = subprocess.run(
+                cp_to_cmd(host_path, self.name, container_path, podman_bin=self.podman_bin),
+                capture_output=True,
+                text=True,
+                timeout=cp_timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise BoxError(
+                f"podman cp timed out after {cp_timeout}s copying {host_path} -> {self.name}"
+            ) from exc
         if proc.returncode != 0:
             raise BoxError(
                 f"podman cp {host_path} -> {self.name}:{container_path} failed: "
@@ -796,13 +920,34 @@ class StationBox:
         writes, so missing ``fsync``/rename ordering against true power loss
         is not proved here.
         """
-        proc = subprocess.run(kill_cmd(self.name), capture_output=True, text=True, check=False)
+        kill_timeout = min(30.0, self.cmd_timeout)
+        try:
+            proc = subprocess.run(
+                kill_cmd(self.name, podman_bin=self.podman_bin),
+                capture_output=True,
+                text=True,
+                timeout=kill_timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise BoxError(f"podman kill timed out after {kill_timeout}s for {self.name}") from exc
         if proc.returncode != 0:
             raise BoxError(f"failed to SIGKILL {self.name}: {proc.stderr.strip()}")
 
     def start_again(self, *, boot_timeout: float = 60.0) -> SystemdState:
         """Start a previously killed container and wait by event for systemd boot."""
-        proc = subprocess.run(start_cmd(self.name), capture_output=True, text=True, check=False)
+        try:
+            proc = subprocess.run(
+                start_cmd(self.name, podman_bin=self.podman_bin),
+                capture_output=True,
+                text=True,
+                timeout=self.cmd_timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise BoxError(
+                f"podman start timed out after {self.cmd_timeout}s for {self.name}"
+            ) from exc
         if proc.returncode != 0:
             raise BoxError(f"failed to restart {self.name}: {proc.stderr.strip()}")
         return self.wait_for_boot(timeout=boot_timeout)
@@ -811,11 +956,14 @@ class StationBox:
         """Collect systemd failed units, silvasonic unit list, and journal tail."""
         sections: list[str] = [f"=== Box diagnostics: {self.name} ==="]
         for label, cmd in (
-            ("failed units", ["podman", "exec", self.name, "systemctl", "--failed", "--no-pager"]),
+            (
+                "failed units",
+                [self.podman_bin, "exec", self.name, "systemctl", "--failed", "--no-pager"],
+            ),
             (
                 "silvasonic + caddy units",
                 [
-                    "podman",
+                    self.podman_bin,
                     "exec",
                     self.name,
                     "systemctl",
@@ -826,7 +974,10 @@ class StationBox:
                     "caddy.service",
                 ],
             ),
-            (f"journal (last {lines} lines)", journal_cmd(self.name, lines=lines)),
+            (
+                f"journal (last {lines} lines)",
+                journal_cmd(self.name, lines=lines, podman_bin=self.podman_bin),
+            ),
         ):
             try:
                 proc = subprocess.run(
@@ -991,6 +1142,33 @@ class StationBox:
         self.exec(["systemctl", "start", unit], check=True)
         self.wait_for_unit(unit, state="active", timeout=30.0)
         return unit
+
+    def assert_standin_recording(
+        self,
+        instance_id: str,
+        *,
+        expected_release_id: str,
+    ) -> int:
+        """Assert the stand-in Recorder is active, MainPID > 0, and recording on release (M2)."""
+        unit = f"silvasonic-recorder@{instance_id}.service"
+        props = self.unit_properties(unit, ["ActiveState", "SubState", "MainPID"])
+        status_path = f"/run/silvasonic/{instance_id}/status.json"
+        status_res = self.exec(["cat", status_path], check=True)
+        status_doc = parse_json_stdout(status_res.stdout, context=status_path)
+
+        exe_path: str | None = None
+        raw_pid = props.get("MainPID", "")
+        if raw_pid.isdigit() and int(raw_pid) > 0:
+            exe_res = self.exec(["readlink", "-f", f"/proc/{raw_pid}/exe"], check=False)
+            if exe_res.returncode == 0:
+                exe_path = exe_res.stdout.strip()
+
+        return verify_standin_recorder_state(
+            props,
+            status_doc,
+            expected_release_id=expected_release_id,
+            exe_path=exe_path,
+        )
 
     def unit_properties(self, unit: str, props: Sequence[str]) -> dict[str, str]:
         """Query ``systemctl show`` properties for ``unit``."""

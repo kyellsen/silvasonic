@@ -30,6 +30,7 @@ from silvasonic.test_utils.station_box.box import (
     rm_cmd,
     run_container_cmd,
     start_cmd,
+    verify_standin_recorder_state,
 )
 from silvasonic.test_utils.station_box.bundle import (
     BOX_BUNDLE_ENV,
@@ -113,5 +114,6 @@ __all__ = [
     "rm_cmd",
     "run_container_cmd",
     "start_cmd",
+    "verify_standin_recorder_state",
     "web_build_is_fresh",
 ]

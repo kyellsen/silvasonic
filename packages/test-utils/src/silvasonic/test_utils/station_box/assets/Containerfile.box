@@ -47,9 +47,11 @@ RUN apt-get update -qq \
 
 COPY udevadm_shim.sh /usr/local/bin/udevadm
 COPY box_event_wait.py /usr/local/lib/silvasonic-box/box_event_wait.py
+COPY box_db_continuity.py /usr/local/lib/silvasonic-box/box_db_continuity.py
 COPY standin_recorder.py /usr/local/lib/silvasonic-box/standin_recorder.py
 RUN chmod 0755 /usr/local/bin/udevadm /usr/local/lib/silvasonic-box/box_event_wait.py \
-    && chmod 0644 /usr/local/lib/silvasonic-box/standin_recorder.py
+    && chmod 0644 /usr/local/lib/silvasonic-box/standin_recorder.py \
+        /usr/local/lib/silvasonic-box/box_db_continuity.py
 
 STOPSIGNAL SIGRTMIN+3
 CMD ["/lib/systemd/systemd"]

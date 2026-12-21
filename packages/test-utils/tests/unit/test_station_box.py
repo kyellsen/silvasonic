@@ -651,7 +651,7 @@ class TestPodmanCommandBuilders:
                 expected_release_id=rel_a,
             )
 
-        with pytest.raises(BoxError, match=rel_b):
+        with pytest.raises(BoxError, match=re.escape(rel_b)):
             verify_standin_recorder_state(
                 good_props,
                 good_status,
