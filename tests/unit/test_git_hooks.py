@@ -158,6 +158,30 @@ class TestCommitMsgHook:
         assert result.returncode == 1
         assert expected_error in result.stdout
 
+    def test_release_checklist_commit_header_passes_commit_msg_hook(self, tmp_path: Path) -> None:
+        """R6: the release commit header in release_checklist.md §3 is accepted by commit-msg."""
+        import re
+
+        checklist = (_ROOT / "docs" / "development" / "release_checklist.md").read_text(
+            encoding="utf-8"
+        )
+        match = re.search(r'git commit -m "([^"]+)"', checklist)
+        assert match is not None, "missing git commit -m example in release_checklist.md"
+        header = match.group(1)
+        assert header == "chore(release): vX.Y.Z, <name>"
+
+        for candidate in (header, "chore(release): v0.9.5, clock correction"):
+            msg_file = tmp_path / "COMMIT_EDITMSG"
+            msg_file.write_text(candidate + "\n", encoding="utf-8")
+            result = subprocess.run(
+                [str(_HOOKS_DIR / "commit-msg"), str(msg_file)],
+                env=_clean_git_env(),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert result.returncode == 0, result.stdout + result.stderr
+
 
 def _git(repo: Path, *args: str) -> str:
     """Run ``git <args>`` inside *repo* with a clean environment and return stripped stdout."""

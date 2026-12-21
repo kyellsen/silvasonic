@@ -587,6 +587,88 @@ class TestDiskTmpdirWiring:
 
 
 @pytest.mark.unit
+class TestTmpPathRetention:
+    """R5/R6: pytest retains only failed tmp_path dirs from the last run."""
+
+    def test_pyproject_retains_only_failed_tmp_paths_of_last_run(self, tmp_path: Path) -> None:
+        import tomllib
+
+        config = tomllib.loads((_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        ini = config["tool"]["pytest"]["ini_options"]
+        assert ini.get("tmp_path_retention_policy") == "failed"
+        assert ini.get("tmp_path_retention_count") == 1
+
+        run_tmp = tmp_path / "run_tmp"
+        run_tmp.mkdir()
+        sample = tmp_path / "test_retention_sample.py"
+        sample.write_text(
+            "import pytest\n\n"
+            "@pytest.mark.unit\n"
+            "def test_passing_case(tmp_path):\n"
+            "    (tmp_path / 'ok.txt').write_text('ok', encoding='utf-8')\n\n"
+            "@pytest.mark.unit\n"
+            "def test_failing_case(tmp_path):\n"
+            "    (tmp_path / 'fail.txt').write_text('fail', encoding='utf-8')\n"
+            "    assert False\n",
+            encoding="utf-8",
+        )
+
+        env = {k: v for k, v in os.environ.items() if k != "PYTEST_ADDOPTS"}
+        env["TMPDIR"] = str(run_tmp)
+        cmd = [
+            sys.executable,
+            "-c",
+            "import pytest, sys; sys.exit(pytest.main(sys.argv[1:]))",
+            "-c",
+            str(_ROOT / "pyproject.toml"),
+            "-p",
+            "no:cacheprovider",
+            "-p",
+            "no:cov",
+            "-o",
+            "addopts=",
+            "-q",
+            str(sample),
+        ]
+
+        first = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
+        assert first.returncode == 1, first.stdout + first.stderr
+
+        of_dirs = list(run_tmp.glob("pytest-of-*"))
+        assert len(of_dirs) == 1, f"expected one pytest-of-* dir in {run_tmp}, got {of_dirs}"
+        of_dir = of_dirs[0]
+
+        def _numbered_sessions() -> list[Path]:
+            return sorted(
+                p
+                for p in of_dir.iterdir()
+                if p.is_dir() and not p.is_symlink() and p.name.startswith("pytest-")
+            )
+
+        sessions_after_first = _numbered_sessions()
+        assert len(sessions_after_first) == 1
+        assert list(sessions_after_first[0].glob("test_failing_case*"))
+        assert not list(sessions_after_first[0].glob("test_passing_case*"))
+
+        second = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
+        assert second.returncode == 1, second.stdout + second.stderr
+
+        sessions_after_second = _numbered_sessions()
+        assert len(sessions_after_second) == 1, (
+            f"expected retention count 1, found {sessions_after_second}"
+        )
+        assert sessions_after_second[0] != sessions_after_first[0]
+        assert list(sessions_after_second[0].glob("test_failing_case*"))
+        assert not list(sessions_after_second[0].glob("test_passing_case*"))
+
+    def test_testing_doc_names_disk_tmpdir_and_retention(self) -> None:
+        doc = (_ROOT / "docs" / "development" / "testing.md").read_text(encoding="utf-8")
+        assert "/var/tmp/silvasonic-tests-<uid>/" in doc
+        assert "tmp_path_retention_policy" in doc
+        assert "tmp_path_retention_count" in doc
+
+
+@pytest.mark.unit
 class TestTierFilteredJustTest:
     """R3/F2: ``scripts/test.py test`` always runs unit tests and narrows integration/Rust."""
 
