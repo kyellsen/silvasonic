@@ -565,45 +565,75 @@ class TestStage2UnitSetAndDirectives:
                 f"{service.get(key)!r} vs {migrate_unit['Service'].get(key)!r}"
             )
 
-    def test_no_recorder_unit_names_database_recover_directly_or_transitively(self) -> None:
-        """ADR-0056 P1 R6: prove from unit files that no Recorder path names database-recover."""
-        udev_rule = (_NATIVE_DIR / "udev" / "90-silvasonic-recorder.rules").read_text(
-            encoding="utf-8"
-        )
+    @staticmethod
+    def _assert_recorder_isolated_from_db_units(
+        unit_dirs: tuple[Path, ...],
+        extra_dropins: tuple[tuple[str, Path], ...],
+        udev_rule_path: Path,
+    ) -> None:
+        """Build the full unit/drop-in dependency graph and prove Recorder isolation."""
+        udev_rule = udev_rule_path.read_text(encoding="utf-8")
         assert "silvasonic-database-recover" not in udev_rule
+        assert "silvasonic-database-migrate" not in udev_rule
 
-        # Parse every native systemd unit/slice/target/drop-in file into a dependency graph.
-        all_files: list[Path] = [
-            *(p for p in _SYSTEMD_DIR.iterdir() if p.is_file()),
-            *(p for p in _STAGE2_SYSTEMD_DIR.iterdir() if p.is_file()),
-            _CADDY_DROPIN,
-        ]
-        # Directed edges: unit -> referenced units (dependencies, ordering, slice, install links).
+        # Collect every unit file AND every ``<unit>.d/*.conf`` drop-in across all unit dirs.
+        unit_sources: list[tuple[str, Path]] = list(extra_dropins)
+        for directory in unit_dirs:
+            if not directory.is_dir():
+                continue
+            for entry in sorted(directory.iterdir()):
+                if entry.is_file():
+                    unit_sources.append((entry.name, entry))
+                elif entry.is_dir() and entry.name.endswith(".d"):
+                    parent_unit = entry.name[:-2]
+                    for conf in sorted(entry.glob("*.conf")):
+                        if conf.is_file():
+                            unit_sources.append((parent_unit, conf))
+
+        forward_unit_keys = (
+            "Requires",
+            "Wants",
+            "BindsTo",
+            "PartOf",
+            "Requisite",
+            "Upholds",
+            "After",
+            "OnFailure",
+            "OnSuccess",
+            "PropagatesReloadTo",
+            "ReloadPropagatedFrom",
+            "JoinsNamespaceOf",
+            "Conflicts",
+        )
+        reverse_from_db_unit_keys = (
+            "Before",
+            "PartOf",
+            "Requires",
+            "Wants",
+            "Upholds",
+            "OnFailure",
+            "OnSuccess",
+        )
+        install_reverse_keys = ("RequiredBy", "WantedBy", "UpheldBy", "Also")
+
         forward_edges: dict[str, set[str]] = defaultdict(set)
         reverse_from_recover: dict[str, set[str]] = defaultdict(set)
-        for path in all_files:
-            name = "caddy.service" if path == _CADDY_DROPIN else path.name
+        for name, path in unit_sources:
             parsed = _parse_unit(path)
-            for section, keys in (
-                ("Unit", ("Requires", "Wants", "BindsTo", "PartOf", "Requisite", "After")),
-                ("Service", ("Slice",)),
-            ):
-                for key in keys:
-                    for target in _tokens(parsed, section, key):
-                        forward_edges[name].add(target)
-            for section, keys in (
-                ("Unit", ("Before", "PartOf", "Requires", "Wants")),
-                ("Install", ("RequiredBy", "WantedBy")),
-            ):
-                for key in keys:
-                    for target in _tokens(parsed, section, key):
-                        reverse_from_recover[name].add(target)
-            # Also account for reverse Unit/Install directives pointing TO a unit.
+            for key in forward_unit_keys:
+                for target in _tokens(parsed, "Unit", key):
+                    forward_edges[name].add(target)
+            for target in _tokens(parsed, "Service", "Slice"):
+                forward_edges[name].add(target)
+            for key in reverse_from_db_unit_keys:
+                for target in _tokens(parsed, "Unit", key):
+                    reverse_from_recover[name].add(target)
+            for key in install_reverse_keys:
+                for target in _tokens(parsed, "Install", key):
+                    reverse_from_recover[name].add(target)
+                    forward_edges[target].add(name)
             for target in _tokens(parsed, "Unit", "Before"):
                 forward_edges[target].add(name)
-            for key in ("RequiredBy", "WantedBy"):
-                for target in _tokens(parsed, "Install", key):
-                    forward_edges[target].add(name)
 
         def _reachable(graph: dict[str, set[str]], start: str) -> set[str]:
             seen: set[str] = set()
@@ -628,6 +658,49 @@ class TestStage2UnitSetAndDirectives:
         from_recover = _reachable(reverse_from_recover, "silvasonic-database-recover.service")
         assert "silvasonic-recorder@.service" not in from_recover
         assert "silvasonic-capture.slice" not in from_recover
+
+    def test_no_recorder_unit_names_database_recover_directly_or_transitively(self) -> None:
+        """ADR-0056 P1 R6: prove from unit files that no Recorder path names database-recover."""
+        self._assert_recorder_isolated_from_db_units(
+            (_SYSTEMD_DIR, _STAGE2_SYSTEMD_DIR),
+            (("caddy.service", _CADDY_DROPIN),),
+            _NATIVE_DIR / "udev" / "90-silvasonic-recorder.rules",
+        )
+
+    @pytest.mark.parametrize("seed_kind", ["dropin_requires", "on_failure"])
+    def test_l10_recorder_isolation_proof_catches_dropins_and_on_failure(
+        self, tmp_path: Path, seed_kind: str
+    ) -> None:
+        """Review L10: seeded drop-in Requires= and OnFailure= edges must fail the proof."""
+        s1_dir = tmp_path / "systemd"
+        s2_dir = tmp_path / "stage2"
+        shutil.copytree(_SYSTEMD_DIR, s1_dir)
+        shutil.copytree(_STAGE2_SYSTEMD_DIR, s2_dir)
+
+        if seed_kind == "dropin_requires":
+            dropin_dir = s1_dir / "silvasonic-recorder@.service.d"
+            dropin_dir.mkdir()
+            (dropin_dir / "10-x.conf").write_text(
+                "[Unit]\nRequires=silvasonic-database-recover.service\n",
+                encoding="utf-8",
+            )
+        else:
+            rec_unit = s1_dir / "silvasonic-recorder@.service"
+            rec_unit.write_text(
+                rec_unit.read_text(encoding="utf-8").replace(
+                    "[Unit]\n",
+                    "[Unit]\nOnFailure=silvasonic-database-migrate.service\n",
+                    1,
+                ),
+                encoding="utf-8",
+            )
+
+        with pytest.raises(AssertionError):
+            self._assert_recorder_isolated_from_db_units(
+                (s1_dir, s2_dir),
+                (("caddy.service", _CADDY_DROPIN),),
+                _NATIVE_DIR / "udev" / "90-silvasonic-recorder.rules",
+            )
 
     def test_controller_unit_directives(self) -> None:
         unit = _parse_unit(_STAGE2_SYSTEMD_DIR / "silvasonic-controller.service")
