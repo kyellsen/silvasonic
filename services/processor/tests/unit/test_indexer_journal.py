@@ -1235,7 +1235,7 @@ class TestCrossRunGapEdgeCases:
         assert warn_live == [stem_live]
 
     async def test_new_unsynced_run_after_clock_regression_emits_gap(self, tmp_path: Path) -> None:
-        """M1: Power-cut clock regression (synced A -> unsynced earlier B) emits A -> B gap."""
+        """M1/R5: Synced A -> unsynced earlier B promotes B without emitting uncorrected gap."""
         ws = "mic-01"
         jpath = tmp_path / ws / "journal" / "segments-2027-03-01.jsonl"
         _append_journal_line(
@@ -1272,9 +1272,9 @@ class TestCrossRunGapEdgeCases:
 
         state = indexer.IndexerState()
         result = await indexer.index_recordings(session, tmp_path, state=state)
-        assert [(g.prev_run_id, g.run_id) for g in result.cross_run_gaps] == [
-            ("aaaa1111", "bbbb2222")
-        ]
+        # R5: uncorrected gap (-1200 s) is held until clock_reanchor arrives (or suppressed)
+        assert result.cross_run_gaps == []
+        assert state._run_watermarks[ws].run_id == "bbbb2222"
 
     async def test_run_after_regressed_run_measures_from_regressed_run(
         self, tmp_path: Path

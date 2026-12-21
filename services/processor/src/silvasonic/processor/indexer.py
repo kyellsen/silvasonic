@@ -248,6 +248,7 @@ class _TentativeRun:
 
     run: _SavedRun
     pending_gap: _PendingCrossRunGap
+    awaiting_reanchor: bool = False
 
 
 @dataclass(slots=True)
@@ -269,6 +270,9 @@ class _RunWatermark:
     synced_backfills: OrderedDict[str, _PendingCrossRunGap] = field(default_factory=OrderedDict)
     tentative: _TentativeRun | None = None
     earlier_promoted_from: _SavedRun | None = None
+    #: Uncorrected gap for an unsynced run that followed a synced run; held until
+    #: ``clock_reanchor`` supplies the offset (R5) or dropped if the run ends without one.
+    awaiting_reanchor_gap: _PendingCrossRunGap | None = None
 
 
 def _record_prior_run(wm: _RunWatermark, run_id: str) -> None:
@@ -685,7 +689,13 @@ class IndexerState:
         if tentative is None:
             return
         wm.tentative = None
-        self._pending_cross_run_gaps.append(tentative.pending_gap)
+        if tentative.awaiting_reanchor:
+            # Hold uncorrected gap across cycles until clock_reanchor arrives (R5);
+            # drop it (report none) if superseded by another run without re-anchoring.
+            wm.awaiting_reanchor_gap = tentative.pending_gap if remember_prev else None
+        else:
+            self._pending_cross_run_gaps.append(tentative.pending_gap)
+            wm.awaiting_reanchor_gap = None
         if remember_prev:
             wm.earlier_promoted_from = _SavedRun(
                 run_id=wm.run_id,
@@ -749,12 +759,24 @@ class IndexerState:
                     segment=wm.tentative.run.latest_segment,
                 )
                 wm.tentative = None
+            if (
+                record.clock_synced
+                and record.reanchor_offset_s is None
+                and wm.awaiting_reanchor_gap is not None
+                and wm.awaiting_reanchor_gap.gap.run_id == record.run_id
+            ):
+                # The run reached clock_synced=True without a clock_reanchor offset
+                # (drift below threshold or v1.0 journal): emit the held gap once.
+                self._pending_cross_run_gaps.append(wm.awaiting_reanchor_gap)
+                wm.awaiting_reanchor_gap = None
             if (record.sequence, entry_end) > (wm.max_sequence, wm.max_end_at):
                 wm.max_sequence = record.sequence
                 wm.max_end_at = entry_end
                 wm.latest_segment = record.segment
                 wm.clock_synced = record.clock_synced
         elif wm.tentative is not None and record.run_id == wm.tentative.run.run_id:
+            if record.clock_synced and record.reanchor_offset_s is None:
+                wm.tentative.awaiting_reanchor = False
             if (record.sequence, entry_end) > (
                 wm.tentative.run.max_sequence,
                 wm.tentative.run.max_end_at,
@@ -774,6 +796,7 @@ class IndexerState:
             wm.prior_runs.pop(record.run_id, None)
             prev_saved = wm.earlier_promoted_from
             wm.earlier_promoted_from = None
+            wm.awaiting_reanchor_gap = None
             wm.run_id = prev_saved.run_id
             wm.max_sequence = record.sequence
             wm.max_end_at = entry_end
@@ -833,6 +856,7 @@ class IndexerState:
                 _retire_synced_backfills(wm)
                 _record_prior_run(wm, wm.run_id)
                 wm.earlier_promoted_from = None
+                wm.awaiting_reanchor_gap = None
                 wm.run_id = record.run_id
                 wm.max_sequence = record.sequence
                 wm.max_end_at = entry_end
@@ -902,6 +926,7 @@ class IndexerState:
                     or entry_end > wm.max_end_at
                 )
             )
+            awaiting_reanchor = wm.clock_synced and not record.clock_synced
             if record.started_at < wm.max_end_at and not synced_quick_restart:
                 # Could be a clock regression (power cut without RTC) OR a late backfill
                 # of an unseen earlier run: hold tentatively until the active run either
@@ -915,9 +940,14 @@ class IndexerState:
                         clock_synced=record.clock_synced,
                     ),
                     pending_gap=pending_gap,
+                    awaiting_reanchor=awaiting_reanchor,
                 )
             else:
-                self._pending_cross_run_gaps.append(pending_gap)
+                if awaiting_reanchor:
+                    wm.awaiting_reanchor_gap = pending_gap
+                else:
+                    self._pending_cross_run_gaps.append(pending_gap)
+                    wm.awaiting_reanchor_gap = None
                 _retire_synced_backfills(wm)
                 _record_prior_run(wm, wm.run_id)
                 wm.earlier_promoted_from = None
@@ -946,9 +976,10 @@ class IndexerState:
                 if not existing_reanchor.rejected:
                     self._pending_reanchors[rkey] = existing_reanchor
 
-            # If this run was just parked as a tentative earlier-timestamped run in the
-            # same refresh batch, adjust its pending cross-run gap with the measured offset.
+            # Adjust any pending unsynced cross-run gap for this run (either parked in
+            # the same refresh batch or held across cycles in awaiting_reanchor_gap, R5).
             wm_now = self._run_watermarks.get(workspace)
+            reanchor_raw_path = Candidate(workspace, RAW, record.raw_name).rel_path
             if (
                 wm_now is not None
                 and wm_now.tentative is not None
@@ -964,8 +995,31 @@ class IndexerState:
                         segment=pg.gap.segment,
                         gap_s=pg.gap.gap_s + record.reanchor_offset_s,
                     ),
-                    curr_raw_path=pg.curr_raw_path,
-                    check_db_replay=pg.check_db_replay,
+                    curr_raw_path=reanchor_raw_path,
+                    check_db_replay=self._reading_initial_journal,
+                )
+                wm_now.tentative.awaiting_reanchor = False
+            elif (
+                wm_now is not None
+                and wm_now.run_id == record.run_id
+                and wm_now.awaiting_reanchor_gap is not None
+                and wm_now.awaiting_reanchor_gap.gap.run_id == record.run_id
+            ):
+                pg = wm_now.awaiting_reanchor_gap
+                wm_now.awaiting_reanchor_gap = None
+                self._pending_cross_run_gaps.append(
+                    _PendingCrossRunGap(
+                        gap=CrossRunGap(
+                            workspace=pg.gap.workspace,
+                            prev_run_id=pg.gap.prev_run_id,
+                            run_id=pg.gap.run_id,
+                            prev_segment=pg.gap.prev_segment,
+                            segment=pg.gap.segment,
+                            gap_s=pg.gap.gap_s + record.reanchor_offset_s,
+                        ),
+                        curr_raw_path=reanchor_raw_path,
+                        check_db_replay=self._reading_initial_journal,
+                    )
                 )
 
         if record.frames_lost_before > 0:
