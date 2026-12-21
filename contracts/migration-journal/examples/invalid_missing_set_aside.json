@@ -1,0 +1,14 @@
+{
+  "contract_version": 1,
+  "entries": [
+    {
+      "seq": 2,
+      "kind": "restore",
+      "spends_seq": 1,
+      "from_version": 8,
+      "to_version": 7,
+      "backup": "silvasonic.db.pre-migration-20261221T100000Z",
+      "recorded_at": "2026-12-21T10:05:00Z"
+    }
+  ]
+}

@@ -1,0 +1,226 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://silvasonic.de/contracts/migration-journal/v1.schema.json",
+  "x-contract-name": "migration-journal",
+  "x-contract-version": "1.0.0",
+  "x-source-model": "silvasonic.core.schemas.migration_journal.MigrationJournal",
+  "x-spec-doc": "docs/arch/contracts/migration_journal.md",
+  "$defs": {
+    "MigrationJournalMigrationEntry": {
+      "description": "One schema migration run that had pending files to apply (ADR-0056 §2.3).",
+      "properties": {
+        "seq": {
+          "description": "Monotonically increasing entry number in writing order; 'newest' is always the highest seq, never the latest timestamp",
+          "minimum": 1,
+          "title": "Seq",
+          "type": "integer"
+        },
+        "kind": {
+          "const": "migration",
+          "description": "Discriminator identifying a schema migration entry",
+          "title": "Kind",
+          "type": "string"
+        },
+        "state": {
+          "description": "Lifecycle state: 'intent' written durably before the migrating transaction commits, updated to 'applied' once committed",
+          "enum": [
+            "intent",
+            "applied"
+          ],
+          "title": "State",
+          "type": "string"
+        },
+        "from_version": {
+          "description": "SQLite PRAGMA user_version of the database before this migration",
+          "minimum": 1,
+          "title": "From Version",
+          "type": "integer"
+        },
+        "to_version": {
+          "description": "Target SQLite PRAGMA user_version this migration advances to (> from_version)",
+          "minimum": 2,
+          "title": "To Version",
+          "type": "integer"
+        },
+        "backup": {
+          "description": "Bare filename of the pre-migration backup in the database directory",
+          "maxLength": 255,
+          "minLength": 1,
+          "pattern": "^(?:[A-Za-z0-9_+@-][A-Za-z0-9._+@-]*|\\.[A-Za-z0-9_+@-][A-Za-z0-9._+@-]*|\\.\\.[A-Za-z0-9._+@-]+)$",
+          "title": "Backup",
+          "type": "string"
+        },
+        "release": {
+          "anyOf": [
+            {
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional release identifier that executed the migration step",
+          "title": "Release"
+        },
+        "recorded_at": {
+          "description": "UTC RFC 3339 timestamp recorded when the intent entry was written (informational only; never used for ordering)",
+          "format": "date-time",
+          "title": "Recorded At",
+          "type": "string"
+        },
+        "applied_at": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional UTC RFC 3339 timestamp recorded when state transitioned to 'applied'",
+          "title": "Applied At"
+        },
+        "hold": {
+          "default": false,
+          "description": "When true (set by rollback --keep-database), the recover unit refuses to restore this entry's backup",
+          "title": "Hold",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "seq",
+        "kind",
+        "state",
+        "from_version",
+        "to_version",
+        "backup",
+        "recorded_at"
+      ],
+      "title": "MigrationJournalMigrationEntry",
+      "type": "object"
+    },
+    "MigrationJournalRestoreEntry": {
+      "description": "One recovery restore performed by the recover unit (ADR-0056 §2.4).",
+      "properties": {
+        "seq": {
+          "description": "Monotonically increasing entry number in writing order; 'newest' is always the highest seq, never the latest timestamp",
+          "minimum": 1,
+          "title": "Seq",
+          "type": "integer"
+        },
+        "kind": {
+          "const": "restore",
+          "description": "Discriminator identifying a database restore entry",
+          "title": "Kind",
+          "type": "string"
+        },
+        "spends_seq": {
+          "description": "Entry number (seq) of the migration entry this restore spent; a spent migration entry is never selected as a recovery candidate again",
+          "minimum": 1,
+          "title": "Spends Seq",
+          "type": "integer"
+        },
+        "from_version": {
+          "description": "SQLite PRAGMA user_version of the newer database that was set aside",
+          "minimum": 2,
+          "title": "From Version",
+          "type": "integer"
+        },
+        "to_version": {
+          "description": "SQLite PRAGMA user_version of the backup restored into place (< from_version)",
+          "minimum": 1,
+          "title": "To Version",
+          "type": "integer"
+        },
+        "backup": {
+          "description": "Bare filename of the backup copied into place in the database directory",
+          "maxLength": 255,
+          "minLength": 1,
+          "pattern": "^(?:[A-Za-z0-9_+@-][A-Za-z0-9._+@-]*|\\.[A-Za-z0-9_+@-][A-Za-z0-9._+@-]*|\\.\\.[A-Za-z0-9._+@-]+)$",
+          "title": "Backup",
+          "type": "string"
+        },
+        "set_aside": {
+          "description": "Bare filename of the displaced database file set aside in the database directory",
+          "maxLength": 255,
+          "minLength": 1,
+          "pattern": "^(?:[A-Za-z0-9_+@-][A-Za-z0-9._+@-]*|\\.[A-Za-z0-9_+@-][A-Za-z0-9._+@-]*|\\.\\.[A-Za-z0-9._+@-]+)$",
+          "title": "Set Aside",
+          "type": "string"
+        },
+        "release": {
+          "anyOf": [
+            {
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional release identifier that executed the restore",
+          "title": "Release"
+        },
+        "recorded_at": {
+          "description": "UTC RFC 3339 timestamp recorded when the restore completed (informational only; never used for ordering)",
+          "format": "date-time",
+          "title": "Recorded At",
+          "type": "string"
+        }
+      },
+      "required": [
+        "seq",
+        "kind",
+        "spends_seq",
+        "from_version",
+        "to_version",
+        "backup",
+        "set_aside",
+        "recorded_at"
+      ],
+      "title": "MigrationJournalRestoreEntry",
+      "type": "object"
+    }
+  },
+  "description": "Top-level ``migration-journal.json`` document beside the station SQLite database.",
+  "properties": {
+    "contract_version": {
+      "default": 1,
+      "description": "Major version of the migration-journal contract (absent means 1). Readers refuse only a higher major version.",
+      "minimum": 1,
+      "title": "Contract Version",
+      "type": "integer"
+    },
+    "entries": {
+      "description": "Ordered log of migration and restore entries with strictly increasing seq numbers",
+      "items": {
+        "discriminator": {
+          "mapping": {
+            "migration": "#/$defs/MigrationJournalMigrationEntry",
+            "restore": "#/$defs/MigrationJournalRestoreEntry"
+          },
+          "propertyName": "kind"
+        },
+        "oneOf": [
+          {
+            "$ref": "#/$defs/MigrationJournalMigrationEntry"
+          },
+          {
+            "$ref": "#/$defs/MigrationJournalRestoreEntry"
+          }
+        ]
+      },
+      "title": "Entries",
+      "type": "array"
+    }
+  },
+  "title": "MigrationJournal",
+  "type": "object"
+}

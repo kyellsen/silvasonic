@@ -1,0 +1,17 @@
+{
+  "contract_version": 1,
+  "entries": [
+    {
+      "seq": 1,
+      "kind": "migration",
+      "state": "applied",
+      "from_version": 7,
+      "to_version": 8,
+      "backup": "silvasonic.db.pre-migration-20261221T100000Z",
+      "release": "0.14.0+11111111",
+      "recorded_at": "2026-12-21T10:00:00Z",
+      "applied_at": "2026-12-21T10:00:02Z",
+      "hold": false
+    }
+  ]
+}
