@@ -18,6 +18,7 @@ import dataclasses
 import fcntl
 import hashlib
 import json
+import os
 import shlex
 import subprocess
 import uuid
@@ -30,7 +31,18 @@ from silvasonic.test_utils.station_box.bundle import (
     RUST_DEBIAN13_IMAGE,
     UV_IMAGE,
     BoxError,
+    host_arch,
 )
+
+#: Environment variable supplying a pre-built Debian 13 systemd box image tag.
+BOX_IMAGE_ENV: str = "SILVASONIC_BOX_IMAGE"
+
+_ARCH_ALIASES: dict[str, str] = {
+    "amd64": "amd64",
+    "x86_64": "amd64",
+    "arm64": "arm64",
+    "aarch64": "arm64",
+}
 
 #: Directory holding Containerfiles and in-box helper scripts.
 ASSETS_DIR: Path = Path(__file__).resolve().parent / "assets"
@@ -93,10 +105,20 @@ class AcceptSummary:
     issues_by_check: dict[str, tuple[str, ...]]
 
 
-def compute_box_image_key(*, assets_dir: Path = ASSETS_DIR) -> str:
-    """Return a 16-hex-char content key for the Debian 13 systemd box image."""
+def _normalize_arch(raw: str) -> str:
+    cleaned = raw.strip().lower()
+    return _ARCH_ALIASES.get(cleaned, cleaned)
+
+
+def compute_box_image_key(
+    *,
+    arch: str | None = None,
+    assets_dir: Path = ASSETS_DIR,
+) -> str:
+    """Return a 16-hex-char content key for the Debian 13 systemd box image (D1)."""
+    target_arch = _normalize_arch(arch) if arch else host_arch()
     digest = hashlib.sha256()
-    digest.update(f"base={DEBIAN13_IMAGE}\n".encode())
+    digest.update(f"arch={target_arch}\nbase={DEBIAN13_IMAGE}\n".encode())
     for name in _BOX_IMAGE_FILES:
         path = assets_dir / name
         digest.update(f"F:{name}\0".encode())
@@ -105,10 +127,15 @@ def compute_box_image_key(*, assets_dir: Path = ASSETS_DIR) -> str:
     return digest.hexdigest()[:16]
 
 
-def compute_builder_image_key(*, assets_dir: Path = ASSETS_DIR) -> str:
-    """Return a 16-hex-char content key for the Debian 13 Stage 2 bundle builder image."""
+def compute_builder_image_key(
+    *,
+    arch: str | None = None,
+    assets_dir: Path = ASSETS_DIR,
+) -> str:
+    """Return a 16-hex-char content key for the Debian 13 Stage 2 bundle builder image (D1)."""
+    target_arch = _normalize_arch(arch) if arch else host_arch()
     digest = hashlib.sha256()
-    digest.update(f"base={RUST_DEBIAN13_IMAGE}\nuv={UV_IMAGE}\n".encode())
+    digest.update(f"arch={target_arch}\nbase={RUST_DEBIAN13_IMAGE}\nuv={UV_IMAGE}\n".encode())
     for name in _BUILDER_IMAGE_FILES:
         path = assets_dir / name
         digest.update(f"F:{name}\0".encode())
@@ -122,11 +149,16 @@ def build_image_cmd(
     image_tag: str,
     containerfile: Path,
     context_dir: Path,
+    arch: str | None = None,
 ) -> list[str]:
-    """Build the ``podman build`` command for a content-keyed image."""
+    """Build the ``podman build`` command for a host-arch content-keyed image (D1, D2)."""
+    target_arch = _normalize_arch(arch) if arch else host_arch()
     return [
         "podman",
         "build",
+        "--platform",
+        f"linux/{target_arch}",
+        "--pull=never",
         "-t",
         image_tag,
         "-f",
@@ -140,17 +172,22 @@ def run_container_cmd(
     image: str,
     name: str,
     owner_label: str,
+    arch: str | None = None,
 ) -> list[str]:
-    """Build the ``podman run`` command for one isolated systemd station box.
+    """Build the ``podman run`` command for one isolated host-arch systemd station box.
 
     No fixed host port, no shared host bind mounts, isolated loopback-only
-    network namespace (``--network=none``), and rootless userns capabilities
-    required by systemd hardening and ``ss -H -tlnp`` / ``/proc/<pid>/exe``.
+    network namespace (``--network=none``), explicit ``--platform linux/<arch>``,
+    and rootless userns capabilities required by systemd hardening and
+    ``ss -H -tlnp`` / ``/proc/<pid>/exe``.
     """
+    target_arch = _normalize_arch(arch) if arch else host_arch()
     return [
         "podman",
         "run",
         "-d",
+        "--platform",
+        f"linux/{target_arch}",
         "--systemd=always",
         "--network=none",
         "--name",
@@ -311,13 +348,93 @@ def classify_accept_station_result(
     )
 
 
-def _image_exists(image_tag: str) -> bool:
+def _inspect_image_arch(image_ref: str, *, podman_bin: str = "podman") -> str | None:
+    """Return the normalized architecture of a local image, or ``None`` if absent."""
     proc = subprocess.run(
-        ["podman", "image", "exists", image_tag],
+        [podman_bin, "image", "inspect", "--format", "{{.Architecture}}", image_ref],
         capture_output=True,
+        text=True,
         check=False,
     )
-    return proc.returncode == 0
+    if proc.returncode != 0:
+        return None
+    raw = proc.stdout.strip()
+    return _normalize_arch(raw) if raw else None
+
+
+def _manifest_has_arch(
+    image_ref: str,
+    *,
+    target_arch: str,
+    podman_bin: str = "podman",
+) -> bool:
+    """Return True iff ``image_ref`` is a local manifest list containing ``linux/<target_arch>``."""
+    proc = subprocess.run(
+        [podman_bin, "manifest", "inspect", image_ref],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return False
+    try:
+        doc: object = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return False
+    if not isinstance(doc, dict):
+        return False
+    raw_manifests = doc.get("manifests")
+    if not isinstance(raw_manifests, list):
+        return False
+    for entry in raw_manifests:
+        if not isinstance(entry, dict):
+            continue
+        platform_info = entry.get("platform")
+        if not isinstance(platform_info, dict):
+            continue
+        os_name = str(platform_info.get("os", "")).strip().lower()
+        entry_arch = _normalize_arch(str(platform_info.get("architecture", "")))
+        if os_name in ("", "linux") and entry_arch == target_arch:
+            return True
+    return False
+
+
+def image_exists_for_arch(
+    image_ref: str,
+    *,
+    arch: str | None = None,
+    podman_bin: str = "podman",
+) -> bool:
+    """Return True iff ``image_ref`` exists locally and matches ``arch`` (D1)."""
+    target_arch = _normalize_arch(arch) if arch else host_arch()
+    actual = _inspect_image_arch(image_ref, podman_bin=podman_bin)
+    return actual == target_arch
+
+
+def require_base_image(
+    image_ref: str,
+    *,
+    arch: str | None = None,
+    podman_bin: str = "podman",
+) -> None:
+    """Verify ``image_ref`` is present locally for ``linux/<arch>`` without pulling (D2)."""
+    target_arch = _normalize_arch(arch) if arch else host_arch()
+    actual = _inspect_image_arch(image_ref, podman_bin=podman_bin)
+    if actual == target_arch:
+        return
+    if _manifest_has_arch(image_ref, target_arch=target_arch, podman_bin=podman_bin):
+        return
+    pull_cmd = f"podman pull --platform linux/{target_arch} {image_ref}"
+    if actual is not None:
+        raise BoxError(
+            f"base image {image_ref} in the local Podman store has architecture "
+            f"{actual!r}, but this host requires {target_arch!r}. Pull the matching "
+            f"image first:\n  {pull_cmd}"
+        )
+    raise BoxError(
+        f"base image {image_ref} is not present in the local Podman store for "
+        f"linux/{target_arch}. Pull it first:\n  {pull_cmd}"
+    )
 
 
 def _ensure_cached_image(
@@ -327,18 +444,23 @@ def _ensure_cached_image(
     context_dir: Path,
     lock_dir: Path,
     lock_name: str,
+    arch: str,
+    base_images: Sequence[str],
 ) -> str:
-    if _image_exists(image_tag):
+    if image_exists_for_arch(image_tag, arch=arch):
         return image_tag
     lock_dir.mkdir(parents=True, exist_ok=True)
     with (lock_dir / lock_name).open("w", encoding="utf-8") as fh:
         fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-        if _image_exists(image_tag):
+        if image_exists_for_arch(image_tag, arch=arch):
             return image_tag
+        for base_ref in base_images:
+            require_base_image(base_ref, arch=arch)
         cmd = build_image_cmd(
             image_tag=image_tag,
             containerfile=containerfile,
             context_dir=context_dir,
+            arch=arch,
         )
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
         if proc.returncode != 0:
@@ -349,32 +471,75 @@ def _ensure_cached_image(
     return image_tag
 
 
-def ensure_box_image(*, cache_root: Path | None = None, assets_dir: Path = ASSETS_DIR) -> str:
-    """Build the Debian 13 + systemd + Caddy box image once per content and return its tag."""
-    key = compute_box_image_key(assets_dir=assets_dir)
-    tag = f"localhost/silvasonic-box:{key}"
+def ensure_box_image(
+    *,
+    arch: str | None = None,
+    cache_root: Path | None = None,
+    assets_dir: Path = ASSETS_DIR,
+) -> str:
+    """Build the host-arch Debian 13 + systemd + Caddy box image once per content (D1, D2)."""
+    target_arch = _normalize_arch(arch) if arch else host_arch()
+    key = compute_box_image_key(arch=target_arch, assets_dir=assets_dir)
+    tag = f"localhost/silvasonic-box:{key}-{target_arch}"
     lock_dir = cache_root or (Path.cwd() / ".tmp" / "box-images")
     return _ensure_cached_image(
         image_tag=tag,
         containerfile=assets_dir / "Containerfile.box",
         context_dir=assets_dir,
         lock_dir=lock_dir,
-        lock_name="box.lock",
+        lock_name=f"box-{target_arch}.lock",
+        arch=target_arch,
+        base_images=(DEBIAN13_IMAGE,),
     )
 
 
-def ensure_builder_image(*, cache_root: Path | None = None, assets_dir: Path = ASSETS_DIR) -> str:
-    """Build the Debian 13 Rust + uv bundle builder image once per content."""
-    key = compute_builder_image_key(assets_dir=assets_dir)
-    tag = f"localhost/silvasonic-box-builder:{key}"
+def ensure_builder_image(
+    *,
+    arch: str | None = None,
+    cache_root: Path | None = None,
+    assets_dir: Path = ASSETS_DIR,
+) -> str:
+    """Build the host-arch Debian 13 Rust + uv bundle builder image once per content (D1, D2)."""
+    target_arch = _normalize_arch(arch) if arch else host_arch()
+    key = compute_builder_image_key(arch=target_arch, assets_dir=assets_dir)
+    tag = f"localhost/silvasonic-box-builder:{key}-{target_arch}"
     lock_dir = cache_root or (Path.cwd() / ".tmp" / "box-images")
     return _ensure_cached_image(
         image_tag=tag,
         containerfile=assets_dir / "Containerfile.builder",
         context_dir=assets_dir,
         lock_dir=lock_dir,
-        lock_name="builder.lock",
+        lock_name=f"builder-{target_arch}.lock",
+        arch=target_arch,
+        base_images=(RUST_DEBIAN13_IMAGE, UV_IMAGE),
     )
+
+
+def find_box_image(
+    *,
+    arch: str | None = None,
+    env: Mapping[str, str] | None = None,
+    assets_dir: Path = ASSETS_DIR,
+    podman_bin: str = "podman",
+) -> str:
+    """Find the pre-built host-arch box image without building or pulling (D1, D3)."""
+    target_arch = _normalize_arch(arch) if arch else host_arch()
+    source = os.environ if env is None else env
+    override = source.get(BOX_IMAGE_ENV, "").strip()
+    if override:
+        tag = override
+    else:
+        key = compute_box_image_key(arch=target_arch, assets_dir=assets_dir)
+        tag = f"localhost/silvasonic-box:{key}-{target_arch}"
+
+    if not image_exists_for_arch(tag, arch=target_arch, podman_bin=podman_bin):
+        actual = _inspect_image_arch(tag, podman_bin=podman_bin)
+        detail = f"found architecture {actual!r}" if actual is not None else "image not found"
+        raise BoxError(
+            f"station box image {tag} is not ready for linux/{target_arch} ({detail}). "
+            "Run 'just test-box' or 'python -m silvasonic.test_utils.station_box prepare' first."
+        )
+    return tag
 
 
 def reap_process(proc: subprocess.Popen[str], *, timeout: float = 5.0) -> None:
@@ -397,14 +562,22 @@ def reap_process(proc: subprocess.Popen[str], *, timeout: float = 5.0) -> None:
 class StationBox:
     """One isolated Debian 13 + systemd container running under rootless Podman."""
 
-    def __init__(self, image: str, *, case_name: str = "box") -> None:
+    def __init__(
+        self,
+        image: str,
+        *,
+        case_name: str = "box",
+        arch: str | None = None,
+    ) -> None:
         """Create a handle for one isolated box container (not yet started)."""
         slug = "".join(ch if ch.isalnum() else "-" for ch in case_name.lower()).strip("-")[:24]
         run_id = uuid.uuid4().hex[:10]
         self.image = image
+        self.arch = _normalize_arch(arch) if arch else host_arch()
         self.run_id = run_id
         self.name = f"silvasonic-box-{slug or 'case'}-{run_id}"
         self._started = False
+        self.last_journal: str | None = None
 
     def __enter__(self) -> StationBox:
         """Start the container and wait for systemd boot."""
@@ -418,18 +591,28 @@ class StationBox:
     def start(self, *, boot_timeout: float = 60.0) -> SystemdState:
         """Start the container and wait by event until systemd finishes booting.
 
-        Removes the container immediately if waiting for boot raises so a
-        failed start never leaks a running systemd container (R1, M3).
+        Collects the box journal before removing the container if boot fails so
+        diagnostics are never lost and no container leaks (R1, M3, D4).
         """
-        cmd = run_container_cmd(image=self.image, name=self.name, owner_label=self.run_id)
+        self.last_journal = None
+        cmd = run_container_cmd(
+            image=self.image,
+            name=self.name,
+            owner_label=self.run_id,
+            arch=self.arch,
+        )
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
         if proc.returncode != 0:
             raise BoxError(f"failed to start {self.name}: {proc.stderr.strip()}")
         self._started = True
         try:
             return self.wait_for_boot(timeout=boot_timeout)
-        except BaseException:
+        except BaseException as exc:
+            if self.last_journal is None:
+                self.last_journal = self.collect_journal(lines=300)
             self.close()
+            if isinstance(exc, BoxError) and self.last_journal not in str(exc):
+                raise BoxError(f"{exc}\n{self.last_journal}") from exc
             raise
 
     def close(self) -> None:
@@ -461,6 +644,7 @@ class StationBox:
             )
         except subprocess.TimeoutExpired as exc:
             diag = self.collect_journal(lines=120)
+            self.last_journal = diag
             raise BoxError(
                 f"command timed out after {timeout}s in {self.name}: {cmd}\n{diag}"
             ) from exc
@@ -473,6 +657,7 @@ class StationBox:
         )
         if check and res.returncode != 0:
             diag = self.collect_journal(lines=120)
+            self.last_journal = diag
             raise BoxError(
                 f"command failed (exit {res.returncode}) in {self.name}: {cmd}\n"
                 f"STDOUT:\n{res.stdout[-2000:]}\nSTDERR:\n{res.stderr[-2000:]}\n{diag}"
@@ -546,6 +731,7 @@ class StationBox:
         state = parse_systemd_state(res.stdout, res.returncode)
         if not state.boot_settled:
             diag = self.collect_journal(lines=150)
+            self.last_journal = diag
             raise BoxError(
                 f"box {self.name} did not settle systemd boot "
                 f"(state={state.state!r}, stderr={res.stderr.strip()!r})\n{diag}"

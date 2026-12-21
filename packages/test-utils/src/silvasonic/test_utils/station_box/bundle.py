@@ -840,7 +840,9 @@ def ensure_stage2_bundle(
             return repack_bundle(existing[0], bundle_dir, new_commit=commit)
 
         web_build_dir = _ensure_web_build(repo_root, base_cache / "web")
-        image = builder_image or ensure_builder_image(cache_root=repo_root / ".tmp" / "box-images")
+        image = builder_image or ensure_builder_image(
+            arch=target_arch, cache_root=repo_root / ".tmp" / "box-images"
+        )
         cargo_cache = repo_root / ".tmp" / "box-cache" / "cargo-target"
         uv_cache = repo_root / ".tmp" / "box-cache" / "uv"
         cargo_cache.mkdir(parents=True, exist_ok=True)
@@ -850,6 +852,8 @@ def ensure_stage2_bundle(
             "podman",
             "run",
             "--rm",
+            "--platform",
+            f"linux/{target_arch}",
             "--security-opt=label=disable",
             f"-v={repo_root.resolve()}:/work:ro",
             f"-v={web_build_dir.resolve()}:/web-build:ro",
@@ -888,3 +892,36 @@ def ensure_stage2_bundle(
         if len(built) != 1:
             raise BoxError(f"expected 1 built Stage 2 tarball in {bundle_dir}, found {built}")
         return built[0]
+
+
+def find_stage2_bundle(
+    repo_root: Path,
+    *,
+    cache_root: Path | None = None,
+    arch: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> Path:
+    """Find a pre-built Stage 2 bundle tarball without building (D3)."""
+    prebuilt = resolve_prebuilt_bundle(env=env)
+    if prebuilt is not None:
+        return prebuilt
+
+    target_arch = arch or host_arch()
+    key = compute_bundle_content_key(repo_root, arch=target_arch)
+    base_cache = cache_root or (repo_root / ".tmp" / "box-bundles")
+    bundle_dir = base_cache / f"{key}-{target_arch}"
+    existing = sorted(bundle_dir.glob(f"silvasonic-*-linux-{target_arch}.tar.zst"))
+    if existing:
+        commit = _git_head(repo_root)
+        for candidate in existing:
+            if candidate.is_file() and read_bundle_info(candidate).commit == commit:
+                return candidate
+        for candidate in existing:
+            if candidate.is_file():
+                return candidate
+
+    raise BoxError(
+        f"no pre-built Stage 2 bundle found in {bundle_dir} for linux/{target_arch}. "
+        f"Run 'just test-box' or 'python -m silvasonic.test_utils.station_box prepare' first, "
+        f"or set {BOX_BUNDLE_ENV}=<path>."
+    )
