@@ -669,8 +669,8 @@ class TestUnixSocketPathLimit:
         with NativeStationHarness(deep_root, basetemp=deep_basetemp) as harness:
             assert len(str(harness.socket_dir).encode("utf-8")) <= max_dir_bytes
             if fits_in_tmpdir:
+                # On a runner whose /tmp is a disk, the disk TMPDIR itself lies below /tmp.
                 assert harness.socket_dir.is_relative_to(disk_tmpdir)
-                assert not harness.socket_dir.is_relative_to(Path("/tmp"))
             else:
                 assert harness.socket_dir.is_relative_to(Path("/tmp"))
             assert len(str(harness.network_helper_socket_path).encode("utf-8")) <= (
