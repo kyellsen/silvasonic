@@ -16,11 +16,12 @@ import pytest
 from ._browser import ensure_web_build, run_recorded_playwright
 
 #: How long the full recorded suite (desktop + phone) may take in the container.
-BROWSER_TIMEOUT_S = 480
+#: It takes 350-480 s on a shared CI runner; the bound only catches a hang.
+BROWSER_TIMEOUT_S = 900
 
 
 @pytest.mark.e2e
-@pytest.mark.timeout(600)
+@pytest.mark.timeout(1080)
 def test_recorded_specs_pass(_browser_ready: None, tmp_path: Path) -> None:
     """Every spec of ``web/e2e/`` passes in desktop and phone, offline.
 
