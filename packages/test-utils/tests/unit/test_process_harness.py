@@ -19,12 +19,15 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from silvasonic.core.database.schema import SCHEMA_VERSION
-from silvasonic.test_utils import helpers
+from silvasonic.test_utils import helpers, process_harness
 from silvasonic.test_utils.process_harness import (
+    _SOCKET_FILENAME_RESERVE_BYTES,
     MAX_UNIX_SOCKET_PATH_BYTES,
     REQUIRE_NATIVE_TOOLS_ENV,
     NativeStationHarness,
     NotifySocketReceiver,
+    _create_short_socket_dir,
+    _validate_socket_path,
     allocate_ephemeral_port,
     generate_gateway_credentials,
     listening_tcp_endpoints,
@@ -592,26 +595,68 @@ class TestUnixSocketPathLimit:
         assert not socket_dir.exists()
         assert not deep_root.exists()
 
-    def test_disk_tmpdir_keeps_harness_sockets_short_and_off_slash_tmp(
+    @pytest.mark.parametrize("uid", [1000, 4294967294])
+    def test_var_tmp_disk_tmpdir_stays_within_socket_budget_without_slash_tmp_fallback(
+        self, uid: int
+    ) -> None:
+        """R4: ``/var/tmp/silvasonic-tests-<uid>`` stays short without falling back to ``/tmp``."""
+        deep_basetemp = Path("/" + "/".join(["segment_" + "x" * 24] * 8))
+        expected_dir = f"/var/tmp/silvasonic-tests-{uid}/sn-12345678"
+        mkdtemp_calls: list[dict[str, object]] = []
+
+        def fake_mkdtemp(*, prefix: str = "", dir: str | None = None) -> str:
+            mkdtemp_calls.append({"prefix": prefix, "dir": dir})
+            return expected_dir
+
+        with patch.object(process_harness.tempfile, "mkdtemp", side_effect=fake_mkdtemp):
+            chosen = _create_short_socket_dir(deep_basetemp)
+
+        assert chosen == Path(expected_dir)
+        assert mkdtemp_calls == [{"prefix": "sn-", "dir": None}]
+        for sock_name in ("nh.sock", "ca.sock", "n0.sock", "network-helper.sock"):
+            validated = _validate_socket_path(chosen / sock_name)
+            assert len(str(validated).encode("utf-8")) <= MAX_UNIX_SOCKET_PATH_BYTES
+
+    def test_oversized_tmpdir_falls_back_to_slash_tmp_and_removes_oversized_dir(self) -> None:
+        """R4: an oversized TMPDIR still falls back safely to ``/tmp`` within 107 bytes."""
+        deep_basetemp = Path("/" + "/".join(["segment_" + "x" * 24] * 8))
+        oversized = "/" + "a" * 85 + "/sn-12345678"
+        short_fallback = "/tmp/sn-12345678"
+        mkdtemp_calls: list[dict[str, object]] = []
+        removed: list[Path] = []
+
+        def fake_mkdtemp(*, prefix: str = "", dir: str | None = None) -> str:
+            mkdtemp_calls.append({"prefix": prefix, "dir": dir})
+            return short_fallback if dir == "/tmp" else oversized
+
+        with (
+            patch.object(process_harness.tempfile, "mkdtemp", side_effect=fake_mkdtemp),
+            patch.object(
+                process_harness.shutil,
+                "rmtree",
+                side_effect=lambda p, **_kw: removed.append(Path(p)),
+            ),
+        ):
+            chosen = _create_short_socket_dir(deep_basetemp)
+
+        assert chosen == Path(short_fallback)
+        assert mkdtemp_calls == [
+            {"prefix": "sn-", "dir": None},
+            {"prefix": "sn-", "dir": "/tmp"},
+        ]
+        assert removed == [Path(oversized)]
+
+    def test_disk_tmpdir_keeps_harness_sockets_short_and_within_107_bytes(
         self,
         tmp_path: Path,
         tmp_path_factory: pytest.TempPathFactory,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """R4: when TMPDIR points at an on-disk test dir, sockets stay under TMPDIR and <= 107 B."""
-        simulated_var_tmp = Path("/var/tmp/silvasonic-tests-4294967294")
-        basetemp = tmp_path_factory.getbasetemp()
-        pad = max(
-            0,
-            len(str(simulated_var_tmp).encode("utf-8")) - len(str(basetemp).encode("utf-8")) - 3,
-        )
-        disk_tmpdir = basetemp / ("dt" + "0" * pad)
+        """R4: live harness binds real AF_UNIX sockets <= 107 B under a disk TMPDIR."""
+        max_dir_bytes = MAX_UNIX_SOCKET_PATH_BYTES - _SOCKET_FILENAME_RESERVE_BYTES
+        disk_tmpdir = tmp_path_factory.getbasetemp() / "dt"
         disk_tmpdir.mkdir(mode=0o700, exist_ok=True)
-        # Prove the real /var/tmp/silvasonic-tests-<uid> layout fits even for a 10-digit UID.
-        assert len(str(simulated_var_tmp).encode("utf-8")) <= len(str(disk_tmpdir).encode("utf-8"))
-        for sock_name in ("nh.sock", "ca.sock", "n0.sock", "network-helper.sock"):
-            worst_case = simulated_var_tmp / "sn-12345678" / sock_name
-            assert len(str(worst_case).encode("utf-8")) <= MAX_UNIX_SOCKET_PATH_BYTES
+        fits_in_tmpdir = len(str(disk_tmpdir / "sn-12345678").encode("utf-8")) <= max_dir_bytes
 
         monkeypatch.setenv("TMPDIR", str(disk_tmpdir))
         monkeypatch.setattr(tempfile, "tempdir", None)
@@ -622,8 +667,12 @@ class TestUnixSocketPathLimit:
         deep_root = deep_basetemp / "station"
 
         with NativeStationHarness(deep_root, basetemp=deep_basetemp) as harness:
-            assert harness.socket_dir.is_relative_to(disk_tmpdir)
-            assert not harness.socket_dir.is_relative_to(Path("/tmp"))
+            assert len(str(harness.socket_dir).encode("utf-8")) <= max_dir_bytes
+            if fits_in_tmpdir:
+                assert harness.socket_dir.is_relative_to(disk_tmpdir)
+                assert not harness.socket_dir.is_relative_to(Path("/tmp"))
+            else:
+                assert harness.socket_dir.is_relative_to(Path("/tmp"))
             assert len(str(harness.network_helper_socket_path).encode("utf-8")) <= (
                 MAX_UNIX_SOCKET_PATH_BYTES
             )
@@ -641,7 +690,6 @@ class TestUnixSocketPathLimit:
                 service="controller",
             )
             assert proc.notify is not None
-            assert proc.notify.path.is_relative_to(disk_tmpdir)
             assert len(str(proc.notify.path).encode("utf-8")) <= MAX_UNIX_SOCKET_PATH_BYTES
             proc.wait_for_notify("READY=1", timeout=5.0)
 
