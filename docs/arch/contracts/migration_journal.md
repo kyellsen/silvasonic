@@ -66,7 +66,7 @@ Enforced by the Pydantic model (and by runtime readers/writers):
 ## 4. Pruning Semantics (AS-IS)
 
 *   **Pre-migration backup pruning** (run by `migrate` after marking an entry `applied`):
-    *   Superseded uncommitted `intent` entries (unspent `intent` entries followed by a later `applied` migration whose `from_version < intent.to_version`) do not count toward the three kept backups; they and their files are removed once a later entry is `applied`.
+    *   Once a later migration entry is `applied`, superseded uncommitted `intent` entries (unspent `intent` entries followed by any later migration entry—`applied` or committed-but-unmarked `intent`—whose `from_version < intent.to_version`) do not count toward the three kept backups; they and their files are removed.
     *   Among the remaining committed migration entries, the three with the highest `seq` are kept.
     *   Older entries are removed from `migration-journal.json` durably **before** their backup files are unlinked, so a crash between the two leaves an unnamed file (never restored) and never an entry without its file.
     *   Unnamed backups (written before the journal existed or left by a crash) count as older than every journal entry and are ordered among themselves by filename timestamp, collision counter, and mtime.
