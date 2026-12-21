@@ -201,10 +201,11 @@ def test_case_b_update_to_second_bundle_and_standin_recorder(
     _, cache = _bootstrap_release_a(station_box, box_bundles)
     tar_b = station_box.stage_tarball(box_bundles.release_b.tarball_path, refresh_scripts=False)
 
-    # Box-only stand-in Recorder fixture proves installer's "recording again" check (R3).
+    # Box-only stand-in Recorder fixture proves installer's "recording again" check (R3, M2).
     rec_unit = station_box.install_standin_recorder(_BOX_RECORDER_INSTANCE)
-    pid_before = station_box.unit_properties(rec_unit, ["MainPID"])["MainPID"]
-    assert pid_before.isdigit() and int(pid_before) > 0
+    pid_before = station_box.assert_standin_recording(
+        _BOX_RECORDER_INSTANCE, expected_release_id=box_bundles.release_a.release_id
+    )
 
     # Read-only and dry-run installer invocations never stop or restart a Recorder.
     st_rc, st_doc, _ = station_box.run_installer(["status"])
@@ -213,7 +214,12 @@ def test_case_b_update_to_second_bundle_and_standin_recorder(
         ["--dry-run", "install", "--offline-models", "--models-cache", cache, tar_b]
     )
     assert dry_rc == 0 and dry_doc.get("ok") is True
-    assert station_box.unit_properties(rec_unit, ["MainPID"])["MainPID"] == pid_before
+    assert (
+        station_box.assert_standin_recording(
+            _BOX_RECORDER_INSTANCE, expected_release_id=box_bundles.release_a.release_id
+        )
+        == pid_before
+    )
 
     # Live update from Release A -> Release B.
     up_rc, up_doc, up_res = station_box.run_installer(
@@ -225,7 +231,9 @@ def test_case_b_update_to_second_bundle_and_standin_recorder(
     assert up_doc.get("previous_release") == box_bundles.release_a.release_id
     assert up_doc.get("restarted_units") == [rec_unit]
 
-    pid_after_update = station_box.unit_properties(rec_unit, ["MainPID"])["MainPID"]
+    pid_after_update = station_box.assert_standin_recording(
+        _BOX_RECORDER_INSTANCE, expected_release_id=box_bundles.release_b.release_id
+    )
     assert pid_after_update != pid_before
 
     # Re-running install on the already-current release must NOT stop or restart the Recorder.
@@ -235,7 +243,12 @@ def test_case_b_update_to_second_bundle_and_standin_recorder(
     assert conv_rc == 0 and conv_doc.get("ok") is True
     assert conv_doc.get("already_current") is True
     assert conv_doc.get("restarted_units") == []
-    assert station_box.unit_properties(rec_unit, ["MainPID"])["MainPID"] == pid_after_update
+    assert (
+        station_box.assert_standin_recording(
+            _BOX_RECORDER_INSTANCE, expected_release_id=box_bundles.release_b.release_id
+        )
+        == pid_after_update
+    )
 
     # Stop the stand-in fixture and verify accept_station.py passes on Release B.
     station_box.exec(["systemctl", "stop", rec_unit], check=True)
@@ -246,10 +259,15 @@ def test_case_b_update_to_second_bundle_and_standin_recorder(
 def test_case_c_failed_service_after_switch_rolls_back_automatically(
     station_box: StationBox, box_bundles: BoxBundles
 ) -> None:
-    """R4(c): an update whose service fails after the switch rolls back by itself."""
+    """R3, R4(c) & M2: failed service rolls back and leaves the active Recorder recording on A."""
     _, cache = _bootstrap_release_a(station_box, box_bundles)
     tar_bad = station_box.stage_tarball(
         box_bundles.release_b_failing.tarball_path, refresh_scripts=False
+    )
+
+    rec_unit = station_box.install_standin_recorder(_BOX_RECORDER_INSTANCE)
+    station_box.assert_standin_recording(
+        _BOX_RECORDER_INSTANCE, expected_release_id=box_bundles.release_a.release_id
     )
 
     rc, doc, _ = station_box.run_installer(
@@ -268,37 +286,61 @@ def test_case_c_failed_service_after_switch_rolls_back_automatically(
     assert doc.get("rolled_back") is True
     assert doc.get("failed_unit") == "silvasonic-api.service"
 
-    # Station returned to Release A and all services are healthy again.
+    # Station returned to Release A and the stand-in Recorder is still active & recording on A.
     st_rc, st_doc, _ = station_box.run_installer(["status"])
     assert st_rc == 0
     assert st_doc.get("current") == box_bundles.release_a.release_id
+    station_box.assert_standin_recording(
+        _BOX_RECORDER_INSTANCE, expected_release_id=box_bundles.release_a.release_id
+    )
 
+    station_box.exec(["systemctl", "stop", rec_unit], check=True)
     acc_rc, acc_doc, _ = station_box.run_accept_station(skip_recorder=True, window_s=5)
     assert acc_rc == 0 and acc_doc.get("ok") is True, acc_doc
 
 
 def test_case_d_manual_rollback(station_box: StationBox, box_bundles: BoxBundles) -> None:
-    """R4(d): manual rollback returns current to previous release and converges idempotently."""
+    """R3, R4(d) & M2: manual rollback returns to A, keeps Recorder recording, and is idempotent."""
     _, cache = _bootstrap_release_a(station_box, box_bundles)
     tar_b = station_box.stage_tarball(box_bundles.release_b.tarball_path, refresh_scripts=False)
+
+    rec_unit = station_box.install_standin_recorder(_BOX_RECORDER_INSTANCE)
+    pid_a = station_box.assert_standin_recording(
+        _BOX_RECORDER_INSTANCE, expected_release_id=box_bundles.release_a.release_id
+    )
 
     up_rc, up_doc, _ = station_box.run_installer(
         ["install", "--offline-models", "--models-cache", cache, tar_b]
     )
     assert up_rc == 0 and up_doc.get("release_id") == box_bundles.release_b.release_id
+    pid_b = station_box.assert_standin_recording(
+        _BOX_RECORDER_INSTANCE, expected_release_id=box_bundles.release_b.release_id
+    )
+    assert pid_b != pid_a
 
     rb_rc, rb_doc, rb_res = station_box.run_installer(["rollback"])
     assert rb_rc == 0, f"rollback failed: {rb_res.stdout}\n{rb_res.stderr}"
     assert rb_doc.get("ok") is True
     assert rb_doc.get("release_id") == box_bundles.release_a.release_id
     assert rb_doc.get("changed") is True
+    pid_after_rb = station_box.assert_standin_recording(
+        _BOX_RECORDER_INSTANCE, expected_release_id=box_bundles.release_a.release_id
+    )
+    assert pid_after_rb != pid_b
 
-    # Repeating rollback converges with changed=False and never moves forward.
+    # Repeating rollback converges with changed=False and must NOT stop or restart the Recorder.
     rb2_rc, rb2_doc, _ = station_box.run_installer(["rollback"])
     assert rb2_rc == 0 and rb2_doc.get("ok") is True
     assert rb2_doc.get("changed") is False
     assert rb2_doc.get("release_id") == box_bundles.release_a.release_id
+    assert (
+        station_box.assert_standin_recording(
+            _BOX_RECORDER_INSTANCE, expected_release_id=box_bundles.release_a.release_id
+        )
+        == pid_after_rb
+    )
 
+    station_box.exec(["systemctl", "stop", rec_unit], check=True)
     acc_rc, acc_doc, _ = station_box.run_accept_station(skip_recorder=True, window_s=5)
     assert acc_rc == 0 and acc_doc.get("ok") is True, acc_doc
 
@@ -607,10 +649,51 @@ def test_defect_adr0056_f11_install_into_truly_empty_root(
     assert rc == 0 and doc.get("ok") is True, doc
 
 
+def _seed_continuity_data(station_box: StationBox) -> str:
+    """Seed deterministic recordings, detections, and settings rows; return snapshot JSON path."""
+    res = station_box.exec(
+        [
+            "runuser",
+            "-u",
+            "silvasonic",
+            "--",
+            "python3",
+            "-I",
+            "-B",
+            "/usr/local/lib/silvasonic-box/box_db_continuity.py",
+            "seed",
+            "--database",
+            "/var/lib/silvasonic/database/silvasonic.db",
+        ],
+        check=True,
+    )
+    snapshot_path = "/root/box-continuity-expected.json"
+    station_box.write_file(snapshot_path, res.stdout, mode=0o600, owner="root:root")
+    return snapshot_path
+
+
+def _verify_continuity_data(station_box: StationBox, expected_path: str) -> None:
+    """Assert seeded recordings, detections, and settings survived intact (M1)."""
+    station_box.exec(
+        [
+            "python3",
+            "-I",
+            "-B",
+            "/usr/local/lib/silvasonic-box/box_db_continuity.py",
+            "verify",
+            "--database",
+            "/var/lib/silvasonic/database/silvasonic.db",
+            "--expected",
+            expected_path,
+        ],
+        check=True,
+    )
+
+
 def test_case_f_update_across_schema_change_and_rollback(
     station_box: StationBox, box_bundles: BoxBundles
 ) -> None:
-    """R4(f): update across a schema change (N -> N+1) and roll back cleanly to N."""
+    """R4(f) & M1: update N -> N+1, rollback --restore-database to N, and update again to N+1."""
     _, cache = _bootstrap_release_a(station_box, box_bundles)
     tar_schema = station_box.stage_tarball(
         box_bundles.release_b_schema.tarball_path, refresh_scripts=False
@@ -622,6 +705,8 @@ def test_case_f_update_across_schema_change_and_rollback(
     assert db_before["probe"] is False
     station_id_before = db_before["station_id"]
     assert station_id_before is not None
+
+    expected_data = _seed_continuity_data(station_box)
 
     # Update across schema change N -> N + 1.
     up_rc, up_doc, up_res = station_box.run_installer(
@@ -635,6 +720,7 @@ def test_case_f_update_across_schema_change_and_rollback(
     assert db_after["probe"] is True
     assert db_after["probe_note"] == "migrated"
     assert db_after["station_id"] == station_id_before
+    _verify_continuity_data(station_box, expected_data)
 
     acc_up_rc, acc_up_doc, _ = station_box.run_accept_station(skip_recorder=True, window_s=5)
     assert acc_up_rc == 0 and acc_up_doc.get("ok") is True, acc_up_doc
@@ -655,6 +741,7 @@ def test_case_f_update_across_schema_change_and_rollback(
     assert db_restored["user_version"] == schema_n
     assert db_restored["probe"] is False
     assert db_restored["station_id"] == station_id_before
+    _verify_continuity_data(station_box, expected_data)
 
     # Verify a non-destructive .rollback-* set-aside database was kept.
     set_aside = station_box.exec(
@@ -666,18 +753,34 @@ def test_case_f_update_across_schema_change_and_rollback(
     acc_rb_rc, acc_rb_doc, _ = station_box.run_accept_station(skip_recorder=True, window_s=5)
     assert acc_rb_rc == 0 and acc_rb_doc.get("ok") is True, acc_rb_doc
 
+    # ADR-0056 §6.2: update again across the same move (past last-migration.json and .rollback-*).
+    up2_rc, up2_doc, up2_res = station_box.run_installer(
+        ["install", "--offline-models", "--models-cache", cache, tar_schema]
+    )
+    assert up2_rc == 0, f"second schema upgrade failed: {up2_res.stdout}\n{up2_res.stderr}"
+    assert up2_doc.get("release_id") == box_bundles.release_b_schema.release_id
+    db_again = _read_db_state(station_box)
+    assert db_again["user_version"] == schema_n + 1
+    assert db_again["station_id"] == station_id_before
+    _verify_continuity_data(station_box, expected_data)
+
+    acc_up2_rc, acc_up2_doc, _ = station_box.run_accept_station(skip_recorder=True, window_s=5)
+    assert acc_up2_rc == 0 and acc_up2_doc.get("ok") is True, acc_up2_doc
+
 
 def test_case_f_real_previous_schema_version_migrates_to_head(
     station_box: StationBox, box_bundles: BoxBundles
 ) -> None:
-    """R4(f) & L5: real schema N-1 -> N migration forward and DB restore on rollback.
+    """R4(f) & M1: real schema N-1 -> N -> N-1 -> N with product migrator and seeded rows.
 
-    ``release_prev`` is derived from the head bundle with migration ``N`` dropped
-    (head Python code on schema ``N - 1``), so this test proves the real latest
-    SQL migration forward (plus full ``accept_station.py`` on ``N``) and database
-    restoration via ``rollback --restore-database`` (``user_version`` and columns
-    back to ``N - 1``). End-to-end post-rollback acceptance with matching code and
-    schema is proved by ``test_case_f_update_across_schema_change_and_rollback``.
+    Builds the N-1 database using ``release_prev``'s own
+    ``silvasonic.core.database.migrate`` module as ``silvasonic``, seeds real rows
+    in ``recordings``, ``detections``, and ``settings``, and proves identical data
+    after ``N-1 -> N``, after ``rollback --restore-database``, and after a second
+    install of ``release_a``. Note (L2): ``release_prev`` carries head Python code
+    with migration ``N`` dropped, so post-rollback ``accept_station.py`` with
+    matching code and schema is proved by
+    ``test_case_f_update_across_schema_change_and_rollback``.
     """
     schema_n = box_bundles.release_a.min_schema_version
     if schema_n < 2 or box_bundles.release_prev is None:
@@ -689,59 +792,51 @@ def test_case_f_real_previous_schema_version_migrates_to_head(
     cache = station_box.stage_models_cache(box_bundles.models_cache)
     station_box.init_station_env()
 
-    # Build a real schema-(N-1) station database using migrations 0001..000(N-1).sql from
-    # the bundle itself, owned by silvasonic:silvasonic.
-    seed_py = (
-        "import re, sqlite3, subprocess, tarfile, tempfile\n"
-        "from pathlib import Path\n"
-        f"tb = Path({tar_a!r})\n"
-        f"target_v = {schema_n - 1}\n"
-        "db_dir = Path('/var/lib/silvasonic/database')\n"
-        "db_dir.mkdir(parents=True, exist_ok=True)\n"
-        "db_path = db_dir / 'silvasonic.db'\n"
-        "pat = re.compile(r'/(?P<num>\\d{4})_[a-z0-9_]+\\.sql$')\n"
-        "migs = []\n"
-        "with tempfile.TemporaryDirectory() as td:\n"
-        "    raw = Path(td) / 'r.tar'\n"
-        "    subprocess.run(['zstd', '-q', '-d', '-f', '-o', str(raw), str(tb)], check=True)\n"
-        "    with tarfile.open(raw, 'r:') as tf:\n"
-        "        for m in tf.getmembers():\n"
-        "            if '/silvasonic/core/database/migrations/' not in m.name:\n"
-        "                continue\n"
-        "            hit = pat.search(m.name)\n"
-        "            if hit and int(hit.group('num')) <= target_v:\n"
-        "                fh = tf.extractfile(m)\n"
-        "                assert fh is not None\n"
-        "                migs.append((int(hit.group('num')), fh.read().decode('utf-8')))\n"
-        "migs.sort()\n"
-        "assert len(migs) == target_v, f'expected {target_v} migrations, got {len(migs)}'\n"
-        "con = sqlite3.connect(str(db_path))\n"
-        "try:\n"
-        "    con.execute('PRAGMA journal_mode = WAL')\n"
-        "    con.execute('PRAGMA application_id = 0x5356534E')\n"
-        "    for _num, sql in migs:\n"
-        "        con.executescript(sql)\n"
-        "    con.execute(f'PRAGMA user_version = {target_v}')\n"
-        "    con.commit()\n"
-        "finally:\n"
-        "    con.close()\n"
+    # Install release_prev (schema N-1) with --no-start-target first so we run its own migrator.
+    prev_rc, prev_doc, prev_res = station_box.run_installer(
+        ["install", "--offline-models", "--models-cache", cache, "--no-start-target", tar_prev]
     )
-    station_box.exec(["python3", "-I", "-B", "-c", seed_py], check=True)
+    assert prev_rc == 0 and prev_doc.get("ok") is True, f"{prev_res.stdout}\n{prev_res.stderr}"
+
+    # Build the real N-1 database using release_prev's own product migrator as `silvasonic`.
     station_box.exec(
-        ["chown", "-R", "silvasonic:silvasonic", "/var/lib/silvasonic/database"],
+        [
+            "install",
+            "-d",
+            "-m",
+            "0755",
+            "-o",
+            "silvasonic",
+            "-g",
+            "silvasonic",
+            "/var/lib/silvasonic/database",
+        ],
+        check=True,
+    )
+    prev_python = f"/opt/silvasonic/releases/{box_bundles.release_prev.release_id}/venv/bin/python"
+    station_box.exec(
+        [
+            "runuser",
+            "-u",
+            "silvasonic",
+            "--",
+            prev_python,
+            "-I",
+            "-B",
+            "-m",
+            "silvasonic.core.database.migrate",
+            "--database",
+            "/var/lib/silvasonic/database/silvasonic.db",
+        ],
         check=True,
     )
     db_pre = _read_db_state(station_box)
     assert db_pre["user_version"] == schema_n - 1
     pre_cols = set(db_pre["rec_cols"])
 
-    # Install release_prev (schema N-1) with --no-start-target so previous is a real N-1 release.
-    prev_rc, prev_doc, prev_res = station_box.run_installer(
-        ["install", "--offline-models", "--models-cache", cache, "--no-start-target", tar_prev]
-    )
-    assert prev_rc == 0 and prev_doc.get("ok") is True, f"{prev_res.stdout}\n{prev_res.stderr}"
+    expected_data = _seed_continuity_data(station_box)
 
-    # Upgrade release_prev -> release_a: runs real migration N-1 -> N and creates backup.
+    # Upgrade release_prev -> release_a: runs real migration N-1 -> N over real rows + backup.
     rc, doc, res = station_box.run_installer(
         ["install", "--offline-models", "--models-cache", cache, tar_a]
     )
@@ -749,6 +844,7 @@ def test_case_f_real_previous_schema_version_migrates_to_head(
     assert doc.get("ok") is True
     db_head = _read_db_state(station_box)
     assert db_head["user_version"] == schema_n
+    _verify_continuity_data(station_box, expected_data)
 
     backups = station_box.exec(
         ["sh", "-eu", "-c", "ls -1 /var/lib/silvasonic/database/silvasonic.db.pre-migration-*"],
@@ -772,9 +868,23 @@ def test_case_f_real_previous_schema_version_migrates_to_head(
     db_back = _read_db_state(station_box)
     assert db_back["user_version"] == schema_n - 1
     assert set(db_back["rec_cols"]) == pre_cols
+    _verify_continuity_data(station_box, expected_data)
 
     set_aside = station_box.exec(
         ["sh", "-eu", "-c", "ls -1 /var/lib/silvasonic/database/silvasonic.db.rollback-*"],
         check=True,
     )
     assert set_aside.stdout.strip()
+
+    # ADR-0056 §6.2: update again to release_a across the real migration after rollback.
+    rc2, doc2, res2 = station_box.run_installer(
+        ["install", "--offline-models", "--models-cache", cache, tar_a]
+    )
+    assert rc2 == 0, f"second install of release_a failed: {res2.stdout}\n{res2.stderr}"
+    assert doc2.get("ok") is True
+    db_head2 = _read_db_state(station_box)
+    assert db_head2["user_version"] == schema_n
+    _verify_continuity_data(station_box, expected_data)
+
+    acc2_rc, acc2_doc, _ = station_box.run_accept_station(skip_recorder=True, window_s=5)
+    assert acc2_rc == 0 and acc2_doc.get("ok") is True, acc2_doc

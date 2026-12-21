@@ -52,6 +52,8 @@ INTEGRATION_WORKERS = int(os.environ.get("SILVASONIC_INTEGRATION_WORKERS", "6"))
 SYSTEM_WORKERS = int(os.environ.get("SILVASONIC_SYSTEM_WORKERS", "6"))
 # Station-in-a-box: 4 parallel systemd containers fit a 4-core runner (R7).
 BOX_WORKERS = int(os.environ.get("SILVASONIC_BOX_WORKERS", "4"))
+# Upper bound for `station_box prepare` (box image + Stage 2 bundle + derived variants, L3).
+BOX_PREPARE_TIMEOUT_S = float(os.environ.get("SILVASONIC_BOX_PREPARE_TIMEOUT_S", "2400"))
 
 # Pin native linear-algebra thread pools to 1 thread per xdist worker when unset.
 BLAS_ENV_DEFAULTS: dict[str, str] = {
@@ -609,8 +611,8 @@ def run_e2e() -> int:
     return _pytest("E2E", cmd_e2e())
 
 
-def _prepare_box() -> tuple[int, dict[str, str]]:
-    """Build or reuse the host-arch box image and Stage 2 bundle before pytest starts (D3)."""
+def _prepare_box(*, timeout_s: float | None = None) -> tuple[int, dict[str, str]]:
+    """Build or reuse the host-arch box image and Stage 2 bundle before pytest starts (D3, L3)."""
     configure_podman_env()
     print_header("Preparing station-in-a-box image and Stage 2 bundle")
     cmd = [
@@ -622,13 +624,19 @@ def _prepare_box() -> tuple[int, dict[str, str]]:
         "silvasonic.test_utils.station_box",
         "prepare",
     ]
-    proc = subprocess.run(
-        cmd,
-        cwd=PROJECT_ROOT,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    bound = BOX_PREPARE_TIMEOUT_S if timeout_s is None else timeout_s
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=PROJECT_ROOT,
+            capture_output=True,
+            text=True,
+            timeout=bound,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        print_error(f"Station-in-a-box preparation timed out after {bound:g}s.")
+        return 1, {}
     if proc.stderr:
         print(proc.stderr, end="" if proc.stderr.endswith("\n") else "\n", file=sys.stderr)
     if proc.returncode != 0:
