@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import dataclasses
 import fcntl
-import hashlib
 import shutil
 import subprocess
 from collections.abc import Generator, Iterator
@@ -15,7 +14,9 @@ import pytest
 from silvasonic.test_utils.station_box import (
     BundleInfo,
     StationBox,
+    compute_derived_cache_key,
     create_failing_service_bundle,
+    create_previous_schema_bundle,
     create_schema_upgrade_bundle,
     create_standin_models_cache,
     derive_second_commit,
@@ -38,6 +39,7 @@ class BoxBundles:
     release_b: BundleInfo
     release_b_failing: BundleInfo
     release_b_schema: BundleInfo
+    release_prev: BundleInfo | None
 
 
 def _podman_available() -> tuple[bool, str]:
@@ -59,14 +61,6 @@ def _podman_available() -> tuple[bool, str]:
     return True, proc.stdout.strip()
 
 
-def _file_sha256_short(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as fh:
-        while chunk := fh.read(1024 * 1024):
-            digest.update(chunk)
-    return digest.hexdigest()[:16]
-
-
 @pytest.hookimpl(tryfirst=True, wrapper=True)
 def pytest_runtest_makereport(
     item: pytest.Item, call: pytest.CallInfo[Any]
@@ -80,10 +74,14 @@ def pytest_runtest_makereport(
 
 @pytest.fixture(scope="session")
 def box_image() -> str:
-    """Build or reuse the Debian 13 + systemd + Caddy box image once per content."""
+    """Build or reuse the Debian 13 + systemd + Caddy box image once per content.
+
+    Fails loudly when Podman is unavailable rather than skipping, so the
+    dedicated ``station-box.yml`` gate can never turn green having run nothing (M2).
+    """
     ok, detail = _podman_available()
     if not ok:
-        pytest.skip(f"station-in-a-box requires rootless Podman: {detail}")
+        pytest.fail(f"station-in-a-box requires rootless Podman: {detail}")
     return ensure_box_image(cache_root=REPO_ROOT / ".tmp" / "box-images")
 
 
@@ -93,9 +91,9 @@ def box_bundles(box_image: str) -> BoxBundles:
     _ = box_image
     base_tarball = ensure_stage2_bundle(REPO_ROOT)
     base_info = read_bundle_info(base_tarball)
-    base_sha = _file_sha256_short(base_tarball)
+    derived_key = compute_derived_cache_key(base_tarball)
 
-    derived_root = REPO_ROOT / ".tmp" / "box-derived" / base_sha
+    derived_root = REPO_ROOT / ".tmp" / "box-derived" / derived_key
     derived_root.mkdir(parents=True, exist_ok=True)
     lock_path = derived_root / ".derive.lock"
 
@@ -108,11 +106,13 @@ def box_bundles(box_image: str) -> BoxBundles:
         commit_b = derive_second_commit(base_info.commit)
         commit_bad = derive_second_commit(commit_b)
         commit_schema = derive_second_commit(commit_bad)
+        commit_prev = derive_second_commit(commit_schema)
 
         rel_a_dir = derived_root / "release-a"
         rel_b_dir = derived_root / "release-b"
         rel_bad_dir = derived_root / "release-b-failing"
         rel_schema_dir = derived_root / "release-b-schema"
+        rel_prev_dir = derived_root / "release-prev"
 
         a_existing = sorted(rel_a_dir.glob("silvasonic-*.tar.zst")) if rel_a_dir.is_dir() else []
         a_path = (
@@ -159,6 +159,23 @@ def box_bundles(box_image: str) -> BoxBundles:
             )
         )
 
+        prev_info: BundleInfo | None = None
+        if base_info.min_schema_version >= 2:
+            prev_existing = (
+                sorted(rel_prev_dir.glob("silvasonic-*.tar.zst")) if rel_prev_dir.is_dir() else []
+            )
+            prev_path = (
+                prev_existing[0]
+                if len(prev_existing) == 1
+                else create_previous_schema_bundle(
+                    base_tarball,
+                    rel_prev_dir,
+                    new_commit=commit_prev,
+                    models_override=models_list,
+                )
+            )
+            prev_info = read_bundle_info(prev_path)
+
     return BoxBundles(
         base_bundle=base_tarball,
         models_cache=models_cache_dir,
@@ -166,6 +183,7 @@ def box_bundles(box_image: str) -> BoxBundles:
         release_b=read_bundle_info(b_path),
         release_b_failing=read_bundle_info(bad_path),
         release_b_schema=read_bundle_info(schema_path),
+        release_prev=prev_info,
     )
 
 
@@ -173,8 +191,8 @@ def box_bundles(box_image: str) -> BoxBundles:
 def station_box(box_image: str, request: pytest.FixtureRequest) -> Iterator[StationBox]:
     """Start one fresh, isolated Debian 13 + systemd box per test and remove it on teardown."""
     box = StationBox(box_image, case_name=request.node.name)
-    box.start(boot_timeout=60.0)
     try:
+        box.start(boot_timeout=60.0)
         yield box
     finally:
         rep_call = getattr(request.node, "_box_rep_call", None)

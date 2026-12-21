@@ -13,23 +13,27 @@ Covers ROADMAP Stage 2b (2) and ADR-0056 §6.2:
 - R4(d): Manual ``rollback`` and idempotency.
 - R4(e): Hard container ``SIGKILL`` and restart at three points: during unpack,
   after the switch, and after a pre-switch migration.
-- R4(f): Update across a schema change and back (``N -> N + 1 -> N`` with
-  ``--restore-database``), plus real latest migration (``N - 1 -> N``).
-- R5: Known product defect (ADR-0056 F5a: unattended boot after kill between
-  migration and switch) captured as a strict ``xfail`` test.
+- R4(f): Update across a schema change and back (both synthetic ``N -> N+1 -> N``
+  and the real latest migration ``N-1 -> N -> N-1`` with ``--restore-database``).
+- R5: Known product defects (ADR-0056 F5a and F11) captured as strict,
+  ``raises=AssertionError`` ``xfail`` tests whose setup runs outside the xfail body.
 """
 
 from __future__ import annotations
 
 import json
+import shlex
+from collections.abc import Mapping
 from typing import Any
 
 import pytest
 from silvasonic.test_utils.station_box import (
     ASSETS_DIR,
     EXPECTED_BOX_FAILURES_WITHOUT_SKIP_RECORDER,
+    BoxError,
     StationBox,
     classify_accept_station_result,
+    reap_process,
 )
 
 from tests.box.conftest import BoxBundles
@@ -50,14 +54,17 @@ def _bootstrap_release_a(box: StationBox, bundles: BoxBundles) -> tuple[str, str
     rc, doc, res = box.run_installer(
         ["install", "--offline-models", "--models-cache", cache, tar_a]
     )
-    assert rc == 0, f"Release A install failed (exit {rc}): {res.stdout}\n{res.stderr}"
-    assert doc.get("ok") is True, doc
-    assert doc.get("release_id") == bundles.release_a.release_id
+    if (
+        rc != 0
+        or doc.get("ok") is not True
+        or doc.get("release_id") != bundles.release_a.release_id
+    ):
+        raise BoxError(f"Release A bootstrap failed (exit {rc}): {res.stdout}\n{res.stderr}")
     return tar_a, cache
 
 
 def _read_db_state(box: StationBox) -> dict[str, Any]:
-    """Read SQLite ``user_version``, probe table presence, and station id as ``silvasonic``."""
+    """Read SQLite ``user_version``, columns, probe table, and station id as ``silvasonic``."""
     py = (
         "import json, sqlite3\n"
         "uri = 'file:/var/lib/silvasonic/database/silvasonic.db?mode=ro'\n"
@@ -71,10 +78,11 @@ def _read_db_state(box: StationBox) -> dict[str, Any]:
         "        con.execute('SELECT note FROM _box_schema_probe LIMIT 1').fetchone()[0]\n"
         "        if probe else None\n"
         "    )\n"
+        "    rec_cols = [r[1] for r in con.execute('PRAGMA table_info(recordings)').fetchall()]\n"
         "    row = con.execute(\"SELECT value FROM settings WHERE key = 'station'\").fetchone()\n"
         "    station_id = json.loads(row[0]).get('station_id') if row else None\n"
         "    print(json.dumps({'user_version': ver, 'probe': probe, "
-        "'probe_note': probe_note, 'station_id': station_id}))\n"
+        "'probe_note': probe_note, 'station_id': station_id, 'rec_cols': rec_cols}))\n"
         "finally:\n"
         "    con.close()\n"
     )
@@ -86,13 +94,28 @@ def _read_db_state(box: StationBox) -> dict[str, Any]:
     return parsed
 
 
-def _install_kill_hook(box: StationBox, *, binary_name: str, real_binary: str) -> str:
-    """Place ``kill_hook.sh`` inside ephemeral ``/run/box-hooks/<binary_name>``."""
+def _install_kill_hook(
+    box: StationBox,
+    *,
+    binary_name: str,
+    real_binary: str,
+    config: Mapping[str, str],
+) -> str:
+    """Place ``kill_hook.sh`` and ``<binary_name>.conf`` inside ephemeral ``/run/box-hooks/``.
+
+    Writing configuration into ``/run/box-hooks/<binary_name>.conf`` ensures the
+    hook still reads its settings when ``install._run_tool`` scrubs the
+    environment to ``_minimal_user_env()`` for ``runuser`` (H1).
+    """
+    box.exec(["test", "-x", real_binary], check=True)
     hook_text = (ASSETS_DIR / "kill_hook.sh").read_text(encoding="utf-8")
     hook_path = f"/run/box-hooks/{binary_name}"
     box.write_file(hook_path, hook_text, mode=0o755, owner="root:root")
-    # Sanity-check the real binary exists so the hook never fails on exec.
-    box.exec(["test", "-x", real_binary], check=True)
+
+    conf_lines = [f"BOX_HOOK_REAL={shlex.quote(real_binary)}"]
+    for key, value in sorted(config.items()):
+        conf_lines.append(f"{key}={shlex.quote(value)}")
+    box.write_file(f"{hook_path}.conf", "\n".join(conf_lines) + "\n", mode=0o644, owner="root:root")
     return hook_path
 
 
@@ -127,19 +150,11 @@ def test_case_a_fresh_install_units_acceptance_and_recorder_honesty(
 
     # Staged stand-in model files exist under data root owned by silvasonic.
     station_box.exec(
-        [
-            "test",
-            "-f",
-            "/var/lib/silvasonic/models/birdnet/box-standin-direct.onnx",
-        ],
+        ["test", "-f", "/var/lib/silvasonic/models/birdnet/box-standin-direct.onnx"],
         check=True,
     )
     station_box.exec(
-        [
-            "test",
-            "-f",
-            "/var/lib/silvasonic/models/birdnet/box-standin-member.tflite",
-        ],
+        ["test", "-f", "/var/lib/silvasonic/models/birdnet/box-standin-member.tflite"],
         check=True,
     )
 
@@ -294,6 +309,7 @@ def test_case_e1_hard_kill_during_unpack_and_restart(
     """R4(e.1): hard SIGKILL during unpack -> restart keeps Release A -> re-run reaches B."""
     _, cache = _bootstrap_release_a(station_box, box_bundles)
     tar_b = station_box.stage_tarball(box_bundles.release_b.tarball_path, refresh_scripts=False)
+    rel_b_id = box_bundles.release_b.release_id
 
     proc = station_box.spawn_exec(
         [
@@ -316,7 +332,7 @@ def test_case_e1_hard_kill_during_unpack_and_restart(
                 "/usr/local/lib/silvasonic-box/box_event_wait.py",
                 "wait-unpack",
                 "/opt/silvasonic/releases",
-                box_bundles.release_b.release_id,
+                rel_b_id,
                 "--timeout",
                 "60",
             ],
@@ -326,11 +342,23 @@ def test_case_e1_hard_kill_during_unpack_and_restart(
         assert "EVENT:UNPACK_STARTED" in wait_res.stdout
         station_box.hard_kill()
     finally:
-        proc.wait(timeout=15.0)
+        reap_process(proc)
 
-    # Restart container: Release A still boots cleanly and serves.
+    # Restart container: prove the kill genuinely landed mid-unpack (L2) and Release A boots.
     station_box.start_again(boot_timeout=60.0)
     station_box.wait_for_unit("silvasonic.target", state="active", timeout=60.0)
+
+    staging_check = station_box.exec(
+        ["sh", "-eu", "-c", f"ls -1d /opt/silvasonic/releases/.staging-{rel_b_id}-*"],
+        check=True,
+    )
+    assert f".staging-{rel_b_id}-" in staging_check.stdout
+    final_dir_absent = station_box.exec(
+        ["test", "!", "-e", f"/opt/silvasonic/releases/{rel_b_id}"],
+        check=False,
+    )
+    assert final_dir_absent.returncode == 0, "unpack finished before SIGKILL landed"
+
     st_rc, st_doc, _ = station_box.run_installer(["status"])
     assert st_rc == 0 and st_doc.get("current") == box_bundles.release_a.release_id
 
@@ -339,7 +367,7 @@ def test_case_e1_hard_kill_during_unpack_and_restart(
         ["install", "--offline-models", "--models-cache", cache, tar_b]
     )
     assert up_rc == 0, f"re-run install failed: {up_res.stdout}\n{up_res.stderr}"
-    assert up_doc.get("release_id") == box_bundles.release_b.release_id
+    assert up_doc.get("release_id") == rel_b_id
 
     acc_rc, acc_doc, _ = station_box.run_accept_station(skip_recorder=True, window_s=5)
     assert acc_rc == 0 and acc_doc.get("ok") is True, acc_doc
@@ -352,14 +380,16 @@ def test_case_e2_hard_kill_after_switch_and_restart(
     _, cache = _bootstrap_release_a(station_box, box_bundles)
     tar_b = station_box.stage_tarball(box_bundles.release_b.tarball_path, refresh_scripts=False)
 
-    _install_kill_hook(station_box, binary_name="systemctl", real_binary="/usr/bin/systemctl")
-    hook_env = {
-        "PATH": _BOX_HOOK_PATH,
-        "BOX_HOOK_REAL": "/usr/bin/systemctl",
-        "BOX_HOOK_SYMLINK_PATH": "/opt/silvasonic/current",
-        "BOX_HOOK_SYMLINK_TARGET": f"releases/{box_bundles.release_b.release_id}",
-        "BOX_HOOK_READY_FILE": "/run/box-kill-ready",
-    }
+    _install_kill_hook(
+        station_box,
+        binary_name="systemctl",
+        real_binary="/usr/bin/systemctl",
+        config={
+            "BOX_HOOK_SYMLINK_PATH": "/opt/silvasonic/current",
+            "BOX_HOOK_SYMLINK_TARGET": f"releases/{box_bundles.release_b.release_id}",
+            "BOX_HOOK_READY_FILE": "/run/box-kill-ready",
+        },
+    )
     proc = station_box.spawn_exec(
         [
             "python3",
@@ -371,7 +401,7 @@ def test_case_e2_hard_kill_after_switch_and_restart(
             cache,
             tar_b,
         ],
-        env=hook_env,
+        env={"PATH": _BOX_HOOK_PATH},
     )
     try:
         wait_res = station_box.exec(
@@ -391,7 +421,7 @@ def test_case_e2_hard_kill_after_switch_and_restart(
         assert "EVENT:READY" in wait_res.stdout
         station_box.hard_kill()
     finally:
-        proc.wait(timeout=15.0)
+        reap_process(proc)
 
     # Restart container: current already points to B and services come up on B.
     station_box.start_again(boot_timeout=60.0)
@@ -426,13 +456,15 @@ def _kill_after_pre_switch_migration(box: StationBox, bundles: BoxBundles) -> tu
             owner="silvasonic:silvasonic",
         )
 
-    _install_kill_hook(box, binary_name="runuser", real_binary="/usr/sbin/runuser")
-    hook_env = {
-        "PATH": _BOX_HOOK_PATH,
-        "BOX_HOOK_REAL": "/usr/sbin/runuser",
-        "BOX_HOOK_TRIGGER_FILE": "/opt/silvasonic/last-migration.json",
-        "BOX_HOOK_READY_FILE": "/run/box-kill-ready",
-    }
+    _install_kill_hook(
+        box,
+        binary_name="runuser",
+        real_binary="/usr/sbin/runuser",
+        config={
+            "BOX_HOOK_TRIGGER_FILE": "/opt/silvasonic/last-migration.json",
+            "BOX_HOOK_READY_FILE": "/run/box-kill-ready",
+        },
+    )
     proc = box.spawn_exec(
         [
             "python3",
@@ -444,7 +476,7 @@ def _kill_after_pre_switch_migration(box: StationBox, bundles: BoxBundles) -> tu
             cache,
             tar_schema,
         ],
-        env=hook_env,
+        env={"PATH": _BOX_HOOK_PATH},
     )
     try:
         wait_res = box.exec(
@@ -461,25 +493,55 @@ def _kill_after_pre_switch_migration(box: StationBox, bundles: BoxBundles) -> tu
             timeout=105.0,
             check=True,
         )
-        assert "EVENT:READY" in wait_res.stdout
+        if "EVENT:READY" not in wait_res.stdout:
+            raise BoxError(f"kill hook never triggered: {wait_res.stdout}\n{wait_res.stderr}")
         box.hard_kill()
     finally:
-        proc.wait(timeout=15.0)
+        reap_process(proc)
     return tar_schema, cache
 
 
-def test_case_e3_hard_kill_after_migration_recovers_on_rerun(
+@pytest.fixture
+def box_killed_after_migration(
     station_box: StationBox, box_bundles: BoxBundles
+) -> tuple[StationBox, str, str]:
+    """Setup fixture for R4(e.3) & F5a: kill after pre-switch migration, then reboot.
+
+    Runs outside any ``xfail`` body and raises ``BoxError`` on any setup/harness
+    mismatch so a broken harness becomes a test ERROR rather than a false XFAIL (M1).
+    """
+    tar_schema, cache = _kill_after_pre_switch_migration(station_box, box_bundles)
+    station_box.start_again(boot_timeout=60.0)
+
+    st_rc, st_doc, _ = station_box.run_installer(["status"])
+    if st_rc != 0 or st_doc.get("current") != box_bundles.release_a.release_id:
+        raise BoxError(
+            f"kill did not land before switch: status rc={st_rc}, current={st_doc.get('current')!r}"
+        )
+    db_mid = _read_db_state(station_box)
+    if db_mid["user_version"] != box_bundles.release_b_schema.min_schema_version:
+        raise BoxError(
+            f"kill did not land after migration: DB user_version={db_mid['user_version']!r}, "
+            f"expected {box_bundles.release_b_schema.min_schema_version!r}"
+        )
+
+    mig_props = station_box.unit_properties(
+        "silvasonic-database-migrate.service", ["ActiveState", "Result", "ExecMainStatus"]
+    )
+    if mig_props.get("ActiveState") == "failed" and mig_props.get("ExecMainStatus") != "4":
+        raise BoxError(
+            "silvasonic-database-migrate.service failed with unexpected exit code "
+            f"(expected 4/EXIT_NEWER): {mig_props}"
+        )
+    return station_box, tar_schema, cache
+
+
+def test_case_e3_hard_kill_after_migration_recovers_on_rerun(
+    box_killed_after_migration: tuple[StationBox, str, str],
+    box_bundles: BoxBundles,
 ) -> None:
     """R4(e.3): SIGKILL after pre-switch migration -> restart -> re-run adopts and converges."""
-    tar_schema, cache = _kill_after_pre_switch_migration(station_box, box_bundles)
-
-    # Restart container: current is still Release A while the database is already at N + 1.
-    station_box.start_again(boot_timeout=60.0)
-    st_rc, st_doc, _ = station_box.run_installer(["status"])
-    assert st_rc == 0 and st_doc.get("current") == box_bundles.release_a.release_id
-    db_mid = _read_db_state(station_box)
-    assert db_mid["user_version"] == box_bundles.release_b_schema.min_schema_version
+    station_box, tar_schema, cache = box_killed_after_migration
 
     # Re-running install adopts the incomplete last-migration.json and completes the switch.
     up_rc, up_doc, up_res = station_box.run_installer(
@@ -494,26 +556,55 @@ def test_case_e3_hard_kill_after_migration_recovers_on_rerun(
 
 @pytest.mark.xfail(
     strict=True,
+    raises=AssertionError,
     reason=(
         "Product defect ADR-0056 F5(a): no silvasonic-database-recover.service exists yet; "
         "after a hard kill between pre-switch migration and current switch, booting Release A "
         "against the migrated N+1 database fails silvasonic-database-migrate.service with "
-        "exit 4 and leaves all 5 DB-client services down until an operator intervenes."
+        "exit 4 (EXIT_NEWER) and leaves all 5 DB-client services down until operator intervention."
     ),
 )
 def test_defect_adr0056_f5a_unattended_boot_after_kill_between_migration_and_switch(
-    station_box: StationBox, box_bundles: BoxBundles
+    box_killed_after_migration: tuple[StationBox, str, str],
 ) -> None:
     """R5 strict xfail: unattended boot after kill between migration and switch (ADR-0056 F5a)."""
-    _kill_after_pre_switch_migration(station_box, box_bundles)
-
-    station_box.start_again(boot_timeout=60.0)
+    station_box, _, _ = box_killed_after_migration
     mig_props = station_box.unit_properties(
-        "silvasonic-database-migrate.service", ["ActiveState", "Result"]
+        "silvasonic-database-migrate.service", ["ActiveState", "Result", "ExecMainStatus"]
     )
     api_props = station_box.unit_properties("silvasonic-api.service", ["ActiveState"])
     assert mig_props.get("ActiveState") == "active", mig_props
     assert api_props.get("ActiveState") == "active", api_props
+
+
+@pytest.fixture
+def box_truly_empty_staged(
+    station_box: StationBox, box_bundles: BoxBundles
+) -> tuple[StationBox, str, str]:
+    """Stage bundle and offline cache on a truly empty Debian 13 root (no user/data/gateway.env)."""
+    tar_a = station_box.stage_tarball(box_bundles.release_a.tarball_path)
+    cache = station_box.stage_models_cache(box_bundles.models_cache)
+    return station_box, tar_a, cache
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason=(
+        "Product defect ADR-0056 F11: the bundle cannot yet provision a truly empty root alone "
+        "(no sysusers.d for user silvasonic, no tmpfiles data root before install, and no "
+        "gateway login command before P3/P4); install.py refuses without pre-created host state."
+    ),
+)
+def test_defect_adr0056_f11_install_into_truly_empty_root(
+    box_truly_empty_staged: tuple[StationBox, str, str],
+) -> None:
+    """R5 strict xfail: bundle installs into a truly empty Debian 13 root without pre-setup."""
+    station_box, tar_a, cache = box_truly_empty_staged
+    rc, doc, _ = station_box.run_installer(
+        ["install", "--offline-models", "--models-cache", cache, tar_a]
+    )
+    assert rc == 0 and doc.get("ok") is True, doc
 
 
 def test_case_f_update_across_schema_change_and_rollback(
@@ -579,20 +670,21 @@ def test_case_f_update_across_schema_change_and_rollback(
 def test_case_f_real_previous_schema_version_migrates_to_head(
     station_box: StationBox, box_bundles: BoxBundles
 ) -> None:
-    """R4(f): a database built at real schema N - 1 migrates cleanly to N during install."""
+    """R4(f) & L5: real schema N-1 -> N migration forward and back via --restore-database."""
     schema_n = box_bundles.release_a.min_schema_version
-    if schema_n < 2:
+    if schema_n < 2 or box_bundles.release_prev is None:
         pytest.skip("requires at least 2 real SQL migrations")
 
     station_box.prepare_empty_station_root()
-    tar_a = station_box.stage_tarball(box_bundles.release_a.tarball_path)
+    tar_prev = station_box.stage_tarball(box_bundles.release_prev.tarball_path)
+    tar_a = station_box.stage_tarball(box_bundles.release_a.tarball_path, refresh_scripts=False)
     cache = station_box.stage_models_cache(box_bundles.models_cache)
     station_box.init_station_env()
 
     # Build a real schema-(N-1) station database using migrations 0001..000(N-1).sql from
     # the bundle itself, owned by silvasonic:silvasonic.
     seed_py = (
-        "import os, re, sqlite3, subprocess, tarfile, tempfile\n"
+        "import re, sqlite3, subprocess, tarfile, tempfile\n"
         "from pathlib import Path\n"
         f"tb = Path({tar_a!r})\n"
         f"target_v = {schema_n - 1}\n"
@@ -619,7 +711,7 @@ def test_case_f_real_previous_schema_version_migrates_to_head(
         "try:\n"
         "    con.execute('PRAGMA journal_mode = WAL')\n"
         "    con.execute('PRAGMA application_id = 0x5356534E')\n"
-        "    for num, sql in migs:\n"
+        "    for _num, sql in migs:\n"
         "        con.executescript(sql)\n"
         "    con.execute(f'PRAGMA user_version = {target_v}')\n"
         "    con.commit()\n"
@@ -631,15 +723,24 @@ def test_case_f_real_previous_schema_version_migrates_to_head(
         ["chown", "-R", "silvasonic:silvasonic", "/var/lib/silvasonic/database"],
         check=True,
     )
-    assert _read_db_state(station_box)["user_version"] == schema_n - 1
+    db_pre = _read_db_state(station_box)
+    assert db_pre["user_version"] == schema_n - 1
+    pre_cols = set(db_pre["rec_cols"])
 
-    # Installing Release A runs real migration N-1 -> N and creates a pre-migration backup.
+    # Install release_prev (schema N-1) with --no-start-target so previous is a real N-1 release.
+    prev_rc, prev_doc, prev_res = station_box.run_installer(
+        ["install", "--offline-models", "--models-cache", cache, "--no-start-target", tar_prev]
+    )
+    assert prev_rc == 0 and prev_doc.get("ok") is True, f"{prev_res.stdout}\n{prev_res.stderr}"
+
+    # Upgrade release_prev -> release_a: runs real migration N-1 -> N and creates backup.
     rc, doc, res = station_box.run_installer(
         ["install", "--offline-models", "--models-cache", cache, tar_a]
     )
     assert rc == 0, f"install over N-1 DB failed: {res.stdout}\n{res.stderr}"
     assert doc.get("ok") is True
-    assert _read_db_state(station_box)["user_version"] == schema_n
+    db_head = _read_db_state(station_box)
+    assert db_head["user_version"] == schema_n
 
     backups = station_box.exec(
         ["sh", "-eu", "-c", "ls -1 /var/lib/silvasonic/database/silvasonic.db.pre-migration-*"],
@@ -649,3 +750,23 @@ def test_case_f_real_previous_schema_version_migrates_to_head(
 
     acc_rc, acc_doc, _ = station_box.run_accept_station(skip_recorder=True, window_s=5)
     assert acc_rc == 0 and acc_doc.get("ok") is True, acc_doc
+
+    # Cross the real migration backwards: bare rollback must refuse, --restore-database succeeds.
+    ref_rc, ref_doc, _ = station_box.run_installer(["rollback"])
+    assert ref_rc == 3 and ref_doc.get("requires_choice") is True, ref_doc
+
+    rb_rc, rb_doc, rb_res = station_box.run_installer(["rollback", "--restore-database"])
+    assert rb_rc == 0, f"real-schema rollback failed: {rb_res.stdout}\n{rb_res.stderr}"
+    assert rb_doc.get("ok") is True
+    assert rb_doc.get("release_id") == box_bundles.release_prev.release_id
+    assert rb_doc.get("database_restored") is True
+
+    db_back = _read_db_state(station_box)
+    assert db_back["user_version"] == schema_n - 1
+    assert set(db_back["rec_cols"]) == pre_cols
+
+    set_aside = station_box.exec(
+        ["sh", "-eu", "-c", "ls -1 /var/lib/silvasonic/database/silvasonic.db.rollback-*"],
+        check=True,
+    )
+    assert set_aside.stdout.strip()

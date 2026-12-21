@@ -171,7 +171,8 @@ class TestBoxTierWiring:
         assert xfail_funcs, "expected strict xfail tests for known product defects"
         for name, (_fn, dec) in xfail_funcs.items():
             kw = {k.arg: k.value for k in dec.keywords if k.arg is not None}
-            assert isinstance(kw.get("strict"), ast.Constant) and kw["strict"].value is True, name
+            strict_node = kw.get("strict")
+            assert isinstance(strict_node, ast.Constant) and strict_node.value is True, name
             raises_node = kw.get("raises")
             assert isinstance(raises_node, ast.Name) and raises_node.id == "AssertionError", (
                 f"{name}: xfail must specify raises=AssertionError so harness errors fail loudly"
