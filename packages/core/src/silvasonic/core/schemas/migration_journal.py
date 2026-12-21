@@ -15,9 +15,19 @@ earlier wall-clock time.
 
 from __future__ import annotations
 
-from typing import Annotated, Literal
+from datetime import datetime
+from typing import Annotated, Any, Literal
 
-from pydantic import AwareDatetime, BaseModel, Field, model_validator
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    Field,
+    StrictBool,
+    StrictInt,
+    StrictStr,
+    field_validator,
+    model_validator,
+)
 
 #: Highest ``contract_version`` major version supported by this reader/writer.
 MIGRATION_JOURNAL_CONTRACT_VERSION = 1
@@ -35,10 +45,20 @@ BARE_FILENAME_PATTERN = (
 MigrationEntryState = Literal["intent", "applied"]
 
 
+def _reject_non_rfc3339_timestamp(value: Any) -> Any:
+    """Reject numeric Unix timestamps so Pydantic matches JSON Schema ``date-time``."""
+    if value is None or isinstance(value, datetime):
+        return value
+    if not isinstance(value, str) or ("T" not in value and "t" not in value):
+        msg = "timestamp must be an RFC 3339 date-time string"
+        raise ValueError(msg)
+    return value
+
+
 class MigrationJournalMigrationEntry(BaseModel):
     """One schema migration run that had pending files to apply (ADR-0056 §2.3)."""
 
-    seq: int = Field(
+    seq: StrictInt = Field(
         ge=1,
         description=(
             "Monotonically increasing entry number in writing order; "
@@ -54,21 +74,21 @@ class MigrationJournalMigrationEntry(BaseModel):
             "commits, updated to 'applied' once committed"
         ),
     )
-    from_version: int = Field(
+    from_version: StrictInt = Field(
         ge=1,
         description="SQLite PRAGMA user_version of the database before this migration",
     )
-    to_version: int = Field(
+    to_version: StrictInt = Field(
         ge=2,
         description="Target SQLite PRAGMA user_version this migration advances to (> from_version)",
     )
-    backup: str = Field(
+    backup: StrictStr = Field(
         min_length=1,
         max_length=255,
         pattern=BARE_FILENAME_PATTERN,
         description="Bare filename of the pre-migration backup in the database directory",
     )
-    release: str | None = Field(
+    release: StrictStr | None = Field(
         default=None,
         min_length=1,
         max_length=128,
@@ -86,13 +106,18 @@ class MigrationJournalMigrationEntry(BaseModel):
             "Optional UTC RFC 3339 timestamp recorded when state transitioned to 'applied'"
         ),
     )
-    hold: bool = Field(
+    hold: StrictBool = Field(
         default=False,
         description=(
             "When true, the recover unit refuses to restore this entry's backup "
             "(TO-BE in P2: set by install.py rollback --keep-database)"
         ),
     )
+
+    @field_validator("recorded_at", "applied_at", mode="before")
+    @classmethod
+    def _validate_timestamp_type(cls, value: Any) -> Any:
+        return _reject_non_rfc3339_timestamp(value)
 
     @model_validator(mode="after")
     def _validate_versions(self) -> MigrationJournalMigrationEntry:
@@ -108,7 +133,7 @@ class MigrationJournalMigrationEntry(BaseModel):
 class MigrationJournalRestoreEntry(BaseModel):
     """One recovery restore performed by the recover unit (ADR-0056 §2.4)."""
 
-    seq: int = Field(
+    seq: StrictInt = Field(
         ge=1,
         description=(
             "Monotonically increasing entry number in writing order; "
@@ -118,28 +143,28 @@ class MigrationJournalRestoreEntry(BaseModel):
     kind: Literal["restore"] = Field(
         description="Discriminator identifying a database restore entry",
     )
-    spends_seq: int = Field(
+    spends_seq: StrictInt = Field(
         ge=1,
         description=(
             "Entry number (seq) of the migration entry this restore spent; "
             "a spent migration entry is never selected as a recovery candidate again"
         ),
     )
-    from_version: int = Field(
+    from_version: StrictInt = Field(
         ge=2,
         description="SQLite PRAGMA user_version of the newer database that was set aside",
     )
-    to_version: int = Field(
+    to_version: StrictInt = Field(
         ge=1,
         description="SQLite PRAGMA user_version of the backup restored into place (< from_version)",
     )
-    backup: str = Field(
+    backup: StrictStr = Field(
         min_length=1,
         max_length=255,
         pattern=BARE_FILENAME_PATTERN,
         description="Bare filename of the backup copied into place in the database directory",
     )
-    set_aside: str = Field(
+    set_aside: StrictStr = Field(
         min_length=1,
         max_length=255,
         pattern=BARE_FILENAME_PATTERN,
@@ -147,7 +172,7 @@ class MigrationJournalRestoreEntry(BaseModel):
             "Bare filename of the displaced database file set aside in the database directory"
         ),
     )
-    release: str | None = Field(
+    release: StrictStr | None = Field(
         default=None,
         min_length=1,
         max_length=128,
@@ -159,6 +184,11 @@ class MigrationJournalRestoreEntry(BaseModel):
             "(informational only; never used for ordering)"
         ),
     )
+
+    @field_validator("recorded_at", mode="before")
+    @classmethod
+    def _validate_timestamp_type(cls, value: Any) -> Any:
+        return _reject_non_rfc3339_timestamp(value)
 
     @model_validator(mode="after")
     def _validate_restore_bounds(self) -> MigrationJournalRestoreEntry:
@@ -186,7 +216,7 @@ MigrationJournalEntry = Annotated[
 class MigrationJournal(BaseModel):
     """Top-level ``migration-journal.json`` document beside the station SQLite database."""
 
-    contract_version: int = Field(
+    contract_version: StrictInt = Field(
         default=1,
         ge=1,
         description=(
