@@ -1234,7 +1234,9 @@ class TestCrossRunGapEdgeCases:
         ]
         assert warn_live == [stem_live]
 
-    async def test_new_unsynced_run_after_clock_regression_emits_gap(self, tmp_path: Path) -> None:
+    async def test_new_unsynced_run_after_clock_regression_holds_its_gap(
+        self, tmp_path: Path
+    ) -> None:
         """M1/R5: Synced A -> unsynced earlier B promotes B without emitting uncorrected gap."""
         ws = "mic-01"
         jpath = tmp_path / ws / "journal" / "segments-2027-03-01.jsonl"

@@ -2744,12 +2744,14 @@ requires-dist = [{ name = "silvasonic-core", editable = "packages/core" }]
 name = "silvasonic-processor"
 source = { editable = "services/processor" }
 dependencies = [
+    { name = "numpy" },
     { name = "silvasonic-core", extra = ["enrichment"] },
     { name = "soundfile" },
 ]
 
 [package.metadata]
 requires-dist = [
+    { name = "numpy" },
     { name = "silvasonic-core", extras = ["enrichment"], editable = "packages/core" },
     { name = "soundfile", specifier = ">=0.12.0" },
 ]
