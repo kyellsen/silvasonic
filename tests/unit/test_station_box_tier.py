@@ -15,7 +15,10 @@ Verifies:
 from __future__ import annotations
 
 import ast
+import os
 import re
+import subprocess
+import sys
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -147,6 +150,98 @@ class TestBoxTierWiring:
             assert found, f"{tf} defines no tests"
             for _line, name, marks in found:
                 assert marks == {"box"}, f"{tf}::{name} has marks {marks}"
+
+    def test_r5_xfail_tests_are_strict_narrow_and_cover_f5a_and_f11(self) -> None:
+        """M1: strict xfail tests must narrow raises=AssertionError and cover F5a and F11."""
+        test_file = _ROOT / "tests" / "box" / "test_station_box.py"
+        tree = ast.parse(test_file.read_text(encoding="utf-8"), filename=str(test_file))
+
+        xfail_funcs: dict[str, tuple[ast.FunctionDef, ast.Call]] = {}
+        for node in tree.body:
+            if not isinstance(node, ast.FunctionDef) or not node.name.startswith("test_"):
+                continue
+            for dec in node.decorator_list:
+                if (
+                    isinstance(dec, ast.Call)
+                    and isinstance(dec.func, ast.Attribute)
+                    and dec.func.attr == "xfail"
+                ):
+                    xfail_funcs[node.name] = (node, dec)
+
+        assert xfail_funcs, "expected strict xfail tests for known product defects"
+        for name, (_fn, dec) in xfail_funcs.items():
+            kw = {k.arg: k.value for k in dec.keywords if k.arg is not None}
+            assert isinstance(kw.get("strict"), ast.Constant) and kw["strict"].value is True, name
+            raises_node = kw.get("raises")
+            assert isinstance(raises_node, ast.Name) and raises_node.id == "AssertionError", (
+                f"{name}: xfail must specify raises=AssertionError so harness errors fail loudly"
+            )
+
+        # F5a xfail uses a setup fixture instead of running kill logic inside xfail body.
+        f5a_names = [n for n in xfail_funcs if "f5a" in n]
+        assert len(f5a_names) == 1, f5a_names
+        f5a_fn = xfail_funcs[f5a_names[0]][0]
+        f5a_args = [arg.arg for arg in f5a_fn.args.args]
+        assert "box_killed_after_migration" in f5a_args, f5a_args
+
+        # F11 xfail exists and tests a truly empty root without prepare_empty_station_root.
+        f11_names = [n for n in xfail_funcs if "f11" in n]
+        assert len(f11_names) == 1, f11_names
+        f11_src = ast.unparse(xfail_funcs[f11_names[0]][0])
+        assert "prepare_empty_station_root" not in f11_src
+
+    def test_box_tier_fails_loudly_without_podman_instead_of_skipping(self, tmp_path: Path) -> None:
+        """M2: running the box tier without Podman must fail, never silently skip with exit 0."""
+        empty_bin = tmp_path / "empty-bin"
+        empty_bin.mkdir()
+        env = {
+            **os.environ,
+            "PATH": str(empty_bin),
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                "tests/box/test_station_box.py",
+                "-k",
+                "test_case_a_fresh_install_units_acceptance_and_recorder_honesty",
+                "-m",
+                "box",
+                "-p",
+                "no:cacheprovider",
+                "-p",
+                "no:cov",
+                f"--basetemp={tmp_path / 'pt'}",
+                "-q",
+            ],
+            cwd=_ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode != 0, (
+            f"box tier silently exited 0 without Podman:\n{proc.stdout}\n{proc.stderr}"
+        )
+        assert "skipped" not in proc.stdout.lower()
+
+    def test_e1_asserts_staging_remnant_and_uses_reap_process(self) -> None:
+        """L2 & L3: e1 verifies .staging- remnant after kill and uses reap_process in finally."""
+        test_file = _ROOT / "tests" / "box" / "test_station_box.py"
+        src = test_file.read_text(encoding="utf-8")
+        tree = ast.parse(src, filename=str(test_file))
+        e1_fn = next(
+            node
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef)
+            and node.name == "test_case_e1_hard_kill_during_unpack_and_restart"
+        )
+        e1_src = ast.unparse(e1_fn)
+        assert ".staging-" in e1_src
+        assert "reap_process" in e1_src
+        assert "proc.wait(timeout=" not in src
 
 
 @pytest.mark.unit

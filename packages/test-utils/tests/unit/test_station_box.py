@@ -30,13 +30,16 @@ from silvasonic.test_utils.station_box import (
     DEBIAN13_IMAGE,
     RUST_DEBIAN13_IMAGE,
     BoxError,
+    StationBox,
     build_image_cmd,
     classify_accept_station_result,
     compute_box_image_key,
     compute_builder_image_key,
     compute_bundle_content_key,
+    compute_derived_cache_key,
     cp_to_cmd,
     create_failing_service_bundle,
+    create_previous_schema_bundle,
     create_schema_upgrade_bundle,
     create_standin_models_cache,
     derive_second_commit,
@@ -47,11 +50,13 @@ from silvasonic.test_utils.station_box import (
     parse_systemd_state,
     parse_unit_list,
     parse_unit_properties,
+    reap_process,
     repack_bundle,
     resolve_prebuilt_bundle,
     rm_cmd,
     run_container_cmd,
     start_cmd,
+    web_build_is_fresh,
 )
 from silvasonic.test_utils.station_box.box import ASSETS_DIR
 
@@ -259,20 +264,57 @@ class TestPinnedDigestsAndContentKeys:
         (repo / "scripts" / "build_release.py").write_text("# builder\n")
         (repo / "docs" / "notes" / "scratch.md").write_text("# note\n")
 
-        commit = "a" * 40
-        k1 = compute_bundle_content_key(repo, arch="amd64", commit=commit)
-        k2 = compute_bundle_content_key(repo, arch="amd64", commit=commit)
+        k1 = compute_bundle_content_key(repo, arch="amd64")
+        k2 = compute_bundle_content_key(repo, arch="amd64")
         assert k1 == k2
 
         # Unrelated docs change does not invalidate the bundle key.
         (repo / "docs" / "notes" / "scratch.md").write_text("# changed note\n")
-        assert compute_bundle_content_key(repo, arch="amd64", commit=commit) == k1
+        assert compute_bundle_content_key(repo, arch="amd64") == k1
 
-        # Changing a bundle input, arch, or commit invalidates the key.
+        # Changing a bundle input or arch invalidates the key.
         (repo / "deploy" / "native" / "install.py").write_text("print('v2')\n")
-        assert compute_bundle_content_key(repo, arch="amd64", commit=commit) != k1
-        assert compute_bundle_content_key(repo, arch="arm64", commit=commit) != k1
-        assert compute_bundle_content_key(repo, arch="amd64", commit="b" * 40) != k1
+        assert compute_bundle_content_key(repo, arch="amd64") != k1
+        assert compute_bundle_content_key(repo, arch="arm64") != k1
+
+    def test_web_build_freshness_rejects_stale_build_and_accepts_fresh(
+        self, tmp_path: Path
+    ) -> None:
+        """L1: stale web/build older than web/ sources is rejected."""
+        repo = tmp_path / "repo"
+        src_file = repo / "web" / "src" / "App.svelte"
+        build_idx = repo / "web" / "build" / "index.html"
+        src_file.parent.mkdir(parents=True)
+        src_file.write_text("<h1>v1</h1>\n", encoding="utf-8")
+        assert web_build_is_fresh(repo) is False
+
+        build_idx.parent.mkdir(parents=True)
+        build_idx.write_text("<!doctype html>\n", encoding="utf-8")
+        os.utime(src_file, (1_700_000_000, 1_700_000_000))
+        os.utime(build_idx, (1_700_000_100, 1_700_000_100))
+        assert web_build_is_fresh(repo) is True
+
+        # Source newer than build/index.html -> stale.
+        os.utime(src_file, (1_700_000_200, 1_700_000_200))
+        assert web_build_is_fresh(repo) is False
+
+    def test_derived_cache_key_tracks_base_bundle_and_repacker_code(self, tmp_path: Path) -> None:
+        """L4: derived bundle cache key tracks both the base tarball and bundle.py."""
+        tb = tmp_path / "base.tar.zst"
+        tb.write_bytes(b"base-v1")
+        mod = tmp_path / "bundle.py"
+        mod.write_text("# repacker v1\n", encoding="utf-8")
+
+        k1 = compute_derived_cache_key(tb, bundle_module=mod)
+        assert k1 == compute_derived_cache_key(tb, bundle_module=mod)
+
+        mod.write_text("# repacker v2\n", encoding="utf-8")
+        k2 = compute_derived_cache_key(tb, bundle_module=mod)
+        assert k2 != k1
+
+        tb.write_bytes(b"base-v2")
+        k3 = compute_derived_cache_key(tb, bundle_module=mod)
+        assert k3 != k2
 
 
 @pytest.mark.unit
@@ -323,6 +365,38 @@ class TestPodmanCommandBuilders:
         j_cmd = journal_cmd("box-1", lines=150)
         assert j_cmd[:3] == ["podman", "exec", "box-1"]
         assert "journalctl" in j_cmd and "150" in j_cmd
+
+    def test_station_box_start_removes_container_when_boot_does_not_settle(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """M3: if wait_for_boot fails after podman run, start() removes the container."""
+        calls: list[list[str]] = []
+
+        def fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            calls.append(list(cmd))
+            if cmd[:2] == ["podman", "run"]:
+                return subprocess.CompletedProcess(cmd, 0, "cid123\n", "")
+            if "wait-boot" in cmd:
+                return subprocess.CompletedProcess(cmd, 1, "starting\n", "timeout")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        monkeypatch.setattr(subprocess, "run", fake_run)
+        box = StationBox("localhost/silvasonic-box:test", case_name="boot-fail")
+        with pytest.raises(BoxError, match="did not settle"):
+            box.start(boot_timeout=1.0)
+
+        assert any(cmd[:3] == ["podman", "rm", "-f"] and box.name in cmd for cmd in calls), calls
+
+    def test_reap_process_kills_hung_child_without_raising(self) -> None:
+        """L3: reap_process terminates a still-running child cleanly without masking errors."""
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(60)"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        reap_process(proc, timeout=2.0)
+        assert proc.poll() is not None
 
 
 @pytest.mark.unit
@@ -514,6 +588,34 @@ class TestBundleRepacking:
         assert "CREATE TABLE _box_schema_probe" in upg_members[mig_rel].decode()
         assert any(a["path"] == mig_rel for a in upg_mf["artifacts"])
 
+    def test_create_previous_schema_bundle_drops_latest_migration_and_decrements_schema(
+        self, tmp_path: Path
+    ) -> None:
+        """L5: derive a schema-(N-1) bundle to cross the real N-1 -> N migration backwards."""
+        src = _make_synthetic_stage2_bundle(tmp_path / "src", min_schema_version=7)
+        prev = create_previous_schema_bundle(
+            src,
+            tmp_path / "prev",
+            new_commit="eeeeeeee11111111222222223333333344444444",
+        )
+        prev_mf, prev_members = _read_bundle_members(prev)
+        assert prev_mf["min_schema_version"] == 6
+        dropped = (
+            "venv/lib/python3.14/site-packages/silvasonic/core/database/migrations/0007_step_7.sql"
+        )
+        kept = (
+            "venv/lib/python3.14/site-packages/silvasonic/core/database/migrations/0006_step_6.sql"
+        )
+        assert dropped not in prev_members
+        assert kept in prev_members
+        by_path = {a["path"]: a for a in prev_mf["artifacts"]}
+        assert dropped not in by_path
+        assert kept in by_path
+        for rel, data in prev_members.items():
+            if rel == "manifest.json":
+                continue
+            assert by_path[rel]["sha256"] == hashlib.sha256(data).hexdigest(), rel
+
     def test_resolve_prebuilt_bundle_env(self, tmp_path: Path) -> None:
         assert resolve_prebuilt_bundle(env={}) is None
         bundle = tmp_path / "prebuilt.tar.zst"
@@ -600,6 +702,49 @@ class TestInBoxScriptsSyntaxAndDryCalls:
         )
         assert res_hit.returncode == 0
         assert sentinel.is_file()
+
+    def test_kill_hook_works_through_install_run_tool_for_runuser(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """H1: kill_hook.sh keeps its config when install._run_tool scrubs runuser env."""
+        inst_spec = importlib.util.spec_from_file_location(
+            "_box_test_install_h1", _REPO_ROOT / "deploy" / "native" / "install.py"
+        )
+        assert inst_spec is not None and inst_spec.loader is not None
+        inst_mod = importlib.util.module_from_spec(inst_spec)
+        sys.modules["_box_test_install_h1"] = inst_mod
+        inst_spec.loader.exec_module(inst_mod)
+
+        hook_dir = tmp_path / "box-hooks"
+        hook_dir.mkdir()
+        hook_bin = hook_dir / "runuser"
+        hook_bin.write_text((ASSETS_DIR / "kill_hook.sh").read_text(encoding="utf-8"))
+        hook_bin.chmod(0o755)
+
+        real_echo = "/usr/bin/echo" if Path("/usr/bin/echo").exists() else "/bin/echo"
+        trigger = tmp_path / "last-migration.json"
+        ready = tmp_path / "ready"
+        (hook_dir / "runuser.conf").write_text(
+            f"BOX_HOOK_REAL={real_echo}\n"
+            f"BOX_HOOK_TRIGGER_FILE={trigger}\n"
+            f"BOX_HOOK_READY_FILE={ready}\n"
+            "BOX_HOOK_HOLD_S=0\n",
+            encoding="utf-8",
+        )
+
+        monkeypatch.setenv("PATH", f"{hook_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}")
+
+        # Pass-through before trigger file exists: _run_tool scrubs env to _minimal_user_env().
+        proc_pass = inst_mod._run_tool(["runuser", "pass-ok"], check=False)
+        assert proc_pass.returncode == 0, proc_pass.stderr
+        assert proc_pass.stdout.strip() == "pass-ok"
+        assert not ready.exists()
+
+        # Once trigger file exists, hook writes ready file even under scrubbed env.
+        trigger.write_text("{}", encoding="utf-8")
+        proc_hit = inst_mod._run_tool(["runuser", "hit-ok"], check=False)
+        assert proc_hit.returncode == 0, proc_hit.stderr
+        assert ready.is_file()
 
     def test_standin_recorder_dry_call_matches_installer_contract(self, tmp_path: Path) -> None:
         script = ASSETS_DIR / "standin_recorder.py"
