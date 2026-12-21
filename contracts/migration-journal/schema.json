@@ -87,7 +87,7 @@
         },
         "hold": {
           "default": false,
-          "description": "When true (set by rollback --keep-database), the recover unit refuses to restore this entry's backup",
+          "description": "When true, the recover unit refuses to restore this entry's backup (TO-BE in P2: set by install.py rollback --keep-database)",
           "title": "Hold",
           "type": "boolean"
         }

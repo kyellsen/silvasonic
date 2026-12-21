@@ -89,8 +89,8 @@ class MigrationJournalMigrationEntry(BaseModel):
     hold: bool = Field(
         default=False,
         description=(
-            "When true (set by rollback --keep-database), the recover unit refuses to "
-            "restore this entry's backup"
+            "When true, the recover unit refuses to restore this entry's backup "
+            "(TO-BE in P2: set by install.py rollback --keep-database)"
         ),
     )
 
