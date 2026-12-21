@@ -9,6 +9,7 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import textwrap
 import threading
 import time
@@ -590,6 +591,59 @@ class TestUnixSocketPathLimit:
 
         assert not socket_dir.exists()
         assert not deep_root.exists()
+
+    def test_disk_tmpdir_keeps_harness_sockets_short_and_off_slash_tmp(
+        self,
+        tmp_path: Path,
+        tmp_path_factory: pytest.TempPathFactory,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """R4: when TMPDIR points at an on-disk test dir, sockets stay under TMPDIR and <= 107 B."""
+        simulated_var_tmp = Path("/var/tmp/silvasonic-tests-4294967294")
+        basetemp = tmp_path_factory.getbasetemp()
+        pad = max(
+            0,
+            len(str(simulated_var_tmp).encode("utf-8")) - len(str(basetemp).encode("utf-8")) - 3,
+        )
+        disk_tmpdir = basetemp / ("dt" + "0" * pad)
+        disk_tmpdir.mkdir(mode=0o700, exist_ok=True)
+        # Prove the real /var/tmp/silvasonic-tests-<uid> layout fits even for a 10-digit UID.
+        assert len(str(simulated_var_tmp).encode("utf-8")) <= len(str(disk_tmpdir).encode("utf-8"))
+        for sock_name in ("nh.sock", "ca.sock", "n0.sock", "network-helper.sock"):
+            worst_case = simulated_var_tmp / "sn-12345678" / sock_name
+            assert len(str(worst_case).encode("utf-8")) <= MAX_UNIX_SOCKET_PATH_BYTES
+
+        monkeypatch.setenv("TMPDIR", str(disk_tmpdir))
+        monkeypatch.setattr(tempfile, "tempdir", None)
+
+        deep_basetemp = tmp_path
+        while len(str(deep_basetemp).encode("utf-8")) < 200:
+            deep_basetemp = deep_basetemp / ("segment_" + "x" * 24)
+        deep_root = deep_basetemp / "station"
+
+        with NativeStationHarness(deep_root, basetemp=deep_basetemp) as harness:
+            assert harness.socket_dir.is_relative_to(disk_tmpdir)
+            assert not harness.socket_dir.is_relative_to(Path("/tmp"))
+            assert len(str(harness.network_helper_socket_path).encode("utf-8")) <= (
+                MAX_UNIX_SOCKET_PATH_BYTES
+            )
+            proc = harness.start_command(
+                "controller",
+                [
+                    sys.executable,
+                    "-c",
+                    (
+                        "import os, socket; "
+                        "s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM); "
+                        "s.sendto(b'READY=1', os.environ['NOTIFY_SOCKET']); s.close()"
+                    ),
+                ],
+                service="controller",
+            )
+            assert proc.notify is not None
+            assert proc.notify.path.is_relative_to(disk_tmpdir)
+            assert len(str(proc.notify.path).encode("utf-8")) <= MAX_UNIX_SOCKET_PATH_BYTES
+            proc.wait_for_notify("READY=1", timeout=5.0)
 
 
 @pytest.mark.unit
