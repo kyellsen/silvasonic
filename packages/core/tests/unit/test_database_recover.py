@@ -8,6 +8,7 @@ hygiene, and fault-hook crashes at every write boundary of restore.
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -499,3 +500,222 @@ class TestRecoverFaultHooksAndHygiene:
             [sys.executable, "-c", code], capture_output=True, text=True, check=True
         )
         assert loaded.stdout.strip() == "[]"
+
+    def _kill_recover_in_child(self, db_path: Path, crash_stage: str) -> None:
+        """Invoke ``recover.run`` in a child process and hard-kill via ``os._exit(137)``."""
+        script = (
+            "import os\n"
+            "from pathlib import Path\n"
+            "from silvasonic.core.database import recover\n"
+            f"target_stage = {crash_stage!r}\n"
+            "def hook(stage: str) -> None:\n"
+            "    if stage == target_stage:\n"
+            "        os._exit(137)\n"
+            f"recover.run(Path({str(db_path)!r}), fault_hook=hook)\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 137, (
+            f"expected child os._exit(137) at {crash_stage}, got {proc.returncode}: "
+            f"{proc.stdout}\n{proc.stderr}"
+        )
+
+    @pytest.mark.parametrize(
+        "crash_stage",
+        [
+            "recover.after_replace_db",
+            "recover.before_journal_write",
+        ],
+    )
+    def test_m1_real_kill_after_swap_records_restore_on_rerun_and_keeps_newest_set_aside(
+        self, tmp_path: Path, crash_stage: str
+    ) -> None:
+        """Review M1: hard kill between DB swap and journal append must not drop S2 on prune."""
+        db_path = tmp_path / "silvasonic.db"
+        rel_next = next_release(REBUILD_MODULES)
+
+        # 1. First migration (#1) + completed restore (#2 -> S1).
+        _make_db_at(db_path)
+        mig.run(db_path, available=rel_next)
+        res1 = rec.run(db_path)
+        assert res1.set_aside is not None
+        s1 = res1.set_aside
+
+        # 2. Second migration (#3) + write sentinel row under newer release.
+        mig.run(db_path, available=rel_next)
+        conn = connect(db_path)
+        try:
+            conn.execute(
+                "INSERT INTO modules (id, enabled, note, updated_at) "
+                "VALUES ('written_under_new_release_2', 1, 'keep_me', 200)"
+            )
+        finally:
+            conn.close()
+
+        # 3. Hard-kill restore #2 via os._exit(137) after swap and before journal append.
+        self._kill_recover_in_child(db_path, crash_stage)
+        assert schema_version(db_path) == V
+
+        # 4. Re-run recover (next boot) -> must finalize restore entry #4 spending #3!
+        rec.run(db_path)
+        doc = _read_journal(db_path)
+        restore_entries = [e for e in doc["entries"] if e["kind"] == "restore"]
+        assert [e["spends_seq"] for e in restore_entries] == [1, 3]
+        s2 = tmp_path / restore_entries[-1]["set_aside"]
+        assert s2.is_file() and s2 != s1
+
+        # 5. Completed update prunes set-aside -> S2 (with sentinel row) survives, S1 removed!
+        prune_res = mig.prune_set_aside(db_path)
+        assert prune_res.kept == s2
+        assert s2.is_file()
+        assert not s1.exists()
+        check_conn = connect(s2)
+        try:
+            ids = {str(r[0]) for r in check_conn.execute("SELECT id FROM modules").fetchall()}
+        finally:
+            check_conn.close()
+        assert "written_under_new_release_2" in ids
+
+    @pytest.mark.parametrize(
+        "crash_stage",
+        [
+            "recover.after_copy_tmp",
+            "recover.after_link_set_aside",
+            "recover.after_move_sidecars",
+            "recover.after_replace_db",
+            "recover.before_journal_write",
+            "recover.after_journal_write",
+        ],
+    )
+    def test_l2_real_kill_temp_files_cleaned_up_on_rerun(
+        self, tmp_path: Path, crash_stage: str
+    ) -> None:
+        """Review L2: real os._exit(137) leaves no DB-sized temp copy after re-run."""
+        db_path = tmp_path / "silvasonic.db"
+        _migrate_to_v_plus_1(db_path)
+
+        self._kill_recover_in_child(db_path, crash_stage)
+        assert db_path.is_file()
+
+        res = rec.run(db_path)
+        assert res.after == V
+        assert schema_version(db_path) == V
+        assert list(tmp_path.glob(f".{db_path.name}.recover.*")) == []
+        assert list(tmp_path.glob(f".{db_path.name}.recover-pending*")) == []
+        assert list(tmp_path.glob(f".{mig.JOURNAL_FILENAME}.tmp.*")) == []
+
+        doc = _read_journal(db_path)
+        restore_entries = [e for e in doc["entries"] if e["kind"] == "restore"]
+        assert len(restore_entries) == 1
+        assert restore_entries[0]["spends_seq"] == 1
+
+    def test_l5_restore_fsyncs_temp_file_before_replace_and_directory_after(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Review L5: prove file fsync precedes os.replace and directory fsync follows it."""
+        db_path = tmp_path / "silvasonic.db"
+        _migrate_to_v_plus_1(db_path)
+
+        events: list[tuple[str, str]] = []
+        real_fsync = os.fsync
+        real_replace = os.replace
+
+        def _fd_target(fd: int) -> str:
+            try:
+                return os.readlink(f"/proc/self/fd/{fd}")
+            except OSError:
+                return f"fd:{fd}"
+
+        def tracked_fsync(fd: int) -> None:
+            events.append(("fsync", _fd_target(fd)))
+            real_fsync(fd)
+
+        def tracked_replace(
+            src: str | os.PathLike[str],
+            dst: str | os.PathLike[str],
+            *,
+            src_dir_fd: int | None = None,
+            dst_dir_fd: int | None = None,
+        ) -> None:
+            src_s = str(src)
+            dst_s = str(dst)
+            events.append(("replace", f"{src_s}->{dst_s}"))
+            if src_dir_fd is None and dst_dir_fd is None:
+                real_replace(src, dst)
+            else:
+                real_replace(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+        monkeypatch.setattr(os, "fsync", tracked_fsync)
+        monkeypatch.setattr(os, "replace", tracked_replace)
+
+        res = rec.run(db_path)
+        assert res.action == "restored"
+
+        # 1. Database swap: temp copy fsync -> os.replace(tmp, silvasonic.db) -> db_dir fsync.
+        db_replace_idx = next(
+            i
+            for i, (op, detail) in enumerate(events)
+            if op == "replace" and detail.endswith(f"->{db_path.name}")
+        )
+        assert any(
+            op == "fsync" and f".{db_path.name}.recover." in detail
+            for op, detail in events[:db_replace_idx]
+        ), f"missing temp DB fsync before replace: {events}"
+        assert any(
+            op == "fsync" and detail == str(tmp_path) for op, detail in events[db_replace_idx + 1 :]
+        ), f"missing directory fsync after DB replace: {events}"
+
+        # 2. Journal write: temp fsync -> os.replace(..., migration-journal.json) -> dir fsync.
+        j_replace_idx = next(
+            i
+            for i, (op, detail) in enumerate(events)
+            if op == "replace" and detail.endswith(f"->{mig.journal_path(db_path)}")
+        )
+        assert any(
+            op == "fsync" and f".{mig.JOURNAL_FILENAME}.tmp." in detail
+            for op, detail in events[:j_replace_idx]
+        ), f"missing journal temp fsync before replace: {events}"
+        assert any(
+            op == "fsync" and detail == str(tmp_path) for op, detail in events[j_replace_idx + 1 :]
+        ), f"missing directory fsync after journal replace: {events}"
+
+    @pytest.mark.parametrize("wal", [True, False])
+    def test_l6_v_less_or_equal_h_succeeds_under_held_write_lock(
+        self, tmp_path: Path, wal: bool
+    ) -> None:
+        """Review L6: V <= H reads without taking a write lock and exits 0 even if locked."""
+        db_path = tmp_path / "silvasonic.db"
+        conn = connect(db_path)
+        try:
+            if wal:
+                conn.execute("PRAGMA journal_mode = WAL").fetchall()
+            migrate(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            code = rec.main(["--database", str(db_path), "--lock-timeout", "0.1"])
+            conn.execute("ROLLBACK")
+        finally:
+            conn.close()
+        assert code == rec.EXIT_OK
+        assert schema_version(db_path) == V
+
+    def test_l6_v_less_or_equal_h_succeeds_for_symlink_database_path(self, tmp_path: Path) -> None:
+        """Review L6: symlink database at V <= H exits 0 (matching migrate.py), refuses at V > H."""
+        real_db = tmp_path / "real.db"
+        _make_db_at(real_db)
+        link_db = tmp_path / "silvasonic.db"
+        link_db.symlink_to(real_db)
+
+        assert rec.main(["--database", str(link_db)]) == rec.EXIT_OK
+        assert schema_version(real_db) == V
+
+        # Once V > H, symlink database is still refused (EXIT_FOREIGN).
+        conn = connect(real_db)
+        try:
+            conn.execute(f"PRAGMA user_version = {V + 1}")
+        finally:
+            conn.close()
+        assert rec.main(["--database", str(link_db)]) == rec.EXIT_FOREIGN
