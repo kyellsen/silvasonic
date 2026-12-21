@@ -114,8 +114,9 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p .tmp/releases
-          podman pull "$RUST_DEBIAN13_IMAGE"
+          podman pull --platform linux/arm64 "$RUST_DEBIAN13_IMAGE"
           podman run --rm \
+            --platform linux/arm64 \
             --security-opt=label=disable \
             -v "${GITHUB_WORKSPACE}:/work" \
             -w /work \
@@ -171,5 +172,5 @@ jobs:
           SILVASONIC_BOX_WORKERS: "4"
         run: |
           set -euo pipefail
-          podman pull "$DEBIAN13_IMAGE"
+          podman pull --platform linux/arm64 "$DEBIAN13_IMAGE"
           just test-box

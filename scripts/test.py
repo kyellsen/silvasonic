@@ -20,10 +20,11 @@ Usage:
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import subprocess
 import sys
-from collections.abc import Callable, MutableMapping
+from collections.abc import Callable, Mapping, MutableMapping
 from pathlib import Path
 
 from common import (
@@ -95,13 +96,26 @@ def _cov_flags(cov: bool) -> list[str]:
     return ["-p", "no:cov"]
 
 
-def _pytest(marker: str, cmd: list[str]) -> int:
+def _pytest(
+    marker: str,
+    cmd: list[str],
+    *,
+    extra_env: Mapping[str, str] | None = None,
+) -> int:
     """Run pytest with the given command and return the exit code."""
     configure_podman_env()
     configure_blas_env()
     configure_test_tmpdir()
     print_header(f"Running tests: {marker}")
-    result = run_capped(cmd, stage=marker, cwd=PROJECT_ROOT)
+    if extra_env:
+        result = run_capped(
+            cmd,
+            stage=marker,
+            cwd=PROJECT_ROOT,
+            env={**os.environ, **extra_env},
+        )
+    else:
+        result = run_capped(cmd, stage=marker, cwd=PROJECT_ROOT)
     if result.returncode == 0:
         print_success(f"{marker} tests passed.")
     else:
@@ -595,9 +609,64 @@ def run_e2e() -> int:
     return _pytest("E2E", cmd_e2e())
 
 
+def _prepare_box() -> tuple[int, dict[str, str]]:
+    """Build or reuse the host-arch box image and Stage 2 bundle before pytest starts (D3)."""
+    configure_podman_env()
+    print_header("Preparing station-in-a-box image and Stage 2 bundle")
+    cmd = [
+        "uv",
+        "run",
+        "--no-progress",
+        "python",
+        "-m",
+        "silvasonic.test_utils.station_box",
+        "prepare",
+    ]
+    proc = subprocess.run(
+        cmd,
+        cwd=PROJECT_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.stderr:
+        print(proc.stderr, end="" if proc.stderr.endswith("\n") else "\n", file=sys.stderr)
+    if proc.returncode != 0:
+        if proc.stdout.strip():
+            print(proc.stdout.strip(), file=sys.stderr)
+        print_error(f"Station-in-a-box preparation FAILED (exit {proc.returncode}).")
+        return proc.returncode, {}
+
+    lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+    if not lines:
+        print_error("Station-in-a-box preparation produced no JSON output.")
+        return 1, {}
+    try:
+        payload = json.loads(lines[-1])
+    except json.JSONDecodeError as exc:
+        print_error(f"Station-in-a-box preparation returned invalid JSON: {exc}")
+        return 1, {}
+
+    box_image = str(payload.get("box_image", "")).strip()
+    bundle_path = str(payload.get("bundle_path", "")).strip()
+    if not box_image or not bundle_path:
+        print_error(f"Station-in-a-box preparation returned incomplete payload: {payload!r}")
+        return 1, {}
+
+    print_success(f"Box image ready: {box_image}")
+    print_success(f"Stage 2 bundle ready: {bundle_path}")
+    return 0, {
+        "SILVASONIC_BOX_IMAGE": box_image,
+        "SILVASONIC_BOX_BUNDLE": bundle_path,
+    }
+
+
 def run_box() -> int:
-    """Run station-in-a-box system tests. Returns exit code."""
-    return _pytest("Box", cmd_box())
+    """Prepare images and bundle once outside pytest timeouts, then run box tests (D3)."""
+    rc, prepared_env = _prepare_box()
+    if rc != 0:
+        return rc
+    return _pytest("Box", cmd_box(), extra_env=prepared_env)
 
 
 def run_rust() -> int:
@@ -703,10 +772,6 @@ _COV_SUITES: dict[str, Callable[..., int]] = {
 
 def main() -> None:
     """Run a test suite by name from CLI arguments."""
-    ensure_initialized()
-    configure_podman_env()
-    configure_blas_env()
-
     args = sys.argv[1:]
     cov = "--cov" in args
     positional = [arg for arg in args if arg != "--cov"]
@@ -721,6 +786,14 @@ def main() -> None:
         supported = ", ".join(_COV_SUITES.keys())
         print_error(f"--cov is not supported for '{suite}' (supported: {supported})")
         sys.exit(2)
+
+    # Box tests run inside isolated Debian 13 containers and must not trigger
+    # scripts/setup.py implicitly (D5: avoids printing generated .env credentials
+    # or creating ~/workspaces inside a fresh clone).
+    if suite != "box":
+        ensure_initialized()
+    configure_podman_env()
+    configure_blas_env()
 
     exit_code = _COV_SUITES[suite](cov=cov) if suite in _COV_SUITES else SUITES[suite]()
     sys.exit(exit_code)

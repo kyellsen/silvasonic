@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 from silvasonic.test_utils.station_box import (
+    BoxError,
     BundleInfo,
     StationBox,
     compute_derived_cache_key,
@@ -20,8 +21,8 @@ from silvasonic.test_utils.station_box import (
     create_schema_upgrade_bundle,
     create_standin_models_cache,
     derive_second_commit,
-    ensure_box_image,
-    ensure_stage2_bundle,
+    find_box_image,
+    find_stage2_bundle,
     read_bundle_info,
     repack_bundle,
 )
@@ -74,22 +75,30 @@ def pytest_runtest_makereport(
 
 @pytest.fixture(scope="session")
 def box_image() -> str:
-    """Build or reuse the Debian 13 + systemd + Caddy box image once per content.
+    """Locate the pre-built host-arch Debian 13 + systemd + Caddy box image (D1, D3).
 
-    Fails loudly when Podman is unavailable rather than skipping, so the
-    dedicated ``station-box.yml`` gate can never turn green having run nothing (M2).
+    Never builds or pulls inside pytest (``just test-box`` runs preparation
+    outside test timeouts). Fails loudly when Podman is unavailable or the
+    image is missing/wrong-arch so the dedicated ``station-box.yml`` gate can
+    never turn green having run nothing (M2, D3).
     """
     ok, detail = _podman_available()
     if not ok:
         pytest.fail(f"station-in-a-box requires rootless Podman: {detail}")
-    return ensure_box_image(cache_root=REPO_ROOT / ".tmp" / "box-images")
+    try:
+        return find_box_image()
+    except BoxError as exc:
+        pytest.fail(str(exc))
 
 
 @pytest.fixture(scope="session")
 def box_bundles(box_image: str) -> BoxBundles:
-    """Build or reuse the Stage 2 bundle and derive test release variants without rebuilding."""
+    """Locate the pre-built Stage 2 bundle and derive test release variants (D3)."""
     _ = box_image
-    base_tarball = ensure_stage2_bundle(REPO_ROOT)
+    try:
+        base_tarball = find_stage2_bundle(REPO_ROOT)
+    except BoxError as exc:
+        pytest.fail(str(exc))
     base_info = read_bundle_info(base_tarball)
     derived_key = compute_derived_cache_key(base_tarball)
 
@@ -200,5 +209,7 @@ def station_box(box_image: str, request: pytest.FixtureRequest) -> Iterator[Stat
         if (rep_call is not None and rep_call.failed) or (
             rep_setup is not None and rep_setup.failed
         ):
-            print(box.collect_journal(lines=300))
+            diag = box.collect_journal(lines=300) if box._started else box.last_journal
+            if diag:
+                print(diag)
         box.close()
