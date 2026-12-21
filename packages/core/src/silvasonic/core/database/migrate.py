@@ -123,14 +123,14 @@ BACKUP_KEEP_COUNT = 3
 SPACE_FACTOR = 3
 
 _BARE_FILENAME_RE = re.compile(
-    r"^(?:[A-Za-z0-9_+@-][A-Za-z0-9._+@-]*"
+    r"\A(?:[A-Za-z0-9_+@-][A-Za-z0-9._+@-]*"
     r"|\.[A-Za-z0-9_+@-][A-Za-z0-9._+@-]*"
-    r"|\.\.[A-Za-z0-9._+@-]+)$"
+    r"|\.\.[A-Za-z0-9._+@-]+)\Z"
 )
-_STAMP_SUFFIX_RE = re.compile(r"^([0-9]{8}T[0-9]{6}Z)(?:-([0-9]+))?$")
+_STAMP_SUFFIX_RE = re.compile(r"\A([0-9]{8}T[0-9]{6}Z)(?:-([0-9]+))?\Z")
 _RFC3339_RE = re.compile(
-    r"^[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}"
-    r"(?:\.[0-9]+)?(?:[Zz]|[+-][0-9]{2}:[0-9]{2})$"
+    r"\A[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}"
+    r"(?:\.[0-9]+)?(?:[Zz]|[+-][0-9]{2}:[0-9]{2})\Z"
 )
 
 
@@ -176,6 +176,8 @@ class MigrationResult:
     #: The backup written before the first statement; ``None`` if nothing was applied
     #: or the database was new.
     backup: Path | None
+    #: Pre-migration backup files removed by journal-ordered pruning after ``applied``.
+    pruned_backups: tuple[Path, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -196,12 +198,12 @@ def is_bare_filename(name: object) -> bool:
     return (
         isinstance(name, str)
         and 1 <= len(name) <= 255
-        and _BARE_FILENAME_RE.match(name) is not None
+        and _BARE_FILENAME_RE.fullmatch(name) is not None
     )
 
 
 def _is_valid_rfc3339(value: object) -> bool:
-    if not isinstance(value, str) or _RFC3339_RE.match(value) is None:
+    if not isinstance(value, str) or _RFC3339_RE.fullmatch(value) is None:
         return False
     try:
         parsed = _dt.datetime.fromisoformat(value)
@@ -451,7 +453,7 @@ def _dated_file_sort_key(
         mtime_ns = os.lstat(path).st_mtime_ns
     except OSError:
         mtime_ns = 0
-    match = _STAMP_SUFFIX_RE.match(tail)
+    match = _STAMP_SUFFIX_RE.fullmatch(tail)
     if match is not None:
         stamp = match.group(1)
         counter = int(match.group(2)) if match.group(2) is not None else 0
@@ -464,21 +466,30 @@ def _is_superseded_uncommitted_intent(
     entries: Sequence[dict[str, Any]],
     spent_seqs: set[int],
 ) -> bool:
-    """Whether ``entry`` is an uncommitted ``intent`` superseded by a later ``applied`` run.
+    """Whether ``entry`` is an uncommitted ``intent`` superseded by a later run.
 
-    ADR-0056 review Finding 2 / P1 R3: an unspent ``intent`` entry followed by
-    a later ``applied`` migration that started below ``entry['to_version']``
-    never committed and must not displace committed backups in the keep window.
+    ADR-0056 review Finding 2 / P1 R3 / review_1 L4: once any later migration
+    entry is ``applied``, an unspent ``intent`` entry followed by any later
+    migration (whether ``applied`` or committed-but-unmarked ``intent``) that
+    started below ``entry['to_version']`` never committed and must not displace
+    committed backups in the keep window.
     """
     if entry.get("kind") != "migration" or entry.get("state") != "intent":
         return False
     seq = int(entry["seq"])
     if seq in spent_seqs:
         return False
+    has_later_applied = any(
+        other.get("kind") == "migration"
+        and other.get("state") == "applied"
+        and int(other["seq"]) > seq
+        for other in entries
+    )
+    if not has_later_applied:
+        return False
     target_version = int(entry["to_version"])
     return any(
         other.get("kind") == "migration"
-        and other.get("state") == "applied"
         and int(other["seq"]) > seq
         and int(other["from_version"]) < target_version
         for other in entries
@@ -544,18 +555,21 @@ def prune_backups(
         )
 
     # Collect files to unlink: pruned entries' backups plus excess unnamed backups.
+    # Only files matching ``<db>.pre-migration-*`` (not ``.partial``) are ever unlinked (L3).
+    prefix = f"{database.name}{BACKUP_SUFFIX}-"
     to_unlink: list[Path] = []
     seen_names: set[str] = set()
     for entry in pruned_migrations:
         name = str(entry["backup"])
         if name in kept_backup_names or name in seen_names:
             continue
+        if not name.startswith(prefix) or name.endswith(".partial"):
+            continue
         candidate = db_dir / name
         if _is_regular_file(candidate):
             to_unlink.append(candidate)
             seen_names.add(name)
 
-    prefix = f"{database.name}{BACKUP_SUFFIX}-"
     unnamed: list[Path] = []
     if db_dir.is_dir():
         for path in db_dir.iterdir():
@@ -623,13 +637,10 @@ def prune_set_aside(
         key=lambda e: int(e["seq"]),
         reverse=True,
     )
-    for entry in restore_entries_desc:
-        name = str(entry["set_aside"])
-        candidate = db_dir / name
-        if _is_regular_file(candidate):
-            existing_main.setdefault(name, candidate)
 
-    # Pick the single keeper: highest restore entry whose file exists, else newest unnamed.
+    # Pick the single keeper: highest restore entry whose ``<db>.rollback-*`` file
+    # exists on disk, else newest unnamed rollback file.  Files outside
+    # ``<db>.rollback-*`` are never added or unlinked (review_1 L3).
     keeper_name: str | None = None
     for entry in restore_entries_desc:
         name = str(entry["set_aside"])
@@ -817,6 +828,7 @@ def run(
     available: Sequence[Migration] | None = None,
     refusal: Callable[[int, int], str] = refusal_message,
     on_backup: Callable[[Path, int, Sequence[Migration]], None] | None = None,
+    on_applied_error: Callable[[Exception], None] | None = None,
     on_prune_error: Callable[[Exception], None] | None = None,
     identity: int = STATION_APPLICATION_ID,
     release: str | None = None,
@@ -838,6 +850,9 @@ def run(
         on_backup: Called with the backup, the version it holds and the
             pending files, after the backup and journal intent are written
             and before the first statement.
+        on_applied_error: Called if updating the journal entry from ``intent``
+            to ``applied`` fails after commit; reported as a warning without
+            failing the committed migration.
         on_prune_error: Called if backup pruning after ``applied`` fails;
             pruning errors are reported and do not fail the migration.
         identity: The ``application_id`` of a database built from the
@@ -920,37 +935,53 @@ def run(
     finally:
         connection.close()
 
+    pruned_backups: tuple[Path, ...] = ()
     if before != 0 and after != before and intent_seq:
         if fault_hook is not None:
             fault_hook("migrate.after_commit")
         seq = intent_seq[0]
-        doc = read_journal(database, missing_ok=False)
-        updated_entries: list[dict[str, Any]] = []
-        for entry in doc["entries"]:
-            if int(entry["seq"]) == seq and entry.get("kind") == "migration":
-                updated_entries.append(
-                    {
-                        **entry,
-                        "state": "applied",
-                        "applied_at": _utc_now_iso(),
-                    }
-                )
-            else:
-                updated_entries.append(entry)
-        write_journal_durable(
-            database,
-            {**doc, "entries": updated_entries},
-            fault_hook=fault_hook,
-            before_replace_stage="journal.applied.before_replace",
-            after_write_stage="journal.applied.after_write",
-        )
+        applied_ok = False
         try:
-            prune_backups(database, fault_hook=fault_hook)
+            doc = read_journal(database, missing_ok=False)
+            updated_entries: list[dict[str, Any]] = []
+            for entry in doc["entries"]:
+                if int(entry["seq"]) == seq and entry.get("kind") == "migration":
+                    updated_entries.append(
+                        {
+                            **entry,
+                            "state": "applied",
+                            "applied_at": _utc_now_iso(),
+                        }
+                    )
+                else:
+                    updated_entries.append(entry)
+            write_journal_durable(
+                database,
+                {**doc, "entries": updated_entries},
+                fault_hook=fault_hook,
+                before_replace_stage="journal.applied.before_replace",
+                after_write_stage="journal.applied.after_write",
+            )
+            applied_ok = True
         except (OSError, JournalError) as exc:
-            if on_prune_error is not None:
-                on_prune_error(exc)
+            # The migrating transaction already committed and the durable intent
+            # at ``to_version == after`` counts as applied by contract (review_1 L1).
+            if on_applied_error is not None:
+                on_applied_error(exc)
 
-    return MigrationResult(before=before, after=after, backup=backups[0] if backups else None)
+        if applied_ok:
+            try:
+                pruned_backups = prune_backups(database, fault_hook=fault_hook)
+            except (OSError, JournalError) as exc:
+                if on_prune_error is not None:
+                    on_prune_error(exc)
+
+    return MigrationResult(
+        before=before,
+        after=after,
+        backup=backups[0] if backups else None,
+        pruned_backups=pruned_backups,
+    )
 
 
 def _report_backup(backup: Path, version: int, pending: Sequence[Migration]) -> None:
@@ -1050,6 +1081,9 @@ def main(argv: Sequence[str] | None = None, *, available: Sequence[Migration] | 
         report(event, "error", error=str(error), exit_code=code, **context, **fields)
         return code
 
+    def report_applied_error(error: Exception) -> None:
+        report("migrate.journal_applied_failed", "warning", error=str(error), **context)
+
     def report_prune_error(error: Exception) -> None:
         report("migrate.prune_failed", "warning", error=str(error), **context)
 
@@ -1059,6 +1093,7 @@ def main(argv: Sequence[str] | None = None, *, available: Sequence[Migration] | 
             lock_timeout_s=lock_timeout_s,
             available=available,
             on_backup=_report_backup,
+            on_applied_error=report_applied_error,
             on_prune_error=report_prune_error,
         )
     except DatabaseLockedError as exc:
@@ -1083,11 +1118,22 @@ def main(argv: Sequence[str] | None = None, *, available: Sequence[Migration] | 
     elif result.before == 0:
         report("migrate.created", version=result.after, **context)
     else:
+        if result.pruned_backups:
+            report(
+                "migrate.backups_pruned",
+                removed=[str(p) for p in result.pruned_backups],
+                **context,
+            )
         report(
             "migrate.migrated",
             before=result.before,
             version=result.after,
             backup=str(result.backup) if result.backup else None,
+            **(
+                {"pruned_backups": [str(p) for p in result.pruned_backups]}
+                if result.pruned_backups
+                else {}
+            ),
             **context,
         )
     return EXIT_OK
