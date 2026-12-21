@@ -11,6 +11,7 @@ Covers every pure, Podman-free part of the helper (R1, R2, R3, R4, R7):
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import importlib.util
 import io
@@ -43,7 +44,10 @@ from silvasonic.test_utils.station_box import (
     create_schema_upgrade_bundle,
     create_standin_models_cache,
     derive_second_commit,
+    ensure_box_image,
+    ensure_derived_bundles,
     exec_cmd,
+    find_derived_bundles,
     journal_cmd,
     kill_cmd,
     parse_json_stdout,
@@ -60,6 +64,7 @@ from silvasonic.test_utils.station_box import (
     web_build_is_fresh,
 )
 from silvasonic.test_utils.station_box.box import ASSETS_DIR, image_exists_for_arch
+from silvasonic.test_utils.station_box.bundle import acquire_lock_bounded
 
 _REPO_ROOT = Path(__file__).resolve().parents[4]
 _STAGE2_WORKFLOW = _REPO_ROOT / ".github" / "workflows" / "stage2-bundle.yml"
@@ -281,6 +286,24 @@ class TestPinnedDigestsAndContentKeys:
         assert compute_bundle_content_key(repo, arch="amd64") != k1
         assert compute_bundle_content_key(repo, arch="arm64") != k1
 
+    def test_bundle_content_key_changes_when_containerfile_builder_changes(
+        self, tmp_path: Path
+    ) -> None:
+        """L4: editing Containerfile.builder (e.g. apt packages) invalidates the bundle key."""
+        repo = tmp_path / "repo"
+        (repo / "scripts").mkdir(parents=True)
+        (repo / "scripts" / "build_release.py").write_text("# builder\n", encoding="utf-8")
+        cf = tmp_path / "Containerfile.builder"
+        cf.write_bytes((ASSETS_DIR / "Containerfile.builder").read_bytes())
+
+        k1 = compute_bundle_content_key(repo, arch="amd64", builder_containerfile=cf)
+        cf.write_text(
+            cf.read_text(encoding="utf-8") + "\n# extra apt package\n",
+            encoding="utf-8",
+        )
+        k2 = compute_bundle_content_key(repo, arch="amd64", builder_containerfile=cf)
+        assert k2 != k1
+
     def test_web_build_freshness_rejects_stale_build_and_accepts_fresh(
         self, tmp_path: Path
     ) -> None:
@@ -457,13 +480,15 @@ class TestPodmanCommandBuilders:
             "        missing|manifest_match) exit 125 ;;\n"
             "    esac\n"
             "fi\n"
+            'if [ "$1" = "manifest" ] && [ "$2" = "exists" ]; then\n'
+            '    [ "$mode" = "manifest_match" ] && exit 0 || exit 1\n'
+            "fi\n"
             'if [ "$1" = "manifest" ] && [ "$2" = "inspect" ]; then\n'
-            '    if [ "$mode" = "manifest_match" ]; then\n'
-            '        printf \'{"manifests":[{"platform":'
-            '{"os":"linux","architecture":"amd64"}}]}\'\n'
-            "        exit 0\n"
-            "    fi\n"
-            "    exit 125\n"
+            "    # Real online podman falls back to the remote registry and returns\n"
+            "    # the multi-arch index even when the image is missing or wrong-arch locally.\n"
+            '    printf \'{"manifests":[{"platform":{"os":"linux","architecture":"amd64"}},'
+            '{"platform":{"os":"linux","architecture":"arm64"}}]}\'\n'
+            "    exit 0\n"
             "fi\n"
             "exit 1\n",
             encoding="utf-8",
@@ -500,6 +525,92 @@ class TestPodmanCommandBuilders:
         # Never invoked `podman pull`.
         logged = log_file.read_text(encoding="utf-8")
         assert not any(line.startswith("pull ") for line in logged.splitlines()), logged
+
+    def test_ensure_box_image_rejects_wrong_arch_after_build(self, tmp_path: Path) -> None:
+        """H1 & D1: post-build inspect refuses an image built with the wrong architecture."""
+        built_flag = tmp_path / "built.flag"
+        fake_podman = tmp_path / "podman"
+        fake_podman.write_text(
+            "#!/bin/sh\n"
+            'if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then\n'
+            '    ref="$5"\n'
+            f'    if [ "$ref" = "{DEBIAN13_IMAGE}" ]; then\n'
+            '        echo "amd64"\n'
+            "        exit 0\n"
+            "    fi\n"
+            f'    if [ -f "{built_flag}" ]; then\n'
+            '        echo "arm64"\n'
+            "        exit 0\n"
+            "    fi\n"
+            "    exit 125\n"
+            "fi\n"
+            'if [ "$1" = "build" ]; then\n'
+            f'    touch "{built_flag}"\n'
+            "    exit 0\n"
+            "fi\n"
+            "exit 1\n",
+            encoding="utf-8",
+        )
+        fake_podman.chmod(0o755)
+
+        with pytest.raises(BoxError) as exc_info:
+            ensure_box_image(
+                arch="amd64",
+                cache_root=tmp_path / "box-images",
+                podman_bin=str(fake_podman),
+            )
+        msg = str(exc_info.value)
+        assert "arm64" in msg and "amd64" in msg
+
+    def test_acquire_lock_bounded_raises_box_error_on_timeout(self, tmp_path: Path) -> None:
+        """R7: lock waits are bounded instead of blocking forever."""
+        lock_file = tmp_path / "test.lock"
+        with lock_file.open("w", encoding="utf-8") as holder:
+            fcntl.flock(holder.fileno(), fcntl.LOCK_EX)
+            with (
+                lock_file.open("w", encoding="utf-8") as waiter,
+                pytest.raises(BoxError, match="timed out"),
+            ):
+                acquire_lock_bounded(waiter, timeout_s=0.1, label="unit-lock")
+
+    def test_ensure_and_find_derived_bundles_roundtrip(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """M1: prepare derives all variants once; find_derived_bundles reads manifest only."""
+        from silvasonic.test_utils.station_box import bundle as bundle_mod
+
+        base_tb = _make_synthetic_stage2_bundle(tmp_path / "src")
+        derived_base = tmp_path / "derived"
+        manifest_path = ensure_derived_bundles(base_tb, derived_base=derived_base)
+        assert manifest_path.is_file()
+
+        # Once prepared, find_derived_bundles must not repack or decompress any tarball.
+        def _forbid(*_args: Any, **_kwargs: Any) -> Any:
+            raise AssertionError("derived bundle lookup must not repack or decompress tarballs")
+
+        monkeypatch.setattr(bundle_mod, "repack_bundle", _forbid)
+        monkeypatch.setattr(bundle_mod, "create_failing_service_bundle", _forbid)
+        monkeypatch.setattr(bundle_mod, "create_schema_upgrade_bundle", _forbid)
+        monkeypatch.setattr(bundle_mod, "create_previous_schema_bundle", _forbid)
+        monkeypatch.setattr(bundle_mod, "create_standin_models_cache", _forbid)
+        monkeypatch.setattr(bundle_mod, "read_bundle_info", _forbid)
+
+        loaded = find_derived_bundles(base_tb, derived_base=derived_base)
+        assert loaded.base_bundle == base_tb.resolve()
+        assert loaded.models_cache.is_dir()
+        assert loaded.release_a.tarball_path.is_file()
+        assert loaded.release_b.tarball_path.is_file()
+        assert loaded.release_b_failing.tarball_path.is_file()
+        assert loaded.release_b_schema.tarball_path.is_file()
+        assert loaded.release_prev is not None and loaded.release_prev.tarball_path.is_file()
+
+        # Missing manifest raises BoxError cleanly.
+        with pytest.raises(BoxError, match="prepare"):
+            find_derived_bundles(
+                base_tb,
+                derived_base=tmp_path / "missing-derived",
+                env={"SILVASONIC_BOX_DERIVED_MANIFEST": str(tmp_path / "nope.json")},
+            )
 
     def test_reap_process_kills_hung_child_without_raising(self) -> None:
         """L3: reap_process terminates a still-running child cleanly without masking errors."""

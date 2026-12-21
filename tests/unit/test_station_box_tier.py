@@ -256,6 +256,7 @@ class TestBoxTierWiring:
             return 0, {
                 "SILVASONIC_BOX_IMAGE": "localhost/silvasonic-box:abc-amd64",
                 "SILVASONIC_BOX_BUNDLE": "/tmp/fake-bundle.tar.zst",
+                "SILVASONIC_BOX_DERIVED_MANIFEST": "/tmp/fake-derived-manifest.json",
             }
 
         def fake_pytest(
@@ -265,6 +266,7 @@ class TestBoxTierWiring:
             assert extra_env is not None
             assert extra_env["SILVASONIC_BOX_IMAGE"] == "localhost/silvasonic-box:abc-amd64"
             assert extra_env["SILVASONIC_BOX_BUNDLE"] == "/tmp/fake-bundle.tar.zst"
+            assert extra_env["SILVASONIC_BOX_DERIVED_MANIFEST"] == "/tmp/fake-derived-manifest.json"
             return 0
 
         monkeypatch.setattr(test_runner.sys, "argv", ["scripts/test.py", "box"])
@@ -280,6 +282,31 @@ class TestBoxTierWiring:
         assert ended.value.code == 0
         mock_init.assert_not_called()
         assert events == ["prepare", "pytest:Box"]
+
+    def test_prepare_box_exports_image_bundle_and_derived_manifest(self) -> None:
+        """M1 & D3: _prepare_box forwards derived_manifest from prepare CLI JSON."""
+        import json as _json
+
+        fake_out = _json.dumps(
+            {
+                "arch": "amd64",
+                "box_image": "localhost/silvasonic-box:abc-amd64",
+                "bundle_path": "/work/.tmp/box-bundles/k-amd64/b.tar.zst",
+                "derived_manifest": "/work/.tmp/box-derived/d/derived-manifest.json",
+            }
+        )
+        fake_proc = subprocess.CompletedProcess(["uv"], 0, fake_out + "\n", "")
+        with (
+            patch.object(test_runner, "configure_podman_env"),
+            patch.object(test_runner.subprocess, "run", return_value=fake_proc),
+        ):
+            rc, env_vars = test_runner._prepare_box()
+        assert rc == 0
+        assert env_vars == {
+            "SILVASONIC_BOX_IMAGE": "localhost/silvasonic-box:abc-amd64",
+            "SILVASONIC_BOX_BUNDLE": "/work/.tmp/box-bundles/k-amd64/b.tar.zst",
+            "SILVASONIC_BOX_DERIVED_MANIFEST": "/work/.tmp/box-derived/d/derived-manifest.json",
+        }
 
     def test_box_cli_stops_before_pytest_when_prepare_fails(
         self, monkeypatch: pytest.MonkeyPatch
@@ -299,11 +326,109 @@ class TestBoxTierWiring:
         mock_init.assert_not_called()
         mock_pytest.assert_not_called()
 
-    def test_box_fixtures_only_find_prebuilt_image_and_bundle(self) -> None:
-        """D3: tests/box/conftest.py must not invoke ensure_box_image or ensure_stage2_bundle."""
-        conftest_src = (_ROOT / "tests" / "box" / "conftest.py").read_text(encoding="utf-8")
-        assert "ensure_box_image" not in conftest_src
-        assert "ensure_stage2_bundle" not in conftest_src
+    def test_box_fixtures_only_find_prebuilt_image_and_bundle(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """D3, M1, L3: conftest.box_bundles locates prepared variants with zero repacking."""
+        import hashlib
+        import importlib.util
+        import io
+        import json
+        import tarfile
+
+        from silvasonic.test_utils.station_box import (
+            bundle as bundle_mod,
+        )
+        from silvasonic.test_utils.station_box import (
+            ensure_derived_bundles,
+        )
+
+        # Build a minimal valid synthetic Stage 2 bundle and run prepare's derivation step.
+        rel_id = "0.9.5+11111111"
+        mig_prefix = "venv/lib/python3.14/site-packages/silvasonic/core/database/migrations"
+        members: dict[str, tuple[bytes, bool, str]] = {
+            "bin/silvasonic-recorder": (f"\x7fELF_{rel_id}_END".encode(), True, "binary"),
+            "release.env": (f"SILVASONIC_RELEASE_VERSION={rel_id}\n".encode(), False, "config"),
+            "venv/pyvenv.cfg": (
+                f"home = /opt/silvasonic/releases/{rel_id}/python/bin\n".encode(),
+                False,
+                "python_env",
+            ),
+            "deploy/native/stage2/systemd/silvasonic-api.service": (
+                b"[Unit]\nDescription=API\n[Service]\nExecStart=/bin/true\n",
+                False,
+                "config",
+            ),
+            f"{mig_prefix}/0001_baseline.sql": (b"CREATE TABLE t(id INT);\n", False, "python_env"),
+            f"{mig_prefix}/0002_extra.sql": (b"ALTER TABLE t ADD COLUMN x;\n", False, "python_env"),
+        }
+        artifacts = [
+            {
+                "path": p,
+                "kind": k,
+                "size_bytes": len(data),
+                "sha256": hashlib.sha256(data).hexdigest(),
+                "executable": ex,
+            }
+            for p, (data, ex, k) in sorted(members.items())
+        ]
+        manifest = {
+            "version": "0.9.5",
+            "commit": "1111111122222222333333334444444455555555",
+            "target_arch": "x86_64",
+            "min_schema_version": 2,
+            "artifacts": artifacts,
+            "models": [],
+        }
+        raw_tar = tmp_path / "base.tar"
+        base_tb = tmp_path / "silvasonic-0.9.5+11111111-linux-amd64.tar.zst"
+        with tarfile.open(raw_tar, "w", format=tarfile.PAX_FORMAT) as tf:
+            mf_bytes = json.dumps(manifest).encode("utf-8")
+            mi = tarfile.TarInfo("manifest.json")
+            mi.size = len(mf_bytes)
+            tf.addfile(mi, io.BytesIO(mf_bytes))
+            for name, (data, ex, _k) in sorted(members.items()):
+                ti = tarfile.TarInfo(name)
+                ti.size = len(data)
+                ti.mode = 0o755 if ex else 0o644
+                tf.addfile(ti, io.BytesIO(data))
+        bundle_mod._compress_file_to_zstd(raw_tar, base_tb)
+        raw_tar.unlink()
+
+        derived_manifest = ensure_derived_bundles(base_tb, derived_base=tmp_path / "derived")
+
+        # Load tests/box/conftest.py and invoke box_bundles with every repacker forbidden.
+        spec = importlib.util.spec_from_file_location(
+            "_box_conftest_under_test", _ROOT / "tests" / "box" / "conftest.py"
+        )
+        assert spec is not None and spec.loader is not None
+        conftest_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(conftest_mod)
+
+        def _forbid(*_args: object, **_kwargs: object) -> object:
+            raise AssertionError("pytest fixture must not build, repack, or decompress bundles")
+
+        monkeypatch.setattr(bundle_mod, "repack_bundle", _forbid)
+        monkeypatch.setattr(bundle_mod, "create_failing_service_bundle", _forbid)
+        monkeypatch.setattr(bundle_mod, "create_schema_upgrade_bundle", _forbid)
+        monkeypatch.setattr(bundle_mod, "create_previous_schema_bundle", _forbid)
+        monkeypatch.setattr(bundle_mod, "create_standin_models_cache", _forbid)
+        monkeypatch.setattr(bundle_mod, "read_bundle_info", _forbid)
+        monkeypatch.setenv("SILVASONIC_BOX_BUNDLE", str(base_tb))
+        monkeypatch.setenv("SILVASONIC_BOX_DERIVED_MANIFEST", str(derived_manifest))
+
+        bundles = conftest_mod.box_bundles.__wrapped__("localhost/silvasonic-box:test")
+        assert bundles.base_bundle == base_tb.resolve()
+        assert bundles.release_a.tarball_path.is_file()
+        assert bundles.release_b.tarball_path.is_file()
+        assert bundles.release_b_failing.tarball_path.is_file()
+        assert bundles.release_b_schema.tarball_path.is_file()
+        assert bundles.release_prev is not None and bundles.release_prev.tarball_path.is_file()
+
+        # Missing derived manifest fails the fixture loudly via pytest.fail.
+        monkeypatch.setenv("SILVASONIC_BOX_DERIVED_MANIFEST", str(tmp_path / "missing.json"))
+        with pytest.raises(pytest.fail.Exception):
+            conftest_mod.box_bundles.__wrapped__("localhost/silvasonic-box:test")
 
 
 @pytest.mark.unit
