@@ -308,6 +308,21 @@ class TestBoxTierWiring:
             "SILVASONIC_BOX_DERIVED_MANIFEST": "/work/.tmp/box-derived/d/derived-manifest.json",
         }
 
+    def test_prepare_box_enforces_timeout_and_fails_cleanly(self) -> None:
+        """L3: _prepare_box bounds its subprocess wait and returns non-zero on timeout."""
+
+        def fake_run(*_args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+            assert kwargs.get("timeout") == 0.1
+            raise subprocess.TimeoutExpired(cmd=["uv"], timeout=0.1)
+
+        with (
+            patch.object(test_runner, "configure_podman_env"),
+            patch.object(test_runner.subprocess, "run", side_effect=fake_run),
+        ):
+            rc, env_vars = test_runner._prepare_box(timeout_s=0.1)
+        assert rc == 1
+        assert env_vars == {}
+
     def test_box_cli_stops_before_pytest_when_prepare_fails(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

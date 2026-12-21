@@ -61,6 +61,7 @@ from silvasonic.test_utils.station_box import (
     rm_cmd,
     run_container_cmd,
     start_cmd,
+    verify_standin_recorder_state,
     web_build_is_fresh,
 )
 from silvasonic.test_utils.station_box.box import ASSETS_DIR, image_exists_for_arch
@@ -612,6 +613,94 @@ class TestPodmanCommandBuilders:
                 env={"SILVASONIC_BOX_DERIVED_MANIFEST": str(tmp_path / "nope.json")},
             )
 
+    def test_verify_standin_recorder_state_accepts_recording_and_rejects_bad_states(self) -> None:
+        """M2: reject stopped (MainPID=0), wrong release, or non-recording stand-in states."""
+        rel_a = "0.9.5+11111111"
+        rel_b = "0.9.5+22222222"
+        good_props = {"ActiveState": "active", "SubState": "running", "MainPID": "421"}
+        good_status = {"version": rel_a, "recorder": {"state": "recording"}}
+        good_exe = f"/opt/silvasonic/releases/{rel_a}/venv/bin/python"
+
+        assert (
+            verify_standin_recorder_state(
+                good_props, good_status, expected_release_id=rel_a, exe_path=good_exe
+            )
+            == 421
+        )
+
+        # MainPID=0 (stopped unit) must be rejected instead of passing pid != pid_before.
+        with pytest.raises(BoxError, match="MainPID"):
+            verify_standin_recorder_state(
+                {**good_props, "MainPID": "0"},
+                good_status,
+                expected_release_id=rel_a,
+                exe_path=good_exe,
+            )
+
+        with pytest.raises(BoxError, match="ActiveState"):
+            verify_standin_recorder_state(
+                {**good_props, "ActiveState": "inactive"},
+                good_status,
+                expected_release_id=rel_a,
+            )
+
+        with pytest.raises(BoxError, match="recording"):
+            verify_standin_recorder_state(
+                good_props,
+                {"version": rel_a, "recorder": {"state": "standby"}},
+                expected_release_id=rel_a,
+            )
+
+        with pytest.raises(BoxError, match=rel_b):
+            verify_standin_recorder_state(
+                good_props,
+                good_status,
+                expected_release_id=rel_b,
+            )
+
+        with pytest.raises(BoxError, match="exe"):
+            verify_standin_recorder_state(
+                good_props,
+                good_status,
+                expected_release_id=rel_a,
+                exe_path=f"/opt/silvasonic/releases/{rel_b}/venv/bin/python",
+            )
+
+    def test_host_podman_calls_enforce_timeout_on_hung_podman(self, tmp_path: Path) -> None:
+        """L3: host-side podman calls raise BoxError within their timeout on a hung podman."""
+        slow_podman = tmp_path / "podman"
+        slow_podman.write_text(
+            "#!/bin/sh\n"
+            'if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then\n'
+            '    ref="$5"\n'
+            f'    if [ "$ref" = "{DEBIAN13_IMAGE}" ]; then\n'
+            '        echo "amd64"\n'
+            "        exit 0\n"
+            "    fi\n"
+            "    exit 125\n"
+            "fi\n"
+            "exec sleep 10\n",
+            encoding="utf-8",
+        )
+        slow_podman.chmod(0o755)
+
+        box = StationBox(
+            "localhost/silvasonic-box:test-amd64",
+            case_name="hang",
+            podman_bin=str(slow_podman),
+            cmd_timeout=0.15,
+        )
+        with pytest.raises(BoxError, match="timed out"):
+            box.start(boot_timeout=1.0)
+
+        with pytest.raises(BoxError, match="timed out"):
+            ensure_box_image(
+                arch="amd64",
+                cache_root=tmp_path / "cache",
+                podman_bin=str(slow_podman),
+                build_timeout=0.15,
+            )
+
     def test_reap_process_kills_hung_child_without_raising(self) -> None:
         """L3: reap_process terminates a still-running child cleanly without masking errors."""
         proc = subprocess.Popen(
@@ -865,11 +954,119 @@ class TestInBoxScriptsSyntaxAndDryCalls:
         )
         assert proc.returncode == 0, proc.stderr
 
-    @pytest.mark.parametrize("script_name", ["standin_recorder.py", "box_event_wait.py"])
+    @pytest.mark.parametrize(
+        "script_name",
+        ["standin_recorder.py", "box_event_wait.py", "box_db_continuity.py"],
+    )
     def test_python_scripts_pass_compile_check(self, script_name: str, tmp_path: Path) -> None:
         script = ASSETS_DIR / script_name
         assert script.is_file()
         py_compile.compile(str(script), cfile=str(tmp_path / f"{script_name}c"), doraise=True)
+
+    def test_box_db_continuity_preserves_rows_across_real_migration_and_catches_fault(
+        self, tmp_path: Path
+    ) -> None:
+        """M1: product migrator + continuity helper prove data survives N-1->N and catch loss."""
+        import sqlite3
+
+        from silvasonic.core.database.schema import migrate as run_schema_migrate
+        from silvasonic.core.database.schema import migrations as load_real_migrations
+
+        continuity_script = ASSETS_DIR / "box_db_continuity.py"
+        assert continuity_script.is_file()
+
+        all_migs = load_real_migrations()
+        assert len(all_migs) >= 2
+        prev_migs = all_migs[:-1]
+        db_path = tmp_path / "station.db"
+
+        # 1. Build a genuine N-1 database using the product's schema migrator.
+        con = sqlite3.connect(str(db_path))
+        try:
+            run_schema_migrate(con, prev_migs)
+            con.commit()
+        finally:
+            con.close()
+
+        # 2. Seed known rows into recordings, detections, and settings via the box helper.
+        seed_res = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                str(continuity_script),
+                "seed",
+                "--database",
+                str(db_path),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert seed_res.returncode == 0, seed_res.stderr
+        expected_json = tmp_path / "expected.json"
+        expected_json.write_text(seed_res.stdout, encoding="utf-8")
+        snapshot = json.loads(seed_res.stdout)
+        assert len(snapshot["recordings"]) >= 2
+        assert len(snapshot["detections"]) >= 1
+        assert "box_continuity" in snapshot["settings"]
+
+        # 3. Apply the real latest migration (N-1 -> N) over the populated database.
+        con = sqlite3.connect(str(db_path))
+        try:
+            run_schema_migrate(con, all_migs)
+            con.commit()
+        finally:
+            con.close()
+
+        verify_ok = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                str(continuity_script),
+                "verify",
+                "--database",
+                str(db_path),
+                "--expected",
+                str(expected_json),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert verify_ok.returncode == 0, verify_ok.stderr
+
+        # 4. Seeded fault: a buggy migration that drops a recording row must make verify fail.
+        con = sqlite3.connect(str(db_path))
+        try:
+            con.execute("DELETE FROM detections")
+            con.execute(
+                "DELETE FROM recordings WHERE id = ?",
+                (next(iter(snapshot["recordings"])),),
+            )
+            con.commit()
+        finally:
+            con.close()
+
+        verify_fail = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                str(continuity_script),
+                "verify",
+                "--database",
+                str(db_path),
+                "--expected",
+                str(expected_json),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert verify_fail.returncode != 0
+        assert "recordings" in verify_fail.stderr or "detections" in verify_fail.stderr
 
     def test_udevadm_shim_dry_calls(self) -> None:
         shim = ASSETS_DIR / "udevadm_shim.sh"
