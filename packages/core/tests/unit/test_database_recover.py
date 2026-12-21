@@ -719,3 +719,116 @@ class TestRecoverFaultHooksAndHygiene:
         finally:
             conn.close()
         assert rec.main(["--database", str(link_db)]) == rec.EXIT_FOREIGN
+
+    def _kill_recover_rename_fallback_in_child(self, db_path: Path, crash_stage: str) -> None:
+        """Run ``recover.run`` with ``os.link`` raising ``EPERM`` and hard-kill via ``os._exit``."""
+        script = (
+            "import errno, os\n"
+            "from pathlib import Path\n"
+            "from silvasonic.core.database import recover\n"
+            "def no_link(*_a, **_kw):\n"
+            "    raise OSError(errno.EPERM, 'hard links unsupported')\n"
+            "recover.os.link = no_link\n"
+            f"target_stage = {crash_stage!r}\n"
+            "def hook(stage: str) -> None:\n"
+            "    if stage == target_stage:\n"
+            "        os._exit(137)\n"
+            f"recover.run(Path({str(db_path)!r}), fault_hook=hook)\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 137, (
+            f"expected child os._exit(137) at {crash_stage}, got {proc.returncode}: "
+            f"{proc.stdout}\n{proc.stderr}"
+        )
+
+    def test_r2_m1_kill_in_rename_fallback_completes_restore_from_pending_marker(
+        self, tmp_path: Path
+    ) -> None:
+        """Review 2 M1: crash after os.rename fallback must finish restore, never no_database."""
+        db_path = tmp_path / "silvasonic.db"
+        _make_db_at(db_path)
+        conn = connect(db_path)
+        try:
+            conn.execute("INSERT INTO modules (id, enabled, updated_at) VALUES ('precious', 1, 42)")
+        finally:
+            conn.close()
+        mig.run(db_path, available=next_release(REBUILD_MODULES))
+        assert schema_version(db_path) == V + 1
+
+        self._kill_recover_rename_fallback_in_child(db_path, "recover.after_link_set_aside")
+        # Under os.rename fallback, database is temporarily absent while pending marker exists.
+        assert not db_path.exists()
+        assert rec._pending_restore_path(db_path).is_file()
+
+        # Re-run must complete the restore from the pending marker (NEVER report no_database!).
+        code = rec.main(["--database", str(db_path)])
+        assert code == rec.EXIT_OK
+        assert db_path.is_file()
+        assert schema_version(db_path) == V
+
+        check_conn = connect(db_path)
+        try:
+            ids = {str(r[0]) for r in check_conn.execute("SELECT id FROM modules").fetchall()}
+        finally:
+            check_conn.close()
+        assert "precious" in ids
+
+        doc = _read_journal(db_path)
+        restore_entries = [e for e in doc["entries"] if e["kind"] == "restore"]
+        assert len(restore_entries) == 1
+        assert restore_entries[0]["spends_seq"] == 1
+        assert (tmp_path / restore_entries[0]["set_aside"]).is_file()
+        assert not rec._pending_restore_path(db_path).exists()
+        assert list(tmp_path.glob(f".{db_path.name}.recover.*")) == []
+
+    def test_r2_m1_kill_in_rename_fallback_refuses_when_backup_missing_never_no_database(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Review 2 M1: if backup vanished after rename-fallback kill, refuse (never exit 0)."""
+        db_path = tmp_path / "silvasonic.db"
+        res = _migrate_to_v_plus_1(db_path)
+        assert res.backup is not None
+
+        self._kill_recover_rename_fallback_in_child(db_path, "recover.after_link_set_aside")
+        assert not db_path.exists()
+        res.backup.unlink()
+
+        capsys.readouterr()
+        code = rec.main(["--database", str(db_path)])
+        assert code == rec.EXIT_BACKUP_INVALID
+        assert not db_path.exists()
+        assert rec._pending_restore_path(db_path).is_file()
+        [line] = [json.loads(ln) for ln in capsys.readouterr().out.splitlines()]
+        assert line["exit_code"] == rec.EXIT_BACKUP_INVALID
+        assert line["resolution"].strip()
+
+    def test_r2_l2_v_less_or_equal_h_with_pending_marker_and_corrupt_journal_exits_zero(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Review 2 L2: V <= H stays exit 0 even when pending marker meets corrupt journal."""
+        db_path = tmp_path / "silvasonic.db"
+        _migrate_to_v_plus_1(db_path)
+
+        self._kill_recover_in_child(db_path, "recover.after_replace_db")
+        assert schema_version(db_path) == V
+        assert rec._pending_restore_path(db_path).is_file()
+
+        # Corrupt the journal before the next boot.
+        mig.journal_path(db_path).write_text("{corrupt json", encoding="utf-8")
+        capsys.readouterr()
+
+        code = rec.main(["--database", str(db_path)])
+        assert code == rec.EXIT_OK
+        assert schema_version(db_path) == V
+        # Pending marker is kept on disk so a later run after journal repair can still finalize it.
+        assert rec._pending_restore_path(db_path).is_file()
+        events = [json.loads(ln) for ln in capsys.readouterr().out.splitlines()]
+        assert any(
+            e["event"] == "recover.pending_finalize_failed" and e["level"] == "warning"
+            for e in events
+        ), events
