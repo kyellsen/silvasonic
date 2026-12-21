@@ -671,13 +671,17 @@ class _StreamDirectory:
         return len(self.known_hashes) + len(self.recent_hashes)
 
     def _merge_recent(self) -> None:
-        """Fold ``recent_hashes`` into the sorted ``known_hashes`` array."""
+        """Fold ``recent_hashes`` into the sorted ``known_hashes`` array in place."""
         if not self.recent_hashes:
             return
-        added = np.fromiter(self.recent_hashes, dtype=np.uint64, count=len(self.recent_hashes))
-        self.known_hashes = (
-            np.sort(added) if len(self.known_hashes) == 0 else np.union1d(self.known_hashes, added)
-        )
+        n_old = len(self.known_hashes)
+        n_new = len(self.recent_hashes)
+        merged = np.empty(n_old + n_new, dtype=np.uint64)
+        if n_old:
+            merged[:n_old] = self.known_hashes
+        merged[n_old:] = np.fromiter(self.recent_hashes, dtype=np.uint64, count=n_new)
+        merged.sort(kind="heapsort")
+        self.known_hashes = merged
         self.recent_hashes.clear()
 
     def has_known(self, name: str) -> bool:
@@ -701,27 +705,39 @@ class _StreamDirectory:
             self._merge_recent()
 
     def add_known_bulk(self, hashes_buf: array[int]) -> None:
-        """Merge a bulk ``array('Q')`` of hashes into ``known_hashes``."""
+        """Sort and adopt a bulk ``array('Q')`` of hashes with zero extra copy on cold start."""
         if not hashes_buf:
             return
-        self._merge_recent()
-        added = np.frombuffer(hashes_buf, dtype=np.uint64)
-        self.known_hashes = (
-            np.unique(added)
-            if len(self.known_hashes) == 0
-            else np.union1d(self.known_hashes, added)
-        )
+        view = np.frombuffer(hashes_buf, dtype=np.uint64)
+        if len(self.known_hashes) == 0 and not self.recent_hashes:
+            view.sort(kind="heapsort")
+            self.known_hashes = view
+            return
+        n_old = len(self.known_hashes)
+        n_recent = len(self.recent_hashes)
+        n_add = len(view)
+        merged = np.empty(n_old + n_recent + n_add, dtype=np.uint64)
+        if n_old:
+            merged[:n_old] = self.known_hashes
+        if n_recent:
+            merged[n_old : n_old + n_recent] = np.fromiter(
+                self.recent_hashes, dtype=np.uint64, count=n_recent
+            )
+        merged[n_old + n_recent :] = view
+        merged.sort(kind="heapsort")
+        self.known_hashes = merged
+        self.recent_hashes.clear()
 
     def scan_and_diff(self, path: Path) -> None:
         """Single-pass ``os.scandir`` that finds unseen files and drops deleted hashes."""
-        self._merge_recent()
         known = self.known_hashes
         n_known = len(known)
+        recent = self.recent_hashes
         new_pending: set[str] = set()
         overflow = False
         has_any = False
 
-        if n_known == 0:
+        if n_known == 0 and not recent:
             with os.scandir(path) as listing:
                 for entry in listing:
                     name = entry.name
@@ -738,7 +754,30 @@ class _StreamDirectory:
             self.has_files = has_any
             return
 
+        if n_known == 0:
+            recent_seen: set[int] = set()
+            with os.scandir(path) as listing:
+                for entry in listing:
+                    name = entry.name
+                    if not name.endswith(_AUDIO_SUFFIXES):
+                        continue
+                    has_any = True
+                    h = _name_hash(name)
+                    if h in recent:
+                        recent_seen.add(h)
+                    elif not overflow:
+                        new_pending.add(name)
+                        if len(new_pending) > _DIRECT_PENDING_LIMIT:
+                            new_pending.clear()
+                            overflow = True
+            self.recent_hashes &= recent_seen
+            self.pending = new_pending
+            self.needs_overflow_reconcile = overflow
+            self.has_files = has_any
+            return
+
         seen = np.zeros(n_known, dtype=np.bool_)
+        recent_seen = set()
         chunk_hashes = np.empty(_SCAN_CHUNK_SIZE, dtype=np.uint64)
         chunk_names: list[str] = []
         k = 0
@@ -751,13 +790,17 @@ class _StreamDirectory:
             hits = np.zeros(count, dtype=np.bool_)
             hits[valid] = known[idx[valid]] == sub[valid]
             seen[idx[hits]] = True
-            if not overflow and not hits.all():
+            if not hits.all():
                 for pos in np.flatnonzero(~hits):
-                    new_pending.add(chunk_names[int(pos)])
-                    if len(new_pending) > _DIRECT_PENDING_LIMIT:
-                        new_pending.clear()
-                        overflow = True
-                        break
+                    p = int(pos)
+                    h = int(sub[p])
+                    if recent and h in recent:
+                        recent_seen.add(h)
+                    elif not overflow:
+                        new_pending.add(chunk_names[p])
+                        if len(new_pending) > _DIRECT_PENDING_LIMIT:
+                            new_pending.clear()
+                            overflow = True
             chunk_names.clear()
 
         with os.scandir(path) as listing:
@@ -775,6 +818,8 @@ class _StreamDirectory:
         if k > 0:
             _flush(k)
 
+        if recent:
+            self.recent_hashes &= recent_seen
         if not seen.all():
             self.known_hashes = known[seen]
         self.pending = new_pending
