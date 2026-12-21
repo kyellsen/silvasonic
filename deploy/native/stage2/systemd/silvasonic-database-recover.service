@@ -1,0 +1,69 @@
+# Silvasonic database pre-migration recovery oneshot unit (ADR-0056 §2.4).
+#
+# Runs strictly unprivileged as User=silvasonic before silvasonic-database-migrate.service
+# and all 5 SQLite DB-client services. When the database schema version is newer than
+# this release's head, restores the single candidate backup named by migration-journal.json
+# (setting the newer database and its sidecars aside) or refuses with a distinct exit code.
+# Never deletes files, never migrates, and never touches a Recorder.
+
+[Unit]
+Description=Silvasonic Database Schema Recovery
+Documentation=https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0056-station-state-layout-for-ab-updates.md
+After=local-fs.target
+Before=silvasonic-database-migrate.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+
+User=silvasonic
+Group=silvasonic
+
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=SILVASONIC_DATA_ROOT=/var/lib/silvasonic
+Environment=SILVASONIC_DEVELOPMENT_MODE=false
+EnvironmentFile=/etc/silvasonic/station.env
+EnvironmentFile=-/opt/silvasonic/current/release.env
+
+ExecStart=/opt/silvasonic/current/venv/bin/python -m silvasonic.core.database.recover --database "${SILVASONIC_DATA_ROOT}/database/silvasonic.db"
+
+# Resource Limits & QoS (ADR-0020, ADR-0056 §2.4; short-lived oneshot, same as migration unit)
+MemoryHigh=192M
+MemoryMax=256M
+CPUQuota=50%
+IOWeight=100
+OOMScoreAdjust=300
+Nice=0
+
+# Baseline non-root hardening (offline local SQLite only, same sandbox as migration unit)
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+LockPersonality=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+DevicePolicy=closed
+MemoryDenyWriteExecute=yes
+PrivateNetwork=yes
+IPAddressDeny=any
+RestrictAddressFamilies=AF_UNIX
+InaccessiblePaths=/run/dbus/system_bus_socket
+
+ReadWritePaths=/var/lib/silvasonic/database
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=silvasonic-database-recover
+
+[Install]
+RequiredBy=silvasonic-database-migrate.service

@@ -6,7 +6,8 @@
 [Unit]
 Description=Silvasonic Database Schema Migration
 Documentation=https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0042-native-units-rust-first.md
-After=local-fs.target
+Requires=silvasonic-database-recover.service
+After=local-fs.target silvasonic-database-recover.service
 Before=silvasonic-controller.service silvasonic-processor.service silvasonic-api.service silvasonic-birdnet.service silvasonic-bats.service
 
 [Service]

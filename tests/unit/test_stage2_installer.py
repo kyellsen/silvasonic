@@ -3783,10 +3783,15 @@ def _make_migrating_venv_python_bytes(
     target_schema_version: int,
     fail_migrate: bool = False,
     corrupt_backup_stdout: bool = False,
+    legacy_no_prune: bool = False,
 ) -> bytes:
     """Build a fake ``venv/bin/python`` that runs real ``silvasonic.core.database.migrate``."""
     core_src = str(_ROOT / "packages" / "core" / "src")
+    prune_patch = (
+        "        db_migrate.prune_backups = lambda *_a, **_kw: ()\n" if legacy_no_prune else ""
+    )
     run_block = (
+        f"{prune_patch}"
         "        import contextlib, io\n"
         "        buf = io.StringIO()\n"
         "        with contextlib.redirect_stdout(buf):\n"
@@ -3795,6 +3800,7 @@ def _make_migrating_venv_python_bytes(
         "        sys.exit(rc)\n"
         if corrupt_backup_stdout
         else (
+            f"{prune_patch}"
             "        rc = db_migrate.main(args[m_idx + 2 :], available=steps)\n"
             "        sys.exit(rc)\n"
         )
@@ -4080,7 +4086,11 @@ class TestStage2DatabaseMigrationAndBackupPruning:
             commit="2222222222222222222222222222222222222222",
             stage=2,
             min_schema_version=2,
-            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=2),
+            # Simulates a pre-P1 release whose migrate step did not prune itself,
+            # verifying install.py's legacy backup pruner until P2 removes it.
+            venv_python_bytes=_make_migrating_venv_python_bytes(
+                target_schema_version=2, legacy_no_prune=True
+            ),
         )
 
         # --dry-run must NEVER prune backups or modify the tree.
@@ -4353,7 +4363,11 @@ class TestStage2RollbackAndDataMonotonicity:
             commit="2" * 40,
             stage=2,
             min_schema_version=2,
-            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=2),
+            # Simulates a pre-P1 release so install.py's legacy pruner runs and
+            # populates pruned_backups on rollback (until P2 removes it).
+            venv_python_bytes=_make_migrating_venv_python_bytes(
+                target_schema_version=2, legacy_no_prune=True
+            ),
         )
         code2, out2 = _run_installer(
             bin_dir, ["--root", str(root), "install", "--check-timeout", "0.5", str(tb2)]
@@ -5243,7 +5257,7 @@ class TestStage2RollbackAndDataMonotonicity:
         files_2 = _snapshot_data_files(data_dir)
         assert files_1 <= files_2, f"files vanished on failed install rollback: {files_1 - files_2}"
 
-        # Step 3: add 3 older backups so clean v2 triggers S11-3 backup pruning (named exception).
+        # Step 3: add 3 older backups so clean v2 triggers backup pruning (now done by migrate.py).
         for idx, stamp in enumerate(["20260101T000000Z", "20260102T000000Z", "20260103T000000Z"]):
             bp = db_path.with_name(f"silvasonic.db.pre-migration-{stamp}")
             shutil.copy2(db_path, bp)
@@ -5254,10 +5268,13 @@ class TestStage2RollbackAndDataMonotonicity:
             bin_dir, ["--root", str(root), "install", "--check-timeout", "3", str(tb_v2)]
         )
         assert code_v2 == 0, out_v2
-        pruned_rels = {Path(p).relative_to(data_dir).as_posix() for p in out_v2["pruned_backups"]}
-        assert len(pruned_rels) == 2
+        expected_pruned = {
+            "database/silvasonic.db.pre-migration-20260101T000000Z",
+            "database/silvasonic.db.pre-migration-20260102T000000Z",
+        }
         files_3 = _snapshot_data_files(data_dir)
-        assert (files_before_v2 - pruned_rels) <= files_3
+        assert (files_before_v2 - files_3) == expected_pruned
+        assert len(list(db_path.parent.glob("silvasonic.db.pre-migration-*"))) == 3
 
         # Step 4: explicit rollback back to v1 -> set of files only grows!
         code_rb, out_rb = _run_installer(
