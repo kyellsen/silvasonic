@@ -58,6 +58,7 @@ import re
 import stat
 import time
 import uuid
+from array import array
 from collections import Counter, OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -65,6 +66,7 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any, NamedTuple, cast
 
+import numpy as np
 import soundfile as sf
 import structlog
 from pydantic import ValidationError
@@ -248,6 +250,7 @@ class _TentativeRun:
 
     run: _SavedRun
     pending_gap: _PendingCrossRunGap
+    awaiting_reanchor: bool = False
 
 
 @dataclass(slots=True)
@@ -269,6 +272,9 @@ class _RunWatermark:
     synced_backfills: OrderedDict[str, _PendingCrossRunGap] = field(default_factory=OrderedDict)
     tentative: _TentativeRun | None = None
     earlier_promoted_from: _SavedRun | None = None
+    #: Uncorrected gap for an unsynced run that followed a synced run; held until
+    #: ``clock_reanchor`` supplies the offset (R5) or dropped if the run ends without one.
+    awaiting_reanchor_gap: _PendingCrossRunGap | None = None
 
 
 def _record_prior_run(wm: _RunWatermark, run_id: str) -> None:
@@ -508,8 +514,53 @@ class WavMeta:
     size_bytes: int
 
 
-# Upper bound for the paths sent in one existence query.
+#: Upper bound for the paths sent in one existence query.
 _EXISTS_BATCH_SIZE = 1000
+
+#: Bitmask for unsigned 64-bit per-process SipHash-1-3 filename fingerprints.
+_HASH_MASK = (1 << 64) - 1
+
+#: Chunk size for vectorized ``np.searchsorted`` probes during a directory scan.
+_SCAN_CHUNK_SIZE = 4096
+
+#: Flush the small unsorted staging set into the sorted ``uint64`` array at this size.
+_RECENT_MERGE_LIMIT = 512
+
+#: Maximum unseen files collected straight into ``pending`` during ``refresh()``.
+#: Larger unseen bursts (e.g. cold start with tens or hundreds of thousands of
+#: files) defer to chunked DB verification in ``index_recordings()`` so peak RAM
+#: stays bounded.
+_DIRECT_PENDING_LIMIT = 4000
+
+
+def _name_hash(name: str) -> int:
+    """Return an unsigned 64-bit SipHash-1-3 fingerprint of *name* (per-process)."""
+    return hash(name) & _HASH_MASK
+
+
+def _empty_u64() -> np.ndarray[Any, np.dtype[np.uint64]]:
+    return np.empty(0, dtype=np.uint64)
+
+
+def _next_unseen_chunk(
+    listing: Any,
+    directory: _StreamDirectory,
+    limit: int,
+) -> list[str]:
+    """Read up to *limit* audio filenames not already in *directory*'s known hashes."""
+    chunk: list[str] = []
+    has_known = directory.has_known
+    check_known = directory.known_count > 0
+    for entry in listing:
+        name = entry.name
+        if not name.endswith(_AUDIO_SUFFIXES):
+            continue
+        if check_known and has_known(name):
+            continue
+        chunk.append(name)
+        if len(chunk) >= limit:
+            break
+    return chunk
 
 
 @dataclass
@@ -586,18 +637,198 @@ class Segment(NamedTuple):
 
 @dataclass
 class _StreamDirectory:
-    """What the Indexer remembers about one ``{workspace}/data/{stream}`` directory."""
+    """Compact fingerprint index of one ``{workspace}/data/{stream}`` directory.
 
-    #: Names of files whose recording is in the database.
-    known: set[str] = field(default_factory=set)
-    #: Names on disk at the last listing that are not known yet.
+    Replaces the former ``known: set[str]`` (~140+ MiB at 250k dual-stream
+    segments) with a sorted ``numpy.uint64`` array of 64-bit SipHash-1-3
+    fingerprints (8 bytes/file: ~1.9 MiB for 250k files) plus a small staging
+    set for O(1) incremental inserts.  A single ``os.scandir`` pass finds every
+    new file and compacts out deleted files in C via chunked ``np.searchsorted``
+    with zero DB lookups for deletions and one lookup per genuinely new file.
+    """
+
+    #: Sorted unique 64-bit hashes of files known to be in the database.
+    known_hashes: np.ndarray[Any, np.dtype[np.uint64]] = field(default_factory=_empty_u64)
+    #: Unsorted staging buffer of recently added hashes (merged at _RECENT_MERGE_LIMIT).
+    recent_hashes: set[int] = field(default_factory=set)
+    #: Names on disk awaiting DB verification or registration (typically 0..few).
     pending: set[str] = field(default_factory=set)
+    #: True when unseen files exceeded _DIRECT_PENDING_LIMIT and await chunked
+    #: streaming DB verification in ``index_recordings()``.
+    needs_overflow_reconcile: bool = False
+    #: Whether the directory held at least one audio file on its last scan.
+    has_files: bool = False
     #: Modification time of the directory at the last listing.
     mtime_ns: int | None = None
     #: Wall-clock time of the last listing, in the clock the file system uses.
     listed_wall_ns: int = 0
     #: Monotonic time of the last listing.
     listed_mono: float = float("-inf")
+
+    @property
+    def known_count(self) -> int:
+        """Total number of known files tracked for this stream directory."""
+        return len(self.known_hashes) + len(self.recent_hashes)
+
+    def _merge_recent(self) -> None:
+        """Fold ``recent_hashes`` into the sorted ``known_hashes`` array in place."""
+        if not self.recent_hashes:
+            return
+        n_old = len(self.known_hashes)
+        n_new = len(self.recent_hashes)
+        merged = np.empty(n_old + n_new, dtype=np.uint64)
+        if n_old:
+            merged[:n_old] = self.known_hashes
+        merged[n_old:] = np.fromiter(self.recent_hashes, dtype=np.uint64, count=n_new)
+        merged.sort(kind="heapsort")
+        self.known_hashes = merged
+        self.recent_hashes.clear()
+
+    def has_known(self, name: str) -> bool:
+        """Return whether *name* is in the known-hash index (O(log N), pure memory)."""
+        h = _name_hash(name)
+        if h in self.recent_hashes:
+            return True
+        n = len(self.known_hashes)
+        if n == 0:
+            return False
+        idx = int(np.searchsorted(self.known_hashes, np.uint64(h)))
+        return idx < n and int(self.known_hashes[idx]) == h
+
+    def add_known(self, name: str) -> None:
+        """Record *name* in the known-hash index in O(1) amortized time."""
+        h = _name_hash(name)
+        if self.has_known(name):
+            return
+        self.recent_hashes.add(h)
+        if len(self.recent_hashes) >= _RECENT_MERGE_LIMIT:
+            self._merge_recent()
+
+    def add_known_bulk(self, hashes_buf: array[int]) -> None:
+        """Sort and adopt a bulk ``array('Q')`` of hashes with zero extra copy on cold start."""
+        if not hashes_buf:
+            return
+        view = np.frombuffer(hashes_buf, dtype=np.uint64)
+        if len(self.known_hashes) == 0 and not self.recent_hashes:
+            view.sort(kind="heapsort")
+            self.known_hashes = view
+            return
+        n_old = len(self.known_hashes)
+        n_recent = len(self.recent_hashes)
+        n_add = len(view)
+        merged = np.empty(n_old + n_recent + n_add, dtype=np.uint64)
+        if n_old:
+            merged[:n_old] = self.known_hashes
+        if n_recent:
+            merged[n_old : n_old + n_recent] = np.fromiter(
+                self.recent_hashes, dtype=np.uint64, count=n_recent
+            )
+        merged[n_old + n_recent :] = view
+        merged.sort(kind="heapsort")
+        self.known_hashes = merged
+        self.recent_hashes.clear()
+
+    def scan_and_diff(self, path: Path) -> None:
+        """Single-pass ``os.scandir`` that finds unseen files and drops deleted hashes."""
+        known = self.known_hashes
+        n_known = len(known)
+        recent = self.recent_hashes
+        new_pending: set[str] = set()
+        overflow = False
+        has_any = False
+
+        if n_known == 0 and not recent:
+            with os.scandir(path) as listing:
+                for entry in listing:
+                    name = entry.name
+                    if not name.endswith(_AUDIO_SUFFIXES):
+                        continue
+                    has_any = True
+                    new_pending.add(name)
+                    if len(new_pending) > _DIRECT_PENDING_LIMIT:
+                        new_pending.clear()
+                        overflow = True
+                        break
+            self.pending = new_pending
+            self.needs_overflow_reconcile = overflow
+            self.has_files = has_any
+            return
+
+        if n_known == 0:
+            recent_seen: set[int] = set()
+            with os.scandir(path) as listing:
+                for entry in listing:
+                    name = entry.name
+                    if not name.endswith(_AUDIO_SUFFIXES):
+                        continue
+                    has_any = True
+                    h = _name_hash(name)
+                    if h in recent:
+                        recent_seen.add(h)
+                    elif not overflow:
+                        new_pending.add(name)
+                        if len(new_pending) > _DIRECT_PENDING_LIMIT:
+                            new_pending.clear()
+                            overflow = True
+            self.recent_hashes &= recent_seen
+            self.pending = new_pending
+            self.needs_overflow_reconcile = overflow
+            self.has_files = has_any
+            return
+
+        seen = np.zeros(n_known, dtype=np.bool_)
+        recent_seen = set()
+        chunk_hashes = np.empty(_SCAN_CHUNK_SIZE, dtype=np.uint64)
+        chunk_names: list[str] = []
+        k = 0
+
+        def _flush(count: int) -> None:
+            nonlocal overflow
+            sub = chunk_hashes[:count]
+            idx = np.searchsorted(known, sub)
+            valid = idx < n_known
+            hits = np.zeros(count, dtype=np.bool_)
+            hits[valid] = known[idx[valid]] == sub[valid]
+            seen[idx[hits]] = True
+            if not hits.all():
+                for pos in np.flatnonzero(~hits):
+                    p = int(pos)
+                    h = int(sub[p])
+                    if recent and h in recent:
+                        recent_seen.add(h)
+                    elif not overflow:
+                        new_pending.add(chunk_names[p])
+                        if len(new_pending) > _DIRECT_PENDING_LIMIT:
+                            new_pending.clear()
+                            overflow = True
+            chunk_names.clear()
+
+        with os.scandir(path) as listing:
+            for entry in listing:
+                name = entry.name
+                if not name.endswith(_AUDIO_SUFFIXES):
+                    continue
+                has_any = True
+                chunk_names.append(name)
+                chunk_hashes[k] = _name_hash(name)
+                k += 1
+                if k == _SCAN_CHUNK_SIZE:
+                    _flush(k)
+                    k = 0
+        if k > 0:
+            _flush(k)
+
+        if recent:
+            self.recent_hashes &= recent_seen
+        if not seen.all():
+            self.known_hashes = known[seen]
+        self.pending = new_pending
+        self.needs_overflow_reconcile = overflow
+        self.has_files = has_any
+
+    def has_any_files(self) -> bool:
+        """Whether this stream directory currently holds any audio files."""
+        return self.has_files or self.known_count > 0 or bool(self.pending)
 
     def is_current(self, mtime_ns: int, now_mono: float) -> bool:
         """Whether the last listing still holds for a directory with ``mtime_ns``."""
@@ -664,7 +895,7 @@ class IndexerState:
     def _is_entry_cacheable(self, workspace: str, raw_name: str) -> bool:
         """Return whether *raw_name* should enter the bounded in-memory journal cache.
 
-        Runs in O(1) without allocating set unions across the workspace's files.
+        Runs in O(log N) without allocating set unions across the workspace's files.
         """
         raw_dir = self._directories.get((workspace, RAW))
         proc_dir = self._directories.get((workspace, PROCESSED))
@@ -674,8 +905,12 @@ class IndexerState:
             return True
         if (raw_dir is not None and raw_dir.pending) or (proc_dir is not None and proc_dir.pending):
             return False
-        in_known = (raw_dir is not None and raw_name in raw_dir.known) or (
-            proc_dir is not None and raw_name in proc_dir.known
+        if (raw_dir is not None and raw_dir.needs_overflow_reconcile) or (
+            proc_dir is not None and proc_dir.needs_overflow_reconcile
+        ):
+            return True
+        in_known = (raw_dir is not None and raw_dir.has_known(raw_name)) or (
+            proc_dir is not None and proc_dir.has_known(raw_name)
         )
         return not in_known
 
@@ -685,7 +920,13 @@ class IndexerState:
         if tentative is None:
             return
         wm.tentative = None
-        self._pending_cross_run_gaps.append(tentative.pending_gap)
+        if tentative.awaiting_reanchor:
+            # Hold uncorrected gap across cycles until clock_reanchor arrives (R5);
+            # drop it (report none) if superseded by another run without re-anchoring.
+            wm.awaiting_reanchor_gap = tentative.pending_gap if remember_prev else None
+        else:
+            self._pending_cross_run_gaps.append(tentative.pending_gap)
+            wm.awaiting_reanchor_gap = None
         if remember_prev:
             wm.earlier_promoted_from = _SavedRun(
                 run_id=wm.run_id,
@@ -749,12 +990,24 @@ class IndexerState:
                     segment=wm.tentative.run.latest_segment,
                 )
                 wm.tentative = None
+            if (
+                record.clock_synced
+                and record.reanchor_offset_s is None
+                and wm.awaiting_reanchor_gap is not None
+                and wm.awaiting_reanchor_gap.gap.run_id == record.run_id
+            ):
+                # The run reached clock_synced=True without a clock_reanchor offset
+                # (drift below threshold or v1.0 journal): emit the held gap once.
+                self._pending_cross_run_gaps.append(wm.awaiting_reanchor_gap)
+                wm.awaiting_reanchor_gap = None
             if (record.sequence, entry_end) > (wm.max_sequence, wm.max_end_at):
                 wm.max_sequence = record.sequence
                 wm.max_end_at = entry_end
                 wm.latest_segment = record.segment
                 wm.clock_synced = record.clock_synced
         elif wm.tentative is not None and record.run_id == wm.tentative.run.run_id:
+            if record.clock_synced and record.reanchor_offset_s is None:
+                wm.tentative.awaiting_reanchor = False
             if (record.sequence, entry_end) > (
                 wm.tentative.run.max_sequence,
                 wm.tentative.run.max_end_at,
@@ -774,6 +1027,7 @@ class IndexerState:
             wm.prior_runs.pop(record.run_id, None)
             prev_saved = wm.earlier_promoted_from
             wm.earlier_promoted_from = None
+            wm.awaiting_reanchor_gap = None
             wm.run_id = prev_saved.run_id
             wm.max_sequence = record.sequence
             wm.max_end_at = entry_end
@@ -833,6 +1087,7 @@ class IndexerState:
                 _retire_synced_backfills(wm)
                 _record_prior_run(wm, wm.run_id)
                 wm.earlier_promoted_from = None
+                wm.awaiting_reanchor_gap = None
                 wm.run_id = record.run_id
                 wm.max_sequence = record.sequence
                 wm.max_end_at = entry_end
@@ -902,6 +1157,7 @@ class IndexerState:
                     or entry_end > wm.max_end_at
                 )
             )
+            awaiting_reanchor = wm.clock_synced and not record.clock_synced
             if record.started_at < wm.max_end_at and not synced_quick_restart:
                 # Could be a clock regression (power cut without RTC) OR a late backfill
                 # of an unseen earlier run: hold tentatively until the active run either
@@ -915,9 +1171,14 @@ class IndexerState:
                         clock_synced=record.clock_synced,
                     ),
                     pending_gap=pending_gap,
+                    awaiting_reanchor=awaiting_reanchor,
                 )
             else:
-                self._pending_cross_run_gaps.append(pending_gap)
+                if awaiting_reanchor:
+                    wm.awaiting_reanchor_gap = pending_gap
+                else:
+                    self._pending_cross_run_gaps.append(pending_gap)
+                    wm.awaiting_reanchor_gap = None
                 _retire_synced_backfills(wm)
                 _record_prior_run(wm, wm.run_id)
                 wm.earlier_promoted_from = None
@@ -946,9 +1207,10 @@ class IndexerState:
                 if not existing_reanchor.rejected:
                     self._pending_reanchors[rkey] = existing_reanchor
 
-            # If this run was just parked as a tentative earlier-timestamped run in the
-            # same refresh batch, adjust its pending cross-run gap with the measured offset.
+            # Adjust any pending unsynced cross-run gap for this run (either parked in
+            # the same refresh batch or held across cycles in awaiting_reanchor_gap, R5).
             wm_now = self._run_watermarks.get(workspace)
+            reanchor_raw_path = Candidate(workspace, RAW, record.raw_name).rel_path
             if (
                 wm_now is not None
                 and wm_now.tentative is not None
@@ -964,8 +1226,31 @@ class IndexerState:
                         segment=pg.gap.segment,
                         gap_s=pg.gap.gap_s + record.reanchor_offset_s,
                     ),
-                    curr_raw_path=pg.curr_raw_path,
-                    check_db_replay=pg.check_db_replay,
+                    curr_raw_path=reanchor_raw_path,
+                    check_db_replay=self._reading_initial_journal,
+                )
+                wm_now.tentative.awaiting_reanchor = False
+            elif (
+                wm_now is not None
+                and wm_now.run_id == record.run_id
+                and wm_now.awaiting_reanchor_gap is not None
+                and wm_now.awaiting_reanchor_gap.gap.run_id == record.run_id
+            ):
+                pg = wm_now.awaiting_reanchor_gap
+                wm_now.awaiting_reanchor_gap = None
+                self._pending_cross_run_gaps.append(
+                    _PendingCrossRunGap(
+                        gap=CrossRunGap(
+                            workspace=pg.gap.workspace,
+                            prev_run_id=pg.gap.prev_run_id,
+                            run_id=pg.gap.run_id,
+                            prev_segment=pg.gap.prev_segment,
+                            segment=pg.gap.segment,
+                            gap_s=pg.gap.gap_s + record.reanchor_offset_s,
+                        ),
+                        curr_raw_path=reanchor_raw_path,
+                        check_db_replay=self._reading_initial_journal,
+                    )
                 )
 
         if record.frames_lost_before > 0:
@@ -1158,8 +1443,8 @@ class IndexerState:
                 in_pending = (raw_dir is not None and name in raw_dir.pending) or (
                     proc_dir is not None and name in proc_dir.pending
                 )
-                in_known = (raw_dir is not None and name in raw_dir.known) or (
-                    proc_dir is not None and name in proc_dir.known
+                in_known = (raw_dir is not None and raw_dir.has_known(name)) or (
+                    proc_dir is not None and proc_dir.has_known(name)
                 )
                 if in_known and not in_pending:
                     del bucket[name]
@@ -1170,10 +1455,12 @@ class IndexerState:
         """List again every stream directory that changed and tail segment journals.
 
         Blocking file-system work: the Indexer runs it in a worker thread.
-        Stream directories are listed before journal streaming so the journal
-        reader knows which files are actually pending on disk and enforces the
-        bounded cache inline.  Under Ruling S-1, promoted files in ``data/``
-        are already fsynced — ``.buffer/`` is never inspected.
+        Each changed stream directory is scanned once via ``os.scandir`` against
+        its compact sorted ``uint64`` fingerprint index (8 bytes/file) so steady
+        and peak RAM stay tightly bounded while finding only genuinely new files
+        and compacting deleted files with zero DB lookups.  Under Ruling S-1,
+        promoted files in ``data/`` are already fsynced — ``.buffer/`` is never
+        inspected.
         """
         now_mono = time.monotonic()
         try:
@@ -1197,17 +1484,19 @@ class IndexerState:
                     continue
                 present.add(key)
                 directory = self._directories.setdefault(key, _StreamDirectory())
-                if not force_list and directory.is_current(mtime_ns, now_mono):
+                if (
+                    not force_list
+                    and not directory.needs_overflow_reconcile
+                    and directory.is_current(mtime_ns, now_mono)
+                ):
                     continue
                 listed_wall_ns = time.time_ns()
                 try:
-                    names = {name for name in os.listdir(path) if name.endswith(_AUDIO_SUFFIXES)}
+                    directory.scan_and_diff(path)
                 except OSError:
                     log.warning("indexer.listing_failed", directory=f"{workspace}/data/{stream}")
                     continue
                 self.listings += 1
-                directory.known &= names
-                directory.pending = names - directory.known
                 directory.mtime_ns = mtime_ns
                 directory.listed_wall_ns = listed_wall_ns
                 directory.listed_mono = now_mono
@@ -1286,7 +1575,7 @@ class IndexerState:
                 stream: self._directories.get((workspace, stream)) for stream in _STREAMS
             }
             processed = directories[PROCESSED]
-            dual_stream = processed is not None and bool(processed.known or processed.pending)
+            dual_stream = processed is not None and processed.has_any_files()
             names: set[str] = set()
             for directory in directories.values():
                 if directory is not None:
@@ -1302,7 +1591,7 @@ class IndexerState:
                     if name in directory.pending:
                         new.add(stream)
                         present.add(stream)
-                    elif name in directory.known:
+                    elif directory.has_known(name):
                         present.add(stream)
                 if not new:
                     continue
@@ -1331,8 +1620,8 @@ class IndexerState:
         for stream in segment.new if streams is None else streams:
             directory = self._directories.get((segment.workspace, stream))
             if directory is not None:
-                directory.known.add(segment.name)
                 directory.pending.discard(segment.name)
+                directory.add_known(segment.name)
         self._first_seen.pop((segment.workspace, segment.name), None)
         still_pending = any(
             (directory := self._directories.get((segment.workspace, stream))) is not None
@@ -1346,7 +1635,12 @@ class IndexerState:
         """Whether the file at ``rel_path`` is known to be indexed."""
         workspace, _, stream, name = rel_path.split("/", 3)
         directory = self._directories.get((workspace, stream))
-        return directory is not None and name in directory.known
+        return directory is not None and directory.has_known(name)
+
+    def known_count(self, workspace: str, stream: str) -> int:
+        """Return the number of known files tracked for ``(workspace, stream)``."""
+        directory = self._directories.get((workspace, stream))
+        return directory.known_count if directory is not None else 0
 
 
 def parse_timestamp(filename: str) -> datetime:
@@ -1956,6 +2250,101 @@ def _lacking(segment: Segment, row: _ExistingRow) -> frozenset[str]:
     return frozenset(lacking)
 
 
+async def _reconcile_overflow_directories(
+    session: AsyncSession,
+    recordings_dir: Path,
+    state: IndexerState,
+    result: IndexResult,
+    stats: IndexerStats | None,
+) -> bool:
+    """Stream-verify large unseen stream directories against SQLite in bounded chunks.
+
+    Invoked when a directory's unseen files exceed ``_DIRECT_PENDING_LIMIT``
+    (e.g. cold start with tens/hundreds of thousands of files).  Reads at most
+    ``_EXISTS_BATCH_SIZE`` filenames at a time from ``os.scandir``, appends
+    already-indexed hashes into a compact ``array('Q')``, and retains only
+    genuinely unindexed or incomplete filenames in ``directory.pending``.
+
+    Returns:
+        ``True`` if every overflow directory finished cleanly, ``False`` on a
+        database error (recorded on *result* and retried next cycle).
+    """
+    now_mono = time.monotonic()
+    workspaces = sorted({workspace for workspace, _ in state._directories})
+    for workspace in workspaces:
+        checked = state.unregistered.get(workspace)
+        if checked is not None and now_mono - checked < UNREGISTERED_RECHECK_S:
+            continue
+        for stream in _STREAMS:
+            directory = state._directories.get((workspace, stream))
+            if directory is None or not directory.needs_overflow_reconcile:
+                continue
+            path = recordings_dir / workspace / "data" / stream
+            known_buf = array("Q")
+            new_pending: set[str] = set()
+            stream_skipped = 0
+            journal_bucket = state._journal_entries.get(workspace)
+            try:
+                listing = await asyncio.to_thread(os.scandir, path)
+            except OSError:
+                log.warning("indexer.listing_failed", directory=f"{workspace}/data/{stream}")
+                directory.mtime_ns = None
+                continue
+
+            try:
+                while True:
+                    chunk = await asyncio.to_thread(
+                        _next_unseen_chunk, listing, directory, _EXISTS_BATCH_SIZE
+                    )
+                    if not chunk:
+                        break
+                    if state.on_progress is not None:
+                        state.on_progress()
+                    raw_paths = [f"{workspace}/data/raw/{name}" for name in chunk]
+                    existing = await _existing_rows(session, raw_paths)
+                    await session.rollback()
+                    for name in chunk:
+                        row = existing.get(f"{workspace}/data/raw/{name}")
+                        already_complete = row is not None and (
+                            (stream == RAW and row.raw_size_bytes > 0)
+                            or (stream == PROCESSED and row.processed_path is not None)
+                        )
+                        if already_complete and row is not None:
+                            known_buf.append(_name_hash(name))
+                            if stream == RAW or row.raw_size_bytes == 0:
+                                stream_skipped += 1
+                            if journal_bucket is not None:
+                                journal_bucket.pop(name, None)
+                        else:
+                            new_pending.add(name)
+            except (SQLAlchemyError, SchemaVersionError) as exc:
+                await _rollback_quietly(session)
+                directory.mtime_ns = None
+                result.errors += 1
+                result.database_error = type(exc).__name__
+                log.warning(
+                    "indexer.database_error",
+                    raw_path=f"{workspace}/data/{stream}",
+                    error_type=result.database_error,
+                    error=str(exc.orig) if isinstance(exc, DBAPIError) else str(exc),
+                    detail="Directory reconciliation stops for this cycle and resumes next.",
+                )
+                return False
+            finally:
+                await asyncio.to_thread(listing.close)
+
+            directory.add_known_bulk(known_buf)
+            directory.pending = new_pending
+            directory.needs_overflow_reconcile = False
+
+            if stream_skipped > 0:
+                result.skipped += stream_skipped
+                if stats:
+                    for _ in range(stream_skipped):
+                        stats.record_skipped()
+    return True
+
+
 async def index_recordings(
     session: AsyncSession,
     recordings_dir: Path,
@@ -1990,6 +2379,10 @@ async def index_recordings(
     result = IndexResult()
     state = state if state is not None else IndexerState()
     await asyncio.to_thread(state.refresh, recordings_dir)
+    if any(d.needs_overflow_reconcile for d in state._directories.values()) and not (
+        await _reconcile_overflow_directories(session, recordings_dir, state, result, stats)
+    ):
+        return result
     pending_gaps = state._peek_pending_cross_run_gaps()
     pending_frames_lost = state._peek_pending_frames_lost()
     if state.on_progress is not None:

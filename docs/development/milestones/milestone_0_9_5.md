@@ -2,7 +2,7 @@
 
 > **Target:** v0.9.5 — Patch release: the start times of recordings made before the clock was synchronised, and the fleet agent's detection days
 >
-> **Status:** ✅ **Release commit of 2026-12-21**; the candidate `v0.9.5-rc.1` and the final tag share it. The final tag's message names the pipeline run and the station run.
+> **Status:** ✅ **Release commit of 2026-12-21**. `v0.9.5-rc.1` was built and not installed on a station; `v0.9.5-rc.2` adds Phase 4, and the final tag shares its commit. The final tag's message names the pipeline run and the station run.
 >
 > **References:** [ADR-0051](../../adr/0051-rust-recorder-and-flac-first-storage.md), [ADR-0056](../../adr/0056-station-state-layout-for-ab-updates.md), [Milestone v0.9.4](milestone_0_9_4.md), [Milestone Fleet Stage 1](milestone_fleet_stage_1.md)
 >
@@ -43,6 +43,17 @@
 
 ---
 
+## Phase 4: Processor memory
+
+**Goal:** The Processor's memory does not grow with the number of recordings on the disk, which FLAC storage about doubles.
+
+### Tasks
+
+- [x] The Indexer keeps eight bytes per known file instead of its name, and the startup audit and the Janitor read rows and directories in batches: at 250 000 segments the peak falls from 436 MiB to 80 MiB, against a limit of 288 MiB
+- [x] The gap between two runs is reported once, after the clock correction, however late the correction reaches the Indexer
+
+---
+
 ## Release Notes
 
 > **AS-IS:** what a station can do with this release.
@@ -56,6 +67,6 @@
 
 ### Known gaps
 
-- A segment whose journal line reaches the Indexer in a later batch than the correction can raise a warning about a gap across runs; the times are right.
+- A station that never synchronises its clock after a power cut does not report the gap between the two runs.
 - A station whose time zone is not a whole number of hours from UTC reports no detection days to the fleet server yet.
 - The known gaps of [v0.9.4](milestone_0_9_4.md) that this release does not name still stand: sign-in is not enforced, bat detection is off by default, no fresh station has been installed from the bundle alone.

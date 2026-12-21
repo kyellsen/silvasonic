@@ -1565,12 +1565,13 @@ def _workspace_audio_dates(
     dates: set[str] = set()
     for stream_dir in (raw_dir, proc_dir):
         try:
-            names = os.listdir(stream_dir)
+            with os.scandir(stream_dir) as listing:
+                for entry in listing:
+                    name = entry.name
+                    if len(name) >= 10 and name.endswith(_AUDIO_SUFFIXES):
+                        dates.add(name[:10])
         except OSError:
             continue
-        for name in names:
-            if len(name) >= 10 and name.endswith(_AUDIO_SUFFIXES):
-                dates.add(name[:10])
 
     frozen = frozenset(dates)
     if state is not None:

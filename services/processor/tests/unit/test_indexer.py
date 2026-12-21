@@ -573,6 +573,224 @@ class TestCyclesStayCheap:
         assert state.is_known(f"mic-01/data/raw/{good}")
         assert state.broken == {f"mic-01/data/raw/{bad}"}
 
+    async def test_streaming_dirty_directory_reconciles_and_retries_after_db_error(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Large dirty sets stream in bounded chunks and retry cleanly on transient DB error."""
+        from sqlalchemy.exc import OperationalError
+
+        dev_dir = tmp_path / "mic-01" / "data" / "raw"
+        dev_dir.mkdir(parents=True)
+        names = [f"2026-03-26T01-35-{seq:02d}Z_10s_1a2b3c4d_{seq:08d}.wav" for seq in range(12)]
+        for name in names:
+            _create_wav(dev_dir / name)
+
+        monkeypatch.setattr(indexer, "_DIRECT_PENDING_LIMIT", 4)
+        monkeypatch.setattr(indexer, "_EXISTS_BATCH_SIZE", 5)
+
+        state = indexer.IndexerState()
+        # First attempt fails on DB query during streaming reconciliation
+        failing_session = AsyncMock()
+        failing_session.execute = AsyncMock(
+            side_effect=OperationalError("SELECT ...", {}, Exception("database is locked"))
+        )
+        r_err = await indexer.index_recordings(failing_session, tmp_path, state=state)
+        assert r_err.database_error == "OperationalError"
+        assert state.known_count("mic-01", indexer.RAW) == 0
+
+        # Retry succeeds: 11 files already in DB, 1 file new
+        existing_set = {f"mic-01/data/raw/{n}" for n in names[:-1]}
+
+        def _fake_execute(stmt: Any, params: Any = None) -> MagicMock:
+            sql = str(stmt)
+            if "WHERE raw_path IN" in sql:
+                found = [(p, None, 96044) for p in params["paths"] if p in existing_set]
+                return _exists_result(found)
+            if "microphones" in sql:
+                return _microphone_result(MIC_ID)
+            res = MagicMock()
+            res.rowcount = 1
+            return res
+
+        ok_session = AsyncMock()
+        ok_session.execute = AsyncMock(side_effect=_fake_execute)
+        r_ok = await indexer.index_recordings(ok_session, tmp_path, state=state)
+
+        assert (r_ok.new, r_ok.skipped, r_ok.errors) == (1, 11, 0)
+        assert state.known_count("mic-01", indexer.RAW) == 12
+        assert state.segments() == []
+
+    async def test_incremental_add_and_delete_cost_one_scan_and_o1_lookups(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """M2: +1 segment or -20 deletions scans each changed dir once with O(1) DB lookups."""
+        from silvasonic.core.database.models.system import Microphone
+        from silvasonic.core.database.session import create_station_engine
+        from sqlalchemy.ext.asyncio import async_sessionmaker
+
+        db_path = tmp_path / "station.db"
+        rec_dir = tmp_path / "recordings"
+        raw_dir = rec_dir / "mic-01" / "data" / "raw"
+        proc_dir = rec_dir / "mic-01" / "data" / "processed"
+        raw_dir.mkdir(parents=True)
+        proc_dir.mkdir(parents=True)
+
+        engine = create_station_engine(db_path)
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        try:
+            async with factory() as session:
+                session.add(
+                    Microphone(
+                        id=MIC_ID,
+                        hardware_id="hw-m2",
+                        name="M2 Mic",
+                        serial_number="SN-M2",
+                        model="Test",
+                        connection_state="connected",
+                        enrollment_state="enrolled",
+                        enabled=True,
+                        hardware={},
+                        workspace_name="mic-01",
+                    )
+                )
+                await session.commit()
+
+            # Seed 5 000 existing dual-stream segments directly in DB and on disk
+            from datetime import timedelta
+
+            from silvasonic.core.database.models.recordings import Recording
+
+            n_existing = 5_000
+            start = datetime(2026, 11, 1, tzinfo=UTC)
+            names: list[str] = []
+            recs: list[Recording] = []
+            raw_fd = os.open(raw_dir, os.O_RDONLY)
+            proc_fd = os.open(proc_dir, os.O_RDONLY)
+            try:
+                for i in range(n_existing):
+                    t = start + timedelta(seconds=10 * i)
+                    name = f"{t:%Y-%m-%dT%H-%M-%S}Z_10s_1a2b3c4d_{i:08d}.wav"
+                    names.append(name)
+                    os.close(os.open(name, os.O_CREAT | os.O_WRONLY, 0o644, dir_fd=raw_fd))
+                    os.close(os.open(name, os.O_CREAT | os.O_WRONLY, 0o644, dir_fd=proc_fd))
+                    recs.append(
+                        Recording(
+                            started_at=t,
+                            microphone_id=MIC_ID,
+                            raw_path=f"mic-01/data/raw/{name}",
+                            processed_path=f"mic-01/data/processed/{name}",
+                            duration_s=10.0,
+                            sample_rate_hz=48000,
+                            channels=1,
+                            raw_size_bytes=96044,
+                            processed_size_bytes=96044,
+                        )
+                    )
+            finally:
+                os.close(raw_fd)
+                os.close(proc_fd)
+            async with factory() as session:
+                session.add_all(recs)
+                await session.commit()
+
+            old_ns = 1_700_000_000_000_000_000
+            os.utime(raw_dir, ns=(old_ns, old_ns))
+            os.utime(proc_dir, ns=(old_ns, old_ns))
+
+            state = indexer.IndexerState()
+            async with factory() as session:
+                r_cold = await indexer.index_recordings(session, rec_dir, state=state)
+            assert (r_cold.new, r_cold.skipped, r_cold.errors) == (0, n_existing, 0)
+
+            stream_scans: list[str] = []
+            looked_up_paths: list[str] = []
+            real_scandir = indexer.os.scandir
+            real_existing = indexer._existing_rows
+
+            def spy_scandir(path: Any = ".") -> Any:
+                s = os.fspath(path)
+                if isinstance(s, bytes):
+                    s = s.decode()
+                if s.endswith(("/data/raw", "/data/processed")):
+                    stream_scans.append(s)
+                return real_scandir(path)
+
+            async def spy_existing(session: Any, raw_paths: list[str]) -> Any:
+                looked_up_paths.extend(raw_paths)
+                return await real_existing(session, raw_paths)
+
+            monkeypatch.setattr(indexer.os, "scandir", spy_scandir)
+            monkeypatch.setattr(indexer, "_existing_rows", spy_existing)
+
+            # Case 1: +1 new dual-stream segment -> 1 scan per changed dir, 1 DB path lookup
+            new_t = start + timedelta(seconds=10 * n_existing)
+            new_name = f"{new_t:%Y-%m-%dT%H-%M-%S}Z_10s_1a2b3c4d_{n_existing:08d}.wav"
+            _create_wav(raw_dir / new_name)
+            _create_wav(proc_dir / new_name)
+            async with factory() as session:
+                r_add = await indexer.index_recordings(session, rec_dir, state=state)
+
+            assert (r_add.new, r_add.skipped, r_add.errors) == (1, 0, 0)
+            assert len(stream_scans) == 2, (
+                f"expected 1 scan per stream dir, got {len(stream_scans)}"
+            )
+            assert len(looked_up_paths) == 1, (
+                f"expected 1 raw_path lookup for +1 segment, got {len(looked_up_paths)}"
+            )
+
+            # Case 2: -20 deleted dual-stream segments (Janitor batch) -> 1 scan/dir, 0 DB lookups
+            stream_scans.clear()
+            looked_up_paths.clear()
+            for name in names[:20]:
+                (raw_dir / name).unlink()
+                (proc_dir / name).unlink()
+            async with factory() as session:
+                r_del = await indexer.index_recordings(session, rec_dir, state=state)
+
+            assert (r_del.new, r_del.skipped, r_del.errors) == (0, 0, 0)
+            assert len(stream_scans) == 2, (
+                f"expected 1 scan per stream dir, got {len(stream_scans)}"
+            )
+            assert len(looked_up_paths) == 0, (
+                f"expected 0 raw_path lookups for deletions, got {len(looked_up_paths)}"
+            )
+        finally:
+            await engine.dispose()
+
+    def test_segments_does_not_perform_blocking_disk_io(self, tmp_path: Path) -> None:
+        """L4: state.segments() checks partner presence in memory with zero blocking disk I/O."""
+        raw_dir = tmp_path / "mic-01" / "data" / "raw"
+        proc_dir = tmp_path / "mic-01" / "data" / "processed"
+        raw_dir.mkdir(parents=True)
+        proc_dir.mkdir(parents=True)
+        name = "2026-03-26T01-35-00Z_10s_1a2b3c4d_00000000.wav"
+        _create_wav(raw_dir / name)
+
+        state = indexer.IndexerState()
+        state.refresh(tmp_path)
+        (seg_raw,) = state.segments()
+        state.mark_known(seg_raw)
+
+        # Partner processed file arrives in a later cycle
+        _create_wav(proc_dir / name)
+        state.refresh(tmp_path)
+
+        with (
+            patch.object(
+                indexer.os.path,
+                "exists",
+                side_effect=AssertionError("blocking os.path.exists in segments"),
+            ),
+            patch.object(
+                indexer.os,
+                "stat",
+                side_effect=AssertionError("blocking os.stat in segments"),
+            ),
+        ):
+            (seg_proc,) = state.segments()
+        assert seg_proc.new == frozenset({indexer.PROCESSED})
+        assert seg_proc.present == frozenset({indexer.RAW, indexer.PROCESSED})
+
 
 # ===================================================================
 # Realistic Production Naming (Name-Mismatch)

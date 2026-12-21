@@ -1956,14 +1956,19 @@ class TestClockReanchorCorrection:
             async with factory() as session:
                 r1 = await indexer.index_recordings(session, recorder_root, state=state)
             assert r1.new == 17
+            # R5: uncorrected gap is not reported before clock_reanchor arrives
+            assert r1.cross_run_gaps == []
 
             # Phase 3 (lines 17..20): Run B seq 3 (with Rust-emitted clock_reanchor) + seq 4..5
             _deliver_lines(fixture_lines[17:])
 
-            # Indexer Cycle 2 books seq 3..5 and retroactively corrects seq 0..2
+            # Indexer Cycle 2 books seq 3..5, retroactively corrects seq 0..2,
+            # and reports the corrected cross-run gap once (R5)
             async with factory() as session:
                 r2 = await indexer.index_recordings(session, recorder_root, state=state)
             assert r2.new == 3
+            assert len(r2.cross_run_gaps) == 1
+            assert r2.cross_run_gaps[0].gap_s == pytest.approx(33.43, abs=0.01)
 
             async with factory() as session:
                 rows_b = (
