@@ -35,7 +35,7 @@ import sys
 from collections.abc import Callable
 from pathlib import Path
 
-from common import configure_podman_env, ensure_initialized
+from common import configure_podman_env, configure_test_tmpdir, ensure_initialized
 from memory_cap import run_capped
 from pipeline import StageReturn, run_pipeline
 from rust_gate import check_rust_static, run_rust_tests
@@ -295,6 +295,7 @@ def _run_pytest_stage(cmd_func: Callable[[], list[str]], label: str) -> int:
 
     configure_podman_env()
     configure_blas_env()
+    configure_test_tmpdir()
     xml_path = PROJECT_ROOT / f".tmp/junit_{label.strip().replace(' ', '_').lower()}.xml"
     xml_path.parent.mkdir(exist_ok=True)
     if xml_path.exists():

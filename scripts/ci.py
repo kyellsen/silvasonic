@@ -48,7 +48,7 @@ from check import (
     make_cmd_runner,
     venv_tool_cmd,
 )
-from common import Colors, configure_podman_env, ensure_initialized
+from common import Colors, configure_podman_env, configure_test_tmpdir, ensure_initialized
 from compose import RUNTIME_VAR
 from memory_cap import run_capped
 from pipeline import StageNote, StageReturn
@@ -120,6 +120,7 @@ def _run_pytest_stage(cmd_func: Callable[[], list[str]], label: str) -> int:
 
     configure_podman_env()
     configure_blas_env()
+    configure_test_tmpdir()
     xml_path = PROJECT_ROOT / f".tmp/junit_{label.strip().replace(' ', '_').lower()}.xml"
     xml_path.parent.mkdir(exist_ok=True)
     if xml_path.exists():
@@ -457,6 +458,9 @@ def _stage_smoke_tests() -> int:
 
 def _stage_e2e_tests() -> None:
     """Stage 13: End-to-end browser tests: the Station app on the stack (tests/e2e/)."""
+    configure_podman_env()
+    configure_blas_env()
+    configure_test_tmpdir()
     result = run_capped(cmd_e2e(), stage="E2E Tests", cwd=PROJECT_ROOT)
     exit_on_pytest_failure(result.returncode, "E2E Tests")
 

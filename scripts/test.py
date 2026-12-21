@@ -28,6 +28,7 @@ from pathlib import Path
 from common import (
     Colors,
     configure_podman_env,
+    configure_test_tmpdir,
     discover_cov_args,
     ensure_initialized,
     print_error,
@@ -95,6 +96,7 @@ def _pytest(marker: str, cmd: list[str]) -> int:
     """Run pytest with the given command and return the exit code."""
     configure_podman_env()
     configure_blas_env()
+    configure_test_tmpdir()
     print_header(f"Running tests: {marker}")
     result = run_capped(cmd, stage=marker, cwd=PROJECT_ROOT)
     if result.returncode == 0:

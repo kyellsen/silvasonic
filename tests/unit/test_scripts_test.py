@@ -120,6 +120,7 @@ class TestBlasThreadPinning:
 
         with (
             patch.object(test_runner, "configure_podman_env"),
+            patch.object(test_runner, "configure_test_tmpdir"),
             patch.object(test_runner, "run_capped", side_effect=fake_run_capped),
         ):
             rc = test_runner._pytest("Unit", ["uv", "run", "pytest", "-m", "unit"])
@@ -145,6 +146,7 @@ class TestBlasThreadPinning:
 
             with (
                 patch.object(mod, "configure_podman_env"),
+                patch.object(mod, "configure_test_tmpdir"),
                 patch.object(mod, "run_capped", side_effect=fake_run_capped),
             ):
                 mod._run_pytest_stage(lambda: ["uv", "run", "pytest"], "Unit Tests")

@@ -4,9 +4,11 @@ Strictly relies on the Python Standard Library to ensure it can run
 during initial bootstrapping (before virtual environments exist).
 """
 
+import contextlib
 import grp
 import os
 import pwd
+import stat
 import subprocess
 import sys
 from collections.abc import MutableMapping
@@ -256,6 +258,103 @@ def configure_podman_env(
         target["DOCKER_HOST"] = f"unix://{sock}"
         if not target.get("TESTCONTAINERS_RYUK_DISABLED"):
             target["TESTCONTAINERS_RYUK_DISABLED"] = "true"
+
+
+#: Default on-disk parent directory for pytest temporary files when ``/tmp`` is a ``tmpfs``.
+TEST_TMPDIR_BASE = Path("/var/tmp")
+
+
+def _unescape_mount_path(raw: str) -> str:
+    """Decode the standard octal escape sequences used in ``/proc/mounts`` paths."""
+    return (
+        raw.replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\012", "\n")
+        .replace("\\134", "\\")
+    )
+
+
+def _is_tmpfs(path: Path, *, mounts_file: Path = Path("/proc/mounts")) -> bool:
+    """Return whether ``path`` sits on a ``tmpfs`` mount according to ``mounts_file``."""
+    try:
+        content = mounts_file.read_text(encoding="utf-8")
+    except OSError:
+        return False
+
+    target = os.path.normpath(str(path))
+    best_len = -1
+    best_fstype = ""
+
+    for line in content.splitlines():
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        mountpoint = os.path.normpath(_unescape_mount_path(parts[1]))
+        fstype = parts[2]
+        if (
+            mountpoint == "/"
+            or target == mountpoint
+            or target.startswith(mountpoint.rstrip("/") + "/")
+        ) and len(mountpoint) >= best_len:
+            best_len = len(mountpoint)
+            best_fstype = fstype
+
+    return best_fstype == "tmpfs"
+
+
+def configure_test_tmpdir(
+    env: MutableMapping[str, str] | None = None,
+    *,
+    uid: int | None = None,
+    base_dir: Path | None = None,
+    tmp_dir: Path = Path("/tmp"),
+    mounts_file: Path = Path("/proc/mounts"),
+) -> Path | None:
+    """Direct test runs to an on-disk per-user ``TMPDIR`` when ``/tmp`` is a ``tmpfs``.
+
+    An explicit ``TMPDIR`` in ``env`` always wins. When ``TMPDIR`` is unset and
+    ``tmp_dir`` is mounted on ``tmpfs``, creates ``<base_dir>/silvasonic-tests-<uid>``
+    with mode ``0700`` (refusing symlinks, non-directories, or paths owned by
+    another user) and sets ``env["TMPDIR"]`` to it.
+    """
+    target: MutableMapping[str, str] = os.environ if env is None else env
+    if target.get("TMPDIR"):
+        return None
+
+    if not _is_tmpfs(tmp_dir, mounts_file=mounts_file):
+        return None
+
+    disk_base = TEST_TMPDIR_BASE if base_dir is None else base_dir
+    if not disk_base.is_dir():
+        return None
+
+    effective_uid = os.getuid() if uid is None else uid
+    candidate = disk_base / f"silvasonic-tests-{effective_uid}"
+    with contextlib.suppress(FileExistsError):
+        os.mkdir(candidate, 0o700)
+
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        fd = os.open(candidate, flags)
+    except OSError as exc:
+        raise PermissionError(
+            f"Refusing test temp directory {candidate}: not a real accessible directory ({exc})"
+        ) from exc
+
+    try:
+        st = os.fstat(fd)
+        if st.st_uid != effective_uid:
+            raise PermissionError(
+                f"Refusing test temp directory {candidate}: owned by uid {st.st_uid}, "
+                f"expected uid {effective_uid}"
+            )
+        if stat.S_IMODE(st.st_mode) != 0o700:
+            os.fchmod(fd, 0o700)
+    finally:
+        os.close(fd)
+
+    target["TMPDIR"] = str(candidate)
+    return candidate
 
 
 def _git_rev_parse(*args: str) -> list[str] | None:
