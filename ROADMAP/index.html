@@ -3699,6 +3699,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../development/milestones/milestone_0_9_5/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.9.5
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../development/milestones/milestone_0_10_0/" class="md-nav__link">
         
   
@@ -4756,7 +4784,7 @@
 
 <h1 id="silvasonic-roadmap">Silvasonic — Roadmap<a class="headerlink" href="#silvasonic-roadmap" title="Permanent link">&para;</a></h1>
 <blockquote>
-<p><strong>Status:</strong> v0.9.4 — Native Recorder ✅ · in progress: v0.10.0 — Station API</p>
+<p><strong>Status:</strong> v0.9.5 — Clock Correction ✅ · in progress: v0.10.0 — Station API</p>
 </blockquote>
 <hr />
 <h2 id="milestone-roadmap">Milestone Roadmap<a class="headerlink" href="#milestone-roadmap" title="Permanent link">&para;</a></h2>
@@ -4857,6 +4885,11 @@
 <tr>
 <td><strong>v0.9.4</strong></td>
 <td>Native Recorder — interim release of what <code>main</code> gained since v0.9.3: the Rust Recorder as a native unit in place of the FFmpeg Recorder, the release tarball and the installer of the native stage, the sign-in routes without enforcement, the app reaching what the API serves, the Fleet Console with alert history, the environmental data model switched off, schema version 6</td>
+<td>✅ Done</td>
+</tr>
+<tr>
+<td><strong>v0.9.5</strong></td>
+<td>Clock Correction — recordings made before the clock was synchronised get their start time corrected by the measured offset, the fleet agent reports the detection days of a station that changed its model, the state layout for A/B updates decided (<a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0056-station-state-layout-for-ab-updates.md">ADR-0056</a>), schema version 7</td>
 <td>✅ Current</td>
 </tr>
 <tr>
@@ -5047,13 +5080,13 @@
 </tr>
 <tr>
 <td><strong>Stage 2a</strong></td>
-<td><strong>Close the cut-over</strong> (decided 2026-12-17): (1) one follow-up package for what the first real cut-over and the first reboot showed — models are fetched and verified before a Recorder stops, the way back agrees with what really remains of Stage 1 (images, not containers), the memory limits of Processor, API and BirdNET are sized from measurements after a cold start (their soft limits throttled on page cache), leftovers of Stage 1 are named; (2) a reboot of the station brings everything back by itself (proven on 2026-12-17: 18 s boot, Recorder recording 4.4 s after kernel start, a 17 s gap, the last segment rescued); a power cut mid-write is the station VM's test; (3) <strong>one independent architecture review of the whole installation package</strong> — release manifest, builder, bundle layout, installer, cut-over tool, units, the bundle workflow — against <a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0042-native-units-rust-first.md">ADR-0042 §2.8</a> and the A/B slots of <a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0044-rollout-and-updates.md">ADR-0044</a>: what belongs to the image, to <code>/etc</code>, to <code>/var/lib</code>, what survives a slot switch, no state inside a release; its must-change findings land before the next candidate; (4) <strong>release v0.9.4</strong> from a second candidate cut after the full pipeline is green on <code>main</code> again: the station takes it as its first update through the installer, runs two hours, then the final tag and the fleet server's image (5) <strong>the clock after a power cut</strong> (no RTC battery planned, owner 2026-12-18): segments recorded before the clock is synchronised get their start time corrected by the measured offset once it is, on the station and in what it reports; tested with a power cut</td>
+<td><strong>Close the cut-over</strong> (decided 2026-12-17): (1) one follow-up package for what the first real cut-over and the first reboot showed — models are fetched and verified before a Recorder stops, the way back agrees with what really remains of Stage 1 (images, not containers), the memory limits of Processor, API and BirdNET are sized from measurements after a cold start (their soft limits throttled on page cache), leftovers of Stage 1 are named; (2) a reboot of the station brings everything back by itself (proven on 2026-12-17: 18 s boot, Recorder recording 4.4 s after kernel start, a 17 s gap, the last segment rescued); a power cut mid-write is the station VM's test; (3) <strong>one independent architecture review of the whole installation package</strong> — release manifest, builder, bundle layout, installer, cut-over tool, units, the bundle workflow — against <a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0042-native-units-rust-first.md">ADR-0042 §2.8</a> and the A/B slots of <a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0044-rollout-and-updates.md">ADR-0044</a>: what belongs to the image, to <code>/etc</code>, to <code>/var/lib</code>, what survives a slot switch, no state inside a release; its must-change findings land before the next candidate; (4) <strong>release v0.9.4</strong> from a second candidate cut after the full pipeline is green on <code>main</code> again: the station takes it as its first update through the installer, runs two hours, then the final tag and the fleet server's image (5) <strong>the clock after a power cut</strong> (no RTC battery planned, owner 2026-12-18): segments recorded before the clock is synchronised get their start time corrected by the measured offset once it is, on the station and in what it reports; tested with a power cut. <strong>State 2026-12-21:</strong> (1) to (4) done, v0.9.4 released on 2026-12-18; (5) is v0.9.5</td>
 <td>2026-12-21</td>
 </tr>
 <tr>
 <td><strong>Stage 2a-AB</strong></td>
-<td><strong>A/B readiness of a station, pulled forward</strong> (owner, 2026-12-18): the independent architecture review of the installation package (2026-12-18, <em>sound with changes</em>) named where a station's state lives in the wrong place for later A/B slots (<a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0044-rollout-and-updates.md">ADR-0044</a>). (1) a design — an amendment to ADR-0042 and ADR-0044 deciding the state layout: what belongs to the image, to <code>/etc</code>, to the data partition, what is machine identity, what is derived at boot; the installer's records and pending markers on the data partition with the intent written before a migration; a restore at boot after an interrupted update; the schema range split into head and compatible minimum; <code>sysusers.d</code>, <code>tmpfiles.d</code> and <code>RequiresMountsFor=</code>; verbatim and derived host files apart; models by content hash; host requirements in the manifest — written by Claude Fable, reviewed by Gemini Neon, decided by the owner; (2) its implementation, one package at a time on <code>deploy/native/**</code>; RAUC itself stays after the MVP</td>
-<td>2026-12-23</td>
+<td><strong>A/B readiness of a station, pulled forward</strong> (owner, 2026-12-18): the independent architecture review of the installation package (2026-12-18, <em>sound with changes</em>) named where a station's state lives in the wrong place for later A/B slots (<a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0044-rollout-and-updates.md">ADR-0044</a>). (1) a design — an amendment to ADR-0042 and ADR-0044 deciding the state layout: what belongs to the image, to <code>/etc</code>, to the data partition, what is machine identity, what is derived at boot; the installer's records and pending markers on the data partition with the intent written before a migration; a restore at boot after an interrupted update; the schema range split into head and compatible minimum; <code>sysusers.d</code>, <code>tmpfiles.d</code> and <code>RequiresMountsFor=</code>; verbatim and derived host files apart; models by content hash; host requirements in the manifest — written by Claude Fable, reviewed by Gemini Neon, decided by the owner; (2) its implementation, one package at a time on <code>deploy/native/**</code>; RAUC itself stays after the MVP. <strong>State 2026-12-21:</strong> (1) done, <a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0056-station-state-layout-for-ab-updates.md">ADR-0056</a> accepted on 2026-12-18; (2) is seven packages in series (ADR-0056 §6), each waiting for its test tier before it reaches the station: P1 and P2 before 2027-01-01, the rest during operation</td>
+<td>P1–P2 2026-12-30, P3–P7 2027-01</td>
 </tr>
 <tr>
 <td><strong>Stage 2b</strong></td>
@@ -5240,6 +5273,7 @@
 <li><strong><a href="https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_0_9_2.md">Milestone v0.9.2</a></strong> — Pictures and Names (species pictures, common names, <code>web-mock</code> retired)</li>
 <li><strong><a href="https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_0_9_3.md">Milestone v0.9.3</a></strong> — Review and Groups (interim release: detection review, groups in Discover, fleet alerts, sign-in core)</li>
 <li><strong><a href="https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_0_9_4.md">Milestone v0.9.4</a></strong> — Native Recorder (interim release: Rust Recorder as a native unit, native release path, sign-in routes, app and Fleet Console follow-ups, environmental data model)</li>
+<li><strong><a href="https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_0_9_5.md">Milestone v0.9.5</a></strong> — Clock Correction (patch release: start times before clock synchronisation, the fleet agent's detection days)</li>
 <li><strong><a href="https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_0_10_0.md">Milestone v0.10.0</a></strong> — Station API (contract, authentication, three extensible roles)</li>
 <li><strong><a href="https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_0_11_0.md">Milestone v0.11.0</a></strong> — Web-Interface (Svelte single-page app)</li>
 <li><strong><a href="https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_fleet_stage_1.md">Milestone Fleet Stage 1</a></strong> — Status reports, fleet server on a small VM (<code>fleet.silvasonic.de</code>), Console over tailnet (ADR-0047)</li>
