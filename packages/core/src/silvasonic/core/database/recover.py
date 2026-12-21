@@ -682,6 +682,173 @@ def _copy_and_swap_database(
     return db_dir / set_aside_name, recorded_at
 
 
+def _complete_missing_db_pending_restore(
+    database: Path,
+    pending: dict[str, Any],
+    *,
+    head: int,
+    identity: int,
+    fault_hook: Callable[[str], None] | None = None,
+    on_finalize_error: Callable[[Exception], None] | None = None,
+) -> RecoverResult:
+    """Finish an interrupted ``os.rename``-fallback restore when ``database`` is absent (M1)."""
+    target_version = int(pending["to_version"])
+    from_version = int(pending["from_version"])
+    spends_seq = int(pending["spends_seq"])
+    backup_name = str(pending["backup"])
+    set_aside_name = str(pending["set_aside"])
+
+    if target_version > head:
+        raise RecoverRefusalError(
+            "recover.candidate_above_head",
+            EXIT_CANDIDATE_ABOVE_HEAD,
+            f"interrupted restore pending entry seq={spends_seq} targets version {target_version}, "
+            f"which is newer than this code ({head})",
+            resolution=(
+                f"start a release whose schema head is at least {target_version} "
+                f"or restore a verified version {head} backup manually"
+            ),
+            fields={
+                "candidate_seq": spends_seq,
+                "candidate_from_version": target_version,
+            },
+        )
+
+    backup_path, backup_st = _verify_backup(
+        database,
+        {
+            "seq": spends_seq,
+            "from_version": target_version,
+            "to_version": from_version,
+            "backup": backup_name,
+        },
+        identity=identity,
+    )
+
+    db_dir = database.parent
+    set_aside_path = db_dir / set_aside_name
+    required = max(backup_st.st_size, required_space(set_aside_path))
+    free = shutil.disk_usage(db_dir).free
+    if free < required:
+        raise RecoverRefusalError(
+            "recover.not_enough_space",
+            EXIT_NO_SPACE,
+            f"{free} bytes free in {db_dir}, finishing interrupted restore of {backup_name} "
+            f"needs at least {required} bytes",
+            resolution=f"free space in {db_dir} and re-run database recovery",
+            fields={"free_bytes": free, "required_bytes": required},
+        )
+
+    _cleanup_stale_recover_temps(database)
+    db_name = database.name
+    dir_fd = os.open(db_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    tmp_name = f".{db_name}.recover.{os.getpid()}.{secrets.token_hex(4)}"
+    replaced = False
+    try:
+        orig_mode = 0o644
+        if _exists_in_dir(set_aside_name, dir_fd):
+            st_sa = os.lstat(set_aside_name, dir_fd=dir_fd)
+            if not stat.S_ISLNK(st_sa.st_mode) and stat.S_ISREG(st_sa.st_mode):
+                orig_mode = st_sa.st_mode & 0o777
+
+        b_fd = os.open(backup_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
+        try:
+            b_st = os.fstat(b_fd)
+            if not stat.S_ISREG(b_st.st_mode):
+                raise RecoverRefusalError(
+                    "recover.backup_invalid",
+                    EXIT_BACKUP_INVALID,
+                    f"backup {backup_path} is not a regular file",
+                    resolution="start the newer release or provide a verified regular backup file",
+                )
+            tmp_fd = os.open(
+                tmp_name,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                orig_mode & 0o600,
+                dir_fd=dir_fd,
+            )
+            try:
+                with os.fdopen(b_fd, "rb") as src_fh, os.fdopen(tmp_fd, "wb") as dst_fh:
+                    b_fd = -1
+                    tmp_fd = -1
+                    while True:
+                        chunk = src_fh.read(_COPY_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        dst_fh.write(chunk)
+                    dst_fh.flush()
+                    os.fchmod(dst_fh.fileno(), orig_mode)
+                    os.fsync(dst_fh.fileno())
+            finally:
+                if tmp_fd >= 0:
+                    os.close(tmp_fd)
+        finally:
+            if b_fd >= 0:
+                os.close(b_fd)
+
+        for suffix in ("-wal", "-shm"):
+            side = db_name + suffix
+            if not _exists_in_dir(side, dir_fd):
+                continue
+            st_side = os.lstat(side, dir_fd=dir_fd)
+            if stat.S_ISLNK(st_side.st_mode) or not stat.S_ISREG(st_side.st_mode):
+                raise RecoverRefusalError(
+                    "recover.database_foreign",
+                    EXIT_FOREIGN,
+                    f"refusing non-regular SQLite sidecar {db_dir / side}",
+                    resolution="inspect the SQLite sidecar path and remove any unexpected symlink",
+                )
+            dst_side = set_aside_name + suffix
+            if not _exists_in_dir(dst_side, dir_fd):
+                os.rename(side, dst_side, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+
+        os.replace(tmp_name, db_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        replaced = True
+        os.fsync(dir_fd)
+    finally:
+        if not replaced:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name, dir_fd=dir_fd)
+        os.close(dir_fd)
+
+    verify_conn = sqlite3.connect(_sqlite_readonly_uri(database), uri=True, isolation_level=None)
+    try:
+        cur = verify_conn.cursor()
+        try:
+            restored_version = user_version(cur)
+            restored_app_id = application_id(cur)
+        finally:
+            cur.close()
+    finally:
+        verify_conn.close()
+
+    if restored_version != target_version or restored_app_id != identity:
+        msg = (
+            f"restored database {database} verified as version={restored_version}, "
+            f"application_id={restored_app_id:#x}, expected version={target_version}, "
+            f"application_id={identity:#x}"
+        )
+        raise RuntimeError(msg)
+
+    try:
+        finalized = _finalize_pending_restore(database, pending, head=head, fault_hook=fault_hook)
+        if finalized is not None:
+            return finalized
+    except (OSError, JournalError) as exc:
+        if on_finalize_error is not None:
+            on_finalize_error(exc)
+
+    return RecoverResult(
+        action="restored",
+        before=from_version,
+        after=restored_version,
+        head=head,
+        backup=backup_path,
+        set_aside=set_aside_path,
+        spends_seq=spends_seq,
+    )
+
+
 def run(
     database: Path,
     *,
@@ -690,6 +857,7 @@ def run(
     identity: int = STATION_APPLICATION_ID,
     release: str | None = None,
     fault_hook: Callable[[str], None] | None = None,
+    on_finalize_error: Callable[[Exception], None] | None = None,
 ) -> RecoverResult:
     """Execute the ADR-0056 §2.4 recovery decision table on ``database``."""
     steps = tuple(migrations() if available is None else available)
@@ -700,18 +868,30 @@ def run(
 
     if inspected is None:
         if pending is not None:
-            _clear_pending_restore(database)
+            return _complete_missing_db_pending_restore(
+                database,
+                pending,
+                head=head,
+                identity=identity,
+                fault_hook=fault_hook,
+                on_finalize_error=on_finalize_error,
+            )
         return RecoverResult(action="no_database", before=None, after=None, head=head)
 
     version, app_id, is_symlink = inspected
     if version <= head:
         if pending is not None:
             if int(pending["to_version"]) == version:
-                finalized = _finalize_pending_restore(
-                    database, pending, head=head, fault_hook=fault_hook
-                )
-                if finalized is not None:
-                    return finalized
+                try:
+                    finalized = _finalize_pending_restore(
+                        database, pending, head=head, fault_hook=fault_hook
+                    )
+                    if finalized is not None:
+                        return finalized
+                except (OSError, JournalError) as exc:
+                    # ADR-0056 §2.4 row 2: V <= H must succeed whatever the journal holds (L2).
+                    if on_finalize_error is not None:
+                        on_finalize_error(exc)
             else:
                 _clear_pending_restore(database)
         return RecoverResult(action="nothing_to_do", before=version, after=version, head=head)
@@ -976,8 +1156,16 @@ def main(argv: Sequence[str] | None = None, *, available: Sequence[Migration] | 
     head = len(migrations() if available is None else available)
     context: dict[str, object] = {"database": str(database), "expected": head}
 
+    def report_finalize_error(error: Exception) -> None:
+        report("recover.pending_finalize_failed", "warning", error=str(error), **context)
+
     try:
-        result = run(database, lock_timeout_s=lock_timeout_s, available=available)
+        result = run(
+            database,
+            lock_timeout_s=lock_timeout_s,
+            available=available,
+            on_finalize_error=report_finalize_error,
+        )
     except RecoverRefusalError as exc:
         report(
             exc.event,
