@@ -1831,3 +1831,171 @@ class TestJournalClockReanchorParsing:
         gaps = state.drain_cross_run_gaps()
         assert len(gaps) == 1
         assert gaps[0].gap_s == pytest.approx(33.43, abs=0.01)
+
+    async def test_cross_cycle_clock_reanchor_reports_corrected_gap_once_never_uncorrected(
+        self, tmp_path: Path
+    ) -> None:
+        """R5: Unsynced run in cycle 1 + clock_reanchor in cycle 2 emits corrected gap once."""
+        ws = "mic-reanchor-cross"
+        jdir = tmp_path / ws / "journal"
+        jdir.mkdir(parents=True)
+        jpath = jdir / "segments-2026-12-17.jsonl"
+
+        # Cycle 1: Run A (synced) followed by Run B seq 0 (unsynced, regressed clock)
+        for line in (
+            _make_journal_entry(
+                stem="2026-12-17T22-30-51Z_10s_46207b52_00000115",
+                run_id="46207b52",
+                sequence=115,
+                started_at="2026-12-17T22:30:51.560000Z",
+                clock_synced=True,
+                include_processed=False,
+            ),
+            _make_journal_entry(
+                stem="2026-12-17T22-28-47Z_10s_145e560c_00000000_unsynced",
+                run_id="145e560c",
+                sequence=0,
+                started_at="2026-12-17T22:28:47.114000Z",
+                clock_synced=False,
+                include_processed=False,
+            ),
+        ):
+            _append_journal_line(jpath, line)
+
+        session = AsyncMock()
+        empty = MagicMock()
+        empty.all.return_value = []
+        session.execute.return_value = empty
+
+        state = indexer.IndexerState()
+        with structlog.testing.capture_logs() as logs1:
+            r1 = await indexer.index_recordings(session, tmp_path, state=state)
+
+        assert r1.cross_run_gaps == []
+        assert not any(evt.get("event") == "indexer.cross_run_gap" for evt in logs1)
+
+        # Cycle 2: NTP syncs on seq 1 with clock_reanchor (+167.876 s)
+        _append_journal_line(
+            jpath,
+            _make_journal_entry(
+                stem="2026-12-17T22-31-44Z_10s_145e560c_00000001",
+                run_id="145e560c",
+                sequence=1,
+                started_at="2026-12-17T22:31:44.990000Z",
+                clock_synced=True,
+                include_processed=False,
+                extra_top={
+                    "clock_reanchor": {
+                        "run_id": "145e560c",
+                        "at_sequence": 1,
+                        "offset_s": 167.876,
+                    }
+                },
+            ),
+        )
+        # Mock mic lookup returning None (DB correction is tested separately)
+        mic_none = MagicMock()
+        mic_none.fetchone.return_value = None
+        session.execute.return_value = mic_none
+
+        with structlog.testing.capture_logs() as logs2:
+            r2 = await indexer.index_recordings(session, tmp_path, state=state)
+
+        assert len(r2.cross_run_gaps) == 1
+        assert r2.cross_run_gaps[0].prev_run_id == "46207b52"
+        assert r2.cross_run_gaps[0].run_id == "145e560c"
+        assert r2.cross_run_gaps[0].gap_s == pytest.approx(33.43, abs=0.01)
+        gap_logs2 = [evt for evt in logs2 if evt.get("event") == "indexer.cross_run_gap"]
+        assert len(gap_logs2) == 1
+        assert gap_logs2[0]["gap_s"] == pytest.approx(33.43, abs=0.01)
+
+        # Cycle 3: normal synced continuation of Run B emits no further gap
+        _append_journal_line(
+            jpath,
+            _make_journal_entry(
+                stem="2026-12-17T22-31-54Z_10s_145e560c_00000002",
+                run_id="145e560c",
+                sequence=2,
+                started_at="2026-12-17T22:31:54.990000Z",
+                clock_synced=True,
+                include_processed=False,
+            ),
+        )
+        with structlog.testing.capture_logs() as logs3:
+            r3 = await indexer.index_recordings(session, tmp_path, state=state)
+
+        assert r3.cross_run_gaps == []
+        assert not any(evt.get("event") == "indexer.cross_run_gap" for evt in logs3)
+
+    async def test_cross_cycle_clock_reanchor_forward_unsynced_clock_reports_corrected_gap_once(
+        self, tmp_path: Path
+    ) -> None:
+        """R5: Forward-drifted unsynced run in cycle 1 + negative offset_s in cycle 2."""
+        ws = "mic-reanchor-fwd"
+        jdir = tmp_path / ws / "journal"
+        jdir.mkdir(parents=True)
+        jpath = jdir / "segments-2026-12-17.jsonl"
+
+        for line in (
+            _make_journal_entry(
+                stem="2026-12-17T22-30-50Z_10s_46207b52_00000115",
+                run_id="46207b52",
+                sequence=115,
+                started_at="2026-12-17T22:30:50Z",
+                clock_synced=True,
+                include_processed=False,
+            ),
+            # Unsynced clock jumped +600 s ahead; real start was 22:31:20 (gap = 20 s)
+            _make_journal_entry(
+                stem="2026-12-17T22-41-20Z_10s_145e560c_00000000_unsynced",
+                run_id="145e560c",
+                sequence=0,
+                started_at="2026-12-17T22:41:20Z",
+                clock_synced=False,
+                include_processed=False,
+            ),
+        ):
+            _append_journal_line(jpath, line)
+
+        session = AsyncMock()
+        empty = MagicMock()
+        empty.all.return_value = []
+        session.execute.return_value = empty
+
+        state = indexer.IndexerState()
+        with structlog.testing.capture_logs() as logs1:
+            r1 = await indexer.index_recordings(session, tmp_path, state=state)
+
+        assert r1.cross_run_gaps == []
+        assert not any(evt.get("event") == "indexer.cross_run_gap" for evt in logs1)
+
+        _append_journal_line(
+            jpath,
+            _make_journal_entry(
+                stem="2026-12-17T22-31-30Z_10s_145e560c_00000001",
+                run_id="145e560c",
+                sequence=1,
+                started_at="2026-12-17T22:31:30Z",
+                clock_synced=True,
+                include_processed=False,
+                extra_top={
+                    "clock_reanchor": {
+                        "run_id": "145e560c",
+                        "at_sequence": 1,
+                        "offset_s": -600.0,
+                    }
+                },
+            ),
+        )
+        mic_none = MagicMock()
+        mic_none.fetchone.return_value = None
+        session.execute.return_value = mic_none
+
+        with structlog.testing.capture_logs() as logs2:
+            r2 = await indexer.index_recordings(session, tmp_path, state=state)
+
+        assert len(r2.cross_run_gaps) == 1
+        assert r2.cross_run_gaps[0].gap_s == pytest.approx(20.0, abs=0.01)
+        gap_logs2 = [evt for evt in logs2 if evt.get("event") == "indexer.cross_run_gap"]
+        assert len(gap_logs2) == 1
+        assert gap_logs2[0]["gap_s"] == pytest.approx(20.0, abs=0.01)
