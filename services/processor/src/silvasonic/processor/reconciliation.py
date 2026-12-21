@@ -32,13 +32,13 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 
 import structlog
-from silvasonic.core.database.types import to_epoch_us
-from sqlalchemy import bindparam, text
+from silvasonic.core.database.models.recordings import Recording
+from sqlalchemy import bindparam, select, text, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 log = structlog.get_logger()
@@ -57,30 +57,6 @@ _UPDATE_BATCH = 500
 
 #: Rows logged one by one; the rest only in the summary.
 _LOGGED_ROWS = 20
-
-_SELECT_LIVE_FIRST = text("""
-    SELECT id, processed_path, raw_path, started_at
-    FROM recordings
-    WHERE deleted_at IS NULL
-    ORDER BY started_at ASC, id ASC
-    LIMIT :batch
-""")
-
-_SELECT_LIVE_AFTER = text("""
-    SELECT id, processed_path, raw_path, started_at
-    FROM recordings
-    WHERE deleted_at IS NULL
-      AND (started_at, id) > (:after_started_at, :after_id)
-    ORDER BY started_at ASC, id ASC
-    LIMIT :batch
-""")
-
-
-def _epoch_us(value: object) -> int:
-    """Return a ``started_at`` read by raw SQL as epoch microseconds."""
-    if isinstance(value, datetime):
-        return to_epoch_us(value)
-    return int(value) if isinstance(value, int | float | str) else 0
 
 
 def _check_recordings_root(recordings_dir: Path, row_hint: int) -> bool:
@@ -108,7 +84,7 @@ def _check_recordings_root(recordings_dir: Path, row_hint: int) -> bool:
 
 def _find_missing_batch(
     recordings_dir: Path,
-    rows: list[tuple[object, str | None, str | None]],
+    rows: Sequence[tuple[object, str | None, str | None]],
     unreadable_dirs: set[str],
 ) -> list[tuple[object, str | None]]:
     """Return ``(id, display_path)`` for rows in *rows* none of whose files is on disk.
@@ -202,20 +178,19 @@ async def run_audit(
     logged_missing: list[tuple[object, str | None]] = []
     unreadable_dirs: set[str] = set()
     root_checked = False
-    after: tuple[int, object] | None = None
+    after: tuple[object, object] | None = None
 
     while True:
-        if after is None:
-            result = await session.execute(_SELECT_LIVE_FIRST, {"batch": _SCAN_BATCH})
-        else:
-            result = await session.execute(
-                _SELECT_LIVE_AFTER,
-                {
-                    "batch": _SCAN_BATCH,
-                    "after_started_at": after[0],
-                    "after_id": after[1],
-                },
-            )
+        stmt = select(
+            Recording.id,
+            Recording.processed_path,
+            Recording.raw_path,
+            Recording.started_at,
+        ).where(Recording.deleted_at.is_(None))
+        if after is not None:
+            stmt = stmt.where(tuple_(Recording.started_at, Recording.id) > after)
+        stmt = stmt.order_by(Recording.started_at.asc(), Recording.id.asc()).limit(_SCAN_BATCH)
+        result = await session.execute(stmt)
         raw_rows = result.fetchall()
         # Release the read transaction before touching the filesystem (ADR-0037).
         await session.rollback()
@@ -249,7 +224,7 @@ async def run_audit(
         if len(raw_rows) < _SCAN_BATCH:
             break
         last = raw_rows[-1]
-        after = (_epoch_us(last[3]), last[0])
+        after = (last[3], last[0])
 
     if missing_ids and len(missing_ids) == total_checked and total_checked >= IMPLAUSIBLE_MIN_ROWS:
         log.error(

@@ -241,8 +241,9 @@ class TestNothingMarkedWithoutKnowing:
         assert count == 3
         assert session.execute.await_count == 3
         # Second SELECT uses keyset cursor from page 1's last row
-        second_params = session.execute.await_args_list[1].args[1]
-        assert second_params["after_started_at"] == 300
-        assert second_params["after_id"] == "id-3"
+        second_stmt = session.execute.await_args_list[1].args[0]
+        second_params = list(second_stmt.compile().params.values())
+        assert 300 in second_params
+        assert "id-3" in second_params
         update_params = session.execute.await_args_list[2].args[1]
         assert update_params["ids"] == ["id-1", "id-3", "id-5"]

@@ -245,8 +245,8 @@ def build_workspace(
 
                     raw_rel = f"{BENCH_WORKSPACE}/data/raw/{fname}"
                     proc_rel = f"{BENCH_WORKSPACE}/data/processed/{fname}" if dual_stream else None
-                    # Deterministic UUIDv7-shaped hex id ordered by index
-                    rec_id = f"{i + 1:012x}70008000{i + 1:016x}"
+                    # Deterministic UUIDv7-shaped 32-char hex id ordered by index
+                    rec_id = f"{i + 1:012x}70008000{i + 1:012x}"
                     batch.append(
                         (
                             rec_id,
