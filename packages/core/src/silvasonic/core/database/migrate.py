@@ -876,13 +876,15 @@ def run(
     intent_seq: list[int] = []
 
     def back_up(version: int, pending: Sequence[Migration]) -> None:
+        # Validate the existing journal before writing a VACUUM INTO copy so a
+        # corrupt or unsupported journal never leaves an orphan backup on disk.
+        doc = read_journal(database, missing_ok=True)
         check_free_space(database)
         backup = write_backup(database, timeout_s=lock_timeout_s)
         backups.append(backup)
         if fault_hook is not None:
             fault_hook("backup.after_write")
 
-        doc = read_journal(database, missing_ok=True)
         entries: list[dict[str, Any]] = list(doc["entries"])
         seq = _next_seq(entries)
         entries.append(
