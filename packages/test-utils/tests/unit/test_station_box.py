@@ -52,13 +52,14 @@ from silvasonic.test_utils.station_box import (
     parse_unit_properties,
     reap_process,
     repack_bundle,
+    require_base_image,
     resolve_prebuilt_bundle,
     rm_cmd,
     run_container_cmd,
     start_cmd,
     web_build_is_fresh,
 )
-from silvasonic.test_utils.station_box.box import ASSETS_DIR
+from silvasonic.test_utils.station_box.box import ASSETS_DIR, image_exists_for_arch
 
 _REPO_ROOT = Path(__file__).resolve().parents[4]
 _STAGE2_WORKFLOW = _REPO_ROOT / ".github" / "workflows" / "stage2-bundle.yml"
@@ -231,15 +232,18 @@ class TestPinnedDigestsAndContentKeys:
     def test_box_and_builder_image_keys_are_deterministic_and_sensitive(
         self, tmp_path: Path
     ) -> None:
-        k1 = compute_box_image_key()
-        k2 = compute_box_image_key()
+        k1 = compute_box_image_key(arch="amd64")
+        k2 = compute_box_image_key(arch="amd64")
         assert k1 == k2
         assert re.fullmatch(r"[0-9a-f]{16}", k1)
+        # D1: image key must include the target architecture.
+        assert compute_box_image_key(arch="arm64") != k1
 
-        b1 = compute_builder_image_key()
-        b2 = compute_builder_image_key()
+        b1 = compute_builder_image_key(arch="amd64")
+        b2 = compute_builder_image_key(arch="amd64")
         assert b1 == b2
         assert re.fullmatch(r"[0-9a-f]{16}", b1)
+        assert compute_builder_image_key(arch="arm64") != b1
         assert k1 != b1
 
         # Copy assets to tmp_path and mutate one byte to prove key sensitivity.
@@ -248,9 +252,9 @@ class TestPinnedDigestsAndContentKeys:
         for src in ASSETS_DIR.iterdir():
             if src.is_file():
                 (alt_assets / src.name).write_bytes(src.read_bytes())
-        assert compute_box_image_key(assets_dir=alt_assets) == k1
+        assert compute_box_image_key(arch="amd64", assets_dir=alt_assets) == k1
         (alt_assets / "udevadm_shim.sh").write_text("#!/bin/sh\nexit 0\n# mutated\n")
-        assert compute_box_image_key(assets_dir=alt_assets) != k1
+        assert compute_box_image_key(arch="amd64", assets_dir=alt_assets) != k1
 
     def test_bundle_content_key_tracks_inputs_and_ignores_unrelated_docs(
         self, tmp_path: Path
@@ -323,12 +327,14 @@ class TestPodmanCommandBuilders:
 
     def test_run_container_cmd_uses_systemd_no_ports_no_shared_state(self) -> None:
         cmd = run_container_cmd(
-            image="localhost/silvasonic-box:abc123",
+            image="localhost/silvasonic-box:abc123-amd64",
             name="silvasonic-box-case1",
             owner_label="box-test-1",
+            arch="amd64",
         )
         assert cmd[:2] == ["podman", "run"]
         assert "-d" in cmd
+        assert "--platform" in cmd and cmd[cmd.index("--platform") + 1] == "linux/amd64"
         assert "--systemd=always" in cmd
         assert "--network=none" in cmd
         assert "--name" in cmd and cmd[cmd.index("--name") + 1] == "silvasonic-box-case1"
@@ -339,15 +345,20 @@ class TestPodmanCommandBuilders:
         # No host port publishing and no shared host bind mounts.
         for forbidden in ("-p", "--publish", "-P", "--publish-all", "-v", "--volume"):
             assert forbidden not in cmd
-        assert cmd[-1] == "localhost/silvasonic-box:abc123"
+        assert cmd[-1] == "localhost/silvasonic-box:abc123-amd64"
 
     def test_build_exec_cp_kill_start_rm_journal_cmds(self, tmp_path: Path) -> None:
         cf = tmp_path / "Containerfile.box"
         b_cmd = build_image_cmd(
-            image_tag="localhost/silvasonic-box:1", containerfile=cf, context_dir=tmp_path
+            image_tag="localhost/silvasonic-box:1-amd64",
+            containerfile=cf,
+            context_dir=tmp_path,
+            arch="amd64",
         )
         assert b_cmd[:2] == ["podman", "build"]
-        assert "-t" in b_cmd and "localhost/silvasonic-box:1" in b_cmd
+        assert "--platform" in b_cmd and b_cmd[b_cmd.index("--platform") + 1] == "linux/amd64"
+        assert "--pull=never" in b_cmd
+        assert "-t" in b_cmd and "localhost/silvasonic-box:1-amd64" in b_cmd
         assert "-f" in b_cmd and str(cf) in b_cmd
 
         e_cmd = exec_cmd("box-1", ["systemctl", "status"], env={"FOO": "bar"})
@@ -385,7 +396,110 @@ class TestPodmanCommandBuilders:
         with pytest.raises(BoxError, match="did not settle"):
             box.start(boot_timeout=1.0)
 
-        assert any(cmd[:3] == ["podman", "rm", "-f"] and box.name in cmd for cmd in calls), calls
+        rm_indices = [
+            idx
+            for idx, cmd in enumerate(calls)
+            if cmd[:3] == ["podman", "rm", "-f"] and box.name in cmd
+        ]
+        journal_indices = [
+            idx for idx, cmd in enumerate(calls) if "journalctl" in cmd and box.name in cmd
+        ]
+        assert rm_indices, calls
+        # D4: journal must be collected BEFORE the failed container is removed.
+        assert journal_indices, calls
+        assert max(journal_indices) < min(rm_indices), calls
+
+    def test_start_collects_journal_before_rm_even_on_unexpected_boot_error(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """D4: even if wait_for_boot raises before collecting, start() collects journal then rms."""
+        calls: list[list[str]] = []
+
+        def fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            calls.append(list(cmd))
+            if cmd[:2] == ["podman", "run"]:
+                return subprocess.CompletedProcess(cmd, 0, "cid123\n", "")
+            if "journalctl" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, "BOOT_FAIL_JOURNAL_LINE\n", "")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        monkeypatch.setattr(subprocess, "run", fake_run)
+        box = StationBox("localhost/silvasonic-box:test", case_name="boot-err")
+        monkeypatch.setattr(
+            box, "wait_for_boot", lambda **_kw: (_ for _ in ()).throw(BoxError("boom"))
+        )
+        with pytest.raises(BoxError) as exc_info:
+            box.start(boot_timeout=1.0)
+
+        assert "BOOT_FAIL_JOURNAL_LINE" in str(exc_info.value)
+        assert box.last_journal is not None and "BOOT_FAIL_JOURNAL_LINE" in box.last_journal
+        rm_idx = next(i for i, c in enumerate(calls) if c[:3] == ["podman", "rm", "-f"])
+        j_idx = next(i for i, c in enumerate(calls) if "journalctl" in c)
+        assert j_idx < rm_idx, calls
+
+    def test_require_base_image_and_arch_check_with_fake_podman(self, tmp_path: Path) -> None:
+        """D1 & D2: fake podman proves arch checking, manifest support, and never pulling."""
+        log_file = tmp_path / "podman.log"
+        mode_file = tmp_path / "mode.txt"
+        fake_podman = tmp_path / "podman"
+        fake_podman.write_text(
+            "#!/bin/sh\n"
+            f'echo "$*" >> "{log_file}"\n'
+            f'mode="$(cat "{mode_file}")"\n'
+            'if [ "$1" = "pull" ]; then\n'
+            "    echo 'MUST NOT PULL' >&2\n"
+            "    exit 99\n"
+            "fi\n"
+            'if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then\n'
+            '    case "$mode" in\n'
+            '        match) echo "amd64"; exit 0 ;;\n'
+            '        wrong_arch) echo "arm64"; exit 0 ;;\n'
+            "        missing|manifest_match) exit 125 ;;\n"
+            "    esac\n"
+            "fi\n"
+            'if [ "$1" = "manifest" ] && [ "$2" = "inspect" ]; then\n'
+            '    if [ "$mode" = "manifest_match" ]; then\n'
+            '        printf \'{"manifests":[{"platform":'
+            '{"os":"linux","architecture":"amd64"}}]}\'\n'
+            "        exit 0\n"
+            "    fi\n"
+            "    exit 125\n"
+            "fi\n"
+            "exit 1\n",
+            encoding="utf-8",
+        )
+        fake_podman.chmod(0o755)
+
+        # 1. Matching arch passes and cached image check accepts it.
+        mode_file.write_text("match", encoding="utf-8")
+        require_base_image(DEBIAN13_IMAGE, arch="amd64", podman_bin=str(fake_podman))
+        assert image_exists_for_arch(
+            "localhost/silvasonic-box:tag", arch="amd64", podman_bin=str(fake_podman)
+        )
+
+        # 2. Wrong arch (arm64 on amd64) is refused with exact pull command, never pulled.
+        mode_file.write_text("wrong_arch", encoding="utf-8")
+        assert not image_exists_for_arch(
+            "localhost/silvasonic-box:tag", arch="amd64", podman_bin=str(fake_podman)
+        )
+        with pytest.raises(BoxError) as wrong_exc:
+            require_base_image(DEBIAN13_IMAGE, arch="amd64", podman_bin=str(fake_podman))
+        assert f"podman pull --platform linux/amd64 {DEBIAN13_IMAGE}" in str(wrong_exc.value)
+        assert "arm64" in str(wrong_exc.value)
+
+        # 3. Missing image is refused with exact pull command, never pulled.
+        mode_file.write_text("missing", encoding="utf-8")
+        with pytest.raises(BoxError) as miss_exc:
+            require_base_image(DEBIAN13_IMAGE, arch="amd64", podman_bin=str(fake_podman))
+        assert f"podman pull --platform linux/amd64 {DEBIAN13_IMAGE}" in str(miss_exc.value)
+
+        # 4. Local manifest list containing linux/amd64 passes.
+        mode_file.write_text("manifest_match", encoding="utf-8")
+        require_base_image(DEBIAN13_IMAGE, arch="amd64", podman_bin=str(fake_podman))
+
+        # Never invoked `podman pull`.
+        logged = log_file.read_text(encoding="utf-8")
+        assert not any(line.startswith("pull ") for line in logged.splitlines()), logged
 
     def test_reap_process_kills_hung_child_without_raising(self) -> None:
         """L3: reap_process terminates a still-running child cleanly without masking errors."""

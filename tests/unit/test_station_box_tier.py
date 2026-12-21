@@ -22,6 +22,7 @@ import sys
 import tomllib
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 import test as test_runner
@@ -243,6 +244,66 @@ class TestBoxTierWiring:
         assert ".staging-" in e1_src
         assert "reap_process" in e1_src
         assert "proc.wait(timeout=" not in src
+
+    def test_box_cli_does_not_run_setup_and_prepares_before_pytest(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """D3 & D5: `test.py box` skips ensure_initialized and prepares image+bundle first."""
+        events: list[str] = []
+
+        def fake_prepare() -> tuple[int, dict[str, str]]:
+            events.append("prepare")
+            return 0, {
+                "SILVASONIC_BOX_IMAGE": "localhost/silvasonic-box:abc-amd64",
+                "SILVASONIC_BOX_BUNDLE": "/tmp/fake-bundle.tar.zst",
+            }
+
+        def fake_pytest(
+            marker: str, cmd: list[str], *, extra_env: dict[str, str] | None = None
+        ) -> int:
+            events.append(f"pytest:{marker}")
+            assert extra_env is not None
+            assert extra_env["SILVASONIC_BOX_IMAGE"] == "localhost/silvasonic-box:abc-amd64"
+            assert extra_env["SILVASONIC_BOX_BUNDLE"] == "/tmp/fake-bundle.tar.zst"
+            return 0
+
+        monkeypatch.setattr(test_runner.sys, "argv", ["scripts/test.py", "box"])
+        with (
+            patch.object(test_runner, "ensure_initialized") as mock_init,
+            patch.object(test_runner, "configure_podman_env"),
+            patch.object(test_runner, "_prepare_box", side_effect=fake_prepare),
+            patch.object(test_runner, "_pytest", side_effect=fake_pytest),
+            pytest.raises(SystemExit) as ended,
+        ):
+            test_runner.main()
+
+        assert ended.value.code == 0
+        mock_init.assert_not_called()
+        assert events == ["prepare", "pytest:Box"]
+
+    def test_box_cli_stops_before_pytest_when_prepare_fails(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """D3: a missing base image or prepare failure fails before the first test runs."""
+        monkeypatch.setattr(test_runner.sys, "argv", ["scripts/test.py", "box"])
+        with (
+            patch.object(test_runner, "ensure_initialized") as mock_init,
+            patch.object(test_runner, "configure_podman_env"),
+            patch.object(test_runner, "_prepare_box", return_value=(1, {})),
+            patch.object(test_runner, "_pytest") as mock_pytest,
+            pytest.raises(SystemExit) as ended,
+        ):
+            test_runner.main()
+
+        assert ended.value.code == 1
+        mock_init.assert_not_called()
+        mock_pytest.assert_not_called()
+
+    def test_box_fixtures_only_find_prebuilt_image_and_bundle(self) -> None:
+        """D3: tests/box/conftest.py must not invoke ensure_box_image or ensure_stage2_bundle."""
+        conftest_src = (_ROOT / "tests" / "box" / "conftest.py").read_text(encoding="utf-8")
+        assert "ensure_box_image" not in conftest_src
+        assert "ensure_stage2_bundle" not in conftest_src
 
 
 @pytest.mark.unit
