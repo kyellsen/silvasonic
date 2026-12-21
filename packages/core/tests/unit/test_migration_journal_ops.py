@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
+import sys
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -628,3 +630,328 @@ class TestR4SetAsidePruning:
         assert code == step.EXIT_OK
         events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
         assert any(e["event"] == "migrate.set_aside_prune_failed" for e in events)
+
+
+_CONTRACT_EXAMPLES_DIR = _ROOT / "contracts" / "migration-journal" / "examples"
+_VECTOR_CASES = [
+    (p, p.name.startswith("valid_")) for p in sorted(_CONTRACT_EXAMPLES_DIR.glob("*.json"))
+]
+
+
+@pytest.mark.unit
+class TestReview1MigrateFindings:
+    """Tests reproducing review_1 findings L1, L2, L3, L4, L5, L7, and L8."""
+
+    def test_l1_failed_applied_journal_write_after_commit_warns_and_exits_zero(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Review L1: once COMMIT succeeded, a failed applied write warns and exits 0."""
+        db_path = tmp_path / "silvasonic.db"
+        _make_station_db(db_path)
+
+        real_replace = os.replace
+        journal_replaces = 0
+
+        def fail_second_journal_replace(
+            src: str | os.PathLike[str], dst: str | os.PathLike[str]
+        ) -> None:
+            nonlocal journal_replaces
+            if Path(dst).name == step.JOURNAL_FILENAME:
+                journal_replaces += 1
+                if journal_replaces == 2:
+                    raise OSError("disk full on applied write")
+            real_replace(src, dst)
+
+        monkeypatch.setattr(step.os, "replace", fail_second_journal_replace)
+        capsys.readouterr()
+
+        code = step.main(["--database", str(db_path)], available=next_release(REBUILD_MODULES))
+        assert code == step.EXIT_OK
+        assert schema_version(db_path) == V + 1
+        doc = _read_journal_raw(db_path)
+        assert len(doc["entries"]) == 1
+        assert doc["entries"][0]["state"] == "intent"
+        assert doc["entries"][0]["to_version"] == V + 1
+
+        events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+        assert any(
+            e["event"] == "migrate.journal_applied_failed" and e["level"] == "warning"
+            for e in events
+        ), events
+        assert any(e["event"] == "migrate.migrated" for e in events), events
+
+    @pytest.mark.parametrize(
+        "crash_stage",
+        [
+            "journal.intent.before_replace",
+            "journal.applied.before_replace",
+        ],
+    )
+    def test_l2_real_kill_leaves_no_stale_journal_temp_files_after_rerun(
+        self, tmp_path: Path, crash_stage: str
+    ) -> None:
+        """Review L2: real os._exit(137) cleans up .migration-journal.json.tmp.* on next write."""
+        db_path = tmp_path / "silvasonic.db"
+        _make_station_db(db_path)
+        s1, s2 = _extra_sql(2)
+
+        script = (
+            "import os\n"
+            "from pathlib import Path\n"
+            "from silvasonic.core.database import migrate as step\n"
+            "from silvasonic.test_utils.schema import next_release\n"
+            f"target = {crash_stage!r}\n"
+            "def hook(stage: str) -> None:\n"
+            "    if stage == target:\n"
+            "        os._exit(137)\n"
+            f"step.run(Path({str(db_path)!r}), available=next_release({s1!r}), fault_hook=hook)\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", script], capture_output=True, text=True, check=False
+        )
+        assert proc.returncode == 137, proc.stdout + proc.stderr
+        assert list(tmp_path.glob(f".{step.JOURNAL_FILENAME}.tmp.*")), (
+            "expected a leftover journal temp file immediately after os._exit(137)"
+        )
+
+        # Next migration (either retrying s1 or advancing to s2) must clean up the stale temp file.
+        step.run(db_path, available=next_release(s1, s2))
+        assert list(tmp_path.glob(f".{step.JOURNAL_FILENAME}.tmp.*")) == []
+
+    def test_l3_prune_set_aside_never_unlinks_files_outside_rollback_pattern(
+        self, tmp_path: Path
+    ) -> None:
+        """Review L3: a restore entry naming silvasonic.db must never unlink the live database."""
+        db_path = tmp_path / "silvasonic.db"
+        _make_station_db(db_path)
+        s2 = tmp_path / "silvasonic.db.rollback-20261221T100000Z"
+        s2.write_bytes(b"real-rollback")
+
+        journal = {
+            "contract_version": 1,
+            "entries": [
+                {
+                    "seq": 2,
+                    "kind": "restore",
+                    "spends_seq": 1,
+                    "from_version": 8,
+                    "to_version": 7,
+                    "backup": "silvasonic.db.pre-migration-20261220T090000Z",
+                    "set_aside": db_path.name,
+                    "recorded_at": "2026-12-20T10:00:00Z",
+                },
+                {
+                    "seq": 4,
+                    "kind": "restore",
+                    "spends_seq": 3,
+                    "from_version": 8,
+                    "to_version": 7,
+                    "backup": "silvasonic.db.pre-migration-20261221T090000Z",
+                    "set_aside": s2.name,
+                    "recorded_at": "2026-12-21T10:00:00Z",
+                },
+            ],
+        }
+        step.journal_path(db_path).write_text(json.dumps(journal), encoding="utf-8")
+
+        result = step.prune_set_aside(db_path)
+        assert db_path.is_file(), "live database was unlinked by prune_set_aside!"
+        assert s2.is_file()
+        assert result.kept == s2
+        assert db_path not in result.removed
+
+    def test_l3_prune_backups_never_unlinks_files_outside_pre_migration_pattern(
+        self, tmp_path: Path
+    ) -> None:
+        """Review L3 defense-in-depth: prune_backups never unlinks non-backup files."""
+        db_path = tmp_path / "silvasonic.db"
+        _make_station_db(db_path)
+        precious = tmp_path / "keep-me.txt"
+        precious.write_text("do not delete", encoding="utf-8")
+
+        step.write_journal_durable(
+            db_path,
+            {
+                "contract_version": 1,
+                "entries": [
+                    {
+                        "seq": 1,
+                        "kind": "migration",
+                        "state": "applied",
+                        "from_version": 1,
+                        "to_version": 2,
+                        "backup": precious.name,
+                        "recorded_at": "2026-12-19T10:00:00Z",
+                        "applied_at": "2026-12-19T10:00:01Z",
+                    }
+                ],
+            },
+        )
+        sqls = _extra_sql(3)
+        for idx in range(3):
+            step.run(db_path, available=next_release(*sqls[: idx + 1]))
+
+        assert precious.is_file(), "non-backup file was unlinked by prune_backups!"
+
+    def test_l4_uncommitted_intent_superseded_by_committed_unmarked_intent_is_pruned(
+        self, tmp_path: Path
+    ) -> None:
+        """Review L4: #1 failed intent, #2 committed-but-unmarked intent, #3 applied -> #1 gone."""
+        db_path = tmp_path / "silvasonic.db"
+        _make_station_db(db_path)
+        s1, s2 = _extra_sql(2)
+
+        # #1: fails before commit -> uncommitted intent (V -> V+1).
+        assert (
+            step.main(["--database", str(db_path)], available=next_release(FAILING))
+            == step.EXIT_FAILED
+        )
+        doc1 = _read_journal_raw(db_path)
+        assert [(e["seq"], e["state"]) for e in doc1["entries"]] == [(1, "intent")]
+        failed_backup = tmp_path / doc1["entries"][0]["backup"]
+        assert failed_backup.is_file()
+
+        # #2: commits V -> V+1 and dies before marking applied -> committed intent.
+        def crash_after_commit(stage: str) -> None:
+            if stage == "migrate.after_commit":
+                raise _InjectedCrashError(stage)
+
+        with pytest.raises(_InjectedCrashError):
+            step.run(db_path, available=next_release(s1), fault_hook=crash_after_commit)
+        assert schema_version(db_path) == V + 1
+        doc2 = _read_journal_raw(db_path)
+        assert [(e["seq"], e["state"]) for e in doc2["entries"]] == [
+            (1, "intent"),
+            (2, "intent"),
+        ]
+        committed_intent_backup = tmp_path / doc2["entries"][1]["backup"]
+
+        # #3: migrates V+1 -> V+2 and commits (applied).
+        res3 = step.run(db_path, available=next_release(s1, s2))
+        assert res3.backup is not None
+
+        # #1 never committed and must be pruned; #2 (committed) and #3 (applied) stay.
+        doc3 = _read_journal_raw(db_path)
+        assert [(e["seq"], e["state"]) for e in doc3["entries"]] == [
+            (2, "intent"),
+            (3, "applied"),
+        ]
+        assert not failed_backup.exists()
+        assert committed_intent_backup.is_file()
+        assert res3.backup.is_file()
+
+    def test_l5_journal_writes_fsync_temp_before_replace_and_dir_after(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Review L5: every journal write fsyncs temp file before os.replace and dir after."""
+        db_path = tmp_path / "silvasonic.db"
+        _make_station_db(db_path)
+        sqls = _extra_sql(4)
+        for idx in range(3):
+            step.run(db_path, available=next_release(*sqls[: idx + 1]))
+
+        events: list[tuple[str, str]] = []
+        real_fsync = os.fsync
+        real_replace = os.replace
+
+        def _fd_target(fd: int) -> str:
+            try:
+                return os.readlink(f"/proc/self/fd/{fd}")
+            except OSError:
+                return f"fd:{fd}"
+
+        def tracked_fsync(fd: int) -> None:
+            events.append(("fsync", _fd_target(fd)))
+            real_fsync(fd)
+
+        def tracked_replace(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+            events.append(("replace", f"{src}->{dst}"))
+            real_replace(src, dst)
+
+        monkeypatch.setattr(os, "fsync", tracked_fsync)
+        monkeypatch.setattr(os, "replace", tracked_replace)
+
+        # 4th migration writes intent, applied, AND prune journal update (3 journal replaces).
+        step.run(db_path, available=next_release(*sqls[:4]))
+
+        j_replaces = [
+            i
+            for i, (op, detail) in enumerate(events)
+            if op == "replace" and detail.endswith(f"->{step.journal_path(db_path)}")
+        ]
+        assert len(j_replaces) == 3, f"expected 3 journal replaces (intent/applied/prune): {events}"
+        for idx in j_replaces:
+            prev_events = events[:idx]
+            next_events = events[idx + 1 :]
+            assert any(
+                op == "fsync" and f".{step.JOURNAL_FILENAME}.tmp." in detail
+                for op, detail in prev_events
+            ), f"missing temp file fsync before journal replace at {idx}: {events}"
+            assert any(op == "fsync" and detail == str(tmp_path) for op, detail in next_events), (
+                f"missing directory fsync after journal replace at {idx}: {events}"
+            )
+
+    def test_l7_backup_pruning_logs_removed_paths(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Review L7: when backup pruning deletes files, a log line names every removed file."""
+        db_path = tmp_path / "silvasonic.db"
+        _make_station_db(db_path)
+        old1 = tmp_path / "silvasonic.db.pre-migration-20260101T000000Z"
+        old2 = tmp_path / "silvasonic.db.pre-migration-20260102T000000Z"
+        old3 = tmp_path / "silvasonic.db.pre-migration-20260103T000000Z"
+        old4 = tmp_path / "silvasonic.db.pre-migration-20260104T000000Z"
+        for bp in (old1, old2, old3, old4):
+            bp.write_bytes(b"old-backup")
+
+        capsys.readouterr()
+        code = step.main(["--database", str(db_path)], available=next_release(REBUILD_MODULES))
+        assert code == step.EXIT_OK
+        events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+
+        pruned_events = [e for e in events if e["event"] == "migrate.backups_pruned"]
+        assert len(pruned_events) == 1, events
+        assert sorted(pruned_events[0]["removed"]) == sorted([str(old1), str(old2)])
+
+        migrated_events = [e for e in events if e["event"] == "migrate.migrated"]
+        assert len(migrated_events) == 1
+        assert sorted(migrated_events[0]["pruned_backups"]) == sorted([str(old1), str(old2)])
+
+    @pytest.mark.parametrize(
+        ("vector_path", "expected_valid"),
+        _VECTOR_CASES,
+        ids=lambda item: item.name if isinstance(item, Path) else str(item),
+    )
+    def test_l8_stdlib_validator_matches_all_contract_vectors(
+        self, vector_path: Path, expected_valid: bool
+    ) -> None:
+        """Review L8: runtime stdlib validator agrees with every contract example vector."""
+        payload = json.loads(vector_path.read_text(encoding="utf-8"))
+        if expected_valid:
+            validated = step._validate_journal_doc(payload, source=vector_path)
+            assert validated["contract_version"] == 1
+        else:
+            with pytest.raises(step.JournalError):
+                step._validate_journal_doc(payload, source=vector_path)
+
+    def test_l8_bare_filename_rejects_trailing_newline(self) -> None:
+        """Review L8: trailing newline must be rejected identically to Pydantic/Rust."""
+        assert step.is_bare_filename("abc\n") is False
+        with pytest.raises(step.JournalError):
+            step._validate_journal_doc(
+                {
+                    "contract_version": 1,
+                    "entries": [
+                        {
+                            "seq": 1,
+                            "kind": "migration",
+                            "state": "applied",
+                            "from_version": 7,
+                            "to_version": 8,
+                            "backup": "silvasonic.db.pre-migration-20261221T100000Z\n",
+                            "recorded_at": "2026-12-21T10:00:00Z",
+                        }
+                    ],
+                },
+                source=Path("migration-journal.json"),
+            )
