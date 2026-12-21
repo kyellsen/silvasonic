@@ -1,0 +1,203 @@
+"""Unit tests for the ``box`` test tier wiring (R6).
+
+Verifies:
+- pytest marker ``box`` and path-scoped ``[tool.tiers.paths].box`` in ``pyproject.toml``;
+- ``scripts/tiers.py`` selects ``box`` strictly for ``deploy/native/**``,
+  ``scripts/build_release.py``, ``scripts/build_venv.py``, migrations, and the box itself;
+- ``scripts/tier_scan.py`` accepts ``@pytest.mark.box`` in ``tests/box/`` only;
+- ``scripts/test.py`` exposes ``cmd_box``, ``run_box``, and ``SUITES['box']``;
+- ``justfile`` defines ``test-box``;
+- ``.github/workflows/station-box.yml`` has pinned actions, exact triggers and paths,
+  minimal permissions, and matching Debian 13 digests;
+- ``docs/development/testing.md`` documents the ``box`` tier and keeps container ``system``.
+"""
+
+from __future__ import annotations
+
+import ast
+import re
+import tomllib
+from pathlib import Path
+from typing import Any
+
+import pytest
+import test as test_runner
+import tier_scan
+import tiers
+import yaml
+
+_ROOT = Path(__file__).resolve().parents[2]
+_WORKFLOW = _ROOT / ".github" / "workflows" / "station-box.yml"
+_STAGE2_WORKFLOW = _ROOT / ".github" / "workflows" / "stage2-bundle.yml"
+_CI_WORKFLOW = _ROOT / ".github" / "workflows" / "ci.yml"
+_TESTING_DOC = _ROOT / "docs" / "development" / "testing.md"
+_SHA_PIN_RE = re.compile(r"^[^@]+@[0-9a-f]{40}$")
+
+
+def _load_yaml(path: Path) -> dict[Any, Any]:
+    doc: dict[Any, Any] = yaml.safe_load(path.read_text(encoding="utf-8"))
+    return doc
+
+
+def _triggers(doc: dict[Any, Any]) -> dict[str, Any]:
+    raw: dict[str, Any] = doc["on"] if "on" in doc else doc[True]
+    return raw
+
+
+@pytest.mark.unit
+class TestBoxTierWiring:
+    """R6: marker, path table, tier_scan, test runner, and justfile recipe."""
+
+    def test_pyproject_declares_box_marker_and_path_table(self) -> None:
+        raw = tomllib.loads((_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        markers = raw["tool"]["pytest"]["ini_options"]["markers"]
+        assert any(m.startswith("box:") for m in markers), "missing pytest marker 'box'"
+
+        cfg = tiers.load_tiers_config(_ROOT)
+        assert "box" in cfg.paths
+        assert "box" in tiers.PATH_SCOPED_TIERS
+        assert "box" not in cfg.all_tiers
+
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "deploy/native/install.py",
+            "deploy/native/accept_station.py",
+            "deploy/native/stage2/systemd/silvasonic-api.service",
+            "scripts/build_release.py",
+            "scripts/build_venv.py",
+            "packages/core/src/silvasonic/core/database/migrations/0007_recording_time_quality.sql",
+            "tests/box/test_station_box.py",
+            "tests/box/conftest.py",
+            "packages/test-utils/src/silvasonic/test_utils/station_box/box.py",
+            ".github/workflows/station-box.yml",
+        ],
+    )
+    def test_box_selected_for_required_paths(self, path: str) -> None:
+        cfg = tiers.load_tiers_config(_ROOT)
+        sel = tiers.select_tiers_for_paths([path], cfg)
+        assert "box" in sel.tiers, f"{path} did not select 'box': {sorted(sel.tiers)}"
+        # Changing deploy/native/** or build scripts must still run standard CI tiers.
+        assert cfg.all_tiers <= sel.tiers
+
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "README.md",
+            "docs/development/testing.md",
+            "docs/api/openapi.yaml",
+            "web/src/App.svelte",
+            "services/api/src/silvasonic/api/app.py",
+            "crates/silvasonic-recorder/src/main.rs",
+            "justfile",
+            "scripts/check.py",
+            "tests/unit/test_scripts_tiers.py",
+            "tests/system/test_controller_lifecycle.py",
+        ],
+    )
+    def test_box_not_selected_for_unrelated_paths(self, path: str) -> None:
+        cfg = tiers.load_tiers_config(_ROOT)
+        sel = tiers.select_tiers_for_paths([path], cfg)
+        assert "box" not in sel.tiers, f"{path} unexpectedly selected 'box': {sorted(sel.tiers)}"
+
+    def test_tier_scan_supports_box_in_tests_box_only(self, tmp_path: Path) -> None:
+        assert "box" in tier_scan.TEST_TIERS
+        assert tier_scan.ROOT_TIER_DIRECTORIES.get("tests/box/") == frozenset({"box"})
+
+        (tmp_path / "pyproject.toml").write_text(
+            '[tool.pytest.ini_options]\ntestpaths = ["tests"]\n', encoding="utf-8"
+        )
+        ok_test = tmp_path / "tests" / "box" / "test_ok.py"
+        ok_test.parent.mkdir(parents=True)
+        ok_test.write_text(
+            "import pytest\n\n@pytest.mark.box\ndef test_a() -> None:\n    pass\n",
+            encoding="utf-8",
+        )
+        assert tier_scan.scan(tmp_path) == 0
+
+        # Misplaced box test under tests/unit/ must fail tier_scan.
+        bad_test = tmp_path / "tests" / "unit" / "test_bad.py"
+        bad_test.parent.mkdir(parents=True)
+        bad_test.write_text(
+            "import pytest\n\n@pytest.mark.box\ndef test_b() -> None:\n    pass\n",
+            encoding="utf-8",
+        )
+        assert tier_scan.scan(tmp_path) == 1
+
+    def test_scripts_test_and_justfile_expose_box_suite(self) -> None:
+        assert "box" in test_runner.SUITES
+        cmd = test_runner.cmd_box()
+        assert "tests/box" in cmd
+        assert cmd[cmd.index("-m") + 1] == "box"
+        assert "-p" in cmd and cmd[cmd.index("-p") + 1] == "no:cov"
+
+        justfile = (_ROOT / "justfile").read_text(encoding="utf-8")
+        assert "test-box:" in justfile
+        assert "scripts/test.py box" in justfile
+
+    def test_tests_box_suite_parses_and_marks_all_tests_box(self) -> None:
+        box_dir = _ROOT / "tests" / "box"
+        assert box_dir.is_dir()
+        test_files = sorted(box_dir.glob("test_*.py"))
+        assert test_files, "tests/box/ must contain test_*.py files"
+        for tf in test_files:
+            source = tf.read_text(encoding="utf-8")
+            ast.parse(source, filename=str(tf))
+            found = tier_scan.test_tiers_of(source, tf.relative_to(_ROOT).as_posix())
+            assert found, f"{tf} defines no tests"
+            for _line, name, marks in found:
+                assert marks == {"box"}, f"{tf}::{name} has marks {marks}"
+
+
+@pytest.mark.unit
+class TestStationBoxWorkflowAndDocs:
+    """R6: dedicated workflow with pinned actions/paths and updated testing guide."""
+
+    def test_workflow_triggers_paths_permissions_and_pinned_actions(self) -> None:
+        assert _WORKFLOW.is_file(), f"missing {_WORKFLOW}"
+        doc = _load_yaml(_WORKFLOW)
+        triggers = _triggers(doc)
+
+        assert sorted(triggers) == ["pull_request", "push", "workflow_dispatch"]
+        assert triggers["push"] == {"tags": ["v*"]}
+        assert triggers["pull_request"]["branches"] == ["main"]
+
+        # Pull-request path filter matches [tool.tiers.paths].box exactly.
+        cfg = tiers.load_tiers_config(_ROOT)
+        assert list(triggers["pull_request"]["paths"]) == list(cfg.paths["box"])
+
+        # Minimal read-only permissions.
+        assert doc.get("permissions") == {"contents": "read"}
+
+        # Every action reference in every job is pinned to a 40-char commit SHA.
+        jobs = doc["jobs"]
+        assert jobs, "station-box.yml must define at least one job"
+        uses_count = 0
+        for job_name, job in jobs.items():
+            assert job.get("permissions") == {"contents": "read"}, job_name
+            for step in job.get("steps", []):
+                uses = step.get("uses")
+                if uses:
+                    uses_count += 1
+                    assert _SHA_PIN_RE.match(uses), f"unpinned action in {job_name}: {uses!r}"
+        assert uses_count >= 2
+
+        # Image digests match stage2-bundle.yml.
+        wf_text = _WORKFLOW.read_text(encoding="utf-8")
+        s2_text = _STAGE2_WORKFLOW.read_text(encoding="utf-8")
+        for digest_var in ("DEBIAN13_IMAGE", "RUST_DEBIAN13_IMAGE"):
+            m = re.search(rf"{digest_var}:\s+(\S+)", s2_text)
+            assert m is not None
+            assert m.group(1) in wf_text, f"{digest_var} digest missing from station-box.yml"
+
+        # Not wired as a required check in ci.yml.
+        ci_text = _CI_WORKFLOW.read_text(encoding="utf-8")
+        assert "station-box" not in ci_text
+
+    def test_testing_doc_describes_box_tier_and_keeps_system(self) -> None:
+        doc = _TESTING_DOC.read_text(encoding="utf-8")
+        assert "`box`" in doc
+        assert "`tests/box/`" in doc
+        assert "`just test-box`" in doc
+        assert "`SILVASONIC_BOX_BUNDLE`" in doc
+        assert "System Tests (`@pytest.mark.system`)" in doc

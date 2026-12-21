@@ -1,0 +1,712 @@
+"""Unit tests for the station-in-a-box helper (``silvasonic.test_utils.station_box``).
+
+Covers every pure, Podman-free part of the helper (R1, R2, R3, R4, R7):
+- deterministic content keys for the box image, builder image, and Stage 2 bundle;
+- Podman command construction (systemd PID 1, no host ports, no shared state, isolation);
+- systemd state, unit property, unit list, JSON stdout, and accept_station.py parsers;
+- Stage 2 bundle repacking (second release under another commit id without a second build,
+  stand-in offline models cache, failing-service bundle, schema-upgrade bundle);
+- syntax checks and dry calls for every shell and Python script that runs inside the box.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import io
+import json
+import os
+import py_compile
+import re
+import subprocess
+import sys
+import tarfile
+import zipfile
+from pathlib import Path
+from typing import Any
+
+import pytest
+from silvasonic.test_utils.station_box import (
+    DEBIAN13_IMAGE,
+    RUST_DEBIAN13_IMAGE,
+    BoxError,
+    build_image_cmd,
+    classify_accept_station_result,
+    compute_box_image_key,
+    compute_builder_image_key,
+    compute_bundle_content_key,
+    cp_to_cmd,
+    create_failing_service_bundle,
+    create_schema_upgrade_bundle,
+    create_standin_models_cache,
+    derive_second_commit,
+    exec_cmd,
+    journal_cmd,
+    kill_cmd,
+    parse_json_stdout,
+    parse_systemd_state,
+    parse_unit_list,
+    parse_unit_properties,
+    repack_bundle,
+    resolve_prebuilt_bundle,
+    rm_cmd,
+    run_container_cmd,
+    start_cmd,
+)
+from silvasonic.test_utils.station_box.box import ASSETS_DIR
+
+_REPO_ROOT = Path(__file__).resolve().parents[4]
+_STAGE2_WORKFLOW = _REPO_ROOT / ".github" / "workflows" / "stage2-bundle.yml"
+
+
+def _compress_zstd(raw: bytes) -> bytes:
+    """Compress raw tar bytes with stdlib compression.zstd or zstd CLI."""
+    try:
+        from compression import zstd as stdlib_zstd
+
+        result: bytes = stdlib_zstd.compress(raw)
+        return result
+    except ImportError:
+        proc = subprocess.run(
+            ["zstd", "-q", "-c"],
+            input=raw,
+            capture_output=True,
+            check=True,
+        )
+        return proc.stdout
+
+
+def _decompress_zstd(data: bytes) -> bytes:
+    """Decompress zstd bytes with stdlib compression.zstd or zstd CLI."""
+    try:
+        from compression import zstd as stdlib_zstd
+
+        result: bytes = stdlib_zstd.decompress(data)
+        return result
+    except ImportError:
+        proc = subprocess.run(
+            ["zstd", "-q", "-d", "-c"],
+            input=data,
+            capture_output=True,
+            check=True,
+        )
+        return proc.stdout
+
+
+def _make_synthetic_stage2_bundle(
+    dest_dir: Path,
+    *,
+    version: str = "0.9.5",
+    commit: str = "1111111122222222333333334444444455555555",
+    min_schema_version: int = 7,
+    include_release_id_in_binary: bool = True,
+) -> Path:
+    """Create a minimal but structurally valid Stage 2 .tar.zst bundle for unit tests."""
+    release_id = f"{version}+{commit[:8]}"
+    binary_payload = (
+        f"\x7fELF\x02\x01\x01\x00FAKE_BINARY_PREFIX_{release_id}_SUFFIX\x00".encode()
+        if include_release_id_in_binary
+        else b"\x7fELF\x02\x01\x01\x00NO_VERSION_HERE\x00"
+    )
+    site_mig_prefix = "venv/lib/python3.14/site-packages/silvasonic/core/database/migrations"
+    files: dict[str, tuple[bytes, bool, str]] = {
+        "bin/silvasonic-recorder": (binary_payload, True, "binary"),
+        "release.env": (f"SILVASONIC_RELEASE_VERSION={release_id}\n".encode(), False, "config"),
+        "python/bin/python3.14": (b"#!/bin/sh\nexit 0\n", True, "python_env"),
+        "venv/bin/python": (b"#!/bin/sh\nexit 0\n", True, "python_env"),
+        "venv/bin/uvicorn": (
+            f"#!/opt/silvasonic/releases/{release_id}/venv/bin/python\nprint('ok')\n".encode(),
+            True,
+            "python_env",
+        ),
+        "venv/pyvenv.cfg": (
+            f"home = /opt/silvasonic/releases/{release_id}/python/bin\n"
+            "include-system-site-packages = false\n".encode(),
+            False,
+            "python_env",
+        ),
+        "web/index.html": (b"<!doctype html><title>Silvasonic</title>\n", False, "web_bundle"),
+        "share/openapi.yaml": (b"openapi: 3.1.0\n", False, "contract"),
+        "share/config/defaults.yml": (b"station: {}\n", False, "config"),
+        "deploy/native/install.py": (b"#!/usr/bin/env python3\n", True, "other"),
+        "deploy/native/stage2/systemd/silvasonic-api.service": (
+            b"[Unit]\nDescription=API\n\n[Service]\n"
+            b"ExecStart=/opt/silvasonic/current/venv/bin/python -m silvasonic.api\n",
+            False,
+            "systemd_unit",
+        ),
+    }
+    for num in range(1, min_schema_version + 1):
+        files[f"{site_mig_prefix}/{num:04d}_step_{num}.sql"] = (
+            f"CREATE TABLE t_{num} (id INTEGER PRIMARY KEY);\n".encode(),
+            False,
+            "python_env",
+        )
+
+    artifacts = [
+        {
+            "path": rel,
+            "kind": kind,
+            "size_bytes": len(payload),
+            "sha256": hashlib.sha256(payload).hexdigest(),
+            "executable": is_exec,
+        }
+        for rel, (payload, is_exec, kind) in sorted(files.items())
+    ]
+    manifest: dict[str, Any] = {
+        "contract_version": 1,
+        "version": version,
+        "commit": commit,
+        "built_at": "2026-12-21T00:00:00Z",
+        "target_arch": "x86_64",
+        "target_os": "debian-13",
+        "min_schema_version": min_schema_version,
+        "contracts": {"release-manifest": "1.1.0"},
+        "artifacts": artifacts,
+        "models": [
+            {
+                "id": "orig-model",
+                "path": "birdnet/orig.onnx",
+                "source_url": "https://example.invalid/orig.onnx",
+                "size_bytes": 4,
+                "sha256": hashlib.sha256(b"orig").hexdigest(),
+                "license": "MIT",
+            }
+        ],
+    }
+    manifest_bytes = (json.dumps(manifest, indent=2) + "\n").encode("utf-8")
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w", format=tarfile.PAX_FORMAT) as tf:
+        rows = [
+            (rel, payload, 0o755 if is_exec else 0o644)
+            for rel, (payload, is_exec, _kind) in files.items()
+        ]
+        rows.append(("manifest.json", manifest_bytes, 0o644))
+        rows.sort(key=lambda r: r[0])
+        for rel, payload, mode in rows:
+            info = tarfile.TarInfo(name=rel)
+            info.size = len(payload)
+            info.mode = mode
+            tf.addfile(info, io.BytesIO(payload))
+
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    out = dest_dir / f"silvasonic-{release_id}-linux-amd64.tar.zst"
+    out.write_bytes(_compress_zstd(buf.getvalue()))
+    return out
+
+
+def _read_bundle_members(tarball: Path) -> tuple[dict[str, Any], dict[str, bytes]]:
+    raw = _decompress_zstd(tarball.read_bytes())
+    members: dict[str, bytes] = {}
+    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as tf:
+        for member in tf.getmembers():
+            if member.isfile():
+                fh = tf.extractfile(member)
+                assert fh is not None
+                members[member.name] = fh.read()
+    manifest = json.loads(members["manifest.json"].decode("utf-8"))
+    return manifest, members
+
+
+@pytest.mark.unit
+class TestPinnedDigestsAndContentKeys:
+    """R1 & R2: pinned Debian 13 digests match stage2-bundle.yml and keys track inputs."""
+
+    def test_pinned_images_match_stage2_bundle_workflow(self) -> None:
+        workflow_text = _STAGE2_WORKFLOW.read_text(encoding="utf-8")
+        assert f"DEBIAN13_IMAGE: {DEBIAN13_IMAGE}" in workflow_text
+        assert f"RUST_DEBIAN13_IMAGE: {RUST_DEBIAN13_IMAGE}" in workflow_text
+
+        box_cf = (ASSETS_DIR / "Containerfile.box").read_text(encoding="utf-8")
+        builder_cf = (ASSETS_DIR / "Containerfile.builder").read_text(encoding="utf-8")
+        assert DEBIAN13_IMAGE in box_cf
+        assert RUST_DEBIAN13_IMAGE in builder_cf
+
+    def test_box_and_builder_image_keys_are_deterministic_and_sensitive(
+        self, tmp_path: Path
+    ) -> None:
+        k1 = compute_box_image_key()
+        k2 = compute_box_image_key()
+        assert k1 == k2
+        assert re.fullmatch(r"[0-9a-f]{16}", k1)
+
+        b1 = compute_builder_image_key()
+        b2 = compute_builder_image_key()
+        assert b1 == b2
+        assert re.fullmatch(r"[0-9a-f]{16}", b1)
+        assert k1 != b1
+
+        # Copy assets to tmp_path and mutate one byte to prove key sensitivity.
+        alt_assets = tmp_path / "assets"
+        alt_assets.mkdir()
+        for src in ASSETS_DIR.iterdir():
+            if src.is_file():
+                (alt_assets / src.name).write_bytes(src.read_bytes())
+        assert compute_box_image_key(assets_dir=alt_assets) == k1
+        (alt_assets / "udevadm_shim.sh").write_text("#!/bin/sh\nexit 0\n# mutated\n")
+        assert compute_box_image_key(assets_dir=alt_assets) != k1
+
+    def test_bundle_content_key_tracks_inputs_and_ignores_unrelated_docs(
+        self, tmp_path: Path
+    ) -> None:
+        repo = tmp_path / "repo"
+        (repo / "deploy" / "native").mkdir(parents=True)
+        (repo / "scripts").mkdir(parents=True)
+        (repo / "docs" / "notes").mkdir(parents=True)
+        (repo / "pyproject.toml").write_text('[project]\nversion = "0.9.5"\n')
+        (repo / "deploy" / "native" / "install.py").write_text("print('v1')\n")
+        (repo / "scripts" / "build_release.py").write_text("# builder\n")
+        (repo / "docs" / "notes" / "scratch.md").write_text("# note\n")
+
+        commit = "a" * 40
+        k1 = compute_bundle_content_key(repo, arch="amd64", commit=commit)
+        k2 = compute_bundle_content_key(repo, arch="amd64", commit=commit)
+        assert k1 == k2
+
+        # Unrelated docs change does not invalidate the bundle key.
+        (repo / "docs" / "notes" / "scratch.md").write_text("# changed note\n")
+        assert compute_bundle_content_key(repo, arch="amd64", commit=commit) == k1
+
+        # Changing a bundle input, arch, or commit invalidates the key.
+        (repo / "deploy" / "native" / "install.py").write_text("print('v2')\n")
+        assert compute_bundle_content_key(repo, arch="amd64", commit=commit) != k1
+        assert compute_bundle_content_key(repo, arch="arm64", commit=commit) != k1
+        assert compute_bundle_content_key(repo, arch="amd64", commit="b" * 40) != k1
+
+
+@pytest.mark.unit
+class TestPodmanCommandBuilders:
+    """R1: Podman commands enforce systemd PID 1, no host ports, and full isolation."""
+
+    def test_run_container_cmd_uses_systemd_no_ports_no_shared_state(self) -> None:
+        cmd = run_container_cmd(
+            image="localhost/silvasonic-box:abc123",
+            name="silvasonic-box-case1",
+            owner_label="box-test-1",
+        )
+        assert cmd[:2] == ["podman", "run"]
+        assert "-d" in cmd
+        assert "--systemd=always" in cmd
+        assert "--network=none" in cmd
+        assert "--name" in cmd and cmd[cmd.index("--name") + 1] == "silvasonic-box-case1"
+        assert "--security-opt=seccomp=unconfined" in cmd
+        assert "--security-opt=label=disable" in cmd
+        for cap in ("SYS_ADMIN", "NET_ADMIN", "NET_BIND_SERVICE", "SYS_PTRACE"):
+            assert f"--cap-add={cap}" in cmd
+        # No host port publishing and no shared host bind mounts.
+        for forbidden in ("-p", "--publish", "-P", "--publish-all", "-v", "--volume"):
+            assert forbidden not in cmd
+        assert cmd[-1] == "localhost/silvasonic-box:abc123"
+
+    def test_build_exec_cp_kill_start_rm_journal_cmds(self, tmp_path: Path) -> None:
+        cf = tmp_path / "Containerfile.box"
+        b_cmd = build_image_cmd(
+            image_tag="localhost/silvasonic-box:1", containerfile=cf, context_dir=tmp_path
+        )
+        assert b_cmd[:2] == ["podman", "build"]
+        assert "-t" in b_cmd and "localhost/silvasonic-box:1" in b_cmd
+        assert "-f" in b_cmd and str(cf) in b_cmd
+
+        e_cmd = exec_cmd("box-1", ["systemctl", "status"], env={"FOO": "bar"})
+        assert e_cmd == ["podman", "exec", "-e", "FOO=bar", "box-1", "systemctl", "status"]
+
+        assert cp_to_cmd(tmp_path / "a.tar.zst", "box-1", "/root/a.tar.zst") == [
+            "podman",
+            "cp",
+            str(tmp_path / "a.tar.zst"),
+            "box-1:/root/a.tar.zst",
+        ]
+        assert kill_cmd("box-1") == ["podman", "kill", "--signal=SIGKILL", "box-1"]
+        assert start_cmd("box-1") == ["podman", "start", "box-1"]
+        assert rm_cmd("box-1") == ["podman", "rm", "-f", "box-1"]
+        j_cmd = journal_cmd("box-1", lines=150)
+        assert j_cmd[:3] == ["podman", "exec", "box-1"]
+        assert "journalctl" in j_cmd and "150" in j_cmd
+
+
+@pytest.mark.unit
+class TestParsersAndClassification:
+    """R1 & R4: pure parsing of systemd states, unit properties, JSON stdout, and accept results."""
+
+    @pytest.mark.parametrize(
+        ("stdout", "rc", "expected_state", "expected_ready"),
+        [
+            ("running\n", 0, "running", True),
+            ("degraded\n", 1, "degraded", True),
+            ("starting\n", 1, "starting", False),
+            ("initializing\n", 1, "initializing", False),
+            ("stopping\n", 1, "stopping", False),
+            ("", 1, "unknown", False),
+        ],
+    )
+    def test_parse_systemd_state(
+        self, stdout: str, rc: int, expected_state: str, expected_ready: bool
+    ) -> None:
+        parsed = parse_systemd_state(stdout, rc)
+        assert parsed.state == expected_state
+        assert parsed.boot_settled is expected_ready
+
+    def test_parse_unit_properties_and_unit_list(self) -> None:
+        props = parse_unit_properties(
+            "LoadState=loaded\n"
+            "ActiveState=active\n"
+            "SubState=running\n"
+            "MainPID=421\n"
+            "Environment=FOO=bar BAZ=qux\n"
+        )
+        assert props["LoadState"] == "loaded"
+        assert props["MainPID"] == "421"
+        assert props["Environment"] == "FOO=bar BAZ=qux"
+
+        units = parse_unit_list(
+            "silvasonic-api.service       loaded active running Silvasonic Station API\n"
+            "silvasonic-bats.service      loaded active running Silvasonic Bats Worker\n"
+            "silvasonic-fleet-agent.service loaded inactive dead Silvasonic Fleet Agent\n"
+        )
+        assert len(units) == 3
+        assert units[0].unit == "silvasonic-api.service"
+        assert units[0].load == "loaded"
+        assert units[0].active == "active"
+        assert units[0].sub == "running"
+        assert units[2].active == "inactive"
+
+    def test_parse_json_stdout_accepts_object_and_rejects_malformed(self) -> None:
+        assert parse_json_stdout('{"ok": true, "stage": 2}\n', context="install") == {
+            "ok": True,
+            "stage": 2,
+        }
+        with pytest.raises(BoxError, match="install"):
+            parse_json_stdout("not json", context="install")
+        with pytest.raises(BoxError, match="install"):
+            parse_json_stdout("[1, 2, 3]", context="install")
+
+    def test_classify_accept_station_result(self) -> None:
+        doc = {
+            "ok": False,
+            "checks": [
+                {"name": "units", "ok": True},
+                {"name": "status_files", "ok": True},
+                {"name": "listeners", "ok": True},
+                {"name": "resources", "ok": True},
+                {"name": "host_files", "ok": True},
+                {"name": "recorder", "ok": False, "issues": ["no mic"]},
+                {"name": "api", "ok": False, "issues": ["recording_count 0 < 1"]},
+                {"name": "gateway", "ok": True},
+                {"name": "database", "ok": True},
+            ],
+        }
+        summary = classify_accept_station_result(
+            doc, expected_box_failures=frozenset({"recorder", "api"})
+        )
+        assert summary.failed == frozenset({"recorder", "api"})
+        assert summary.unexpected_failures == frozenset()
+        assert summary.passed == frozenset(
+            {"units", "status_files", "listeners", "resources", "host_files", "gateway", "database"}
+        )
+
+        # An unexpected failure (e.g. units) must be surfaced immediately.
+        bad = classify_accept_station_result(doc, expected_box_failures=frozenset({"recorder"}))
+        assert bad.unexpected_failures == frozenset({"api"})
+
+
+@pytest.mark.unit
+class TestBundleRepacking:
+    """R2 & R4: retagging a finished bundle without a second build, plus derived test bundles."""
+
+    def test_derive_second_commit_differs_in_short_and_full_sha(self) -> None:
+        c1 = "a1b2c3d4" + "0" * 32
+        c2 = derive_second_commit(c1)
+        assert re.fullmatch(r"[0-9a-f]{40}", c2)
+        assert c2 != c1
+        assert c2[:8] != c1[:8]
+
+    def test_repack_bundle_retags_all_release_id_locations_and_hashes(self, tmp_path: Path) -> None:
+        src = _make_synthetic_stage2_bundle(tmp_path / "src")
+        new_commit = "aaaaaaaabbbbbbbbccccccccddddddddeeeeeeee"
+        out = repack_bundle(src, tmp_path / "out", new_commit=new_commit)
+
+        assert out.name == "silvasonic-0.9.5+aaaaaaaa-linux-amd64.tar.zst"
+        manifest, members = _read_bundle_members(out)
+        assert manifest["commit"] == new_commit
+        assert (
+            members["release.env"].decode("utf-8") == "SILVASONIC_RELEASE_VERSION=0.9.5+aaaaaaaa\n"
+        )
+        assert "/opt/silvasonic/releases/0.9.5+aaaaaaaa/python/bin" in members[
+            "venv/pyvenv.cfg"
+        ].decode("utf-8")
+        assert members["venv/bin/uvicorn"].startswith(
+            b"#!/opt/silvasonic/releases/0.9.5+aaaaaaaa/venv/bin/python\n"
+        )
+        assert b"0.9.5+aaaaaaaa" in members["bin/silvasonic-recorder"]
+        assert b"0.9.5+11111111" not in members["bin/silvasonic-recorder"]
+
+        # Every manifest artifact hash and size matches the actual tar member bytes.
+        by_path = {a["path"]: a for a in manifest["artifacts"]}
+        for rel, data in members.items():
+            if rel == "manifest.json":
+                continue
+            entry = by_path[rel]
+            assert entry["size_bytes"] == len(data), rel
+            assert entry["sha256"] == hashlib.sha256(data).hexdigest(), rel
+
+    def test_repack_bundle_refuses_binary_without_embedded_release_id(self, tmp_path: Path) -> None:
+        src = _make_synthetic_stage2_bundle(tmp_path / "src", include_release_id_in_binary=False)
+        with pytest.raises(BoxError, match="silvasonic-recorder"):
+            repack_bundle(src, tmp_path / "out", new_commit="b" * 40)
+
+    def test_standin_models_cache_and_repack(self, tmp_path: Path) -> None:
+        src = _make_synthetic_stage2_bundle(tmp_path / "src")
+        models, cache_dir = create_standin_models_cache(tmp_path / "models-cache")
+        assert len(models) == 2
+        assert all(m["source_url"].startswith("https://127.0.0.1:1/") for m in models)
+
+        # Verify direct file and archive member exist and match manifest hashes.
+        direct = next(m for m in models if "archive_url" not in m)
+        direct_file = cache_dir / direct["path"]
+        assert direct_file.is_file()
+        assert hashlib.sha256(direct_file.read_bytes()).hexdigest() == direct["sha256"]
+
+        archived = next(m for m in models if "archive_url" in m)
+        whl_name = archived["archive_url"].rsplit("/", 1)[-1]
+        whl_path = cache_dir / whl_name
+        assert whl_path.is_file()
+        assert hashlib.sha256(whl_path.read_bytes()).hexdigest() == archived["archive_sha256"]
+        with zipfile.ZipFile(whl_path) as zf:
+            member_bytes = zf.read(archived["archive_member"])
+            assert hashlib.sha256(member_bytes).hexdigest() == archived["sha256"]
+
+        out = repack_bundle(src, tmp_path / "out", models_override=models)
+        manifest, _ = _read_bundle_members(out)
+        assert manifest["models"] == models
+
+    def test_create_failing_service_and_schema_upgrade_bundles(self, tmp_path: Path) -> None:
+        src = _make_synthetic_stage2_bundle(tmp_path / "src", min_schema_version=7)
+
+        bad = create_failing_service_bundle(
+            src,
+            tmp_path / "bad",
+            new_commit="cccccccc11111111222222223333333344444444",
+            unit_name="silvasonic-api.service",
+        )
+        bad_mf, bad_members = _read_bundle_members(bad)
+        unit_text = bad_members["deploy/native/stage2/systemd/silvasonic-api.service"].decode()
+        assert "ExecStart=/bin/false" in unit_text
+        bad_entry = next(
+            a
+            for a in bad_mf["artifacts"]
+            if a["path"] == "deploy/native/stage2/systemd/silvasonic-api.service"
+        )
+        assert bad_entry["sha256"] == hashlib.sha256(unit_text.encode()).hexdigest()
+
+        upg = create_schema_upgrade_bundle(
+            src,
+            tmp_path / "upg",
+            new_commit="dddddddd11111111222222223333333344444444",
+        )
+        upg_mf, upg_members = _read_bundle_members(upg)
+        assert upg_mf["min_schema_version"] == 8
+        mig_rel = (
+            "venv/lib/python3.14/site-packages/silvasonic/core/database/migrations/"
+            "0008_box_schema_probe.sql"
+        )
+        assert mig_rel in upg_members
+        assert "CREATE TABLE _box_schema_probe" in upg_members[mig_rel].decode()
+        assert any(a["path"] == mig_rel for a in upg_mf["artifacts"])
+
+    def test_resolve_prebuilt_bundle_env(self, tmp_path: Path) -> None:
+        assert resolve_prebuilt_bundle(env={}) is None
+        bundle = tmp_path / "prebuilt.tar.zst"
+        bundle.write_bytes(b"stub")
+        assert resolve_prebuilt_bundle(env={"SILVASONIC_BOX_BUNDLE": str(bundle)}) == bundle
+        with pytest.raises(BoxError, match="SILVASONIC_BOX_BUNDLE"):
+            resolve_prebuilt_bundle(
+                env={"SILVASONIC_BOX_BUNDLE": str(tmp_path / "missing.tar.zst")}
+            )
+
+
+@pytest.mark.unit
+class TestInBoxScriptsSyntaxAndDryCalls:
+    """Out-of-reach verification: syntax-check and dry-call every shell & Python asset."""
+
+    @pytest.mark.parametrize("script_name", ["udevadm_shim.sh", "kill_hook.sh"])
+    def test_shell_scripts_pass_sh_syntax_check(self, script_name: str) -> None:
+        script = ASSETS_DIR / script_name
+        assert script.is_file()
+        proc = subprocess.run(
+            ["sh", "-n", str(script)], capture_output=True, text=True, check=False
+        )
+        assert proc.returncode == 0, proc.stderr
+
+    @pytest.mark.parametrize("script_name", ["standin_recorder.py", "box_event_wait.py"])
+    def test_python_scripts_pass_compile_check(self, script_name: str, tmp_path: Path) -> None:
+        script = ASSETS_DIR / script_name
+        assert script.is_file()
+        py_compile.compile(str(script), cfile=str(tmp_path / f"{script_name}c"), doraise=True)
+
+    def test_udevadm_shim_dry_calls(self) -> None:
+        shim = ASSETS_DIR / "udevadm_shim.sh"
+        ok = subprocess.run(
+            ["sh", str(shim), "control", "--reload"], capture_output=True, text=True, check=False
+        )
+        assert ok.returncode == 0, ok.stderr
+
+        bad = subprocess.run(
+            ["sh", str(shim), "trigger"], capture_output=True, text=True, check=False
+        )
+        assert bad.returncode != 0
+        assert "unexpected" in bad.stderr.lower()
+
+    def test_kill_hook_dry_call_passes_through_and_triggers_on_match(self, tmp_path: Path) -> None:
+        hook = ASSETS_DIR / "kill_hook.sh"
+        sentinel = tmp_path / "ready"
+        real_echo = "/usr/bin/echo" if Path("/usr/bin/echo").exists() else "/bin/echo"
+
+        # Non-matching trigger: passes straight through to wrapped binary.
+        env_pass = {
+            **os.environ,
+            "BOX_HOOK_REAL": real_echo,
+            "BOX_HOOK_TRIGGER_FILE": str(tmp_path / "absent"),
+            "BOX_HOOK_READY_FILE": str(sentinel),
+            "BOX_HOOK_HOLD_S": "1",
+        }
+        res_pass = subprocess.run(
+            ["sh", str(hook), "hello-box"],
+            env=env_pass,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_pass.returncode == 0
+        assert res_pass.stdout.strip() == "hello-box"
+        assert not sentinel.exists()
+
+        # Matching trigger: writes sentinel and holds briefly (BOX_HOOK_HOLD_S=0 in dry test).
+        trigger = tmp_path / "present"
+        trigger.write_text("1", encoding="utf-8")
+        env_hit = {
+            **os.environ,
+            "BOX_HOOK_REAL": real_echo,
+            "BOX_HOOK_TRIGGER_FILE": str(trigger),
+            "BOX_HOOK_READY_FILE": str(sentinel),
+            "BOX_HOOK_HOLD_S": "0",
+        }
+        res_hit = subprocess.run(
+            ["sh", str(hook), "after-trigger"],
+            env=env_hit,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_hit.returncode == 0
+        assert sentinel.is_file()
+
+    def test_standin_recorder_dry_call_matches_installer_contract(self, tmp_path: Path) -> None:
+        script = ASSETS_DIR / "standin_recorder.py"
+        runtime_dir = tmp_path / "run"
+        runtime_dir.mkdir()
+        instance_id = "0869-0389-00000000BOX1"
+        release_id = "0.9.5+a1b2c3d4"
+
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                str(script),
+                "--instance",
+                instance_id,
+                "--once",
+            ],
+            env={
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "SILVASONIC_RUNTIME_PATH": str(runtime_dir),
+                "SILVASONIC_RELEASE_VERSION": release_id,
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        status_path = runtime_dir / instance_id / "status.json"
+        assert status_path.is_file()
+
+        # Validate the emitted document against deploy/native/install.py and recorder_check.py.
+        inst_spec = importlib.util.spec_from_file_location(
+            "_box_test_install", _REPO_ROOT / "deploy" / "native" / "install.py"
+        )
+        assert inst_spec is not None and inst_spec.loader is not None
+        inst_mod = importlib.util.module_from_spec(inst_spec)
+        inst_spec.loader.exec_module(inst_mod)
+
+        rc_spec = importlib.util.spec_from_file_location(
+            "_box_test_recorder_check", _REPO_ROOT / "deploy" / "native" / "recorder_check.py"
+        )
+        assert rc_spec is not None and rc_spec.loader is not None
+        rc_mod = importlib.util.module_from_spec(rc_spec)
+        rc_spec.loader.exec_module(rc_mod)
+
+        doc, st, err = inst_mod.read_and_validate_status(
+            status_path, expected_instance_id=instance_id
+        )
+        assert err is None and doc is not None and st is not None
+        ok, reason, obs_state = rc_mod.evaluate_recorder_status(
+            doc, expected_release=release_id, switch_wall_s=0.0
+        )
+        assert ok is True, reason
+        assert obs_state == "recording"
+
+    def test_box_event_wait_dry_calls(self, tmp_path: Path) -> None:
+        script = ASSETS_DIR / "box_event_wait.py"
+        help_res = subprocess.run(
+            [sys.executable, "-I", "-B", str(script), "--help"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert help_res.returncode == 0
+
+        # wait-file returns immediately when file already exists.
+        target = tmp_path / "marker"
+        target.write_text("ok", encoding="utf-8")
+        wf_res = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                str(script),
+                "wait-file",
+                str(target),
+                "--timeout",
+                "2",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert wf_res.returncode == 0, wf_res.stderr
+        assert "EVENT:READY" in wf_res.stdout
+
+        # wait-unpack returns immediately when a matching staging dir with a file already exists.
+        rel_dir = tmp_path / "releases"
+        staging = rel_dir / ".staging-0.9.5+aaaaaaaa-123-abc"
+        staging.mkdir(parents=True)
+        (staging / "release.env").write_text("x\n", encoding="utf-8")
+        wu_res = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                str(script),
+                "wait-unpack",
+                str(rel_dir),
+                "0.9.5+aaaaaaaa",
+                "--timeout",
+                "2",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert wu_res.returncode == 0, wu_res.stderr
+        assert "EVENT:UNPACK_STARTED" in wu_res.stdout
