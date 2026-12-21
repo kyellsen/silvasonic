@@ -220,6 +220,7 @@ markers = [
     "system_hw_manual: interactive hardware system tests (requires manual unplug/replug actions).",
     "e2e: browser tests via playwright running against a full stack.",
     "smoke: quick health checks on built images or deployments.",
+    "box: station-in-a-box system tests (Debian 13 + systemd under rootless Podman).",
 ]
 filterwarnings = [
     # testcontainers uses deprecated @wait_container_is_ready internally
@@ -335,5 +336,14 @@ bundle = [
     "web/src/lib/api/schema.d.ts",
     "web/src/lib/api/fleet-schema.d.ts",
     "web/scripts/e2e-container.mjs",
+]
+box = [
+    "deploy/native/**",
+    "scripts/build_release.py",
+    "scripts/build_venv.py",
+    "packages/core/src/silvasonic/core/database/migrations/**",
+    "tests/box/**",
+    "packages/test-utils/src/silvasonic/test_utils/station_box/**",
+    ".github/workflows/station-box.yml",
 ]
 none = ["docs/**", "**/*.md"]

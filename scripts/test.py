@@ -13,6 +13,7 @@ Usage:
     python3 scripts/test.py system_hw     # hardware system tests (USB mic)
     python3 scripts/test.py smoke         # container smoke tests
     python3 scripts/test.py e2e           # Playwright browser tests
+    python3 scripts/test.py box           # station-in-a-box (Debian 13 + systemd)
     python3 scripts/test.py all           # all non-HW tests (unit+rust+int+system+smoke+e2e)
 """
 
@@ -48,6 +49,8 @@ INTEGRATION_WORKERS = int(os.environ.get("SILVASONIC_INTEGRATION_WORKERS", "6"))
 # System tests: 6 is the sweet-spot.  At 8+ workers the rootless Podman
 # socket becomes a bottleneck (60s read timeouts on the API).
 SYSTEM_WORKERS = int(os.environ.get("SILVASONIC_SYSTEM_WORKERS", "6"))
+# Station-in-a-box: 4 parallel systemd containers fit a 4-core runner (R7).
+BOX_WORKERS = int(os.environ.get("SILVASONIC_BOX_WORKERS", "4"))
 
 # Pin native linear-algebra thread pools to 1 thread per xdist worker when unset.
 BLAS_ENV_DEFAULTS: dict[str, str] = {
@@ -271,6 +274,29 @@ def cmd_e2e() -> list[str]:
         'addopts="--import-mode=importlib"',
         "--override-ini",
         "timeout=120",
+        "--durations=10",
+        "--tb=short",
+        "-v",
+    ]
+
+
+def cmd_box() -> list[str]:
+    """Build the pytest command for station-in-a-box system tests."""
+    return [
+        "uv",
+        "run",
+        "pytest",
+        *tier_dirs("box"),
+        "-m",
+        "box",
+        "-n",
+        str(BOX_WORKERS),
+        "-p",
+        "no:cov",
+        "--override-ini",
+        'addopts="--import-mode=importlib"',
+        "--override-ini",
+        "timeout=600",
         "--durations=10",
         "--tb=short",
         "-v",
@@ -569,6 +595,11 @@ def run_e2e() -> int:
     return _pytest("E2E", cmd_e2e())
 
 
+def run_box() -> int:
+    """Run station-in-a-box system tests. Returns exit code."""
+    return _pytest("Box", cmd_box())
+
+
 def run_rust() -> int:
     """Run Rust workspace tests (``cargo test``). Returns exit code."""
     print_header("Running tests: Rust")
@@ -655,6 +686,7 @@ SUITES: dict[str, Callable[[], int]] = {
     "system_hw_all": run_system_hw_all,
     "smoke": run_smoke,
     "e2e": run_e2e,
+    "box": run_box,
     "test": run_test,
     "all": run_all,
     "cov-all": run_cov_all,

@@ -15,6 +15,7 @@ Every test function **MUST** have exactly one marker. Tests without a marker wil
 | `system` | ✅ | < 60s/test |
 | `smoke` | ✅ | < 30s total |
 | `e2e` | ✅ | < 60s/test |
+| `box` | ❌ Dedicated workflow (`station-box.yml`) | < 15 min total (4 cores, once bundle exists) |
 | `system_hw_auto` | ❌ Never | < 60s/test |
 | `system_hw_manual` | ❌ Never | < 60s/test |
 
@@ -39,6 +40,7 @@ Only cross-cutting tests (multi-service, stack-level) belong in root `tests/`.
 | `tests/integration/` | `@pytest.mark.integration` (multi-service) |
 | `tests/system/` | `.system`, `.system_hw_auto`, `.system_hw_manual` |
 | `tests/e2e/` | `@pytest.mark.e2e` |
+| `tests/box/` | `@pytest.mark.box` |
 
 > [!IMPORTANT]
 > Mixing markers in a single directory is **FORBIDDEN**.
@@ -67,6 +69,7 @@ just test-hw-manual  # Interactive hardware tests (requires manual unplug/replug
 just test-hw-all     # All hardware tests (automated + manual)
 just test-smoke      # Smoke tests (built images via Testcontainers)
 just test-e2e        # End-to-end browser tests (Playwright)
+just test-box        # Station-in-a-box tests (Debian 13 + systemd under rootless Podman)
 just test            # Quick dev: Unit + Integration
 just test-all        # All tests except hardware (Unit+Int+System+Smoke+E2E)
 just test-cov-all    # Combined coverage map (Unit+Int+System+Smoke+E2E)
@@ -219,6 +222,17 @@ that list, visible in review.
 - Test user-facing flows through the Web-Interface.
 - Screenshots on failure for debugging.
 - Planned for v0.9.0+ when the Web-Interface has sufficient coverage.
+
+### Station-in-a-Box Tests (`@pytest.mark.box`, AS-IS)
+
+Proves the real Stage 2 native release bundle on Debian 13 under systemd (ROADMAP Stage 2b (2), ADR-0056 §6.2) while the container-era `system` tests remain in place:
+
+- **Box & helper (`silvasonic.test_utils.station_box`):** Starts isolated rootless Podman containers from the Debian 13 digest pinned in `.github/workflows/stage2-bundle.yml` with systemd as PID 1, Debian's packaged Caddy, `--network=none` (no fixed host ports, no shared state, multiple boxes in parallel), event-driven waits (`systemctl is-system-running --wait`, `journalctl --follow`, Linux `inotify`), journal collection on failure, and unconditional removal. Both the box image and the Stage 2 bundle are content-keyed and cached under `.tmp/`; set `SILVASONIC_BOX_BUNDLE` to reuse an already-built Stage 2 tarball.
+- **Second release without a second build:** Update tests derive a second release tarball from the finished bundle under a new 40-character commit id by retagging `manifest.json`, `release.env`, `venv/pyvenv.cfg`, `venv/bin/*` shebangs, and the same-length embedded release id in `bin/silvasonic-recorder` without re-running Cargo, `uv`, or `pnpm`.
+- **No microphone, said honestly:** The box has no sound device. It verifies that `silvasonic-recorder@.service` loads, is not wanted or started by `silvasonic.target`, and is never stopped by read-only or idempotent installer calls. Where the installer's "recording again" check is exercised, a box-only per-instance drop-in fixture (`standin_recorder.py`) stands in — never a switch in product code. Without `--skip-recorder`, `accept_station.py` fails strictly the two named no-microphone checks (`recorder`, `api`).
+- **Offline stand-in models:** Models are never downloaded. Tests exercise `install.py --offline-models --models-cache` with deterministic stand-in files (direct + archive member) and unreachable `https://127.0.0.1:1/` URLs, leaving upstream HTTPS model downloads, large-archive I/O, and live ML inference weights outside this tier (covered by `test_model_assets.py` and the pipeline tests).
+- **Cases (`tests/box/`):** (a) fresh install into an empty root and `accept_station.py`, (b) update to a second bundle, (c) automatic rollback when a service fails after the switch, (d) manual `rollback`, (e) hard container `SIGKILL` + restart during unpack, after the switch, and after a pre-switch migration (plus a strict `xfail` for ADR-0056 F5a), and (f) update across a schema change and rollback (`--restore-database`) plus migrating a real `N - 1` database to head.
+- **Triggering (`just test-box`, `.github/workflows/station-box.yml`):** Path-scoped in `[tool.tiers.paths].box` so only `deploy/native/**`, `scripts/build_release.py`, `scripts/build_venv.py`, SQL migrations, and the box itself select it on pull requests; always runs on `v*` tags and manual dispatch. Not yet a required check.
 
 ---
 

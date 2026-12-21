@@ -25,7 +25,16 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 #: The test tiers: each test carries exactly one of these markers.
 TEST_TIERS = frozenset(
-    {"unit", "integration", "system", "system_hw_auto", "system_hw_manual", "smoke", "e2e"}
+    {
+        "unit",
+        "integration",
+        "system",
+        "system_hw_auto",
+        "system_hw_manual",
+        "smoke",
+        "e2e",
+        "box",
+    }
 )
 #: The tiers a directory may hold, by path prefix (docs/development/testing.md §2).
 #: ``tests/system/`` holds all three system tiers: they share its conftest.py.
@@ -33,6 +42,7 @@ ROOT_TIER_DIRECTORIES: dict[str, frozenset[str]] = {
     "tests/system/": frozenset({"system", "system_hw_auto", "system_hw_manual"}),
     "tests/smoke/": frozenset({"smoke"}),
     "tests/e2e/": frozenset({"e2e"}),
+    "tests/box/": frozenset({"box"}),
 }
 #: Tiers a ``tests/<tier>/`` directory holds anywhere: in the root, a service, a package.
 NESTED_TIER_DIRECTORIES: dict[str, frozenset[str]] = {
