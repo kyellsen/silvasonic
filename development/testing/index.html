@@ -4133,6 +4133,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#temporary-files" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Temporary Files
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -5135,6 +5146,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#temporary-files" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Temporary Files
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -5676,7 +5698,7 @@ a test stage that collects no test fails instead of passing empty.</p>
 </code></pre></div>
 <blockquote>
 <p>[!NOTE]
-The versioned Git hooks in <code>scripts/git-hooks/</code> (configured via <code>just install-hooks</code> / <code>core.hooksPath</code>) run <code>commit-msg</code> (Conventional Commits), <code>pre-commit</code> (<code>just fix</code> on staged Python files, <code>just check</code> — static gate only, no tests — and, only when files under <code>web/</code> are staged, Biome lint + <code>svelte-check</code> via <code>scripts/web_check.py</code>), and <code>pre-push</code> (<code>just check</code> followed by <code>just test</code>, narrowing via <code>TIERS_BASE=&lt;upstream&gt;</code> only when pushing a single non-tag ref at <code>HEAD</code> and falling back to an unnarrowed <code>just test</code> otherwise; skips tag-only pushes <code>refs/tags/...</code> and skips redundant local checks when invoked from <code>just push</code>, while global hooks such as <code>private-address-guard</code> still run).</p>
+The versioned Git hooks in <code>scripts/git-hooks/</code> (configured via <code>just install-hooks</code> / <code>core.hooksPath</code>) run <code>commit-msg</code> (Conventional Commits), <code>pre-commit</code> (<code>just fix</code> on staged Python files, <code>just check</code> — static gate only, no tests — and, only when files under <code>web/</code> are staged, Biome lint + <code>svelte-check</code> via <code>scripts/web_check.py</code>), and <code>pre-push</code> (skips tag-only <code>refs/tags/...</code> and delete-only pushes, refuses immediately if a pushed branch ref is not <code>HEAD</code> or a tracked file differs from <code>HEAD</code> while allowing untracked files, skips redundant local checks when invoked from <code>just push</code> via <code>SILVASONIC_PUSH_VERIFIED_SHA</code>, and otherwise runs <code>just check</code> followed by <code>just test</code> narrowed via <code>TIERS_BASE=&lt;upstream&gt;</code> for a single branch ref, while global hooks such as <code>private-address-guard</code> still run).</p>
 </blockquote>
 <h3 id="when-to-run-what">When to Run What<a class="headerlink" href="#when-to-run-what" title="Permanent link">&para;</a></h3>
 <table>
@@ -5776,6 +5798,8 @@ notification. Run them after a change to <code>scripts/memory_cap.py</code>. Run
 by hand the same way:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a>systemd-run<span class="w"> </span>--user<span class="w"> </span>--scope<span class="w"> </span>--quiet<span class="w"> </span>--collect<span class="w"> </span>-p<span class="w"> </span><span class="nv">MemoryMax</span><span class="o">=</span>8G<span class="w"> </span>-p<span class="w"> </span><span class="nv">MemorySwapMax</span><span class="o">=</span><span class="m">0</span><span class="w"> </span>--<span class="w"> </span>timeout<span class="w"> </span>-k<span class="w"> </span><span class="m">30</span><span class="w"> </span>&lt;seconds&gt;<span class="w"> </span>uv<span class="w"> </span>run<span class="w"> </span>pytest<span class="w"> </span>…
 </code></pre></div>
+<h3 id="temporary-files">Temporary Files<a class="headerlink" href="#temporary-files" title="Permanent link">&para;</a></h3>
+<p>When <code>TMPDIR</code> is unset and <code>/tmp</code> is a <code>tmpfs</code>, the project's test scripts (<code>scripts/common.py</code>, called by <code>scripts/test.py</code>, <code>scripts/check.py</code>, and <code>scripts/ci.py</code>) direct pytest runs to <code>/var/tmp/silvasonic-tests-&lt;uid&gt;/</code> (mode <code>0700</code>, refused if owned by another user) while an explicit <code>TMPDIR</code> always wins. In <code>pyproject.toml</code>, <code>tmp_path_retention_policy = "failed"</code> and <code>tmp_path_retention_count = 1</code> keep only the <code>tmp_path</code> directories of failed tests from the last run.</p>
 <hr />
 <h2 id="4-writing-tests">4. Writing Tests<a class="headerlink" href="#4-writing-tests" title="Permanent link">&para;</a></h2>
 <h3 id="unit-tests">Unit Tests<a class="headerlink" href="#unit-tests" title="Permanent link">&para;</a></h3>
