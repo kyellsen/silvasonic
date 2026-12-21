@@ -955,3 +955,32 @@ class TestReview1MigrateFindings:
                 },
                 source=Path("migration-journal.json"),
             )
+
+
+@pytest.mark.unit
+class TestReview2MigrateFindings:
+    """Reproducers for review round 2 findings on migrate.py."""
+
+    @pytest.mark.parametrize(
+        "journal_payload",
+        [
+            "{not valid json",
+            json.dumps({"contract_version": 2, "entries": []}),
+        ],
+        ids=["corrupt_json", "unsupported_contract_version"],
+    )
+    def test_r2_l3_unreadable_journal_writes_no_orphan_backup(
+        self, tmp_path: Path, journal_payload: str
+    ) -> None:
+        """Review 2 L3: validate journal before writing VACUUM INTO backup."""
+        db_path = tmp_path / "silvasonic.db"
+        _make_station_db(db_path)
+        step.journal_path(db_path).write_text(journal_payload, encoding="utf-8")
+
+        for _ in range(2):
+            code = step.main(["--database", str(db_path)], available=next_release(REBUILD_MODULES))
+            assert code == step.EXIT_FAILED
+
+        assert schema_version(db_path) == V
+        assert _completed_backups(db_path) == []
+        assert [p for p in tmp_path.iterdir() if ".pre-migration-" in p.name] == []
