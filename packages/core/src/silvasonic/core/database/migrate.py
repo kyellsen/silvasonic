@@ -393,6 +393,7 @@ def write_journal_durable(
             raise JournalError(msg)
 
     payload = (json.dumps(doc, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    _cleanup_stale_journal_temps(database)
     tmp_name = f".{JOURNAL_FILENAME}.tmp.{os.getpid()}.{secrets.token_hex(4)}"
     tmp_path = target.with_name(tmp_name)
     replaced = False
@@ -710,6 +711,15 @@ def _allocate_backup_path(database: Path) -> Path:
         candidate = database.with_name(f"{base}-{counter}")
         counter += 1
     return candidate
+
+
+def _cleanup_stale_journal_temps(database: Path) -> None:
+    """Remove any ``.migration-journal.json.tmp.*`` leftovers from a killed process."""
+    with contextlib.suppress(OSError):
+        for leftover in database.parent.glob(f".{JOURNAL_FILENAME}.tmp.*"):
+            if _is_regular_file(leftover):
+                with contextlib.suppress(OSError):
+                    leftover.unlink(missing_ok=True)
 
 
 def _cleanup_stale_partials(database: Path) -> None:

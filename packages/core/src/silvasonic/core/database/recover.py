@@ -11,23 +11,27 @@ services) at every boot and rollback.
 Compares this release's schema head ``H`` with the database's ``PRAGMA
 user_version`` ``V``:
 
-*   No database file: does nothing, exits 0.
-*   ``V <= H``: does nothing (whatever ``migration-journal.json`` holds),
-    exits 0; going forward is the migration unit's job.
+*   No database file: does nothing, exits 0 (unless a durable pending-restore
+    marker from an interrupted ``os.rename`` fallback needs completion).
+*   ``V <= H``: finalizes any interrupted restore recorded in the pending
+    marker, otherwise does nothing (whatever ``migration-journal.json`` holds)
+    and exits 0; going forward is the migration unit's job.
 *   ``V > H``: selects the **single candidate** from ``migration-journal.json``
     — the highest-numbered (``seq``) ``migration`` entry whose ``to_version == V``
     (treating ``intent`` at ``V`` as applied; never searching older entries and
     never substituting an unrecorded backup).  If that candidate is unspent,
     not on ``hold``, started from ``from_version <= H``, and its backup is a
     verified regular station database in the same directory at ``from_version``,
-    sets the newer database and its ``-wal``/``-shm`` sidecars aside under a
-    dated name, copies the backup into place durably, verifies the restored
-    version, and appends a ``restore`` entry spending the candidate.
+    writes a durable pending-restore marker, sets the newer database and its
+    ``-wal``/``-shm`` sidecars aside under a dated name, copies the backup into
+    place durably, verifies the restored version, appends a ``restore`` entry
+    spending the candidate, and clears the pending marker.
 *   Anything else with ``V > H``: refuses with a dedicated exit code and one
     JSON log line stating what resolves the refusal.
 
-This step never deletes user or backup files, never migrates, never downgrades
-a schema, and never touches a recording or Recorder.
+This step never deletes user, backup, or set-aside files, never migrates, never
+downgrades a schema, and never touches a recording or Recorder.  Only its own
+transient temporary copy and pending-restore marker are cleaned up.
 
 Exit codes:
 
@@ -35,7 +39,7 @@ Exit codes:
 0     No database, ``V <= H`` (nothing to do), or database restored.
 1     Unexpected I/O, SQLite, or internal failure during recovery.
 2     Wrong CLI arguments.
-3     Locked: another process holds the write lock on the database.
+3     Locked: another process holds the write lock on the database (at ``V > H``).
 5     Not enough free space for the copy by the migration step's rule.
 6     Foreign or non-regular database file at ``V > H``.
 10    No candidate: ``V > H`` and no journal entry has ``to_version == V``
@@ -72,9 +76,12 @@ from silvasonic.core.database.location import DB_PATH_ENV, database_path
 from silvasonic.core.database.migrate import (
     SET_ASIDE_SUFFIX,
     JournalError,
+    _cleanup_stale_journal_temps,
     _current_release,
     _is_lock_error,
+    _is_regular_file,
     _next_seq,
+    _sync,
     is_bare_filename,
     read_journal,
     required_space,
@@ -159,6 +166,103 @@ class RecoverResult:
     spends_seq: int | None = None
 
 
+def _pending_restore_path(database: Path) -> Path:
+    """Path to the transient durable pending-restore marker beside ``database``."""
+    return database.with_name(f".{database.name}.recover-pending.json")
+
+
+def _cleanup_stale_recover_temps(database: Path) -> None:
+    """Remove leftover ``.<db>.recover.*`` temp copies from a killed prior run."""
+    with contextlib.suppress(OSError):
+        for leftover in database.parent.glob(f".{database.name}.recover.*"):
+            if _is_regular_file(leftover):
+                with contextlib.suppress(OSError):
+                    leftover.unlink(missing_ok=True)
+    with contextlib.suppress(OSError):
+        for leftover in database.parent.glob(f".{database.name}.recover-pending.tmp.*"):
+            if _is_regular_file(leftover):
+                with contextlib.suppress(OSError):
+                    leftover.unlink(missing_ok=True)
+
+
+def _write_pending_restore(database: Path, record: dict[str, Any]) -> Path:
+    """Durably write the pending-restore marker before swapping ``database``."""
+    target = _pending_restore_path(database)
+    tmp_path = database.with_name(
+        f".{database.name}.recover-pending.tmp.{os.getpid()}.{secrets.token_hex(4)}"
+    )
+    payload = (json.dumps(record, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    replaced = False
+    try:
+        fd = os.open(
+            tmp_path,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+            0o644,
+        )
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                fd = -1
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        os.replace(tmp_path, target)
+        replaced = True
+        _sync(target.parent)
+    finally:
+        if not replaced:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
+    return target
+
+
+def _read_pending_restore(database: Path) -> dict[str, Any] | None:
+    """Read and validate the pending-restore marker if present; return ``None`` if absent."""
+    path = _pending_restore_path(database)
+    if not _is_regular_file(path):
+        return None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except OSError, UnicodeDecodeError, json.JSONDecodeError:
+        return None
+    if not isinstance(raw, dict):
+        return None
+    spends_seq = raw.get("spends_seq")
+    from_v = raw.get("from_version")
+    to_v = raw.get("to_version")
+    backup = raw.get("backup")
+    set_aside = raw.get("set_aside")
+    recorded_at = raw.get("recorded_at")
+    if (
+        not isinstance(spends_seq, int)
+        or isinstance(spends_seq, bool)
+        or spends_seq < 1
+        or not isinstance(from_v, int)
+        or isinstance(from_v, bool)
+        or from_v < 2
+        or not isinstance(to_v, int)
+        or isinstance(to_v, bool)
+        or to_v < 1
+        or to_v >= from_v
+        or not is_bare_filename(backup)
+        or not is_bare_filename(set_aside)
+        or not isinstance(recorded_at, str)
+    ):
+        return None
+    return raw
+
+
+def _clear_pending_restore(database: Path) -> None:
+    """Remove the pending-restore marker and fsync its parent directory."""
+    path = _pending_restore_path(database)
+    if _is_regular_file(path):
+        with contextlib.suppress(OSError):
+            path.unlink(missing_ok=True)
+            _sync(path.parent)
+
+
 def _exists_in_dir(name: str, dir_fd: int) -> bool:
     try:
         os.lstat(name, dir_fd=dir_fd)
@@ -187,27 +291,63 @@ def _sqlite_readonly_uri(path: Path) -> str:
     return f"file:{quote(str(path), safe='/')}?mode=ro"
 
 
-def _inspect_database(database: Path, *, lock_timeout_s: float) -> tuple[int, int] | None:
-    """Check existence, take ``BEGIN IMMEDIATE``, and read ``(user_version, application_id)``.
+def _read_database_readonly(
+    database: Path, *, lock_timeout_s: float
+) -> tuple[int, int, bool] | None:
+    """Inspect ``(user_version, application_id, is_symlink)`` without taking a write lock.
 
-    Returns ``None`` when ``database`` does not exist.
+    Returns ``None`` when ``database`` does not exist at all.  Follows symlinks
+    when reading so a symlinked database at ``V <= H`` succeeds (matching
+    ``migrate.py``), while returning ``is_symlink=True`` so ``V > H`` still
+    refuses to rename or replace a symlink.
     """
     try:
-        st = os.lstat(database)
+        lst = os.lstat(database)
     except FileNotFoundError:
         return None
     except OSError as exc:
         msg = f"cannot stat database {database}: {exc}"
         raise RuntimeError(msg) from exc
 
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+    is_symlink = stat.S_ISLNK(lst.st_mode)
+    try:
+        st = os.stat(database) if is_symlink else lst
+    except FileNotFoundError as exc:
         raise RecoverRefusalError(
             "recover.database_foreign",
             EXIT_FOREIGN,
-            f"database path {database} is a symbolic link or not a regular file",
+            f"database path {database} is a dangling symbolic link",
+            resolution="replace the broken database symlink with the real station SQLite file",
+        ) from exc
+    except OSError as exc:
+        msg = f"cannot stat database {database}: {exc}"
+        raise RuntimeError(msg) from exc
+
+    if not stat.S_ISREG(st.st_mode):
+        raise RecoverRefusalError(
+            "recover.database_foreign",
+            EXIT_FOREIGN,
+            f"database path {database} is not a regular file",
             resolution="replace the non-regular database path with the real station SQLite file",
         )
 
+    connection = sqlite3.connect(
+        _sqlite_readonly_uri(database), uri=True, isolation_level=None, timeout=lock_timeout_s
+    )
+    try:
+        cursor = connection.cursor()
+        try:
+            version = user_version(cursor)
+            app_id = application_id(cursor)
+            return version, app_id, is_symlink
+        finally:
+            cursor.close()
+    finally:
+        connection.close()
+
+
+def _acquire_write_lock_and_reread(database: Path, *, lock_timeout_s: float) -> tuple[int, int]:
+    """Verify no writer holds the write lock at ``V > H`` and re-read version/identity."""
     connection = sqlite3.connect(database, isolation_level=None, timeout=lock_timeout_s)
     try:
         cursor = connection.cursor()
@@ -234,6 +374,67 @@ def _inspect_database(database: Path, *, lock_timeout_s: float) -> tuple[int, in
             cursor.close()
     finally:
         connection.close()
+
+
+def _finalize_pending_restore(
+    database: Path,
+    pending: dict[str, Any],
+    *,
+    head: int,
+    fault_hook: Callable[[str], None] | None = None,
+) -> RecoverResult | None:
+    """Append the ``restore`` entry for an interrupted post-swap restore and clean up.
+
+    Returns a ``RecoverResult(action="restored", ...)`` if the ``restore`` entry
+    was newly appended, or ``None`` if it had already been recorded (caller
+    proceeds to ``nothing_to_do``).
+    """
+    _cleanup_stale_recover_temps(database)
+    _cleanup_stale_journal_temps(database)
+
+    doc = read_journal(database, missing_ok=False)
+    entries: list[dict[str, Any]] = list(doc["entries"])
+    spends_seq = int(pending["spends_seq"])
+    set_aside_name = str(pending["set_aside"])
+
+    already_recorded = any(
+        e.get("kind") == "restore"
+        and int(e["spends_seq"]) == spends_seq
+        and str(e["set_aside"]) == set_aside_name
+        for e in entries
+    )
+    if already_recorded:
+        _clear_pending_restore(database)
+        return None
+
+    restore_entry = {
+        "seq": _next_seq(entries),
+        "kind": "restore",
+        "spends_seq": spends_seq,
+        "from_version": int(pending["from_version"]),
+        "to_version": int(pending["to_version"]),
+        "backup": str(pending["backup"]),
+        "set_aside": set_aside_name,
+        "release": pending.get("release"),
+        "recorded_at": str(pending["recorded_at"]),
+    }
+    write_journal_durable(
+        database,
+        {**doc, "entries": [*entries, restore_entry]},
+        fault_hook=fault_hook,
+        before_replace_stage="recover.before_journal_write",
+        after_write_stage="recover.after_journal_write",
+    )
+    _clear_pending_restore(database)
+    return RecoverResult(
+        action="restored",
+        before=int(pending["from_version"]),
+        after=int(pending["to_version"]),
+        head=head,
+        backup=database.parent / str(pending["backup"]),
+        set_aside=database.parent / set_aside_name,
+        spends_seq=spends_seq,
+    )
 
 
 def _verify_backup(
@@ -359,14 +560,20 @@ def _copy_and_swap_database(
     database: Path,
     backup_name: str,
     *,
+    spends_seq: int,
+    from_version: int,
+    to_version: int,
+    release: str | None,
     fault_hook: Callable[[str], None] | None = None,
-) -> Path:
+) -> tuple[Path, str]:
     """Copy ``backup_name`` into place durably, setting ``database`` and sidecars aside."""
+    _cleanup_stale_recover_temps(database)
     db_dir = database.parent
     db_name = database.name
     dir_fd = os.open(db_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     tmp_name = f".{db_name}.recover.{os.getpid()}.{secrets.token_hex(4)}"
     replaced = False
+    recorded_at = _utc_now_iso()
     try:
         st_db = os.lstat(db_name, dir_fd=dir_fd)
         if stat.S_ISLNK(st_db.st_mode) or not stat.S_ISREG(st_db.st_mode):
@@ -417,6 +624,21 @@ def _copy_and_swap_database(
             fault_hook("recover.after_copy_tmp")
 
         set_aside_name = _allocate_set_aside_name(db_name, dir_fd)
+        # Durable pending-restore marker written BEFORE swapping so a crash after
+        # os.replace still finalizes the restore entry on next boot (review M1).
+        _write_pending_restore(
+            database,
+            {
+                "spends_seq": spends_seq,
+                "from_version": from_version,
+                "to_version": to_version,
+                "backup": backup_name,
+                "set_aside": set_aside_name,
+                "release": release,
+                "recorded_at": recorded_at,
+            },
+        )
+
         # Hard-link first so ``db_name`` never ceases to exist across a power cut.
         try:
             os.link(db_name, set_aside_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
@@ -457,7 +679,7 @@ def _copy_and_swap_database(
     if fault_hook is not None:
         fault_hook("recover.after_replace_db")
 
-    return db_dir / set_aside_name
+    return db_dir / set_aside_name, recorded_at
 
 
 def run(
@@ -473,11 +695,46 @@ def run(
     steps = tuple(migrations() if available is None else available)
     head = len(steps)
 
-    inspected = _inspect_database(database, lock_timeout_s=lock_timeout_s)
+    inspected = _read_database_readonly(database, lock_timeout_s=lock_timeout_s)
+    pending = _read_pending_restore(database)
+
     if inspected is None:
+        if pending is not None:
+            _clear_pending_restore(database)
         return RecoverResult(action="no_database", before=None, after=None, head=head)
 
-    version, app_id = inspected
+    version, app_id, is_symlink = inspected
+    if version <= head:
+        if pending is not None:
+            if int(pending["to_version"]) == version:
+                finalized = _finalize_pending_restore(
+                    database, pending, head=head, fault_hook=fault_hook
+                )
+                if finalized is not None:
+                    return finalized
+            else:
+                _clear_pending_restore(database)
+        return RecoverResult(action="nothing_to_do", before=version, after=version, head=head)
+
+    # V > H: stale pending marker from a kill BEFORE os.replace is discarded so we
+    # retry the restore cleanly.
+    if pending is not None:
+        _clear_pending_restore(database)
+
+    if is_symlink:
+        raise RecoverRefusalError(
+            "recover.database_foreign",
+            EXIT_FOREIGN,
+            f"database path {database} is a symbolic link (at version {version} > {head})",
+            resolution=(
+                "replace the symlinked database path with the real station SQLite file "
+                f"or start the release that wrote version {version}"
+            ),
+            fields={"found": version},
+        )
+
+    # Take BEGIN IMMEDIATE only when V > H so V <= H never fails on a concurrent lock (L6).
+    version, app_id = _acquire_write_lock_and_reread(database, lock_timeout_s=lock_timeout_s)
     if version <= head:
         return RecoverResult(action="nothing_to_do", before=version, after=version, head=head)
 
@@ -600,7 +857,16 @@ def run(
             },
         )
 
-    set_aside = _copy_and_swap_database(database, backup_path.name, fault_hook=fault_hook)
+    resolved_release = _current_release(release)
+    set_aside, recorded_at = _copy_and_swap_database(
+        database,
+        backup_path.name,
+        spends_seq=cand_seq,
+        from_version=version,
+        to_version=cand_from,
+        release=resolved_release,
+        fault_hook=fault_hook,
+    )
 
     # Verify restored database version and identity before appending the restore entry.
     verify_conn = sqlite3.connect(_sqlite_readonly_uri(database), uri=True, isolation_level=None)
@@ -630,8 +896,8 @@ def run(
         "to_version": restored_version,
         "backup": backup_path.name,
         "set_aside": set_aside.name,
-        "release": _current_release(release),
-        "recorded_at": _utc_now_iso(),
+        "release": resolved_release,
+        "recorded_at": recorded_at,
     }
     write_journal_durable(
         database,
@@ -640,6 +906,7 @@ def run(
         before_replace_stage="recover.before_journal_write",
         after_write_stage="recover.after_journal_write",
     )
+    _clear_pending_restore(database)
 
     return RecoverResult(
         action="restored",
