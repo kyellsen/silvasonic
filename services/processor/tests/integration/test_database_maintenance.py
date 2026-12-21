@@ -410,6 +410,73 @@ class TestDetectionRetention:
             assert "SCAN" not in plan, plan
             assert "TEMP B-TREE FOR ORDER BY" not in plan, plan
 
+    async def test_indexer_and_reconciliation_queries_use_indexes(self, factory: Factory) -> None:
+        """R3: Indexer existence check and Reconciliation keyset pages seek existing indexes."""
+        from silvasonic.core.database.models.recordings import Recording
+        from sqlalchemy import select, tuple_
+        from sqlalchemy.dialects import sqlite as sqlite_dialect
+
+        rec_first = (
+            select(
+                Recording.id,
+                Recording.processed_path,
+                Recording.raw_path,
+                Recording.started_at,
+            )
+            .where(Recording.deleted_at.is_(None))
+            .order_by(Recording.started_at.asc(), Recording.id.asc())
+            .limit(2000)
+            .compile(dialect=sqlite_dialect.dialect(), compile_kwargs={"literal_binds": True})
+        )
+        rec_after = (
+            select(
+                Recording.id,
+                Recording.processed_path,
+                Recording.raw_path,
+                Recording.started_at,
+            )
+            .where(
+                Recording.deleted_at.is_(None),
+                tuple_(Recording.started_at, Recording.id)
+                > (datetime(2026, 1, 1, tzinfo=UTC), uuid.UUID(int=1)),
+            )
+            .order_by(Recording.started_at.asc(), Recording.id.asc())
+            .limit(2000)
+            .compile(dialect=sqlite_dialect.dialect(), compile_kwargs={"literal_binds": True})
+        )
+        async with factory() as session:
+            exists_plan = " | ".join(
+                str(row[-1])
+                for row in (
+                    await session.execute(
+                        text(
+                            "EXPLAIN QUERY PLAN SELECT raw_path, processed_path, raw_size_bytes "
+                            "FROM recordings WHERE raw_path IN ('a', 'b')"
+                        )
+                    )
+                ).fetchall()
+            )
+            first_plan = " | ".join(
+                str(row[-1])
+                for row in (
+                    await session.execute(text(f"EXPLAIN QUERY PLAN {rec_first}"))
+                ).fetchall()
+            )
+            after_plan = " | ".join(
+                str(row[-1])
+                for row in (
+                    await session.execute(text(f"EXPLAIN QUERY PLAN {rec_after}"))
+                ).fetchall()
+            )
+            await session.rollback()
+
+        assert "SEARCH recordings USING INDEX ix_recordings_raw_path" in exists_plan, exists_plan
+        assert "USING INDEX ix_recordings_analysis_pending" in first_plan, first_plan
+        assert (
+            "SEARCH recordings USING INDEX ix_recordings_analysis_pending (started_at>?)"
+            in after_plan
+        ), after_plan
+
     async def test_retention_keeps_the_recording_row(
         self, factory: Factory, tmp_path: Path
     ) -> None:

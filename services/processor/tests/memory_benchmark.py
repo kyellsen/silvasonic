@@ -37,7 +37,7 @@ from silvasonic.core.database.session import create_station_engine
 from silvasonic.core.database.types import to_epoch_us
 from silvasonic.core.schemas.settings import StorageSettings
 from silvasonic.processor import indexer, janitor, reconciliation
-from sqlalchemy import event
+from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 #: Workspace directory name used by the benchmark fixture.
@@ -548,7 +548,9 @@ class IdleIoCounts:
     listings_delta: int
 
 
-async def measure_idle_indexer_io(db_path: Path, recordings_dir: Path) -> IdleIoCounts:
+async def measure_idle_indexer_io(
+    db_path: Path, recordings_dir: Path, *, run_probe_scan: bool = False
+) -> IdleIoCounts:
     """Run one cold cycle followed by one idle cycle and count DB pages and dir entries.
 
     Measures:
@@ -635,7 +637,10 @@ async def measure_idle_indexer_io(db_path: Path, recordings_dir: Path) -> IdleIo
                 patch.object(indexer.os, "listdir", _counting_listdir),
             ):
                 async with factory() as session:
-                    await indexer.index_recordings(session, recordings_dir, state=state)
+                    if run_probe_scan:
+                        await session.execute(text("SELECT count(*) FROM recordings"))
+                    else:
+                        await indexer.index_recordings(session, recordings_dir, state=state)
         finally:
             event.remove(engine.sync_engine, "before_cursor_execute", _on_exec)
 

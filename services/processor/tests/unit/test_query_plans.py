@@ -102,13 +102,63 @@ class TestProcessorQueryPlans:
         assert any("ix_recordings_raw_path" in plan for _, plan in plans)
 
     async def test_reconciliation_audit_uses_pending_index(
-        self, planner: Planner, tmp_path: Path
+        self, planner: Planner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        """First page and keyset continuation page both use ix_recordings_analysis_pending."""
         rec_dir = tmp_path / "recordings"
-        rec_dir.mkdir()
+        raw_dir = rec_dir / "mic-qp" / "data" / "raw"
+        raw_dir.mkdir(parents=True)
+        (raw_dir / "a.flac").write_bytes(b"x")
+        (raw_dir / "b.flac").write_bytes(b"y")
+
+        with closing(sqlite3.connect(planner.path)) as con:
+            mic_id = uuid.UUID("01930000-0000-7000-8000-000000000009").hex
+            con.execute(
+                """
+                INSERT INTO microphones (
+                    id, hardware_id, name, serial_number, model,
+                    connection_state, enrollment_state, enabled, hardware, workspace_name
+                ) VALUES (
+                    ?, 'hw-rec', 'Rec Mic', 'SN-REC', 'Model',
+                    'connected', 'enrolled', 1, '{}', 'mic-qp'
+                )
+                """,
+                (mic_id,),
+            )
+            con.executemany(
+                """
+                INSERT INTO recordings (
+                    id, started_at, microphone_id, raw_path, processed_path,
+                    duration_s, sample_rate_hz, channels, raw_size_bytes,
+                    processed_size_bytes, clock_synced, time_quality
+                ) VALUES (?, ?, ?, ?, NULL, 10.0, 48000, 1, 16, 0, 1, 'synced')
+                """,
+                [
+                    (
+                        "01930000000070008000000000000010",
+                        1700000000000000,
+                        mic_id,
+                        "mic-qp/data/raw/a.flac",
+                    ),
+                    (
+                        "01930000000070008000000000000011",
+                        1700000010000000,
+                        mic_id,
+                        "mic-qp/data/raw/b.flac",
+                    ),
+                ],
+            )
+            con.commit()
+
+        monkeypatch.setattr(reconciliation, "_SCAN_BATCH", 1)
         plans = await planner.plans(lambda session: reconciliation.run_audit(session, rec_dir))
         _assert_indexed(plans)
+        assert len(plans) >= 2, f"expected first and keyset pages, got {plans}"
         assert any("ix_recordings_analysis_pending" in plan for _, plan in plans), plans
+        assert any(
+            "SEARCH recordings USING INDEX ix_recordings_analysis_pending (started_at>?)" in plan
+            for _, plan in plans
+        ), plans
 
     async def test_janitor_find_deletable_uses_pending_index(self, planner: Planner) -> None:
         for mode in (
