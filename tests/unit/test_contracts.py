@@ -1847,3 +1847,115 @@ class TestMigrationJournalContract:
                     "recorded_at": "2026-12-21T10:00:00Z",
                 }
             )
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            {"contract_version": "1", "entries": []},
+            {"contract_version": True, "entries": []},
+            {
+                "contract_version": 1,
+                "entries": [
+                    {
+                        "seq": "1",
+                        "kind": "migration",
+                        "state": "intent",
+                        "from_version": 7,
+                        "to_version": 8,
+                        "backup": "silvasonic.db.pre-migration-20261221T100000Z",
+                        "recorded_at": "2026-12-21T10:00:00Z",
+                    }
+                ],
+            },
+            {
+                "contract_version": 1,
+                "entries": [
+                    {
+                        "seq": 1,
+                        "kind": "migration",
+                        "state": "applied",
+                        "from_version": 7,
+                        "to_version": 8,
+                        "backup": "silvasonic.db.pre-migration-20261221T100000Z",
+                        "recorded_at": "2026-12-21T10:00:00Z",
+                        "hold": "yes",
+                    }
+                ],
+            },
+            {
+                "contract_version": 1,
+                "entries": [
+                    {
+                        "seq": 1,
+                        "kind": "migration",
+                        "state": "applied",
+                        "from_version": 7,
+                        "to_version": 8,
+                        "backup": "silvasonic.db.pre-migration-20261221T100000Z",
+                        "recorded_at": "2026-12-21T10:00:00Z",
+                        "hold": 1,
+                    }
+                ],
+            },
+            {
+                "contract_version": 1,
+                "entries": [
+                    {
+                        "seq": 1,
+                        "kind": "migration",
+                        "state": "intent",
+                        "from_version": 7,
+                        "to_version": 8,
+                        "backup": "silvasonic.db.pre-migration-20261221T100000Z",
+                        "recorded_at": 1700000000,
+                    }
+                ],
+            },
+            {
+                "contract_version": 1,
+                "entries": [
+                    {
+                        "seq": 1,
+                        "kind": "migration",
+                        "state": "applied",
+                        "from_version": 7,
+                        "to_version": 8,
+                        "backup": "silvasonic.db.pre-migration-20261221T100000Z",
+                        "recorded_at": "2026-12-21T10:00:00Z",
+                        "applied_at": 1700000000,
+                    }
+                ],
+            },
+            {
+                "contract_version": 1,
+                "entries": [
+                    {
+                        "seq": 2,
+                        "kind": "restore",
+                        "spends_seq": "1",
+                        "from_version": 8,
+                        "to_version": 7,
+                        "backup": "silvasonic.db.pre-migration-20261221T100000Z",
+                        "set_aside": "silvasonic.db.rollback-20261221T100500Z",
+                        "recorded_at": "2026-12-21T10:05:00Z",
+                    }
+                ],
+            },
+        ],
+        ids=[
+            "contract_version_str",
+            "contract_version_bool",
+            "seq_str",
+            "hold_str",
+            "hold_int",
+            "recorded_at_unix_int",
+            "applied_at_unix_int",
+            "restore_spends_seq_str",
+        ],
+    )
+    def test_r2_l5_rejects_coerced_wrong_json_types(self, payload: dict[str, Any]) -> None:
+        """Review 2 L5: Pydantic model must reject wrong JSON types like JSON Schema does."""
+        from silvasonic.core.schemas.migration_journal import MigrationJournal
+
+        with pytest.raises(ValidationError):
+            MigrationJournal.model_validate(payload)
