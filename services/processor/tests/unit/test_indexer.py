@@ -437,7 +437,8 @@ class TestCyclesStayCheap:
 
         first = await indexer.index_recordings(session, tmp_path, state=state)
         assert first.new == 1
-        assert state.is_known("mic-01/data/raw/2026-03-26T01-35-00Z_10s_1a2b3c4d_00000000.wav")
+        assert state.known_count("mic-01", indexer.RAW) == 1
+        assert state.segments() == []
 
         session.execute.reset_mock()
         second = await indexer.index_recordings(session, tmp_path, state=state)
@@ -539,12 +540,13 @@ class TestCyclesStayCheap:
         state.refresh(tmp_path)
         (segment,) = state.segments()
         state.mark_known(segment)
-        assert state.is_known(segment.raw_path)
+        assert state.known_count("mic-01", indexer.RAW) == 1
 
         wav.unlink()
         state.refresh(tmp_path)
 
-        assert not state.is_known(segment.raw_path)
+        assert state.known_count("mic-01", indexer.RAW) == 0
+        assert state.segments() == []
 
     async def test_failing_file_keeps_earlier_inserts(self, tmp_path: Path) -> None:
         """Each insert commits on its own; a later failure rolls back only itself."""
@@ -570,8 +572,56 @@ class TestCyclesStayCheap:
         # failing file's own rollback, which comes last.
         assert session.rollback.await_count == 3
         assert session.method_calls[-1] == call.rollback()
-        assert state.is_known(f"mic-01/data/raw/{good}")
+        assert state.known_count("mic-01", indexer.RAW) == 1
+        assert state.segments() == []
         assert state.broken == {f"mic-01/data/raw/{bad}"}
+
+    async def test_streaming_dirty_directory_reconciles_and_retries_after_db_error(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Large dirty sets stream in bounded chunks and retry cleanly on transient DB error."""
+        from sqlalchemy.exc import OperationalError
+
+        dev_dir = tmp_path / "mic-01" / "data" / "raw"
+        dev_dir.mkdir(parents=True)
+        names = [f"2026-03-26T01-35-{seq:02d}Z_10s_1a2b3c4d_{seq:08d}.wav" for seq in range(12)]
+        for name in names:
+            _create_wav(dev_dir / name)
+
+        monkeypatch.setattr(indexer, "_DIRECT_PENDING_LIMIT", 4)
+        monkeypatch.setattr(indexer, "_EXISTS_BATCH_SIZE", 5)
+
+        state = indexer.IndexerState()
+        # First attempt fails on DB query during streaming reconciliation
+        failing_session = AsyncMock()
+        failing_session.execute = AsyncMock(
+            side_effect=OperationalError("SELECT ...", {}, Exception("database is locked"))
+        )
+        r_err = await indexer.index_recordings(failing_session, tmp_path, state=state)
+        assert r_err.database_error == "OperationalError"
+        assert state.known_count("mic-01", indexer.RAW) == 0
+
+        # Retry succeeds: 11 files already in DB, 1 file new
+        existing_set = {f"mic-01/data/raw/{n}" for n in names[:-1]}
+
+        def _fake_execute(stmt: Any, params: Any = None) -> MagicMock:
+            sql = str(stmt)
+            if "WHERE raw_path IN" in sql:
+                found = [(p, None, 96044) for p in params["paths"] if p in existing_set]
+                return _exists_result(found)
+            if "microphones" in sql:
+                return _microphone_result(MIC_ID)
+            res = MagicMock()
+            res.rowcount = 1
+            return res
+
+        ok_session = AsyncMock()
+        ok_session.execute = AsyncMock(side_effect=_fake_execute)
+        r_ok = await indexer.index_recordings(ok_session, tmp_path, state=state)
+
+        assert (r_ok.new, r_ok.skipped, r_ok.errors) == (1, 11, 0)
+        assert state.known_count("mic-01", indexer.RAW) == 12
+        assert state.segments() == []
 
 
 # ===================================================================

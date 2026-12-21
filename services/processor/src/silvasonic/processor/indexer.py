@@ -52,12 +52,15 @@ microphones where ``processed_enabled=false`` in the microphone profile.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import re
 import stat
+import struct
 import time
 import uuid
+from array import array
 from collections import Counter, OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -512,8 +515,84 @@ class WavMeta:
     size_bytes: int
 
 
-# Upper bound for the paths sent in one existence query.
+#: Upper bound for the paths sent in one existence query.
 _EXISTS_BATCH_SIZE = 1000
+
+#: Number of hash buckets kept per stream directory to detect additions and
+#: deletions in O(1) memory (~40 KiB per stream) without holding filename sets.
+_BUCKET_COUNT = 2048
+_BUCKET_MASK = _BUCKET_COUNT - 1
+
+#: Maximum dirty files collected straight into ``pending`` during ``refresh()``.
+#: Larger dirty sets (e.g. cold start with tens or hundreds of thousands of
+#: files) stay deferred in ``dirty_buckets`` and stream in ``_EXISTS_BATCH_SIZE``
+#: chunks inside ``index_recordings()``, keeping peak memory O(1).
+_DIRECT_PENDING_LIMIT = 4000
+
+
+def _name_bucket(name: str) -> int:
+    """Return the fixed bucket index in ``0.._BUCKET_COUNT-1`` for *name*."""
+    return hash(name) & _BUCKET_MASK
+
+
+def _name_digest(name: str) -> tuple[int, int]:
+    """Return a 128-bit BLAKE2b digest of *name* as two unsigned 64-bit ints."""
+    digest = hashlib.blake2b(name.encode("utf-8", "surrogateescape"), digest_size=16).digest()
+    lo, hi = struct.unpack("<QQ", digest)
+    return int(lo), int(hi)
+
+
+def _scan_directory_digest(
+    path: Path,
+) -> tuple[array[int], array[int], array[int], int]:
+    """Stream *path* via ``os.scandir`` and compute its 2048-bucket XOR digest.
+
+    Never retains filename strings in memory: peak allocation is the three
+    fixed-size arrays (~40 KiB) regardless of directory size.
+    """
+    counts = array("I", [0]) * _BUCKET_COUNT
+    xor_lo = array("Q", [0]) * _BUCKET_COUNT
+    xor_hi = array("Q", [0]) * _BUCKET_COUNT
+    total = 0
+    with os.scandir(path) as listing:
+        for entry in listing:
+            name = entry.name
+            if not name.endswith(_AUDIO_SUFFIXES):
+                continue
+            b = _name_bucket(name)
+            lo, hi = _name_digest(name)
+            counts[b] += 1
+            xor_lo[b] ^= lo
+            xor_hi[b] ^= hi
+            total += 1
+    return counts, xor_lo, xor_hi, total
+
+
+def _collect_bucket_names(path: Path, buckets: set[int]) -> set[str]:
+    """Collect only audio filenames in *path* whose bucket index is in *buckets*."""
+    found: set[str] = set()
+    with os.scandir(path) as listing:
+        for entry in listing:
+            name = entry.name
+            if name.endswith(_AUDIO_SUFFIXES) and _name_bucket(name) in buckets:
+                found.add(name)
+    return found
+
+
+def _next_dirty_chunk(
+    listing: Any,
+    buckets: set[int],
+    limit: int,
+) -> list[str]:
+    """Read up to *limit* audio filenames in *buckets* from an open ``os.scandir``."""
+    chunk: list[str] = []
+    for entry in listing:
+        name = entry.name
+        if name.endswith(_AUDIO_SUFFIXES) and _name_bucket(name) in buckets:
+            chunk.append(name)
+            if len(chunk) >= limit:
+                break
+    return chunk
 
 
 @dataclass
@@ -590,18 +669,58 @@ class Segment(NamedTuple):
 
 @dataclass
 class _StreamDirectory:
-    """What the Indexer remembers about one ``{workspace}/data/{stream}`` directory."""
+    """Bounded O(1)-RAM digest of one ``{workspace}/data/{stream}`` directory.
 
-    #: Names of files whose recording is in the database.
-    known: set[str] = field(default_factory=set)
-    #: Names on disk at the last listing that are not known yet.
+    Replaces the former ``known: set[str]`` (which held every indexed filename
+    in memory) with a fixed 2048-bucket 128-bit XOR digest (~40 KiB per stream).
+    Only unindexed or in-flight filenames sit in ``pending``.
+    """
+
+    #: Count of known (in-DB) on-disk files in each bucket.
+    counts: array[int] = field(default_factory=lambda: array("I", [0]) * _BUCKET_COUNT)
+    #: Low 64 bits of the XOR of 128-bit BLAKE2b digests for known files per bucket.
+    xor_lo: array[int] = field(default_factory=lambda: array("Q", [0]) * _BUCKET_COUNT)
+    #: High 64 bits of the XOR of 128-bit BLAKE2b digests for known files per bucket.
+    xor_hi: array[int] = field(default_factory=lambda: array("Q", [0]) * _BUCKET_COUNT)
+    #: Total number of known files tracked across all buckets.
+    known_total: int = 0
+    #: Names on disk awaiting DB verification or registration (typically 0..few).
     pending: set[str] = field(default_factory=set)
+    #: Buckets deferred for chunked DB verification when dirty_files > _DIRECT_PENDING_LIMIT.
+    dirty_buckets: set[int] = field(default_factory=set)
+    #: Previous known count per dirty bucket currently re-checked in ``pending``,
+    #: so already-known bucket-mates are not counted as newly skipped.
+    recheck_prior_counts: dict[int, int] = field(default_factory=dict)
+    #: Whether the directory held at least one audio file on its last scan.
+    has_files: bool = False
     #: Modification time of the directory at the last listing.
     mtime_ns: int | None = None
     #: Wall-clock time of the last listing, in the clock the file system uses.
     listed_wall_ns: int = 0
     #: Monotonic time of the last listing.
     listed_mono: float = float("-inf")
+
+    def add_known(self, name: str) -> None:
+        """Fold one known filename into its bucket digest."""
+        b = _name_bucket(name)
+        lo, hi = _name_digest(name)
+        self.counts[b] += 1
+        self.xor_lo[b] ^= lo
+        self.xor_hi[b] ^= hi
+        self.known_total += 1
+
+    def clear_bucket(self, bucket: int) -> int:
+        """Zero out *bucket* and return its prior known count."""
+        prev = self.counts[bucket]
+        self.counts[bucket] = 0
+        self.xor_lo[bucket] = 0
+        self.xor_hi[bucket] = 0
+        self.known_total -= prev
+        return prev
+
+    def has_any_files(self) -> bool:
+        """Whether this stream directory currently holds any audio files."""
+        return self.has_files or self.known_total > 0 or bool(self.pending)
 
     def is_current(self, mtime_ns: int, now_mono: float) -> bool:
         """Whether the last listing still holds for a directory with ``mtime_ns``."""
@@ -664,6 +783,8 @@ class IndexerState:
         self._run_reanchors: OrderedDict[tuple[str, str], _RunReanchor] = OrderedDict()
         #: Re-anchors awaiting DB correction pass in ``index_recordings``.
         self._pending_reanchors: OrderedDict[tuple[str, str], _RunReanchor] = OrderedDict()
+        #: Recordings root from the most recent ``refresh()`` for O(1) partner checks.
+        self._last_recordings_dir: Path | None = None
 
     def _is_entry_cacheable(self, workspace: str, raw_name: str) -> bool:
         """Return whether *raw_name* should enter the bounded in-memory journal cache.
@@ -678,10 +799,15 @@ class IndexerState:
             return True
         if (raw_dir is not None and raw_dir.pending) or (proc_dir is not None and proc_dir.pending):
             return False
-        in_known = (raw_dir is not None and raw_name in raw_dir.known) or (
-            proc_dir is not None and raw_name in proc_dir.known
+        b = _name_bucket(raw_name)
+        if (raw_dir is not None and b in raw_dir.dirty_buckets) or (
+            proc_dir is not None and b in proc_dir.dirty_buckets
+        ):
+            return True
+        return not (
+            (raw_dir is not None and raw_dir.dirty_buckets)
+            or (proc_dir is not None and proc_dir.dirty_buckets)
         )
-        return not in_known
 
     def _promote_tentative(self, wm: _RunWatermark, *, remember_prev: bool) -> None:
         """Commit a held earlier-timestamped candidate run as the new active run."""
@@ -1198,25 +1324,14 @@ class IndexerState:
             del self._journal_cursors[stale_key]
 
     def _prune_journal_entries(self, workspaces: set[str]) -> None:
-        """Drop stale workspaces and already-known entries from the journal cache."""
+        """Drop stale workspaces and enforce the bounded journal cache cap."""
         for stale_ws in list(self._journal_entries.keys() - workspaces):
             del self._journal_entries[stale_ws]
         for stale_ws in list(self._run_watermarks.keys() - workspaces):
             del self._run_watermarks[stale_ws]
         self._journal_scanned_workspaces &= workspaces
 
-        for workspace, bucket in list(self._journal_entries.items()):
-            raw_dir = self._directories.get((workspace, RAW))
-            proc_dir = self._directories.get((workspace, PROCESSED))
-            for name in list(bucket):
-                in_pending = (raw_dir is not None and name in raw_dir.pending) or (
-                    proc_dir is not None and name in proc_dir.pending
-                )
-                in_known = (raw_dir is not None and name in raw_dir.known) or (
-                    proc_dir is not None and name in proc_dir.known
-                )
-                if in_known and not in_pending:
-                    del bucket[name]
+        for bucket in self._journal_entries.values():
             while len(bucket) > _MAX_UNMATERIALIZED_JOURNAL_ENTRIES:
                 bucket.popitem(last=False)
 
@@ -1224,11 +1339,12 @@ class IndexerState:
         """List again every stream directory that changed and tail segment journals.
 
         Blocking file-system work: the Indexer runs it in a worker thread.
-        Stream directories are listed before journal streaming so the journal
-        reader knows which files are actually pending on disk and enforces the
-        bounded cache inline.  Under Ruling S-1, promoted files in ``data/``
-        are already fsynced — ``.buffer/`` is never inspected.
+        Stream directories are scanned with ``os.scandir`` into a fixed 2048-bucket
+        XOR digest (~40 KiB per stream) so steady and peak RAM stay O(1).  Under
+        Ruling S-1, promoted files in ``data/`` are already fsynced — ``.buffer/``
+        is never inspected.
         """
+        self._last_recordings_dir = recordings_dir
         now_mono = time.monotonic()
         try:
             workspaces = [entry.name for entry in os.scandir(recordings_dir) if entry.is_dir()]
@@ -1251,17 +1367,68 @@ class IndexerState:
                     continue
                 present.add(key)
                 directory = self._directories.setdefault(key, _StreamDirectory())
-                if not force_list and directory.is_current(mtime_ns, now_mono):
+                if (
+                    not force_list
+                    and not directory.dirty_buckets
+                    and directory.is_current(mtime_ns, now_mono)
+                ):
                     continue
                 listed_wall_ns = time.time_ns()
                 try:
-                    names = {name for name in os.listdir(path) if name.endswith(_AUDIO_SUFFIXES)}
+                    disk_counts, disk_lo, disk_hi, total_on_disk = _scan_directory_digest(path)
                 except OSError:
                     log.warning("indexer.listing_failed", directory=f"{workspace}/data/{stream}")
                     continue
                 self.listings += 1
-                directory.known &= names
-                directory.pending = names - directory.known
+                directory.has_files = total_on_disk > 0
+
+                # Expected on-disk digest = known + pending
+                exp_counts = array("I", directory.counts)
+                exp_lo = array("Q", directory.xor_lo)
+                exp_hi = array("Q", directory.xor_hi)
+                for pname in directory.pending:
+                    pb = _name_bucket(pname)
+                    plo, phi = _name_digest(pname)
+                    exp_counts[pb] += 1
+                    exp_lo[pb] ^= plo
+                    exp_hi[pb] ^= phi
+
+                dirty: set[int] = set(directory.dirty_buckets)
+                for b in range(_BUCKET_COUNT):
+                    if (
+                        disk_counts[b] != exp_counts[b]
+                        or disk_lo[b] != exp_lo[b]
+                        or disk_hi[b] != exp_hi[b]
+                    ):
+                        dirty.add(b)
+
+                if dirty:
+                    dirty_file_count = sum(disk_counts[b] for b in dirty)
+                    if dirty_file_count <= _DIRECT_PENDING_LIMIT:
+                        try:
+                            dirty_names = _collect_bucket_names(path, dirty)
+                        except OSError:
+                            log.warning(
+                                "indexer.listing_failed", directory=f"{workspace}/data/{stream}"
+                            )
+                            continue
+                        for b in dirty:
+                            prev_known = directory.clear_bucket(b)
+                            if prev_known > 0:
+                                directory.recheck_prior_counts[b] = (
+                                    directory.recheck_prior_counts.get(b, 0) + prev_known
+                                )
+                        if directory.pending:
+                            directory.pending = {
+                                n for n in directory.pending if _name_bucket(n) not in dirty
+                            }
+                        directory.pending.update(dirty_names)
+                        directory.dirty_buckets.clear()
+                    else:
+                        # Large dirty set (e.g. cold start with tens/hundreds of thousands
+                        # of files): stream against SQLite in index_recordings().
+                        directory.dirty_buckets = dirty
+
                 directory.mtime_ns = mtime_ns
                 directory.listed_wall_ns = listed_wall_ns
                 directory.listed_mono = now_mono
@@ -1340,7 +1507,7 @@ class IndexerState:
                 stream: self._directories.get((workspace, stream)) for stream in _STREAMS
             }
             processed = directories[PROCESSED]
-            dual_stream = processed is not None and bool(processed.known or processed.pending)
+            dual_stream = processed is not None and processed.has_any_files()
             names: set[str] = set()
             for directory in directories.values():
                 if directory is not None:
@@ -1348,6 +1515,7 @@ class IndexerState:
             for name in names:
                 new: set[str] = set()
                 present: set[str] = set()
+                b = _name_bucket(name)
                 for stream, directory in directories.items():
                     if directory is None:
                         continue
@@ -1356,7 +1524,14 @@ class IndexerState:
                     if name in directory.pending:
                         new.add(stream)
                         present.add(stream)
-                    elif name in directory.known:
+                    elif (
+                        directory.known_total > 0
+                        and directory.counts[b] > 0
+                        and self._last_recordings_dir is not None
+                        and os.path.exists(
+                            self._last_recordings_dir / workspace / "data" / stream / name
+                        )
+                    ):
                         present.add(stream)
                 if not new:
                     continue
@@ -1384,9 +1559,9 @@ class IndexerState:
         """Record that the database holds ``streams`` (default: all new) of ``segment``."""
         for stream in segment.new if streams is None else streams:
             directory = self._directories.get((segment.workspace, stream))
-            if directory is not None:
-                directory.known.add(segment.name)
+            if directory is not None and segment.name in directory.pending:
                 directory.pending.discard(segment.name)
+                directory.add_known(segment.name)
         self._first_seen.pop((segment.workspace, segment.name), None)
         still_pending = any(
             (directory := self._directories.get((segment.workspace, stream))) is not None
@@ -1396,11 +1571,37 @@ class IndexerState:
         if not still_pending and (bucket := self._journal_entries.get(segment.workspace)):
             bucket.pop(segment.name, None)
 
-    def is_known(self, rel_path: str) -> bool:
-        """Whether the file at ``rel_path`` is known to be indexed."""
-        workspace, _, stream, name = rel_path.split("/", 3)
+    def _consume_recheck_credit(self, segment: Segment) -> bool:
+        """Consume a prior-known bucket-mate credit if *segment* came from a dirty-bucket rescan."""
+        b = _name_bucket(segment.name)
+        credited = False
+        for stream in segment.new:
+            directory = self._directories.get((segment.workspace, stream))
+            if directory is None:
+                continue
+            rem = directory.recheck_prior_counts.get(b, 0)
+            if rem > 0:
+                if rem == 1:
+                    del directory.recheck_prior_counts[b]
+                else:
+                    directory.recheck_prior_counts[b] = rem - 1
+                credited = True
+        return credited
+
+    def _clear_finished_recheck_credits(self) -> None:
+        """Drop leftover recheck credits for buckets with no remaining pending files."""
+        for directory in self._directories.values():
+            if not directory.recheck_prior_counts:
+                continue
+            active_buckets = {_name_bucket(name) for name in directory.pending}
+            for b in list(directory.recheck_prior_counts):
+                if b not in active_buckets:
+                    del directory.recheck_prior_counts[b]
+
+    def known_count(self, workspace: str, stream: str) -> int:
+        """Return the number of known files tracked for ``(workspace, stream)``."""
         directory = self._directories.get((workspace, stream))
-        return directory is not None and name in directory.known
+        return directory.known_total if directory is not None else 0
 
 
 def parse_timestamp(filename: str) -> datetime:
@@ -2010,6 +2211,124 @@ def _lacking(segment: Segment, row: _ExistingRow) -> frozenset[str]:
     return frozenset(lacking)
 
 
+async def _reconcile_dirty_directories(
+    session: AsyncSession,
+    recordings_dir: Path,
+    state: IndexerState,
+    result: IndexResult,
+    stats: IndexerStats | None,
+) -> bool:
+    """Stream-verify large dirty stream directories against SQLite in bounded chunks.
+
+    Invoked when a directory's dirty buckets hold more than ``_DIRECT_PENDING_LIMIT``
+    files (e.g. cold start with tens/hundreds of thousands of files).  Reads at most
+    ``_EXISTS_BATCH_SIZE`` filenames at a time from ``os.scandir``, folds already-
+    indexed files straight into the 2048-bucket XOR digest, and retains only genuinely
+    unindexed or incomplete filenames in ``directory.pending``.
+
+    Returns:
+        ``True`` if every dirty directory finished cleanly, ``False`` on a database error
+        (which is recorded on *result* and retried next cycle).
+    """
+    now_mono = time.monotonic()
+    workspaces = sorted({workspace for workspace, _ in state._directories})
+    for workspace in workspaces:
+        checked = state.unregistered.get(workspace)
+        if checked is not None and now_mono - checked < UNREGISTERED_RECHECK_S:
+            continue
+        for stream in _STREAMS:
+            directory = state._directories.get((workspace, stream))
+            if directory is None or not directory.dirty_buckets:
+                continue
+            dirty = set(directory.dirty_buckets)
+            path = recordings_dir / workspace / "data" / stream
+            new_counts = array("I", directory.counts)
+            new_lo = array("Q", directory.xor_lo)
+            new_hi = array("Q", directory.xor_hi)
+            prior_counts: dict[int, int] = {}
+            for b in dirty:
+                if new_counts[b] > 0:
+                    prior_counts[b] = new_counts[b]
+                new_counts[b] = 0
+                new_lo[b] = 0
+                new_hi[b] = 0
+
+            new_pending: set[str] = set()
+            stream_skipped = 0
+            journal_bucket = state._journal_entries.get(workspace)
+            try:
+                listing = await asyncio.to_thread(os.scandir, path)
+            except OSError:
+                log.warning("indexer.listing_failed", directory=f"{workspace}/data/{stream}")
+                directory.mtime_ns = None
+                continue
+
+            try:
+                while True:
+                    chunk = await asyncio.to_thread(
+                        _next_dirty_chunk, listing, dirty, _EXISTS_BATCH_SIZE
+                    )
+                    if not chunk:
+                        break
+                    if state.on_progress is not None:
+                        state.on_progress()
+                    raw_paths = [f"{workspace}/data/raw/{name}" for name in chunk]
+                    existing = await _existing_rows(session, raw_paths)
+                    await session.rollback()
+                    for name in chunk:
+                        row = existing.get(f"{workspace}/data/raw/{name}")
+                        already_complete = row is not None and (
+                            (stream == RAW and row.raw_size_bytes > 0)
+                            or (stream == PROCESSED and row.processed_path is not None)
+                        )
+                        if already_complete and row is not None:
+                            b = _name_bucket(name)
+                            lo, hi = _name_digest(name)
+                            new_counts[b] += 1
+                            new_lo[b] ^= lo
+                            new_hi[b] ^= hi
+                            if prior_counts.get(b, 0) > 0:
+                                prior_counts[b] -= 1
+                            elif stream == RAW or row.raw_size_bytes == 0:
+                                stream_skipped += 1
+                            if journal_bucket is not None:
+                                journal_bucket.pop(name, None)
+                        else:
+                            new_pending.add(name)
+            except (SQLAlchemyError, SchemaVersionError) as exc:
+                await _rollback_quietly(session)
+                directory.mtime_ns = None
+                result.errors += 1
+                result.database_error = type(exc).__name__
+                log.warning(
+                    "indexer.database_error",
+                    raw_path=f"{workspace}/data/{stream}",
+                    error_type=result.database_error,
+                    error=str(exc.orig) if isinstance(exc, DBAPIError) else str(exc),
+                    detail="Directory reconciliation stops for this cycle and resumes next.",
+                )
+                return False
+            finally:
+                await asyncio.to_thread(listing.close)
+
+            directory.counts = new_counts
+            directory.xor_lo = new_lo
+            directory.xor_hi = new_hi
+            directory.known_total = sum(new_counts)
+            if directory.pending:
+                directory.pending = {n for n in directory.pending if _name_bucket(n) not in dirty}
+            directory.pending.update(new_pending)
+            directory.dirty_buckets.clear()
+            directory.recheck_prior_counts.clear()
+
+            if stream_skipped > 0:
+                result.skipped += stream_skipped
+                if stats:
+                    for _ in range(stream_skipped):
+                        stats.record_skipped()
+    return True
+
+
 async def index_recordings(
     session: AsyncSession,
     recordings_dir: Path,
@@ -2044,6 +2363,10 @@ async def index_recordings(
     result = IndexResult()
     state = state if state is not None else IndexerState()
     await asyncio.to_thread(state.refresh, recordings_dir)
+    if any(d.dirty_buckets for d in state._directories.values()) and not (
+        await _reconcile_dirty_directories(session, recordings_dir, state, result, stats)
+    ):
+        return result
     pending_gaps = state._peek_pending_cross_run_gaps()
     pending_frames_lost = state._peek_pending_frames_lost()
     if state.on_progress is not None:
@@ -2165,10 +2488,12 @@ async def index_recordings(
         if row is not None:
             streams = _lacking(segment, row)
             if not streams:
+                was_recheck = state._consume_recheck_credit(segment)
                 state.mark_known(segment)
-                result.skipped += 1
-                if stats:
-                    stats.record_skipped()
+                if not was_recheck:
+                    result.skipped += 1
+                    if stats:
+                        stats.record_skipped()
                 continue
         elif not segment.complete and segment.waited_s < state.pair_grace_s:
             # One file of the pair is promoted, the other will follow
@@ -2350,6 +2675,8 @@ async def index_recordings(
                 stats.record_error(broken[0])
             else:
                 log.exception("indexer.error", file=broken[0])
+
+    state._clear_finished_recheck_credits()
 
     if result.database_error is None and state._peek_pending_reanchors():
         try:

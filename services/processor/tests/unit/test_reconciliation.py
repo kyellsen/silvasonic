@@ -179,14 +179,14 @@ class TestNothingMarkedWithoutKnowing:
         """A directory that cannot be listed (SELinux label, I/O error) leaves its rows alone."""
         (tmp_path / "mic-01" / "data" / "raw").mkdir(parents=True)
         (tmp_path / "mic-01" / "data" / "processed").mkdir(parents=True)
-        real_listdir = reconciliation.os.listdir
+        real_scandir = reconciliation.os.scandir
 
-        def denied(path: Path) -> list[str]:
+        def denied(path: Path) -> object:
             if str(path).endswith("/data/raw") or str(path).endswith("/data/processed"):
                 raise PermissionError(13, "Permission denied")
-            return real_listdir(path)
+            return real_scandir(path)
 
-        monkeypatch.setattr(reconciliation.os, "listdir", denied)
+        monkeypatch.setattr(reconciliation.os, "scandir", denied)
         session = _session(_inventory(5))
 
         assert await reconciliation.run_audit(session, tmp_path) == 0
@@ -210,3 +210,39 @@ class TestNothingMarkedWithoutKnowing:
             await reconciliation.run_audit(session, tmp_path)
             == reconciliation.IMPLAUSIBLE_MIN_ROWS - 1
         )
+
+    async def test_multi_batch_pagination_reconciles_across_pages(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Keyset pagination checks every page and marks missing rows across all batches."""
+        _wav(tmp_path, "mic-01/data/raw/keep1.wav")
+        _wav(tmp_path, "mic-01/data/raw/keep2.wav")
+
+        pages = [
+            [
+                ("id-1", None, "mic-01/data/raw/gone1.wav", 100),
+                ("id-2", None, "mic-01/data/raw/keep1.wav", 200),
+                ("id-3", None, "mic-01/data/raw/gone2.wav", 300),
+            ],
+            [
+                ("id-4", None, "mic-01/data/raw/keep2.wav", 400),
+                ("id-5", None, "mic-01/data/raw/gone3.wav", 500),
+            ],
+        ]
+        results = [MagicMock(fetchall=MagicMock(return_value=p)) for p in pages]
+        update_res = MagicMock()
+        session = AsyncMock()
+        session.execute = AsyncMock(side_effect=[*results, update_res])
+        session.commit = AsyncMock()
+        monkeypatch.setattr(reconciliation, "_SCAN_BATCH", 3)
+
+        count = await reconciliation.run_audit(session, tmp_path)
+
+        assert count == 3
+        assert session.execute.await_count == 3
+        # Second SELECT uses keyset cursor from page 1's last row
+        second_params = session.execute.await_args_list[1].args[1]
+        assert second_params["after_started_at"] == 300
+        assert second_params["after_id"] == "id-3"
+        update_params = session.execute.await_args_list[2].args[1]
+        assert update_params["ids"] == ["id-1", "id-3", "id-5"]
