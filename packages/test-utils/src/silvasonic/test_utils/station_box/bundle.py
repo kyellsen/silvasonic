@@ -160,10 +160,15 @@ def _hash_tree(digest: Any, root: Path, rel_root: Path) -> None:
             digest.update(b"\0")
 
 
-def compute_bundle_content_key(repo_root: Path, *, arch: str, commit: str) -> str:
-    """Compute a 16-hex-char content key over every input of a Stage 2 release bundle."""
+def compute_bundle_content_key(repo_root: Path, *, arch: str) -> str:
+    """Compute a 16-hex-char content key over every input of a Stage 2 release bundle.
+
+    Depends strictly on the bundle's inputs, target architecture, and pinned
+    builder images (not on the Git commit SHA) so docs-only commits reuse the
+    built tarball without re-running Cargo or ``uv`` (R2, L1).
+    """
     digest = hashlib.sha256()
-    digest.update(f"arch={arch}\ncommit={commit}\n".encode())
+    digest.update(f"arch={arch}\n".encode())
     digest.update(f"builder={RUST_DEBIAN13_IMAGE}\nuv={UV_IMAGE}\n".encode())
 
     single_files = (
@@ -194,6 +199,39 @@ def compute_bundle_content_key(repo_root: Path, *, arch: str, commit: str) -> st
         _hash_tree(digest, repo_root, repo_root / rel_dir)
 
     return digest.hexdigest()[:16]
+
+
+def compute_derived_cache_key(base_tarball: Path, *, bundle_module: Path | None = None) -> str:
+    """Compute a 16-hex-char cache key combining ``base_tarball`` and repacker code (L4)."""
+    digest = hashlib.sha256()
+    with base_tarball.open("rb") as fh:
+        while chunk := fh.read(_CHUNK_BYTES):
+            digest.update(chunk)
+    digest.update(b"\0")
+    mod_path = Path(__file__).resolve() if bundle_module is None else bundle_module
+    digest.update(mod_path.read_bytes())
+    return digest.hexdigest()[:16]
+
+
+def web_build_is_fresh(repo_root: Path) -> bool:
+    """Return True iff ``web/build/index.html`` exists and is newer than all ``web/`` inputs."""
+    web_dir = repo_root / "web"
+    index_html = web_dir / "build" / "index.html"
+    if not index_html.is_file():
+        return False
+    build_mtime = index_html.stat().st_mtime
+    for dirpath, dirnames, filenames in os.walk(web_dir, followlinks=False):
+        dirnames[:] = sorted(d for d in dirnames if d not in _IGNORED_DIR_NAMES)
+        dp = Path(dirpath)
+        for fname in sorted(filenames):
+            if fname == ".DS_Store":
+                continue
+            fpath = dp / fname
+            if not fpath.is_file() or fpath.is_symlink():
+                continue
+            if fpath.stat().st_mtime > build_mtime:
+                return False
+    return True
 
 
 def derive_second_commit(commit: str) -> str:
@@ -393,6 +431,7 @@ def repack_bundle(
     new_commit: str | None = None,
     modified_files: Mapping[str, bytes] | None = None,
     extra_files: Mapping[str, tuple[bytes, bool, str]] | None = None,
+    drop_files: frozenset[str] | set[str] | None = None,
     models_override: list[dict[str, Any]] | None = None,
     min_schema_version_override: int | None = None,
     output_name: str | None = None,
@@ -417,6 +456,7 @@ def repack_bundle(
 
     mods = dict(modified_files or {})
     extras = dict(extra_files or {})
+    dropped = frozenset(drop_files or ())
 
     try:
         _decompress_zstd_to_file(source_tarball, in_tar)
@@ -441,6 +481,11 @@ def repack_bundle(
             missing_mods = sorted(set(mods) - set(artifact_by_path))
             if missing_mods:
                 raise BoxError(f"modified_files not present in source bundle: {missing_mods}")
+            missing_drops = sorted(set(dropped) - set(artifact_by_path))
+            if missing_drops:
+                raise BoxError(f"drop_files not present in source bundle: {missing_drops}")
+            for rel in dropped:
+                artifact_by_path.pop(rel, None)
             colliding_extras = sorted(set(extras) & set(artifact_by_path))
             if colliding_extras:
                 raise BoxError(f"extra_files already exist in source bundle: {colliding_extras}")
@@ -450,7 +495,9 @@ def repack_bundle(
             retag_candidates = {"bin/silvasonic-recorder", "release.env", "venv/pyvenv.cfg"}
 
             members_in = [
-                m for m in src_tf.getmembers() if m.isfile() and m.name != "manifest.json"
+                m
+                for m in src_tf.getmembers()
+                if m.isfile() and m.name != "manifest.json" and m.name not in dropped
             ]
             for member in members_in:
                 if member.name in mods:
@@ -655,6 +702,53 @@ def create_schema_upgrade_bundle(
     )
 
 
+def create_previous_schema_bundle(
+    source_tarball: Path,
+    output_dir: Path,
+    *,
+    new_commit: str,
+    models_override: list[dict[str, Any]] | None = None,
+) -> Path:
+    """Derive a Stage 2 bundle at real schema ``N - 1`` by dropping migration ``N`` (R4f, L5)."""
+    tmp_tar = output_dir / f".inspect-prev-mig-{os.getpid()}.tar"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    mig_re = re.compile(r"/silvasonic/core/database/migrations/(?P<num>\d{4})_[a-z0-9_]+\.sql$")
+    try:
+        _decompress_zstd_to_file(source_tarball, tmp_tar)
+        with tarfile.open(tmp_tar, mode="r:") as tf:
+            mf_fh = tf.extractfile("manifest.json")
+            if mf_fh is None:
+                raise BoxError(f"manifest.json missing from {source_tarball}")
+            manifest = json.loads(mf_fh.read().decode("utf-8"))
+            cur_schema = int(manifest.get("min_schema_version") or 0)
+            latest_mig: tuple[int, str] | None = None
+            for entry in manifest["artifacts"]:
+                rel = str(entry["path"])
+                match = mig_re.search(rel)
+                if match is not None:
+                    num = int(match.group("num"))
+                    if latest_mig is None or num > latest_mig[0]:
+                        latest_mig = (num, rel)
+    finally:
+        if tmp_tar.exists():
+            tmp_tar.unlink()
+
+    if cur_schema < 2 or latest_mig is None or latest_mig[0] != cur_schema:
+        raise BoxError(
+            f"cannot derive previous schema bundle from min_schema_version={cur_schema!r} "
+            f"(latest_mig={latest_mig!r})"
+        )
+
+    return repack_bundle(
+        source_tarball,
+        output_dir,
+        new_commit=new_commit,
+        drop_files={latest_mig[1]},
+        models_override=models_override,
+        min_schema_version_override=cur_schema - 1,
+    )
+
+
 def _git_head(repo_root: Path) -> str:
     proc = subprocess.run(
         ["git", "rev-parse", "HEAD"],
@@ -672,15 +766,15 @@ def _git_head(repo_root: Path) -> str:
 
 
 def _ensure_web_build(repo_root: Path, web_out_dir: Path) -> Path:
-    """Reuse existing ``web/build`` when present, otherwise build the SPA with ``pnpm``."""
+    """Reuse ``web/build`` only when fresher than ``web/`` inputs, otherwise rebuild (L1)."""
     existing = repo_root / "web" / "build"
-    if (existing / "index.html").is_file():
+    if web_build_is_fresh(repo_root):
         return existing
 
     pnpm = shutil.which("pnpm")
     if pnpm is None:
         raise BoxError(
-            "web/build/index.html is missing and 'pnpm' is not on PATH; "
+            "web/build/index.html is missing or stale and 'pnpm' is not on PATH; "
             "run 'pnpm --dir web install --frozen-lockfile && pnpm --dir web run build' "
             "or pass SILVASONIC_BOX_BUNDLE=<path>"
         )
@@ -719,7 +813,8 @@ def ensure_stage2_bundle(
 
     Honours ``SILVASONIC_BOX_BUNDLE=<path>`` without building. Otherwise caches
     the tarball under ``<repo_root>/.tmp/box-bundles/<key>-<arch>/`` with an
-    exclusive file lock so parallel xdist workers share one build.
+    exclusive file lock so parallel xdist workers share one build, and retags
+    an already-built same-content bundle when only the Git commit changed (L1).
     """
     prebuilt = resolve_prebuilt_bundle(env=env)
     if prebuilt is not None:
@@ -729,7 +824,7 @@ def ensure_stage2_bundle(
 
     target_arch = arch or host_arch()
     commit = _git_head(repo_root)
-    key = compute_bundle_content_key(repo_root, arch=target_arch, commit=commit)
+    key = compute_bundle_content_key(repo_root, arch=target_arch)
     base_cache = cache_root or (repo_root / ".tmp" / "box-bundles")
     bundle_dir = base_cache / f"{key}-{target_arch}"
     bundle_dir.mkdir(parents=True, exist_ok=True)
@@ -738,8 +833,11 @@ def ensure_stage2_bundle(
     with lock_path.open("w", encoding="utf-8") as lock_fh:
         fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
         existing = sorted(bundle_dir.glob(f"silvasonic-*-linux-{target_arch}.tar.zst"))
-        if len(existing) == 1 and existing[0].is_file():
-            return existing[0]
+        for candidate in existing:
+            if candidate.is_file() and read_bundle_info(candidate).commit == commit:
+                return candidate
+        if existing and existing[0].is_file():
+            return repack_bundle(existing[0], bundle_dir, new_commit=commit)
 
         web_build_dir = _ensure_web_build(repo_root, base_cache / "web")
         image = builder_image or ensure_builder_image(cache_root=repo_root / ".tmp" / "box-images")

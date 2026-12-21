@@ -13,6 +13,7 @@ without Podman or network access.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import fcntl
 import hashlib
@@ -376,6 +377,23 @@ def ensure_builder_image(*, cache_root: Path | None = None, assets_dir: Path = A
     )
 
 
+def reap_process(proc: subprocess.Popen[str], *, timeout: float = 5.0) -> None:
+    """Ensure a background ``Popen`` child is terminated and reaped without raising.
+
+    Used in ``finally`` cleanup blocks so a live child cannot raise
+    ``TimeoutExpired`` and mask the real ``BoxError`` or assertion failure (L3).
+    """
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=timeout)
+            return
+        except subprocess.TimeoutExpired:
+            proc.kill()
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=timeout)
+
+
 class StationBox:
     """One isolated Debian 13 + systemd container running under rootless Podman."""
 
@@ -398,13 +416,21 @@ class StationBox:
         self.close()
 
     def start(self, *, boot_timeout: float = 60.0) -> SystemdState:
-        """Start the container and wait by event until systemd finishes booting."""
+        """Start the container and wait by event until systemd finishes booting.
+
+        Removes the container immediately if waiting for boot raises so a
+        failed start never leaks a running systemd container (R1, M3).
+        """
         cmd = run_container_cmd(image=self.image, name=self.name, owner_label=self.run_id)
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
         if proc.returncode != 0:
             raise BoxError(f"failed to start {self.name}: {proc.stderr.strip()}")
         self._started = True
-        return self.wait_for_boot(timeout=boot_timeout)
+        try:
+            return self.wait_for_boot(timeout=boot_timeout)
+        except BaseException:
+            self.close()
+            raise
 
     def close(self) -> None:
         """Force-remove the container so no state survives a test."""

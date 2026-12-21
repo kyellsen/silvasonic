@@ -3,7 +3,11 @@
 # Installed strictly into ephemeral /run/box-hooks during one interrupted
 # install.py run (vanishes automatically on container SIGKILL + restart).
 #
-# Required env:
+# Configuration is read from "${BOX_HOOK_CONFIG:-$0.conf}" when present (needed
+# because deploy/native/install.py scrubs the environment to _minimal_user_env()
+# when invoking runuser), with environment variables as fallback.
+#
+# Required settings:
 #   BOX_HOOK_REAL          path to real binary to exec when not triggering
 #   BOX_HOOK_READY_FILE    path created atomically when the kill point is hit
 # Optional trigger conditions (at least one must be set; all set ones must match):
@@ -13,6 +17,12 @@
 #   BOX_HOOK_MATCH_ARG        triggers when any positional arg equals this string
 #   BOX_HOOK_HOLD_S           seconds to sleep while waiting for SIGKILL (default: 300)
 set -eu
+
+CONF_FILE="${BOX_HOOK_CONFIG:-${0}.conf}"
+if [ -f "$CONF_FILE" ]; then
+    # shellcheck disable=SC1090
+    . "$CONF_FILE"
+fi
 
 REAL_BIN="${BOX_HOOK_REAL:?BOX_HOOK_REAL is required}"
 READY_FILE="${BOX_HOOK_READY_FILE:?BOX_HOOK_READY_FILE is required}"

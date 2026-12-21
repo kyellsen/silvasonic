@@ -22,6 +22,7 @@ from silvasonic.test_utils.station_box.box import (
     parse_systemd_state,
     parse_unit_list,
     parse_unit_properties,
+    reap_process,
     rm_cmd,
     run_container_cmd,
     start_cmd,
@@ -34,7 +35,9 @@ from silvasonic.test_utils.station_box.bundle import (
     BoxError,
     BundleInfo,
     compute_bundle_content_key,
+    compute_derived_cache_key,
     create_failing_service_bundle,
+    create_previous_schema_bundle,
     create_schema_upgrade_bundle,
     create_standin_models_cache,
     derive_second_commit,
@@ -43,6 +46,7 @@ from silvasonic.test_utils.station_box.bundle import (
     read_bundle_info,
     repack_bundle,
     resolve_prebuilt_bundle,
+    web_build_is_fresh,
 )
 
 __all__ = [
@@ -64,8 +68,10 @@ __all__ = [
     "compute_box_image_key",
     "compute_builder_image_key",
     "compute_bundle_content_key",
+    "compute_derived_cache_key",
     "cp_to_cmd",
     "create_failing_service_bundle",
+    "create_previous_schema_bundle",
     "create_schema_upgrade_bundle",
     "create_standin_models_cache",
     "derive_second_commit",
@@ -81,9 +87,11 @@ __all__ = [
     "parse_unit_list",
     "parse_unit_properties",
     "read_bundle_info",
+    "reap_process",
     "repack_bundle",
     "resolve_prebuilt_bundle",
     "rm_cmd",
     "run_container_cmd",
     "start_cmd",
+    "web_build_is_fresh",
 ]

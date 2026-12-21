@@ -39,17 +39,12 @@ def main(argv: list[str] | None = None) -> int:
         print(ensure_stage2_bundle(repo_root))
         return 0
     if args.command == "print-keys":
-        import subprocess
-
-        commit = subprocess.check_output(
-            ["git", "rev-parse", "HEAD"], cwd=repo_root, text=True
-        ).strip()
         arch = host_arch()
         payload = {
             "arch": arch,
             "box_image_key": compute_box_image_key(),
             "builder_image_key": compute_builder_image_key(),
-            "bundle_content_key": compute_bundle_content_key(repo_root, arch=arch, commit=commit),
+            "bundle_content_key": compute_bundle_content_key(repo_root, arch=arch),
         }
         print(json.dumps(payload, indent=2))
         return 0
