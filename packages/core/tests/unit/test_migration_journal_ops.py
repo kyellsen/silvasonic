@@ -35,7 +35,7 @@ _JOURNAL_SCHEMA = json.loads(
 _SCHEMA_VALIDATOR = Draft202012Validator(_JOURNAL_SCHEMA)
 
 
-class _InjectedCrash(RuntimeError):
+class _InjectedCrashError(RuntimeError):
     """Simulated power cut / SIGKILL raised by a fault hook."""
 
 
@@ -73,7 +73,9 @@ def _set_aside_files(db_path: Path) -> list[Path]:
 
 
 def _extra_sql(n: int) -> list[str]:
-    return [f"CREATE TABLE p1_extra_{i} (id INTEGER PRIMARY KEY) STRICT;\n" for i in range(1, n + 1)]
+    return [
+        f"CREATE TABLE p1_extra_{i} (id INTEGER PRIMARY KEY) STRICT;\n" for i in range(1, n + 1)
+    ]
 
 
 @pytest.mark.unit
@@ -191,9 +193,9 @@ class TestR2IntentBeforeCommit:
 
         def crash(stage: str) -> None:
             if stage == crash_stage:
-                raise _InjectedCrash(stage)
+                raise _InjectedCrashError(stage)
 
-        with pytest.raises(_InjectedCrash, match=crash_stage):
+        with pytest.raises(_InjectedCrashError, match=crash_stage):
             step.run(db_path, available=release, fault_hook=crash)
 
         if crash_stage in ("backup.after_write", "journal.intent.before_replace"):
@@ -298,7 +300,10 @@ class TestR3BackupPruning:
             (2, "intent"),
             (3, "intent"),
         ]
-        failed_backups = [tmp_path / doc_mid["entries"][1]["backup"], tmp_path / doc_mid["entries"][2]["backup"]]
+        failed_backups = [
+            tmp_path / doc_mid["entries"][1]["backup"],
+            tmp_path / doc_mid["entries"][2]["backup"],
+        ]
         assert all(b.is_file() for b in failed_backups)
 
         # Fixed release #4 commits V+1 -> V+2.
@@ -325,9 +330,9 @@ class TestR3BackupPruning:
         # Crash right after commit of #1 (DB is at V+1, journal has seq=1 state='intent').
         def crash_after_commit(stage: str) -> None:
             if stage == "migrate.after_commit":
-                raise _InjectedCrash(stage)
+                raise _InjectedCrashError(stage)
 
-        with pytest.raises(_InjectedCrash):
+        with pytest.raises(_InjectedCrashError):
             step.run(db_path, available=next_release(s1), fault_hook=crash_after_commit)
         assert schema_version(db_path) == V + 1
 
@@ -352,9 +357,9 @@ class TestR3BackupPruning:
 
         def crash_between(stage: str) -> None:
             if stage == "prune.after_journal_write":
-                raise _InjectedCrash(stage)
+                raise _InjectedCrashError(stage)
 
-        with pytest.raises(_InjectedCrash):
+        with pytest.raises(_InjectedCrashError):
             step.run(db_path, available=next_release(*sqls[:4]), fault_hook=crash_between)
 
         # Entry #1 is ALREADY removed from the journal, while backups[0] still sits on disk.
