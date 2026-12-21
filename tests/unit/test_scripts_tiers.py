@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import contextlib
 import os
 import re
 import subprocess
@@ -1334,10 +1335,11 @@ class TestRestPipelineSubprocessArgv:
         def fake_remove_caches(*, dry_run: bool = False) -> None:
             recorded["clear_dry_runs"].append(dry_run)
 
-        with (
+        patches = (
             patch.object(ci, "ensure_initialized"),
             patch.object(ci, "configure_podman_env"),
             patch.object(ci, "configure_blas_env"),
+            patch.object(ci, "configure_test_tmpdir"),
             patch.object(ci, "_stage_dep_audit"),
             patch.object(ci, "_stage_containerfile_lint"),
             patch.object(tiers, "tags_at_commit", return_value=()),
@@ -1356,7 +1358,10 @@ class TestRestPipelineSubprocessArgv:
             patch.object(rust_gate, "find_tool", return_value="/usr/bin/cargo"),
             patch.object(rust_gate, "run_capped", side_effect=fake_rust_capped),
             patch.object(ci, "run_capped", side_effect=fake_ci_capped),
-        ):
+        )
+        with contextlib.ExitStack() as stack:
+            for ctx in patches:
+                stack.enter_context(ctx)
             ci.main(ci_argv)
 
         recorded["built_services_env"] = os.environ.get(build.BUILT_SERVICES_VAR)

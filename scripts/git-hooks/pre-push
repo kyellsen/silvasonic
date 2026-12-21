@@ -1,17 +1,27 @@
 #!/usr/bin/env bash
 # Runs Silvasonic's static gate (`just check`) followed by path-filtered dev
 # tests (`just test` with TIERS_BASE set against the upstream) before branch
-# pushes, and skips pure tag pushes (refs/tags/*).
+# pushes.
+#
+# Rules:
+# - Pure tag pushes (`refs/tags/*`), pure delete pushes (`(delete)` / all-zero
+#   local object), and pushes combining only tags and deletions skip all checks.
+#   A push mixing a deletion with a branch checks the branch.
+# - Because `just check` and `just test` inspect the checked-out working tree,
+#   any push where a pushed branch ref's object is not `HEAD`, or where a
+#   tracked file differs from `HEAD` (staged or unstaged), is refused at once
+#   before any check. Untracked files do not refuse.
+# - When `just push` already verified HEAD with `just ci`, it exports
+#   SILVASONIC_PUSH_VERIFIED_SHA=<sha> so this hook does not repeat the same
+#   test run (while global hooks such as private-address-guard still run).
+# - `TIERS_BASE` narrows `just test` against the upstream commit when pushing
+#   a single live branch ref pointing at `HEAD`.
 #
 # Versioned here instead of in .git/hooks so it survives a fresh clone;
 # 'just install-hooks' points core.hooksPath at this directory.
 #
 # Git passes pushed refs on stdin as:
 #   <local ref> <local object name> <remote ref> <remote object name>
-# Pushing a release tag points at an already verified commit, so tag-only
-# pushes skip the check. When `just push` already verified HEAD with `just ci`,
-# it exports SILVASONIC_PUSH_VERIFIED_SHA=<sha> so this hook does not repeat
-# the same test run (while global hooks such as private-address-guard still run).
 #
 # The PATH line is appended after /usr/bin so Homebrew tools are found in
 # non-login shells without shadowing system python3.
@@ -23,30 +33,48 @@ cd "$(git rev-parse --show-toplevel)"
 
 has_refs=false
 non_tag=false
-non_tag_count=0
-all_non_tag_match_verified=true
-pushed_local_sha=""
-remote_sha=""
+has_non_delete=false
+branch_refs=()
+branch_shas=()
+branch_remote_shas=()
+all_branches_match_verified=true
+
 while read -r local_ref local_sha remote_ref r_sha; do
     [ -z "${local_ref:-}" ] && continue
     has_refs=true
-    if [[ "${remote_ref:-}" != refs/tags/* && "$local_ref" != refs/tags/* ]]; then
+
+    is_tag=false
+    if [[ "${remote_ref:-}" == refs/tags/* || "$local_ref" == refs/tags/* ]]; then
+        is_tag=true
+    else
         non_tag=true
-        non_tag_count=$((non_tag_count + 1))
-        if [ -z "$pushed_local_sha" ] && [ -n "${local_sha:-}" ]; then
-            pushed_local_sha="$local_sha"
-        fi
-        if [ -z "$remote_sha" ] && [ -n "${r_sha:-}" ]; then
-            remote_sha="$r_sha"
-        fi
+    fi
+
+    is_delete=false
+    if [ "$local_ref" = "(delete)" ] || [[ "${local_sha:-}" =~ ^0+$ ]]; then
+        is_delete=true
+    else
+        has_non_delete=true
+    fi
+
+    if [ "$is_tag" = false ] && [ "$is_delete" = false ]; then
+        branch_refs+=("$local_ref")
+        branch_shas+=("${local_sha:-}")
+        branch_remote_shas+=("${r_sha:-}")
         if [ -n "${SILVASONIC_PUSH_VERIFIED_SHA:-}" ] && [ "${local_sha:-}" != "$SILVASONIC_PUSH_VERIFIED_SHA" ]; then
-            all_non_tag_match_verified=false
+            all_branches_match_verified=false
         fi
     fi
 done
 
-if [ "$has_refs" = true ] && [ "$non_tag" = false ]; then
-    echo "Skipping check for tag-only push."
+if [ "$has_refs" = true ] && [ "${#branch_refs[@]}" -eq 0 ]; then
+    if [ "$non_tag" = false ]; then
+        echo "Skipping check for tag-only push."
+    elif [ "$has_non_delete" = false ]; then
+        echo "Skipping check for delete-only push."
+    else
+        echo "Skipping check for tag and delete-only push."
+    fi
     exit 0
 fi
 
@@ -58,23 +86,94 @@ for _git_var in "${!GIT_@}"; do
 done
 
 current_head=$(git rev-parse --verify HEAD 2>/dev/null || true)
+current_branch=$(git symbolic-ref --short HEAD 2>/dev/null || true)
+if [ -n "$current_head" ]; then
+    head_short="${current_head:0:12}"
+    if [ -n "$current_branch" ]; then
+        checked_out_desc="${current_branch} (${head_short})"
+    else
+        checked_out_desc="detached HEAD (${head_short})"
+    fi
+else
+    checked_out_desc="unborn HEAD (no commits)"
+fi
+
+join_entries() {
+    local out=""
+    local item
+    for item in "$@"; do
+        if [ -n "$out" ]; then
+            out="${out}, ${item}"
+        else
+            out="$item"
+        fi
+    done
+    printf '%s' "$out"
+}
+
+mismatched_refs=()
+all_pushed_desc=()
+for i in "${!branch_refs[@]}"; do
+    ref="${branch_refs[$i]}"
+    sha="${branch_shas[$i]}"
+    entry="${ref} (${sha:0:12})"
+    all_pushed_desc+=("$entry")
+    if [ -z "$current_head" ] || [ "$sha" != "$current_head" ]; then
+        mismatched_refs+=("$entry")
+    fi
+done
+
+tracked_diff=false
+if [ -n "$current_head" ]; then
+    if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
+        tracked_diff=true
+    fi
+fi
+
+if [ "${#mismatched_refs[@]}" -gt 0 ] || [ "$tracked_diff" = true ]; then
+    if [ "${#mismatched_refs[@]}" -gt 0 ]; then
+        pushed_summary=$(join_entries "${mismatched_refs[@]}")
+    elif [ "${#all_pushed_desc[@]}" -gt 0 ]; then
+        pushed_summary=$(join_entries "${all_pushed_desc[@]}")
+    else
+        pushed_summary="(no refs on stdin)"
+    fi
+
+    if [ "${#mismatched_refs[@]}" -gt 0 ] && [ "$tracked_diff" = true ]; then
+        reason="pushed ref is not HEAD and tracked files differ from HEAD"
+    elif [ "${#mismatched_refs[@]}" -gt 0 ]; then
+        reason="pushed ref is not HEAD"
+    else
+        reason="tracked files differ from HEAD"
+    fi
+
+    cat >&2 <<EOF
+pre-push: refused -- this hook verifies the checked-out working tree (${reason}).
+  pushed:      ${pushed_summary}
+  checked out: ${checked_out_desc}
+  to push it, either:
+    1. check it out cleanly in this working tree (switch to it and commit or stash tracked changes) and push again, or
+    2. push from a clone or worktree that already has it checked out cleanly.
+EOF
+    exit 1
+fi
 
 if [ -n "${SILVASONIC_PUSH_VERIFIED_SHA:-}" ] \
     && [ "$has_refs" = true ] \
-    && [ "$non_tag" = true ] \
-    && [ "$all_non_tag_match_verified" = true ]; then
+    && [ "${#branch_refs[@]}" -gt 0 ] \
+    && [ "$all_branches_match_verified" = true ]; then
     if [ -n "$current_head" ] && [ "$current_head" = "$SILVASONIC_PUSH_VERIFIED_SHA" ]; then
         echo "Skipping local pre-push check (pushed commit already verified by 'just push')."
         exit 0
     fi
 fi
 
-# Narrow `just test` only when pushing a single non-tag ref pointing at HEAD;
-# otherwise (other branch, multiple refs, deletion, or empty stdin) run unnarrowed.
+# Narrow `just test` only when pushing a single live branch ref pointing at HEAD;
+# otherwise (multiple refs or empty stdin) run unnarrowed.
 tiers_base=""
-zero_sha="0000000000000000000000000000000000000000"
-if [ "$non_tag_count" -eq 1 ] && [ -n "$current_head" ] && [ "$pushed_local_sha" = "$current_head" ]; then
-    if [ -n "$remote_sha" ] && [ "$remote_sha" != "$zero_sha" ] && git cat-file -e "${remote_sha}^{commit}" 2>/dev/null; then
+if [ "${#branch_refs[@]}" -eq 1 ] && [ -n "$current_head" ] && [ "${branch_shas[0]}" = "$current_head" ]; then
+    remote_sha="${branch_remote_shas[0]}"
+    if [ -n "$remote_sha" ] && ! [[ "$remote_sha" =~ ^0+$ ]] && git cat-file -e "${remote_sha}^{commit}" 2>/dev/null; then
         tiers_base="$remote_sha"
     else
         tiers_base=$(git merge-base HEAD "@{upstream}" 2>/dev/null || git merge-base HEAD "${remote_name}/main" 2>/dev/null || git merge-base HEAD origin/main 2>/dev/null || true)

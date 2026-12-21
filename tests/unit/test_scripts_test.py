@@ -120,6 +120,7 @@ class TestBlasThreadPinning:
 
         with (
             patch.object(test_runner, "configure_podman_env"),
+            patch.object(test_runner, "configure_test_tmpdir"),
             patch.object(test_runner, "run_capped", side_effect=fake_run_capped),
         ):
             rc = test_runner._pytest("Unit", ["uv", "run", "pytest", "-m", "unit"])
@@ -145,6 +146,7 @@ class TestBlasThreadPinning:
 
             with (
                 patch.object(mod, "configure_podman_env"),
+                patch.object(mod, "configure_test_tmpdir"),
                 patch.object(mod, "run_capped", side_effect=fake_run_capped),
             ):
                 mod._run_pytest_stage(lambda: ["uv", "run", "pytest"], "Unit Tests")
@@ -498,6 +500,172 @@ class TestHardwarePreflightRecorderBinary:
         monkeypatch.setitem(sys.modules, "silvasonic.test_utils.recorder_binary", None)
 
         assert test_runner._find_recorder_binary() == tmp_path / "target/debug/silvasonic-recorder"
+
+
+@pytest.mark.unit
+class TestDiskTmpdirWiring:
+    """R4: every script function that starts pytest calls ``configure_test_tmpdir``."""
+
+    @pytest.mark.parametrize(
+        ("script_name", "func_name"),
+        [
+            ("test.py", "_pytest"),
+            ("check.py", "_run_pytest_stage"),
+            ("ci.py", "_run_pytest_stage"),
+            ("ci.py", "_stage_e2e_tests"),
+        ],
+    )
+    def test_every_pytest_runner_calls_configure_test_tmpdir(
+        self, script_name: str, func_name: str
+    ) -> None:
+        import ast
+
+        tree = ast.parse((_SCRIPTS / script_name).read_text(encoding="utf-8"))
+        funcs = {node.name: node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)}
+        calls = {
+            ast.unparse(node.func)
+            for node in ast.walk(funcs[func_name])
+            if isinstance(node, ast.Call)
+        }
+        assert "configure_test_tmpdir" in calls, (
+            f"{script_name}:{func_name} must call configure_test_tmpdir before starting pytest"
+        )
+
+    def test_pytest_runners_configure_tmpdir_before_run_capped(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        def _record(events: list[str], name: str) -> subprocess.CompletedProcess[bytes]:
+            events.append(name)
+            return _done(0)
+
+        events: list[str] = []
+        with (
+            patch.object(test_runner, "configure_podman_env"),
+            patch.object(
+                test_runner, "configure_test_tmpdir", side_effect=lambda: events.append("tmpdir")
+            ),
+            patch.object(
+                test_runner,
+                "run_capped",
+                side_effect=lambda *_a, **_kw: _record(events, "run_capped"),
+            ),
+        ):
+            assert test_runner._pytest("Unit", ["uv", "run", "pytest"]) == 0
+        assert events == ["tmpdir", "run_capped"]
+
+        for mod in (check, ci):
+            events.clear()
+            monkeypatch.setattr(mod, "PROJECT_ROOT", tmp_path)
+            with (
+                patch.object(mod, "configure_podman_env"),
+                patch.object(
+                    mod, "configure_test_tmpdir", side_effect=lambda: events.append("tmpdir")
+                ),
+                patch.object(
+                    mod,
+                    "run_capped",
+                    side_effect=lambda *_a, **_kw: _record(events, "run_capped"),
+                ),
+            ):
+                mod._run_pytest_stage(lambda: ["uv", "run", "pytest"], "Unit Tests")
+            assert events == ["tmpdir", "run_capped"]
+
+        events.clear()
+        monkeypatch.setattr(ci, "PROJECT_ROOT", tmp_path)
+        with (
+            patch.object(ci, "configure_podman_env"),
+            patch.object(ci, "configure_blas_env"),
+            patch.object(ci, "configure_test_tmpdir", side_effect=lambda: events.append("tmpdir")),
+            patch.object(
+                ci,
+                "run_capped",
+                side_effect=lambda *_a, **_kw: _record(events, "run_capped"),
+            ),
+        ):
+            ci._stage_e2e_tests()
+        assert events == ["tmpdir", "run_capped"]
+
+
+@pytest.mark.unit
+class TestTmpPathRetention:
+    """R5/R6: pytest retains only failed tmp_path dirs from the last run."""
+
+    def test_pyproject_retains_only_failed_tmp_paths_of_last_run(self, tmp_path: Path) -> None:
+        import tomllib
+
+        config = tomllib.loads((_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        ini = config["tool"]["pytest"]["ini_options"]
+        assert ini.get("tmp_path_retention_policy") == "failed"
+        assert ini.get("tmp_path_retention_count") == 1
+
+        run_tmp = tmp_path / "run_tmp"
+        run_tmp.mkdir()
+        sample = tmp_path / "test_retention_sample.py"
+        sample.write_text(
+            "import pytest\n\n"
+            "@pytest.mark.unit\n"
+            "def test_passing_case(tmp_path):\n"
+            "    (tmp_path / 'ok.txt').write_text('ok', encoding='utf-8')\n\n"
+            "@pytest.mark.unit\n"
+            "def test_failing_case(tmp_path):\n"
+            "    (tmp_path / 'fail.txt').write_text('fail', encoding='utf-8')\n"
+            "    assert False\n",
+            encoding="utf-8",
+        )
+
+        env = {k: v for k, v in os.environ.items() if k != "PYTEST_ADDOPTS"}
+        env["TMPDIR"] = str(run_tmp)
+        cmd = [
+            sys.executable,
+            "-c",
+            "import pytest, sys; sys.exit(pytest.main(sys.argv[1:]))",
+            "-c",
+            str(_ROOT / "pyproject.toml"),
+            "-p",
+            "no:cacheprovider",
+            "-p",
+            "no:cov",
+            "-o",
+            "addopts=",
+            "-q",
+            str(sample),
+        ]
+
+        first = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
+        assert first.returncode == 1, first.stdout + first.stderr
+
+        of_dirs = list(run_tmp.glob("pytest-of-*"))
+        assert len(of_dirs) == 1, f"expected one pytest-of-* dir in {run_tmp}, got {of_dirs}"
+        of_dir = of_dirs[0]
+
+        def _numbered_sessions() -> list[Path]:
+            return sorted(
+                p
+                for p in of_dir.iterdir()
+                if p.is_dir() and not p.is_symlink() and p.name.startswith("pytest-")
+            )
+
+        sessions_after_first = _numbered_sessions()
+        assert len(sessions_after_first) == 1
+        assert list(sessions_after_first[0].glob("test_failing_case*"))
+        assert not list(sessions_after_first[0].glob("test_passing_case*"))
+
+        second = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
+        assert second.returncode == 1, second.stdout + second.stderr
+
+        sessions_after_second = _numbered_sessions()
+        assert len(sessions_after_second) == 1, (
+            f"expected retention count 1, found {sessions_after_second}"
+        )
+        assert sessions_after_second[0] != sessions_after_first[0]
+        assert list(sessions_after_second[0].glob("test_failing_case*"))
+        assert not list(sessions_after_second[0].glob("test_passing_case*"))
+
+    def test_testing_doc_names_disk_tmpdir_and_retention(self) -> None:
+        doc = (_ROOT / "docs" / "development" / "testing.md").read_text(encoding="utf-8")
+        assert "/var/tmp/silvasonic-tests-<uid>/" in doc
+        assert "tmp_path_retention_policy" in doc
+        assert "tmp_path_retention_count" in doc
 
 
 @pytest.mark.unit

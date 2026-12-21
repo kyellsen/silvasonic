@@ -9,11 +9,14 @@ are mocked.
 
 from __future__ import annotations
 
+import os
+import stat
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import common
 import pytest
 from common import (
     check_group_membership,
@@ -367,3 +370,132 @@ class TestConfigurePodmanEnv:
             configure_podman_env(env, runtime_dir=tmp_path)
 
         assert env == {}
+
+
+# ── configure_test_tmpdir ─────────────────────────────────────────────────────
+
+
+def _write_mounts(tmp_path: Path, lines: list[str]) -> Path:
+    """Write a synthetic ``/proc/mounts`` file inside *tmp_path*."""
+    mounts = tmp_path / "proc_mounts"
+    mounts.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return mounts
+
+
+@pytest.mark.unit
+class TestConfigureTestTmpdir:
+    """R4: redirect pytest TMPDIR to a private on-disk directory when /tmp is tmpfs."""
+
+    def test_default_base_dir_is_var_tmp(self) -> None:
+        assert str(common.TEST_TMPDIR_BASE) == "/var/tmp"
+
+    def test_explicit_tmpdir_wins_and_creates_nothing(self, tmp_path: Path) -> None:
+        base = tmp_path / "var_tmp"
+        base.mkdir()
+        mounts = _write_mounts(tmp_path, ["tmpfs /tmp tmpfs rw 0 0"])
+        env = {"TMPDIR": str(tmp_path / "explicit")}
+
+        result = common.configure_test_tmpdir(env, base_dir=base, mounts_file=mounts)
+
+        assert result is None
+        assert env == {"TMPDIR": str(tmp_path / "explicit")}
+        assert list(base.iterdir()) == []
+
+    @pytest.mark.parametrize(
+        "mount_lines",
+        [
+            ["/dev/sda1 / ext4 rw 0 0"],
+            ["/dev/sda1 / ext4 rw 0 0", "/dev/sda2 /tmp ext4 rw 0 0"],
+            ["tmpfs /tmp tmpfs rw 0 0", "/dev/sda2 /tmp ext4 rw 0 0"],
+        ],
+        ids=["root_ext4_only", "tmp_ext4", "tmp_overmounted_by_ext4"],
+    )
+    def test_noop_when_tmp_is_not_tmpfs(self, tmp_path: Path, mount_lines: list[str]) -> None:
+        base = tmp_path / "var_tmp"
+        base.mkdir()
+        mounts = _write_mounts(tmp_path, mount_lines)
+        env: dict[str, str] = {}
+
+        result = common.configure_test_tmpdir(env, base_dir=base, mounts_file=mounts)
+
+        assert result is None
+        assert env == {}
+        assert list(base.iterdir()) == []
+
+    @pytest.mark.parametrize(
+        "mount_lines",
+        [
+            ["/dev/sda1 / btrfs rw 0 0", "tmpfs /tmp tmpfs rw,nosuid,nodev 0 0"],
+            ["/dev/sda1 / ext4 rw 0 0", "/dev/sda2 /tmp ext4 rw 0 0", "tmpfs /tmp tmpfs rw 0 0"],
+        ],
+        ids=["standard_tmpfs", "tmp_overmounted_by_tmpfs"],
+    )
+    def test_creates_mode_0700_dir_and_sets_tmpdir_when_tmp_is_tmpfs(
+        self, tmp_path: Path, mount_lines: list[str]
+    ) -> None:
+        base = tmp_path / "var_tmp"
+        base.mkdir()
+        mounts = _write_mounts(tmp_path, mount_lines)
+        env: dict[str, str] = {}
+        uid = os.getuid()
+
+        result = common.configure_test_tmpdir(env, uid=uid, base_dir=base, mounts_file=mounts)
+
+        expected = base / f"silvasonic-tests-{uid}"
+        assert result == expected
+        assert env["TMPDIR"] == str(expected)
+        assert expected.is_dir()
+        assert stat.S_IMODE(expected.stat().st_mode) == 0o700
+
+    def test_tightens_existing_owned_dir_mode_to_0700(self, tmp_path: Path) -> None:
+        base = tmp_path / "var_tmp"
+        base.mkdir()
+        uid = os.getuid()
+        existing = base / f"silvasonic-tests-{uid}"
+        existing.mkdir(mode=0o755)
+        existing.chmod(0o755)
+        mounts = _write_mounts(tmp_path, ["tmpfs /tmp tmpfs rw 0 0"])
+        env: dict[str, str] = {}
+
+        result = common.configure_test_tmpdir(env, uid=uid, base_dir=base, mounts_file=mounts)
+
+        assert result == existing
+        assert env["TMPDIR"] == str(existing)
+        assert stat.S_IMODE(existing.stat().st_mode) == 0o700
+
+    def test_refuses_directory_owned_by_someone_else(self, tmp_path: Path) -> None:
+        base = tmp_path / "var_tmp"
+        base.mkdir()
+        other_uid = os.getuid() + 1
+        foreign = base / f"silvasonic-tests-{other_uid}"
+        foreign.mkdir(mode=0o755)
+        foreign.chmod(0o755)
+        mounts = _write_mounts(tmp_path, ["tmpfs /tmp tmpfs rw 0 0"])
+        env: dict[str, str] = {}
+
+        with pytest.raises(PermissionError, match="owned by uid"):
+            common.configure_test_tmpdir(env, uid=other_uid, base_dir=base, mounts_file=mounts)
+
+        assert "TMPDIR" not in env
+        assert stat.S_IMODE(foreign.stat().st_mode) == 0o755
+
+    @pytest.mark.parametrize("kind", ["symlink", "regular_file"])
+    def test_refuses_symlink_or_non_directory(self, tmp_path: Path, kind: str) -> None:
+        base = tmp_path / "var_tmp"
+        base.mkdir()
+        uid = os.getuid()
+        target = base / f"silvasonic-tests-{uid}"
+        if kind == "symlink":
+            real_dir = tmp_path / "real"
+            real_dir.mkdir(mode=0o700)
+            target.symlink_to(real_dir)
+        else:
+            target.write_text("not a directory\n", encoding="utf-8")
+
+        mounts = _write_mounts(tmp_path, ["tmpfs /tmp tmpfs rw 0 0"])
+        env: dict[str, str] = {}
+
+        with pytest.raises(PermissionError):
+            common.configure_test_tmpdir(env, uid=uid, base_dir=base, mounts_file=mounts)
+
+        assert "TMPDIR" not in env

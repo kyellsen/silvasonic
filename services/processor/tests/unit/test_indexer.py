@@ -708,6 +708,9 @@ class TestCyclesStayCheap:
             real_existing = indexer._existing_rows
 
             def spy_scandir(path: Any = ".") -> Any:
+                # indexer.os is the os module itself: teardown's rmtree passes a descriptor.
+                if isinstance(path, int):
+                    return real_scandir(path)
                 s = os.fspath(path)
                 if isinstance(s, bytes):
                     s = s.decode()

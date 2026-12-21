@@ -116,7 +116,7 @@ Cut a dedicated branch from `origin/main` (e.g. `release/vX.Y.Z`). The release c
 git status
 git add -- packages/core/src/silvasonic/core/__init__.py pyproject.toml uv.lock ROADMAP.md README.md docs/development/milestones/ tests/system/test_database_migration_image.py
 git diff --cached --stat
-git commit -m "release: vX.Y.Z — Milestone-Name"
+git commit -m "chore(release): vX.Y.Z, <name>"
 ```
 
 ### Pull Request & Auto-Merge to `main`

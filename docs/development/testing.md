@@ -93,7 +93,7 @@ just attest --dry-run  # Same run, prints the `gh api` call without posting
 ```
 
 > [!NOTE]
-> The versioned Git hooks in `scripts/git-hooks/` (configured via `just install-hooks` / `core.hooksPath`) run `commit-msg` (Conventional Commits), `pre-commit` (`just fix` on staged Python files, `just check` — static gate only, no tests — and, only when files under `web/` are staged, Biome lint + `svelte-check` via `scripts/web_check.py`), and `pre-push` (`just check` followed by `just test`, narrowing via `TIERS_BASE=<upstream>` only when pushing a single non-tag ref at `HEAD` and falling back to an unnarrowed `just test` otherwise; skips tag-only pushes `refs/tags/...` and skips redundant local checks when invoked from `just push`, while global hooks such as `private-address-guard` still run).
+> The versioned Git hooks in `scripts/git-hooks/` (configured via `just install-hooks` / `core.hooksPath`) run `commit-msg` (Conventional Commits), `pre-commit` (`just fix` on staged Python files, `just check` — static gate only, no tests — and, only when files under `web/` are staged, Biome lint + `svelte-check` via `scripts/web_check.py`), and `pre-push` (skips tag-only `refs/tags/...` and delete-only pushes, refuses immediately if a pushed branch ref is not `HEAD` or a tracked file differs from `HEAD` while allowing untracked files, skips redundant local checks when invoked from `just push` via `SILVASONIC_PUSH_VERIFIED_SHA`, and otherwise runs `just check` followed by `just test` narrowed via `TIERS_BASE=<upstream>` for a single branch ref, while global hooks such as `private-address-guard` still run).
 
 ### When to Run What
 
@@ -151,6 +151,10 @@ by hand the same way:
 ```bash
 systemd-run --user --scope --quiet --collect -p MemoryMax=8G -p MemorySwapMax=0 -- timeout -k 30 <seconds> uv run pytest …
 ```
+
+### Temporary Files
+
+When `TMPDIR` is unset and `/tmp` is a `tmpfs`, the project's test scripts (`scripts/common.py`, called by `scripts/test.py`, `scripts/check.py`, and `scripts/ci.py`) direct pytest runs to `/var/tmp/silvasonic-tests-<uid>/` (mode `0700`, refused if owned by another user) while an explicit `TMPDIR` always wins. In `pyproject.toml`, `tmp_path_retention_policy = "failed"` and `tmp_path_retention_count = 1` keep only the `tmp_path` directories of failed tests from the last run.
 
 ---
 
