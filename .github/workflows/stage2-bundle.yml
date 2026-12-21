@@ -336,10 +336,11 @@ jobs:
           import silvasonic.birdnet.__main__
           import silvasonic.controller.__main__
           import silvasonic.core.database.migrate
+          import silvasonic.core.database.recover
           import silvasonic.fleet_agent.__main__
           import silvasonic.network_helper.__main__
           import silvasonic.processor.__main__
-          print('Imported all 8 Stage 2 service entry modules cleanly as unprivileged user')
+          print('Imported all 9 Stage 2 service entry modules cleanly as unprivileged user')
           "
 
           echo "=== Proof 4: deploy/native/install.py checks without systemd (--root fake host layout) ==="

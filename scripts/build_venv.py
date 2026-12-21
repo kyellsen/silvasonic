@@ -87,6 +87,7 @@ BASE_REQUIRED_IMPORTS: tuple[str, ...] = (
     "silvasonic.network_helper",
     "silvasonic.network_helper.__main__",
     "silvasonic.core.database.migrate",
+    "silvasonic.core.database.recover",
     "silvasonic.core.enrichment",
     "onnxruntime",
     "ai_edge_litert",
