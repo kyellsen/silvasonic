@@ -3709,6 +3709,34 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#phase-4-processor-memory" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Phase 4: Processor memory
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Phase 4: Processor memory">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#tasks_3" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Tasks
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#release-notes" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -4794,6 +4822,34 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#phase-4-processor-memory" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Phase 4: Processor memory
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Phase 4: Processor memory">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#tasks_3" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Tasks
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#release-notes" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -4855,7 +4911,7 @@
 <h1 id="milestone-v095-clock-correction">Milestone v0.9.5 — Clock Correction<a class="headerlink" href="#milestone-v095-clock-correction" title="Permanent link">&para;</a></h1>
 <blockquote>
 <p><strong>Target:</strong> v0.9.5 — Patch release: the start times of recordings made before the clock was synchronised, and the fleet agent's detection days</p>
-<p><strong>Status:</strong> ✅ <strong>Release commit of 2026-12-21</strong>; the candidate <code>v0.9.5-rc.1</code> and the final tag share it. The final tag's message names the pipeline run and the station run.</p>
+<p><strong>Status:</strong> ✅ <strong>Release commit of 2026-12-21</strong>. <code>v0.9.5-rc.1</code> was built and not installed on a station; <code>v0.9.5-rc.2</code> adds Phase 4, and the final tag shares its commit. The final tag's message names the pipeline run and the station run.</p>
 <p><strong>References:</strong> <a href="../../../adr/0051-rust-recorder-and-flac-first-storage/">ADR-0051</a>, <a href="../../../adr/0056-station-state-layout-for-ab-updates/">ADR-0056</a>, <a href="../milestone_0_9_4/">Milestone v0.9.4</a>, <a href="../milestone_fleet_stage_1/">Milestone Fleet Stage 1</a></p>
 <p><strong>User Stories:</strong> <code>n/a</code> (patch release)</p>
 </blockquote>
@@ -4885,6 +4941,14 @@
 <li>[x] The state layout of a station for A/B updates is decided (<a href="../../../adr/0056-station-state-layout-for-ab-updates/">ADR-0056</a>); none of it is built in this release</li>
 </ul>
 <hr />
+<h2 id="phase-4-processor-memory">Phase 4: Processor memory<a class="headerlink" href="#phase-4-processor-memory" title="Permanent link">&para;</a></h2>
+<p><strong>Goal:</strong> The Processor's memory does not grow with the number of recordings on the disk, which FLAC storage about doubles.</p>
+<h3 id="tasks_3">Tasks<a class="headerlink" href="#tasks_3" title="Permanent link">&para;</a></h3>
+<ul>
+<li>[x] The Indexer keeps eight bytes per known file instead of its name, and the startup audit and the Janitor read rows and directories in batches: at 250 000 segments the peak falls from 436 MiB to 80 MiB, against a limit of 288 MiB</li>
+<li>[x] The gap between two runs is reported once, after the clock correction, however late the correction reaches the Indexer</li>
+</ul>
+<hr />
 <h2 id="release-notes">Release Notes<a class="headerlink" href="#release-notes" title="Permanent link">&para;</a></h2>
 <blockquote>
 <p><strong>AS-IS:</strong> what a station can do with this release.</p>
@@ -4898,7 +4962,7 @@
 </ul>
 <h3 id="known-gaps">Known gaps<a class="headerlink" href="#known-gaps" title="Permanent link">&para;</a></h3>
 <ul>
-<li>A segment whose journal line reaches the Indexer in a later batch than the correction can raise a warning about a gap across runs; the times are right.</li>
+<li>A station that never synchronises its clock after a power cut does not report the gap between the two runs.</li>
 <li>A station whose time zone is not a whole number of hours from UTC reports no detection days to the fleet server yet.</li>
 <li>The known gaps of <a href="../milestone_0_9_4/">v0.9.4</a> that this release does not name still stand: sign-in is not enforced, bat detection is off by default, no fresh station has been installed from the bundle alone.</li>
 </ul>
