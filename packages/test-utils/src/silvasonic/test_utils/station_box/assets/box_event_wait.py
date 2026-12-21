@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""Event-driven wait utilities executed inside the Debian 13 station box (R1, R7).
+"""Bounded wait utilities executed inside the Debian 13 station box (R1, R7).
 
-Avoids blind polling sleeps by waiting on:
-- ``systemctl is-system-running --wait`` for systemd boot completion;
+Uses event sources with bounded safety wakes:
+- ``systemctl is-system-running --wait`` (waiting via ``inotify`` for
+  ``/run/systemd/private`` if systemd is still starting, with a short bounded
+  retry if the bus is transiently unavailable);
 - Linux ``inotify`` (via libc ctypes) for filesystem creation/symlink events;
-- ``journalctl --follow`` events for systemd unit state transitions.
+- ``journalctl --follow`` for systemd unit state transitions, with a bounded
+  0.5 s safety wake so silent transitions resolve promptly.
 
 Standard library only (Python 3.11+).
 """
@@ -79,6 +82,7 @@ def _cmd_wait_boot(timeout_s: float) -> int:
     deadline = time.monotonic() + timeout_s
     last_out = ""
     last_err = ""
+    systemd_sock = Path("/run/systemd/private")
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -87,6 +91,13 @@ def _cmd_wait_boot(timeout_s: float) -> int:
                 file=sys.stderr,
             )
             return 1
+        if not systemd_sock.exists():
+            # Wait via inotify on /run/systemd (or /run) for the private socket.
+            _cmd_wait_file(systemd_sock, None, min(remaining, 5.0))
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                print("timeout waiting for /run/systemd/private", file=sys.stderr)
+                return 1
         try:
             proc = subprocess.run(
                 ["systemctl", "is-system-running", "--wait"],
@@ -106,7 +117,7 @@ def _cmd_wait_boot(timeout_s: float) -> int:
             print(state, flush=True)
             return 0
         # Before D-Bus comes up right after `podman start`, systemctl may return
-        # "offline" or "Failed to connect to bus" briefly. Wait on /run/dbus or retry.
+        # "offline" or "Failed to connect to bus" briefly. Retry within deadline.
         if time.monotonic() >= deadline:
             print(
                 f"systemd boot did not settle (state={state!r}, err={last_err!r})", file=sys.stderr

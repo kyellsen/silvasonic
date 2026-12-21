@@ -1,10 +1,10 @@
 """Rootless Podman Debian 13 + systemd station-in-a-box helper (R1, R3, R4, R7).
 
 Starts isolated Debian 13 containers with systemd as PID 1 and Debian's Caddy,
-waits for system state by event (``systemctl is-system-running --wait``,
-``journalctl --follow``, Linux ``inotify``), runs commands inside the box,
-collects journal and unit diagnostics on failure, and removes every container
-unconditionally on teardown.
+waits for system state with bounded waits (``systemctl is-system-running --wait``,
+``journalctl --follow`` with a 0.5 s safety wake, and Linux ``inotify``), runs
+commands inside the box, collects journal and unit diagnostics on failure, and
+removes every container unconditionally on teardown.
 
 Pure functions (content keys, command builders, systemd/JSON/acceptance parsers)
 are cleanly separated from Podman subprocess calls so they run as unit tests
@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
-import fcntl
 import hashlib
 import json
 import os
@@ -31,6 +30,7 @@ from silvasonic.test_utils.station_box.bundle import (
     RUST_DEBIAN13_IMAGE,
     UV_IMAGE,
     BoxError,
+    acquire_lock_bounded,
     host_arch,
 )
 
@@ -150,11 +150,12 @@ def build_image_cmd(
     containerfile: Path,
     context_dir: Path,
     arch: str | None = None,
+    podman_bin: str = "podman",
 ) -> list[str]:
     """Build the ``podman build`` command for a host-arch content-keyed image (D1, D2)."""
     target_arch = _normalize_arch(arch) if arch else host_arch()
     return [
-        "podman",
+        podman_bin,
         "build",
         "--platform",
         f"linux/{target_arch}",
@@ -368,7 +369,19 @@ def _manifest_has_arch(
     target_arch: str,
     podman_bin: str = "podman",
 ) -> bool:
-    """Return True iff ``image_ref`` is a local manifest list containing ``linux/<target_arch>``."""
+    """Return True iff ``image_ref`` is a local manifest list containing ``linux/<target_arch>``.
+
+    Checks ``podman manifest exists`` first so we never trigger Podman's remote
+    registry fallback in ``podman manifest inspect`` (H1).
+    """
+    exists = subprocess.run(
+        [podman_bin, "manifest", "exists", image_ref],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if exists.returncode != 0:
+        return False
     proc = subprocess.run(
         [podman_bin, "manifest", "inspect", image_ref],
         capture_output=True,
@@ -446,27 +459,35 @@ def _ensure_cached_image(
     lock_name: str,
     arch: str,
     base_images: Sequence[str],
+    podman_bin: str = "podman",
 ) -> str:
-    if image_exists_for_arch(image_tag, arch=arch):
+    if image_exists_for_arch(image_tag, arch=arch, podman_bin=podman_bin):
         return image_tag
     lock_dir.mkdir(parents=True, exist_ok=True)
     with (lock_dir / lock_name).open("w", encoding="utf-8") as fh:
-        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-        if image_exists_for_arch(image_tag, arch=arch):
+        acquire_lock_bounded(fh, timeout_s=900.0, label=f"image-build:{image_tag}")
+        if image_exists_for_arch(image_tag, arch=arch, podman_bin=podman_bin):
             return image_tag
         for base_ref in base_images:
-            require_base_image(base_ref, arch=arch)
+            require_base_image(base_ref, arch=arch, podman_bin=podman_bin)
         cmd = build_image_cmd(
             image_tag=image_tag,
             containerfile=containerfile,
             context_dir=context_dir,
             arch=arch,
+            podman_bin=podman_bin,
         )
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
         if proc.returncode != 0:
             raise BoxError(
                 f"failed to build image {image_tag} (exit {proc.returncode}):\n"
                 f"STDOUT:\n{proc.stdout[-3000:]}\nSTDERR:\n{proc.stderr[-3000:]}"
+            )
+        if not image_exists_for_arch(image_tag, arch=arch, podman_bin=podman_bin):
+            actual = _inspect_image_arch(image_tag, podman_bin=podman_bin)
+            raise BoxError(
+                f"built image {image_tag} has architecture {actual!r}, expected {arch!r}. "
+                "Check that the local base images match the host architecture."
             )
     return image_tag
 
@@ -476,6 +497,7 @@ def ensure_box_image(
     arch: str | None = None,
     cache_root: Path | None = None,
     assets_dir: Path = ASSETS_DIR,
+    podman_bin: str = "podman",
 ) -> str:
     """Build the host-arch Debian 13 + systemd + Caddy box image once per content (D1, D2)."""
     target_arch = _normalize_arch(arch) if arch else host_arch()
@@ -490,6 +512,7 @@ def ensure_box_image(
         lock_name=f"box-{target_arch}.lock",
         arch=target_arch,
         base_images=(DEBIAN13_IMAGE,),
+        podman_bin=podman_bin,
     )
 
 
@@ -498,6 +521,7 @@ def ensure_builder_image(
     arch: str | None = None,
     cache_root: Path | None = None,
     assets_dir: Path = ASSETS_DIR,
+    podman_bin: str = "podman",
 ) -> str:
     """Build the host-arch Debian 13 Rust + uv bundle builder image once per content (D1, D2)."""
     target_arch = _normalize_arch(arch) if arch else host_arch()
@@ -512,6 +536,7 @@ def ensure_builder_image(
         lock_name=f"builder-{target_arch}.lock",
         arch=target_arch,
         base_images=(RUST_DEBIAN13_IMAGE, UV_IMAGE),
+        podman_bin=podman_bin,
     )
 
 
@@ -765,7 +790,12 @@ class StationBox:
         return res.stdout.strip()
 
     def hard_kill(self) -> None:
-        """Send ``SIGKILL`` to PID 1, simulating an abrupt power cut (R4e)."""
+        """Send ``SIGKILL`` to PID 1, abruptly ending all processes in the box (R4e).
+
+        Note: killing the container does not discard host kernel page-cache
+        writes, so missing ``fsync``/rename ordering against true power loss
+        is not proved here.
+        """
         proc = subprocess.run(kill_cmd(self.name), capture_output=True, text=True, check=False)
         if proc.returncode != 0:
             raise BoxError(f"failed to SIGKILL {self.name}: {proc.stderr.strip()}")

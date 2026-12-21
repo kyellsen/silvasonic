@@ -30,6 +30,7 @@ import re
 import shutil
 import subprocess
 import tarfile
+import time
 import zipfile
 from collections.abc import Mapping
 from pathlib import Path
@@ -52,6 +53,9 @@ UV_IMAGE: str = "ghcr.io/astral-sh/uv:0.13.13"
 
 #: Environment variable supplying a finished Stage 2 bundle tarball.
 BOX_BUNDLE_ENV: str = "SILVASONIC_BOX_BUNDLE"
+
+#: Environment variable supplying the prepared derived-bundles manifest JSON (D3, M1).
+BOX_DERIVED_MANIFEST_ENV: str = "SILVASONIC_BOX_DERIVED_MANIFEST"
 
 _COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
 _MACHINE_TO_ARCH: dict[str, str] = {
@@ -109,6 +113,38 @@ class BundleInfo:
     min_schema_version: int
 
 
+@dataclasses.dataclass(frozen=True)
+class DerivedBundleSet:
+    """Prepared Stage 2 base bundle, offline models cache, and derived test variants (M1)."""
+
+    base_bundle: Path
+    models_cache: Path
+    release_a: BundleInfo
+    release_b: BundleInfo
+    release_b_failing: BundleInfo
+    release_b_schema: BundleInfo
+    release_prev: BundleInfo | None
+
+
+def acquire_lock_bounded(
+    lock_fh: Any,
+    *,
+    timeout_s: float = 900.0,
+    label: str = "station-box",
+) -> None:
+    """Acquire an exclusive ``fcntl.flock`` within ``timeout_s`` or raise :class:`BoxError`."""
+    deadline = time.monotonic() + timeout_s
+    while True:
+        try:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise BoxError(f"timed out after {timeout_s}s waiting for {label} lock") from None
+            time.sleep(min(0.05, remaining))
+
+
 def host_arch() -> str:
     """Return the host tarball architecture token (``amd64`` or ``arm64``)."""
     machine = platform.machine().lower()
@@ -160,16 +196,32 @@ def _hash_tree(digest: Any, root: Path, rel_root: Path) -> None:
             digest.update(b"\0")
 
 
-def compute_bundle_content_key(repo_root: Path, *, arch: str) -> str:
+def compute_bundle_content_key(
+    repo_root: Path,
+    *,
+    arch: str,
+    builder_containerfile: Path | None = None,
+) -> str:
     """Compute a 16-hex-char content key over every input of a Stage 2 release bundle.
 
-    Depends strictly on the bundle's inputs, target architecture, and pinned
-    builder images (not on the Git commit SHA) so docs-only commits reuse the
-    built tarball without re-running Cargo or ``uv`` (R2, L1).
+    Depends strictly on the bundle's inputs, target architecture, pinned
+    builder images, and ``Containerfile.builder`` (not on the Git commit SHA)
+    so docs-only commits reuse the built tarball while builder changes
+    invalidate it (R2, L1, L4).
     """
     digest = hashlib.sha256()
     digest.update(f"arch={arch}\n".encode())
     digest.update(f"builder={RUST_DEBIAN13_IMAGE}\nuv={UV_IMAGE}\n".encode())
+
+    builder_cf = (
+        Path(__file__).resolve().parent / "assets" / "Containerfile.builder"
+        if builder_containerfile is None
+        else builder_containerfile
+    )
+    if builder_cf.is_file():
+        digest.update(b"BUILDER_CF\0")
+        digest.update(builder_cf.read_bytes())
+        digest.update(b"\0")
 
     single_files = (
         "pyproject.toml",
@@ -831,7 +883,7 @@ def ensure_stage2_bundle(
     lock_path = base_cache / ".build.lock"
 
     with lock_path.open("w", encoding="utf-8") as lock_fh:
-        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        acquire_lock_bounded(lock_fh, timeout_s=1800.0, label="stage2-bundle-build")
         existing = sorted(bundle_dir.glob(f"silvasonic-*-linux-{target_arch}.tar.zst"))
         for candidate in existing:
             if candidate.is_file() and read_bundle_info(candidate).commit == commit:
@@ -925,3 +977,212 @@ def find_stage2_bundle(
         f"Run 'just test-box' or 'python -m silvasonic.test_utils.station_box prepare' first, "
         f"or set {BOX_BUNDLE_ENV}=<path>."
     )
+
+
+def _bundle_info_to_dict(info: BundleInfo) -> dict[str, Any]:
+    return {
+        "tarball_path": str(info.tarball_path.resolve()),
+        "version": info.version,
+        "commit": info.commit,
+        "release_id": info.release_id,
+        "target_arch": info.target_arch,
+        "min_schema_version": info.min_schema_version,
+    }
+
+
+def _bundle_info_from_dict(raw: Mapping[str, Any], *, label: str) -> BundleInfo:
+    tb = Path(str(raw["tarball_path"]))
+    if not tb.is_file():
+        raise BoxError(f"derived bundle {label} is missing: {tb}")
+    return BundleInfo(
+        tarball_path=tb.resolve(),
+        version=str(raw["version"]),
+        commit=str(raw["commit"]),
+        release_id=str(raw["release_id"]),
+        target_arch=str(raw["target_arch"]),
+        min_schema_version=int(raw["min_schema_version"]),
+    )
+
+
+def _load_derived_manifest(
+    manifest_path: Path, *, expected_base: Path | None = None
+) -> DerivedBundleSet:
+    if not manifest_path.is_file():
+        raise BoxError(
+            f"derived box bundles manifest not found: {manifest_path}. "
+            "Run 'just test-box' or 'python -m silvasonic.test_utils.station_box prepare' first."
+        )
+    try:
+        doc: object = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise BoxError(f"invalid derived bundles manifest {manifest_path}: {exc}") from exc
+    if not isinstance(doc, dict):
+        raise BoxError(f"derived bundles manifest {manifest_path} is not a JSON object")
+
+    base_path = Path(str(doc["base_bundle"])).resolve()
+    if expected_base is not None and base_path != expected_base.resolve():
+        raise BoxError(
+            f"derived bundles manifest {manifest_path} was built for {base_path}, "
+            f"not {expected_base.resolve()}. "
+            "Re-run 'python -m silvasonic.test_utils.station_box prepare'."
+        )
+    if not base_path.is_file():
+        raise BoxError(f"base bundle referenced by {manifest_path} is missing: {base_path}")
+    models_cache = Path(str(doc["models_cache"])).resolve()
+    if not models_cache.is_dir():
+        raise BoxError(f"models cache referenced by {manifest_path} is missing: {models_cache}")
+
+    raw_prev = doc.get("release_prev")
+    prev_info = (
+        _bundle_info_from_dict(raw_prev, label="release_prev")
+        if isinstance(raw_prev, dict)
+        else None
+    )
+    return DerivedBundleSet(
+        base_bundle=base_path,
+        models_cache=models_cache,
+        release_a=_bundle_info_from_dict(doc["release_a"], label="release_a"),
+        release_b=_bundle_info_from_dict(doc["release_b"], label="release_b"),
+        release_b_failing=_bundle_info_from_dict(
+            doc["release_b_failing"], label="release_b_failing"
+        ),
+        release_b_schema=_bundle_info_from_dict(doc["release_b_schema"], label="release_b_schema"),
+        release_prev=prev_info,
+    )
+
+
+def ensure_derived_bundles(
+    base_tarball: Path,
+    *,
+    derived_base: Path | None = None,
+    lock_timeout_s: float = 600.0,
+) -> Path:
+    """Derive all box test bundle variants once outside pytest and write a manifest JSON (M1)."""
+    resolved_base = base_tarball.resolve()
+    derived_key = compute_derived_cache_key(resolved_base)
+    root_parent = derived_base if derived_base is not None else (resolved_base.parent / "derived")
+    derived_root = root_parent / derived_key
+    derived_root.mkdir(parents=True, exist_ok=True)
+    manifest_path = derived_root / "derived-manifest.json"
+    lock_path = derived_root / ".derive.lock"
+
+    with lock_path.open("w", encoding="utf-8") as lock_fh:
+        acquire_lock_bounded(lock_fh, timeout_s=lock_timeout_s, label="derived-bundles")
+        if manifest_path.is_file():
+            try:
+                _load_derived_manifest(manifest_path, expected_base=resolved_base)
+                return manifest_path
+            except BoxError:
+                pass
+
+        base_info = read_bundle_info(resolved_base)
+        models_cache_dir = derived_root / "models-cache"
+        models_list, models_cache_dir = create_standin_models_cache(models_cache_dir)
+
+        commit_b = derive_second_commit(base_info.commit)
+        commit_bad = derive_second_commit(commit_b)
+        commit_schema = derive_second_commit(commit_bad)
+        commit_prev = derive_second_commit(commit_schema)
+
+        rel_a_dir = derived_root / "release-a"
+        rel_b_dir = derived_root / "release-b"
+        rel_bad_dir = derived_root / "release-b-failing"
+        rel_schema_dir = derived_root / "release-b-schema"
+        rel_prev_dir = derived_root / "release-prev"
+
+        a_existing = sorted(rel_a_dir.glob("silvasonic-*.tar.zst")) if rel_a_dir.is_dir() else []
+        a_path = (
+            a_existing[0]
+            if len(a_existing) == 1
+            else repack_bundle(resolved_base, rel_a_dir, models_override=models_list)
+        )
+
+        b_existing = sorted(rel_b_dir.glob("silvasonic-*.tar.zst")) if rel_b_dir.is_dir() else []
+        b_path = (
+            b_existing[0]
+            if len(b_existing) == 1
+            else repack_bundle(
+                resolved_base, rel_b_dir, new_commit=commit_b, models_override=models_list
+            )
+        )
+
+        bad_existing = (
+            sorted(rel_bad_dir.glob("silvasonic-*.tar.zst")) if rel_bad_dir.is_dir() else []
+        )
+        bad_path = (
+            bad_existing[0]
+            if len(bad_existing) == 1
+            else create_failing_service_bundle(
+                resolved_base,
+                rel_bad_dir,
+                new_commit=commit_bad,
+                unit_name="silvasonic-api.service",
+                models_override=models_list,
+            )
+        )
+
+        schema_existing = (
+            sorted(rel_schema_dir.glob("silvasonic-*.tar.zst")) if rel_schema_dir.is_dir() else []
+        )
+        schema_path = (
+            schema_existing[0]
+            if len(schema_existing) == 1
+            else create_schema_upgrade_bundle(
+                resolved_base,
+                rel_schema_dir,
+                new_commit=commit_schema,
+                models_override=models_list,
+            )
+        )
+
+        prev_info: BundleInfo | None = None
+        if base_info.min_schema_version >= 2:
+            prev_existing = (
+                sorted(rel_prev_dir.glob("silvasonic-*.tar.zst")) if rel_prev_dir.is_dir() else []
+            )
+            prev_path = (
+                prev_existing[0]
+                if len(prev_existing) == 1
+                else create_previous_schema_bundle(
+                    resolved_base,
+                    rel_prev_dir,
+                    new_commit=commit_prev,
+                    models_override=models_list,
+                )
+            )
+            prev_info = read_bundle_info(prev_path)
+
+        payload = {
+            "base_bundle": str(resolved_base),
+            "models_cache": str(models_cache_dir.resolve()),
+            "release_a": _bundle_info_to_dict(read_bundle_info(a_path)),
+            "release_b": _bundle_info_to_dict(read_bundle_info(b_path)),
+            "release_b_failing": _bundle_info_to_dict(read_bundle_info(bad_path)),
+            "release_b_schema": _bundle_info_to_dict(read_bundle_info(schema_path)),
+            "release_prev": _bundle_info_to_dict(prev_info) if prev_info is not None else None,
+        }
+        tmp_manifest = derived_root / f".derived-manifest.{os.getpid()}.json"
+        tmp_manifest.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp_manifest, manifest_path)
+        return manifest_path
+
+
+def find_derived_bundles(
+    base_tarball: Path,
+    *,
+    derived_base: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> DerivedBundleSet:
+    """Locate already-derived box bundles from the manifest JSON without repacking (D3, M1)."""
+    source = os.environ if env is None else env
+    raw_override = source.get(BOX_DERIVED_MANIFEST_ENV, "").strip()
+    if raw_override:
+        manifest_path = Path(raw_override).expanduser()
+    else:
+        resolved_base = base_tarball.resolve()
+        derived_key = compute_derived_cache_key(resolved_base)
+        root_parent = (
+            derived_base if derived_base is not None else (resolved_base.parent / "derived")
+        )
+        manifest_path = root_parent / derived_key / "derived-manifest.json"
+    return _load_derived_manifest(manifest_path, expected_base=base_tarball)

@@ -17,6 +17,7 @@ from silvasonic.test_utils.station_box.box import (
 from silvasonic.test_utils.station_box.bundle import (
     BoxError,
     compute_bundle_content_key,
+    ensure_derived_bundles,
     ensure_stage2_bundle,
     host_arch,
 )
@@ -62,12 +63,17 @@ def main(argv: list[str] | None = None) -> int:
                 cache_root=repo_root / ".tmp" / "box-images",
             )
             bundle_path = ensure_stage2_bundle(repo_root, arch=arch)
+            derived_manifest = ensure_derived_bundles(
+                bundle_path,
+                derived_base=repo_root / ".tmp" / "box-derived",
+            )
             print(
                 json.dumps(
                     {
                         "arch": arch,
                         "box_image": box_image,
                         "bundle_path": str(bundle_path),
+                        "derived_manifest": str(derived_manifest),
                     }
                 )
             )
