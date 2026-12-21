@@ -209,6 +209,8 @@ addopts = "-v --durations=10 --import-mode=importlib"
 # An ini option, not in addopts: the test scripts replace addopts (scripts/test.py).
 # A misspelt tier marker would otherwise select nothing and pass.
 strict_markers = true
+tmp_path_retention_policy = "failed"
+tmp_path_retention_count = 1
 env_files = [".env"] # Tells pytest-dotenv where the single source of truth is
 markers = [
     "unit: fast, isolated tests without external dependencies.",
