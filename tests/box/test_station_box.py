@@ -670,7 +670,15 @@ def test_case_f_update_across_schema_change_and_rollback(
 def test_case_f_real_previous_schema_version_migrates_to_head(
     station_box: StationBox, box_bundles: BoxBundles
 ) -> None:
-    """R4(f) & L5: real schema N-1 -> N migration forward and back via --restore-database."""
+    """R4(f) & L5: real schema N-1 -> N migration forward and DB restore on rollback.
+
+    ``release_prev`` is derived from the head bundle with migration ``N`` dropped
+    (head Python code on schema ``N - 1``), so this test proves the real latest
+    SQL migration forward (plus full ``accept_station.py`` on ``N``) and database
+    restoration via ``rollback --restore-database`` (``user_version`` and columns
+    back to ``N - 1``). End-to-end post-rollback acceptance with matching code and
+    schema is proved by ``test_case_f_update_across_schema_change_and_rollback``.
+    """
     schema_n = box_bundles.release_a.min_schema_version
     if schema_n < 2 or box_bundles.release_prev is None:
         pytest.skip("requires at least 2 real SQL migrations")

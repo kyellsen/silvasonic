@@ -649,15 +649,18 @@ def _prepare_box() -> tuple[int, dict[str, str]]:
 
     box_image = str(payload.get("box_image", "")).strip()
     bundle_path = str(payload.get("bundle_path", "")).strip()
-    if not box_image or not bundle_path:
+    derived_manifest = str(payload.get("derived_manifest", "")).strip()
+    if not box_image or not bundle_path or not derived_manifest:
         print_error(f"Station-in-a-box preparation returned incomplete payload: {payload!r}")
         return 1, {}
 
     print_success(f"Box image ready: {box_image}")
     print_success(f"Stage 2 bundle ready: {bundle_path}")
+    print_success(f"Derived bundles manifest ready: {derived_manifest}")
     return 0, {
         "SILVASONIC_BOX_IMAGE": box_image,
         "SILVASONIC_BOX_BUNDLE": bundle_path,
+        "SILVASONIC_BOX_DERIVED_MANIFEST": derived_manifest,
     }
 
 
