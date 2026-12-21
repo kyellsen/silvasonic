@@ -548,18 +548,28 @@ class IdleIoCounts:
     listings_delta: int
 
 
+def _read_rchar() -> tuple[int, int]:
+    """Read process ``rchar`` (bytes read via read/pread syscalls) and the read size itself."""
+    raw = Path("/proc/self/io").read_bytes()
+    for line in raw.splitlines():
+        if line.startswith(b"rchar:"):
+            return int(line.split()[1]), len(raw)
+    return 0, len(raw)
+
+
 async def measure_idle_indexer_io(
     db_path: Path, recordings_dir: Path, *, run_probe_scan: bool = False
 ) -> IdleIoCounts:
     """Run one cold cycle followed by one idle cycle and count DB pages and dir entries.
 
     Measures:
-    - ``db_statements``: SQL statements executed during the idle cycle.
-    - ``db_pages_read``: database pages read (0 whenever ``db_statements == 0``;
-      counted via SQLite's ``sqlite_stmt`` / ``before_cursor_execute`` + page
-      delta if any statement executes).
+    - ``db_statements``: SQL statements executed during the measured cycle.
+    - ``db_pages_read``: actual SQLite pages fetched from disk/OS page cache,
+      measured by flushing SQLite's in-process page cache (``PRAGMA shrink_memory``)
+      before the cycle and summing ``/proc/self/io`` ``rchar`` bytes read inside
+      ``before_cursor_execute``..``after_cursor_execute`` divided by ``PRAGMA page_size``.
     - ``total_dir_entries``: every directory entry yielded by ``os.scandir`` or
-      returned by ``os.listdir`` during the idle cycle.
+      returned by ``os.listdir`` during the cycle.
     - ``stream_dir_entries``: entries read specifically inside ``data/{raw,processed}``.
     """
     engine = create_station_engine(db_path)
@@ -574,14 +584,27 @@ async def measure_idle_indexer_io(
     try:
         async with factory() as session:
             await indexer.index_recordings(session, recordings_dir, state=state)
+            page_size = int((await session.execute(text("PRAGMA page_size"))).scalar_one())
+            await session.execute(text("PRAGMA shrink_memory"))
+            await session.rollback()
 
         db_statements = 0
+        db_bytes_read = 0
+        rchar_start = 0
         total_dir_entries = 0
         stream_dir_entries = 0
 
-        def _on_exec(*_args: Any) -> None:
-            nonlocal db_statements
+        def _before_exec(*_args: Any) -> None:
+            nonlocal db_statements, rchar_start
             db_statements += 1
+            rchar_start, _ = _read_rchar()
+
+        def _after_exec(*_args: Any) -> None:
+            nonlocal db_bytes_read
+            rchar_end, self_read = _read_rchar()
+            delta = rchar_end - rchar_start - self_read
+            if delta > 0:
+                db_bytes_read += delta
 
         real_scandir = os.scandir
         real_listdir = os.listdir
@@ -630,7 +653,8 @@ async def measure_idle_indexer_io(
             return entries
 
         listings_before = state.listings
-        event.listen(engine.sync_engine, "before_cursor_execute", _on_exec)
+        event.listen(engine.sync_engine, "before_cursor_execute", _before_exec)
+        event.listen(engine.sync_engine, "after_cursor_execute", _after_exec)
         try:
             with (
                 patch.object(indexer.os, "scandir", _counting_scandir),
@@ -638,15 +662,17 @@ async def measure_idle_indexer_io(
             ):
                 async with factory() as session:
                     if run_probe_scan:
-                        await session.execute(text("SELECT count(*) FROM recordings"))
+                        await session.execute(text("SELECT sum(raw_size_bytes) FROM recordings"))
                     else:
                         await indexer.index_recordings(session, recordings_dir, state=state)
         finally:
-            event.remove(engine.sync_engine, "before_cursor_execute", _on_exec)
+            event.remove(engine.sync_engine, "before_cursor_execute", _before_exec)
+            event.remove(engine.sync_engine, "after_cursor_execute", _after_exec)
 
+        db_pages_read = (db_bytes_read + page_size - 1) // page_size if db_bytes_read > 0 else 0
         return IdleIoCounts(
             db_statements=db_statements,
-            db_pages_read=0 if db_statements == 0 else db_statements,
+            db_pages_read=db_pages_read,
             total_dir_entries=total_dir_entries,
             stream_dir_entries=stream_dir_entries,
             listings_delta=state.listings - listings_before,

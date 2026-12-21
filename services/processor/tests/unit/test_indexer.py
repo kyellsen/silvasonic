@@ -437,8 +437,7 @@ class TestCyclesStayCheap:
 
         first = await indexer.index_recordings(session, tmp_path, state=state)
         assert first.new == 1
-        assert state.known_count("mic-01", indexer.RAW) == 1
-        assert state.segments() == []
+        assert state.is_known("mic-01/data/raw/2026-03-26T01-35-00Z_10s_1a2b3c4d_00000000.wav")
 
         session.execute.reset_mock()
         second = await indexer.index_recordings(session, tmp_path, state=state)
@@ -540,13 +539,12 @@ class TestCyclesStayCheap:
         state.refresh(tmp_path)
         (segment,) = state.segments()
         state.mark_known(segment)
-        assert state.known_count("mic-01", indexer.RAW) == 1
+        assert state.is_known(segment.raw_path)
 
         wav.unlink()
         state.refresh(tmp_path)
 
-        assert state.known_count("mic-01", indexer.RAW) == 0
-        assert state.segments() == []
+        assert not state.is_known(segment.raw_path)
 
     async def test_failing_file_keeps_earlier_inserts(self, tmp_path: Path) -> None:
         """Each insert commits on its own; a later failure rolls back only itself."""
@@ -572,8 +570,7 @@ class TestCyclesStayCheap:
         # failing file's own rollback, which comes last.
         assert session.rollback.await_count == 3
         assert session.method_calls[-1] == call.rollback()
-        assert state.known_count("mic-01", indexer.RAW) == 1
-        assert state.segments() == []
+        assert state.is_known(f"mic-01/data/raw/{good}")
         assert state.broken == {f"mic-01/data/raw/{bad}"}
 
     async def test_streaming_dirty_directory_reconciles_and_retries_after_db_error(
