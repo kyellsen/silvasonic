@@ -637,6 +637,7 @@ class TestInBoxScriptsSyntaxAndDryCalls:
         )
         assert inst_spec is not None and inst_spec.loader is not None
         inst_mod = importlib.util.module_from_spec(inst_spec)
+        sys.modules["_box_test_install"] = inst_mod
         inst_spec.loader.exec_module(inst_mod)
 
         rc_spec = importlib.util.spec_from_file_location(
@@ -644,6 +645,7 @@ class TestInBoxScriptsSyntaxAndDryCalls:
         )
         assert rc_spec is not None and rc_spec.loader is not None
         rc_mod = importlib.util.module_from_spec(rc_spec)
+        sys.modules["_box_test_recorder_check"] = rc_mod
         rc_spec.loader.exec_module(rc_mod)
 
         doc, st, err = inst_mod.read_and_validate_status(

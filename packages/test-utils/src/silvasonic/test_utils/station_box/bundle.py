@@ -1,0 +1,792 @@
+"""Stage 2 release bundle building, content-keyed caching, and derived repacking (R2, R4).
+
+The Stage 2 bundle is built once per content of its inputs for the host's
+architecture via ``scripts/build_release.py --stage 2`` inside the pinned
+Debian 13 Rust container and cached below ``.tmp/box-bundles/``. Setting
+``SILVASONIC_BOX_BUNDLE=<path>`` uses a finished bundle directly.
+
+A second release for update tests (R2) is created by :func:`repack_bundle`
+without running a second Cargo/venv/web build: because ``<version>+<sha8>``
+keeps the exact same byte length when replacing the 8-character commit prefix,
+repacking updates ``manifest.json``, ``release.env``, ``venv/pyvenv.cfg``,
+``venv/bin/*`` script shebangs, and the contiguous embedded release string in
+``bin/silvasonic-recorder`` while recomputing every modified artifact's SHA-256
+and size. The same repacker builds the offline stand-in models bundle, the
+failing-service update bundle (R4c), and the additive schema-upgrade bundle
+(R4e/R4f).
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import fcntl
+import hashlib
+import importlib
+import io
+import json
+import os
+import platform
+import re
+import shutil
+import subprocess
+import tarfile
+import zipfile
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+#: Multi-arch Debian 13 (Trixie) slim base image digest (pinned in stage2-bundle.yml).
+DEBIAN13_IMAGE: str = (
+    "docker.io/library/debian:trixie-slim"
+    "@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0"
+)
+
+#: Multi-arch Debian 13 (Trixie) Rust builder digest (pinned in stage2-bundle.yml).
+RUST_DEBIAN13_IMAGE: str = (
+    "docker.io/library/rust:1.100-slim-trixie"
+    "@sha256:391b75c3f92c9be38199a8c5b93a4e05394f1b33e288aac99f327706f918a578"
+)
+
+#: Multi-arch uv image pinned to match services/*/Containerfile and stage2-bundle.yml.
+UV_IMAGE: str = "ghcr.io/astral-sh/uv:0.13.13"
+
+#: Environment variable supplying a finished Stage 2 bundle tarball.
+BOX_BUNDLE_ENV: str = "SILVASONIC_BOX_BUNDLE"
+
+_COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
+_MACHINE_TO_ARCH: dict[str, str] = {
+    "aarch64": "arm64",
+    "arm64": "arm64",
+    "x86_64": "amd64",
+    "amd64": "amd64",
+}
+_CHUNK_BYTES = 1024 * 1024
+
+#: Station packages shipped inside Stage 2 venvs (mirrors scripts/build_venv.py).
+_STATION_PACKAGE_DIRS: tuple[str, ...] = (
+    "packages/core",
+    "packages/apikit",
+    "packages/analysis",
+    "services/controller",
+    "services/processor",
+    "services/api",
+    "services/birdnet",
+    "services/bats",
+    "services/fleet-agent",
+    "services/network-helper",
+)
+
+_IGNORED_DIR_NAMES: frozenset[str] = frozenset(
+    {
+        "__pycache__",
+        ".git",
+        ".venv",
+        ".tmp",
+        ".svelte-kit",
+        "node_modules",
+        "build",
+        "e2e",
+        "test-results",
+        "tests",
+        "target",
+    }
+)
+
+
+class BoxError(RuntimeError):
+    """Raised when a station-in-a-box image, bundle, or container operation fails."""
+
+
+@dataclasses.dataclass(frozen=True)
+class BundleInfo:
+    """Parsed metadata of a Stage 2 release bundle tarball."""
+
+    tarball_path: Path
+    version: str
+    commit: str
+    release_id: str
+    target_arch: str
+    min_schema_version: int
+
+
+def host_arch() -> str:
+    """Return the host tarball architecture token (``amd64`` or ``arm64``)."""
+    machine = platform.machine().lower()
+    arch = _MACHINE_TO_ARCH.get(machine)
+    if arch is None:
+        raise BoxError(f"unsupported host architecture for station box: {machine!r}")
+    return arch
+
+
+def resolve_prebuilt_bundle(env: Mapping[str, str] | None = None) -> Path | None:
+    """Return the pre-built bundle path from ``SILVASONIC_BOX_BUNDLE``, or ``None``."""
+    source = os.environ if env is None else env
+    raw = source.get(BOX_BUNDLE_ENV, "").strip()
+    if not raw:
+        return None
+    path = Path(raw).expanduser()
+    if not path.is_file():
+        raise BoxError(f"{BOX_BUNDLE_ENV} points to a missing file: {path}")
+    return path.resolve()
+
+
+def _hash_tree(digest: Any, root: Path, rel_root: Path) -> None:
+    """Update ``digest`` deterministically with every regular file under ``rel_root``."""
+    if not rel_root.exists():
+        return
+    if rel_root.is_file():
+        rel = rel_root.relative_to(root).as_posix()
+        digest.update(f"F:{rel}\0".encode())
+        with rel_root.open("rb") as fh:
+            while chunk := fh.read(_CHUNK_BYTES):
+                digest.update(chunk)
+        digest.update(b"\0")
+        return
+
+    for dirpath, dirnames, filenames in os.walk(rel_root, followlinks=False):
+        dirnames[:] = sorted(d for d in dirnames if d not in _IGNORED_DIR_NAMES)
+        dp = Path(dirpath)
+        for fname in sorted(filenames):
+            if fname.endswith((".pyc", ".pyo")) or fname == ".DS_Store":
+                continue
+            fpath = dp / fname
+            if not fpath.is_file() or fpath.is_symlink():
+                continue
+            rel = fpath.relative_to(root).as_posix()
+            digest.update(f"F:{rel}\0".encode())
+            with fpath.open("rb") as fh:
+                while chunk := fh.read(_CHUNK_BYTES):
+                    digest.update(chunk)
+            digest.update(b"\0")
+
+
+def compute_bundle_content_key(repo_root: Path, *, arch: str, commit: str) -> str:
+    """Compute a 16-hex-char content key over every input of a Stage 2 release bundle."""
+    digest = hashlib.sha256()
+    digest.update(f"arch={arch}\ncommit={commit}\n".encode())
+    digest.update(f"builder={RUST_DEBIAN13_IMAGE}\nuv={UV_IMAGE}\n".encode())
+
+    single_files = (
+        "pyproject.toml",
+        "uv.lock",
+        ".python-version",
+        ".node-version",
+        "Cargo.toml",
+        "Cargo.lock",
+        "docs/api/openapi.yaml",
+        "config/defaults.yml",
+        "scripts/build_release.py",
+        "scripts/build_venv.py",
+        "scripts/model_assets.py",
+    )
+    for rel in single_files:
+        _hash_tree(digest, repo_root, repo_root / rel)
+
+    input_dirs = (
+        "crates",
+        "config/profiles",
+        "contracts",
+        "deploy/native",
+        "web",
+        *_STATION_PACKAGE_DIRS,
+    )
+    for rel_dir in input_dirs:
+        _hash_tree(digest, repo_root, repo_root / rel_dir)
+
+    return digest.hexdigest()[:16]
+
+
+def derive_second_commit(commit: str) -> str:
+    """Derive a deterministic, valid 40-hex commit SHA whose 8-char prefix differs."""
+    clean = commit.strip().lower()
+    if not _COMMIT_RE.match(clean):
+        raise BoxError(f"invalid commit SHA: {commit!r}")
+    flipped = "".join("0" if ch == "f" else f"{int(ch, 16) + 1:x}" for ch in clean[:8])
+    return flipped + clean[8:]
+
+
+def _decompress_zstd_to_file(src_zst: Path, dst_tar: Path) -> None:
+    try:
+        stdlib_zstd = importlib.import_module("compression.zstd")
+    except ImportError:
+        stdlib_zstd = None
+    if stdlib_zstd is not None:
+        with stdlib_zstd.open(src_zst, "rb") as in_fh, dst_tar.open("wb") as out_fh:
+            shutil.copyfileobj(in_fh, out_fh, _CHUNK_BYTES)
+        return
+    zstd_bin = shutil.which("zstd")
+    if zstd_bin is None:
+        raise BoxError("zstd CLI is required to decompress .tar.zst on Python <3.14")
+    proc = subprocess.run(
+        [zstd_bin, "-q", "-d", "-f", "-o", str(dst_tar), str(src_zst)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise BoxError(f"zstd decompression failed for {src_zst}: {proc.stderr.strip()}")
+
+
+def _compress_file_to_zstd(src_tar: Path, dst_zst: Path) -> None:
+    try:
+        stdlib_zstd = importlib.import_module("compression.zstd")
+    except ImportError:
+        stdlib_zstd = None
+    if stdlib_zstd is not None:
+        compressor = stdlib_zstd.ZstdCompressor()
+        with src_tar.open("rb") as in_fh, dst_zst.open("wb") as out_fh:
+            while chunk := in_fh.read(_CHUNK_BYTES):
+                compressed: bytes = compressor.compress(chunk)
+                if compressed:
+                    out_fh.write(compressed)
+            tail: bytes = compressor.flush()
+            if tail:
+                out_fh.write(tail)
+        return
+    zstd_bin = shutil.which("zstd")
+    if zstd_bin is None:
+        raise BoxError("zstd CLI is required to compress .tar.zst on Python <3.14")
+    proc = subprocess.run(
+        [zstd_bin, "-q", "-3", "-f", "-o", str(dst_zst), str(src_tar)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise BoxError(f"zstd compression failed for {src_tar}: {proc.stderr.strip()}")
+
+
+def read_bundle_info(tarball_path: Path) -> BundleInfo:
+    """Read ``manifest.json`` from a Stage 2 tarball and return its metadata."""
+    tmp_tar = tarball_path.with_name(f".{tarball_path.name}.inspect.{os.getpid()}.tar")
+    try:
+        _decompress_zstd_to_file(tarball_path, tmp_tar)
+        with tarfile.open(tmp_tar, mode="r:") as tf:
+            mf_fh = tf.extractfile("manifest.json")
+            if mf_fh is None:
+                raise BoxError(f"manifest.json missing from {tarball_path}")
+            manifest = json.loads(mf_fh.read().decode("utf-8"))
+    finally:
+        if tmp_tar.exists():
+            tmp_tar.unlink()
+
+    version = str(manifest["version"])
+    commit = str(manifest["commit"])
+    min_schema = int(manifest.get("min_schema_version") or 1)
+    return BundleInfo(
+        tarball_path=tarball_path,
+        version=version,
+        commit=commit,
+        release_id=f"{version}+{commit[:8]}",
+        target_arch=str(manifest["target_arch"]),
+        min_schema_version=min_schema,
+    )
+
+
+def create_standin_models_cache(cache_dir: Path) -> tuple[list[dict[str, Any]], Path]:
+    """Build deterministic offline stand-in model assets (one direct + one wheel archive).
+
+    Uses unreachable ``https://127.0.0.1:1/`` URLs so ``install.py --offline-models
+    --models-cache <dir>`` proves local verification and staging without touching
+    the network (same pattern as ``stage2-bundle.yml`` Proof 6).
+    """
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    direct_bytes = b"SILVASONIC-BOX-STANDIN-DIRECT-MODEL\n" * 16
+    member_bytes = b"SILVASONIC-BOX-STANDIN-ARCHIVE-MEMBER\n" * 16
+
+    direct_rel = "birdnet/box-standin-direct.onnx"
+    direct_path = cache_dir / direct_rel
+    direct_path.parent.mkdir(parents=True, exist_ok=True)
+    direct_path.write_bytes(direct_bytes)
+
+    whl_name = "box-standin-models-1.0.whl"
+    whl_path = cache_dir / whl_name
+    member_name = "pkg/box-standin-member.tflite"
+    with zipfile.ZipFile(whl_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zinfo = zipfile.ZipInfo(member_name, date_time=(2026, 12, 21, 0, 0, 0))
+        zf.writestr(zinfo, member_bytes)
+    whl_sha = hashlib.sha256(whl_path.read_bytes()).hexdigest()
+    whl_url = f"https://127.0.0.1:1/wheels/{whl_name}"
+
+    models: list[dict[str, Any]] = [
+        {
+            "id": "box-standin-direct",
+            "path": direct_rel,
+            "source_url": "https://127.0.0.1:1/models/box-standin-direct.onnx",
+            "size_bytes": len(direct_bytes),
+            "sha256": hashlib.sha256(direct_bytes).hexdigest(),
+            "license": "MIT",
+        },
+        {
+            "id": "box-standin-archive",
+            "path": "birdnet/box-standin-member.tflite",
+            "source_url": whl_url,
+            "size_bytes": len(member_bytes),
+            "sha256": hashlib.sha256(member_bytes).hexdigest(),
+            "license": "MIT",
+            "archive_url": whl_url,
+            "archive_sha256": whl_sha,
+            "archive_member": member_name,
+        },
+    ]
+    return models, cache_dir
+
+
+def _retag_member_bytes(
+    name: str,
+    data: bytes,
+    *,
+    old_release_id: str,
+    new_release_id: str,
+) -> tuple[bytes, bool]:
+    """Update embedded ``old_release_id`` references in a repacked release member."""
+    if old_release_id == new_release_id:
+        return data, False
+
+    old_b = old_release_id.encode("ascii")
+    new_b = new_release_id.encode("ascii")
+    if len(old_b) != len(new_b):
+        raise BoxError(
+            f"release id length mismatch: {old_release_id!r} ({len(old_b)}) vs "
+            f"{new_release_id!r} ({len(new_b)})"
+        )
+
+    if name == "bin/silvasonic-recorder":
+        if old_b not in data:
+            raise BoxError(
+                f"bin/silvasonic-recorder does not contain embedded release id {old_release_id!r}"
+            )
+        return data.replace(old_b, new_b), True
+
+    if name == "release.env":
+        return f"SILVASONIC_RELEASE_VERSION={new_release_id}\n".encode(), True
+
+    if name == "venv/pyvenv.cfg":
+        old_prefix = f"/opt/silvasonic/releases/{old_release_id}/".encode("ascii")
+        new_prefix = f"/opt/silvasonic/releases/{new_release_id}/".encode("ascii")
+        if old_prefix in data:
+            return data.replace(old_prefix, new_prefix), True
+        return data, False
+
+    if name.startswith("venv/bin/") and data.startswith(b"#!"):
+        old_prefix = f"/opt/silvasonic/releases/{old_release_id}/".encode("ascii")
+        new_prefix = f"/opt/silvasonic/releases/{new_release_id}/".encode("ascii")
+        if old_prefix in data:
+            return data.replace(old_prefix, new_prefix), True
+        return data, False
+
+    return data, False
+
+
+def _arch_token_from_target(target_arch: str) -> str:
+    if target_arch == "aarch64":
+        return "arm64"
+    if target_arch == "x86_64":
+        return "amd64"
+    raise BoxError(f"unsupported manifest target_arch: {target_arch!r}")
+
+
+def repack_bundle(
+    source_tarball: Path,
+    output_dir: Path,
+    *,
+    new_commit: str | None = None,
+    modified_files: Mapping[str, bytes] | None = None,
+    extra_files: Mapping[str, tuple[bytes, bool, str]] | None = None,
+    models_override: list[dict[str, Any]] | None = None,
+    min_schema_version_override: int | None = None,
+    output_name: str | None = None,
+) -> Path:
+    """Create a derived Stage 2 ``.tar.zst`` from ``source_tarball`` without rebuilding.
+
+    Streams unmodified tar members directly from the decompressed archive so
+    repacking a full Stage 2 tarball finishes in seconds with bounded memory.
+    """
+    if new_commit is not None:
+        cleaned_commit = new_commit.strip().lower()
+        if not _COMMIT_RE.match(cleaned_commit):
+            raise BoxError(f"invalid new_commit SHA: {new_commit!r}")
+    else:
+        cleaned_commit = None
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    pid = os.getpid()
+    in_tar = output_dir / f".repack-in-{pid}.tar"
+    out_tar = output_dir / f".repack-out-{pid}.tar"
+    tmp_zst = output_dir / f".repack-out-{pid}.tar.zst"
+
+    mods = dict(modified_files or {})
+    extras = dict(extra_files or {})
+
+    try:
+        _decompress_zstd_to_file(source_tarball, in_tar)
+
+        with tarfile.open(in_tar, mode="r:") as src_tf:
+            mf_fh = src_tf.extractfile("manifest.json")
+            if mf_fh is None:
+                raise BoxError(f"manifest.json missing in {source_tarball}")
+            manifest: dict[str, Any] = json.loads(mf_fh.read().decode("utf-8"))
+
+            version = str(manifest["version"])
+            old_commit = str(manifest["commit"])
+            target_commit = cleaned_commit or old_commit
+            old_release_id = f"{version}+{old_commit[:8]}"
+            new_release_id = f"{version}+{target_commit[:8]}"
+            arch_token = _arch_token_from_target(str(manifest["target_arch"]))
+
+            artifact_by_path: dict[str, dict[str, Any]] = {
+                str(entry["path"]): dict(entry) for entry in manifest["artifacts"]
+            }
+
+            missing_mods = sorted(set(mods) - set(artifact_by_path))
+            if missing_mods:
+                raise BoxError(f"modified_files not present in source bundle: {missing_mods}")
+            colliding_extras = sorted(set(extras) & set(artifact_by_path))
+            if colliding_extras:
+                raise BoxError(f"extra_files already exist in source bundle: {colliding_extras}")
+
+            # Track replacements for manifest updates and streaming output.
+            replaced_payloads: dict[str, bytes] = {}
+            retag_candidates = {"bin/silvasonic-recorder", "release.env", "venv/pyvenv.cfg"}
+
+            members_in = [
+                m for m in src_tf.getmembers() if m.isfile() and m.name != "manifest.json"
+            ]
+            for member in members_in:
+                if member.name in mods:
+                    payload = mods[member.name]
+                    replaced_payloads[member.name] = payload
+                    artifact_by_path[member.name]["size_bytes"] = len(payload)
+                    artifact_by_path[member.name]["sha256"] = hashlib.sha256(payload).hexdigest()
+                elif old_release_id != new_release_id and (
+                    member.name in retag_candidates or member.name.startswith("venv/bin/")
+                ):
+                    fh = src_tf.extractfile(member)
+                    if fh is None:
+                        raise BoxError(f"unreadable tar member: {member.name}")
+                    raw_bytes = fh.read()
+                    updated, changed = _retag_member_bytes(
+                        member.name,
+                        raw_bytes,
+                        old_release_id=old_release_id,
+                        new_release_id=new_release_id,
+                    )
+                    if changed:
+                        replaced_payloads[member.name] = updated
+                        artifact_by_path[member.name]["size_bytes"] = len(updated)
+                        artifact_by_path[member.name]["sha256"] = hashlib.sha256(
+                            updated
+                        ).hexdigest()
+
+            for rel, (payload, is_exec, kind) in sorted(extras.items()):
+                artifact_by_path[rel] = {
+                    "path": rel,
+                    "kind": kind,
+                    "size_bytes": len(payload),
+                    "sha256": hashlib.sha256(payload).hexdigest(),
+                    "executable": is_exec,
+                }
+
+            manifest["commit"] = target_commit
+            manifest["artifacts"] = [artifact_by_path[k] for k in sorted(artifact_by_path)]
+            if models_override is not None:
+                manifest["models"] = models_override
+            if min_schema_version_override is not None:
+                manifest["min_schema_version"] = min_schema_version_override
+
+            manifest_bytes = (json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode(
+                "utf-8"
+            )
+
+            # Write deterministic sorted PAX tar.
+            src_by_name = {m.name: m for m in members_in}
+            all_names = sorted({*src_by_name, *extras, "manifest.json"})
+            mtime = members_in[0].mtime if members_in else 0
+
+            with tarfile.open(out_tar, mode="w", format=tarfile.PAX_FORMAT) as dst_tf:
+                for name in all_names:
+                    info = tarfile.TarInfo(name=name)
+                    info.mtime = mtime
+                    info.uid = 0
+                    info.gid = 0
+                    info.uname = "root"
+                    info.gname = "root"
+                    if name == "manifest.json":
+                        info.size = len(manifest_bytes)
+                        info.mode = 0o644
+                        dst_tf.addfile(info, io.BytesIO(manifest_bytes))
+                    elif name in extras:
+                        payload, is_exec, _kind = extras[name]
+                        info.size = len(payload)
+                        info.mode = 0o755 if is_exec else 0o644
+                        dst_tf.addfile(info, io.BytesIO(payload))
+                    elif name in replaced_payloads:
+                        src_m = src_by_name[name]
+                        payload = replaced_payloads[name]
+                        info.size = len(payload)
+                        info.mode = 0o755 if (src_m.mode & 0o111) else 0o644
+                        dst_tf.addfile(info, io.BytesIO(payload))
+                    else:
+                        src_m = src_by_name[name]
+                        info.size = src_m.size
+                        info.mode = 0o755 if (src_m.mode & 0o111) else 0o644
+                        fh = src_tf.extractfile(src_m)
+                        if fh is None:
+                            raise BoxError(f"unreadable tar member: {name}")
+                        with fh:
+                            dst_tf.addfile(info, fh)
+
+        _compress_file_to_zstd(out_tar, tmp_zst)
+        final_name = output_name or f"silvasonic-{new_release_id}-linux-{arch_token}.tar.zst"
+        final_path = output_dir / final_name
+        tmp_zst.chmod(0o644)
+        os.replace(tmp_zst, final_path)
+        return final_path
+    finally:
+        for leftover in (in_tar, out_tar, tmp_zst):
+            if leftover.exists():
+                leftover.unlink()
+
+
+def create_failing_service_bundle(
+    source_tarball: Path,
+    output_dir: Path,
+    *,
+    new_commit: str,
+    unit_name: str = "silvasonic-api.service",
+    models_override: list[dict[str, Any]] | None = None,
+) -> Path:
+    """Derive a Stage 2 update bundle whose ``unit_name`` fails immediately after switch (R4c)."""
+    unit_rel = f"deploy/native/stage2/systemd/{unit_name}"
+    tmp_tar = output_dir / f".inspect-fail-{os.getpid()}.tar"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        _decompress_zstd_to_file(source_tarball, tmp_tar)
+        with tarfile.open(tmp_tar, mode="r:") as tf:
+            fh = tf.extractfile(unit_rel)
+            if fh is None:
+                raise BoxError(f"unit {unit_rel!r} missing from {source_tarball}")
+            unit_text = fh.read().decode("utf-8")
+    finally:
+        if tmp_tar.exists():
+            tmp_tar.unlink()
+
+    lines = unit_text.splitlines()
+    new_lines: list[str] = []
+    replaced = False
+    for line in lines:
+        if line.startswith("ExecStart="):
+            new_lines.append("ExecStart=/bin/false")
+            replaced = True
+        elif line.startswith(("Restart=", "Type=")):
+            if line.startswith("Type="):
+                new_lines.append("Type=simple")
+            else:
+                new_lines.append("Restart=no")
+        else:
+            new_lines.append(line)
+    if not replaced:
+        raise BoxError(f"no ExecStart= line found in {unit_rel}")
+    broken_bytes = ("\n".join(new_lines) + "\n").encode("utf-8")
+
+    return repack_bundle(
+        source_tarball,
+        output_dir,
+        new_commit=new_commit,
+        modified_files={unit_rel: broken_bytes},
+        models_override=models_override,
+    )
+
+
+def create_schema_upgrade_bundle(
+    source_tarball: Path,
+    output_dir: Path,
+    *,
+    new_commit: str,
+    models_override: list[dict[str, Any]] | None = None,
+) -> Path:
+    """Derive a Stage 2 bundle with one additive SQL migration (``N -> N + 1``) (R4e, R4f)."""
+    tmp_tar = output_dir / f".inspect-mig-{os.getpid()}.tar"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        _decompress_zstd_to_file(source_tarball, tmp_tar)
+        with tarfile.open(tmp_tar, mode="r:") as tf:
+            mf_fh = tf.extractfile("manifest.json")
+            if mf_fh is None:
+                raise BoxError(f"manifest.json missing from {source_tarball}")
+            manifest = json.loads(mf_fh.read().decode("utf-8"))
+            cur_schema = int(manifest.get("min_schema_version") or 0)
+            mig_dir_prefix: str | None = None
+            for entry in manifest["artifacts"]:
+                rel = str(entry["path"])
+                if (
+                    rel.endswith("/0001_baseline.sql")
+                    or "/silvasonic/core/database/migrations/" in rel
+                ):
+                    mig_dir_prefix = rel.rsplit("/", 1)[0]
+                    break
+    finally:
+        if tmp_tar.exists():
+            tmp_tar.unlink()
+
+    if mig_dir_prefix is None:
+        raise BoxError(f"could not locate core/database/migrations inside {source_tarball}")
+    if cur_schema < 1:
+        raise BoxError(f"source bundle has invalid min_schema_version={cur_schema!r}")
+
+    next_schema = cur_schema + 1
+    mig_rel = f"{mig_dir_prefix}/{next_schema:04d}_box_schema_probe.sql"
+    mig_sql = (
+        b"-- Synthetic additive migration for station-in-a-box schema upgrade/rollback test.\n"
+        b"CREATE TABLE _box_schema_probe (\n"
+        b"    id INTEGER PRIMARY KEY,\n"
+        b"    note TEXT NOT NULL\n"
+        b");\n"
+        b"INSERT INTO _box_schema_probe (note) VALUES ('migrated');\n"
+    )
+
+    return repack_bundle(
+        source_tarball,
+        output_dir,
+        new_commit=new_commit,
+        extra_files={mig_rel: (mig_sql, False, "python_env")},
+        models_override=models_override,
+        min_schema_version_override=next_schema,
+    )
+
+
+def _git_head(repo_root: Path) -> str:
+    proc = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise BoxError(f"failed to resolve git HEAD in {repo_root}: {proc.stderr.strip()}")
+    sha = proc.stdout.strip().lower()
+    if not _COMMIT_RE.match(sha):
+        raise BoxError(f"unexpected git HEAD SHA: {sha!r}")
+    return sha
+
+
+def _ensure_web_build(repo_root: Path, web_out_dir: Path) -> Path:
+    """Reuse existing ``web/build`` when present, otherwise build the SPA with ``pnpm``."""
+    existing = repo_root / "web" / "build"
+    if (existing / "index.html").is_file():
+        return existing
+
+    pnpm = shutil.which("pnpm")
+    if pnpm is None:
+        raise BoxError(
+            "web/build/index.html is missing and 'pnpm' is not on PATH; "
+            "run 'pnpm --dir web install --frozen-lockfile && pnpm --dir web run build' "
+            "or pass SILVASONIC_BOX_BUNDLE=<path>"
+        )
+    web_dir = repo_root / "web"
+    install_res = subprocess.run(
+        [pnpm, "install", "--frozen-lockfile"],
+        cwd=web_dir,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if install_res.returncode != 0:
+        raise BoxError(f"pnpm install failed: {install_res.stderr.strip()}")
+    build_res = subprocess.run(
+        [pnpm, "run", "build"],
+        cwd=web_dir,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if build_res.returncode != 0 or not (existing / "index.html").is_file():
+        raise BoxError(f"pnpm run build failed: {build_res.stderr.strip()}")
+    web_out_dir.mkdir(parents=True, exist_ok=True)
+    return existing
+
+
+def ensure_stage2_bundle(
+    repo_root: Path,
+    *,
+    cache_root: Path | None = None,
+    arch: str | None = None,
+    env: Mapping[str, str] | None = None,
+    builder_image: str | None = None,
+) -> Path:
+    """Return a Stage 2 bundle tarball, building once per input content inside Debian 13.
+
+    Honours ``SILVASONIC_BOX_BUNDLE=<path>`` without building. Otherwise caches
+    the tarball under ``<repo_root>/.tmp/box-bundles/<key>-<arch>/`` with an
+    exclusive file lock so parallel xdist workers share one build.
+    """
+    prebuilt = resolve_prebuilt_bundle(env=env)
+    if prebuilt is not None:
+        return prebuilt
+
+    from silvasonic.test_utils.station_box.box import ensure_builder_image
+
+    target_arch = arch or host_arch()
+    commit = _git_head(repo_root)
+    key = compute_bundle_content_key(repo_root, arch=target_arch, commit=commit)
+    base_cache = cache_root or (repo_root / ".tmp" / "box-bundles")
+    bundle_dir = base_cache / f"{key}-{target_arch}"
+    bundle_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = base_cache / ".build.lock"
+
+    with lock_path.open("w", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        existing = sorted(bundle_dir.glob(f"silvasonic-*-linux-{target_arch}.tar.zst"))
+        if len(existing) == 1 and existing[0].is_file():
+            return existing[0]
+
+        web_build_dir = _ensure_web_build(repo_root, base_cache / "web")
+        image = builder_image or ensure_builder_image(cache_root=repo_root / ".tmp" / "box-images")
+        cargo_cache = repo_root / ".tmp" / "box-cache" / "cargo-target"
+        uv_cache = repo_root / ".tmp" / "box-cache" / "uv"
+        cargo_cache.mkdir(parents=True, exist_ok=True)
+        uv_cache.mkdir(parents=True, exist_ok=True)
+
+        cmd = [
+            "podman",
+            "run",
+            "--rm",
+            "--security-opt=label=disable",
+            f"-v={repo_root.resolve()}:/work:ro",
+            f"-v={web_build_dir.resolve()}:/web-build:ro",
+            f"-v={bundle_dir.resolve()}:/out:rw",
+            f"-v={cargo_cache.resolve()}:/cache/cargo-target:rw",
+            f"-v={uv_cache.resolve()}:/cache/uv:rw",
+            "-w=/work",
+            "-e=UV_CACHE_DIR=/cache/uv",
+            image,
+            "bash",
+            "-euo",
+            "pipefail",
+            "-c",
+            (
+                "git config --global --add safe.directory /work && "
+                "python3 scripts/build_release.py "
+                f"--arch {target_arch} "
+                "--stage 2 "
+                f"--commit {commit} "
+                "--build-venv "
+                "--uv-bin /usr/local/bin/uv "
+                "--web-dir /web-build "
+                "--target-dir /cache/cargo-target "
+                "--output-dir /out "
+                "--verify-debian13-abi"
+            ),
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            raise BoxError(
+                f"Stage 2 bundle build failed (exit {proc.returncode}):\n"
+                f"STDOUT:\n{proc.stdout[-4000:]}\nSTDERR:\n{proc.stderr[-4000:]}"
+            )
+
+        built = sorted(bundle_dir.glob(f"silvasonic-*-linux-{target_arch}.tar.zst"))
+        if len(built) != 1:
+            raise BoxError(f"expected 1 built Stage 2 tarball in {bundle_dir}, found {built}")
+        return built[0]
