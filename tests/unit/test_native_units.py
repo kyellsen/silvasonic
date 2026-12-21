@@ -88,6 +88,7 @@ _VERIFY_MISSING_UNIT_MARKERS: tuple[str, ...] = (
 _EXPECTED_STAGE2_UNITS: frozenset[str] = frozenset(
     {
         "silvasonic.target",
+        "silvasonic-database-recover.service",
         "silvasonic-database-migrate.service",
         "silvasonic-controller.service",
         "silvasonic-processor.service",
@@ -101,6 +102,7 @@ _EXPECTED_STAGE2_UNITS: frozenset[str] = frozenset(
 
 _STAGE2_PYTHON_SERVICES: frozenset[str] = frozenset(
     {
+        "silvasonic-database-recover.service",
         "silvasonic-database-migrate.service",
         "silvasonic-controller.service",
         "silvasonic-processor.service",
@@ -183,6 +185,7 @@ _PROTECT_CLOCK_EXCEPTIONS: dict[str, str] = {
 }
 
 _NO_WATCHDOG_EXCEPTIONS: dict[str, str] = {
+    "silvasonic-database-recover.service": "Type=oneshot schema recovery exits on completion.",
     "silvasonic-database-migrate.service": "Type=oneshot schema migration exits on completion.",
     "silvasonic-network-helper.service": (
         "Type=notify Unix-socket daemon without a watchdog loop (signals READY=1 and STOPPING=1)."
@@ -500,11 +503,131 @@ class TestStage2UnitSetAndDirectives:
             "/opt/silvasonic/current/venv/bin/python -m silvasonic.core.database.migrate "
             '--database "${SILVASONIC_DATA_ROOT}/database/silvasonic.db"'
         ]
+        assert "silvasonic-database-recover.service" in _tokens(unit, "Unit", "Requires")
+        assert "silvasonic-database-recover.service" in _tokens(unit, "Unit", "After")
         before = set(_tokens(unit, "Unit", "Before"))
         assert before >= _DB_CLIENT_SERVICES, (
             f"database-migrate Before= missing {_DB_CLIENT_SERVICES - before}"
         )
         assert "WatchdogSec" not in service
+
+    def test_database_recover_unit_directives_and_sandbox_parity(self) -> None:
+        recover = _parse_unit(_STAGE2_SYSTEMD_DIR / "silvasonic-database-recover.service")
+        migrate_unit = _parse_unit(_STAGE2_SYSTEMD_DIR / "silvasonic-database-migrate.service")
+        service = recover["Service"]
+
+        assert service.get("Type") == ["oneshot"]
+        assert service.get("RemainAfterExit") == ["yes"]
+        assert service.get("User") == ["silvasonic"]
+        assert service.get("Group") == ["silvasonic"]
+        assert "/etc/silvasonic/station.env" in service.get("EnvironmentFile", [])
+        assert service["ExecStart"] == [
+            "/opt/silvasonic/current/venv/bin/python -m silvasonic.core.database.recover "
+            '--database "${SILVASONIC_DATA_ROOT}/database/silvasonic.db"'
+        ]
+        assert "silvasonic-database-migrate.service" in _tokens(recover, "Unit", "Before")
+        assert _tokens(recover, "Service", "ReadWritePaths") == ["/var/lib/silvasonic/database"]
+        assert "WatchdogSec" not in service
+
+        # ADR-0056 §2.4: recover unit carries the exact sandbox and limits of the migration unit.
+        for key in (
+            "MemoryHigh",
+            "MemoryMax",
+            "CPUQuota",
+            "IOWeight",
+            "OOMScoreAdjust",
+            "Nice",
+            "NoNewPrivileges",
+            "PrivateTmp",
+            "ProtectSystem",
+            "ProtectHome",
+            "ProtectKernelTunables",
+            "ProtectKernelModules",
+            "ProtectKernelLogs",
+            "ProtectControlGroups",
+            "ProtectClock",
+            "LockPersonality",
+            "RestrictSUIDSGID",
+            "RestrictRealtime",
+            "RestrictNamespaces",
+            "CapabilityBoundingSet",
+            "AmbientCapabilities",
+            "DevicePolicy",
+            "MemoryDenyWriteExecute",
+            "PrivateNetwork",
+            "IPAddressDeny",
+            "RestrictAddressFamilies",
+            "InaccessiblePaths",
+            "ReadWritePaths",
+        ):
+            assert service.get(key) == migrate_unit["Service"].get(key), (
+                f"recover unit sandbox/limit directive {key} differs from migrate unit: "
+                f"{service.get(key)!r} vs {migrate_unit['Service'].get(key)!r}"
+            )
+
+    def test_no_recorder_unit_names_database_recover_directly_or_transitively(self) -> None:
+        """ADR-0056 P1 R6: prove from unit files that no Recorder path names database-recover."""
+        udev_rule = (_NATIVE_DIR / "udev" / "90-silvasonic-recorder.rules").read_text(
+            encoding="utf-8"
+        )
+        assert "silvasonic-database-recover" not in udev_rule
+
+        # Parse every native systemd unit/slice/target/drop-in file into a dependency graph.
+        all_files: list[Path] = [
+            *(p for p in _SYSTEMD_DIR.iterdir() if p.is_file()),
+            *(p for p in _STAGE2_SYSTEMD_DIR.iterdir() if p.is_file()),
+            _CADDY_DROPIN,
+        ]
+        # Directed edges: unit -> referenced units (dependencies, ordering, slice, install links).
+        forward_edges: dict[str, set[str]] = defaultdict(set)
+        reverse_from_recover: dict[str, set[str]] = defaultdict(set)
+        for path in all_files:
+            name = "caddy.service" if path == _CADDY_DROPIN else path.name
+            parsed = _parse_unit(path)
+            for section, keys in (
+                ("Unit", ("Requires", "Wants", "BindsTo", "PartOf", "Requisite", "After")),
+                ("Service", ("Slice",)),
+            ):
+                for key in keys:
+                    for target in _tokens(parsed, section, key):
+                        forward_edges[name].add(target)
+            for section, keys in (
+                ("Unit", ("Before", "PartOf", "Requires", "Wants")),
+                ("Install", ("RequiredBy", "WantedBy")),
+            ):
+                for key in keys:
+                    for target in _tokens(parsed, section, key):
+                        reverse_from_recover[name].add(target)
+            # Also account for reverse Unit/Install directives pointing TO a unit.
+            for target in _tokens(parsed, "Unit", "Before"):
+                forward_edges[target].add(name)
+            for key in ("RequiredBy", "WantedBy"):
+                for target in _tokens(parsed, "Install", key):
+                    forward_edges[target].add(name)
+
+        def _reachable(graph: dict[str, set[str]], start: str) -> set[str]:
+            seen: set[str] = set()
+            stack = [start]
+            while stack:
+                node = stack.pop()
+                for nxt in graph.get(node, ()):
+                    if nxt not in seen:
+                        seen.add(nxt)
+                        stack.append(nxt)
+            return seen
+
+        for recorder_root in ("silvasonic-recorder@.service", "silvasonic-capture.slice"):
+            deps = _reachable(forward_edges, recorder_root)
+            assert "silvasonic-database-recover.service" not in deps, (
+                f"{recorder_root} transitively reaches silvasonic-database-recover.service: {deps}"
+            )
+            assert "silvasonic-database-migrate.service" not in deps, (
+                f"{recorder_root} transitively reaches silvasonic-database-migrate.service: {deps}"
+            )
+
+        from_recover = _reachable(reverse_from_recover, "silvasonic-database-recover.service")
+        assert "silvasonic-recorder@.service" not in from_recover
+        assert "silvasonic-capture.slice" not in from_recover
 
     def test_controller_unit_directives(self) -> None:
         unit = _parse_unit(_STAGE2_SYSTEMD_DIR / "silvasonic-controller.service")
@@ -1195,6 +1318,7 @@ class TestNativeMemoryBudgetAndQos:
         expected_limits: dict[str, tuple[int, int, str | None, str | None, str, int, int]] = {
             # name: (MemHigh, MemMax, CPUWeight, CPUQuota, IOWeight, OOM, Nice)
             "caddy.service.d/silvasonic.conf": (48, 64, "50", "50%", "50", 300, 0),
+            "silvasonic-database-recover.service": (192, 256, None, "50%", "100", 300, 0),
             "silvasonic-database-migrate.service": (192, 256, None, "50%", "100", 300, 0),
             "silvasonic-controller.service": (128, 160, "100", "100%", "100", 300, 0),
             "silvasonic-processor.service": (240, 288, "80", "100%", "80", 300, 5),
@@ -1233,6 +1357,7 @@ class TestNativeMemoryBudgetAndQos:
         recorder = _oom(_SYSTEMD_DIR / "silvasonic-recorder@.service")
         infra = {
             "caddy": _oom(_CADDY_DROPIN),
+            "database-recover": _oom(_STAGE2_SYSTEMD_DIR / "silvasonic-database-recover.service"),
             "database-migrate": _oom(_STAGE2_SYSTEMD_DIR / "silvasonic-database-migrate.service"),
             "controller": _oom(_STAGE2_SYSTEMD_DIR / "silvasonic-controller.service"),
             "processor": _oom(_STAGE2_SYSTEMD_DIR / "silvasonic-processor.service"),
@@ -1700,13 +1825,17 @@ class TestTmpfilesJournaldAndReadWritePathsParity:
     def test_stage2_units_var_lib_read_write_paths_match_adr_0042_table(self) -> None:
         adr_rw = _adr_0042_var_lib_rw_paths()
         for unit_name in sorted(_STAGE2_PYTHON_SERVICES):
-            assert unit_name in adr_rw, f"{unit_name} missing from ADR-0042 §2.10 table"
             unit = _parse_unit(_STAGE2_SYSTEMD_DIR / unit_name)
             unit_var_lib = {
                 token.lstrip("-")
                 for token in _tokens(unit, "Service", "ReadWritePaths")
                 if token.lstrip("-").startswith("/var/lib/silvasonic")
             }
+            if unit_name == "silvasonic-database-recover.service":
+                # Added by ADR-0056 §2.4 with write access to the database directory only.
+                assert unit_var_lib == {"/var/lib/silvasonic/database"}
+                continue
+            assert unit_name in adr_rw, f"{unit_name} missing from ADR-0042 §2.10 table"
             assert unit_var_lib == adr_rw[unit_name], (
                 f"{unit_name} /var/lib/silvasonic ReadWritePaths mismatch: "
                 f"unit={sorted(unit_var_lib)} vs ADR-0042 §2.10={sorted(adr_rw[unit_name])}"

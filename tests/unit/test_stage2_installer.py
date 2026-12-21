@@ -51,6 +51,7 @@ _ARCH_MAP: dict[str, tuple[str, str]] = {
 }
 
 _STAGE2_SERVICE_UNITS: tuple[str, ...] = (
+    "silvasonic-database-recover.service",
     "silvasonic-database-migrate.service",
     "silvasonic-controller.service",
     "silvasonic-processor.service",
@@ -9722,3 +9723,55 @@ class TestS218Review1M1DerivedRecorderCheckTimeout:
         sym = tmp_path / "sym.json"
         sym.symlink_to(seg120)
         assert fn(30.0, sym) == 30.0
+
+    def test_p1_r7_restarts_database_recover_when_present_and_skips_for_older_release(
+        self, tmp_path: Path
+    ) -> None:
+        """ADR-0056 P1 R7: installer restarts recover before migrate when shipped, skips if not."""
+        root, _ = _setup_station_root(tmp_path)
+        bin_dir, log_file, _ = _install_fake_tools(tmp_path, root=root)
+        _init_station_env(bin_dir, root)
+
+        # 1. Install older release (without silvasonic-database-recover.service).
+        tb_old, _ = _build_stage2_tarball(
+            tmp_path / "old",
+            version="0.13.0",
+            commit="a" * 40,
+            stage=2,
+            exclude_paths={"deploy/native/stage2/systemd/silvasonic-database-recover.service"},
+        )
+        log_file.write_text("", encoding="utf-8")
+        rc1, out1 = _run_installer(
+            bin_dir, ["--root", str(root), "install", "--skip-models", str(tb_old)]
+        )
+        assert rc1 == 0, out1
+        calls1 = [c["args"] for c in _read_calls(log_file) if c["tool"] == "systemctl"]
+        assert ["restart", "silvasonic-database-recover.service"] not in calls1
+        assert ["restart", "silvasonic-database-migrate.service"] in calls1
+
+        # 2. Upgrade to P1 release (ships silvasonic-database-recover.service).
+        tb_new, _ = _build_stage2_tarball(
+            tmp_path / "new",
+            version="0.14.0",
+            commit="b" * 40,
+            stage=2,
+        )
+        log_file.write_text("", encoding="utf-8")
+        rc2, out2 = _run_installer(
+            bin_dir, ["--root", str(root), "install", "--skip-models", str(tb_new)]
+        )
+        assert rc2 == 0, out2
+        calls2 = [c["args"] for c in _read_calls(log_file) if c["tool"] == "systemctl"]
+        assert ["restart", "silvasonic-database-recover.service"] in calls2
+        assert ["restart", "silvasonic-database-migrate.service"] in calls2
+        assert calls2.index(["restart", "silvasonic-database-recover.service"]) < calls2.index(
+            ["restart", "silvasonic-database-migrate.service"]
+        )
+
+        # 3. Roll back to older release without recover unit -> must NOT restart absent unit.
+        log_file.write_text("", encoding="utf-8")
+        rc3, out3 = _run_installer(bin_dir, ["--root", str(root), "rollback"])
+        assert rc3 == 0, out3
+        calls3 = [c["args"] for c in _read_calls(log_file) if c["tool"] == "systemctl"]
+        assert ["restart", "silvasonic-database-recover.service"] not in calls3
+        assert ["restart", "silvasonic-database-migrate.service"] in calls3
