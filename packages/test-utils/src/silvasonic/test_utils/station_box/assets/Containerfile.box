@@ -47,14 +47,14 @@ RUN apt-get update -qq \
     && ln -sf /dev/null /etc/systemd/system/dpkg-db-backup.timer
 
 COPY udevadm_shim.sh /usr/local/bin/udevadm
+COPY box_init.sh /usr/local/lib/silvasonic-box/box_init.sh
 COPY box_event_wait.py /usr/local/lib/silvasonic-box/box_event_wait.py
 COPY box_db_continuity.py /usr/local/lib/silvasonic-box/box_db_continuity.py
 COPY standin_recorder.py /usr/local/lib/silvasonic-box/standin_recorder.py
-RUN chmod 0755 /usr/local/bin/udevadm /usr/local/lib/silvasonic-box/box_event_wait.py \
+RUN chmod 0755 /usr/local/bin/udevadm /usr/local/lib/silvasonic-box/box_init.sh \
+        /usr/local/lib/silvasonic-box/box_event_wait.py \
     && chmod 0644 /usr/local/lib/silvasonic-box/standin_recorder.py \
         /usr/local/lib/silvasonic-box/box_db_continuity.py
 
 STOPSIGNAL SIGRTMIN+3
-# In a container systemd leaves mount propagation private, and then no service sees its
-# LoadCredential= directory; on a host it is shared from the start.
-CMD ["/bin/sh", "-c", "mount --make-rshared / && exec /lib/systemd/systemd"]
+CMD ["/usr/local/lib/silvasonic-box/box_init.sh"]

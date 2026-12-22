@@ -95,6 +95,13 @@ def _read_db_state(box: StationBox) -> dict[str, Any]:
     return parsed
 
 
+def _assert_accepted(box: StationBox) -> None:
+    """The station passes its own acceptance; a failure names the check and its issues."""
+    rc, doc, _ = box.run_accept_station(skip_recorder=True, window_s=5)
+    failed = [check for check in doc["checks"] if not check.get("ok")]
+    assert rc == 0 and doc.get("ok") is True, json.dumps(failed, indent=1)
+
+
 def _install_kill_hook(
     box: StationBox,
     *,
@@ -257,8 +264,7 @@ def test_case_b_update_to_second_bundle_and_standin_recorder(
 
     # Stop the stand-in fixture and verify accept_station.py passes on Release B.
     station_box.exec(["systemctl", "stop", rec_unit], check=True)
-    acc_rc, acc_doc, _ = station_box.run_accept_station(skip_recorder=True, window_s=5)
-    assert acc_rc == 0 and acc_doc.get("ok") is True, acc_doc
+    _assert_accepted(station_box)
 
 
 def test_case_c_failed_service_after_switch_rolls_back_automatically(
@@ -300,8 +306,7 @@ def test_case_c_failed_service_after_switch_rolls_back_automatically(
     )
 
     station_box.exec(["systemctl", "stop", rec_unit], check=True)
-    acc_rc, acc_doc, _ = station_box.run_accept_station(skip_recorder=True, window_s=5)
-    assert acc_rc == 0 and acc_doc.get("ok") is True, acc_doc
+    _assert_accepted(station_box)
 
 
 def test_case_d_manual_rollback(station_box: StationBox, box_bundles: BoxBundles) -> None:
@@ -326,7 +331,7 @@ def test_case_d_manual_rollback(station_box: StationBox, box_bundles: BoxBundles
     rb_rc, rb_doc, rb_res = station_box.run_installer(["rollback"])
     assert rb_rc == 0, f"rollback failed: {rb_res.stdout}\n{rb_res.stderr}"
     assert rb_doc.get("ok") is True
-    assert rb_doc.get("release_id") == box_bundles.release_a.release_id
+    assert rb_doc.get("current") == box_bundles.release_a.release_id
     assert rb_doc.get("changed") is True
     pid_after_rb = station_box.assert_standin_recording(
         _BOX_RECORDER_INSTANCE, expected_release_id=box_bundles.release_a.release_id
@@ -337,7 +342,7 @@ def test_case_d_manual_rollback(station_box: StationBox, box_bundles: BoxBundles
     rb2_rc, rb2_doc, _ = station_box.run_installer(["rollback"])
     assert rb2_rc == 0 and rb2_doc.get("ok") is True
     assert rb2_doc.get("changed") is False
-    assert rb2_doc.get("release_id") == box_bundles.release_a.release_id
+    assert rb2_doc.get("current") == box_bundles.release_a.release_id
     assert (
         station_box.assert_standin_recording(
             _BOX_RECORDER_INSTANCE, expected_release_id=box_bundles.release_a.release_id
@@ -346,8 +351,7 @@ def test_case_d_manual_rollback(station_box: StationBox, box_bundles: BoxBundles
     )
 
     station_box.exec(["systemctl", "stop", rec_unit], check=True)
-    acc_rc, acc_doc, _ = station_box.run_accept_station(skip_recorder=True, window_s=5)
-    assert acc_rc == 0 and acc_doc.get("ok") is True, acc_doc
+    _assert_accepted(station_box)
 
 
 def test_case_e1_hard_kill_during_unpack_and_restart(
@@ -416,8 +420,7 @@ def test_case_e1_hard_kill_during_unpack_and_restart(
     assert up_rc == 0, f"re-run install failed: {up_res.stdout}\n{up_res.stderr}"
     assert up_doc.get("release_id") == rel_b_id
 
-    acc_rc, acc_doc, _ = station_box.run_accept_station(skip_recorder=True, window_s=5)
-    assert acc_rc == 0 and acc_doc.get("ok") is True, acc_doc
+    _assert_accepted(station_box)
 
 
 def test_case_e2_hard_kill_after_switch_and_restart(
@@ -483,8 +486,7 @@ def test_case_e2_hard_kill_after_switch_and_restart(
     assert up_rc == 0, f"converge after switch kill failed: {up_res.stdout}\n{up_res.stderr}"
     assert up_doc.get("release_id") == box_bundles.release_b.release_id
 
-    acc_rc, acc_doc, _ = station_box.run_accept_station(skip_recorder=True, window_s=5)
-    assert acc_rc == 0 and acc_doc.get("ok") is True, acc_doc
+    _assert_accepted(station_box)
 
 
 def _kill_after_pre_switch_migration(box: StationBox, bundles: BoxBundles) -> tuple[str, str]:
@@ -492,16 +494,14 @@ def _kill_after_pre_switch_migration(box: StationBox, bundles: BoxBundles) -> tu
     _, cache = _bootstrap_release_a(box, bundles)
     tar_schema = box.stage_tarball(bundles.release_b_schema.tarball_path, refresh_scripts=False)
 
-    # Pre-seed 3 older dummy backups so _prune_db_backups always invokes runuser right
-    # after _save_last_migration_record wrote /opt/silvasonic/last-migration.json and
-    # strictly before current switches away from Release A.
-    for idx in (1, 2, 3):
-        box.write_file(
-            f"/var/lib/silvasonic/database/silvasonic.db.pre-migration-20260101T00000{idx}Z",
-            "older-backup-placeholder\n",
-            mode=0o644,
-            owner="silvasonic:silvasonic",
-        )
+    # The installer prunes old backups through runuser right after it wrote
+    # last-migration.json and before it switches current: that call is the kill point. The
+    # migration step has pruned by then, so the hook refills three old backups on every
+    # runuser call; the last one before the prune reads the migrated schema version.
+    old_backups = " ".join(
+        f"/var/lib/silvasonic/database/silvasonic.db.pre-migration-20260101T00000{idx}Z"
+        for idx in (1, 2, 3)
+    )
 
     _install_kill_hook(
         box,
@@ -509,6 +509,7 @@ def _kill_after_pre_switch_migration(box: StationBox, bundles: BoxBundles) -> tu
         real_binary="/usr/sbin/runuser",
         config={
             "BOX_HOOK_TRIGGER_FILE": "/opt/silvasonic/last-migration.json",
+            "BOX_HOOK_REFILL": old_backups,
             "BOX_HOOK_READY_FILE": "/run/box-kill-ready",
         },
     )
@@ -597,8 +598,7 @@ def test_case_e3_hard_kill_after_migration_recovers_on_rerun(
     assert up_rc == 0, f"re-run after migration kill failed: {up_res.stdout}\n{up_res.stderr}"
     assert up_doc.get("release_id") == box_bundles.release_b_schema.release_id
 
-    acc_rc, acc_doc, _ = station_box.run_accept_station(skip_recorder=True, window_s=5)
-    assert acc_rc == 0 and acc_doc.get("ok") is True, acc_doc
+    _assert_accepted(station_box)
 
 
 @pytest.mark.xfail(
@@ -727,8 +727,7 @@ def test_case_f_update_across_schema_change_and_rollback(
     assert db_after["station_id"] == station_id_before
     _verify_continuity_data(station_box, expected_data)
 
-    acc_up_rc, acc_up_doc, _ = station_box.run_accept_station(skip_recorder=True, window_s=5)
-    assert acc_up_rc == 0 and acc_up_doc.get("ok") is True, acc_up_doc
+    _assert_accepted(station_box)
 
     # Rollback without explicit DB choice must refuse (exit 3, D5).
     ref_rc, ref_doc, _ = station_box.run_installer(["rollback"])
@@ -739,7 +738,7 @@ def test_case_f_update_across_schema_change_and_rollback(
     rb_rc, rb_doc, rb_res = station_box.run_installer(["rollback", "--restore-database"])
     assert rb_rc == 0, f"schema rollback failed: {rb_res.stdout}\n{rb_res.stderr}"
     assert rb_doc.get("ok") is True
-    assert rb_doc.get("release_id") == box_bundles.release_a.release_id
+    assert rb_doc.get("current") == box_bundles.release_a.release_id
     assert rb_doc.get("database_restored") is True
 
     db_restored = _read_db_state(station_box)
@@ -755,8 +754,7 @@ def test_case_f_update_across_schema_change_and_rollback(
     )
     assert set_aside.stdout.strip()
 
-    acc_rb_rc, acc_rb_doc, _ = station_box.run_accept_station(skip_recorder=True, window_s=5)
-    assert acc_rb_rc == 0 and acc_rb_doc.get("ok") is True, acc_rb_doc
+    _assert_accepted(station_box)
 
     # ADR-0056 §6.2: update again across the same move (past last-migration.json and .rollback-*).
     up2_rc, up2_doc, up2_res = station_box.run_installer(
@@ -769,8 +767,7 @@ def test_case_f_update_across_schema_change_and_rollback(
     assert db_again["station_id"] == station_id_before
     _verify_continuity_data(station_box, expected_data)
 
-    acc_up2_rc, acc_up2_doc, _ = station_box.run_accept_station(skip_recorder=True, window_s=5)
-    assert acc_up2_rc == 0 and acc_up2_doc.get("ok") is True, acc_up2_doc
+    _assert_accepted(station_box)
 
 
 def test_case_f_real_previous_schema_version_migrates_to_head(
@@ -857,8 +854,7 @@ def test_case_f_real_previous_schema_version_migrates_to_head(
     )
     assert backups.stdout.strip()
 
-    acc_rc, acc_doc, _ = station_box.run_accept_station(skip_recorder=True, window_s=5)
-    assert acc_rc == 0 and acc_doc.get("ok") is True, acc_doc
+    _assert_accepted(station_box)
 
     # Cross the real migration backwards: bare rollback must refuse, --restore-database succeeds.
     ref_rc, ref_doc, _ = station_box.run_installer(["rollback"])
@@ -867,7 +863,7 @@ def test_case_f_real_previous_schema_version_migrates_to_head(
     rb_rc, rb_doc, rb_res = station_box.run_installer(["rollback", "--restore-database"])
     assert rb_rc == 0, f"real-schema rollback failed: {rb_res.stdout}\n{rb_res.stderr}"
     assert rb_doc.get("ok") is True
-    assert rb_doc.get("release_id") == box_bundles.release_prev.release_id
+    assert rb_doc.get("current") == box_bundles.release_prev.release_id
     assert rb_doc.get("database_restored") is True
 
     db_back = _read_db_state(station_box)
@@ -891,5 +887,4 @@ def test_case_f_real_previous_schema_version_migrates_to_head(
     assert db_head2["user_version"] == schema_n
     _verify_continuity_data(station_box, expected_data)
 
-    acc2_rc, acc2_doc, _ = station_box.run_accept_station(skip_recorder=True, window_s=5)
-    assert acc2_rc == 0 and acc2_doc.get("ok") is True, acc2_doc
+    _assert_accepted(station_box)

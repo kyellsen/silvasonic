@@ -15,6 +15,8 @@
 #   BOX_HOOK_SYMLINK_PATH     triggers when this symlink points to BOX_HOOK_SYMLINK_TARGET
 #   BOX_HOOK_SYMLINK_TARGET   expected readlink value for BOX_HOOK_SYMLINK_PATH
 #   BOX_HOOK_MATCH_ARG        triggers when any positional arg equals this string
+#   BOX_HOOK_REFILL           space-separated files created, if absent, before the real binary
+#                             runs, owned like their directory (feeds a later cleanup)
 #   BOX_HOOK_HOLD_S           seconds to sleep while waiting for SIGKILL (default: 300)
 set -eu
 
@@ -68,5 +70,12 @@ if [ "$any_condition" -eq 1 ] && [ "$should_trigger" -eq 1 ]; then
         sleep "$HOLD_S"
     fi
 fi
+
+for refill in ${BOX_HOOK_REFILL:-}; do
+    if [ ! -e "$refill" ]; then
+        printf 'placeholder\n' > "$refill"
+        chown --reference="$(dirname "$refill")" "$refill"
+    fi
+done
 
 exec "$REAL_BIN" "$@"

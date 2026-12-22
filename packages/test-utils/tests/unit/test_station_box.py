@@ -954,7 +954,7 @@ class TestBundleRepacking:
 class TestInBoxScriptsSyntaxAndDryCalls:
     """Out-of-reach verification: syntax-check and dry-call every shell & Python asset."""
 
-    @pytest.mark.parametrize("script_name", ["udevadm_shim.sh", "kill_hook.sh"])
+    @pytest.mark.parametrize("script_name", ["box_init.sh", "udevadm_shim.sh", "kill_hook.sh"])
     def test_shell_scripts_pass_sh_syntax_check(self, script_name: str) -> None:
         script = ASSETS_DIR / script_name
         assert script.is_file()
@@ -1122,10 +1122,51 @@ class TestInBoxScriptsSyntaxAndDryCalls:
         for name in scripts:
             assert (out_dir / name).read_text(encoding="utf-8").startswith("#!/usr/bin/env")
 
-    def test_box_shares_mounts_so_services_see_their_credentials(self) -> None:
-        """Without shared propagation LoadCredential= hands a box service nothing."""
+    def test_box_init_prepares_mounts_and_controllers_before_systemd(self, tmp_path: Path) -> None:
+        """Without it services get no credentials, and an early exec costs every memory reading."""
         containerfile = (ASSETS_DIR / "Containerfile.box").read_text(encoding="utf-8")
-        assert "mount --make-rshared / && exec /lib/systemd/systemd" in containerfile
+        assert 'CMD ["/usr/local/lib/silvasonic-box/box_init.sh"]' in containerfile
+
+        log = tmp_path / "log"
+        for name in ("mount", "init"):
+            tool = tmp_path / name
+            tool.write_text(f'#!/bin/sh\necho "{name} $*" >> {log}\n', encoding="utf-8")
+            tool.chmod(0o755)
+        proc = subprocess.run(
+            ["sh", str(ASSETS_DIR / "box_init.sh")],
+            env={
+                "PATH": f"{tmp_path}:{os.environ['PATH']}",
+                "BOX_CGROUP_ROOT": str(tmp_path / "cgroup"),
+                "BOX_INIT": str(tmp_path / "init"),
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert log.read_text(encoding="utf-8").split() == ["mount", "--make-rshared", "/", "init"]
+        cgroup = tmp_path / "cgroup"
+        assert (cgroup / "init.scope" / "cgroup.procs").read_text(encoding="utf-8").strip()
+        controllers = (cgroup / "cgroup.subtree_control").read_text(encoding="utf-8")
+        assert "+memory" in controllers
+
+    def test_kill_hook_refills_missing_files_only(self, tmp_path: Path) -> None:
+        kept, missing = tmp_path / "kept", tmp_path / "missing"
+        kept.write_text("real", encoding="utf-8")
+        proc = subprocess.run(
+            ["sh", str(ASSETS_DIR / "kill_hook.sh")],
+            env={
+                **os.environ,
+                "BOX_HOOK_REAL": "/bin/true",
+                "BOX_HOOK_READY_FILE": str(tmp_path / "ready"),
+                "BOX_HOOK_REFILL": f"{kept} {missing}",
+            },
+            check=False,
+        )
+        assert proc.returncode == 0
+        assert kept.read_text(encoding="utf-8") == "real"
+        assert missing.read_text(encoding="utf-8") == "placeholder\n"
+        assert not (tmp_path / "ready").exists()
 
     def test_exec_hands_input_text_to_the_command(self, tmp_path: Path) -> None:
         """Like podman, the fake drops stdin without ``-i``: write_file wrote empty files."""

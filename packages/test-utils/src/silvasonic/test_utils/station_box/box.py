@@ -50,6 +50,7 @@ ASSETS_DIR: Path = Path(__file__).resolve().parent / "assets"
 #: Files hashed into the box image content key.
 _BOX_IMAGE_FILES: tuple[str, ...] = (
     "Containerfile.box",
+    "box_init.sh",
     "udevadm_shim.sh",
     "box_event_wait.py",
     "box_db_continuity.py",
