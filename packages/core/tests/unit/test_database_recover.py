@@ -832,3 +832,89 @@ class TestRecoverFaultHooksAndHygiene:
             e["event"] == "recover.pending_finalize_failed" and e["level"] == "warning"
             for e in events
         ), events
+
+    def test_r3_l1_kill_after_move_sidecars_reuses_set_aside_preserving_wal_through_prune(
+        self, tmp_path: Path
+    ) -> None:
+        """Review 3 L1: kill between sidecar move and replace keeps WAL with named set-aside."""
+        db_path = tmp_path / "silvasonic.db"
+        _make_db_at(db_path)
+        conn = connect(db_path)
+        try:
+            conn.execute("INSERT INTO modules (id, enabled, updated_at) VALUES ('initial', 1, 1)")
+        finally:
+            conn.close()
+        mig.run(db_path, available=next_release(REBUILD_MODULES))
+        assert schema_version(db_path) == V + 1
+
+        # Hold a read transaction in a child process so _acquire_write_lock_and_reread cannot
+        # checkpoint the WAL-only row into the main file, then SIGKILL the child at the crash
+        # point (simulating a power cut with an open reader and a live WAL).
+        holder_script = (
+            "import sqlite3, sys, time\n"
+            f"r = sqlite3.connect({str(db_path)!r}, isolation_level=None)\n"
+            "r.execute('BEGIN')\n"
+            "r.execute('SELECT count(*) FROM modules').fetchall()\n"
+            f"w = sqlite3.connect({str(db_path)!r}, isolation_level=None)\n"
+            "w.execute('PRAGMA wal_autocheckpoint = 0')\n"
+            "w.execute('BEGIN IMMEDIATE')\n"
+            'w.execute("INSERT INTO modules (id, enabled, updated_at) '
+            "VALUES ('wal-only', 1, 2)\")\n"
+            "w.execute('COMMIT')\n"
+            "w.close()\n"
+            "sys.stdout.write('READY\\n')\n"
+            "sys.stdout.flush()\n"
+            "time.sleep(60)\n"
+        )
+        holder = subprocess.Popen(
+            [sys.executable, "-c", holder_script],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            assert holder.stdout is not None
+            ready_line = holder.stdout.readline().strip()
+            assert ready_line == "READY", (
+                ready_line,
+                holder.stderr.read() if holder.stderr else "",
+            )
+
+            wal_path = db_path.with_name(db_path.name + "-wal")
+            assert wal_path.is_file() and wal_path.stat().st_size > 0
+
+            def _kill_after_sidecars(stage: str) -> None:
+                if stage == "recover.after_move_sidecars":
+                    raise _InjectedCrashError(stage)
+
+            with pytest.raises(_InjectedCrashError):
+                rec.run(db_path, fault_hook=_kill_after_sidecars)
+        finally:
+            holder.kill()
+            holder.wait(timeout=10)
+
+        # Re-run after the kill must reuse the pending marker's set-aside name so the WAL stays
+        # paired with the file recorded in the journal's ``restore`` entry.
+        res = rec.run(db_path)
+        assert res.action == "restored"
+        assert res.set_aside is not None
+        assert schema_version(db_path) == V
+
+        doc = _read_journal(db_path)
+        restore_entries = [e for e in doc["entries"] if e["kind"] == "restore"]
+        assert len(restore_entries) == 1
+        named_sa = tmp_path / restore_entries[0]["set_aside"]
+        assert named_sa == res.set_aside
+
+        # Verify the WAL-only row is readable from the named set-aside both before and after prune.
+        for phase in ("before_prune", "after_prune"):
+            sa_conn = sqlite3.connect(named_sa, isolation_level=None)
+            try:
+                ids = {str(r[0]) for r in sa_conn.execute("SELECT id FROM modules").fetchall()}
+            finally:
+                sa_conn.close()
+            assert "initial" in ids and "wal-only" in ids, (phase, ids)
+            if phase == "before_prune":
+                prune_res = mig.prune_set_aside(db_path)
+                assert prune_res.kept == named_sa
+                assert named_sa.is_file()

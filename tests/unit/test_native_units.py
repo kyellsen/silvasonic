@@ -702,6 +702,51 @@ class TestStage2UnitSetAndDirectives:
                 _NATIVE_DIR / "udev" / "90-silvasonic-recorder.rules",
             )
 
+    @pytest.mark.parametrize(
+        "seed_kind",
+        ["instance_dropin_requires", "parent_slice_requires", "parent_slice_dropin_requires"],
+    )
+    def test_r3_l6_recorder_isolation_proof_catches_instance_dropins_and_parent_slices(
+        self, tmp_path: Path, seed_kind: str
+    ) -> None:
+        """Review 3 L6: instance drop-ins and parent slices requiring DB units must fail proof."""
+        s1_dir = tmp_path / "systemd"
+        s2_dir = tmp_path / "stage2"
+        shutil.copytree(_SYSTEMD_DIR, s1_dir)
+        shutil.copytree(_STAGE2_SYSTEMD_DIR, s2_dir)
+
+        if seed_kind == "instance_dropin_requires":
+            dropin_dir = s1_dir / "silvasonic-recorder@mic0.service.d"
+            dropin_dir.mkdir()
+            (dropin_dir / "10-x.conf").write_text(
+                "[Unit]\nRequires=silvasonic-database-recover.service\n",
+                encoding="utf-8",
+            )
+        elif seed_kind == "parent_slice_requires":
+            parent_slice = s1_dir / "silvasonic.slice"
+            parent_slice.write_text(
+                parent_slice.read_text(encoding="utf-8").replace(
+                    "[Unit]\n",
+                    "[Unit]\nRequires=silvasonic-database-recover.service\n",
+                    1,
+                ),
+                encoding="utf-8",
+            )
+        else:
+            dropin_dir = s1_dir / "silvasonic.slice.d"
+            dropin_dir.mkdir()
+            (dropin_dir / "10-x.conf").write_text(
+                "[Unit]\nRequires=silvasonic-database-recover.service\n",
+                encoding="utf-8",
+            )
+
+        with pytest.raises(AssertionError):
+            self._assert_recorder_isolated_from_db_units(
+                (s1_dir, s2_dir),
+                (("caddy.service", _CADDY_DROPIN),),
+                _NATIVE_DIR / "udev" / "90-silvasonic-recorder.rules",
+            )
+
     def test_controller_unit_directives(self) -> None:
         unit = _parse_unit(_STAGE2_SYSTEMD_DIR / "silvasonic-controller.service")
         service = unit["Service"]
