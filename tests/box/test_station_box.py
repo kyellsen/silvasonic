@@ -109,6 +109,31 @@ def _assert_accepted(box: StationBox) -> None:
     assert rc == 0 and doc.get("ok") is True, json.dumps(failed, indent=1)
 
 
+#: How long an install may take to reach a kill point. It takes 75 s on an idle machine and
+#: flushes every file it unpacks, so a busy disk stretches it; the bound only catches a hang.
+_KILL_POINT_TIMEOUT_S = 300
+
+
+def _wait_for_kill_point(box: StationBox) -> None:
+    """Block until the kill hook of a running install reports that its point is reached."""
+    res = box.exec(
+        [
+            "python3",
+            "-I",
+            "-B",
+            "/usr/local/lib/silvasonic-box/box_event_wait.py",
+            "wait-file",
+            "/run/box-kill-ready",
+            "--timeout",
+            str(_KILL_POINT_TIMEOUT_S),
+        ],
+        timeout=_KILL_POINT_TIMEOUT_S + 15.0,
+        check=True,
+    )
+    if "EVENT:READY" not in res.stdout:
+        raise BoxError(f"kill hook never triggered: {res.stdout}\n{res.stderr}")
+
+
 def _install_kill_hook(
     box: StationBox,
     *,
@@ -480,21 +505,7 @@ def test_case_e2_hard_kill_after_switch_and_restart(
         env={"PATH": _BOX_HOOK_PATH},
     )
     try:
-        wait_res = station_box.exec(
-            [
-                "python3",
-                "-I",
-                "-B",
-                "/usr/local/lib/silvasonic-box/box_event_wait.py",
-                "wait-file",
-                "/run/box-kill-ready",
-                "--timeout",
-                "90",
-            ],
-            timeout=105.0,
-            check=True,
-        )
-        assert "EVENT:READY" in wait_res.stdout
+        _wait_for_kill_point(station_box)
         station_box.hard_kill()
     finally:
         reap_process(proc)
@@ -550,22 +561,7 @@ def _kill_after_pre_switch_migration(box: StationBox, bundles: BoxBundles) -> tu
         env={"PATH": _BOX_HOOK_PATH},
     )
     try:
-        wait_res = box.exec(
-            [
-                "python3",
-                "-I",
-                "-B",
-                "/usr/local/lib/silvasonic-box/box_event_wait.py",
-                "wait-file",
-                "/run/box-kill-ready",
-                "--timeout",
-                "90",
-            ],
-            timeout=105.0,
-            check=True,
-        )
-        if "EVENT:READY" not in wait_res.stdout:
-            raise BoxError(f"kill hook never triggered: {wait_res.stdout}\n{wait_res.stderr}")
+        _wait_for_kill_point(box)
         box.hard_kill()
     finally:
         reap_process(proc)
