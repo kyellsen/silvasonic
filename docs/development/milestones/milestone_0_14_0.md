@@ -61,7 +61,9 @@ The packages, their files, proofs, tiers and order are [ADR-0044 §5.8](../../ad
 - [ ] The rehearsal of the real `tryboot` on a card in the station's own Raspberry Pi (ADR-0044 §5.7); every case seen to fail once
 - [ ] The conversion of the first station, not started after 2026-12-30, and its first update from a local file
 
-**Not in this step** (ADR-0044 §5.1): the update server and pulling, channels and the staged rollout, the offline root CA (a bundle is signed all the same), the modes `auto` and `notify`, the update screens, RAUC, the image build in CI on a tag.
+- [ ] AB6, after the first step: a rollback by the operator across a schema change — the reverse of a trial's restore when that trial is not confirmed (ADR-0044 §5.4). Until it is merged the switcher refuses that rollback; due before the first update that raises the schema head
+
+**Not in this step** (ADR-0044 §5.1): a rollback by the operator to a slot with a lower schema head (AB6), the update server and pulling, channels and the staged rollout, the offline root CA (a bundle is signed all the same), the modes `auto` and `notify`, the update screens, RAUC, the image build in CI on a tag.
 
 ---
 
