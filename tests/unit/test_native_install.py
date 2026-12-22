@@ -2527,7 +2527,7 @@ class TestNativeInstaller:
 
         # 2. uninstall must fail AND remove zero host files under /etc.
         etc_before = _tree_digest(root / "etc")
-        managed_state = root / "opt" / "silvasonic" / "managed-host-files.json"
+        managed_state = root / "var" / "lib" / "silvasonic-install" / "managed-host-files.json"
         assert managed_state.is_file()
         c_un, out_un = _run_installer(bin_dir, ["--root", str(root), "uninstall"])
         assert c_un != 0, out_un

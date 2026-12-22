@@ -83,7 +83,9 @@ from silvasonic.core.database.migrate import (
     _next_seq,
     _sync,
     is_bare_filename,
+    pending_restore_path,
     read_journal,
+    read_pending_restore,
     required_space,
     write_journal_durable,
 )
@@ -166,9 +168,8 @@ class RecoverResult:
     spends_seq: int | None = None
 
 
-def _pending_restore_path(database: Path) -> Path:
-    """Path to the transient durable pending-restore marker beside ``database``."""
-    return database.with_name(f".{database.name}.recover-pending.json")
+_pending_restore_path = pending_restore_path
+_read_pending_restore = read_pending_restore
 
 
 def _cleanup_stale_recover_temps(database: Path) -> None:
@@ -216,42 +217,6 @@ def _write_pending_restore(database: Path, record: dict[str, Any]) -> Path:
             with contextlib.suppress(OSError):
                 tmp_path.unlink(missing_ok=True)
     return target
-
-
-def _read_pending_restore(database: Path) -> dict[str, Any] | None:
-    """Read and validate the pending-restore marker if present; return ``None`` if absent."""
-    path = _pending_restore_path(database)
-    if not _is_regular_file(path):
-        return None
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except OSError, UnicodeDecodeError, json.JSONDecodeError:
-        return None
-    if not isinstance(raw, dict):
-        return None
-    spends_seq = raw.get("spends_seq")
-    from_v = raw.get("from_version")
-    to_v = raw.get("to_version")
-    backup = raw.get("backup")
-    set_aside = raw.get("set_aside")
-    recorded_at = raw.get("recorded_at")
-    if (
-        not isinstance(spends_seq, int)
-        or isinstance(spends_seq, bool)
-        or spends_seq < 1
-        or not isinstance(from_v, int)
-        or isinstance(from_v, bool)
-        or from_v < 2
-        or not isinstance(to_v, int)
-        or isinstance(to_v, bool)
-        or to_v < 1
-        or to_v >= from_v
-        or not is_bare_filename(backup)
-        or not is_bare_filename(set_aside)
-        or not isinstance(recorded_at, str)
-    ):
-        return None
-    return raw
 
 
 def _clear_pending_restore(database: Path) -> None:
@@ -564,6 +529,8 @@ def _copy_and_swap_database(
     from_version: int,
     to_version: int,
     release: str | None,
+    reuse_set_aside_name: str | None = None,
+    reuse_recorded_at: str | None = None,
     fault_hook: Callable[[str], None] | None = None,
 ) -> tuple[Path, str]:
     """Copy ``backup_name`` into place durably, setting ``database`` and sidecars aside."""
@@ -584,6 +551,7 @@ def _copy_and_swap_database(
                 resolution="inspect the database path and replace it with a regular SQLite file",
             )
         orig_mode = st_db.st_mode & 0o777
+        orig_gid = st_db.st_gid
 
         b_fd = os.open(backup_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
         try:
@@ -611,6 +579,9 @@ def _copy_and_swap_database(
                             break
                         dst_fh.write(chunk)
                     dst_fh.flush()
+                    if os.fstat(dst_fh.fileno()).st_gid != orig_gid:
+                        with contextlib.suppress(PermissionError):
+                            os.fchown(dst_fh.fileno(), -1, orig_gid)
                     os.fchmod(dst_fh.fileno(), orig_mode)
                     os.fsync(dst_fh.fileno())
             finally:
@@ -623,7 +594,31 @@ def _copy_and_swap_database(
         if fault_hook is not None:
             fault_hook("recover.after_copy_tmp")
 
-        set_aside_name = _allocate_set_aside_name(db_name, dir_fd)
+        # Review 3 L1: when re-running after a kill between sidecar move and replace,
+        # reuse the pending marker's set-aside name so already-moved ``-wal``/``-shm``
+        # stay paired with the filename recorded in the ``restore`` entry.
+        already_linked = False
+        if reuse_set_aside_name is not None and is_bare_filename(reuse_set_aside_name):
+            if _exists_in_dir(reuse_set_aside_name, dir_fd):
+                st_sa = os.lstat(reuse_set_aside_name, dir_fd=dir_fd)
+                if (
+                    not stat.S_ISLNK(st_sa.st_mode)
+                    and stat.S_ISREG(st_sa.st_mode)
+                    and st_sa.st_dev == st_db.st_dev
+                    and st_sa.st_ino == st_db.st_ino
+                ):
+                    set_aside_name = reuse_set_aside_name
+                    already_linked = True
+                else:
+                    set_aside_name = _allocate_set_aside_name(db_name, dir_fd)
+            else:
+                set_aside_name = reuse_set_aside_name
+        else:
+            set_aside_name = _allocate_set_aside_name(db_name, dir_fd)
+
+        if reuse_recorded_at is not None and set_aside_name == reuse_set_aside_name:
+            recorded_at = reuse_recorded_at
+
         # Durable pending-restore marker written BEFORE swapping so a crash after
         # os.replace still finalizes the restore entry on next boot (review M1).
         _write_pending_restore(
@@ -640,12 +635,13 @@ def _copy_and_swap_database(
         )
 
         # Hard-link first so ``db_name`` never ceases to exist across a power cut.
-        try:
-            os.link(db_name, set_aside_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-        except OSError as exc:
-            if exc.errno not in (errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EXDEV):
-                raise
-            os.rename(db_name, set_aside_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        if not already_linked:
+            try:
+                os.link(db_name, set_aside_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            except OSError as exc:
+                if exc.errno not in (errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EXDEV):
+                    raise
+                os.rename(db_name, set_aside_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
 
         if fault_hook is not None:
             fault_hook("recover.after_link_set_aside")
@@ -662,7 +658,13 @@ def _copy_and_swap_database(
                     f"refusing non-regular SQLite sidecar {db_dir / side}",
                     resolution="inspect the SQLite sidecar path and remove any unexpected symlink",
                 )
-            os.rename(side, set_aside_name + suffix, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            dst_side = set_aside_name + suffix
+            if _exists_in_dir(dst_side, dir_fd):
+                # Previous run already moved the live sidecar to ``dst_side``; never clobber it.
+                with contextlib.suppress(OSError):
+                    os.unlink(side, dir_fd=dir_fd)
+            else:
+                os.rename(side, dst_side, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
 
         if fault_hook is not None:
             fault_hook("recover.after_move_sidecars")
@@ -746,10 +748,12 @@ def _complete_missing_db_pending_restore(
     replaced = False
     try:
         orig_mode = 0o644
+        orig_gid: int | None = None
         if _exists_in_dir(set_aside_name, dir_fd):
             st_sa = os.lstat(set_aside_name, dir_fd=dir_fd)
             if not stat.S_ISLNK(st_sa.st_mode) and stat.S_ISREG(st_sa.st_mode):
                 orig_mode = st_sa.st_mode & 0o777
+                orig_gid = st_sa.st_gid
 
         b_fd = os.open(backup_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
         try:
@@ -777,6 +781,9 @@ def _complete_missing_db_pending_restore(
                             break
                         dst_fh.write(chunk)
                     dst_fh.flush()
+                    if orig_gid is not None and os.fstat(dst_fh.fileno()).st_gid != orig_gid:
+                        with contextlib.suppress(PermissionError):
+                            os.fchown(dst_fh.fileno(), -1, orig_gid)
                     os.fchmod(dst_fh.fileno(), orig_mode)
                     os.fsync(dst_fh.fileno())
             finally:
@@ -895,11 +902,6 @@ def run(
             else:
                 _clear_pending_restore(database)
         return RecoverResult(action="nothing_to_do", before=version, after=version, head=head)
-
-    # V > H: stale pending marker from a kill BEFORE os.replace is discarded so we
-    # retry the restore cleanly.
-    if pending is not None:
-        _clear_pending_restore(database)
 
     if is_symlink:
         raise RecoverRefusalError(
@@ -1037,6 +1039,20 @@ def run(
             },
         )
 
+    reuse_set_aside_name: str | None = None
+    reuse_recorded_at: str | None = None
+    if (
+        pending is not None
+        and int(pending["spends_seq"]) == cand_seq
+        and int(pending["from_version"]) == version
+        and int(pending["to_version"]) == cand_from
+        and str(pending["backup"]) == backup_path.name
+    ):
+        reuse_set_aside_name = str(pending["set_aside"])
+        reuse_recorded_at = str(pending["recorded_at"])
+    elif pending is not None:
+        _clear_pending_restore(database)
+
     resolved_release = _current_release(release)
     set_aside, recorded_at = _copy_and_swap_database(
         database,
@@ -1045,6 +1061,8 @@ def run(
         from_version=version,
         to_version=cand_from,
         release=resolved_release,
+        reuse_set_aside_name=reuse_set_aside_name,
+        reuse_recorded_at=reuse_recorded_at,
         fault_hook=fault_hook,
     )
 

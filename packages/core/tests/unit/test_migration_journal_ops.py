@@ -984,3 +984,227 @@ class TestReview2MigrateFindings:
         assert schema_version(db_path) == V
         assert _completed_backups(db_path) == []
         assert [p for p in tmp_path.iterdir() if ".pre-migration-" in p.name] == []
+
+
+@pytest.mark.unit
+class TestReview3MigrateFindings:
+    """Reproducers for abp1 review round 3 findings (L2, L3, L7)."""
+
+    def test_r3_l2_prune_set_aside_protects_pending_restore_marker_target(
+        self, tmp_path: Path
+    ) -> None:
+        """Review 3 L2: set-aside pruning never deletes a pending marker's set-aside."""
+        from silvasonic.core.database import recover as rec
+
+        db_path = tmp_path / "silvasonic.db"
+        _make_station_db(db_path)
+
+        # Cycle 1: migrate V -> V+1, insert first-epoch row, complete restore #1.
+        step.run(db_path, available=next_release(REBUILD_MODULES))
+        conn1 = connect(db_path)
+        try:
+            conn1.execute(
+                "INSERT INTO modules (id, enabled, updated_at) VALUES ('first-epoch', 1, 1)"
+            )
+        finally:
+            conn1.close()
+        res1 = rec.run(db_path)
+        assert res1.action == "restored" and res1.set_aside is not None
+        sa1 = res1.set_aside
+
+        # Cycle 2: migrate V -> V+1 again, insert second-epoch row, kill after os.replace.
+        step.run(db_path, available=next_release(REBUILD_MODULES))
+        conn2 = connect(db_path)
+        try:
+            conn2.execute(
+                "INSERT INTO modules (id, enabled, updated_at) VALUES ('second-epoch', 1, 2)"
+            )
+        finally:
+            conn2.close()
+
+        def _kill_after_replace(stage: str) -> None:
+            if stage == "recover.after_replace_db":
+                raise _InjectedCrashError(stage)
+
+        with pytest.raises(_InjectedCrashError):
+            rec.run(db_path, fault_hook=_kill_after_replace)
+
+        pending = rec._read_pending_restore(db_path)
+        assert pending is not None
+        sa2 = tmp_path / str(pending["set_aside"])
+        assert sa2.is_file() and sa2 != sa1
+
+        # Prune set-aside before finalization runs: sa2 (named by pending marker) MUST survive!
+        prune_res = step.prune_set_aside(db_path)
+        assert sa2.is_file(), f"pending set-aside {sa2.name} was deleted: {prune_res}"
+        assert prune_res.kept == sa2
+        check_conn = connect(sa2)
+        try:
+            ids = {str(r[0]) for r in check_conn.execute("SELECT id FROM modules").fetchall()}
+        finally:
+            check_conn.close()
+        assert "second-epoch" in ids
+
+    @pytest.mark.parametrize(
+        ("timestamp", "expected_valid"),
+        [
+            ("2026-12-21T00:00:00Z", True),
+            ("2026-12-21t00:00:00z", True),
+            ("2026-12-21T00:00:00.123456Z", True),
+            ("2026-12-21T00:00:00+00:00", True),
+            ("2026-12-21T00:00:00-05:30", True),
+            ("2026-12-21T00:00:00.5+02:00", True),
+            ("2026-12-21T00:00:00+0100", False),
+            ("2026-12-21T00:00Z", False),
+            ("2026-12-21 00:00:00Z", False),
+            ("2026-12-21T00:00:00", False),
+            ("2026-12-21", False),
+            ("2026-12-21T00:00:00Z\n", False),
+            ("2026-13-21T00:00:00Z", False),
+            ("2026-12-21T25:00:00Z", False),
+            ("2026-12-21T00:00:00+25:00", False),
+            ("2026-12-21T00:00:60Z", False),
+            ("", False),
+            (1766275200, False),
+        ],
+    )
+    def test_r3_l3_stdlib_validator_and_pydantic_model_agree_on_all_timestamp_forms(
+        self, timestamp: object, expected_valid: bool
+    ) -> None:
+        """Review 3 L3: stdlib validator and Pydantic model agree on every timestamp form."""
+        from pydantic import ValidationError
+        from silvasonic.core.schemas.migration_journal import MigrationJournal
+
+        doc: dict[str, Any] = {
+            "contract_version": 1,
+            "entries": [
+                {
+                    "seq": 1,
+                    "kind": "migration",
+                    "state": "applied",
+                    "from_version": 7,
+                    "to_version": 8,
+                    "backup": "silvasonic.db.pre-migration-20261221T000000Z",
+                    "recorded_at": timestamp,
+                }
+            ],
+        }
+
+        stdlib_ok = True
+        try:
+            step._validate_journal_doc(doc, source=Path("migration-journal.json"))
+        except step.JournalError:
+            stdlib_ok = False
+
+        model_ok = True
+        try:
+            MigrationJournal.model_validate(doc)
+        except ValidationError:
+            model_ok = False
+
+        assert stdlib_ok is expected_valid, f"stdlib mismatch for {timestamp!r}"
+        assert model_ok is expected_valid, f"pydantic mismatch for {timestamp!r}"
+        assert stdlib_ok is model_ok, f"validators disagreed on {timestamp!r}"
+
+    @pytest.mark.parametrize("kill_stage", ["prune.before_journal_write", "prune.after_unlink"])
+    def test_r3_l7_backup_prune_kills_at_unused_hook_stages_converge(
+        self, tmp_path: Path, kill_stage: str
+    ) -> None:
+        """Review 3 L7: kills at prune.before_journal_write and prune.after_unlink converge."""
+        db_path = tmp_path / "silvasonic.db"
+        _make_station_db(db_path)
+
+        entries: list[dict[str, Any]] = []
+        for idx in range(1, 6):
+            bp = tmp_path / f"silvasonic.db.pre-migration-2026120{idx}T000000Z"
+            bp.write_bytes(f"backup-{idx}".encode())
+            entries.append(
+                {
+                    "seq": idx,
+                    "kind": "migration",
+                    "state": "applied",
+                    "from_version": V + idx - 1,
+                    "to_version": V + idx,
+                    "backup": bp.name,
+                    "recorded_at": f"2026-12-0{idx}T00:00:00Z",
+                    "applied_at": f"2026-12-0{idx}T00:00:01Z",
+                    "hold": False,
+                }
+            )
+        step.write_journal_durable(db_path, {"contract_version": 1, "entries": entries})
+
+        def _kill(stage: str) -> None:
+            if stage == kill_stage:
+                raise _InjectedCrashError(stage)
+
+        with pytest.raises(_InjectedCrashError):
+            step.prune_backups(db_path, fault_hook=_kill)
+
+        # Invariant even right after crash: never a journal entry whose backup file is missing.
+        mid_doc = step.read_journal(db_path)
+        for entry in mid_doc["entries"]:
+            assert (tmp_path / entry["backup"]).is_file()
+
+        # Re-run converges to [3, 4, 5] and exactly 3 backups.
+        step.prune_backups(db_path)
+        final_doc = step.read_journal(db_path)
+        assert [e["seq"] for e in final_doc["entries"]] == [3, 4, 5]
+        assert sorted(p.name for p in _completed_backups(db_path)) == [
+            f"silvasonic.db.pre-migration-2026120{i}T000000Z" for i in (3, 4, 5)
+        ]
+
+    def test_r3_l7_set_aside_prune_kill_at_after_unlink_converges(self, tmp_path: Path) -> None:
+        """Review 3 L7: kill at prune_set_aside.after_unlink converges cleanly on re-run."""
+        db_path = tmp_path / "silvasonic.db"
+        _make_station_db(db_path)
+
+        sa1 = tmp_path / "silvasonic.db.rollback-20261201T000000Z"
+        sa2 = tmp_path / "silvasonic.db.rollback-20261202T000000Z"
+        sa1.write_bytes(b"sa1")
+        sa2.write_bytes(b"sa2")
+        # Restore seq=2 spent migration seq=1 (already pruned); restore seq=4 spent migration seq=3.
+        step.write_journal_durable(
+            db_path,
+            {
+                "contract_version": 1,
+                "entries": [
+                    {
+                        "seq": 2,
+                        "kind": "restore",
+                        "spends_seq": 1,
+                        "from_version": V + 1,
+                        "to_version": V,
+                        "backup": "silvasonic.db.pre-migration-20261201T000000Z",
+                        "set_aside": sa1.name,
+                        "recorded_at": "2026-12-01T00:00:05Z",
+                    },
+                    {
+                        "seq": 4,
+                        "kind": "restore",
+                        "spends_seq": 3,
+                        "from_version": V + 1,
+                        "to_version": V,
+                        "backup": "silvasonic.db.pre-migration-20261202T000000Z",
+                        "set_aside": sa2.name,
+                        "recorded_at": "2026-12-02T00:00:05Z",
+                    },
+                ],
+            },
+        )
+
+        def _kill(stage: str) -> None:
+            if stage == "prune_set_aside.after_unlink":
+                raise _InjectedCrashError(stage)
+
+        with pytest.raises(_InjectedCrashError):
+            step.prune_set_aside(db_path, fault_hook=_kill)
+
+        # Older set-aside was unlinked before the kill; journal cleanup happens on re-run.
+        assert not sa1.exists()
+        assert sa2.is_file()
+
+        res = step.prune_set_aside(db_path)
+        assert res.kept == sa2
+        assert res.removed == ()
+        final_doc = step.read_journal(db_path)
+        assert [e["seq"] for e in final_doc["entries"]] == [4]

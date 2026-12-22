@@ -832,3 +832,168 @@ class TestRecoverFaultHooksAndHygiene:
             e["event"] == "recover.pending_finalize_failed" and e["level"] == "warning"
             for e in events
         ), events
+
+    def test_r3_l1_kill_after_move_sidecars_reuses_set_aside_preserving_wal_through_prune(
+        self, tmp_path: Path
+    ) -> None:
+        """Review 3 L1: kill between sidecar move and replace keeps WAL with named set-aside."""
+        db_path = tmp_path / "silvasonic.db"
+        _make_db_at(db_path)
+        conn = connect(db_path)
+        try:
+            conn.execute("INSERT INTO modules (id, enabled, updated_at) VALUES ('initial', 1, 1)")
+        finally:
+            conn.close()
+        mig.run(db_path, available=next_release(REBUILD_MODULES))
+        assert schema_version(db_path) == V + 1
+
+        # Hold a read transaction in a child process so _acquire_write_lock_and_reread cannot
+        # checkpoint the WAL-only row into the main file, then SIGKILL the child at the crash
+        # point (simulating a power cut with an open reader and a live WAL).
+        holder_script = (
+            "import sqlite3, sys, time\n"
+            f"r = sqlite3.connect({str(db_path)!r}, isolation_level=None)\n"
+            "r.execute('BEGIN')\n"
+            "r.execute('SELECT count(*) FROM modules').fetchall()\n"
+            f"w = sqlite3.connect({str(db_path)!r}, isolation_level=None)\n"
+            "w.execute('PRAGMA wal_autocheckpoint = 0')\n"
+            "w.execute('BEGIN IMMEDIATE')\n"
+            'w.execute("INSERT INTO modules (id, enabled, updated_at) '
+            "VALUES ('wal-only', 1, 2)\")\n"
+            "w.execute('COMMIT')\n"
+            "w.close()\n"
+            "sys.stdout.write('READY\\n')\n"
+            "sys.stdout.flush()\n"
+            "time.sleep(60)\n"
+        )
+        holder = subprocess.Popen(
+            [sys.executable, "-c", holder_script],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            assert holder.stdout is not None
+            ready_line = holder.stdout.readline().strip()
+            assert ready_line == "READY", (
+                ready_line,
+                holder.stderr.read() if holder.stderr else "",
+            )
+
+            wal_path = db_path.with_name(db_path.name + "-wal")
+            assert wal_path.is_file() and wal_path.stat().st_size > 0
+
+            def _kill_after_sidecars(stage: str) -> None:
+                if stage == "recover.after_move_sidecars":
+                    raise _InjectedCrashError(stage)
+
+            with pytest.raises(_InjectedCrashError):
+                rec.run(db_path, fault_hook=_kill_after_sidecars)
+        finally:
+            holder.kill()
+            holder.wait(timeout=10)
+
+        # Re-run after the kill must reuse the pending marker's set-aside name so the WAL stays
+        # paired with the file recorded in the journal's ``restore`` entry.
+        res = rec.run(db_path)
+        assert res.action == "restored"
+        assert res.set_aside is not None
+        assert schema_version(db_path) == V
+
+        doc = _read_journal(db_path)
+        restore_entries = [e for e in doc["entries"] if e["kind"] == "restore"]
+        assert len(restore_entries) == 1
+        named_sa = tmp_path / restore_entries[0]["set_aside"]
+        assert named_sa == res.set_aside
+
+        # Verify the WAL-only row is readable from the named set-aside both before and after prune.
+        for phase in ("before_prune", "after_prune"):
+            sa_conn = sqlite3.connect(named_sa, isolation_level=None)
+            try:
+                ids = {str(r[0]) for r in sa_conn.execute("SELECT id FROM modules").fetchall()}
+            finally:
+                sa_conn.close()
+            assert "initial" in ids and "wal-only" in ids, (phase, ids)
+            if phase == "before_prune":
+                prune_res = mig.prune_set_aside(db_path)
+                assert prune_res.kept == named_sa
+                assert named_sa.is_file()
+
+    def test_recover_preserves_original_group_and_mode_before_replace(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Recover preserves st_gid (when permitted) and file mode on the restored database."""
+        db_path = tmp_path / "silvasonic.db"
+        _migrate_to_v_plus_1(db_path)
+        os.chmod(db_path, 0o660)
+
+        target_gid = os.getegid() + 77
+        events: list[tuple[str, Any]] = []
+        orig_lstat = os.lstat
+        orig_fchmod = os.fchmod
+        orig_replace = os.replace
+
+        class _FakeStat:
+            def __init__(self, st: os.stat_result, gid: int) -> None:
+                self._st = st
+                self.st_gid = gid
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(self._st, name)
+
+        def _spy_lstat(path: Any, *, dir_fd: int | None = None) -> Any:
+            st = orig_lstat(path, dir_fd=dir_fd)
+            if path == db_path.name and dir_fd is not None:
+                return _FakeStat(st, target_gid)
+            return st
+
+        def _spy_fchown(_fd: int, uid: int, gid: int) -> None:
+            events.append(("fchown", (uid, gid)))
+
+        def _spy_fchmod(fd: int, mode: int) -> None:
+            events.append(("fchmod", mode))
+            orig_fchmod(fd, mode)
+
+        def _spy_replace(src: Any, dst: Any, **kwargs: Any) -> None:
+            events.append(("replace", (str(src), str(dst))))
+            orig_replace(src, dst, **kwargs)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(os, "lstat", _spy_lstat)
+            mp.setattr(os, "fchown", _spy_fchown)
+            mp.setattr(os, "fchmod", _spy_fchmod)
+            mp.setattr(os, "replace", _spy_replace)
+            res = rec.run(db_path)
+
+        assert res.action == "restored"
+        assert (db_path.stat().st_mode & 0o777) == 0o660
+        assert ("fchown", (-1, target_gid)) in events, events
+        assert ("fchmod", 0o660) in events, events
+        fchown_idx = events.index(("fchown", (-1, target_gid)))
+        fchmod_idx = events.index(("fchmod", 0o660))
+        replace_idx = next(
+            i for i, e in enumerate(events) if e[0] == "replace" and e[1][1] == db_path.name
+        )
+        assert fchown_idx < fchmod_idx < replace_idx, events
+
+        # PermissionError from fchown (unprivileged user not in orig_gid) must not abort recovery.
+        db_perm = tmp_path / "perm" / "silvasonic.db"
+        db_perm.parent.mkdir()
+        _migrate_to_v_plus_1(db_perm)
+        os.chmod(db_perm, 0o640)
+
+        def _eperm_lstat(path: Any, *, dir_fd: int | None = None) -> Any:
+            st = orig_lstat(path, dir_fd=dir_fd)
+            if path == db_perm.name and dir_fd is not None:
+                return _FakeStat(st, target_gid)
+            return st
+
+        def _eperm_fchown(_fd: int, _uid: int, _gid: int) -> None:
+            raise PermissionError("not a member of target group")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(os, "lstat", _eperm_lstat)
+            mp.setattr(os, "fchown", _eperm_fchown)
+            res_perm = rec.run(db_perm)
+        assert res_perm.action == "restored"
+        assert (db_perm.stat().st_mode & 0o777) == 0o640

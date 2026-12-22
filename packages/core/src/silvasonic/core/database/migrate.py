@@ -202,11 +202,50 @@ def is_bare_filename(name: object) -> bool:
     )
 
 
+def pending_restore_path(database: Path) -> Path:
+    """Path to the transient durable pending-restore marker beside ``database``."""
+    return database.with_name(f".{database.name}.recover-pending.json")
+
+
+def read_pending_restore(database: Path) -> dict[str, Any] | None:
+    """Read and validate the pending-restore marker if present; return ``None`` if absent."""
+    path = pending_restore_path(database)
+    if not _is_regular_file(path):
+        return None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except OSError, UnicodeDecodeError, json.JSONDecodeError:
+        return None
+    if not isinstance(raw, dict):
+        return None
+    spends_seq = raw.get("spends_seq")
+    from_v = raw.get("from_version")
+    to_v = raw.get("to_version")
+    backup = raw.get("backup")
+    set_aside = raw.get("set_aside")
+    recorded_at = raw.get("recorded_at")
+    if (
+        not _is_int(spends_seq)
+        or spends_seq < 1
+        or not _is_int(from_v)
+        or from_v < 2
+        or not _is_int(to_v)
+        or to_v < 1
+        or to_v >= from_v
+        or not is_bare_filename(backup)
+        or not is_bare_filename(set_aside)
+        or not isinstance(recorded_at, str)
+    ):
+        return None
+    return raw
+
+
 def _is_valid_rfc3339(value: object) -> bool:
     if not isinstance(value, str) or _RFC3339_RE.fullmatch(value) is None:
         return False
+    normalized = value[:-1] + "Z" if value.endswith("z") else value
     try:
-        parsed = _dt.datetime.fromisoformat(value)
+        parsed = _dt.datetime.fromisoformat(normalized)
     except ValueError:
         return False
     return parsed.tzinfo is not None
@@ -638,15 +677,21 @@ def prune_set_aside(
         reverse=True,
     )
 
-    # Pick the single keeper: highest restore entry whose ``<db>.rollback-*`` file
-    # exists on disk, else newest unnamed rollback file.  Files outside
-    # ``<db>.rollback-*`` are never added or unlinked (review_1 L3).
+    # Pick the single keeper: pending-restore marker's set-aside first (review_3 L2,
+    # strictly newer than any committed restore entry), else highest restore entry
+    # whose ``<db>.rollback-*`` file exists on disk, else newest unnamed rollback file.
+    # Files outside ``<db>.rollback-*`` are never added or unlinked (review_1 L3).
+    pending = read_pending_restore(database)
+    pending_set_aside = str(pending["set_aside"]) if pending is not None else None
     keeper_name: str | None = None
-    for entry in restore_entries_desc:
-        name = str(entry["set_aside"])
-        if name in existing_main:
-            keeper_name = name
-            break
+    if pending_set_aside is not None and pending_set_aside in existing_main:
+        keeper_name = pending_set_aside
+    else:
+        for entry in restore_entries_desc:
+            name = str(entry["set_aside"])
+            if name in existing_main:
+                keeper_name = name
+                break
 
     if keeper_name is None and existing_main:
         unnamed = sorted(
@@ -659,7 +704,7 @@ def prune_set_aside(
     removed: list[Path] = []
     removed_set: set[Path] = set()
     for name, path in sorted(existing_main.items()):
-        if name == keeper_name:
+        if name == keeper_name or (pending_set_aside is not None and name == pending_set_aside):
             continue
         for target in (
             path,
@@ -671,12 +716,14 @@ def prune_set_aside(
                 removed.append(target)
                 removed_set.add(target)
 
-    # Also unlink orphan rollback sidecars whose base is not the keeper.
+    # Also unlink orphan rollback sidecars whose base is not the keeper or pending target.
     for sidecar in sorted(existing_sidecars):
         if sidecar in removed_set:
             continue
         base_name = sidecar.name[:-4]
-        if base_name == keeper_name:
+        if base_name == keeper_name or (
+            pending_set_aside is not None and base_name == pending_set_aside
+        ):
             continue
         if _is_regular_file(sidecar):
             sidecar.unlink(missing_ok=True)

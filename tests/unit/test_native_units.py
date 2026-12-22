@@ -635,6 +635,30 @@ class TestStage2UnitSetAndDirectives:
             for target in _tokens(parsed, "Unit", "Before"):
                 forward_edges[target].add(name)
 
+        # Review 3 L6: attach instance drop-ins (e.g. silvasonic-recorder@mic0.service.d)
+        # to their template and connect every slice to its systemd parent slice hierarchy.
+        all_nodes: set[str] = (
+            {name for name, _ in unit_sources}
+            | set(forward_edges.keys())
+            | {t for targets in forward_edges.values() for t in targets}
+            | set(reverse_from_recover.keys())
+            | {t for targets in reverse_from_recover.values() for t in targets}
+            | {"silvasonic-recorder@.service", "silvasonic-capture.slice"}
+        )
+        for node in list(all_nodes):
+            if "@" in node and node.endswith(".service") and not node.endswith("@.service"):
+                template = node.split("@", 1)[0] + "@.service"
+                forward_edges[template].add(node)
+                reverse_from_recover[node].add(template)
+
+            cur_slice = node
+            while cur_slice.endswith(".slice") and cur_slice != "-.slice":
+                stem = cur_slice[:-6]
+                parent_slice = (stem.rsplit("-", 1)[0] + ".slice") if "-" in stem else "-.slice"
+                forward_edges[cur_slice].add(parent_slice)
+                reverse_from_recover[parent_slice].add(cur_slice)
+                cur_slice = parent_slice
+
         def _reachable(graph: dict[str, set[str]], start: str) -> set[str]:
             seen: set[str] = set()
             stack = [start]
@@ -657,6 +681,7 @@ class TestStage2UnitSetAndDirectives:
 
         from_recover = _reachable(reverse_from_recover, "silvasonic-database-recover.service")
         assert "silvasonic-recorder@.service" not in from_recover
+        assert not any(u.startswith("silvasonic-recorder@") for u in from_recover)
         assert "silvasonic-capture.slice" not in from_recover
 
     def test_no_recorder_unit_names_database_recover_directly_or_transitively(self) -> None:
@@ -692,6 +717,51 @@ class TestStage2UnitSetAndDirectives:
                     "[Unit]\nOnFailure=silvasonic-database-migrate.service\n",
                     1,
                 ),
+                encoding="utf-8",
+            )
+
+        with pytest.raises(AssertionError):
+            self._assert_recorder_isolated_from_db_units(
+                (s1_dir, s2_dir),
+                (("caddy.service", _CADDY_DROPIN),),
+                _NATIVE_DIR / "udev" / "90-silvasonic-recorder.rules",
+            )
+
+    @pytest.mark.parametrize(
+        "seed_kind",
+        ["instance_dropin_requires", "parent_slice_requires", "parent_slice_dropin_requires"],
+    )
+    def test_r3_l6_recorder_isolation_proof_catches_instance_dropins_and_parent_slices(
+        self, tmp_path: Path, seed_kind: str
+    ) -> None:
+        """Review 3 L6: instance drop-ins and parent slices requiring DB units must fail proof."""
+        s1_dir = tmp_path / "systemd"
+        s2_dir = tmp_path / "stage2"
+        shutil.copytree(_SYSTEMD_DIR, s1_dir)
+        shutil.copytree(_STAGE2_SYSTEMD_DIR, s2_dir)
+
+        if seed_kind == "instance_dropin_requires":
+            dropin_dir = s1_dir / "silvasonic-recorder@mic0.service.d"
+            dropin_dir.mkdir()
+            (dropin_dir / "10-x.conf").write_text(
+                "[Unit]\nRequires=silvasonic-database-recover.service\n",
+                encoding="utf-8",
+            )
+        elif seed_kind == "parent_slice_requires":
+            parent_slice = s1_dir / "silvasonic.slice"
+            parent_slice.write_text(
+                parent_slice.read_text(encoding="utf-8").replace(
+                    "[Unit]\n",
+                    "[Unit]\nRequires=silvasonic-database-recover.service\n",
+                    1,
+                ),
+                encoding="utf-8",
+            )
+        else:
+            dropin_dir = s1_dir / "silvasonic.slice.d"
+            dropin_dir.mkdir()
+            (dropin_dir / "10-x.conf").write_text(
+                "[Unit]\nRequires=silvasonic-database-recover.service\n",
                 encoding="utf-8",
             )
 

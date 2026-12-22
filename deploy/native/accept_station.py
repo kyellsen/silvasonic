@@ -57,6 +57,9 @@ _INSTALL_SCRIPT = _THIS_DIR / "install.py"
 
 _CURRENT_REL = "opt/silvasonic/current"
 _RELEASES_REL = "opt/silvasonic/releases"
+_OPT_DIR_REL = "opt/silvasonic"
+_OPT_ALLOWED_ENTRIES: frozenset[str] = frozenset({"releases", "current", "previous"})
+_INSTALL_STATE_DIR_REL = "var/lib/silvasonic-install"
 _STATION_ENV_REL = "etc/silvasonic/station.env"
 _GATEWAY_ENV_REL = "etc/silvasonic/gateway.env"
 _FLEET_ENV_REL = "etc/silvasonic/fleet.env"
@@ -98,6 +101,7 @@ _NO_STATUS_FILE_UNITS: frozenset[str] = frozenset(
         "caddy.service",
         "silvasonic-network-helper.service",
         "silvasonic-database-migrate.service",
+        "silvasonic-database-recover.service",
     }
 )
 
@@ -902,6 +906,7 @@ def _check_units(
     *,
     root: Path,
     release_id: str,
+    release_dir: Path,
     target_wants: list[str],
     target_wants_error: str | None,
     fleet_enabled: bool,
@@ -913,7 +918,7 @@ def _check_units(
     hotplugged_recorders: set[str] | None = None,
     before_recorders_list_error: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, dict[str, str]]]:
-    """A1 ``units``: target, database-migrate, caddy, optional units, exe release, NRestarts."""
+    """A1 ``units``: target, recover/migrate, caddy, optional units, exe release, NRestarts."""
     inst = _install_mod()
     rec = _recorder_mod()
     issues: list[str] = []
@@ -948,7 +953,12 @@ def _check_units(
         issues.append(managed_state_error)
     else:
         if stage2_pending:
-            issues.append("stage2_start_pending is true in /opt/silvasonic/managed-host-files.json")
+            state_path = inst._resolve_managed_state_path(root)
+            try:
+                state_display = "/" + state_path.relative_to(root).as_posix()
+            except ValueError as _exc:
+                state_display = str(state_path)
+            issues.append(f"stage2_start_pending is true in {state_display}")
 
     def _inspect_long_running_unit(
         unit: str,
@@ -1058,6 +1068,39 @@ def _check_units(
         mig_issues.append(f"NRestarts changed during window ({mig_nr_before} -> {mig_nr_after})")
     issues.extend(f"{mig_unit}: {msg}" for msg in mig_issues)
 
+    # 2b. silvasonic-database-recover.service (when shipped by the release, ADR-0056 P2)
+    rec_db_unit = "silvasonic-database-recover.service"
+    has_recover_unit = rec_db_unit in inst._release_stage2_service_units(release_dir)
+    rec_db_summary: dict[str, Any] = {"checked": False}
+    if has_recover_unit:
+        rdb_active, rdb_state = _systemctl_is_active_state(rec_db_unit)
+        rdb_props, rdb_err = _systemctl_show(
+            rec_db_unit, ["Result", "ActiveState", "SubState", "NRestarts"]
+        )
+        cached_props[rec_db_unit] = rdb_props
+        rdb_result = rdb_props.get("Result", "")
+        rdb_nr_before = before_nrestarts.get(rec_db_unit)
+        rdb_nr_after = after_nrestarts.get(rec_db_unit)
+        rdb_issues: list[str] = []
+        if rdb_err:
+            rdb_issues.append(rdb_err)
+        if not rdb_active:
+            rdb_issues.append(f"unit is not active/exited (state={rdb_state})")
+        if rdb_result != "success":
+            rdb_issues.append(f"Result={rdb_result!r}, expected 'success'")
+        if rdb_nr_before is not None and rdb_nr_after is not None and rdb_nr_after != rdb_nr_before:
+            rdb_issues.append(
+                f"NRestarts changed during window ({rdb_nr_before} -> {rdb_nr_after})"
+            )
+        issues.extend(f"{rec_db_unit}: {msg}" for msg in rdb_issues)
+        rec_db_summary = {
+            "checked": True,
+            "active": rdb_active,
+            "state": rdb_state,
+            "result": rdb_result,
+            "issues": rdb_issues,
+        }
+
     # 3. caddy.service
     caddy_info = _inspect_long_running_unit(
         "caddy.service", expected_active=True, check_release_exe=False
@@ -1096,6 +1139,7 @@ def _check_units(
             "result": mig_result,
             "issues": mig_issues,
         },
+        "database_recover": rec_db_summary,
         "caddy": {
             "active": caddy_info["active"],
             "n_restarts_before": caddy_info["n_restarts_before"],
@@ -1512,13 +1556,14 @@ def _check_mode_and_owner(
 def _check_host_files(
     *,
     root: Path,
+    release_dir: Path,
     data_root_dir: Path,
     fleet_enabled: bool,
     target_wants: list[str],
     active_recorders: list[str],
     unit_props: dict[str, dict[str, str]],
 ) -> dict[str, Any]:
-    """A5 ``host_files``: station.env, gateway.env, credentials, and data root ownership."""
+    """A5 ``host_files``: station.env, gateway.env, credentials, install state, and data root."""
     inst = _install_mod()
     issues: list[str] = []
 
@@ -1701,6 +1746,40 @@ def _check_host_files(
 
     issues.extend(creds_issues)
 
+    # 5. /var/lib/silvasonic-install/ (0700 root:root) and /opt/silvasonic/ releases-only (R5/R8)
+    install_state_dir = root / _INSTALL_STATE_DIR_REL
+    install_state_issues: list[str] = []
+    install_state_stat: os.stat_result | None = None
+    if install_state_dir.exists() or install_state_dir.is_symlink():
+        install_state_stat, install_state_issues = _check_mode_and_owner(
+            install_state_dir,
+            label="install state directory (/var/lib/silvasonic-install)",
+            expect_dir=True,
+            expected_mode=0o700,
+            expected_uid=expected_root_uid,
+            expected_gid=expected_root_gid,
+        )
+    issues.extend(install_state_issues)
+
+    opt_layout_issues: list[str] = []
+    opt_extra_entries: list[str] = []
+    if not inst._release_uses_legacy_install_records(release_dir):
+        opt_dir = root / _OPT_DIR_REL
+        if opt_dir.is_dir() and not opt_dir.is_symlink():
+            try:
+                opt_names = sorted(os.listdir(opt_dir))
+            except OSError as exc:
+                opt_layout_issues.append(f"cannot list {opt_dir}: {exc}")
+            else:
+                for entry_name in opt_names:
+                    if entry_name not in _OPT_ALLOWED_ENTRIES:
+                        opt_extra_entries.append(entry_name)
+                        opt_layout_issues.append(
+                            f"/opt/silvasonic contains non-release entry {entry_name!r} "
+                            "(expected releases, current, previous only)"
+                        )
+    issues.extend(opt_layout_issues)
+
     return {
         "name": "host_files",
         "ok": not issues,
@@ -1729,6 +1808,21 @@ def _check_host_files(
             "fleet_env_present": fleet_enabled,
             "fleet_token_ok": fleet_token_ok,
             "issues": creds_issues,
+        },
+        "install_state": {
+            "exists": install_state_stat is not None,
+            "dir_mode": (
+                f"{stat.S_IMODE(install_state_stat.st_mode):04o}"
+                if install_state_stat is not None
+                else None
+            ),
+            "ok": not install_state_issues,
+            "issues": install_state_issues,
+        },
+        "opt_layout": {
+            "extra_entries": opt_extra_entries,
+            "ok": not opt_layout_issues,
+            "issues": opt_layout_issues,
         },
         "data_root": {
             "path": str(data_root_dir),
@@ -2368,6 +2462,10 @@ def _run_checks(
     network_helper_enabled, _ = _systemctl_is_enabled_state("silvasonic-network-helper.service")
     before_recorders, before_recorders_err = _systemctl_list_active_recorders()
 
+    inst = _install_mod()
+    has_recover_unit = "silvasonic-database-recover.service" in inst._release_stage2_service_units(
+        release_dir
+    )
     monitored_units: list[str] = []
     for unit in (
         *[
@@ -2375,6 +2473,7 @@ def _run_checks(
             for u in target_wants
             if not (u == "silvasonic-fleet-agent.service" and not fleet_enabled)
         ],
+        *(["silvasonic-database-recover.service"] if has_recover_unit else []),
         "silvasonic-database-migrate.service",
         "caddy.service",
         *(["silvasonic-network-helper.service"] if network_helper_enabled else []),
@@ -2423,6 +2522,7 @@ def _run_checks(
     units_check, unit_props = _check_units(
         root=root,
         release_id=release_id,
+        release_dir=release_dir,
         target_wants=target_wants,
         target_wants_error=target_wants_err,
         fleet_enabled=fleet_enabled,
@@ -2475,6 +2575,7 @@ def _run_checks(
     completed_checks.append(
         _check_host_files(
             root=root,
+            release_dir=release_dir,
             data_root_dir=data_root_dir,
             fleet_enabled=fleet_enabled,
             target_wants=target_wants,

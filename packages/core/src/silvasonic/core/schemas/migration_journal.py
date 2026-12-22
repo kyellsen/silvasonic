@@ -15,6 +15,7 @@ earlier wall-clock time.
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from typing import Annotated, Any, Literal
 
@@ -45,11 +46,17 @@ BARE_FILENAME_PATTERN = (
 MigrationEntryState = Literal["intent", "applied"]
 
 
+_RFC3339_RE = re.compile(
+    r"\A[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}"
+    r"(?:\.[0-9]+)?(?:[Zz]|[+-][0-9]{2}:[0-9]{2})\Z"
+)
+
+
 def _reject_non_rfc3339_timestamp(value: Any) -> Any:
-    """Reject numeric Unix timestamps so Pydantic matches JSON Schema ``date-time``."""
+    """Reject non-RFC-3339 timestamps so Pydantic matches JSON Schema and stdlib validation."""
     if value is None or isinstance(value, datetime):
         return value
-    if not isinstance(value, str) or ("T" not in value and "t" not in value):
+    if not isinstance(value, str) or _RFC3339_RE.fullmatch(value) is None:
         msg = "timestamp must be an RFC 3339 date-time string"
         raise ValueError(msg)
     return value
