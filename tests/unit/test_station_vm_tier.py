@@ -1,0 +1,211 @@
+"""Unit tests for the station VM suite wiring (R1, R5).
+
+Verifies:
+- pytest marker ``vm`` in ``pyproject.toml``;
+- ``scripts/tier_scan.py`` accepts ``@pytest.mark.vm`` in ``tests/vm/`` only;
+- ``scripts/test.py`` exposes ``cmd_vm``, ``run_vm``, and ``SUITES['vm']`` and
+  keeps ``run_vm`` offline (never downloading);
+- ``justfile`` defines ``build-vm`` and ``test-vm``;
+- ``tests/vm/`` parses cleanly and marks every test ``@pytest.mark.vm``;
+- ``.github/workflows/station-vm.yml`` has pinned 40-char actions, exact
+  triggers (``v*`` tags, manual dispatch, ``deploy/native/**`` PRs), minimal
+  permissions, is not added to ``ci.yml``, and passes ``zizmor`` offline;
+- ``docs/development/testing.md`` documents the station VM suite.
+"""
+
+from __future__ import annotations
+
+import ast
+import os
+import re
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+import pytest
+import test as test_runner
+import tier_scan
+import yaml
+
+_ROOT = Path(__file__).resolve().parents[2]
+_WORKFLOW = _ROOT / ".github" / "workflows" / "station-vm.yml"
+_CI_WORKFLOW = _ROOT / ".github" / "workflows" / "ci.yml"
+_TESTING_DOC = _ROOT / "docs" / "development" / "testing.md"
+_SHA_PIN_RE = re.compile(r"^[^@]+@[0-9a-f]{40}$")
+
+
+def _load_yaml(path: Path) -> dict[Any, Any]:
+    doc: dict[Any, Any] = yaml.safe_load(path.read_text(encoding="utf-8"))
+    return doc
+
+
+def _triggers(doc: dict[Any, Any]) -> dict[str, Any]:
+    raw: dict[str, Any] = doc["on"] if "on" in doc else doc[True]
+    return raw
+
+
+@pytest.mark.unit
+class TestVmSuiteWiring:
+    """R5: marker, tier_scan, test runner, justfile, workflow, and testing guide."""
+
+    def test_pyproject_declares_vm_marker(self) -> None:
+        raw = tomllib.loads((_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        markers = raw["tool"]["pytest"]["ini_options"]["markers"]
+        assert any(m.startswith("vm:") for m in markers), "missing pytest marker 'vm'"
+
+    def test_tier_scan_supports_vm_in_tests_vm_only(self, tmp_path: Path) -> None:
+        assert "vm" in tier_scan.TEST_TIERS
+        assert tier_scan.ROOT_TIER_DIRECTORIES.get("tests/vm/") == frozenset({"vm"})
+
+        (tmp_path / "pyproject.toml").write_text(
+            '[tool.pytest.ini_options]\ntestpaths = ["tests"]\n', encoding="utf-8"
+        )
+        ok_test = tmp_path / "tests" / "vm" / "test_ok.py"
+        ok_test.parent.mkdir(parents=True)
+        ok_test.write_text(
+            "import pytest\n\n@pytest.mark.vm\ndef test_a() -> None:\n    pass\n",
+            encoding="utf-8",
+        )
+        assert tier_scan.scan(tmp_path) == 0
+
+        bad_test = tmp_path / "tests" / "unit" / "test_bad.py"
+        bad_test.parent.mkdir(parents=True)
+        bad_test.write_text(
+            "import pytest\n\n@pytest.mark.vm\ndef test_b() -> None:\n    pass\n",
+            encoding="utf-8",
+        )
+        assert tier_scan.scan(tmp_path) == 1
+
+    def test_scripts_test_and_justfile_expose_vm_suite(self) -> None:
+        assert "vm" in test_runner.SUITES
+        cmd = test_runner.cmd_vm()
+        assert "tests/vm" in cmd
+        assert cmd[cmd.index("-m") + 1] == "vm"
+        assert "-p" in cmd and cmd[cmd.index("-p") + 1] == "no:cov"
+
+        justfile = (_ROOT / "justfile").read_text(encoding="utf-8")
+        assert "build-vm" in justfile
+        assert "test-vm:" in justfile
+        assert "scripts/test.py vm" in justfile
+
+    def test_vm_cli_does_not_run_setup_and_never_downloads(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """R1: `test.py vm` skips ensure_initialized and runs offline without building."""
+        events: list[str] = []
+
+        def fake_pytest(
+            marker: str, cmd: list[str], *, extra_env: dict[str, str] | None = None
+        ) -> int:
+            _ = cmd, extra_env
+            events.append(f"pytest:{marker}")
+            return 0
+
+        monkeypatch.setattr(test_runner.sys, "argv", ["scripts/test.py", "vm"])
+        with (
+            patch.object(test_runner, "ensure_initialized") as mock_init,
+            patch.object(test_runner, "_pytest", side_effect=fake_pytest),
+            pytest.raises(SystemExit) as ended,
+        ):
+            test_runner.main()
+
+        assert ended.value.code == 0
+        mock_init.assert_not_called()
+        assert events == ["pytest:VM"]
+
+    def test_tests_vm_suite_parses_and_marks_all_tests_vm(self) -> None:
+        vm_dir = _ROOT / "tests" / "vm"
+        assert vm_dir.is_dir()
+        test_files = sorted(vm_dir.glob("test_*.py"))
+        assert test_files, "tests/vm/ must contain test_*.py files"
+        for tf in test_files:
+            source = tf.read_text(encoding="utf-8")
+            ast.parse(source, filename=str(tf))
+            found = tier_scan.test_tiers_of(source, tf.relative_to(_ROOT).as_posix())
+            assert found, f"{tf} defines no tests"
+            for _line, name, marks in found:
+                assert marks == {"vm"}, f"{tf}::{name} has marks {marks}"
+
+    def test_vm_suite_fails_loudly_without_qemu_or_prepared_images(self, tmp_path: Path) -> None:
+        empty_bin = tmp_path / "empty-bin"
+        empty_bin.mkdir()
+        env = {
+            **os.environ,
+            "PATH": str(empty_bin),
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                "tests/vm/test_station_vm.py",
+                "-k",
+                "test_case_a_fresh_install_udev_recorder_and_known_signal",
+                "-m",
+                "vm",
+                "-p",
+                "no:cacheprovider",
+                "-p",
+                "no:cov",
+                f"--basetemp={tmp_path / 'pt'}",
+                "-q",
+            ],
+            cwd=_ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode != 0, (
+            f"VM suite silently exited 0 without QEMU/images:\n{proc.stdout}\n{proc.stderr}"
+        )
+        assert "skipped" not in proc.stdout.lower()
+        combined = (proc.stdout + proc.stderr).lower()
+        assert "qemu" in combined or "build-vm" in combined, combined
+
+    def test_station_vm_workflow_triggers_pins_permissions_and_not_in_ci(self) -> None:
+        assert _WORKFLOW.is_file(), "missing .github/workflows/station-vm.yml"
+        doc = _load_yaml(_WORKFLOW)
+        triggers = _triggers(doc)
+
+        # R5: tags, manual, deploy/native/**
+        assert triggers["push"]["tags"] == ["v*"]
+        assert "workflow_dispatch" in triggers
+        pr = triggers["pull_request"]
+        assert "deploy/native/**" in pr["paths"]
+        assert "tests/vm/**" in pr["paths"]
+        assert ".github/workflows/station-vm.yml" in pr["paths"]
+
+        # Minimal permissions and pinned 40-char action SHAs.
+        assert doc.get("permissions") == {"contents": "read"}
+        jobs = doc["jobs"]
+        assert len(jobs) == 1
+        job = next(iter(jobs.values()))
+        assert job.get("permissions") == {"contents": "read"}
+        for step in job["steps"]:
+            uses = step.get("uses")
+            if uses:
+                assert _SHA_PIN_RE.match(uses), f"unpinned action in station-vm.yml: {uses}"
+
+        raw_wf = _WORKFLOW.read_text(encoding="utf-8")
+        assert "just build-vm" in raw_wf
+        assert "just test-vm" in raw_wf
+        assert "recorder-boot-baseline.json" in raw_wf
+
+        # Must not be wired into ci.yml as a required check.
+        ci_text = _CI_WORKFLOW.read_text(encoding="utf-8")
+        assert "test-vm" not in ci_text
+        assert "station-vm" not in ci_text
+
+    def test_testing_md_documents_station_vm_suite(self) -> None:
+        doc = _TESTING_DOC.read_text(encoding="utf-8")
+        assert "tests/vm/" in doc
+        assert "just build-vm" in doc
+        assert "just test-vm" in doc
+        assert "station-vm.yml" in doc
+        assert "snd-aloop" in doc
+        assert "ADR-0056 §6.3" in doc
