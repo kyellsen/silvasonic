@@ -63,6 +63,10 @@ _STAGE2_SERVICE_UNITS: tuple[str, ...] = (
 )
 
 
+# A test here runs the real installer several times: 14 s alone, over 30 s beside a full suite.
+pytestmark = pytest.mark.timeout(120)
+
+
 def _host_arch_pair() -> tuple[str, str]:
     machine = platform.machine().lower()
     return _ARCH_MAP[machine]

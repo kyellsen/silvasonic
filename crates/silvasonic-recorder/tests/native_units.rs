@@ -425,7 +425,7 @@ fn recorder_service_unit_enforces_n8_n9_r5_and_verifies_with_systemd_analyze() {
         .flat_map(|line| line.split_whitespace())
         .collect();
     assert!(rw_tokens.contains(&"/run/silvasonic"));
-    assert!(rw_tokens.contains(&"-/var/lib/silvasonic/recorder"));
+    assert!(rw_tokens.contains(&"/var/lib/silvasonic/recorder"));
     assert!(
         rw_tokens.iter().all(|p| !p.contains("%i")),
         "ReadWritePaths must never include per-instance paths: {rw_tokens:?}"
@@ -547,7 +547,7 @@ fn deploy_native_readme_lists_every_file_under_deploy_native() {
 }
 
 #[test]
-fn r4_f6_unit_avoids_time_sync_ordering_and_guards_stage1_read_write_paths() {
+fn r4_f6_unit_avoids_time_sync_ordering_and_requires_its_data_directory() {
     let unit_path = repo_root().join("deploy/native/systemd/silvasonic-recorder@.service");
     let content = fs::read_to_string(&unit_path).unwrap();
     let sections = parse_unit_sections(&content);
@@ -582,7 +582,18 @@ fn r4_f6_unit_avoids_time_sync_ordering_and_guards_stage1_read_write_paths() {
         .flat_map(|line| line.split_whitespace())
         .collect();
     assert!(
-        rw_tokens.contains(&"-/var/lib/silvasonic/recorder"),
-        "Finding 6: default data-root ReadWritePaths entry must use '-' prefix so Stage 1 drop-ins without /var/lib/silvasonic/recorder never fail 226/NAMESPACE: {rw_tokens:?}"
+        rw_tokens.contains(&"/var/lib/silvasonic/recorder"),
+        "ADR-0056 §2.6: a missing recording directory fails the unit instead of being skipped: {rw_tokens:?}"
+    );
+    let mounts: Vec<&str> = unit_sec
+        .get("RequiresMountsFor")
+        .into_iter()
+        .flatten()
+        .flat_map(|v| v.split_whitespace())
+        .collect();
+    assert_eq!(
+        mounts,
+        ["/var/lib/silvasonic"],
+        "ADR-0056 §2.6: the Recorder waits for the data partition and for nothing else"
     );
 }
