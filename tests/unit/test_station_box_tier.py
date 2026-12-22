@@ -152,8 +152,8 @@ class TestBoxTierWiring:
             for _line, name, marks in found:
                 assert marks == {"box"}, f"{tf}::{name} has marks {marks}"
 
-    def test_r5_xfail_tests_are_strict_narrow_and_cover_f5a_and_f11(self) -> None:
-        """M1: strict xfail tests must narrow raises=AssertionError and cover F5a and F11."""
+    def test_r5_xfail_tests_are_strict_narrow_and_cover_f11(self) -> None:
+        """M1: strict xfail tests must narrow raises=AssertionError and cover F11."""
         test_file = _ROOT / "tests" / "box" / "test_station_box.py"
         tree = ast.parse(test_file.read_text(encoding="utf-8"), filename=str(test_file))
 
@@ -178,13 +178,6 @@ class TestBoxTierWiring:
             assert isinstance(raises_node, ast.Name) and raises_node.id == "AssertionError", (
                 f"{name}: xfail must specify raises=AssertionError so harness errors fail loudly"
             )
-
-        # F5a xfail uses a setup fixture instead of running kill logic inside xfail body.
-        f5a_names = [n for n in xfail_funcs if "f5a" in n]
-        assert len(f5a_names) == 1, f5a_names
-        f5a_fn = xfail_funcs[f5a_names[0]][0]
-        f5a_args = [arg.arg for arg in f5a_fn.args.args]
-        assert "box_killed_after_migration" in f5a_args, f5a_args
 
         # F11 xfail exists and tests a truly empty root without prepare_empty_station_root.
         f11_names = [n for n in xfail_funcs if "f11" in n]

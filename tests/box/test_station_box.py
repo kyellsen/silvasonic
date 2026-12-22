@@ -15,8 +15,8 @@ Covers ROADMAP Stage 2b (2) and ADR-0056 §6.2:
   after the switch, and after a pre-switch migration.
 - R4(f): Update across a schema change and back (both synthetic ``N -> N+1 -> N``
   and the real latest migration ``N-1 -> N -> N-1`` with ``--restore-database``).
-- R5: Known product defects (ADR-0056 F5a and F11) captured as strict,
-  ``raises=AssertionError`` ``xfail`` tests whose setup runs outside the xfail body.
+- R5: The known product defect ADR-0056 F11 captured as a strict,
+  ``raises=AssertionError`` ``xfail`` test whose setup runs outside the xfail body.
 """
 
 from __future__ import annotations
@@ -41,6 +41,7 @@ from tests.box.conftest import BoxBundles
 pytestmark = pytest.mark.box
 
 _BOX_RECORDER_INSTANCE = "0869-0389-00000000BOX1"
+_STATION_DB = "/var/lib/silvasonic/database/silvasonic.db"
 _BOX_HOOK_PATH = "/run/box-hooks:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 
@@ -63,11 +64,11 @@ def _bootstrap_release_a(box: StationBox, bundles: BoxBundles) -> tuple[str, str
     return tar_a, cache
 
 
-def _read_db_state(box: StationBox) -> dict[str, Any]:
+def _read_db_state(box: StationBox, database: str = _STATION_DB) -> dict[str, Any]:
     """Read SQLite ``user_version``, columns, probe table, and station id as ``silvasonic``."""
     py = (
         "import json, sqlite3\n"
-        "uri = 'file:/var/lib/silvasonic/database/silvasonic.db?mode=ro'\n"
+        f"uri = 'file:{database}?mode=ro'\n"
         "con = sqlite3.connect(uri, uri=True)\n"
         "try:\n"
         "    ver = con.execute('PRAGMA user_version').fetchone()[0]\n"
@@ -549,79 +550,40 @@ def _kill_after_pre_switch_migration(box: StationBox, bundles: BoxBundles) -> tu
     return tar_schema, cache
 
 
-@pytest.fixture
-def box_killed_after_migration(
+def test_case_e3_hard_kill_after_migration_recovers_on_boot_and_on_rerun(
     station_box: StationBox, box_bundles: BoxBundles
-) -> tuple[StationBox, str, str]:
-    """Setup fixture for R4(e.3) & F5a: kill after pre-switch migration, then reboot.
+) -> None:
+    """R4(e.3) & ADR-0056 F5a: SIGKILL between migration and switch.
 
-    Runs outside any ``xfail`` body and raises ``BoxError`` on any setup/harness
-    mismatch so a broken harness becomes a test ERROR rather than a false XFAIL (M1).
+    The station comes back on its own on Release A, whose database the recover unit
+    restores, and a re-run of the installer then reaches the new release.
     """
     tar_schema, cache = _kill_after_pre_switch_migration(station_box, box_bundles)
     station_box.start_again(boot_timeout=60.0)
+    station_box.wait_for_unit("silvasonic.target", state="active", timeout=60.0)
 
     st_rc, st_doc, _ = station_box.run_installer(["status"])
-    if st_rc != 0 or st_doc.get("current") != box_bundles.release_a.release_id:
-        raise BoxError(
-            f"kill did not land before switch: status rc={st_rc}, current={st_doc.get('current')!r}"
-        )
-    db_mid = _read_db_state(station_box)
-    if db_mid["user_version"] != box_bundles.release_b_schema.min_schema_version:
-        raise BoxError(
-            f"kill did not land after migration: DB user_version={db_mid['user_version']!r}, "
-            f"expected {box_bundles.release_b_schema.min_schema_version!r}"
-        )
+    assert st_rc == 0
+    assert st_doc.get("current") == box_bundles.release_a.release_id, "kill landed after switch"
 
-    mig_props = station_box.unit_properties(
-        "silvasonic-database-migrate.service", ["ActiveState", "Result", "ExecMainStatus"]
-    )
-    if mig_props.get("ActiveState") == "failed" and mig_props.get("ExecMainStatus") != "4":
-        raise BoxError(
-            "silvasonic-database-migrate.service failed with unexpected exit code "
-            f"(expected 4/EXIT_NEWER): {mig_props}"
-        )
-    return station_box, tar_schema, cache
+    # The set-aside database proves that the kill landed after the migration committed.
+    set_aside = station_box.exec(
+        ["sh", "-eu", "-c", f"ls -1 {_STATION_DB}.rollback-* | grep -vE -- '-(wal|shm)$'"],
+        check=True,
+    ).stdout.split()
+    assert len(set_aside) == 1, set_aside
+    new_version = box_bundles.release_b_schema.min_schema_version
+    assert _read_db_state(station_box, set_aside[0])["user_version"] == new_version
+    assert _read_db_state(station_box)["user_version"] == box_bundles.release_a.min_schema_version
+    _assert_accepted(station_box)
 
-
-def test_case_e3_hard_kill_after_migration_recovers_on_rerun(
-    box_killed_after_migration: tuple[StationBox, str, str],
-    box_bundles: BoxBundles,
-) -> None:
-    """R4(e.3): SIGKILL after pre-switch migration -> restart -> re-run adopts and converges."""
-    station_box, tar_schema, cache = box_killed_after_migration
-
-    # Re-running install adopts the incomplete last-migration.json and completes the switch.
     up_rc, up_doc, up_res = station_box.run_installer(
         ["install", "--offline-models", "--models-cache", cache, tar_schema]
     )
     assert up_rc == 0, f"re-run after migration kill failed: {up_res.stdout}\n{up_res.stderr}"
     assert up_doc.get("release_id") == box_bundles.release_b_schema.release_id
-
+    assert _read_db_state(station_box)["user_version"] == new_version
     _assert_accepted(station_box)
-
-
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "Product defect ADR-0056 F5(a): no silvasonic-database-recover.service exists yet; "
-        "after a hard kill between pre-switch migration and current switch, booting Release A "
-        "against the migrated N+1 database fails silvasonic-database-migrate.service with "
-        "exit 4 (EXIT_NEWER) and leaves all 5 DB-client services down until operator intervention."
-    ),
-)
-def test_defect_adr0056_f5a_unattended_boot_after_kill_between_migration_and_switch(
-    box_killed_after_migration: tuple[StationBox, str, str],
-) -> None:
-    """R5 strict xfail: unattended boot after kill between migration and switch (ADR-0056 F5a)."""
-    station_box, _, _ = box_killed_after_migration
-    mig_props = station_box.unit_properties(
-        "silvasonic-database-migrate.service", ["ActiveState", "Result", "ExecMainStatus"]
-    )
-    api_props = station_box.unit_properties("silvasonic-api.service", ["ActiveState"])
-    assert mig_props.get("ActiveState") == "active", mig_props
-    assert api_props.get("ActiveState") == "active", api_props
 
 
 @pytest.fixture
