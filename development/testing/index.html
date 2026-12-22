@@ -4217,10 +4217,10 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#smoke-tests" class="md-nav__link">
+  <a href="#smoke-tests-pytestmarksmoke-as-is" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Smoke Tests
+        Smoke Tests (@pytest.mark.smoke, AS-IS)
       
     </span>
   </a>
@@ -4228,10 +4228,10 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#e2e-tests" class="md-nav__link">
+  <a href="#e2e-tests-pytestmarke2e-as-is" class="md-nav__link">
     <span class="md-ellipsis">
       
-        E2E Tests
+        E2E Tests (@pytest.mark.e2e, AS-IS)
       
     </span>
   </a>
@@ -5269,10 +5269,10 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#smoke-tests" class="md-nav__link">
+  <a href="#smoke-tests-pytestmarksmoke-as-is" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Smoke Tests
+        Smoke Tests (@pytest.mark.smoke, AS-IS)
       
     </span>
   </a>
@@ -5280,10 +5280,10 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#e2e-tests" class="md-nav__link">
+  <a href="#e2e-tests-pytestmarke2e-as-is" class="md-nav__link">
     <span class="md-ellipsis">
       
-        E2E Tests
+        E2E Tests (@pytest.mark.e2e, AS-IS)
       
     </span>
   </a>
@@ -5732,7 +5732,7 @@ a test stage that collects no test fails instead of passing empty.</p>
 <a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>just<span class="w"> </span>test-hw<span class="w">         </span><span class="c1"># Automated hardware tests (requires real USB microphone)</span>
 <a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>just<span class="w"> </span>test-hw-manual<span class="w">  </span><span class="c1"># Interactive hardware tests (requires manual unplug/replug)</span>
 <a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>just<span class="w"> </span>test-hw-all<span class="w">     </span><span class="c1"># All hardware tests (automated + manual)</span>
-<a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>just<span class="w"> </span>test-smoke<span class="w">      </span><span class="c1"># Smoke tests (built images via Testcontainers)</span>
+<a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>just<span class="w"> </span>test-smoke<span class="w">      </span><span class="c1"># Smoke tests (native station services + built fleet server image)</span>
 <a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>just<span class="w"> </span>test-e2e<span class="w">        </span><span class="c1"># End-to-end browser tests (Playwright)</span>
 <a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a>just<span class="w"> </span>test-box<span class="w">        </span><span class="c1"># Station-in-a-box tests (Debian 13 + systemd under rootless Podman)</span>
 <a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a>just<span class="w"> </span><span class="nb">test</span><span class="w">            </span><span class="c1"># Quick dev: Unit + Integration</span>
@@ -5921,20 +5921,18 @@ that list, visible in review.</p>
 <li><strong>Fully isolated via container network — but hardware-locked</strong>. <strong>Cannot</strong> run while <code>just start</code> is active (ALSA device requires exclusive access).</li>
 <li><strong>Never</strong> included in CI pipelines — run manually via <code>just test-hw</code> or <code>just test-hw-manual</code>.</li>
 </ul>
-<h3 id="smoke-tests">Smoke Tests<a class="headerlink" href="#smoke-tests" title="Permanent link">&para;</a></h3>
+<h3 id="smoke-tests-pytestmarksmoke-as-is">Smoke Tests (<code>@pytest.mark.smoke</code>, AS-IS)<a class="headerlink" href="#smoke-tests-pytestmarksmoke-as-is" title="Permanent link">&para;</a></h3>
 <ul>
-<li>Use <code>testcontainers</code> to start <strong>built</strong> container images in isolation (no <code>just start</code> needed).</li>
-<li>Require images to be built first (<code>just build</code> or pipeline Stage 9).</li>
-<li>Only test service health endpoints and basic connectivity (heartbeats in Redis).</li>
+<li><strong>Native station smoke (<code>tests/smoke/test_native_*.py</code>):</strong> Launches real Stage 2 native processes (<code>controller</code>, <code>processor</code>, <code>api</code>, <code>birdnet</code>, <code>bats</code>, <code>fleet-agent</code>, native Rust <code>silvasonic-recorder</code>, and native <code>caddy</code> serving <code>web/build/</code>) via <code>NativeStationHarness</code> on isolated temporary directories and loopback ports — zero Podman, zero Redis, zero root. Verifies <code>sd_notify</code> readiness/shutdown, <code>status.json</code> heartbeats, SQLite integrity, WAV/FLAC audio &amp; spectrograms, SSE logs via fake <code>journalctl</code>, CSV exports, conditional <code>ETag</code>/<code>If-Match</code> writes, <code>writes_disabled</code>, and degraded fleet-agent behaviour when the fleet server is unreachable.</li>
+<li><strong>Fleet server smoke (<code>tests/smoke/test_fleet.py</code>):</strong> Starts the built <code>localhost/silvasonic_fleet:latest</code> container in isolation via <code>testcontainers</code> (no station network) and verifies <code>/api/v1/health</code> on both listeners, the compose <code>curl</code> healthcheck, and that the Console build is served on the admin listener only (ADR-0047).</li>
 <li>Must be idempotent — running them multiple times produces the same result.</li>
-<li>Do <strong>NOT</strong> test deep lifecycle behavior — that belongs in <code>system</code> tests.</li>
+<li>Do <strong>NOT</strong> test deep lifecycle behavior — that belongs in <code>system</code> or <code>box</code> tests.</li>
 </ul>
-<h3 id="e2e-tests">E2E Tests<a class="headerlink" href="#e2e-tests" title="Permanent link">&para;</a></h3>
+<h3 id="e2e-tests-pytestmarke2e-as-is">E2E Tests (<code>@pytest.mark.e2e</code>, AS-IS)<a class="headerlink" href="#e2e-tests-pytestmarke2e-as-is" title="Permanent link">&para;</a></h3>
 <ul>
-<li>Use Playwright for browser automation.</li>
-<li>Test user-facing flows through the Web-Interface.</li>
-<li>Screenshots on failure for debugging.</li>
-<li>Planned for v0.9.0+ when the Web-Interface has sufficient coverage.</li>
+<li><strong><code>tests/e2e/test_app_recorded.py</code>:</strong> Builds <code>web/build/</code> when missing or stale and runs every recorded desktop and phone Playwright spec (<code>web/e2e/</code>, <code>web/playwright.config.ts</code>) inside the pinned Playwright browser image offline (<code>network_mode="none"</code>).</li>
+<li><strong><code>tests/e2e/test_native_app_on_stack.py</code>:</strong> Seeds a native station, launches native <code>silvasonic.api</code> and native <code>caddy</code> serving <code>web/build/</code> on ephemeral loopback ports, verifies audio Range/spectrogram/clip/<code>410 media_unavailable</code> endpoints through Caddy, and runs <code>web/e2e-stack/</code> (<code>web/playwright.stack.config.ts</code>) in the pinned Playwright browser image via <code>network_mode="host"</code>.</li>
+<li>Needs <strong>no built project container images</strong> (only the pulled Playwright browser image). Traces and screenshots stay in <code>tmp_path</code> on failure and are removed on pass.</li>
 </ul>
 <h3 id="station-in-a-box-tests-pytestmarkbox-as-is">Station-in-a-Box Tests (<code>@pytest.mark.box</code>, AS-IS)<a class="headerlink" href="#station-in-a-box-tests-pytestmarkbox-as-is" title="Permanent link">&para;</a></h3>
 <p>Exercises the real Stage 2 native release bundle on Debian 13 under systemd (ROADMAP Stage 2b (2), ADR-0056 §6.2) while the container-era <code>system</code> tests remain in place. Every case installs, updates or breaks a complete station:</p>
@@ -6108,7 +6106,7 @@ This section defines the qualitative boundaries for tests. It is especially crit
 <tr>
 <td>Smoke Tests</td>
 <td>Yes</td>
-<td><code>@pytest.mark.smoke</code> (testcontainers + native)</td>
+<td><code>@pytest.mark.smoke</code> (native station + fleet container)</td>
 </tr>
 <tr>
 <td>E2E Tests</td>
@@ -6137,11 +6135,14 @@ there says "runs in the web job".
 <code>just c</code> and <code>just v</code> have no Web Gate.</p>
 <p><strong>Build Images</strong> labels every image it builds with a build ID of this run
 (<code>SILVASONIC_BUILD_ID</code>, label <code>org.silvasonic.build</code>) and removes the
-unnamed images earlier runs left behind (only those with the label). It
-also builds the Fleet-Agent, with or without a fleet URL, and the fleet
-server, which no station runs (<code>localhost/silvasonic_fleet</code>), so that the
-fleet's system tests run on this build. What the System and Smoke Tests then
-check:</p>
+unnamed images earlier runs left behind (only those with the label). CI builds
+only the images that active test tiers still use: it omits <code>gateway</code> (no test
+tier starts <code>silvasonic_gateway</code> any more; native Caddy + <code>web/build/</code>
+replaced it in <code>smoke</code> and <code>e2e</code>), builds <code>controller</code>, <code>database-migrate</code>,
+<code>processor</code>, <code>api</code>, <code>fleet-agent</code>, <code>birdnet</code>, <code>bats</code>, and <code>fleet</code> when
+<code>system</code> or <code>images</code> is selected, and builds only <code>fleet</code> when only <code>smoke</code>
+needs a built image (such as a <code>web/**</code>-only change). What the System and
+Smoke Tests then check:</p>
 <ul>
 <li><strong>Fail</strong> before their first test: an image this build made is missing or
   carries another build's ID.</li>
@@ -6168,20 +6169,22 @@ afterwards).</p>
 and Smoke suites using <code>target/debug/silvasonic-recorder</code> via the shared
 <code>silvasonic.test_utils.recorder_binary</code> harness (replacing the retired
 container Recorder Image Tests stage).</p>
-<p><strong>E2E Tests</strong> (<code>tests/e2e/</code>) starts Redis, the API and the gateway on an
-isolated stack network and runs the Playwright browser container against it.
-After each container starts, <code>tests/e2e/conftest.py</code> reads its live IP on that
-network and writes two fixed host entries (<code>extra_hosts</code>): <code>api</code> in the
-gateway container and <code>test-gateway</code> in the browser container, keeping the
-Caddyfile and base URL unchanged. This avoids per-request lookups against the
-test network's container DNS, which timed out under the load of four browser
-workers. When Playwright exits non-zero, its 480 s wait raises, or a host-side
-HTTP check fails before the browser starts, the failure text carries the stack
-diagnostics: API and gateway log tails, <code>podman network inspect</code>, each stack
-container's live address, and from the gateway container both the container's
-<code>/etc/hosts</code> entry (<code>getent hosts api</code>) and one direct query against the
-network's name service using whichever DNS tool the image carries (or a note
-when none is present).</p>
+<p><strong>E2E Tests</strong> (<code>tests/e2e/</code>) runs two suites inside the pinned Playwright
+browser container (pulled, not built; <code>tests/e2e/_browser.py</code>) without any
+built project container images or Redis:</p>
+<ul>
+<li><code>test_app_recorded.py</code> refreshes <code>web/build/</code> when stale and runs every
+  recorded desktop and phone spec (<code>web/e2e/</code>) offline (<code>network_mode="none"</code>).</li>
+<li><code>test_native_app_on_stack.py</code> seeds a temporary SQLite station and
+  workspace, starts native <code>silvasonic.api</code> and native <code>caddy</code> (serving
+  <code>web/build/</code>) on ephemeral <code>127.0.0.1</code> ports via <code>NativeStationHarness</code>,
+  verifies the seeded endpoints through Caddy, and runs <code>web/e2e-stack/</code> in
+  the Playwright container via <code>network_mode="host"</code>. When Playwright exits
+  non-zero, its 480 s wait raises, or a host-side HTTP check fails before the
+  browser starts, the failure text carries <code>NativeStationHarness.format_logs()</code>
+  (and any partial Playwright container logs) while keeping traces in
+  <code>tmp_path</code>.</li>
+</ul>
 <h3 id="path-based-tiers-tooltiers-in-pyprojecttoml-as-is">Path-Based Tiers (<code>[tool.tiers]</code> in <code>pyproject.toml</code>, AS-IS)<a class="headerlink" href="#path-based-tiers-tooltiers-in-pyprojecttoml-as-is" title="Permanent link">&para;</a></h3>
 <p>Silvasonic uses a <strong>safe-by-construction</strong> tier table in <code>[tool.tiers]</code> and
 <code>[tool.tiers.paths]</code> (<code>pyproject.toml</code>, resolved by <code>scripts/tiers.py</code>) using
@@ -6212,10 +6215,11 @@ strictly the template's binding vocabulary (<code>push</code>, <code>paths.&lt;t
      <code>services/bats/src/silvasonic/bats/golden/README.md</code>) are listed across
      all eight active tier keys so they keep selecting <strong>every</strong> tier.</li>
 <li><strong>Web-only (<code>web/**</code> in <code>web</code>, <code>smoke</code>, and <code>e2e</code>)</strong> — selects <code>unit</code>,
-     <code>web</code>, <code>smoke</code>, and <code>e2e</code> only (<code>smoke</code> verifies the Station app in
-     <code>gateway</code>, the Console in <code>fleet</code>, and native <code>web/build</code>; <code>smoke</code> and
-     <code>e2e</code> trigger <code>Build Images</code>, while <code>integration</code>, <code>system</code>, the <code>rust</code>
-     job, PR <code>release</code>, and <code>venv-proof</code> are skipped). Files under <code>web/</code> read
+     <code>web</code>, <code>smoke</code>, and <code>e2e</code> only (<code>smoke</code> verifies the Console in <code>fleet</code>
+     and native <code>web/build</code>, triggering <code>Build Images</code> for <code>fleet</code> only; <code>e2e</code>
+     uses native API/Caddy plus the pulled Playwright image and needs no built
+     project image, while <code>integration</code>, <code>system</code>, the <code>rust</code> job, PR
+     <code>release</code>, and <code>venv-proof</code> are skipped). Files under <code>web/</code> read
      outside <code>web/</code> and <code>tests/e2e/</code> (the generated API types
      <code>web/src/lib/api/schema.d.ts</code> and <code>web/src/lib/api/fleet-schema.d.ts</code>,
      plus <code>web/scripts/e2e-container.mjs</code>) are listed across all eight active
@@ -6233,7 +6237,8 @@ the Python, YAML, workflow, and Containerfile static stages of <code>check --ful
 always run (while <code>Rust Static</code> follows the <code>rust</code> tier), every omitted tier
 stage prints one line (<code>skipped (no changed path needs it)</code>),
 <code>Build Images</code> runs only when a selected stage needs images (<code>images</code>, <code>system</code>,
-<code>smoke</code>, or <code>e2e</code>), and <code>Build Recorder</code> runs only when <code>system</code> or <code>smoke</code> is
+or <code>smoke</code> — building only <code>fleet</code> when <code>system</code> and <code>images</code> are not selected),
+and <code>Build Recorder</code> runs only when <code>system</code> or <code>smoke</code> is
 selected. Inspect what a diff selects at any time with:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a>python3<span class="w"> </span>scripts/tiers.py<span class="w"> </span>--base<span class="w"> </span>origin/main
 </code></pre></div>
@@ -6249,8 +6254,11 @@ then emits shared outputs for every downstream job:</p>
   documentation changed. Installs <code>podman-compose</code> for compose unit tests, with
   no Podman daemon, container builds, Rust toolchain, or Playwright image.</li>
 <li><strong><code>ci</code> (<code>Full Pipeline (ci)</code>, required check)</strong> — runs <code>just ci-rest</code> with
-  <code>TIERS_BASE</code> (installing Rust/audio tools only when <code>need_recorder == 'true'</code>
-  and Node/pnpm/Playwright only when <code>need_e2e == 'true'</code>). Skipped at job level
+  <code>TIERS_BASE</code> and <code>SILVASONIC_REQUIRE_NATIVE_TOOLS=1</code> (installing native
+  <code>caddy</code> for native smoke/E2E, Rust/audio tools plus pinned BSG-BAT weights
+  via <code>scripts/model_assets.py</code> when <code>need_recorder == 'true'</code>, and
+  Node/pnpm, <code>web/build/</code>, and Playwright when <code>need_e2e == 'true'</code>, so no
+  native smoke or E2E test can skip silently). Skipped at job level
   only when both <code>plan</code> and <code>fast</code> succeeded and <code>run_full != 'true'</code>
   (<code>local-ci=success</code> on the PR head or no full-job tier selected). Whenever
   <code>plan</code> or <code>fast</code> ends in any non-<code>success</code> state (<code>failure</code>, <code>cancelled</code>, or
@@ -6453,8 +6461,14 @@ where <code>HEAD</code> was already pushed). Both support <code>--dry-run</code>
 </tr>
 <tr>
 <td><code>smoke</code></td>
-<td><code>testcontainers</code></td>
-<td><code>smoke_network</code> (random)</td>
+<td>Native processes + <code>fleet</code> container</td>
+<td>Loopback + isolated tmpfs</td>
+<td>Mocked</td>
+</tr>
+<tr>
+<td><code>e2e</code></td>
+<td>Native API/Caddy + Playwright container</td>
+<td>Loopback (<code>host</code>) / <code>none</code></td>
 <td>Mocked</td>
 </tr>
 <tr>
