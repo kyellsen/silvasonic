@@ -173,6 +173,21 @@ def test_case_a_fresh_install_units_acceptance_and_recorder_honesty(
         check=True,
     )
 
+    # The time limit the installer puts on its transient migration unit is the service manager's:
+    # it ends a hanging migration although the installer that waited for it was killed.
+    station_box.exec(
+        [
+            "sh",
+            "-c",
+            "systemd-run --wait --pipe --quiet --service-type=oneshot --unit=box-time-limit "
+            "-p TimeoutStartSec=2s sleep 60 & client=$!; sleep 1; kill -KILL $client; sleep 3",
+        ],
+        check=True,
+    )
+    limit = station_box.exec(["systemctl", "show", "box-time-limit", "-p", "Result"], check=True)
+    assert limit.stdout.strip() == "Result=timeout", limit.stdout
+    station_box.exec(["systemctl", "reset-failed", "box-time-limit"], check=True)
+
     # As on a real host only our Caddy runs: a second one would share port 80 with it.
     caddy_api = station_box.exec(["systemctl", "is-enabled", "caddy-api.service"], check=False)
     assert caddy_api.stdout.strip() == "disabled", caddy_api.stdout

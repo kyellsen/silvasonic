@@ -12130,6 +12130,60 @@ class TestAdr0056P2Review3Fixes:
         assert (root_d / "opt" / "silvasonic" / "current").resolve().name == rel_d2
         assert not [c for c in _read_calls(log_d) if c["tool"] == "systemctl"]
 
+    def test_timed_out_committed_migration_recovers_legacy_previous(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """A timed-out, committed migration recovers a previous release without the recover unit."""
+        root, data = _setup_station_root(tmp_path)
+        db = data / "database" / "silvasonic.db"
+        _create_station_sqlite_db(db, schema_version=1, station_name="probe")
+        bin_dir, log, state = _install_fake_tools(tmp_path, root=root)
+        _init_station_env(bin_dir, root)
+        tb1, rel1 = _build_stage2_tarball(
+            tmp_path / "v1",
+            version="0.13.0",
+            commit="5" * 40,
+            min_schema_version=1,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=1),
+            exclude_paths={"deploy/native/stage2/systemd/silvasonic-database-recover.service"},
+        )
+        tb2, _ = _build_stage2_tarball(
+            tmp_path / "v2",
+            version="0.14.0",
+            commit="6" * 40,
+            min_schema_version=2,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=2),
+        )
+        rc1, out1 = _run_installer(
+            bin_dir,
+            ["--root", str(root), "install", "--skip-models", "--containers-stopped", str(tb1)],
+        )
+        assert rc1 == 0, out1
+        st = json.loads(state.read_text(encoding="utf-8"))
+        st["post_exec_sleep_systemd_run"] = {"silvasonic-database-migrate-pre-switch": 5.0}
+        state.write_text(json.dumps(st), encoding="utf-8")
+        log.write_text("", encoding="utf-8")
+
+        inst = _load_module("silvasonic_install_legacy_timeout", _INSTALL_SCRIPT)
+        monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ.get('PATH', '')}")
+        monkeypatch.setattr(inst, "_DB_MIGRATE_TIMEOUT_S", 1.0)
+        monkeypatch.setattr(inst, "_TRANSIENT_STOP_POLL_S", 0.02)
+        rc = inst.main(["--root", str(root), "install", "--skip-models", str(tb2)])
+        out = json.loads(capsys.readouterr().out)
+        assert rc != 0 and out["ok"] is False
+        assert out.get("migration_committed") is True, out
+        assert out.get("database_restored") is True, out
+        assert _read_db_summary(db)[0] == 1
+        assert (root / "opt" / "silvasonic" / "current").resolve().name == rel1
+        assert not (
+            root / "var" / "lib" / "silvasonic-install" / "switch-in-progress.json"
+        ).exists()
+        sys_calls = [c["args"] for c in _read_calls(log) if c["tool"] == "systemctl"]
+        assert ["restart", "silvasonic.target"] in sys_calls, sys_calls
+
     def test_r4_l2_timed_out_migration_that_already_committed_reports_and_recovers_old_release(
         self,
         tmp_path: Path,
