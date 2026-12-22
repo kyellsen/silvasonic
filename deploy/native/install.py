@@ -5544,10 +5544,11 @@ def _main():
     req = json.loads(sys.stdin.read())
     journal_path = req["journal_path"]
     target_version = int(req["target_version"])
+    desired_hold = bool(req.get("hold", True))
     try:
         st = os.lstat(journal_path)
     except FileNotFoundError:
-        print(json.dumps({"updated": False, "seq": None}))
+        print(json.dumps({"updated": False, "seq": None, "hold": desired_hold}))
         return
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
         raise RuntimeError(f"refusing symlink or non-regular journal: {journal_path}")
@@ -5574,17 +5575,27 @@ def _main():
         and not isinstance(e.get("seq"), bool)
     ]
     if not matching:
-        print(json.dumps({"updated": False, "seq": None}))
+        print(json.dumps({"updated": False, "seq": None, "hold": desired_hold}))
         return
     cand = max(matching, key=lambda e: int(e["seq"]))
     cand_seq = int(cand["seq"])
     if cand_seq in spent:
-        print(json.dumps({"updated": False, "seq": cand_seq, "spent": True}))
+        print(json.dumps({"updated": False, "seq": cand_seq, "spent": True, "hold": desired_hold}))
         return
-    if cand.get("hold") is True:
-        print(json.dumps({"updated": False, "seq": cand_seq, "already_held": True}))
+    if bool(cand.get("hold", False)) is desired_hold:
+        print(
+            json.dumps(
+                {
+                    "updated": False,
+                    "seq": cand_seq,
+                    "hold": desired_hold,
+                    "already_held": desired_hold,
+                    "already_set": True,
+                }
+            )
+        )
         return
-    cand["hold"] = True
+    cand["hold"] = desired_hold
     payload = (json.dumps(doc, indent=2, ensure_ascii=False) + "\\n").encode("utf-8")
     parent = os.path.dirname(journal_path)
     tmp_path = os.path.join(
@@ -5613,7 +5624,7 @@ def _main():
         if not replaced:
             with contextlib.suppress(OSError):
                 os.unlink(tmp_path)
-    print(json.dumps({"updated": True, "seq": cand_seq}))
+    print(json.dumps({"updated": True, "seq": cand_seq, "hold": desired_hold}))
 
 try:
     _main()
@@ -5979,13 +5990,18 @@ def _set_journal_candidate_hold(
     *,
     target_version: int,
     actions: list[str],
+    hold: bool = True,
 ) -> dict[str, Any]:
-    """Set ``hold: true`` on the candidate entry in ``migration-journal.json`` as ``db_owner``."""
+    """Set or clear ``hold`` on the candidate in ``migration-journal.json`` as ``db_owner``."""
     journal_path = db_path.with_name(_MIGRATION_JOURNAL_FILENAME)
+    hold_str = "true" if hold else "false"
     actions.append(
-        f"set hold=true on migration journal {journal_path} candidate for version {target_version}"
+        f"set hold={hold_str} on migration journal {journal_path} candidate for version "
+        f"{target_version}"
     )
-    payload = json.dumps({"journal_path": str(journal_path), "target_version": target_version})
+    payload = json.dumps(
+        {"journal_path": str(journal_path), "target_version": target_version, "hold": hold}
+    )
     proc = _run_tool(
         [
             "runuser",
@@ -6007,7 +6023,7 @@ def _set_journal_candidate_hold(
         detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
         raise InstallerError(
             EXIT_ERROR,
-            f"failed to set hold in {journal_path} as {db_owner.user}: {detail}",
+            f"failed to set hold={hold_str} in {journal_path} as {db_owner.user}: {detail}",
         )
     try:
         out: dict[str, Any] = json.loads(proc.stdout.strip())
@@ -6016,6 +6032,49 @@ def _set_journal_candidate_hold(
             EXIT_ERROR, f"malformed journal hold helper output: {proc.stdout!r}"
         ) from exc
     return out
+
+
+_DB_MIGRATE_TIMEOUT_S = 900.0  # 600s migrate.py lock wait + 300s backup/migration headroom (L3)
+_DB_MIGRATE_RUNTIME_MAX_EXTRA_S = 60
+_DB_PRUNE_TIMEOUT_S = 120.0
+_DB_PRUNE_RUNTIME_MAX_EXTRA_S = 60
+_TRANSIENT_STOP_WAIT_S = 30.0
+_TRANSIENT_STOP_POLL_S = 0.2
+
+
+def _stop_transient_unit(
+    unit_name: str,
+    *,
+    actions: list[str],
+    wait_s: float | None = None,
+    poll_s: float | None = None,
+) -> tuple[bool, str]:
+    """Stop a transient systemd unit and wait until it is inactive (ADR-0056 L1)."""
+    effective_wait = _TRANSIENT_STOP_WAIT_S if wait_s is None else wait_s
+    effective_poll = _TRANSIENT_STOP_POLL_S if poll_s is None else poll_s
+    actions.append(f"run systemctl stop {unit_name}")
+    stop_failed = False
+    try:
+        stop_proc = _run_tool(["systemctl", "stop", unit_name], check=False, timeout=30.0)
+        if stop_proc.returncode != 0:
+            stop_failed = True
+    except InstallerError:
+        stop_failed = True
+
+    deadline = time.monotonic() + max(effective_wait, 0.0)
+    last_state = "unknown"
+    while True:
+        try:
+            st_proc = _run_tool(["systemctl", "is-active", unit_name], check=False, timeout=10.0)
+            state = st_proc.stdout.strip().lower()
+            last_state = state or ("active" if st_proc.returncode == 0 else "inactive")
+            if state in ("inactive", "failed") or (state == "" and st_proc.returncode != 0):
+                return True, last_state
+        except InstallerError:
+            last_state = "unknown"
+        if time.monotonic() >= deadline:
+            return False, (f"{last_state} (stop failed)" if stop_failed else last_state)
+        time.sleep(min(effective_poll, max(0.0, deadline - time.monotonic())))
 
 
 def _build_transient_migrate_cmd(
@@ -6028,7 +6087,8 @@ def _build_transient_migrate_cmd(
     unit_prefix: str,
     description: str,
     module_args: list[str],
-) -> list[str]:
+    runtime_max_s: int,
+) -> tuple[list[str], str]:
     """Build a ``systemd-run`` command with ``silvasonic-database-migrate.service`` limits (R1)."""
     venv_python = release_dir / "venv" / "bin" / "python"
     if not venv_python.is_file():
@@ -6071,6 +6131,8 @@ def _build_transient_migrate_cmd(
             f"ReadWritePaths={db_path.parent}",
             "-p",
             "SyslogIdentifier=silvasonic-database-migrate",
+            "-p",
+            f"RuntimeMaxSec={max(int(runtime_max_s), 1)}s",
         ]
     )
 
@@ -6087,8 +6149,8 @@ def _build_transient_migrate_cmd(
         f"SILVASONIC_RELEASE_VERSION={release_id}",
     ]
 
-    unit_name = f"{unit_prefix}-{os.getpid()}-{secrets.token_hex(3)}"
-    return [
+    unit_name = f"{unit_prefix}-{os.getpid()}-{secrets.token_hex(3)}.service"
+    cmd = [
         "systemd-run",
         "--wait",
         "--pipe",
@@ -6107,6 +6169,7 @@ def _build_transient_migrate_cmd(
         "silvasonic.core.database.migrate",
         *module_args,
     ]
+    return cmd, unit_name
 
 
 def _run_set_aside_prune(
@@ -6122,13 +6185,15 @@ def _run_set_aside_prune(
     """Prune older set-aside databases in the transient migrate unit after verified update (R2)."""
     if not db_path.parent.is_dir():
         return []
+    unit_name: str | None = None
     try:
         db_owner = (
             _resolve_db_owner(db_path, fallback_owner)
             if (db_path.exists() or db_path.is_symlink())
             else fallback_owner
         )
-        cmd = _build_transient_migrate_cmd(
+        runtime_max_s = max(math.ceil(_DB_PRUNE_TIMEOUT_S) + _DB_PRUNE_RUNTIME_MAX_EXTRA_S, 1)
+        cmd, unit_name = _build_transient_migrate_cmd(
             release_dir,
             release_id,
             env,
@@ -6137,11 +6202,49 @@ def _run_set_aside_prune(
             unit_prefix="silvasonic-database-prune-set-aside",
             description="Silvasonic Set-Aside Database Pruning",
             module_args=["--prune-set-aside", "--database", str(db_path)],
+            runtime_max_s=runtime_max_s,
         )
         actions.append(
             f"run transient set-aside database pruning for {release_id} as {db_owner.user}"
         )
-        proc = _run_tool(cmd, check=False, timeout=120.0)
+        try:
+            proc = _run_tool(cmd, check=False, timeout=_DB_PRUNE_TIMEOUT_S)
+        except InstallerError as exc:
+            if "timed out" in str(exc).lower():
+                stopped, last_state = _stop_transient_unit(unit_name, actions=actions)
+                if stopped:
+                    warn = (
+                        f"set-aside database pruning timed out after {_DB_PRUNE_TIMEOUT_S:g}s; "
+                        f"transient unit {unit_name} stopped ({last_state})"
+                    )
+                else:
+                    warn = (
+                        f"set-aside database pruning timed out after {_DB_PRUNE_TIMEOUT_S:g}s and "
+                        f"transient unit {unit_name} is still running ({last_state})"
+                    )
+                warnings.append(warn)
+                actions.append(f"warning: {warn}")
+                return []
+            raise
+        except KeyboardInterrupt:
+            stopped, last_state = _stop_transient_unit(unit_name, actions=actions)
+            warn = (
+                f"set-aside database pruning interrupted; transient unit {unit_name} "
+                f"{'stopped' if stopped else 'still running'} ({last_state})"
+            )
+            warnings.append(warn)
+            actions.append(f"warning: {warn}")
+            raise
+        if proc.returncode < 0 or proc.returncode in (130, 143):
+            stopped, last_state = _stop_transient_unit(unit_name, actions=actions)
+            warn = (
+                f"set-aside database pruning client interrupted (exit {proc.returncode}); "
+                f"transient unit {unit_name} {'stopped' if stopped else 'still running'} "
+                f"({last_state})"
+            )
+            warnings.append(warn)
+            actions.append(f"warning: {warn}")
+            return []
         if proc.returncode != 0:
             detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
             warn = f"set-aside database pruning failed (exit {proc.returncode}): {detail}"
@@ -6166,9 +6269,6 @@ def _read_release_manifest_dict(release_dir: Path) -> dict[str, Any] | None:
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as _exc:
         return None
     return doc if isinstance(doc, dict) else None
-
-
-_DB_MIGRATE_TIMEOUT_S = 900.0  # 600s migrate.py lock wait + 300s backup/migration headroom (L3)
 
 
 def _run_pre_switch_db_migration(
@@ -6202,7 +6302,8 @@ def _run_pre_switch_db_migration(
     pre_version = _read_sqlite_user_version(db_path, db_owner)
     actions.append(f"read PRAGMA user_version of {db_path} as {db_owner.user} -> {pre_version}")
 
-    cmd = _build_transient_migrate_cmd(
+    runtime_max_s = max(math.ceil(_DB_MIGRATE_TIMEOUT_S) + _DB_MIGRATE_RUNTIME_MAX_EXTRA_S, 1)
+    cmd, unit_name = _build_transient_migrate_cmd(
         release_dir,
         release_id,
         env,
@@ -6211,6 +6312,7 @@ def _run_pre_switch_db_migration(
         unit_prefix="silvasonic-database-migrate-pre-switch",
         description="Silvasonic Pre-Switch Database Schema Migration",
         module_args=["--database", str(db_path)],
+        runtime_max_s=runtime_max_s,
     )
 
     actions.append(
@@ -6220,12 +6322,88 @@ def _run_pre_switch_db_migration(
         proc = _run_tool(cmd, check=False, timeout=_DB_MIGRATE_TIMEOUT_S)
     except InstallerError as exc:
         if "timed out" in str(exc).lower():
+            stopped, last_state = _stop_transient_unit(unit_name, actions=actions)
+            if stopped:
+                raise InstallerError(
+                    EXIT_ERROR,
+                    f"pre-switch database migration timed out for {release_id} after "
+                    f"{_DB_MIGRATE_TIMEOUT_S:g}s; transient unit {unit_name} stopped "
+                    f"({last_state}): {exc}",
+                    extra={
+                        "transient_unit": unit_name,
+                        "transient_unit_stopped": True,
+                        "transient_unit_state": last_state,
+                    },
+                ) from exc
             raise InstallerError(
                 EXIT_ERROR,
                 f"pre-switch database migration timed out for {release_id} after "
-                f"{_DB_MIGRATE_TIMEOUT_S:g}s: {exc}",
+                f"{_DB_MIGRATE_TIMEOUT_S:g}s and transient unit {unit_name} is still running "
+                f"({last_state}); keeping switch-in-progress.json: {exc}",
+                extra={
+                    "transient_unit": unit_name,
+                    "transient_unit_stopped": False,
+                    "transient_unit_state": last_state,
+                    "running_unit": unit_name,
+                    "keep_switch_record": True,
+                },
             ) from exc
         raise
+    except KeyboardInterrupt as exc:
+        stopped, last_state = _stop_transient_unit(unit_name, actions=actions)
+        if stopped:
+            raise InstallerError(
+                EXIT_ERROR,
+                f"pre-switch database migration interrupted for {release_id}; transient unit "
+                f"{unit_name} stopped ({last_state})",
+                extra={
+                    "interrupted": True,
+                    "transient_unit": unit_name,
+                    "transient_unit_stopped": True,
+                    "transient_unit_state": last_state,
+                },
+            ) from exc
+        raise InstallerError(
+            EXIT_ERROR,
+            f"pre-switch database migration interrupted for {release_id} and transient unit "
+            f"{unit_name} is still running ({last_state}); keeping switch-in-progress.json",
+            extra={
+                "interrupted": True,
+                "transient_unit": unit_name,
+                "transient_unit_stopped": False,
+                "transient_unit_state": last_state,
+                "running_unit": unit_name,
+                "keep_switch_record": True,
+            },
+        ) from exc
+    if proc.returncode < 0 or proc.returncode in (130, 143):
+        stopped, last_state = _stop_transient_unit(unit_name, actions=actions)
+        if stopped:
+            raise InstallerError(
+                EXIT_ERROR,
+                f"pre-switch database migration client interrupted for {release_id} "
+                f"(exit {proc.returncode}); transient unit {unit_name} stopped ({last_state})",
+                extra={
+                    "interrupted": True,
+                    "transient_unit": unit_name,
+                    "transient_unit_stopped": True,
+                    "transient_unit_state": last_state,
+                },
+            )
+        raise InstallerError(
+            EXIT_ERROR,
+            f"pre-switch database migration client interrupted for {release_id} "
+            f"(exit {proc.returncode}) and transient unit {unit_name} is still running "
+            f"({last_state}); keeping switch-in-progress.json",
+            extra={
+                "interrupted": True,
+                "transient_unit": unit_name,
+                "transient_unit_stopped": False,
+                "transient_unit_state": last_state,
+                "running_unit": unit_name,
+                "keep_switch_record": True,
+            },
+        )
     if proc.returncode != 0:
         detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
         raise InstallerError(
@@ -6694,9 +6872,19 @@ def _preflight_explicit_rollback_db_choice(
     )
     recorded_bp = str(backup_path_obj) if backup_path_obj is not None else None
     backup_ts = _format_backup_timestamp(backup_path_obj, cand)
+    cand_spent = bool(cand.get("spent")) if cand is not None else False
+    cand_hold = bool(cand.get("hold")) if cand is not None else False
+    backup_is_regular = False
+    if backup_path_obj is not None:
+        try:
+            st_bp = os.lstat(backup_path_obj)
+            backup_is_regular = not stat.S_ISLNK(st_bp.st_mode) and stat.S_ISREG(st_bp.st_mode)
+        except OSError:
+            backup_is_regular = False
 
     restore_plan: dict[str, Any] = {
         "will_restore": db_mode != "keep",
+        "will_clear_hold": bool(db_mode == "restore" and cand_hold),
         "current_schema_version": cur_db_ver,
         "target_schema_version": target_max_ver,
         "backup_path": recorded_bp,
@@ -6704,14 +6892,73 @@ def _preflight_explicit_rollback_db_choice(
         "loss_summary": _ROLLBACK_LOSS_SUMMARY,
     }
 
-    if db_mode in ("restore", "keep") or switch_incomplete:
+    if db_mode == "keep":
         _ = dry_run
         return restore_plan
 
+    if db_mode == "restore" or (switch_incomplete and not cand_hold):
+        _ = dry_run
+        way_out = (
+            "Re-run rollback with --keep-database to roll back code and Recorders only "
+            "(leaving Stage 2 services stopped), start the newer release, or restore a "
+            "verified backup manually."
+        )
+        if cand is None:
+            raise InstallerError(
+                EXIT_PRECONDITION,
+                f"cannot restore database for rollback to {prev_id}: no migration journal "
+                f"candidate entry exists for schema version {cur_db_ver} in "
+                f"{db_path.with_name(_MIGRATION_JOURNAL_FILENAME)}. {way_out}",
+                extra={
+                    "current_schema_version": cur_db_ver,
+                    "target_schema_version": target_max_ver,
+                    "cannot_restore": True,
+                    "reason": "no_journal_candidate",
+                    "database_restore_plan": restore_plan,
+                },
+            )
+        if cand_spent:
+            raise InstallerError(
+                EXIT_PRECONDITION,
+                f"cannot restore database for rollback to {prev_id}: migration journal "
+                f"candidate entry seq={cand['seq']} for schema version {cur_db_ver} is already "
+                f"spent and cannot be restored again. {way_out}",
+                extra={
+                    "current_schema_version": cur_db_ver,
+                    "target_schema_version": target_max_ver,
+                    "journal_seq": cand["seq"],
+                    "backup_path": recorded_bp,
+                    "cannot_restore": True,
+                    "reason": "candidate_spent",
+                    "database_restore_plan": restore_plan,
+                },
+            )
+        if not backup_is_regular:
+            raise InstallerError(
+                EXIT_PRECONDITION,
+                f"cannot restore database for rollback to {prev_id}: pre-migration backup "
+                f"{recorded_bp or '(none)'} recorded by journal entry seq={cand['seq']} is "
+                f"missing or not a regular file. {way_out}",
+                extra={
+                    "current_schema_version": cur_db_ver,
+                    "target_schema_version": target_max_ver,
+                    "journal_seq": cand["seq"],
+                    "backup_path": recorded_bp,
+                    "cannot_restore": True,
+                    "reason": "backup_missing",
+                    "database_restore_plan": restore_plan,
+                },
+            )
+        return restore_plan
+
     state_desc = (
-        "the release switch is already completed"
-        if switch_rec is None
-        else "no matching incomplete release switch is in progress"
+        "the migration journal candidate is on hold"
+        if cand_hold
+        else (
+            "the release switch is already completed"
+            if switch_rec is None
+            else "no matching incomplete release switch is in progress"
+        )
     )
     backup_desc = (
         f"pre-migration backup {recorded_bp} (date: {backup_ts or 'unknown'})"
@@ -6723,7 +6970,7 @@ def _preflight_explicit_rollback_db_choice(
         f"database schema version {cur_db_ver} is newer than target release {prev_id} "
         f"(max schema {target_max_ver}) and {state_desc}; {backup_desc}. "
         f"Restoring will replace the live database with that backup: {_ROLLBACK_LOSS_SUMMARY} "
-        "Re-run rollback with --restore-database (sets live database aside and "
+        "Re-run rollback with --restore-database (clears any hold, sets live database aside, and "
         "restores the backup) or --keep-database (sets hold on the journal entry, rolls back "
         "code and Recorders only, and leaves target Stage 2 services stopped)",
         extra={
@@ -7023,26 +7270,37 @@ def _execute_rollback(
 
     # D4: Automatic rollbacks restore the DB ONLY when THIS process ran the migration.
     # D5: Explicit rollback to Stage 1 NEVER reads or restores the database.
+    # L2: Automatic rollback to Stage 2 still inspects the journal to respect an existing hold.
     allow_disk_record = not automatic
     needs_db_check = migration_record is not None if automatic else prev_is_stage2
+    inspect_db_for_hold = automatic and prev_is_stage2 and not needs_db_check
 
     # Inspect DB version before stopping/switching so we know whether recovery or hold applies.
     db_path = under_root(root, env.data_root) / "database" / "silvasonic.db"
     db_owner_pre: OwnerInfo | None = None
     cur_db_ver_pre: int | None = None
+    cand_pre: dict[str, Any] | None = None
     db_exceeds_target = False
     db_inspect_error: str | None = None
-    if needs_db_check and (db_path.exists() or db_path.is_symlink()):
+    if (needs_db_check or inspect_db_for_hold) and (db_path.exists() or db_path.is_symlink()):
         try:
             db_owner_pre = _resolve_db_owner(db_path, owner)
             cur_db_ver_pre = _read_sqlite_user_version(db_path, db_owner_pre)
+            cand_pre = _find_journal_candidate(db_path, cur_db_ver_pre)
             if (prev_min_schema is not None and cur_db_ver_pre > prev_min_schema) or (
                 migration_record is not None
                 and cur_db_ver_pre > int(migration_record.get("pre_version", cur_db_ver_pre))
             ):
                 db_exceeds_target = True
         except Exception as inspect_exc:
-            db_inspect_error = str(inspect_exc)
+            if needs_db_check:
+                db_inspect_error = str(inspect_exc)
+
+    auto_rollback_held = bool(
+        automatic and db_exceeds_target and cand_pre is not None and cand_pre.get("hold") is True
+    )
+    if inspect_db_for_hold and not auto_rollback_held:
+        db_exceeds_target = False
 
     symlink_changed = cur_id != prev_id
     prev_start_pending = _is_stage2_start_pending(root) if prev_is_stage2 else False
@@ -7082,6 +7340,116 @@ def _execute_rollback(
         if not dry_run:
             _run_tool(["systemctl", "stop", "silvasonic.target"], check=False)
         target_stopped = True
+
+    # M1 & L2: Update migration-journal hold RIGHT AFTER silvasonic.target stops and BEFORE
+    # moving install records or switching `current`, so a kill at any later step never leaves
+    # the older release facing an unheld database on next boot (M1), and explicit
+    # `--restore-database` clears an earlier hold before recover runs (L2).
+    db_rollback: dict[str, Any] = {"performed": False}
+    db_restore_failed = False
+    db_kept_newer_schema = False
+    db_hold_active = False
+    hold_cleared = False
+    db_rollback_error: str | None = None
+
+    if auto_rollback_held and cand_pre is not None:
+        db_kept_newer_schema = True
+        db_hold_active = True
+        if (managed_has_target or prev_is_stage2) and not target_stopped:
+            actions.append("run systemctl stop silvasonic.target")
+            if not dry_run:
+                _run_tool(["systemctl", "stop", "silvasonic.target"], check=False)
+            target_stopped = True
+        hold_msg = (
+            f"migration journal candidate seq={cand_pre['seq']} for schema version "
+            f"{cur_db_ver_pre} has hold=true; automatic rollback left database untouched "
+            "and Stage 2 services stopped"
+        )
+        actions.append(hold_msg)
+        db_rollback = {
+            "performed": False,
+            "kept": True,
+            "hold": True,
+            "journal_seq": cand_pre["seq"],
+            "version": cur_db_ver_pre,
+            **({"target_max_version": prev_min_schema} if prev_min_schema is not None else {}),
+            "message": hold_msg,
+        }
+    elif needs_db_check and db_inspect_error is None and not automatic and db_mode == "keep":
+        keep_info = _plan_database_keep(
+            root,
+            env,
+            owner,
+            cur_id=cur_id,
+            prev_id=prev_id,
+            prev_manifest=prev_manifest,
+            dry_run=dry_run,
+        )
+        if keep_info.get("exceeds_target"):
+            db_kept_newer_schema = True
+            hold_set = False
+            if (managed_has_target or prev_is_stage2) and not target_stopped:
+                actions.append("run systemctl stop silvasonic.target")
+                if not dry_run:
+                    _run_tool(["systemctl", "stop", "silvasonic.target"], check=False)
+                target_stopped = True
+            if dry_run:
+                actions.append(
+                    f"set hold=true on migration journal for version {keep_info['version']}"
+                )
+            else:
+                hold_res = _set_journal_candidate_hold(
+                    keep_info["db_path"],
+                    keep_info["db_owner"],
+                    target_version=int(keep_info["version"]),
+                    actions=actions,
+                    hold=True,
+                )
+                hold_set = bool(hold_res.get("updated") or hold_res.get("already_held"))
+            db_rollback = {
+                "performed": False,
+                "kept": True,
+                "hold_set": hold_set,
+                **({"version": keep_info["version"]} if "version" in keep_info else {}),
+                **(
+                    {"target_max_version": keep_info["target_max_version"]}
+                    if "target_max_version" in keep_info
+                    else {}
+                ),
+            }
+        else:
+            db_rollback = {
+                "performed": False,
+                "kept": True,
+                **({"version": keep_info["version"]} if "version" in keep_info else {}),
+            }
+    elif (
+        needs_db_check
+        and db_inspect_error is None
+        and not automatic
+        and db_mode == "restore"
+        and db_exceeds_target
+        and cand_pre is not None
+        and cand_pre.get("hold") is True
+    ):
+        if (managed_has_target or prev_is_stage2) and not target_stopped:
+            actions.append("run systemctl stop silvasonic.target")
+            if not dry_run:
+                _run_tool(["systemctl", "stop", "silvasonic.target"], check=False)
+            target_stopped = True
+        if dry_run:
+            actions.append(f"set hold=false on migration journal for version {cur_db_ver_pre}")
+            hold_cleared = True
+        else:
+            assert db_owner_pre is not None and cur_db_ver_pre is not None
+            clr_res = _set_journal_candidate_hold(
+                db_path,
+                db_owner_pre,
+                target_version=cur_db_ver_pre,
+                actions=actions,
+                hold=False,
+            )
+            hold_cleared = bool(clr_res.get("updated"))
 
     # ADR-0056 §6.2 row P2 (R6): when rolling back to a pre-P2 release that reads
     # /opt/silvasonic/managed-host-files.json, move the host-file list and preserved
@@ -7159,15 +7527,11 @@ def _execute_rollback(
             },
         )
 
-    # (c) Handle --keep-database (sets hold in migration-journal.json, R3/L5) OR legacy
-    # in-installer restore when `previous` lacks silvasonic-database-recover.service.
-    # When `previous` ships silvasonic-database-recover.service, step (d) runs the §2.4 chain
-    # (restart recover -> migrate -> target) directly.
-    db_rollback: dict[str, Any] = {"performed": False}
-    db_restore_failed = False
-    db_kept_newer_schema = False
-    db_rollback_error: str | None = None
-    if needs_db_check:
+    # (c) Handle DB inspect errors OR legacy in-installer restore when `previous` lacks
+    # silvasonic-database-recover.service (`--keep-database` / `hold` was handled before the
+    # switch above). When `previous` ships silvasonic-database-recover.service, step (d) runs
+    # the §2.4 chain (restart recover -> migrate -> target) directly.
+    if needs_db_check and not db_kept_newer_schema and (automatic or db_mode != "keep"):
         if db_inspect_error is not None:
             db_restore_failed = True
             db_rollback_error = db_inspect_error
@@ -7177,63 +7541,6 @@ def _execute_rollback(
                 if not dry_run:
                     _run_tool(["systemctl", "stop", "silvasonic.target"], check=False)
                 target_stopped = True
-        elif not automatic and db_mode == "keep":
-            try:
-                keep_info = _plan_database_keep(
-                    root,
-                    env,
-                    owner,
-                    cur_id=cur_id,
-                    prev_id=prev_id,
-                    prev_manifest=prev_manifest,
-                    dry_run=dry_run,
-                )
-                if keep_info.get("exceeds_target"):
-                    db_kept_newer_schema = True
-                    hold_set = False
-                    if (managed_has_target or prev_is_stage2) and not target_stopped:
-                        actions.append("run systemctl stop silvasonic.target")
-                        if not dry_run:
-                            _run_tool(["systemctl", "stop", "silvasonic.target"], check=False)
-                        target_stopped = True
-                    if dry_run:
-                        actions.append(
-                            f"set hold=true on migration journal for version {keep_info['version']}"
-                        )
-                    else:
-                        hold_res = _set_journal_candidate_hold(
-                            keep_info["db_path"],
-                            keep_info["db_owner"],
-                            target_version=int(keep_info["version"]),
-                            actions=actions,
-                        )
-                        hold_set = bool(hold_res.get("updated") or hold_res.get("already_held"))
-                    db_rollback = {
-                        "performed": False,
-                        "kept": True,
-                        "hold_set": hold_set,
-                        **({"version": keep_info["version"]} if "version" in keep_info else {}),
-                        **(
-                            {"target_max_version": keep_info["target_max_version"]}
-                            if "target_max_version" in keep_info
-                            else {}
-                        ),
-                    }
-                else:
-                    db_rollback = {
-                        "performed": False,
-                        "kept": True,
-                        **({"version": keep_info["version"]} if "version" in keep_info else {}),
-                    }
-            except Exception as db_exc:
-                db_restore_failed = True
-                db_rollback_error = str(db_exc)
-                db_rollback = {"performed": False, "error": db_rollback_error}
-                if (managed_has_target or prev_is_stage2) and not target_stopped:
-                    actions.append("run systemctl stop silvasonic.target")
-                    if not dry_run:
-                        _run_tool(["systemctl", "stop", "silvasonic.target"], check=False)
-                    target_stopped = True
         elif not prev_has_recover:
             # Legacy fallback: stays only for a previous release without recover unit (R3).
             try:
@@ -7251,6 +7558,8 @@ def _execute_rollback(
                     migration_record=migration_record,
                     allow_disk_record=allow_disk_record,
                 )
+                if hold_cleared:
+                    db_rollback["hold_cleared"] = True
                 if db_rollback.get("performed") and (managed_has_target or prev_is_stage2):
                     target_stopped = True
             except Exception as db_exc:
@@ -7307,7 +7616,12 @@ def _execute_rollback(
                 )
                 if prev_has_recover and db_exceeds_target:
                     if dry_run:
-                        db_rollback = {"performed": False, "planned": True, "via": "recover_unit"}
+                        db_rollback = {
+                            "performed": False,
+                            "planned": True,
+                            "via": "recover_unit",
+                            **({"hold_cleared": True} if hold_cleared else {}),
+                        }
                     else:
                         assert db_owner_pre is not None and cur_db_ver_pre is not None
                         restored_ver = _read_sqlite_user_version(db_path, db_owner_pre)
@@ -7323,6 +7637,7 @@ def _execute_rollback(
                                 "performed": False,
                                 "via": "recover_unit",
                                 "error": db_rollback_error,
+                                **({"hold_cleared": True} if hold_cleared else {}),
                             }
                         else:
                             restore_entry = _find_latest_restore_entry(
@@ -7343,6 +7658,7 @@ def _execute_rollback(
                                 "via": "recover_unit",
                                 "from_version": cur_db_ver_pre,
                                 "to_version": restored_ver,
+                                **({"hold_cleared": True} if hold_cleared else {}),
                                 **({"backup_path": str(bp_path)} if bp_path is not None else {}),
                                 **({"backup_timestamp": backup_ts} if backup_ts else {}),
                                 **(
@@ -7403,6 +7719,7 @@ def _execute_rollback(
                                     "via": "recover_unit",
                                     "from_version": cur_db_ver_pre,
                                     "to_version": restored_ver,
+                                    **({"hold_cleared": True} if hold_cleared else {}),
                                     **(
                                         {"backup_path": str(bp_path)} if bp_path is not None else {}
                                     ),
@@ -7455,8 +7772,12 @@ def _execute_rollback(
         ),
         "restarted_units": restarted,
     }
-    if needs_db_check or db_changed or prev_is_stage2 or managed_has_target:
+    if needs_db_check or db_changed or db_hold_active or prev_is_stage2 or managed_has_target:
         res_rb["database_rollback"] = db_rollback
+        if hold_cleared:
+            res_rb["hold_cleared"] = True
+        if db_rollback.get("set_aside_path"):
+            res_rb["set_aside_path"] = db_rollback["set_aside_path"]
         if db_restore_failed:
             res_rb["database_restored"] = False
             res_rb["database_rollback_error"] = db_rollback_error
@@ -7466,6 +7787,8 @@ def _execute_rollback(
             res_rb["database_restored"] = False
             res_rb["database_rollback_error"] = None
             res_rb["stage2_services_started"] = False
+            if db_hold_active:
+                res_rb["database_hold"] = True
         else:
             if db_changed:
                 res_rb["database_restored"] = True
@@ -8249,8 +8572,10 @@ def _cmd_install_unlocked(
                 warnings=warnings,
                 prior_switch=prior_switch,
             )
-        except Exception:
-            if not dry_run:
+        except Exception as exc:
+            if not dry_run and not (
+                isinstance(exc, InstallerError) and exc.extra.get("keep_switch_record")
+            ):
                 _clear_switch_record(root)
             raise
 
@@ -8416,6 +8741,7 @@ def _cmd_install_unlocked(
                 for key in (
                     "database_restored",
                     "database_rollback_error",
+                    "database_hold",
                     "stage2_services_started",
                     "backup_timestamp",
                 ):
@@ -8579,6 +8905,7 @@ def _cmd_install_unlocked(
                         for k in (
                             "database_restored",
                             "database_rollback_error",
+                            "database_hold",
                             "stage2_services_started",
                             "backup_timestamp",
                         )
@@ -8674,8 +9001,13 @@ def cmd_rollback(args: argparse.Namespace) -> dict[str, Any]:
         )
         actions: list[str] = completed_steps if completed_steps is not None else []
         if restore_plan is not None and restore_plan.get("will_restore") is True:
+            hold_prefix = (
+                "Clearing hold on migration journal entry; "
+                if restore_plan.get("will_clear_hold")
+                else ""
+            )
             notice = (
-                f"Database will be restored from pre-migration backup "
+                f"{hold_prefix}Database will be restored from pre-migration backup "
                 f"{restore_plan.get('backup_path') or 'unknown'} "
                 f"(time: {restore_plan.get('backup_timestamp') or 'unknown'}). "
                 f"{restore_plan['loss_summary']}"

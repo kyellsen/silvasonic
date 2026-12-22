@@ -4904,7 +4904,7 @@ class TestStage2RollbackAndDataMonotonicity:
     def test_d1_rollback_without_usable_backup_flips_code_and_stops_stage2(
         self, tmp_path: Path
     ) -> None:
-        """D1 (superseding R2 F2): rollback rolls back code + Recorder, stops Stage 2, exits 5."""
+        """L2 + D1: missing backup refuses restore in preflight; --keep-database flips code."""
         root, data_dir = _setup_station_root(tmp_path)
         db_path = data_dir / "database" / "silvasonic.db"
         _create_station_sqlite_db(db_path, schema_version=1, station_name="r2-f2")
@@ -4936,7 +4936,7 @@ class TestStage2RollbackAndDataMonotonicity:
         )
         etc_v1 = _tree_digest(root / "etc")
 
-        tb_v2, _ = _build_stage2_tarball(
+        tb_v2, rel_v2 = _build_stage2_tarball(
             tmp_path,
             version="0.14.0",
             commit="2" * 40,
@@ -4955,16 +4955,27 @@ class TestStage2RollbackAndDataMonotonicity:
             bp.unlink()
         log_file.write_text("", encoding="utf-8")
 
+        # L2: preflight refuses --restore-database before the first systemctl call.
         rb_code, rb_out = _run_installer(
             bin_dir,
             ["--root", str(root), "rollback", "--restore-database", "--check-timeout", "3"],
         )
-        assert rb_code == 5, rb_out
+        assert rb_code == 3, rb_out
         assert rb_out["ok"] is False
-        assert rb_out["rolled_back"] is True
-        assert rb_out["database_restored"] is False
-        assert rb_out["database_rollback_error"]
-        assert rb_out["stage2_services_started"] is False
+        assert rb_out.get("reason") == "backup_missing", rb_out
+        assert "--keep-database" in rb_out["error"], rb_out
+        assert (root / "opt" / "silvasonic" / "current").resolve().name == rel_v2
+        assert _read_db_summary(db_path)[0] == 2
+        assert not [c for c in _read_calls(log_file) if c["tool"] == "systemctl"]
+
+        # Following the named way out (--keep-database) flips code + Recorder and stops Stage 2.
+        keep_code, keep_out = _run_installer(
+            bin_dir,
+            ["--root", str(root), "rollback", "--keep-database", "--check-timeout", "3"],
+        )
+        assert keep_code == 0, keep_out
+        assert keep_out["database_restored"] is False
+        assert keep_out["stage2_services_started"] is False
         assert (root / "opt" / "silvasonic" / "current").resolve().name == rel_v1
         assert _tree_digest(root / "etc") == etc_v1
         assert _read_db_summary(db_path)[0] == 2
@@ -4980,7 +4991,7 @@ class TestStage2RollbackAndDataMonotonicity:
     def test_d1_f6_rollback_missing_recorded_backup_flips_code_never_restores_ancient_db(
         self, tmp_path: Path
     ) -> None:
-        """D1 + F6: missing recorded backup rolls back code/Recorder, never restores ancient DB."""
+        """L2 + D1 + F6: missing backup refuses restore in preflight; ancient DB never restored."""
         root, data_dir = _setup_station_root(tmp_path)
         db_path = data_dir / "database" / "silvasonic.db"
         _create_station_sqlite_db(db_path, schema_version=1, station_name="current-v1")
@@ -5014,7 +5025,7 @@ class TestStage2RollbackAndDataMonotonicity:
             )[0]
             == 0
         )
-        tb_v2, _ = _build_stage2_tarball(
+        tb_v2, rel_v2 = _build_stage2_tarball(
             tmp_path,
             version="0.14.0",
             commit="2" * 40,
@@ -5044,16 +5055,28 @@ class TestStage2RollbackAndDataMonotonicity:
             bin_dir,
             ["--root", str(root), "rollback", "--restore-database", "--check-timeout", "3"],
         )
-        assert rb_code == 5, rb_out
+        assert rb_code == 3, rb_out
         assert rb_out["ok"] is False
-        assert rb_out["rolled_back"] is True
-        assert rb_out["database_restored"] is False
-        assert rb_out["database_rollback_error"]
-        assert rb_out["stage2_services_started"] is False
-        assert (root / "opt" / "silvasonic" / "current").resolve().name == rel_v1
+        assert rb_out.get("reason") == "backup_missing", rb_out
+        assert "--keep-database" in rb_out["error"], rb_out
+        assert (root / "opt" / "silvasonic" / "current").resolve().name == rel_v2
         ver, _, rows = _read_db_summary(db_path)
         assert ver == 2
         assert rows == [(1, "current-v1")]
+        assert not [c for c in _read_calls(log_file) if c["tool"] == "systemctl"]
+
+        # Following --keep-database rolls back code + Recorder and never restores the ancient DB.
+        keep_code, keep_out = _run_installer(
+            bin_dir,
+            ["--root", str(root), "rollback", "--keep-database", "--check-timeout", "3"],
+        )
+        assert keep_code == 0, keep_out
+        assert keep_out["database_restored"] is False
+        assert keep_out["stage2_services_started"] is False
+        assert (root / "opt" / "silvasonic" / "current").resolve().name == rel_v1
+        ver2, _, rows2 = _read_db_summary(db_path)
+        assert ver2 == 2
+        assert rows2 == [(1, "current-v1")]
         sys_calls = [c["args"] for c in _read_calls(log_file) if c["tool"] == "systemctl"]
         assert ["restart", rec1] in sys_calls, sys_calls
         assert ["stop", "silvasonic.target"] in sys_calls, sys_calls
@@ -11752,10 +11775,8 @@ class TestAdr0056P2Review3Fixes:
             root_d / "var" / "lib" / "silvasonic-install" / "switch-in-progress.json"
         ).exists()
 
-    def test_l2_restore_clears_hold_auto_rollback_keeps_hold_and_preflight_refuses_unusable(
-        self, tmp_path: Path
-    ) -> None:
-        """L2: --restore clears hold, auto-rollback keeps hold, preflight refuses spent/missing."""
+    def test_l2_restore_clears_hold_and_auto_rollback_keeps_hold(self, tmp_path: Path) -> None:
+        """L2: --restore-database clears hold and names both; auto rollback keeps hold."""
         # Part A: rollback --keep-database followed by rollback --restore-database clears hold,
         # sets aside the kept DB, restores backup, and names both hold_cleared and set_aside_path.
         c_a = tmp_path / "case_a"
@@ -11949,6 +11970,10 @@ class TestAdr0056P2Review3Fixes:
         assert ver_b == 2 and (2, "auto-must-not-touch") in rows_b
         assert list(db_b.parent.glob("silvasonic.db.rollback-*")) == []
 
+    def test_l2_preflight_refuses_spent_or_missing_backup_before_systemctl(
+        self, tmp_path: Path
+    ) -> None:
+        """L2: preflight refuses spent candidate or missing backup before first systemctl call."""
         # Part C: Preflight refuses a SPENT candidate before the first systemctl call.
         c_c = tmp_path / "case_c"
         c_c.mkdir()
