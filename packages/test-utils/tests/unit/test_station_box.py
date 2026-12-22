@@ -112,6 +112,7 @@ def _make_synthetic_stage2_bundle(
     commit: str = "1111111122222222333333334444444455555555",
     min_schema_version: int = 7,
     include_release_id_in_binary: bool = True,
+    operator_scripts: tuple[str, ...] = ("install.py", "migrate_station.py", "recorder_check.py"),
 ) -> Path:
     """Create a minimal but structurally valid Stage 2 .tar.zst bundle for unit tests."""
     release_id = f"{version}+{commit[:8]}"
@@ -140,7 +141,6 @@ def _make_synthetic_stage2_bundle(
         "web/index.html": (b"<!doctype html><title>Silvasonic</title>\n", False, "web_bundle"),
         "share/openapi.yaml": (b"openapi: 3.1.0\n", False, "contract"),
         "share/config/defaults.yml": (b"station: {}\n", False, "config"),
-        "deploy/native/install.py": (b"#!/usr/bin/env python3\n", True, "other"),
         "deploy/native/stage2/systemd/silvasonic-api.service": (
             b"[Unit]\nDescription=API\n\n[Service]\n"
             b"ExecStart=/opt/silvasonic/current/venv/bin/python -m silvasonic.api\n",
@@ -148,6 +148,8 @@ def _make_synthetic_stage2_bundle(
             "systemd_unit",
         ),
     }
+    for name in operator_scripts:
+        files[f"deploy/native/{name}"] = (b"#!/usr/bin/env python3\n", True, "other")
     for num in range(1, min_schema_version + 1):
         files[f"{site_mig_prefix}/{num:04d}_step_{num}.sql"] = (
             f"CREATE TABLE t_{num} (id INTEGER PRIMARY KEY);\n".encode(),
@@ -1068,11 +1070,15 @@ class TestInBoxScriptsSyntaxAndDryCalls:
         assert verify_fail.returncode != 0
         assert "recordings" in verify_fail.stderr or "detections" in verify_fail.stderr
 
+    @pytest.mark.parametrize("missing", [None, "recorder_check.py"])
     def test_stage_tarball_inline_extract_snippet_dry_call(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, missing: str | None
     ) -> None:
-        """H1 follow-up: dry-call StationBox.stage_tarball's inline Python snippet."""
-        src = _make_synthetic_stage2_bundle(tmp_path / "src")
+        """Dry-call stage_tarball's inline snippet; a bundle without an operator script fails."""
+        scripts = ("install.py", "migrate_station.py", "recorder_check.py")
+        src = _make_synthetic_stage2_bundle(
+            tmp_path / "src", operator_scripts=tuple(n for n in scripts if n != missing)
+        )
         out_dir = tmp_path / "staged"
         out_dir.mkdir()
         captured: list[list[str]] = []
@@ -1094,15 +1100,20 @@ class TestInBoxScriptsSyntaxAndDryCalls:
                     text=True,
                     check=False,
                 )
-                assert proc.returncode == 0, proc.stderr
+                if proc.returncode != 0:
+                    raise BoxError(proc.stderr)
             return subprocess.CompletedProcess(cmd, 0, "", "")
 
         monkeypatch.setattr(box, "exec", fake_exec)
+        if missing is not None:
+            with pytest.raises(BoxError, match=missing):
+                box.stage_tarball(src, refresh_scripts=True)
+            return
         box.stage_tarball(src, refresh_scripts=True)
 
         assert any(cmd[:4] == ["python3", "-I", "-B", "-c"] for cmd in captured)
-        assert (out_dir / "install.py").is_file()
-        assert (out_dir / "install.py").read_text(encoding="utf-8").startswith("#!/usr/bin/env")
+        for name in scripts:
+            assert (out_dir / name).read_text(encoding="utf-8").startswith("#!/usr/bin/env")
 
     def test_inline_shell_snippets_pass_syntax_and_write_file_dry_call(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
