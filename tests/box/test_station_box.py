@@ -15,8 +15,10 @@ Covers ROADMAP Stage 2b (2) and ADR-0056 §6.2:
   after the switch, and after a pre-switch migration.
 - R4(f): Update across a schema change and back (both synthetic ``N -> N+1 -> N``
   and the real latest migration ``N-1 -> N -> N-1`` with ``--restore-database``).
-- R5: The known product defect ADR-0056 F11 captured as a strict,
-  ``raises=AssertionError`` ``xfail`` test whose setup runs outside the xfail body.
+- R5 / ADR-0056 P3: F11 (install into a truly empty Debian 13 root) now passes
+  with ``sysusers.d``/``tmpfiles.d`` and refuses missing ``gateway.env`` (P4)
+  before changing anything, plus P3 cases for operator-only ``station.env``,
+  deviating paths + network helper across restart, and Recorder critical chain.
 """
 
 from __future__ import annotations
@@ -620,24 +622,143 @@ def box_truly_empty_staged(
     return station_box, tar_a, cache
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "Product defect ADR-0056 F11: the bundle cannot yet provision a truly empty root alone "
-        "(no sysusers.d for user silvasonic, no tmpfiles data root before install, and no "
-        "gateway login command before P3/P4); install.py refuses without pre-created host state."
-    ),
-)
+def _write_gateway_env(box: StationBox, *, password: str = "box-test-password") -> None:
+    """Write ``/etc/silvasonic/gateway.env`` (0600 root:root) using Debian 13 Caddy."""
+    hash_res = box.exec(["/usr/bin/caddy", "hash-password", "--plaintext", password], check=True)
+    pw_hash = hash_res.stdout.strip().splitlines()[-1].strip()
+    box.write_file(
+        "/etc/silvasonic/gateway.env",
+        f"SILVASONIC_GATEWAY_USER=admin\nSILVASONIC_GATEWAY_PASSWORD_HASH={pw_hash}\n",
+        mode=0o600,
+        owner="root:root",
+    )
+
+
 def test_defect_adr0056_f11_install_into_truly_empty_root(
     box_truly_empty_staged: tuple[StationBox, str, str],
+    box_bundles: BoxBundles,
 ) -> None:
-    """R5 strict xfail: bundle installs into a truly empty Debian 13 root without pre-setup."""
+    """ADR-0056 P3 (R1, R2, R3, R6, R8, R9): bare root refusal -> install -> Recorder chain."""
     station_box, tar_a, cache = box_truly_empty_staged
-    rc, doc, _ = station_box.run_installer(
+
+    # R8: bare Debian 13 + Caddy without gateway.env (P4) refuses in one clear error
+    # before creating any user, directory, host file, or lock.
+    ref_rc, ref_doc, _ = station_box.run_installer(
         ["install", "--offline-models", "--models-cache", cache, tar_a]
     )
-    assert rc == 0 and doc.get("ok") is True, doc
+    assert ref_rc == 3, ref_doc
+    assert ref_doc.get("ok") is False
+    assert "gateway.env" in str(ref_doc.get("error", ""))
+    assert station_box.exec(["id", "silvasonic"], check=False).returncode != 0
+    for absent in (
+        "/var/lib/silvasonic",
+        "/opt/silvasonic",
+        "/etc/sysusers.d/silvasonic.conf",
+        "/etc/tmpfiles.d/silvasonic.conf",
+        "/run/silvasonic-install.lock",
+    ):
+        station_box.exec(["test", "!", "-e", absent], check=True)
+
+    # R8 & R1: providing ONLY gateway.env lets install create UID/GID 450 and all directories
+    # via sysusers.d and tmpfiles.d without hand-made user, directories, or station.env.
+    _write_gateway_env(station_box)
+    rc, doc, res = station_box.run_installer(
+        ["install", "--offline-models", "--models-cache", cache, tar_a]
+    )
+    assert rc == 0 and doc.get("ok") is True, f"{res.stdout}\n{res.stderr}"
+    assert doc.get("release_id") == box_bundles.release_a.release_id
+
+    assert station_box.exec(["id", "-u", "silvasonic"], check=True).stdout.strip() == "450"
+    assert station_box.exec(["id", "-g", "silvasonic"], check=True).stdout.strip() == "450"
+    station_box.exec(["test", "!", "-e", "/etc/silvasonic/station.env"], check=True)
+    station_box.exec(["test", "-f", "/etc/sysusers.d/silvasonic.conf"], check=True)
+    station_box.exec(["test", "-f", "/etc/tmpfiles.d/silvasonic.conf"], check=True)
+
+    for rel in (
+        "",
+        "/recorder",
+        "/config",
+        "/config/recorder",
+        "/database",
+        "/models",
+        "/controller",
+        "/processor",
+        "/birdnet",
+        "/bats",
+    ):
+        st = station_box.exec(
+            ["stat", "-c", "%a %U:%G", f"/var/lib/silvasonic{rel}"], check=True
+        ).stdout.strip()
+        assert st == "755 silvasonic:silvasonic", (rel, st)
+    nh_st = station_box.exec(
+        ["stat", "-c", "%a %U:%G", "/var/lib/silvasonic/network-helper"], check=True
+    ).stdout.strip()
+    assert nh_st == "700 root:root", nh_st
+
+    # R4: standard host carries no 10-silvasonic-station.conf drop-ins.
+    dropins = station_box.exec(
+        ["find", "/etc/systemd/system", "-name", "10-silvasonic-station.conf"], check=True
+    ).stdout.strip()
+    assert dropins == "", dropins
+
+    _assert_accepted(station_box)
+
+    # R2: RequiresMountsFor and dropped StateDirectory= verified through systemd itself.
+    rec_unit_name = f"silvasonic-recorder@{_BOX_RECORDER_INSTANCE}.service"
+    rec_mounts = station_box.unit_properties(rec_unit_name, ["RequiresMountsFor"]).get(
+        "RequiresMountsFor", ""
+    )
+    assert "/var/lib/silvasonic" in rec_mounts.split(), rec_mounts
+    assert "/etc/silvasonic" not in rec_mounts.split(), rec_mounts
+
+    caddy_mounts = station_box.unit_properties("caddy.service", ["RequiresMountsFor"]).get(
+        "RequiresMountsFor", ""
+    )
+    assert "/etc/silvasonic" in caddy_mounts.split(), caddy_mounts
+    assert "/var/lib/silvasonic" not in caddy_mounts.split(), caddy_mounts
+
+    api_mounts = station_box.unit_properties("silvasonic-api.service", ["RequiresMountsFor"]).get(
+        "RequiresMountsFor", ""
+    )
+    assert {"/var/lib/silvasonic", "/etc/silvasonic"}.issubset(set(api_mounts.split())), api_mounts
+
+    fleet_mounts = station_box.unit_properties(
+        "silvasonic-fleet-agent.service", ["RequiresMountsFor"]
+    ).get("RequiresMountsFor", "")
+    assert "/etc/silvasonic" in fleet_mounts.split(), fleet_mounts
+    assert "/var/lib/silvasonic" not in fleet_mounts.split(), fleet_mounts
+
+    nh_state_dir = station_box.unit_properties(
+        "silvasonic-network-helper.service", ["StateDirectory"]
+    ).get("StateDirectory", "")
+    assert nh_state_dir == "", nh_state_dir
+
+    # R6 & R9: Recorder's critical chain names no unit added by ADR-0056 / Stage 2.
+    rec_unit = station_box.install_standin_recorder(_BOX_RECORDER_INSTANCE)
+    station_box.assert_standin_recording(
+        _BOX_RECORDER_INSTANCE, expected_release_id=box_bundles.release_a.release_id
+    )
+    chain_res = station_box.exec(
+        ["systemd-analyze", "critical-chain", "--no-pager", rec_unit], check=True
+    )
+    chain_out = chain_res.stdout
+    assert rec_unit in chain_out, chain_out
+    forbidden_chain_units = (
+        "silvasonic.target",
+        "silvasonic-database-recover.service",
+        "silvasonic-database-migrate.service",
+        "silvasonic-controller.service",
+        "silvasonic-processor.service",
+        "silvasonic-api.service",
+        "silvasonic-birdnet.service",
+        "silvasonic-bats.service",
+        "silvasonic-fleet-agent.service",
+        "silvasonic-network-helper.service",
+        "caddy.service",
+    )
+    for forbidden in forbidden_chain_units:
+        assert forbidden not in chain_out, (forbidden, chain_out)
+    station_box.exec(["systemctl", "stop", rec_unit], check=True)
 
 
 def _seed_continuity_data(station_box: StationBox) -> str:
@@ -1047,7 +1168,12 @@ def test_case_p2_rollback_across_record_move_and_older_installer_update(
             "deploy/native/stage2/systemd/silvasonic-database-migrate.service",
         ),
     }
-    legacy_drops = frozenset({"deploy/native/stage2/systemd/silvasonic-database-recover.service"})
+    legacy_drops = frozenset(
+        {
+            "deploy/native/stage2/systemd/silvasonic-database-recover.service",
+            "deploy/native/sysusers/silvasonic.conf",
+        }
+    )
 
     seed_commit = (
         box_bundles.release_prev.commit
@@ -1107,6 +1233,7 @@ def test_case_p2_rollback_across_record_move_and_older_installer_update(
     station_box.exec(
         ["test", "-f", "/var/lib/silvasonic-install/managed-host-files.json"], check=True
     )
+    station_box.exec(["test", "-f", "/etc/sysusers.d/silvasonic.conf"], check=True)
     station_box.exec(["test", "!", "-e", "/opt/silvasonic/managed-host-files.json"], check=True)
     station_box.exec(["test", "!", "-e", "/opt/silvasonic/preserved-host-files"], check=True)
     _assert_accepted(station_box)
@@ -1116,6 +1243,7 @@ def test_case_p2_rollback_across_record_move_and_older_installer_update(
     assert rb_rc == 0 and rb_doc.get("ok") is True, f"{rb_res.stdout}\n{rb_res.stderr}"
     assert rb_doc.get("current") == leg1_info.release_id
     station_box.exec(["test", "!", "-e", "/var/lib/silvasonic-install"], check=True)
+    station_box.exec(["test", "!", "-e", "/etc/sysusers.d/silvasonic.conf"], check=True)
     station_box.exec(["test", "-f", "/opt/silvasonic/managed-host-files.json"], check=True)
     station_box.exec(["test", "-d", "/opt/silvasonic/preserved-host-files"], check=True)
     station_box.exec(["test", "-f", foreign_path], check=True)
@@ -1153,4 +1281,135 @@ def test_case_p2_rollback_across_record_move_and_older_installer_update(
         ["test", "-f", "/var/lib/silvasonic-install/managed-host-files.json"], check=True
     )
     station_box.exec(["test", "-d", "/var/lib/silvasonic-install/preserved-host-files"], check=True)
+    station_box.exec(["test", "-f", "/etc/sysusers.d/silvasonic.conf"], check=True)
+    _assert_accepted(station_box)
+
+
+def test_case_p3_operator_only_station_env_update_and_rollback(
+    station_box: StationBox, box_bundles: BoxBundles
+) -> None:
+    """ADR-0056 P3 (R1, R3, R9): existing user & dir mode kept, operator-only station.env."""
+    station_box.prepare_empty_station_root()
+    uid_before = station_box.exec(["id", "-u", "silvasonic"], check=True).stdout.strip()
+    gid_before = station_box.exec(["id", "-g", "silvasonic"], check=True).stdout.strip()
+    station_box.exec(["chmod", "0750", "/var/lib/silvasonic/recorder"], check=True)
+
+    op_env = "SILVASONIC_API_WRITES_ENABLED=true\n"
+    station_box.write_file(
+        "/etc/silvasonic/station.env", op_env, mode=0o640, owner="root:silvasonic"
+    )
+
+    tar_a = station_box.stage_tarball(box_bundles.release_a.tarball_path)
+    tar_b = station_box.stage_tarball(box_bundles.release_b.tarball_path, refresh_scripts=False)
+    cache = station_box.stage_models_cache(box_bundles.models_cache)
+
+    rc_a, doc_a, res_a = station_box.run_installer(
+        ["install", "--offline-models", "--models-cache", cache, tar_a]
+    )
+    assert rc_a == 0 and doc_a.get("ok") is True, f"{res_a.stdout}\n{res_a.stderr}"
+    assert station_box.exec(["id", "-u", "silvasonic"], check=True).stdout.strip() == uid_before
+    assert station_box.exec(["id", "-g", "silvasonic"], check=True).stdout.strip() == gid_before
+    rec_st = station_box.exec(
+        ["stat", "-c", "%a %U:%G", "/var/lib/silvasonic/recorder"], check=True
+    ).stdout.strip()
+    assert rec_st == "750 silvasonic:silvasonic", rec_st
+    assert station_box.exec(["cat", "/etc/silvasonic/station.env"], check=True).stdout == op_env
+    dropins = station_box.exec(
+        ["find", "/etc/systemd/system", "-name", "10-silvasonic-station.conf"], check=True
+    ).stdout.strip()
+    assert dropins == "", dropins
+    _assert_accepted(station_box)
+
+    rc_b, doc_b, res_b = station_box.run_installer(
+        ["install", "--offline-models", "--models-cache", cache, tar_b]
+    )
+    assert rc_b == 0 and doc_b.get("ok") is True, f"{res_b.stdout}\n{res_b.stderr}"
+    assert station_box.exec(["cat", "/etc/silvasonic/station.env"], check=True).stdout == op_env
+    _assert_accepted(station_box)
+
+    rb_rc, rb_doc, rb_res = station_box.run_installer(["rollback"])
+    assert rb_rc == 0 and rb_doc.get("ok") is True, f"{rb_res.stdout}\n{rb_res.stderr}"
+    assert rb_doc.get("current") == box_bundles.release_a.release_id
+    assert station_box.exec(["id", "-u", "silvasonic"], check=True).stdout.strip() == uid_before
+    assert station_box.exec(["id", "-g", "silvasonic"], check=True).stdout.strip() == gid_before
+    rec_st_after = station_box.exec(
+        ["stat", "-c", "%a %U:%G", "/var/lib/silvasonic/recorder"], check=True
+    ).stdout.strip()
+    assert rec_st_after == "750 silvasonic:silvasonic", rec_st_after
+    assert station_box.exec(["cat", "/etc/silvasonic/station.env"], check=True).stdout == op_env
+    _assert_accepted(station_box)
+
+
+def test_case_p3_deviating_station_env_restart_and_network_helper(
+    station_box: StationBox, box_bundles: BoxBundles
+) -> None:
+    """ADR-0056 P3 (R2, R4, R9): deviating paths, network helper started, restart, no defaults."""
+    alt_data = "/srv/silvasonic-alt"
+    alt_run = "/run/silvasonic-alt"
+    station_box.exec(
+        [
+            "useradd",
+            "--system",
+            "--home-dir",
+            alt_data,
+            "--no-create-home",
+            "--shell",
+            "/usr/sbin/nologin",
+            "station_alt",
+        ],
+        check=True,
+    )
+    station_box.exec(
+        ["install", "-d", "-m", "0755", "-o", "station_alt", "-g", "station_alt", alt_data],
+        check=True,
+    )
+    _write_gateway_env(station_box)
+    station_box.write_file(
+        "/etc/silvasonic/station.env",
+        f"SILVASONIC_DATA_ROOT={alt_data}\nSILVASONIC_RUNTIME_PATH={alt_run}\n",
+        mode=0o640,
+        owner="root:station_alt",
+    )
+
+    tar_a = station_box.stage_tarball(box_bundles.release_a.tarball_path)
+    cache = station_box.stage_models_cache(box_bundles.models_cache)
+    rc, doc, res = station_box.run_installer(
+        ["install", "--offline-models", "--models-cache", cache, tar_a]
+    )
+    assert rc == 0 and doc.get("ok") is True, f"{res.stdout}\n{res.stderr}"
+
+    # Deviating host gets 10-silvasonic-station.conf drop-ins and creates nothing under defaults.
+    station_box.exec(["test", "!", "-e", "/var/lib/silvasonic"], check=True)
+    station_box.exec(["test", "!", "-e", "/run/silvasonic"], check=True)
+    nh_alt = station_box.exec(
+        ["stat", "-c", "%a %U:%G", f"{alt_data}/network-helper"], check=True
+    ).stdout.strip()
+    assert nh_alt == "700 root:root", nh_alt
+    api_dropin = station_box.exec(
+        ["cat", "/etc/systemd/system/silvasonic-api.service.d/10-silvasonic-station.conf"],
+        check=True,
+    ).stdout
+    assert f"RequiresMountsFor={alt_data}" in api_dropin, api_dropin
+
+    # Start opt-in network helper and verify it creates nothing under /var/lib/silvasonic.
+    station_box.exec(
+        ["systemctl", "enable", "--now", "silvasonic-network-helper.service"], check=True
+    )
+    station_box.wait_for_unit("silvasonic-network-helper.service", state="active", timeout=30.0)
+    station_box.exec(
+        ["test", "-S", "/run/silvasonic-network-helper/network-helper.sock"], check=True
+    )
+    station_box.exec(["test", "!", "-e", "/var/lib/silvasonic"], check=True)
+    station_box.exec(["test", "!", "-e", "/run/silvasonic"], check=True)
+    _assert_accepted(station_box)
+
+    # Restart container: tmpfiles.d recreates /run/silvasonic-alt, every unit + helper comes back,
+    # and nothing is created under /var/lib/silvasonic or /run/silvasonic.
+    station_box.hard_kill()
+    station_box.start_again(boot_timeout=60.0)
+    station_box.wait_for_unit("silvasonic.target", state="active", timeout=60.0)
+    station_box.wait_for_unit("silvasonic-network-helper.service", state="active", timeout=30.0)
+    station_box.exec(["test", "-d", alt_run], check=True)
+    station_box.exec(["test", "!", "-e", "/var/lib/silvasonic"], check=True)
+    station_box.exec(["test", "!", "-e", "/run/silvasonic"], check=True)
     _assert_accepted(station_box)
