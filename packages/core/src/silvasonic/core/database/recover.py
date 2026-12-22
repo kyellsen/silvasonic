@@ -551,6 +551,7 @@ def _copy_and_swap_database(
                 resolution="inspect the database path and replace it with a regular SQLite file",
             )
         orig_mode = st_db.st_mode & 0o777
+        orig_gid = st_db.st_gid
 
         b_fd = os.open(backup_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
         try:
@@ -578,6 +579,9 @@ def _copy_and_swap_database(
                             break
                         dst_fh.write(chunk)
                     dst_fh.flush()
+                    if os.fstat(dst_fh.fileno()).st_gid != orig_gid:
+                        with contextlib.suppress(PermissionError):
+                            os.fchown(dst_fh.fileno(), -1, orig_gid)
                     os.fchmod(dst_fh.fileno(), orig_mode)
                     os.fsync(dst_fh.fileno())
             finally:
@@ -744,10 +748,12 @@ def _complete_missing_db_pending_restore(
     replaced = False
     try:
         orig_mode = 0o644
+        orig_gid: int | None = None
         if _exists_in_dir(set_aside_name, dir_fd):
             st_sa = os.lstat(set_aside_name, dir_fd=dir_fd)
             if not stat.S_ISLNK(st_sa.st_mode) and stat.S_ISREG(st_sa.st_mode):
                 orig_mode = st_sa.st_mode & 0o777
+                orig_gid = st_sa.st_gid
 
         b_fd = os.open(backup_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
         try:
@@ -775,6 +781,9 @@ def _complete_missing_db_pending_restore(
                             break
                         dst_fh.write(chunk)
                     dst_fh.flush()
+                    if orig_gid is not None and os.fstat(dst_fh.fileno()).st_gid != orig_gid:
+                        with contextlib.suppress(PermissionError):
+                            os.fchown(dst_fh.fileno(), -1, orig_gid)
                     os.fchmod(dst_fh.fileno(), orig_mode)
                     os.fsync(dst_fh.fileno())
             finally:
