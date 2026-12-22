@@ -472,7 +472,28 @@ class _FakeStage2Station:
         )
         (self.root / "opt" / "silvasonic" / "current").symlink_to(f"releases/{release_id}")
 
-        self.managed_state_path = self.root / "opt" / "silvasonic" / "managed-host-files.json"
+        # Ship silvasonic-database-recover.service in the release unit tree (ADR-0056 P2).
+        recover_unit_src = (
+            _ROOT
+            / "deploy"
+            / "native"
+            / "stage2"
+            / "systemd"
+            / "silvasonic-database-recover.service"
+        )
+        (
+            self.release_dir
+            / "deploy"
+            / "native"
+            / "stage2"
+            / "systemd"
+            / "silvasonic-database-recover.service"
+        ).write_text(recover_unit_src.read_text(encoding="utf-8"), encoding="utf-8")
+
+        install_state_dir = self.root / "var" / "lib" / "silvasonic-install"
+        install_state_dir.mkdir(parents=True, exist_ok=True)
+        install_state_dir.chmod(0o700)
+        self.managed_state_path = install_state_dir / "managed-host-files.json"
         self.set_stage2_start_pending(False)
 
         # Data root + database + recorder config + workspace
@@ -573,6 +594,18 @@ class _FakeStage2Station:
                     "enabled": True,
                     "ActiveState": "active",
                     "SubState": "active",
+                },
+                "silvasonic-database-recover.service": {
+                    "active": True,
+                    "enabled": True,
+                    "ActiveState": "active",
+                    "SubState": "exited",
+                    "Result": "success",
+                    "MainPID": 0,
+                    "NRestarts": 0,
+                    "User": self.user,
+                    "MemoryCurrent": "[not set]",
+                    "MemoryHigh": 192 * _MIB,
                 },
                 "silvasonic-database-migrate.service": {
                     "active": True,
@@ -1767,6 +1800,7 @@ class TestAdditionalInvariants:
             station.gateway_env_path,
             station.creds_dir,
             station.encryption_key_path,
+            station.managed_state_path.parent,
         }
 
         def _fake_lstat(path: Any, *, dir_fd: int | None = None) -> os.stat_result:
@@ -1955,6 +1989,7 @@ class TestReview1Findings:
                 station.gateway_env_path,
                 station.creds_dir,
                 station.encryption_key_path,
+                station.managed_state_path.parent,
             }
 
             def _fake_lstat(path: Any, *, dir_fd: int | None = None) -> os.stat_result:
@@ -2807,6 +2842,19 @@ class TestAdr0056P2AcceptStation:
                 "MemoryCurrent": "[not set]",
                 "MemoryHigh": 192 * _MIB,
             }
+            station.save_systemctl_state()
+        else:
+            rec_unit_file = (
+                station.release_dir
+                / "deploy"
+                / "native"
+                / "stage2"
+                / "systemd"
+                / "silvasonic-database-recover.service"
+            )
+            if rec_unit_file.exists():
+                rec_unit_file.unlink()
+            station.systemctl_state["units"].pop("silvasonic-database-recover.service", None)
             station.save_systemctl_state()
         return state_dir
 
