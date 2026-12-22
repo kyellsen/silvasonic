@@ -633,6 +633,32 @@ class TestNativeInstaller:
         assert out2["changed"] is False
         assert env_file.read_text(encoding="utf-8").splitlines() == lines
 
+    def test_init_env_refuses_paths_an_existing_file_does_not_carry(self, tmp_path: Path) -> None:
+        """An operator-only file cannot make a host deviate without saying so (ADR-0056 §2.6)."""
+        root, _ = _setup_station_root(tmp_path)
+        bin_dir, _, _ = _install_fake_tools(tmp_path, root=root)
+        env_file = root / "etc" / "silvasonic" / "station.env"
+        env_file.parent.mkdir(parents=True, exist_ok=True)
+        env_file.write_text("SILVASONIC_API_WRITES_ENABLED=true\n", encoding="utf-8")
+        (root / "other-data").mkdir()
+
+        def init_env(data_root: str, runtime_path: str) -> tuple[int, dict[str, Any]]:
+            paths = ["--data-root", data_root, "--runtime-path", runtime_path]
+            return _run_installer(bin_dir, ["--root", str(root), "init-env", *paths])
+
+        for data_root, runtime_path, key in (
+            ("/other-data", "/run/silvasonic", "SILVASONIC_DATA_ROOT"),
+            ("/var/lib/silvasonic", "/run/other", "SILVASONIC_RUNTIME_PATH"),
+        ):
+            code, out = init_env(data_root, runtime_path)
+            assert code == 3
+            assert key in out["error"]
+        assert env_file.read_text(encoding="utf-8") == "SILVASONIC_API_WRITES_ENABLED=true\n"
+
+        code, out = init_env("/var/lib/silvasonic", "/run/silvasonic")
+        assert code == 0
+        assert out["changed"] is False
+
     def test_refuses_root_owned_or_missing_data_root(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
     ) -> None:
