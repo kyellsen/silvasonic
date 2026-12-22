@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import signal
@@ -880,3 +881,112 @@ class TestNativeStationFixture:
         for svc in ("controller", "processor", "api", "birdnet", "bats", "fleet-agent"):
             assert (native_station.runtime_path / svc).is_dir()
         assert native_station.fake_journalctl_path.is_file()
+
+
+@pytest.mark.unit
+class TestRenderNativeCaddyfileVersion:
+    """``render_native_caddyfile`` adapts ``basic_auth`` vs ``basicauth`` to the Caddy version."""
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            ("v2.6.2 h1:abc\n", (2, 6, 2)),
+            ("2.6.2-6ubuntu0.24.04.1\n", (2, 6, 2)),
+            ("v2.8.4 h1:xyz\n", (2, 8, 4)),
+            ("", None),
+            ("unknown\n", None),
+        ],
+    )
+    def test_parse_caddy_version(self, raw: str, expected: tuple[int, int, int] | None) -> None:
+        assert process_harness.parse_caddy_version(raw) == expected
+
+    @pytest.mark.parametrize(
+        ("version", "expected_directive", "forbidden_directive"),
+        [
+            ((2, 6, 2), "basicauth /* {", "basic_auth /* {"),
+            ((2, 7, 6), "basicauth /* {", "basic_auth /* {"),
+            ((2, 8, 0), "basic_auth /* {", "basicauth /* {"),
+            (None, "basic_auth /* {", "basicauth /* {"),
+        ],
+    )
+    def test_renders_auth_directive_for_caddy_version(
+        self,
+        tmp_path: Path,
+        version: tuple[int, int, int] | None,
+        expected_directive: str,
+        forbidden_directive: str,
+    ) -> None:
+        repo_root = Path(__file__).resolve().parents[4]
+        template = repo_root / process_harness.STAGE2_CADDYFILE_RELATIVE
+        out = process_harness.render_native_caddyfile(
+            template,
+            tmp_path / "Caddyfile",
+            api_port=18000,
+            web_root=tmp_path / "web",
+            admin_socket=None,
+            caddy_version=version,
+        )
+        non_comment = "\n".join(
+            line
+            for line in out.read_text(encoding="utf-8").splitlines()
+            if not line.lstrip().startswith("#")
+        )
+        assert expected_directive in non_comment
+        assert forbidden_directive not in non_comment
+
+    def test_caddy_version_parsing_and_auth_rendering_match_installer(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """L3: ``process_harness`` and ``deploy/native/install.py`` stay in lockstep."""
+        repo_root = Path(__file__).resolve().parents[4]
+        install_path = repo_root / "deploy" / "native" / "install.py"
+        mod_name = "_silvasonic_install_l3"
+        spec = importlib.util.spec_from_file_location(mod_name, install_path)
+        assert spec is not None and spec.loader is not None
+        install_mod = importlib.util.module_from_spec(spec)
+        monkeypatch.setitem(sys.modules, mod_name, install_mod)
+        spec.loader.exec_module(install_mod)
+
+        assert (
+            process_harness._CADDY_BASIC_AUTH_MIN_VERSION
+            == install_mod.CADDY_BASIC_AUTH_MIN_VERSION
+        )
+
+        # Both parsers agree on valid and malformed version strings.
+        for raw in (
+            "v2.6.2 h1:abc\n",
+            "2.6.2-13+deb13u1\n",
+            "2.6.2+dfsg1-1 h1:debian\n",
+            "v2.7.6 h1:mid\n",
+            "v2.8.0\n",
+            "v2.10.0 h1:new\n",
+            "v2.6.2-bad!char\n",
+            "",
+            "unknown\n",
+        ):
+            try:
+                expected_ver: tuple[int, int, int] | None = install_mod.parse_caddy_version(raw)
+            except ValueError:
+                expected_ver = None
+            assert process_harness.parse_caddy_version(raw) == expected_ver, raw
+
+        # Auth directive lines rendered by both match identically across versions.
+        template = repo_root / process_harness.STAGE2_CADDYFILE_RELATIVE
+        raw_bytes = template.read_bytes()
+        for version in ((2, 6, 2), (2, 7, 6), (2, 8, 0), (2, 10, 0)):
+            installer_text = install_mod._render_caddyfile(raw_bytes, version).decode("utf-8")
+            harness_out = process_harness.render_native_caddyfile(
+                template,
+                tmp_path / f"Caddyfile-{version[0]}-{version[1]}-{version[2]}",
+                api_port=18000,
+                web_root=tmp_path / "web",
+                admin_socket=None,
+                caddy_version=version,
+            )
+            harness_text = harness_out.read_text(encoding="utf-8")
+
+            installer_auth = [
+                line for line in installer_text.splitlines() if "basic" in line.lower()
+            ]
+            harness_auth = [line for line in harness_text.splitlines() if "basic" in line.lower()]
+            assert harness_auth == installer_auth, version

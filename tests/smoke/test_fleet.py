@@ -1,13 +1,12 @@
-"""Smoke tests: the fleet server and the Fleet-Agent start from their images (ADR-0047).
+"""Smoke tests: the fleet server starts from its built image (ADR-0047).
 
 ``tests/system/test_fleet_reporting.py`` has a station report to a fleet
-server; these only check that each image starts and says it is healthy, as
-the release checklist asks of every service that ships.
+server; these only check that the fleet server image starts, passes its
+compose healthcheck, and serves the Console build on the admin listener only.
 """
 
 import httpx
 import pytest
-from silvasonic.test_utils.helpers import wait_for_log
 from testcontainers.core.container import DockerContainer
 
 HEALTH = "/api/v1/health"
@@ -46,28 +45,3 @@ class TestFleetServer:
         assert page.status_code == 200
         assert page.headers["content-type"].startswith("text/html")
         assert public.status_code == 404
-
-
-@pytest.mark.smoke
-class TestFleetAgent:
-    def test_it_stays_healthy_without_its_fleet_server(
-        self, fleet_agent_container: DockerContainer
-    ) -> None:
-        """A server that is down is nothing for the station to repair (ADR-0047 §2.2)."""
-        wait_for_log(fleet_agent_container, "fleet_agent.not_delivered", timeout=60.0)
-        response = httpx.get(_url(fleet_agent_container, 9300) + "/healthy", timeout=5.0)
-
-        assert response.status_code == 200, response.text
-        health = response.json()
-        assert health["status"] == "ok"
-        # The station was read; the server is what is missing.
-        stdout, stderr = fleet_agent_container.get_logs()
-        log = (stdout + stderr).decode(errors="replace")
-        assert health["components"]["fleet"] == {
-            "healthy": False,
-            "details": "unreachable",
-            "required": False,
-        }, log
-        wrapped = fleet_agent_container.get_wrapped_container()
-        wrapped.reload()
-        assert wrapped.status == "running"

@@ -17,7 +17,7 @@ import build
 import compose as compose_module
 import pytest
 import yaml
-from build import FLEET_SERVER, FLEET_SERVER_IMAGE, services_to_build
+from build import CI_UNUSED_SERVICES, FLEET_SERVER, FLEET_SERVER_IMAGE, services_to_build
 
 _ROOT = Path(__file__).resolve().parents[2]
 
@@ -67,13 +67,15 @@ class TestBuildList:
 
 @pytest.mark.unit
 class TestCiBuildsTheFleet:
-    """``just ci`` builds the Fleet-Agent and the fleet server, so that it tests them."""
+    """``just ci`` omits unused images (``gateway``) and adds Fleet-Agent + fleet server."""
 
-    def test_a_ci_run_adds_the_agent_and_the_server_once(self) -> None:
+    def test_a_ci_run_adds_the_agent_and_the_server_and_skips_unused_images(self) -> None:
         station = services_to_build(fleet=True)
         ci = services_to_build(fleet=True, ci=True)
 
-        assert ci == [*station, FLEET_SERVER]
+        expected = [s for s in station if s not in CI_UNUSED_SERVICES] + [FLEET_SERVER]
+        assert ci == expected
+        assert "gateway" not in ci
         assert "fleet-agent" in services_to_build(fleet=False, ci=True)
 
     def test_the_server_is_the_one_image_not_from_compose(self) -> None:
@@ -81,6 +83,7 @@ class TestCiBuildsTheFleet:
         ci = set(services_to_build(fleet=True, ci=True))
 
         assert ci - _built_services() == {FLEET_SERVER}
+        assert _built_services() - ci == CI_UNUSED_SERVICES
         assert FLEET_SERVER in _NOT_IN_STATION_COMPOSE
 
     def test_the_server_gets_the_name_the_tests_start_and_the_runs_label(

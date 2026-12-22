@@ -1,7 +1,7 @@
 """Native smoke tests — health, status files, signals, and durability without containers.
 
-Replaces the containerised ``tests/smoke/test_health.py`` with Stage 2 native
-processes launched by :class:`~silvasonic.test_utils.process_harness.NativeStationHarness`
+Launches Stage 2 native processes via
+:class:`~silvasonic.test_utils.process_harness.NativeStationHarness`
 (zero Podman, zero Redis, zero root privileges).
 """
 
@@ -20,6 +20,7 @@ from silvasonic.core.database.schema import SCHEMA_VERSION
 from silvasonic.core.schemas.status import HeartbeatPayload
 from silvasonic.test_utils.process_harness import (
     NativeStationHarness,
+    allocate_ephemeral_port,
     listening_tcp_endpoints,
     listening_tcp_ports,
     require_caddy_binary,
@@ -28,6 +29,7 @@ from silvasonic.test_utils.process_harness import (
 from silvasonic.test_utils.process_harness import (
     native_station as native_station,
 )
+from silvasonic.test_utils.stack import seed_station
 
 # A build asset of the Station app, as index.html links it.
 _APP_ASSET = re.compile(r'"(/_app/immutable/[\w./-]+\.js)"')
@@ -216,6 +218,64 @@ class TestNativePythonServices:
         assert beat.version == native_station.release_version
         assert "resources" in beat.meta
         assert listening_tcp_ports(proc.pid) == set()
+
+        rc = proc.stop(timeout=5.0)
+        assert rc == 0, proc.logs()
+        assert proc.has_notified("STOPPING=1")
+        _assert_pure_json_stdout(proc.stdout_text(), service="fleet-agent")
+
+    def test_fleet_agent_stays_healthy_when_fleet_server_unreachable(
+        self, native_station: NativeStationHarness, tmp_path: Path
+    ) -> None:
+        """Configured native Fleet-Agent stays healthy (fleet unreachable) when server is down."""
+        native_station.migrate_database()
+        seed_station(native_station.data_root / "database", "Native Fleet Smoke Test")
+        native_station.start_service("api")
+
+        cred_dir = tmp_path / "creds"
+        cred_dir.mkdir(mode=0o700)
+        token_file = cred_dir / "fleet-token"
+        token_file.write_text("sft_smoke-test-token-issued-by-no-server\n", encoding="utf-8")
+        token_file.chmod(0o600)
+
+        closed_port = allocate_ephemeral_port()
+        proc = native_station.start_service(
+            "fleet-agent",
+            extra_env={
+                "CREDENTIALS_DIRECTORY": str(cred_dir),
+                "SILVASONIC_FLEET_URL": f"http://127.0.0.1:{closed_port}",
+                "SILVASONIC_FLEET_ALLOW_HTTP": "true",
+                "SILVASONIC_HEARTBEAT_INTERVAL_S": "0.5",
+            },
+        )
+        assert proc.has_notified("READY=1")
+        assert listening_tcp_ports(proc.pid) == set()
+
+        deadline = time.monotonic() + 20.0
+        while time.monotonic() < deadline:
+            if "fleet_agent.not_delivered" in proc.stdout_text():
+                break
+            if (early_rc := proc.returncode) is not None:
+                pytest.fail(f"fleet-agent exited early (rc={early_rc}):\n{proc.logs()}")
+            time.sleep(0.1)
+        assert "fleet_agent.not_delivered" in proc.stdout_text(), proc.logs()
+
+        beat = proc.wait_for_status(
+            timeout=15.0,
+            predicate=lambda b: (
+                b.health.get("components", {}).get("fleet", {}).get("details") == "unreachable"
+            ),
+        )
+        _assert_fresh_status(beat)
+        assert beat.service == "fleet-agent"
+        assert beat.instance_id == "fleet-agent"
+        assert beat.health["status"] == "ok"
+        assert beat.health["components"]["fleet"] == {
+            "healthy": False,
+            "details": "unreachable",
+            "required": False,
+        }
+        assert proc.returncode is None
 
         rc = proc.stop(timeout=5.0)
         assert rc == 0, proc.logs()

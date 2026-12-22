@@ -149,17 +149,18 @@ jobs:
     # tier fails in teardown. The last green run was on ubuntu-24.04. Move on
     # once a run on the newer image passes.
     runs-on: ubuntu-24.04
-    # Green runs took about 9 min. `just build` builds every image of the
-    # station (tests/unit/test_scripts_build.py), gateway with the Station app
-    # (Node stage) and bats included: the gateway took 34 s cold on a developer
-    # machine. fleet-agent only when SILVASONIC_FLEET_URL is set, which CI
-    # does not, and the fleet server image not at all.
+    # Green runs took about 9 min. Full CI builds the remaining container images
+    # used by system/smoke (omitting gateway, which native Caddy + web/build
+    # replaced), while web-only runs build only the fleet server image.
     timeout-minutes: 40
     env:
       # The job `web` below runs the same web gate in parallel, and the
       # main_protection ruleset requires both jobs before a PR can merge.
       # Locally the variable is unset and `just ci` runs the web gate itself.
       SILVASONIC_WEB_GATE: skip
+      # Turn missing native Caddy, web/build, Recorder, or BSG-BAT weights into
+      # hard failures rather than silent skips in native smoke and E2E tiers.
+      SILVASONIC_REQUIRE_NATIVE_TOOLS: "1"
       TIERS_BASE: ${{ needs.plan.outputs.tiers_base }}
 
     steps:
@@ -187,9 +188,10 @@ jobs:
 
       - name: Install system tools
         run: |
-          # rclone (processor integration tests)
+          # rclone (processor integration tests) and caddy (native smoke & E2E gateway)
           sudo apt-get update -qq
-          sudo apt-get install -y -qq rclone
+          sudo apt-get install -y -qq rclone caddy
+          sudo systemctl disable --now caddy || true
           # podman-compose >=1.5.0 (apt ships 1.0.6 which lacks --profile and --quiet)
           pip install podman-compose
           # just (command runner), pinned to the developer machines' version.
@@ -282,16 +284,28 @@ jobs:
           cache: pnpm
           cache-dependency-path: web/pnpm-lock.yaml
 
-      - name: Install the Station app's dependencies
+      - name: Install and build the Station app
         if: needs.plan.outputs.need_e2e == 'true'
-        # The stage E2E Tests runs web/'s stack specs with web/node_modules,
-        # which the skipped Web Gate stage would install on a developer
-        # machine. The job `web` below runs the gate itself.
+        # Native smoke (test_native_health.py) and E2E (test_app_recorded.py,
+        # test_native_app_on_stack.py) serve web/build/ through native Caddy
+        # and run web/'s Playwright specs with web/node_modules. The skipped
+        # Web Gate stage runs in parallel in job `web`.
         working-directory: web
-        run: pnpm install --frozen-lockfile
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run build
 
       - name: Initialize Project
         run: just setup
+
+      - name: Fetch pinned BSG-BAT weights for native smoke tests
+        if: needs.plan.outputs.need_recorder == 'true'
+        # Native bats smoke (`tests/smoke/test_native_bats.py`) requires the
+        # SHA-256-verified BSG-BAT weights; storing them in $RUNNER_TEMP keeps
+        # them outside `just clear`'s project-root sweep.
+        run: |
+          uv run python scripts/model_assets.py fetch --dir "$RUNNER_TEMP/silvasonic-models" --asset-id bats-bsg-bat-0.21-weights
+          echo "SILVASONIC_BATS_MODEL_DIR=$RUNNER_TEMP/silvasonic-models/bats" >> "$GITHUB_ENV"
 
       - name: Pull the e2e browser image
         if: needs.plan.outputs.need_e2e == 'true'

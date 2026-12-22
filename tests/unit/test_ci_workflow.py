@@ -272,6 +272,9 @@ class TestCiWorkflowTiers:
 
         ci_lines = [line for step in ci_job["steps"] for line in _run_lines(step)]
         assert "just ci-rest" in ci_lines
+        assert any("caddy" in line and "apt-get install" in line for line in ci_lines)
+        assert "pnpm run build" in ci_lines
+        assert ci_lines.index("pnpm run build") < ci_lines.index("just ci-rest")
 
         assert web_job["needs"] == "plan"
         web_if = str(web_job.get("if", ""))
@@ -396,3 +399,39 @@ class TestCiWorkflowTiers:
                 f"venv-proof.if mismatch for plan={plan_r}, fast={fast_r}, ci={ci_r}, "
                 f"run_venv_proof={run_vp!r}, cancelled={wf_c}"
             )
+
+    def test_ci_job_requires_native_tools_and_provides_bats_weights_and_web_build(self) -> None:
+        """M1/L1: native smoke and E2E prerequisites are provisioned and cannot skip silently."""
+        import tiers
+
+        ci_job = _load_ci()["jobs"]["ci"]
+        ci_env = ci_job.get("env") or {}
+        assert str(ci_env.get("SILVASONIC_REQUIRE_NATIVE_TOOLS", "")) == "1"
+
+        steps = ci_job["steps"]
+        bats_steps = [
+            step
+            for step in steps
+            if any(
+                "model_assets.py" in line and "bats-bsg-bat-0.21-weights" in line
+                for line in _run_lines(step)
+            )
+        ]
+        assert len(bats_steps) == 1, "ci job must fetch pinned BSG-BAT weights via model_assets.py"
+        bats_step = bats_steps[0]
+        assert "need_recorder == 'true'" in str(bats_step.get("if", ""))
+        bats_lines = _run_lines(bats_step)
+        assert any("SILVASONIC_BATS_MODEL_DIR=" in line for line in bats_lines)
+        assert steps.index(bats_step) < next(
+            idx for idx, s in enumerate(steps) if "just ci-rest" in _run_lines(s)
+        )
+
+        # Every narrowed path family in [tool.tiers.paths] that selects smoke must also select
+        # need_recorder (for Recorder + BSG-BAT weights) and e2e (for pnpm run build).
+        cfg = tiers.load_tiers_config(_ROOT)
+        assert "smoke" in tiers.RECORDER_NEEDING_TIERS
+        for sample in ("web/src/App.svelte", "services/api/src/silvasonic/api/app.py"):
+            sel = tiers.select_tiers_for_paths([sample], cfg)
+            if "smoke" in sel.tiers:
+                assert tiers.needs_recorder(sel.tiers), sample
+                assert "e2e" in sel.tiers, sample

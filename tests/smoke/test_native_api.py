@@ -1,6 +1,6 @@
 """Native smoke tests — Station API on native Controller, Processor, SQLite, and fake journalctl.
 
-Replaces the containerised ``tests/smoke/test_api.py`` using
+Launches Stage 2 native processes via
 :class:`~silvasonic.test_utils.process_harness.NativeStationHarness` with zero
 Podman and zero Redis.
 """

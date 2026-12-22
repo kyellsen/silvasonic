@@ -153,12 +153,30 @@ class TestPlanCiDecisions:
         )
         assert plan.run_web is True
         assert plan.run_full is True
-        assert plan.need_images is True
+        assert plan.need_images is True  # smoke tests the built fleet server image
         assert plan.need_e2e is True
         assert plan.need_recorder is True  # smoke tier includes native recorder smoke tests
         assert plan.run_rust is False
         assert plan.run_release is False
         assert plan.run_venv_proof is False
+
+    def test_e2e_only_selection_needs_no_built_images(self) -> None:
+        e2e_only = tiers.TierSelection(
+            tiers=frozenset({"unit", "e2e"}),
+            all_selected=False,
+            reason="synthetic e2e-only selection",
+        )
+        plan = ci_tier.plan_ci(
+            "pull_request",
+            "refs/pull/42/merge",
+            pr_base_sha=self._BASE,
+            selection=e2e_only,
+            statuses=[],
+        )
+        assert plan.run_full is True
+        assert plan.need_e2e is True
+        assert plan.need_images is False
+        assert plan.need_recorder is False
 
     def test_pr_web_only_with_local_ci_skips_full_job_but_runs_web_gate(self) -> None:
         plan = ci_tier.plan_ci(

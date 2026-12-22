@@ -1,6 +1,6 @@
 """Native smoke tests — the bat worker starts with its activation marker, loads BSG-BAT, and stops.
 
-Replaces the containerised ``tests/smoke/test_bats.py`` using
+Launches the Stage 2 native bat worker via
 :class:`~silvasonic.test_utils.process_harness.NativeStationHarness` with zero
 Podman and zero Redis.  Skips cleanly when verified BSG-BAT weights are absent
 while ``SILVASONIC_REQUIRE_NATIVE_TOOLS`` is unset.

@@ -216,8 +216,8 @@ markers = [
     "system: full-stack lifecycle tests requiring Podman socket and built images.",
     "system_hw_auto: automated hardware-dependent system tests (real USB mic required, never in CI).",
     "system_hw_manual: interactive hardware system tests (requires manual unplug/replug actions).",
-    "e2e: browser tests via playwright running against a full stack.",
-    "smoke: quick health checks on built images or deployments.",
+    "e2e: browser tests via playwright running against recorded specs or native API/Caddy.",
+    "smoke: quick health checks on native station services and the built fleet server image.",
     "box: station-in-a-box system tests (Debian 13 + systemd under rootless Podman).",
 ]
 filterwarnings = [
@@ -238,8 +238,9 @@ omit = ["*/tests/*", "tests/*", "*/test_utils/*"]
 # `[tool.tiers.paths.<tier>]`, and `[tool.tiers.paths].none`):
 # 1. `docs/**` and `**/*.md` (`none`) -> always-on `push` (`unit`) only.
 # 2. `web/**` (`web`, `smoke`, `e2e`) -> `unit`, `web`, `smoke`, and `e2e` only
-#    (`smoke` tests the gateway Station app, fleet Console, and native `web/build`;
-#    `e2e` and `smoke` trigger `Build Images`).
+#    (`smoke` tests the fleet Console image and native `web/build`, triggering
+#    `Build Images` for `fleet` only; `e2e` uses native API + Caddy + the pulled
+#    Playwright image and needs no built project image).
 # 3. `push` to `refs/heads/main` always builds and uploads the `release` artefacts
 #    (enforced in `scripts/ci_tier.py`).
 #

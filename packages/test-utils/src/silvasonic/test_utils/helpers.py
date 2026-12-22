@@ -11,7 +11,6 @@ from pathlib import Path
 
 import httpx
 from testcontainers.community.redis import RedisContainer
-from testcontainers.core.container import DockerContainer
 
 
 def build_redis_url(container: RedisContainer, db: int = 0) -> str:
@@ -69,37 +68,6 @@ def wait_for_http(
             break
         time.sleep(min(poll_interval, remaining))
     msg = f"Service on {host}:{port}{path} did not become healthy within {timeout}s"
-    raise TimeoutError(msg)
-
-
-def wait_for_log(
-    container: DockerContainer,
-    message: str,
-    timeout: float = 60.0,
-    poll_interval: float = 0.5,
-) -> None:
-    """Wait for a specific log message to appear in container stdout/stderr.
-
-    Useful for waiting on containers that do not expose an HTTP health endpoint
-    (e.g. databases printing "ready to accept connections").
-
-    Args:
-        container: A ``testcontainers`` ``DockerContainer`` instance.
-        message: The substring to wait for in combined stdout + stderr.
-        timeout: Maximum seconds to wait. Defaults to 60.
-        poll_interval: Seconds between log polls. Defaults to 0.5.
-
-    Raises:
-        TimeoutError: If the message does not appear within ``timeout`` seconds.
-    """
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        stdout, stderr = container.get_logs()
-        logs = (stdout or b"").decode(errors="replace") + (stderr or b"").decode(errors="replace")
-        if message in logs:
-            return
-        time.sleep(poll_interval)
-    msg = f"Log message '{message}' not found within {timeout}s"
     raise TimeoutError(msg)
 
 

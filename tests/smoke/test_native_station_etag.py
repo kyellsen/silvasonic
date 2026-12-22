@@ -1,7 +1,6 @@
 """Native smoke tests — conditional ``If-Match`` / ``ETag`` writes through native Caddy.
 
-Replaces the containerised ``tests/smoke/test_station_etag.py`` with native
-``silvasonic.api`` behind native ``caddy`` rendering
+Runs native ``silvasonic.api`` behind native ``caddy`` rendering
 ``deploy/native/stage2/caddy/Caddyfile``.  Skips cleanly when ``caddy`` is
 absent while ``SILVASONIC_REQUIRE_NATIVE_TOOLS`` is unset.
 """

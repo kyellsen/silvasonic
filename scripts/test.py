@@ -11,7 +11,7 @@ Usage:
     python3 scripts/test.py integration   # testcontainers DB tests
     python3 scripts/test.py system        # full-stack lifecycle (Podman, no HW)
     python3 scripts/test.py system_hw     # hardware system tests (USB mic)
-    python3 scripts/test.py smoke         # container smoke tests
+    python3 scripts/test.py smoke         # native station + fleet server smoke tests
     python3 scripts/test.py e2e           # Playwright browser tests
     python3 scripts/test.py box           # station-in-a-box (Debian 13 + systemd)
     python3 scripts/test.py all           # all non-HW tests (unit+rust+int+system+smoke+e2e)

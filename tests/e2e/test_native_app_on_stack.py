@@ -1,10 +1,9 @@
 """Native E2E: the Station app in Playwright against native API + native Caddy.
 
-Replaces the containerised ``redis_on`` / ``api_on`` / ``gateway_on`` stack of
-``test_app_on_stack.py`` with :class:`NativeStationHarness` launching native
-``silvasonic.api`` and native ``caddy`` (serving ``web/build``) on ephemeral
-loopback ports, driving the pinned Playwright browser container via
-``network_mode="host"`` against ``http://127.0.0.1:<caddy_port>``.
+Uses :class:`NativeStationHarness` to launch native ``silvasonic.api`` and
+native ``caddy`` (serving ``web/build``) on ephemeral loopback ports, driving
+the pinned Playwright browser container via ``network_mode="host"`` against
+``http://127.0.0.1:<caddy_port>``.
 """
 
 from __future__ import annotations
