@@ -283,3 +283,24 @@ class TestVmSuiteWiring:
         ).read_text(encoding="utf-8")
         assert "dpkg-query" in sh_text
         assert "VM_APT_INSTALLED:" in sh_text
+
+    def test_cmd_vm_runs_pytest_offline_without_uv_sync(self) -> None:
+        """L3: `just test-vm` must pass --offline --no-sync to uv run so it never downloads."""
+        cmd = test_runner.cmd_vm()
+        assert "--offline" in cmd, f"cmd_vm missing --offline: {cmd}"
+        assert "--no-sync" in cmd, f"cmd_vm missing --no-sync: {cmd}"
+
+    def test_vm_provision_base_diffs_installed_packages_for_transitive_deps(self) -> None:
+        """L3: vm_provision_base.sh must report transitive apt installs by diffing dpkg-query."""
+        sh_text = (
+            _ROOT
+            / "packages"
+            / "test-utils"
+            / "src"
+            / "silvasonic"
+            / "test_utils"
+            / "station_vm"
+            / "assets"
+            / "vm_provision_base.sh"
+        ).read_text(encoding="utf-8")
+        assert "comm -13" in sh_text, "expected dpkg-query before/after diff via comm -13"

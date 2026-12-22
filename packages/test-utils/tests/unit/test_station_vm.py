@@ -1138,3 +1138,200 @@ class TestReview1Findings:
         assert math.isclose(doc["kernel_to_recording_s"], 4.625, rel_tol=1e-6)
         assert "silvasonic-recorder@vm-loopback-0.service" in doc["critical_chain"]
         assert doc["boot_id"]
+
+
+@pytest.mark.unit
+class TestReview2Findings:
+    """Red-first tests reproducing Review 2 findings (H1, H2, M1, L2, L3, L5)."""
+
+    def test_guest_assets_parse_on_debian13_python313(self) -> None:
+        """H1: every guest Python asset must parse cleanly on Debian 13's Python 3.13."""
+        import ast
+
+        from silvasonic.test_utils.station_box.box import ASSETS_DIR as BOX_ASSETS_DIR
+
+        asset_files = [
+            *sorted(VM_ASSETS_DIR.glob("*.py")),
+            *sorted(BOX_ASSETS_DIR.glob("*.py")),
+        ]
+        assert asset_files
+        for py_file in asset_files:
+            source = py_file.read_text(encoding="utf-8")
+            ast.parse(source, filename=str(py_file), feature_version=(3, 13))
+
+    def test_sysfs_unbind_and_bind_write_attribute_in_place_without_tmp_file(
+        self, tmp_path: Path
+    ) -> None:
+        """H2: sysfs unbind/bind must write in place (kernfs forbids creating .tmp files)."""
+        backing = tmp_path / "base.qcow2"
+        backing.write_bytes(b"")
+        key = tmp_path / "id_ed25519"
+        key.write_text("dummy", encoding="utf-8")
+        fw = tmp_path / "OVMF_CODE.fd"
+        fw.write_bytes(b"")
+
+        executed: list[list[str]] = []
+
+        def fake_exec(cmd: list[str], **_kwargs: Any) -> Any:
+            executed.append(list(cmd))
+            return None
+
+        with (
+            patch(
+                "silvasonic.test_utils.station_vm.vm.find_uefi_firmware",
+                return_value=fw,
+            ),
+            patch(
+                "silvasonic.test_utils.station_vm.vm._create_qcow2_overlay",
+                return_value=tmp_path / "disk.qcow2",
+            ),
+        ):
+            vm = StationVm(backing, work_dir=tmp_path / "work", ssh_key=key, arch="amd64")
+
+        with patch.object(vm, "exec", side_effect=fake_exec):
+            vm.unbind_sound_card(SoundDriver.ALOOP)
+            vm.bind_sound_card(SoundDriver.ALOOP)
+
+        assert len(executed) >= 2
+        unbind_cmd = " ".join(executed[0])
+        bind_cmd = " ".join(executed[1])
+        assert ".tmp" not in unbind_cmd, f"sysfs unbind must not create a .tmp file: {unbind_cmd}"
+        assert ".tmp" not in bind_cmd, f"sysfs bind must not create a .tmp file: {bind_cmd}"
+        assert "/sys/bus/platform/drivers/snd_aloop/unbind" in unbind_cmd
+        assert "/sys/bus/platform/drivers/snd_aloop/bind" in bind_cmd
+        assert "snd_aloop.0" in unbind_cmd
+        assert "snd_aloop.0" in bind_cmd
+
+    def test_slot_image_key_changes_when_grub_cfg_or_grubenv_changes(self) -> None:
+        """M1: editing render_grub_cfg() or initial grubenv must invalidate the slot image key."""
+        k1 = compute_slot_image_key(base_key="0123456789abcdef", arch="amd64")
+        with patch(
+            "silvasonic.test_utils.station_vm.slot.render_grub_cfg",
+            return_value="# modified grub cfg\n",
+        ):
+            k2 = compute_slot_image_key(base_key="0123456789abcdef", arch="amd64")
+        assert k2 != k1, "slot image key did not change when render_grub_cfg() changed"
+
+    def test_base_image_key_changes_when_cloud_init_user_data_changes(self) -> None:
+        """L5: editing render_cloud_init_user_data() must invalidate the base image key."""
+        pin = CloudImagePin(
+            arch="amd64",
+            release="20261215-2320",
+            filename="debian-13-generic-amd64-20261215-2320.qcow2",
+            url="https://cloud.debian.org/images/cloud/trixie/20261215-2320/debian-13-generic-amd64-20261215-2320.qcow2",
+            sha512="e" * 128,
+        )
+        k1 = compute_vm_base_image_key(pin, ssh_public_key="ssh-ed25519 AAAAkey vm@test")
+        with patch(
+            "silvasonic.test_utils.station_vm.image.render_cloud_init_user_data",
+            return_value="#cloud-config\n# altered\n",
+        ):
+            k2 = compute_vm_base_image_key(pin, ssh_public_key="ssh-ed25519 AAAAkey vm@test")
+        assert k2 != k1, "base image key did not change when cloud-init user-data changed"
+
+    def test_build_command_names_downloads_immediately_even_when_later_step_fails(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """L3: build must emit each download line as it happens, not only after all steps pass."""
+        from silvasonic.test_utils.station_vm.__main__ import main as vm_cli_main
+
+        fake_base = tmp_path / "base.qcow2"
+        fake_base.write_bytes(b"")
+        fake_key = tmp_path / "id_ed25519"
+        fake_key.write_text("k", encoding="utf-8")
+        fake_key.with_suffix(".pub").write_text("ssh-ed25519 AAAA vm", encoding="utf-8")
+        fake_pin = CloudImagePin(
+            arch="amd64",
+            release="20261215-2320",
+            filename="debian-13-generic-amd64-20261215-2320.qcow2",
+            url="https://cloud.debian.org/images/cloud/trixie/20261215-2320/debian-13-generic-amd64-20261215-2320.qcow2",
+            sha512="f" * 128,
+        )
+        fake_rec = DownloadRecord(
+            url=fake_pin.url,
+            path=fake_base,
+            sha512=fake_pin.sha512,
+            size_bytes=123,
+            downloaded=True,
+        )
+
+        def fake_ensure_base(*_args: Any, **_kwargs: Any) -> Any:
+            print(f"DOWNLOAD: {fake_pin.url} (sha512={fake_pin.sha512[:16]}...)", file=sys.stderr)
+            return fake_base, fake_key, fake_rec, fake_pin, [f"DOWNLOAD: {fake_pin.url}"]
+
+        with (
+            patch(
+                "silvasonic.test_utils.station_vm.__main__.ensure_vm_base_image",
+                side_effect=fake_ensure_base,
+            ),
+            patch(
+                "silvasonic.test_utils.station_vm.__main__.ensure_vm_slot_image",
+                return_value=tmp_path / "slot.qcow2",
+            ),
+            patch(
+                "silvasonic.test_utils.station_vm.__main__.ensure_vm_bundles",
+                side_effect=VmError("simulated bundle build failure"),
+            ),
+        ):
+            rc = vm_cli_main(["build", "--arch", "amd64"])
+
+        captured = capsys.readouterr()
+        assert rc == 1
+        assert "DOWNLOAD:" in captured.err
+        assert "BUNDLE_BUILDER_IMAGES:" in captured.err
+
+    def test_vm_test_helpers_enforce_dummy_failure_segment_survival_and_intent_window(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """L2: behavioral check of VM test helpers (not source-string matching)."""
+        import importlib.util
+
+        repo_root = Path(__file__).resolve().parents[4]
+        spec = importlib.util.spec_from_file_location(
+            "_vm_suite_under_test", repo_root / "tests" / "vm" / "test_station_vm.py"
+        )
+        assert spec is not None and spec.loader is not None
+        vm_suite = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(vm_suite)
+
+        class _FakeVm:
+            def __init__(self, segments: list[str], exec_stdout: str = "READY\n") -> None:
+                self._segments = segments
+                self._exec_stdout = exec_stdout
+                self.verified: list[str] = []
+
+            def exec(self, cmd: list[str], **_kwargs: Any) -> Any:
+                _ = cmd
+                return subprocess.CompletedProcess(cmd, 0, self._exec_stdout, "")
+
+            def list_recorded_segments(self) -> list[str]:
+                return list(self._segments)
+
+            def verify_recorded_signal(self, path: str, **_kwargs: Any) -> dict[str, Any]:
+                self.verified.append(path)
+                return {"ok": True}
+
+        # L3 behavior: snd-dummy fails loudly unless opt-in env var is set.
+        monkeypatch.delenv("SILVASONIC_VM_ALLOW_DUMMY_SILENCE", raising=False)
+        with pytest.raises(pytest.fail.Exception, match="snd-dummy"):
+            vm_suite._verify_signal_for_driver(_FakeVm([]), SoundDriver.DUMMY, "/a.flac")
+
+        # snd-aloop invokes verify_recorded_signal.
+        aloop_vm = _FakeVm([])
+        vm_suite._verify_signal_for_driver(aloop_vm, SoundDriver.ALOOP, "/a.flac")
+        assert aloop_vm.verified == ["/a.flac"]
+
+        # M3 behavior: missing pre-cut segment fails _assert_segments_survived.
+        with pytest.raises(AssertionError, match="closed segments lost"):
+            vm_suite._assert_segments_survived(
+                _FakeVm(["/seg1.flac"]), ["/seg1.flac", "/seg2.flac"], wait_for_new=False
+            )
+
+        # M2 behavior: already-committed migration fails _wait_for_migration_intent_in_flight.
+        with pytest.raises(VmError, match="already committed"):
+            vm_suite._wait_for_migration_intent_in_flight(
+                _FakeVm([], exec_stdout="COMMITTED:8\n"),
+                target_version=8,
+                base_version=7,
+                timeout=1.0,
+            )
