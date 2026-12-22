@@ -2,7 +2,7 @@
 
 > **Target:** v0.11.0 — The station's interface: a Svelte single-page app on the Station API, replacing `web-mock`
 >
-> **Status:** 🧩 Begun (the app runs on `dev` since 2026-12-02 on the read-only slice of the Station API; login, settings and users wait for v0.10.0's writes; audited against `dev` f1266e5f on 2026-12-06)
+> **Status:** 🧩 Begun (the app runs on `main`, served by system Caddy on native stations since v0.9.4; settings editing, timeline filters, first-run setup, login, account, users/tokens and audit-log UI, and the network helper daemon are built; API auth enforcement, `arbo_design` release tagging, Feature Catalog navigation update, OS Wi-Fi country wiring, and live station Wi-Fi checkpoint tests remain open; audited on 2026-12-22)
 >
 > **References:** [ADR-0036](../../adr/0036-svelte-spa-frontend.md), [ADR-0021](../../adr/0021-frontend-design-system.md), [ADR-0032](../../adr/0032-api-first-station-contract.md), [ADR-0017](../../adr/0017-service-state-management.md), [ROADMAP.md](https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md)
 >
@@ -12,7 +12,7 @@
 
 ## Overview
 
-This milestone takes over the scope the former v0.9.0 planned for a FastAPI + Jinja2 + htmx interface (ADR-0003). Under ADR-0036 the interface is a SvelteKit app in static mode: the Gateway serves its files, and it talks to the station only through `/api/v1`. There is no web container. The application shares its frontend stack and its design tokens with Arbosphere; of ADR-0021, type, icons, charts and audio stay (ADR-0036).
+This milestone takes over the scope the former v0.9.0 planned for a FastAPI + Jinja2 + htmx interface (ADR-0003). Under ADR-0036 the interface is a SvelteKit app in static mode: system Caddy (the Gateway) serves its files from `/opt/silvasonic/current/web` on native stations (ADR-0042), and it talks to the station only through `/api/v1`. There is no web container. The application shares its frontend stack and its design tokens with Arbosphere; of ADR-0021, type, icons, charts and audio stay (ADR-0036).
 
 ### Prerequisites
 
@@ -29,9 +29,9 @@ This milestone takes over the scope the former v0.9.0 planned for a FastAPI + Ji
 - [x] Accept or reject ADR-0036; on acceptance set ADR-0003 to *Superseded*, amend ADR-0021 and update the documents ADR-0036 lists (`AGENTS.md` §5 Web and Frontend rows, `docs/arch/frontend_design_system.md`, `docs/services/web_interface.md`)
 - [x] Colour direction of the product family decided: shared neutrals, one action blue, one area colour per screen, the cornflower-to-magenta gradient as the family's signature (`arbo_design`, ADR-0036)
 - [x] Silvasonic's area colours decided: magenta for observing, teal for environment, slate for the station (`arbo_design`)
-- [ ] The shared design token package `arbo_design` has a tagged release and Arbosphere uses it too (its first version is vendored in the tree as `web/vendor/arbo-design` and linked from `web/package.json`; no tagged release yet)
+- [ ] The shared design token package `arbo_design` has a tagged release and Arbosphere uses it too *(open — `web/package.json` still links `"arbo-design": "link:./vendor/arbo-design"`; no tagged release yet)*
 - [x] Shell and interaction model decided on a click prototype: header, menu and inspector as panels, player bar, one time range, theme in one click ([Shell and Interaction Model](../../arch/web_interface_shell.md))
-- [ ] Revise the page sections of the [Feature Catalog](../../arch/frontend_features.md) to the new navigation (Overview, Discover, Timeline, Live, Environment, Station, Settings) (the catalogue still has the `web-mock` pages: Dashboard, Recorders, Processor, Cloud Sync, Birds, Bats …)
+- [ ] Revise the page sections of the [Feature Catalog](../../arch/frontend_features.md) to the new navigation (Overview, Discover, Timeline, Live, Environment, Station, Settings) *(open — `docs/arch/frontend_features.md` still uses the retired `web-mock` sections: Dashboard, Recorders, Processor, Cloud Sync, Birds, Bats, Weather, Livesound)*
 - [x] Give the click prototype's sources a durable home, or decide that the specification alone is the reference (frozen in `prototypes/station-mock/` on 2026-12-02; the specification holds where they differ)
 
 ---
@@ -42,14 +42,14 @@ This milestone takes over the scope the former v0.9.0 planned for a FastAPI + Ji
 
 ### Tasks
 
-- [x] SvelteKit (Svelte 5, TypeScript, `adapter-static`), built at image build time (4cd150bd; the Gateway image builds `web/` in its first stage, 4a15cc90)
+- [x] SvelteKit (Svelte 5, TypeScript, `adapter-static`), built into static assets served by Caddy (4cd150bd; historically built in the Gateway container image in 4a15cc90, now built into `/opt/silvasonic/current/web` in `.github/workflows/stage2-bundle.yml` and served by system Caddy per ADR-0042)
 - [x] Tailwind CSS 4 and shadcn-svelte on `bits-ui`, themed from the shared design tokens; light and dark follow the system (ADR-0036) (4cd150bd; `lib/theme/theme.svelte.ts` follows `prefers-color-scheme`; a toggle in the header and in Settings sets the other scheme, `e2e/shell.spec.ts`)
 - [x] Biome and `svelte-check` (runes only) in the gate for the web package (`pnpm run gate`: Biome, design check, generated-types check, `svelte-check`, Vitest; stage 7 of `scripts/ci.py` and the job `web` in `.github/workflows/ci.yml`)
 - [x] Paraglide message catalogues for English and German; species names come from the API (AGENTS.md §2) (4cd150bd; `web/messages/en.json`, `de.json`; German in `e2e/overview.spec.ts`, `shell.spec.ts`, `fleet.spec.ts`)
-- [ ] Login and session handling against the API (ADR-0034) (the API now serves `POST /setup` and `/auth/*` in v0.10.0, while enforcement on domain routes and `GET /info` auth-method reporting wait for the enforcement package; the app has no login view yet, and a write carries only the CSRF header the contract names)
+- [ ] Login and session handling against the API (ADR-0034) *(built in part — first-run setup `web/src/routes/setup/+page.svelte`, sign-in `web/src/routes/login/+page.svelte`, account sessions/password/tokens `web/src/routes/(station)/account/+page.svelte`, and 401/CSRF handling are built and tested in `web/e2e/auth.spec.ts`; missing: live API enforcement on domain routes and `GET /info` reporting `auth_methods`/`setup_required`, tracked in v0.10.0 Phase 3)*
 - [x] App shell per the [Shell and Interaction Model](../../arch/web_interface_shell.md): header with station menu, menu that folds to a rail, inspector, player bar, time range; phone shell with tab bar and sheets (4cd150bd; `e2e/shell.spec.ts` on a desktop and a phone viewport)
 - [x] The time range is part of the URL; chart marks that open the inspector are reachable by keyboard (both open in the prototype) (4cd150bd; `?range=` in `e2e/discover.spec.ts`, `lib/charts/marks.ts` with `marks.test.ts`, arrow keys in `e2e/timeline.spec.ts`)
-- [x] Gateway serves the build; Playwright end-to-end tests in CI (the Gateway serves it since 4a15cc90. The specs in `web/e2e-stack/` run in Playwright against the built stack, the gateway and the Station API on a seeded station, in the stage E2E Tests of `just ci` and so in the GitHub job `ci`, since run 31, c4c203c0 and 1cd89c58. The larger suite in `web/e2e/`, against recorded answers of a real station, runs in a container with `pnpm run test:e2e:container`, not in CI)
+- [x] Gateway serves the build; Playwright end-to-end tests in CI (historically served by the Gateway container since 4a15cc90; on native stations since v0.9.4 served by system Caddy from `/opt/silvasonic/current/web`. The specs in `web/e2e-stack/` still run in Playwright against the legacy container stack in the E2E Tests stage of `just ci` and the GitHub job `ci`, since run 31, c4c203c0 and 1cd89c58, until Stage 2b replaces it with the native process harness. The larger suite in `web/e2e/`, against recorded answers of a real station, runs in a container with `pnpm run test:e2e:container`, not in CI)
 
 ---
 
@@ -70,9 +70,9 @@ This milestone takes over the scope the former v0.9.0 planned for a FastAPI + Ji
 
 ### Tasks
 
-- [ ] Form-based editing of settings, validated by the API (Settings shows the station's settings read-only, 2e548615; the API serves `GET /settings` only)
-- [ ] User and token management for administrators: create, role (`viewer` / `operator` / `admin`, German UI: *Nur Lesen* / *Lesen & Schreiben* / *Admin*), revoke (ADR-0034) (not started; the API serves no `/users` route yet)
-- [ ] Update settings UI (coordinated with v0.14.0 / [ADR-0044](../../adr/0044-rollout-and-updates.md)): mode (`auto` default / `notify` / `manual`), reboot window, offline `.raucb` upload, update audit log and one-click rollback to previous slot
+- [x] Form-based editing of settings, validated by the API (`web/src/lib/settings/SettingsSectionForm.svelte`, `web/src/lib/settings/section-form.ts`, `web/src/routes/(station)/settings/+page.svelte`, tested in `web/e2e/settings.spec.ts` with `PATCH /settings/{section}`, `If-Match` and CSRF header)
+- [x] User and token management for administrators: create, role (`viewer` / `operator` / `admin`, German UI: *Nur Lesen* / *Lesen & Schreiben* / *Admin*), revoke (ADR-0034) (`web/src/routes/(station)/users/+page.svelte`, `web/src/routes/(station)/account/+page.svelte`, `web/src/routes/(station)/audit-log/+page.svelte`, `web/messages/de.json`, tested in `web/e2e/auth.spec.ts`)
+- [ ] ~~Update settings UI (coordinated with v0.14.0 / [ADR-0044](../../adr/0044-rollout-and-updates.md)): mode (`auto` default / `notify` / `manual`), reboot window, offline `.raucb` upload, update audit log and one-click rollback to previous slot~~ *(moot for MVP — [ADR-0044](../../adr/0044-rollout-and-updates.md) / v0.14.0 deferred post-MVP per [ADR-0042](../../adr/0042-native-units-rust-first.md) B-12 and ROADMAP `v0.14.0`)*
 
 ---
 
@@ -80,7 +80,7 @@ This milestone takes over the scope the former v0.9.0 planned for a FastAPI + Ji
 
 ### Tasks
 
-- [ ] Recording list with sort and filter (time, microphone, duration, state) (Timeline lists the recordings of the time range, filtered by microphone and by what an analyzer found, sorted by start, 271a0508, `e2e/timeline.spec.ts`; no filter by duration or state)
+- [x] Recording list with sort and filter (time, microphone, duration, state) (`web/src/routes/(station)/timeline/+page.svelte` filters by time range, microphone, analyzer, duration `short`/`standard`/`long`, and state `all`/`uploaded`/`not_uploaded`/`deleted`/`with_deleted`/`unsynced`, tested in `web/e2e/timeline.spec.ts`)
 - [x] Player with Wavesurfer.js v7; spectrogram drawn in the browser (the player bar plays the media URLs of the API through one audio element, and the spectrogram is the station's intensity map coloured in the browser, 271a0508. Wavesurfer.js v7 draws the waveform on the recording page and plays nothing: a click on it plays through the same player, 84476e9d, run 32; the page reads the file itself and gives up only once nothing has arrived for 30 s, from `claude/web-recording-followup`. In the gate and in CI, against the built stack: a recording plays its processed stream and seeks, both streams answer a byte range, the spectrogram renders, a detection plays its clip, a recording whose files are gone is shown as missing (`web/e2e-stack/plays.spec.ts`), and the recording page draws the waveform it read through the gateway and plays from a click on it (`web/e2e-stack/recording-page.spec.ts`). No use on a deployed station is recorded yet)
 - [x] Detection overlay on the waveform (the recording's detections as marked stretches of its waveform, at least 8 px wide, a click on one opening its detection, 84476e9d, run 32; `web/e2e/recording-page.spec.ts`, and on the built stack the seeded detection where it lies, `web/e2e-stack/recording-page.spec.ts`)
 
@@ -107,12 +107,12 @@ This milestone takes over the scope the former v0.9.0 planned for a FastAPI + Ji
 
 > **TO-BE.** Added on 2026-12-06 with the acceptance of [ADR-0048](../../adr/0048-network-setup-wifi.md). **AS-IS:** the prototype playbook switches the radio on and sets the country; the operator enters the network once with `nmcli --ask` on the station ([deploy/prototype](https://github.com/kyellsen/silvasonic/blob/main/deploy/prototype/README.md)).
 
-- [ ] Network helper: a root systemd unit on the host that talks to NetworkManager over D-Bus, reaches Wi-Fi client profiles only, listens on a Unix socket mounted into the `api` container alone (`SO_PEERCRED`), with a memory limit and a high `OOMScoreAdjust`
-- [ ] Network helper: the trial of a network under a NetworkManager checkpoint (Wi-Fi device only, `DELETE_NEW_CONNECTIONS`), its outcome kept for `GET /network`; tested on the Raspberry Pi against a real NetworkManager
-- [ ] Network helper: the Wi-Fi country through the operating system's mechanism, read off the station first
-- [ ] The prototype playbook installs the helper
+- [x] Network helper: a root systemd unit on the host that talks to NetworkManager over D-Bus, reaches Wi-Fi client profiles only, listens on a Unix socket with `SO_PEERCRED`, with a memory limit and a high `OOMScoreAdjust` (`services/network-helper/src/silvasonic/network_helper/dbus_backend.py`, `server.py`, `deploy/native/stage2/systemd/silvasonic-network-helper.service` with `MemoryMax=128M`, `OOMScoreAdjust=900`, `SILVASONIC_NETWORK_HELPER_ALLOWED_USERS=silvasonic`, tested in `services/network-helper/tests/unit/test_dbus_backend.py`, `test_server.py`, `tests/unit/test_deploy_network_helper.py`; native host unit on `/run/silvasonic-network-helper/network-helper.sock` without containers since v0.9.4, ADR-0042)
+- [ ] Network helper: the trial of a network under a NetworkManager checkpoint (Wi-Fi device only, `DELETE_NEW_CONNECTIONS`), its outcome kept for `GET /network`; tested on the Raspberry Pi against a real NetworkManager *(built in part — checkpoint trial and outcome persistence implemented in `services/network-helper/src/silvasonic/network_helper/dbus_backend.py` and `service.py`, unit-tested in `services/network-helper/tests/unit/test_dbus_backend.py` and `test_backend.py`; testing on the Raspberry Pi against a real NetworkManager needs the station)*
+- [ ] Network helper: the Wi-Fi country through the operating system's mechanism, read off the station first *(built in part — `FileCountryStore` in `services/network-helper/src/silvasonic/network_helper/dbus_backend.py` stores the country in `/var/lib/silvasonic/network-helper/wifi-country`, unit-tested in `services/network-helper/tests/unit/test_dbus_backend.py`; wiring the OS regulatory-domain mechanism and reading it off the station first are missing — needs the station)*
+- [x] The prototype playbook installs the helper (`deploy/prototype/station.yml` installs it when `-e silvasonic_network_helper=true`, default `false`, tested in `tests/unit/test_deploy_network_helper.py`; on native stations since v0.9.4, `deploy/native/install.py` installs `deploy/native/stage2/systemd/silvasonic-network-helper.service`, tested in `tests/unit/test_stage2_installer.py`)
 - [x] Settings page "Network": known networks in priority order, add, change, remove and connect now, radio on and off, country with the time zone's proposal, scan, last trial; a warning while the page is served over plain HTTP (ADR-0048 §2.3) — `/settings/network`, `e2e/network.spec.ts` against played answers; on a station only once the helper serves `/network`
-- [ ] Docs: frontend features and web interface §4.7 (the Network tab), glossary (network helper, known network, setup access point) — the feature catalog and §4.7 describe the page; the glossary entries are still missing
+- [x] Docs: frontend features and web interface §4.7 (the Network tab), glossary (network helper, known network, setup access point) (`docs/arch/frontend_features.md`, `docs/services/web_interface.md` §4.7, and `docs/glossary.md` entries for Known Network, Network Helper, and Setup Access Point)
 
 ---
 
