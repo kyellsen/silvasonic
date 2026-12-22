@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import shlex
+import subprocess
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -47,6 +48,7 @@ pytestmark = pytest.mark.box
 _BOX_RECORDER_INSTANCE = "0869-0389-00000000BOX1"
 _STATION_DB = "/var/lib/silvasonic/database/silvasonic.db"
 _BOX_HOOK_PATH = "/run/box-hooks:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+LEGACY_PRE_P2_TAG = "v0.9.5"
 
 
 def _bootstrap_release_a(box: StationBox, bundles: BoxBundles) -> tuple[str, str]:
@@ -878,115 +880,21 @@ def _list_set_aside_dbs(box: StationBox) -> list[str]:
     return sorted(line.strip() for line in res.stdout.splitlines() if line.strip())
 
 
-def _make_legacy_pre_p2_installer_bytes() -> bytes:
-    """Derive a working pre-P2 ``install.py`` whose records live under ``/opt/silvasonic``."""
-    text = (REPO_ROOT / "deploy" / "native" / "install.py").read_text(encoding="utf-8")
-    old_ensure = (
-        "def _ensure_install_state_dir(root: Path) -> Path:\n"
-        '    """Create or tighten ``<root>/var/lib/silvasonic-install`` '
-        'to ``0700 root:root`` (R5)."""\n'
-        "    state_dir = root / _INSTALL_STATE_DIR_REL\n"
-        "    _ensure_dir_mode(state_dir.parent, mode=0o755, root=root)\n"
-        "    try:\n"
-        "        st: os.stat_result | None = os.lstat(state_dir)\n"
-        "    except FileNotFoundError:\n"
-        "        st = None\n"
-        "    if st is not None:\n"
-        "        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):\n"
-        "            raise InstallerError(\n"
-        '                EXIT_ERROR, f"refusing non-directory install state dir: {state_dir}"\n'
-        "            )\n"
-        "    else:\n"
-        "        os.mkdir(state_dir, 0o700)\n"
-        "        _fsync_dir(state_dir.parent)\n"
-        "    os.chmod(state_dir, 0o700)\n"
-        "    if os.geteuid() == 0:\n"
-        "        os.chown(state_dir, 0, 0)\n"
-        "    return state_dir"
+def _git_show_tag_file(tag: str, rel_path: str) -> bytes:
+    """Read ``rel_path`` from Git tag ``tag``; fail loudly (never skip) if missing (D2)."""
+    proc = subprocess.run(
+        ["git", "show", f"{tag}:{rel_path}"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        check=False,
     )
-    new_ensure = (
-        "def _ensure_install_state_dir(root: Path) -> Path:\n"
-        "    state_dir = root / _INSTALL_STATE_DIR_REL\n"
-        "    _ensure_dir_mode(state_dir, mode=0o755, root=root)\n"
-        "    return state_dir"
-    )
-    if old_ensure not in text:
-        raise BoxError("could not locate _ensure_install_state_dir to build legacy P1 installer")
-    text = text.replace(old_ensure, new_ensure, 1)
-
-    old_cleanup = (
-        "def _cleanup_empty_install_state_dir(root: Path, *, dry_run: bool) -> None:\n"
-        '    """Remove empty ``/var/lib/silvasonic-install`` (and its preserved dir) '
-        'when nothing remains."""\n'
-        "    if dry_run:\n"
-        "        return\n"
-        "    _cleanup_empty_preserved_dir(root, dry_run=False)\n"
-        "    state_dir = root / _INSTALL_STATE_DIR_REL\n"
-        "    if state_dir.is_dir() and not state_dir.is_symlink():\n"
-        "        with contextlib.suppress(OSError):\n"
-        "            if not any(state_dir.iterdir()):\n"
-        "                state_dir.rmdir()\n"
-        "                _fsync_dir(state_dir.parent)"
-    )
-    new_cleanup = (
-        "def _cleanup_empty_install_state_dir(root: Path, *, dry_run: bool) -> None:\n"
-        "    if not dry_run:\n"
-        "        _cleanup_empty_preserved_dir(root, dry_run=False)"
-    )
-    if old_cleanup not in text:
-        raise BoxError("could not locate _cleanup_empty_install_state_dir for legacy installer")
-    text = text.replace(old_cleanup, new_cleanup, 1)
-
-    old_detect = (
-        "def _release_uses_legacy_install_records(release_dir: Path) -> bool:\n"
-        '    """Return True when ``release_dir`` ships a pre-P2 ``install.py`` '
-        'reading ``/opt``."""\n'
-        '    inst_file = release_dir / "deploy" / "native" / "install.py"\n'
-        "    if not inst_file.is_file() or inst_file.is_symlink():\n"
-        "        return False\n"
-        "    try:\n"
-        '        text = inst_file.read_text(encoding="utf-8", errors="ignore")\n'
-        "    except OSError:\n"
-        "        return False\n"
-        "    if _INSTALL_STATE_DIR_REL in text:\n"
-        "        return False\n"
-        "    return _LEGACY_MANAGED_STATE_REL in text"
-    )
-    new_detect = (
-        "def _release_uses_legacy_install_records(release_dir: Path) -> bool:\n"
-        "    _ = release_dir\n"
-        "    return True"
-    )
-    if old_detect not in text:
-        raise BoxError("could not locate _release_uses_legacy_install_records for legacy installer")
-    text = text.replace(old_detect, new_detect, 1)
-
-    old_save_sw = (
-        "def _save_switch_record(\n"
-        "    root: Path,\n"
-        "    *,\n"
-        "    from_release: str | None,\n"
-        "    to_release: str,\n"
-        ") -> None:\n"
-        '    """Durably write ``/var/lib/silvasonic-install/switch-in-progress.json`` (R5)."""'
-    )
-    new_save_sw = (
-        "def _save_switch_record(\n"
-        "    root: Path,\n"
-        "    *,\n"
-        "    from_release: str | None,\n"
-        "    to_release: str,\n"
-        ") -> None:\n"
-        "    _ = (root, from_release, to_release)\n"
-        "    return\n"
-        '    """Disabled in pre-P2 legacy installer."""'
-    )
-    if old_save_sw not in text:
-        raise BoxError("could not locate _save_switch_record for legacy installer")
-    text = text.replace(old_save_sw, new_save_sw, 1)
-
-    text = text.replace("var/lib/silvasonic-install", "opt/silvasonic")
-    return text.encode("utf-8")
+    if proc.returncode != 0:
+        detail = proc.stderr.decode("utf-8", errors="replace").strip()
+        pytest.fail(
+            f"git tag {tag!r} (or {rel_path} at that tag) is not available locally: {detail}. "
+            f"Fetch it with: git fetch --depth=1 origin refs/tags/{tag}:refs/tags/{tag}"
+        )
+    return proc.stdout
 
 
 def test_case_p2_transient_migration_records_set_aside_pruning_and_hold(
@@ -1110,13 +1018,26 @@ def test_case_p2_transient_migration_records_set_aside_pruning_and_hold(
 def test_case_p2_rollback_across_record_move_and_older_installer_update(
     station_box: StationBox, box_bundles: BoxBundles, tmp_path: Path
 ) -> None:
-    """ADR-0056 §6.1/§6.2 row P2 (R6): rollback across move, older update, re-upgrade."""
+    """ADR-0056 §6.1/§6.2 row P2 (R6): rollback across move, real v0.9.5 update, re-upgrade."""
     station_box.prepare_empty_station_root()
     cache = station_box.stage_models_cache(box_bundles.models_cache)
-    station_box.init_station_env()
 
-    # Build two pre-P2 releases whose installers read/write /opt/silvasonic/managed-host-files.json.
-    legacy_installer = _make_legacy_pre_p2_installer_bytes()
+    # Build two pre-P2 releases carrying the real v0.9.5 installer, acceptance script, and
+    # migrate unit (without the P2 recover unit) from the Git tag (L3 / D2).
+    legacy_files = {
+        "deploy/native/install.py": _git_show_tag_file(
+            LEGACY_PRE_P2_TAG, "deploy/native/install.py"
+        ),
+        "deploy/native/accept_station.py": _git_show_tag_file(
+            LEGACY_PRE_P2_TAG, "deploy/native/accept_station.py"
+        ),
+        "deploy/native/stage2/systemd/silvasonic-database-migrate.service": _git_show_tag_file(
+            LEGACY_PRE_P2_TAG,
+            "deploy/native/stage2/systemd/silvasonic-database-migrate.service",
+        ),
+    }
+    legacy_drops = frozenset({"deploy/native/stage2/systemd/silvasonic-database-recover.service"})
+
     seed_commit = (
         box_bundles.release_prev.commit
         if box_bundles.release_prev is not None
@@ -1129,7 +1050,8 @@ def test_case_p2_rollback_across_record_move_and_older_installer_update(
         box_bundles.release_a.tarball_path,
         tmp_path / "legacy-1",
         new_commit=commit_leg1,
-        modified_files={"deploy/native/install.py": legacy_installer},
+        modified_files=legacy_files,
+        drop_files=legacy_drops,
     )
     leg1_info = read_bundle_info(leg1_tb)
     extra_rel = "deploy/native/stage2/journald/60-box-legacy-extra.conf"
@@ -1137,7 +1059,8 @@ def test_case_p2_rollback_across_record_move_and_older_installer_update(
         box_bundles.release_a.tarball_path,
         tmp_path / "legacy-2",
         new_commit=commit_leg2,
-        modified_files={"deploy/native/install.py": legacy_installer},
+        modified_files=legacy_files,
+        drop_files=legacy_drops,
         extra_files={extra_rel: (b"[Journal]\nRateLimitIntervalSec=30s\n", False, "config")},
     )
     leg2_info = read_bundle_info(leg2_tb)
@@ -1153,8 +1076,10 @@ def test_case_p2_rollback_across_record_move_and_older_installer_update(
         "/etc/caddy/Caddyfile", "# pre-existing host caddyfile\n", mode=0o644, owner="root:root"
     )
 
-    # 1. Install legacy_1 using its own pre-P2 installer -> records live under /opt/silvasonic/.
+    # 1. Stage legacy_1 first (D1) so its real v0.9.5 install.py runs init-env and installs
+    #    legacy_1 -> records live under /opt/silvasonic/.
     tar_leg1 = station_box.stage_tarball(leg1_tb, refresh_scripts=True)
+    station_box.init_station_env()
     rc1, doc1, res1 = station_box.run_installer(
         ["install", "--offline-models", "--models-cache", cache, tar_leg1]
     )
