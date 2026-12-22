@@ -2764,3 +2764,188 @@ class TestS218R5AcceptStationHealthAndSchema:
         db_chk = res.check("database")
         assert db_chk["user_version"] == 6
         assert db_chk["min_schema_version"] == 5
+
+
+@pytest.mark.unit
+class TestAdr0056P2AcceptStation:
+    """ADR-0056 P2 (R8): accept_station checks recover unit, boot IDs, and install-record layout."""
+
+    @staticmethod
+    def _configure_p2_layout(station: _FakeStage2Station, *, ship_recover: bool = True) -> Path:
+        """Move managed-host-files.json to /var/lib/silvasonic-install (0700) and ship recover."""
+        if station.managed_state_path.exists():
+            station.managed_state_path.unlink()
+        state_dir = station.root / "var" / "lib" / "silvasonic-install"
+        state_dir.mkdir(parents=True, exist_ok=True)
+        state_dir.chmod(0o700)
+        station.managed_state_path = state_dir / "managed-host-files.json"
+        station.set_stage2_start_pending(False)
+
+        if ship_recover:
+            recover_src = (
+                _ROOT
+                / "deploy"
+                / "native"
+                / "stage2"
+                / "systemd"
+                / "silvasonic-database-recover.service"
+            )
+            rel_systemd = station.release_dir / "deploy" / "native" / "stage2" / "systemd"
+            (rel_systemd / "silvasonic-database-recover.service").write_text(
+                recover_src.read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            station.systemctl_state["units"]["silvasonic-database-recover.service"] = {
+                "active": True,
+                "enabled": True,
+                "ActiveState": "active",
+                "SubState": "exited",
+                "Result": "success",
+                "MainPID": 0,
+                "NRestarts": 0,
+                "User": station.user,
+                "MemoryCurrent": "[not set]",
+                "MemoryHigh": 192 * _MIB,
+            }
+            station.save_systemctl_state()
+        return state_dir
+
+    def test_p2_recover_unit_checked_when_shipped_and_skipped_when_absent(
+        self, tmp_path: Path
+    ) -> None:
+        """R8: recover unit checked when shipped, exempt from status.json, skipped when absent."""
+        # Case 1: release ships silvasonic-database-recover.service and it succeeded -> ok.
+        st_ok = _FakeStage2Station(tmp_path / "ok", include_recorder=False)
+        try:
+            self._configure_p2_layout(st_ok, ship_recover=True)
+            res_ok = st_ok.run_cli(st_ok.default_argv(extra=["--skip-recorder"]))
+        finally:
+            st_ok.close()
+        assert res_ok.returncode == 0, res_ok.stdout
+        rec_doc = res_ok.check("units").get("database_recover")
+        assert isinstance(rec_doc, dict), res_ok.check("units")
+        assert rec_doc.get("checked") is True, rec_doc
+        assert rec_doc.get("active") is True, rec_doc
+        assert rec_doc.get("result") == "success", rec_doc
+        assert "database-recover" not in res_ok.check("status_files").get("services", {})
+
+        # Case 2: release ships silvasonic-database-recover.service and it failed -> units fails.
+        st_fail = _FakeStage2Station(tmp_path / "fail", include_recorder=False)
+        try:
+            self._configure_p2_layout(st_fail, ship_recover=True)
+            st_fail.systemctl_state["units"]["silvasonic-database-recover.service"].update(
+                {
+                    "active": False,
+                    "ActiveState": "failed",
+                    "SubState": "failed",
+                    "Result": "exit-code",
+                }
+            )
+            st_fail.save_systemctl_state()
+            res_fail = st_fail.run_cli(st_fail.default_argv(extra=["--skip-recorder"]))
+        finally:
+            st_fail.close()
+        _assert_only_check_failed(res_fail, "units")
+        assert any(
+            "silvasonic-database-recover.service" in issue
+            for issue in res_fail.check("units")["issues"]
+        ), res_fail.check("units")
+
+        # Case 3: older release without silvasonic-database-recover.service -> skipped cleanly.
+        st_old = _FakeStage2Station(tmp_path / "old", include_recorder=False)
+        try:
+            self._configure_p2_layout(st_old, ship_recover=False)
+            res_old = st_old.run_cli(st_old.default_argv(extra=["--skip-recorder"]))
+        finally:
+            st_old.close()
+        assert res_old.returncode == 0, res_old.stdout
+        rec_old = res_old.check("units").get("database_recover")
+        assert isinstance(rec_old, dict), res_old.check("units")
+        assert rec_old.get("checked") is False, rec_old
+
+    def test_p2_stage2_start_pending_uses_var_lib_path_and_respects_boot_id(
+        self, tmp_path: Path
+    ) -> None:
+        """R8/R5: stage2_start_pending names /var/lib/silvasonic-install and expires on reboot."""
+        station = _FakeStage2Station(tmp_path, include_recorder=False)
+        try:
+            self._configure_p2_layout(station, ship_recover=True)
+            boot_file = station.root / "proc" / "sys" / "kernel" / "random" / "boot_id"
+            boot_file.parent.mkdir(parents=True, exist_ok=True)
+            boot_file.write_text("boot-current-1111\n", encoding="utf-8")
+
+            # Pending under current boot -> fails units naming /var/lib/silvasonic-install/...
+            station.managed_state_path.write_text(
+                json.dumps(
+                    {
+                        "release": station.release_id,
+                        "files": ["etc/systemd/system/silvasonic.target"],
+                        "reloads_pending": False,
+                        "stage2_start_pending": True,
+                        "pending_boot_ids": {"stage2_start_pending": "boot-current-1111"},
+                    },
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            res_same = station.run_cli(station.default_argv(extra=["--skip-recorder"]))
+            _assert_only_check_failed(res_same, "units")
+            issues_text = " ".join(res_same.check("units")["issues"])
+            assert "/var/lib/silvasonic-install/managed-host-files.json" in issues_text, issues_text
+
+            # Pending from an earlier boot -> satisfied after reboot -> passes!
+            station.managed_state_path.write_text(
+                json.dumps(
+                    {
+                        "release": station.release_id,
+                        "files": ["etc/systemd/system/silvasonic.target"],
+                        "reloads_pending": False,
+                        "stage2_start_pending": True,
+                        "pending_boot_ids": {"stage2_start_pending": "boot-earlier-0000"},
+                    },
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            res_old_boot = station.run_cli(station.default_argv(extra=["--skip-recorder"]))
+        finally:
+            station.close()
+
+        assert res_old_boot.returncode == 0, res_old_boot.stdout
+        assert res_old_boot.check("units")["stage2_start_pending"] is False
+
+    def test_p2_host_files_checks_install_state_dir_mode_and_opt_releases_only(
+        self, tmp_path: Path
+    ) -> None:
+        """R8/R5: host_files checks 0700 /var/lib/silvasonic-install and releases-only /opt."""
+        station = _FakeStage2Station(tmp_path, include_recorder=False)
+        try:
+            state_dir = self._configure_p2_layout(station, ship_recover=True)
+
+            # Baseline P2 layout passes.
+            res_base = station.run_cli(station.default_argv(extra=["--skip-recorder"]))
+            assert res_base.returncode == 0, res_base.stdout
+
+            # Loose mode on /var/lib/silvasonic-install fails host_files only.
+            state_dir.chmod(0o755)
+            res_mode = station.run_cli(station.default_argv(extra=["--skip-recorder"]))
+            _assert_only_check_failed(res_mode, "host_files")
+            assert any(
+                "0700" in i or "silvasonic-install" in i
+                for i in res_mode.check("host_files")["issues"]
+            ), res_mode.check("host_files")
+
+            # Restore 0700, then plant a stray record under /opt/silvasonic/ -> fails host_files.
+            state_dir.chmod(0o700)
+            stray = station.root / "opt" / "silvasonic" / "last-migration.json"
+            stray.write_text("{}\n", encoding="utf-8")
+            res_stray = station.run_cli(station.default_argv(extra=["--skip-recorder"]))
+            _assert_only_check_failed(res_stray, "host_files")
+            assert any(
+                "last-migration.json" in i or "/opt/silvasonic" in i
+                for i in res_stray.check("host_files")["issues"]
+            ), res_stray.check("host_files")
+        finally:
+            station.close()
