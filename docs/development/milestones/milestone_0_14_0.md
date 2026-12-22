@@ -2,7 +2,7 @@
 
 > **Target:** v0.14.0 — A station is installed from one image and updates itself in place, with a way back
 >
-> **Status:** ⏳ Planned
+> **Status:** 🔨 In Progress — the first station's A/B slots before 2027-01-01 ([ADR-0044 §5](../../adr/0044-rollout-and-updates.md), proposed 2026-12-22; nothing built yet); the update server, the channels, the automatic mode and the update screens stay deferred until after the MVP
 >
 > **References:** [ADR-0044](../../adr/0044-rollout-and-updates.md), [ADR-0033](../../adr/0033-unified-naming-and-global-identifiers.md), [ADR-0037](../../adr/0037-sqlite-station-database.md), [ADR-0038](../../adr/0038-connection-classes-and-upload-path.md), [ADR-0039](../../adr/0039-schema-migrations.md), [ADR-0048](../../adr/0048-network-setup-wifi.md), [ADR-0049](../../adr/0049-reference-hardware-media-and-platforms.md), [Deployment](../../deployment/README.md), [Release Checklist](../release_checklist.md), [ROADMAP.md](https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md)
 >
@@ -18,7 +18,9 @@
 
 Kyell decided on 2026-12-05 (formalised in [ADR-0044](../../adr/0044-rollout-and-updates.md), accepted 2026-12-09) that a Raspberry Pi 5 station runs a read-only A/B OS image from its first installation on. On the reference hardware ([ADR-0049](../../adr/0049-reference-hardware-media-and-platforms.md)) the image is written onto the endurance SD card; on the larger NVMe configuration it is written over USB (`rpiboot`). General Linux installations (Debian, Ubuntu, Mint, Fedora on `x86_64`/`arm64`, ADR-0049 §2.4) install the lockfile venv and native systemd units without A/B slots. One-level full `.raucb` bundles are the accepted baseline unless the v0.13.0 Phase 1 `udev`-Recorder reboot measurement reveals an unexpectedly large recording gap. The four-partition layout (`boot` + `slot-a` + `slot-b` + `data`) is drawn forward to before 2027-01-01 ([v0.13.0](milestone_0_13_0.md)).
 
-Until this milestone builds the image, the measurement device runs a stock Raspberry Pi OS, flashed the same way ([Prototype Station](https://github.com/kyellsen/silvasonic/blob/main/deploy/prototype/README.md)), and later receives the first A/B image onto its system slots without touching `data`.
+**Changed on 2026-12-22 (owner; [ADR-0044 §5](../../adr/0044-rollout-and-updates.md), proposed):** the first station runs completely on A/B system slots before 2027-01-01. The amendment corrects the layout for the firmware of the Raspberry Pi 5, which switches slots at partition level and tries a slot once without counting: six partitions (`bootsel`, `boot-a`, `boot-b`, `root-a`, `root-b`, `data`). For this first step a switcher of the repository's own stands in RAUC's place, the image is built in the repository from pinned packages and the installer, and an update is started by the operator with a signed local file. Phase 1b below is that step. In Phases 2 to 4 every task that names the update server, a channel, the offline root CA, the automatic mode or a screen stays deferred (ADR-0044 §5.1); a task the first step changes carries a note.
+
+Until this milestone builds the image, the measurement device runs a stock Raspberry Pi OS, flashed the same way ([Prototype Station](https://github.com/kyellsen/silvasonic/blob/main/deploy/prototype/README.md)), and later receives the first A/B image onto its system slots without touching `data`. *2026-12-22:* how the running station is converted, with its way back, is [ADR-0044 §5.6](../../adr/0044-rollout-and-updates.md); the method is the owner's to choose (§5.9, 1).
 
 ### Prerequisites
 
@@ -36,11 +38,36 @@ Until this milestone builds the image, the measurement device runs a stock Raspb
 - [x] [ADR-0044](../../adr/0044-rollout-and-updates.md): rollout, read-only A/B OS images and pull updates (accepted by Kyell on 2026-12-09: RAUC + Pi 5 `tryboot`, one-level signed `.raucb` baseline, `updates.silvasonic.de`, offline Root CA + rotatable signing cert, decoupled `silvasonic-updater`, strictly local health check, automatic pre-migration DB rollback on slot-A fallback, `beta` → `stable` bit-identical promotion with `rollout_percent`, `auto` default with `notify`/`manual` opt-out, offline/USB `.raucb` path and local update audit log)
 - [x] The A/B operating system image belongs in v1.0.0, from the first installed station on (Kyell, 2026-12-05)
 - [x] Reference station flashes its endurance SD card; the NVMe configuration flashes over USB with `rpiboot` ([ADR-0049](../../adr/0049-reference-hardware-media-and-platforms.md), reconciling the 2026-12-05 NVMe-only note)
-- [ ] Confirm the one-level RAUC baseline against the measured reboot recording gap from [v0.13.0](milestone_0_13_0.md) Phase 1
+- [x] The one-level bundle confirmed against the measured reboot gap of about 17 s (owner, 2026-12-18; [ADR-0056 §5](../../adr/0056-station-state-layout-for-ab-updates.md), decision 1)
+- [x] The first station runs completely on A/B system slots before 2027-01-01 (owner, 2026-12-22)
+- [ ] [ADR-0044 §5](../../adr/0044-rollout-and-updates.md), the amendment for that step, decided by the owner with the five questions of its §5.9
+
+---
+
+## Phase 1b: The First Station on A/B Slots (TO-BE, before 2027-01-01)
+
+**Goal:** The first station records from a read-only slot, takes an update from a signed local file, and returns to its older slot with its database restored when a trial is not confirmed.
+
+The packages, their files, proofs, tiers and order are [ADR-0044 §5.8](../../adr/0044-rollout-and-updates.md); dates are targets, not commitments.
+
+### Tasks
+
+- [ ] ADR-0056 P3 (user 450, directories, mount dependencies), then P6b (the workers' memory class at boot)
+- [ ] AB1: the image build — a root from pinned Debian and Raspberry Pi packages plus the installer into that root, read-only, with its boot tree (ADR-0044 §5.3)
+- [ ] AB2: the slot bundle (contract `slot-bundle`, signed) and the switcher `silvasonic-slot` with its guard, confirmation and deadline (ADR-0044 §5.4, §5.5)
+- [ ] AB3: the station VM with a stand-in boot loader, and the slot rehearsal in it (ADR-0044 §5.7; ADR-0056 §6.3)
+- [ ] AB4: flashing a medium with the six partitions, and the conversion of a running station with its way back (ADR-0044 §5.6)
+- [ ] AB5: the acceptance check on an image station
+- [ ] The rehearsal of the real `tryboot` on a card in the station's own Raspberry Pi (ADR-0044 §5.7); every case seen to fail once
+- [ ] The conversion of the first station, not started after 2026-12-30, and its first update from a local file
+
+**Not in this step** (ADR-0044 §5.1): the update server and pulling, channels and the staged rollout, the offline root CA (a bundle is signed all the same), the modes `auto` and `notify`, the update screens, RAUC, the image build in CI on a tag.
 
 ---
 
 ## Phase 2: Versioned Images & Update Endpoint (TO-BE)
+
+> *2026-12-22:* deferred with the update server (ADR-0044 §5.1), except that every bundle is signed from the first update on; the first key is the owner's question (ADR-0044 §5.9, 3).
 
 **Goal:** A station runs the exact bit-identical signed artifact CI built and soaked on `beta`.
 
@@ -60,8 +87,8 @@ Until this milestone builds the image, the measurement device runs a stock Raspb
 
 ### Tasks
 
-- [ ] Image build (`rpi-image-gen`): read-only OS slot, native systemd units, lockfile venv and static Station app (no Podman or station containers); `boot` + `slot-a` (10–12 GB) + `slot-b` (10–12 GB) + `data` partition (created/expanded on first boot, or preserving an existing `data` partition from the 2027-01-01 rollout)
-- [ ] One command writes the image to SD card or over USB (`rpiboot`) for NVMe and sets bootloader boot order; `scripts/flash_station.py` is its starting point
+- [ ] Image build (`rpi-image-gen`): read-only OS slot, native systemd units, lockfile venv and static Station app (no Podman or station containers); `boot` + `slot-a` (10–12 GB) + `slot-b` (10–12 GB) + `data` partition (created/expanded on first boot, or preserving an existing `data` partition from the 2027-01-01 rollout) — *2026-12-22:* the table is the six partitions of ADR-0044 §5.2, with roots of 12 GiB; the first images are built by AB1 of Phase 1b, and `rpi-image-gen` is decided again with the build in CI (ADR-0044 §5.3)
+- [ ] One command writes the image to SD card or over USB (`rpiboot`) for NVMe and sets bootloader boot order; `scripts/flash_station.py` is its starting point — *2026-12-22:* writing a medium with the six partitions is AB4 of Phase 1b; the boot order is not changed in that step
 - [ ] First boot on `data`: station UUID, per-unit `setup_code` (ADR-0034), per-unit setup AP password (ADR-0048)
 - [ ] Per-station configuration (name, coordinates) separated from shared defaults (carried over from former v1.0.0 Phase 2)
 - [ ] `docs/deployment/` describes Pi 5 appliance flashing and general Linux installation, replacing its placeholder
@@ -75,12 +102,12 @@ Until this milestone builds the image, the measurement device runs a stock Raspb
 ### Tasks
 
 - [ ] Decoupled pull updater (`silvasonic-updater.timer` + `rauc`), independent of Station API and Controller; verifies bundle signature and enforces software anti-rollback (`version >= installed` in `auto` mode)
-- [ ] Pre-switch safety: `VACUUM INTO` pre-migration backup on `data` (ADR-0037) + atomic `pending_upgrade.json` marker; refuse switch on critical disk pressure, failed backup or metered uplink (ADR-0038)
-- [ ] Strictly local slot confirmation (`rauc status mark-good`): OS boot + DB migration + Recorder writes real audio samples + local Station API healthy (never depends on internet connectivity)
-- [ ] Automatic slot-A fallback restore: early one-shot boot unit on slot A detects an unfinished `pending_upgrade.json` after a watchdog reset and restores the pre-migration SQLite backup before any database client starts (closes the ADR-0039 exit-code-4 gap)
-- [ ] Offline / USB / GUI update feeds the exact same signed `.raucb` bundle into RAUC
+- [ ] Pre-switch safety: `VACUUM INTO` pre-migration backup on `data` (ADR-0037) + atomic `pending_upgrade.json` marker; refuse switch on critical disk pressure, failed backup or metered uplink (ADR-0038) — *2026-12-22:* the backup and its record are the migration step's journal, built (ADR-0056 P1); no `pending_upgrade.json` is built; the refusals before a switch are step 1 of ADR-0044 §5.4
+- [ ] Strictly local slot confirmation (`rauc status mark-good`): OS boot + DB migration + Recorder writes real audio samples + local Station API healthy (never depends on internet connectivity) — *2026-12-22:* in the first step the confirmation is one write to `autoboot.txt` by the switcher, after the two limits of ADR-0044 §5.5 (AB2, AB5)
+- [ ] Automatic slot-A fallback restore: early one-shot boot unit on slot A detects an unfinished `pending_upgrade.json` after a watchdog reset and restores the pre-migration SQLite backup before any database client starts (closes the ADR-0039 exit-code-4 gap) — *2026-12-22:* the unit is `silvasonic-database-recover.service`, built for the tarball path (ADR-0056 P1); it decides from the database version and the journal, and its proof on two slots is the slot rehearsal (AB3)
+- [ ] Offline / USB / GUI update feeds the exact same signed `.raucb` bundle into RAUC — *2026-12-22:* the first step has this path only, with a signed slot bundle and the switcher's command line (ADR-0044 §5.4)
 - [ ] User controls & visibility: `auto` (default) / `notify` / `manual` setting, configurable reboot window, local update audit log on `data` (shown in UI and fleet report), one-click "Boot previous version" rollback in UI
-- [ ] Hardware acceptance test on reference Pi 5: install → configure → update → forced failure + automatic watchdog fallback to slot A with DB restore → power cut mid-slot-write → offline `.raucb` update
+- [ ] Hardware acceptance test on reference Pi 5: install → configure → update → forced failure + automatic watchdog fallback to slot A with DB restore → power cut mid-slot-write → offline `.raucb` update — *2026-12-22:* for the first station this is the rehearsal on a card and step 8 of the conversion (ADR-0044 §5.6, §5.7)
 
 ---
 
@@ -88,7 +115,7 @@ Until this milestone builds the image, the measurement device runs a stock Raspb
 
 > **TO-BE.** Added on 2026-12-06 with the acceptance of [ADR-0048](../../adr/0048-network-setup-wifi.md).
 
-- [ ] A/B image: NetworkManager's profiles and the Wi-Fi country live on the persistent `data` partition (ADR-0044)
+- [ ] A/B image: NetworkManager's profiles and the Wi-Fi country live on the persistent `data` partition (ADR-0044) — *2026-12-22:* under `host/` on `data`, the profiles bound at NetworkManager's path and the country set at boot (ADR-0044 §5.3)
 - [ ] The installer asks for the Wi-Fi country and, optionally, the first network
 - [ ] Each unit gets the password of its setup access point, printed on the unit
 
