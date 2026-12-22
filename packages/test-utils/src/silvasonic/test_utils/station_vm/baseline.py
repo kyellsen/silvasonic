@@ -9,7 +9,6 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from silvasonic.test_utils.station_vm.audio import SoundDriver
 from silvasonic.test_utils.station_vm.errors import VmError
 
 #: Environment variable overriding where the ten-boot baseline JSON is written.
@@ -92,16 +91,14 @@ def build_baseline(
     release_id: str,
     arch: str,
     accel: str,
-    sound_driver: SoundDriver | str,
+    sound_driver: str,
     samples: Sequence[BootSample],
 ) -> BootBaseline:
     """Aggregate per-boot ``BootSample`` records into a :class:`BootBaseline`."""
     if not samples:
         raise VmError("cannot build boot baseline from zero samples")
     values = sorted(s.kernel_to_recording_s for s in samples)
-    driver_name = (
-        sound_driver.kernel_module if isinstance(sound_driver, SoundDriver) else str(sound_driver)
-    )
+    driver_name = str(sound_driver)
     min_s = values[0]
     max_s = values[-1]
     return BootBaseline(

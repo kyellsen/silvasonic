@@ -27,13 +27,19 @@ from typing import Any
 from silvasonic.test_utils.station_box.box import (
     SystemdState,
     UnitRow,
+    image_exists_for_arch,
     parse_json_stdout,
     parse_systemd_state,
     parse_unit_list,
     parse_unit_properties,
     reap_process,
 )
-from silvasonic.test_utils.station_box.bundle import acquire_lock_bounded, host_arch
+from silvasonic.test_utils.station_box.bundle import (
+    RUST_DEBIAN13_IMAGE,
+    UV_IMAGE,
+    acquire_lock_bounded,
+    host_arch,
+)
 from silvasonic.test_utils.station_box.guest_ops import (
     STAGED_RELEASE_DIR,
     build_accept_station_argv,
@@ -44,12 +50,13 @@ from silvasonic.test_utils.station_box.guest_ops import (
     build_prepare_station_root_script,
 )
 from silvasonic.test_utils.station_vm.audio import (
+    DEFAULT_SIGNAL_AMPLITUDE,
     DEFAULT_SIGNAL_FREQ_HZ,
-    DEFAULT_VM_INSTANCE_ID,
-    SoundDriver,
-    build_vm_recorder_config,
-    render_vm_sound_udev_rule,
-    select_sound_driver,
+    DEFAULT_USB_MIC,
+    UsbMicSpec,
+    check_usb_gadget_modules,
+    render_signal_feeder_service_unit,
+    render_uac2_gadget_service_unit,
 )
 from silvasonic.test_utils.station_vm.baseline import BootSample
 from silvasonic.test_utils.station_vm.errors import VM_ASSETS_DIR, VmError
@@ -72,6 +79,9 @@ from silvasonic.test_utils.station_vm.slot import (
 
 _HOSTFWD_RE = re.compile(
     r"TCP\[HOST_FORWARD\]\s+\d+\s+127\.0\.0\.1\s+(?P<host_port>\d+)\s+\S+\s+(?P<guest_port>\d+)"
+)
+_VALID_DISK_CACHES: frozenset[str] = frozenset(
+    {"writeback", "none", "directsync", "writethrough", "unsafe"}
 )
 
 
@@ -111,6 +121,7 @@ def build_qemu_cmd(
     ssh_host_port: int = 0,
     use_kvm: bool = True,
     restrict_network: bool = True,
+    disk_cache: str = "writeback",
     ram_mb: int = 2048,
     cpus: int = 2,
     firmware_code: Path | None = None,
@@ -119,6 +130,10 @@ def build_qemu_cmd(
     qemu_bin: str | None = None,
 ) -> list[str]:
     """Build the headless QEMU command line for one station VM instance (R1)."""
+    if disk_cache not in _VALID_DISK_CACHES:
+        raise VmError(
+            f"unsupported disk_cache={disk_cache!r}; expected one of {sorted(_VALID_DISK_CACHES)}"
+        )
     emulator = qemu_bin or qemu_binary_for_arch(arch)
     machine = "q35" if arch == "amd64" else "virt"
     cmd: list[str] = [
@@ -164,14 +179,14 @@ def build_qemu_cmd(
     cmd.extend(
         [
             "-drive",
-            f"file={disk_path},if=virtio,format=qcow2,cache=writeback",
+            f"file={disk_path},if=virtio,format=qcow2,cache={disk_cache}",
         ]
     )
     if extra_disk is not None:
         cmd.extend(
             [
                 "-drive",
-                f"file={extra_disk},if=virtio,format=qcow2,cache=writeback",
+                f"file={extra_disk},if=virtio,format=qcow2,cache={disk_cache}",
             ]
         )
     if seed_iso is not None:
@@ -349,6 +364,7 @@ class StationVm:
         arch: str | None = None,
         case_name: str = "vm",
         restrict_network: bool = True,
+        disk_cache: str = "writeback",
         ram_mb: int = 2048,
         cpus: int = 2,
         seed_iso: Path | None = None,
@@ -356,12 +372,18 @@ class StationVm:
         use_overlay: bool = True,
     ) -> None:
         """Create a VM handle (not yet booted)."""
+        if disk_cache not in _VALID_DISK_CACHES:
+            raise VmError(
+                f"unsupported disk_cache={disk_cache!r}; "
+                f"expected one of {sorted(_VALID_DISK_CACHES)}"
+            )
         self.arch = arch or host_arch()
         self.work_dir = work_dir
         self.work_dir.mkdir(parents=True, exist_ok=True)
         self.ssh_key = ssh_key
         self.case_name = case_name
         self.restrict_network = restrict_network
+        self.disk_cache = disk_cache
         self.ram_mb = ram_mb
         self.cpus = cpus
         self.seed_iso = seed_iso
@@ -405,6 +427,7 @@ class StationVm:
             ssh_host_port=0,
             use_kvm=self.use_kvm,
             restrict_network=self.restrict_network,
+            disk_cache=self.disk_cache,
             ram_mb=self.ram_mb,
             cpus=self.cpus,
             firmware_code=self.firmware_code,
@@ -733,127 +756,104 @@ class StationVm:
             time.sleep(0.5)
         raise VmError(f"unit {unit} did not reach state={state!r} within {timeout}s ({last_state})")
 
-    # ── Virtual sound card helpers (R2, R3a, R3b) ────────────────────────────
+    # ── Virtual USB UAC2 microphone helpers (R2, R3a, R3b) ───────────────────
 
-    def detect_sound_driver(self) -> SoundDriver:
-        """Probe which virtual ALSA sound card module the VM kernel ships."""
+    def detect_usb_gadget_modules(self) -> tuple[str, ...]:
+        """Verify the VM kernel ships ``dummy_hcd``, ``libcomposite``, and ``snd_usb_audio``."""
         res = self.exec(
             [
                 "sh",
                 "-eu",
                 "-c",
-                "for m in snd-aloop snd-dummy; do modinfo $m >/dev/null 2>&1 && echo $m; done",
+                "for m in dummy_hcd libcomposite usb_f_uac2 snd_usb_audio; do "
+                "modinfo $m >/dev/null 2>&1 && echo $m; done",
             ],
             check=True,
         )
-        return select_sound_driver(res.stdout.splitlines())
+        return check_usb_gadget_modules(res.stdout.splitlines())
 
-    def configure_virtual_sound_card(
+    def configure_virtual_usb_mic(
         self,
+        spec: UsbMicSpec = DEFAULT_USB_MIC,
         *,
-        instance_id: str = DEFAULT_VM_INSTANCE_ID,
-        segment_duration_s: int = 5,
         signal_freq_hz: float = DEFAULT_SIGNAL_FREQ_HZ,
-    ) -> SoundDriver:
-        """Configure persistent virtual sound card loading, udev rule, config, and signal feeder."""
-        driver = self.detect_sound_driver()
+        amplitude: float = DEFAULT_SIGNAL_AMPLITUDE,
+    ) -> UsbMicSpec:
+        """Attach the virtual USB UAC2 microphone and start the gadget signal feeder.
 
-        # Persist kernel module across reboots and power cuts.
+        Writes NO hand-written Recorder config and NO test-only udev rule: the
+        product's own ``90-silvasonic-recorder.rules``, ``silvasonic-recorder
+        udev-identify``, and Controller enroll the USB microphone and write its
+        Recorder config automatically.
+        """
+        self.detect_usb_gadget_modules()
+
         self.write_file(
-            "/etc/modules-load.d/silvasonic-vm-sound.conf",
-            f"{driver.kernel_module}\n",
+            "/etc/systemd/system/silvasonic-vm-usbgadget.service",
+            render_uac2_gadget_service_unit(spec),
             mode=0o644,
         )
-        if driver is SoundDriver.ALOOP:
-            opts = "options snd-aloop pcm_substreams=1\n"
-        else:
-            opts = "options snd-dummy pcm_devs=1 pcm_substreams=1\n"
-        self.write_file("/etc/modprobe.d/silvasonic-vm-sound.conf", opts, mode=0o644)
-
-        # Test-only udev rule mirrors 90-silvasonic-recorder.rules for the platform card.
         self.write_file(
-            "/etc/udev/rules.d/91-silvasonic-vm-sound.rules",
-            render_vm_sound_udev_rule(instance_id=instance_id),
+            "/etc/systemd/system/silvasonic-vm-signal.service",
+            render_signal_feeder_service_unit(
+                spec, signal_freq_hz=signal_freq_hz, amplitude=amplitude
+            ),
             mode=0o644,
         )
-
-        # Write valid recorder-config JSON for the real silvasonic-recorder binary.
-        cfg = build_vm_recorder_config(
-            instance_id=instance_id,
-            driver=driver,
-            segment_duration_s=segment_duration_s,
-        )
-        self.write_file(
-            f"/var/lib/silvasonic/config/recorder/{instance_id}.json",
-            json.dumps(cfg, indent=2) + "\n",
-            mode=0o644,
-            owner="silvasonic:silvasonic",
-        )
-
-        # Install continuous signal feeder unit for snd-aloop so recorded FLAC carries 1000 Hz.
-        if driver.playback_device is not None:
-            feeder_unit = (
-                "[Unit]\n"
-                "Description=Silvasonic VM Virtual Signal Feeder (test-only)\n"
-                "After=sound.target\n"
-                "\n"
-                "[Service]\n"
-                "Type=simple\n"
-                f"ExecStart=/usr/bin/python3 -I -B /usr/local/lib/silvasonic-vm/vm_signal_feeder.py"
-                f" --device {driver.playback_device} --freq-hz {signal_freq_hz}\n"
-                "Restart=always\n"
-                "RestartSec=1\n"
-                "\n"
-                "[Install]\n"
-                "WantedBy=multi-user.target\n"
-            )
-            self.write_file(
-                "/etc/systemd/system/silvasonic-vm-signal.service",
-                feeder_unit,
-                mode=0o644,
-            )
-            self.exec(
-                ["systemctl", "daemon-reload"],
-                check=True,
-            )
-            self.exec(
-                ["systemctl", "enable", "--now", "silvasonic-vm-signal.service"],
-                check=True,
-            )
-
-        # Reload udev rules, load the kernel module, and let udev start the real Recorder.
-        self.exec(["udevadm", "control", "--reload-rules"], check=True)
-        self.exec(["modprobe", *driver.modprobe_args], check=True)
-        self.exec(["udevadm", "trigger", "--subsystem-match=sound", "--action=add"], check=True)
+        self.exec(["systemctl", "daemon-reload"], check=True)
+        self.exec(["systemctl", "enable", "--now", "silvasonic-vm-usbgadget.service"], check=True)
+        self.exec(["systemctl", "enable", "--now", "silvasonic-vm-signal.service"], check=True)
         self.exec(["udevadm", "settle", "--timeout=15"], check=True)
-        return driver
+        return spec
 
     def _write_sysfs_attr(self, attr_path: str, value: str) -> None:
-        """Write ``value`` directly into a sysfs attribute without creating temp files (H2)."""
+        """Write ``value`` directly into a sysfs/configfs attribute without temp files (H2)."""
         self.exec(
             ["sh", "-eu", "-c", 'printf "%s\\n" "$1" > "$2"', "_", value, attr_path],
             check=True,
         )
 
-    def unbind_sound_card(self, driver: SoundDriver) -> None:
-        """Hot-unplug the virtual sound card via sysfs while the Recorder has it open (R3b)."""
-        self._write_sysfs_attr(
-            f"/sys/bus/platform/drivers/{driver.platform_driver}/unbind",
-            driver.platform_device,
+    def unplug_virtual_usb_mic(self, spec: UsbMicSpec = DEFAULT_USB_MIC) -> None:
+        """Hot-unplug the virtual USB microphone by unbinding its configfs UDC in place (R3b)."""
+        self._write_sysfs_attr(spec.udc_attr_path, "")
+
+    def plug_virtual_usb_mic(self, spec: UsbMicSpec = DEFAULT_USB_MIC) -> None:
+        """Hot-plug the virtual USB microphone back onto its dummy UDC (R3b)."""
+        self.exec(
+            ["/usr/local/lib/silvasonic-vm/vm_uac2_gadget.sh", "plug"],
+            env={"SILVASONIC_VM_GADGET_NAME": spec.gadget_name},
+            check=True,
         )
 
-    def bind_sound_card(self, driver: SoundDriver) -> None:
-        """Hot-plug the virtual sound card back via sysfs so udev fires again (R3b)."""
-        self._write_sysfs_attr(
-            f"/sys/bus/platform/drivers/{driver.platform_driver}/bind",
-            driver.platform_device,
+    def wait_for_controller_recorder_config(
+        self,
+        spec: UsbMicSpec = DEFAULT_USB_MIC,
+        *,
+        timeout: float = 60.0,
+    ) -> dict[str, Any]:
+        """Wait until the Controller writes ``/var/lib/silvasonic/config/recorder/<id>.json``."""
+        deadline = time.monotonic() + timeout
+        last_err = "file not yet present"
+        while time.monotonic() < deadline:
+            res = self.exec(["cat", spec.config_path], check=False)
+            if res.returncode == 0 and res.stdout.strip():
+                try:
+                    doc = parse_json_stdout(res.stdout, context=spec.config_path)
+                    if doc.get("instance_id") == spec.instance_id:
+                        return doc
+                    last_err = f"unexpected instance_id={doc.get('instance_id')!r}"
+                except VmError as exc:
+                    last_err = str(exc)
+            time.sleep(0.25)
+        raise VmError(
+            f"Controller did not write Recorder config {spec.config_path} within {timeout}s "
+            f"({last_err})"
         )
-        self.exec(["udevadm", "settle", "--timeout=15"], check=True)
 
     def wait_for_recorder_state(
         self,
         *,
-        instance_id: str = DEFAULT_VM_INSTANCE_ID,
+        instance_id: str = DEFAULT_USB_MIC.instance_id,
         expected_state: str = "recording",
         expected_reason: str | None = None,
         timeout: float = 60.0,
@@ -876,21 +876,26 @@ class StationVm:
                         return last_doc
                 except VmError:
                     pass
-            time.sleep(0.5)
+            time.sleep(0.2)
         raise VmError(
             f"Recorder {instance_id} did not reach state={expected_state!r} "
             f"(reason={expected_reason!r}) within {timeout}s; last={last_doc!r}"
         )
 
-    def list_recorded_segments(self, *, instance_id: str = DEFAULT_VM_INSTANCE_ID) -> list[str]:
-        """Return sorted promoted ``.flac`` segment paths for ``instance_id``."""
+    def list_recorded_segments(
+        self,
+        *,
+        workspace_name: str = DEFAULT_USB_MIC.workspace_name,
+        stream: str = "raw",
+    ) -> list[str]:
+        """Return sorted promoted ``.flac`` segment paths for ``workspace_name``."""
         res = self.exec(
             [
                 "sh",
                 "-eu",
                 "-c",
-                f"find /var/lib/silvasonic/recorder/{shlex.quote(instance_id)}/raw "
-                "-type f -name '*.flac' 2>/dev/null | sort",
+                f"find /var/lib/silvasonic/recorder/{shlex.quote(workspace_name)}"
+                f"/data/{shlex.quote(stream)} -type f -name '*.flac' 2>/dev/null | sort",
             ],
             check=False,
         )
@@ -901,28 +906,29 @@ class StationVm:
         flac_path: str,
         *,
         expected_freq_hz: float = DEFAULT_SIGNAL_FREQ_HZ,
+        expected_sample_rate_hz: int | None = DEFAULT_USB_MIC.sample_rate_hz,
     ) -> dict[str, Any]:
         """Decode ``flac_path`` inside the VM and verify it holds the known sine signal."""
-        res = self.exec(
-            [
-                "python3",
-                "-I",
-                "-B",
-                "/usr/local/lib/silvasonic-vm/vm_audio_verify.py",
-                "--flac",
-                flac_path,
-                "--expected-freq-hz",
-                str(expected_freq_hz),
-            ],
-            check=False,
-        )
+        cmd = [
+            "python3",
+            "-I",
+            "-B",
+            "/usr/local/lib/silvasonic-vm/vm_audio_verify.py",
+            "--flac",
+            flac_path,
+            "--expected-freq-hz",
+            str(expected_freq_hz),
+        ]
+        if expected_sample_rate_hz is not None:
+            cmd.extend(["--expected-sample-rate", str(expected_sample_rate_hz)])
+        res = self.exec(cmd, check=False)
         doc = parse_json_stdout(res.stdout, context=f"vm_audio_verify {flac_path}")
         if res.returncode != 0 or doc.get("ok") is not True:
             raise VmError(f"recorded FLAC signal check failed for {flac_path}: {doc}")
         return doc
 
     def measure_boot(
-        self, *, boot_index: int, instance_id: str = DEFAULT_VM_INSTANCE_ID
+        self, *, boot_index: int, instance_id: str = DEFAULT_USB_MIC.instance_id
     ) -> BootSample:
         """Collect kernel-to-recording monotonic timing for the current boot (R3d)."""
         res = self.exec(
@@ -1169,6 +1175,7 @@ def ensure_vm_base_image(
                 vm.exec(["install", "-d", "-m", "0755", "/usr/local/lib/silvasonic-vm"], check=True)
                 for asset_name in (
                     "vm_provision_base.sh",
+                    "vm_uac2_gadget.sh",
                     "vm_signal_feeder.py",
                     "vm_audio_verify.py",
                     "vm_boot_measure.py",
@@ -1276,6 +1283,41 @@ def ensure_vm_slot_image(
     return final_slot
 
 
+def ensure_builder_images_pulled(
+    *,
+    arch: str,
+    podman_bin: str = "podman",
+    timeout: float = 600.0,
+) -> list[str]:
+    """Pull missing Stage 2 Podman builder images inside ``just build-vm`` and name each (L2)."""
+    records: list[str] = []
+    for image_ref in (RUST_DEBIAN13_IMAGE, UV_IMAGE):
+        if image_exists_for_arch(image_ref, arch=arch, podman_bin=podman_bin):
+            line = f"CACHED: {image_ref} (platform=linux/{arch})"
+            print(line, file=sys.stderr, flush=True)
+            records.append(line)
+            continue
+        line = f"DOWNLOAD: {image_ref} (platform=linux/{arch})"
+        print(line, file=sys.stderr, flush=True)
+        records.append(line)
+        try:
+            proc = subprocess.run(
+                [podman_bin, "pull", "--platform", f"linux/{arch}", image_ref],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise VmError(f"podman pull timed out after {timeout}s for {image_ref}") from exc
+        if proc.returncode != 0:
+            raise VmError(
+                f"podman pull failed for {image_ref} (linux/{arch}, exit {proc.returncode}): "
+                f"{proc.stderr.strip()}"
+            )
+    return records
+
+
 __all__ = [
     "StationVm",
     "VmCommandResult",
@@ -1283,6 +1325,7 @@ __all__ = [
     "build_scp_to_cmd",
     "build_ssh_cmd",
     "detect_kvm",
+    "ensure_builder_images_pulled",
     "ensure_vm_base_image",
     "ensure_vm_slot_image",
     "parse_usernet_hostfwd_port",

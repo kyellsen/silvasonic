@@ -8,11 +8,10 @@ import sys
 from pathlib import Path
 
 from silvasonic.test_utils.station_box.bundle import (
-    RUST_DEBIAN13_IMAGE,
-    UV_IMAGE,
     BoxError,
     compute_bundle_content_key,
     host_arch,
+    resolve_prebuilt_bundle,
 )
 from silvasonic.test_utils.station_vm.bundles import ensure_vm_bundles
 from silvasonic.test_utils.station_vm.errors import VmError
@@ -25,6 +24,7 @@ from silvasonic.test_utils.station_vm.image import (
 )
 from silvasonic.test_utils.station_vm.vm import (
     detect_kvm,
+    ensure_builder_images_pulled,
     ensure_vm_base_image,
     ensure_vm_slot_image,
 )
@@ -121,9 +121,8 @@ def main(argv: list[str] | None = None) -> int:
             derived_manifest = ""
             slow_bundle = ""
             if not args.skip_bundle:
-                builder_line = f"BUNDLE_BUILDER_IMAGES: {RUST_DEBIAN13_IMAGE}, {UV_IMAGE}"
-                print(builder_line, file=sys.stderr, flush=True)
-                downloads.append(builder_line)
+                if resolve_prebuilt_bundle() is None:
+                    downloads.extend(ensure_builder_images_pulled(arch=arch))
                 b_path, d_manifest, s_bundle = ensure_vm_bundles(repo_root, arch=arch)
                 bundle_path = str(b_path)
                 derived_manifest = str(d_manifest)

@@ -63,20 +63,23 @@ def vm_bundles(vm_artifacts: PreparedVmArtifacts) -> VmBundleSet:
         pytest.fail(str(exc))
 
 
-@pytest.fixture
-def station_vm(
-    vm_artifacts: PreparedVmArtifacts,
-    tmp_path: Path,
+def _run_vm_fixture(
+    backing_image: Path,
+    *,
+    work_dir: Path,
+    ssh_key: Path,
+    arch: str,
     request: pytest.FixtureRequest,
+    disk_cache: str = "writeback",
 ) -> Iterator[StationVm]:
-    """Boot one fresh isolated Debian 13 VM overlay per test (offline ``restrict=on``)."""
     vm = StationVm(
-        vm_artifacts.base_image,
-        work_dir=tmp_path / "vm",
-        ssh_key=vm_artifacts.ssh_private_key,
-        arch=vm_artifacts.arch,
+        backing_image,
+        work_dir=work_dir,
+        ssh_key=ssh_key,
+        arch=arch,
         case_name=request.node.name,
         restrict_network=True,
+        disk_cache=disk_cache,
     )
     try:
         vm.start(boot_timeout=240.0)
@@ -91,6 +94,40 @@ def station_vm(
             if diag:
                 print(diag)
         vm.close()
+
+
+@pytest.fixture
+def station_vm(
+    vm_artifacts: PreparedVmArtifacts,
+    tmp_path: Path,
+    request: pytest.FixtureRequest,
+) -> Iterator[StationVm]:
+    """Boot one fresh isolated Debian 13 VM overlay per test (offline ``restrict=on``)."""
+    yield from _run_vm_fixture(
+        vm_artifacts.base_image,
+        work_dir=tmp_path / "vm",
+        ssh_key=vm_artifacts.ssh_private_key,
+        arch=vm_artifacts.arch,
+        request=request,
+        disk_cache="writeback",
+    )
+
+
+@pytest.fixture
+def power_cut_vm(
+    vm_artifacts: PreparedVmArtifacts,
+    tmp_path: Path,
+    request: pytest.FixtureRequest,
+) -> Iterator[StationVm]:
+    """Boot one fresh isolated Debian 13 VM overlay with ``cache=none`` for power-cut tests."""
+    yield from _run_vm_fixture(
+        vm_artifacts.base_image,
+        work_dir=tmp_path / "power-cut-vm",
+        ssh_key=vm_artifacts.ssh_private_key,
+        arch=vm_artifacts.arch,
+        request=request,
+        disk_cache="none",
+    )
 
 
 @pytest.fixture
@@ -100,24 +137,11 @@ def slot_vm(
     request: pytest.FixtureRequest,
 ) -> Iterator[StationVm]:
     """Boot one fresh isolated ADR-0056 §6.3 A/B slot rig VM overlay per test."""
-    vm = StationVm(
+    yield from _run_vm_fixture(
         vm_artifacts.slot_image,
         work_dir=tmp_path / "slot-vm",
         ssh_key=vm_artifacts.ssh_private_key,
         arch=vm_artifacts.arch,
-        case_name=request.node.name,
-        restrict_network=True,
+        request=request,
+        disk_cache="writeback",
     )
-    try:
-        vm.start(boot_timeout=240.0)
-        yield vm
-    finally:
-        rep_call = getattr(request.node, "_vm_rep_call", None)
-        rep_setup = getattr(request.node, "_vm_rep_setup", None)
-        if (rep_call is not None and rep_call.failed) or (
-            rep_setup is not None and rep_setup.failed
-        ):
-            diag = vm.collect_diagnostics(lines=200)
-            if diag:
-                print(diag)
-        vm.close()

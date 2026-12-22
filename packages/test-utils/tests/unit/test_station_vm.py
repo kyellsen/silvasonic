@@ -42,7 +42,9 @@ from unittest.mock import patch
 import pytest
 from silvasonic.test_utils.station_vm import (
     DEFAULT_SIGNAL_FREQ_HZ,
+    DEFAULT_USB_MIC,
     GRUBENV_SIZE_BYTES,
+    VIRTUAL_USB_SOUND_DRIVER,
     VM_ASSETS_DIR,
     BootBaseline,
     BootSample,
@@ -50,14 +52,14 @@ from silvasonic.test_utils.station_vm import (
     DownloadRecord,
     SlotPartitionSpec,
     SlotState,
-    SoundDriver,
     StationVm,
+    UsbMicSpec,
     VmError,
     build_baseline,
     build_qemu_cmd,
     build_slot_disk_layout,
     build_ssh_cmd,
-    build_vm_recorder_config,
+    check_usb_gadget_modules,
     compare_against_baseline,
     compute_slot_image_key,
     compute_vm_base_image_key,
@@ -77,9 +79,9 @@ from silvasonic.test_utils.station_vm import (
     render_cloud_init_meta_data,
     render_cloud_init_user_data,
     render_grub_cfg,
-    render_vm_sound_udev_rule,
+    render_signal_feeder_service_unit,
+    render_uac2_gadget_service_unit,
     save_baseline,
-    select_sound_driver,
     serialize_grubenv,
     simulate_grub_boot,
     validate_cloud_image_pin,
@@ -464,74 +466,62 @@ class TestQemuCommandAndOfflineRunIsolation:
 
 @pytest.mark.unit
 class TestVirtualSoundCardAndSignalVerification:
-    """R2: snd-aloop / snd-dummy selection, udev rule, recorder-config, and tone proof."""
+    """R2: virtual USB UAC2 microphone module checks, systemd units, and tone proof."""
 
-    def test_select_sound_driver_prefers_aloop_falls_back_to_dummy_and_refuses_none(self) -> None:
-        d1 = select_sound_driver(["snd-dummy", "snd-aloop"])
-        assert d1 == SoundDriver.ALOOP
-        assert d1.kernel_module == "snd-aloop"
-        assert d1.capture_device == "hw:Loopback,1,0"
-        assert d1.playback_device == "hw:Loopback,0,0"
+    def test_check_usb_gadget_modules_accepts_full_set_and_refuses_missing(self) -> None:
+        mods = check_usb_gadget_modules(["dummy-hcd", "libcomposite", "snd-usb-audio"])
+        assert mods == ("dummy_hcd", "libcomposite", "snd_usb_audio")
 
-        d2 = select_sound_driver(["snd-dummy"])
-        assert d2 == SoundDriver.DUMMY
-        assert d2.kernel_module == "snd-dummy"
-        assert d2.capture_device == "hw:Dummy,0,0"
-        assert d2.playback_device is None
+        with pytest.raises(VmError, match="dummy_hcd"):
+            check_usb_gadget_modules(["libcomposite", "snd_usb_audio"])
 
-        with pytest.raises(VmError, match="snd-aloop"):
-            select_sound_driver([])
+    def test_uac2_gadget_and_feeder_systemd_units_match_default_usb_mic(self) -> None:
+        spec = DEFAULT_USB_MIC
+        assert isinstance(spec, UsbMicSpec)
+        assert spec.instance_id == "0869-0389-VM000001"
+        assert spec.workspace_name == "ultramic-384-evo-0001"
+        assert spec.recorder_unit == "silvasonic-recorder@0869-0389-VM000001.service"
 
-    def test_udev_rule_and_recorder_config_match_real_recorder_contract(self) -> None:
-        rule = render_vm_sound_udev_rule(instance_id="vm-loopback-0")
-        assert 'SUBSYSTEM=="sound"' in rule
-        assert 'KERNEL=="card[0-9]*"' in rule
-        assert 'ENV{SOUND_INITIALIZED}=="1"' in rule
-        assert 'ATTR{id}=="Loopback"' in rule
-        assert 'ATTR{id}=="Dummy"' in rule
-        assert 'ENV{SYSTEMD_WANTS}+="silvasonic-recorder@vm-loopback-0.service"' in rule
+        gadget_unit = render_uac2_gadget_service_unit(spec)
+        assert "vm_uac2_gadget.sh up" in gadget_unit
+        assert "SILVASONIC_VM_USB_VID=0869" in gadget_unit
+        assert "SILVASONIC_VM_USB_PID=0389" in gadget_unit
+        assert "SILVASONIC_VM_USB_SERIAL=VM000001" in gadget_unit
+        assert "SILVASONIC_VM_SAMPLE_RATE=384000" in gadget_unit
 
-        cfg = build_vm_recorder_config(
-            instance_id="vm-loopback-0",
-            driver=SoundDriver.ALOOP,
-            segment_duration_s=5,
-        )
-        assert cfg["contract_version"] == 1
-        assert cfg["instance_id"] == "vm-loopback-0"
-        assert cfg["device"] == {"kind": "alsa", "alsa_device": "hw:Loopback,1,0"}
-        assert cfg["audio"]["sample_rate_hz"] == 48000
-        assert cfg["audio"]["channels"] == 1
-        assert cfg["audio"]["sample_format"] == "S16LE"
-        assert cfg["output_format"] == "flac"
-        assert cfg["stream"]["segment_duration_s"] == 5
+        feeder_unit = render_signal_feeder_service_unit(spec)
+        assert "vm_signal_feeder.py" in feeder_unit
+        assert "--device auto" in feeder_unit
+        assert "--sample-rate 384000" in feeder_unit
+        assert f"--freq-hz {DEFAULT_SIGNAL_FREQ_HZ}" in feeder_unit
 
     def test_signal_verifier_accepts_known_sine_and_rejects_silence_and_wrong_freq(self) -> None:
-        sr = 48000
-        pcm_1k = generate_sine_pcm_s16le(
+        sr = 384000
+        pcm_4k = generate_sine_pcm_s16le(
             freq_hz=DEFAULT_SIGNAL_FREQ_HZ,
             sample_rate_hz=sr,
-            duration_s=1.0,
-            amplitude=0.35,
+            duration_s=0.4,
+            amplitude=0.1,
         )
-        samples_1k = struct.unpack(f"<{len(pcm_1k) // 2}h", pcm_1k)
-        peak_hz = detect_tone_hz(samples_1k, sample_rate_hz=sr)
+        samples_4k = struct.unpack(f"<{len(pcm_4k) // 2}h", pcm_4k)
+        peak_hz = detect_tone_hz(samples_4k, sample_rate_hz=sr)
         assert math.isclose(peak_hz, DEFAULT_SIGNAL_FREQ_HZ, abs_tol=15.0)
         result = verify_pcm_signal(
-            pcm_1k, sample_rate_hz=sr, expected_freq_hz=DEFAULT_SIGNAL_FREQ_HZ
+            pcm_4k, sample_rate_hz=sr, expected_freq_hz=DEFAULT_SIGNAL_FREQ_HZ
         )
         assert result["ok"] is True
         assert result["snr_db"] > 20.0
 
         # Pure silence must be rejected.
-        silence = b"\x00\x00" * sr
+        silence = b"\x00\x00" * (sr // 2)
         res_silent = verify_pcm_signal(
             silence, sample_rate_hz=sr, expected_freq_hz=DEFAULT_SIGNAL_FREQ_HZ
         )
         assert res_silent["ok"] is False
 
-        # Wrong tone (440 Hz instead of 1000 Hz) must be rejected.
+        # Wrong tone (440 Hz instead of 4000 Hz) must be rejected.
         pcm_440 = generate_sine_pcm_s16le(
-            freq_hz=440.0, sample_rate_hz=sr, duration_s=1.0, amplitude=0.35
+            freq_hz=440.0, sample_rate_hz=sr, duration_s=0.4, amplitude=0.1
         )
         res_wrong = verify_pcm_signal(
             pcm_440, sample_rate_hz=sr, expected_freq_hz=DEFAULT_SIGNAL_FREQ_HZ
@@ -611,7 +601,7 @@ class TestSlowMigrationBundleAndBootBaseline:
                 kernel_to_userspace_s=1.2,
                 kernel_to_recorder_exec_s=3.0,
                 kernel_to_recording_s=val,
-                critical_chain="silvasonic-recorder@vm-loopback-0.service @3.0s",
+                critical_chain=f"{DEFAULT_USB_MIC.recorder_unit} @3.0s",
             )
             for idx, val in enumerate(values)
         ]
@@ -620,7 +610,7 @@ class TestSlowMigrationBundleAndBootBaseline:
             release_id="0.9.5+11111111",
             arch="amd64",
             accel="kvm",
-            sound_driver=SoundDriver.ALOOP,
+            sound_driver=VIRTUAL_USB_SOUND_DRIVER,
             samples=samples,
         )
         assert isinstance(baseline, BootBaseline)
@@ -1100,12 +1090,27 @@ class TestReview1Findings:
             )
             return flac_path
 
-        flac_1k = encode_flac(generate_sine_pcm_s16le(freq_hz=1000.0, duration_s=1.0), "tone_1k")
-        flac_440 = encode_flac(generate_sine_pcm_s16le(freq_hz=440.0, duration_s=1.0), "tone_440")
+        flac_1k = encode_flac(
+            generate_sine_pcm_s16le(freq_hz=1000.0, sample_rate_hz=48000, duration_s=1.0),
+            "tone_1k",
+        )
+        flac_440 = encode_flac(
+            generate_sine_pcm_s16le(freq_hz=440.0, sample_rate_hz=48000, duration_s=1.0),
+            "tone_440",
+        )
         flac_silent = encode_flac(b"\x00\x00" * 48000, "silence")
 
         res_ok = subprocess.run(
-            [sys.executable, "-I", "-B", str(verifier), "--flac", str(flac_1k)],
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                str(verifier),
+                "--flac",
+                str(flac_1k),
+                "--expected-freq-hz",
+                "1000",
+            ],
             capture_output=True,
             text=True,
             check=False,
@@ -1115,7 +1120,16 @@ class TestReview1Findings:
 
         for bad_flac in (flac_440, flac_silent):
             res_bad = subprocess.run(
-                [sys.executable, "-I", "-B", str(verifier), "--flac", str(bad_flac)],
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    str(verifier),
+                    "--flac",
+                    str(bad_flac),
+                    "--expected-freq-hz",
+                    "1000",
+                ],
                 capture_output=True,
                 text=True,
                 check=False,
@@ -1216,18 +1230,12 @@ class TestReview2Findings:
             vm = StationVm(backing, work_dir=tmp_path / "work", ssh_key=key, arch="amd64")
 
         with patch.object(vm, "exec", side_effect=fake_exec):
-            vm.unbind_sound_card(SoundDriver.ALOOP)
-            vm.bind_sound_card(SoundDriver.ALOOP)
+            vm.unplug_virtual_usb_mic(DEFAULT_USB_MIC)
 
-        assert len(executed) >= 2
-        unbind_cmd = " ".join(executed[0])
-        bind_cmd = " ".join(executed[1])
-        assert ".tmp" not in unbind_cmd, f"sysfs unbind must not create a .tmp file: {unbind_cmd}"
-        assert ".tmp" not in bind_cmd, f"sysfs bind must not create a .tmp file: {bind_cmd}"
-        assert "/sys/bus/platform/drivers/snd_aloop/unbind" in unbind_cmd
-        assert "/sys/bus/platform/drivers/snd_aloop/bind" in bind_cmd
-        assert "snd_aloop.0" in unbind_cmd
-        assert "snd_aloop.0" in bind_cmd
+        assert len(executed) == 1
+        unplug_cmd = " ".join(executed[0])
+        assert ".tmp" not in unplug_cmd, f"sysfs unbind must not create a .tmp file: {unplug_cmd}"
+        assert DEFAULT_USB_MIC.udc_attr_path in unplug_cmd
 
     def test_slot_image_key_changes_when_grub_cfg_or_grubenv_changes(self) -> None:
         """M1: editing render_grub_cfg() or initial grubenv must invalidate the slot image key."""
@@ -1286,6 +1294,11 @@ class TestReview2Findings:
             print(f"DOWNLOAD: {fake_pin.url} (sha512={fake_pin.sha512[:16]}...)", file=sys.stderr)
             return fake_base, fake_key, fake_rec, fake_pin, [f"DOWNLOAD: {fake_pin.url}"]
 
+        def fake_pull_builders(*, arch: str, **_kwargs: Any) -> list[str]:
+            line = f"DOWNLOAD: docker.io/library/rust:1.100-slim-trixie (platform=linux/{arch})"
+            print(line, file=sys.stderr)
+            return [line]
+
         with (
             patch(
                 "silvasonic.test_utils.station_vm.__main__.ensure_vm_base_image",
@@ -1296,6 +1309,14 @@ class TestReview2Findings:
                 return_value=tmp_path / "slot.qcow2",
             ),
             patch(
+                "silvasonic.test_utils.station_vm.__main__.resolve_prebuilt_bundle",
+                return_value=None,
+            ),
+            patch(
+                "silvasonic.test_utils.station_vm.__main__.ensure_builder_images_pulled",
+                side_effect=fake_pull_builders,
+            ),
+            patch(
                 "silvasonic.test_utils.station_vm.__main__.ensure_vm_bundles",
                 side_effect=VmError("simulated bundle build failure"),
             ),
@@ -1304,12 +1325,10 @@ class TestReview2Findings:
 
         captured = capsys.readouterr()
         assert rc == 1
-        assert "DOWNLOAD:" in captured.err
-        assert "BUNDLE_BUILDER_IMAGES:" in captured.err
+        assert f"DOWNLOAD: {fake_pin.url}" in captured.err
+        assert "DOWNLOAD: docker.io/library/rust:1.100-slim-trixie" in captured.err
 
-    def test_vm_test_helpers_enforce_dummy_failure_segment_survival_and_intent_window(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_vm_test_helpers_enforce_segment_survival_and_intent_window(self) -> None:
         """L2: behavioral check of VM test helpers (not source-string matching)."""
         import importlib.util
 
@@ -1325,33 +1344,21 @@ class TestReview2Findings:
             def __init__(self, segments: list[str], exec_stdout: str = "READY\n") -> None:
                 self._segments = segments
                 self._exec_stdout = exec_stdout
-                self.verified: list[str] = []
 
             def exec(self, cmd: list[str], **_kwargs: Any) -> Any:
                 _ = cmd
                 return subprocess.CompletedProcess(cmd, 0, self._exec_stdout, "")
 
-            def list_recorded_segments(self) -> list[str]:
+            def list_recorded_segments(self, **_kwargs: Any) -> list[str]:
                 return list(self._segments)
-
-            def verify_recorded_signal(self, path: str, **_kwargs: Any) -> dict[str, Any]:
-                self.verified.append(path)
-                return {"ok": True}
-
-        # L3 behavior: snd-dummy fails loudly unless opt-in env var is set.
-        monkeypatch.delenv("SILVASONIC_VM_ALLOW_DUMMY_SILENCE", raising=False)
-        with pytest.raises(pytest.fail.Exception, match="snd-dummy"):
-            vm_suite._verify_signal_for_driver(_FakeVm([]), SoundDriver.DUMMY, "/a.flac")
-
-        # snd-aloop invokes verify_recorded_signal.
-        aloop_vm = _FakeVm([])
-        vm_suite._verify_signal_for_driver(aloop_vm, SoundDriver.ALOOP, "/a.flac")
-        assert aloop_vm.verified == ["/a.flac"]
 
         # M3 behavior: missing pre-cut segment fails _assert_segments_survived.
         with pytest.raises(AssertionError, match="closed segments lost"):
             vm_suite._assert_segments_survived(
-                _FakeVm(["/seg1.flac"]), ["/seg1.flac", "/seg2.flac"], wait_for_new=False
+                _FakeVm(["/seg1.flac"]),
+                ["/seg1.flac", "/seg2.flac"],
+                workspace_name=DEFAULT_USB_MIC.workspace_name,
+                wait_for_new=False,
             )
 
         # M2 behavior: already-committed migration fails _wait_for_migration_intent_in_flight.
@@ -1433,9 +1440,9 @@ class TestReview3Findings:
         profile_row = MicProfileDB(
             slug=profile_cfg["slug"],
             name=profile_cfg["name"],
-            manufacturer=profile_cfg["manufacturer"],
-            model=profile_cfg["model"],
+            description=profile_cfg.get("description"),
             config=profile_cfg,
+            built_in=True,
         )
         matcher = ProfileMatcher()
         assert matcher._score_profile(dev, profile_row) == 100

@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Continuous sine-wave signal feeder for the VM virtual sound card (snd-aloop).
+"""Continuous sine-wave signal feeder for the virtual USB UAC2 gadget microphone.
 
-Pipes a known 1000 Hz S16_LE 48 kHz mono sine wave into ``hw:Loopback,0,0`` via
-``aplay`` so the real ``silvasonic-recorder`` capturing ``hw:Loopback,1,0``
-records a verifiable non-silent tone. Automatically reconnects when the virtual
-sound card is unbound and re-bound during hot-plug tests.
+Pipes a known 4000 Hz S16_LE 384 kHz mono sine wave into the gadget-side ALSA
+playback card (``UAC2_Gadget``) via ``aplay`` so the real ``silvasonic-recorder``
+capturing the host-side ``snd-usb-audio`` card records a verifiable non-silent
+tone. Automatically reconnects when the USB gadget is unbound and re-bound
+during hot-plug tests.
 """
 
 from __future__ import annotations
@@ -12,11 +13,28 @@ from __future__ import annotations
 import argparse
 import contextlib
 import math
+import re
 import signal
 import struct
 import subprocess
 import sys
 import time
+from pathlib import Path
+
+_UAC2_CARD_RE = re.compile(r"^\s*(?P<index>\d+)\s+\[[^\]]+\]\s*:\s*UAC2_Gadget\b")
+
+
+def _resolve_gadget_playback_device(cards_path: Path = Path("/proc/asound/cards")) -> str | None:
+    """Return ``hw:<index>,0`` for the UAC2 gadget ALSA card, or ``None`` if not bound."""
+    try:
+        text = cards_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    for line in text.splitlines():
+        match = _UAC2_CARD_RE.match(line)
+        if match is not None:
+            return f"hw:{match.group('index')},0"
+    return None
 
 
 def _sine_chunk(
@@ -38,12 +56,14 @@ def _sine_chunk(
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Stream a continuous sine tone to ALSA playback until terminated."""
-    parser = argparse.ArgumentParser(description="Feed a known sine tone to snd-aloop.")
-    parser.add_argument("--device", default="hw:Loopback,0,0")
-    parser.add_argument("--freq-hz", type=float, default=1000.0)
-    parser.add_argument("--sample-rate", type=int, default=48000)
-    parser.add_argument("--amplitude", type=float, default=0.35)
+    """Stream a continuous sine tone to the UAC2 gadget ALSA playback card until terminated."""
+    parser = argparse.ArgumentParser(
+        description="Feed a known sine tone to the virtual USB UAC2 gadget playback card."
+    )
+    parser.add_argument("--device", default="auto")
+    parser.add_argument("--freq-hz", type=float, default=4000.0)
+    parser.add_argument("--sample-rate", type=int, default=384000)
+    parser.add_argument("--amplitude", type=float, default=0.1)
     args = parser.parse_args(argv)
 
     stop = False
@@ -63,12 +83,17 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     while not stop:
+        device = _resolve_gadget_playback_device() if args.device == "auto" else args.device
+        if not device:
+            time.sleep(0.25)
+            continue
+
         proc = subprocess.Popen(
             [
                 "aplay",
                 "-q",
                 "-D",
-                args.device,
+                device,
                 "-t",
                 "raw",
                 "-f",

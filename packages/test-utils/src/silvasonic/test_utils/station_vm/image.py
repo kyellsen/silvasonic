@@ -1,8 +1,8 @@
 """Debian 13 cloud image pins, SHA-512 verification, content keys, and NoCloud seeds (R1).
 
 The station VM uses Debian 13 (Trixie) ``generic`` cloud images — NOT
-``genericcloud``, whose ``-cloud`` kernel disables ``CONFIG_SOUND`` and ships
-neither ``snd-aloop`` nor ``snd-dummy``.
+``genericcloud``, whose ``-cloud`` kernel disables ``CONFIG_SOUND`` and USB
+gadget modules (``dummy_hcd``, ``usb_f_uac2``, ``snd_usb_audio``).
 
 Downloads happen strictly in the build command (``just build-vm`` /
 ``python -m silvasonic.test_utils.station_vm build``) and every downloaded URL
@@ -44,6 +44,7 @@ _CHUNK_BYTES = 1024 * 1024
 #: Files hashed into the prepared base VM disk image content key.
 _BASE_IMAGE_ASSET_FILES: tuple[str, ...] = (
     "vm_provision_base.sh",
+    "vm_uac2_gadget.sh",
     "vm_signal_feeder.py",
     "vm_audio_verify.py",
     "vm_boot_measure.py",
@@ -66,6 +67,7 @@ class CloudImagePin:
     filename: str
     url: str
     sha512: str
+    size_bytes: int | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -107,12 +109,17 @@ def load_cloud_image_pins(*, assets_dir: Path = VM_ASSETS_DIR) -> dict[str, Clou
     for arch, entry in raw["images"].items():
         if not isinstance(entry, dict):
             raise VmError(f"malformed pin entry for arch={arch!r} in {path}")
+        raw_size = entry.get("size_bytes")
+        size_bytes = (
+            int(raw_size) if isinstance(raw_size, int) and not isinstance(raw_size, bool) else None
+        )
         pins[str(arch)] = CloudImagePin(
             arch=str(arch),
             release=str(entry.get("release", "")).strip(),
             filename=str(entry.get("filename", "")).strip(),
             url=str(entry.get("url", "")).strip(),
             sha512=str(entry.get("sha512", "")).strip().lower(),
+            size_bytes=size_bytes,
         )
     return pins
 
@@ -266,11 +273,16 @@ def download_pinned_cloud_image(
 
     if target.is_file():
         verify_file_sha512(target, pin.sha512)
+        actual_size = target.stat().st_size
+        if pin.size_bytes is not None and actual_size != pin.size_bytes:
+            raise VmError(
+                f"size mismatch for {target}: expected {pin.size_bytes}, got {actual_size}"
+            )
         return target, DownloadRecord(
             url=pin.url,
             path=target,
             sha512=pin.sha512,
-            size_bytes=target.stat().st_size,
+            size_bytes=actual_size,
             downloaded=False,
         )
 
@@ -279,6 +291,9 @@ def download_pinned_cloud_image(
     try:
         fetch_fn(pin.url, part)
         verify_file_sha512(part, pin.sha512)
+        actual_size = part.stat().st_size
+        if pin.size_bytes is not None and actual_size != pin.size_bytes:
+            raise VmError(f"size mismatch for {part}: expected {pin.size_bytes}, got {actual_size}")
         os.replace(part, target)
     except BaseException:
         if part.exists():
@@ -289,7 +304,7 @@ def download_pinned_cloud_image(
         url=pin.url,
         path=target,
         sha512=pin.sha512,
-        size_bytes=target.stat().st_size,
+        size_bytes=actual_size,
         downloaded=True,
     )
 

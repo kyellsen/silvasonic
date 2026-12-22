@@ -1,13 +1,19 @@
-"""Station VM tests: Debian 13 under QEMU with virtual sound card and A/B slot rig.
+"""Station VM tests: Debian 13 under QEMU with virtual USB mic and A/B slot rig.
 
 Covers ROADMAP Stage 2b (3), ADR-0056 §6.1 (tier "VM" and "slot"), and §6.3:
-- R2: Virtual sound card (``snd-aloop`` preferred so a known 1000 Hz sine tone
-  is fed and decoded from real FLAC segments, ``snd-dummy`` fallback).
+- R2: Virtual USB UAC2 microphone (``dummy_hcd`` + configfs ``usb_f_uac2``,
+  mono, 16-bit S16_LE, 384 kHz, matching ``config/profiles/ultramic_384_evo.yml``)
+  started through the product's own ``90-silvasonic-recorder.rules``,
+  ``silvasonic-recorder udev-identify``, and Controller enrollment, while a known
+  4000 Hz sine tone is fed into the gadget playback side and decoded from real
+  FLAC segments.
 - R3(a): Install from Stage 2 bundle onto blank Debian 13 image, Recorder
-  started by udev, FLAC segments written with verified signal.
-- R3(b): Sound card hot-unplugged and re-plugged via sysfs while recording.
-- R3(c): Power cuts (QEMU ``SIGKILL``) mid-segment, during a schema migration,
-  and between migration and switch.
+  started by udev and configured by the Controller, FLAC segments written with
+  verified signal.
+- R3(b): Virtual USB microphone hot-unplugged and re-plugged via configfs UDC
+  while recording.
+- R3(c): Power cuts (QEMU ``SIGKILL`` with ``cache=none``) mid-segment, during
+  a schema migration, and between migration and switch.
 - R3(d): Recorder time from kernel start to recording over ten boots, saved to
   JSON as the baseline ADR-0056 P3 compares with.
 - R4: ADR-0056 §6.3 A/B slot rig (root A boots, root B boots and confirms,
@@ -28,11 +34,13 @@ import pytest
 from silvasonic.test_utils.station_box.box import ASSETS_DIR as BOX_ASSETS_DIR
 from silvasonic.test_utils.station_box.box import reap_process
 from silvasonic.test_utils.station_vm import (
+    DEFAULT_SIGNAL_AMPLITUDE,
     DEFAULT_SIGNAL_FREQ_HZ,
-    DEFAULT_VM_INSTANCE_ID,
+    DEFAULT_USB_MIC,
+    VIRTUAL_USB_SOUND_DRIVER,
     VM_BASELINE_OUT_ENV,
-    SoundDriver,
     StationVm,
+    UsbMicSpec,
     VmBundleSet,
     VmError,
     build_baseline,
@@ -50,10 +58,9 @@ def _bootstrap_station_vm(
     vm: StationVm,
     bundles: VmBundleSet,
     *,
-    with_sound_card: bool = True,
-    segment_duration_s: int = 5,
-) -> tuple[str, str, SoundDriver | None]:
-    """Install Release A onto a blank VM and optionally attach the virtual sound card."""
+    with_usb_mic: bool = True,
+) -> tuple[str, str, UsbMicSpec | None, str]:
+    """Install Release A onto a blank VM and optionally attach the virtual USB UAC2 mic."""
     vm.prepare_empty_station_root()
     tar_a = vm.stage_tarball(bundles.box_bundles.release_a.tarball_path)
     cache = vm.stage_models_cache(bundles.box_bundles.models_cache)
@@ -67,33 +74,37 @@ def _bootstrap_station_vm(
     ):
         raise VmError(f"Release A install failed (exit {rc}): {res.stdout}\n{res.stderr}")
 
-    driver: SoundDriver | None = None
-    if with_sound_card:
-        driver = vm.configure_virtual_sound_card(
-            instance_id=DEFAULT_VM_INSTANCE_ID,
-            segment_duration_s=segment_duration_s,
-            signal_freq_hz=DEFAULT_SIGNAL_FREQ_HZ,
-        )
-    return tar_a, cache, driver
+    if not with_usb_mic:
+        return tar_a, cache, None, DEFAULT_USB_MIC.workspace_name
+
+    mic = vm.configure_virtual_usb_mic(
+        DEFAULT_USB_MIC,
+        signal_freq_hz=DEFAULT_SIGNAL_FREQ_HZ,
+        amplitude=DEFAULT_SIGNAL_AMPLITUDE,
+    )
+    cfg = vm.wait_for_controller_recorder_config(mic, timeout=60.0)
+    workspace_name = str(cfg.get("workspace_name") or mic.workspace_name)
+    return tar_a, cache, mic, workspace_name
 
 
 def _wait_for_segment_count(
     vm: StationVm,
     *,
     min_count: int,
-    instance_id: str = DEFAULT_VM_INSTANCE_ID,
-    timeout: float = 90.0,
+    workspace_name: str = DEFAULT_USB_MIC.workspace_name,
+    timeout: float = 120.0,
 ) -> list[str]:
-    """Wait until at least ``min_count`` promoted ``.flac`` segments exist."""
+    """Wait until at least ``min_count`` promoted ``.flac`` raw segments exist."""
     deadline = time.monotonic() + timeout
     segments: list[str] = []
     while time.monotonic() < deadline:
-        segments = vm.list_recorded_segments(instance_id=instance_id)
+        segments = vm.list_recorded_segments(workspace_name=workspace_name, stream="raw")
         if len(segments) >= min_count:
             return segments
         time.sleep(0.5)
     raise VmError(
-        f"expected >= {min_count} promoted segments within {timeout}s, found {len(segments)}"
+        f"expected >= {min_count} promoted segments in {workspace_name} within {timeout}s, "
+        f"found {len(segments)}"
     )
 
 
@@ -128,36 +139,26 @@ def _read_db_health(
     return parsed
 
 
-def _verify_signal_for_driver(vm: StationVm, driver: SoundDriver, flac_path: str) -> None:
-    """Verify the known 1000 Hz tone on ``snd-aloop``; never silently skip on ``snd-dummy``."""
-    print(f"virtual sound card driver: {driver.kernel_module}")
-    if driver is SoundDriver.ALOOP:
-        signal_report = vm.verify_recorded_signal(
-            flac_path, expected_freq_hz=DEFAULT_SIGNAL_FREQ_HZ
-        )
-        assert signal_report["ok"] is True, signal_report
-        return
-
-    vm.exec(["flac", "-t", "-s", flac_path], check=True)
-    if os.environ.get("SILVASONIC_VM_ALLOW_DUMMY_SILENCE", "").strip() != "1":
-        pytest.fail(
-            "VM kernel shipped only snd-dummy (capture is silence); R2's known-signal check "
-            "could not be verified. Set SILVASONIC_VM_ALLOW_DUMMY_SILENCE=1 to permit "
-            "FLAC-integrity-only verification when snd-aloop is unavailable."
-        )
-
-
 def _assert_segments_survived(
-    vm: StationVm, promoted_before: list[str], *, wait_for_new: bool = True
+    vm: StationVm,
+    promoted_before: list[str],
+    *,
+    workspace_name: str = DEFAULT_USB_MIC.workspace_name,
+    wait_for_new: bool = True,
 ) -> None:
     """Assert every pre-cut promoted FLAC segment survived intact and validates with ``flac -t``."""
-    promoted_after = set(vm.list_recorded_segments())
+    promoted_after = set(vm.list_recorded_segments(workspace_name=workspace_name, stream="raw"))
     missing = set(promoted_before) - promoted_after
     assert missing == set(), f"closed segments lost on power cut: {sorted(missing)}"
     for flac_path in promoted_before:
         vm.exec(["flac", "-t", "-s", flac_path], check=True)
     if wait_for_new:
-        _wait_for_segment_count(vm, min_count=len(promoted_before) + 1, timeout=90.0)
+        _wait_for_segment_count(
+            vm,
+            min_count=len(promoted_before) + 1,
+            workspace_name=workspace_name,
+            timeout=120.0,
+        )
 
 
 def _wait_for_migration_intent_in_flight(
@@ -214,7 +215,7 @@ def _wait_for_migration_intent_in_flight(
 
 
 def _assert_accepted(vm: StationVm) -> None:
-    """Assert ``accept_station.py --skip-recorder`` passes (Recorder verified separately via R2)."""
+    """Assert ``accept_station.py --skip-recorder`` passes (Recorder & tone checked via R2)."""
     rc, doc, _ = vm.run_accept_station(skip_recorder=True, window_s=5)
     failed = [check for check in doc["checks"] if not check.get("ok")]
     assert rc == 0 and doc.get("ok") is True, json.dumps(failed, indent=1)
@@ -286,18 +287,33 @@ def _verify_db_continuity(vm: StationVm, expected_path: str) -> None:
 def test_case_a_fresh_install_udev_recorder_and_known_signal(
     station_vm: StationVm, vm_bundles: VmBundleSet
 ) -> None:
-    """R2 & R3(a): install onto blank VM, udev starts real Recorder, segments carry known signal."""
-    _, _, driver = _bootstrap_station_vm(station_vm, vm_bundles, with_sound_card=True)
-    assert driver is not None
+    """R2 & R3(a): install onto blank VM, udev + Controller start Recorder, tone verified."""
+    _, _, mic, workspace_name = _bootstrap_station_vm(station_vm, vm_bundles, with_usb_mic=True)
+    assert mic is not None
 
-    rec_unit = f"silvasonic-recorder@{DEFAULT_VM_INSTANCE_ID}.service"
-    station_vm.wait_for_unit(rec_unit, state="active", timeout=60.0)
-    status = station_vm.wait_for_recorder_state(expected_state="recording", timeout=60.0)
+    station_vm.wait_for_unit(mic.recorder_unit, state="active", timeout=60.0)
+    status = station_vm.wait_for_recorder_state(
+        instance_id=mic.instance_id, expected_state="recording", timeout=60.0
+    )
     assert status.get("version") == vm_bundles.box_bundles.release_a.release_id
 
-    segments = _wait_for_segment_count(station_vm, min_count=2, timeout=90.0)
+    # Verify Controller reconciliation keeps the enrolled microphone's config and recording state.
+    time.sleep(5.0)
+    station_vm.exec(["test", "-f", mic.config_path], check=True)
+    station_vm.wait_for_recorder_state(
+        instance_id=mic.instance_id, expected_state="recording", timeout=10.0
+    )
+
+    segments = _wait_for_segment_count(
+        station_vm, min_count=2, workspace_name=workspace_name, timeout=120.0
+    )
     assert len(segments) >= 2
-    _verify_signal_for_driver(station_vm, driver, segments[-1])
+    signal_report = station_vm.verify_recorded_signal(
+        segments[-1],
+        expected_freq_hz=DEFAULT_SIGNAL_FREQ_HZ,
+        expected_sample_rate_hz=mic.sample_rate_hz,
+    )
+    assert signal_report["ok"] is True, signal_report
 
     _assert_accepted(station_vm)
 
@@ -305,54 +321,70 @@ def test_case_a_fresh_install_udev_recorder_and_known_signal(
 def test_case_b_sound_card_hot_unplug_and_replug_while_recording(
     station_vm: StationVm, vm_bundles: VmBundleSet
 ) -> None:
-    """R3(b): unbind virtual sound card while recording -> standby -> re-bind -> recording again."""
-    _, _, driver = _bootstrap_station_vm(station_vm, vm_bundles, with_sound_card=True)
-    assert driver is not None
+    """R3(b): unplug virtual USB mic via configfs UDC -> standby -> re-plug -> recording again."""
+    _, _, mic, workspace_name = _bootstrap_station_vm(station_vm, vm_bundles, with_usb_mic=True)
+    assert mic is not None
 
-    rec_unit = f"silvasonic-recorder@{DEFAULT_VM_INSTANCE_ID}.service"
-    station_vm.wait_for_unit(rec_unit, state="active", timeout=60.0)
-    station_vm.wait_for_recorder_state(expected_state="recording", timeout=60.0)
-    before_segments = _wait_for_segment_count(station_vm, min_count=1, timeout=60.0)
-    pid_before = int(station_vm.unit_properties(rec_unit, ["MainPID"])["MainPID"])
+    station_vm.wait_for_unit(mic.recorder_unit, state="active", timeout=60.0)
+    station_vm.wait_for_recorder_state(
+        instance_id=mic.instance_id, expected_state="recording", timeout=60.0
+    )
+    before_segments = _wait_for_segment_count(
+        station_vm, min_count=1, workspace_name=workspace_name, timeout=90.0
+    )
+    pid_before = int(station_vm.unit_properties(mic.recorder_unit, ["MainPID"])["MainPID"])
     assert pid_before > 0
 
     # Hot-unplug while actively recording: Recorder must drop to standby (device_missing).
-    station_vm.unbind_sound_card(driver)
+    station_vm.unplug_virtual_usb_mic(mic)
     station_vm.wait_for_recorder_state(
-        expected_state="standby", expected_reason="device_missing", timeout=30.0
+        instance_id=mic.instance_id,
+        expected_state="standby",
+        expected_reason="device_missing",
+        timeout=30.0,
     )
 
-    # Re-plug the sound card: udev fires and Recorder resumes recording new segments.
-    station_vm.bind_sound_card(driver)
-    station_vm.wait_for_recorder_state(expected_state="recording", timeout=60.0)
+    # Re-plug the virtual USB mic: udev & Controller restore recording and new segments appear.
+    station_vm.plug_virtual_usb_mic(mic)
+    station_vm.wait_for_controller_recorder_config(mic, timeout=60.0)
+    station_vm.wait_for_recorder_state(
+        instance_id=mic.instance_id, expected_state="recording", timeout=60.0
+    )
     after_segments = _wait_for_segment_count(
-        station_vm, min_count=len(before_segments) + 2, timeout=90.0
+        station_vm,
+        min_count=len(before_segments) + 2,
+        workspace_name=workspace_name,
+        timeout=120.0,
     )
     assert len(after_segments) >= len(before_segments) + 2
-    _verify_signal_for_driver(station_vm, driver, after_segments[-1])
-
-
-def test_case_c1_power_cut_mid_segment(station_vm: StationVm, vm_bundles: VmBundleSet) -> None:
-    """R3(c.1): QEMU SIGKILL mid-segment -> boot recovers, closed segments intact, DB accepted."""
-    _, _, driver = _bootstrap_station_vm(
-        station_vm, vm_bundles, with_sound_card=True, segment_duration_s=10
+    signal_report = station_vm.verify_recorded_signal(
+        after_segments[-1],
+        expected_freq_hz=DEFAULT_SIGNAL_FREQ_HZ,
+        expected_sample_rate_hz=mic.sample_rate_hz,
     )
-    assert driver is not None
+    assert signal_report["ok"] is True, signal_report
 
-    rec_unit = f"silvasonic-recorder@{DEFAULT_VM_INSTANCE_ID}.service"
-    station_vm.wait_for_recorder_state(expected_state="recording", timeout=60.0)
-    _wait_for_segment_count(station_vm, min_count=2, timeout=90.0)
+
+def test_case_c1_power_cut_mid_segment(power_cut_vm: StationVm, vm_bundles: VmBundleSet) -> None:
+    """R3(c.1): QEMU SIGKILL (cache=none) mid-segment -> boot recovers, closed segments intact."""
+    _, _, mic, workspace_name = _bootstrap_station_vm(power_cut_vm, vm_bundles, with_usb_mic=True)
+    assert mic is not None
+
+    power_cut_vm.wait_for_recorder_state(
+        instance_id=mic.instance_id, expected_state="recording", timeout=60.0
+    )
+    _wait_for_segment_count(power_cut_vm, min_count=2, workspace_name=workspace_name, timeout=120.0)
 
     # Confirm an open segment exists inside .buffer/ before cutting power.
     buf_deadline = time.monotonic() + 30.0
     buffer_active = False
     while time.monotonic() < buf_deadline:
-        buf_res = station_vm.exec(
+        buf_res = power_cut_vm.exec(
             [
                 "sh",
                 "-eu",
                 "-c",
-                f"find /var/lib/silvasonic/recorder/{DEFAULT_VM_INSTANCE_ID}/.buffer "
+                f"find /var/lib/silvasonic/recorder/{shlex.quote(workspace_name)}/.buffer "
                 "-type f -size +0c 2>/dev/null",
             ],
             check=False,
@@ -364,45 +396,54 @@ def test_case_c1_power_cut_mid_segment(station_vm: StationVm, vm_bundles: VmBund
     assert buffer_active, "no open segment observed in .buffer/ before power cut"
 
     # M3: Snapshot promoted segments immediately before power_cut() so late promotions are checked.
-    promoted_before = station_vm.list_recorded_segments()
+    promoted_before = power_cut_vm.list_recorded_segments(
+        workspace_name=workspace_name, stream="raw"
+    )
     assert len(promoted_before) >= 2
 
     # Sudden power cut: kill QEMU with SIGKILL.
-    station_vm.power_cut()
+    power_cut_vm.power_cut()
 
     # Cold boot on the same disk overlay.
-    station_vm.start_again(boot_timeout=240.0)
-    station_vm.wait_for_unit("silvasonic.target", state="active", timeout=90.0)
-    station_vm.wait_for_unit(rec_unit, state="active", timeout=90.0)
-    station_vm.wait_for_recorder_state(expected_state="recording", timeout=60.0)
+    power_cut_vm.start_again(boot_timeout=240.0)
+    power_cut_vm.wait_for_unit("silvasonic.target", state="active", timeout=90.0)
+    power_cut_vm.wait_for_unit(mic.recorder_unit, state="active", timeout=90.0)
+    power_cut_vm.wait_for_recorder_state(
+        instance_id=mic.instance_id, expected_state="recording", timeout=60.0
+    )
 
-    _assert_segments_survived(station_vm, promoted_before, wait_for_new=True)
+    _assert_segments_survived(
+        power_cut_vm, promoted_before, workspace_name=workspace_name, wait_for_new=True
+    )
 
-    db = _read_db_health(station_vm)
+    db = _read_db_health(power_cut_vm)
     assert db["integrity"] == "ok", db
     assert db["user_version"] == vm_bundles.box_bundles.release_a.min_schema_version
-    _assert_accepted(station_vm)
+    _assert_accepted(power_cut_vm)
 
 
-def test_case_c2_power_cut_during_migration(station_vm: StationVm, vm_bundles: VmBundleSet) -> None:
-    """R3(c.2): QEMU SIGKILL during an in-flight schema migration -> boot recovers clean DB."""
-    _, cache, driver = _bootstrap_station_vm(
-        station_vm, vm_bundles, with_sound_card=True, segment_duration_s=5
+def test_case_c2_power_cut_during_migration(
+    power_cut_vm: StationVm, vm_bundles: VmBundleSet
+) -> None:
+    """R3(c.2): QEMU SIGKILL (cache=none) during in-flight migration -> boot recovers clean DB."""
+    _, cache, mic, workspace_name = _bootstrap_station_vm(
+        power_cut_vm, vm_bundles, with_usb_mic=True
     )
-    assert driver is not None
-    rec_unit = f"silvasonic-recorder@{DEFAULT_VM_INSTANCE_ID}.service"
-    station_vm.wait_for_unit(rec_unit, state="active", timeout=60.0)
-    station_vm.wait_for_recorder_state(expected_state="recording", timeout=60.0)
-    _wait_for_segment_count(station_vm, min_count=1, timeout=60.0)
+    assert mic is not None
+    power_cut_vm.wait_for_unit(mic.recorder_unit, state="active", timeout=60.0)
+    power_cut_vm.wait_for_recorder_state(
+        instance_id=mic.instance_id, expected_state="recording", timeout=60.0
+    )
+    _wait_for_segment_count(power_cut_vm, min_count=1, workspace_name=workspace_name, timeout=90.0)
 
-    tar_slow = station_vm.stage_tarball(
+    tar_slow = power_cut_vm.stage_tarball(
         vm_bundles.release_b_slow_schema.tarball_path, refresh_scripts=False
     )
-    expected_snapshot = _stage_db_continuity_helper(station_vm)
+    expected_snapshot = _stage_db_continuity_helper(power_cut_vm)
     base_version = vm_bundles.box_bundles.release_a.min_schema_version
     target_version = vm_bundles.release_b_slow_schema.min_schema_version
 
-    proc = station_vm.spawn_exec(
+    proc = power_cut_vm.spawn_exec(
         [
             "python3",
             "-I",
@@ -417,73 +458,80 @@ def test_case_c2_power_cut_during_migration(station_vm: StationVm, vm_bundles: V
     try:
         # M2: Prove migration-journal.json carries an open 'intent' while DB is still at base.
         _wait_for_migration_intent_in_flight(
-            station_vm,
+            power_cut_vm,
             target_version=target_version,
             base_version=base_version,
             journal_path="/var/lib/silvasonic/database/migration-journal.json",
         )
-        promoted_before = station_vm.list_recorded_segments()
+        promoted_before = power_cut_vm.list_recorded_segments(
+            workspace_name=workspace_name, stream="raw"
+        )
         assert len(promoted_before) >= 1
-        station_vm.power_cut()
+        power_cut_vm.power_cut()
     finally:
         reap_process(proc)
 
     # Cold boot after mid-migration power cut: every unit + Recorder up, segments & DB intact.
-    station_vm.start_again(boot_timeout=240.0)
-    station_vm.wait_for_unit("silvasonic.target", state="active", timeout=90.0)
-    station_vm.wait_for_unit(rec_unit, state="active", timeout=90.0)
-    station_vm.wait_for_recorder_state(expected_state="recording", timeout=60.0)
-    _assert_segments_survived(station_vm, promoted_before, wait_for_new=True)
+    power_cut_vm.start_again(boot_timeout=240.0)
+    power_cut_vm.wait_for_unit("silvasonic.target", state="active", timeout=90.0)
+    power_cut_vm.wait_for_unit(mic.recorder_unit, state="active", timeout=90.0)
+    power_cut_vm.wait_for_recorder_state(
+        instance_id=mic.instance_id, expected_state="recording", timeout=60.0
+    )
+    _assert_segments_survived(
+        power_cut_vm, promoted_before, workspace_name=workspace_name, wait_for_new=True
+    )
 
-    db = _read_db_health(station_vm, probe_table="_vm_slow_schema_probe")
+    db = _read_db_health(power_cut_vm, probe_table="_vm_slow_schema_probe")
     assert db["integrity"] == "ok", db
     assert db["has_slow_probe"] is False, "cut landed after migration committed"
-    st_rc, st_doc, _ = station_vm.run_installer(["status"])
+    st_rc, st_doc, _ = power_cut_vm.run_installer(["status"])
     assert st_rc == 0
     assert st_doc.get("current") == vm_bundles.box_bundles.release_a.release_id
     assert db["user_version"] == base_version
-    _verify_db_continuity(station_vm, expected_snapshot)
-    _assert_accepted(station_vm)
+    _verify_db_continuity(power_cut_vm, expected_snapshot)
+    _assert_accepted(power_cut_vm)
 
     # Re-running the interrupted upgrade converges cleanly to schema N+1.
-    up_rc, up_doc, up_res = station_vm.run_installer(
+    up_rc, up_doc, up_res = power_cut_vm.run_installer(
         ["install", "--offline-models", "--models-cache", cache, tar_slow]
     )
     assert up_rc == 0, (
         f"re-run after mid-migration power cut failed: {up_res.stdout}\n{up_res.stderr}"
     )
     assert up_doc.get("release_id") == vm_bundles.release_b_slow_schema.release_id
-    db_after = _read_db_health(station_vm)
+    db_after = _read_db_health(power_cut_vm)
     assert db_after["user_version"] == target_version
     assert db_after["has_slow_probe"] is True
-    _verify_db_continuity(station_vm, expected_snapshot)
-    _assert_accepted(station_vm)
+    _verify_db_continuity(power_cut_vm, expected_snapshot)
+    _assert_accepted(power_cut_vm)
 
 
 def test_case_c3_power_cut_between_migration_and_switch(
-    station_vm: StationVm, vm_bundles: VmBundleSet
+    power_cut_vm: StationVm, vm_bundles: VmBundleSet
 ) -> None:
-    """R3(c.3): QEMU SIGKILL after migration commits and before switch -> recover restores DB."""
-    _, cache, driver = _bootstrap_station_vm(
-        station_vm, vm_bundles, with_sound_card=True, segment_duration_s=5
+    """R3(c.3): QEMU SIGKILL (cache=none) after migration & before switch -> recover restores DB."""
+    _, cache, mic, workspace_name = _bootstrap_station_vm(
+        power_cut_vm, vm_bundles, with_usb_mic=True
     )
-    assert driver is not None
-    rec_unit = f"silvasonic-recorder@{DEFAULT_VM_INSTANCE_ID}.service"
-    station_vm.wait_for_unit(rec_unit, state="active", timeout=60.0)
-    station_vm.wait_for_recorder_state(expected_state="recording", timeout=60.0)
-    _wait_for_segment_count(station_vm, min_count=1, timeout=60.0)
+    assert mic is not None
+    power_cut_vm.wait_for_unit(mic.recorder_unit, state="active", timeout=60.0)
+    power_cut_vm.wait_for_recorder_state(
+        instance_id=mic.instance_id, expected_state="recording", timeout=60.0
+    )
+    _wait_for_segment_count(power_cut_vm, min_count=1, workspace_name=workspace_name, timeout=90.0)
 
-    tar_schema = station_vm.stage_tarball(
+    tar_schema = power_cut_vm.stage_tarball(
         vm_bundles.box_bundles.release_b_schema.tarball_path, refresh_scripts=False
     )
-    expected_snapshot = _stage_db_continuity_helper(station_vm)
+    expected_snapshot = _stage_db_continuity_helper(power_cut_vm)
 
     old_backups = " ".join(
         f"/var/lib/silvasonic/database/silvasonic.db.pre-migration-20260101T00000{idx}Z"
         for idx in (1, 2, 3)
     )
     _install_vm_kill_hook(
-        station_vm,
+        power_cut_vm,
         binary_name="runuser",
         real_binary="/usr/sbin/runuser",
         config={
@@ -493,7 +541,7 @@ def test_case_c3_power_cut_between_migration_and_switch(
         },
     )
 
-    proc = station_vm.spawn_exec(
+    proc = power_cut_vm.spawn_exec(
         [
             "python3",
             "-I",
@@ -510,31 +558,37 @@ def test_case_c3_power_cut_between_migration_and_switch(
         deadline = time.monotonic() + 120.0
         ready = False
         while time.monotonic() < deadline:
-            chk = station_vm.exec(["test", "-f", "/run/vm-kill-ready"], check=False)
+            chk = power_cut_vm.exec(["test", "-f", "/run/vm-kill-ready"], check=False)
             if chk.returncode == 0:
                 ready = True
                 break
             time.sleep(0.2)
         assert ready, "kill hook never reached post-migration pre-switch boundary"
-        promoted_before = station_vm.list_recorded_segments()
+        promoted_before = power_cut_vm.list_recorded_segments(
+            workspace_name=workspace_name, stream="raw"
+        )
         assert len(promoted_before) >= 1
-        station_vm.power_cut()
+        power_cut_vm.power_cut()
     finally:
         reap_process(proc)
 
     # Cold boot: current is still Release A, Recorder & units up, recover unit restored schema-N.
-    station_vm.start_again(boot_timeout=240.0)
-    station_vm.wait_for_unit("silvasonic.target", state="active", timeout=90.0)
-    station_vm.wait_for_unit(rec_unit, state="active", timeout=90.0)
-    station_vm.wait_for_recorder_state(expected_state="recording", timeout=60.0)
-    _assert_segments_survived(station_vm, promoted_before, wait_for_new=True)
+    power_cut_vm.start_again(boot_timeout=240.0)
+    power_cut_vm.wait_for_unit("silvasonic.target", state="active", timeout=90.0)
+    power_cut_vm.wait_for_unit(mic.recorder_unit, state="active", timeout=90.0)
+    power_cut_vm.wait_for_recorder_state(
+        instance_id=mic.instance_id, expected_state="recording", timeout=60.0
+    )
+    _assert_segments_survived(
+        power_cut_vm, promoted_before, workspace_name=workspace_name, wait_for_new=True
+    )
 
-    st_rc, st_doc, _ = station_vm.run_installer(["status"])
+    st_rc, st_doc, _ = power_cut_vm.run_installer(["status"])
     assert st_rc == 0
     assert st_doc.get("current") == vm_bundles.box_bundles.release_a.release_id
 
     # M2: Prove migration had committed before the cut via the set-aside DB at schema N+1.
-    set_aside = station_vm.exec(
+    set_aside = power_cut_vm.exec(
         [
             "sh",
             "-eu",
@@ -546,39 +600,40 @@ def test_case_c3_power_cut_between_migration_and_switch(
     ).stdout.split()
     assert len(set_aside) == 1, set_aside
     new_version = vm_bundles.box_bundles.release_b_schema.min_schema_version
-    assert _read_db_health(station_vm, set_aside[0])["user_version"] == new_version
+    assert _read_db_health(power_cut_vm, set_aside[0])["user_version"] == new_version
 
-    db = _read_db_health(station_vm)
+    db = _read_db_health(power_cut_vm)
     assert db["integrity"] == "ok", db
     assert db["user_version"] == vm_bundles.box_bundles.release_a.min_schema_version
-    _verify_db_continuity(station_vm, expected_snapshot)
-    _assert_accepted(station_vm)
+    _verify_db_continuity(power_cut_vm, expected_snapshot)
+    _assert_accepted(power_cut_vm)
 
     # Re-running the upgrade converges cleanly to N+1.
-    up_rc, up_doc, up_res = station_vm.run_installer(
+    up_rc, up_doc, up_res = power_cut_vm.run_installer(
         ["install", "--offline-models", "--models-cache", cache, tar_schema]
     )
     assert up_rc == 0, f"re-run failed: {up_res.stdout}\n{up_res.stderr}"
     assert up_doc.get("release_id") == vm_bundles.box_bundles.release_b_schema.release_id
-    assert _read_db_health(station_vm)["user_version"] == new_version
-    _verify_db_continuity(station_vm, expected_snapshot)
-    _assert_accepted(station_vm)
+    assert _read_db_health(power_cut_vm)["user_version"] == new_version
+    _verify_db_continuity(power_cut_vm, expected_snapshot)
+    _assert_accepted(power_cut_vm)
 
 
 def test_case_d_recorder_boot_to_recording_ten_boot_baseline(
     station_vm: StationVm, vm_bundles: VmBundleSet
 ) -> None:
     """R3(d): measure kernel-start to Recorder recording over 10 boots and save baseline JSON."""
-    _, _, driver = _bootstrap_station_vm(station_vm, vm_bundles, with_sound_card=True)
-    assert driver is not None
+    _, _, mic, _ = _bootstrap_station_vm(station_vm, vm_bundles, with_usb_mic=True)
+    assert mic is not None
 
-    rec_unit = f"silvasonic-recorder@{DEFAULT_VM_INSTANCE_ID}.service"
     samples = []
     for boot_idx in range(1, 11):
         station_vm.reboot(boot_timeout=240.0)
-        station_vm.wait_for_unit(rec_unit, state="active", timeout=90.0)
-        station_vm.wait_for_recorder_state(expected_state="recording", timeout=60.0)
-        sample = station_vm.measure_boot(boot_index=boot_idx, instance_id=DEFAULT_VM_INSTANCE_ID)
+        station_vm.wait_for_unit(mic.recorder_unit, state="active", timeout=90.0)
+        station_vm.wait_for_recorder_state(
+            instance_id=mic.instance_id, expected_state="recording", timeout=60.0
+        )
+        sample = station_vm.measure_boot(boot_index=boot_idx, instance_id=mic.instance_id)
         assert sample.kernel_to_recording_s > 0.0
         samples.append(sample)
 
@@ -588,7 +643,7 @@ def test_case_d_recorder_boot_to_recording_ten_boot_baseline(
         release_id=vm_bundles.box_bundles.release_a.release_id,
         arch=station_vm.arch,
         accel=station_vm.accel,
-        sound_driver=driver,
+        sound_driver=VIRTUAL_USB_SOUND_DRIVER,
         samples=samples,
     )
     out_raw = os.environ.get(VM_BASELINE_OUT_ENV, "").strip()
