@@ -217,6 +217,7 @@ def _classify_fixture_kind(rel_path: str) -> str:
     if rel_path.startswith(
         (
             "share/config/",
+            "deploy/native/sysusers/",
             "deploy/native/stage2/caddy/",
             "deploy/native/stage2/journald/",
             "release.env",
@@ -265,7 +266,7 @@ def _build_stage2_tarball(
     }
 
     # Always ship real Stage 1 host files from the repository.
-    for subdir in ("systemd", "udev", "tmpfiles"):
+    for subdir in ("systemd", "udev", "tmpfiles", "sysusers"):
         src_dir = _NATIVE_DIR / subdir
         for src in sorted(src_dir.iterdir()):
             if src.is_file():
@@ -765,7 +766,7 @@ sys.exit(0)
 """,
     )
 
-    for simple_tool in ("udevadm", "systemd-tmpfiles"):
+    for simple_tool in ("udevadm", "systemd-sysusers"):
         _write_exec(
             simple_tool,
             f"""
@@ -778,6 +779,41 @@ with log_file.open("a", encoding="utf-8") as fh:
 sys.exit(0)
 """,
         )
+
+    _write_exec(
+        "systemd-tmpfiles",
+        f"""
+import json, os, sys
+from pathlib import Path
+
+root = Path({str(root)!r})
+log_file = Path({str(log_file)!r})
+with log_file.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"tool": "systemd-tmpfiles", "args": sys.argv[1:]}}) + "\\n")
+for arg in sys.argv[1:]:
+    if arg.startswith("-"):
+        continue
+    conf = Path(arg)
+    if not conf.is_file():
+        continue
+    for raw in conf.read_text(encoding="utf-8").splitlines():
+        s = raw.strip()
+        if not s or s.startswith("#"):
+            continue
+        parts = s.split()
+        if parts[0] == "d" and len(parts) >= 5:
+            target = root / parts[1].lstrip("/")
+            existed = target.exists()
+            target.mkdir(parents=True, exist_ok=True)
+            mode_str = parts[2]
+            if mode_str.startswith(":"):
+                if not existed:
+                    os.chmod(target, int(mode_str[1:], 8))
+            elif mode_str != "-":
+                os.chmod(target, int(mode_str, 8))
+sys.exit(0)
+""",
+    )
 
     _write_exec(
         "runuser",
@@ -936,6 +972,7 @@ def _setup_station_root(
     *,
     data_root: str = "/var/lib/silvasonic",
     mem_mib: int = 4096,
+    with_gateway_env: bool = True,
 ) -> tuple[Path, Path]:
     root = tmp_path / "root"
     root.mkdir()
@@ -943,6 +980,14 @@ def _setup_station_root(
     (data_dir / "recorder").mkdir(parents=True)
     (data_dir / "recorder" / "sample.flac").write_bytes(b"precious-audio")
     _write_meminfo(root, mem_mib)
+    if with_gateway_env:
+        gw_env = root / "etc" / "silvasonic" / "gateway.env"
+        gw_env.parent.mkdir(parents=True, exist_ok=True)
+        gw_env.write_text(
+            "SILVASONIC_GATEWAY_USER=admin\nSILVASONIC_GATEWAY_PASSWORD_HASH=$2a$14$fakefixturehash\n",
+            encoding="utf-8",
+        )
+        gw_env.chmod(0o600)
     return root, data_dir
 
 
@@ -2057,7 +2102,7 @@ class TestStage2InstallHostFilesDropinsAndBoundary:
     def test_m1_network_helper_dir_created_root_0700_never_via_station_owner(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """M1/ADR-0042 §2.4: custom data-root network-helper/ is root:root 0700."""
+        """M1/ADR-0042 §2.4 & ADR-0056 §2.6: custom data-root network-helper/ is root:root 0700."""
         inst = _load_module("silvasonic_install_m1", _INSTALL_SCRIPT)
         data_root = "/home/station_alpha/silvasonic-data"
         root, data_dir = _setup_station_root(tmp_path, data_root=data_root)
@@ -2068,14 +2113,11 @@ class TestStage2InstallHostFilesDropinsAndBoundary:
         helper_unit = (
             _NATIVE_DIR / "stage2" / "systemd" / "silvasonic-network-helper.service"
         ).read_bytes()
-        desired = {"etc/systemd/system/silvasonic-network-helper.service": helper_unit}
-        owner_subdirs = inst._extract_data_root_subdirs(desired, stage2=True, data_root=data_root)
-        assert "network-helper" not in owner_subdirs, owner_subdirs
 
-        # Run apply_host_files with simulated root (geteuid=0) and spied fchown/owner-mkdir:
-        # network-helper MUST NOT use _ensure_data_root_dir_as_owner and MUST be 0700 root:root.
+        # Run apply_host_files with spied _ensure_data_root_dir_as_owner:
+        # network-helper MUST NOT use _ensure_data_root_dir_as_owner and MUST be declared
+        # root:root 0700 in rendered tmpfiles.d/silvasonic.conf.
         owner_calls: list[list[str]] = []
-        fchown_calls: list[tuple[int, int]] = []
         real_owner_mkdir = inst._ensure_data_root_dir_as_owner
 
         def _spy_owner_mkdir(
@@ -2086,17 +2128,10 @@ class TestStage2InstallHostFilesDropinsAndBoundary:
                 raise AssertionError("network-helper must never be created as station user")
             real_owner_mkdir(base, rel_parts, own, mode=mode)
 
-        def _spy_fchown(fd: int, uid: int, gid: int) -> None:
-            _ = fd
-            fchown_calls.append((uid, gid))
-
-        def _spy_chown(path: Any, uid: int, gid: int) -> None:
-            _ = (path, uid, gid)
-
         source_files: dict[str, bytes] = {
             "deploy/native/stage2/systemd/silvasonic-network-helper.service": helper_unit,
         }
-        for subdir in ("systemd", "udev", "tmpfiles"):
+        for subdir in ("systemd", "udev", "tmpfiles", "sysusers"):
             for src in sorted((_NATIVE_DIR / subdir).iterdir()):
                 if src.is_file():
                     source_files[f"deploy/native/{subdir}/{src.name}"] = src.read_bytes()
@@ -2104,9 +2139,6 @@ class TestStage2InstallHostFilesDropinsAndBoundary:
         with monkeypatch.context() as mp:
             mp.setenv("PATH", f"{bin_dir}:{os.environ.get('PATH', '')}")
             mp.setattr(inst, "_ensure_data_root_dir_as_owner", _spy_owner_mkdir)
-            mp.setattr(os, "geteuid", lambda: 0)
-            mp.setattr(os, "fchown", _spy_fchown)
-            mp.setattr(os, "chown", _spy_chown)
             inst.apply_host_files(
                 root,
                 env,
@@ -2120,7 +2152,14 @@ class TestStage2InstallHostFilesDropinsAndBoundary:
         assert nh_dir.is_dir()
         assert (nh_dir.stat().st_mode & 0o777) == 0o700
         assert ["network-helper"] not in owner_calls
-        assert (0, 0) in fchown_calls, fchown_calls
+        tmpfiles_lines = [
+            ln.strip()
+            for ln in (root / "etc" / "tmpfiles.d" / "silvasonic.conf")
+            .read_text(encoding="utf-8")
+            .splitlines()
+            if ln.strip() and not ln.strip().startswith("#")
+        ]
+        assert f"d {data_root}/network-helper :0700 :root :root -" in tmpfiles_lines
 
     def test_stale_stage1_recorder_dropin_removed_and_station_dropin_rewritten(
         self, tmp_path: Path
@@ -12625,6 +12664,7 @@ class TestAdr0056P3UserDirectoriesMountsAndOptionalEnv:
             version="0.13.0",
             commit="1" * 40,
             stage=2,
+            exclude_paths={"deploy/native/sysusers/silvasonic.conf"},
             extra_files={
                 "deploy/native/tmpfiles/silvasonic.conf": (
                     b"d /run/silvasonic 0755 silvasonic silvasonic -\n"

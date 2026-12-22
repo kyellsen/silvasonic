@@ -312,9 +312,26 @@ def _parse_segment_filename_ts(filename: str) -> dt.datetime | None:
     return dt.datetime.strptime(ts, "%Y-%m-%dT%H-%M-%S").replace(tzinfo=dt.UTC)
 
 
+_DEFAULT_DATA_ROOT = "/var/lib/silvasonic"
+_DEFAULT_RUNTIME_PATH = "/run/silvasonic"
+
+
+def _validate_abs_env_path(label: str, value: str) -> str:
+    cleaned = value.strip()
+    if not cleaned.startswith("/") or any(
+        ch in cleaned for ch in ("\n", "\r", "\t", " ", "'", '"')
+    ):
+        raise RuntimeError(
+            f"{label} must be a clean absolute POSIX path without whitespace, got {value!r}"
+        )
+    return "/" + "/".join(part for part in cleaned.split("/") if part)
+
+
 def _read_station_env(root: Path, env_file: Path | None) -> tuple[str, str]:
     path = _under_root(root, env_file) if env_file is not None else root / _STATION_ENV_REL
-    if not path.is_file():
+    if env_file is None and not path.exists() and not path.is_symlink():
+        return _DEFAULT_DATA_ROOT, _DEFAULT_RUNTIME_PATH
+    if path.is_symlink() or not path.is_file():
         raise RuntimeError(f"missing station.env at {path}")
     parsed: dict[str, str] = {}
     for line in path.read_text(encoding="utf-8").splitlines():
@@ -323,9 +340,17 @@ def _read_station_env(root: Path, env_file: Path | None) -> tuple[str, str]:
             continue
         k, v = stripped.split("=", 1)
         parsed[k.strip()] = v.strip()
-    if "SILVASONIC_DATA_ROOT" not in parsed or "SILVASONIC_RUNTIME_PATH" not in parsed:
-        raise RuntimeError(f"{path} must define SILVASONIC_DATA_ROOT and SILVASONIC_RUNTIME_PATH")
-    return parsed["SILVASONIC_DATA_ROOT"], parsed["SILVASONIC_RUNTIME_PATH"]
+    data_root = (
+        _validate_abs_env_path("SILVASONIC_DATA_ROOT", parsed["SILVASONIC_DATA_ROOT"])
+        if "SILVASONIC_DATA_ROOT" in parsed
+        else _DEFAULT_DATA_ROOT
+    )
+    runtime_path = (
+        _validate_abs_env_path("SILVASONIC_RUNTIME_PATH", parsed["SILVASONIC_RUNTIME_PATH"])
+        if "SILVASONIC_RUNTIME_PATH" in parsed
+        else _DEFAULT_RUNTIME_PATH
+    )
+    return data_root, runtime_path
 
 
 def _resolve_current_release(root: Path) -> tuple[str, Path]:

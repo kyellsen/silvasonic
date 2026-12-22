@@ -60,6 +60,7 @@ def _make_valid_tarball(
     (native / "systemd").mkdir(parents=True, exist_ok=True)
     (native / "udev").mkdir(parents=True, exist_ok=True)
     (native / "tmpfiles").mkdir(parents=True, exist_ok=True)
+    (native / "sysusers").mkdir(parents=True, exist_ok=True)
     for script in ("install.py", "accept_recorder.py"):
         p = native / script
         p.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
@@ -69,6 +70,10 @@ def _make_valid_tarball(
     (native / "udev" / "90-silvasonic-recorder.rules").write_text("# udev\n", encoding="utf-8")
     (native / "tmpfiles" / "silvasonic.conf").write_text(
         "d /run/silvasonic 0755 silvasonic silvasonic -\n", encoding="utf-8"
+    )
+    (native / "sysusers" / "silvasonic.conf").write_text(
+        'u silvasonic 450 "Silvasonic Station Service" /var/lib/silvasonic /usr/sbin/nologin\n',
+        encoding="utf-8",
     )
     binary = repo / "recorder-bin"
     binary.write_bytes(b"\x7fELFfake-binary")

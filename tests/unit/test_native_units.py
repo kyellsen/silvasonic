@@ -1147,17 +1147,28 @@ class TestStationUserRenderingViaInstaller:
             "-",
         ]
 
-        # Every added singleton line is create-only (`d`, never removing anything), sits strictly
-        # under the station's runtime_path, and is owned by the station user/group.
+        # Every added runtime singleton line sits under runtime_path; every persistent data-root
+        # line sits under env.data_root with create-only ':' mode/owner/group (ADR-0056 §2.6).
         for orig, out in zip(orig_entries[2:], rendered_entries[2:], strict=True):
             assert out[0] == "d", f"Added tmpfiles line must be create-only 'd', got {out}"
-            assert out[1].startswith(f"{runtime_path}/"), (
-                f"Added tmpfiles path must live under {runtime_path}/: {orig[1]} -> {out[1]}"
-            )
-            assert out[2] == "0755"
-            assert out[3] == owner.user
-            assert out[4] == owner.group
-            assert out[5] == "-"
+            if orig[1].startswith("/run/"):
+                assert out[1].startswith(f"{runtime_path}/"), (
+                    f"Added runtime tmpfiles path must live under {runtime_path}/: "
+                    f"{orig[1]} -> {out[1]}"
+                )
+                assert out[2] == "0755"
+                assert out[3] == owner.user
+                assert out[4] == owner.group
+                assert out[5] == "-"
+            else:
+                assert out[1] == env.data_root or out[1].startswith(f"{env.data_root}/"), (
+                    f"Added data tmpfiles path must live under {env.data_root}: "
+                    f"{orig[1]} -> {out[1]}"
+                )
+                if orig[1].endswith("/network-helper"):
+                    assert out[2:] == [":0700", ":root", ":root", "-"]
+                else:
+                    assert out[2:] == [":0755", f":{owner.user}", f":{owner.group}", "-"]
 
     def _render_stage2_via_installer(self, module_suffix: str) -> tuple[Any, dict[str, bytes]]:
         install_mod = _load_module_by_path(f"silvasonic_install_s2_3_{module_suffix}", _INSTALL_PY)

@@ -353,10 +353,13 @@ jobs:
           FAKE_ROOT="/tmp/silvasonic-fake-root"
           FAKE_BIN="/tmp/silvasonic-fake-bin"
           rm -rf "$FAKE_ROOT" "$FAKE_BIN"
-          install -d -m 0755 "$FAKE_ROOT" "$FAKE_ROOT/proc" "$FAKE_ROOT/usr/bin" "$FAKE_ROOT/var/lib" "$FAKE_BIN"
+          install -d -m 0755 "$FAKE_ROOT" "$FAKE_ROOT/proc" "$FAKE_ROOT/usr/bin" "$FAKE_ROOT/var/lib" "$FAKE_ROOT/etc/silvasonic" "$FAKE_BIN"
           install -d -m 0755 -o silvasonic -g silvasonic \
             "$FAKE_ROOT/var/lib/silvasonic" \
             "$FAKE_ROOT/var/lib/silvasonic/recorder"
+          printf 'SILVASONIC_GATEWAY_USER=admin\nSILVASONIC_GATEWAY_PASSWORD_HASH=$2a$14$T0vFTVr0QOSNT4/fbg.h0.GFYp9mdKI8iyDF7IdBndoovRnhW.mVa\n' \
+            > "$FAKE_ROOT/etc/silvasonic/gateway.env"
+          chmod 0600 "$FAKE_ROOT/etc/silvasonic/gateway.env"
           printf 'MemTotal:        4194304 kB\nMemFree:          512000 kB\nMemAvailable:    1024000 kB\n' \
             > "$FAKE_ROOT/proc/meminfo"
           # Stage Debian 13's real /usr/bin/caddy inside --root so install.py's
@@ -380,7 +383,11 @@ jobs:
           #!/bin/sh
           exit 0
           SHIM
-          chmod 0755 "$FAKE_BIN/systemctl" "$FAKE_BIN/udevadm" "$FAKE_BIN/systemd-tmpfiles"
+          cat > "$FAKE_BIN/systemd-sysusers" <<'SHIM'
+          #!/bin/sh
+          exit 0
+          SHIM
+          chmod 0755 "$FAKE_BIN/systemctl" "$FAKE_BIN/udevadm" "$FAKE_BIN/systemd-tmpfiles" "$FAKE_BIN/systemd-sysusers"
 
           INSTALL_PATH="${FAKE_BIN}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
           PATH="$INSTALL_PATH" python3 -I /root/silvasonic-stage2-proof/install.py \
@@ -432,6 +439,7 @@ jobs:
               "etc/caddy/Caddyfile",
               "etc/systemd/system/caddy.service.d/silvasonic.conf",
               "etc/systemd/journald.conf.d/50-silvasonic.conf",
+              "etc/sysusers.d/silvasonic.conf",
               "etc/silvasonic/credentials/encryption-key",
           ):
               target = fake_root / rel
@@ -457,11 +465,16 @@ jobs:
           CACHE_TARBALL="/root/silvasonic-stage2-proof/offline-cache-proof.tar.zst"
           rm -rf "$OFFLINE_WORK" "$CACHE_TARBALL"
           install -d -m 0755 \
-            "$OFFLINE_ROOT/proc" "$OFFLINE_ROOT/usr/bin" "$OFFLINE_ROOT/var/lib" \
-            "$CACHE_ROOT/proc" "$CACHE_ROOT/usr/bin" "$CACHE_ROOT/var/lib"
+            "$OFFLINE_ROOT/proc" "$OFFLINE_ROOT/usr/bin" "$OFFLINE_ROOT/var/lib" "$OFFLINE_ROOT/etc/silvasonic" \
+            "$CACHE_ROOT/proc" "$CACHE_ROOT/usr/bin" "$CACHE_ROOT/var/lib" "$CACHE_ROOT/etc/silvasonic"
           install -d -m 0755 -o silvasonic -g silvasonic \
             "$OFFLINE_ROOT/var/lib/silvasonic" "$OFFLINE_ROOT/var/lib/silvasonic/recorder" \
             "$CACHE_ROOT/var/lib/silvasonic" "$CACHE_ROOT/var/lib/silvasonic/recorder"
+          printf 'SILVASONIC_GATEWAY_USER=admin\nSILVASONIC_GATEWAY_PASSWORD_HASH=$2a$14$T0vFTVr0QOSNT4/fbg.h0.GFYp9mdKI8iyDF7IdBndoovRnhW.mVa\n' \
+            > "$OFFLINE_ROOT/etc/silvasonic/gateway.env"
+          chmod 0600 "$OFFLINE_ROOT/etc/silvasonic/gateway.env"
+          cp "$OFFLINE_ROOT/etc/silvasonic/gateway.env" "$CACHE_ROOT/etc/silvasonic/gateway.env"
+          chmod 0600 "$CACHE_ROOT/etc/silvasonic/gateway.env"
           install -d -m 0700 "$EMPTY_CACHE" "$POPULATED_CACHE"
           printf 'MemTotal:        4194304 kB\nMemFree:          512000 kB\nMemAvailable:    1024000 kB\n' \
             > "$OFFLINE_ROOT/proc/meminfo"

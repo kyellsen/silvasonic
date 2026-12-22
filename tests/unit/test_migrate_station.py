@@ -249,6 +249,7 @@ def _classify_fixture_kind(rel_path: str) -> str:
     if rel_path.startswith(
         (
             "share/config/",
+            "deploy/native/sysusers/",
             "deploy/native/stage2/caddy/",
             "deploy/native/stage2/journald/",
             "release.env",
@@ -320,7 +321,7 @@ def _build_release_tarball(
         "deploy/native/install.py": (b"#!/usr/bin/env python3\n", True),
         "deploy/native/accept_recorder.py": (b"#!/usr/bin/env python3\n", True),
     }
-    for subdir in ("systemd", "udev", "tmpfiles"):
+    for subdir in ("systemd", "udev", "tmpfiles", "sysusers"):
         for src in sorted((_NATIVE_DIR / subdir).iterdir()):
             if src.is_file():
                 entries[f"deploy/native/{subdir}/{src.name}"] = (src.read_bytes(), False)
@@ -1208,7 +1209,7 @@ exit 0
 """,
     )
 
-    for simple_tool in ("udevadm", "systemd-tmpfiles"):
+    for simple_tool in ("udevadm", "systemd-tmpfiles", "systemd-sysusers"):
         _write_sh(
             simple_tool,
             f"""printf '{{"tool":"{simple_tool}","args":[' >> {str(log_file)!r}

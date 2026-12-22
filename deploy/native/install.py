@@ -4,7 +4,8 @@
 Runs as ``root`` on a Silvasonic station with the system Python (3.11+,
 standard library only).  Every filesystem path is scoped under ``--root``
 (default ``/``) and external tools (``systemctl``, ``udevadm``,
-``systemd-tmpfiles``, ``runuser``) are resolved on ``PATH``; the Caddy binary is
+``systemd-sysusers``, ``systemd-tmpfiles``, ``runuser``) are resolved on
+``PATH``; the Caddy binary is
 probed at the exact path named in ``caddy.service.d/silvasonic.conf`` under ``--root``.
 
 Exit codes (also shown in ``--help``):
@@ -14,7 +15,8 @@ Exit codes (also shown in ``--help``):
        ``rolled_back: false``).
     2  CLI usage error.
     3  Precondition error (missing or root-owned data root or database,
-       missing station.env, caddy < 2.6.2, running containers without
+       missing gateway.env on Stage 2, malformed station.env, caddy < 2.6.2,
+       running containers without
        ``--containers-stopped``, Stage 1 install over an active Stage 2
        release, explicit rollback over a newer database without
        ``--restore-database`` or ``--keep-database``, missing ``zstd`` on
@@ -199,7 +201,13 @@ _TRANSIENT_MIGRATE_PROPERTY_KEYS: tuple[str, ...] = (
     "InaccessiblePaths",
 )
 _DB_BACKUP_STAMP_RE = re.compile(r"\.pre-migration-(\d{8}T\d{6}Z)(?:-\d+)?$")
+_DEFAULT_DATA_ROOT = "/var/lib/silvasonic"
+_DEFAULT_RUNTIME_PATH = "/run/silvasonic"
+_DEFAULT_STATION_USER = "silvasonic"
+_DEFAULT_STATION_GROUP = "silvasonic"
 _STATION_ENV_REL = "etc/silvasonic/station.env"
+_GATEWAY_ENV_REL = "etc/silvasonic/gateway.env"
+_SYSUSERS_DIR_REL = "etc/sysusers.d"
 _RELEASES_REL = "opt/silvasonic/releases"
 _CURRENT_REL = "opt/silvasonic/current"
 _PREVIOUS_REL = "opt/silvasonic/previous"
@@ -695,7 +703,7 @@ def _is_systemd_unit_active(unit: str) -> bool:
 def _check_no_running_containers(
     root: Path,
     env: StationEnv,
-    owner: OwnerInfo,
+    owner: OwnerInfo | None,
     *,
     current_before: str | None,
     containers_stopped: bool,
@@ -722,14 +730,21 @@ def _check_no_running_containers(
         or "etc/systemd/system/silvasonic.target" in _load_managed_host_files(root)
     )
     native_runtime = under_root(root, env.runtime_path)
-    podman_runtime = under_root(root, f"/run/user/{owner.uid}/silvasonic")
+    podman_runtime = (
+        under_root(root, f"/run/user/{owner.uid}/silvasonic") if owner is not None else None
+    )
     # On Stage 2 -> Stage 2 upgrades, env.runtime_path belongs to the native units (which may
     # be crash-looping/restarting with a fresh status.json during an upgrade to fix them, L4).
-    runtime_dirs = (
-        [podman_runtime]
-        if cur_is_stage2 and podman_runtime != native_runtime
-        else ([] if cur_is_stage2 else [native_runtime, podman_runtime])
-    )
+    if cur_is_stage2:
+        runtime_dirs = (
+            [podman_runtime]
+            if podman_runtime is not None and podman_runtime != native_runtime
+            else []
+        )
+    else:
+        runtime_dirs = [native_runtime]
+        if podman_runtime is not None:
+            runtime_dirs.append(podman_runtime)
     now = time.time()
     seen_dirs: set[Path] = set()
     for base in runtime_dirs:
@@ -960,15 +975,30 @@ def resolve_data_root_owner(root: Path, data_root: str) -> OwnerInfo:
 
 
 def read_station_env(root: Path) -> StationEnv:
-    """Read and validate ``<root>/etc/silvasonic/station.env``."""
+    """Read and validate optional ``<root>/etc/silvasonic/station.env`` (ADR-0056 §2.6).
+
+    An absent file or a file omitting ``SILVASONIC_DATA_ROOT`` /
+    ``SILVASONIC_RUNTIME_PATH`` (for example one holding only operator keys)
+    uses the ADR-0042 defaults (``/var/lib/silvasonic`` and ``/run/silvasonic``).
+    Present path keys are validated strictly.
+    """
     env_path = root / _STATION_ENV_REL
-    if not env_path.is_file():
+    if not env_path.exists() and not env_path.is_symlink():
+        return StationEnv(data_root=_DEFAULT_DATA_ROOT, runtime_path=_DEFAULT_RUNTIME_PATH)
+    if env_path.is_symlink() or not env_path.is_file():
         raise InstallerError(
             EXIT_PRECONDITION,
-            f"missing station environment file {env_path}; run 'init-env' first",
+            f"station environment path is not a regular file: {env_path}",
         )
+    try:
+        raw_text = env_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise InstallerError(
+            EXIT_PRECONDITION,
+            f"cannot read station environment file {env_path}: {exc}",
+        ) from exc
     parsed: dict[str, str] = {}
-    for lineno, raw_line in enumerate(env_path.read_text(encoding="utf-8").splitlines(), start=1):
+    for lineno, raw_line in enumerate(raw_text.splitlines(), start=1):
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
@@ -977,19 +1007,63 @@ def read_station_env(root: Path) -> StationEnv:
         key, value = line.split("=", 1)
         parsed[key.strip()] = value.strip()
 
-    expected_keys = {"SILVASONIC_DATA_ROOT", "SILVASONIC_RUNTIME_PATH"}
-    if not expected_keys.issubset(parsed):
-        missing = sorted(expected_keys - set(parsed))
+    data_root = (
+        _validate_abs_env_path("SILVASONIC_DATA_ROOT", parsed["SILVASONIC_DATA_ROOT"])
+        if "SILVASONIC_DATA_ROOT" in parsed
+        else _DEFAULT_DATA_ROOT
+    )
+    runtime_path = (
+        _validate_abs_env_path("SILVASONIC_RUNTIME_PATH", parsed["SILVASONIC_RUNTIME_PATH"])
+        if "SILVASONIC_RUNTIME_PATH" in parsed
+        else _DEFAULT_RUNTIME_PATH
+    )
+    return StationEnv(data_root=data_root, runtime_path=runtime_path)
+
+
+def _check_gateway_env(root: Path) -> None:
+    """Verify ``<root>/etc/silvasonic/gateway.env`` exists with a password hash (ADR-0056 R8).
+
+    Called during Stage 2 ``install`` preflight before any host mutation so an
+    empty root lacking Gateway credentials fails in one clear refusal leaving
+    zero bytes written (``set-gateway-login`` arrives in ADR-0056 P4).
+    """
+    gw_path = root / _GATEWAY_ENV_REL
+    if not gw_path.exists() and not gw_path.is_symlink():
         raise InstallerError(
             EXIT_PRECONDITION,
-            f"{env_path} is missing required key(s): {', '.join(missing)}",
+            f"missing Gateway login file {gw_path} (required for Stage 2; "
+            "set-gateway-login arrives in P4): create it as 0600 root:root with "
+            "SILVASONIC_GATEWAY_USER and SILVASONIC_GATEWAY_PASSWORD_HASH before installing",
         )
-    return StationEnv(
-        data_root=_validate_abs_env_path("SILVASONIC_DATA_ROOT", parsed["SILVASONIC_DATA_ROOT"]),
-        runtime_path=_validate_abs_env_path(
-            "SILVASONIC_RUNTIME_PATH", parsed["SILVASONIC_RUNTIME_PATH"]
-        ),
-    )
+    if gw_path.is_symlink() or not gw_path.is_file():
+        raise InstallerError(
+            EXIT_PRECONDITION,
+            f"Gateway login path is not a regular file: {gw_path}",
+        )
+    try:
+        raw_text = gw_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise InstallerError(
+            EXIT_PRECONDITION,
+            f"cannot read Gateway login file {gw_path}: {exc}",
+        ) from exc
+    found_hash = False
+    for lineno, raw_line in enumerate(raw_text.splitlines(), start=1):
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "=" not in line:
+            raise InstallerError(EXIT_PRECONDITION, f"malformed line {lineno} in {gw_path}")
+        key, value = line.split("=", 1)
+        if key.strip() == "SILVASONIC_GATEWAY_PASSWORD_HASH":
+            cleaned = value.strip().strip("'\"")
+            if cleaned:
+                found_hash = True
+    if not found_hash:
+        raise InstallerError(
+            EXIT_PRECONDITION,
+            f"Gateway login file {gw_path} is missing a non-empty SILVASONIC_GATEWAY_PASSWORD_HASH",
+        )
 
 
 def _is_safe_relpath(rel_path: str) -> bool:
@@ -3254,52 +3328,70 @@ def _rewrite_unit_rw_paths(raw_tokens: list[str], env: StationEnv) -> tuple[list
     return rewritten, mentions_data_root
 
 
+def _is_deviating_host(env: StationEnv, owner: OwnerInfo) -> bool:
+    """Return True iff user, group, data root, or runtime path differs from ADR-0042 defaults."""
+    return (
+        env.data_root.rstrip("/") != _DEFAULT_DATA_ROOT
+        or env.runtime_path.rstrip("/") != _DEFAULT_RUNTIME_PATH
+        or owner.user != _DEFAULT_STATION_USER
+        or owner.group != _DEFAULT_STATION_GROUP
+    )
+
+
 def _render_stage2_unit_dropin(
     unit_name: str,
     unit_text: str,
     env: StationEnv,
     owner: OwnerInfo,
 ) -> bytes | None:
-    """Render ``10-silvasonic-station.conf`` for a Stage 2 service unit (B3).
+    """Render ``10-silvasonic-station.conf`` for a Stage 2 service unit on deviating hosts.
 
-    Substitutes the station user/group (keeping ``User=root``/``Group=root`` on
-    ``silvasonic-network-helper.service`` while overriding its socket group and
-    allowed-users environment variables) and resets/rewrites ``ReadWritePaths=``
-    plus ``ProtectHome=`` whenever ``SILVASONIC_DATA_ROOT`` or
-    ``SILVASONIC_RUNTIME_PATH`` differs from the unit's baked-in defaults.
+    Returns ``None`` on a standard station (user/group ``silvasonic`` and
+    default paths, ADR-0056 §2.6). On a deviating host, substitutes the station
+    user/group (keeping ``User=root``/``Group=root`` on
+    ``silvasonic-network-helper.service`` while overriding its socket group,
+    allowed users, and state path), resets/rewrites ``ReadWritePaths=`` and
+    ``ProtectHome=``, and adds ``[Unit] RequiresMountsFor=<data_root>`` when
+    the data root differs from ``/var/lib/silvasonic``.
     """
     _ = unit_name
+    if not _is_deviating_host(env, owner):
+        return None
     svc = _parse_service_section(unit_text)
     users = svc.get("User", [])
     groups = svc.get("Group", [])
     env_entries = svc.get("Environment", [])
+    data_base = env.data_root.rstrip("/")
+    custom_data_root = data_base != _DEFAULT_DATA_ROOT
 
     if "silvasonic" in users or "silvasonic" in groups:
-        lines = [
-            "# Managed by silvasonic deploy/native/install.py — do not edit by hand.",
-            "[Service]",
-        ]
+        orig_tokens: list[str] = []
+        for entry in svc.get("ReadWritePaths", []):
+            orig_tokens.extend(entry.split())
+        rewritten: list[str] = []
+        mentions_data_root = False
+        orig_clean: list[str] = []
+        if orig_tokens:
+            rewritten, mentions_data_root = _rewrite_unit_rw_paths(orig_tokens, env)
+            orig_clean = [tok.lstrip("-") for tok in orig_tokens]
+
+        lines = ["# Managed by silvasonic deploy/native/install.py — do not edit by hand."]
+        if custom_data_root and mentions_data_root:
+            lines.extend(["[Unit]", f"RequiresMountsFor={env.data_root}"])
+        lines.append("[Service]")
         if "silvasonic" in users:
             lines.append(f"User={owner.user}")
         if "silvasonic" in groups:
             lines.append(f"Group={owner.group}")
-
-        orig_tokens: list[str] = []
-        for entry in svc.get("ReadWritePaths", []):
-            orig_tokens.extend(entry.split())
-        if orig_tokens:
-            rewritten, mentions_data_root = _rewrite_unit_rw_paths(orig_tokens, env)
-            orig_clean = [tok.lstrip("-") for tok in orig_tokens]
-            if rewritten != orig_clean:
-                if mentions_data_root:
-                    lines.append(f"ProtectHome={_protect_home_for_data_root(env.data_root)}")
-                lines.append("ReadWritePaths=")
-                lines.append(f"ReadWritePaths={' '.join(rewritten)}")
+        if orig_tokens and rewritten != orig_clean:
+            if mentions_data_root:
+                lines.append(f"ProtectHome={_protect_home_for_data_root(env.data_root)}")
+            lines.append("ReadWritePaths=")
+            lines.append(f"ReadWritePaths={' '.join(rewritten)}")
         lines.append("")
         return "\n".join(lines).encode("utf-8")
 
     env_overrides: list[str] = []
-    data_base = env.data_root.rstrip("/")
     for entry in env_entries:
         if entry == "SILVASONIC_NETWORK_HELPER_SOCKET_GROUP=silvasonic":
             env_overrides.append(
@@ -3309,7 +3401,7 @@ def _render_stage2_unit_dropin(
             env_overrides.append(
                 f"Environment=SILVASONIC_NETWORK_HELPER_ALLOWED_USERS={owner.user}"
             )
-        elif data_base != "/var/lib/silvasonic" and entry.startswith(
+        elif custom_data_root and entry.startswith(
             "SILVASONIC_NETWORK_HELPER_STATE_PATH=/var/lib/silvasonic/"
         ):
             suffix = entry[len("SILVASONIC_NETWORK_HELPER_STATE_PATH=/var/lib/silvasonic") :]
@@ -3317,22 +3409,25 @@ def _render_stage2_unit_dropin(
                 f"Environment=SILVASONIC_NETWORK_HELPER_STATE_PATH={data_base}{suffix}"
             )
     if env_overrides:
-        lines = [
-            "# Managed by silvasonic deploy/native/install.py — do not edit by hand.",
-            "[Service]",
-            *env_overrides,
-        ]
         orig_tokens = []
         for entry in svc.get("ReadWritePaths", []):
             orig_tokens.extend(entry.split())
+        rewritten = []
+        mentions_data_root = False
+        orig_clean = []
         if orig_tokens:
             rewritten, mentions_data_root = _rewrite_unit_rw_paths(orig_tokens, env)
             orig_clean = [tok.lstrip("-") for tok in orig_tokens]
-            if rewritten != orig_clean:
-                if mentions_data_root:
-                    lines.append(f"ProtectHome={_protect_home_for_data_root(env.data_root)}")
-                lines.append("ReadWritePaths=")
-                lines.append(f"ReadWritePaths={' '.join(rewritten)}")
+
+        lines = ["# Managed by silvasonic deploy/native/install.py — do not edit by hand."]
+        if custom_data_root and mentions_data_root:
+            lines.extend(["[Unit]", f"RequiresMountsFor={env.data_root}"])
+        lines.extend(["[Service]", *env_overrides])
+        if orig_tokens and rewritten != orig_clean:
+            if mentions_data_root:
+                lines.append(f"ProtectHome={_protect_home_for_data_root(env.data_root)}")
+            lines.append("ReadWritePaths=")
+            lines.append(f"ReadWritePaths={' '.join(rewritten)}")
         lines.append("")
         return "\n".join(lines).encode("utf-8")
 
@@ -3384,102 +3479,6 @@ def _render_ram_dropin(unit_name: str, limits: tuple[int, int], mem_total_mib: i
         "",
     ]
     return "\n".join(lines).encode("utf-8")
-
-
-def _extract_data_root_subdirs(
-    desired: dict[str, bytes], *, stage2: bool, data_root: str = "/var/lib/silvasonic"
-) -> list[str]:
-    """Return sorted data-root subdirectories named by non-root units in ``desired`` (B3, M1)."""
-    _ = data_root
-    subdirs: set[str] = {"recorder"}
-    if stage2:
-        subdirs.add("models")
-    for rel, content in desired.items():
-        if not rel.startswith("etc/systemd/system/") or not rel.endswith(".service"):
-            continue
-        if "/" in rel.removeprefix("etc/systemd/system/"):
-            continue
-        svc = _parse_service_section(content.decode("utf-8", errors="replace"))
-        if "root" in svc.get("User", []):
-            continue
-        for entry in svc.get("ReadWritePaths", []):
-            for tok in entry.split():
-                clean = tok.lstrip("-")
-                if clean.startswith("/var/lib/silvasonic/"):
-                    rest = clean[len("/var/lib/silvasonic/") :]
-                    first = rest.split("/", 1)[0]
-                    if first and first not in (".", ".."):
-                        subdirs.add(first)
-    return sorted(subdirs)
-
-
-def _extract_root_data_root_subdirs(desired: dict[str, bytes], *, data_root: str) -> list[str]:
-    """Return data-root subdirs for ``User=root`` units under a custom ``data_root`` (M1)."""
-    if data_root.rstrip("/") == "/var/lib/silvasonic":
-        return []
-    subdirs: set[str] = set()
-    for rel, content in desired.items():
-        if not rel.startswith("etc/systemd/system/") or not rel.endswith(".service"):
-            continue
-        if "/" in rel.removeprefix("etc/systemd/system/"):
-            continue
-        svc = _parse_service_section(content.decode("utf-8", errors="replace"))
-        if "root" not in svc.get("User", []):
-            continue
-        for entry in svc.get("ReadWritePaths", []):
-            for tok in entry.split():
-                clean = tok.lstrip("-")
-                if clean.startswith("/var/lib/silvasonic/"):
-                    rest = clean[len("/var/lib/silvasonic/") :]
-                    first = rest.split("/", 1)[0]
-                    if first and first not in (".", ".."):
-                        subdirs.add(first)
-    return sorted(subdirs)
-
-
-def _ensure_root_only_data_subdir(data_root_dir: Path, subdir: str) -> None:
-    """Create ``data_root_dir / subdir`` as ``root:root 0700`` without following symlinks (M1)."""
-    if not subdir or subdir in (".", "..") or "/" in subdir or "\x00" in subdir:
-        raise InstallerError(EXIT_ERROR, f"invalid root-only data subdir {subdir!r}")
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-    try:
-        root_fd = os.open(data_root_dir, flags)
-    except OSError as exc:
-        raise InstallerError(
-            EXIT_ERROR, f"cannot open data root {data_root_dir} safely: {exc}"
-        ) from exc
-    try:
-        created = False
-        try:
-            os.mkdir(subdir, 0o700, dir_fd=root_fd)
-            created = True
-        except FileExistsError:
-            created = False
-        try:
-            sub_fd = os.open(subdir, flags, dir_fd=root_fd)
-        except OSError as exc:
-            raise InstallerError(
-                EXIT_ERROR,
-                f"refusing symlink or non-directory '{data_root_dir / subdir}' below data root",
-            ) from exc
-        try:
-            if created:
-                os.fchmod(sub_fd, 0o700)
-                if os.geteuid() == 0:
-                    os.fchown(sub_fd, 0, 0)
-            elif os.geteuid() == 0:
-                st = os.fstat(sub_fd)
-                if st.st_uid != 0 or (st.st_mode & 0o077) != 0:
-                    raise InstallerError(
-                        EXIT_PRECONDITION,
-                        f"refusing insecure root-service directory '{data_root_dir / subdir}' "
-                        f"(uid={st.st_uid}, mode={oct(st.st_mode & 0o7777)}); "
-                        "expected root:root 0700",
-                    )
-        finally:
-            os.close(sub_fd)
-    finally:
-        os.close(root_fd)
 
 
 def _is_stale_stage1_dropin_text(text: str, env: StationEnv) -> bool:
@@ -3628,25 +3627,36 @@ def _ensure_encryption_key(
     return key_path, True
 
 
-def _render_dropin(env: StationEnv, owner: OwnerInfo) -> bytes:
-    """Render the Recorder unit drop-in from ``station.env`` and the data root's owner."""
+def _render_dropin(env: StationEnv, owner: OwnerInfo) -> bytes | None:
+    """Render the Recorder unit drop-in on deviating hosts; ``None`` on standard hosts."""
+    if not _is_deviating_host(env, owner):
+        return None
     protect_home = _protect_home_for_data_root(env.data_root)
-    recorder_dir = f"{env.data_root.rstrip('/')}/recorder"
-    lines = [
-        "# Managed by silvasonic deploy/native/install.py — do not edit by hand.",
-        "[Service]",
-        f"User={owner.user}",
-        f"Group={owner.group}",
-        f"ProtectHome={protect_home}",
-        "ReadWritePaths=",
-        f"ReadWritePaths={env.runtime_path} {recorder_dir}",
-        "",
-    ]
+    data_base = env.data_root.rstrip("/")
+    recorder_dir = f"{data_base}/recorder"
+    lines = ["# Managed by silvasonic deploy/native/install.py — do not edit by hand."]
+    if data_base != _DEFAULT_DATA_ROOT:
+        lines.extend(["[Unit]", f"RequiresMountsFor={env.data_root}"])
+    lines.extend(
+        [
+            "[Service]",
+            f"User={owner.user}",
+            f"Group={owner.group}",
+            f"ProtectHome={protect_home}",
+            "ReadWritePaths=",
+            f"ReadWritePaths={env.runtime_path} {recorder_dir}",
+            "",
+        ]
+    )
     return "\n".join(lines).encode("utf-8")
 
 
 def _render_tmpfiles(raw_text: str, env: StationEnv, owner: OwnerInfo) -> bytes:
-    """Substitute the station owner and runtime path into a release's ``tmpfiles.d`` entry."""
+    """Render ``tmpfiles.d`` verbatim on standard hosts, or substitute owner and paths."""
+    if not _is_deviating_host(env, owner):
+        return raw_text.encode("utf-8")
+    data_base = env.data_root.rstrip("/")
+    runtime_base = env.runtime_path.rstrip("/")
     rendered: list[str] = []
     for line in raw_text.splitlines():
         stripped = line.strip()
@@ -3656,15 +3666,24 @@ def _render_tmpfiles(raw_text: str, env: StationEnv, owner: OwnerInfo) -> bytes:
         parts = line.split()
         if len(parts) >= 5:
             path_col = parts[1]
-            if path_col == "/run/silvasonic":
+            if path_col == _DEFAULT_RUNTIME_PATH:
                 parts[1] = env.runtime_path
-            elif path_col.startswith("/run/silvasonic/"):
-                suffix = path_col[len("/run/silvasonic") :]
-                parts[1] = f"{env.runtime_path.rstrip('/')}{suffix}"
-            if parts[3] == "silvasonic":
+            elif path_col.startswith(f"{_DEFAULT_RUNTIME_PATH}/"):
+                suffix = path_col[len(_DEFAULT_RUNTIME_PATH) :]
+                parts[1] = f"{runtime_base}{suffix}"
+            elif path_col == _DEFAULT_DATA_ROOT:
+                parts[1] = env.data_root
+            elif path_col.startswith(f"{_DEFAULT_DATA_ROOT}/"):
+                suffix = path_col[len(_DEFAULT_DATA_ROOT) :]
+                parts[1] = f"{data_base}{suffix}"
+            if parts[3] == _DEFAULT_STATION_USER:
                 parts[3] = owner.user
-            if parts[4] == "silvasonic":
+            elif parts[3] == f":{_DEFAULT_STATION_USER}":
+                parts[3] = f":{owner.user}"
+            if parts[4] == _DEFAULT_STATION_GROUP:
                 parts[4] = owner.group
+            elif parts[4] == f":{_DEFAULT_STATION_GROUP}":
+                parts[4] = f":{owner.group}"
             rendered.append(" ".join(parts))
         else:
             rendered.append(line)
@@ -3696,6 +3715,8 @@ def _desired_host_files_from_mapping(
             elif subdir == "tmpfiles":
                 text = files[rel].decode("utf-8")
                 desired[f"etc/tmpfiles.d/{filename}"] = _render_tmpfiles(text, env, owner)
+            elif subdir == "sysusers":
+                desired[f"{_SYSUSERS_DIR_REL}/{filename}"] = files[rel]
             elif stage2 and subdir == "caddy" and filename == "Caddyfile":
                 desired["etc/caddy/Caddyfile"] = _render_caddyfile(files[rel], caddy_version)
             elif stage2 and subdir == "journald":
@@ -3736,7 +3757,9 @@ def _desired_host_files_from_mapping(
         if "/" in unit_name:
             continue
         if unit_name == "silvasonic-recorder@.service":
-            desired[_DROPIN_FILE_REL] = _render_dropin(env, owner)
+            rec_dropin = _render_dropin(env, owner)
+            if rec_dropin is not None:
+                desired[_DROPIN_FILE_REL] = rec_dropin
         elif unit_name.endswith(".service"):
             dropin = _render_stage2_unit_dropin(unit_name, desired[rel].decode("utf-8"), env, owner)
             if dropin is not None:
@@ -3801,7 +3824,7 @@ def _desired_host_files(
                 continue
             files[rel] = src.read_bytes()
 
-    for subdir in ("systemd", "udev", "tmpfiles"):
+    for subdir in ("systemd", "udev", "tmpfiles", "sysusers"):
         _collect_dir(f"deploy/native/{subdir}")
     if stage2:
         for rel_dir in (
@@ -4703,50 +4726,6 @@ def apply_host_files(
     obsolete = sorted(previous_managed - set(desired))
     updated_preserved: dict[str, dict[str, Any]] = dict(preserved_before)
 
-    # Ensure required data-root subdirectories exist as owner without altering existing ones (B3).
-    data_root_dir = under_root(root, env.data_root)
-    for subdir in _extract_data_root_subdirs(desired, stage2=is_stage2, data_root=env.data_root):
-        target_dir = data_root_dir / subdir
-        try:
-            dir_st: os.stat_result | None = os.lstat(target_dir)
-        except FileNotFoundError:
-            dir_st = None
-        if dir_st is not None:
-            if stat.S_ISLNK(dir_st.st_mode):
-                raise InstallerError(EXIT_ERROR, f"refusing symlink '{target_dir}' below data root")
-            if not stat.S_ISDIR(dir_st.st_mode):
-                raise InstallerError(
-                    EXIT_ERROR, f"refusing non-directory '{target_dir}' below data root"
-                )
-        else:
-            if actions is not None:
-                actions.append(f"mkdir {target_dir}")
-            if not dry_run:
-                _ensure_data_root_dir_as_owner(data_root_dir, [subdir], owner, mode=0o755)
-
-    # Root-service state dirs under a custom data root (e.g. network-helper/) MUST be
-    # root:root 0700 per ADR-0042 §2.4 — never created owned by the station user (M1).
-    for subdir in _extract_root_data_root_subdirs(desired, data_root=env.data_root):
-        target_dir = data_root_dir / subdir
-        try:
-            dir_st = os.lstat(target_dir)
-        except FileNotFoundError:
-            dir_st = None
-        if dir_st is not None:
-            if stat.S_ISLNK(dir_st.st_mode):
-                raise InstallerError(EXIT_ERROR, f"refusing symlink '{target_dir}' below data root")
-            if not stat.S_ISDIR(dir_st.st_mode):
-                raise InstallerError(
-                    EXIT_ERROR, f"refusing non-directory '{target_dir}' below data root"
-                )
-            if not dry_run:
-                _ensure_root_only_data_subdir(data_root_dir, subdir)
-        else:
-            if actions is not None:
-                actions.append(f"mkdir {target_dir} (mode 0700 root:root)")
-            if not dry_run:
-                _ensure_root_only_data_subdir(data_root_dir, subdir)
-
     encryption_key_path: Path | None = None
     encryption_key_created = False
     if is_stage2:
@@ -4952,9 +4931,12 @@ def apply_host_files(
     if final_preserved:
         final_state_obj["preserved"] = final_preserved
     state_payload = (json.dumps(final_state_obj, indent=2) + "\n").encode("utf-8")
+    sysusers_entries = sorted(rel for rel in desired if rel.startswith(f"{_SYSUSERS_DIR_REL}/"))
     tmpfiles_entries = sorted(rel for rel in desired if rel.startswith("etc/tmpfiles.d/"))
     if need_reload:
         if actions is not None:
+            for rel in sysusers_entries:
+                actions.append(f"run systemd-sysusers {root / rel}")
             actions.append("run systemctl daemon-reload")
             actions.append("run udevadm control --reload")
             for rel in tmpfiles_entries:
@@ -4963,6 +4945,8 @@ def apply_host_files(
                 actions.append("run systemctl restart systemd-journald")
 
         if not dry_run:
+            for rel in sysusers_entries:
+                _run_tool(["systemd-sysusers", str(root / rel)])
             _run_tool(["systemctl", "daemon-reload"])
             _run_tool(["udevadm", "control", "--reload"])
             for rel in tmpfiles_entries:
@@ -8251,6 +8235,190 @@ def _start_stage2_target(
     return ["silvasonic.target"]
 
 
+def _lookup_user_group(root: Path, user: str, group: str) -> OwnerInfo | None:
+    """Resolve ``user`` and ``group`` from ``<root>/etc/{passwd,group}`` or host NSS."""
+    if root != Path("/"):
+        passwd_path = root / "etc" / "passwd"
+        group_path = root / "etc" / "group"
+        uid_val: int | None = None
+        gid_val: int | None = None
+        if passwd_path.is_file() and not passwd_path.is_symlink():
+            for line in passwd_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                parts = line.split(":")
+                if len(parts) >= 4 and parts[0] == user and parts[2].isdigit():
+                    uid_val = int(parts[2])
+                    break
+        if group_path.is_file() and not group_path.is_symlink():
+            for line in group_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                parts = line.split(":")
+                if len(parts) >= 3 and parts[0] == group and parts[2].isdigit():
+                    gid_val = int(parts[2])
+                    break
+        if uid_val is not None and gid_val is not None:
+            return OwnerInfo(uid=uid_val, gid=gid_val, user=user, group=group)
+    try:
+        pw = pwd.getpwnam(user)
+        gr = grp.getgrnam(group)
+        return OwnerInfo(uid=pw.pw_uid, gid=gr.gr_gid, user=pw.pw_name, group=gr.gr_name)
+    except KeyError:
+        return None
+
+
+def _extract_release_sysusers_and_tmpfiles(
+    files: dict[str, bytes],
+) -> tuple[dict[str, bytes], dict[str, bytes]]:
+    """Return ``(sysusers_files, tmpfiles_files)`` keyed by basename from tarball bytes."""
+    sysusers: dict[str, bytes] = {}
+    tmpfiles: dict[str, bytes] = {}
+    for rel in sorted(files):
+        parts = rel.split("/")
+        if len(parts) == 4 and parts[0] == "deploy" and parts[1] == "native":
+            if parts[2] == "sysusers":
+                sysusers[parts[3]] = files[rel]
+            elif parts[2] == "tmpfiles":
+                tmpfiles[parts[3]] = files[rel]
+    return sysusers, tmpfiles
+
+
+def _tmpfiles_declared_data_dirs(rendered_bytes: bytes, data_root: str) -> list[str]:
+    """Return paths at or below ``data_root`` declared with ``d`` in rendered ``tmpfiles.d``."""
+    base = data_root.rstrip("/")
+    declared: list[str] = []
+    for raw_line in rendered_bytes.decode("utf-8", errors="replace").splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        parts = stripped.split()
+        if len(parts) >= 2 and parts[0] == "d":
+            p = parts[1].rstrip("/") or "/"
+            if p == base or p.startswith(f"{base}/"):
+                declared.append(p)
+    return declared
+
+
+def _release_can_bootstrap_data_root(files: dict[str, bytes], env: StationEnv) -> bool:
+    """Return True if the release ships ``tmpfiles.d`` declaring ``env.data_root``."""
+    _sysusers, tmpfiles = _extract_release_sysusers_and_tmpfiles(files)
+    if not tmpfiles:
+        return False
+    probe_owner = OwnerInfo(
+        uid=450, gid=450, user=_DEFAULT_STATION_USER, group=_DEFAULT_STATION_GROUP
+    )
+    for raw in tmpfiles.values():
+        rendered = _render_tmpfiles(raw.decode("utf-8"), env, probe_owner)
+        if env.data_root.rstrip("/") in _tmpfiles_declared_data_dirs(rendered, env.data_root):
+            return True
+    return False
+
+
+def _bootstrap_user_and_dirs(
+    root: Path,
+    env: StationEnv,
+    files: dict[str, bytes],
+    *,
+    existing_owner: OwnerInfo | None,
+    dry_run: bool,
+    actions: list[str],
+) -> OwnerInfo:
+    """Apply release ``sysusers.d`` and ``tmpfiles.d`` before needing user or data dirs (R1).
+
+    Applies only the release's own ``sysusers.d`` / ``tmpfiles.d`` files via a
+    root-only temporary directory under ``<root>/run`` (leaving ``/etc`` untouched
+    until ``apply_host_files`` runs after ``current`` switches). Preserves any
+    existing user UID/GID and existing directory owner/mode.
+    """
+    sysusers_files, tmpfiles_files = _extract_release_sysusers_and_tmpfiles(files)
+    data_root_dir = under_root(root, env.data_root)
+
+    need_sysusers = bool(sysusers_files) and (
+        existing_owner is None
+        or (
+            root == Path("/")
+            and _lookup_user_group(root, _DEFAULT_STATION_USER, _DEFAULT_STATION_GROUP) is None
+        )
+    )
+
+    tmp_dir: Path | None = None
+
+    def _ensure_bootstrap_tmp_dir() -> Path:
+        nonlocal tmp_dir
+        if tmp_dir is None:
+            run_dir = root / "run"
+            _ensure_dir_mode(run_dir, mode=0o755, root=root)
+            candidate = run_dir / f".silvasonic-bootstrap-{os.getpid()}-{secrets.token_hex(4)}"
+            os.mkdir(candidate, 0o700)
+            if os.geteuid() == 0:
+                os.chown(candidate, 0, 0)
+            tmp_dir = candidate
+        return tmp_dir
+
+    try:
+        if need_sysusers:
+            for name, payload in sorted(sysusers_files.items()):
+                if dry_run:
+                    actions.append(f"run systemd-sysusers <release:sysusers/{name}>")
+                else:
+                    bdir = _ensure_bootstrap_tmp_dir()
+                    conf_path = bdir / f"sysusers-{name}"
+                    _atomic_write_bytes(conf_path, payload, mode=0o644, uid=0, gid=0, root=root)
+                    actions.append(f"run systemd-sysusers {conf_path}")
+                    _run_tool(["systemd-sysusers", str(conf_path)])
+
+        if existing_owner is not None:
+            bootstrap_owner = existing_owner
+        else:
+            resolved = _lookup_user_group(root, _DEFAULT_STATION_USER, _DEFAULT_STATION_GROUP)
+            if resolved is not None:
+                bootstrap_owner = resolved
+            elif dry_run or (root != Path("/") and need_sysusers):
+                bootstrap_owner = OwnerInfo(
+                    uid=450,
+                    gid=450,
+                    user=_DEFAULT_STATION_USER,
+                    group=_DEFAULT_STATION_GROUP,
+                )
+            else:
+                raise InstallerError(
+                    EXIT_PRECONDITION,
+                    f"station user '{_DEFAULT_STATION_USER}' does not exist and could not be "
+                    "created from release sysusers.d",
+                )
+
+        rendered_tmpfiles: list[tuple[str, bytes, list[str]]] = []
+        missing_any_dir = not data_root_dir.exists()
+        for name, payload in sorted(tmpfiles_files.items()):
+            rendered = _render_tmpfiles(payload.decode("utf-8"), env, bootstrap_owner)
+            declared = _tmpfiles_declared_data_dirs(rendered, env.data_root)
+            if any(not under_root(root, p).exists() for p in declared):
+                missing_any_dir = True
+            rendered_tmpfiles.append((name, rendered, declared))
+
+        if missing_any_dir:
+            if not rendered_tmpfiles and not data_root_dir.exists():
+                raise InstallerError(
+                    EXIT_PRECONDITION,
+                    f"data root does not exist or is not a directory: {data_root_dir}",
+                )
+            for name, rendered, declared in rendered_tmpfiles:
+                if not declared and data_root_dir.exists():
+                    continue
+                if dry_run:
+                    actions.append(f"run systemd-tmpfiles --create <release:tmpfiles/{name}>")
+                else:
+                    bdir = _ensure_bootstrap_tmp_dir()
+                    conf_path = bdir / f"tmpfiles-{name}"
+                    _atomic_write_bytes(conf_path, rendered, mode=0o644, uid=0, gid=0, root=root)
+                    actions.append(f"run systemd-tmpfiles --create {conf_path}")
+                    _run_tool(["systemd-tmpfiles", "--create", str(conf_path)])
+
+        if dry_run and existing_owner is None:
+            return bootstrap_owner
+        return resolve_data_root_owner(root, env.data_root)
+    finally:
+        if tmp_dir is not None and tmp_dir.exists():
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
 def cmd_install(args: argparse.Namespace) -> dict[str, Any]:
     """Verify, unpack, test ``--version``/venv, switch ``current``, apply host files, restart."""
     root: Path = args.root
@@ -8302,19 +8470,27 @@ def cmd_install(args: argparse.Namespace) -> dict[str, Any]:
     # First run on a clean root: verify tarball and Stage 2 preconditions in memory before
     # creating the lock file so invalid tarballs or unmet preconditions leave zero bytes written.
     env = read_station_env(root)
-    owner = resolve_data_root_owner(root, env.data_root)
+    data_root_dir = under_root(root, env.data_root)
+    owner_pre: OwnerInfo | None = (
+        resolve_data_root_owner(root, env.data_root)
+        if (data_root_dir.exists() or data_root_dir.is_symlink())
+        else None
+    )
     manifest, files, release_id = _read_and_verify_tarball(tarball_path)
+    if owner_pre is None and not _release_can_bootstrap_data_root(files, env):
+        resolve_data_root_owner(root, env.data_root)
     _check_installed_release_conflict(root, release_id, manifest, files["manifest.json"])
     _read_managed_host_state_raw(root)
     current_before_preflight = _read_symlink_release(root, _CURRENT_REL)
     if is_stage2_manifest(manifest):
+        _check_gateway_env(root)
         caddy_exec_path = _resolve_caddy_binary_path_from_mapping(files, root=root)
         _check_caddy_version(root, caddy_exec_path)
         _read_host_mem_total_mib(root)
         _check_no_running_containers(
             root,
             env,
-            owner,
+            owner_pre,
             current_before=current_before_preflight,
             containers_stopped=containers_stopped,
         )
@@ -8331,7 +8507,7 @@ def cmd_install(args: argparse.Namespace) -> dict[str, Any]:
             tarball_path=tarball_path,
             check_timeout_s=check_timeout_s,
             dry_run=False,
-            preloaded=(env, owner, manifest, files, release_id),
+            preloaded=(env, owner_pre, manifest, files, release_id),
             models_cache=models_cache,
             skip_models=skip_models,
             offline_models=offline_models,
@@ -8347,7 +8523,9 @@ def _cmd_install_unlocked(
     tarball_path: Path,
     check_timeout_s: float,
     dry_run: bool,
-    preloaded: tuple[StationEnv, OwnerInfo, dict[str, Any], dict[str, bytes], str] | None = None,
+    preloaded: (
+        tuple[StationEnv, OwnerInfo | None, dict[str, Any], dict[str, bytes], str] | None
+    ) = None,
     models_cache: Path | None = None,
     skip_models: bool = False,
     offline_models: bool = False,
@@ -8358,11 +8536,18 @@ def _cmd_install_unlocked(
     actions: list[str] = actions_out if actions_out is not None else []
 
     if preloaded is not None:
-        env, owner, manifest, files, release_id = preloaded
+        env, owner_pre, manifest, files, release_id = preloaded
     else:
         env = read_station_env(root)
-        owner = resolve_data_root_owner(root, env.data_root)
+        data_root_dir = under_root(root, env.data_root)
+        owner_pre = (
+            resolve_data_root_owner(root, env.data_root)
+            if (data_root_dir.exists() or data_root_dir.is_symlink())
+            else None
+        )
         manifest, files, release_id = _read_and_verify_tarball(tarball_path)
+        if owner_pre is None and not _release_can_bootstrap_data_root(files, env):
+            resolve_data_root_owner(root, env.data_root)
 
     is_stage2 = is_stage2_manifest(manifest)
     current_before = _read_symlink_release(root, _CURRENT_REL)
@@ -8374,16 +8559,17 @@ def _cmd_install_unlocked(
     _check_installed_release_conflict(root, release_id, manifest, files["manifest.json"])
     _read_managed_host_state_raw(root)
 
-    # Stage 2 / cross-stage preflight checks (B1, B2, C1, C2): always enforce before any mutation.
+    # Stage 2 / cross-stage preflight checks (B1, B2, C1, C2, R8): enforce before any mutation.
     caddy_version: tuple[int, int, int] | None = None
     if is_stage2:
+        _check_gateway_env(root)
         caddy_exec_path = _resolve_caddy_binary_path_from_mapping(files, root=root)
         caddy_version, _ = _check_caddy_version(root, caddy_exec_path)
         _read_host_mem_total_mib(root)
         _check_no_running_containers(
             root,
             env,
-            owner,
+            owner_pre,
             current_before=current_before,
             containers_stopped=containers_stopped,
         )
@@ -8393,6 +8579,16 @@ def _cmd_install_unlocked(
             is_stage2=False,
             current_before=current_before,
         )
+
+    # R1: Apply release sysusers.d and tmpfiles.d before needing user or directories.
+    owner = _bootstrap_user_and_dirs(
+        root,
+        env,
+        files,
+        existing_owner=owner_pre,
+        dry_run=dry_run,
+        actions=actions,
+    )
 
     pruned_backups: list[str] = []
     warnings: list[str] = []
