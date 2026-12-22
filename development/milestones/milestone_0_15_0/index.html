@@ -4310,6 +4310,34 @@
 
               
             
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../research/container_exit_inventory/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Container Exit Inventory 2026-12
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
           </ul>
         </nav>
       
@@ -4927,7 +4955,7 @@
 <h1 id="milestone-v0150-bats">Milestone v0.15.0 — Bats<a class="headerlink" href="#milestone-v0150-bats" title="Permanent link">&para;</a></h1>
 <blockquote>
 <p><strong>Target:</strong> v0.15.0 — On-device bat classification with a permissive model, in the MVP</p>
-<p><strong>Status:</strong> 🧩 Begun (the bat worker <code>bats</code> is on <code>dev</code> since 2026-12-05; 8 of 14 tasks done as of <code>dev</code> <code>f1266e5f</code>, 2026-12-06. Its module is seeded switched off and stays off on every station until the points of <a href="#before-bats-is-switched-on">Before bats is switched on</a> are settled)</p>
+<p><strong>Status:</strong> 🧩 Begun (the bat worker <code>bats</code> is on <code>dev</code> since 2026-12-05; 9 of 14 tasks done. Its module is seeded switched off and stays off on every station until the points of <a href="#before-bats-is-switched-on">Before bats is switched on</a> are settled)</p>
 <p><strong>References:</strong> <a href="../../../adr/0046-permissive-analysis-models/">ADR-0046</a>, <a href="../../../adr/0011-audio-recording-strategy/">ADR-0011</a>, <a href="../../../adr/0018-worker-pull-orchestration/">ADR-0018</a>, <a href="../../../adr/0020-resource-limits-qos/">ADR-0020</a>, <a href="../../../adr/0045-rust-signal-kernels/">ADR-0045</a>, <a href="../../../services/bats/">Bats service spec</a>, <a href="https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md">ROADMAP.md</a></p>
 <p><strong>User Stories:</strong> <a href="../../../user_stories/bats/">Bats Stories</a></p>
 </blockquote>
@@ -4984,7 +5012,7 @@
 <ul>
 <li>[x] Discover › Bats in the web interface shows bat detections (<a href="../../../arch/web_interface_shell/">Shell and Interaction Model</a>) (the group switch All · Birds · Bats filters by taxon group, <code>10deb1ab</code>, <code>web/src/lib/discover/filters.test.ts</code>; Timeline marks and filters recordings with ultrasonic activity, <code>b9707aa0</code>, <code>9ce3fe92</code>)</li>
 <li>[ ] Spectrogram of an ultrasonic detection, drawn on the station (first candidate of ADR-0045). Built: the station draws a recording's spectrogram from the Raw stream, ultrasound included, in NumPy (<code>GET /recordings/{id}/spectrogram</code>, <code>b46db726</code>); Timeline and a recording's inspector show it up to 150 kHz (<code>271a0508</code>). Left: a detection's inspector plays the clip but shows no spectrogram of it. Whether the drawing needs a Rust kernel (ADR-0045) is not measured</li>
-<li>[ ] Bats made audible for listening by time expansion, in the app: the raw samples played at a tenth of their rate, for clips and short windows (decided 2026-12-06 after a probe in Chromium and Firefox, <a href="../../../arch/frontend_features/#listening-to-bats-time-expansion">Listening to bats</a>). Not built</li>
+<li>[x] Bats made audible for listening by time expansion, in the app: the raw samples played at a tenth of their rate, for clips and short windows (decided 2026-12-06 after a probe in Chromium and Firefox, <a href="../../../arch/frontend_features/#listening-to-bats-time-expansion">Listening to bats</a>). Built in <code>web/src/lib/audio/</code> (<code>wav.ts</code>, <code>flac.ts</code>, <code>time-expansion.ts</code>, <code>TimeExpansionPlayer.svelte</code>) for detection and recording inspectors above 96 kHz, with HTTP <code>Range</code> windowing (<code>&lt;= 10 s</code>, <code>&lt; 60 MB</code>), unit tests (<code>web/src/lib/audio/time-expansion.test.ts</code>), and desktop/phone browser specs (<code>web/e2e/time-expansion.spec.ts</code>)</li>
 </ul>
 <hr />
 <h2 id="before-bats-is-switched-on">Before bats is switched on<a class="headerlink" href="#before-bats-is-switched-on" title="Permanent link">&para;</a></h2>
