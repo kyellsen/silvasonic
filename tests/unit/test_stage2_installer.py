@@ -12319,3 +12319,362 @@ class TestAdr0056P2Review3Fixes:
         assert ["stop", "silvasonic.target"] in sys_b, sys_b
         stop_idx = sys_b.index(["stop", "silvasonic.target"])
         assert ["restart", "silvasonic.target"] not in sys_b[stop_idx + 1 :], sys_b
+
+
+@pytest.mark.unit
+class TestAdr0056P3UserDirectoriesMountsAndOptionalEnv:
+    """ADR-0056 P3 (R1, R3, R4, R5, R8): sysusers/tmpfiles, optional station.env, and mounts."""
+
+    def test_r3_read_station_env_optional_file_operator_only_and_both_keys(
+        self, tmp_path: Path
+    ) -> None:
+        """R3: read_station_env accepts no file, operator-only file, and both path keys."""
+        inst = _load_module("silvasonic_install_p3_r3", _INSTALL_SCRIPT)
+
+        # 1. Absent station.env -> built-in ADR-0042 defaults.
+        r_none = tmp_path / "root-none"
+        r_none.mkdir()
+        env_none = inst.read_station_env(r_none)
+        assert env_none.data_root == "/var/lib/silvasonic"
+        assert env_none.runtime_path == "/run/silvasonic"
+
+        # 2. File holding only operator keys -> built-in defaults, file untouched.
+        r_op = tmp_path / "root-op"
+        env_file = r_op / "etc" / "silvasonic" / "station.env"
+        env_file.parent.mkdir(parents=True)
+        op_content = (
+            "SILVASONIC_API_WRITES_ENABLED=true\nSILVASONIC_ARCHIVE_BUDGET_BYTES=10737418240\n"
+        )
+        env_file.write_text(op_content, encoding="utf-8")
+        env_op = inst.read_station_env(r_op)
+        assert env_op.data_root == "/var/lib/silvasonic"
+        assert env_op.runtime_path == "/run/silvasonic"
+
+        # 3. File holding both path keys plus an operator key -> parsed & validated.
+        r_both = tmp_path / "root-both"
+        both_file = r_both / "etc" / "silvasonic" / "station.env"
+        both_file.parent.mkdir(parents=True)
+        both_file.write_text(
+            "SILVASONIC_DATA_ROOT=/srv/silvasonic-alt\n"
+            "SILVASONIC_RUNTIME_PATH=/run/silvasonic-alt\n"
+            "SILVASONIC_API_WRITES_ENABLED=true\n",
+            encoding="utf-8",
+        )
+        env_both = inst.read_station_env(r_both)
+        assert env_both.data_root == "/srv/silvasonic-alt"
+        assert env_both.runtime_path == "/run/silvasonic-alt"
+
+        # 4. Present but invalid path key still raises EXIT_PRECONDITION.
+        r_bad = tmp_path / "root-bad"
+        bad_file = r_bad / "etc" / "silvasonic" / "station.env"
+        bad_file.parent.mkdir(parents=True)
+        bad_file.write_text("SILVASONIC_DATA_ROOT=relative/path\n", encoding="utf-8")
+        with pytest.raises(inst.InstallerError) as exc_info:
+            inst.read_station_env(r_bad)
+        assert exc_info.value.code == inst.EXIT_PRECONDITION
+
+    def test_r8_empty_root_without_gateway_env_refuses_before_writing_anything(
+        self, tmp_path: Path
+    ) -> None:
+        """R8: Stage 2 install on bare root without gateway.env refuses with zero changes."""
+        root = tmp_path / "bare-root"
+        root.mkdir()
+        _write_meminfo(root, 4096)
+        bin_dir, log_file, _ = _install_fake_tools(tmp_path, root=root)
+        tb, _ = _build_stage2_tarball(tmp_path, stage=2)
+
+        before_tree = sorted(p.relative_to(root).as_posix() for p in root.rglob("*"))
+        code, out = _run_installer(
+            bin_dir, ["--root", str(root), "install", "--skip-models", str(tb)]
+        )
+        after_tree = sorted(p.relative_to(root).as_posix() for p in root.rglob("*"))
+
+        assert code == 3, out
+        assert out["ok"] is False
+        assert "gateway.env" in out["error"].lower(), out
+        assert after_tree == before_tree, f"root mutated on refusal: {after_tree} vs {before_tree}"
+        assert _read_calls(log_file) == []
+
+    def test_r4_standard_host_writes_no_station_dropins_and_deviating_writes_mounts(
+        self, tmp_path: Path
+    ) -> None:
+        """R4 & ADR-0056 §2.6: standard host gets no 10-silvasonic-station.conf; deviating does."""
+        inst = _load_module("silvasonic_install_p3_r4", _INSTALL_SCRIPT)
+        std_env = inst.StationEnv(data_root="/var/lib/silvasonic", runtime_path="/run/silvasonic")
+        std_owner = inst.OwnerInfo(uid=450, gid=450, user="silvasonic", group="silvasonic")
+        dev_env = inst.StationEnv(
+            data_root="/srv/silvasonic-alt", runtime_path="/run/silvasonic-alt"
+        )
+        dev_owner = inst.OwnerInfo(uid=2042, gid=2042, user="station_alt", group="station_alt")
+
+        source_files: dict[str, bytes] = {}
+        for rel_dir in (
+            "deploy/native/systemd",
+            "deploy/native/udev",
+            "deploy/native/tmpfiles",
+            "deploy/native/sysusers",
+            "deploy/native/stage2/systemd",
+            "deploy/native/stage2/caddy",
+            "deploy/native/stage2/caddy/caddy.service.d",
+            "deploy/native/stage2/journald",
+        ):
+            src_dir = _ROOT / rel_dir
+            if src_dir.is_dir():
+                for src in sorted(src_dir.iterdir()):
+                    if src.is_file():
+                        source_files[f"{rel_dir}/{src.name}"] = src.read_bytes()
+
+        # Standard host: zero 10-silvasonic-station.conf drop-ins, verbatim tmpfiles + sysusers.
+        std_desired = inst._desired_host_files_from_mapping(
+            source_files,
+            std_env,
+            std_owner,
+            stage2=True,
+            mem_total_mib=4096,
+            caddy_version=(2, 6, 2),
+        )
+        assert not any(rel.endswith("/10-silvasonic-station.conf") for rel in std_desired), sorted(
+            rel for rel in std_desired if "10-silvasonic-station" in rel
+        )
+        assert "etc/sysusers.d/silvasonic.conf" in std_desired
+        assert (
+            std_desired["etc/tmpfiles.d/silvasonic.conf"]
+            == source_files["deploy/native/tmpfiles/silvasonic.conf"]
+        )
+
+        # Deviating host: drop-ins add RequiresMountsFor=/srv/silvasonic-alt and rendered tmpfiles
+        # rewrites both /var/lib/silvasonic and /run/silvasonic lines (zero default-path lines).
+        dev_desired = inst._desired_host_files_from_mapping(
+            source_files,
+            dev_env,
+            dev_owner,
+            stage2=True,
+            mem_total_mib=4096,
+            caddy_version=(2, 6, 2),
+        )
+        tmpfiles_rendered = dev_desired["etc/tmpfiles.d/silvasonic.conf"].decode("utf-8")
+        non_comment = [
+            ln.strip()
+            for ln in tmpfiles_rendered.splitlines()
+            if ln.strip() and not ln.strip().startswith("#")
+        ]
+        assert not any(
+            ln.split()[1] in ("/var/lib/silvasonic", "/run/silvasonic")
+            or ln.split()[1].startswith(("/var/lib/silvasonic/", "/run/silvasonic/"))
+            for ln in non_comment
+        ), non_comment
+        assert "d /srv/silvasonic-alt :0755 :station_alt :station_alt -" in non_comment
+        assert "d /srv/silvasonic-alt/network-helper :0700 :root :root -" in non_comment
+        assert "d /run/silvasonic-alt 0755 station_alt station_alt -" in non_comment
+
+        for unit_name in (
+            "silvasonic-recorder@.service",
+            "silvasonic-database-recover.service",
+            "silvasonic-database-migrate.service",
+            "silvasonic-controller.service",
+            "silvasonic-processor.service",
+            "silvasonic-api.service",
+            "silvasonic-birdnet.service",
+            "silvasonic-bats.service",
+            "silvasonic-network-helper.service",
+        ):
+            dropin_rel = f"etc/systemd/system/{unit_name}.d/10-silvasonic-station.conf"
+            assert dropin_rel in dev_desired, f"missing deviating drop-in {dropin_rel}"
+            parsed = _parse_unit_text(dev_desired[dropin_rel].decode("utf-8"))
+            assert "/srv/silvasonic-alt" in parsed["Unit"].get("RequiresMountsFor", []), (
+                f"{dropin_rel} must declare [Unit] RequiresMountsFor=/srv/silvasonic-alt"
+            )
+
+    def test_r1_r5_empty_root_bootstraps_via_sysusers_tmpfiles_and_pre_p3_rollback_cleans_sysusers(
+        self, tmp_path: Path
+    ) -> None:
+        """R1 & R5: bare root with gateway.env only installs via sysusers+tmpfiles; rollback."""
+        root = tmp_path / "empty-root"
+        root.mkdir()
+        _write_meminfo(root, 4096)
+        gw_env = root / "etc" / "silvasonic" / "gateway.env"
+        gw_env.parent.mkdir(parents=True)
+        gw_env.write_text(
+            "SILVASONIC_GATEWAY_USER=admin\nSILVASONIC_GATEWAY_PASSWORD_HASH=$2a$14$fakehash\n",
+            encoding="utf-8",
+        )
+        gw_env.chmod(0o600)
+
+        # Pre-seed a fake systemd-sysusers and directory-creating systemd-tmpfiles in bin_dir.
+        bin_dir, log_file, _ = _install_fake_tools(tmp_path, root=root)
+        sysusers_tool = bin_dir / "systemd-sysusers"
+        sysusers_tool.write_text(
+            f"#!{sys.executable}\n"
+            "import json, sys\n"
+            "from pathlib import Path\n"
+            f"Path({str(log_file)!r}).open('a', encoding='utf-8').write("
+            "json.dumps({'tool': 'systemd-sysusers', 'args': sys.argv[1:]}) + '\\n')\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        sysusers_tool.chmod(0o755)
+        tmpfiles_tool = bin_dir / "systemd-tmpfiles"
+        tmpfiles_tool.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, sys\n"
+            "from pathlib import Path\n"
+            f"root = Path({str(root)!r})\n"
+            f"Path({str(log_file)!r}).open('a', encoding='utf-8').write("
+            "json.dumps({'tool': 'systemd-tmpfiles', 'args': sys.argv[1:]}) + '\\n')\n"
+            "for arg in sys.argv[1:]:\n"
+            "    if arg.startswith('-'):\n"
+            "        continue\n"
+            "    p = Path(arg)\n"
+            "    if p.is_file():\n"
+            "        for raw in p.read_text(encoding='utf-8').splitlines():\n"
+            "            s = raw.strip()\n"
+            "            if not s or s.startswith('#'):\n"
+            "                continue\n"
+            "            parts = s.split()\n"
+            "            if parts[0] == 'd' and len(parts) >= 5:\n"
+            "                target = root / parts[1].lstrip('/')\n"
+            "                existed = target.exists()\n"
+            "                target.mkdir(parents=True, exist_ok=True)\n"
+            "                mode_str = parts[2]\n"
+            "                if mode_str.startswith(':'):\n"
+            "                    if not existed:\n"
+            "                        os.chmod(target, int(mode_str[1:], 8))\n"
+            "                elif mode_str != '-':\n"
+            "                    os.chmod(target, int(mode_str, 8))\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        tmpfiles_tool.chmod(0o755)
+
+        tb_p3, rel_p3 = _build_stage2_tarball(
+            tmp_path / "p3",
+            version="0.14.0",
+            commit="a" * 40,
+            stage=2,
+            extra_files={
+                "deploy/native/sysusers/silvasonic.conf": (
+                    (_NATIVE_DIR / "sysusers" / "silvasonic.conf").read_bytes(),
+                    False,
+                ),
+            },
+        )
+        code, out = _run_installer(
+            bin_dir, ["--root", str(root), "install", "--skip-models", str(tb_p3)]
+        )
+        assert code == 0, out
+        assert out["release_id"] == rel_p3
+        assert (root / "etc" / "sysusers.d" / "silvasonic.conf").is_file()
+        assert not (root / "etc" / "silvasonic" / "station.env").exists()
+        for sub in (
+            "recorder",
+            "config",
+            "config/recorder",
+            "database",
+            "models",
+            "controller",
+            "processor",
+            "birdnet",
+            "bats",
+            "network-helper",
+        ):
+            assert (root / "var" / "lib" / "silvasonic" / sub).is_dir(), sub
+        calls = _read_calls(log_file)
+        tools_called = [c["tool"] for c in calls]
+        assert "systemd-sysusers" in tools_called, calls
+        assert "systemd-tmpfiles" in tools_called, calls
+        assert tools_called.index("systemd-sysusers") < tools_called.index("runuser"), calls
+        assert tools_called.index("systemd-tmpfiles") < tools_called.index("runuser"), calls
+
+    def test_r5_rollback_to_pre_p3_removes_sysusers_preserves_station_env_and_lets_old_run(
+        self, tmp_path: Path
+    ) -> None:
+        """R5 & ADR-0056 §6.2 P3: rollback to pre-P3 removes sysusers.d and preserves env."""
+        root, data_dir = _setup_station_root(tmp_path)
+        gw_env = root / "etc" / "silvasonic" / "gateway.env"
+        gw_env.parent.mkdir(parents=True, exist_ok=True)
+        gw_env.write_text(
+            "SILVASONIC_GATEWAY_USER=admin\nSILVASONIC_GATEWAY_PASSWORD_HASH=$2a$14$fakehash\n",
+            encoding="utf-8",
+        )
+        gw_env.chmod(0o600)
+        station_env = root / "etc" / "silvasonic" / "station.env"
+        orig_env_text = (
+            "SILVASONIC_DATA_ROOT=/var/lib/silvasonic\n"
+            "SILVASONIC_RUNTIME_PATH=/run/silvasonic\n"
+            "SILVASONIC_API_WRITES_ENABLED=true\n"
+        )
+        station_env.write_text(orig_env_text, encoding="utf-8")
+        station_env.chmod(0o640)
+
+        bin_dir, log_file, _ = _install_fake_tools(tmp_path, root=root)
+        sysusers_tool = bin_dir / "systemd-sysusers"
+        sysusers_tool.write_text(
+            f"#!{sys.executable}\n"
+            "import json, sys\n"
+            "from pathlib import Path\n"
+            f"Path({str(log_file)!r}).open('a', encoding='utf-8').write("
+            "json.dumps({'tool': 'systemd-sysusers', 'args': sys.argv[1:]}) + '\\n')\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        sysusers_tool.chmod(0o755)
+
+        # Pre-P3 release (no sysusers/silvasonic.conf, old tmpfiles with runtime dirs only).
+        tb_pre, rel_pre = _build_stage2_tarball(
+            tmp_path / "pre_p3",
+            version="0.13.0",
+            commit="1" * 40,
+            stage=2,
+            extra_files={
+                "deploy/native/tmpfiles/silvasonic.conf": (
+                    b"d /run/silvasonic 0755 silvasonic silvasonic -\n"
+                    b"d /run/silvasonic-network-helper 0750 root silvasonic -\n",
+                    False,
+                ),
+            },
+        )
+        tb_p3, rel_p3 = _build_stage2_tarball(
+            tmp_path / "p3",
+            version="0.14.0",
+            commit="2" * 40,
+            stage=2,
+            extra_files={
+                "deploy/native/sysusers/silvasonic.conf": (
+                    (_NATIVE_DIR / "sysusers" / "silvasonic.conf").read_bytes(),
+                    False,
+                ),
+            },
+        )
+
+        # 1. Install pre-P3, then upgrade to P3.
+        assert (
+            _run_installer(bin_dir, ["--root", str(root), "install", "--skip-models", str(tb_pre)])[
+                0
+            ]
+            == 0
+        )
+        assert not (root / "etc" / "sysusers.d" / "silvasonic.conf").exists()
+
+        code_up, out_up = _run_installer(
+            bin_dir, ["--root", str(root), "install", "--skip-models", str(tb_p3)]
+        )
+        assert code_up == 0 and out_up["release_id"] == rel_p3, out_up
+        assert (root / "etc" / "sysusers.d" / "silvasonic.conf").is_file()
+        assert station_env.read_text(encoding="utf-8") == orig_env_text
+
+        # 2. Roll back to pre-P3 -> sysusers.d removed, pre-P3 tmpfiles restored, env untouched.
+        code_rb, out_rb = _run_installer(bin_dir, ["--root", str(root), "rollback"])
+        assert code_rb == 0 and out_rb["current"] == rel_pre, out_rb
+        assert not (root / "etc" / "sysusers.d" / "silvasonic.conf").exists()
+        assert "/var/lib/silvasonic" not in (
+            root / "etc" / "tmpfiles.d" / "silvasonic.conf"
+        ).read_text(encoding="utf-8")
+        assert station_env.read_text(encoding="utf-8") == orig_env_text
+
+        # 3. Re-running install of pre-P3 converges cleanly afterwards.
+        code_re, out_re = _run_installer(
+            bin_dir, ["--root", str(root), "install", "--skip-models", str(tb_pre)]
+        )
+        assert code_re == 0 and out_re["already_current"] is True, out_re
+        assert station_env.read_text(encoding="utf-8") == orig_env_text
+        assert (data_dir / "recorder" / "sample.flac").read_bytes() == b"precious-audio"
