@@ -4266,6 +4266,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#station-in-a-box-tests-pytestmarkbox-as-is" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Station-in-a-Box Tests (@pytest.mark.box, AS-IS)
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -5279,6 +5290,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#station-in-a-box-tests-pytestmarkbox-as-is" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Station-in-a-Box Tests (@pytest.mark.box, AS-IS)
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -5618,6 +5640,11 @@
 <td>&lt; 60s/test</td>
 </tr>
 <tr>
+<td><code>box</code></td>
+<td>❌ Dedicated workflow (<code>station-box.yml</code>)</td>
+<td>&lt; 15 min total (4 cores, once bundle exists)</td>
+</tr>
+<tr>
 <td><code>system_hw_auto</code></td>
 <td>❌ Never</td>
 <td>&lt; 60s/test</td>
@@ -5678,6 +5705,10 @@ Only cross-cutting tests (multi-service, stack-level) belong in root <code>tests
 <td><code>tests/e2e/</code></td>
 <td><code>@pytest.mark.e2e</code></td>
 </tr>
+<tr>
+<td><code>tests/box/</code></td>
+<td><code>@pytest.mark.box</code></td>
+</tr>
 </tbody>
 </table>
 <blockquote>
@@ -5703,9 +5734,10 @@ a test stage that collects no test fails instead of passing empty.</p>
 <a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>just<span class="w"> </span>test-hw-all<span class="w">     </span><span class="c1"># All hardware tests (automated + manual)</span>
 <a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>just<span class="w"> </span>test-smoke<span class="w">      </span><span class="c1"># Smoke tests (built images via Testcontainers)</span>
 <a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>just<span class="w"> </span>test-e2e<span class="w">        </span><span class="c1"># End-to-end browser tests (Playwright)</span>
-<a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a>just<span class="w"> </span><span class="nb">test</span><span class="w">            </span><span class="c1"># Quick dev: Unit + Integration</span>
-<a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a>just<span class="w"> </span>test-all<span class="w">        </span><span class="c1"># All tests except hardware (Unit+Int+System+Smoke+E2E)</span>
-<a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a>just<span class="w"> </span>test-cov-all<span class="w">    </span><span class="c1"># Combined coverage map (Unit+Int+System+Smoke+E2E)</span>
+<a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a>just<span class="w"> </span>test-box<span class="w">        </span><span class="c1"># Station-in-a-box tests (Debian 13 + systemd under rootless Podman)</span>
+<a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a>just<span class="w"> </span><span class="nb">test</span><span class="w">            </span><span class="c1"># Quick dev: Unit + Integration</span>
+<a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a>just<span class="w"> </span>test-all<span class="w">        </span><span class="c1"># All tests except hardware (Unit+Int+System+Smoke+E2E)</span>
+<a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a>just<span class="w"> </span>test-cov-all<span class="w">    </span><span class="c1"># Combined coverage map (Unit+Int+System+Smoke+E2E)</span>
 </code></pre></div>
 <h3 id="quality-gates">Quality Gates<a class="headerlink" href="#quality-gates" title="Permanent link">&para;</a></h3>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a>just<span class="w"> </span>c<span class="w">               </span><span class="c1"># Static quality gate only (~2-5s, no tests; run by pre-commit):</span>
@@ -5903,6 +5935,16 @@ that list, visible in review.</p>
 <li>Test user-facing flows through the Web-Interface.</li>
 <li>Screenshots on failure for debugging.</li>
 <li>Planned for v0.9.0+ when the Web-Interface has sufficient coverage.</li>
+</ul>
+<h3 id="station-in-a-box-tests-pytestmarkbox-as-is">Station-in-a-Box Tests (<code>@pytest.mark.box</code>, AS-IS)<a class="headerlink" href="#station-in-a-box-tests-pytestmarkbox-as-is" title="Permanent link">&para;</a></h3>
+<p>Exercises the real Stage 2 native release bundle on Debian 13 under systemd (ROADMAP Stage 2b (2), ADR-0056 §6.2) while the container-era <code>system</code> tests remain in place. Every case installs, updates or breaks a complete station:</p>
+<ul>
+<li><strong>Box &amp; helper (<code>silvasonic.test_utils.station_box</code>):</strong> Starts isolated rootless Podman containers from the Debian 13 digest pinned in <code>.github/workflows/stage2-bundle.yml</code> for the host's architecture (<code>--platform linux/&lt;arch&gt;</code>) with systemd as PID 1, Debian's packaged Caddy, <code>--network=none</code> (no fixed host ports, no shared state, multiple boxes in parallel), bounded waits (<code>systemctl is-system-running --wait</code> with <code>inotify</code> for <code>/run/systemd/private</code>, <code>journalctl --follow</code> with a 0.5 s safety wake, Linux <code>inotify</code>, and timeouts on host-side Podman calls), journal collection before removal on failure, and unconditional removal. <code>just test-box</code> prepares the architecture-keyed box image, base Stage 2 bundle, and derived test variants once before pytest starts (outside test timeouts), checking that each pinned base image is present locally for the host architecture without pulling automatically; fixtures only locate the prepared artifacts. Set <code>SILVASONIC_BOX_BUNDLE</code> to reuse an already-built Stage 2 tarball.</li>
+<li><strong>Second release without a second build:</strong> Update tests derive a second release tarball from the finished bundle under a new 40-character commit id by retagging <code>manifest.json</code>, <code>release.env</code>, <code>venv/pyvenv.cfg</code>, <code>venv/bin/*</code> shebangs, and the same-length embedded release id in <code>bin/silvasonic-recorder</code> without re-running Cargo, <code>uv</code>, or <code>pnpm</code>.</li>
+<li><strong>No microphone, said honestly:</strong> The box has no sound device. The tests assert that <code>silvasonic-recorder@.service</code> loads, is not wanted or started by <code>silvasonic.target</code>, and is never stopped by read-only, idempotent, update, or rollback installer calls. Where the installer's "recording again" check is exercised, a box-only per-instance drop-in fixture (<code>standin_recorder.py</code>) stands in — never a switch in product code — and tests assert <code>ActiveState=active</code>, <code>MainPID &gt; 0</code>, and <code>recording</code> status for the active release. Without <code>--skip-recorder</code>, tests assert that <code>accept_station.py</code> fails strictly the two named no-microphone checks (<code>recorder</code>, <code>api</code>).</li>
+<li><strong>Offline stand-in models &amp; kill limits:</strong> Models are never downloaded. Tests exercise <code>install.py --offline-models --models-cache</code> with deterministic stand-in files (direct + archive member) and unreachable <code>https://127.0.0.1:1/</code> URLs, leaving upstream HTTPS model downloads, large-archive I/O, and live ML inference weights outside this tier (covered by <code>test_model_assets.py</code> and the pipeline tests). Likewise, <code>podman kill --signal=SIGKILL</code> abruptly kills all processes in the box without discarding host kernel page-cache writes, so missing <code>fsync</code>/rename durability against physical power loss stays unproved here.</li>
+<li><strong>Cases (<code>tests/box/</code>):</strong> (a) fresh install into a pre-seeded root and <code>accept_station.py</code>, (b) update to a second bundle with active stand-in Recorder, (c) automatic rollback when a service fails after the switch (keeping the stand-in Recorder recording), (d) manual <code>rollback</code> (keeping the stand-in Recorder recording), (e) hard container <code>SIGKILL</code> + restart during unpack, after the switch, and between a pre-switch migration and the switch, where the station must come back on its own (plus a strict <code>xfail</code> test for ADR-0056 F11), and (f) update across a schema change, rollback (<code>--restore-database</code>), and update again over seeded <code>recordings</code>/<code>detections</code>/<code>settings</code> rows for both a synthetic <code>N -&gt; N+1 -&gt; N -&gt; N+1</code> upgrade and the real <code>N-1 -&gt; N -&gt; N-1 -&gt; N</code> migration built with the product migrator. Missing or unusable Podman fails the tier instead of silently skipping.</li>
+<li><strong>Triggering (<code>just test-box</code>, <code>.github/workflows/station-box.yml</code>):</strong> Path-scoped in <code>[tool.tiers.paths].box</code> so only <code>deploy/native/**</code>, <code>scripts/build_release.py</code>, <code>scripts/build_venv.py</code>, SQL migrations, and the box itself select it on pull requests; always runs on <code>v*</code> tags and manual dispatch. Not yet a required check.</li>
 </ul>
 <hr />
 <h2 id="5-vertrauensanker-end-to-end-tests">5. "Vertrauensanker" End-to-End Tests<a class="headerlink" href="#5-vertrauensanker-end-to-end-tests" title="Permanent link">&para;</a></h2>
