@@ -266,7 +266,7 @@ The last two rows are the largest numbers on this page. The owner decided them o
 - turning the first station, with its own user number, into an image station: ADR-0044 §5.6. The conversion is the reflash at which the number becomes 450 (§2.6);
 - the end of the tarball-only parts on an image station: `previous`, the host-file list, the preserved files, the links of §2.7, the restore inside `install.py`. An image holds none of them (ADR-0044 §5.3); what the converted station held of them stays in its `legacy-root/` until the owner removes it (ADR-0044 §5.6).
 
-No station is switched by slot before the switch and the fallback have passed the slot rehearsal in the station VM (§6.3) and, for what only the firmware can show, on a card in a Raspberry Pi 5 (ADR-0044 §5.7).
+No station is switched by slot before the switch and the fallback have passed the slot rehearsal in the station VM (§6.3) (ADR-0044 §5.7). What only the firmware can show has no place before the station since the owner decided on 2026-12-22 that no card is inserted: it is shown on the station's own SSD, in trials that end in today's system (ADR-0044 §5.6, step 8).
 
 **Outside this ADR, before and after RAUC:** the review's three guards for the tarball path (F10): a checksum or attestation that the installer or the fetch tool requires, the build time taken from the commit, and bundling only a commit whose CI run is green. They change the bundle workflow, `fetch_release.py` and one argument of `install.py`, and the place of no state. They are in none of the seven packages and need one of their own.
 
@@ -388,7 +388,7 @@ The seven packages switch no slot on a station: they put its state where two slo
 
 In every case the recordings made before, during and after are on the data partition with no gap beyond the reboots themselves, both roots sign in with the same login and report the same station identifier, and each root loads its own models. Each case is seen to fail once, with the recover unit or the journal's write taken out.
 
-The rig's boot loader stands in for the firmware's `tryboot` of the Raspberry Pi 5 and follows its rules: one trial, the flag cleared before the slot starts, the default slot after every other reset. *Changed 2026-12-22:* the switcher, the signature check and the deadline of the acceptance are built before 2027-01-01 (ADR-0044 §5.8) and are part of the rig; RAUC is not. What only the firmware and the hardware watchdog can show is rehearsed on a card in the station's own Raspberry Pi before its disk is touched (ADR-0044 §5.7), and no station is switched by slot before the VM and the card have both passed.
+The rig's boot loader stands in for the firmware's `tryboot` of the Raspberry Pi 5 and follows its rules: one trial, the flag cleared before the slot starts, the default slot after every other reset. *Changed 2026-12-22:* the switcher, the signature check and the deadline of the acceptance are built before 2027-01-01 (ADR-0044 §5.8) and are part of the rig; RAUC is not. What only the firmware and the hardware watchdog can show is rehearsed on the station's own SSD, between today's system as the first slot and the image in the second, in trials that are not meant to be confirmed (owner, 2026-12-22: no card is inserted; ADR-0044 §5.6, §5.7). No station is switched by slot before the VM has passed, and the first station commits its second slot only after those trials.
 
 ## 7. What Was Verified and What Was Not
 
