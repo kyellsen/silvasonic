@@ -720,7 +720,6 @@ class TestBytecodeCacheAndBaseEnv:
 
             assert env["SILVASONIC_DATA_ROOT"] == str(harness.data_root)
             assert env["SILVASONIC_RUNTIME_PATH"] == str(harness.runtime_path)
-            assert env["SILVASONIC_CONTROLLER_MODE"] == "native"
             assert env["SILVASONIC_HEALTH_HTTP_ENABLED"] == "false"
             assert env["SILVASONIC_REDIS_URL"] == ""
             assert env["SILVASONIC_DEVELOPMENT_MODE"] == "false"

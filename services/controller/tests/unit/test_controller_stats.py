@@ -1,7 +1,7 @@
 """Unit tests for silvasonic.controller.controller_stats module.
 
 Tests the two-phase logging strategy:
-  - Startup phase: container start/stop actions logged individually
+  - Startup phase: tracks initial reconciliation cycles before phase transition
   - Steady state: periodic summary logs with reconciliation metrics
 """
 
@@ -15,37 +15,12 @@ from silvasonic.controller.controller_stats import ControllerStats
 
 @pytest.mark.unit
 class TestControllerStatsStartupPhase:
-    """Tests for the detailed startup-phase logging."""
+    """Tests for the initial startup-phase window."""
 
     def test_in_startup_phase_initially(self) -> None:
         """Stats start in startup phase."""
         stats = ControllerStats(startup_duration_s=300.0)
         assert stats.in_startup_phase is True
-
-    def test_startup_logs_container_start(self) -> None:
-        """During startup, container starts are logged individually."""
-        stats = ControllerStats(startup_duration_s=9999.0)
-
-        with patch("silvasonic.controller.controller_stats.log") as mock_log:
-            stats.record_container_start("silvasonic-recorder-ultramic-034f")
-
-        start_logs = [
-            c for c in mock_log.info.call_args_list if c[0][0] == "controller.container_started"
-        ]
-        assert len(start_logs) == 1
-        assert start_logs[0].kwargs["name"] == "silvasonic-recorder-ultramic-034f"
-
-    def test_startup_logs_container_stop(self) -> None:
-        """During startup, container stops are logged individually."""
-        stats = ControllerStats(startup_duration_s=9999.0)
-
-        with patch("silvasonic.controller.controller_stats.log") as mock_log:
-            stats.record_container_stop("silvasonic-recorder-ultramic-034f")
-
-        stop_logs = [
-            c for c in mock_log.info.call_args_list if c[0][0] == "controller.container_stopped"
-        ]
-        assert len(stop_logs) == 1
 
 
 @pytest.mark.unit
@@ -61,18 +36,6 @@ class TestControllerStatsSteadyState:
             startup_duration_s=0.0,
             summary_interval_s=summary_interval_s,
         )
-
-    def test_steady_state_no_individual_container_logs(self) -> None:
-        """In steady state, container actions are not logged individually."""
-        stats = self._make_steady_state_stats(summary_interval_s=9999.0)
-
-        with patch("silvasonic.controller.controller_stats.log") as mock_log:
-            stats.record_container_start("test-container")
-
-        start_logs = [
-            c for c in mock_log.info.call_args_list if c[0][0] == "controller.container_started"
-        ]
-        assert len(start_logs) == 0
 
     def test_phase_transition_logged_once(self) -> None:
         """Startup -> steady transition is logged exactly once."""
@@ -99,16 +62,15 @@ class TestControllerStatsSteadyState:
         with patch("silvasonic.controller.controller_stats.log"):
             stats.record_reconcile_cycle()
             stats.record_reconcile_cycle()
-            stats.record_container_start("container-a")
-            stats.record_nudge()
+            stats.record_reconcile_error()
 
             summary = stats.get_summary_if_due()
 
         assert summary is not None
         assert summary["interval_reconcile_cycles"] == 2
-        assert summary["interval_containers_started"] == 1
-        assert summary["interval_nudges"] == 1
+        assert summary["interval_reconcile_errors"] == 1
         assert summary["total_reconcile_cycles"] == 2
+        assert summary["total_reconcile_errors"] == 1
 
     def test_summary_not_returned_before_interval(self) -> None:
         """Summary returns None before interval elapses."""
@@ -126,7 +88,7 @@ class TestControllerStatsSteadyState:
 
         with patch("silvasonic.controller.controller_stats.log"):
             stats.record_reconcile_cycle()
-            stats.record_container_start("c1")
+            stats.record_reconcile_error()
             first = stats.get_summary_if_due()
 
             # Only one more cycle
@@ -136,26 +98,10 @@ class TestControllerStatsSteadyState:
         assert first is not None
         assert second is not None
         assert second["interval_reconcile_cycles"] == 1
-        assert second["interval_containers_started"] == 0
+        assert second["interval_reconcile_errors"] == 0
         # Totals still accumulate
         assert second["total_reconcile_cycles"] == 2
-
-    def test_summary_includes_started_stopped_names(self) -> None:
-        """Summary includes names of containers started/stopped."""
-        stats = self._make_steady_state_stats(summary_interval_s=0.0)
-
-        with patch("silvasonic.controller.controller_stats.log"):
-            stats.record_container_start("c1")
-            stats.record_container_stop("c2")
-            summary = stats.get_summary_if_due()
-
-        assert summary is not None
-        started_names = summary["interval_started_names"]
-        stopped_names = summary["interval_stopped_names"]
-        assert isinstance(started_names, list)
-        assert isinstance(stopped_names, list)
-        assert "c1" in started_names
-        assert "c2" in stopped_names
+        assert second["total_reconcile_errors"] == 1
 
     def test_summary_includes_uptime(self) -> None:
         """Summary includes uptime_s field."""
@@ -206,25 +152,6 @@ class TestControllerStatsReconcileTracking:
 
 
 @pytest.mark.unit
-class TestControllerStatsNudgeTracking:
-    """Tests for nudge counting."""
-
-    def test_nudge_accumulates(self) -> None:
-        """Nudges accumulate in both interval and total counters."""
-        stats = ControllerStats(startup_duration_s=0.0, summary_interval_s=0.0)
-
-        with patch("silvasonic.controller.controller_stats.log"):
-            stats.record_nudge()
-            stats.record_nudge()
-            stats.record_nudge()
-            summary = stats.get_summary_if_due()
-
-        assert summary is not None
-        assert summary["interval_nudges"] == 3
-        assert summary["total_nudges"] == 3
-
-
-@pytest.mark.unit
 class TestControllerStatsFinalSummary:
     """Tests for shutdown final summary."""
 
@@ -235,10 +162,7 @@ class TestControllerStatsFinalSummary:
         with patch("silvasonic.controller.controller_stats.log") as mock_log:
             stats.record_reconcile_cycle()
             stats.record_reconcile_cycle()
-            stats.record_container_start("c1")
-            stats.record_container_stop("c2")
             stats.record_reconcile_error()
-            stats.record_nudge()
             stats.emit_final_summary()
 
         final_logs = [
@@ -249,9 +173,6 @@ class TestControllerStatsFinalSummary:
         final = final_logs[0]
         assert final.kwargs["total_reconcile_cycles"] == 2
         assert final.kwargs["total_reconcile_errors"] == 1
-        assert final.kwargs["total_containers_started"] == 1
-        assert final.kwargs["total_containers_stopped"] == 1
-        assert final.kwargs["total_nudges"] == 1
         assert "uptime_s" in final.kwargs
         assert "pending_cycles_since_last_summary" in final.kwargs
 
@@ -269,19 +190,15 @@ class TestControllerStatsThreadSafety:
 
         def record_many(fn_name: str) -> None:
             try:
-                for i in range(100):
+                for _ in range(100):
                     if fn_name == "cycle":
                         stats.record_reconcile_cycle()
-                    elif fn_name == "start":
-                        stats.record_container_start(f"c{i}")
-                    elif fn_name == "nudge":
-                        stats.record_nudge()
+                    elif fn_name == "error":
+                        stats.record_reconcile_error()
             except Exception as e:
                 errors.append(e)
 
-        threads = [
-            threading.Thread(target=record_many, args=(op,)) for op in ("cycle", "start", "nudge")
-        ]
+        threads = [threading.Thread(target=record_many, args=(op,)) for op in ("cycle", "error")]
         with patch("silvasonic.controller.controller_stats.log"):
             for t in threads:
                 t.start()
@@ -289,7 +206,5 @@ class TestControllerStatsThreadSafety:
                 t.join(timeout=5)
 
         assert len(errors) == 0, f"Exceptions occurred during concurrent execution: {errors}"
-        # Assert the total counters track updates safely
         assert stats._total_reconcile_cycles == 100
-        assert stats._total_containers_started == 100
-        assert stats._total_nudges == 100
+        assert stats._total_reconcile_errors == 100

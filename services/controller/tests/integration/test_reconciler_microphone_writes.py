@@ -19,7 +19,7 @@ from typing import Any
 import pytest
 from silvasonic.controller.device_scanner import DeviceInfo
 from silvasonic.controller.microphone_repository import upsert_microphone
-from silvasonic.controller.reconciler import MicrophoneStateEvaluator
+from silvasonic.controller.native_reconciler import MicrophoneStateEvaluator
 from silvasonic.controller.recorder_config import ConfigSyncResult, RecorderConfigStore
 from silvasonic.controller.seeder import ProfileBootstrapper
 from silvasonic.core.database.models import Microphone

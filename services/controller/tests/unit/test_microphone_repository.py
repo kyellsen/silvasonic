@@ -240,7 +240,7 @@ class TestMicrophoneRepositoryCollisions:
         self, collision_log: MagicMock
     ) -> None:
         """(c) Two models with one dummy serial under generic_usb keep unique names."""
-        from silvasonic.controller.container_spec import generate_workspace_name
+        from silvasonic.controller.workspace_names import generate_workspace_name
 
         first = _dummy_serial_device(2, "0d8c", "0014", "1-1.2")
         second = _dummy_serial_device(3, "08bb", "2902", "1-1.3")

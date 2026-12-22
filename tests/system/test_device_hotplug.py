@@ -25,8 +25,8 @@ from pathlib import Path
 
 import pytest
 from silvasonic.controller.microphone_repository import upsert_microphone
+from silvasonic.controller.native_reconciler import MicrophoneStateEvaluator
 from silvasonic.controller.profile_matcher import ProfileMatcher
-from silvasonic.controller.reconciler import MicrophoneStateEvaluator
 from silvasonic.controller.recorder_config import RecorderConfigStore
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 

@@ -23,9 +23,6 @@ from typing import Any, Literal
 import pytest
 import structlog
 import yaml
-from silvasonic.controller.container_manager import ContainerManager
-from silvasonic.controller.container_spec import Tier2ServiceSpec
-from silvasonic.controller.podman_client import SilvasonicPodmanClient
 from silvasonic.core.database.models.system import Module
 from silvasonic.core.database.session import create_station_engine
 from silvasonic.core.schemas.microphones import MicrophoneProfile as MicProfileSchema
@@ -37,7 +34,7 @@ from silvasonic.test_utils.recorder_binary import (
 from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from ._system_helpers import PODMAN_CLI_TIMEOUT_S, PODMAN_REMOVE_TIMEOUT_S, REDIS_IMAGE
+from ._system_helpers import PODMAN_CLI_TIMEOUT_S, PODMAN_REMOVE_TIMEOUT_S
 
 log = structlog.get_logger()
 
@@ -237,66 +234,6 @@ def hw_redis() -> Generator[tuple[str, int, str]]:
             )
 
 
-def make_worker_test_spec(
-    name: str,
-    instance_id: str,
-    workspace: Path,
-    *,
-    network: str,
-    service: str = "birdnet",
-    image: str = REDIS_IMAGE,
-) -> Tier2ServiceSpec:
-    """Create a lightweight Tier 2 worker container spec for Podman lifecycle tests.
-
-    Uses ``redis:8-alpine`` as a fast, self-contained stand-in container so
-    ``ContainerManager`` system tests exercise real Podman start/stop/adopt/
-    drift/recovery without loading ML models or depending on a Recorder image.
-
-    The ``io.silvasonic.owner`` label is set to
-    ``controller-test-<TEST_RUN_ID>`` so that test containers are invisible
-    to the production Controller and to ``just stop``.
-    """
-    from silvasonic.controller.container_spec import (
-        MountSpec,
-        RestartPolicy,
-        Tier2ServiceSpec,
-    )
-
-    spec = Tier2ServiceSpec(
-        image=image,
-        name=name,
-        network=network,
-        environment={
-            "SILVASONIC_INSTANCE_ID": instance_id,
-            "SILVASONIC_REDIS_URL": "redis://silvasonic-redis:6379/0",
-        },
-        labels={
-            "io.silvasonic.tier": "2",
-            "io.silvasonic.owner": f"controller-test-{TEST_RUN_ID}",
-            "io.silvasonic.service": service,
-            "io.silvasonic.device_id": instance_id,
-        },
-        mounts=[
-            MountSpec(
-                source=str(workspace),
-                target="/app/workspace",
-                read_only=False,
-            ),
-        ],
-        devices=[],
-        group_add=[],
-        privileged=False,
-        restart_policy=RestartPolicy(name="no", max_retry_count=0),
-        memory_limit="128m",
-        cpu_limit=0.5,
-        oom_score_adj=500,
-    )
-
-    # Inject config drift hash for reconciliation system tests
-    spec.labels["io.silvasonic.config_hash"] = spec.config_hash
-    return spec
-
-
 # ---------------------------------------------------------------------------
 # Hardware Mic Config (env-var driven, profile-YAML backed)
 # ---------------------------------------------------------------------------
@@ -390,55 +327,6 @@ def require_primary_mic() -> HwMicConfig:
     if PRIMARY_MIC is None:
         pytest.skip(f"Primary mic profile '{_PRIMARY_SLUG}' YAML not found")
     return PRIMARY_MIC
-
-
-# ---------------------------------------------------------------------------
-# Podman client / ContainerManager fixtures
-# ---------------------------------------------------------------------------
-
-
-@pytest.fixture()
-def podman_client() -> Iterator[SilvasonicPodmanClient]:
-    """Provide a real Podman client connected to the host socket.
-
-    Skips automatically if the Podman socket is unavailable.
-    """
-    require_podman_socket()
-
-    client = SilvasonicPodmanClient(
-        socket_path=PODMAN_SOCKET,
-        max_retries=2,
-        retry_delay=0.5,
-    )
-    client.connect()
-    yield client
-    client.close()
-
-
-@pytest.fixture()
-def container_manager(
-    podman_client: SilvasonicPodmanClient,
-) -> Iterator[ContainerManager]:
-    """Provide a ContainerManager that auto-cleans test containers.
-
-    Uses a test-specific ``owner_profile`` so that ``list_managed()`` only
-    returns containers belonging to this pytest session.
-
-    On teardown, any containers with ``io.silvasonic.owner=controller-test-*``
-    label and a name containing ``-test-`` are force-removed.
-    """
-    owner = f"controller-test-{TEST_RUN_ID}"
-    mgr = ContainerManager(podman_client, owner_profile=owner)
-    yield mgr
-
-    # Cleanup: force-remove any test containers we created
-    with contextlib.suppress(Exception):
-        managed = mgr.list_managed()
-        for c in managed:
-            name = str(c.get("name", ""))
-            if "-test-" in name or "-system-test-" in name:
-                mgr.stop(name, timeout=3)
-                mgr.remove(name)
 
 
 # ---------------------------------------------------------------------------

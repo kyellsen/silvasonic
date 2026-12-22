@@ -92,7 +92,6 @@ class TestNativeControllerLifecycleIntegration:
 
         notifications: list[str] = []
         cfg = ControllerSettings(
-            CONTROLLER_MODE="native",
             RECONCILE_INTERVAL_S=0.05,
             HEARTBEAT_INTERVAL_S=0.1,
             CONTROLLER_MONITOR_POLL_INTERVAL_S=0.1,
@@ -197,7 +196,6 @@ class TestNativeControllerLifecycleIntegration:
                     {
                         "PYTHONPATH": py_path,
                         "PYTHONDONTWRITEBYTECODE": "1",
-                        "SILVASONIC_CONTROLLER_MODE": "native",
                         "SILVASONIC_DATA_ROOT": str(data_root),
                         "SILVASONIC_DB_PATH": str(station_db),
                         "SILVASONIC_RUNTIME_PATH": str(runtime_dir),

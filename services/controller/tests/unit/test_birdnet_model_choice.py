@@ -10,9 +10,7 @@ and its limit into the container, both part of ``config_hash``.
 from __future__ import annotations
 
 from collections.abc import Iterator
-from types import SimpleNamespace
-from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 from silvasonic.controller import birdnet_model
@@ -21,9 +19,8 @@ from silvasonic.controller.birdnet_model import (
     birdnet_budget_mib,
     choose,
 )
-from silvasonic.controller.worker_evaluator import SystemWorkerEvaluator
 from silvasonic.controller.worker_registry import SYSTEM_WORKERS
-from silvasonic.core.schemas.birdnet_models import MODEL_VARIABLE, RunnableModelKey, memory_of
+from silvasonic.core.schemas.birdnet_models import RunnableModelKey, memory_of
 from structlog.testing import capture_logs
 
 TWELVE_K: RunnableModelKey = "birdnet-plus-3.0-12k"
@@ -33,7 +30,6 @@ V24: RunnableModelKey = "birdnet-2.4"
 #: What a 4 GB and an 8 GB Pi 5 show (ADR-0020 §2.1).
 PI_4GB, PI_8GB = 4030, 8062
 RECORDER = 256
-BATS = next(w for w in SYSTEM_WORKERS if w.name == "bats")
 #: "1024m" in Arabic-Indic digits: ``int()`` reads them, Podman does not.
 ARABIC_INDIC_1024M = "".join(chr(0x0660 + d) for d in (1, 0, 2, 4)) + "m"
 
@@ -149,72 +145,6 @@ class TestTheOverride:
         (event,) = [e for e in logs if e["event"] == "birdnet.memory_limit_invalid"]
         assert event["log_level"] == "error"
         assert event["consequence"] == "the chosen model's own limit applies"
-
-
-def _session(enabled: list[str], stored: dict[str, Any] | None) -> AsyncMock:
-    session = AsyncMock()
-    result = MagicMock()
-    result.scalars.return_value.all.return_value = enabled
-    session.execute.return_value = result
-    session.get.return_value = SimpleNamespace(value=stored) if stored is not None else None
-    return session
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-class TestTheEvaluator:
-    """The worker's spec carries the choice; another choice is another container."""
-
-    @pytest.fixture(autouse=True)
-    def host(self) -> Iterator[None]:
-        with patch("silvasonic.controller.worker_evaluator.host_memory_mib", return_value=PI_4GB):
-            yield
-
-    async def _birdnet(self, evaluator: SystemWorkerEvaluator, session: AsyncMock) -> Any:
-        (spec,) = [s for s in await evaluator.evaluate(session) if s.name == "silvasonic-birdnet"]
-        return spec
-
-    async def test_the_default_runs_v24_at_512m_as_before(self) -> None:
-        spec = await self._birdnet(SystemWorkerEvaluator(), _session(["birdnet"], None))
-
-        assert spec.memory_limit == "512m"
-        assert spec.environment[MODEL_VARIABLE] == V24
-
-    async def test_auto_on_a_4gb_pi_and_bats_switched_on(self) -> None:
-        evaluator = SystemWorkerEvaluator()
-
-        alone = await self._birdnet(evaluator, _session(["birdnet"], {"model": "auto"}))
-        beside = await self._birdnet(evaluator, _session(["birdnet", "bats"], {"model": "auto"}))
-
-        assert (alone.environment[MODEL_VARIABLE], alone.memory_limit) == (TWELVE_K, "1088m")
-        assert (beside.environment[MODEL_VARIABLE], beside.memory_limit) == (V24, "512m")
-        assert alone.config_hash != beside.config_hash, "the worker is created anew"
-
-    async def test_the_choice_is_logged_when_it_changes_not_in_every_cycle(self) -> None:
-        evaluator = SystemWorkerEvaluator()
-
-        with capture_logs() as logs:
-            for _ in range(5):
-                await self._birdnet(evaluator, _session(["birdnet"], {"model": BNL}))
-            await self._birdnet(evaluator, _session(["birdnet"], {"model": V24}))
-
-        chosen = [e for e in logs if e["event"] == "birdnet.model_chosen"]
-        assert [e["model"] for e in chosen] == [BNL, V24]
-        assert chosen[0]["memory_limit"] == "768m"
-        assert chosen[0]["host_mib"] == PI_4GB
-
-    async def test_a_stored_value_the_settings_refuse_is_the_default(self) -> None:
-        spec = await self._birdnet(
-            SystemWorkerEvaluator(), _session(["birdnet"], {"model": "birdnet-9"})
-        )
-        assert spec.environment[MODEL_VARIABLE] == V24
-
-    async def test_the_bats_worker_is_untouched(self) -> None:
-        specs = await SystemWorkerEvaluator().evaluate(_session(["bats"], {"model": "auto"}))
-
-        (bats,) = specs
-        assert bats.memory_limit == BATS.memory_limit
-        assert MODEL_VARIABLE not in bats.environment
 
 
 @pytest.mark.unit

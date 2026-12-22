@@ -1,52 +1,33 @@
-"""Unit tests for MicrophoneStateEvaluator, ReconciliationLoop, and NudgeSubscriber.
+"""Unit tests for MicrophoneStateEvaluator and NativeReconciliationLoop.
 
-Covers device eligibility evaluation, reconciliation triggering, and Redis
-pub/sub message handling.
+Covers device eligibility evaluation, hardware rescanning, disconnect
+grace-period hysteresis, K-01 preservation, and cycle stats/health tracking.
 """
+
+from __future__ import annotations
 
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from silvasonic.controller.container_spec import Tier2ServiceSpec
 from silvasonic.controller.device_scanner import ScanResult
-from silvasonic.controller.reconciler import (
+from silvasonic.controller.native_reconciler import (
+    HELD_WARN_CYCLES,
     UNHEALTHY_AFTER_FAILED_CYCLES,
     CycleAbortedError,
     MicrophoneStateEvaluator,
-    ReconciliationLoop,
+    NativeReconciliationLoop,
 )
 from silvasonic.controller.recorder_config import RecorderConfigStore
-from silvasonic.controller.worker_evaluator import SystemWorkerEvaluator
+from silvasonic.controller.worker_markers import WORKER_MODULES, WorkerMarkerStore
+from silvasonic.core.database.models.system import Module
 from silvasonic.core.schemas.recorder import (
     AlsaDeviceSelector,
     RecorderAudioConfig,
     RecorderConfig,
 )
 from sqlalchemy.exc import OperationalError
-
-
-# ---------------------------------------------------------------------------
-# Test fixtures
-# ---------------------------------------------------------------------------
-def _make_spec(**overrides: Any) -> Tier2ServiceSpec:
-    """Create a minimal worker Tier2ServiceSpec for testing."""
-    defaults: dict[str, Any] = {
-        "image": "localhost/silvasonic_birdnet:latest",
-        "name": "silvasonic-birdnet",
-        "network": "silvasonic-net",
-        "memory_limit": "512m",
-        "cpu_limit": 1.0,
-        "oom_score_adj": 500,
-        "labels": {
-            "io.silvasonic.tier": "2",
-            "io.silvasonic.owner": "controller",
-            "io.silvasonic.service": "birdnet",
-        },
-    }
-    defaults.update(overrides)
-    return Tier2ServiceSpec(**defaults)
 
 
 def _make_recorder_config(
@@ -68,28 +49,50 @@ def _make_recorder_config(
     )
 
 
-class FakeEvaluator(MicrophoneStateEvaluator, SystemWorkerEvaluator):
+class FakeEvaluator(MicrophoneStateEvaluator):
     """Fake evaluator to replace heavy mocking, per testing.md."""
-
-    def __new__(cls, *args: Any, **kwargs: Any) -> Any:
-        return super().__new__(cls)
 
     def __init__(
         self,
-        specs: list[Any] | None = None,
+        configs: list[RecorderConfig] | None = None,
         error: Exception | None = None,
         failed: set[str] | None = None,
     ) -> None:
         """Initialize with static items, an error to raise, or failed hardware ids."""
-        self.specs = specs or []
+        super().__init__()
+        self.configs = configs or []
         self.error = error
         self.failed_hardware_ids = frozenset(failed or ())
         self.awaiting_workspace_ids = frozenset()
 
-    async def evaluate(self, session: Any) -> list[Any]:
+    async def evaluate(self, session: Any) -> list[RecorderConfig]:
         if self.error:
             raise self.error
-        return self.specs
+        return self.configs
+
+
+def _modules_session(
+    enabled: list[str] | None = None,
+    *,
+    modules_error: Exception | None = None,
+) -> AsyncMock:
+    session = AsyncMock()
+    enabled_set = set(enabled or [])
+
+    async def fake_execute(stmt: Any) -> MagicMock:
+        res = MagicMock()
+        if "modules" in str(stmt):
+            if modules_error is not None:
+                raise modules_error
+            res.scalars.return_value.all.return_value = [
+                Module(id=w, enabled=(w in enabled_set)) for w in WORKER_MODULES
+            ]
+        else:
+            res.scalars.return_value.all.return_value = []
+        return res
+
+    session.execute = AsyncMock(side_effect=fake_execute)
+    return session
 
 
 # ===================================================================
@@ -180,13 +183,13 @@ class TestMicrophoneStateEvaluator:
         evaluator = MicrophoneStateEvaluator()
 
         # First call — should log warning
-        with patch("silvasonic.controller.reconciler.log") as mock_log:
+        with patch("silvasonic.controller.native_reconciler.log") as mock_log:
             await evaluator.evaluate(session)  # ty: ignore[invalid-argument-type]
             mock_log.warning.assert_called_once()
             mock_log.debug.assert_called_once()  # reconciler.evaluated
 
         # Second call — same device+slug → debug only, no new warning
-        with patch("silvasonic.controller.reconciler.log") as mock_log:
+        with patch("silvasonic.controller.native_reconciler.log") as mock_log:
             await evaluator.evaluate(session)  # ty: ignore[invalid-argument-type]
             mock_log.warning.assert_not_called()
             # 2 debug calls: missing_profile (rate-limited) + reconciler.evaluated
@@ -210,7 +213,7 @@ class TestMicrophoneStateEvaluator:
         evaluator = MicrophoneStateEvaluator()
 
         with patch(
-            "silvasonic.controller.reconciler.build_recorder_config",
+            "silvasonic.controller.native_reconciler.build_recorder_config",
             side_effect=ValueError("invalid config"),
         ):
             configs = await evaluator.evaluate(session)  # ty: ignore[invalid-argument-type]
@@ -232,7 +235,7 @@ class TestMicrophoneStateEvaluator:
             device.workspace_name = stored
             session = FakeSession(microphones=[device], profile=profile)
             with patch(
-                "silvasonic.controller.reconciler.build_recorder_config",
+                "silvasonic.controller.native_reconciler.build_recorder_config",
                 return_value=_make_recorder_config("mic-01", workspace_name=stored or "test"),
             ):
                 configs = await evaluator.evaluate(session)  # ty: ignore[invalid-argument-type]
@@ -242,8 +245,6 @@ class TestMicrophoneStateEvaluator:
 
     async def test_each_hold_warns_once_it_outlasts_a_scan(self) -> None:
         """Info on entry, a warning after a few cycles, and again after a release (M2, L5)."""
-        from silvasonic.controller.reconciler import HELD_WARN_CYCLES
-
         profile = MagicMock()
         profile.slug = "p"
         device = MagicMock()
@@ -255,12 +256,12 @@ class TestMicrophoneStateEvaluator:
             device.workspace_name = stored
             session = FakeSession(microphones=[device], profile=profile)
             with patch(
-                "silvasonic.controller.reconciler.build_recorder_config",
+                "silvasonic.controller.native_reconciler.build_recorder_config",
                 return_value=_make_recorder_config("mic-01", workspace_name=stored or "p-tea"),
             ):
                 await evaluator.evaluate(session)  # ty: ignore[invalid-argument-type]
 
-        with patch("silvasonic.controller.reconciler.log") as log:
+        with patch("silvasonic.controller.native_reconciler.log") as mock_log:
             for stored in [None] * (HELD_WARN_CYCLES + 2) + ["p-tea"] + [None] * HELD_WARN_CYCLES:
                 await cycle(stored)
 
@@ -268,33 +269,31 @@ class TestMicrophoneStateEvaluator:
             return [c.kwargs["cycles"] for c in level.call_args_list if c.args[0] == event]
 
         unclaimed = "reconciler.workspace_name_unclaimed"
-        assert calls(log.warning, unclaimed) == [HELD_WARN_CYCLES, HELD_WARN_CYCLES]
-        assert calls(log.info, unclaimed) == [1, 1]
+        assert calls(mock_log.warning, unclaimed) == [HELD_WARN_CYCLES, HELD_WARN_CYCLES]
+        assert calls(mock_log.info, unclaimed) == [1, 1]
         released = [
-            c for c in log.info.call_args_list if c.args[0] == "reconciler.microphone_released"
+            c for c in mock_log.info.call_args_list if c.args[0] == "reconciler.microphone_released"
         ]
         assert len(released) == 1
 
     async def test_a_profile_changed_during_the_hold_keeps_the_hold(self) -> None:
         """Review L1: a second profile change before the claim is the same hold."""
-        from silvasonic.controller.reconciler import HELD_WARN_CYCLES
-
         profile = MagicMock()
         device = MagicMock()
         device.hardware_id = "mic-01"
         device.workspace_name = None
         evaluator = MicrophoneStateEvaluator()
 
-        with patch("silvasonic.controller.reconciler.log") as log:
+        with patch("silvasonic.controller.native_reconciler.log") as mock_log:
             for slug in ["p", "q"] + ["q"] * (HELD_WARN_CYCLES - 2):
                 device.profile_slug = profile.slug = slug
                 session = FakeSession(microphones=[device], profile=profile)
                 await evaluator.evaluate(session)  # ty: ignore[invalid-argument-type]
 
         unclaimed = "reconciler.workspace_name_unclaimed"
-        assert [c.kwargs["cycles"] for c in log.warning.call_args_list] == [HELD_WARN_CYCLES]
-        assert log.warning.call_args.kwargs["profile_slug"] == "q"
-        assert [c.args[0] for c in log.info.call_args_list] == [unclaimed]
+        assert [c.kwargs["cycles"] for c in mock_log.warning.call_args_list] == [HELD_WARN_CYCLES]
+        assert mock_log.warning.call_args.kwargs["profile_slug"] == "q"
+        assert [c.args[0] for c in mock_log.info.call_args_list] == [unclaimed]
 
     async def test_a_microphone_that_leaves_ends_its_hold_unreleased(self) -> None:
         """Review L2: "released" reads as recording; a disabled microphone is not."""
@@ -306,14 +305,14 @@ class TestMicrophoneStateEvaluator:
         device.workspace_name = None
         evaluator = MicrophoneStateEvaluator()
 
-        with patch("silvasonic.controller.reconciler.log") as log:
+        with patch("silvasonic.controller.native_reconciler.log") as mock_log:
             for microphones in ([device], []):  # held, then out of the query
                 session = FakeSession(microphones=microphones, profile=profile)
                 await evaluator.evaluate(session)  # ty: ignore[invalid-argument-type]
 
-        events = [c.args[0] for c in log.info.call_args_list]
+        events = [c.args[0] for c in mock_log.info.call_args_list]
         assert events == ["reconciler.workspace_name_unclaimed", "reconciler.microphone_hold_ended"]
-        assert log.info.call_args.kwargs["reason"] == "workspace_name_unclaimed"
+        assert mock_log.info.call_args.kwargs["reason"] == "workspace_name_unclaimed"
 
     async def test_two_specs_of_one_name_are_never_merged(self) -> None:
         """A workspace name claimed twice holds both microphones; neither replaces the other."""
@@ -329,19 +328,19 @@ class TestMicrophoneStateEvaluator:
 
         with (
             patch(
-                "silvasonic.controller.reconciler.build_recorder_config",
+                "silvasonic.controller.native_reconciler.build_recorder_config",
                 side_effect=[
                     _make_recorder_config("mic-a", workspace_name="test"),
                     _make_recorder_config("mic-b", workspace_name="test"),
                 ],
             ),
-            patch("silvasonic.controller.reconciler.log") as log,
+            patch("silvasonic.controller.native_reconciler.log") as mock_log,
         ):
             configs = await evaluator.evaluate(session)  # ty: ignore[invalid-argument-type]
 
         assert configs == []
         assert evaluator.failed_hardware_ids == {"mic-a", "mic-b"}
-        events = [c.args[0] for c in log.warning.call_args_list]
+        events = [c.args[0] for c in mock_log.warning.call_args_list]
         assert events == ["reconciler.workspace_name_claimed_twice"] * 2
 
     async def test_spec_build_failure_is_forgotten_once_the_spec_builds(self) -> None:
@@ -357,7 +356,7 @@ class TestMicrophoneStateEvaluator:
         cfg = _make_recorder_config("mic-01", workspace_name="test")
 
         with patch(
-            "silvasonic.controller.reconciler.build_recorder_config",
+            "silvasonic.controller.native_reconciler.build_recorder_config",
             side_effect=[ValueError("invalid config"), cfg],
         ):
             await evaluator.evaluate(session)  # ty: ignore[invalid-argument-type]
@@ -369,87 +368,91 @@ class TestMicrophoneStateEvaluator:
 
 
 # ===================================================================
-# ReconciliationLoop
+# NativeReconciliationLoop
 # ===================================================================
 
 
 @pytest.mark.unit
 class TestReconciliationLoop:
-    """Tests for the ReconciliationLoop class."""
+    """Tests for NativeReconciliationLoop device scan, grace period, and K-01 holds."""
 
-    def test_trigger_sets_event(self) -> None:
+    def test_trigger_sets_event(self, tmp_path: Path) -> None:
         """trigger() sets the asyncio Event for immediate reconciliation."""
-        mgr = MagicMock()
-        loop = ReconciliationLoop(mgr, interval=1.0)
+        loop = NativeReconciliationLoop(
+            recorder_config_dir=tmp_path / "config" / "recorder",
+            recorder_dir=tmp_path / "recorder",
+            worker_markers_dir=tmp_path / "config" / "modules",
+            runtime_path=tmp_path / "runtime",
+            interval=1.0,
+        )
 
         assert not loop._trigger_event.is_set()
         loop.trigger()
         assert loop._trigger_event.is_set()
 
-    async def test_reconcile_once_passes_desired_and_actual_to_sync(self, tmp_path: Path) -> None:
-        """Contract: _reconcile_once writes recorder configs and syncs workers via Podman."""
-        mgr = MagicMock()
-        mgr.list_managed.return_value = [{"name": "existing"}]
-        worker_spec = _make_spec()
+    async def test_reconcile_once_writes_recorder_config_and_worker_marker(
+        self, tmp_path: Path
+    ) -> None:
+        """Contract: _reconcile_once writes recorder configs and worker activation markers."""
         recorder_cfg = _make_recorder_config()
         config_dir = tmp_path / "config" / "recorder"
+        markers_dir = tmp_path / "config" / "modules"
+        runtime_dir = tmp_path / "runtime"
+        runtime_dir.mkdir()
 
-        loop = ReconciliationLoop(
-            mgr,
+        loop = NativeReconciliationLoop(
             hardware_evaluator=FakeEvaluator([recorder_cfg]),
-            sys_evaluator=FakeEvaluator([worker_spec]),
             recorder_config_dir=config_dir,
+            recorder_dir=tmp_path / "recorder",
+            worker_markers_dir=markers_dir,
+            runtime_path=runtime_dir,
             interval=1.0,
         )
 
-        with patch("silvasonic.controller.reconciler.get_session") as mock_session:
-            mock_ctx = AsyncMock()
-            mock_session.return_value.__aenter__ = AsyncMock(return_value=mock_ctx)
+        session = _modules_session(["birdnet"])
+        with patch("silvasonic.controller.native_reconciler.get_session") as mock_session:
+            mock_session.return_value.__aenter__ = AsyncMock(return_value=session)
             mock_session.return_value.__aexit__ = AsyncMock()
 
             await loop._reconcile_once()
 
-        # Native Recorder config written; only workers go to Podman sync_state
         assert (config_dir / f"{recorder_cfg.instance_id}.json").is_file()
-        mgr.sync_state.assert_called_once()
-        desired, actual = mgr.sync_state.call_args[0]
-        assert desired == [worker_spec]
-        assert actual == [{"name": "existing"}]
+        assert (markers_dir / "birdnet.enabled").is_file()
+        assert not (markers_dir / "bats.enabled").exists()
 
-    async def test_reconcile_once_with_scanner_calls_rescan(self) -> None:
+    async def test_reconcile_once_with_scanner_calls_rescan(self, tmp_path: Path) -> None:
         """_reconcile_once() calls _rescan_hardware when scanner is present."""
-        mgr = MagicMock()
-        mgr.list_managed.return_value = []
-        mgr.sync_state = MagicMock()
-
+        runtime_dir = tmp_path / "runtime"
+        runtime_dir.mkdir()
         scanner = MagicMock()
         matcher = MagicMock()
-        loop = ReconciliationLoop(
-            mgr,
+        loop = NativeReconciliationLoop(
             device_scanner=scanner,
             profile_matcher=matcher,
             hardware_evaluator=FakeEvaluator([]),
-            sys_evaluator=FakeEvaluator([]),
+            recorder_config_dir=tmp_path / "config" / "recorder",
+            recorder_dir=tmp_path / "recorder",
+            worker_markers_dir=tmp_path / "config" / "modules",
+            runtime_path=runtime_dir,
             interval=1.0,
         )
 
+        session = _modules_session([])
         with (
-            patch("silvasonic.controller.reconciler.get_session") as mock_session,
+            patch("silvasonic.controller.native_reconciler.get_session") as mock_session,
             patch.object(loop, "_rescan_hardware", new_callable=AsyncMock) as mock_rescan,
         ):
-            mock_ctx = AsyncMock()
-            mock_session.return_value.__aenter__ = AsyncMock(return_value=mock_ctx)
+            mock_session.return_value.__aenter__ = AsyncMock(return_value=session)
             mock_session.return_value.__aexit__ = AsyncMock()
             await loop._reconcile_once()
 
         mock_rescan.assert_awaited_once()
 
-    async def test_rescan_hardware_upserts_devices_with_matcher(self) -> None:
+    async def test_rescan_hardware_upserts_devices_with_matcher(self, tmp_path: Path) -> None:
         """_rescan_hardware upserts detected devices with profile matching."""
         from silvasonic.controller.device_scanner import DeviceInfo
         from silvasonic.controller.profile_matcher import MatchResult
 
-        mgr = MagicMock()
         scanner = MagicMock()
         matcher = MagicMock()
 
@@ -470,30 +473,30 @@ class TestReconciliationLoop:
         )
         matcher.match = AsyncMock(return_value=match_result)
 
-        loop = ReconciliationLoop(
-            mgr,
+        loop = NativeReconciliationLoop(
             device_scanner=scanner,
             profile_matcher=matcher,
+            recorder_config_dir=tmp_path / "config" / "recorder",
+            recorder_dir=tmp_path / "recorder",
+            worker_markers_dir=tmp_path / "config" / "modules",
+            runtime_path=tmp_path / "runtime",
             interval=1.0,
         )
 
         mock_session = AsyncMock()
-        # Mock connected microphones query for disconnect-marking
         mock_result = MagicMock()
         mock_result.scalars.return_value.all.return_value = []
         mock_session.execute = AsyncMock(return_value=mock_result)
 
         with (
+            patch("silvasonic.controller.native_reconciler.get_session") as mock_get_session,
             patch(
-                "silvasonic.controller.reconciler.get_session",
-            ) as mock_get_session,
-            patch(
-                "silvasonic.controller.reconciler.upsert_microphone",
+                "silvasonic.controller.native_reconciler.upsert_microphone",
                 new_callable=AsyncMock,
                 return_value=MagicMock(hardware={}),
             ) as mock_upsert,
             patch(
-                "silvasonic.controller.reconciler.asyncio.to_thread",
+                "silvasonic.controller.native_reconciler.asyncio.to_thread",
                 new_callable=AsyncMock,
                 side_effect=lambda fn, *a, **kw: fn(*a, **kw),
             ),
@@ -503,18 +506,15 @@ class TestReconciliationLoop:
             await loop._rescan_hardware()
 
         mock_upsert.assert_awaited_once()
-        # Should have been called with profile_slug from matcher
         call_kwargs = mock_upsert.call_args
         assert call_kwargs.kwargs["profile_slug"] == "ultramic_384"
         assert call_kwargs.kwargs["enrollment_state"] == "enrolled"
 
-    async def test_rescan_hardware_without_matcher(self) -> None:
+    async def test_rescan_hardware_without_matcher(self, tmp_path: Path) -> None:
         """_rescan_hardware upserts microphones with pending state when no matcher."""
         from silvasonic.controller.device_scanner import DeviceInfo
 
-        mgr = MagicMock()
         scanner = MagicMock()
-
         device_info = DeviceInfo(
             alsa_card_index=0,
             alsa_name="Generic USB",
@@ -522,10 +522,13 @@ class TestReconciliationLoop:
         )
         scanner.scan.return_value = ScanResult(devices=[device_info])
 
-        loop = ReconciliationLoop(
-            mgr,
+        loop = NativeReconciliationLoop(
             device_scanner=scanner,
             profile_matcher=None,
+            recorder_config_dir=tmp_path / "config" / "recorder",
+            recorder_dir=tmp_path / "recorder",
+            worker_markers_dir=tmp_path / "config" / "modules",
+            runtime_path=tmp_path / "runtime",
             interval=1.0,
         )
 
@@ -534,21 +537,18 @@ class TestReconciliationLoop:
         mock_result.scalars.return_value.all.return_value = []
         mock_session.execute = AsyncMock(return_value=mock_result)
 
-        # Provide a mock device to avoid AsyncMock fallbacks for device.profile_slug
         mock_device = MagicMock()
         mock_device.profile_slug = None
 
         with (
+            patch("silvasonic.controller.native_reconciler.get_session") as mock_get_session,
             patch(
-                "silvasonic.controller.reconciler.get_session",
-            ) as mock_get_session,
-            patch(
-                "silvasonic.controller.reconciler.upsert_microphone",
+                "silvasonic.controller.native_reconciler.upsert_microphone",
                 new_callable=AsyncMock,
                 return_value=mock_device,
             ) as mock_upsert,
             patch(
-                "silvasonic.controller.reconciler.asyncio.to_thread",
+                "silvasonic.controller.native_reconciler.asyncio.to_thread",
                 new_callable=AsyncMock,
                 side_effect=lambda fn, *a, **kw: fn(*a, **kw),
             ),
@@ -561,16 +561,20 @@ class TestReconciliationLoop:
         assert call_kwargs.kwargs["profile_slug"] is None
         assert call_kwargs.kwargs["enrollment_state"] == "pending"
 
-    async def test_rescan_hardware_ignores_missing_within_grace_period(self) -> None:
+    async def test_rescan_hardware_ignores_missing_within_grace_period(
+        self, tmp_path: Path
+    ) -> None:
         """_rescan_hardware does not mark microphones disconnected if within grace period."""
-        mgr = MagicMock()
         scanner = MagicMock()
-        scanner.scan.return_value = ScanResult(devices=[])  # No devices found
+        scanner.scan.return_value = ScanResult(devices=[])
 
-        loop = ReconciliationLoop(
-            mgr,
+        loop = NativeReconciliationLoop(
             device_scanner=scanner,
             profile_matcher=None,
+            recorder_config_dir=tmp_path / "config" / "recorder",
+            recorder_dir=tmp_path / "recorder",
+            worker_markers_dir=tmp_path / "config" / "modules",
+            runtime_path=tmp_path / "runtime",
             interval=1.0,
             grace_period_s=3.0,
         )
@@ -585,44 +589,45 @@ class TestReconciliationLoop:
         mock_session.execute = AsyncMock(return_value=mock_result)
 
         with (
+            patch("silvasonic.controller.native_reconciler.get_session") as mock_get_session,
             patch(
-                "silvasonic.controller.reconciler.get_session",
-            ) as mock_get_session,
-            patch(
-                "silvasonic.controller.reconciler.asyncio.to_thread",
+                "silvasonic.controller.native_reconciler.asyncio.to_thread",
                 new_callable=AsyncMock,
                 side_effect=lambda fn, *a, **kw: fn(*a, **kw),
             ),
-            patch("time.monotonic", return_value=100.0),
+            patch("silvasonic.controller.native_reconciler.time.monotonic", return_value=100.0),
         ):
             mock_get_session.return_value.__aenter__ = AsyncMock(return_value=mock_session)
             mock_get_session.return_value.__aexit__ = AsyncMock()
 
-            # Initial scan, device missing -> records time but keeps connected
             await loop._rescan_hardware()
             assert mock_device.connection_state == "connected"
             assert "old-device-001" in loop._missing_microphones
             assert loop._missing_microphones["old-device-001"] == 100.0
 
-            # Second scan 2 seconds later -> still connected
-            with patch("time.monotonic", return_value=102.0):
+            with patch(
+                "silvasonic.controller.native_reconciler.time.monotonic", return_value=102.0
+            ):
                 await loop._rescan_hardware()
             assert mock_device.connection_state == "connected"
 
-    async def test_rescan_hardware_marks_disconnected_after_grace_period(self) -> None:
+    async def test_rescan_hardware_marks_disconnected_after_grace_period(
+        self, tmp_path: Path
+    ) -> None:
         """_rescan_hardware marks microphones disconnected after grace period expires."""
-        mgr = MagicMock()
         scanner = MagicMock()
         scanner.scan.return_value = ScanResult(devices=[])
 
-        loop = ReconciliationLoop(
-            mgr,
+        loop = NativeReconciliationLoop(
             device_scanner=scanner,
             profile_matcher=None,
+            recorder_config_dir=tmp_path / "config" / "recorder",
+            recorder_dir=tmp_path / "recorder",
+            worker_markers_dir=tmp_path / "config" / "modules",
+            runtime_path=tmp_path / "runtime",
             interval=1.0,
             grace_period_s=3.0,
         )
-        # Device already missing since t=100.0
         loop._missing_microphones["old-device-001"] = 100.0
 
         mock_device = MagicMock()
@@ -635,15 +640,13 @@ class TestReconciliationLoop:
         mock_session.execute = AsyncMock(return_value=mock_result)
 
         with (
+            patch("silvasonic.controller.native_reconciler.get_session") as mock_get_session,
             patch(
-                "silvasonic.controller.reconciler.get_session",
-            ) as mock_get_session,
-            patch(
-                "silvasonic.controller.reconciler.asyncio.to_thread",
+                "silvasonic.controller.native_reconciler.asyncio.to_thread",
                 new_callable=AsyncMock,
                 side_effect=lambda fn, *a, **kw: fn(*a, **kw),
             ),
-            patch("time.monotonic", return_value=103.1),
+            patch("silvasonic.controller.native_reconciler.time.monotonic", return_value=103.1),
         ):
             mock_get_session.return_value.__aenter__ = AsyncMock(return_value=mock_session)
             mock_get_session.return_value.__aexit__ = AsyncMock()
@@ -654,12 +657,17 @@ class TestReconciliationLoop:
         mock_session.commit.assert_awaited_once()
         assert "old-device-001" not in loop._missing_microphones
 
-    async def test_rescan_hardware_clears_tracker_if_reconnected(self) -> None:
+    async def test_rescan_hardware_clears_tracker_if_reconnected(self, tmp_path: Path) -> None:
         """_rescan_hardware removes device from missing tracker if it reconnects during grace."""
-        mgr = MagicMock()
         scanner = MagicMock()
-
-        loop = ReconciliationLoop(mgr, device_scanner=scanner, interval=1.0)
+        loop = NativeReconciliationLoop(
+            device_scanner=scanner,
+            recorder_config_dir=tmp_path / "config" / "recorder",
+            recorder_dir=tmp_path / "recorder",
+            worker_markers_dir=tmp_path / "config" / "modules",
+            runtime_path=tmp_path / "runtime",
+            interval=1.0,
+        )
         loop._missing_microphones["old-device-001"] = 100.0
 
         mock_device = MagicMock()
@@ -667,7 +675,6 @@ class TestReconciliationLoop:
 
         scanner.scan.return_value = ScanResult(devices=[mock_device])
         mock_session = AsyncMock()
-
         mock_result = MagicMock()
         mock_result.scalars.return_value.all.return_value = []
         mock_session.execute = AsyncMock(return_value=mock_result)
@@ -676,14 +683,14 @@ class TestReconciliationLoop:
         mock_upserted_device.profile_slug = None
 
         with (
-            patch("silvasonic.controller.reconciler.get_session") as mock_get_session,
+            patch("silvasonic.controller.native_reconciler.get_session") as mock_get_session,
             patch(
-                "silvasonic.controller.reconciler.upsert_microphone",
+                "silvasonic.controller.native_reconciler.upsert_microphone",
                 new_callable=AsyncMock,
                 return_value=mock_upserted_device,
             ),
             patch(
-                "silvasonic.controller.reconciler.asyncio.to_thread",
+                "silvasonic.controller.native_reconciler.asyncio.to_thread",
                 new_callable=AsyncMock,
                 side_effect=lambda fn, *a, **kw: fn(*a, **kw),
             ),
@@ -695,153 +702,158 @@ class TestReconciliationLoop:
 
         assert "old-device-001" not in loop._missing_microphones
 
-    async def test_rescan_hardware_no_scanner(self) -> None:
+    async def test_rescan_hardware_no_scanner(self, tmp_path: Path) -> None:
         """_rescan_hardware is a no-op when scanner is None."""
-        mgr = MagicMock()
-        loop = ReconciliationLoop(mgr, device_scanner=None, interval=1.0)
-
-        # Should return immediately without errors
+        loop = NativeReconciliationLoop(
+            device_scanner=None,
+            recorder_config_dir=tmp_path / "config" / "recorder",
+            recorder_dir=tmp_path / "recorder",
+            worker_markers_dir=tmp_path / "config" / "modules",
+            runtime_path=tmp_path / "runtime",
+            interval=1.0,
+        )
         await loop._rescan_hardware()
 
-    async def test_reconcile_once_hardware_eval_failure_leaves_containers_untouched(
+    async def test_reconcile_once_hardware_eval_failure_leaves_configs_and_markers_untouched(
         self, tmp_path: Path
     ) -> None:
-        """K-01: a failed microphone evaluation aborts before syncing config files or workers."""
+        """K-01: a failed microphone evaluation aborts before syncing config files or markers."""
         config_dir = tmp_path / "config" / "recorder"
-        store = RecorderConfigStore(config_dir)
+        markers_dir = tmp_path / "config" / "modules"
+        runtime_dir = tmp_path / "runtime"
+        runtime_dir.mkdir()
+        store = RecorderConfigStore(config_dir, recorder_dir=tmp_path / "recorder")
         recorder = _make_recorder_config("mic-01", workspace_name="mic-ws")
         store.write_if_changed(recorder)
+        marker_store = WorkerMarkerStore(markers_dir)
+        marker_store.sync(["birdnet"])
 
-        mgr = MagicMock()
-        mgr.list_managed.return_value = [{"name": "worker1", "labels": {}}]
-        worker = _make_spec(name="worker1")
         hardware = FakeEvaluator(
             error=OperationalError("SELECT ...", {}, Exception("database is locked"))
         )
-
-        loop = ReconciliationLoop(
-            mgr,
+        loop = NativeReconciliationLoop(
             hardware_evaluator=hardware,
-            sys_evaluator=FakeEvaluator([worker]),
             recorder_config_store=store,
+            worker_marker_store=marker_store,
+            runtime_path=runtime_dir,
             interval=1.0,
         )
 
-        with patch("silvasonic.controller.reconciler.get_session") as mock_session:
-            mock_ctx = AsyncMock()
-            mock_session.return_value.__aenter__ = AsyncMock(return_value=mock_ctx)
-            # A real session context does not swallow the exception
+        session = _modules_session(["birdnet"])
+        with patch("silvasonic.controller.native_reconciler.get_session") as mock_session:
+            mock_session.return_value.__aenter__ = AsyncMock(return_value=session)
             mock_session.return_value.__aexit__ = AsyncMock(return_value=False)
 
             with pytest.raises(CycleAbortedError):
                 await loop._reconcile_once()
 
             assert (config_dir / "mic-01.json").is_file()
-            mgr.sync_state.assert_not_called()
-            mgr.stop_and_remove.assert_not_called()
-            mgr.start.assert_not_called()
+            assert (markers_dir / "birdnet.enabled").is_file()
 
             # The next cycle retries and reconciles as usual
             hardware.error = None
-            hardware.specs = [recorder]
+            hardware.configs = [recorder]
             await loop._reconcile_once()
 
         assert (config_dir / "mic-01.json").is_file()
-        mgr.sync_state.assert_called_once()
-        desired, _actual = mgr.sync_state.call_args[0]
-        assert desired == [worker]
+        assert (markers_dir / "birdnet.enabled").is_file()
 
     async def test_reconcile_once_keeps_recorder_whose_spec_failed(self, tmp_path: Path) -> None:
-        """K-01: a microphone whose config fails to build keeps its existing config file.
-
-        Without a desired config it must still not be deleted as orphaned.
-        An orphaned microphone's config file is removed as usual.
-        """
+        """K-01: a microphone whose config fails to build keeps its existing config file."""
         config_dir = tmp_path / "config" / "recorder"
-        store = RecorderConfigStore(config_dir)
+        runtime_dir = tmp_path / "runtime"
+        runtime_dir.mkdir()
+        store = RecorderConfigStore(config_dir, recorder_dir=tmp_path / "recorder")
         store.write_if_changed(_make_recorder_config("mic-broken", workspace_name="broken-ws"))
         store.write_if_changed(_make_recorder_config("mic-gone", workspace_name="gone-ws"))
 
-        mgr = MagicMock()
-        mgr.list_managed.return_value = []
-        mgr.sync_state.return_value = set()
-
-        loop = ReconciliationLoop(
-            mgr,
+        loop = NativeReconciliationLoop(
             hardware_evaluator=FakeEvaluator(failed={"mic-broken"}),
-            sys_evaluator=FakeEvaluator([]),
             recorder_config_store=store,
+            worker_markers_dir=tmp_path / "config" / "modules",
+            runtime_path=runtime_dir,
             interval=1.0,
         )
 
-        with patch("silvasonic.controller.reconciler.get_session") as mock_session:
-            mock_ctx = AsyncMock()
-            mock_session.return_value.__aenter__ = AsyncMock(return_value=mock_ctx)
+        session = _modules_session([])
+        with patch("silvasonic.controller.native_reconciler.get_session") as mock_session:
+            mock_session.return_value.__aenter__ = AsyncMock(return_value=session)
             mock_session.return_value.__aexit__ = AsyncMock()
 
             await loop._reconcile_once()
 
         assert (config_dir / "mic-broken.json").is_file()
         assert not (config_dir / "mic-gone.json").exists()
-        mgr.stop_and_remove.assert_not_called()
-        mgr.start.assert_not_called()
 
-    async def test_reconcile_once_worker_eval_failure_leaves_containers_untouched(
+    async def test_reconcile_once_modules_eval_failure_preserves_markers_and_aborts(
         self, tmp_path: Path
     ) -> None:
-        """A failed worker evaluation aborts the cycle like a failed microphone one."""
-        mgr = MagicMock()
-        mgr.list_managed.return_value = [{"name": "worker1", "labels": {}}]
+        """A failed modules query keeps existing markers untouched and aborts the cycle."""
+        config_dir = tmp_path / "config" / "recorder"
+        markers_dir = tmp_path / "config" / "modules"
+        runtime_dir = tmp_path / "runtime"
+        runtime_dir.mkdir()
+        marker_store = WorkerMarkerStore(markers_dir)
+        marker_store.sync(["birdnet"])
         cfg = _make_recorder_config("mic-01")
 
-        loop = ReconciliationLoop(
-            mgr,
+        loop = NativeReconciliationLoop(
             hardware_evaluator=FakeEvaluator([cfg]),
-            sys_evaluator=FakeEvaluator(error=Exception("DB dead")),
-            recorder_config_dir=tmp_path / "config" / "recorder",
+            recorder_config_dir=config_dir,
+            recorder_dir=tmp_path / "recorder",
+            worker_marker_store=marker_store,
+            runtime_path=runtime_dir,
             interval=1.0,
         )
 
-        with patch("silvasonic.controller.reconciler.get_session") as mock_session:
-            mock_ctx = AsyncMock()
-            mock_session.return_value.__aenter__ = AsyncMock(return_value=mock_ctx)
-            # A real session context does not swallow the exception
+        session = _modules_session(modules_error=RuntimeError("DB dead"))
+        with patch("silvasonic.controller.native_reconciler.get_session") as mock_session:
+            mock_session.return_value.__aenter__ = AsyncMock(return_value=session)
             mock_session.return_value.__aexit__ = AsyncMock(return_value=False)
 
             with pytest.raises(CycleAbortedError):
                 await loop._reconcile_once()
 
-        mgr.sync_state.assert_not_called()
-        mgr.stop_and_remove.assert_not_called()
+        assert (config_dir / "mic-01.json").is_file()
+        assert (markers_dir / "birdnet.enabled").is_file()
 
 
 # ===================================================================
-# ReconciliationLoop + ControllerStats Integration
+# NativeReconciliationLoop + ControllerStats Integration
 # ===================================================================
 
 
 @pytest.mark.unit
 class TestReconciliationLoopStats:
-    """Tests for stats tracking in ReconciliationLoop."""
+    """Tests for stats tracking and health reporting in NativeReconciliationLoop."""
 
-    def test_set_stats_wires_instance(self) -> None:
+    def test_set_stats_wires_instance(self, tmp_path: Path) -> None:
         """set_stats() stores the ControllerStats reference."""
         from silvasonic.controller.controller_stats import ControllerStats
 
-        mgr = MagicMock()
-        loop = ReconciliationLoop(mgr, interval=1.0)
-
+        loop = NativeReconciliationLoop(
+            recorder_config_dir=tmp_path / "config" / "recorder",
+            recorder_dir=tmp_path / "recorder",
+            worker_markers_dir=tmp_path / "config" / "modules",
+            runtime_path=tmp_path / "runtime",
+            interval=1.0,
+        )
         stats = ControllerStats(startup_duration_s=0.0, summary_interval_s=300.0)
         loop.set_stats(stats)
 
         assert loop._stats is stats
 
-    async def test_reconcile_cycle_records_stats(self) -> None:
+    async def test_reconcile_cycle_records_stats(self, tmp_path: Path) -> None:
         """Successful reconciliation cycle records in stats."""
         from silvasonic.controller.controller_stats import ControllerStats
 
-        mgr = MagicMock()
-        loop = ReconciliationLoop(mgr, interval=0.01)
+        loop = NativeReconciliationLoop(
+            recorder_config_dir=tmp_path / "config" / "recorder",
+            recorder_dir=tmp_path / "recorder",
+            worker_markers_dir=tmp_path / "config" / "modules",
+            runtime_path=tmp_path / "runtime",
+            interval=0.01,
+        )
         stats = ControllerStats(startup_duration_s=0.0, summary_interval_s=9999.0)
         loop.set_stats(stats)
 
@@ -851,12 +863,17 @@ class TestReconciliationLoopStats:
 
         assert stats._total_reconcile_cycles == 2
 
-    async def test_reconcile_error_records_stats(self) -> None:
+    async def test_reconcile_error_records_stats(self, tmp_path: Path) -> None:
         """Failed reconciliation cycle records error in stats."""
         from silvasonic.controller.controller_stats import ControllerStats
 
-        mgr = MagicMock()
-        loop = ReconciliationLoop(mgr, interval=0.01)
+        loop = NativeReconciliationLoop(
+            recorder_config_dir=tmp_path / "config" / "recorder",
+            recorder_dir=tmp_path / "recorder",
+            worker_markers_dir=tmp_path / "config" / "modules",
+            runtime_path=tmp_path / "runtime",
+            interval=0.01,
+        )
         stats = ControllerStats(startup_duration_s=0.0, summary_interval_s=9999.0)
         loop.set_stats(stats)
 
@@ -868,11 +885,17 @@ class TestReconciliationLoopStats:
 
         assert stats._total_reconcile_errors == 1
 
-    async def test_aborted_cycle_counts_as_error(self) -> None:
+    async def test_aborted_cycle_counts_as_error(self, tmp_path: Path) -> None:
         """K-01: a cycle aborted on an evaluator failure is a failed cycle, not a success."""
         from silvasonic.controller.controller_stats import ControllerStats
 
-        loop = ReconciliationLoop(MagicMock(), interval=0.01)
+        loop = NativeReconciliationLoop(
+            recorder_config_dir=tmp_path / "config" / "recorder",
+            recorder_dir=tmp_path / "recorder",
+            worker_markers_dir=tmp_path / "config" / "modules",
+            runtime_path=tmp_path / "runtime",
+            interval=0.01,
+        )
         stats = ControllerStats(startup_duration_s=0.0, summary_interval_s=9999.0)
         loop.set_stats(stats)
 
@@ -882,11 +905,19 @@ class TestReconciliationLoopStats:
         assert stats._total_reconcile_errors == 1
         assert stats._total_reconcile_cycles == 0
 
-    async def test_reconciler_health_turns_unhealthy_after_failed_cycles(self) -> None:
+    async def test_reconciler_health_turns_unhealthy_after_failed_cycles(
+        self, tmp_path: Path
+    ) -> None:
         """K-01: a reconciler that keeps failing shows up in health, and recovers."""
         from silvasonic.core.health import HealthMonitor
 
-        loop = ReconciliationLoop(MagicMock(), interval=0.01)
+        loop = NativeReconciliationLoop(
+            recorder_config_dir=tmp_path / "config" / "recorder",
+            recorder_dir=tmp_path / "recorder",
+            worker_markers_dir=tmp_path / "config" / "modules",
+            runtime_path=tmp_path / "runtime",
+            interval=0.01,
+        )
         health = HealthMonitor()
         loop.set_health(health)
 
@@ -906,118 +937,3 @@ class TestReconciliationLoopStats:
         with patch.object(loop, "_reconcile_once", new_callable=AsyncMock):
             await loop._run_cycle_once()
         assert component()["healthy"] is True
-
-    async def test_reconcile_once_tracks_container_start(self) -> None:
-        """_reconcile_once records container starts when desired > actual."""
-        from unittest.mock import patch as _patch
-
-        from silvasonic.controller.controller_stats import ControllerStats
-
-        mgr = MagicMock()
-        mgr.list_managed.return_value = []  # No containers running
-        mgr.sync_state = MagicMock()
-
-        spec = _make_spec(name="silvasonic-birdnet")
-        reconciler = ReconciliationLoop(
-            mgr,
-            hardware_evaluator=FakeEvaluator([]),
-            sys_evaluator=FakeEvaluator([spec]),  # One desired worker container
-            interval=1.0,
-        )
-        stats = ControllerStats(startup_duration_s=0.0, summary_interval_s=9999.0)
-        reconciler.set_stats(stats)
-
-        with (
-            _patch("silvasonic.controller.reconciler.get_session") as mock_session,
-            _patch("silvasonic.controller.controller_stats.log"),
-        ):
-            mock_ctx = AsyncMock()
-            mock_session.return_value.__aenter__ = AsyncMock(return_value=mock_ctx)
-            mock_session.return_value.__aexit__ = AsyncMock()
-            await reconciler._reconcile_once()
-
-        assert stats._total_containers_started == 1
-
-    async def test_reconcile_once_tracks_container_stop(self) -> None:
-        """_reconcile_once records container stops when actual > desired."""
-        from unittest.mock import patch as _patch
-
-        from silvasonic.controller.controller_stats import ControllerStats
-
-        mgr = MagicMock()
-        mgr.list_managed.return_value = [
-            {"name": "silvasonic-recorder-orphaned", "status": "running"}
-        ]
-        mgr.sync_state = MagicMock()
-
-        reconciler = ReconciliationLoop(
-            mgr,
-            hardware_evaluator=FakeEvaluator([]),  # No desired containers
-            sys_evaluator=FakeEvaluator([]),
-            interval=1.0,
-        )
-        stats = ControllerStats(startup_duration_s=0.0, summary_interval_s=9999.0)
-        reconciler.set_stats(stats)
-
-        with (
-            _patch("silvasonic.controller.reconciler.get_session") as mock_session,
-            _patch("silvasonic.controller.controller_stats.log"),
-        ):
-            mock_ctx = AsyncMock()
-            mock_session.return_value.__aenter__ = AsyncMock(return_value=mock_ctx)
-            mock_session.return_value.__aexit__ = AsyncMock()
-            await reconciler._reconcile_once()
-
-        assert stats._total_containers_stopped == 1
-
-    async def test_reconcile_once_tracks_config_drift(self) -> None:
-        """_reconcile_once tracks container restarts due to config drift."""
-        from unittest.mock import patch as _patch
-
-        from silvasonic.controller.controller_stats import ControllerStats
-
-        mgr = MagicMock()
-        # Actual running container has an OLD config hash label
-        mgr.list_managed.return_value = [
-            {
-                "name": "silvasonic-birdnet",
-                "status": "running",
-                "labels": {"io.silvasonic.config_hash": "old_hash_123"},
-            }
-        ]
-        mgr.sync_state = MagicMock()
-
-        # Desired spec has a NEW config hash (simulating config drift)
-        spec = _make_spec(
-            name="silvasonic-birdnet",
-            labels={"io.silvasonic.config_hash": "new_hash_456"},
-        )
-
-        reconciler = ReconciliationLoop(
-            mgr,
-            hardware_evaluator=FakeEvaluator([]),
-            sys_evaluator=FakeEvaluator([spec]),
-            interval=1.0,
-        )
-        stats = ControllerStats(startup_duration_s=0.0, summary_interval_s=9999.0)
-        reconciler.set_stats(stats)
-
-        from unittest.mock import PropertyMock
-
-        with (
-            _patch(
-                "silvasonic.controller.container_spec.Tier2ServiceSpec.config_hash",
-                new_callable=PropertyMock,
-                return_value="new_hash_456",
-            ),
-            _patch("silvasonic.controller.reconciler.get_session") as mock_session,
-            _patch("silvasonic.controller.controller_stats.log"),
-        ):
-            mock_ctx = AsyncMock()
-            mock_session.return_value.__aenter__ = AsyncMock(return_value=mock_ctx)
-            mock_session.return_value.__aexit__ = AsyncMock()
-            await reconciler._reconcile_once()
-
-        # Both a stop and a start should be tracked due to the drift restart
-        assert stats._total_containers_stopped == 1
-        assert stats._total_containers_started == 1

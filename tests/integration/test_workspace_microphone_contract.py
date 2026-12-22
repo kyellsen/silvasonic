@@ -24,10 +24,10 @@ from pathlib import Path
 import numpy as np
 import pytest
 import soundfile as sf
-from silvasonic.controller.container_spec import generate_workspace_name
 from silvasonic.controller.device_scanner import DeviceInfo
 from silvasonic.controller.microphone_repository import upsert_microphone
 from silvasonic.controller.recorder_config import build_recorder_config
+from silvasonic.controller.workspace_names import generate_workspace_name
 from silvasonic.core.database.session import (
     _get_engine,
     _get_session_factory,

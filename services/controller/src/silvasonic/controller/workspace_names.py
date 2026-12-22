@@ -1,9 +1,7 @@
 """Workspace directory naming helpers shared across the Controller (ADR-0042, S8-1).
 
-Extracted from ``container_spec.py`` so native Controller modules
-(``microphone_repository``, ``recorder_config``, ``native_reconciler``) never
-import container or Podman definitions.  ``container_spec.py`` re-exports these
-symbols until Wave 6 removes container modules (Ruling E-5).
+Used by ``microphone_repository``, ``recorder_config``, and ``native_reconciler``
+to derive stable, collision-safe Recorder workspace directory names.
 """
 
 from __future__ import annotations

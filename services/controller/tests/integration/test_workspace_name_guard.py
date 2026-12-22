@@ -21,12 +21,11 @@ from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
-from silvasonic.controller.container_spec import Tier2ServiceSpec
 from silvasonic.controller.device_scanner import DeviceInfo, DeviceScanError, ScanResult
 from silvasonic.controller.microphone_repository import upsert_microphone
-from silvasonic.controller.reconciler import ReconciliationLoop
+from silvasonic.controller.native_reconciler import NativeReconciliationLoop
 from silvasonic.controller.recorder_config import RecorderConfigStore
-from silvasonic.controller.seeder import ProfileBootstrapper
+from silvasonic.controller.seeder import ModuleSeeder, ProfileBootstrapper
 from silvasonic.core.database.models import Microphone
 from silvasonic.core.database.session import create_station_engine
 from silvasonic.core.schemas.recorder import RecorderConfig
@@ -73,32 +72,22 @@ CHEAP = DeviceInfo(
 )
 
 
-class _NoWorkers:
-    """No analysis workers: this test is about Recorders."""
-
-    async def evaluate(self, session: Any) -> list[Tier2ServiceSpec]:
-        return []
-
-
 class Station:
-    """A station database, a reconcile loop on it, and a real RecorderConfigStore."""
+    """A station database, a native reconcile loop on it, and a real RecorderConfigStore."""
 
     def __init__(self, engine: AsyncEngine, config_dir: Path) -> None:
-        """Wire the loop to the database and atomic config store (zero Podman ops)."""
+        """Wire the loop to the database and atomic config store."""
         self.engine = engine
         self.config_dir = config_dir
-        self.store = RecorderConfigStore(config_dir)
+        workspace_root = config_dir.parent.parent
+        self.store = RecorderConfigStore(config_dir, recorder_dir=workspace_root / "recorder")
         self.sessions = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
         self.scanner = MagicMock()
         self.scanner.scan.return_value = ScanResult(devices=[FIRST, CHEAP])
-        self.manager = MagicMock()
-        self.manager.list_managed.return_value = []
-        self.manager.sync_state.return_value = set()
-        self.loop = ReconciliationLoop(
-            self.manager,
+        self.loop = NativeReconciliationLoop(
             device_scanner=self.scanner,
-            sys_evaluator=_NoWorkers(),  # ty: ignore[invalid-argument-type]
             recorder_config_store=self.store,
+            worker_markers_dir=workspace_root / "config" / "modules",
             interval=1.0,
         )
 
@@ -111,7 +100,7 @@ class Station:
         """One full reconcile cycle: with a scan, without one, or with a failing one."""
         self.scanner.scan.side_effect = None if scan is not False else DeviceScanError("cards")
         self.loop._scanner = self.scanner if scan is not None else None
-        with patch("silvasonic.controller.reconciler.get_session", self._session):
+        with patch("silvasonic.controller.native_reconciler.get_session", self._session):
             await self.loop._reconcile_once()
 
     async def seed(self, tmp_path: Path) -> None:
@@ -122,6 +111,7 @@ class Station:
         (profiles / "other_test.yml").write_text(OTHER)
         async with self.sessions() as session:
             await ProfileBootstrapper(profiles_dir=profiles).seed(session)
+            await ModuleSeeder().seed(session)
             await upsert_microphone(
                 FIRST, session, profile_slug="guard_test", enrollment_state="enrolled"
             )

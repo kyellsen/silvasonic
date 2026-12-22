@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 from silvasonic.controller.device_scanner import DeviceInfo
 from silvasonic.controller.microphone_repository import upsert_microphone
-from silvasonic.controller.reconciler import MicrophoneStateEvaluator
+from silvasonic.controller.native_reconciler import MicrophoneStateEvaluator
 from silvasonic.controller.seeder import ProfileBootstrapper
 from silvasonic.core.database.session import create_station_engine
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker

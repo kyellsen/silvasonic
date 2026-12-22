@@ -133,6 +133,11 @@ RULES = (
         transitive=True,
     ),
     Rule(
+        "the Controller imports neither podman nor redis",
+        ("silvasonic.controller",),
+        ("podman", "redis", "silvasonic.core.redis"),
+    ),
+    Rule(
         "the fleet server imports no station model, settings schema or core.redis",
         ("silvasonic.fleet",),
         (
