@@ -159,6 +159,10 @@ def test_case_a_fresh_install_units_acceptance_and_recorder_honesty(
         check=True,
     )
 
+    # The generated encryption key reaches the services that load it as a credential.
+    for unit in ("silvasonic-controller.service", "silvasonic-processor.service"):
+        station_box.exec(["test", "-s", f"/run/credentials/{unit}/encryption-key"], check=True)
+
     # R3: Recorder unit loads, is not wanted by silvasonic.target, and is not started.
     rec_props = station_box.unit_properties(
         f"silvasonic-recorder@{_BOX_RECORDER_INSTANCE}.service",

@@ -1122,6 +1122,11 @@ class TestInBoxScriptsSyntaxAndDryCalls:
         for name in scripts:
             assert (out_dir / name).read_text(encoding="utf-8").startswith("#!/usr/bin/env")
 
+    def test_box_shares_mounts_so_services_see_their_credentials(self) -> None:
+        """Without shared propagation LoadCredential= hands a box service nothing."""
+        containerfile = (ASSETS_DIR / "Containerfile.box").read_text(encoding="utf-8")
+        assert "mount --make-rshared / && exec /lib/systemd/systemd" in containerfile
+
     def test_exec_hands_input_text_to_the_command(self, tmp_path: Path) -> None:
         """Like podman, the fake drops stdin without ``-i``: write_file wrote empty files."""
         fake_podman = tmp_path / "podman"

@@ -55,4 +55,6 @@ RUN chmod 0755 /usr/local/bin/udevadm /usr/local/lib/silvasonic-box/box_event_wa
         /usr/local/lib/silvasonic-box/box_db_continuity.py
 
 STOPSIGNAL SIGRTMIN+3
-CMD ["/lib/systemd/systemd"]
+# In a container systemd leaves mount propagation private, and then no service sees its
+# LoadCredential= directory; on a host it is shared from the start.
+CMD ["/bin/sh", "-c", "mount --make-rshared / && exec /lib/systemd/systemd"]
