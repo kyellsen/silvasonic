@@ -45,10 +45,20 @@ PKG_BEFORE="$(mktemp)"
 PKG_AFTER="$(mktemp)"
 trap 'rm -f "$PKG_BEFORE" "$PKG_AFTER"' EXIT
 dpkg-query -W -f='${Package}=${Version}\n' | sort > "$PKG_BEFORE"
+# One download may use another mirror of the Debian archive; signatures are checked as always.
+MIRROR_LIST=/etc/apt/mirrors/debian.list
+if [ -n "${SILVASONIC_VM_APT_MIRROR:-}" ]; then
+  cp -a "$MIRROR_LIST" "$MIRROR_LIST.image"
+  echo "$SILVASONIC_VM_APT_MIRROR" > "$MIRROR_LIST"
+  echo "VM_APT_DOWNLOADS: mirror $SILVASONIC_VM_APT_MIRROR"
+fi
 apt-get update -qq
 apt-get install -y -qq --no-install-recommends "${PACKAGES[@]}"
 dpkg-query -W -f='${Package}=${Version}\n' | sort > "$PKG_AFTER"
 comm -13 "$PKG_BEFORE" "$PKG_AFTER" | sed 's/^/VM_APT_INSTALLED: /'
+if [ -f "$MIRROR_LIST.image" ]; then
+  mv -f "$MIRROR_LIST.image" "$MIRROR_LIST"
+fi
 apt-get clean
 rm -rf /var/lib/apt/lists/*
 

@@ -88,6 +88,7 @@ from silvasonic.test_utils.station_vm import (
     verify_file_sha512,
     verify_pcm_signal,
 )
+from silvasonic.test_utils.station_vm.vm import provision_base_command
 
 
 def _compress_zstd(raw: bytes) -> bytes:
@@ -1686,3 +1687,26 @@ class TestReview3Findings:
         assert f"CACHED: {UV_IMAGE}" in captured.err
         assert any(r.startswith(f"DOWNLOAD: {RUST_DEBIAN13_IMAGE}") for r in records)
         assert any(r.startswith(f"CACHED: {UV_IMAGE}") for r in records)
+
+
+@pytest.mark.unit
+class TestProvisionMirror:
+    """The Debian mirror of the base image build is a setting, not a constant."""
+
+    def test_default_command_names_no_mirror(self) -> None:
+        assert provision_base_command({}) == [
+            "bash",
+            "/usr/local/lib/silvasonic-vm/vm_provision_base.sh",
+        ]
+
+    def test_mirror_reaches_the_guest(self) -> None:
+        mirror = "http://mirror.example/debian"
+        command = provision_base_command({"SILVASONIC_VM_APT_MIRROR": mirror})
+        assert command[:2] == ["env", f"SILVASONIC_VM_APT_MIRROR={mirror}"]
+        script = (VM_ASSETS_DIR / "vm_provision_base.sh").read_text(encoding="utf-8")
+        assert "${SILVASONIC_VM_APT_MIRROR:-}" in script
+
+    @pytest.mark.parametrize("mirror", ["ftp://mirror.example/debian", "http://a b/", "$(id)"])
+    def test_anything_but_a_plain_url_is_refused(self, mirror: str) -> None:
+        with pytest.raises(VmError, match="SILVASONIC_VM_APT_MIRROR"):
+            provision_base_command({"SILVASONIC_VM_APT_MIRROR": mirror})

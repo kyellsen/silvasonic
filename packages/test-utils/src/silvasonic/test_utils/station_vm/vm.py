@@ -80,6 +80,10 @@ from silvasonic.test_utils.station_vm.slot import (
 _HOSTFWD_RE = re.compile(
     r"TCP\[HOST_FORWARD\]\s+\d+\s+127\.0\.0\.1\s+(?P<host_port>\d+)\s+\S+\s+(?P<guest_port>\d+)"
 )
+#: Provisioning downloads Debian packages; the default mirror can be slow (100 kB/s seen).
+_PROVISION_TIMEOUT_S: float = 1800.0
+_APT_MIRROR_ENV: str = "SILVASONIC_VM_APT_MIRROR"
+_APT_MIRROR_RE = re.compile(r"https?://[a-z0-9.-]+(?::[0-9]+)?(?:/[A-Za-z0-9._~-]+)*/?")
 _VALID_DISK_CACHES: frozenset[str] = frozenset(
     {"writeback", "none", "directsync", "writethrough", "unsafe"}
 )
@@ -1110,6 +1114,21 @@ def _create_empty_qcow2(image_path: Path, size: str) -> None:
         raise VmError(f"qemu-img create failed: {proc.stderr.strip()}")
 
 
+def provision_base_command(env: Mapping[str, str]) -> list[str]:
+    """Return the guest command that provisions the base image.
+
+    ``SILVASONIC_VM_APT_MIRROR`` names another mirror of the Debian archive for
+    this one download. APT checks the same signatures whichever mirror serves it.
+    """
+    command = ["bash", "/usr/local/lib/silvasonic-vm/vm_provision_base.sh"]
+    mirror = env.get(_APT_MIRROR_ENV, "").strip()
+    if not mirror:
+        return command
+    if _APT_MIRROR_RE.fullmatch(mirror) is None:
+        raise VmError(f"{_APT_MIRROR_ENV} is not a plain http(s) URL: {mirror!r}")
+    return ["env", f"{_APT_MIRROR_ENV}={mirror}", *command]
+
+
 def ensure_vm_base_image(
     repo_root: Path,
     *,
@@ -1186,8 +1205,8 @@ def ensure_vm_base_image(
                     vm.exec(["chmod", "0755", dst], check=True)
 
                 prov_res = vm.exec(
-                    ["bash", "/usr/local/lib/silvasonic-vm/vm_provision_base.sh"],
-                    timeout=600.0,
+                    provision_base_command(os.environ),
+                    timeout=_PROVISION_TIMEOUT_S,
                     check=True,
                 )
                 for line in prov_res.stdout.splitlines():
