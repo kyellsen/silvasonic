@@ -1068,6 +1068,132 @@ class TestInBoxScriptsSyntaxAndDryCalls:
         assert verify_fail.returncode != 0
         assert "recordings" in verify_fail.stderr or "detections" in verify_fail.stderr
 
+    def test_stage_tarball_inline_extract_snippet_dry_call(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """H1 follow-up: dry-call StationBox.stage_tarball's inline Python snippet."""
+        src = _make_synthetic_stage2_bundle(tmp_path / "src")
+        out_dir = tmp_path / "staged"
+        out_dir.mkdir()
+        captured: list[list[str]] = []
+
+        box = StationBox("localhost/silvasonic-box:test-amd64", case_name="stage-dry")
+        monkeypatch.setattr(box, "copy_in", lambda _h, _c: None)
+
+        def fake_exec(cmd: list[str], **_kwargs: Any) -> Any:
+            captured.append(list(cmd))
+            if cmd[:4] == ["python3", "-I", "-B", "-c"]:
+                snippet = (
+                    cmd[4]
+                    .replace(f"/root/silvasonic-release/{src.name}", str(src))
+                    .replace("/root/silvasonic-release", str(out_dir))
+                )
+                proc = subprocess.run(
+                    [sys.executable, "-I", "-B", "-c", snippet],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                assert proc.returncode == 0, proc.stderr
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        monkeypatch.setattr(box, "exec", fake_exec)
+        box.stage_tarball(src, refresh_scripts=True)
+
+        assert any(cmd[:4] == ["python3", "-I", "-B", "-c"] for cmd in captured)
+        assert (out_dir / "install.py").is_file()
+        assert (out_dir / "install.py").read_text(encoding="utf-8").startswith("#!/usr/bin/env")
+
+    def test_inline_shell_snippets_pass_syntax_and_write_file_dry_call(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """H1 follow-up: dry-call write_file and syntax-check every inline shell snippet."""
+        from silvasonic.test_utils.station_box import bundle as bundle_mod
+
+        box = StationBox("localhost/silvasonic-box:test-amd64", case_name="sh-dry")
+
+        # 1. StationBox.write_file inline sh script runs cleanly end-to-end on tmp_path.
+        target = tmp_path / "nested" / "gateway.env"
+        owner = f"{os.getuid()}:{os.getgid()}"
+
+        def run_local_sh(cmd: list[str], **kwargs: Any) -> Any:
+            assert cmd[:3] == ["sh", "-eu", "-c"]
+            proc = subprocess.run(
+                cmd,
+                input=kwargs.get("input_text"),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert proc.returncode == 0, proc.stderr
+            return proc
+
+        monkeypatch.setattr(box, "exec", run_local_sh)
+        box.write_file(str(target), "KEY=value\n", mode=0o600, owner=owner)
+        assert target.read_text(encoding="utf-8") == "KEY=value\n"
+        assert (target.stat().st_mode & 0o777) == 0o600
+
+        # 2. StationBox.prepare_empty_station_root setup_script passes sh -n syntax check.
+        captured_sh: list[str] = []
+
+        def capture_setup(cmd: list[str], **_kwargs: Any) -> Any:
+            if cmd[:3] == ["sh", "-eu", "-c"]:
+                captured_sh.append(cmd[3])
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            if cmd[:2] == ["/usr/bin/caddy", "hash-password"]:
+                return subprocess.CompletedProcess(cmd, 0, "$2a$14$fakehash\n", "")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        monkeypatch.setattr(box, "exec", capture_setup)
+        box.prepare_empty_station_root()
+        assert len(captured_sh) >= 2
+        for script in captured_sh:
+            syn = subprocess.run(["sh", "-n", "-c", script], capture_output=True, text=True)
+            assert syn.returncode == 0, syn.stderr
+
+        # 3. ensure_stage2_bundle inline bash command passes bash -n syntax check.
+        builder_cmd = bundle_mod._builder_shell_command(arch="amd64", commit="a" * 40)
+        bsyn = subprocess.run(["bash", "-n", "-c", builder_cmd], capture_output=True, text=True)
+        assert bsyn.returncode == 0, bsyn.stderr
+
+    def test_prepare_path_helpers_enforce_timeouts_on_pnpm_zstd_and_git(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """L3: pnpm, zstd CLI fallback, and git rev-parse all raise BoxError on timeout."""
+        from silvasonic.test_utils.station_box import bundle as bundle_mod
+
+        fake_bin = tmp_path / "bin"
+        fake_bin.mkdir()
+        for tool in ("pnpm", "zstd", "git"):
+            script = fake_bin / tool
+            script.write_text("#!/bin/sh\nexec sleep 10\n", encoding="utf-8")
+            script.chmod(0o755)
+
+        monkeypatch.setenv("PATH", f"{fake_bin}:{os.environ.get('PATH', '')}")
+
+        # 1. pnpm install timeout in _ensure_web_build.
+        repo = tmp_path / "repo"
+        (repo / "web").mkdir(parents=True)
+        with pytest.raises(BoxError, match="timed out"):
+            bundle_mod._ensure_web_build(repo, tmp_path / "web-out", pnpm_timeout=0.15)
+
+        # 2. git rev-parse timeout in _git_head.
+        with pytest.raises(BoxError, match="timed out"):
+            bundle_mod._git_head(repo, timeout=0.15)
+
+        # 3. zstd CLI fallback timeouts (with stdlib compression.zstd disabled).
+        monkeypatch.setattr(
+            bundle_mod.importlib,
+            "import_module",
+            lambda name: (_ for _ in ()).throw(ImportError(name)),
+        )
+        dummy_in = tmp_path / "in.bin"
+        dummy_in.write_bytes(b"hello")
+        with pytest.raises(BoxError, match="timed out"):
+            bundle_mod._decompress_zstd_to_file(dummy_in, tmp_path / "out.tar", timeout=0.15)
+        with pytest.raises(BoxError, match="timed out"):
+            bundle_mod._compress_file_to_zstd(dummy_in, tmp_path / "out.tar.zst", timeout=0.15)
+
     def test_udevadm_shim_dry_calls(self) -> None:
         shim = ASSETS_DIR / "udevadm_shim.sh"
         ok = subprocess.run(

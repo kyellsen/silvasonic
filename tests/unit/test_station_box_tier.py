@@ -295,12 +295,10 @@ class TestBoxTierWiring:
                 "derived_manifest": "/work/.tmp/box-derived/d/derived-manifest.json",
             }
         )
-        fake_proc = subprocess.CompletedProcess(["uv"], 0, fake_out + "\n", "")
-        with (
-            patch.object(test_runner, "configure_podman_env"),
-            patch.object(test_runner.subprocess, "run", return_value=fake_proc),
-        ):
-            rc, env_vars = test_runner._prepare_box()
+        with patch.object(test_runner, "configure_podman_env"):
+            rc, env_vars = test_runner._prepare_box(
+                cmd=[sys.executable, "-c", f"print({fake_out!r})"]
+            )
         assert rc == 0
         assert env_vars == {
             "SILVASONIC_BOX_IMAGE": "localhost/silvasonic-box:abc-amd64",
@@ -308,20 +306,136 @@ class TestBoxTierWiring:
             "SILVASONIC_BOX_DERIVED_MANIFEST": "/work/.tmp/box-derived/d/derived-manifest.json",
         }
 
-    def test_prepare_box_enforces_timeout_and_fails_cleanly(self) -> None:
-        """L3: _prepare_box bounds its subprocess wait and returns non-zero on timeout."""
-
-        def fake_run(*_args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
-            assert kwargs.get("timeout") == 0.1
-            raise subprocess.TimeoutExpired(cmd=["uv"], timeout=0.1)
-
-        with (
-            patch.object(test_runner, "configure_podman_env"),
-            patch.object(test_runner.subprocess, "run", side_effect=fake_run),
-        ):
-            rc, env_vars = test_runner._prepare_box(timeout_s=0.1)
+    def test_prepare_box_enforces_timeout_and_fails_cleanly(self, tmp_path: Path) -> None:
+        """L3: _prepare_box bounds its wait and kills the entire process group on timeout."""
+        pid_file = tmp_path / "grandchild.pid"
+        sleeper = (
+            "import subprocess, sys, time\n"
+            f"p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+            f"open({str(pid_file)!r}, 'w').write(str(p.pid))\n"
+            "time.sleep(60)\n"
+        )
+        with patch.object(test_runner, "configure_podman_env"):
+            rc, env_vars = test_runner._prepare_box(
+                timeout_s=0.4,
+                cmd=[sys.executable, "-c", sleeper],
+            )
         assert rc == 1
         assert env_vars == {}
+        assert pid_file.is_file()
+        grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        with pytest.raises(ProcessLookupError):
+            os.kill(grandchild_pid, 0)
+
+    def test_read_db_state_inline_snippet_dry_call_against_real_schema(
+        self, tmp_path: Path
+    ) -> None:
+        """H1: _read_db_state runs cleanly against a real migrated DB with controller station."""
+        import importlib.util
+        import json as _json
+        import sqlite3
+
+        from silvasonic.core.database.schema import migrate as run_schema_migrate
+        from silvasonic.core.database.schema import migrations as load_real_migrations
+
+        # Build a real head database and seed settings.section='station' with {"id": ...}.
+        all_migs = load_real_migrations()
+        db_path = tmp_path / "silvasonic.db"
+        station_uuid = "01900000-0000-7000-8000-000000000001"
+        con = sqlite3.connect(str(db_path))
+        try:
+            run_schema_migrate(con, all_migs)
+            con.execute(
+                "INSERT INTO settings (section, value, revision) VALUES ('station', ?, 1)",
+                (_json.dumps({"id": station_uuid, "name": "Box Test Station"}),),
+            )
+            con.commit()
+        finally:
+            con.close()
+
+        spec = importlib.util.spec_from_file_location(
+            "_box_tests_under_test", _ROOT / "tests" / "box" / "test_station_box.py"
+        )
+        assert spec is not None and spec.loader is not None
+        box_test_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(box_test_mod)
+
+        class _FakeBox:
+            def exec(self, cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+                assert cmd[:7] == ["runuser", "-u", "silvasonic", "--", "python3", "-I", "-B"]
+                assert cmd[7] == "-c"
+                snippet = cmd[8].replace("/var/lib/silvasonic/database/silvasonic.db", str(db_path))
+                proc = subprocess.run(
+                    [sys.executable, "-I", "-B", "-c", snippet],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if proc.returncode != 0:
+                    raise RuntimeError(f"snippet failed: {proc.stderr}")
+                return proc
+
+        state = box_test_mod._read_db_state(_FakeBox())
+        assert state["user_version"] == len(all_migs)
+        assert state["station_id"] == station_uuid
+        assert state["probe"] is False
+        assert state["probe_note"] is None
+        assert "raw_path" in state["rec_cols"]
+
+        # Also verify the probe table branch when _box_schema_probe exists.
+        con = sqlite3.connect(str(db_path))
+        try:
+            con.execute("CREATE TABLE _box_schema_probe (id INTEGER PRIMARY KEY, note TEXT)")
+            con.execute("INSERT INTO _box_schema_probe (note) VALUES ('migrated')")
+            con.commit()
+        finally:
+            con.close()
+
+        state_probe = box_test_mod._read_db_state(_FakeBox())
+        assert state_probe["probe"] is True
+        assert state_probe["probe_note"] == "migrated"
+
+    def test_box_test_inline_shell_snippets_pass_syntax_and_dry_calls(self, tmp_path: Path) -> None:
+        """H1 follow-up: every sh -eu -c snippet in tests/box/test_station_box.py parses & runs."""
+        src = (_ROOT / "tests" / "box" / "test_station_box.py").read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        snippets: list[str] = []
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.List)
+                and len(node.elts) == 4
+                and isinstance(node.elts[0], ast.Constant)
+                and node.elts[0].value == "sh"
+                and isinstance(node.elts[2], ast.Constant)
+                and node.elts[2].value == "-c"
+            ):
+                arg = node.elts[3]
+                if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                    snippets.append(arg.value)
+                elif isinstance(arg, ast.JoinedStr):
+                    rendered = "".join(
+                        p.value if isinstance(p, ast.Constant) and isinstance(p.value, str) else "X"
+                        for p in arg.values
+                    )
+                    snippets.append(rendered)
+
+        assert len(snippets) >= 3
+        db_dir = tmp_path / "database"
+        rel_dir = tmp_path / "releases"
+        db_dir.mkdir()
+        rel_dir.mkdir()
+        (db_dir / "silvasonic.db.rollback-20261221").write_text("", encoding="utf-8")
+        (db_dir / "silvasonic.db.pre-migration-20261221").write_text("", encoding="utf-8")
+        (rel_dir / ".staging-X-abc").mkdir()
+
+        for snippet in snippets:
+            syn = subprocess.run(["sh", "-n", "-c", snippet], capture_output=True, text=True)
+            assert syn.returncode == 0, f"syntax error in {snippet!r}: {syn.stderr}"
+            local = snippet.replace("/var/lib/silvasonic/database", str(db_dir)).replace(
+                "/opt/silvasonic/releases", str(rel_dir)
+            )
+            dry = subprocess.run(["sh", "-eu", "-c", local], capture_output=True, text=True)
+            assert dry.returncode == 0 and dry.stdout.strip(), f"{local!r}: {dry.stderr}"
 
     def test_box_cli_stops_before_pytest_when_prepare_fails(
         self, monkeypatch: pytest.MonkeyPatch
