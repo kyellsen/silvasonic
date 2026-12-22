@@ -102,6 +102,7 @@ REQUIRED_NATIVE_FILES: tuple[str, ...] = (
     "deploy/native/systemd/silvasonic-capture.slice",
     "deploy/native/udev/90-silvasonic-recorder.rules",
     "deploy/native/tmpfiles/silvasonic.conf",
+    "deploy/native/sysusers/silvasonic.conf",
 )
 
 #: Files required in a complete Stage 2 full-stack release tarball (S11-1, F1, A2).
@@ -446,6 +447,8 @@ def classify_artifact_kind(rel_path: str, *, stage: int = 1) -> str:
         return "udev_rule"
     if rel_path.startswith("deploy/native/tmpfiles/"):
         return "tmpfiles_conf"
+    if rel_path.startswith("deploy/native/sysusers/"):
+        return "config"
     if stage >= 2:
         if rel_path.startswith("deploy/native/stage2/systemd/"):
             return "systemd_unit"

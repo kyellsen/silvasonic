@@ -498,7 +498,7 @@ class TestStage2UnitSetAndDirectives:
         assert service.get("RemainAfterExit") == ["yes"]
         assert service.get("User") == ["silvasonic"]
         assert service.get("Group") == ["silvasonic"]
-        assert "/etc/silvasonic/station.env" in service.get("EnvironmentFile", [])
+        assert "-/etc/silvasonic/station.env" in service.get("EnvironmentFile", [])
         assert service["ExecStart"] == [
             "/opt/silvasonic/current/venv/bin/python -m silvasonic.core.database.migrate "
             '--database "${SILVASONIC_DATA_ROOT}/database/silvasonic.db"'
@@ -520,7 +520,7 @@ class TestStage2UnitSetAndDirectives:
         assert service.get("RemainAfterExit") == ["yes"]
         assert service.get("User") == ["silvasonic"]
         assert service.get("Group") == ["silvasonic"]
-        assert "/etc/silvasonic/station.env" in service.get("EnvironmentFile", [])
+        assert "-/etc/silvasonic/station.env" in service.get("EnvironmentFile", [])
         assert service["ExecStart"] == [
             "/opt/silvasonic/current/venv/bin/python -m silvasonic.core.database.recover "
             '--database "${SILVASONIC_DATA_ROOT}/database/silvasonic.db"'
@@ -895,7 +895,7 @@ class TestStage2UnitSetAndDirectives:
         assert "silvasonic.target" in _tokens(unit, "Unit", "PartOf")
         assert "silvasonic.target" in _tokens(unit, "Install", "WantedBy")
         env_files = service.get("EnvironmentFile", [])
-        assert "/etc/silvasonic/station.env" in env_files
+        assert "-/etc/silvasonic/station.env" in env_files
         assert "/etc/silvasonic/fleet.env" in env_files
         assert service.get("Restart") == ["on-failure"]
         assert service.get("RestartSec") == ["10s"]

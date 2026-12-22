@@ -57,7 +57,7 @@ _BUILT_AT = "2026-12-12T12:00:00Z"
 
 #: Exact Stage 1 baseline tar stream SHA-256 captured before Stage 2 changes on
 #: ``_make_stage1_baseline_repo`` (including ``deploy/native/stage2/`` on disk).
-_STAGE1_BASELINE_TAR_SHA256 = "02af10e536deec4de799245cf43ff76a74ad56972876aa7ffa5ab2823d0638fd"
+_STAGE1_BASELINE_TAR_SHA256 = "9a3a6f950d4c747f9ba147b9df1c9280622957029c8bfc6c861efd5f3d087d84"
 _STAGE1_BASELINE_MEMBERS: list[tuple[str, int, int]] = [
     ("bin/silvasonic-recorder", 0o755, 30),
     ("deploy/native/README.md", 0o644, 16),
@@ -72,9 +72,10 @@ _STAGE1_BASELINE_MEMBERS: list[tuple[str, int, int]] = [
     ("deploy/native/systemd/silvasonic-capture.slice", 0o644, 23),
     ("deploy/native/systemd/silvasonic-recorder@.service", 0o644, 28),
     ("deploy/native/systemd/silvasonic.slice", 0o644, 25),
+    ("deploy/native/sysusers/silvasonic.conf", 0o644, 84),
     ("deploy/native/tmpfiles/silvasonic.conf", 0o644, 47),
     ("deploy/native/udev/90-silvasonic-recorder.rules", 0o644, 19),
-    ("manifest.json", 0o644, 3807),
+    ("manifest.json", 0o644, 4034),
 ]
 
 _STAGE2_SYSTEMD_UNITS: tuple[str, ...] = (
@@ -155,6 +156,11 @@ def _make_stage1_baseline_repo(base: Path) -> tuple[Path, Path]:
     (native / "tmpfiles").mkdir()
     (native / "tmpfiles" / "silvasonic.conf").write_text(
         "d /run/silvasonic 0755 silvasonic silvasonic -\n", encoding="utf-8"
+    )
+    (native / "sysusers").mkdir()
+    (native / "sysusers" / "silvasonic.conf").write_text(
+        'u silvasonic 450 "Silvasonic Station Service" /var/lib/silvasonic /usr/sbin/nologin\n',
+        encoding="utf-8",
     )
     (native / "stage2" / "systemd").mkdir(parents=True)
     (native / "stage2" / "systemd" / "silvasonic.target").write_text(
@@ -282,6 +288,11 @@ def _make_stage2_fixture(
     (native / "tmpfiles").mkdir()
     (native / "tmpfiles" / "silvasonic.conf").write_text(
         "d /run/silvasonic 0755 silvasonic silvasonic -\n", encoding="utf-8"
+    )
+    (native / "sysusers").mkdir()
+    (native / "sysusers" / "silvasonic.conf").write_text(
+        'u silvasonic 450 "Silvasonic Station Service" /var/lib/silvasonic /usr/sbin/nologin\n',
+        encoding="utf-8",
     )
 
     (native / "stage2" / "systemd").mkdir(parents=True)
@@ -535,6 +546,7 @@ class TestStage2ReleasePackaging:
                 "deploy/native/systemd/silvasonic.slice",
                 "deploy/native/udev/90-silvasonic-recorder.rules",
                 "deploy/native/tmpfiles/silvasonic.conf",
+                "deploy/native/sysusers/silvasonic.conf",
                 "deploy/native/stage2/caddy/Caddyfile",
                 "deploy/native/stage2/caddy/caddy.service.d/silvasonic.conf",
                 "deploy/native/stage2/journald/50-silvasonic.conf",
@@ -598,6 +610,7 @@ class TestStage2ReleasePackaging:
                 == "systemd_unit"
             )
             assert by_path["deploy/native/stage2/caddy/Caddyfile"]["kind"] == "config"
+            assert by_path["deploy/native/sysusers/silvasonic.conf"]["kind"] == "config"
             assert by_path["deploy/native/stage2/journald/50-silvasonic.conf"]["kind"] == "config"
             assert by_path["deploy/native/ram_dropin.py"]["executable"] is True
 

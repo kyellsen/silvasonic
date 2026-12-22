@@ -109,6 +109,11 @@ def _make_fake_repo(tmp_path: Path, *, with_units: bool = True) -> tuple[Path, P
         (native / "tmpfiles" / "silvasonic.conf").write_text(
             "d /run/silvasonic 0755 silvasonic silvasonic -\n", encoding="utf-8"
         )
+        (native / "sysusers").mkdir()
+        (native / "sysusers" / "silvasonic.conf").write_text(
+            'u silvasonic 450 "Silvasonic Station Service" /var/lib/silvasonic /usr/sbin/nologin\n',
+            encoding="utf-8",
+        )
 
     binary = tmp_path / "silvasonic-recorder"
     binary.write_bytes(b"\x7fELFfake-recorder-binary-bytes")
@@ -148,6 +153,7 @@ class TestBuildReleasePackaging:
             assert "deploy/native/systemd/silvasonic-recorder@.service" in names
             assert "deploy/native/udev/90-silvasonic-recorder.rules" in names
             assert "deploy/native/tmpfiles/silvasonic.conf" in names
+            assert "deploy/native/sysusers/silvasonic.conf" in names
 
             manifest_fh = tf.extractfile("manifest.json")
             assert manifest_fh is not None
@@ -183,6 +189,7 @@ class TestBuildReleasePackaging:
             )
             assert by_path["deploy/native/udev/90-silvasonic-recorder.rules"]["kind"] == "udev_rule"
             assert by_path["deploy/native/tmpfiles/silvasonic.conf"]["kind"] == "tmpfiles_conf"
+            assert by_path["deploy/native/sysusers/silvasonic.conf"]["kind"] == "config"
             assert by_path["deploy/native/install.py"]["kind"] == "other"
 
             for path, entry in by_path.items():
