@@ -1623,6 +1623,8 @@ class TestNativeCaddyfileAndDropin:
         assert "output stderr" in active_text
         for forbidden in ("/docs", "host.containers.internal", "api:8000", "0.0.0.0"):
             assert forbidden not in raw, f"Forbidden token {forbidden!r} in native Caddyfile"
+        # The Station API is the only service behind the Gateway.
+        assert re.findall(r"^\s*reverse_proxy\s+(.+?)\s*\{?$", raw, re.M) == ["127.0.0.1:8000"]
 
         # Addendum #7 property 1: no absolute http:// URL anywhere in redirects, headers, or file.
         assert "http://" not in raw, (
