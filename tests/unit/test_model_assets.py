@@ -683,3 +683,91 @@ class TestModelAssetsFetch:
         assert code == 1
         assert not (models_dir / "bats" / "bat.onnx").exists()
         assert list(models_dir.rglob(".*")) == []
+
+    def test_fetch_and_verify_support_asset_id_filtering(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """``--asset-id`` fetches and verifies only the named asset(s) and rejects unknown IDs."""
+        cache_dir = tmp_path / "cache"
+        models_dir = tmp_path / "models"
+        bat_bytes = b"bsg-bat-onnx-bytes"
+        bird_bytes = b"birdnet-onnx-bytes"
+        cache_dir.mkdir(parents=True)
+        (cache_dir / "bat.onnx").write_bytes(bat_bytes)
+        (cache_dir / "bird.onnx").write_bytes(bird_bytes)
+
+        manifest_path = _write_manifest(
+            tmp_path / "manifest.json",
+            [
+                {
+                    "id": "bats-bsg-bat-0.21-weights",
+                    "path": "bats/bat.onnx",
+                    "source_url": "https://example.invalid/bat.onnx",
+                    "size_bytes": len(bat_bytes),
+                    "sha256": _sha256(bat_bytes),
+                    "license": "CC-BY-4.0",
+                },
+                {
+                    "id": "birdnet-extra",
+                    "path": "birdnet/bird.onnx",
+                    "source_url": "https://example.invalid/bird.onnx",
+                    "size_bytes": len(bird_bytes),
+                    "sha256": _sha256(bird_bytes),
+                    "license": "MIT",
+                },
+            ],
+        )
+
+        code = model_assets.main(
+            [
+                "fetch",
+                "--dir",
+                str(models_dir),
+                "--manifest",
+                str(manifest_path),
+                "--cache-dir",
+                str(cache_dir),
+                "--asset-id",
+                "bats-bsg-bat-0.21-weights",
+            ]
+        )
+        assert code == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["total"] == 1
+        assert payload["fetched"] == 1
+        assert (models_dir / "bats" / "bat.onnx").read_bytes() == bat_bytes
+        assert not (models_dir / "birdnet" / "bird.onnx").exists()
+
+        # Verify succeeds when filtered to the fetched asset, and fails on an unknown asset ID.
+        assert (
+            model_assets.main(
+                [
+                    "verify",
+                    "--dir",
+                    str(models_dir),
+                    "--manifest",
+                    str(manifest_path),
+                    "--asset-id",
+                    "bats-bsg-bat-0.21-weights",
+                ]
+            )
+            == 0
+        )
+        assert json.loads(capsys.readouterr().out)["verified"] == 1
+
+        assert (
+            model_assets.main(
+                [
+                    "fetch",
+                    "--dir",
+                    str(models_dir),
+                    "--manifest",
+                    str(manifest_path),
+                    "--asset-id",
+                    "no-such-asset",
+                ]
+            )
+            == 1
+        )
+        err = json.loads(capsys.readouterr().err)
+        assert "no-such-asset" in err["error"]
