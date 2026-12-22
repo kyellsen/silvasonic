@@ -172,13 +172,10 @@ class TestVmSuiteWiring:
         doc = _load_yaml(_WORKFLOW)
         triggers = _triggers(doc)
 
-        # R5: tags, manual, deploy/native/**
+        # Chief decision (Review 3): tags and manual only until first green run.
         assert triggers["push"]["tags"] == ["v*"]
         assert "workflow_dispatch" in triggers
-        pr = triggers["pull_request"]
-        assert "deploy/native/**" in pr["paths"]
-        assert "tests/vm/**" in pr["paths"]
-        assert ".github/workflows/station-vm.yml" in pr["paths"]
+        assert "pull_request" not in triggers
 
         # Minimal permissions and pinned 40-char action SHAs.
         assert doc.get("permissions") == {"contents": "read"}
@@ -195,6 +192,8 @@ class TestVmSuiteWiring:
         assert "just build-vm" in raw_wf
         assert "just test-vm" in raw_wf
         assert "recorder-boot-baseline.json" in raw_wf
+        # L2: builder image pull moved into `just build-vm`, never a separate CI step.
+        assert "podman pull" not in raw_wf
 
         # Must not be wired into ci.yml as a required check.
         ci_text = _CI_WORKFLOW.read_text(encoding="utf-8")
@@ -207,24 +206,30 @@ class TestVmSuiteWiring:
         assert "just build-vm" in doc
         assert "just test-vm" in doc
         assert "station-vm.yml" in doc
-        assert "snd-aloop" in doc
+        assert "dummy_hcd" in doc
+        assert "cache=none" in doc
+        assert "docs/development/research/" in doc
         assert "ADR-0056 §6.3" in doc
 
     def test_power_cut_cases_c1_c2_c3_keep_recorder_running_and_check_segments(self) -> None:
-        """M1: c1, c2, and c3 must all run with sound card active and check Recorder + segments."""
+        """M1/L1: c1, c2, and c3 run with USB mic active, cache=none fixture, and segment check."""
         src = (_ROOT / "tests" / "vm" / "test_station_vm.py").read_text(encoding="utf-8")
         tree = ast.parse(src)
         funcs = {
-            node.name: ast.unparse(node) for node in tree.body if isinstance(node, ast.FunctionDef)
+            node.name: (node, ast.unparse(node))
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef)
         }
         for name in (
             "test_case_c1_power_cut_mid_segment",
             "test_case_c2_power_cut_during_migration",
             "test_case_c3_power_cut_between_migration_and_switch",
         ):
-            body = funcs[name]
-            assert "with_sound_card=False" not in body, f"{name} disables virtual sound card"
-            assert "with_sound_card=True" in body, f"{name} must enable virtual sound card"
+            node, body = funcs[name]
+            arg_names = [a.arg for a in node.args.args]
+            assert "power_cut_vm" in arg_names, f"{name} must use power_cut_vm (cache=none)"
+            assert "with_sound_card=False" not in body, f"{name} disables virtual USB mic"
+            assert "with_usb_mic=False" not in body, f"{name} disables virtual USB mic"
             assert "wait_for_recorder_state" in body, f"{name} must verify Recorder after boot"
             assert "list_recorded_segments" in body, f"{name} must verify promoted segments survive"
 
@@ -255,18 +260,19 @@ class TestVmSuiteWiring:
         )
         c1 = ast.unparse(c1_node)
         buf_idx = c1.find("assert buffer_active")
-        cut_idx = c1.find("station_vm.power_cut()")
+        cut_idx = c1.find(".power_cut()")
         assert 0 < buf_idx < cut_idx
         between = c1[buf_idx:cut_idx]
         assert "list_recorded_segments" in between, (
             "c1 must snapshot promoted_before immediately before power_cut() after .buffer check"
         )
 
-    def test_case_a_and_b_do_not_silently_skip_known_signal_on_dummy(self) -> None:
-        """L3: snd-dummy fallback must not silently pass without verifying R2's known signal."""
+    def test_case_a_and_b_verify_controller_config_and_usb_mic_signal(self) -> None:
+        """H1: cases a and b verify Controller-written config persistence and real USB mic tone."""
         src = (_ROOT / "tests" / "vm" / "test_station_vm.py").read_text(encoding="utf-8")
-        assert "SILVASONIC_VM_ALLOW_DUMMY_SILENCE" in src
-        assert "pytest.fail" in src
+        assert "SILVASONIC_VM_ALLOW_DUMMY_SILENCE" not in src
+        assert "wait_for_controller_recorder_config" in src
+        assert "verify_recorded_signal" in src
 
     def test_vm_provision_base_records_installed_package_versions(self) -> None:
         """R1: vm_provision_base.sh must report exact installed Debian package versions."""

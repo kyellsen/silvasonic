@@ -870,28 +870,55 @@ class TestReview1Findings:
     def test_print_keys_refuses_unpinned_cloud_image(
         self, capsys: pytest.CaptureFixture[str]
     ) -> None:
-        """H1: `print-keys` must fail loudly instead of printing keys for an unpinned image."""
+        """H1/M1: `print-keys` must fail loudly on an unpinned cloud image."""
         from silvasonic.test_utils.station_vm.__main__ import main as vm_cli_main
 
-        rc = vm_cli_main(["print-keys"])
+        unpinned = {
+            "amd64": CloudImagePin(
+                arch="amd64",
+                release="",
+                filename="debian-13-generic-amd64.qcow2",
+                url="https://cloud.debian.org/images/cloud/trixie/latest/debian-13-generic-amd64.qcow2",
+                sha512="",
+            ),
+            "arm64": CloudImagePin(
+                arch="arm64",
+                release="",
+                filename="debian-13-generic-arm64.qcow2",
+                url="https://cloud.debian.org/images/cloud/trixie/latest/debian-13-generic-arm64.qcow2",
+                sha512="",
+            ),
+        }
+        with patch(
+            "silvasonic.test_utils.station_vm.__main__.load_cloud_image_pins",
+            return_value=unpinned,
+        ):
+            rc = vm_cli_main(["print-keys"])
         captured = capsys.readouterr()
         assert rc != 0, f"print-keys exited 0 on unpinned image: {captured.out}"
         assert "resolve-pins" in captured.err
 
-    @pytest.mark.xfail(
-        strict=True,
-        raises=VmError,
-        reason=(
-            "H1: build sandbox has no network access to fetch live Debian 13 SHA512SUMS; "
-            "directing session populates assets/cloud_image_pins.json via "
-            "'uv run python -m silvasonic.test_utils.station_vm resolve-pins --write' "
-            "and removes this xfail."
-        ),
-    )
     def test_committed_cloud_image_pins_are_valid(self) -> None:
-        """H1: committed cloud_image_pins.json entries must pass validate_cloud_image_pin()."""
-        for pin in load_cloud_image_pins().values():
+        """M1: committed cloud_image_pins.json entries must be dated, never latest, with SHA-512."""
+        pins = load_cloud_image_pins()
+        assert set(pins) == {"amd64", "arm64"}
+        for pin in pins.values():
+            assert "/latest/" not in pin.url, f"rolling latest URL forbidden: {pin.url}"
+            assert pin.release != "latest" and pin.release != ""
             validate_cloud_image_pin(pin)
+
+    def test_print_keys_succeeds_with_committed_pins(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """M1: `print-keys` succeeds against the committed pinned Debian 13 cloud images."""
+        from silvasonic.test_utils.station_vm.__main__ import main as vm_cli_main
+
+        rc = vm_cli_main(["print-keys"])
+        captured = capsys.readouterr()
+        assert rc == 0, f"print-keys failed on committed pins: {captured.err}"
+        doc = json.loads(captured.out)
+        assert re.fullmatch(r"[0-9a-f]{16}", doc["base_image_key"])
+        assert re.fullmatch(r"[0-9a-f]{16}", doc["slot_image_key"])
 
     def test_base_image_key_changes_when_ssh_public_key_changes(self) -> None:
         """L4: regenerating the VM SSH keypair must invalidate the base image content key."""
@@ -1335,3 +1362,320 @@ class TestReview2Findings:
                 base_version=7,
                 timeout=1.0,
             )
+
+
+@pytest.mark.unit
+class TestReview3Findings:
+    """Red-first tests reproducing Review 3 findings (H1, M1, L1, L2) and chief decisions."""
+
+    def test_virtual_usb_mic_matches_product_profile_and_survives_controller_sync(
+        self, tmp_path: Path
+    ) -> None:
+        """H1: virtual USB UAC2 mic is discovered by real DeviceScanner and kept by Controller."""
+        import yaml
+        from silvasonic.controller.device_scanner import DeviceScanner
+        from silvasonic.controller.profile_matcher import ProfileMatcher
+        from silvasonic.controller.recorder_config import (
+            RecorderConfigStore,
+            build_recorder_config,
+        )
+        from silvasonic.core.database.models.profiles import MicrophoneProfile as MicProfileDB
+        from silvasonic.core.database.models.system import Microphone
+        from silvasonic.test_utils.station_vm import audio as vm_audio
+
+        spec = vm_audio.DEFAULT_USB_MIC
+        repo_root = Path(__file__).resolve().parents[4]
+        profile_cfg = yaml.safe_load(
+            (repo_root / "config" / "profiles" / f"{spec.profile_slug}.yml").read_text(
+                encoding="utf-8"
+            )
+        )
+        assert spec.usb_vendor_id == profile_cfg["audio"]["match"]["usb_vendor_id"]
+        assert spec.usb_product_id == profile_cfg["audio"]["match"]["usb_product_id"]
+        assert spec.sample_rate_hz == profile_cfg["audio"]["sample_rate_hz"] == 384000
+        assert spec.channels == profile_cfg["audio"]["channels"] == 1
+        assert spec.sample_size_bytes == 2
+
+        # Build a realistic sysfs + /proc/asound/cards layout matching dummy_hcd + UAC2 gadget:
+        # card0 is the gadget playback card (UAC2_Gadget, ignored by DeviceScanner);
+        # card1 is the host USB-Audio capture card attached via dummy_hcd.
+        usb_subsys = tmp_path / "sys" / "bus" / "usb"
+        usb_subsys.mkdir(parents=True)
+        usb_dev = tmp_path / "sys" / "devices" / "platform" / "dummy_hcd.0" / "usb1" / "1-1"
+        usb_dev.mkdir(parents=True)
+        (usb_dev / "subsystem").symlink_to(usb_subsys)
+        (usb_dev / "uevent").write_text("DEVTYPE=usb_device\n", encoding="utf-8")
+        (usb_dev / "idVendor").write_text(f"{spec.usb_vendor_id}\n", encoding="utf-8")
+        (usb_dev / "idProduct").write_text(f"{spec.usb_product_id}\n", encoding="utf-8")
+        (usb_dev / "serial").write_text(f"{spec.usb_serial}\n", encoding="utf-8")
+
+        card1_real = usb_dev / "1-1:1.0" / "sound" / "card1"
+        card1_real.mkdir(parents=True)
+        sound_class = tmp_path / "sys" / "class" / "sound"
+        sound_class.mkdir(parents=True)
+        (sound_class / "card1").symlink_to(card1_real)
+
+        cards_file = tmp_path / "cards"
+        cards_file.write_text(
+            " 0 [UAC2Gadget     ]: UAC2_Gadget - UAC2_Gadget\n"
+            f" 1 [UltraMic384K   ]: USB-Audio - {spec.product}\n",
+            encoding="utf-8",
+        )
+
+        scan = DeviceScanner(cards_path=cards_file, sys_sound_path=sound_class).scan()
+        assert scan.unknown_cards == []
+        assert scan.refused_cards == []
+        assert len(scan.devices) == 1
+        dev = scan.devices[0]
+        assert dev.stable_device_id == spec.instance_id
+
+        # ProfileMatcher gives exact USB VID+PID match score 100 (auto-enroll).
+        profile_row = MicProfileDB(
+            slug=profile_cfg["slug"],
+            name=profile_cfg["name"],
+            manufacturer=profile_cfg["manufacturer"],
+            model=profile_cfg["model"],
+            config=profile_cfg,
+        )
+        matcher = ProfileMatcher()
+        assert matcher._score_profile(dev, profile_row) == 100
+
+        mic = Microphone(
+            hardware_id=dev.stable_device_id,
+            name=dev.alsa_name,
+            serial_number=dev.usb_serial or dev.stable_device_id,
+            model=dev.alsa_name,
+            connection_state="connected",
+            enrollment_state="enrolled",
+            enabled=True,
+            profile_slug=profile_row.slug,
+            hardware={
+                "alsa_card_index": dev.alsa_card_index,
+                "alsa_device": dev.alsa_device,
+                "alsa_name": dev.alsa_name,
+                "usb_vendor_id": dev.usb_vendor_id,
+                "usb_product_id": dev.usb_product_id,
+                "usb_serial": dev.usb_serial,
+                "usb_bus_path": dev.usb_bus_path,
+            },
+        )
+        cfg = build_recorder_config(mic, profile_row)
+        assert cfg.instance_id == spec.instance_id
+        assert cfg.workspace_name == spec.workspace_name
+        assert cfg.audio.sample_rate_hz == 384000
+
+        # Real RecorderConfigStore.sync() writes the config and keeps it on subsequent cycles.
+        cfg_dir = tmp_path / "config" / "recorder"
+        rec_dir = tmp_path / "recorder"
+        store = RecorderConfigStore(cfg_dir, recorder_dir=rec_dir)
+        res1 = store.sync([cfg], remove_orphans=True)
+        assert spec.instance_id in res1.written
+        assert res1.removed == frozenset()
+        res2 = store.sync([cfg], remove_orphans=True)
+        assert spec.instance_id in res2.unchanged
+        assert res2.removed == frozenset()
+        assert (cfg_dir / f"{spec.instance_id}.json").is_file()
+
+    def test_no_aloop_dummy_handwritten_config_or_test_udev_rule_in_station_vm(self) -> None:
+        """H1: snd-aloop, snd-dummy, hand-written Recorder config, and test udev rule are gone."""
+        pkg_dir = Path(__file__).resolve().parents[2] / "src" / "silvasonic" / "test_utils"
+        vm_pkg = pkg_dir / "station_vm"
+        repo_root = Path(__file__).resolve().parents[4]
+
+        for rel in ("audio.py", "vm.py", "__init__.py", "assets/vm_provision_base.sh"):
+            text = (vm_pkg / rel).read_text(encoding="utf-8")
+            for forbidden in (
+                "snd-aloop",
+                "snd-dummy",
+                "91-silvasonic-vm-sound.rules",
+                "build_vm_recorder_config",
+                "render_vm_sound_udev_rule",
+            ):
+                assert forbidden not in text, f"{rel} still references forbidden {forbidden!r}"
+
+        vm_tests_text = (repo_root / "tests" / "vm" / "test_station_vm.py").read_text(
+            encoding="utf-8"
+        )
+        assert "SILVASONIC_VM_ALLOW_DUMMY_SILENCE" not in vm_tests_text
+        assert "SoundDriver" not in vm_tests_text
+
+    def test_uac2_gadget_script_and_hotplug_write_udc_in_place(self, tmp_path: Path) -> None:
+        """H1: UAC2 configfs script parses cleanly and unplug/plug write UDC without .tmp files."""
+        from silvasonic.test_utils.station_vm import audio as vm_audio
+
+        script = VM_ASSETS_DIR / "vm_uac2_gadget.sh"
+        assert script.is_file(), "missing guest asset vm_uac2_gadget.sh"
+        proc = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True)
+        assert proc.returncode == 0, proc.stderr
+        text = script.read_text(encoding="utf-8")
+        for token in (
+            "dummy_hcd",
+            "libcomposite",
+            "snd_usb_audio",
+            "uac2.usb0",
+            "p_chmask",
+            "p_srate",
+            "p_ssize",
+            "c_chmask",
+            "idVendor",
+            "idProduct",
+            "serialnumber",
+            "/UDC",
+        ):
+            assert token in text, f"vm_uac2_gadget.sh missing {token!r}"
+
+        backing = tmp_path / "base.qcow2"
+        backing.write_bytes(b"")
+        key = tmp_path / "id_ed25519"
+        key.write_text("dummy", encoding="utf-8")
+        fw = tmp_path / "OVMF_CODE.fd"
+        fw.write_bytes(b"")
+
+        executed: list[list[str]] = []
+
+        def fake_exec(cmd: list[str], **_kwargs: Any) -> Any:
+            executed.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with (
+            patch(
+                "silvasonic.test_utils.station_vm.vm.find_uefi_firmware",
+                return_value=fw,
+            ),
+            patch(
+                "silvasonic.test_utils.station_vm.vm._create_qcow2_overlay",
+                return_value=tmp_path / "disk.qcow2",
+            ),
+        ):
+            vm = StationVm(backing, work_dir=tmp_path / "work", ssh_key=key, arch="amd64")
+
+        with patch.object(vm, "exec", side_effect=fake_exec):
+            vm.unplug_virtual_usb_mic(vm_audio.DEFAULT_USB_MIC)
+            vm.plug_virtual_usb_mic(vm_audio.DEFAULT_USB_MIC)
+
+        assert len(executed) >= 2
+        unplug_cmd = " ".join(executed[0])
+        assert ".tmp" not in unplug_cmd
+        assert vm_audio.DEFAULT_USB_MIC.udc_attr_path in unplug_cmd
+        plug_cmd = " ".join(executed[1])
+        assert "vm_uac2_gadget.sh" in plug_cmd and "plug" in plug_cmd
+
+    def test_vm_audio_verify_verifies_384khz_flac_automatically(self, tmp_path: Path) -> None:
+        """H1: vm_audio_verify.py reads sample rate from FLAC and verifies 384 kHz 4000 Hz tone."""
+        flac_bin = shutil.which("flac")
+        assert flac_bin is not None
+        verifier = VM_ASSETS_DIR / "vm_audio_verify.py"
+
+        def encode_384k(pcm: bytes, name: str) -> Path:
+            raw_path = tmp_path / f"{name}.raw"
+            flac_path = tmp_path / f"{name}.flac"
+            raw_path.write_bytes(pcm)
+            subprocess.run(
+                [
+                    flac_bin,
+                    "-s",
+                    "-f",
+                    "--endian=little",
+                    "--sign=signed",
+                    "--channels=1",
+                    "--bps=16",
+                    "--sample-rate=384000",
+                    "-o",
+                    str(flac_path),
+                    str(raw_path),
+                ],
+                check=True,
+            )
+            return flac_path
+
+        flac_4k = encode_384k(
+            generate_sine_pcm_s16le(freq_hz=4000.0, sample_rate_hz=384000, duration_s=0.6),
+            "tone_4k_384k",
+        )
+        res = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                str(verifier),
+                "--flac",
+                str(flac_4k),
+                "--expected-freq-hz",
+                "4000",
+                "--expected-sample-rate",
+                "384000",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 0, res.stdout + res.stderr
+        doc = json.loads(res.stdout)
+        assert doc["ok"] is True
+        assert doc["sample_rate_hz"] == 384000
+
+    def test_power_cut_qemu_cmd_and_station_vm_support_cache_none(self, tmp_path: Path) -> None:
+        """L1: power-cut QEMU runs must use cache=none (or directsync) instead of writeback."""
+        disk = tmp_path / "disk.qcow2"
+        qmp = tmp_path / "qmp.sock"
+        serial = tmp_path / "serial.log"
+        cmd_none = build_qemu_cmd(
+            arch="amd64",
+            disk_path=disk,
+            qmp_socket=qmp,
+            serial_log=serial,
+            disk_cache="none",
+        )
+        assert any(f"file={disk},if=virtio,format=qcow2,cache=none" == arg for arg in cmd_none)
+
+        cmd_ds = build_qemu_cmd(
+            arch="amd64",
+            disk_path=disk,
+            qmp_socket=qmp,
+            serial_log=serial,
+            disk_cache="directsync",
+        )
+        assert any(f"file={disk},if=virtio,format=qcow2,cache=directsync" == arg for arg in cmd_ds)
+
+        with pytest.raises(VmError, match="disk_cache"):
+            build_qemu_cmd(
+                arch="amd64",
+                disk_path=disk,
+                qmp_socket=qmp,
+                serial_log=serial,
+                disk_cache="bogus",
+            )
+
+    def test_build_command_pulls_missing_builder_images_inside_build(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """L2: builder image pull lives inside station_vm build and names every pull on stderr."""
+        from silvasonic.test_utils.station_box.bundle import RUST_DEBIAN13_IMAGE, UV_IMAGE
+        from silvasonic.test_utils.station_vm import vm as vm_mod
+
+        pulled: list[list[str]] = []
+
+        def fake_exists(image_ref: str, *, arch: str, podman_bin: str = "podman") -> bool:
+            _ = arch, podman_bin
+            return image_ref == UV_IMAGE  # UV cached, Rust missing
+
+        def fake_run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            pulled.append(list(argv))
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with (
+            patch(
+                "silvasonic.test_utils.station_vm.vm.image_exists_for_arch",
+                side_effect=fake_exists,
+            ),
+            patch("subprocess.run", side_effect=fake_run),
+        ):
+            records = vm_mod.ensure_builder_images_pulled(arch="amd64")
+
+        captured = capsys.readouterr()
+        assert len(pulled) == 1
+        assert pulled[0] == ["podman", "pull", "--platform", "linux/amd64", RUST_DEBIAN13_IMAGE]
+        assert f"DOWNLOAD: {RUST_DEBIAN13_IMAGE}" in captured.err
+        assert f"CACHED: {UV_IMAGE}" in captured.err
+        assert any(r.startswith(f"DOWNLOAD: {RUST_DEBIAN13_IMAGE}") for r in records)
+        assert any(r.startswith(f"CACHED: {UV_IMAGE}") for r in records)
