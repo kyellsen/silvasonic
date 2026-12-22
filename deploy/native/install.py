@@ -6035,9 +6035,9 @@ def _set_journal_candidate_hold(
 
 
 _DB_MIGRATE_TIMEOUT_S = 900.0  # 600s migrate.py lock wait + 300s backup/migration headroom (L3)
-_DB_MIGRATE_RUNTIME_MAX_EXTRA_S = 60
+_DB_MIGRATE_TIMEOUT_START_EXTRA_S = 60
 _DB_PRUNE_TIMEOUT_S = 120.0
-_DB_PRUNE_RUNTIME_MAX_EXTRA_S = 60
+_DB_PRUNE_TIMEOUT_START_EXTRA_S = 60
 _TRANSIENT_STOP_WAIT_S = 30.0
 _TRANSIENT_STOP_POLL_S = 0.2
 
@@ -6087,7 +6087,7 @@ def _build_transient_migrate_cmd(
     unit_prefix: str,
     description: str,
     module_args: list[str],
-    runtime_max_s: int,
+    timeout_start_s: int,
 ) -> tuple[list[str], str]:
     """Build a ``systemd-run`` command with ``silvasonic-database-migrate.service`` limits (R1)."""
     venv_python = release_dir / "venv" / "bin" / "python"
@@ -6125,6 +6125,8 @@ def _build_transient_migrate_cmd(
             for val in directives[key]:
                 prop_args.extend(["-p", f"{key}={val}"])
 
+    # Per systemd.service(5), RuntimeMaxSec= has no effect on Type=oneshot services;
+    # TimeoutStartSec= bounds oneshot activation on the service manager side (M1).
     prop_args.extend(
         [
             "-p",
@@ -6132,7 +6134,7 @@ def _build_transient_migrate_cmd(
             "-p",
             "SyslogIdentifier=silvasonic-database-migrate",
             "-p",
-            f"RuntimeMaxSec={max(int(runtime_max_s), 1)}s",
+            f"TimeoutStartSec={max(int(timeout_start_s), 1)}s",
         ]
     )
 
@@ -6192,7 +6194,7 @@ def _run_set_aside_prune(
             if (db_path.exists() or db_path.is_symlink())
             else fallback_owner
         )
-        runtime_max_s = max(math.ceil(_DB_PRUNE_TIMEOUT_S) + _DB_PRUNE_RUNTIME_MAX_EXTRA_S, 1)
+        timeout_start_s = max(math.ceil(_DB_PRUNE_TIMEOUT_S) + _DB_PRUNE_TIMEOUT_START_EXTRA_S, 1)
         cmd, unit_name = _build_transient_migrate_cmd(
             release_dir,
             release_id,
@@ -6202,7 +6204,7 @@ def _run_set_aside_prune(
             unit_prefix="silvasonic-database-prune-set-aside",
             description="Silvasonic Set-Aside Database Pruning",
             module_args=["--prune-set-aside", "--database", str(db_path)],
-            runtime_max_s=runtime_max_s,
+            timeout_start_s=timeout_start_s,
         )
         actions.append(
             f"run transient set-aside database pruning for {release_id} as {db_owner.user}"
@@ -6271,6 +6273,190 @@ def _read_release_manifest_dict(release_dir: Path) -> dict[str, Any] | None:
     return doc if isinstance(doc, dict) else None
 
 
+def _handle_aborted_migration_post_stop(
+    *,
+    root: Path,
+    env: StationEnv,
+    fallback_owner: OwnerInfo,
+    current_before: str | None,
+    release_id: str,
+    db_path: Path,
+    db_owner: OwnerInfo,
+    pre_version: int,
+    unit_name: str,
+    reason: str,
+    interrupted: bool,
+    actions: list[str],
+    check_timeout_s: float,
+) -> NoReturn:
+    """Stop timed-out/interrupted migration unit, check if it committed, and recover if so (L2)."""
+    stopped, last_state = _stop_transient_unit(unit_name, actions=actions)
+    base_extra: dict[str, Any] = {
+        "transient_unit": unit_name,
+        "transient_unit_stopped": stopped,
+        "transient_unit_state": last_state,
+        **({"interrupted": True} if interrupted else {}),
+    }
+    if not stopped:
+        raise InstallerError(
+            EXIT_ERROR,
+            f"{reason} and transient unit {unit_name} is still running ({last_state}); "
+            "keeping switch-in-progress.json",
+            extra={
+                **base_extra,
+                "running_unit": unit_name,
+                "keep_switch_record": True,
+            },
+        )
+
+    try:
+        post_ver = _read_sqlite_user_version(db_path, db_owner)
+        actions.append(f"check PRAGMA user_version after stopping {unit_name} -> {post_ver}")
+    except Exception as read_exc:
+        raise InstallerError(
+            EXIT_ERROR,
+            f"{reason}; transient unit {unit_name} stopped ({last_state}), but failed to verify "
+            f"database schema version ({read_exc}); keeping switch-in-progress.json",
+            extra={
+                **base_extra,
+                "version_check_error": str(read_exc),
+                "keep_switch_record": True,
+            },
+        ) from read_exc
+
+    if post_ver <= pre_version:
+        raise InstallerError(
+            EXIT_ERROR,
+            f"{reason}; transient unit {unit_name} stopped ({last_state})",
+            extra={**base_extra, "migration_committed": False},
+        )
+
+    # Migration already committed before the unit stopped (e.g. during post-commit backup pruning).
+    # Recover the currently active previous Stage 2 release so its services do not keep running
+    # against a newer schema they refuse (L2).
+    prev_dir = (root / _RELEASES_REL / current_before) if current_before is not None else None
+    prev_is_stage2 = prev_dir is not None and prev_dir.is_dir() and is_stage2_release_dir(prev_dir)
+    database_restored = False
+    restored_ver: int | None = None
+    set_aside_path: str | None = None
+    recovery_error: str | None = None
+
+    if prev_is_stage2 and prev_dir is not None:
+        actions.append("run systemctl stop silvasonic.target")
+        _run_tool(["systemctl", "stop", "silvasonic.target"], check=False)
+        prev_has_recover = "silvasonic-database-recover.service" in _release_stage2_service_units(
+            prev_dir
+        )
+        seq_before = _journal_max_seq(db_path)
+        try:
+            if prev_has_recover:
+                _restart_stage2_services(
+                    restart_caddy=False,
+                    dry_run=False,
+                    actions=actions,
+                    release_dir=prev_dir,
+                    check_timeout_s=check_timeout_s,
+                )
+                restored_ver = _read_sqlite_user_version(db_path, db_owner)
+                if restored_ver <= pre_version:
+                    database_restored = True
+                    restore_entry = _find_latest_restore_entry(db_path, after_seq=seq_before)
+                    if restore_entry and restore_entry.get("set_aside"):
+                        set_aside_path = str(db_path.parent / str(restore_entry["set_aside"]))
+                else:
+                    actions.append("run systemctl stop silvasonic.target")
+                    _run_tool(["systemctl", "stop", "silvasonic.target"], check=False)
+                    recovery_error = (
+                        f"database remained at schema {restored_ver} (> {pre_version}) "
+                        "after silvasonic-database-recover.service"
+                    )
+            else:
+                cand_now = _find_journal_candidate(db_path, post_ver)
+                mig_rec = {
+                    "from_release": current_before,
+                    "to_release": release_id,
+                    "database": str(db_path),
+                    "pre_version": pre_version,
+                    "post_version": post_ver,
+                    "backup_path": (
+                        str(cand_now["backup_path"])
+                        if cand_now and cand_now.get("backup_path")
+                        else None
+                    ),
+                }
+                prev_manifest = _read_release_manifest_dict(prev_dir)
+                rb_res = _maybe_rollback_database(
+                    root,
+                    env,
+                    fallback_owner,
+                    cur_id=release_id,
+                    prev_id=current_before,
+                    prev_manifest=prev_manifest,
+                    target_already_stopped=True,
+                    managed_has_target=True,
+                    dry_run=False,
+                    actions=actions,
+                    migration_record=mig_rec,
+                    allow_disk_record=False,
+                )
+                restored_ver = _read_sqlite_user_version(db_path, db_owner)
+                if rb_res.get("performed") and restored_ver <= pre_version:
+                    _restart_stage2_services(
+                        restart_caddy=False,
+                        dry_run=False,
+                        actions=actions,
+                        release_dir=prev_dir,
+                        check_timeout_s=check_timeout_s,
+                    )
+                    database_restored = True
+                    if isinstance(rb_res.get("set_aside_path"), str):
+                        set_aside_path = rb_res["set_aside_path"]
+                else:
+                    recovery_error = (
+                        f"legacy database rollback did not restore schema {pre_version} "
+                        f"(at {restored_ver})"
+                    )
+        except Exception as rec_exc:
+            actions.append("run systemctl stop silvasonic.target")
+            _run_tool(["systemctl", "stop", "silvasonic.target"], check=False)
+            recovery_error = str(rec_exc)
+    else:
+        recovery_error = "no active Stage 2 previous release available for automatic recovery"
+
+    extra: dict[str, Any] = {
+        **base_extra,
+        "migration_committed": True,
+        "pre_version": pre_version,
+        "committed_schema_version": post_ver,
+        "database_restored": database_restored,
+        **({"restored_schema_version": restored_ver} if restored_ver is not None else {}),
+        **({"set_aside_path": set_aside_path} if set_aside_path else {}),
+        **(
+            {
+                "database_recovery_error": recovery_error,
+                "keep_switch_record": True,
+            }
+            if not database_restored
+            else {}
+        ),
+    }
+    if database_restored:
+        raise InstallerError(
+            EXIT_ERROR,
+            f"{reason}; transient unit {unit_name} stopped ({last_state}) after committing "
+            f"schema version {post_ver} (from {pre_version}); restored previous release "
+            f"{current_before} database to schema {restored_ver}",
+            extra=extra,
+        )
+    raise InstallerError(
+        EXIT_ERROR,
+        f"{reason}; transient unit {unit_name} stopped ({last_state}) after committing "
+        f"schema version {post_ver} (from {pre_version}), and automatic recovery failed "
+        f"({recovery_error}); silvasonic.target stopped and keeping switch-in-progress.json",
+        extra=extra,
+    )
+
+
 def _run_pre_switch_db_migration(
     root: Path,
     env: StationEnv,
@@ -6285,6 +6471,7 @@ def _run_pre_switch_db_migration(
     actions: list[str],
     warnings: list[str],
     prior_switch: dict[str, Any] | None = None,
+    check_timeout_s: float = DEFAULT_CHECK_TIMEOUT_S,
 ) -> tuple[dict[str, Any] | None, list[str]]:
     """Run pre-switch DB migration in a transient systemd unit (ADR-0056 §2.3, R1/R2/L8)."""
     _ = warnings
@@ -6302,7 +6489,7 @@ def _run_pre_switch_db_migration(
     pre_version = _read_sqlite_user_version(db_path, db_owner)
     actions.append(f"read PRAGMA user_version of {db_path} as {db_owner.user} -> {pre_version}")
 
-    runtime_max_s = max(math.ceil(_DB_MIGRATE_TIMEOUT_S) + _DB_MIGRATE_RUNTIME_MAX_EXTRA_S, 1)
+    timeout_start_s = max(math.ceil(_DB_MIGRATE_TIMEOUT_S) + _DB_MIGRATE_TIMEOUT_START_EXTRA_S, 1)
     cmd, unit_name = _build_transient_migrate_cmd(
         release_dir,
         release_id,
@@ -6312,7 +6499,7 @@ def _run_pre_switch_db_migration(
         unit_prefix="silvasonic-database-migrate-pre-switch",
         description="Silvasonic Pre-Switch Database Schema Migration",
         module_args=["--database", str(db_path)],
-        runtime_max_s=runtime_max_s,
+        timeout_start_s=timeout_start_s,
     )
 
     actions.append(
@@ -6322,87 +6509,59 @@ def _run_pre_switch_db_migration(
         proc = _run_tool(cmd, check=False, timeout=_DB_MIGRATE_TIMEOUT_S)
     except InstallerError as exc:
         if "timed out" in str(exc).lower():
-            stopped, last_state = _stop_transient_unit(unit_name, actions=actions)
-            if stopped:
-                raise InstallerError(
-                    EXIT_ERROR,
+            _handle_aborted_migration_post_stop(
+                root=root,
+                env=env,
+                fallback_owner=fallback_owner,
+                current_before=current_before,
+                release_id=release_id,
+                db_path=db_path,
+                db_owner=db_owner,
+                pre_version=pre_version,
+                unit_name=unit_name,
+                reason=(
                     f"pre-switch database migration timed out for {release_id} after "
-                    f"{_DB_MIGRATE_TIMEOUT_S:g}s; transient unit {unit_name} stopped "
-                    f"({last_state}): {exc}",
-                    extra={
-                        "transient_unit": unit_name,
-                        "transient_unit_stopped": True,
-                        "transient_unit_state": last_state,
-                    },
-                ) from exc
-            raise InstallerError(
-                EXIT_ERROR,
-                f"pre-switch database migration timed out for {release_id} after "
-                f"{_DB_MIGRATE_TIMEOUT_S:g}s and transient unit {unit_name} is still running "
-                f"({last_state}); keeping switch-in-progress.json: {exc}",
-                extra={
-                    "transient_unit": unit_name,
-                    "transient_unit_stopped": False,
-                    "transient_unit_state": last_state,
-                    "running_unit": unit_name,
-                    "keep_switch_record": True,
-                },
-            ) from exc
+                    f"{_DB_MIGRATE_TIMEOUT_S:g}s: {exc}"
+                ),
+                interrupted=False,
+                actions=actions,
+                check_timeout_s=check_timeout_s,
+            )
         raise
     except KeyboardInterrupt as exc:
-        stopped, last_state = _stop_transient_unit(unit_name, actions=actions)
-        if stopped:
-            raise InstallerError(
-                EXIT_ERROR,
-                f"pre-switch database migration interrupted for {release_id}; transient unit "
-                f"{unit_name} stopped ({last_state})",
-                extra={
-                    "interrupted": True,
-                    "transient_unit": unit_name,
-                    "transient_unit_stopped": True,
-                    "transient_unit_state": last_state,
-                },
-            ) from exc
-        raise InstallerError(
-            EXIT_ERROR,
-            f"pre-switch database migration interrupted for {release_id} and transient unit "
-            f"{unit_name} is still running ({last_state}); keeping switch-in-progress.json",
-            extra={
-                "interrupted": True,
-                "transient_unit": unit_name,
-                "transient_unit_stopped": False,
-                "transient_unit_state": last_state,
-                "running_unit": unit_name,
-                "keep_switch_record": True,
-            },
-        ) from exc
+        _handle_aborted_migration_post_stop(
+            root=root,
+            env=env,
+            fallback_owner=fallback_owner,
+            current_before=current_before,
+            release_id=release_id,
+            db_path=db_path,
+            db_owner=db_owner,
+            pre_version=pre_version,
+            unit_name=unit_name,
+            reason=f"pre-switch database migration interrupted for {release_id} ({exc})",
+            interrupted=True,
+            actions=actions,
+            check_timeout_s=check_timeout_s,
+        )
     if proc.returncode < 0 or proc.returncode in (130, 143):
-        stopped, last_state = _stop_transient_unit(unit_name, actions=actions)
-        if stopped:
-            raise InstallerError(
-                EXIT_ERROR,
+        _handle_aborted_migration_post_stop(
+            root=root,
+            env=env,
+            fallback_owner=fallback_owner,
+            current_before=current_before,
+            release_id=release_id,
+            db_path=db_path,
+            db_owner=db_owner,
+            pre_version=pre_version,
+            unit_name=unit_name,
+            reason=(
                 f"pre-switch database migration client interrupted for {release_id} "
-                f"(exit {proc.returncode}); transient unit {unit_name} stopped ({last_state})",
-                extra={
-                    "interrupted": True,
-                    "transient_unit": unit_name,
-                    "transient_unit_stopped": True,
-                    "transient_unit_state": last_state,
-                },
-            )
-        raise InstallerError(
-            EXIT_ERROR,
-            f"pre-switch database migration client interrupted for {release_id} "
-            f"(exit {proc.returncode}) and transient unit {unit_name} is still running "
-            f"({last_state}); keeping switch-in-progress.json",
-            extra={
-                "interrupted": True,
-                "transient_unit": unit_name,
-                "transient_unit_stopped": False,
-                "transient_unit_state": last_state,
-                "running_unit": unit_name,
-                "keep_switch_record": True,
-            },
+                f"(exit {proc.returncode})"
+            ),
+            interrupted=True,
+            actions=actions,
+            check_timeout_s=check_timeout_s,
         )
     if proc.returncode != 0:
         detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
@@ -8571,6 +8730,7 @@ def _cmd_install_unlocked(
                 actions=actions,
                 warnings=warnings,
                 prior_switch=prior_switch,
+                check_timeout_s=check_timeout_s,
             )
         except Exception as exc:
             if not dry_run and not (
