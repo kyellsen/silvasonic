@@ -15,7 +15,6 @@ from collections.abc import Sequence
 from common import (
     ensure_initialized,
     fmt_duration,
-    load_env_value,
     print_error,
     print_header,
     print_step,
@@ -59,20 +58,17 @@ FLEET_SERVER_IMAGE = f"localhost/silvasonic_{FLEET_SERVER}:latest"
 FLEET_SERVER_CONTAINERFILE = "services/fleet/Containerfile"
 
 
-def services_to_build(*, db_viewer: bool, fleet: bool, ci: bool = False) -> list[str]:
+def services_to_build(*, fleet: bool, ci: bool = False) -> list[str]:
     """Return the services ``just build`` builds, in build order.
 
     Each is a compose service, except :data:`FLEET_SERVER`.
 
     Args:
-        db_viewer: Whether the DB-Viewer runs here (SILVASONIC_DB_VIEWER_RUN).
         fleet: Whether this station reports to a fleet server (ADR-0047).
         ci: Whether this is a ``just ci`` run, which builds the Fleet-Agent
             and the fleet server as well, so that it tests them.
     """
     services = list(SERVICES)
-    if db_viewer:
-        services.append("db-viewer")
     if fleet or ci:
         services.append(FLEET_AGENT)
     services += MANAGED_SERVICES
@@ -164,15 +160,7 @@ def main(services: Sequence[str] | None = None) -> None:
         build_services = target_services
     else:
         print_header("Building Silvasonic Container Images")
-        env_db_viewer = os.environ.get("SILVASONIC_DB_VIEWER_RUN")
-        env_file_db_viewer = load_env_value("SILVASONIC_DB_VIEWER_RUN")
-        db_viewer_run = (env_db_viewer or env_file_db_viewer or "true").lower() in (
-            "true",
-            "1",
-            "yes",
-        )
         build_services = services_to_build(
-            db_viewer=db_viewer_run,
             fleet=fleet_agent_runs(),
             ci=bool(os.environ.get(BUILD_ID_VAR)),
         )

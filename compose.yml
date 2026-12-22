@@ -399,42 +399,6 @@ services:
     mem_limit: 128m
     cpus: 0.1
 
-  # --- DB-Viewer (Tier 1 Dev UI — v0.7.1) ---
-  # Minimal read-only database viewer for development.
-  db-viewer:
-    container_name: silvasonic-db-viewer
-    profiles: ["db-viewer"]
-    build:
-      context: .
-      dockerfile: services/db-viewer/Containerfile
-      labels: *build-labels
-    restart: unless-stopped
-    env_file: .env
-    environment:
-      SILVASONIC_API_ROOT_PATH: /db-viewer
-      SILVASONIC_DB_PATH: /data/database/silvasonic.db
-    # Resource Limits & QoS (ADR-0020 §2.1): development tool until retired
-    # (R11), off on a station; not measured, sized like the retired web-mock,
-    # a FastAPI tool of the same kind (95 MiB private on the Pi 5, 2026-12-05).
-    # scripts/compose.py passes oom_score_adj 300.
-    mem_limit: 128m
-    cpus: 0.25
-    depends_on:
-      database-migrate:
-        condition: service_completed_successfully
-    volumes:
-      # Station database (SQLite, ADR-0037): the directory, because SQLite
-      # keeps its WAL and lock index beside the file.
-      - ${SILVASONIC_WORKSPACE_PATH}/database:/data/database:z
-    networks:
-      - silvasonic-net
-    healthcheck:
-      test: [ "CMD", "curl", "-f", "http://localhost:8002/" ]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-      start_period: 15s
-
 # --- Volumes (Named volumes only for stateful services, per ADR-0006) ---
 volumes:
   redis-data:

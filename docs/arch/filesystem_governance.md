@@ -13,7 +13,7 @@ This document defines the strict governance rules for file storage, container ac
 The system makes a strict distinction between immutable code (Repository) and mutable state (Workspace). These two worlds must never mix.
 
 ### World A: The Repository (Immutable Code)
-*   **Path:** `SILVASONIC_REPO_PATH` (Default: `/mnt/data/dev/apps/silvasonic`)
+*   **Path:** the repository checkout root (e.g., `/mnt/data/dev/apps/silvasonic`)
 *   **Content:** Source code, scripts, configuration templates, Ansible playbooks.
 *   **Access Rule:**
     *   Containers have **Read-Only** access.

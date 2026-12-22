@@ -259,35 +259,6 @@ def bats_container(
         container.stop()
 
 
-# ── DB-Viewer ─────────────────────────────────────────────────────────────────
-
-
-@pytest.fixture()
-def db_viewer_container(
-    smoke_network: Network,
-    database_dir: Path,
-) -> Generator[DockerContainer]:
-    """Start an isolated DB-Viewer container.
-
-    Function-scoped: fresh container per test.
-    Opens the shared station database through ``database_dir``.
-    """
-    _require_image("silvasonic_db-viewer")
-
-    container = (
-        _container("silvasonic_db-viewer")
-        .with_exposed_ports(8002)
-        .with_volume_mapping(str(database_dir), "/data/database", "z")
-        .with_network(smoke_network)
-    )
-    container.start()
-    host = container.get_container_host_ip()
-    port = int(container.get_exposed_port(8002))
-    wait_for_http(host, port)
-    yield container
-    container.stop()
-
-
 # ── Gateway (Caddy) ──────────────────────────────────────────────────────────
 
 

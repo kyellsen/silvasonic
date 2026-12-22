@@ -9,7 +9,7 @@
 
 ## 1. The Problem / The Gap
 
-*   **Unified Access:** Users should only need to access one port (80/443) instead of jumping between multiple different ports for UI, db-viewer, and API endpoints. 
+*   **Unified Access:** Users should only need to access one port (80/443) instead of jumping between multiple different ports for UI and API endpoints.
 *   **Security:** Needs basic authentication and SSL/TLS termination to protect data in transit.
 
 ## 2. User Benefit
@@ -25,7 +25,7 @@
 
 ### Processing
 *   Serves the Station app's static build, which the image holds (`/srv/station`): every path no proxy rule takes is the app's, and a page address gets its `index.html`.
-*   Reverse proxying rules (`Caddyfile`) based on path prefixes (`/db-viewer`, `/docs`, `/api`).
+*   Reverse proxying rules (`Caddyfile`) based on path prefixes (`/docs`, `/api`).
 *   Path stripping and traffic direction to the internal Podman bridge network (`silvasonic-net`).
 
 ### Outputs
@@ -70,9 +70,9 @@
 
 *   The Gateway answers under every name and address on port 80 (site `:80`): a phone reaches the station by its IP address, a desk by `localhost` or the device's host name. The host name (`SILVASONIC_DOMAIN_NAME`) counts again only with TLS, since a certificate needs one.
 *   **No HTTPS port (AS-IS).** The Caddyfile serves port 80 only, so `compose.yml` publishes no HTTPS port: the `8443:443` it published until 2026-12-06 answered nothing on the station. **TO-BE:** port 443 and its host port (`SILVASONIC_GATEWAY_HTTPS_PORT`) come back with TLS in v0.12.0 (ADR-0035).
-*   Gateway enforces Basic Authentication for every route, the redirects to a trailing slash (`/db-viewer` → `/db-viewer/`) included: they sit inside `handle`, because a bare `redir` runs before `basic_auth` in Caddy's directive order. The credentials come from `.env`, not the `Caddyfile`, and there is no shared default: `just setup` (also `just start`, for an older `.env`) generates a random password, hashes it with the Gateway's own `caddy hash-password`, prints it once and stores only the hash. Without a hash the Gateway refuses to start. To set a new password, delete `SILVASONIC_GATEWAY_PASSWORD_HASH` from `.env` and run `just setup`.
+*   Gateway enforces Basic Authentication for every route, the redirects to a trailing slash (`/docs` → `/docs/`) included: they sit inside `handle`, because a bare `redir` runs before `basic_auth` in Caddy's directive order. The credentials come from `.env`, not the `Caddyfile`, and there is no shared default: `just setup` (also `just start`, for an older `.env`) generates a random password, hashes it with the Gateway's own `caddy hash-password`, prints it once and stores only the hash. Without a hash the Gateway refuses to start. To set a new password, delete `SILVASONIC_GATEWAY_PASSWORD_HASH` from `.env` and run `just setup`.
 *   The Station app is at `/`; the development mock `web-mock` that stood beside it under `/web-mock/` was retired on 2026-12-07, and the Gateway no longer waits for it to start. Build assets under `/_app/immutable/` are cached for good (their names carry a content hash), everything else is revalidated; the build's precompressed files are served as they are.
-*   Uses `handle_path` internally to strip prefixes like `/db-viewer` before forwarding the requests; `/api/` keeps its prefix (`handle`), because the API serves `/api/v1` itself.
+*   Uses `handle_path` internally to strip prefixes like `/docs` before forwarding the requests; `/api/` keeps its prefix (`handle`), because the API serves `/api/v1` itself.
 
 ## 9. References
 

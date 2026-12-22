@@ -353,8 +353,8 @@ check:
 - **Fail** before their first test: an image this build made is missing or
   carries another build's ID.
 - **Skip**, with the image's name and its build in the reason: an image a
-  test starts that this build did not make, such as db-viewer when it is
-  off.
+  test starts that this build did not make, such as an optional profile
+  service when it is off.
 - **Unchecked**: images pulled from a registry (Redis, MinIO, the SFTP
   server), which carry no build ID.
 

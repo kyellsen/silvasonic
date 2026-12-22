@@ -101,14 +101,6 @@ class TestServiceHealth:
         assert resp.status_code == 200
         assert resp.json()["status"] == "ok"
 
-    def test_db_viewer_healthy(self, db_viewer_container: DockerContainer) -> None:
-        """DB-Viewer root (index) returns 200 HTML response."""
-        host = db_viewer_container.get_container_host_ip()
-        port = int(db_viewer_container.get_exposed_port(8002))
-        resp = httpx.get(f"http://{host}:{port}/", timeout=5.0)
-        assert resp.status_code == 200
-        assert "html" in resp.headers.get("content-type", "").lower()
-
     def test_gateway_rejects_missing_credentials(self, gateway_container: DockerContainer) -> None:
         """Gateway answers 401 without credentials (per-installation login, 23d5e6f)."""
         host = gateway_container.get_container_host_ip()
@@ -162,14 +154,14 @@ class TestServiceHealth:
         """The redirect to a trailing slash needs the login like every other answer."""
         host = gateway_container.get_container_host_ip()
         port = int(gateway_container.get_exposed_port(80))
-        url = f"http://{host}:{port}/db-viewer"
+        url = f"http://{host}:{port}/docs"
         anonymous = httpx.get(url, timeout=5.0, headers={"Host": "station.example"})
         assert anonymous.status_code == 401
         resp = httpx.get(
             url, timeout=5.0, headers={"Host": "station.example"}, auth=gateway_credentials
         )
         assert resp.is_redirect
-        assert resp.headers["location"].endswith("/db-viewer/")
+        assert resp.headers["location"].endswith("/docs/")
 
     def test_gateway_serves_the_station_app(
         self, gateway_container: DockerContainer, gateway_credentials: tuple[str, str]

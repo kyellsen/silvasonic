@@ -1262,8 +1262,6 @@ class TestRestPipelineSubprocessArgv:
             "--podman-run-args=--oom-score-adj=300",
             "-f",
             "compose.yml",
-            "--profile",
-            "db-viewer",
         ]
         return [
             [*prefix, "build", "controller"],
@@ -1271,7 +1269,6 @@ class TestRestPipelineSubprocessArgv:
             [*prefix, "build", "processor"],
             [*prefix, "build", "api"],
             [*prefix, "build", "gateway"],
-            [*prefix, "build", "db-viewer"],
             [*prefix, "--profile", "fleet", "build", "fleet-agent"],
             [*prefix, "--profile", "managed", "build", "birdnet"],
             [*prefix, "--profile", "managed", "build", "bats"],
@@ -1299,7 +1296,6 @@ class TestRestPipelineSubprocessArgv:
         monkeypatch.setenv("GITHUB_ACTIONS", "true")
         monkeypatch.setenv("SILVASONIC_WEB_GATE", "skip")
         monkeypatch.delenv("SILVASONIC_FLEET_URL", raising=False)
-        monkeypatch.delenv("SILVASONIC_DB_VIEWER_RUN", raising=False)
         monkeypatch.delenv("SILVASONIC_DEVELOPMENT_MODE", raising=False)
         monkeypatch.delenv(build.BUILD_ID_VAR, raising=False)
         monkeypatch.delenv(build.BUILT_SERVICES_VAR, raising=False)
@@ -1355,7 +1351,6 @@ class TestRestPipelineSubprocessArgv:
             patch.object(clear, "quarantine_root", side_effect=fake_quarantine),
             patch.object(clear, "remove_cache_dirs", side_effect=fake_remove_caches),
             patch.object(build, "ensure_initialized"),
-            patch.object(build, "load_env_value", return_value=None),
             patch.object(build.subprocess, "run", side_effect=fake_build_subprocess),
             patch.object(compose_mod.shutil, "which", return_value="/usr/bin/podman-compose"),
             patch.object(compose_mod, "load_env_value", return_value=None),
@@ -1412,8 +1407,7 @@ class TestRestPipelineSubprocessArgv:
             ]
         ]
         assert rec["built_services_env"] == (
-            "controller,database-migrate,processor,api,gateway,"
-            "db-viewer,fleet-agent,birdnet,bats,fleet"
+            "controller,database-migrate,processor,api,gateway,fleet-agent,birdnet,bats,fleet"
         )
 
         # Build Recorder
@@ -1523,7 +1517,6 @@ class TestRestPipelineSubprocessArgv:
 
         monkeypatch.setattr(sys, "argv", ["scripts/start.py", "--mode", "rest"])
         monkeypatch.delenv("SILVASONIC_FLEET_URL", raising=False)
-        monkeypatch.delenv("SILVASONIC_DB_VIEWER_RUN", raising=False)
         monkeypatch.delenv("SILVASONIC_DEVELOPMENT_MODE", raising=False)
 
         cmds: list[list[str]] = []
@@ -1550,8 +1543,6 @@ class TestRestPipelineSubprocessArgv:
                 "--podman-run-args=--oom-score-adj=300",
                 "-f",
                 "compose.yml",
-                "--profile",
-                "db-viewer",
                 "up",
                 "-d",
             ]

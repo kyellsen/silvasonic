@@ -63,7 +63,7 @@ Every connection gets the same pragmas from `silvasonic.core.database.session`: 
 
 *   **Engine:** SQLite (the version the `python:3.14-slim-trixie` base image ships, 3.46)
 *   **Client Libraries:** `sqlalchemy` (2.0+ async), `aiosqlite`
-*   **Inspection:** `sqlite3` on the host, the DB-Viewer in development
+*   **Inspection:** `sqlite3` on the host
 
 ---
 
@@ -117,7 +117,7 @@ A service refuses it when it connects and at the start of every transaction (`Sc
 | newer than the code | Images older than the database were started. | Start the release that wrote it, or restore the backup. |
 | not built from the v0.9.0 baseline | The file has no `application_id` of the baseline: a development schema from before it (the first SQLite schema at version 1, later ones up to 4) or a database built from an earlier state of `0001_baseline.sql`. The services refuse it (`ForeignDatabaseError`, a `SchemaVersionError`), the step exits 6 and changes nothing. | Stop the stack, move `silvasonic.db` aside under a dated name with its `-wal` and `-shm` files, and start: the station creates a new database (below). |
 
-> **TO-BE:** the API service and db-viewer answer `/healthy` themselves and do not read `database_schema` yet; their requests fail on the refused transaction, and the heartbeat of the API service carries the component. The update procedure of v0.14.0 calls the step between its backup and the start of the clients; `deploy/` has no unit for it yet.
+> **TO-BE:** the API service answers `/healthy` itself and does not read `database_schema` yet; its requests fail on the refused transaction, and its heartbeat carries the component. The update procedure of v0.14.0 calls the step between its backup and the start of the clients; `deploy/` has no unit for it yet.
 Starting without the old database keeps the recordings on disk (the Indexer finds them again) but loses detections and upload history. A database from before ADR-0033 and ADR-0037 (TimescaleDB, old table names) cannot be converted: start with an empty `database/`.
 
 ### Inspecting and Backing Up

@@ -119,7 +119,6 @@ silvasonic/
 | **gateway**    | 1    | Caddy reverse proxy — HTTPS termination and internal routing                             | ✅ Running  |
 | **processor**  | 1    | Data ingestion, metadata indexing, and retention management (Janitor)                    | ✅ Running  |
 | **api**        | 1    | Station API — read-only slice of the `/api/v1` contract (ADR-0032), behind the Gateway's basic auth | 🚧 Partial  |
-| **db-viewer**  | 1    | Dev Data UI — Database inspector, custom SQL execution & analytical data export tool (toggle via `COMPOSE_PROFILES=db-viewer`) | ✅ Running  |
 | **recorder**   | 2    | Audio Capture — Native Rust binary (`crates/silvasonic-recorder`), dual-stream FLAC output (ADR-0042, ADR-0051) | ✅ Running  |
 
 > For the full target architecture (13 services across two tiers) see **[VISION.md](https://github.com/kyellsen/silvasonic/blob/main/VISION.md)**. For version milestones see **[ROADMAP.md](https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md)**.

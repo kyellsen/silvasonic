@@ -29,8 +29,7 @@ _ADR = _ROOT / "docs" / "adr" / "0020-resource-limits-qos.md"
 
 #: The profiles a station turns on: the play starts every service without a
 #: profile and every one whose profile is here (``station.yml``,
-#: ``silvasonic_profiles``; ``fleet`` with a fleet server's address).  The
-#: developer database viewer's profile is not among them.
+#: ``silvasonic_profiles``; ``fleet`` with a fleet server's address).
 #: ``TestTheStationsProfiles`` binds the set to the play.
 _STATION_PROFILES = {"managed", "fleet"}
 #: A one-shot.  On a fresh start it ends before the services it precedes; on

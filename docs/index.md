@@ -27,7 +27,7 @@
 ### Implemented
 - [Controller](services/controller.md) · [Database](services/database.md) · [Recorder](services/recorder.md)
 - [Processor](services/processor.md) · [BirdNET](services/birdnet.md) · [Bats](services/bats.md) *(partial)*
-- [Redis](services/redis.md) · [DB-Viewer](services/db_viewer.md)
+- [Redis](services/redis.md)
 - [Gateway](services/gateway.md) · [API](services/api.md) *(partial)*
 
 ### Planned

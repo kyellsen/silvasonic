@@ -53,7 +53,7 @@ DEFAULT_PROJECT_NAME = "silvasonic"
 DEFAULT_LOAD_DIR = "/dev/shm/silvasonic-load"
 
 #: Services safe for fast single-container replacement with 0 s recording gap.
-SAFE_SERVICES: frozenset[str] = frozenset({"gateway", "api", "fleet-agent", "db-viewer"})
+SAFE_SERVICES: frozenset[str] = frozenset({"gateway", "api", "fleet-agent"})
 
 #: Tier 1 services that can interrupt Tier 2 adoption or assume DB schema changes;
 #: refused unless ``--allow-disruptive`` is passed explicitly.

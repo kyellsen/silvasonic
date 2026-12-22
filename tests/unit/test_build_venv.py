@@ -3,8 +3,8 @@
 Covers:
 - R1: CLI argument parsing, final-path construction
   (``/opt/silvasonic/releases/<version>+<sha>/{python,venv}``), station package
-  selection and exclusion of ``silvasonic-fleet`` / ``silvasonic-db-viewer`` /
-  ``silvasonic-test-utils``, self-containment checks, console entry point checks,
+  selection and exclusion of ``silvasonic-fleet`` / ``silvasonic-test-utils`` /
+  ``silvasonic-weather``, self-containment checks, console entry point checks,
   import probe (including conditional ``dbus_fast`` once declared in
   ``services/network-helper/pyproject.toml``), ``readelf`` glibc ``<= 2.41``
   comparator, and ``DT_NEEDED`` Debian 13 runtime allowlist enforcement.
@@ -125,7 +125,6 @@ class TestBuildVenvCliAndPaths:
         } == station
         assert {
             "silvasonic-fleet",
-            "silvasonic-db-viewer",
             "silvasonic-test-utils",
             "silvasonic-weather",
         } == excluded

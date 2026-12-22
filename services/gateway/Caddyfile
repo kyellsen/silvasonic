@@ -22,14 +22,6 @@
         reverse_proxy api:8000
     }
 
-    # Proxy to DB Viewer
-    handle /db-viewer {
-        redir * /db-viewer/
-    }
-    handle_path /db-viewer/* {
-        reverse_proxy db-viewer:8002
-    }
-
     # Proxy to Docs (MkDocs running on host)
     handle /docs {
         redir * /docs/

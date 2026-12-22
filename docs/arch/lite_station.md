@@ -37,7 +37,7 @@ Podman, compose, and Redis do not fit comfortably in 512 MB RAM alongside record
 | `processor` | Indexes segments, manages local SD retention (Janitor), and uploads completed FLAC segments via Store & Forward | Enabled |
 | `fleet-agent` *(or hub-proxied reporting)* | Reports station health and upload backlog to `services/fleet` (exact mechanism TBD below) | Optional |
 | `birdnet`, `bats` | On-device inference workers | Disabled |
-| `web-interface`, `gateway`, `icecast`, `db-viewer` | Local UI and streaming | Disabled |
+| `web-interface`, `gateway`, `icecast` | Local UI and streaming | Disabled |
 
 ### Central Analysis on a Local LAN Hub
 Completed segments (FLAC plus recording and time-provenance metadata) are pushed via Store & Forward over the local network to a **Silvasonic Hub** (e.g., an existing Raspberry Pi 5 station, a mini-PC, or a home server/NAS on the same LAN). The Hub ingests segments under the satellite's own station and microphone identity, runs the avian analysis workers (`birdnet` / Perch), stores detections, and serves the Web-Interface.

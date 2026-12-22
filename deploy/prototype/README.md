@@ -55,7 +55,7 @@ just deploy-dev api
 
 Safety guards (Data Capture Integrity):
 
-*   **Allowed by default:** `gateway`, `api` (on stations without an active `fleet-agent`; refused before moving `:latest` when `fleet-agent` is enrolled), `fleet-agent`, `db-viewer`.
+*   **Allowed by default:** `gateway`, `api` (on stations without an active `fleet-agent`; refused before moving `:latest` when `fleet-agent` is enrolled), `fleet-agent`.
 *   **Refused unless `--allow-disruptive` is passed:** `processor` (and `controller` locally, though `recreate` refuses `controller` remotely because `api` and `processor` depend on it — use `station.yml`), and any run where `packages/core/src/silvasonic/core/database/migrations/` or `schema.py` changed relative to the station's deployed commit (fast deploy never runs DB migrations).
 *   **Always refused:** `database-migrate`, `recorder`, `birdnet`, `bats`, `redis` — use the full `station.yml` play for schema migrations or Tier 2 changes.
 *   Use `--dry-run` to inspect the exact build, transfer, and remote restart commands without executing them. Note that `services/gateway/Caddyfile` is bind-mounted from `~/silvasonic` on the Pi; `Caddyfile` edits still go through `station.yml`.

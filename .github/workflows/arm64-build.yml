@@ -74,7 +74,6 @@ jobs:
           UID_VAL=$(id -u)
           cat > .env <<ENVEOF
           SILVASONIC_DEVELOPMENT_MODE=False
-          SILVASONIC_REPO_PATH=${{ github.workspace }}
           SILVASONIC_WORKSPACE_PATH=/tmp/silvasonic-workspace
           SILVASONIC_PODMAN_SOCKET=/run/user/${UID_VAL}/podman/podman.sock
           SILVASONIC_NETWORK=silvasonic-net
