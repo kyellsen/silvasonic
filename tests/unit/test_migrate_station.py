@@ -657,7 +657,9 @@ clean_args = [a for a in args if a != "--user"]
 state = json.loads(state_file.read_text(encoding="utf-8"))
 root = Path(state["root"])
 cur_link = root / "opt" / "silvasonic" / "current"
-managed_path = root / "opt" / "silvasonic" / "managed-host-files.json"
+managed_path = root / "var" / "lib" / "silvasonic-install" / "managed-host-files.json"
+if not managed_path.is_file():
+    managed_path = root / "opt" / "silvasonic" / "managed-host-files.json"
 pending_marker = None
 if managed_path.is_file():
     try:
@@ -1036,6 +1038,42 @@ if lc_path.is_file():
 cmd = args[args.index("--") + 1 :]
 child_env = dict(os.environ)
 child_env["SILVASONIC_TEST_VIA_RUNUSER"] = target_user
+os.execvpe(cmd[0], cmd, child_env)
+""",
+    )
+
+    _write_exec(
+        "systemd-run",
+        f"""
+import json, os, sys
+from pathlib import Path
+
+log_file = Path({str(log_file)!r})
+args = sys.argv[1:]
+with log_file.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"tool": "systemd-run", "args": args}}) + "\\n")
+if "--" not in args:
+    sys.exit(2)
+sep = args.index("--")
+opts = args[:sep]
+cmd = args[sep + 1 :]
+child_env = dict(os.environ)
+idx = 0
+while idx < len(opts):
+    tok = opts[idx]
+    if tok == "-E" and idx + 1 < len(opts):
+        kv = opts[idx + 1]
+        if "=" in kv:
+            k, v = kv.split("=", 1)
+            child_env[k] = v
+        idx += 2
+        continue
+    if tok.startswith("--setenv="):
+        kv = tok.split("=", 1)[1]
+        if "=" in kv:
+            k, v = kv.split("=", 1)
+            child_env[k] = v
+    idx += 1
 os.execvpe(cmd[0], cmd, child_env)
 """,
     )
@@ -2595,11 +2633,11 @@ class TestMigrateForwardAndFleet:
             leftover_backups = list((state_dir / "leftovers").iterdir())
             assert len(leftover_backups) == 2
 
-            # Installer pending marker is cleared.
+            # Installer pending marker is cleared (ADR-0056 P2: /var/lib/silvasonic-install/).
             managed = json.loads(
-                (fx.root / "opt" / "silvasonic" / "managed-host-files.json").read_text(
-                    encoding="utf-8"
-                )
+                (
+                    fx.root / "var" / "lib" / "silvasonic-install" / "managed-host-files.json"
+                ).read_text(encoding="utf-8")
             )
             assert managed.get("stage2_start_pending") is False
 
@@ -6929,7 +6967,7 @@ class TestMigrateSecretsBoundaryAndDryRun:
         """wp/s11c C4/C5: every installer error maps to a named precondition or failed_step."""
         fx = _setup_stage1_station(tmp_path)
         try:
-            managed = fx.root / "opt" / "silvasonic" / "managed-host-files.json"
+            managed = fx.root / "var" / "lib" / "silvasonic-install" / "managed-host-files.json"
             orig_managed = managed.read_bytes()
             meminfo = fx.root / "proc" / "meminfo"
             orig_meminfo = meminfo.read_bytes()

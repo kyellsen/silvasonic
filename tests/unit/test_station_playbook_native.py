@@ -1505,13 +1505,34 @@ class TestR5SecondPlayIdempotencyAndUpgrade:
         exe_link.unlink()
         exe_link.symlink_to(f"/opt/silvasonic/releases/{_RELEASE_A}/bin/silvasonic-recorder")
 
-        # reloads_pending=True -> False
-        managed_state = root3 / "opt/silvasonic/managed-host-files.json"
+        # reloads_pending=True (same boot) -> False; earlier boot -> True (ADR-0056 P2 R5)
+        managed_state = root3 / "var/lib/silvasonic-install/managed-host-files.json"
         saved_managed = json.loads(managed_state.read_text(encoding="utf-8"))
+        boot_id_path = root3 / "proc/sys/kernel/random/boot_id"
+        boot_id_path.parent.mkdir(parents=True, exist_ok=True)
+        boot_id_path.write_text("boot-current-aaa\n", encoding="utf-8")
         managed_state.write_text(
-            json.dumps({**saved_managed, "reloads_pending": True}), encoding="utf-8"
+            json.dumps(
+                {
+                    **saved_managed,
+                    "reloads_pending": True,
+                    "pending_boot_ids": {"reloads_pending": "boot-current-aaa"},
+                }
+            ),
+            encoding="utf-8",
         )
         assert _run_on_root(root3, _RELEASE_A) == {"converged": False, "env_mismatch": None}
+        managed_state.write_text(
+            json.dumps(
+                {
+                    **saved_managed,
+                    "reloads_pending": True,
+                    "pending_boot_ids": {"reloads_pending": "boot-earlier-000"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        assert _run_on_root(root3, _RELEASE_A) == {"converged": True, "env_mismatch": None}
 
 
 @pytest.mark.unit

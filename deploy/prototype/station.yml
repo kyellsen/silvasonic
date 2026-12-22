@@ -1004,7 +1004,9 @@
                     if mf.get("commit") != expected_commit or mf.get("target_arch") != expected_arch:
                         print(json.dumps(out))
                         sys.exit(0)
-                    state_path = root / "opt/silvasonic/managed-host-files.json"
+                    state_path = root / "var/lib/silvasonic-install/managed-host-files.json"
+                    if not state_path.is_file():
+                        state_path = root / "opt/silvasonic/managed-host-files.json"
                     if not state_path.is_file():
                         print(json.dumps(out))
                         sys.exit(0)
@@ -1013,7 +1015,27 @@
                     except (OSError, json.JSONDecodeError):
                         print(json.dumps(out))
                         sys.exit(0)
-                    if managed.get("release") != release_id or managed.get("reloads_pending", True):
+                    reloads_pending = bool(managed.get("reloads_pending", True))
+                    if reloads_pending:
+                        boot_map = managed.get("pending_boot_ids")
+                        if isinstance(boot_map, dict) and isinstance(
+                            boot_map.get("reloads_pending"), str
+                        ):
+                            cur_boot = None
+                            for bp in (
+                                root / "proc/sys/kernel/random/boot_id",
+                                pathlib.Path("/proc/sys/kernel/random/boot_id"),
+                            ):
+                                try:
+                                    raw_b = bp.read_text(encoding="utf-8").strip()
+                                    if raw_b:
+                                        cur_boot = raw_b
+                                        break
+                                except OSError:
+                                    continue
+                            if cur_boot is not None and boot_map["reloads_pending"] != cur_boot:
+                                reloads_pending = False
+                    if managed.get("release") != release_id or reloads_pending:
                         print(json.dumps(out))
                         sys.exit(0)
                     files = managed.get("files")
