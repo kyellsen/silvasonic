@@ -205,6 +205,10 @@ test-cov-all:
 test-e2e:
     @{{ BOOTSTRAP_PYTHON }} scripts/test.py e2e
 
+# 📦 Run the station-in-a-box system tests (Debian 13 + systemd under rootless Podman)
+test-box:
+    @{{ BOOTSTRAP_PYTHON }} scripts/test.py box
+
 # ==============================================================================
 # MAINTENANCE & DOCS
 # ==============================================================================

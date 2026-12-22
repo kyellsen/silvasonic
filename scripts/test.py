@@ -13,16 +13,19 @@ Usage:
     python3 scripts/test.py system_hw     # hardware system tests (USB mic)
     python3 scripts/test.py smoke         # container smoke tests
     python3 scripts/test.py e2e           # Playwright browser tests
+    python3 scripts/test.py box           # station-in-a-box (Debian 13 + systemd)
     python3 scripts/test.py all           # all non-HW tests (unit+rust+int+system+smoke+e2e)
 """
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import json
 import os
 import subprocess
 import sys
-from collections.abc import Callable, MutableMapping
+from collections.abc import Callable, Mapping, MutableMapping
 from pathlib import Path
 
 from common import (
@@ -35,7 +38,7 @@ from common import (
     print_header,
     print_success,
 )
-from memory_cap import run_capped
+from memory_cap import end_process_group, run_capped
 from rust_gate import run_rust_tests
 
 # ── Project root = parent of scripts/ ─────────────────────────────────────────
@@ -48,6 +51,10 @@ INTEGRATION_WORKERS = int(os.environ.get("SILVASONIC_INTEGRATION_WORKERS", "6"))
 # System tests: 6 is the sweet-spot.  At 8+ workers the rootless Podman
 # socket becomes a bottleneck (60s read timeouts on the API).
 SYSTEM_WORKERS = int(os.environ.get("SILVASONIC_SYSTEM_WORKERS", "6"))
+# Station-in-a-box: 4 parallel systemd containers fit a 4-core runner (R7).
+BOX_WORKERS = int(os.environ.get("SILVASONIC_BOX_WORKERS", "4"))
+# Upper bound for `station_box prepare` (box image + Stage 2 bundle + derived variants, L3).
+BOX_PREPARE_TIMEOUT_S = float(os.environ.get("SILVASONIC_BOX_PREPARE_TIMEOUT_S", "2400"))
 
 # Pin native linear-algebra thread pools to 1 thread per xdist worker when unset.
 BLAS_ENV_DEFAULTS: dict[str, str] = {
@@ -92,13 +99,26 @@ def _cov_flags(cov: bool) -> list[str]:
     return ["-p", "no:cov"]
 
 
-def _pytest(marker: str, cmd: list[str]) -> int:
+def _pytest(
+    marker: str,
+    cmd: list[str],
+    *,
+    extra_env: Mapping[str, str] | None = None,
+) -> int:
     """Run pytest with the given command and return the exit code."""
     configure_podman_env()
     configure_blas_env()
     configure_test_tmpdir()
     print_header(f"Running tests: {marker}")
-    result = run_capped(cmd, stage=marker, cwd=PROJECT_ROOT)
+    if extra_env:
+        result = run_capped(
+            cmd,
+            stage=marker,
+            cwd=PROJECT_ROOT,
+            env={**os.environ, **extra_env},
+        )
+    else:
+        result = run_capped(cmd, stage=marker, cwd=PROJECT_ROOT)
     if result.returncode == 0:
         print_success(f"{marker} tests passed.")
     else:
@@ -271,6 +291,29 @@ def cmd_e2e() -> list[str]:
         'addopts="--import-mode=importlib"',
         "--override-ini",
         "timeout=120",
+        "--durations=10",
+        "--tb=short",
+        "-v",
+    ]
+
+
+def cmd_box() -> list[str]:
+    """Build the pytest command for station-in-a-box system tests."""
+    return [
+        "uv",
+        "run",
+        "pytest",
+        *tier_dirs("box"),
+        "-m",
+        "box",
+        "-n",
+        str(BOX_WORKERS),
+        "-p",
+        "no:cov",
+        "--override-ini",
+        'addopts="--import-mode=importlib"',
+        "--override-ini",
+        "timeout=600",
         "--durations=10",
         "--tb=short",
         "-v",
@@ -569,6 +612,94 @@ def run_e2e() -> int:
     return _pytest("E2E", cmd_e2e())
 
 
+def _prepare_box(
+    *,
+    timeout_s: float | None = None,
+    cmd: list[str] | None = None,
+) -> tuple[int, dict[str, str]]:
+    """Build or reuse the host-arch box image and Stage 2 bundle before pytest starts (D3, L3).
+
+    Runs in a new session so a timeout or interrupt terminates the entire
+    process group (including any child ``pnpm`` or ``podman`` process holding
+    ``.build.lock``).
+    """
+    configure_podman_env()
+    print_header("Preparing station-in-a-box image and Stage 2 bundle")
+    argv = cmd or [
+        "uv",
+        "run",
+        "--no-progress",
+        "python",
+        "-m",
+        "silvasonic.test_utils.station_box",
+        "prepare",
+    ]
+    bound = BOX_PREPARE_TIMEOUT_S if timeout_s is None else timeout_s
+    proc = subprocess.Popen(
+        argv,
+        cwd=PROJECT_ROOT,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=bound)
+    except subprocess.TimeoutExpired:
+        end_process_group(proc.pid, grace_s=1.0, reap=proc.poll)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.communicate(timeout=2.0)
+        print_error(f"Station-in-a-box preparation timed out after {bound:g}s.")
+        return 1, {}
+    except BaseException:
+        end_process_group(proc.pid, grace_s=1.0, reap=proc.poll)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.communicate(timeout=2.0)
+        raise
+
+    if stderr:
+        print(stderr, end="" if stderr.endswith("\n") else "\n", file=sys.stderr)
+    if proc.returncode != 0:
+        if stdout.strip():
+            print(stdout.strip(), file=sys.stderr)
+        print_error(f"Station-in-a-box preparation FAILED (exit {proc.returncode}).")
+        return proc.returncode, {}
+
+    lines = [line.strip() for line in stdout.splitlines() if line.strip()]
+    if not lines:
+        print_error("Station-in-a-box preparation produced no JSON output.")
+        return 1, {}
+    try:
+        payload = json.loads(lines[-1])
+    except json.JSONDecodeError as exc:
+        print_error(f"Station-in-a-box preparation returned invalid JSON: {exc}")
+        return 1, {}
+
+    box_image = str(payload.get("box_image", "")).strip()
+    bundle_path = str(payload.get("bundle_path", "")).strip()
+    derived_manifest = str(payload.get("derived_manifest", "")).strip()
+    if not box_image or not bundle_path or not derived_manifest:
+        print_error(f"Station-in-a-box preparation returned incomplete payload: {payload!r}")
+        return 1, {}
+
+    print_success(f"Box image ready: {box_image}")
+    print_success(f"Stage 2 bundle ready: {bundle_path}")
+    print_success(f"Derived bundles manifest ready: {derived_manifest}")
+    return 0, {
+        "SILVASONIC_BOX_IMAGE": box_image,
+        "SILVASONIC_BOX_BUNDLE": bundle_path,
+        "SILVASONIC_BOX_DERIVED_MANIFEST": derived_manifest,
+    }
+
+
+def run_box() -> int:
+    """Prepare images and bundle once outside pytest timeouts, then run box tests (D3)."""
+    rc, prepared_env = _prepare_box()
+    if rc != 0:
+        return rc
+    return _pytest("Box", cmd_box(), extra_env=prepared_env)
+
+
 def run_rust() -> int:
     """Run Rust workspace tests (``cargo test``). Returns exit code."""
     print_header("Running tests: Rust")
@@ -655,6 +786,7 @@ SUITES: dict[str, Callable[[], int]] = {
     "system_hw_all": run_system_hw_all,
     "smoke": run_smoke,
     "e2e": run_e2e,
+    "box": run_box,
     "test": run_test,
     "all": run_all,
     "cov-all": run_cov_all,
@@ -671,10 +803,6 @@ _COV_SUITES: dict[str, Callable[..., int]] = {
 
 def main() -> None:
     """Run a test suite by name from CLI arguments."""
-    ensure_initialized()
-    configure_podman_env()
-    configure_blas_env()
-
     args = sys.argv[1:]
     cov = "--cov" in args
     positional = [arg for arg in args if arg != "--cov"]
@@ -689,6 +817,14 @@ def main() -> None:
         supported = ", ".join(_COV_SUITES.keys())
         print_error(f"--cov is not supported for '{suite}' (supported: {supported})")
         sys.exit(2)
+
+    # Box tests run inside isolated Debian 13 containers and must not trigger
+    # scripts/setup.py implicitly (D5: avoids printing generated .env credentials
+    # or creating ~/workspaces inside a fresh clone).
+    if suite != "box":
+        ensure_initialized()
+    configure_podman_env()
+    configure_blas_env()
 
     exit_code = _COV_SUITES[suite](cov=cov) if suite in _COV_SUITES else SUITES[suite]()
     sys.exit(exit_code)

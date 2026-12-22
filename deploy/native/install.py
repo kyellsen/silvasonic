@@ -5679,6 +5679,7 @@ def _run_pre_switch_db_migration(
                         restart_caddy=False,
                         dry_run=False,
                         actions=actions,
+                        release_dir=cur_dir,
                     )
                     stage2_started = True
                 except Exception as s2_exc:
@@ -6311,6 +6312,7 @@ def _execute_rollback(
                     _fsync_dir(prev_link.parent)
 
     rb_apply_changes: dict[str, Any] = {}
+    prev_start_pending = _is_stage2_start_pending(root) if prev_is_stage2 else False
     host_changed = apply_host_files(
         root,
         env,
@@ -6451,10 +6453,16 @@ def _execute_rollback(
     stage2_restart_failed_unit: str | None = None
     if not db_restore_failed and not db_kept_newer_schema:
         if prev_is_stage2 and (
-            symlink_changed or host_changed or db_changed or force_stage2_restart
+            symlink_changed
+            or host_changed
+            or db_changed
+            or force_stage2_restart
+            or prev_start_pending
         ):
-            restart_caddy = bool(rb_apply_changes.get("caddy_changed", False)) or (
-                prev_manifest is not None and _web_bundle_changed(root, cur_id, prev_manifest)
+            restart_caddy = (
+                prev_start_pending
+                or bool(rb_apply_changes.get("caddy_changed", False))
+                or (prev_manifest is not None and _web_bundle_changed(root, cur_id, prev_manifest))
             )
             try:
                 _restart_stage2_services(
@@ -6473,7 +6481,11 @@ def _execute_rollback(
                     s2_exc.extra.get("failed_unit"), str
                 ):
                     stage2_restart_failed_unit = s2_exc.extra["failed_unit"]
-        elif not prev_is_stage2 and active_preserved_units:
+        elif prev_is_stage2:
+            # Nothing changed and nothing was pending: take back the marker set above.
+            if not dry_run:
+                _set_stage2_start_pending(root, False)
+        elif active_preserved_units:
             _restart_restored_preserved_units(
                 active_preserved_units,
                 set(rb_apply_changes.get("restored_host_files", [])),
@@ -6714,6 +6726,29 @@ def _verify_stage2_services_active(
         time.sleep(_CHECK_POLL_S)
 
 
+def _reset_stage2_start_limits(
+    release_dir: Path | None,
+    *,
+    include_caddy: bool,
+    dry_run: bool,
+    actions: list[str],
+) -> None:
+    """Clear failed states and start counters so a deliberate restart is never refused.
+
+    systemd counts the restarts of installs and rollbacks towards ``StartLimitBurst=``;
+    a third switch within ten minutes left the analysis workers failed, and with them the
+    rollback. The limit stays in force against a unit that crashes on its own.
+    """
+    units = [
+        *_release_stage2_service_units(release_dir, include_caddy=include_caddy),
+        "silvasonic.target",
+    ]
+    actions.append(f"run systemctl reset-failed {' '.join(units)}")
+    if not dry_run:
+        # Exits non-zero for a unit systemd has not loaded yet; that one has no counter.
+        _run_tool(["systemctl", "reset-failed", *units], check=False)
+
+
 def _restart_stage2_services(
     *,
     restart_caddy: bool,
@@ -6739,6 +6774,9 @@ def _restart_stage2_services(
     units.extend(["silvasonic-database-migrate.service", "silvasonic.target"])
     if restart_caddy:
         units.append("caddy.service")
+    _reset_stage2_start_limits(
+        release_dir, include_caddy=restart_caddy, dry_run=dry_run, actions=actions
+    )
     for unit in units:
         actions.append(f"run systemctl restart {unit}")
         if not dry_run:
@@ -6765,6 +6803,7 @@ def _start_stage2_target(
     check_timeout_s: float = DEFAULT_CHECK_TIMEOUT_S,
 ) -> list[str]:
     """Enable (D3), start ``silvasonic.target``, and verify target/units settled (R4)."""
+    _reset_stage2_start_limits(release_dir, include_caddy=False, dry_run=dry_run, actions=actions)
     actions.append("run systemctl enable silvasonic.target")
     actions.append("run systemctl start silvasonic.target")
     if not dry_run:
@@ -7271,9 +7310,11 @@ def _cmd_install_unlocked(
                 "actions": actions,
             }
         if is_stage2:
-            restart_caddy_dry = bool(
-                dry_changes.get("caddy_changed", False)
-            ) or _web_bundle_changed(root, current_before, manifest)
+            restart_caddy_dry = (
+                _is_stage2_start_pending(root)
+                or bool(dry_changes.get("caddy_changed", False))
+                or _web_bundle_changed(root, current_before, manifest)
+            )
             _restart_stage2_services(
                 restart_caddy=restart_caddy_dry,
                 dry_run=True,
@@ -7302,6 +7343,7 @@ def _cmd_install_unlocked(
         return dry_res
 
     apply_changes_live: dict[str, Any] = {}
+    prev_start_pending_live = _is_stage2_start_pending(root) if is_stage2 else False
     stage2_restart_attempted = False
     started_stage2_live: list[str] = []
     try:
@@ -7344,9 +7386,13 @@ def _cmd_install_unlocked(
                 "actions": actions,
             }
         if is_stage2:
-            restart_caddy = bool(
-                apply_changes_live.get("caddy_changed", False)
-            ) or _web_bundle_changed(root, current_before, manifest)
+            # A pending start means an earlier run wrote the Caddyfile and never restarted
+            # Caddy: it still serves its old configuration, without our login.
+            restart_caddy = (
+                prev_start_pending_live
+                or bool(apply_changes_live.get("caddy_changed", False))
+                or _web_bundle_changed(root, current_before, manifest)
+            )
             stage2_restart_attempted = True
             started_stage2_live = _restart_stage2_services(
                 restart_caddy=restart_caddy,

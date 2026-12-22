@@ -58,6 +58,11 @@ RECORDER_NEEDING_TIERS: frozenset[str] = frozenset({"system", "smoke"})
 #: Tiers executed by the GitHub ``Full Pipeline (ci)`` rest job.
 FULL_JOB_TIERS: frozenset[str] = frozenset({"integration", "images", "system", "smoke", "e2e"})
 
+#: Path-scoped tiers selected strictly by their own ``[tool.tiers.paths.<tier>]`` globs.
+#: Unnamed repository paths do not pull these tiers in, and matching only a
+#: path-scoped tier does not narrow away the default fail-closed CI tiers.
+PATH_SCOPED_TIERS: frozenset[str] = frozenset({"box"})
+
 
 @dataclass(frozen=True)
 class TiersConfig:
@@ -195,7 +200,8 @@ def load_tiers_config(root: Path = PROJECT_ROOT) -> TiersConfig:
         raise ValueError(f"[tool.tiers].push must not include 'none' in {pyproject_path}")
 
     path_tiers = frozenset(k for k in paths if k != "none")
-    all_tiers = frozenset(push) | path_tiers
+    default_path_tiers = path_tiers - PATH_SCOPED_TIERS
+    all_tiers = frozenset(push) | default_path_tiers
     if not all_tiers:
         raise ValueError(f"[tool.tiers] defines no active tiers in {pyproject_path}")
 
@@ -211,7 +217,9 @@ def select_tiers_for_paths(paths: Sequence[str], config: TiersConfig) -> TierSel
     """Return the required tiers for ``paths`` according to ``config``.
 
     Always includes ``config.push`` (e.g. ``unit``), which is never narrowed away.
-    Empty path lists and any path matched by no glob select all tiers.
+    Empty path lists and any path matched by no default glob select all default
+    tiers. Path-scoped tiers (e.g. ``box``) are added strictly when at least one
+    changed path matches their own glob list.
     """
     normalized = tuple(_normalize_path(p) for p in paths if _normalize_path(p))
     if not normalized:
@@ -224,13 +232,24 @@ def select_tiers_for_paths(paths: Sequence[str], config: TiersConfig) -> TierSel
         )
 
     none_globs = config.paths.get("none", ())
-    active_items = [(tier, globs) for tier, globs in config.paths.items() if tier != "none"]
+    scoped_items = [
+        (tier, globs) for tier, globs in config.paths.items() if tier in PATH_SCOPED_TIERS
+    ]
+    active_items = [
+        (tier, globs)
+        for tier, globs in config.paths.items()
+        if tier != "none" and tier not in PATH_SCOPED_TIERS
+    ]
 
     # Push tiers (unit) are always on; only explicit narrowings reduce the rest.
     selected: set[str] = set(config.push)
+    selected_scoped: set[str] = set()
     unknown: list[str] = []
 
     for path in normalized:
+        for tier, globs in scoped_items:
+            if any(glob_match(path, g) for g in globs):
+                selected_scoped.add(tier)
         matched_active = [
             tier for tier, globs in active_items if any(glob_match(path, g) for g in globs)
         ]
@@ -245,14 +264,15 @@ def select_tiers_for_paths(paths: Sequence[str], config: TiersConfig) -> TierSel
         preview = ", ".join(unknown[:3])
         suffix = f" (+{len(unknown) - 3} more)" if len(unknown) > 3 else ""
         return TierSelection(
-            tiers=config.all_tiers,
+            tiers=config.all_tiers | frozenset(selected_scoped),
             all_selected=True,
             reason=f"path(s) {preview}{suffix} select all tiers",
             changed_files=normalized,
             unknown_files=tuple(unknown),
         )
 
-    chosen = frozenset(selected)
+    chosen = frozenset(selected | selected_scoped)
+    all_default_selected = config.all_tiers <= chosen
     if not chosen:
         reason = f"{len(normalized)} changed path(s) need no test tier"
     else:
@@ -260,7 +280,7 @@ def select_tiers_for_paths(paths: Sequence[str], config: TiersConfig) -> TierSel
 
     return TierSelection(
         tiers=chosen,
-        all_selected=(chosen == config.all_tiers),
+        all_selected=all_default_selected,
         reason=reason,
         changed_files=normalized,
         unknown_files=(),

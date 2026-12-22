@@ -1,0 +1,187 @@
+name: Station in a box
+
+# Proves the real Stage 2 native release bundle on Debian 13 under systemd
+# (rootless Podman, no microphone): install, acceptance, update, automatic
+# rollback, manual rollback, hard container kill/restart, and schema migration
+# + rollback (ROADMAP Stage 2b (2), ADR-0056 §6.2).
+#
+# Not yet a required status check. Runs on release tags (v*), manual dispatch,
+# and pull requests touching deploy/native/**, bundle builders, SQL migrations,
+# or the box harness itself (matching [tool.tiers.paths].box in pyproject.toml).
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Git ref (branch, tag, or full commit SHA) to test; defaults to the workflow ref"
+        required: false
+        type: string
+  pull_request:
+    branches: ["main"]
+    paths:
+      - "deploy/native/**"
+      - "scripts/build_release.py"
+      - "scripts/build_venv.py"
+      - "packages/core/src/silvasonic/core/database/migrations/**"
+      - "tests/box/**"
+      - "packages/test-utils/src/silvasonic/test_utils/station_box/**"
+      - ".github/workflows/station-box.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: station-box-${{ inputs.ref || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  station-box:
+    name: Station in a box (Debian 13 + systemd)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - name: Resolve checked-out commit
+        id: commit
+        run: |
+          set -euo pipefail
+          sha="$(git rev-parse HEAD)"
+          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
+          echo "Checked out commit: ${sha}"
+
+      - name: Install Podman
+        run: |
+          set -euo pipefail
+          if ! command -v podman >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq podman
+          fi
+          podman --version
+
+      - name: Start a systemd user session for rootless Podman
+        run: |
+          set -euo pipefail
+          # Without it Podman has no delegated cgroup, and no unit in the box a memory reading.
+          sudo loginctl enable-linger "$(whoami)"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          echo "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR" >> "$GITHUB_ENV"
+          echo "DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus" >> "$GITHUB_ENV"
+          timeout 30 bash -c 'until systemctl --user is-active --quiet dbus.socket; do sleep 0.5; done'
+          podman info --format 'cgroups: {{.Host.CgroupManager}} {{.Host.CgroupControllers}}'
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+
+      - name: Setup just
+        uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
+        with:
+          just-version: "1.59.0"
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: web/package.json
+
+      - name: Setup Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+
+      - name: Sync Python test environment
+        run: |
+          set -euo pipefail
+          uv sync --frozen
+
+      - name: Build Station web app
+        working-directory: web
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm run build
+          test -f build/index.html
+
+      - name: Build Stage 2 release bundle in Debian 13
+        id: build
+        env:
+          COMMIT_SHA: ${{ steps.commit.outputs.sha }}
+          # Multi-arch Debian 13 (Trixie) Rust image pinned by index digest (same pin as stage2-bundle.yml).
+          RUST_DEBIAN13_IMAGE: docker.io/library/rust:1.100-slim-trixie@sha256:391b75c3f92c9be38199a8c5b93a4e05394f1b33e288aac99f327706f918a578
+          # Standalone uv 0.13.13 aarch64 tarball pinned by URL and SHA-256 (same pin as stage2-bundle.yml).
+          UV_URL: https://github.com/astral-sh/uv/releases/download/0.13.13/uv-aarch64-unknown-linux-gnu.tar.gz
+          UV_SHA256: 0fde2c32458c8679c6abfd391a99a3c313527d777859ac2331aa9882bff0aa9e
+        run: |
+          set -euo pipefail
+          mkdir -p .tmp/releases
+          podman pull --platform linux/arm64 "$RUST_DEBIAN13_IMAGE"
+          podman run --rm \
+            --platform linux/arm64 \
+            --security-opt=label=disable \
+            -v "${GITHUB_WORKSPACE}:/work" \
+            -w /work \
+            -e COMMIT_SHA \
+            -e UV_URL \
+            -e UV_SHA256 \
+            "$RUST_DEBIAN13_IMAGE" \
+            bash -euo pipefail -c '
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update -qq
+              apt-get install -y -qq --no-install-recommends \
+                binutils \
+                ca-certificates \
+                curl \
+                git \
+                libasound2-dev \
+                libflac-dev \
+                libsoxr-dev \
+                pkg-config \
+                python3 \
+                tzdata \
+                zstd
+              curl -fsSL -o /tmp/uv.tar.gz "$UV_URL"
+              printf "%s  %s\n" "$UV_SHA256" /tmp/uv.tar.gz | sha256sum --check --strict -
+              mkdir -p /tmp/uv-unpack
+              tar -xzf /tmp/uv.tar.gz -C /tmp/uv-unpack
+              install -m 0755 /tmp/uv-unpack/uv-aarch64-unknown-linux-gnu/uv /usr/local/bin/uv
+              rm -rf /tmp/uv.tar.gz /tmp/uv-unpack
+              git config --global --add safe.directory /work
+              python3 scripts/build_release.py \
+                --arch arm64 \
+                --stage 2 \
+                --commit "$COMMIT_SHA" \
+                --build-venv \
+                --uv-bin /usr/local/bin/uv \
+                --target-dir /tmp/cargo-target \
+                --output-dir /work/.tmp/releases \
+                --verify-debian13-abi
+            '
+          shopt -s nullglob
+          tarballs=(.tmp/releases/silvasonic-*-linux-arm64.tar.zst)
+          if [ "${#tarballs[@]}" -ne 1 ]; then
+            echo "Expected exactly one arm64 Stage 2 tarball, found ${#tarballs[@]}" >&2
+            exit 1
+          fi
+          echo "tarball_path=${GITHUB_WORKSPACE}/${tarballs[0]}" >> "$GITHUB_OUTPUT"
+
+      - name: Pull Debian 13 base image and run station-in-a-box suite
+        env:
+          # Multi-arch Debian 13 (Trixie) slim image pinned by index digest (same pin as stage2-bundle.yml).
+          DEBIAN13_IMAGE: docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+          SILVASONIC_BOX_BUNDLE: ${{ steps.build.outputs.tarball_path }}
+          SILVASONIC_BOX_WORKERS: "4"
+        run: |
+          set -euo pipefail
+          podman pull --platform linux/arm64 "$DEBIAN13_IMAGE"
+          just test-box

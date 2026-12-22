@@ -265,7 +265,12 @@ class TestRealPathTable:
         cfg = tiers.load_tiers_config(_ROOT)
         assert tiers.glob_match(sample_path, glob)
         selection = tiers.select_tiers_for_paths([sample_path], cfg)
-        assert selection.tiers == cfg.all_tiers
+        expected = (
+            cfg.all_tiers | {"box"}
+            if any(tiers.glob_match(sample_path, g) for g in cfg.paths.get("box", ()))
+            else cfg.all_tiers
+        )
+        assert selection.tiers == expected
         assert selection.all_selected is True
 
     @pytest.mark.parametrize(
@@ -325,7 +330,10 @@ class TestRealPathTable:
     def test_default_and_always_full_paths_select_every_tier(self, paths: list[str]) -> None:
         cfg = tiers.load_tiers_config(_ROOT)
         selection = tiers.select_tiers_for_paths(paths, cfg)
-        assert selection.tiers == cfg.all_tiers
+        box_globs = cfg.paths.get("box", ())
+        expects_box = any(tiers.glob_match(p, g) for p in paths for g in box_globs)
+        expected = cfg.all_tiers | {"box"} if expects_box else cfg.all_tiers
+        assert selection.tiers == expected
         assert selection.all_selected is True
 
     def test_push_tier_is_never_narrowed_away(self) -> None:

@@ -1,0 +1,63 @@
+# Debian 13 (Trixie) station-in-a-box image with systemd as PID 1 and Debian's Caddy.
+# Uses the exact multi-arch index digest pinned in .github/workflows/stage2-bundle.yml.
+FROM docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+
+ENV DEBIAN_FRONTEND=noninteractive
+ENV container=podman
+
+# An empty machine-id gives every box its own id at boot. Without the file systemd takes the
+# boot for the first one and enables every unit Debian ships, among them caddy-api.service,
+# whose second web server then answers on our port as well.
+RUN apt-get update -qq \
+    && apt-get install -y -qq --no-install-recommends \
+        ca-certificates \
+        caddy \
+        dbus \
+        iproute2 \
+        libasound2t64 \
+        libflac14 \
+        libsoxr0 \
+        procps \
+        python3 \
+        systemd \
+        tzdata \
+        util-linux \
+        zstd \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /var/log/journal /usr/local/lib/silvasonic-box \
+    && chown root:systemd-journal /var/log/journal \
+    && chmod 2755 /var/log/journal \
+    && rm -f /var/lib/dbus/machine-id && : > /etc/machine-id \
+    && ln -sf /dev/null /etc/systemd/system/systemd-networkd-wait-online.service \
+    && ln -sf /dev/null /etc/systemd/system/systemd-udevd.service \
+    && ln -sf /dev/null /etc/systemd/system/systemd-udevd-kernel.socket \
+    && ln -sf /dev/null /etc/systemd/system/systemd-udevd-control.socket \
+    && ln -sf /dev/null /etc/systemd/system/getty.target \
+    && ln -sf /dev/null /etc/systemd/system/console-getty.service \
+    && ln -sf /dev/null /etc/systemd/system/getty@.service \
+    && ln -sf /dev/null /etc/systemd/system/serial-getty@.service \
+    && ln -sf /dev/null /etc/systemd/system/systemd-logind.service \
+    && ln -sf /dev/null /etc/systemd/system/systemd-remount-fs.service \
+    && ln -sf /dev/null /etc/systemd/system/systemd-firstboot.service \
+    && ln -sf /dev/null /etc/systemd/system/sys-kernel-debug.mount \
+    && ln -sf /dev/null /etc/systemd/system/sys-kernel-tracing.mount \
+    && ln -sf /dev/null /etc/systemd/system/sys-fs-fuse-connections.mount \
+    && ln -sf /dev/null /etc/systemd/system/systemd-machine-id-commit.service \
+    && ln -sf /dev/null /etc/systemd/system/systemd-update-utmp.service \
+    && ln -sf /dev/null /etc/systemd/system/systemd-update-utmp-runlevel.service \
+    && ln -sf /dev/null /etc/systemd/system/apt-daily.timer \
+    && ln -sf /dev/null /etc/systemd/system/apt-daily-upgrade.timer \
+    && ln -sf /dev/null /etc/systemd/system/dpkg-db-backup.timer
+
+COPY udevadm_shim.sh /usr/local/bin/udevadm
+COPY box_init.sh /usr/local/lib/silvasonic-box/box_init.sh
+COPY box_event_wait.py /usr/local/lib/silvasonic-box/box_event_wait.py
+COPY box_db_continuity.py /usr/local/lib/silvasonic-box/box_db_continuity.py
+COPY standin_recorder.py /usr/local/lib/silvasonic-box/standin_recorder.py
+RUN chmod 0755 /usr/local/bin/udevadm /usr/local/lib/silvasonic-box/box_init.sh \
+        /usr/local/lib/silvasonic-box/box_event_wait.py \
+    && chmod 0644 /usr/local/lib/silvasonic-box/standin_recorder.py \
+        /usr/local/lib/silvasonic-box/box_db_continuity.py
+
+STOPSIGNAL SIGRTMIN+3
+CMD ["/usr/local/lib/silvasonic-box/box_init.sh"]
