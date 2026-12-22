@@ -151,9 +151,19 @@ _DROPIN_FILE_REL = f"{_DROPIN_DIR_REL}/10-silvasonic-station.conf"
 _CREDENTIALS_DIR_REL = "etc/silvasonic/credentials"
 _ENCRYPTION_KEY_REL = f"{_CREDENTIALS_DIR_REL}/encryption-key"
 _JOURNALD_DIR_REL = "etc/systemd/journald.conf.d"
-_MANAGED_STATE_REL = "opt/silvasonic/managed-host-files.json"
-_PRESERVED_DIR_REL = "opt/silvasonic/preserved-host-files"
+_INSTALL_STATE_DIR_REL = "var/lib/silvasonic-install"
+_MANAGED_STATE_REL = f"{_INSTALL_STATE_DIR_REL}/managed-host-files.json"
+_PRESERVED_DIR_REL = f"{_INSTALL_STATE_DIR_REL}/preserved-host-files"
+_SWITCH_RECORD_REL = f"{_INSTALL_STATE_DIR_REL}/switch-in-progress.json"
+_LEGACY_MANAGED_STATE_REL = "opt/silvasonic/managed-host-files.json"
+_LEGACY_PRESERVED_DIR_REL = "opt/silvasonic/preserved-host-files"
 _LAST_MIGRATION_REL = "opt/silvasonic/last-migration.json"
+_BOOT_ID_REL = "proc/sys/kernel/random/boot_id"
+_PENDING_MARKER_KEYS: tuple[str, ...] = (
+    "reloads_pending",
+    "journald_reload_pending",
+    "stage2_start_pending",
+)
 _DB_BACKUP_KEEP_COUNT = 3
 _DB_PRE_MIGRATION_SUFFIX = ".pre-migration-"
 _DB_PRE_MIGRATION_STAMP_RE = re.compile(r"^(\d{8}T\d{6}Z)(?:-(\d+))?$")
@@ -3783,84 +3793,431 @@ def _desired_host_files(
     )
 
 
-def _read_managed_host_state_raw(root: Path) -> dict[str, Any] | None:
-    """Read and validate ``managed-host-files.json``, returning ``None`` only when absent (C5)."""
-    state_path = root / _MANAGED_STATE_REL
+def _read_boot_id(root: Path) -> str | None:
+    """Return the kernel boot identifier under ``root`` (falling back to host ``/proc``)."""
+    candidates = [root / _BOOT_ID_REL]
+    if root != Path("/"):
+        candidates.append(Path("/") / _BOOT_ID_REL)
+    for path in candidates:
+        try:
+            raw = path.read_text(encoding="utf-8").strip()
+        except OSError:
+            continue
+        if raw:
+            return raw
+    return None
+
+
+def _ensure_install_state_dir(root: Path) -> Path:
+    """Create or tighten ``<root>/var/lib/silvasonic-install`` to ``0700 root:root`` (R5)."""
+    state_dir = root / _INSTALL_STATE_DIR_REL
+    _ensure_dir_mode(state_dir.parent, mode=0o755, root=root)
     try:
-        st = os.lstat(state_path)
+        st: os.stat_result | None = os.lstat(state_dir)
+    except FileNotFoundError:
+        st = None
+    if st is not None:
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise InstallerError(
+                EXIT_ERROR, f"refusing non-directory install state dir: {state_dir}"
+            )
+    else:
+        os.mkdir(state_dir, 0o700)
+        _fsync_dir(state_dir.parent)
+    os.chmod(state_dir, 0o700)
+    if os.geteuid() == 0:
+        os.chown(state_dir, 0, 0)
+    return state_dir
+
+
+def _cleanup_empty_install_state_dir(root: Path, *, dry_run: bool) -> None:
+    """Remove empty ``/var/lib/silvasonic-install`` (and its preserved dir) when nothing remains."""
+    if dry_run:
+        return
+    _cleanup_empty_preserved_dir(root, dry_run=False)
+    state_dir = root / _INSTALL_STATE_DIR_REL
+    if state_dir.is_dir() and not state_dir.is_symlink():
+        with contextlib.suppress(OSError):
+            if not any(state_dir.iterdir()):
+                state_dir.rmdir()
+                _fsync_dir(state_dir.parent)
+
+
+def _resolve_managed_state_path(root: Path) -> Path:
+    """Return the active ``managed-host-files.json`` path (new location, else legacy ``/opt``)."""
+    new_path = root / _MANAGED_STATE_REL
+    if new_path.exists() or new_path.is_symlink():
+        return new_path
+    legacy_path = root / _LEGACY_MANAGED_STATE_REL
+    if legacy_path.exists() or legacy_path.is_symlink():
+        return legacy_path
+    return new_path
+
+
+def _release_uses_legacy_install_records(release_dir: Path) -> bool:
+    """Return True when ``release_dir`` ships a pre-P2 ``install.py`` reading ``/opt``."""
+    inst_file = release_dir / "deploy" / "native" / "install.py"
+    if not inst_file.is_file() or inst_file.is_symlink():
+        return False
+    try:
+        text = inst_file.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    if _INSTALL_STATE_DIR_REL in text:
+        return False
+    return _LEGACY_MANAGED_STATE_REL in text
+
+
+def _marker_is_active(
+    data: dict[str, Any],
+    marker_key: str,
+    current_boot_id: str | None,
+) -> bool:
+    """Return whether a pending marker is active under ``current_boot_id`` (ADR-0056 §2.3)."""
+    if not bool(data.get(marker_key, False)):
+        return False
+    boot_map = data.get("pending_boot_ids")
+    if isinstance(boot_map, dict):
+        recorded = boot_map.get(marker_key)
+        if (
+            isinstance(recorded, str)
+            and recorded
+            and current_boot_id is not None
+            and recorded != current_boot_id
+        ):
+            return False
+    return True
+
+
+def _save_switch_record(
+    root: Path,
+    *,
+    from_release: str | None,
+    to_release: str,
+) -> None:
+    """Durably write ``/var/lib/silvasonic-install/switch-in-progress.json`` (R5)."""
+    _ensure_install_state_dir(root)
+    record: dict[str, Any] = {
+        "from_release": from_release,
+        "to_release": to_release,
+        "boot_id": _read_boot_id(root),
+        "started_at": dt.datetime.now(dt.UTC).isoformat().replace("+00:00", "Z"),
+    }
+    payload = (json.dumps(record, indent=2) + "\n").encode("utf-8")
+    _atomic_write_bytes(root / _SWITCH_RECORD_REL, payload, mode=0o644, uid=0, gid=0, root=root)
+
+
+def _load_switch_record(root: Path) -> dict[str, Any] | None:
+    """Read ``/var/lib/silvasonic-install/switch-in-progress.json`` if present and valid."""
+    path = root / _SWITCH_RECORD_REL
+    if not path.is_file() or path.is_symlink():
+        return None
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except OSError, UnicodeDecodeError, json.JSONDecodeError:
+        return None
+    if not isinstance(doc, dict):
+        return None
+    to_rel = doc.get("to_release")
+    from_rel = doc.get("from_release")
+    if not isinstance(to_rel, str) or not to_rel:
+        return None
+    if from_rel is not None and not isinstance(from_rel, str):
+        return None
+    return doc
+
+
+def _clear_switch_record(root: Path) -> None:
+    """Remove ``/var/lib/silvasonic-install/switch-in-progress.json`` and fsync its parent."""
+    path = root / _SWITCH_RECORD_REL
+    if path.exists() or path.is_symlink():
+        with contextlib.suppress(OSError):
+            path.unlink()
+            _fsync_dir(path.parent)
+    _cleanup_empty_install_state_dir(root, dry_run=False)
+
+
+def _copy_preserved_file_to_dir(
+    root: Path,
+    src_rel: str,
+    dst_dir_rel: str,
+    entry: dict[str, Any],
+) -> str:
+    """Copy one preserved file strictly to ``<root>/<dst_dir_rel>/<name>`` and return new rel."""
+    src_path = root / src_rel
+    name = Path(src_rel).name
+    dst_rel = f"{dst_dir_rel}/{name}"
+    dst_path = root / dst_rel
+    if src_rel == dst_rel:
+        return dst_rel
+    try:
+        fd = os.open(src_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except FileNotFoundError:
+        if dst_path.is_file() and not dst_path.is_symlink():
+            return dst_rel
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            os.close(fd)
+            raise InstallerError(EXIT_ERROR, f"refusing non-regular preserved file: {src_path}")
+    except OSError:
+        os.close(fd)
+        raise
+    with os.fdopen(fd, "rb") as fh:
+        raw = fh.read()
+    mode_raw = entry.get("mode")
+    mode = (
+        (mode_raw & 0o777)
+        if isinstance(mode_raw, int) and not isinstance(mode_raw, bool)
+        else (st.st_mode & 0o777)
+    )
+    uid_raw = entry.get("uid")
+    gid_raw = entry.get("gid")
+    uid = (
+        uid_raw
+        if isinstance(uid_raw, int) and not isinstance(uid_raw, bool) and uid_raw >= 0
+        else st.st_uid
+    )
+    gid = (
+        gid_raw
+        if isinstance(gid_raw, int) and not isinstance(gid_raw, bool) and gid_raw >= 0
+        else st.st_gid
+    )
+    _write_preserved_bytes_strict(dst_path, raw, mode=mode, uid=uid, gid=gid)
+    return dst_rel
+
+
+def _remove_legacy_records_from_opt(root: Path) -> None:
+    """Remove legacy installer records under ``/opt/silvasonic`` so it holds releases only."""
+    opt_dir = root / "opt" / "silvasonic"
+    changed = False
+    for rel in (_LEGACY_MANAGED_STATE_REL, _LAST_MIGRATION_REL):
+        path = root / rel
+        if path.exists() or path.is_symlink():
+            with contextlib.suppress(OSError):
+                path.unlink()
+                changed = True
+    legacy_pdir = root / _LEGACY_PRESERVED_DIR_REL
+    if legacy_pdir.is_dir() and not legacy_pdir.is_symlink():
+        for child in list(legacy_pdir.iterdir()):
+            if child.is_file() or child.is_symlink():
+                with contextlib.suppress(OSError):
+                    child.unlink()
+        with contextlib.suppress(OSError):
+            if not any(legacy_pdir.iterdir()):
+                legacy_pdir.rmdir()
+                changed = True
+    if changed and opt_dir.is_dir():
+        _fsync_dir(opt_dir)
+
+
+def _migrate_legacy_records_to_install_dir(
+    root: Path,
+    *,
+    actions: list[str] | None = None,
+) -> None:
+    """Move pre-P2 records from ``/opt/silvasonic`` into ``/var/lib/silvasonic-install`` (R5)."""
+    new_path = root / _MANAGED_STATE_REL
+    legacy_path = root / _LEGACY_MANAGED_STATE_REL
+    legacy_pdir = root / _LEGACY_PRESERVED_DIR_REL
+
+    has_legacy = legacy_path.exists() or legacy_path.is_symlink() or legacy_pdir.exists()
+    if not has_legacy:
+        return
+
+    if new_path.exists() or new_path.is_symlink():
+        # Recovery from a crash after writing new state and before unlinking legacy state:
+        # validate new state first, then finish cleaning legacy files from /opt/silvasonic.
+        _read_managed_host_state_raw(root, state_path=new_path)
+        _remove_legacy_records_from_opt(root)
+        return
+
+    if legacy_path.exists() or legacy_path.is_symlink():
+        data = _read_managed_host_state_raw(root, state_path=legacy_path)
+        assert data is not None
+        _ensure_install_state_dir(root)
+        migrated_doc = dict(data)
+        raw_preserved = data.get("preserved")
+        if isinstance(raw_preserved, dict) and raw_preserved:
+            _ensure_preserved_dir(root)
+            new_preserved: dict[str, dict[str, Any]] = {}
+            for rel_key, entry in raw_preserved.items():
+                new_entry = dict(entry)
+                new_entry["backup"] = _copy_preserved_file_to_dir(
+                    root, str(entry["backup"]), _PRESERVED_DIR_REL, entry
+                )
+                new_preserved[rel_key] = new_entry
+            migrated_doc["preserved"] = new_preserved
+        if actions is not None:
+            actions.append(f"move installer records {legacy_path} -> {new_path}")
+        payload = (json.dumps(migrated_doc, indent=2) + "\n").encode("utf-8")
+        _atomic_write_bytes(new_path, payload, mode=0o644, uid=0, gid=0, root=root)
+    _remove_legacy_records_from_opt(root)
+
+
+def _move_records_to_legacy(
+    root: Path,
+    *,
+    dry_run: bool,
+    actions: list[str] | None = None,
+) -> None:
+    """Move records back to ``/opt/silvasonic`` before rolling back to a pre-P2 release (R6).
+
+    Leaves no record and no copy in ``/var/lib/silvasonic-install`` so records lie in
+    one place at any time (ADR-0056 §6.2 row P2).
+    """
+    state_dir = root / _INSTALL_STATE_DIR_REL
+    new_path = root / _MANAGED_STATE_REL
+    legacy_path = root / _LEGACY_MANAGED_STATE_REL
+
+    if not state_dir.exists() and not state_dir.is_symlink():
+        return
+
+    if actions is not None:
+        actions.append(f"move installer records {state_dir} -> {root / 'opt' / 'silvasonic'}")
+    if dry_run:
+        return
+
+    if new_path.exists() or new_path.is_symlink():
+        data = _read_managed_host_state_raw(root, state_path=new_path)
+        assert data is not None
+        legacy_doc = dict(data)
+        legacy_doc.pop("pending_boot_ids", None)
+        raw_preserved = data.get("preserved")
+        if isinstance(raw_preserved, dict) and raw_preserved:
+            _ensure_preserved_dir(root, legacy=True)
+            legacy_preserved: dict[str, dict[str, Any]] = {}
+            for rel_key, entry in raw_preserved.items():
+                new_entry = dict(entry)
+                new_entry["backup"] = _copy_preserved_file_to_dir(
+                    root, str(entry["backup"]), _LEGACY_PRESERVED_DIR_REL, entry
+                )
+                legacy_preserved[rel_key] = new_entry
+            legacy_doc["preserved"] = legacy_preserved
+        payload = (json.dumps(legacy_doc, indent=2) + "\n").encode("utf-8")
+        _atomic_write_bytes(legacy_path, payload, mode=0o644, uid=0, gid=0, root=root)
+
+    # Remove all records from /var/lib/silvasonic-install and delete the directory itself.
+    for rel in (_MANAGED_STATE_REL, _SWITCH_RECORD_REL):
+        path = root / rel
+        if path.exists() or path.is_symlink():
+            path.unlink()
+    pdir = root / _PRESERVED_DIR_REL
+    if pdir.is_dir() and not pdir.is_symlink():
+        for child in list(pdir.iterdir()):
+            if child.is_file() or child.is_symlink():
+                child.unlink()
+        with contextlib.suppress(OSError):
+            if not any(pdir.iterdir()):
+                pdir.rmdir()
+    if state_dir.is_dir() and not state_dir.is_symlink():
+        with contextlib.suppress(OSError):
+            if not any(state_dir.iterdir()):
+                state_dir.rmdir()
+                _fsync_dir(state_dir.parent)
+
+
+def _read_managed_host_state_raw(
+    root: Path,
+    *,
+    state_path: Path | None = None,
+) -> dict[str, Any] | None:
+    """Read and validate ``managed-host-files.json``, returning ``None`` only when absent (C5)."""
+    resolved_path = state_path if state_path is not None else _resolve_managed_state_path(root)
+    try:
+        st = os.lstat(resolved_path)
     except FileNotFoundError:
         return None
     except OSError as exc:
-        raise ManagedHostStateError(state_path, f"cannot stat file: {exc}") from exc
+        raise ManagedHostStateError(resolved_path, f"cannot stat file: {exc}") from exc
 
     if stat.S_ISLNK(st.st_mode):
-        raise ManagedHostStateError(state_path, "refusing symlink")
+        raise ManagedHostStateError(resolved_path, "refusing symlink")
     if not stat.S_ISREG(st.st_mode):
-        raise ManagedHostStateError(state_path, "not a regular file")
+        raise ManagedHostStateError(resolved_path, "not a regular file")
 
     try:
-        raw_text = state_path.read_text(encoding="utf-8")
+        raw_text = resolved_path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:
         raise ManagedHostStateError(
-            state_path, f"unreadable ({type(exc).__name__}): {exc}"
+            resolved_path, f"unreadable ({type(exc).__name__}): {exc}"
         ) from exc
 
     try:
         data = json.loads(raw_text)
     except json.JSONDecodeError as exc:
-        raise ManagedHostStateError(state_path, f"invalid JSON: {exc}") from exc
+        raise ManagedHostStateError(resolved_path, f"invalid JSON: {exc}") from exc
 
     if not isinstance(data, dict):
-        raise ManagedHostStateError(state_path, f"expected JSON object, got {type(data).__name__}")
+        raise ManagedHostStateError(
+            resolved_path, f"expected JSON object, got {type(data).__name__}"
+        )
 
     if "release" in data and not isinstance(data["release"], str):
         raise ManagedHostStateError(
-            state_path,
+            resolved_path,
             f"key 'release' must be a string, got {type(data['release']).__name__}",
         )
 
     if "files" not in data:
-        raise ManagedHostStateError(state_path, "missing required key 'files'")
+        raise ManagedHostStateError(resolved_path, "missing required key 'files'")
     files = data["files"]
     if not isinstance(files, list) or any(not isinstance(item, str) for item in files):
-        raise ManagedHostStateError(state_path, "key 'files' must be a list of strings")
+        raise ManagedHostStateError(resolved_path, "key 'files' must be a list of strings")
     for item in files:
         if not _is_safe_relpath(item):
-            raise ManagedHostStateError(state_path, f"unsafe path in key 'files': {item!r}")
+            raise ManagedHostStateError(resolved_path, f"unsafe path in key 'files': {item!r}")
 
-    for bool_key in ("reloads_pending", "journald_reload_pending", "stage2_start_pending"):
+    for bool_key in _PENDING_MARKER_KEYS:
         if bool_key in data and not isinstance(data[bool_key], bool):
             raise ManagedHostStateError(
-                state_path,
+                resolved_path,
                 f"key {bool_key!r} must be a boolean, got {type(data[bool_key]).__name__}",
             )
+
+    if "pending_boot_ids" in data:
+        raw_boots = data["pending_boot_ids"]
+        if not isinstance(raw_boots, dict):
+            raise ManagedHostStateError(
+                resolved_path,
+                f"key 'pending_boot_ids' must be an object, got {type(raw_boots).__name__}",
+            )
+        for mk, bv in raw_boots.items():
+            if mk not in _PENDING_MARKER_KEYS or not isinstance(bv, str) or not bv:
+                raise ManagedHostStateError(
+                    resolved_path,
+                    f"invalid entry in 'pending_boot_ids': {mk!r}={bv!r}",
+                )
 
     if "preserved" in data:
         raw_preserved = data["preserved"]
         if not isinstance(raw_preserved, dict):
             raise ManagedHostStateError(
-                state_path,
+                resolved_path,
                 f"key 'preserved' must be an object, got {type(raw_preserved).__name__}",
             )
         for rel_key, entry in raw_preserved.items():
             if not isinstance(rel_key, str) or not _is_safe_relpath(rel_key):
-                raise ManagedHostStateError(state_path, f"unsafe key in 'preserved': {rel_key!r}")
+                raise ManagedHostStateError(
+                    resolved_path, f"unsafe key in 'preserved': {rel_key!r}"
+                )
             if not isinstance(entry, dict):
                 raise ManagedHostStateError(
-                    state_path,
+                    resolved_path,
                     f"preserved entry {rel_key!r} must be an object, got {type(entry).__name__}",
                 )
             backup = entry.get("backup")
             if not isinstance(backup, str) or not _is_safe_relpath(backup):
                 raise ManagedHostStateError(
-                    state_path,
+                    resolved_path,
                     f"preserved entry {rel_key!r} missing valid safe 'backup' string",
                 )
             if "mode" in entry:
                 mode_raw = entry["mode"]
                 if isinstance(mode_raw, bool) or not isinstance(mode_raw, int) or mode_raw < 0:
                     raise ManagedHostStateError(
-                        state_path,
+                        resolved_path,
                         f"preserved entry {rel_key!r} has invalid 'mode': {mode_raw!r}",
                     )
             for id_key in ("uid", "gid"):
@@ -3868,7 +4225,7 @@ def _read_managed_host_state_raw(root: Path) -> dict[str, Any] | None:
                     id_raw = entry[id_key]
                     if isinstance(id_raw, bool) or not isinstance(id_raw, int) or id_raw < 0:
                         raise ManagedHostStateError(
-                            state_path,
+                            resolved_path,
                             f"preserved entry {rel_key!r} has invalid {id_key!r}: {id_raw!r}",
                         )
 
@@ -3881,6 +4238,7 @@ def _load_managed_host_state(
     data = _read_managed_host_state_raw(root)
     if data is None:
         return [], False, False, {}
+    boot_id = _read_boot_id(root)
     safe_files = list(data["files"])
     raw_preserved = data.get("preserved", {})
     safe_preserved: dict[str, dict[str, Any]] = {}
@@ -3893,8 +4251,8 @@ def _load_managed_host_state(
         }
     return (
         safe_files,
-        bool(data.get("reloads_pending", False)),
-        bool(data.get("journald_reload_pending", False)),
+        _marker_is_active(data, "reloads_pending", boot_id),
+        _marker_is_active(data, "journald_reload_pending", boot_id),
         safe_preserved,
     )
 
@@ -3910,33 +4268,63 @@ def _load_preserved_host_files(root: Path) -> dict[str, dict[str, Any]]:
 
 
 def _is_stage2_start_pending(root: Path) -> bool:
-    """Return True if ``managed-host-files.json`` marks Stage 2 service start pending (D2, C5)."""
+    """Return True if ``managed-host-files.json`` marks Stage 2 service start pending (D2, R5)."""
     data = _read_managed_host_state_raw(root)
     if data is None:
         return False
-    return bool(data.get("stage2_start_pending", False))
+    return _marker_is_active(data, "stage2_start_pending", _read_boot_id(root))
 
 
-def _set_stage2_start_pending(root: Path, pending: bool) -> None:
-    """Update ``stage2_start_pending`` in ``managed-host-files.json`` (D2, C5)."""
-    data = _read_managed_host_state_raw(root)
+def _set_stage2_start_pending(
+    root: Path,
+    pending: bool,
+    *,
+    legacy_state_location: bool = False,
+) -> None:
+    """Update ``stage2_start_pending`` (and its boot id) in ``managed-host-files.json``."""
+    target_path = (
+        root / _LEGACY_MANAGED_STATE_REL
+        if legacy_state_location
+        else _resolve_managed_state_path(root)
+    )
+    data = _read_managed_host_state_raw(root, state_path=target_path)
     if data is None:
         return
-    if data.get("stage2_start_pending") is pending:
+    boot_id = _read_boot_id(root)
+    new_data = dict(data)
+    new_data["stage2_start_pending"] = pending
+    if legacy_state_location:
+        new_data.pop("pending_boot_ids", None)
+    else:
+        boot_map = dict(new_data.get("pending_boot_ids") or {})
+        if pending and boot_id is not None:
+            boot_map["stage2_start_pending"] = boot_id
+        else:
+            boot_map.pop("stage2_start_pending", None)
+        if boot_map:
+            new_data["pending_boot_ids"] = boot_map
+        else:
+            new_data.pop("pending_boot_ids", None)
+        if target_path == root / _MANAGED_STATE_REL:
+            _ensure_install_state_dir(root)
+    if new_data == data:
         return
-    data["stage2_start_pending"] = pending
-    payload = (json.dumps(data, indent=2) + "\n").encode("utf-8")
-    _atomic_write_bytes(root / _MANAGED_STATE_REL, payload, mode=0o644, uid=0, gid=0, root=root)
+    payload = (json.dumps(new_data, indent=2) + "\n").encode("utf-8")
+    _atomic_write_bytes(target_path, payload, mode=0o644, uid=0, gid=0, root=root)
 
 
 def _is_installer_dropin_rel(rel_path: str) -> bool:
     return rel_path.endswith(("/10-silvasonic-station.conf", "/20-silvasonic-ram.conf"))
 
 
-def _ensure_preserved_dir(root: Path) -> Path:
-    """Create or tighten ``<root>/opt/silvasonic/preserved-host-files`` to 0700 root:root (F9)."""
-    preserved_dir = root / _PRESERVED_DIR_REL
-    _ensure_dir_mode(preserved_dir.parent, mode=0o755, root=root)
+def _ensure_preserved_dir(root: Path, *, legacy: bool = False) -> Path:
+    """Create or tighten preserved-host-files directory to 0700 root:root (F9, R5)."""
+    if legacy:
+        preserved_dir = root / _LEGACY_PRESERVED_DIR_REL
+        _ensure_dir_mode(preserved_dir.parent, mode=0o755, root=root)
+    else:
+        _ensure_install_state_dir(root)
+        preserved_dir = root / _PRESERVED_DIR_REL
     try:
         st: os.stat_result | None = os.lstat(preserved_dir)
     except FileNotFoundError:
@@ -3948,6 +4336,7 @@ def _ensure_preserved_dir(root: Path) -> Path:
             )
     else:
         os.mkdir(preserved_dir, 0o700)
+        _fsync_dir(preserved_dir.parent)
     os.chmod(preserved_dir, 0o700)
     if os.geteuid() == 0:
         os.chown(preserved_dir, 0, 0)
@@ -3996,6 +4385,7 @@ def _preserve_pre_existing_host_file(
     dry_run: bool,
     actions: list[str] | None,
     allow_dropin: bool = False,
+    legacy: bool = False,
 ) -> dict[str, Any] | None:
     """Snapshot an unmanaged pre-existing file before Stage 2 replaces/removes it (F8, F9)."""
     if not allow_dropin and _is_installer_dropin_rel(rel_path):
@@ -4021,11 +4411,12 @@ def _preserve_pre_existing_host_file(
     mode = st.st_mode & 0o777
     uid = st.st_uid
     gid = st.st_gid
-    backup_rel = f"{_PRESERVED_DIR_REL}/{hashlib.sha256(rel_path.encode('utf-8')).hexdigest()}"
+    pdir_rel = _LEGACY_PRESERVED_DIR_REL if legacy else _PRESERVED_DIR_REL
+    backup_rel = f"{pdir_rel}/{hashlib.sha256(rel_path.encode('utf-8')).hexdigest()}"
     if actions is not None:
         actions.append(f"preserve pre-existing {dest}")
     if not dry_run:
-        _ensure_preserved_dir(root)
+        _ensure_preserved_dir(root, legacy=legacy)
         _write_preserved_bytes_strict(root / backup_rel, raw, mode=mode, uid=uid, gid=gid)
     return {"backup": backup_rel, "mode": mode, "uid": uid, "gid": gid}
 
@@ -4086,12 +4477,14 @@ def _restore_preserved_host_file(
     return True
 
 
-def _cleanup_empty_preserved_dir(root: Path, *, dry_run: bool) -> None:
-    preserved_dir = root / _PRESERVED_DIR_REL
+def _cleanup_empty_preserved_dir(root: Path, *, dry_run: bool, legacy: bool = False) -> None:
+    pdir_rel = _LEGACY_PRESERVED_DIR_REL if legacy else _PRESERVED_DIR_REL
+    preserved_dir = root / pdir_rel
     if not dry_run and preserved_dir.is_dir() and not preserved_dir.is_symlink():
         with contextlib.suppress(OSError):
             if not any(preserved_dir.iterdir()):
                 preserved_dir.rmdir()
+                _fsync_dir(preserved_dir.parent)
 
 
 def _reconcile_caddy_after_removal(
@@ -4183,6 +4576,7 @@ def apply_host_files(
     changes_out: dict[str, Any] | None = None,
     mark_stage2_start_pending: bool = False,
     caddy_version: tuple[int, int, int] | None = None,
+    legacy_state_location: bool = False,
 ) -> bool:
     """Apply host files from the release ``current`` points to (P-4, S11-4).
 
@@ -4256,6 +4650,9 @@ def apply_host_files(
             mem_total_mib=mem_total_mib,
             caddy_version=effective_caddy_version,
         )
+
+    if not dry_run and not legacy_state_location:
+        _migrate_legacy_records_to_install_dir(root, actions=actions)
 
     (
         prev_files,
@@ -4371,7 +4768,11 @@ def apply_host_files(
         for rel_path in sorted(desired):
             if rel_path not in previous_managed and rel_path not in updated_preserved:
                 snap = _preserve_pre_existing_host_file(
-                    root, rel_path, dry_run=dry_run, actions=actions
+                    root,
+                    rel_path,
+                    dry_run=dry_run,
+                    actions=actions,
+                    legacy=legacy_state_location,
                 )
                 if snap is not None:
                     updated_preserved[rel_path] = snap
@@ -4384,7 +4785,12 @@ def apply_host_files(
                 stale_rel = stale.relative_to(root).as_posix()
                 if stale_rel not in updated_preserved:
                     snap = _preserve_pre_existing_host_file(
-                        root, stale_rel, dry_run=dry_run, actions=actions, allow_dropin=True
+                        root,
+                        stale_rel,
+                        dry_run=dry_run,
+                        actions=actions,
+                        allow_dropin=True,
+                        legacy=legacy_state_location,
                     )
                     if snap is not None:
                         updated_preserved[stale_rel] = snap
@@ -4414,7 +4820,8 @@ def apply_host_files(
     # originals) BEFORE the first write so any rollback, retry, or uninstall knows every host file
     # written, restores any pre-existing foreign file, and re-runs pending reloads on retry.
     # Stage 1 keeps its exact base keys and order (never writes stage2_start_pending, D2).
-    state_path = root / _MANAGED_STATE_REL
+    boot_id = None if legacy_state_location else _read_boot_id(root)
+    state_path = root / (_LEGACY_MANAGED_STATE_REL if legacy_state_location else _MANAGED_STATE_REL)
     union_managed = sorted(previous_managed | set(desired))
     pre_state_obj: dict[str, Any] = {
         "release": current_id,
@@ -4425,12 +4832,24 @@ def apply_host_files(
         pre_state_obj["journald_reload_pending"] = True
     if is_stage2:
         pre_state_obj["stage2_start_pending"] = next_start_pending
+    if not legacy_state_location and boot_id is not None:
+        pre_boot_ids: dict[str, str] = {}
+        if need_reload:
+            pre_boot_ids["reloads_pending"] = boot_id
+        if need_journald_restart:
+            pre_boot_ids["journald_reload_pending"] = boot_id
+        if is_stage2 and next_start_pending:
+            pre_boot_ids["stage2_start_pending"] = boot_id
+        if pre_boot_ids:
+            pre_state_obj["pending_boot_ids"] = pre_boot_ids
     if updated_preserved:
         pre_state_obj["preserved"] = updated_preserved
     pre_state_payload = (json.dumps(pre_state_obj, indent=2) + "\n").encode("utf-8")
     if not dry_run and (
         need_reload or not state_path.is_file() or state_path.read_bytes() != pre_state_payload
     ):
+        if not legacy_state_location:
+            _ensure_install_state_dir(root)
         _atomic_write_bytes(state_path, pre_state_payload, mode=0o644, uid=0, gid=0, root=root)
 
     for _rel_path, dest, content in files_to_write:
@@ -4459,7 +4878,7 @@ def apply_host_files(
                 if not dry_run:
                     target.unlink()
             final_preserved.pop(rel_path, None)
-    _cleanup_empty_preserved_dir(root, dry_run=dry_run)
+    _cleanup_empty_preserved_dir(root, dry_run=dry_run, legacy=legacy_state_location)
 
     for stale in stale_stage1_dropins:
         if actions is not None:
@@ -4489,6 +4908,8 @@ def apply_host_files(
     }
     if is_stage2:
         final_state_obj["stage2_start_pending"] = next_start_pending
+    if not legacy_state_location and boot_id is not None and is_stage2 and next_start_pending:
+        final_state_obj["pending_boot_ids"] = {"stage2_start_pending": boot_id}
     if final_preserved:
         final_state_obj["preserved"] = final_preserved
     state_payload = (json.dumps(final_state_obj, indent=2) + "\n").encode("utf-8")
@@ -4523,6 +4944,8 @@ def apply_host_files(
         if actions is not None:
             actions.append(f"write {state_path}")
         if not dry_run:
+            if not legacy_state_location:
+                _ensure_install_state_dir(root)
             _atomic_write_bytes(state_path, state_payload, mode=0o644, uid=0, gid=0, root=root)
 
     if changes_out is not None:
@@ -4573,7 +4996,8 @@ def _remove_all_managed_host_files(
                 journald_removed = True
             with contextlib.suppress(OSError):
                 target.unlink()
-    _cleanup_empty_preserved_dir(root, dry_run=False)
+    _cleanup_empty_preserved_dir(root, dry_run=False, legacy=False)
+    _cleanup_empty_preserved_dir(root, dry_run=False, legacy=True)
     for rel_dir in sorted(_managed_dropin_dirs(set(managed)) | {_DROPIN_DIR_REL}):
         dropin_dir = root / rel_dir
         if dropin_dir.is_dir() and not dropin_dir.is_symlink():
@@ -4582,12 +5006,15 @@ def _remove_all_managed_host_files(
                     if actions is not None:
                         actions.append(f"rmdir {dropin_dir}")
                     dropin_dir.rmdir()
-    state_path = root / _MANAGED_STATE_REL
-    if state_path.exists() or state_path.is_symlink():
-        if actions is not None:
-            actions.append(f"remove {state_path}")
-        with contextlib.suppress(OSError):
-            state_path.unlink()
+    for state_rel in (_MANAGED_STATE_REL, _SWITCH_RECORD_REL, _LEGACY_MANAGED_STATE_REL):
+        state_path = root / state_rel
+        if state_path.exists() or state_path.is_symlink():
+            if actions is not None:
+                actions.append(f"remove {state_path}")
+            with contextlib.suppress(OSError):
+                state_path.unlink()
+                _fsync_dir(state_path.parent)
+    _cleanup_empty_install_state_dir(root, dry_run=False)
     if removed or restored:
         if actions is not None:
             actions.append("run systemctl daemon-reload")
@@ -6296,6 +6723,14 @@ def _execute_rollback(
                 if not dry_run:
                     _run_tool(["systemctl", "disable", unit_name], check=False)
 
+    # ADR-0056 §6.2 row P2 (R6): when rolling back to a pre-P2 release that reads
+    # /opt/silvasonic/managed-host-files.json, move the host-file list and preserved
+    # files back to /opt/silvasonic BEFORE switching current and leave nothing in
+    # /var/lib/silvasonic-install so records lie in one place at any time.
+    prev_uses_legacy_records = _release_uses_legacy_install_records(prev_dir)
+    if prev_uses_legacy_records:
+        _move_records_to_legacy(root, dry_run=dry_run, actions=actions)
+
     symlink_changed = cur_id != prev_id
     if symlink_changed:
         actions.append(f"switch current -> releases/{prev_id}")
@@ -6324,6 +6759,7 @@ def _execute_rollback(
         changes_out=rb_apply_changes,
         mark_stage2_start_pending=prev_is_stage2,
         caddy_version=effective_caddy_version,
+        legacy_state_location=prev_uses_legacy_records,
     )
 
     # (b) Restart the Recorders on previous and check them — Recorder has no DB access (D1).
@@ -6473,7 +6909,9 @@ def _execute_rollback(
                     check_timeout_s=check_timeout_s,
                 )
                 if not dry_run:
-                    _set_stage2_start_pending(root, False)
+                    _set_stage2_start_pending(
+                        root, False, legacy_state_location=prev_uses_legacy_records
+                    )
                 stage2_services_started = True
             except Exception as s2_exc:
                 stage2_restart_error = str(s2_exc)
@@ -6484,7 +6922,9 @@ def _execute_rollback(
         elif prev_is_stage2:
             # Nothing changed and nothing was pending: take back the marker set above.
             if not dry_run:
-                _set_stage2_start_pending(root, False)
+                _set_stage2_start_pending(
+                    root, False, legacy_state_location=prev_uses_legacy_records
+                )
         elif active_preserved_units:
             _restart_restored_preserved_units(
                 active_preserved_units,
@@ -6499,6 +6939,9 @@ def _execute_rollback(
             dry_run=dry_run,
             actions=actions,
         )
+
+    if not dry_run and not prev_uses_legacy_records:
+        _clear_switch_record(root)
 
     res_rb: dict[str, Any] = {
         "previous_current": cur_id,
@@ -7166,6 +7609,8 @@ def _cmd_install_unlocked(
                 )
             if is_stage2 and not dry_run:
                 _mark_matching_migration_record_completed(root, release_id)
+            if not dry_run:
+                _clear_switch_record(root)
             res: dict[str, Any] = {
                 "ok": True,
                 "command": "install",
@@ -7187,6 +7632,8 @@ def _cmd_install_unlocked(
             return res
         if is_stage2 and not dry_run:
             _mark_matching_migration_record_completed(root, release_id)
+        if not dry_run:
+            _clear_switch_record(root)
         res_cur: dict[str, Any] = {
             "ok": True,
             "command": "install",
@@ -7242,6 +7689,7 @@ def _cmd_install_unlocked(
     if not dry_run:
         # Verify systemd is reachable before running DB migrations or switching symlinks.
         _list_active_recorder_units()
+        _save_switch_record(root, from_release=current_before, to_release=release_id)
 
     migration_record: dict[str, Any] | None = None
     min_schema_raw = manifest.get("min_schema_version")
@@ -7252,19 +7700,24 @@ def _cmd_install_unlocked(
         and min_schema_raw >= 1
     ):
         db_path = under_root(root, env.data_root) / "database" / "silvasonic.db"
-        migration_record, pruned_backups = _run_pre_switch_db_migration(
-            root,
-            env,
-            release_dir,
-            release_id,
-            current_before,
-            db_path,
-            owner,
-            min_schema_raw,
-            dry_run=dry_run,
-            actions=actions,
-            warnings=warnings,
-        )
+        try:
+            migration_record, pruned_backups = _run_pre_switch_db_migration(
+                root,
+                env,
+                release_dir,
+                release_id,
+                current_before,
+                db_path,
+                owner,
+                min_schema_raw,
+                dry_run=dry_run,
+                actions=actions,
+                warnings=warnings,
+            )
+        except Exception:
+            if not dry_run:
+                _clear_switch_record(root)
+            raise
 
     if current_before is not None and current_before != release_id:
         actions.append(f"switch previous -> releases/{current_before}")
@@ -7613,6 +8066,7 @@ def _cmd_install_unlocked(
         _mark_migration_record_completed(root, migration_record)
     elif is_stage2:
         _mark_matching_migration_record_completed(root, release_id)
+    _clear_switch_record(root)
 
     final_res: dict[str, Any] = {
         "ok": True,
@@ -7810,7 +8264,8 @@ def cmd_uninstall(args: argparse.Namespace) -> dict[str, Any]:
                     journald_removed = True
                 if not dry_run:
                     target.unlink()
-        _cleanup_empty_preserved_dir(root, dry_run=dry_run)
+        _cleanup_empty_preserved_dir(root, dry_run=dry_run, legacy=False)
+        _cleanup_empty_preserved_dir(root, dry_run=dry_run, legacy=True)
 
         restored_dropin_dirs = _managed_dropin_dirs(set(restored))
         for rel_dir in sorted(_managed_dropin_dirs(managed_set) | {_DROPIN_DIR_REL}):
@@ -7836,12 +8291,19 @@ def cmd_uninstall(args: argparse.Namespace) -> dict[str, Any]:
                 except OSError as _exc:
                     pass
 
-        for state_rel in (_MANAGED_STATE_REL, _LAST_MIGRATION_REL):
+        for state_rel in (
+            _MANAGED_STATE_REL,
+            _SWITCH_RECORD_REL,
+            _LEGACY_MANAGED_STATE_REL,
+            _LAST_MIGRATION_REL,
+        ):
             state_path = root / state_rel
             if state_path.exists() or state_path.is_symlink():
                 actions.append(f"remove {state_path}")
                 if not dry_run:
                     state_path.unlink()
+                    _fsync_dir(state_path.parent)
+        _cleanup_empty_install_state_dir(root, dry_run=dry_run)
 
         cur_id_un = _read_symlink_release(root, _CURRENT_REL)
         cur_is_stage2_un = cur_id_un is not None and is_stage2_release_dir(

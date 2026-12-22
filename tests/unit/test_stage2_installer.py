@@ -2179,7 +2179,7 @@ class TestStage2InstallHostFilesDropinsAndBoundary:
             inst.main(["--root", str(root), "install", "--skip-models", str(tb)])
         assert exc_info.value.code == 137
 
-        state_file = root / "opt" / "silvasonic" / "managed-host-files.json"
+        state_file = root / "var" / "lib" / "silvasonic-install" / "managed-host-files.json"
         state_before = json.loads(state_file.read_text(encoding="utf-8"))
         assert state_before.get("stage2_start_pending") is True, state_before
 
@@ -2222,7 +2222,7 @@ class TestStage2InstallHostFilesDropinsAndBoundary:
         assert c1 == 0, out1
         calls1 = [c["args"] for c in _read_calls(log_file) if c["tool"] == "systemctl"]
         assert ["enable", "silvasonic.target"] not in calls1, calls1
-        state_path = root / "opt" / "silvasonic" / "managed-host-files.json"
+        state_path = root / "var" / "lib" / "silvasonic-install" / "managed-host-files.json"
         assert (
             json.loads(state_path.read_text(encoding="utf-8")).get("stage2_start_pending") is True
         )
@@ -2309,7 +2309,7 @@ class TestStage2InstallHostFilesDropinsAndBoundary:
                 bin_dir, ["--root", str(root), "install", "--skip-models", str(tb)]
             )
             assert code == 0, out
-        state_path = root / "opt" / "silvasonic" / "managed-host-files.json"
+        state_path = root / "var" / "lib" / "silvasonic-install" / "managed-host-files.json"
 
         def rollback() -> tuple[dict[str, Any], list[list[str]], Any]:
             log_file.write_text("", encoding="utf-8")
@@ -2408,7 +2408,7 @@ class TestStage2InstallHostFilesDropinsAndBoundary:
             _run_installer(bin_dir, ["--root", str(root), "install", "--skip-models", str(tb)])[0]
             == 0
         )
-        state_path = root / "opt" / "silvasonic" / "managed-host-files.json"
+        state_path = root / "var" / "lib" / "silvasonic-install" / "managed-host-files.json"
         assert (
             json.loads(state_path.read_text(encoding="utf-8")).get("stage2_start_pending") is False
         )
@@ -2451,7 +2451,7 @@ class TestStage2InstallHostFilesDropinsAndBoundary:
 
         log_file.write_text("", encoding="utf-8")
         assert _run_installer(bin_dir, ["--root", str(root), "install", str(tb_s1a)])[0] == 0
-        state_path = root / "opt" / "silvasonic" / "managed-host-files.json"
+        state_path = root / "var" / "lib" / "silvasonic-install" / "managed-host-files.json"
         s1_state = json.loads(state_path.read_text(encoding="utf-8"))
         assert list(s1_state.keys()) == ["release", "files", "reloads_pending"], s1_state
         calls_s1 = [c["args"] for c in _read_calls(log_file) if c["tool"] == "systemctl"]
@@ -6539,7 +6539,9 @@ class TestStage2RollbackAndDataMonotonicity:
         assert "silvasonic.target" in out_a.get("rollback_error", ""), out_a
         assert _read_db_summary(db_a)[0] == 1
         st_file_a = json.loads(
-            (root_a / "opt" / "silvasonic" / "managed-host-files.json").read_text(encoding="utf-8")
+            (root_a / "var" / "lib" / "silvasonic-install" / "managed-host-files.json").read_text(
+                encoding="utf-8"
+            )
         )
         assert st_file_a.get("stage2_start_pending") is True, st_file_a
 
@@ -7726,7 +7728,9 @@ class TestStage2UninstallAndStage1RollbackOwnership:
         assert code == 0, out
         assert not stale1.exists(), "Stage 2 must remove stale Stage 1 drop-in"
         state1 = json.loads(
-            (root1 / "opt" / "silvasonic" / "managed-host-files.json").read_text(encoding="utf-8")
+            (root1 / "var" / "lib" / "silvasonic-install" / "managed-host-files.json").read_text(
+                encoding="utf-8"
+            )
         )
         assert stale_rel in state1.get("preserved", {}), state1
         backup1 = root1 / state1["preserved"][stale_rel]["backup"]
@@ -7743,7 +7747,9 @@ class TestStage2UninstallAndStage1RollbackOwnership:
         assert code == 0, out
         assert not stale1.exists()
         state2 = json.loads(
-            (root1 / "opt" / "silvasonic" / "managed-host-files.json").read_text(encoding="utf-8")
+            (root1 / "var" / "lib" / "silvasonic-install" / "managed-host-files.json").read_text(
+                encoding="utf-8"
+            )
         )
         assert stale_rel in state2.get("preserved", {}), state2
         assert backup1.is_file()
@@ -7753,7 +7759,9 @@ class TestStage2UninstallAndStage1RollbackOwnership:
         assert code == 0, out
         assert not stale1.exists()
         state_rb_s2 = json.loads(
-            (root1 / "opt" / "silvasonic" / "managed-host-files.json").read_text(encoding="utf-8")
+            (root1 / "var" / "lib" / "silvasonic-install" / "managed-host-files.json").read_text(
+                encoding="utf-8"
+            )
         )
         assert stale_rel in state_rb_s2.get("preserved", {}), state_rb_s2
 
@@ -7792,7 +7800,9 @@ class TestStage2UninstallAndStage1RollbackOwnership:
         assert not stale1b.exists(), "stale drop-in must stay preserved when station.env differs"
         assert any(stale_rel in w for w in out.get("warnings", [])), out
         state_s1 = json.loads(
-            (root1b / "opt" / "silvasonic" / "managed-host-files.json").read_text(encoding="utf-8")
+            (root1b / "var" / "lib" / "silvasonic-install" / "managed-host-files.json").read_text(
+                encoding="utf-8"
+            )
         )
         assert stale_rel in state_s1.get("preserved", {}), state_s1
         assert (root1b / state_s1["preserved"][stale_rel]["backup"]).read_text(
@@ -7840,7 +7850,7 @@ class TestStage2UninstallAndStage1RollbackOwnership:
         assert stale2.is_file()
         assert stale2.read_text(encoding="utf-8") == stale_body
         assert (stale2.stat().st_mode & 0o777) == 0o640
-        assert not (root2 / "opt" / "silvasonic" / "preserved-host-files").exists()
+        assert not (root2 / "var" / "lib" / "silvasonic-install" / "preserved-host-files").exists()
 
         # Case 3: Fresh Stage 2 install failing after host files restores the stale drop-in.
         c3 = tmp_path / "case3"
@@ -7907,7 +7917,9 @@ class TestStage2UninstallAndStage1RollbackOwnership:
         warnings = out_rb.get("warnings", [])
         assert warnings and any(stale_rel in w for w in warnings), out_rb
         state_after = json.loads(
-            (root / "opt" / "silvasonic" / "managed-host-files.json").read_text(encoding="utf-8")
+            (root / "var" / "lib" / "silvasonic-install" / "managed-host-files.json").read_text(
+                encoding="utf-8"
+            )
         )
         assert stale_rel in state_after.get("preserved", {}), state_after
         backup_path = root / state_after["preserved"][stale_rel]["backup"]
@@ -7931,7 +7943,7 @@ class TestStage2UninstallAndStage1RollbackOwnership:
         e2e = tmp_path / "e2e"
         e2e.mkdir()
         root, _ = _setup_station_root(e2e)
-        preserved_dir = root / "opt" / "silvasonic" / "preserved-host-files"
+        preserved_dir = root / "var" / "lib" / "silvasonic-install" / "preserved-host-files"
         preserved_dir.mkdir(parents=True, exist_ok=True)
         os.chmod(preserved_dir, 0o755)  # Pre-existing wider mode must be tightened to 0700.
 
@@ -7959,7 +7971,9 @@ class TestStage2UninstallAndStage1RollbackOwnership:
             f"preserved dir must be 0700, got {oct(preserved_dir.stat().st_mode & 0o777)}"
         )
         state = json.loads(
-            (root / "opt" / "silvasonic" / "managed-host-files.json").read_text(encoding="utf-8")
+            (root / "var" / "lib" / "silvasonic-install" / "managed-host-files.json").read_text(
+                encoding="utf-8"
+            )
         )
         c_entry = state["preserved"]["etc/caddy/Caddyfile"]
         h_entry = state["preserved"]["etc/systemd/system/silvasonic-network-helper.service"]
@@ -8038,7 +8052,7 @@ class TestStage2UninstallAndStage1RollbackOwnership:
         assert snap["mode"] == 0o640
         assert snap["uid"] == 112
         assert snap["gid"] == 119
-        pdir = unit_root / "opt" / "silvasonic" / "preserved-host-files"
+        pdir = unit_root / "var" / "lib" / "silvasonic-install" / "preserved-host-files"
         assert (pdir.stat().st_mode & 0o777) == 0o700
         assert ("chown", (str(pdir), 0, 0)) in events, events
         open_creates = [val[1] for k, val in events if k == "open_create"]
@@ -8452,7 +8466,7 @@ class TestStage2IsolationZstdAndDocstring:
         )
         assert rc1 == 0, out1
 
-        state_path = root / "opt" / "silvasonic" / "managed-host-files.json"
+        state_path = root / "var" / "lib" / "silvasonic-install" / "managed-host-files.json"
         state_path.write_bytes(b'{"files": [')
         tb_v2, _ = _build_stage2_tarball(
             c_up,
@@ -8593,7 +8607,7 @@ class TestStage2IsolationZstdAndDocstring:
         lock_file = root / "opt" / "silvasonic" / ".install.lock"
         if lock_file.exists():
             lock_file.unlink()
-        state_path = root / "opt" / "silvasonic" / "managed-host-files.json"
+        state_path = root / "var" / "lib" / "silvasonic-install" / "managed-host-files.json"
         state_path.write_text(
             json.dumps({"files": [], "preserved": {"etc/caddy/Caddyfile": {"backup": 99}}}),
             encoding="utf-8",
@@ -8768,11 +8782,12 @@ class TestS218R1ReleaseAndStateFsync:
         )
 
         # Migration record and managed-host-files marker each synced file + parent dir.
-        state_rels = (
-            "opt/silvasonic/last-migration.json",
-            "opt/silvasonic/managed-host-files.json",
+        install_state_dir = str((root / "var" / "lib" / "silvasonic-install").resolve())
+        state_checks = (
+            ("opt/silvasonic/last-migration.json", opt_dir),
+            ("var/lib/silvasonic-install/managed-host-files.json", install_state_dir),
         )
-        for state_rel in state_rels:
+        for state_rel, expected_parent in state_checks:
             target_str = str(root / state_rel)
             replaces = [
                 i for i, ev in enumerate(events) if ev[0] == "replace" and ev[2] == target_str
@@ -8780,7 +8795,7 @@ class TestS218R1ReleaseAndStateFsync:
             assert replaces, f"expected atomic replace for {state_rel}"
             for rep_idx in replaces:
                 assert any(
-                    ev == ("fsync_dir", opt_dir) for ev in events[rep_idx + 1 : rep_idx + 5]
+                    ev == ("fsync_dir", expected_parent) for ev in events[rep_idx + 1 : rep_idx + 5]
                 ), f"parent dir not fsynced immediately after atomic write of {state_rel}"
 
     def test_r1_rollback_fsyncs_symlink_parent_and_state_under_root(
@@ -8821,15 +8836,16 @@ class TestS218R1ReleaseAndStateFsync:
         )
 
         # L1: managed-host-files.json written during rollback must also fsync its parent dir.
-        managed_state = str(root / "opt" / "silvasonic" / "managed-host-files.json")
+        install_state_dir = str((root / "var" / "lib" / "silvasonic-install").resolve())
+        managed_state = str(root / "var" / "lib" / "silvasonic-install" / "managed-host-files.json")
         state_replaces = [
             i for i, ev in enumerate(events) if ev[0] == "replace" and ev[2] == managed_state
         ]
         assert state_replaces, "expected atomic replace of managed-host-files.json during rollback"
         for rep_idx in state_replaces:
-            assert any(ev == ("fsync_dir", opt_dir) for ev in events[rep_idx + 1 : rep_idx + 5]), (
-                "parent dir not fsynced immediately after managed-host-files.json write on rollback"
-            )
+            assert any(
+                ev == ("fsync_dir", install_state_dir) for ev in events[rep_idx + 1 : rep_idx + 5]
+            ), "parent dir not fsynced immediately after managed-host-files.json write on rollback"
 
     def test_l4_reused_verified_release_dir_is_fsynced_before_symlink_switch(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
