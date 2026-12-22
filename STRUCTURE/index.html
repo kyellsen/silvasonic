@@ -1178,34 +1178,6 @@
   
   
     <li class="md-nav__item">
-      <a href="../services/db_viewer/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    DB-Viewer Service
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
       <a href="../services/recorder/" class="md-nav__link">
         
   
@@ -5398,9 +5370,9 @@ To prevent documentation drift and maintain the DRY (Don't Repeat Yourself) prin
 <td><strong>TO-BE,</strong> before 2027-01-01</td>
 </tr>
 <tr>
-<td>The development tools: <code>db-viewer</code> read-only, <code>web-mock</code> retired</td>
+<td>The development tools: <code>db-viewer</code> and <code>web-mock</code> retired</td>
 <td>Free SQL on a writing session, started by default</td>
-<td><strong>AS-IS:</strong> <code>web-mock</code> is retired (2026-12-07, R11): no ref after v0.9.1 starts it, and the Gateway no longer waits for it; stations drop it with their next rollout. <strong>TO-BE:</strong> <code>db-viewer</code> read-only <strong>Decided 2026-12-17:</strong> <code>db-viewer</code> is retired entirely, with the container path (Stage 2b).</td>
+<td><strong>AS-IS:</strong> <code>web-mock</code> is retired (2026-12-07, R11): no ref after v0.9.1 starts it, and the Gateway no longer waits for it; stations drop it with their next rollout. <code>db-viewer</code> is retired entirely (decided 2026-12-17, removed 2026-12-22 as the first package of the container exit, Stage 2b).</td>
 </tr>
 <tr>
 <td>One base package for the analysis workers, <code>silvasonic.analysis</code></td>
