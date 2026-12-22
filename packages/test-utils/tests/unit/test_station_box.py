@@ -1115,6 +1115,14 @@ class TestInBoxScriptsSyntaxAndDryCalls:
         for name in scripts:
             assert (out_dir / name).read_text(encoding="utf-8").startswith("#!/usr/bin/env")
 
+    def test_box_image_does_not_wait_for_a_network_it_never_has(self) -> None:
+        """--network=none with CAP_NET_ADMIN: networkd's wait-online blocks the boot for 120 s."""
+        containerfile = (ASSETS_DIR / "Containerfile.box").read_text(encoding="utf-8")
+        assert (
+            "ln -sf /dev/null /etc/systemd/system/systemd-networkd-wait-online.service"
+            in containerfile
+        )
+
     def test_inline_shell_snippets_pass_syntax_and_write_file_dry_call(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
