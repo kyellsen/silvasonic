@@ -40,7 +40,7 @@ Top-level object (`MigrationJournal`):
 *   **`release`** (optional string or `null`): Release identifier (`SILVASONIC_RELEASE_VERSION`) that ran the migration, if known.
 *   **`recorded_at`** (UTC RFC 3339 timestamp, required): Informational timestamp when the `intent` entry was written.
 *   **`applied_at`** (optional UTC RFC 3339 timestamp or `null`): Informational timestamp when `state` transitioned to `"applied"`.
-*   **`hold`** (optional boolean, default `false`): When `true`, the recover unit refuses to restore this entry's backup (**AS-IS**). Setting `hold: true` from `install.py rollback --keep-database` is **TO-BE (P2)**; until P2, `install.py rollback --keep-database` does not write `hold: true` into `migration-journal.json`.
+*   **`hold`** (optional boolean, default `false`): When `true`, the recover unit refuses to restore this entry's backup with exit code `12` (**AS-IS**); `install.py rollback --keep-database` sets `hold: true` on the candidate entry before leaving target Stage 2 services stopped (**AS-IS**).
 
 ### 3.2 `kind: "restore"` (`MigrationJournalRestoreEntry`)
 
