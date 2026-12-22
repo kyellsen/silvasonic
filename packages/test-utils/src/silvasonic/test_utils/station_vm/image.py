@@ -300,14 +300,24 @@ def compute_vm_base_image_key(
     ssh_public_key: str = "",
     assets_dir: Path = VM_ASSETS_DIR,
 ) -> str:
-    """Return a 16-hex-char content key for the prepared Debian 13 base VM image (L4).
+    """Return a 16-hex-char content key for the prepared Debian 13 base VM image (L4, L5).
 
-    Includes the pinned cloud image digest, the VM SSH public key (so regenerating
-    ``.tmp/vm-images/ssh/`` invalidates the cached base image), and all guest assets.
+    Includes the pinned cloud image digest, the VM SSH public key, the rendered
+    cloud-init user-data template, ``vm.py`` (base build sequence), and all
+    guest assets.
     """
     digest = hashlib.sha256()
     digest.update(f"arch={pin.arch}\nrelease={pin.release}\nsha512={pin.sha512}\n".encode())
-    digest.update(f"ssh_pub={ssh_public_key.strip()}\n".encode())
+    pub_clean = ssh_public_key.strip()
+    digest.update(f"ssh_pub={pub_clean}\n".encode())
+    digest.update(b"CLOUD_INIT_USER_DATA\0")
+    digest.update(render_cloud_init_user_data(pub_clean or "unassigned").encode("utf-8"))
+    digest.update(b"\0")
+    vm_mod = Path(__file__).resolve().parent / "vm.py"
+    if vm_mod.is_file():
+        digest.update(b"F:vm.py\0")
+        digest.update(vm_mod.read_bytes())
+        digest.update(b"\0")
     for name in _BASE_IMAGE_ASSET_FILES:
         path = assets_dir / name
         digest.update(f"F:{name}\0".encode())
@@ -322,9 +332,25 @@ def compute_slot_image_key(
     arch: str,
     assets_dir: Path = VM_ASSETS_DIR,
 ) -> str:
-    """Return a 16-hex-char content key for the prepared A/B slot disk image."""
+    """Return a 16-hex-char content key for the prepared A/B slot disk image (M1).
+
+    Hashes ``base_key``, ``arch``, the rendered GRUB configuration and initial
+    ``grubenv`` bytes from ``slot.py``, ``slot.py`` itself, and slot assets.
+    """
+    from silvasonic.test_utils.station_vm import slot as slot_mod
+
     digest = hashlib.sha256()
     digest.update(f"base_key={base_key}\narch={arch}\n".encode())
+    digest.update(b"GRUB_CFG\0")
+    digest.update(slot_mod.render_grub_cfg(arch=arch).encode("utf-8"))
+    digest.update(b"\0GRUBENV\0")
+    digest.update(slot_mod.serialize_grubenv(slot_mod.SlotState().to_grubenv_dict()))
+    digest.update(b"\0")
+    slot_py = Path(slot_mod.__file__).resolve()
+    if slot_py.is_file():
+        digest.update(b"F:slot.py\0")
+        digest.update(slot_py.read_bytes())
+        digest.update(b"\0")
     for name in _SLOT_IMAGE_ASSET_FILES:
         path = assets_dir / name
         digest.update(f"F:{name}\0".encode())

@@ -87,7 +87,7 @@ def main(argv: list[str] | None = None) -> int:
             while not stop and proc.poll() is None:
                 proc.stdin.write(chunk)
                 proc.stdin.flush()
-        except BrokenPipeError, OSError:
+        except (BrokenPipeError, OSError):
             pass
         finally:
             if proc.stdin is not None:

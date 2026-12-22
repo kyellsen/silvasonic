@@ -18,6 +18,7 @@ import shlex
 import shutil
 import socket
 import subprocess
+import sys
 import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -827,18 +828,25 @@ class StationVm:
         self.exec(["udevadm", "settle", "--timeout=15"], check=True)
         return driver
 
+    def _write_sysfs_attr(self, attr_path: str, value: str) -> None:
+        """Write ``value`` directly into a sysfs attribute without creating temp files (H2)."""
+        self.exec(
+            ["sh", "-eu", "-c", 'printf "%s\\n" "$1" > "$2"', "_", value, attr_path],
+            check=True,
+        )
+
     def unbind_sound_card(self, driver: SoundDriver) -> None:
         """Hot-unplug the virtual sound card via sysfs while the Recorder has it open (R3b)."""
-        self.write_file(
+        self._write_sysfs_attr(
             f"/sys/bus/platform/drivers/{driver.platform_driver}/unbind",
-            f"{driver.platform_device}\n",
+            driver.platform_device,
         )
 
     def bind_sound_card(self, driver: SoundDriver) -> None:
         """Hot-plug the virtual sound card back via sysfs so udev fires again (R3b)."""
-        self.write_file(
+        self._write_sysfs_attr(
             f"/sys/bus/platform/drivers/{driver.platform_driver}/bind",
-            f"{driver.platform_device}\n",
+            driver.platform_device,
         )
         self.exec(["udevadm", "settle", "--timeout=15"], check=True)
 
@@ -1123,10 +1131,12 @@ def ensure_vm_base_image(
     base_key = compute_vm_base_image_key(pin, ssh_public_key=pub_text, assets_dir=assets_dir)
     final_base = images_root / f"station-base-{base_key}-{target_arch}.qcow2"
     lock_path = images_root / f".base-{target_arch}.lock"
-    downloads_noted: list[str] = [
+    cloud_line = (
         f"{'DOWNLOAD' if dl_record.downloaded else 'CACHED'}: {dl_record.url} "
         f"(sha512={dl_record.sha512[:16]}...)"
-    ]
+    )
+    print(cloud_line, file=sys.stderr, flush=True)
+    downloads_noted: list[str] = [cloud_line]
 
     with lock_path.open("w", encoding="utf-8") as lock_fh:
         acquire_lock_bounded(lock_fh, timeout_s=1800.0, label=f"vm-base-{target_arch}")
@@ -1175,6 +1185,7 @@ def ensure_vm_base_image(
                 )
                 for line in prov_res.stdout.splitlines():
                     if line.startswith(("VM_APT_DOWNLOADS:", "VM_APT_INSTALLED:", "VM_KERNEL:")):
+                        print(line, file=sys.stderr, flush=True)
                         downloads_noted.append(line)
                 vm.shutdown(timeout=90.0)
             finally:

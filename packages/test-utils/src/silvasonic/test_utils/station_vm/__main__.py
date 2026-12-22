@@ -121,14 +121,13 @@ def main(argv: list[str] | None = None) -> int:
             derived_manifest = ""
             slow_bundle = ""
             if not args.skip_bundle:
-                downloads.append(f"BUNDLE_BUILDER_IMAGES: {RUST_DEBIAN13_IMAGE}, {UV_IMAGE}")
+                builder_line = f"BUNDLE_BUILDER_IMAGES: {RUST_DEBIAN13_IMAGE}, {UV_IMAGE}"
+                print(builder_line, file=sys.stderr, flush=True)
+                downloads.append(builder_line)
                 b_path, d_manifest, s_bundle = ensure_vm_bundles(repo_root, arch=arch)
                 bundle_path = str(b_path)
                 derived_manifest = str(d_manifest)
                 slow_bundle = str(s_bundle)
-
-            for item in downloads:
-                print(item, file=sys.stderr)
 
             print(
                 json.dumps(

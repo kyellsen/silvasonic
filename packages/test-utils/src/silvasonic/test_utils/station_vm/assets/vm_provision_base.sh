@@ -41,9 +41,14 @@ PACKAGES=(
 )
 
 echo "VM_APT_DOWNLOADS: ${PACKAGES[*]}"
+PKG_BEFORE="$(mktemp)"
+PKG_AFTER="$(mktemp)"
+trap 'rm -f "$PKG_BEFORE" "$PKG_AFTER"' EXIT
+dpkg-query -W -f='${Package}=${Version}\n' | sort > "$PKG_BEFORE"
 apt-get update -qq
 apt-get install -y -qq --no-install-recommends "${PACKAGES[@]}"
-dpkg-query -W -f='VM_APT_INSTALLED: ${Package}=${Version}\n' "${PACKAGES[@]}"
+dpkg-query -W -f='${Package}=${Version}\n' | sort > "$PKG_AFTER"
+comm -13 "$PKG_BEFORE" "$PKG_AFTER" | sed 's/^/VM_APT_INSTALLED: /'
 apt-get clean
 rm -rf /var/lib/apt/lists/*
 

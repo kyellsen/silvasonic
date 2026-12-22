@@ -328,6 +328,8 @@ def cmd_vm() -> list[str]:
     cmd = [
         "uv",
         "run",
+        "--offline",
+        "--no-sync",
         "pytest",
         *tier_dirs("vm"),
         "-m",
