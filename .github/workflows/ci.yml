@@ -158,6 +158,9 @@ jobs:
       # main_protection ruleset requires both jobs before a PR can merge.
       # Locally the variable is unset and `just ci` runs the web gate itself.
       SILVASONIC_WEB_GATE: skip
+      # Turn missing native Caddy, web/build, Recorder, or BSG-BAT weights into
+      # hard failures rather than silent skips in native smoke and E2E tiers.
+      SILVASONIC_REQUIRE_NATIVE_TOOLS: "1"
       TIERS_BASE: ${{ needs.plan.outputs.tiers_base }}
 
     steps:
@@ -294,6 +297,15 @@ jobs:
 
       - name: Initialize Project
         run: just setup
+
+      - name: Fetch pinned BSG-BAT weights for native smoke tests
+        if: needs.plan.outputs.need_recorder == 'true'
+        # Native bats smoke (`tests/smoke/test_native_bats.py`) requires the
+        # SHA-256-verified BSG-BAT weights; storing them in $RUNNER_TEMP keeps
+        # them outside `just clear`'s project-root sweep.
+        run: |
+          uv run python scripts/model_assets.py fetch --dir "$RUNNER_TEMP/silvasonic-models" --asset-id bats-bsg-bat-0.21-weights
+          echo "SILVASONIC_BATS_MODEL_DIR=$RUNNER_TEMP/silvasonic-models/bats" >> "$GITHUB_ENV"
 
       - name: Pull the e2e browser image
         if: needs.plan.outputs.need_e2e == 'true'

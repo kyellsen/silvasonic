@@ -792,6 +792,21 @@ def fetch_assets(
     }
 
 
+def _filter_assets(
+    assets: Sequence[AssetSpec],
+    asset_ids: Sequence[str] | None,
+) -> list[AssetSpec]:
+    """Filter *assets* to *asset_ids* (preserving order), failing on any unknown ID."""
+    if not asset_ids:
+        return list(assets)
+    wanted = list(dict.fromkeys(asset_ids))
+    by_id = {asset.id: asset for asset in assets}
+    unknown = [asset_id for asset_id in wanted if asset_id not in by_id]
+    if unknown:
+        raise ModelAssetError(f"unknown asset id(s): {', '.join(unknown)}")
+    return [by_id[asset_id] for asset_id in wanted]
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Create the CLI argument parser for ``scripts/model_assets.py``."""
     parser = argparse.ArgumentParser(
@@ -839,6 +854,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=PROJECT_ROOT,
         help="Repository root used when --manifest is omitted.",
     )
+    p_verify.add_argument(
+        "--asset-id",
+        action="append",
+        dest="asset_ids",
+        default=None,
+        help="Limit verification to the named ModelAsset id (repeatable).",
+    )
 
     p_fetch = sub.add_parser(
         "fetch",
@@ -867,6 +889,13 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=PROJECT_ROOT,
         help="Repository root for notice files and default pin discovery.",
+    )
+    p_fetch.add_argument(
+        "--asset-id",
+        action="append",
+        dest="asset_ids",
+        default=None,
+        help="Limit fetch to the named ModelAsset id (repeatable).",
     )
     p_fetch.add_argument(
         "--timeout",
@@ -898,13 +927,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
 
         if args.command == "verify":
-            assets = _resolve_assets(args.manifest, args.repo_root)
+            assets = _filter_assets(_resolve_assets(args.manifest, args.repo_root), args.asset_ids)
             checked = verify_assets(assets, args.dir)
             print(json.dumps({"ok": True, "verified": checked, "dir": str(args.dir)}))
             return 0
 
         if args.command == "fetch":
-            assets = _resolve_assets(args.manifest, args.repo_root)
+            assets = _filter_assets(_resolve_assets(args.manifest, args.repo_root), args.asset_ids)
             result = fetch_assets(
                 assets,
                 args.dir,

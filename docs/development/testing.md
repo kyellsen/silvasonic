@@ -469,9 +469,11 @@ then emits shared outputs for every downstream job:
   documentation changed. Installs `podman-compose` for compose unit tests, with
   no Podman daemon, container builds, Rust toolchain, or Playwright image.
 - **`ci` (`Full Pipeline (ci)`, required check)** — runs `just ci-rest` with
-  `TIERS_BASE` (installing native `caddy` for native smoke/E2E, Rust/audio
-  tools only when `need_recorder == 'true'`, and Node/pnpm, `web/build/`, and
-  Playwright only when `need_e2e == 'true'`). Skipped at job level
+  `TIERS_BASE` and `SILVASONIC_REQUIRE_NATIVE_TOOLS=1` (installing native
+  `caddy` for native smoke/E2E, Rust/audio tools plus pinned BSG-BAT weights
+  via `scripts/model_assets.py` when `need_recorder == 'true'`, and
+  Node/pnpm, `web/build/`, and Playwright when `need_e2e == 'true'`, so no
+  native smoke or E2E test can skip silently). Skipped at job level
   only when both `plan` and `fast` succeeded and `run_full != 'true'`
   (`local-ci=success` on the PR head or no full-job tier selected). Whenever
   `plan` or `fast` ends in any non-`success` state (`failure`, `cancelled`, or
