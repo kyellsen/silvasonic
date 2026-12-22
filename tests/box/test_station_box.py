@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import shlex
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -33,10 +34,13 @@ from silvasonic.test_utils.station_box import (
     BoxError,
     StationBox,
     classify_accept_station_result,
+    derive_second_commit,
+    read_bundle_info,
     reap_process,
+    repack_bundle,
 )
 
-from tests.box.conftest import BoxBundles
+from tests.box.conftest import REPO_ROOT, BoxBundles
 
 pytestmark = pytest.mark.box
 
@@ -499,22 +503,19 @@ def _kill_after_pre_switch_migration(box: StationBox, bundles: BoxBundles) -> tu
     _, cache = _bootstrap_release_a(box, bundles)
     tar_schema = box.stage_tarball(bundles.release_b_schema.tarball_path, refresh_scripts=False)
 
-    # The installer prunes old backups through runuser right after it wrote
-    # last-migration.json and before it switches current: that call is the kill point. The
-    # migration step has pruned by then, so the hook refills three old backups on every
-    # runuser call; the last one before the prune reads the migrated schema version.
-    old_backups = " ".join(
-        f"/var/lib/silvasonic/database/silvasonic.db.pre-migration-20260101T00000{idx}Z"
-        for idx in (1, 2, 3)
-    )
+    # Fresh Release A bootstrap starts from user_version == 0, which writes no migration
+    # journal. During the N -> N+1 install, the transient systemd-run migration commits and
+    # writes migration-journal.json; the installer then calls runuser to verify the new
+    # PRAGMA user_version before switching current: that runuser call is the kill point.
+    journal_path = "/var/lib/silvasonic/database/migration-journal.json"
+    box.exec(["test", "!", "-e", journal_path], check=True)
 
     _install_kill_hook(
         box,
         binary_name="runuser",
         real_binary="/usr/sbin/runuser",
         config={
-            "BOX_HOOK_TRIGGER_FILE": "/opt/silvasonic/last-migration.json",
-            "BOX_HOOK_REFILL": old_backups,
+            "BOX_HOOK_TRIGGER_FILE": journal_path,
             "BOX_HOOK_READY_FILE": "/run/box-kill-ready",
         },
     )
@@ -859,4 +860,361 @@ def test_case_f_real_previous_schema_version_migrates_to_head(
     assert db_head2["user_version"] == schema_n
     _verify_continuity_data(station_box, expected_data)
 
+    _assert_accepted(station_box)
+
+
+def _list_set_aside_dbs(box: StationBox) -> list[str]:
+    """Return sorted main ``silvasonic.db.rollback-*`` files (excluding ``-wal``/``-shm``)."""
+    res = box.exec(
+        [
+            "sh",
+            "-eu",
+            "-c",
+            "ls -1 /var/lib/silvasonic/database/silvasonic.db.rollback-* 2>/dev/null "
+            "| grep -vE -- '-(wal|shm)$' || true",
+        ],
+        check=True,
+    )
+    return sorted(line.strip() for line in res.stdout.splitlines() if line.strip())
+
+
+def _make_legacy_pre_p2_installer_bytes() -> bytes:
+    """Derive a working pre-P2 ``install.py`` whose records live under ``/opt/silvasonic``."""
+    text = (REPO_ROOT / "deploy" / "native" / "install.py").read_text(encoding="utf-8")
+    old_ensure = (
+        "def _ensure_install_state_dir(root: Path) -> Path:\n"
+        '    """Create or tighten ``<root>/var/lib/silvasonic-install`` '
+        'to ``0700 root:root`` (R5)."""\n'
+        "    state_dir = root / _INSTALL_STATE_DIR_REL\n"
+        "    _ensure_dir_mode(state_dir.parent, mode=0o755, root=root)\n"
+        "    try:\n"
+        "        st: os.stat_result | None = os.lstat(state_dir)\n"
+        "    except FileNotFoundError:\n"
+        "        st = None\n"
+        "    if st is not None:\n"
+        "        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):\n"
+        "            raise InstallerError(\n"
+        '                EXIT_ERROR, f"refusing non-directory install state dir: {state_dir}"\n'
+        "            )\n"
+        "    else:\n"
+        "        os.mkdir(state_dir, 0o700)\n"
+        "        _fsync_dir(state_dir.parent)\n"
+        "    os.chmod(state_dir, 0o700)\n"
+        "    if os.geteuid() == 0:\n"
+        "        os.chown(state_dir, 0, 0)\n"
+        "    return state_dir"
+    )
+    new_ensure = (
+        "def _ensure_install_state_dir(root: Path) -> Path:\n"
+        "    state_dir = root / _INSTALL_STATE_DIR_REL\n"
+        "    _ensure_dir_mode(state_dir, mode=0o755, root=root)\n"
+        "    return state_dir"
+    )
+    if old_ensure not in text:
+        raise BoxError("could not locate _ensure_install_state_dir to build legacy P1 installer")
+    text = text.replace(old_ensure, new_ensure, 1)
+
+    old_cleanup = (
+        "def _cleanup_empty_install_state_dir(root: Path, *, dry_run: bool) -> None:\n"
+        '    """Remove empty ``/var/lib/silvasonic-install`` (and its preserved dir) '
+        'when nothing remains."""\n'
+        "    if dry_run:\n"
+        "        return\n"
+        "    _cleanup_empty_preserved_dir(root, dry_run=False)\n"
+        "    state_dir = root / _INSTALL_STATE_DIR_REL\n"
+        "    if state_dir.is_dir() and not state_dir.is_symlink():\n"
+        "        with contextlib.suppress(OSError):\n"
+        "            if not any(state_dir.iterdir()):\n"
+        "                state_dir.rmdir()\n"
+        "                _fsync_dir(state_dir.parent)"
+    )
+    new_cleanup = (
+        "def _cleanup_empty_install_state_dir(root: Path, *, dry_run: bool) -> None:\n"
+        "    if not dry_run:\n"
+        "        _cleanup_empty_preserved_dir(root, dry_run=False)"
+    )
+    if old_cleanup not in text:
+        raise BoxError("could not locate _cleanup_empty_install_state_dir for legacy installer")
+    text = text.replace(old_cleanup, new_cleanup, 1)
+
+    old_detect = (
+        "def _release_uses_legacy_install_records(release_dir: Path) -> bool:\n"
+        '    """Return True when ``release_dir`` ships a pre-P2 ``install.py`` '
+        'reading ``/opt``."""\n'
+        '    inst_file = release_dir / "deploy" / "native" / "install.py"\n'
+        "    if not inst_file.is_file() or inst_file.is_symlink():\n"
+        "        return False\n"
+        "    try:\n"
+        '        text = inst_file.read_text(encoding="utf-8", errors="ignore")\n'
+        "    except OSError:\n"
+        "        return False\n"
+        "    if _INSTALL_STATE_DIR_REL in text:\n"
+        "        return False\n"
+        "    return _LEGACY_MANAGED_STATE_REL in text"
+    )
+    new_detect = (
+        "def _release_uses_legacy_install_records(release_dir: Path) -> bool:\n"
+        "    _ = release_dir\n"
+        "    return True"
+    )
+    if old_detect not in text:
+        raise BoxError("could not locate _release_uses_legacy_install_records for legacy installer")
+    text = text.replace(old_detect, new_detect, 1)
+
+    old_save_sw = (
+        "def _save_switch_record(\n"
+        "    root: Path,\n"
+        "    *,\n"
+        "    from_release: str | None,\n"
+        "    to_release: str,\n"
+        ") -> None:\n"
+        '    """Durably write ``/var/lib/silvasonic-install/switch-in-progress.json`` (R5)."""'
+    )
+    new_save_sw = (
+        "def _save_switch_record(\n"
+        "    root: Path,\n"
+        "    *,\n"
+        "    from_release: str | None,\n"
+        "    to_release: str,\n"
+        ") -> None:\n"
+        "    _ = (root, from_release, to_release)\n"
+        "    return\n"
+        '    """Disabled in pre-P2 legacy installer."""'
+    )
+    if old_save_sw not in text:
+        raise BoxError("could not locate _save_switch_record for legacy installer")
+    text = text.replace(old_save_sw, new_save_sw, 1)
+
+    text = text.replace("var/lib/silvasonic-install", "opt/silvasonic")
+    return text.encode("utf-8")
+
+
+def test_case_p2_transient_migration_records_set_aside_pruning_and_hold(
+    station_box: StationBox, box_bundles: BoxBundles
+) -> None:
+    """ADR-0056 P2 (R1-R5, L5, L8): transient migrate, /var/lib records, pruning, and hold."""
+    _, cache = _bootstrap_release_a(station_box, box_bundles)
+    tar_schema = station_box.stage_tarball(
+        box_bundles.release_b_schema.tarball_path, refresh_scripts=False
+    )
+    tar_bad = station_box.stage_tarball(
+        box_bundles.release_b_failing.tarball_path, refresh_scripts=False
+    )
+    schema_n = box_bundles.release_a.min_schema_version
+
+    # R5: /opt/silvasonic holds releases only; records live in 0700 /var/lib/silvasonic-install.
+    opt_entries = sorted(
+        station_box.exec(["ls", "-1A", "/opt/silvasonic"], check=True).stdout.split()
+    )
+    assert opt_entries == ["current", "releases"], opt_entries
+    state_stat = station_box.exec(
+        ["stat", "-c", "%a %U:%G", "/var/lib/silvasonic-install"], check=True
+    ).stdout.strip()
+    assert state_stat == "700 root:root", state_stat
+    station_box.exec(
+        ["test", "-f", "/var/lib/silvasonic-install/managed-host-files.json"], check=True
+    )
+    station_box.exec(
+        ["test", "!", "-e", "/var/lib/silvasonic-install/switch-in-progress.json"], check=True
+    )
+
+    # R1 & L8: pre-switch migration runs in transient unit and journal names the release.
+    up1_rc, up1_doc, up1_res = station_box.run_installer(
+        ["install", "--offline-models", "--models-cache", cache, tar_schema]
+    )
+    assert up1_rc == 0, f"schema upgrade failed: {up1_res.stdout}\n{up1_res.stderr}"
+    assert up1_doc.get("ok") is True
+    assert _read_db_state(station_box)["user_version"] == schema_n + 1
+    station_box.exec(["test", "!", "-e", "/opt/silvasonic/last-migration.json"], check=True)
+
+    journal_raw = station_box.exec(
+        ["cat", "/var/lib/silvasonic/database/migration-journal.json"], check=True
+    ).stdout
+    journal_doc = json.loads(journal_raw)
+    mig_entries = [e for e in journal_doc["entries"] if e["kind"] == "migration"]
+    assert mig_entries, journal_doc
+    assert mig_entries[-1]["state"] == "applied"
+    assert mig_entries[-1]["release"] == box_bundles.release_b_schema.release_id
+
+    # R4: explicit rollback without flag names backup time and loss notice before any change.
+    ref_rc, ref_doc, _ = station_box.run_installer(["rollback"])
+    assert ref_rc == 3, ref_doc
+    assert ref_doc.get("requires_choice") is True
+    assert ref_doc.get("backup_timestamp")
+    assert "Recordings are indexed again from their journals" in str(ref_doc.get("error", ""))
+
+    # R3: rollback --restore-database uses recover chain -> set-aside #1 created.
+    rb1_rc, rb1_doc, rb1_res = station_box.run_installer(["rollback", "--restore-database"])
+    assert rb1_rc == 0, f"rollback #1 failed: {rb1_res.stdout}\n{rb1_res.stderr}"
+    assert rb1_doc.get("current") == box_bundles.release_a.release_id
+    assert rb1_doc.get("database_restored") is True
+    assert _read_db_state(station_box)["user_version"] == schema_n
+    assert len(_list_set_aside_dbs(station_box)) == 1
+    _assert_accepted(station_box)
+
+    # Second upgrade + rollback creates set-aside #2 so two set-aside files sit on disk.
+    up2_rc, _, up2_res = station_box.run_installer(
+        ["install", "--offline-models", "--models-cache", cache, tar_schema]
+    )
+    assert up2_rc == 0, f"schema upgrade #2 failed: {up2_res.stdout}\n{up2_res.stderr}"
+    rb2_rc, _, rb2_res = station_box.run_installer(["rollback", "--restore-database"])
+    assert rb2_rc == 0, f"rollback #2 failed: {rb2_res.stdout}\n{rb2_res.stderr}"
+    set_asides_two = _list_set_aside_dbs(station_box)
+    assert len(set_asides_two) == 2, set_asides_two
+
+    # R2: rolled-back update must NOT prune set-aside databases.
+    bad_rc, bad_doc, _ = station_box.run_installer(
+        [
+            "install",
+            "--offline-models",
+            "--models-cache",
+            cache,
+            "--check-timeout",
+            "20",
+            tar_bad,
+        ]
+    )
+    assert bad_rc == 5 and bad_doc.get("rolled_back") is True, bad_doc
+    assert _list_set_aside_dbs(station_box) == set_asides_two
+
+    # R2: verified update prunes older set-aside databases, leaving only the newest one.
+    up3_rc, up3_doc, up3_res = station_box.run_installer(
+        ["install", "--offline-models", "--models-cache", cache, tar_schema]
+    )
+    assert up3_rc == 0, f"schema upgrade #3 failed: {up3_res.stdout}\n{up3_res.stderr}"
+    assert up3_doc.get("ok") is True
+    assert len(_list_set_aside_dbs(station_box)) == 1
+    _assert_accepted(station_box)
+
+    # R3 & L5: rollback --keep-database sets hold=true; recover unit refuses with exit 12.
+    keep_rc, keep_doc, keep_res = station_box.run_installer(["rollback", "--keep-database"])
+    assert keep_rc == 0, f"rollback --keep-database failed: {keep_res.stdout}\n{keep_res.stderr}"
+    assert keep_doc.get("current") == box_bundles.release_a.release_id
+    assert keep_doc.get("database_restored") is False
+    assert keep_doc.get("stage2_services_started") is False
+    assert _read_db_state(station_box)["user_version"] == schema_n + 1
+
+    set_asides_before_hold = _list_set_aside_dbs(station_box)
+    rec_run = station_box.exec(
+        ["systemctl", "restart", "silvasonic-database-recover.service"], check=False
+    )
+    assert rec_run.returncode != 0
+    rec_props = station_box.unit_properties(
+        "silvasonic-database-recover.service", ["Result", "ExecMainStatus"]
+    )
+    assert rec_props.get("ExecMainStatus") == "12", rec_props
+    assert _read_db_state(station_box)["user_version"] == schema_n + 1
+    assert _list_set_aside_dbs(station_box) == set_asides_before_hold
+
+
+def test_case_p2_rollback_across_record_move_and_older_installer_update(
+    station_box: StationBox, box_bundles: BoxBundles, tmp_path: Path
+) -> None:
+    """ADR-0056 §6.1/§6.2 row P2 (R6): rollback across move, older update, re-upgrade."""
+    station_box.prepare_empty_station_root()
+    cache = station_box.stage_models_cache(box_bundles.models_cache)
+    station_box.init_station_env()
+
+    # Build two pre-P2 releases whose installers read/write /opt/silvasonic/managed-host-files.json.
+    legacy_installer = _make_legacy_pre_p2_installer_bytes()
+    seed_commit = (
+        box_bundles.release_prev.commit
+        if box_bundles.release_prev is not None
+        else box_bundles.release_b_schema.commit
+    )
+    commit_leg1 = derive_second_commit(seed_commit)
+    commit_leg2 = derive_second_commit(commit_leg1)
+
+    leg1_tb = repack_bundle(
+        box_bundles.release_a.tarball_path,
+        tmp_path / "legacy-1",
+        new_commit=commit_leg1,
+        modified_files={"deploy/native/install.py": legacy_installer},
+    )
+    leg1_info = read_bundle_info(leg1_tb)
+    extra_rel = "deploy/native/stage2/journald/60-box-legacy-extra.conf"
+    leg2_tb = repack_bundle(
+        box_bundles.release_a.tarball_path,
+        tmp_path / "legacy-2",
+        new_commit=commit_leg2,
+        modified_files={"deploy/native/install.py": legacy_installer},
+        extra_files={extra_rel: (b"[Journal]\nRateLimitIntervalSec=30s\n", False, "config")},
+    )
+    leg2_info = read_bundle_info(leg2_tb)
+
+    # Plant a foreign operator host file and a pre-existing Caddyfile (preserved across installs).
+    foreign_path = "/etc/systemd/journald.conf.d/99-foreign-operator.conf"
+    station_box.exec(["install", "-d", "-m", "0755", "/etc/systemd/journald.conf.d"], check=True)
+    station_box.write_file(
+        foreign_path, "[Journal]\n# foreign operator file\n", mode=0o644, owner="root:root"
+    )
+    station_box.exec(["install", "-d", "-m", "0755", "/etc/caddy"], check=True)
+    station_box.write_file(
+        "/etc/caddy/Caddyfile", "# pre-existing host caddyfile\n", mode=0o644, owner="root:root"
+    )
+
+    # 1. Install legacy_1 using its own pre-P2 installer -> records live under /opt/silvasonic/.
+    tar_leg1 = station_box.stage_tarball(leg1_tb, refresh_scripts=True)
+    rc1, doc1, res1 = station_box.run_installer(
+        ["install", "--offline-models", "--models-cache", cache, tar_leg1]
+    )
+    assert rc1 == 0 and doc1.get("ok") is True, f"{res1.stdout}\n{res1.stderr}"
+    station_box.exec(["test", "-f", "/opt/silvasonic/managed-host-files.json"], check=True)
+    station_box.exec(["test", "!", "-e", "/var/lib/silvasonic-install"], check=True)
+
+    # 2. Upgrade across the move to P2 release_b using the P2 installer.
+    tar_p2 = station_box.stage_tarball(box_bundles.release_b.tarball_path, refresh_scripts=True)
+    rc2, doc2, res2 = station_box.run_installer(
+        ["install", "--offline-models", "--models-cache", cache, tar_p2]
+    )
+    assert rc2 == 0 and doc2.get("ok") is True, f"{res2.stdout}\n{res2.stderr}"
+    station_box.exec(
+        ["test", "-f", "/var/lib/silvasonic-install/managed-host-files.json"], check=True
+    )
+    station_box.exec(["test", "!", "-e", "/opt/silvasonic/managed-host-files.json"], check=True)
+    station_box.exec(["test", "!", "-e", "/opt/silvasonic/preserved-host-files"], check=True)
+    _assert_accepted(station_box)
+
+    # 3. Roll back across the move to legacy_1 -> records return to /opt, nothing left in /var/lib.
+    rb_rc, rb_doc, rb_res = station_box.run_installer(["rollback"])
+    assert rb_rc == 0 and rb_doc.get("ok") is True, f"{rb_res.stdout}\n{rb_res.stderr}"
+    assert rb_doc.get("current") == leg1_info.release_id
+    station_box.exec(["test", "!", "-e", "/var/lib/silvasonic-install"], check=True)
+    station_box.exec(["test", "-f", "/opt/silvasonic/managed-host-files.json"], check=True)
+    station_box.exec(["test", "-d", "/opt/silvasonic/preserved-host-files"], check=True)
+    station_box.exec(["test", "-f", foreign_path], check=True)
+    _assert_accepted(station_box)
+
+    # 4. Run legacy_1's own installer to install legacy_2 (adds 60-box-legacy-extra.conf).
+    tar_leg2 = station_box.stage_tarball(leg2_tb, refresh_scripts=True)
+    rc4, doc4, res4 = station_box.run_installer(
+        ["install", "--offline-models", "--models-cache", cache, tar_leg2]
+    )
+    assert rc4 == 0 and doc4.get("ok") is True, f"{res4.stdout}\n{res4.stderr}"
+    assert doc4.get("release_id") == leg2_info.release_id
+    station_box.exec(
+        ["test", "-f", "/etc/systemd/journald.conf.d/60-box-legacy-extra.conf"], check=True
+    )
+    station_box.exec(["test", "-f", foreign_path], check=True)
+    station_box.exec(["test", "!", "-e", "/var/lib/silvasonic-install"], check=True)
+
+    # 5. Upgrade across the move again to P2 release_b -> tracks & cleans legacy_2's added file,
+    #    leaves foreign file untouched, and leaves /opt/silvasonic releases-only.
+    tar_p2_again = station_box.stage_tarball(
+        box_bundles.release_b.tarball_path, refresh_scripts=True
+    )
+    rc5, doc5, res5 = station_box.run_installer(
+        ["install", "--offline-models", "--models-cache", cache, tar_p2_again]
+    )
+    assert rc5 == 0 and doc5.get("ok") is True, f"{res5.stdout}\n{res5.stderr}"
+    assert doc5.get("release_id") == box_bundles.release_b.release_id
+    station_box.exec(
+        ["test", "!", "-e", "/etc/systemd/journald.conf.d/60-box-legacy-extra.conf"], check=True
+    )
+    station_box.exec(["test", "-f", foreign_path], check=True)
+    station_box.exec(["test", "!", "-e", "/opt/silvasonic/managed-host-files.json"], check=True)
+    station_box.exec(
+        ["test", "-f", "/var/lib/silvasonic-install/managed-host-files.json"], check=True
+    )
+    station_box.exec(["test", "-d", "/var/lib/silvasonic-install/preserved-host-files"], check=True)
     _assert_accepted(station_box)
