@@ -568,7 +568,13 @@ def test_case_e3_hard_kill_after_migration_recovers_on_boot_and_on_rerun(
 
     # The set-aside database proves that the kill landed after the migration committed.
     set_aside = station_box.exec(
-        ["sh", "-eu", "-c", f"ls -1 {_STATION_DB}.rollback-* | grep -vE -- '-(wal|shm)$'"],
+        [
+            "sh",
+            "-eu",
+            "-c",
+            "ls -1 /var/lib/silvasonic/database/silvasonic.db.rollback-*"
+            " | grep -vE -- '-(wal|shm)$'",
+        ],
         check=True,
     ).stdout.split()
     assert len(set_aside) == 1, set_aside
