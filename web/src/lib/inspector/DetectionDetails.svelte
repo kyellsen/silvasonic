@@ -9,6 +9,13 @@ import Play from "@lucide/svelte/icons/play";
 import TriangleAlert from "@lucide/svelte/icons/triangle-exclamation-point";
 import { untrack } from "svelte";
 import type { Schemas } from "#lib/api/client.ts";
+import TimeExpansionPlayer from "#lib/audio/TimeExpansionPlayer.svelte";
+import {
+  type AudioHeader,
+  detectionClipFocusSeconds,
+  isUltrasonicRate,
+  probeAudioHeader,
+} from "#lib/audio/time-expansion.ts";
 import EmptyState from "#lib/components/EmptyState.svelte";
 import Facts from "#lib/components/Facts.svelte";
 import { Button } from "#lib/components/ui/button/index.ts";
@@ -34,15 +41,33 @@ import { detectionDetailRows } from "./detection-details.ts";
 let { detection }: { detection: Schemas["Detection"] } = $props();
 
 const downloader = new MediaDownloader();
+let clipHeader = $state<AudioHeader | null>(null);
 
 $effect(() => {
+  const clipUrl = detection.clip_url;
   void detection.id;
-  untrack(() => downloader.reset());
-  return () => downloader.reset();
+  clipHeader = null;
+  const controller = new AbortController();
+  untrack(() => {
+    downloader.reset();
+    if (!clipUrl) return;
+    void probeAudioHeader(clipUrl, { signal: controller.signal }).then((header) => {
+      if (controller.signal.aborted) return;
+      clipHeader = header && isUltrasonicRate(header.sampleRate) ? header : null;
+    });
+  });
+  return () => {
+    controller.abort();
+    downloader.reset();
+  };
 });
 
 let started = $derived(new Date(detection.started_at));
 let seconds = $derived((new Date(detection.ended_at).getTime() - started.getTime()) / 1000);
+let clipDurationS = $derived(
+  clipHeader && clipHeader.durationS > 0 ? clipHeader.durationS : Math.max(0, seconds),
+);
+let clipFocusS = $derived(detectionClipFocusSeconds(detection, clipDurationS));
 let microphone = $derived(station.microphoneName(detection.microphone_id));
 let when = $derived(formatDateTimeFull(started, i18n.locale, range.zone));
 let analysisDetails = $derived(detectionDetailRows(detection, i18n.locale));
@@ -98,6 +123,15 @@ function play(): void {
         <Button class="w-full" onclick={play}>
           <Play aria-hidden="true" />{m.detection_play()}
         </Button>
+        {#if clipHeader}
+          <TimeExpansionPlayer
+            url={detection.clip_url}
+            sampleRateHz={clipHeader.sampleRate}
+            totalDurationS={clipDurationS}
+            channels={clipHeader.channels}
+            focusS={clipFocusS}
+          />
+        {/if}
         <DownloadLink
           {downloader}
           key="clip"

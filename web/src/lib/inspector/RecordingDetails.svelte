@@ -10,6 +10,12 @@ import TriangleAlert from "@lucide/svelte/icons/triangle-exclamation-point";
 import { untrack } from "svelte";
 import { api, call, type Schemas } from "#lib/api/client.ts";
 import { Query } from "#lib/api/query.svelte.ts";
+import TimeExpansionPlayer from "#lib/audio/TimeExpansionPlayer.svelte";
+import {
+  computeTimeExpansionWindow,
+  isUltrasonicRate,
+  recordingFocusSeconds,
+} from "#lib/audio/time-expansion.ts";
 import EmptyState from "#lib/components/EmptyState.svelte";
 import Facts from "#lib/components/Facts.svelte";
 import { Button } from "#lib/components/ui/button/index.ts";
@@ -39,10 +45,12 @@ let { recording }: { recording: Schemas["Recording"] } = $props();
 
 const downloader = new MediaDownloader();
 const detectionsQuery = new Query<RecordingDetections>();
+let selectedPositionS = $state<number | null>(null);
 
 $effect(() => {
   const id = recording.id;
   const hasDetections = recording.detection_count > 0 && audioOf(recording) !== null;
+  selectedPositionS = null;
   untrack(() => {
     downloader.reset();
     if (hasDetections) {
@@ -85,6 +93,24 @@ let when = $derived(formatDateTimeFull(new Date(recording.started_at), i18n.loca
 let audio = $derived(audioOf(recording));
 let gone = $derived(audioGone(recording));
 let streams = $derived(downloadableStreams(recording));
+let rawAudioUrl = $derived(
+  recording.raw.available &&
+    recording.raw.audio_url &&
+    isUltrasonicRate(recording.raw.sample_rate_hz)
+    ? recording.raw.audio_url
+    : null,
+);
+let focusS = $derived(recordingFocusSeconds(recording, detections, selectedPositionS));
+let timeExpansionWindow = $derived(
+  rawAudioUrl
+    ? computeTimeExpansionWindow({
+        totalDurationS: recording.duration_s,
+        sampleRateHz: recording.raw.sample_rate_hz,
+        channels: recording.channels ?? 1,
+        focusS,
+      })
+    : null,
+);
 
 function play(): void {
   if (!audio) return;
@@ -138,6 +164,19 @@ let analysis = $derived(
     </Button>
   </div>
 
+  {#if rawAudioUrl}
+    <TimeExpansionPlayer
+      url={rawAudioUrl}
+      sampleRateHz={recording.raw.sample_rate_hz}
+      totalDurationS={recording.duration_s}
+      channels={recording.channels ?? 1}
+      {focusS}
+      onFocusChange={(seconds) => {
+        selectedPositionS = seconds;
+      }}
+    />
+  {/if}
+
   {#if streams.length > 0}
     <div class="space-y-2">
       <div class="grid gap-2">
@@ -168,7 +207,20 @@ let analysis = $derived(
   {/if}
 
   {#if audio}
-    {#key recording.id}<Spectrogram {recording} {detections} />{/key}
+    {#key recording.id}
+      <Spectrogram
+        {recording}
+        {detections}
+        onselect={rawAudioUrl
+          ? (seconds) => {
+              selectedPositionS = seconds;
+            }
+          : undefined}
+        highlightWindow={timeExpansionWindow?.windowed
+          ? { startS: timeExpansionWindow.startS, endS: timeExpansionWindow.endS }
+          : null}
+      />
+    {/key}
     {#if detectionsTruncated}
       <p class="text-xs text-muted-foreground" data-testid="recording-detections-capped">
         {m.recording_inspector_detections_capped({
