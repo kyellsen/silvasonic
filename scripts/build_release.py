@@ -87,6 +87,7 @@ STAGE1_CONTRACTS: tuple[str, ...] = (
 #: Contracts carried by the Stage 2 full-stack station release.
 STAGE2_CONTRACTS: tuple[str, ...] = (
     "fleet-report",
+    "migration-journal",
     "recorder-config",
     "release-manifest",
     "segment-journal",
@@ -116,6 +117,7 @@ REQUIRED_STAGE2_FILES: tuple[str, ...] = (
     "deploy/native/ram_dropin.py",
     "deploy/native/systemd/silvasonic.slice",
     "deploy/native/stage2/systemd/silvasonic.target",
+    "deploy/native/stage2/systemd/silvasonic-database-recover.service",
     "deploy/native/stage2/systemd/silvasonic-database-migrate.service",
     "deploy/native/stage2/systemd/silvasonic-controller.service",
     "deploy/native/stage2/systemd/silvasonic-processor.service",

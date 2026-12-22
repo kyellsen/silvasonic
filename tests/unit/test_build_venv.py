@@ -267,6 +267,7 @@ class TestBuildVenvVerification:
             "silvasonic.fleet_agent",
             "silvasonic.network_helper",
             "silvasonic.core.database.migrate",
+            "silvasonic.core.database.recover",
             "onnxruntime",
             "ai_edge_litert",
             "numpy",

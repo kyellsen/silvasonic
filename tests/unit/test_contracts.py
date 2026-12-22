@@ -97,6 +97,7 @@ CONTRACT_VERSION_FIELDS: dict[str, str] = {
     "segment-journal": "v",
     "release-manifest": "contract_version",
     "fleet-report": "protocol_version",
+    "migration-journal": "contract_version",
 }
 
 #: Only subschemas allowed to set ``additionalProperties: false`` (B-2 closed union).
@@ -1610,3 +1611,351 @@ class TestSegmentJournalV11ClockReanchor:
         }
         with pytest.raises(ValidationError, match=match):
             SegmentJournalEntry.model_validate(base)
+
+
+@pytest.mark.unit
+class TestMigrationJournalContract:
+    """migration-journal v1.0.0 contract (ADR-0056 §2.3, §2.4, P1 R1)."""
+
+    def test_migration_journal_is_registered_and_documented(self) -> None:
+        names = {spec.name for spec in export_contracts.CONTRACTS}
+        assert "migration-journal" in names
+
+        schema = _load_json(CONTRACTS_DIR / "migration-journal" / "schema.json")
+        assert schema["x-contract-version"] == "1.0.0"
+        assert schema["$id"].endswith("/migration-journal/v1.schema.json")
+
+        contracts_readme = (CONTRACTS_DIR / "README.md").read_text(encoding="utf-8")
+        journal_row = next(
+            line for line in contracts_readme.splitlines() if "`migration-journal`" in line
+        )
+        assert "`1.0.0`" in journal_row
+
+        prose_spec = (ROOT / "docs" / "arch" / "contracts" / "migration_journal.md").read_text(
+            encoding="utf-8"
+        )
+        assert "**Version:** `1.0.0`" in prose_spec
+
+        contracts_index = (ROOT / "docs" / "arch" / "contracts" / "index.md").read_text(
+            encoding="utf-8"
+        )
+        assert "`migration-journal`" in contracts_index
+
+        mkdocs_text = (ROOT / "mkdocs.yml").read_text(encoding="utf-8")
+        assert "arch/contracts/migration_journal.md" in mkdocs_text
+
+    def test_schema_models_validate_lifecycle_and_pruned_spends_seq(self) -> None:
+        from silvasonic.core import schemas
+        from silvasonic.core.schemas.migration_journal import (
+            MigrationJournal,
+            MigrationJournalMigrationEntry,
+            MigrationJournalRestoreEntry,
+        )
+
+        assert schemas.MigrationJournal is MigrationJournal
+        assert schemas.MigrationJournalMigrationEntry is MigrationJournalMigrationEntry
+        assert schemas.MigrationJournalRestoreEntry is MigrationJournalRestoreEntry
+
+        # A restore entry whose spent migration entry was later pruned stays valid.
+        payload = {
+            "entries": [
+                {
+                    "seq": 2,
+                    "kind": "restore",
+                    "spends_seq": 1,
+                    "from_version": 8,
+                    "to_version": 7,
+                    "backup": "silvasonic.db.pre-migration-20261221T100000Z",
+                    "set_aside": "silvasonic.db.rollback-20261221T100500Z",
+                    "release": "0.14.0+11111111",
+                    "recorded_at": "2026-12-21T10:05:00Z",
+                },
+                {
+                    "seq": 3,
+                    "kind": "migration",
+                    "state": "intent",
+                    "from_version": 7,
+                    "to_version": 8,
+                    "backup": "silvasonic.db.pre-migration-20261220T090000Z",
+                    "release": "0.15.0+22222222",
+                    "recorded_at": "2026-12-20T09:00:00Z",
+                },
+                {
+                    "seq": 4,
+                    "kind": "migration",
+                    "state": "applied",
+                    "from_version": 8,
+                    "to_version": 9,
+                    "backup": "silvasonic.db.pre-migration-20261221T110000Z",
+                    "release": "0.16.0+33333333",
+                    "recorded_at": "2026-12-21T11:00:00Z",
+                    "applied_at": "2026-12-21T11:00:02Z",
+                    "hold": True,
+                },
+            ]
+        }
+        parsed = MigrationJournal.model_validate(payload)
+        assert parsed.contract_version == 1
+        assert len(parsed.entries) == 3
+        assert isinstance(parsed.entries[0], MigrationJournalRestoreEntry)
+        assert isinstance(parsed.entries[1], MigrationJournalMigrationEntry)
+        assert parsed.entries[1].hold is False
+        assert isinstance(parsed.entries[2], MigrationJournalMigrationEntry)
+        assert parsed.entries[2].hold is True
+
+    @pytest.mark.parametrize(
+        ("entries", "match"),
+        [
+            (
+                [
+                    {
+                        "seq": 1,
+                        "kind": "migration",
+                        "state": "applied",
+                        "from_version": 7,
+                        "to_version": 7,
+                        "backup": "silvasonic.db.pre-migration-20261221T100000Z",
+                        "recorded_at": "2026-12-21T10:00:00Z",
+                    }
+                ],
+                "to_version",
+            ),
+            (
+                [
+                    {
+                        "seq": 1,
+                        "kind": "migration",
+                        "state": "applied",
+                        "from_version": 8,
+                        "to_version": 7,
+                        "backup": "silvasonic.db.pre-migration-20261221T100000Z",
+                        "recorded_at": "2026-12-21T10:00:00Z",
+                    }
+                ],
+                "to_version",
+            ),
+            (
+                [
+                    {
+                        "seq": 2,
+                        "kind": "restore",
+                        "spends_seq": 2,
+                        "from_version": 8,
+                        "to_version": 7,
+                        "backup": "silvasonic.db.pre-migration-20261221T100000Z",
+                        "set_aside": "silvasonic.db.rollback-20261221T100500Z",
+                        "recorded_at": "2026-12-21T10:05:00Z",
+                    }
+                ],
+                "spends_seq",
+            ),
+            (
+                [
+                    {
+                        "seq": 2,
+                        "kind": "restore",
+                        "spends_seq": 1,
+                        "from_version": 7,
+                        "to_version": 8,
+                        "backup": "silvasonic.db.pre-migration-20261221T100000Z",
+                        "set_aside": "silvasonic.db.rollback-20261221T100500Z",
+                        "recorded_at": "2026-12-21T10:05:00Z",
+                    }
+                ],
+                "to_version",
+            ),
+            (
+                [
+                    {
+                        "seq": 2,
+                        "kind": "migration",
+                        "state": "applied",
+                        "from_version": 7,
+                        "to_version": 8,
+                        "backup": "silvasonic.db.pre-migration-20261221T100000Z",
+                        "recorded_at": "2026-12-21T10:00:00Z",
+                    },
+                    {
+                        "seq": 2,
+                        "kind": "migration",
+                        "state": "applied",
+                        "from_version": 8,
+                        "to_version": 9,
+                        "backup": "silvasonic.db.pre-migration-20261221T100100Z",
+                        "recorded_at": "2026-12-21T10:01:00Z",
+                    },
+                ],
+                "strictly increasing",
+            ),
+            (
+                [
+                    {
+                        "seq": 2,
+                        "kind": "restore",
+                        "spends_seq": 1,
+                        "from_version": 8,
+                        "to_version": 7,
+                        "backup": "silvasonic.db.pre-migration-20261221T100000Z",
+                        "set_aside": "silvasonic.db.rollback-20261221T100500Z",
+                        "recorded_at": "2026-12-21T10:05:00Z",
+                    },
+                    {
+                        "seq": 3,
+                        "kind": "restore",
+                        "spends_seq": 2,
+                        "from_version": 8,
+                        "to_version": 7,
+                        "backup": "silvasonic.db.pre-migration-20261221T100000Z",
+                        "set_aside": "silvasonic.db.rollback-20261221T100600Z",
+                        "recorded_at": "2026-12-21T10:06:00Z",
+                    },
+                ],
+                "migration entry",
+            ),
+        ],
+        ids=[
+            "migration_same_version",
+            "migration_downgrade",
+            "restore_spends_self",
+            "restore_upgrades",
+            "duplicate_seq",
+            "restore_spends_restore",
+        ],
+    )
+    def test_cross_field_rules_rejected(self, entries: list[dict[str, Any]], match: str) -> None:
+        from silvasonic.core.schemas.migration_journal import MigrationJournal
+
+        with pytest.raises(ValidationError, match=match):
+            MigrationJournal.model_validate({"contract_version": 1, "entries": entries})
+
+    @pytest.mark.parametrize(
+        "bad_name",
+        ["../other.db", "sub/backup.db", "/abs/backup.db", ".", "..", ""],
+    )
+    def test_bare_filename_rejects_paths_and_traversal(self, bad_name: str) -> None:
+        from silvasonic.core.schemas.migration_journal import MigrationJournalMigrationEntry
+
+        with pytest.raises(ValidationError):
+            MigrationJournalMigrationEntry.model_validate(
+                {
+                    "seq": 1,
+                    "kind": "migration",
+                    "state": "intent",
+                    "from_version": 7,
+                    "to_version": 8,
+                    "backup": bad_name,
+                    "recorded_at": "2026-12-21T10:00:00Z",
+                }
+            )
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            {"contract_version": "1", "entries": []},
+            {"contract_version": True, "entries": []},
+            {
+                "contract_version": 1,
+                "entries": [
+                    {
+                        "seq": "1",
+                        "kind": "migration",
+                        "state": "intent",
+                        "from_version": 7,
+                        "to_version": 8,
+                        "backup": "silvasonic.db.pre-migration-20261221T100000Z",
+                        "recorded_at": "2026-12-21T10:00:00Z",
+                    }
+                ],
+            },
+            {
+                "contract_version": 1,
+                "entries": [
+                    {
+                        "seq": 1,
+                        "kind": "migration",
+                        "state": "applied",
+                        "from_version": 7,
+                        "to_version": 8,
+                        "backup": "silvasonic.db.pre-migration-20261221T100000Z",
+                        "recorded_at": "2026-12-21T10:00:00Z",
+                        "hold": "yes",
+                    }
+                ],
+            },
+            {
+                "contract_version": 1,
+                "entries": [
+                    {
+                        "seq": 1,
+                        "kind": "migration",
+                        "state": "applied",
+                        "from_version": 7,
+                        "to_version": 8,
+                        "backup": "silvasonic.db.pre-migration-20261221T100000Z",
+                        "recorded_at": "2026-12-21T10:00:00Z",
+                        "hold": 1,
+                    }
+                ],
+            },
+            {
+                "contract_version": 1,
+                "entries": [
+                    {
+                        "seq": 1,
+                        "kind": "migration",
+                        "state": "intent",
+                        "from_version": 7,
+                        "to_version": 8,
+                        "backup": "silvasonic.db.pre-migration-20261221T100000Z",
+                        "recorded_at": 1700000000,
+                    }
+                ],
+            },
+            {
+                "contract_version": 1,
+                "entries": [
+                    {
+                        "seq": 1,
+                        "kind": "migration",
+                        "state": "applied",
+                        "from_version": 7,
+                        "to_version": 8,
+                        "backup": "silvasonic.db.pre-migration-20261221T100000Z",
+                        "recorded_at": "2026-12-21T10:00:00Z",
+                        "applied_at": 1700000000,
+                    }
+                ],
+            },
+            {
+                "contract_version": 1,
+                "entries": [
+                    {
+                        "seq": 2,
+                        "kind": "restore",
+                        "spends_seq": "1",
+                        "from_version": 8,
+                        "to_version": 7,
+                        "backup": "silvasonic.db.pre-migration-20261221T100000Z",
+                        "set_aside": "silvasonic.db.rollback-20261221T100500Z",
+                        "recorded_at": "2026-12-21T10:05:00Z",
+                    }
+                ],
+            },
+        ],
+        ids=[
+            "contract_version_str",
+            "contract_version_bool",
+            "seq_str",
+            "hold_str",
+            "hold_int",
+            "recorded_at_unix_int",
+            "applied_at_unix_int",
+            "restore_spends_seq_str",
+        ],
+    )
+    def test_r2_l5_rejects_coerced_wrong_json_types(self, payload: dict[str, Any]) -> None:
+        """Review 2 L5: Pydantic model must reject wrong JSON types like JSON Schema does."""
+        from silvasonic.core.schemas.migration_journal import MigrationJournal
+
+        with pytest.raises(ValidationError):
+            MigrationJournal.model_validate(payload)

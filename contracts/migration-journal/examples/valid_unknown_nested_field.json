@@ -1,0 +1,26 @@
+{
+  "contract_version": 1,
+  "entries": [
+    {
+      "seq": 1,
+      "kind": "migration",
+      "state": "applied",
+      "from_version": 7,
+      "to_version": 8,
+      "backup": "silvasonic.db.pre-migration-20261221T100000Z",
+      "recorded_at": "2026-12-21T10:00:00Z",
+      "future_backup_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    },
+    {
+      "seq": 2,
+      "kind": "restore",
+      "spends_seq": 1,
+      "from_version": 8,
+      "to_version": 7,
+      "backup": "silvasonic.db.pre-migration-20261221T100000Z",
+      "set_aside": "silvasonic.db.rollback-20261221T100500Z",
+      "recorded_at": "2026-12-21T10:05:00Z",
+      "future_reason": "boot_fallback"
+    }
+  ]
+}

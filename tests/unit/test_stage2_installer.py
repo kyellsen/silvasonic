@@ -51,6 +51,7 @@ _ARCH_MAP: dict[str, tuple[str, str]] = {
 }
 
 _STAGE2_SERVICE_UNITS: tuple[str, ...] = (
+    "silvasonic-database-recover.service",
     "silvasonic-database-migrate.service",
     "silvasonic-controller.service",
     "silvasonic-processor.service",
@@ -3782,10 +3783,15 @@ def _make_migrating_venv_python_bytes(
     target_schema_version: int,
     fail_migrate: bool = False,
     corrupt_backup_stdout: bool = False,
+    legacy_no_prune: bool = False,
 ) -> bytes:
     """Build a fake ``venv/bin/python`` that runs real ``silvasonic.core.database.migrate``."""
     core_src = str(_ROOT / "packages" / "core" / "src")
+    prune_patch = (
+        "        db_migrate.prune_backups = lambda *_a, **_kw: ()\n" if legacy_no_prune else ""
+    )
     run_block = (
+        f"{prune_patch}"
         "        import contextlib, io\n"
         "        buf = io.StringIO()\n"
         "        with contextlib.redirect_stdout(buf):\n"
@@ -3794,6 +3800,7 @@ def _make_migrating_venv_python_bytes(
         "        sys.exit(rc)\n"
         if corrupt_backup_stdout
         else (
+            f"{prune_patch}"
             "        rc = db_migrate.main(args[m_idx + 2 :], available=steps)\n"
             "        sys.exit(rc)\n"
         )
@@ -4079,7 +4086,11 @@ class TestStage2DatabaseMigrationAndBackupPruning:
             commit="2222222222222222222222222222222222222222",
             stage=2,
             min_schema_version=2,
-            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=2),
+            # Simulates a pre-P1 release whose migrate step did not prune itself,
+            # verifying install.py's legacy backup pruner until P2 removes it.
+            venv_python_bytes=_make_migrating_venv_python_bytes(
+                target_schema_version=2, legacy_no_prune=True
+            ),
         )
 
         # --dry-run must NEVER prune backups or modify the tree.
@@ -4352,7 +4363,11 @@ class TestStage2RollbackAndDataMonotonicity:
             commit="2" * 40,
             stage=2,
             min_schema_version=2,
-            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=2),
+            # Simulates a pre-P1 release so install.py's legacy pruner runs and
+            # populates pruned_backups on rollback (until P2 removes it).
+            venv_python_bytes=_make_migrating_venv_python_bytes(
+                target_schema_version=2, legacy_no_prune=True
+            ),
         )
         code2, out2 = _run_installer(
             bin_dir, ["--root", str(root), "install", "--check-timeout", "0.5", str(tb2)]
@@ -5242,7 +5257,7 @@ class TestStage2RollbackAndDataMonotonicity:
         files_2 = _snapshot_data_files(data_dir)
         assert files_1 <= files_2, f"files vanished on failed install rollback: {files_1 - files_2}"
 
-        # Step 3: add 3 older backups so clean v2 triggers S11-3 backup pruning (named exception).
+        # Step 3: add 3 older backups so clean v2 triggers backup pruning (now done by migrate.py).
         for idx, stamp in enumerate(["20260101T000000Z", "20260102T000000Z", "20260103T000000Z"]):
             bp = db_path.with_name(f"silvasonic.db.pre-migration-{stamp}")
             shutil.copy2(db_path, bp)
@@ -5253,10 +5268,13 @@ class TestStage2RollbackAndDataMonotonicity:
             bin_dir, ["--root", str(root), "install", "--check-timeout", "3", str(tb_v2)]
         )
         assert code_v2 == 0, out_v2
-        pruned_rels = {Path(p).relative_to(data_dir).as_posix() for p in out_v2["pruned_backups"]}
-        assert len(pruned_rels) == 2
+        expected_pruned = {
+            "database/silvasonic.db.pre-migration-20260101T000000Z",
+            "database/silvasonic.db.pre-migration-20260102T000000Z",
+        }
         files_3 = _snapshot_data_files(data_dir)
-        assert (files_before_v2 - pruned_rels) <= files_3
+        assert (files_before_v2 - files_3) == expected_pruned
+        assert len(list(db_path.parent.glob("silvasonic.db.pre-migration-*"))) == 3
 
         # Step 4: explicit rollback back to v1 -> set of files only grows!
         code_rb, out_rb = _run_installer(
@@ -9722,3 +9740,55 @@ class TestS218Review1M1DerivedRecorderCheckTimeout:
         sym = tmp_path / "sym.json"
         sym.symlink_to(seg120)
         assert fn(30.0, sym) == 30.0
+
+    def test_p1_r7_restarts_database_recover_when_present_and_skips_for_older_release(
+        self, tmp_path: Path
+    ) -> None:
+        """ADR-0056 P1 R7: installer restarts recover before migrate when shipped, skips if not."""
+        root, _ = _setup_station_root(tmp_path)
+        bin_dir, log_file, _ = _install_fake_tools(tmp_path, root=root)
+        _init_station_env(bin_dir, root)
+
+        # 1. Install older release (without silvasonic-database-recover.service).
+        tb_old, _ = _build_stage2_tarball(
+            tmp_path / "old",
+            version="0.13.0",
+            commit="a" * 40,
+            stage=2,
+            exclude_paths={"deploy/native/stage2/systemd/silvasonic-database-recover.service"},
+        )
+        log_file.write_text("", encoding="utf-8")
+        rc1, out1 = _run_installer(
+            bin_dir, ["--root", str(root), "install", "--skip-models", str(tb_old)]
+        )
+        assert rc1 == 0, out1
+        calls1 = [c["args"] for c in _read_calls(log_file) if c["tool"] == "systemctl"]
+        assert ["restart", "silvasonic-database-recover.service"] not in calls1
+        assert ["restart", "silvasonic-database-migrate.service"] in calls1
+
+        # 2. Upgrade to P1 release (ships silvasonic-database-recover.service).
+        tb_new, _ = _build_stage2_tarball(
+            tmp_path / "new",
+            version="0.14.0",
+            commit="b" * 40,
+            stage=2,
+        )
+        log_file.write_text("", encoding="utf-8")
+        rc2, out2 = _run_installer(
+            bin_dir, ["--root", str(root), "install", "--skip-models", str(tb_new)]
+        )
+        assert rc2 == 0, out2
+        calls2 = [c["args"] for c in _read_calls(log_file) if c["tool"] == "systemctl"]
+        assert ["restart", "silvasonic-database-recover.service"] in calls2
+        assert ["restart", "silvasonic-database-migrate.service"] in calls2
+        assert calls2.index(["restart", "silvasonic-database-recover.service"]) < calls2.index(
+            ["restart", "silvasonic-database-migrate.service"]
+        )
+
+        # 3. Roll back to older release without recover unit -> must NOT restart absent unit.
+        log_file.write_text("", encoding="utf-8")
+        rc3, out3 = _run_installer(bin_dir, ["--root", str(root), "rollback"])
+        assert rc3 == 0, out3
+        calls3 = [c["args"] for c in _read_calls(log_file) if c["tool"] == "systemctl"]
+        assert ["restart", "silvasonic-database-recover.service"] not in calls3
+        assert ["restart", "silvasonic-database-migrate.service"] in calls3

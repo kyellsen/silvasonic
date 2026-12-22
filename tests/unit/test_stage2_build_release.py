@@ -79,6 +79,7 @@ _STAGE1_BASELINE_MEMBERS: list[tuple[str, int, int]] = [
 
 _STAGE2_SYSTEMD_UNITS: tuple[str, ...] = (
     "silvasonic.target",
+    "silvasonic-database-recover.service",
     "silvasonic-database-migrate.service",
     "silvasonic-controller.service",
     "silvasonic-processor.service",
@@ -195,9 +196,10 @@ def _make_stage2_fixture(
     )
     (repo / ".python-version").write_text("3.14\n", encoding="utf-8")
 
-    # All 5 contracts
+    # All 6 contracts
     for name in (
         "fleet-report",
+        "migration-journal",
         "recorder-config",
         "release-manifest",
         "segment-journal",
@@ -562,6 +564,7 @@ class TestStage2ReleasePackaging:
             assert parsed.min_schema_version == 5
             assert set(parsed.contracts) == {
                 "fleet-report",
+                "migration-journal",
                 "recorder-config",
                 "release-manifest",
                 "segment-journal",
@@ -1042,7 +1045,12 @@ class TestStage2MissingArtifactsAndValidation:
                 r"caddy\.service\.d/silvasonic\.conf",
             ),
             ("deploy/native/stage2/journald/50-silvasonic.conf", r"50-silvasonic\.conf"),
+            (
+                "deploy/native/stage2/systemd/silvasonic-database-recover.service",
+                r"silvasonic-database-recover\.service",
+            ),
             ("contracts/fleet-report/schema.json", r"fleet-report"),
+            ("contracts/migration-journal/schema.json", r"migration-journal"),
         ],
     )
     def test_refuses_when_required_stage2_file_is_missing(

@@ -36,6 +36,14 @@ from .microphones import (
     ProcessingConfig,
     StreamConfig,
 )
+from .migration_journal import (
+    BARE_FILENAME_PATTERN,
+    MIGRATION_JOURNAL_CONTRACT_VERSION,
+    MigrationJournal,
+    MigrationJournalEntry,
+    MigrationJournalMigrationEntry,
+    MigrationJournalRestoreEntry,
+)
 from .quantities import (
     QUANTITIES,
     QUANTITY_CATALOGUE,
@@ -72,6 +80,8 @@ from .settings import (
 from .status import HeartbeatPayload, RecorderState, RecorderStatus, RecorderStatusReason
 
 __all__ = [
+    "BARE_FILENAME_PATTERN",
+    "MIGRATION_JOURNAL_CONTRACT_VERSION",
     "QUANTITIES",
     "QUANTITY_CATALOGUE",
     "Aggregation",
@@ -90,6 +100,10 @@ __all__ = [
     "FetchRecord",
     "HeartbeatPayload",
     "MicrophoneProfile",
+    "MigrationJournal",
+    "MigrationJournalEntry",
+    "MigrationJournalMigrationEntry",
+    "MigrationJournalRestoreEntry",
     "ModelAsset",
     "ObservationBatch",
     "ObservationQuality",

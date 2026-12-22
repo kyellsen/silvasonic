@@ -24,6 +24,10 @@ Changes move through four stages, from local iteration to fleet-wide promotion w
 Every version bump **must** be classified as one of two types. The quality gates
 differ accordingly.
 
+> **Until ADR-0056 P2 is on `main`, no release changes the schema.** The recover unit of P1 restores
+> an unspent backup at boot, and only P2 lets `rollback --keep-database` mark it `hold`: a release
+> with a migration would undo a kept database at the next boot.
+
 ### Feature Release (Minor or Major: `X.Y.0`)
 
 Adds new functionality, changes behavior, or introduces new services. **All** of

@@ -21,6 +21,7 @@ from typing import Any
 
 from pydantic import BaseModel
 from silvasonic.core.schemas.fleet import StationReport
+from silvasonic.core.schemas.migration_journal import MigrationJournal
 from silvasonic.core.schemas.recorder import RecorderConfig
 from silvasonic.core.schemas.release import ReleaseManifest
 from silvasonic.core.schemas.segment_journal import SegmentJournalEntry
@@ -77,6 +78,12 @@ CONTRACTS: tuple[ContractSpec, ...] = (
         version="1.0.0",
         model=StationReport,
         prose_doc="docs/arch/contracts/fleet_report.md",
+    ),
+    ContractSpec(
+        name="migration-journal",
+        version="1.0.0",
+        model=MigrationJournal,
+        prose_doc="docs/arch/contracts/migration_journal.md",
     ),
 )
 

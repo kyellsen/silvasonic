@@ -6733,7 +6733,10 @@ def _restart_stage2_services(
                 raise InstallerError(
                     exc.code, str(exc), extra={**exc.extra, "failed_unit": "silvasonic.target"}
                 ) from exc
-    units = ["silvasonic-database-migrate.service", "silvasonic.target"]
+    units: list[str] = []
+    if "silvasonic-database-recover.service" in _release_stage2_service_units(release_dir):
+        units.append("silvasonic-database-recover.service")
+    units.extend(["silvasonic-database-migrate.service", "silvasonic.target"])
     if restart_caddy:
         units.append("caddy.service")
     for unit in units:
@@ -8051,8 +8054,8 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=(
             "Stage 2: return right after applying host files and reloads without "
-            "starting/restarting silvasonic-database-migrate, silvasonic.target, "
-            "caddy.service, or active Recorders."
+            "starting/restarting silvasonic-database-recover, silvasonic-database-migrate, "
+            "silvasonic.target, caddy.service, or active Recorders."
         ),
     )
     p_inst.add_argument(
