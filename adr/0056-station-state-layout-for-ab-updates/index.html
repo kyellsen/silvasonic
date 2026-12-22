@@ -812,6 +812,34 @@
 
               
             
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/contracts/migration_journal/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Migration Journal
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
           </ul>
         </nav>
       
@@ -5459,6 +5487,7 @@
 <li><strong>Invariant:</strong> the entry in state <code>intent</code>, naming the backup, is durable (written to a temporary file, synced, renamed, directory synced) before the migrating transaction commits. A reader treats an <code>intent</code> whose target version equals the database's version as applied. There is then no moment at which a migrated database has no recorded backup, whoever started the step and wherever the power fails.</li>
 <li><strong>Pruning follows the journal and moves into the step.</strong> Today the installer prunes after the step and keeps three backups, newest first by the time stamp in the file name and then by the file's modification time (<code>install.py:157</code>, <code>:5336-5349</code>, <code>:5373-5395</code>, <code>:5701-5710</code>); the step itself removes only the <code>.partial</code> leftovers of an interrupted backup (<code>migrate.py:159-164</code>). That is the clock again, which can put a newer backup behind an older one, and it is code that does not run under A/B. The migration step prunes instead, after its entry is <code>applied</code>: it keeps the backups of the three migration entries with the highest numbers, of which its own is one, and for every older entry removes the entry from the journal first and the backup after it. A crash between the two leaves a file without an entry, which is never restored (§2.4), and never an entry without its file. A backup that no entry names, written before the journal existed or left by such a crash, counts as older than every entry; among themselves these files keep today's order. A pruning that fails is reported and fails nothing, as today (<code>install.py:5711-5714</code>). An entry is kept as long as its backup exists.</li>
 <li><strong>Of the set-aside databases only the newest is kept (§5, decision 5).</strong> A restore sets the database it replaces aside and deletes nothing (ADR-0042 §2.8). Today the file is named by the clock and no code ever removes one (<code>install.py:5111-5122</code>; searched <code>install.py</code>), so every restore leaves a copy of the database in the space the recordings use, where the Janitor cannot free it. The <code>restore</code> entry names what was set aside (§2.4), so "newest" is again the highest entry number. After an update has completed, every set-aside database but the newest is removed, with its <code>-wal</code> and <code>-shm</code>; one copy is enough to go back to what a rollback replaced. "Completed" means the verification after the switch on the tarball path and the confirmation of the slot under A/B. A migration that committed is not yet a completed update: the update can still roll back and set a second database aside. The removal is an entry point of the migration module of its own, run as the station user in the same transient unit as the step; the installer calls it after its verification has passed, and under A/B the step that confirms a slot does. A <code>restore</code> entry is kept as long as its set-aside file exists or the entry it spends does, whichever lasts longer: it does not leave the journal with a pruned migration entry while its file is the one that is kept, so a file written under the journal never loses its name. A set-aside file no entry names is then one written before the journal existed. Such files count as older than all that are named, and among themselves they are ordered by the stamp in their name, then its counter, then the file's modification time, which is the clock and all there is for them (<code>install.py:5111-5122</code>). Exactly one set-aside database is left in every case: the one the highest <code>restore</code> entry names, or, where no entry names a file that exists, the newest of the unnamed. A removal that fails is reported and fails nothing.</li>
+<li><strong>Note (2026-12-21, P1 corrections):</strong> Two edge cases found in the review of this ADR are corrected in P1 without changing its decision: (1) during backup pruning, once a later migration entry is <code>applied</code>, superseded uncommitted <code>intent</code> entries (any unspent <code>intent</code> followed by a later migration entry—<code>applied</code> or committed-but-unmarked <code>intent</code>—that started below its target version) do not count toward the three kept backups; they and their files are removed, still removing the journal entry before unlinking the file; (2) during set-aside pruning, the single kept file is the one named by the highest-numbered <code>restore</code> entry <em>whose file exists</em> on disk (falling back to the newest unnamed set-aside file only when no <code>restore</code> entry names an existing file), so removing the newest set-aside file by hand never causes pruning to delete the remaining older one and leave zero copies.</li>
 </ul>
 <p><strong>The migration before the switch runs under the service manager (F6).</strong> On the tarball path the order stays as ADR-0039 §2 changed it on 2026-12-06 and as ADR-0042 §2.8 step 2 states it: the new release's step runs before <code>current</code> switches, the old services keep running, and a step that fails leaves them as they were. What changes is how the installer starts it: as a transient unit that carries the migration unit's user, limits and sandbox (<code>silvasonic-database-migrate.service:16-17</code>, <code>:29-34</code>, <code>:37-59</code>), no longer through <code>runuser</code> from the root shell (<code>install.py:5561-5578</code>). ADR-0042 §2.8 step 2 and <code>docs/arch/contracts/release_manifest.md</code> §2 step 5 already say "via a systemd oneshot unit"; the code follows the text. The step is then held to <code>MemoryMax=256M</code> and <code>IOWeight=100</code> beside a capture slice at weight 1000 (<code>silvasonic-capture.slice:25-26</code>), where today nothing bounds it.</p>
 <p>Stopping the service target before the step was considered and is not done. Readers go on reading until the commit; from the commit on the old services refuse the database (<code>schema.py:476-486</code>) until the restart that follows in any case. Stopping first would add the whole length of backup and migration as downtime of API, indexing and analysis and would save no row, because the backup is taken under the write lock (<code>schema.py:448</code>, <code>:457-458</code>). Neither choice touches a Recorder: the target contains none (<code>silvasonic.target:13</code>). Under A/B the step can only run after the switch, in the migration unit at boot; journal and recover unit are the same in both orders.</p>

@@ -812,6 +812,34 @@
 
               
             
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/contracts/migration_journal/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Migration Journal
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
           </ul>
         </nav>
       
@@ -4998,6 +5026,11 @@
 <h2 id="0-release-type-quality-gates">0. Release Type &amp; Quality Gates<a class="headerlink" href="#0-release-type-quality-gates" title="Permanent link">&para;</a></h2>
 <p>Every version bump <strong>must</strong> be classified as one of two types. The quality gates
 differ accordingly.</p>
+<blockquote>
+<p><strong>Until ADR-0056 P2 is on <code>main</code>, no release changes the schema.</strong> The recover unit of P1 restores
+an unspent backup at boot, and only P2 lets <code>rollback --keep-database</code> mark it <code>hold</code>: a release
+with a migration would undo a kept database at the next boot.</p>
+</blockquote>
 <h3 id="feature-release-minor-or-major-xy0">Feature Release (Minor or Major: <code>X.Y.0</code>)<a class="headerlink" href="#feature-release-minor-or-major-xy0" title="Permanent link">&para;</a></h3>
 <p>Adds new functionality, changes behavior, or introduces new services. <strong>All</strong> of
 the following are <strong>mandatory</strong> before tagging:</p>
