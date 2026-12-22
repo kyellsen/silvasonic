@@ -55,7 +55,6 @@ SERVICES = frozenset(
         "bats",
         "birdnet",
         "controller",
-        "db_viewer",
         "fleet",
         "fleet_agent",
         "network_helper",

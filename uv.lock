@@ -12,7 +12,6 @@ members = [
     "silvasonic-birdnet",
     "silvasonic-controller",
     "silvasonic-core",
-    "silvasonic-db-viewer",
     "silvasonic-fleet",
     "silvasonic-fleet-agent",
     "silvasonic-network-helper",
@@ -2095,15 +2094,6 @@ wheels = [
 ]
 
 [[package]]
-name = "python-multipart"
-version = "0.0.34"
-source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/7e/c0/c753d487a83d873f6946cee6cbc26cea3fe59a476ad0de99a14938a2fbd8/python_multipart-0.0.34.tar.gz", hash = "sha256:b998ae90ca6e1e363261ce2e0e230281b8af53867b757970abd69ee9edcd843a", size = 52456, upload-time = "2026-11-16T10:40:38.261Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/f5/0e/090c52b122d8ec5fa37942c1410fea9cf04ce98bca0c84dde7f0aa11594d/python_multipart-0.0.34-py3-none-any.whl", hash = "sha256:ebacd224bd686eee2f9aa1066a657affe07435a185834e05e5235e2e59173e91", size = 32585, upload-time = "2026-11-16T10:40:37.119Z" },
-]
-
-[[package]]
 name = "python-slugify"
 version = "9.2.0"
 source = { registry = "https://pypi.org/simple" }
@@ -2414,7 +2404,6 @@ dependencies = [
     { name = "silvasonic-birdnet" },
     { name = "silvasonic-controller" },
     { name = "silvasonic-core" },
-    { name = "silvasonic-db-viewer" },
     { name = "silvasonic-fleet" },
     { name = "silvasonic-fleet-agent" },
     { name = "silvasonic-network-helper" },
@@ -2468,7 +2457,6 @@ requires-dist = [
     { name = "silvasonic-birdnet", editable = "services/birdnet" },
     { name = "silvasonic-controller", editable = "services/controller" },
     { name = "silvasonic-core", editable = "packages/core" },
-    { name = "silvasonic-db-viewer", editable = "services/db-viewer" },
     { name = "silvasonic-fleet", editable = "services/fleet" },
     { name = "silvasonic-fleet-agent", editable = "services/fleet-agent" },
     { name = "silvasonic-network-helper", editable = "services/network-helper" },
@@ -2671,32 +2659,6 @@ provides-extras = ["enrichment"]
 dev = [{ name = "tenacity", specifier = ">=9.1.4" }]
 
 [[package]]
-name = "silvasonic-db-viewer"
-source = { editable = "services/db-viewer" }
-dependencies = [
-    { name = "cryptography" },
-    { name = "fastapi" },
-    { name = "jinja2" },
-    { name = "polars" },
-    { name = "python-multipart" },
-    { name = "silvasonic-core" },
-    { name = "sse-starlette" },
-    { name = "uvicorn", extra = ["standard"] },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "cryptography", specifier = ">=46.0.5" },
-    { name = "fastapi", specifier = ">=0.115.0" },
-    { name = "jinja2", specifier = ">=3.1.0" },
-    { name = "polars", specifier = ">=1.0.0" },
-    { name = "python-multipart", specifier = ">=0.0.9" },
-    { name = "silvasonic-core", editable = "packages/core" },
-    { name = "sse-starlette", specifier = ">=2.1.0" },
-    { name = "uvicorn", extras = ["standard"], specifier = ">=0.30.0" },
-]
-
-[[package]]
 name = "silvasonic-fleet"
 source = { editable = "services/fleet" }
 dependencies = [
@@ -2883,19 +2845,6 @@ wheels = [
 [package.optional-dependencies]
 asyncio = [
     { name = "greenlet" },
-]
-
-[[package]]
-name = "sse-starlette"
-version = "3.7.1"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "anyio" },
-    { name = "starlette" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/12/c0/eb8c9eec5c0e29ce2a1c4d4654ddfb06c77b52b4db63ab40226198456be6/sse_starlette-3.7.1.tar.gz", hash = "sha256:9a8256e3e80a0fdc8d1dec14f2bb0b3f304c99f23a6d4d26c61ff50145761597", size = 45764, upload-time = "2026-11-22T19:19:59.535Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/78/4d/6b0380b7dbb965b84c3368c0bfd85aa6ba1b9b825e9b8f42b8643efbab11/sse_starlette-3.7.1-py3-none-any.whl", hash = "sha256:c1bb3af0508c6c24cd4ab6257047654bbec01456a424bed36b36e8020cd7a37f", size = 18969, upload-time = "2026-11-22T19:19:58.344Z" },
 ]
 
 [[package]]

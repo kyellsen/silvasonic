@@ -346,7 +346,7 @@ class TestStationPathsConsistency:
         assert ctrl_env["SILVASONIC_DB_PATH"] == "/data/database/silvasonic.db"
         assert ctrl_env["SILVASONIC_RECORDER_CONFIG_DIR"] == "/data/config/recorder"
 
-        for svc_name in ("database-migrate", "controller", "processor", "api", "db-viewer"):
+        for svc_name in ("database-migrate", "controller", "processor", "api"):
             svc_env = services[svc_name].get("environment") or {}
             assert svc_env.get("SILVASONIC_DB_PATH") == "/data/database/silvasonic.db", svc_name
 
@@ -564,9 +564,7 @@ class TestRecreateSingleService:
             (root / "compose.yml").read_text(encoding="utf-8"), encoding="utf-8"
         )
         (work / ".env").write_text(
-            f"SILVASONIC_WORKSPACE_PATH={work / 'ws'}\n"
-            f"SILVASONIC_RUNTIME_PATH={work / 'rt'}\n"
-            "SILVASONIC_DB_VIEWER_RUN=false\n",
+            f"SILVASONIC_WORKSPACE_PATH={work / 'ws'}\nSILVASONIC_RUNTIME_PATH={work / 'rt'}\n",
             encoding="utf-8",
         )
         for key in list(os.environ):
@@ -575,8 +573,6 @@ class TestRecreateSingleService:
 
         with pytest.raises(ValueError, match="profile"):
             compose_mod.build_recreate_plan("fleet-agent", project_root=work)
-        with pytest.raises(ValueError, match="profile"):
-            compose_mod.build_recreate_plan("db-viewer", project_root=work)
         with pytest.raises(ValueError, match="managed"):
             compose_mod.build_recreate_plan("birdnet", project_root=work)
         with pytest.raises(ValueError, match="one-shot"):
@@ -876,7 +872,6 @@ class TestRecreateSingleService:
             ("gateway", True),
             ("processor", True),
             ("fleet-agent", True),
-            ("db-viewer", True),
             ("api", False),
         ],
     )
@@ -897,7 +892,6 @@ class TestRecreateSingleService:
         env_lines = [
             f"SILVASONIC_WORKSPACE_PATH={work / 'ws'}",
             f"SILVASONIC_RUNTIME_PATH={work / 'rt'}",
-            "SILVASONIC_DB_VIEWER_RUN=true",
         ]
         if enable_fleet:
             env_lines.extend(

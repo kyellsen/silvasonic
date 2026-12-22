@@ -339,19 +339,11 @@ def compose(*args: str, check: bool = True, quiet: bool = False) -> int:
             f"{OVERRIDE_FILE}: running compose.yml alone, without hot-reloading.\033[0m"
         )
 
-    # Determine DB-Viewer enabled status
-    env_db_viewer = os.environ.get("SILVASONIC_DB_VIEWER_RUN")
-    env_file_db_viewer = load_env_value("SILVASONIC_DB_VIEWER_RUN")
-    # Default to True unless explicitly set to false
-    db_viewer_run = (env_db_viewer or env_file_db_viewer or "true").lower() in ("true", "1", "yes")
-
     prepare_workspace_dirs()
     rt_dir = prepare_runtime_dir()
     prepare_network_helper_dir(rt_dir)
 
     profiles = []
-    if db_viewer_run:
-        profiles.extend(["--profile", "db-viewer"])
     if fleet_agent_runs():
         profiles.extend(["--profile", "fleet"])
 
@@ -604,9 +596,6 @@ def _healthcheck_args(healthcheck: Mapping[str, Any]) -> list[str]:
 def _active_profiles(env: Mapping[str, str]) -> set[str]:
     """Return the Compose profiles enabled by ``env`` (matching :func:`compose`)."""
     active: set[str] = set()
-    db_viewer_raw = env.get("SILVASONIC_DB_VIEWER_RUN") or "true"
-    if db_viewer_raw.lower() in ("true", "1", "yes"):
-        active.add("db-viewer")
     if env.get("SILVASONIC_FLEET_URL"):
         active.add("fleet")
     return active

@@ -56,7 +56,6 @@ STATION_PACKAGES: tuple[str, ...] = (
 #: (``silvasonic-recorder`` is a native Rust crate; its Python package was deleted in Stage 1.)
 EXCLUDED_PACKAGES: tuple[str, ...] = (
     "silvasonic-fleet",
-    "silvasonic-db-viewer",
     "silvasonic-test-utils",
     # Joins STATION_PACKAGES with the package that ships its fetch job (ADR-0053).
     "silvasonic-weather",

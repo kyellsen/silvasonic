@@ -10,7 +10,6 @@ dependencies = [
     "silvasonic-analysis",
     "silvasonic-controller",
     "silvasonic-processor",
-    "silvasonic-db-viewer",
     "silvasonic-birdnet",
     "silvasonic-bats",
     "silvasonic-api",
@@ -41,7 +40,6 @@ silvasonic-apikit = { workspace = true }
 silvasonic-analysis = { workspace = true }
 silvasonic-controller = { workspace = true }
 silvasonic-processor = { workspace = true }
-silvasonic-db-viewer = { workspace = true }
 silvasonic-birdnet = { workspace = true }
 silvasonic-bats = { workspace = true }
 silvasonic-api = { workspace = true }

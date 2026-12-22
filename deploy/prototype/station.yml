@@ -113,12 +113,10 @@
     silvasonic_src: "{{ silvasonic_build_dir }}/src/{{ silvasonic_commit }}"
     silvasonic_path: "{{ silvasonic_home }}/.local/bin:/usr/local/bin:/usr/bin:/bin"
     silvasonic_env:
-      SILVASONIC_REPO_PATH: "{{ silvasonic_dir }}"
       SILVASONIC_WORKSPACE_PATH: "{{ silvasonic_workspace }}/"
       SILVASONIC_RUNTIME_PATH: "{{ silvasonic_runtime_path }}"
-      # JSON logs, no hot reload, no developer database viewer.
+      # JSON logs, no hot reload.
       SILVASONIC_DEVELOPMENT_MODE: "False"
-      SILVASONIC_DB_VIEWER_RUN: "false"
 
   environment:
     PATH: "{{ silvasonic_path }}"
@@ -703,9 +701,9 @@
     # Every service with a build section that this station starts: one without
     # a profile, or one whose profile the station uses. The Controller starts
     # the `managed` services (Recorder, analysis workers); the Fleet-Agent
-    # runs only with a fleet server's address in .env. That leaves out the
-    # developer database viewer and anything a later ref adds behind a profile
-    # of its own. podman-compose names a service's image
+    # runs only with a fleet server's address in .env. That leaves out
+    # anything a later ref adds behind a profile of its own. podman-compose
+    # names a service's image
     # localhost/<project>_<service>, and the project is the checkout's
     # directory name.
     - name: List the images the ref needs

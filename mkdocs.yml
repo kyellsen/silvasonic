@@ -37,7 +37,6 @@ nav:
   - Services:
       - Controller Service: services/controller.md
       - Database Service: services/database.md
-      - DB-Viewer Service: services/db_viewer.md
       - Recorder Service: services/recorder.md
       - Redis Service: services/redis.md
       - Processor Service: services/processor.md

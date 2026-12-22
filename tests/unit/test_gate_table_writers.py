@@ -150,19 +150,13 @@ TABLE_WRITERS: dict[str, frozenset[str]] = {
 #: falls (architecture review 2026-12-06, R11).  An entry whose writes are
 #: gone fails test_every_listed_writer_still_writes: the work that removes
 #: a writer strikes its line here, and nothing else.
-DEVIATIONS: dict[tuple[str, str], str] = {
-    (ANY_TABLE, "db_viewer.__main__"): (
-        "the development viewer passes SQL typed into a form to its session; R11 "
-        "opens that session read-only, so SQLite refuses a write, but the scan "
-        "still sees free SQL. Falls when the form is gone."
-    ),
-}
+DEVIATIONS: dict[tuple[str, str], str] = {}
 
 #: Raw SQL data statements (texts that begin with SELECT, INSERT, UPDATE,
 #: DELETE, WITH or REPLACE) in production code, today.  More fails; fewer
 #: passes, so that the work that removes one never waits for this line:
 #: lower it with that work if you can.
-RAW_DATA_STATEMENTS = 20
+RAW_DATA_STATEMENTS = 17
 
 _MODEL_TABLES: dict[str, str] = {
     mapper.class_.__name__: table.name

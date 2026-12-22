@@ -42,26 +42,26 @@ class TestBuildList:
     """``just build`` builds what compose.yml can start."""
 
     def test_every_compose_build_is_built_when_everything_runs(self) -> None:
-        """With the DB-Viewer and the fleet on, every ``build:`` service is built."""
-        missing = _built_services() - set(services_to_build(db_viewer=True, fleet=True))
+        """With the fleet on, every ``build:`` service is built."""
+        missing = _built_services() - set(services_to_build(fleet=True))
         assert not missing, f"compose services with build: that just build skips: {missing}"
 
     def test_default_station_builds_all_but_the_fleet_agent(self) -> None:
         """Without a fleet URL only the Fleet-Agent is left out."""
-        default = set(services_to_build(db_viewer=True, fleet=False))
+        default = set(services_to_build(fleet=False))
         assert _built_services() - default == {"fleet-agent"}
 
     def test_gateway_is_built(self) -> None:
         """The image with the Station app is part of every build."""
-        assert "gateway" in services_to_build(db_viewer=False, fleet=False)
+        assert "gateway" in services_to_build(fleet=False)
 
     def test_nothing_is_built_twice(self) -> None:
-        services = services_to_build(db_viewer=True, fleet=True)
+        services = services_to_build(fleet=True)
         assert len(services) == len(set(services))
 
     def test_build_list_names_only_compose_services(self) -> None:
         """A name compose does not know would fail the build."""
-        unknown = set(services_to_build(db_viewer=True, fleet=True)) - _built_services()
+        unknown = set(services_to_build(fleet=True)) - _built_services()
         assert not unknown, f"build list names services compose cannot build: {unknown}"
 
 
@@ -70,15 +70,15 @@ class TestCiBuildsTheFleet:
     """``just ci`` builds the Fleet-Agent and the fleet server, so that it tests them."""
 
     def test_a_ci_run_adds_the_agent_and_the_server_once(self) -> None:
-        station = services_to_build(db_viewer=True, fleet=True)
-        ci = services_to_build(db_viewer=True, fleet=True, ci=True)
+        station = services_to_build(fleet=True)
+        ci = services_to_build(fleet=True, ci=True)
 
         assert ci == [*station, FLEET_SERVER]
-        assert "fleet-agent" in services_to_build(db_viewer=False, fleet=False, ci=True)
+        assert "fleet-agent" in services_to_build(fleet=False, ci=True)
 
     def test_the_server_is_the_one_image_not_from_compose(self) -> None:
         """No station builds it: compose.yml has no service for it (_NOT_IN_STATION_COMPOSE)."""
-        ci = set(services_to_build(db_viewer=True, fleet=True, ci=True))
+        ci = set(services_to_build(fleet=True, ci=True))
 
         assert ci - _built_services() == {FLEET_SERVER}
         assert FLEET_SERVER in _NOT_IN_STATION_COMPOSE

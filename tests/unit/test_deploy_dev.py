@@ -86,7 +86,7 @@ class TestComposeAndInventoryParsers:
 class TestFastDeploySafetyGuards:
     """Data Capture Integrity: refuse Recorder disruption and DB migrations by default."""
 
-    @pytest.mark.parametrize("service", ["gateway", "api", "fleet-agent", "db-viewer"])
+    @pytest.mark.parametrize("service", ["gateway", "api", "fleet-agent"])
     def test_allows_safe_services_without_override(self, service: str) -> None:
         services = deploy_dev.parse_compose_services(_ROOT / "compose.yml")
         spec, warning = deploy_dev.validate_service_for_fast_deploy(
@@ -224,7 +224,6 @@ class TestFastDeployCommands:
             env_lines = [
                 f"SILVASONIC_WORKSPACE_PATH={work / 'ws'}",
                 f"SILVASONIC_RUNTIME_PATH={work / 'rt'}",
-                "SILVASONIC_DB_VIEWER_RUN=true",
             ]
             # api is a leaf when fleet-agent is not enrolled; fleet-agent needs fleet profile.
             if service == "fleet-agent":
