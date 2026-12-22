@@ -26,6 +26,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import os
+import re
 import secrets
 import select
 import shutil
@@ -728,6 +729,42 @@ def write_fake_journalctl(
     return bin_path
 
 
+#: First Caddy version supporting ``basic_auth`` (below this uses ``basicauth``).
+_CADDY_BASIC_AUTH_MIN_VERSION = (2, 8, 0)
+_CADDY_VERSION_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$")
+_CADDY_AUTH_DIRECTIVE_RE = re.compile(r"^([ \t]*)(?:basic_auth|basicauth)([ \t]+)")
+
+
+def parse_caddy_version(output: str) -> tuple[int, int, int] | None:
+    """Parse ``caddy version`` output into ``(major, minor, patch)``, or ``None``."""
+    for raw_line in output.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        match = _CADDY_VERSION_RE.match(line.split()[0])
+        if match is not None:
+            return int(match.group(1)), int(match.group(2)), int(match.group(3))
+        return None
+    return None
+
+
+def _detect_caddy_version(caddy_bin: Path) -> tuple[int, int, int] | None:
+    """Probe ``caddy version`` for *caddy_bin*, returning ``None`` if unreadable."""
+    try:
+        result = subprocess.run(
+            [str(caddy_bin), "version"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10.0,
+        )
+    except OSError, subprocess.TimeoutExpired:
+        return None
+    if result.returncode != 0:
+        return None
+    return parse_caddy_version(result.stdout)
+
+
 def render_native_caddyfile(
     template_path: Path,
     output_path: Path,
@@ -736,6 +773,7 @@ def render_native_caddyfile(
     web_root: Path,
     admin_socket: Path | None = None,
     bind_host: str = "127.0.0.1",
+    caddy_version: tuple[int, int, int] | None = None,
 ) -> Path:
     """Render ``deploy/native/stage2/caddy/Caddyfile`` for an isolated native harness run.
 
@@ -744,9 +782,20 @@ def render_native_caddyfile(
     and ``{$SILVASONIC_GATEWAY_PASSWORD_HASH}`` as environment placeholders so
     credentials are never written to disk.  Adds ``bind <bind_host>`` inside the
     site block so Caddy binds strictly to loopback while still accepting any
-    ``Host`` header (``localhost``, IPs, ``station.example``).
+    ``Host`` header (``localhost``, IPs, ``station.example``).  When
+    *caddy_version* is below 2.8.0 (such as Debian 13 / Ubuntu 24.04's packaged
+    2.6.2), adapts ``basic_auth`` to ``basicauth`` matching ``install.py``.
     """
     content = template_path.read_text(encoding="utf-8")
+
+    if caddy_version is not None:
+        directive = "basic_auth" if caddy_version >= _CADDY_BASIC_AUTH_MIN_VERSION else "basicauth"
+        content = "".join(
+            line
+            if line.lstrip().startswith("#")
+            else _CADDY_AUTH_DIRECTIVE_RE.sub(rf"\1{directive}\2", line, count=1)
+            for line in content.splitlines(keepends=True)
+        )
 
     admin_target = "admin unix//run/caddy/admin.sock"
     if admin_target not in content:
@@ -1724,6 +1773,7 @@ class NativeStationHarness:
         web_root: Path | None = None,
         admin_off: bool = False,
         output_path: Path | None = None,
+        caddy_version: tuple[int, int, int] | None = None,
     ) -> Path:
         """Render the Stage 2 Caddyfile into this harness's temporary directory."""
         template = self.repo_root / STAGE2_CADDYFILE_RELATIVE
@@ -1746,6 +1796,7 @@ class NativeStationHarness:
             web_root=resolved_web,
             admin_socket=admin_sock,
             bind_host="127.0.0.1",
+            caddy_version=caddy_version,
         )
 
     def start_caddy(
@@ -1769,7 +1820,11 @@ class NativeStationHarness:
             self.register_secret(pw_hash)
 
         assert self._gateway_credentials.password_hash is not None
-        caddyfile = self.render_caddyfile(web_root=web_root, admin_off=admin_off)
+        caddyfile = self.render_caddyfile(
+            web_root=web_root,
+            admin_off=admin_off,
+            caddy_version=_detect_caddy_version(caddy_bin),
+        )
         caddy_env: dict[str, str] = {
             "SILVASONIC_GATEWAY_ADDRESS": f":{self.caddy_port}",
             "SILVASONIC_GATEWAY_USER": self._gateway_credentials.username,

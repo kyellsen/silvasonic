@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import os
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
 
-from tests.e2e import _browser, test_app_recorded
+from tests.e2e import _browser, test_app_recorded, test_native_app_on_stack
+from tests.e2e._seed import SeededStation
 
 
 def _executable(directory: Path, name: str) -> Path:
@@ -364,3 +368,212 @@ class TestRunPlaywright:
                 timeout_s=10,
                 network_mode="host",
             )
+
+    def test_wait_failure_attaches_partial_logs_and_stops_container(self, tmp_path: Path) -> None:
+        results = tmp_path / "results"
+        results.mkdir()
+
+        wrapped = MagicMock()
+        wrapped.wait.side_effect = TimeoutError("read timed out waiting for container")
+        wrapped.logs.return_value = b"running web/e2e-stack/live.spec.ts\n"
+
+        container = MagicMock()
+        for method in ("with_kwargs", "with_volume_mapping", "with_env", "with_command"):
+            getattr(container, method).return_value = container
+        container.get_wrapped_container.return_value = wrapped
+
+        with (
+            patch.object(_browser, "DockerContainer", return_value=container),
+            pytest.raises(RuntimeError) as exc_info,
+        ):
+            _browser.run_playwright(
+                None,
+                "http://127.0.0.1:18443",
+                ("user", "pass"),
+                {"recording": "r1"},
+                results,
+                timeout_s=60,
+                network_mode="host",
+            )
+
+        msg = str(exc_info.value)
+        assert "read timed out waiting for container" in msg
+        assert "running web/e2e-stack/live.spec.ts" in msg
+        wrapped.wait.assert_called_once_with(timeout=60)
+        container.stop.assert_called_once()
+
+    def test_wait_failure_reraises_original_error_when_logs_unreadable(
+        self, tmp_path: Path
+    ) -> None:
+        results = tmp_path / "results"
+        results.mkdir()
+
+        wrapped = MagicMock()
+        wrapped.wait.side_effect = TimeoutError("wait timed out")
+        wrapped.logs.side_effect = RuntimeError("socket closed")
+
+        container = MagicMock()
+        for method in ("with_kwargs", "with_volume_mapping", "with_env", "with_command"):
+            getattr(container, method).return_value = container
+        container.get_wrapped_container.return_value = wrapped
+
+        with (
+            patch.object(_browser, "DockerContainer", return_value=container),
+            pytest.raises(TimeoutError, match="wait timed out"),
+        ):
+            _browser.run_playwright(
+                None,
+                "http://127.0.0.1:18443",
+                ("user", "pass"),
+                {"recording": "r1"},
+                results,
+                timeout_s=60,
+                network_mode="host",
+            )
+
+        container.stop.assert_called_once()
+
+
+def _mock_httpx_client(
+    handler: Callable[[httpx.Request], httpx.Response],
+) -> Callable[..., httpx.Client]:
+    """Return a factory matching ``httpx.Client(...)`` backed by ``httpx.MockTransport``."""
+    real_client = httpx.Client
+
+    def factory(**kwargs: Any) -> httpx.Client:
+        return real_client(transport=httpx.MockTransport(handler), **kwargs)
+
+    return factory
+
+
+@pytest.mark.unit
+class TestNativeAppOnStackDiagnostics:
+    """Native stack E2E attaches ``native_station.format_logs()`` on wait or HTTP failures."""
+
+    @staticmethod
+    def _ok_handler(seeded: SeededStation) -> Callable[[httpx.Request], httpx.Response]:
+        def handle(request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            if path == "/api/v1/station":
+                return httpx.Response(200, json={"status": "ok"})
+            if path == f"/api/v1/recordings/{seeded.recording}/audio":
+                return httpx.Response(
+                    206,
+                    content=b"\x00" * 1024,
+                    headers={"content-range": "bytes 0-1023/4096"},
+                )
+            if path == f"/api/v1/recordings/{seeded.recording}/spectrogram":
+                return httpx.Response(
+                    200, content=b"\x89PNG", headers={"content-type": "image/png"}
+                )
+            if path == f"/api/v1/detections/{seeded.detection}/clip":
+                return httpx.Response(200, content=b"RIFF")
+            if path == f"/api/v1/recordings/{seeded.missing_recording}":
+                return httpx.Response(
+                    200,
+                    json={
+                        "raw": {"available": False},
+                        "processed": {"available": False},
+                        "deletion_reason": "missing",
+                    },
+                )
+            if path == f"/api/v1/recordings/{seeded.missing_recording}/audio":
+                return httpx.Response(410, json={"code": "media_unavailable"})
+            return httpx.Response(404, text=f"unexpected path: {path}")
+
+        return handle
+
+    @staticmethod
+    def _fake_harness(tmp_path: Path, diag: str) -> MagicMock:
+        harness = MagicMock()
+        harness.data_root = tmp_path / "data"
+        harness.caddy_url = "http://127.0.0.1:18443"
+        harness.gateway_auth = ("st_user", "secret")
+        harness.format_logs.return_value = diag
+        return harness
+
+    def test_includes_native_logs_and_keeps_traces_when_browser_wait_raises(
+        self, tmp_path: Path
+    ) -> None:
+        seeded = SeededStation(
+            recording="rec-1",
+            detection="det-1",
+            missing_recording="rec-missing",
+        )
+        web_dir = tmp_path / "web"
+        (web_dir / "build").mkdir(parents=True)
+        (web_dir / "build" / "index.html").write_text("<html></html>", encoding="utf-8")
+        diag_text = "=== api stdout ===\napi listening on 127.0.0.1:18000"
+        harness = self._fake_harness(tmp_path, diag_text)
+
+        async def fake_seed(_db: Path, _data: Path) -> SeededStation:
+            return seeded
+
+        with (
+            patch.object(test_native_app_on_stack, "WEB", web_dir),
+            patch.object(test_native_app_on_stack, "require_caddy_binary"),
+            patch.object(test_native_app_on_stack, "missing_prerequisite", return_value=None),
+            patch.object(test_native_app_on_stack, "seed", side_effect=fake_seed),
+            patch.object(
+                test_native_app_on_stack.httpx,
+                "Client",
+                side_effect=_mock_httpx_client(self._ok_handler(seeded)),
+            ),
+            patch.object(
+                test_native_app_on_stack,
+                "run_playwright",
+                side_effect=RuntimeError("Playwright wait failed: timed out"),
+            ),
+            pytest.raises(AssertionError) as exc_info,
+        ):
+            test_native_app_on_stack.test_native_station_app_on_the_stack(harness, tmp_path)
+
+        failure = str(exc_info.value)
+        assert diag_text in failure
+        assert "Playwright wait failed: timed out" in failure
+        assert (tmp_path / "playwright-results").exists()
+
+    @pytest.mark.parametrize("mode", ["timeout", "bad-gateway"])
+    def test_includes_native_logs_when_host_http_check_fails(
+        self, tmp_path: Path, mode: str
+    ) -> None:
+        seeded = SeededStation(
+            recording="rec-1",
+            detection="det-1",
+            missing_recording="rec-missing",
+        )
+        web_dir = tmp_path / "web"
+        (web_dir / "build").mkdir(parents=True)
+        (web_dir / "build" / "index.html").write_text("<html></html>", encoding="utf-8")
+        diag_text = "=== caddy stderr ===\nreverse proxy error"
+        harness = self._fake_harness(tmp_path, diag_text)
+
+        async def fake_seed(_db: Path, _data: Path) -> SeededStation:
+            return seeded
+
+        def failing_handler(request: httpx.Request) -> httpx.Response:
+            if mode == "timeout":
+                raise httpx.ReadTimeout("caddy read timeout", request=request)
+            return httpx.Response(502, text="bad gateway")
+
+        with (
+            patch.object(test_native_app_on_stack, "WEB", web_dir),
+            patch.object(test_native_app_on_stack, "require_caddy_binary"),
+            patch.object(test_native_app_on_stack, "missing_prerequisite", return_value=None),
+            patch.object(test_native_app_on_stack, "seed", side_effect=fake_seed),
+            patch.object(
+                test_native_app_on_stack.httpx,
+                "Client",
+                side_effect=_mock_httpx_client(failing_handler),
+            ),
+            patch.object(test_native_app_on_stack, "run_playwright") as mock_run,
+            pytest.raises(AssertionError) as exc_info,
+        ):
+            test_native_app_on_stack.test_native_station_app_on_the_stack(harness, tmp_path)
+
+        failure = str(exc_info.value)
+        assert diag_text in failure
+        if mode == "timeout":
+            assert "caddy read timeout" in failure
+        mock_run.assert_not_called()
+        assert (tmp_path / "playwright-results").exists()
