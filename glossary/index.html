@@ -4957,7 +4957,7 @@ See also: <a href="../AGENTS/">AGENTS.md §2</a> — Domain Language Policy.</p>
 </tr>
 <tr>
 <td><strong>Network Helper</strong></td>
-<td>(Planned) The one small host service that changes a Station's Wi-Fi (ADR-0048). Runs as root outside the containers, talks to NetworkManager over D-Bus and answers the API over a Unix socket with a closed set of operations (<code>silvasonic.core.schemas.network</code>). It touches Wi-Fi client profiles only and holds no state but the outcome of the last trial. Until it exists, the network operations of the Station API answer <code>503</code>.</td>
+<td>The one small host service that changes a Station's Wi-Fi (ADR-0048). Runs as a native root systemd unit (<code>silvasonic-network-helper.service</code>), talks to NetworkManager over D-Bus and answers the Station API over <code>/run/silvasonic-network-helper/network-helper.sock</code> (<code>SO_PEERCRED</code>) with a closed set of operations (<code>silvasonic.core.schemas.network</code>). It touches Wi-Fi client profiles only and holds no state but the outcome of the last trial. When the helper is not running, the network operations of the Station API answer <code>503</code>.</td>
 </tr>
 <tr>
 <td><strong>OOM Killer</strong></td>

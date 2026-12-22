@@ -5223,49 +5223,49 @@ To prevent documentation drift and maintain the DRY (Don't Repeat Yourself) prin
 <tr>
 <th>What the target needs</th>
 <th>Milestone</th>
-<th>State on 2026-12-06</th>
+<th>State on 2026-12-22</th>
 </tr>
 </thead>
 <tbody>
 <tr>
 <td>The station's data: schema, migrations, the model of every detection</td>
 <td>v0.9.0</td>
-<td>Released</td>
+<td>Released (now at v0.9.5, schema version 7, with clock correction and native migration journal)</td>
 </tr>
 <tr>
 <td>The storage rule: every stream of every microphone is archived in full, the budget only raises an alarm (ADR-0040); the archive target is connected before any run of more than two or three days</td>
 <td>beside v0.10.0</td>
-<td>ADR accepted; the Janitor's stages run, the archive target is not connected</td>
+<td>ADR accepted; the Janitor's stages run, the archive target is not connected (needs the station)</td>
 </tr>
 <tr>
 <td>The API a person and the fleet need: login, sessions and the writes</td>
 <td>v0.10.0</td>
-<td>65 of 95 operations served, 20 writes among them (<code>/setup</code>, <code>/auth/*</code>, <code>/users</code> and <code>/audit-log</code> served unconditionally; ten domain writes behind <code>SILVASONIC_API_WRITES_ENABLED</code>; enforcement on domain routes and <code>GET /info</code> pending Stage 2)</td>
+<td>65 of 95 operations served, 20 writes among them (<code>/setup</code>, <code>/auth/*</code>, <code>/users</code> and <code>/audit-log</code> served unconditionally; ten domain writes behind <code>SILVASONIC_API_WRITES_ENABLED</code>; route enforcement, <code>GET /info</code> auth state, setup-code/fleet-token unit wiring, ASVS review and Caddy <code>basic_auth</code> retirement open in Stage 3)</td>
 </tr>
 <tr>
 <td>The interface: view and listen first, then settings and review</td>
 <td>v0.11.0</td>
-<td>22 of 34 tasks; plays in the gate and in CI against the built stack, not yet on a deployed station; no login; of the settings only the station's name, location and time zone can be changed</td>
+<td>Served by system Caddy on native stations since v0.9.4; settings editing, timeline filters, first-run setup, login, account, users/tokens UI and network helper daemon are built; API auth enforcement, OS Wi-Fi country wiring, live station Wi-Fi checkpoint test, Feature Catalog update and <code>arbo_design</code> release tag remain open</td>
 </tr>
 <tr>
 <td>Fleet stage 1: stations report, a silence, stall or station critical alert reaches a person (<code>ntfy</code> + e-mail)</td>
 <td>Fleet Stage 1</td>
-<td>Phases 1–6b built; live at <code>fleet.silvasonic.de</code> since 2026-12-13 with the first station reporting (<a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0047-fleet-stage-1-status-reports.md#27-server-and-console">ADR-0047 §2.7</a>); the Console in the Station app's standard (Phase 6c) by 2026-12-20</td>
+<td>Phases 1–6c built and tested (including Console shell standard); live at <code>fleet.silvasonic.de</code> since 2026-12-13; remaining: alarm channel config, live seeded Playwright spec, station desk check and release version number</td>
 </tr>
 <tr>
 <td>Bats: the worker switched on, with a trigger that stays quiet in a quiet room and a budget for clips</td>
 <td>v0.15.0</td>
-<td>8 of 14 tasks; the module is off on every station</td>
+<td>Rule-3 trigger (<code>0003_bats_trigger_defaults.sql</code>) and pure-Rust <code>silvasonic-dsp</code> kernels built; PyO3 wiring, clip budget/orphan sweep, Pi 5 soak measurement and enabling the <code>bats</code> module remain open</td>
 </tr>
 <tr>
 <td>The capture facts a sound level needs: the gain of every recording and the calibration of every microphone, because neither can be recovered from the archive</td>
 <td>v0.16.0</td>
-<td>Planned on 2026-12-10 (Phase 2); follows the Rust Recorder</td>
+<td>Open (Phase 2); unblocked since the Rust Recorder landed in v0.9.4</td>
 </tr>
 <tr>
 <td>The recording path under systemd <em>(superseded 2026-12-10 by ADR-0042 Stages 1–2 below)</em>: earlier 2026-12-07 plan to move only the Python Recorder first and defer the remaining container exit past 2027-01-01; <strong>ADR-0051</strong> (native Rust Recorder binary and FLAC locally, accepted 2026-12-11; CPU figures unverified until soak)</td>
 <td>v0.13.0 <em>(plan replaced 2026-12-10)</em></td>
-<td>Historical snapshot: earlier 2026-12-07 / 2026-12-09 plan replaced on 2026-12-10 by <strong>ADR-0042</strong> (native Rust Recorder and full container-free native stack now, ahead of 2027-01-01)</td>
+<td>Native Rust Recorder and container-free, Redis-free systemd stack reached on the test station in v0.9.4; legacy container/Redis removal and process harness open in Stage 2b, Pi 5 FLAC CPU verification needs the station</td>
 </tr>
 <tr>
 <td>The second station (Raspberry Pi 5, 4 GB)</td>
@@ -5322,17 +5322,17 @@ To prevent documentation drift and maintain the DRY (Don't Repeat Yourself) prin
 </tr>
 <tr>
 <td><strong>Stage 3</strong> <em>(parallel from Stage 1)</em></td>
-<td>Authentication in small slices (ADR-0034), web app fixes and live events, ultrasonic bat trigger and DSP in Rust (meets ADR-0045 admission rule), negative test, bat module re-enabled</td>
+<td>Authentication in small slices (ADR-0034), web app fixes and live events, ultrasonic bat trigger and DSP in Rust (meets ADR-0045 admission rule), negative test, bat module re-enabled. <strong>State 2026-12-22:</strong> Auth routes/UI, web settings/timeline/users fixes, bat rule-3 trigger and pure-Rust <code>silvasonic-dsp</code> are built; domain-route auth enforcement, live events, PyO3 wiring, clip budget, Pi 5 soak and enabling <code>bats</code> remain open</td>
 <td>2026-12-23 <em>(follows Stage 2's fast path)</em></td>
 </tr>
 <tr>
 <td><strong>Stage 3b</strong></td>
-<td>The fleet Console in the Station app's standard: theme and language switchable, phone and desktop clean (<a href="https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_fleet_stage_1.md#phase-6c-the-console-in-the-station-apps-standard-to-be-by-2026-12-20">Fleet Stage 1, Phase 6c</a>)</td>
+<td>The fleet Console in the Station app's standard: theme and language switchable, phone and desktop clean (<a href="https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_fleet_stage_1.md#phase-6c-the-console-in-the-station-apps-standard-as-is">Fleet Stage 1, Phase 6c</a>). <strong>State 2026-12-22:</strong> Done and browser-tested across viewports, schemes and languages</td>
 <td>2026-12-20</td>
 </tr>
 <tr>
 <td><strong>Stage 3c</strong></td>
-<td>Agent access, the cheap part first (<a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0055-agent-native-access-mcp.md">ADR-0055</a>, <a href="https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_0_17_0.md">v0.17.0</a> Phases 0–1): <code>x-agent</code> markers with a contract test, agent tokens and the audit channel in one migration, the breaking-change report in CI (ADR-0032, amended), then the station's read tools over MCP; the fleet's read tools follow with Stage 4</td>
+<td>Agent access, the cheap part first (<a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0055-agent-native-access-mcp.md">ADR-0055</a>, <a href="https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_0_17_0.md">v0.17.0</a> Phases 0–1): <code>x-agent</code> markers with a contract test, agent tokens and the audit channel in one migration, the breaking-change report in CI (ADR-0032, amended), then the station's read tools over MCP; the fleet's read tools follow with Stage 4. <strong>State 2026-12-22:</strong> Not started</td>
 <td>2026-12-23</td>
 </tr>
 <tr>
