@@ -729,3 +729,182 @@ class TestNativeSignalHandlersAndWatchdogHonesty:
         else:
             monkeypatch.setenv("SILVASONIC_HEALTH_HTTP_ENABLED", raw)
         assert _is_native_health_http_enabled() is expected
+
+
+@pytest.mark.unit
+class TestNativeMonitorDatabase:
+    """DB connectivity checks update health and log transitions (ported from test_controller)."""
+
+    async def test_database_connected_and_failed_transitions(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from structlog.testing import capture_logs
+
+        monkeypatch.setenv("SILVASONIC_DATA_ROOT", str(tmp_path / "data"))
+        monkeypatch.setenv("SILVASONIC_RUNTIME_PATH", str(tmp_path / "run"))
+        cfg = ControllerSettings(CONTROLLER_MONITOR_POLL_INTERVAL_S=0.0)
+        svc = NativeControllerService(cfg=cfg)
+
+        with (
+            patch(
+                "silvasonic.controller.native_service.check_database_connection",
+                new_callable=AsyncMock,
+                side_effect=[True, False, True],
+            ),
+            capture_logs() as logs,
+        ):
+            await svc._maybe_check_database()
+            assert svc.health.get_status()["components"]["database"] == {
+                "healthy": True,
+                "details": "Connected",
+                "required": True,
+            }
+            await svc._maybe_check_database()
+            assert svc.health.get_status()["components"]["database"] == {
+                "healthy": False,
+                "details": "Connection failed",
+                "required": True,
+            }
+            await svc._maybe_check_database()
+            assert svc.health.get_status()["components"]["database"] == {
+                "healthy": True,
+                "details": "Connected",
+                "required": True,
+            }
+
+        assert [e["event"] for e in logs] == [
+            "controller.database_connected",
+            "controller.database_disconnected",
+            "controller.database_reconnected",
+        ]
+
+    async def test_initial_database_unreachable_logged(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from structlog.testing import capture_logs
+
+        monkeypatch.setenv("SILVASONIC_DATA_ROOT", str(tmp_path / "data"))
+        monkeypatch.setenv("SILVASONIC_RUNTIME_PATH", str(tmp_path / "run"))
+        svc = NativeControllerService(cfg=ControllerSettings())
+
+        with (
+            patch(
+                "silvasonic.controller.native_service.check_database_connection",
+                new_callable=AsyncMock,
+                return_value=False,
+            ),
+            capture_logs() as logs,
+        ):
+            await svc._maybe_check_database()
+
+        assert svc.health.get_status()["components"]["database"]["healthy"] is False
+        assert [e["event"] for e in logs] == ["controller.database_unreachable"]
+
+
+@pytest.mark.unit
+class TestNativeLoadConfig:
+    """load_config() decouples seeding from initial scan (K-01, ported from test_controller)."""
+
+    async def test_load_config_calls_seeders_then_initial_scan(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("SILVASONIC_DATA_ROOT", str(tmp_path / "data"))
+        monkeypatch.setenv("SILVASONIC_RUNTIME_PATH", str(tmp_path / "run"))
+        svc = NativeControllerService(cfg=ControllerSettings())
+        svc._reconciliation_loop.scan_and_sync_devices = AsyncMock(return_value=1)  # ty: ignore[invalid-assignment]
+
+        with (
+            patch("silvasonic.controller.native_service.get_session_factory") as mock_factory,
+            patch(
+                "silvasonic.controller.native_service.run_all_seeders",
+                new_callable=AsyncMock,
+                return_value=[],
+            ) as mock_seeders,
+        ):
+            await svc.load_config()
+
+        mock_seeders.assert_awaited_once_with(mock_factory.return_value)
+        svc._reconciliation_loop.scan_and_sync_devices.assert_awaited_once()
+
+    async def test_scan_runs_even_if_seeding_fails(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Data Capture Integrity (K-01): hardware scan still runs if seeders raise."""
+        monkeypatch.setenv("SILVASONIC_DATA_ROOT", str(tmp_path / "data"))
+        monkeypatch.setenv("SILVASONIC_RUNTIME_PATH", str(tmp_path / "run"))
+        svc = NativeControllerService(cfg=ControllerSettings())
+        svc._reconciliation_loop.scan_and_sync_devices = AsyncMock(return_value=2)  # ty: ignore[invalid-assignment]
+
+        with (
+            patch("silvasonic.controller.native_service.get_session_factory"),
+            patch(
+                "silvasonic.controller.native_service.run_all_seeders",
+                new_callable=AsyncMock,
+                side_effect=RuntimeError("IntegrityError: duplicate key"),
+            ),
+        ):
+            await svc.load_config()
+
+        svc._reconciliation_loop.scan_and_sync_devices.assert_awaited_once()
+
+    async def test_scan_failure_does_not_propagate(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """load_config() logs and swallows initial scan errors so the service still starts."""
+        from structlog.testing import capture_logs
+
+        monkeypatch.setenv("SILVASONIC_DATA_ROOT", str(tmp_path / "data"))
+        monkeypatch.setenv("SILVASONIC_RUNTIME_PATH", str(tmp_path / "run"))
+        svc = NativeControllerService(cfg=ControllerSettings())
+        svc._reconciliation_loop.scan_and_sync_devices = AsyncMock(  # ty: ignore[invalid-assignment]
+            side_effect=OSError("sysfs unavailable"),
+        )
+
+        with (
+            patch("silvasonic.controller.native_service.get_session_factory"),
+            patch(
+                "silvasonic.controller.native_service.run_all_seeders",
+                new_callable=AsyncMock,
+                return_value=[],
+            ),
+            capture_logs() as logs,
+        ):
+            await svc.load_config()
+
+        assert any(e["event"] == "controller.initial_scan_failed" for e in logs)
+
+
+@pytest.mark.unit
+class TestNativeEmitStatusSummary:
+    """Periodic summary logs native recorder configs, worker markers, DB state, and stats."""
+
+    def test_emit_status_summary_logs_native_fields(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from structlog.testing import capture_logs
+
+        monkeypatch.setenv("SILVASONIC_DATA_ROOT", str(tmp_path / "data"))
+        monkeypatch.setenv("SILVASONIC_RUNTIME_PATH", str(tmp_path / "run"))
+        svc = NativeControllerService(cfg=ControllerSettings())
+        svc._db_was_connected = True
+        svc._reconciliation_loop._last_desired_recorders = ["0869-0389-TEST0001"]
+        svc._reconciliation_loop._last_enabled_workers = ["birdnet"]
+
+        summary: dict[str, object] = {
+            "interval_s": 300.0,
+            "interval_reconcile_cycles": 300,
+            "total_reconcile_cycles": 600,
+            "uptime_s": 600.0,
+        }
+        with capture_logs() as logs:
+            svc._emit_status_summary(summary)
+
+        summary_events = [e for e in logs if e["event"] == "controller.summary"]
+        assert len(summary_events) == 1
+        event = summary_events[0]
+        assert event["mode"] == "native"
+        assert event["recorder_configs"] == ["0869-0389-TEST0001"]
+        assert event["worker_markers"] == ["birdnet"]
+        assert event["db_connected"] is True
+        assert event["interval_reconcile_cycles"] == 300
+        assert event["total_reconcile_cycles"] == 600

@@ -3,7 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import os
 import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
 from pathlib import Path
 from unittest.mock import patch
 
@@ -15,6 +22,32 @@ from silvasonic.core.schemas.recorder import RecorderConfig
 from silvasonic.core.schemas.status import HeartbeatPayload
 
 pytestmark = [pytest.mark.integration]
+
+REPO_ROOT = Path(__file__).resolve().parents[4]
+
+# Boots ``python -m silvasonic.controller`` in a real subprocess with a deterministic
+# USB microphone returned by DeviceScanner.scan() so restart & SIGKILL continuity
+# can be verified against real SQLite and on-disk config/marker files.
+_CONTINUITY_HARNESS = """
+import os, runpy
+from silvasonic.controller.device_scanner import DeviceInfo, DeviceScanner, ScanResult
+
+_MIC = DeviceInfo(
+    alsa_card_index=3,
+    alsa_name="UltraMic 384K",
+    alsa_device="hw:3,0",
+    usb_vendor_id="0869",
+    usb_product_id="0389",
+    usb_serial="TEST0001CONT",
+    usb_bus_path="1-2.1",
+)
+
+def _fake_scan(self):
+    return ScanResult(devices=[_MIC])
+
+DeviceScanner.scan = _fake_scan
+runpy.run_module("silvasonic.controller", run_name="__main__")
+"""
 
 TEST_MIC = DeviceInfo(
     alsa_card_index=3,
@@ -121,3 +154,179 @@ class TestNativeControllerLifecycleIntegration:
                     await asyncio.wait_for(task, timeout=5.0)
 
         assert notifications == ["READY=1", "STOPPING=1"]
+
+    def test_recorder_config_and_markers_survive_controller_restart_and_sigkill(
+        self,
+        tmp_path: Path,
+        station_db: Path,
+    ) -> None:
+        """K-01: SIGTERM restart and SIGKILL leave Recorder config & worker markers untouched.
+
+        Starts a real ``python -m silvasonic.controller`` subprocess against SQLite,
+        verifies ``<instance_id>.json`` (revision 1) and ``birdnet.enabled`` are
+        written, stops the Controller with ``SIGTERM`` and restarts it, then kills
+        it abruptly with ``SIGKILL`` and starts a third Controller. Across every stop,
+        crash, and restart, both files keep identical bytes, inode, mtime, and
+        revision 1 so a running native Recorder never sees a config removal or reload.
+        """
+        data_root = tmp_path / "station-data"
+        runtime_dir = tmp_path / "run"
+        runtime_dir.mkdir(parents=True)
+        instance_id = "0869-0389-TEST0001CONT"
+        cfg_file = data_root / "config" / "recorder" / f"{instance_id}.json"
+        birdnet_marker = data_root / "config" / "modules" / "birdnet.enabled"
+
+        tmp_root = Path.cwd() / ".tmp"
+        tmp_root.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="ctrl-cont-", dir=tmp_root) as sock_dir:
+            sock_path = str(Path(sock_dir) / "n.sock")
+            with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+                sock.bind(sock_path)
+                sock.settimeout(0.2)
+
+                base_env = {
+                    k: v
+                    for k, v in os.environ.items()
+                    if not k.startswith("SILVASONIC_")
+                    and k not in ("NOTIFY_SOCKET", "WATCHDOG_USEC", "WATCHDOG_PID")
+                }
+                py_path = (
+                    f"{REPO_ROOT / 'packages/core/src'}:{REPO_ROOT / 'services/controller/src'}"
+                )
+                base_env.update(
+                    {
+                        "PYTHONPATH": py_path,
+                        "PYTHONDONTWRITEBYTECODE": "1",
+                        "SILVASONIC_CONTROLLER_MODE": "native",
+                        "SILVASONIC_DATA_ROOT": str(data_root),
+                        "SILVASONIC_DB_PATH": str(station_db),
+                        "SILVASONIC_RUNTIME_PATH": str(runtime_dir),
+                        "SILVASONIC_HEALTH_HTTP_ENABLED": "false",
+                        "SILVASONIC_RECONCILE_INTERVAL_S": "0.1",
+                        "SILVASONIC_HEARTBEAT_INTERVAL_S": "0.2",
+                        "SILVASONIC_CONTROLLER_MONITOR_POLL_INTERVAL_S": "0.5",
+                        "NOTIFY_SOCKET": sock_path,
+                    }
+                )
+
+                def _drain() -> list[bytes]:
+                    out: list[bytes] = []
+                    sock.setblocking(False)
+                    try:
+                        while True:
+                            try:
+                                out.append(sock.recv(1024))
+                            except BlockingIOError:
+                                break
+                    finally:
+                        sock.settimeout(0.2)
+                    return out
+
+                def _start_and_wait_ready() -> subprocess.Popen[str]:
+                    _drain()
+                    proc = subprocess.Popen(
+                        [sys.executable, "-c", _CONTINUITY_HARNESS],
+                        env=base_env,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                    )
+                    deadline = time.monotonic() + 15.0
+                    seen: list[bytes] = []
+                    while time.monotonic() < deadline:
+                        try:
+                            data = sock.recv(1024)
+                        except TimeoutError:
+                            if proc.poll() is not None:
+                                out, err = proc.communicate(timeout=2.0)
+                                raise AssertionError(
+                                    f"Controller exited early ({proc.returncode}): {err}\n{out}"
+                                ) from None
+                            continue
+                        seen.append(data)
+                        if data == b"READY=1":
+                            return proc
+                    proc.kill()
+                    out, err = proc.communicate(timeout=5.0)
+                    raise AssertionError(
+                        f"Timed out waiting for READY=1; seen={seen}\n{err}\n{out}"
+                    )
+
+                def _wait_for_files() -> None:
+                    deadline = time.monotonic() + 10.0
+                    while time.monotonic() < deadline:
+                        if cfg_file.is_file() and birdnet_marker.is_file():
+                            return
+                        time.sleep(0.05)
+                    raise AssertionError("Controller did not write config and worker marker")
+
+                # 1. Boot Controller #1 -> writes config (rev 1) and birdnet.enabled.
+                p1 = _start_and_wait_ready()
+                try:
+                    _wait_for_files()
+                    # Wait for at least one main-loop reconcile cycle.
+                    time.sleep(0.3)
+                    cfg_bytes = cfg_file.read_bytes()
+                    cfg_stat = cfg_file.stat()
+                    marker_bytes = birdnet_marker.read_bytes()
+                    marker_stat = birdnet_marker.stat()
+                    assert json.loads(cfg_bytes)["revision"] == 1
+
+                    # 2. Clean SIGTERM stop leaves both files untouched on disk.
+                    p1.send_signal(signal.SIGTERM)
+                    out1, err1 = p1.communicate(timeout=10.0)
+                    assert p1.returncode == 0, f"{err1}\n{out1}"
+                finally:
+                    if p1.poll() is None:
+                        p1.kill()
+                        p1.communicate(timeout=5.0)
+
+                assert cfg_file.read_bytes() == cfg_bytes
+                assert cfg_file.stat().st_ino == cfg_stat.st_ino
+                assert cfg_file.stat().st_mtime_ns == cfg_stat.st_mtime_ns
+                assert birdnet_marker.read_bytes() == marker_bytes
+                assert birdnet_marker.stat().st_ino == marker_stat.st_ino
+
+                # 3. Boot Controller #2 (restart) -> adopts files without rewriting, then SIGKILL.
+                p2 = _start_and_wait_ready()
+                try:
+                    time.sleep(0.3)
+                    assert cfg_file.read_bytes() == cfg_bytes
+                    assert cfg_file.stat().st_ino == cfg_stat.st_ino
+                    assert cfg_file.stat().st_mtime_ns == cfg_stat.st_mtime_ns
+                    assert birdnet_marker.read_bytes() == marker_bytes
+                    assert birdnet_marker.stat().st_ino == marker_stat.st_ino
+
+                    # Abrupt SIGKILL must leave config and marker intact on disk.
+                    p2.kill()
+                    p2.communicate(timeout=5.0)
+                    assert p2.returncode == -signal.SIGKILL
+                finally:
+                    if p2.poll() is None:
+                        p2.kill()
+                        p2.communicate(timeout=5.0)
+
+                assert cfg_file.read_bytes() == cfg_bytes
+                assert cfg_file.stat().st_ino == cfg_stat.st_ino
+                assert cfg_file.stat().st_mtime_ns == cfg_stat.st_mtime_ns
+                assert birdnet_marker.read_bytes() == marker_bytes
+                assert birdnet_marker.stat().st_ino == marker_stat.st_ino
+
+                # 4. Boot Controller #3 after SIGKILL -> adopts without rewrite, exits cleanly.
+                p3 = _start_and_wait_ready()
+                try:
+                    time.sleep(0.3)
+                    assert cfg_file.read_bytes() == cfg_bytes
+                    assert cfg_file.stat().st_ino == cfg_stat.st_ino
+                    assert cfg_file.stat().st_mtime_ns == cfg_stat.st_mtime_ns
+                    assert json.loads(cfg_file.read_text(encoding="utf-8"))["revision"] == 1
+                    assert birdnet_marker.read_bytes() == marker_bytes
+                    assert birdnet_marker.stat().st_ino == marker_stat.st_ino
+
+                    p3.send_signal(signal.SIGTERM)
+                    out3, err3 = p3.communicate(timeout=10.0)
+                    assert p3.returncode == 0, f"{err3}\n{out3}"
+                finally:
+                    if p3.poll() is None:
+                        p3.kill()
+                        p3.communicate(timeout=5.0)
