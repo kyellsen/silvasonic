@@ -23,10 +23,13 @@ from common import (
 )
 from compose import compose, fleet_agent_runs
 
-# Default services. database-migrate is the Controller's image under a second
-# name (ADR-0039): built from the cache, right after it. gateway is Caddy with
-# the Station app built inside (ADR-0036).
+# Default services for local compose builds (`just build`). database-migrate is
+# the Controller's image under a second name (ADR-0039): built from the cache,
+# right after it. gateway is Caddy with the Station app built inside (ADR-0036);
+# no CI test tier starts gateway any more (smoke and e2e run native Caddy +
+# web/build), so CI omits it via CI_UNUSED_SERVICES.
 SERVICES = ["controller", "database-migrate", "processor", "api", "gateway"]
+CI_UNUSED_SERVICES: frozenset[str] = frozenset({"gateway"})
 
 # Managed-profile services (require --profile managed to be visible).
 # The Recorder runs as a native systemd template unit (ADR-0042 / ADR-0051),
@@ -65,10 +68,11 @@ def services_to_build(*, fleet: bool, ci: bool = False) -> list[str]:
 
     Args:
         fleet: Whether this station reports to a fleet server (ADR-0047).
-        ci: Whether this is a ``just ci`` run, which builds the Fleet-Agent
-            and the fleet server as well, so that it tests them.
+        ci: Whether this is a ``just ci`` run, which omits services no test
+            tier uses (:data:`CI_UNUSED_SERVICES`) and adds the Fleet-Agent
+            and the fleet server so the system and smoke suites test them.
     """
-    services = list(SERVICES)
+    services = [s for s in SERVICES if not (ci and s in CI_UNUSED_SERVICES)]
     if fleet or ci:
         services.append(FLEET_AGENT)
     services += MANAGED_SERVICES

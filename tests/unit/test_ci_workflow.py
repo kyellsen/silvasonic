@@ -272,6 +272,9 @@ class TestCiWorkflowTiers:
 
         ci_lines = [line for step in ci_job["steps"] for line in _run_lines(step)]
         assert "just ci-rest" in ci_lines
+        assert any("caddy" in line and "apt-get install" in line for line in ci_lines)
+        assert "pnpm run build" in ci_lines
+        assert ci_lines.index("pnpm run build") < ci_lines.index("just ci-rest")
 
         assert web_job["needs"] == "plan"
         web_if = str(web_job.get("if", ""))

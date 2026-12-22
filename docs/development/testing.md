@@ -67,7 +67,7 @@ just test-system     # System lifecycle tests (Podman + built images, no HW)
 just test-hw         # Automated hardware tests (requires real USB microphone)
 just test-hw-manual  # Interactive hardware tests (requires manual unplug/replug)
 just test-hw-all     # All hardware tests (automated + manual)
-just test-smoke      # Smoke tests (built images via Testcontainers)
+just test-smoke      # Smoke tests (native station services + built fleet server image)
 just test-e2e        # End-to-end browser tests (Playwright)
 just test-box        # Station-in-a-box tests (Debian 13 + systemd under rootless Podman)
 just test            # Quick dev: Unit + Integration
@@ -208,20 +208,18 @@ that list, visible in review.
 - **Fully isolated via container network — but hardware-locked**. **Cannot** run while `just start` is active (ALSA device requires exclusive access).
 - **Never** included in CI pipelines — run manually via `just test-hw` or `just test-hw-manual`.
 
-### Smoke Tests
+### Smoke Tests (`@pytest.mark.smoke`, AS-IS)
 
-- Use `testcontainers` to start **built** container images in isolation (no `just start` needed).
-- Require images to be built first (`just build` or pipeline Stage 9).
-- Only test service health endpoints and basic connectivity (heartbeats in Redis).
+- **Native station smoke (`tests/smoke/test_native_*.py`):** Launches real Stage 2 native processes (`controller`, `processor`, `api`, `birdnet`, `bats`, `fleet-agent`, native Rust `silvasonic-recorder`, and native `caddy` serving `web/build/`) via `NativeStationHarness` on isolated temporary directories and loopback ports — zero Podman, zero Redis, zero root. Verifies `sd_notify` readiness/shutdown, `status.json` heartbeats, SQLite integrity, WAV/FLAC audio & spectrograms, SSE logs via fake `journalctl`, CSV exports, conditional `ETag`/`If-Match` writes, `writes_disabled`, and degraded fleet-agent behaviour when the fleet server is unreachable.
+- **Fleet server smoke (`tests/smoke/test_fleet.py`):** Starts the built `localhost/silvasonic_fleet:latest` container in isolation via `testcontainers` (no station network) and verifies `/api/v1/health` on both listeners, the compose `curl` healthcheck, and that the Console build is served on the admin listener only (ADR-0047).
 - Must be idempotent — running them multiple times produces the same result.
-- Do **NOT** test deep lifecycle behavior — that belongs in `system` tests.
+- Do **NOT** test deep lifecycle behavior — that belongs in `system` or `box` tests.
 
-### E2E Tests
+### E2E Tests (`@pytest.mark.e2e`, AS-IS)
 
-- Use Playwright for browser automation.
-- Test user-facing flows through the Web-Interface.
-- Screenshots on failure for debugging.
-- Planned for v0.9.0+ when the Web-Interface has sufficient coverage.
+- **`tests/e2e/test_app_recorded.py`:** Builds `web/build/` when missing or stale and runs every recorded desktop and phone Playwright spec (`web/e2e/`, `web/playwright.config.ts`) inside the pinned Playwright browser image offline (`network_mode="none"`).
+- **`tests/e2e/test_native_app_on_stack.py`:** Seeds a native station, launches native `silvasonic.api` and native `caddy` serving `web/build/` on ephemeral loopback ports, verifies audio Range/spectrogram/clip/`410 media_unavailable` endpoints through Caddy, and runs `web/e2e-stack/` (`web/playwright.stack.config.ts`) in the pinned Playwright browser image via `network_mode="host"`.
+- Needs **no built project container images** (only the pulled Playwright browser image). Traces and screenshots stay in `tmp_path` on failure and are removed on pass.
 
 ### Station-in-a-Box Tests (`@pytest.mark.box`, AS-IS)
 
@@ -320,7 +318,7 @@ The `just ci` command runs these stages in order:
 | Build Images        | Always   | `just build`                                     |
 | Build Recorder      | Yes      | `cargo build` native `silvasonic-recorder`       |
 | System Tests        | Yes      | `@pytest.mark.system` (native binary + Podman)   |
-| Smoke Tests         | Yes      | `@pytest.mark.smoke` (testcontainers + native)   |
+| Smoke Tests         | Yes      | `@pytest.mark.smoke` (native station + fleet container) |
 | E2E Tests           | Yes      | `@pytest.mark.e2e` (Playwright)                  |
 
 The Containerfile Lint also runs `ansible-lint --offline` on the deploy
@@ -344,11 +342,14 @@ there says "runs in the web job".
 
 **Build Images** labels every image it builds with a build ID of this run
 (`SILVASONIC_BUILD_ID`, label `org.silvasonic.build`) and removes the
-unnamed images earlier runs left behind (only those with the label). It
-also builds the Fleet-Agent, with or without a fleet URL, and the fleet
-server, which no station runs (`localhost/silvasonic_fleet`), so that the
-fleet's system tests run on this build. What the System and Smoke Tests then
-check:
+unnamed images earlier runs left behind (only those with the label). CI builds
+only the images that active test tiers still use: it omits `gateway` (no test
+tier starts `silvasonic_gateway` any more; native Caddy + `web/build/`
+replaced it in `smoke` and `e2e`), builds `controller`, `database-migrate`,
+`processor`, `api`, `fleet-agent`, `birdnet`, `bats`, and `fleet` when
+`system` or `images` is selected, and builds only `fleet` when only `smoke`
+needs a built image (such as a `web/**`-only change). What the System and
+Smoke Tests then check:
 
 - **Fail** before their first test: an image this build made is missing or
   carries another build's ID.
@@ -378,20 +379,21 @@ and Smoke suites using `target/debug/silvasonic-recorder` via the shared
 `silvasonic.test_utils.recorder_binary` harness (replacing the retired
 container Recorder Image Tests stage).
 
-**E2E Tests** (`tests/e2e/`) starts Redis, the API and the gateway on an
-isolated stack network and runs the Playwright browser container against it.
-After each container starts, `tests/e2e/conftest.py` reads its live IP on that
-network and writes two fixed host entries (`extra_hosts`): `api` in the
-gateway container and `test-gateway` in the browser container, keeping the
-Caddyfile and base URL unchanged. This avoids per-request lookups against the
-test network's container DNS, which timed out under the load of four browser
-workers. When Playwright exits non-zero, its 480 s wait raises, or a host-side
-HTTP check fails before the browser starts, the failure text carries the stack
-diagnostics: API and gateway log tails, `podman network inspect`, each stack
-container's live address, and from the gateway container both the container's
-`/etc/hosts` entry (`getent hosts api`) and one direct query against the
-network's name service using whichever DNS tool the image carries (or a note
-when none is present).
+**E2E Tests** (`tests/e2e/`) runs two suites inside the pinned Playwright
+browser container (pulled, not built; `tests/e2e/_browser.py`) without any
+built project container images or Redis:
+
+- `test_app_recorded.py` refreshes `web/build/` when stale and runs every
+  recorded desktop and phone spec (`web/e2e/`) offline (`network_mode="none"`).
+- `test_native_app_on_stack.py` seeds a temporary SQLite station and
+  workspace, starts native `silvasonic.api` and native `caddy` (serving
+  `web/build/`) on ephemeral `127.0.0.1` ports via `NativeStationHarness`,
+  verifies the seeded endpoints through Caddy, and runs `web/e2e-stack/` in
+  the Playwright container via `network_mode="host"`. When Playwright exits
+  non-zero, its 480 s wait raises, or a host-side HTTP check fails before the
+  browser starts, the failure text carries `NativeStationHarness.format_logs()`
+  (and any partial Playwright container logs) while keeping traces in
+  `tmp_path`.
 
 ### Path-Based Tiers (`[tool.tiers]` in `pyproject.toml`, AS-IS)
 
@@ -424,10 +426,11 @@ strictly the template's binding vocabulary (`push`, `paths.<tier>`, and
      `services/bats/src/silvasonic/bats/golden/README.md`) are listed across
      all eight active tier keys so they keep selecting **every** tier.
   2. **Web-only (`web/**` in `web`, `smoke`, and `e2e`)** — selects `unit`,
-     `web`, `smoke`, and `e2e` only (`smoke` verifies the Station app in
-     `gateway`, the Console in `fleet`, and native `web/build`; `smoke` and
-     `e2e` trigger `Build Images`, while `integration`, `system`, the `rust`
-     job, PR `release`, and `venv-proof` are skipped). Files under `web/` read
+     `web`, `smoke`, and `e2e` only (`smoke` verifies the Console in `fleet`
+     and native `web/build`, triggering `Build Images` for `fleet` only; `e2e`
+     uses native API/Caddy plus the pulled Playwright image and needs no built
+     project image, while `integration`, `system`, the `rust` job, PR
+     `release`, and `venv-proof` are skipped). Files under `web/` read
      outside `web/` and `tests/e2e/` (the generated API types
      `web/src/lib/api/schema.d.ts` and `web/src/lib/api/fleet-schema.d.ts`,
      plus `web/scripts/e2e-container.mjs`) are listed across all eight active
@@ -445,7 +448,8 @@ the Python, YAML, workflow, and Containerfile static stages of `check --full`
 always run (while `Rust Static` follows the `rust` tier), every omitted tier
 stage prints one line (`skipped (no changed path needs it)`),
 `Build Images` runs only when a selected stage needs images (`images`, `system`,
-`smoke`, or `e2e`), and `Build Recorder` runs only when `system` or `smoke` is
+or `smoke` — building only `fleet` when `system` and `images` are not selected),
+and `Build Recorder` runs only when `system` or `smoke` is
 selected. Inspect what a diff selects at any time with:
 
 ```bash
@@ -465,8 +469,9 @@ then emits shared outputs for every downstream job:
   documentation changed. Installs `podman-compose` for compose unit tests, with
   no Podman daemon, container builds, Rust toolchain, or Playwright image.
 - **`ci` (`Full Pipeline (ci)`, required check)** — runs `just ci-rest` with
-  `TIERS_BASE` (installing Rust/audio tools only when `need_recorder == 'true'`
-  and Node/pnpm/Playwright only when `need_e2e == 'true'`). Skipped at job level
+  `TIERS_BASE` (installing native `caddy` for native smoke/E2E, Rust/audio
+  tools only when `need_recorder == 'true'`, and Node/pnpm, `web/build/`, and
+  Playwright only when `need_e2e == 'true'`). Skipped at job level
   only when both `plan` and `fast` succeeded and `run_full != 'true'`
   (`local-ci=success` on the PR head or no full-job tier selected). Whenever
   `plan` or `fast` ends in any non-`success` state (`failure`, `cancelled`, or
@@ -593,7 +598,8 @@ Test names should describe the **expected behavior**, not the implementation det
 | --- | --- | --- | --- |
 | `unit` | None | None | Mocked |
 | `integration` | `testcontainers` | Random (auto) | Mocked |
-| `smoke` | `testcontainers` | `smoke_network` (random) | Mocked |
+| `smoke` | Native processes + `fleet` container | Loopback + isolated tmpfs | Mocked |
+| `e2e` | Native API/Caddy + Playwright container | Loopback (`host`) / `none` | Mocked |
 | `system` | Podman CLI | `silvasonic-test-{run_id}` (per test) | Mocked |
 | `system_hw_auto` | Podman CLI | `silvasonic-hw-test-{session_id}` (per session) | **Locked (Exclusive)** |
 | `system_hw_manual` | Podman CLI | `silvasonic-hw-test-{session_id}` (per session) | **Locked (Exclusive)** |

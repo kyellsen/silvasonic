@@ -169,7 +169,7 @@ test-rust:
 test-int *args:
     @{{ BOOTSTRAP_PYTHON }} scripts/test.py integration {{args}}
 
-# 💨 Smoke tests (testcontainers — self-contained, no 'just start' needed)
+# 💨 Smoke tests (native station services + built fleet server image)
 test-smoke:
     @{{ BOOTSTRAP_PYTHON }} scripts/test.py smoke
 

@@ -25,18 +25,19 @@ which the summary shows as WARN. On GitHub the job ``ci`` sets that, because
 the job ``web`` runs the same gate; there the summary says so instead. A
 missing hadolint or ansible-lint shows WARN with its name, never PASS.
 
-Smoke tests are self-contained via testcontainers — no need to
-start/stop the real compose stack.
+Smoke tests run native station services plus the built fleet server image —
+no need to start/stop the real compose stack.
 """
 
 import argparse
+import functools
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 import tiers
@@ -435,29 +436,30 @@ def _stage_clear() -> None:
     clear.main(dry_run=False)
 
 
-def _stage_build() -> None:
+def _stage_build(services: Sequence[str] | None = None) -> None:
     """Stage 9: Build container images, each labelled with this run's build ID.
 
     The system and smoke stages check the label, so that they never test an
-    older build that happens to carry the same name.
+    older build that happens to carry the same name. When ``services`` is
+    provided (such as ``("fleet",)`` for a web-only change), only those images
+    are built.
     """
     import build
 
     os.environ[build.BUILD_ID_VAR] = uuid.uuid4().hex
-    build.main()
+    if services is None:
+        build.main()
+    else:
+        build.main(services)
 
 
 def _stage_smoke_tests() -> int:
-    """Stage 11: Smoke tests via testcontainers (self-contained).
-
-    Testcontainers spins up isolated, ephemeral containers with
-    random ports. No compose start/stop needed, no port conflicts.
-    """
+    """Stage 11: Smoke tests (native station services + built fleet server image)."""
     return _run_pytest_stage(cmd_smoke, "Smoke Tests")
 
 
 def _stage_e2e_tests() -> None:
-    """Stage 13: End-to-end browser tests: the Station app on the stack (tests/e2e/)."""
+    """Stage 13: End-to-end browser tests (recorded specs + native API/Caddy stack)."""
     configure_podman_env()
     configure_blas_env()
     configure_test_tmpdir()
@@ -501,6 +503,36 @@ def main(argv: list[str] | None = None) -> None:
     ensure_initialized()
     configure_podman_env()
 
+    cfg = tiers.load_tiers_config(PROJECT_ROOT)
+    push_stage_names = _PUSH_GATE_STAGES | {
+        _TIER_TO_STAGE[tier] for tier in cfg.push if tier in _TIER_TO_STAGE
+    }
+
+    selection: tiers.TierSelection | None = None
+    build_services: tuple[str, ...] | None = None
+    if not args.full:
+        raw_base = args.base if args.base is not None else os.environ.get(tiers.TIERS_BASE_VAR, "")
+        ref = os.environ.get("GITHUB_REF", "")
+        if raw_base.strip():
+            selection = tiers.resolve_change_tiers(
+                base=raw_base,
+                head="HEAD",
+                ref=ref,
+                config=cfg,
+                cwd=PROJECT_ROOT,
+            )
+            print(f"  🎯 Tier selection ({raw_base.strip()[:12]}..HEAD): {selection.reason}")
+            if tiers.needs_images(selection.tiers) and not tiers.needs_full_images(
+                selection.tiers, all_selected=selection.all_selected
+            ):
+                import build
+
+                build_services = (build.FLEET_SERVER,)
+
+    build_stage: Callable[[], StageReturn] = (
+        _stage_build if build_services is None else functools.partial(_stage_build, build_services)
+    )
+
     all_stages: list[tuple[str, Callable[[], StageReturn]]] = [
         ("Lock-File Check", _stage_lock_check),
         ("Dep Audit", _stage_dep_audit),
@@ -520,17 +552,12 @@ def main(argv: list[str] | None = None) -> None:
         ("Rust Tests", run_rust_tests),
         ("Integration Tests", _stage_integration_tests),
         ("Clear", _stage_clear),
-        ("Build Images", _stage_build),
+        ("Build Images", build_stage),
         ("Build Recorder", build_recorder_binary),
         ("System Tests", _stage_system_tests),
         ("Smoke Tests", _stage_smoke_tests),
         ("E2E Tests", _stage_e2e_tests),
     ]
-
-    cfg = tiers.load_tiers_config(PROJECT_ROOT)
-    push_stage_names = _PUSH_GATE_STAGES | {
-        _TIER_TO_STAGE[tier] for tier in cfg.push if tier in _TIER_TO_STAGE
-    }
 
     if args.mode == "push":
         mode_stages = [stage for stage in all_stages if stage[0] in push_stage_names]
@@ -540,22 +567,11 @@ def main(argv: list[str] | None = None) -> None:
         mode_stages = all_stages
 
     skipped_reasons: dict[str, str] = {}
-    if not args.full:
-        raw_base = args.base if args.base is not None else os.environ.get(tiers.TIERS_BASE_VAR, "")
-        ref = os.environ.get("GITHUB_REF", "")
-        if raw_base.strip():
-            selection = tiers.resolve_change_tiers(
-                base=raw_base,
-                head="HEAD",
-                ref=ref,
-                config=cfg,
-                cwd=PROJECT_ROOT,
-            )
-            print(f"  🎯 Tier selection ({raw_base.strip()[:12]}..HEAD): {selection.reason}")
-            skipped_reasons = tiers.stage_skip_reasons(
-                [name for name, _ in mode_stages],
-                selection,
-            )
+    if selection is not None:
+        skipped_reasons = tiers.stage_skip_reasons(
+            [name for name, _ in mode_stages],
+            selection,
+        )
 
     from pipeline import run_pipeline
 

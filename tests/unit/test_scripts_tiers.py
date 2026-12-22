@@ -322,8 +322,8 @@ class TestRealPathTable:
             ["tests/unit/test_scripts_check.py"],
             ["tests/integration/test_worker_pull_query.py"],
             ["tests/system/test_controller_lifecycle.py"],
-            ["tests/smoke/test_health.py"],
-            ["tests/e2e/test_app_on_stack.py"],
+            ["tests/smoke/test_native_health.py"],
+            ["tests/e2e/test_native_app_on_stack.py"],
             ["contracts/release-manifest/schema.json"],
         ],
     )
@@ -335,6 +335,27 @@ class TestRealPathTable:
         expected = cfg.all_tiers | {"box"} if expects_box else cfg.all_tiers
         assert selection.tiers == expected
         assert selection.all_selected is True
+
+    def test_e2e_alone_needs_no_built_images_while_smoke_needs_fleet_only(self) -> None:
+        """``e2e`` uses no built project images; ``smoke`` alone needs only ``fleet``."""
+        assert tiers.needs_images(frozenset({"unit", "e2e"})) is False
+        assert tiers.needs_images(frozenset({"unit", "web", "e2e"})) is False
+        assert tiers.needs_images(frozenset({"unit", "web", "smoke", "e2e"})) is True
+        assert (
+            tiers.needs_full_images(frozenset({"unit", "web", "smoke", "e2e"}), all_selected=False)
+            is False
+        )
+        assert tiers.needs_full_images(frozenset({"unit", "system"}), all_selected=False) is True
+        assert tiers.needs_full_images(frozenset({"unit", "images"}), all_selected=False) is True
+        assert tiers.needs_full_images(frozenset({"unit"}), all_selected=True) is True
+        assert (
+            tiers.stage_required("Build Images", frozenset({"unit", "e2e"}), all_selected=False)
+            is False
+        )
+        assert (
+            tiers.stage_required("Build Images", frozenset({"unit", "smoke"}), all_selected=False)
+            is True
+        )
 
     def test_push_tier_is_never_narrowed_away(self) -> None:
         """``[tool.tiers].push`` stays in every selection even when absent from ``paths``."""
@@ -1268,7 +1289,6 @@ class TestRestPipelineSubprocessArgv:
             [*prefix, "build", "database-migrate"],
             [*prefix, "build", "processor"],
             [*prefix, "build", "api"],
-            [*prefix, "build", "gateway"],
             [*prefix, "--profile", "fleet", "build", "fleet-agent"],
             [*prefix, "--profile", "managed", "build", "birdnet"],
             [*prefix, "--profile", "managed", "build", "bats"],
@@ -1407,7 +1427,7 @@ class TestRestPipelineSubprocessArgv:
             ]
         ]
         assert rec["built_services_env"] == (
-            "controller,database-migrate,processor,api,gateway,fleet-agent,birdnet,bats,fleet"
+            "controller,database-migrate,processor,api,fleet-agent,birdnet,bats,fleet"
         )
 
         # Build Recorder
@@ -1457,7 +1477,8 @@ class TestRestPipelineSubprocessArgv:
     def test_web_only_selected_vs_unselected_emits_exact_argv_for_smoke_and_e2e_only(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Web-only selects build/recorder/smoke/e2e with exact argv and skips int/system."""
+        """Web-only builds only ``fleet`` (no station images) and runs recorder/smoke/e2e."""
+        import build
         import test as test_mod
 
         rec = self._run_rest_with_spies(
@@ -1465,8 +1486,23 @@ class TestRestPipelineSubprocessArgv:
             changed=("web/src/routes/+page.svelte",),
             ci_argv=["--mode", "rest"],
         )
-        assert rec["compose_cmds"] == self._expected_build_compose_argvs()
-        assert len(rec["podman_build_cmds"]) == 1
+        assert rec["compose_cmds"] == []
+        build_id = rec["build_id_env"]
+        assert isinstance(build_id, str) and len(build_id) == 32
+        assert rec["podman_build_cmds"] == [
+            [
+                "podman",
+                "build",
+                "--tag",
+                build.FLEET_SERVER_IMAGE,
+                "--file",
+                build.FLEET_SERVER_CONTAINERFILE,
+                "--label",
+                f"{build.BUILD_LABEL}={build_id}",
+                ".",
+            ]
+        ]
+        assert rec["built_services_env"] == "fleet"
         assert rec["recorder_cmds"] == [
             ["/usr/bin/cargo", "build", "--bin", "silvasonic-recorder", "--locked"]
         ]

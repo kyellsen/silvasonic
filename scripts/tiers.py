@@ -50,7 +50,12 @@ ZERO_SHA = "0" * 40
 SKIP_REASON_NO_PATH = "no changed path needs it"
 
 #: Tiers whose stages require built container images.
-IMAGE_NEEDING_TIERS: frozenset[str] = frozenset({"images", "system", "smoke", "e2e"})
+#: ``smoke`` needs only the ``fleet`` server image (``tests/smoke/test_fleet.py``);
+#: ``e2e`` uses native API + native Caddy plus the pulled Playwright browser image.
+IMAGE_NEEDING_TIERS: frozenset[str] = frozenset({"images", "system", "smoke"})
+
+#: Tiers whose stages require the full CI image set (station containers + ``fleet``).
+FULL_IMAGE_TIERS: frozenset[str] = frozenset({"images", "system"})
 
 #: Tiers whose stages require the native Rust Recorder binary.
 RECORDER_NEEDING_TIERS: frozenset[str] = frozenset({"system", "smoke"})
@@ -395,6 +400,11 @@ def docs_touched(paths: Sequence[str], *, all_selected: bool = False) -> bool:
 def needs_images(selected: frozenset[str]) -> bool:
     """Return whether any selected tier requires built container images."""
     return bool(selected & IMAGE_NEEDING_TIERS)
+
+
+def needs_full_images(selected: frozenset[str], *, all_selected: bool = False) -> bool:
+    """Return whether ``selected`` needs the full CI image set (not just ``fleet``)."""
+    return all_selected or bool(selected & FULL_IMAGE_TIERS)
 
 
 def needs_recorder(selected: frozenset[str]) -> bool:
