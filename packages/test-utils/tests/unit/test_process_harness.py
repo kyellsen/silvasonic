@@ -332,8 +332,7 @@ class TestStatusFileReadiness:
     ) -> None:
         script = textwrap.dedent(
             """
-            import importlib.util
-import json, os, signal, time
+            import json, os, signal, time
             from pathlib import Path
 
             stop = False

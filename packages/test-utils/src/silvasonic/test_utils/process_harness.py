@@ -731,7 +731,7 @@ def write_fake_journalctl(
 
 #: First Caddy version supporting ``basic_auth`` (below this uses ``basicauth``).
 _CADDY_BASIC_AUTH_MIN_VERSION = (2, 8, 0)
-_CADDY_VERSION_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$")
+_CADDY_VERSION_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:[-+][0-9A-Za-z.+~-]+)?$")
 _CADDY_AUTH_DIRECTIVE_RE = re.compile(r"^([ \t]*)(?:basic_auth|basicauth)([ \t]+)")
 
 
