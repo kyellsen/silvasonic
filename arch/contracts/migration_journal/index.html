@@ -4863,7 +4863,7 @@
 <li><strong><code>release</code></strong> (optional string or <code>null</code>): Release identifier (<code>SILVASONIC_RELEASE_VERSION</code>) that ran the migration, if known.</li>
 <li><strong><code>recorded_at</code></strong> (UTC RFC 3339 timestamp, required): Informational timestamp when the <code>intent</code> entry was written.</li>
 <li><strong><code>applied_at</code></strong> (optional UTC RFC 3339 timestamp or <code>null</code>): Informational timestamp when <code>state</code> transitioned to <code>"applied"</code>.</li>
-<li><strong><code>hold</code></strong> (optional boolean, default <code>false</code>): When <code>true</code>, the recover unit refuses to restore this entry's backup (<strong>AS-IS</strong>). Setting <code>hold: true</code> from <code>install.py rollback --keep-database</code> is <strong>TO-BE (P2)</strong>; until P2, <code>install.py rollback --keep-database</code> does not write <code>hold: true</code> into <code>migration-journal.json</code>.</li>
+<li><strong><code>hold</code></strong> (optional boolean, default <code>false</code>): When <code>true</code>, the recover unit refuses to restore this entry's backup with exit code <code>12</code> (<strong>AS-IS</strong>); <code>install.py rollback --keep-database</code> sets <code>hold: true</code> on the candidate entry before leaving target Stage 2 services stopped (<strong>AS-IS</strong>).</li>
 </ul>
 <h3 id="32-kind-restore-migrationjournalrestoreentry">3.2 <code>kind: "restore"</code> (<code>MigrationJournalRestoreEntry</code>)<a class="headerlink" href="#32-kind-restore-migrationjournalrestoreentry" title="Permanent link">&para;</a></h3>
 <ul>
