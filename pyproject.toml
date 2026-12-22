@@ -219,6 +219,7 @@ markers = [
     "e2e: browser tests via playwright running against recorded specs or native API/Caddy.",
     "smoke: quick health checks on native station services and the built fleet server image.",
     "box: station-in-a-box system tests (Debian 13 + systemd under rootless Podman).",
+    "vm: station VM tests (Debian 13 under QEMU with virtual sound card and A/B slot rig).",
 ]
 filterwarnings = [
     # testcontainers uses deprecated @wait_container_is_ready internally

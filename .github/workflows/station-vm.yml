@@ -1,0 +1,138 @@
+name: Station VM
+
+# Proves the real Stage 2 native release bundle on a Debian 13 (Trixie) QEMU VM
+# with virtual sound card (snd-aloop / snd-dummy), udev Recorder activation,
+# hot-plug, real QEMU power cuts (mid-segment, mid-migration, post-migration),
+# ten-boot Recorder startup baseline for ADR-0056 P3, and the ADR-0056 §6.3 A/B
+# slot rig (ROADMAP Stage 2b (3), ADR-0056 §6.1 & §6.3).
+#
+# Not a required status check. Runs on release tags (v*), manual dispatch, and
+# pull requests touching deploy/native/**, bundle builders, SQL migrations, or
+# the VM harness itself.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Git ref (branch, tag, or full commit SHA) to test; defaults to the workflow ref"
+        required: false
+        type: string
+  pull_request:
+    branches: ["main"]
+    paths:
+      - "deploy/native/**"
+      - "scripts/build_release.py"
+      - "scripts/build_venv.py"
+      - "packages/core/src/silvasonic/core/database/migrations/**"
+      - "tests/vm/**"
+      - "packages/test-utils/src/silvasonic/test_utils/station_vm/**"
+      - "packages/test-utils/src/silvasonic/test_utils/station_box/bundle.py"
+      - ".github/workflows/station-vm.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: station-vm-${{ inputs.ref || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  station-vm:
+    name: Station VM (Debian 13 + QEMU + A/B slot rig)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - name: Install QEMU, OVMF, xorriso, and Podman
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            openssh-client \
+            ovmf \
+            podman \
+            qemu-system-x86 \
+            qemu-utils \
+            xorriso
+          if [ -e /dev/kvm ]; then
+            sudo chmod 666 /dev/kvm
+            echo "KVM acceleration enabled (/dev/kvm)"
+          else
+            echo "KVM unavailable; QEMU will fall back to TCG"
+          fi
+          qemu-system-x86_64 --version
+          podman --version
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+
+      - name: Setup just
+        uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
+        with:
+          just-version: "1.59.0"
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: web/package.json
+
+      - name: Setup Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+
+      - name: Sync Python test environment
+        run: |
+          set -euo pipefail
+          uv sync --frozen
+
+      - name: Build Station web app
+        working-directory: web
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm run build
+          test -f build/index.html
+
+      - name: Pull pinned Debian 13 builder images
+        env:
+          RUST_DEBIAN13_IMAGE: docker.io/library/rust:1.100-slim-trixie@sha256:391b75c3f92c9be38199a8c5b93a4e05394f1b33e288aac99f327706f918a578
+          UV_IMAGE: ghcr.io/astral-sh/uv:0.13.13
+        run: |
+          set -euo pipefail
+          podman pull --platform linux/amd64 "$RUST_DEBIAN13_IMAGE"
+          podman pull --platform linux/amd64 "$UV_IMAGE"
+
+      - name: Build station VM base/slot images and Stage 2 bundle (all downloads here)
+        run: |
+          set -euo pipefail
+          just build-vm
+
+      - name: Run station VM suite offline
+        env:
+          SILVASONIC_VM_BASELINE_OUT: .tmp/vm-baselines/recorder-boot-baseline.json
+        run: |
+          set -euo pipefail
+          just test-vm
+
+      - name: Upload ten-boot Recorder startup baseline
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: recorder-boot-baseline
+          path: .tmp/vm-baselines/recorder-boot-baseline.json
+          if-no-files-found: warn
+          retention-days: 30

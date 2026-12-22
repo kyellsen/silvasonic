@@ -14,6 +14,7 @@ Usage:
     python3 scripts/test.py smoke         # native station + fleet server smoke tests
     python3 scripts/test.py e2e           # Playwright browser tests
     python3 scripts/test.py box           # station-in-a-box (Debian 13 + systemd)
+    python3 scripts/test.py vm            # station VM (Debian 13 under QEMU)
     python3 scripts/test.py all           # all non-HW tests (unit+rust+int+system+smoke+e2e)
 """
 
@@ -53,6 +54,8 @@ INTEGRATION_WORKERS = int(os.environ.get("SILVASONIC_INTEGRATION_WORKERS", "6"))
 SYSTEM_WORKERS = int(os.environ.get("SILVASONIC_SYSTEM_WORKERS", "6"))
 # Station-in-a-box: 4 parallel systemd containers fit a 4-core runner (R7).
 BOX_WORKERS = int(os.environ.get("SILVASONIC_BOX_WORKERS", "4"))
+# Station VM: sequential by default so ten-boot timing and QEMU RAM stay clean.
+VM_WORKERS = int(os.environ.get("SILVASONIC_VM_WORKERS", "1"))
 # Upper bound for `station_box prepare` (box image + Stage 2 bundle + derived variants, L3).
 BOX_PREPARE_TIMEOUT_S = float(os.environ.get("SILVASONIC_BOX_PREPARE_TIMEOUT_S", "2400"))
 
@@ -318,6 +321,30 @@ def cmd_box() -> list[str]:
         "--tb=short",
         "-v",
     ]
+
+
+def cmd_vm() -> list[str]:
+    """Build the pytest command for station VM tests (offline; run `just build-vm` first)."""
+    cmd = [
+        "uv",
+        "run",
+        "pytest",
+        *tier_dirs("vm"),
+        "-m",
+        "vm",
+        "-p",
+        "no:cov",
+        "--override-ini",
+        'addopts="--import-mode=importlib"',
+        "--override-ini",
+        "timeout=1200",
+        "--durations=10",
+        "--tb=short",
+        "-v",
+    ]
+    if VM_WORKERS > 1:
+        cmd.extend(["-n", str(VM_WORKERS)])
+    return cmd
 
 
 def cmd_test(*, cov: bool = False) -> list[str]:
@@ -700,6 +727,11 @@ def run_box() -> int:
     return _pytest("Box", cmd_box(), extra_env=prepared_env)
 
 
+def run_vm() -> int:
+    """Run station VM tests offline against images prepared by ``just build-vm`` (R1)."""
+    return _pytest("VM", cmd_vm())
+
+
 def run_rust() -> int:
     """Run Rust workspace tests (``cargo test``). Returns exit code."""
     print_header("Running tests: Rust")
@@ -787,6 +819,7 @@ SUITES: dict[str, Callable[[], int]] = {
     "smoke": run_smoke,
     "e2e": run_e2e,
     "box": run_box,
+    "vm": run_vm,
     "test": run_test,
     "all": run_all,
     "cov-all": run_cov_all,
@@ -818,10 +851,10 @@ def main() -> None:
         print_error(f"--cov is not supported for '{suite}' (supported: {supported})")
         sys.exit(2)
 
-    # Box tests run inside isolated Debian 13 containers and must not trigger
+    # Box and VM tests run inside isolated Debian 13 guests and must not trigger
     # scripts/setup.py implicitly (D5: avoids printing generated .env credentials
     # or creating ~/workspaces inside a fresh clone).
-    if suite != "box":
+    if suite not in ("box", "vm"):
         ensure_initialized()
     configure_podman_env()
     configure_blas_env()

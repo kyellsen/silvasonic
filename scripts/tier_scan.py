@@ -34,6 +34,7 @@ TEST_TIERS = frozenset(
         "smoke",
         "e2e",
         "box",
+        "vm",
     }
 )
 #: The tiers a directory may hold, by path prefix (docs/development/testing.md §2).
@@ -43,6 +44,7 @@ ROOT_TIER_DIRECTORIES: dict[str, frozenset[str]] = {
     "tests/smoke/": frozenset({"smoke"}),
     "tests/e2e/": frozenset({"e2e"}),
     "tests/box/": frozenset({"box"}),
+    "tests/vm/": frozenset({"vm"}),
 }
 #: Tiers a ``tests/<tier>/`` directory holds anywhere: in the root, a service, a package.
 NESTED_TIER_DIRECTORIES: dict[str, frozenset[str]] = {

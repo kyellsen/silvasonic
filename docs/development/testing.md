@@ -16,6 +16,7 @@ Every test function **MUST** have exactly one marker. Tests without a marker wil
 | `smoke` | ✅ | < 30s total |
 | `e2e` | ✅ | < 60s/test |
 | `box` | ❌ Dedicated workflow (`station-box.yml`) | < 15 min total (4 cores, once bundle exists) |
+| `vm` | ❌ Dedicated workflow (`station-vm.yml`) | < 30 min total (KVM, once VM images exist) |
 | `system_hw_auto` | ❌ Never | < 60s/test |
 | `system_hw_manual` | ❌ Never | < 60s/test |
 
@@ -41,6 +42,7 @@ Only cross-cutting tests (multi-service, stack-level) belong in root `tests/`.
 | `tests/system/` | `.system`, `.system_hw_auto`, `.system_hw_manual` |
 | `tests/e2e/` | `@pytest.mark.e2e` |
 | `tests/box/` | `@pytest.mark.box` |
+| `tests/vm/` | `@pytest.mark.vm` |
 
 > [!IMPORTANT]
 > Mixing markers in a single directory is **FORBIDDEN**.
@@ -70,6 +72,8 @@ just test-hw-all     # All hardware tests (automated + manual)
 just test-smoke      # Smoke tests (native station services + built fleet server image)
 just test-e2e        # End-to-end browser tests (Playwright)
 just test-box        # Station-in-a-box tests (Debian 13 + systemd under rootless Podman)
+just build-vm        # Build Debian 13 station VM base/slot images and Stage 2 bundle once per content
+just test-vm         # Station VM tests offline (QEMU: udev, hot-plug, power cuts, baseline, slot rig)
 just test            # Quick dev: Unit + Integration
 just test-all        # All tests except hardware (Unit+Int+System+Smoke+E2E)
 just test-cov-all    # Combined coverage map (Unit+Int+System+Smoke+E2E)
@@ -231,6 +235,16 @@ Exercises the real Stage 2 native release bundle on Debian 13 under systemd (ROA
 - **Offline stand-in models & kill limits:** Models are never downloaded. Tests exercise `install.py --offline-models --models-cache` with deterministic stand-in files (direct + archive member) and unreachable `https://127.0.0.1:1/` URLs, leaving upstream HTTPS model downloads, large-archive I/O, and live ML inference weights outside this tier (covered by `test_model_assets.py` and the pipeline tests). Likewise, `podman kill --signal=SIGKILL` abruptly kills all processes in the box without discarding host kernel page-cache writes, so missing `fsync`/rename durability against physical power loss stays unproved here.
 - **Cases (`tests/box/`):** (a) fresh install into a pre-seeded root and `accept_station.py`, (b) update to a second bundle with active stand-in Recorder, (c) automatic rollback when a service fails after the switch (keeping the stand-in Recorder recording), (d) manual `rollback` (keeping the stand-in Recorder recording), (e) hard container `SIGKILL` + restart during unpack, after the switch, and between a pre-switch migration and the switch, where the station must come back on its own, (f) update across a schema change, rollback (`--restore-database`), and update again over seeded `recordings`/`detections`/`settings` rows for both a synthetic `N -> N+1 -> N -> N+1` upgrade and the real `N-1 -> N -> N-1 -> N` migration built with the product migrator, (g) ADR-0056 P2 transient migration, `/var/lib/silvasonic-install` records, set-aside pruning, hold, and rollback across the record move with a real `v0.9.5` legacy installer update, and (h) ADR-0056 P3 truly empty Debian 13 root (refusing missing `gateway.env` before changing anything, then provisioning UID/GID `450` and directories with only `gateway.env`, verifying `RequiresMountsFor=` and Recorder `critical-chain`), operator-only `station.env` update and rollback preserving existing user UID/GID and directory modes, deviating `station.env` with `silvasonic-network-helper.service` started and restarted without creating anything under `/var/lib/silvasonic` or `/run/silvasonic`, and rollback to the real pre-P3 release (`156a7291`) followed by running its own installer and re-upgrading. Missing or unusable Podman fails the tier instead of silently skipping.
 - **Triggering (`just test-box`, `.github/workflows/station-box.yml`):** Path-scoped in `[tool.tiers.paths].box` so only `deploy/native/**`, `scripts/build_release.py`, `scripts/build_venv.py`, SQL migrations, and the box itself select it on pull requests; always runs on `v*` tags and manual dispatch. Not yet a required check.
+
+### Station VM Tests (`@pytest.mark.vm`, AS-IS)
+
+Runs the real Stage 2 native release bundle on a headless Debian 13 (Trixie) QEMU virtual machine (ROADMAP Stage 2b (3), ADR-0056 §6.1 & §6.3) outside the default CI tiers:
+
+- **Two commands, rootless on host, downloads in build only:** `just build-vm` (`python -m silvasonic.test_utils.station_vm build`) downloads the pinned Debian 13 `generic` cloud image (URL and SHA-512 in `packages/test-utils/src/silvasonic/test_utils/station_vm/assets/cloud_image_pins.json`; `generic`, never `genericcloud` whose kernel disables `CONFIG_SOUND`), names every download in its output, provisions the content-keyed base VM disk and ADR-0056 §6.3 A/B slot disk once per content, and reuses `silvasonic.test_utils.station_box.bundle` to build the Stage 2 release bundle and derived variants. `just test-vm` (`scripts/test.py vm`) performs zero downloads, boots ephemeral QCOW2 overlays with `-display none`, KVM where `/dev/kvm` exists (TCG fallback otherwise), a runtime-chosen loopback SSH port, and `-nic user,restrict=on`, and fails loudly if QEMU or prepared images are missing.
+- **Virtual sound card & known signal:** Prefers `snd-aloop` (with `snd-dummy` fallback if absent, reporting which module the kernel ships). A test-only udev rule starts the unmodified `silvasonic-recorder@vm-loopback-0.service` template unit, while a guest signal feeder drives a 1000 Hz sine wave into `hw:Loopback,0,0` so tests decode recorded `.flac` segments and verify non-silent tone energy rather than zeros.
+- **Cases (`tests/vm/test_station_vm.py`):** (a) fresh install onto a blank Debian 13 image, Recorder started by udev, FLAC segments written with verified tone; (b) virtual sound card hot-unplugged and re-plugged via sysfs `unbind`/`bind` while recording; (c) real QEMU `SIGKILL` power cuts mid-segment, during an in-flight schema migration, and between migration and switch (every unit back up, at most the open segment lost, database integrity ok and accepted); (d) Recorder kernel-start to `pipeline.starting` monotonic latency measured over ten boots and saved to `.tmp/vm-baselines/recorder-boot-baseline.json` (or `$SILVASONIC_VM_BASELINE_OUT`) as the baseline ADR-0056 P3 compares with; plus a strict `xfail` for ADR-0056 F11 on a truly blank root.
+- **A/B slot rig (ADR-0056 §6.3):** Four-partition GPT disk (`SILVA_ESP`, `SILVA_ROOT_A`, `SILVA_ROOT_B`, `SILVA_DATA`) with an attempt-counting GRUB EFI `grubenv` boot loader standing in for Raspberry Pi 5 `tryboot`. Proves root A boots with shared `/var/lib/silvasonic` and `/etc/silvasonic`, root B boots and confirms, and a root B that never confirms exhausts its attempts and automatically falls back to root A.
+- **Triggering (`.github/workflows/station-vm.yml`):** Dedicated non-required workflow running on `v*` tags, manual `workflow_dispatch`, and pull requests touching `deploy/native/**`, bundle builders, SQL migrations, or the VM harness itself, uploading `recorder-boot-baseline.json` as an artifact.
 
 ---
 
