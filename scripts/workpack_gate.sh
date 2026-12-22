@@ -14,7 +14,8 @@
 #      package changed Python under packages/ or services/, a file under
 #      tests/integration/, a migration, or a file under fixtures/ (needs the
 #      user's Podman socket; skipped with one line without one)
-#   6. cargo fmt, clippy and test, when the package changed Rust
+#   6. cargo fmt, clippy and test, when the package changed Rust; the Rust test
+#      of the native units alone, when it changed deploy/native/ only
 #   7. the web gate and the recorded browser specs (via the pytest script), when
 #      the package changed web/ (the browser run needs the user's Podman socket
 #      and is skipped without one)
@@ -147,17 +148,26 @@ if touched "$integration_trigger"; then
   fi
 fi
 
-if [ -f Cargo.toml ] && touched '^(crates/|Cargo\.(toml|lock)$)'; then
+cargo_environment() {
   [ -d "$PWD/.tmp/cargo-home" ] && export CARGO_HOME=$PWD/.tmp/cargo-home
   if command -v brew > /dev/null; then
     PKG_CONFIG_PATH="$(brew --prefix)/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
     export PKG_CONFIG_PATH
   fi
+}
+
+if [ -f Cargo.toml ] && touched '^(crates/|Cargo\.(toml|lock)$)'; then
+  cargo_environment
   step "cargo fmt" cargo_fmt.txt cargo fmt --all -- --check
   step "cargo clippy" cargo_clippy.txt "${heavy[@]}" \
     cargo clippy --workspace --all-targets --offline --locked -- -D warnings
   step "cargo test" cargo_test.txt "${heavy[@]}" \
     cargo test --workspace --offline --locked -j 4
+elif [ -f Cargo.toml ] && touched '^deploy/native/'; then
+  # One Rust test pins the native units, the udev rule and their README.
+  cargo_environment
+  step "cargo test (native units)" cargo_test.txt "${heavy[@]}" \
+    cargo test --offline --locked -j 4 -p silvasonic-recorder --test native_units
 fi
 
 if touched '^web/'; then
