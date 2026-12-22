@@ -2260,6 +2260,111 @@ class TestStage2InstallHostFilesDropinsAndBoundary:
             json.loads(state_path.read_text(encoding="utf-8")).get("stage2_start_pending") is False
         )
 
+    def test_install_after_no_start_target_restarts_caddy_with_the_managed_caddyfile(
+        self, tmp_path: Path
+    ) -> None:
+        """Found in the station box: Caddy kept its old configuration, without our login."""
+        root, _ = _setup_station_root(tmp_path)
+        bin_dir, log_file, _ = _install_fake_tools(tmp_path, root=root)
+        _init_station_env(bin_dir, root)
+        tb1, _ = _build_stage2_tarball(tmp_path, stage=2, version="0.13.0", commit="1" * 40)
+        tb2, _ = _build_stage2_tarball(tmp_path, stage=2, version="0.13.0", commit="2" * 40)
+        code, out = _run_installer(
+            bin_dir,
+            ["--root", str(root), "install", "--skip-models", "--no-start-target", str(tb1)],
+        )
+        assert code == 0, out
+        log_file.write_text("", encoding="utf-8")
+
+        code, out = _run_installer(
+            bin_dir, ["--root", str(root), "install", "--skip-models", str(tb2)]
+        )
+        assert code == 0, out
+        calls = [c["args"] for c in _read_calls(log_file) if c["tool"] == "systemctl"]
+        assert ["restart", "caddy.service"] in calls, calls
+
+        # With nothing pending and the same web bundle, Caddy is left alone.
+        log_file.write_text("", encoding="utf-8")
+        code, out = _run_installer(bin_dir, ["--root", str(root), "rollback"])
+        assert code == 0, out
+        calls = [c["args"] for c in _read_calls(log_file) if c["tool"] == "systemctl"]
+        assert ["restart", "silvasonic.target"] in calls, calls
+        assert ["restart", "caddy.service"] not in calls, calls
+
+    def test_repeated_rollback_clears_marker_and_completes_an_interrupted_one(
+        self, tmp_path: Path
+    ) -> None:
+        """Found in the station box: the marker stayed set, and acceptance failed for good."""
+        root, _ = _setup_station_root(tmp_path)
+        bin_dir, log_file, _ = _install_fake_tools(tmp_path, root=root)
+        _init_station_env(bin_dir, root)
+        for commit in ("1" * 40, "2" * 40):
+            tb, _ = _build_stage2_tarball(tmp_path, stage=2, version="0.13.0", commit=commit)
+            code, out = _run_installer(
+                bin_dir, ["--root", str(root), "install", "--skip-models", str(tb)]
+            )
+            assert code == 0, out
+        state_path = root / "opt" / "silvasonic" / "managed-host-files.json"
+
+        def rollback() -> tuple[dict[str, Any], list[list[str]], Any]:
+            log_file.write_text("", encoding="utf-8")
+            code, out = _run_installer(bin_dir, ["--root", str(root), "rollback"])
+            assert code == 0, out
+            calls = [c["args"] for c in _read_calls(log_file) if c["tool"] == "systemctl"]
+            pending = json.loads(state_path.read_text(encoding="utf-8"))["stage2_start_pending"]
+            return out, calls, pending
+
+        out, _, pending = rollback()
+        assert out["changed"] is True and pending is False, out
+
+        out, calls, pending = rollback()
+        assert out["changed"] is False, out
+        assert pending is False
+        assert not [c for c in calls if c[0] in ("restart", "start")], calls
+
+        # Killed after the switch and before the restart: the next rollback finishes the job.
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        state["stage2_start_pending"] = True
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+        out, calls, pending = rollback()
+        assert out["changed"] is True, out
+        assert pending is False
+        assert ["restart", "silvasonic.target"] in calls, calls
+        assert ["restart", "caddy.service"] in calls, calls
+
+    def test_start_limits_are_reset_before_stage2_services_restart(self, tmp_path: Path) -> None:
+        """Found in the station box: the third switch in ten minutes hit StartLimitBurst=."""
+        root, _ = _setup_station_root(tmp_path)
+        bin_dir, log_file, _ = _install_fake_tools(tmp_path, root=root)
+        _init_station_env(bin_dir, root)
+        for commit in ("1" * 40, "2" * 40):
+            tb, _ = _build_stage2_tarball(tmp_path, stage=2, version="0.13.0", commit=commit)
+            log_file.write_text("", encoding="utf-8")
+            code, out = _run_installer(
+                bin_dir, ["--root", str(root), "install", "--skip-models", str(tb)]
+            )
+            assert code == 0, out
+        install_calls = [c["args"] for c in _read_calls(log_file) if c["tool"] == "systemctl"]
+        log_file.write_text("", encoding="utf-8")
+        code, out = _run_installer(bin_dir, ["--root", str(root), "rollback"])
+        assert code == 0, out
+        rollback_calls = [c["args"] for c in _read_calls(log_file) if c["tool"] == "systemctl"]
+
+        for calls in (install_calls, rollback_calls):
+            resets = [i for i, c in enumerate(calls) if c[0] == "reset-failed"]
+            assert len(resets) == 1, calls
+            assert {
+                "silvasonic-bats.service",
+                "silvasonic-birdnet.service",
+                "silvasonic.target",
+            } <= set(calls[resets[0]]), calls
+            assert not any("silvasonic-recorder@" in arg for arg in calls[resets[0]]), calls
+            assert resets[0] < min(
+                i
+                for i, c in enumerate(calls)
+                if c[0] == "restart" and c[-1].startswith("silvasonic")
+            ), calls
+
     def test_c3_f2_d2_clear_marker_with_inactive_target_starts_and_enables_target(
         self, tmp_path: Path
     ) -> None:
