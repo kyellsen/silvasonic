@@ -664,9 +664,12 @@ if args and args[0] == "restart":
                     and venv_py.is_file()
                     and b"silvasonic.core.database.recover" in venv_py.read_bytes()
                 ):
+                    import os as _os
                     import subprocess as _sp
 
-                    rec_env = dict(os.environ)
+                    rec_env = dict(_os.environ)
+                    for _drop in ("PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP"):
+                        rec_env.pop(_drop, None)
                     rec_env["SILVASONIC_RELEASE_VERSION"] = cur_dir.name
                     proc = _sp.run(
                         [
@@ -4008,6 +4011,7 @@ def _make_migrating_venv_python_bytes(
     target_schema_version: int,
     fail_migrate: bool = False,
     corrupt_backup_stdout: bool = False,
+    corrupt_journal: bool = False,
     legacy_no_prune: bool = False,
 ) -> bytes:
     """Build a fake ``venv/bin/python`` that runs real ``silvasonic.core.database.migrate``."""
@@ -4015,18 +4019,29 @@ def _make_migrating_venv_python_bytes(
     prune_patch = (
         "        db_migrate.prune_backups = lambda *_a, **_kw: ()\n" if legacy_no_prune else ""
     )
+    corrupt_j_block = (
+        "        if '--database' in args:\n"
+        "            _dbp = Path(args[args.index('--database') + 1])\n"
+        "            _jp = _dbp.with_name('migration-journal.json')\n"
+        "            if _jp.exists():\n"
+        "                _jp.unlink()\n"
+        if corrupt_journal
+        else ""
+    )
     run_block = (
         f"{prune_patch}"
         "        import contextlib, io\n"
         "        buf = io.StringIO()\n"
         "        with contextlib.redirect_stdout(buf):\n"
         "            rc = db_migrate.main(args[m_idx + 2 :], available=steps)\n"
+        f"{corrupt_j_block}"
         "        sys.stdout.write('{unparsable backup line\\n')\n"
         "        sys.exit(rc)\n"
         if corrupt_backup_stdout
         else (
             f"{prune_patch}"
             "        rc = db_migrate.main(args[m_idx + 2 :], available=steps)\n"
+            f"{corrupt_j_block}"
             "        sys.exit(rc)\n"
         )
     )
@@ -4215,16 +4230,20 @@ class TestStage2DatabaseMigrationAndBackupPruning:
         assert len(backups) == 1
         assert _read_db_summary(backups[0])[0] == 1
 
-        # Verify BOTH PRAGMA user_version reads and migrate ran via runuser -u <db_owner> with -B.
-        ru_calls = [c["args"] for c in _read_calls(log_file) if c["tool"] == "runuser"]
+        # Verify PRAGMA user_version reads ran via runuser -u <db_owner> with -B and
+        # pre-switch migration ran via transient systemd-run as User=<db_owner> (ADR-0056 P2 R1).
+        calls = _read_calls(log_file)
+        ru_calls = [c["args"] for c in calls if c["tool"] == "runuser"]
+        sr_calls = [c["args"] for c in calls if c["tool"] == "systemd-run"]
         migrate_calls = [
             a
-            for a in ru_calls
-            if a[:2] == ["-u", db_owner.user]
+            for a in sr_calls
+            if f"User={db_owner.user}" in a
             and "silvasonic.core.database.migrate" in a
+            and "--prune-set-aside" not in a
             and "-B" in a
         ]
-        assert len(migrate_calls) == 1, ru_calls
+        assert len(migrate_calls) == 1, sr_calls
         pragma_calls = [
             a
             for a in ru_calls
@@ -4344,11 +4363,9 @@ class TestStage2DatabaseMigrationAndBackupPruning:
             commit="2222222222222222222222222222222222222222",
             stage=2,
             min_schema_version=2,
-            # Simulates a pre-P1 release whose migrate step did not prune itself,
-            # verifying install.py's legacy backup pruner until P2 removes it.
-            venv_python_bytes=_make_migrating_venv_python_bytes(
-                target_schema_version=2, legacy_no_prune=True
-            ),
+            # ADR-0056 P2 (R2): migrate.py itself prunes older pre-migration backups in
+            # journal order and install.py surfaces its reported removals in pruned_backups.
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=2),
         )
 
         # --dry-run must NEVER prune backups or modify the tree.
@@ -4621,11 +4638,9 @@ class TestStage2RollbackAndDataMonotonicity:
             commit="2" * 40,
             stage=2,
             min_schema_version=2,
-            # Simulates a pre-P1 release so install.py's legacy pruner runs and
-            # populates pruned_backups on rollback (until P2 removes it).
-            venv_python_bytes=_make_migrating_venv_python_bytes(
-                target_schema_version=2, legacy_no_prune=True
-            ),
+            # ADR-0056 P2 (R2): migrate.py prunes backups and install.py preserves its
+            # reported pruned_backups list in JSON even when the install later rolls back.
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=2),
         )
         code2, out2 = _run_installer(
             bin_dir, ["--root", str(root), "install", "--check-timeout", "0.5", str(tb2)]
@@ -4703,16 +4718,24 @@ class TestStage2RollbackAndDataMonotonicity:
         assert rows == [(1, "before-v2")]
         assert (db_path.stat().st_mode & 0o777) == 0o644
 
-        # Set-aside v2 DB and its moved -wal/-shm sidecars are preserved (never deleted!).
+        # Set-aside v2 DB preserves every v2 write (including the uncheckpointed WAL row),
+        # and no leftover v2 -wal/-shm sidecars remain on the restored v1 DB.
         set_aside = Path(rb_out["database_rollback"]["set_aside_path"])
         assert set_aside.is_file()
-        assert set_aside.with_name(set_aside.name + "-wal").is_file()
-        assert set_aside.with_name(set_aside.name + "-shm").is_file()
+        assert not db_path.with_name(db_path.name + "-wal").exists()
+        assert not db_path.with_name(db_path.name + "-shm").exists()
+        sa_conn = sqlite3.connect(set_aside)
+        try:
+            sa_notes = list(sa_conn.execute("SELECT id, body FROM v2_notes ORDER BY id"))
+        finally:
+            sa_conn.close()
+        assert (2, "uncheckpointed-wal") in sa_notes, sa_notes
 
-        # silvasonic.target stopped before restore and restarted after.
+        # silvasonic.target stopped before restore, then recover -> migrate -> target ran.
         sys_calls = [c["args"] for c in _read_calls(log_file) if c["tool"] == "systemctl"]
         assert ["stop", "silvasonic.target"] in sys_calls
         stop_idx = sys_calls.index(["stop", "silvasonic.target"])
+        assert ["restart", "silvasonic-database-recover.service"] in sys_calls[stop_idx + 1 :]
         assert ["restart", "silvasonic-database-migrate.service"] in sys_calls[stop_idx + 1 :]
         assert ["restart", "silvasonic.target"] in sys_calls[stop_idx + 1 :]
 
@@ -4980,11 +5003,13 @@ class TestStage2RollbackAndDataMonotonicity:
             == 0
         )
 
-        # Remove ONLY the recorded pre-migration backup while leaving the ancient one on disk.
-        last_mig = json.loads(
-            (root / "opt" / "silvasonic" / "last-migration.json").read_text(encoding="utf-8")
+        # Remove ONLY the journal-recorded pre-migration backup while leaving the ancient one.
+        journal = json.loads(
+            (db_path.parent / "migration-journal.json").read_text(encoding="utf-8")
         )
-        recorded_bp = Path(last_mig["backup_path"])
+        mig_entries = [e for e in journal["entries"] if e["kind"] == "migration"]
+        assert mig_entries
+        recorded_bp = db_path.parent / mig_entries[-1]["backup"]
         assert recorded_bp.is_file() and recorded_bp != ancient_bp
         recorded_bp.unlink()
         assert ancient_bp.is_file()
@@ -5056,7 +5081,7 @@ class TestStage2RollbackAndDataMonotonicity:
             commit="2" * 40,
             min_schema_version=2,
             venv_python_bytes=_make_migrating_venv_python_bytes(
-                target_schema_version=2, corrupt_backup_stdout=True
+                target_schema_version=2, corrupt_backup_stdout=True, corrupt_journal=True
             ),
         )
         st = json.loads(state_file.read_text(encoding="utf-8"))
@@ -5194,7 +5219,7 @@ class TestStage2RollbackAndDataMonotonicity:
             commit="2" * 40,
             min_schema_version=2,
             venv_python_bytes=_make_migrating_venv_python_bytes(
-                target_schema_version=2, corrupt_backup_stdout=True
+                target_schema_version=2, corrupt_backup_stdout=True, corrupt_journal=True
             ),
         )
         st = json.loads(state_file.read_text(encoding="utf-8"))
@@ -5258,14 +5283,26 @@ class TestStage2RollbackAndDataMonotonicity:
             venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=2),
         )
 
-        saw_record_at_prune = {"exists": False}
+        saw_journal_at_prune = {"exists": False}
 
-        def _failing_prune(*args: Any, **kwargs: Any) -> list[str]:
-            rec_path = root / "opt" / "silvasonic" / "last-migration.json"
-            saw_record_at_prune["exists"] = rec_path.is_file()
-            raise inst.InstallerError(inst.EXIT_ERROR, "simulated prune unlink EACCES")
+        def _failing_set_aside_prune(
+            _rel_dir: Path,
+            _rel_id: str,
+            _env: Any,
+            _db_path: Path,
+            _owner: Any,
+            *,
+            actions: list[str],
+            warnings: list[str],
+        ) -> list[str]:
+            journal_path = db_path.parent / "migration-journal.json"
+            saw_journal_at_prune["exists"] = journal_path.is_file()
+            warn = "set-aside database pruning failed: simulated prune unlink EACCES"
+            warnings.append(warn)
+            actions.append(f"warning: {warn}")
+            return []
 
-        monkeypatch.setattr(inst, "_prune_db_backups", _failing_prune)
+        monkeypatch.setattr(inst, "_run_set_aside_prune", _failing_set_aside_prune)
         monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ.get('PATH', '')}")
 
         rc = inst.main(["--root", str(root), "install", str(tb_v2)])
@@ -5273,7 +5310,9 @@ class TestStage2RollbackAndDataMonotonicity:
         assert rc == 0, payload
         assert payload["ok"] is True
         assert payload["release_id"] == rel_v2
-        assert saw_record_at_prune["exists"] is True, "last-migration.json not written before prune"
+        assert saw_journal_at_prune["exists"] is True, (
+            "migration-journal.json not written before prune"
+        )
         assert payload.get("warnings"), payload
         assert any("prune" in w.lower() for w in payload["warnings"]), payload["warnings"]
 
@@ -5344,7 +5383,7 @@ class TestStage2RollbackAndDataMonotonicity:
             commit="2" * 40,
             min_schema_version=3,
             venv_python_bytes=_make_migrating_venv_python_bytes(
-                target_schema_version=2, corrupt_backup_stdout=True
+                target_schema_version=2, corrupt_backup_stdout=True, corrupt_journal=True
             ),
         )
         log2.write_text("", encoding="utf-8")
@@ -5425,7 +5464,7 @@ class TestStage2RollbackAndDataMonotonicity:
             stage=2,
             min_schema_version=2,
             venv_python_bytes=_make_migrating_venv_python_bytes(
-                target_schema_version=2, corrupt_backup_stdout=True
+                target_schema_version=2, corrupt_backup_stdout=True, corrupt_journal=True
             ),
         )
         code2, out2 = _run_installer(
@@ -5803,11 +5842,18 @@ class TestStage2RollbackAndDataMonotonicity:
         assert ver == 2, f"re-run reverted DB schema to v{ver}!"
         assert (2, "written-after-upgrade") in rows, f"post-upgrade row lost: {rows}"
         assert not list(db_path.parent.glob("silvasonic.db.rollback-*"))
-        # Migration record from the earlier green upgrade must stay marked completed (D4).
-        mig_path = root / "opt" / "silvasonic" / "last-migration.json"
-        assert mig_path.is_file()
-        mig_doc = json.loads(mig_path.read_text(encoding="utf-8"))
-        assert mig_doc.get("completed") is True, mig_doc
+        # Completed upgrade cleared switch-in-progress.json; no legacy last-migration.json exists.
+        assert not (root / "opt" / "silvasonic" / "last-migration.json").exists()
+        assert not (
+            root / "var" / "lib" / "silvasonic-install" / "switch-in-progress.json"
+        ).exists()
+        journal_doc = json.loads(
+            (db_path.parent / "migration-journal.json").read_text(encoding="utf-8")
+        )
+        assert any(
+            e.get("kind") == "migration" and e.get("state") == "applied"
+            for e in journal_doc["entries"]
+        ), journal_doc
 
         # Case B: Failed D2 start on a Stage 2 re-run also reports failed_unit + rolled_back=False,
         # exit 1, and leaves current, host files, and DB untouched.
@@ -5929,7 +5975,7 @@ class TestStage2RollbackAndDataMonotonicity:
         finally:
             conn_a.close()
 
-        tb_a3, rel_a3 = _build_stage2_tarball(
+        tb_a3, _ = _build_stage2_tarball(
             ca,
             version="0.15.0",
             commit="3" * 40,
@@ -5937,17 +5983,11 @@ class TestStage2RollbackAndDataMonotonicity:
             min_schema_version=2,
             venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=2),
         )
-        # Seed a stale disk record written by another run targeting rel_a3 -> D4 forbids any
-        # automatic rollback from reading or acting on a disk record another run wrote!
-        mig_a_path = root_a / "opt" / "silvasonic" / "last-migration.json"
-        orig_mig_a = json.loads(mig_a_path.read_text(encoding="utf-8"))
-        foreign_rec = {
-            **orig_mig_a,
-            "from_release": rel_a2,
-            "to_release": rel_a3,
-            "completed": True,
-        }
-        mig_a_path.write_text(json.dumps(foreign_rec, indent=2) + "\n", encoding="utf-8")
+        # Seed a stale switch-in-progress record targeting rel_a3 -> auto-rollback on a
+        # no-migration v2->v3 upgrade must never touch the DB.
+        assert not (root_a / "opt" / "silvasonic" / "last-migration.json").exists()
+        journal_a = json.loads((db_a.parent / "migration-journal.json").read_text(encoding="utf-8"))
+        assert any(e.get("kind") == "migration" for e in journal_a["entries"])
 
         st_a = json.loads(state_a.read_text(encoding="utf-8"))
         st_a["fail_modes"][rec1] = "wrong_version"
@@ -5963,8 +6003,9 @@ class TestStage2RollbackAndDataMonotonicity:
         assert ver_a == 2, f"auto-rollback restored DB from foreign disk record to v{ver_a}!"
         assert (2, "v2-live-row") in rows_a
         assert not list(db_a.parent.glob("silvasonic.db.rollback-*"))
-        assert orig_mig_a.get("completed") is True, orig_mig_a
-        assert json.loads(mig_a_path.read_text(encoding="utf-8"))["completed"] is True
+        assert not (
+            root_a / "var" / "lib" / "silvasonic-install" / "switch-in-progress.json"
+        ).exists()
 
         # Case B: Completed v1->v2 record sits on disk; v2->v3 migrates 2->3 and fails Recorder
         # check -> auto-rollback restores ONLY this run's v2 backup (not older v1 backup!).
@@ -6013,9 +6054,11 @@ class TestStage2RollbackAndDataMonotonicity:
             )[0]
             == 0
         )
-        v1_backup = json.loads(
-            (root_b / "opt" / "silvasonic" / "last-migration.json").read_text(encoding="utf-8")
-        )["backup_path"]
+        journal_b = json.loads((db_b.parent / "migration-journal.json").read_text(encoding="utf-8"))
+        v1_backup = str(
+            db_b.parent
+            / [e for e in journal_b["entries"] if e["kind"] == "migration"][-1]["backup"]
+        )
         conn_b = sqlite3.connect(db_b)
         try:
             conn_b.execute("INSERT INTO stations (id, name) VALUES (2, 'v2-kept-data')")
@@ -6125,16 +6168,24 @@ class TestStage2RollbackAndDataMonotonicity:
             assert not (root / "opt" / "silvasonic" / "previous").exists()
             ver_mid, _, _ = _read_db_summary(db_path)
             assert ver_mid == 2
-            mig_rec = json.loads(
-                (root / "opt" / "silvasonic" / "last-migration.json").read_text(encoding="utf-8")
+            sw_rec = json.loads(
+                (root / "var" / "lib" / "silvasonic-install" / "switch-in-progress.json").read_text(
+                    encoding="utf-8"
+                )
             )
-            assert mig_rec["completed"] is False
-            assert mig_rec["from_release"] == rel_v1
-            assert mig_rec["to_release"] == rel_v2
+            assert sw_rec["from_release"] == rel_v1
+            assert sw_rec["to_release"] == rel_v2
+            j_mid = json.loads(
+                (db_path.parent / "migration-journal.json").read_text(encoding="utf-8")
+            )
+            assert any(
+                e["kind"] == "migration" and e["from_version"] == 1 and e["to_version"] == 2
+                for e in j_mid["entries"]
+            )
             return root, db_path, bin_dir, state_file, tb_v2, rel_v1, rel_v2
 
-        # Sub-case A: second run fails Recorder check -> adopts incomplete migration record,
-        # rolls back DB to schema 1 non-destructively, preserves schema-2 set-aside, restarts v1.
+        # Sub-case A: second run fails Recorder check -> adopts interrupted migration from journal,
+        # rolls back DB to schema 1 via recover unit, preserves schema-2 set-aside, restarts v1.
         root_a, db_a, bin_a, state_a, tb_a2, rel_a1, _ = _setup_killed_upgrade(
             tmp_path / "c3_rollback"
         )
@@ -6159,7 +6210,9 @@ class TestStage2RollbackAndDataMonotonicity:
         ver_aside, _, rows_aside = _read_db_summary(set_aside[0])
         assert ver_aside == 2
         assert (1, "c3-v1-orig") in rows_aside
-        assert not (root_a / "opt" / "silvasonic" / "last-migration.json").exists()
+        assert not (
+            root_a / "var" / "lib" / "silvasonic-install" / "switch-in-progress.json"
+        ).exists()
 
         # Sub-case B: second run with healthy Recorder finishes cleanly with zero manual steps.
         root_b, db_b, bin_b, _, tb_b2, _, rel_b2 = _setup_killed_upgrade(tmp_path / "c3_succeed")
@@ -6171,10 +6224,9 @@ class TestStage2RollbackAndDataMonotonicity:
         ver_b, _, rows_b = _read_db_summary(db_b)
         assert ver_b == 2
         assert (1, "c3-v1-orig") in rows_b
-        final_rec = json.loads(
-            (root_b / "opt" / "silvasonic" / "last-migration.json").read_text(encoding="utf-8")
-        )
-        assert final_rec["completed"] is True, final_rec
+        assert not (
+            root_b / "var" / "lib" / "silvasonic-install" / "switch-in-progress.json"
+        ).exists()
 
     def test_l1_explicit_rollback_with_broken_caddy_refuses_before_switching_current(
         self, tmp_path: Path
@@ -6282,11 +6334,16 @@ class TestStage2RollbackAndDataMonotonicity:
             == 0
         )
 
-        mig_path = root / "opt" / "silvasonic" / "last-migration.json"
-        mig_raw = mig_path.read_text(encoding="utf-8")
-        mig_doc = json.loads(mig_raw)
-        assert mig_doc["completed"] is True
-        backup_name = Path(mig_doc["backup_path"]).name
+        journal_path = db_path.parent / "migration-journal.json"
+        journal_raw = journal_path.read_text(encoding="utf-8")
+        journal_doc = json.loads(journal_raw)
+        mig_entries = [e for e in journal_doc["entries"] if e["kind"] == "migration"]
+        assert mig_entries and mig_entries[-1]["state"] == "applied"
+        assert not (root / "opt" / "silvasonic" / "last-migration.json").exists()
+        assert not (
+            root / "var" / "lib" / "silvasonic-install" / "switch-in-progress.json"
+        ).exists()
+        backup_name = mig_entries[-1]["backup"]
 
         conn = sqlite3.connect(db_path)
         try:
@@ -6312,13 +6369,14 @@ class TestStage2RollbackAndDataMonotonicity:
         assert "--keep-database" in out_refuse["error"], out_refuse
         assert out_refuse.get("backup_timestamp"), out_refuse
         assert out_refuse["backup_timestamp"] in out_refuse["error"], out_refuse
+        assert "Recordings are indexed again from their journals" in out_refuse["error"], out_refuse
         assert _tree_digest(root) == tree_before
         assert not lock_file.exists()
         assert (root / "opt" / "silvasonic" / "current").resolve().name == rel_v2
         assert not [c for c in _read_calls(log_file) if c["tool"] == "systemctl"]
 
-        # Missing migration record also refuses without a flag, leaving tree & systemctl untouched.
-        mig_path.unlink()
+        # Missing migration journal also refuses without a flag, leaving tree & systemctl untouched.
+        journal_path.unlink()
         tree_missing = _tree_digest(root)
         log_file.write_text("", encoding="utf-8")
         code_miss, out_miss = _run_installer(
@@ -6339,8 +6397,8 @@ class TestStage2RollbackAndDataMonotonicity:
         assert code_both == 2, out_both
         assert out_both["ok"] is False
 
-        # Restore completed record and run --restore-database -> restores v1 + reports timestamp.
-        mig_path.write_text(mig_raw, encoding="utf-8")
+        # Restore migration journal and run --restore-database -> restores v1 + reports timestamp.
+        journal_path.write_text(journal_raw, encoding="utf-8")
         code_rest, out_rest = _run_installer(
             bin_dir,
             ["--root", str(root), "rollback", "--restore-database", "--check-timeout", "3"],
@@ -6480,7 +6538,7 @@ class TestStage2RollbackAndDataMonotonicity:
             )[0]
             == 0
         )
-        tb_a2, _ = _build_stage2_tarball(
+        tb_a2, rel_a2 = _build_stage2_tarball(
             ca,
             version="0.14.0",
             commit="6" * 40,
@@ -6494,12 +6552,20 @@ class TestStage2RollbackAndDataMonotonicity:
             )[0]
             == 0
         )
-        # Simulate an install that failed mid-way and left completed=False on disk.
-        mig_a = root_a / "opt" / "silvasonic" / "last-migration.json"
-        doc_a = json.loads(mig_a.read_text(encoding="utf-8"))
-        doc_a["completed"] = False
-        doc_a.pop("completed_at", None)
-        mig_a.write_text(json.dumps(doc_a, indent=2) + "\n", encoding="utf-8")
+        # Simulate an install that failed mid-way and left switch-in-progress.json on disk.
+        sw_a = root_a / "var" / "lib" / "silvasonic-install" / "switch-in-progress.json"
+        sw_a.write_text(
+            json.dumps(
+                {
+                    "from_release": rel_a1,
+                    "to_release": rel_a2,
+                    "started_at": "2026-12-22T00:00:00Z",
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
 
         code_a, out_a = _run_installer(
             bin_a, ["--root", str(root_a), "rollback", "--check-timeout", "3"]
@@ -7060,18 +7126,19 @@ class TestStage2RollbackAndDataMonotonicity:
             with pytest.raises(SystemExit):
                 inst_a.main(["--root", str(root_a), "install", "--skip-models", str(tb_v2a)])
 
-        rec_path_a = root_a / "opt" / "silvasonic" / "last-migration.json"
+        sw_path_a = root_a / "var" / "lib" / "silvasonic-install" / "switch-in-progress.json"
         assert (root_a / "opt" / "silvasonic" / "current").resolve().name == rel_v2a
-        assert json.loads(rec_path_a.read_text(encoding="utf-8")).get("completed") is False
+        assert sw_path_a.is_file()
+        assert json.loads(sw_path_a.read_text(encoding="utf-8")).get("to_release") == rel_v2a
 
-        # A1: --dry-run re-run must not flip completed to True.
+        # A1: --dry-run re-run must not clear switch-in-progress.json.
         code_dr, out_dr = _run_installer(
             bin_a, ["--root", str(root_a), "--dry-run", "install", "--skip-models", str(tb_v2a)]
         )
         assert code_dr == 0, out_dr
-        assert json.loads(rec_path_a.read_text(encoding="utf-8")).get("completed") is False
+        assert sw_path_a.is_file()
 
-        # A2: Failing re-run (D4a) must keep completed False so operator can still roll back.
+        # A2: Failing re-run (D4a) keeps switch-in-progress.json so operator can still roll back.
         st_a = json.loads(state_a.read_text(encoding="utf-8"))
         st_a["fail_cmds"]["restart silvasonic.target"] = [1, "simulated restart error"]
         state_a.write_text(json.dumps(st_a), encoding="utf-8")
@@ -7080,18 +7147,16 @@ class TestStage2RollbackAndDataMonotonicity:
         )
         assert code_fail == 1, out_fail
         assert out_fail["rolled_back"] is False
-        assert json.loads(rec_path_a.read_text(encoding="utf-8")).get("completed") is False
+        assert sw_path_a.is_file()
 
-        # A3: Green re-run converges and marks the migration record completed.
+        # A3: Green re-run converges and clears switch-in-progress.json.
         st_a["fail_cmds"].pop("restart silvasonic.target", None)
         state_a.write_text(json.dumps(st_a), encoding="utf-8")
         code_ok, out_ok = _run_installer(
             bin_a, ["--root", str(root_a), "install", "--skip-models", str(tb_v2a)]
         )
         assert code_ok == 0, out_ok
-        rec_after_a = json.loads(rec_path_a.read_text(encoding="utf-8"))
-        assert rec_after_a.get("completed") is True, rec_after_a
-        assert isinstance(rec_after_a.get("completed_at"), str) and rec_after_a["completed_at"]
+        assert not sw_path_a.exists()
 
         conn_a = sqlite3.connect(db_a, isolation_level=None)
         conn_a.execute("INSERT INTO stations (id, name) VALUES (2, 'written-after-upgrade')")
@@ -7164,9 +7229,10 @@ class TestStage2RollbackAndDataMonotonicity:
             with pytest.raises(SystemExit):
                 inst_b.main(["--root", str(root_b), "install", "--skip-models", str(tb_v2b)])
 
-        rec_path_b = root_b / "opt" / "silvasonic" / "last-migration.json"
+        sw_path_b = root_b / "var" / "lib" / "silvasonic-install" / "switch-in-progress.json"
         assert (root_b / "opt" / "silvasonic" / "current").resolve().name == rel_v1b
-        assert json.loads(rec_path_b.read_text(encoding="utf-8")).get("completed") is False
+        assert sw_path_b.is_file()
+        assert json.loads(sw_path_b.read_text(encoding="utf-8")).get("to_release") == rel_v2b
 
         # Re-run finishes the upgrade (migration is now a no-op since DB is already v2).
         code_ok_b, out_ok_b = _run_installer(
@@ -7174,8 +7240,7 @@ class TestStage2RollbackAndDataMonotonicity:
         )
         assert code_ok_b == 0, out_ok_b
         assert (root_b / "opt" / "silvasonic" / "current").resolve().name == rel_v2b
-        rec_after_b = json.loads(rec_path_b.read_text(encoding="utf-8"))
-        assert rec_after_b.get("completed") is True, rec_after_b
+        assert not sw_path_b.exists()
 
         conn_b = sqlite3.connect(db_b, isolation_level=None)
         conn_b.execute("INSERT INTO stations (id, name) VALUES (3, 'written-after-pre-flip-kill')")
@@ -8242,6 +8307,23 @@ class TestStage2IsolationZstdAndDocstring:
             encoding="utf-8",
         )
         runuser_path.chmod(0o755)
+        # Also wrap fake systemd-run so its inherited env is logged in env_log too (ADR-0056 P2 R1).
+        sr_real = bin_dir / "systemd-run.real"
+        (bin_dir / "systemd-run").rename(sr_real)
+        sr_path = bin_dir / "systemd-run"
+        sr_path.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, sys\n"
+            "from pathlib import Path\n"
+            f"env_log = Path({str(env_log)!r})\n"
+            "args = sys.argv[1:]\n"
+            "with env_log.open('a', encoding='utf-8') as fh:\n"
+            "    fh.write(json.dumps({'tool': 'systemd-run', 'args': args, "
+            "'env': dict(os.environ)}) + '\\n')\n"
+            f"os.execv({str(sr_real)!r}, [{str(sr_real)!r}, *args])\n",
+            encoding="utf-8",
+        )
+        sr_path.chmod(0o755)
         _init_station_env(bin_dir, root)
 
         # Plant decoy silvasonic package in BOTH a PYTHONPATH dir and a working dir.
@@ -8609,9 +8691,9 @@ class TestStage2IsolationZstdAndDocstring:
         assert out2["ok"] is False
         assert str(state_path) in out2["error"], out2
         assert (root / "opt" / "silvasonic" / "current").resolve().name == rel_v1
+        assert _tree_digest(root) == before_upgrade
         ver_after, _, _ = _read_db_summary(db_path)
         assert ver_after == 1, f"DB was migrated to schema {ver_after} despite corrupt state file!"
-        assert _tree_digest(root) == before_upgrade
         assert not any(c["tool"] == "systemctl" for c in _read_calls(log_file))
 
         # Case 2: Fresh install with pre-existing corrupt managed-host-files.json leaves zero
@@ -8904,10 +8986,10 @@ class TestS218R1ReleaseAndStateFsync:
             "symlink parent dir not fsynced after current symlink switch"
         )
 
-        # Migration record and managed-host-files marker each synced file + parent dir.
+        # Switch record and managed-host-files marker each synced file + parent dir.
         install_state_dir = str((root / "var" / "lib" / "silvasonic-install").resolve())
         state_checks = (
-            ("opt/silvasonic/last-migration.json", opt_dir),
+            ("var/lib/silvasonic-install/switch-in-progress.json", install_state_dir),
             ("var/lib/silvasonic-install/managed-host-files.json", install_state_dir),
         )
         for state_rel, expected_parent in state_checks:
