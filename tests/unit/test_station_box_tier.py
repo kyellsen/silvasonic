@@ -614,3 +614,67 @@ class TestStationBoxWorkflowAndDocs:
         assert "`just test-box`" in doc
         assert "`SILVASONIC_BOX_BUNDLE`" in doc
         assert "System Tests (`@pytest.mark.system`)" in doc
+
+    def test_workflow_fetches_legacy_pre_p2_tag_and_box_case_uses_real_tag(self) -> None:
+        """L3 / D1 / D2: station-box.yml fetches LEGACY_PRE_P2_TAG and box test uses git show."""
+        import importlib.util
+
+        box_test_path = _ROOT / "tests" / "box" / "test_station_box.py"
+        box_source = box_test_path.read_text(encoding="utf-8")
+        assert "_make_legacy_pre_p2_installer_bytes" not in box_source
+
+        spec = importlib.util.spec_from_file_location("_test_station_box_l3_check", box_test_path)
+        assert spec is not None and spec.loader is not None
+        box_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(box_mod)
+
+        tag = getattr(box_mod, "LEGACY_PRE_P2_TAG", None)
+        assert isinstance(tag, str) and tag == "v0.9.5", f"missing LEGACY_PRE_P2_TAG: {tag!r}"
+
+        # Workflow fetches this exact tag after Checkout repository.
+        wf_doc = _load_yaml(_WORKFLOW)
+        steps = wf_doc["jobs"]["station-box"]["steps"]
+        checkout_idx = next(
+            i for i, s in enumerate(steps) if str(s.get("uses", "")).startswith("actions/checkout@")
+        )
+        expected_fetch = f"git fetch --depth=1 origin refs/tags/{tag}:refs/tags/{tag}"
+        fetch_idxs = [i for i, s in enumerate(steps) if expected_fetch in str(s.get("run", ""))]
+        assert fetch_idxs, f"station-box.yml missing fetch step: {expected_fetch!r}"
+        assert fetch_idxs[0] > checkout_idx
+
+        # _git_show_tag_file reads real v0.9.5 files and fails (never skips) on a missing tag.
+        git_show_fn = getattr(box_mod, "_git_show_tag_file", None)
+        assert callable(git_show_fn), "missing _git_show_tag_file helper"
+        raw_inst = git_show_fn(tag, "deploy/native/install.py")
+        assert isinstance(raw_inst, bytes) and b"opt/silvasonic/managed-host-files.json" in raw_inst
+        assert b"var/lib/silvasonic-install" not in raw_inst
+
+        missing_tag = "v0.0.0-missing-legacy-tag-check"
+        with pytest.raises((AssertionError, pytest.fail.Exception)) as exc_info:
+            git_show_fn(missing_tag, "deploy/native/install.py")
+        assert not isinstance(exc_info.value, pytest.skip.Exception)
+        msg = str(exc_info.value)
+        assert f"git fetch --depth=1 origin refs/tags/{missing_tag}:refs/tags/{missing_tag}" in msg
+
+        # D1: stage_tarball runs before init_station_env in the P2 rollback box case.
+        tree = ast.parse(box_source, filename=str(box_test_path))
+        fn_node = next(
+            node
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef)
+            and node.name == "test_case_p2_rollback_across_record_move_and_older_installer_update"
+        )
+        call_lines: list[tuple[int, str]] = []
+        for node in ast.walk(fn_node):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr in ("stage_tarball", "init_station_env")
+            ):
+                call_lines.append((node.lineno, node.func.attr))
+        call_lines.sort()
+        first_stage = next(ln for ln, name in call_lines if name == "stage_tarball")
+        first_init = next(ln for ln, name in call_lines if name == "init_station_env")
+        assert first_stage < first_init, (
+            f"init_station_env (line {first_init}) called before stage_tarball (line {first_stage})"
+        )
