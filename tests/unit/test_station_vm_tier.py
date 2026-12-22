@@ -209,3 +209,77 @@ class TestVmSuiteWiring:
         assert "station-vm.yml" in doc
         assert "snd-aloop" in doc
         assert "ADR-0056 §6.3" in doc
+
+    def test_power_cut_cases_c1_c2_c3_keep_recorder_running_and_check_segments(self) -> None:
+        """M1: c1, c2, and c3 must all run with sound card active and check Recorder + segments."""
+        src = (_ROOT / "tests" / "vm" / "test_station_vm.py").read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        funcs = {
+            node.name: ast.unparse(node) for node in tree.body if isinstance(node, ast.FunctionDef)
+        }
+        for name in (
+            "test_case_c1_power_cut_mid_segment",
+            "test_case_c2_power_cut_during_migration",
+            "test_case_c3_power_cut_between_migration_and_switch",
+        ):
+            body = funcs[name]
+            assert "with_sound_card=False" not in body, f"{name} disables virtual sound card"
+            assert "with_sound_card=True" in body, f"{name} must enable virtual sound card"
+            assert "wait_for_recorder_state" in body, f"{name} must verify Recorder after boot"
+            assert "list_recorded_segments" in body, f"{name} must verify promoted segments survive"
+
+    def test_power_cut_c2_and_c3_prove_exact_cut_window(self) -> None:
+        """M2: c2 must prove cut landed mid-migration; c3 must prove .rollback-* at N+1."""
+        src = (_ROOT / "tests" / "vm" / "test_station_vm.py").read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        funcs = {
+            node.name: ast.unparse(node) for node in tree.body if isinstance(node, ast.FunctionDef)
+        }
+        c2 = funcs["test_case_c2_power_cut_during_migration"]
+        assert "migration-journal.json" in c2, "c2 must observe migration-journal intent before cut"
+        assert "intent" in c2
+        assert "_vm_slow_schema_probe" in c2, "c2 must prove uncommitted migration did not commit"
+
+        c3 = funcs["test_case_c3_power_cut_between_migration_and_switch"]
+        assert "silvasonic.db.rollback-*" in c3, "c3 must assert set-aside DB at schema N+1"
+
+    def test_power_cut_c1_snapshots_segments_immediately_before_power_cut(self) -> None:
+        """M3: c1 must refresh promoted_before AFTER .buffer is active and right before cut."""
+        src = (_ROOT / "tests" / "vm" / "test_station_vm.py").read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        c1_node = next(
+            node
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef)
+            and node.name == "test_case_c1_power_cut_mid_segment"
+        )
+        c1 = ast.unparse(c1_node)
+        buf_idx = c1.find("assert buffer_active")
+        cut_idx = c1.find("station_vm.power_cut()")
+        assert 0 < buf_idx < cut_idx
+        between = c1[buf_idx:cut_idx]
+        assert "list_recorded_segments" in between, (
+            "c1 must snapshot promoted_before immediately before power_cut() after .buffer check"
+        )
+
+    def test_case_a_and_b_do_not_silently_skip_known_signal_on_dummy(self) -> None:
+        """L3: snd-dummy fallback must not silently pass without verifying R2's known signal."""
+        src = (_ROOT / "tests" / "vm" / "test_station_vm.py").read_text(encoding="utf-8")
+        assert "SILVASONIC_VM_ALLOW_DUMMY_SILENCE" in src
+        assert "pytest.fail" in src
+
+    def test_vm_provision_base_records_installed_package_versions(self) -> None:
+        """R1: vm_provision_base.sh must report exact installed Debian package versions."""
+        sh_text = (
+            _ROOT
+            / "packages"
+            / "test-utils"
+            / "src"
+            / "silvasonic"
+            / "test_utils"
+            / "station_vm"
+            / "assets"
+            / "vm_provision_base.sh"
+        ).read_text(encoding="utf-8")
+        assert "dpkg-query" in sh_text
+        assert "VM_APT_INSTALLED:" in sh_text

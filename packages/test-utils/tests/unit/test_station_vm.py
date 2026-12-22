@@ -26,8 +26,11 @@ import hashlib
 import io
 import json
 import math
+import os
 import py_compile
 import re
+import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -48,6 +51,7 @@ from silvasonic.test_utils.station_vm import (
     SlotPartitionSpec,
     SlotState,
     SoundDriver,
+    StationVm,
     VmError,
     build_baseline,
     build_qemu_cmd,
@@ -781,3 +785,356 @@ class TestVmGuestAssetsSyntaxAndDryCalls:
         assert st2["slot_default"] == "B"
         assert st2["slot_try"] == ""
         assert st2["slot_attempts_left"] == 0
+
+
+def _exec_rendered_grub_cfg(grub_cfg: str, grubenv_path: Path) -> tuple[str, str]:
+    """Minimal faithful interpreter for the GRUB script emitted by ``render_grub_cfg()`` (L1).
+
+    Evaluates ``set``, ``load_env``, ``save_env``, ``if``/``elif``/``else``/``fi``,
+    and ``linux`` directly against a real 1024-byte ``grubenv`` file so any
+    divergence between ``render_grub_cfg()`` and ``simulate_grub_boot()`` fails.
+    """
+    env: dict[str, str] = {}
+    kernel_line = ""
+
+    def expand(expr: str) -> str:
+        text = expr.strip().strip('"')
+        return re.sub(r"\$([A-Za-z_][A-Za-z0-9_]*)", lambda m: env.get(m.group(1), ""), text)
+
+    def eval_cond(cond: str) -> bool:
+        inner = cond.strip().removeprefix("[").removesuffix("]").strip()
+        if inner.startswith("-z "):
+            return expand(inner[3:]) == ""
+        if inner.startswith("-n "):
+            return expand(inner[3:]) != ""
+        if " = " in inner:
+            lhs, rhs = inner.split(" = ", 1)
+            return expand(lhs) == expand(rhs)
+        raise AssertionError(f"unsupported grub condition: {cond!r}")
+
+    lines = [
+        ln.strip() for ln in grub_cfg.splitlines() if ln.strip() and not ln.strip().startswith("#")
+    ]
+    # Stack entries: [parent_active, branch_taken, current_active]
+    stack: list[list[bool]] = []
+
+    for line in lines:
+        parent_active = all(frame[2] for frame in stack)
+        if line.startswith("if "):
+            cond = line.removeprefix("if ").removesuffix("; then").strip()
+            taken = parent_active and eval_cond(cond)
+            stack.append([parent_active, taken, taken])
+        elif line.startswith("elif "):
+            frame = stack[-1]
+            cond = line.removeprefix("elif ").removesuffix("; then").strip()
+            taken = frame[0] and (not frame[1]) and eval_cond(cond)
+            frame[1] = frame[1] or taken
+            frame[2] = taken
+        elif line == "else":
+            frame = stack[-1]
+            frame[2] = frame[0] and (not frame[1])
+            frame[1] = True
+        elif line == "fi":
+            stack.pop()
+        elif not parent_active:
+            continue
+        elif line.startswith("set "):
+            k, v = line[4:].split("=", 1)
+            env[k.strip()] = expand(v)
+        elif line.startswith("load_env "):
+            env.update(parse_grubenv(grubenv_path.read_bytes()))
+        elif line.startswith("save_env "):
+            tokens = line.split()
+            keys = tokens[tokens.index("-f") + 2 :]
+            current = parse_grubenv(grubenv_path.read_bytes())
+            for k in keys:
+                val = env.get(k, "")
+                if val == "":
+                    current.pop(k, None)
+                else:
+                    current[k] = val
+            grubenv_path.write_bytes(serialize_grubenv(current))
+        elif line.startswith("linux "):
+            kernel_line = expand(line)
+
+    assert kernel_line, "grub.cfg never emitted a linux boot line"
+    match = re.search(r"silvasonic\.slot=([AB])", kernel_line)
+    assert match is not None, f"missing silvasonic.slot= in {kernel_line!r}"
+    return match.group(1), kernel_line
+
+
+@pytest.mark.unit
+class TestReview1Findings:
+    """Red-first tests covering review 1 code findings (H1, L1, L4, L7, L8, arm64)."""
+
+    def test_print_keys_refuses_unpinned_cloud_image(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """H1: `print-keys` must fail loudly instead of printing keys for an unpinned image."""
+        from silvasonic.test_utils.station_vm.__main__ import main as vm_cli_main
+
+        rc = vm_cli_main(["print-keys"])
+        captured = capsys.readouterr()
+        assert rc != 0, f"print-keys exited 0 on unpinned image: {captured.out}"
+        assert "resolve-pins" in captured.err
+
+    @pytest.mark.xfail(
+        strict=True,
+        raises=VmError,
+        reason=(
+            "H1: build sandbox has no network access to fetch live Debian 13 SHA512SUMS; "
+            "directing session populates assets/cloud_image_pins.json via "
+            "'uv run python -m silvasonic.test_utils.station_vm resolve-pins --write' "
+            "and removes this xfail."
+        ),
+    )
+    def test_committed_cloud_image_pins_are_valid(self) -> None:
+        """H1: committed cloud_image_pins.json entries must pass validate_cloud_image_pin()."""
+        for pin in load_cloud_image_pins().values():
+            validate_cloud_image_pin(pin)
+
+    def test_base_image_key_changes_when_ssh_public_key_changes(self) -> None:
+        """L4: regenerating the VM SSH keypair must invalidate the base image content key."""
+        pin = CloudImagePin(
+            arch="amd64",
+            release="20261215-2320",
+            filename="debian-13-generic-amd64-20261215-2320.qcow2",
+            url="https://cloud.debian.org/images/cloud/trixie/20261215-2320/debian-13-generic-amd64-20261215-2320.qcow2",
+            sha512="d" * 128,
+        )
+        k1 = compute_vm_base_image_key(pin, ssh_public_key="ssh-ed25519 AAAAkey1 vm@test")
+        k2 = compute_vm_base_image_key(pin, ssh_public_key="ssh-ed25519 AAAAkey2 vm@test")
+        assert k1 != k2
+
+    def test_spawn_qemu_redirects_stderr_to_file_not_pipe(self, tmp_path: Path) -> None:
+        """L7: QEMU stderr must go to a log file, never an unread subprocess.PIPE."""
+        backing = tmp_path / "base.qcow2"
+        backing.write_bytes(b"")
+        key = tmp_path / "id_ed25519"
+        key.write_text("dummy", encoding="utf-8")
+        fw = tmp_path / "OVMF_CODE.fd"
+        fw.write_bytes(b"")
+
+        captured_kwargs: dict[str, Any] = {}
+
+        class _FakeProc:
+            pid = 99999
+
+            def poll(self) -> None:
+                return None
+
+            def terminate(self) -> None:
+                pass
+
+            def wait(self, timeout: float = 5.0) -> int:
+                _ = timeout
+                return 0
+
+        def fake_popen(cmd: list[str], **kwargs: Any) -> _FakeProc:
+            _ = cmd
+            captured_kwargs.update(kwargs)
+            return _FakeProc()
+
+        with (
+            patch(
+                "silvasonic.test_utils.station_vm.vm.find_uefi_firmware",
+                return_value=fw,
+            ),
+            patch(
+                "silvasonic.test_utils.station_vm.vm._create_qcow2_overlay",
+                return_value=tmp_path / "disk.qcow2",
+            ),
+            patch("shutil.which", return_value="/usr/bin/qemu-system-x86_64"),
+            patch("subprocess.Popen", side_effect=fake_popen),
+            patch(
+                "silvasonic.test_utils.station_vm.vm._qmp_query_usernet_port",
+                return_value=42000,
+            ),
+        ):
+            vm = StationVm(
+                backing,
+                work_dir=tmp_path / "work",
+                ssh_key=key,
+                arch="amd64",
+            )
+            vm._spawn_qemu()
+            vm.close()
+
+        assert captured_kwargs.get("stderr") != subprocess.PIPE
+        assert (tmp_path / "work" / "qemu-stderr.log").is_file()
+
+    def test_arm64_unpadded_firmware_uses_bios_and_padded_uses_pflash(self, tmp_path: Path) -> None:
+        """Arm64 UEFI: unpadded <64 MiB QEMU_EFI.fd uses -bios; 64 MiB pflash uses pflash."""
+        disk = tmp_path / "disk.qcow2"
+        qmp = tmp_path / "qmp.sock"
+        serial = tmp_path / "serial.log"
+
+        small_fw = tmp_path / "QEMU_EFI.fd"
+        small_fw.write_bytes(b"\x00" * (3 * 1024 * 1024))
+        cmd_small = build_qemu_cmd(
+            arch="arm64",
+            disk_path=disk,
+            qmp_socket=qmp,
+            serial_log=serial,
+            use_kvm=False,
+            firmware_code=small_fw,
+        )
+        assert "-bios" in cmd_small and cmd_small[cmd_small.index("-bios") + 1] == str(small_fw)
+        assert not any("if=pflash" in arg for arg in cmd_small)
+
+        padded_fw = tmp_path / "AAVMF_CODE.fd"
+        with padded_fw.open("wb") as fh:
+            fh.truncate(64 * 1024 * 1024)
+        cmd_padded = build_qemu_cmd(
+            arch="arm64",
+            disk_path=disk,
+            qmp_socket=qmp,
+            serial_log=serial,
+            use_kvm=False,
+            firmware_code=padded_fw,
+        )
+        assert "-bios" not in cmd_padded
+        assert any(
+            f"if=pflash,format=raw,readonly=on,file={padded_fw}" == arg for arg in cmd_padded
+        )
+
+    def test_station_box_and_station_vm_share_guest_station_helpers(self) -> None:
+        """L8: StationBox and StationVm share guest station-setup/installer helpers."""
+        from silvasonic.test_utils.station_box import guest_ops
+
+        assert callable(guest_ops.build_prepare_station_root_script)
+        assert callable(guest_ops.build_extract_operator_scripts_py)
+        assert callable(guest_ops.build_installer_argv)
+        assert callable(guest_ops.build_accept_station_argv)
+
+        script_vm = guest_ops.build_prepare_station_root_script(add_audio_group=True)
+        assert "usermod -aG audio silvasonic" in script_vm
+        script_box = guest_ops.build_prepare_station_root_script(add_audio_group=False)
+        assert "usermod -aG audio silvasonic" not in script_box
+
+    @pytest.mark.parametrize("arch", ["amd64", "arm64"])
+    def test_rendered_grub_cfg_executes_slot_transitions_and_fallback(
+        self, tmp_path: Path, arch: str
+    ) -> None:
+        """L1: execute the actual rendered grub.cfg against a 1024-byte grubenv file."""
+        cfg = render_grub_cfg(arch=arch)
+        grubenv = tmp_path / "grubenv"
+        grubenv.write_bytes(serialize_grubenv(SlotState().to_grubenv_dict()))
+
+        # 1. Default boots A.
+        slot1, cmdline1 = _exec_rendered_grub_cfg(cfg, grubenv)
+        assert slot1 == "A" and "SILVA_ROOT_A" in cmdline1
+
+        # 2. Try B (attempts=2) boots B and decrements to 1; confirm switches default to B.
+        grubenv.write_bytes(
+            serialize_grubenv(
+                SlotState(slot_default="A", slot_try="B", slot_attempts_left=2).to_grubenv_dict()
+            )
+        )
+        slot2, cmdline2 = _exec_rendered_grub_cfg(cfg, grubenv)
+        assert slot2 == "B" and "SILVA_ROOT_B" in cmdline2
+        assert parse_grubenv(grubenv.read_bytes())["slot_attempts_left"] == "1"
+
+        # 3. Unconfirmed B with 2 attempts boots B twice, then falls back to A on boot 3.
+        slot3, _ = _exec_rendered_grub_cfg(cfg, grubenv)
+        assert slot3 == "B"
+        assert parse_grubenv(grubenv.read_bytes())["slot_attempts_left"] == "0"
+        slot4, cmdline4 = _exec_rendered_grub_cfg(cfg, grubenv)
+        assert slot4 == "A" and "SILVA_ROOT_A" in cmdline4
+        final_env = parse_grubenv(grubenv.read_bytes())
+        assert final_env.get("slot_try", "") == ""
+        assert final_env["slot_default"] == "A"
+
+    def test_vm_audio_verify_guest_script_on_real_flac(self, tmp_path: Path) -> None:
+        """L1: run the actual guest vm_audio_verify.py CLI on real encoded FLAC fixtures."""
+        flac_bin = shutil.which("flac")
+        assert flac_bin is not None, "flac CLI expected in environment for guest verifier test"
+        verifier = VM_ASSETS_DIR / "vm_audio_verify.py"
+
+        def encode_flac(pcm: bytes, name: str) -> Path:
+            raw_path = tmp_path / f"{name}.raw"
+            flac_path = tmp_path / f"{name}.flac"
+            raw_path.write_bytes(pcm)
+            subprocess.run(
+                [
+                    flac_bin,
+                    "-s",
+                    "-f",
+                    "--endian=little",
+                    "--sign=signed",
+                    "--channels=1",
+                    "--bps=16",
+                    "--sample-rate=48000",
+                    "-o",
+                    str(flac_path),
+                    str(raw_path),
+                ],
+                check=True,
+            )
+            return flac_path
+
+        flac_1k = encode_flac(generate_sine_pcm_s16le(freq_hz=1000.0, duration_s=1.0), "tone_1k")
+        flac_440 = encode_flac(generate_sine_pcm_s16le(freq_hz=440.0, duration_s=1.0), "tone_440")
+        flac_silent = encode_flac(b"\x00\x00" * 48000, "silence")
+
+        res_ok = subprocess.run(
+            [sys.executable, "-I", "-B", str(verifier), "--flac", str(flac_1k)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_ok.returncode == 0, res_ok.stdout + res_ok.stderr
+        assert json.loads(res_ok.stdout)["ok"] is True
+
+        for bad_flac in (flac_440, flac_silent):
+            res_bad = subprocess.run(
+                [sys.executable, "-I", "-B", str(verifier), "--flac", str(bad_flac)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert res_bad.returncode == 1, f"{bad_flac.name} unexpectedly passed: {res_bad.stdout}"
+            assert json.loads(res_bad.stdout)["ok"] is False
+
+    def test_vm_boot_measure_guest_script_on_fixture_journal(self, tmp_path: Path) -> None:
+        """L1: run the actual guest vm_boot_measure.py CLI against fixture journald/systemd."""
+        fake_bin = tmp_path / "bin"
+        fake_bin.mkdir()
+
+        systemctl_sh = fake_bin / "systemctl"
+        systemctl_sh.write_text(
+            "#!/bin/sh\n"
+            'if echo "$*" | grep -q UserspaceTimestampMonotonic; then echo 1250000; '
+            "else echo 3100000; fi\n",
+            encoding="utf-8",
+        )
+        journalctl_sh = fake_bin / "journalctl"
+        journalctl_sh.write_text(
+            "#!/bin/sh\n"
+            'printf \'%s\\n\' \'{"__MONOTONIC_TIMESTAMP":"4625000",'
+            '"MESSAGE":"{\\"event\\":\\"pipeline.starting\\"}"}\'\n',
+            encoding="utf-8",
+        )
+        analyze_sh = fake_bin / "systemd-analyze"
+        analyze_sh.write_text(
+            "#!/bin/sh\necho 'silvasonic-recorder@vm-loopback-0.service @3.1s'\n",
+            encoding="utf-8",
+        )
+        for p in (systemctl_sh, journalctl_sh, analyze_sh):
+            p.chmod(stat.S_IRWXU)
+
+        measure_script = VM_ASSETS_DIR / "vm_boot_measure.py"
+        env = {**os.environ, "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}"}
+        proc = subprocess.run(
+            [sys.executable, "-I", "-B", str(measure_script), "--instance", "vm-loopback-0"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        doc = json.loads(proc.stdout)
+        assert math.isclose(doc["kernel_to_userspace_s"], 1.25, rel_tol=1e-6)
+        assert math.isclose(doc["kernel_to_recorder_exec_s"], 3.1, rel_tol=1e-6)
+        assert math.isclose(doc["kernel_to_recording_s"], 4.625, rel_tol=1e-6)
+        assert "silvasonic-recorder@vm-loopback-0.service" in doc["critical_chain"]
+        assert doc["boot_id"]
