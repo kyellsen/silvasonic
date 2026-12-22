@@ -7972,6 +7972,21 @@ def cmd_init_env(args: argparse.Namespace) -> dict[str, Any]:
 
     if env_path.exists():
         existing = read_station_env(root)
+        carried = {
+            line.split("=", 1)[0].strip()
+            for line in env_path.read_text(encoding="utf-8").splitlines()
+            if "=" in line and not line.lstrip().startswith("#")
+        }
+        for key, wanted, effective in (
+            ("SILVASONIC_DATA_ROOT", data_root, existing.data_root),
+            ("SILVASONIC_RUNTIME_PATH", runtime_path, existing.runtime_path),
+        ):
+            if key not in carried and wanted != effective:
+                raise InstallerError(
+                    EXIT_PRECONDITION,
+                    f"{env_path} exists without {key}, so {effective} applies, not {wanted}; "
+                    f"add the line {key}={wanted} to it",
+                )
         return {
             "ok": True,
             "command": "init-env",
