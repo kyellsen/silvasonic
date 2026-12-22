@@ -1477,3 +1477,36 @@ class TestStage2CliAndFallbacks:
         assert code_bad_combo == 1
         assert err_combo["ok"] is False
         assert "--build-venv" in err_combo["error"]
+
+    def test_r7_stage2_requires_sysusers_and_refuses_bundle_without_it(
+        self, tmp_path: Path
+    ) -> None:
+        """ADR-0056 P3 R7: Stage 2 builder requires deploy/native/sysusers/silvasonic.conf."""
+        assert "deploy/native/sysusers/silvasonic.conf" in build_release.REQUIRED_STAGE2_FILES
+        fx = _make_stage2_fixture(tmp_path)
+        sysusers_file = fx["repo"] / "deploy" / "native" / "sysusers" / "silvasonic.conf"
+        if sysusers_file.exists():
+            sysusers_file.unlink()
+
+        with pytest.raises(
+            build_release.ReleaseBuildError,
+            match=r"deploy/native/sysusers/silvasonic\.conf",
+        ):
+            build_release.package_release(
+                repo_root=fx["repo"],
+                binary_path=fx["binary"],
+                arch="arm64",
+                commit=_COMMIT,
+                output_dir=tmp_path / "out-missing-sysusers",
+                built_at=_BUILT_AT,
+                stage=2,
+                python_dir=fx["python_dir"],
+                venv_dir=fx["venv_dir"],
+                web_dir=fx["web_dir"],
+                bytecode_required_modules=(
+                    "synth_station",
+                    "synth_station.core",
+                    "synth_stdlib_mod",
+                ),
+                bytecode_python_executable=Path(sys.executable),
+            )

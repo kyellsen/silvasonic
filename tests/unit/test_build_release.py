@@ -735,3 +735,32 @@ class TestCiReleaseJobAndJustfile:
             manifest = json.loads(mf_fh.read().decode("utf-8"))
         assert build_release.is_stage2_manifest(manifest) is False
         assert not any(a["kind"] == "python_env" for a in manifest["artifacts"])
+
+    def test_r7_stage1_requires_sysusers_and_classifies_as_config(self, tmp_path: Path) -> None:
+        """ADR-0056 P3 R7: builder requires deploy/native/sysusers/silvasonic.conf -> config."""
+        assert "deploy/native/sysusers/silvasonic.conf" in build_release.REQUIRED_NATIVE_FILES
+        assert (
+            build_release.classify_artifact_kind("deploy/native/sysusers/silvasonic.conf", stage=1)
+            == "config"
+        )
+        assert (
+            build_release.classify_artifact_kind("deploy/native/sysusers/silvasonic.conf", stage=2)
+            == "config"
+        )
+
+        repo, binary = _make_fake_repo(tmp_path)
+        sysusers_file = repo / "deploy" / "native" / "sysusers" / "silvasonic.conf"
+        if sysusers_file.exists():
+            sysusers_file.unlink()
+        with pytest.raises(
+            build_release.ReleaseBuildError,
+            match=r"deploy/native/sysusers/silvasonic\.conf",
+        ):
+            build_release.package_release(
+                repo_root=repo,
+                binary_path=binary,
+                arch="arm64",
+                commit="0123456789abcdef0123456789abcdef01234567",
+                output_dir=tmp_path / "out-missing-sysusers",
+                built_at="2026-12-10T14:00:00Z",
+            )
