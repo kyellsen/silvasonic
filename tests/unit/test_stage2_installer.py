@@ -490,8 +490,16 @@ if args and args[0] == "list-units":
 if args and args[0] == "is-active":
     unit = args[-1]
     seq_map = state.get("unit_is_active_sequence", {{}})
+    seq_key = None
     if unit in seq_map and seq_map[unit]:
-        st_val = seq_map[unit].pop(0) if len(seq_map[unit]) > 1 else seq_map[unit][0]
+        seq_key = unit
+    else:
+        for k in seq_map:
+            if unit.startswith(k) and seq_map[k]:
+                seq_key = k
+                break
+    if seq_key is not None:
+        st_val = seq_map[seq_key].pop(0) if len(seq_map[seq_key]) > 1 else seq_map[seq_key][0]
         state_file.write_text(json.dumps(state), encoding="utf-8")
         print(st_val)
         sys.exit(0 if st_val == "active" else 3)
@@ -732,9 +740,14 @@ if args and args[0] == "start":
     sys.exit(0)
 
 if args and args[0] == "stop":
+    fail_stop_pfxs = state.get("fail_stop_prefixes", [])
     for unit in args[1:]:
+        if any(unit.startswith(pfx) for pfx in fail_stop_pfxs):
+            sys.stderr.write(f"Failed to stop {{unit}}: unit refused to stop\\n")
+            sys.exit(1)
         if unit in units:
             units[unit]["active"] = False
+            units[unit].pop("state", None)
         if unit == "silvasonic.target":
             for svc in (
                 "silvasonic-controller.service",
@@ -787,7 +800,7 @@ sys.exit(proc.returncode)
     _write_exec(
         "systemd-run",
         f"""
-import json, os, subprocess, sys
+import json, os, subprocess, sys, time
 from pathlib import Path
 
 log_file = Path({str(log_file)!r})
@@ -796,6 +809,18 @@ args = sys.argv[1:]
 with log_file.open("a", encoding="utf-8") as fh:
     fh.write(json.dumps({{"tool": "systemd-run", "args": args}}) + "\\n")
 state = json.loads(state_file.read_text(encoding="utf-8"))
+unit_arg = None
+for a in args:
+    if a.startswith("--unit="):
+        unit_arg = a.split("=", 1)[1]
+        break
+for key, sleep_s in list(state.get("sleep_systemd_run", {{}}).items()):
+    if any(key in a for a in args):
+        if unit_arg:
+            state["units"].setdefault(unit_arg, {{}})["active"] = True
+            state_file.write_text(json.dumps(state), encoding="utf-8")
+        time.sleep(float(sleep_s))
+        sys.exit(0)
 for key, val in list(state.get("fail_systemd_run", {{}}).items()):
     if any(key in a for a in args):
         rc, msg = val
@@ -11259,3 +11284,809 @@ class TestAdr0056P2JournalRecoverAndTransientUnit:
             "previous",
         }
         assert not sa1.exists() and sa2.is_file()
+
+
+@pytest.mark.unit
+class TestAdr0056P2Review3Fixes:
+    """Red-first tests for abp2 review 3 findings M1, L1, and L2."""
+
+    @pytest.mark.parametrize(
+        "kill_point",
+        [
+            "at_record_move",
+            "before_current_switch",
+            "after_current_switch",
+            "after_host_files",
+            "at_recorder_restart",
+        ],
+    )
+    def test_m1_keep_database_kill_at_every_step_after_target_stop_preserves_hold(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        kill_point: str,
+    ) -> None:
+        """M1: hold is written right after target stop and before record move / switch."""
+        from silvasonic.core.database import recover as db_recover
+        from silvasonic.core.database.schema import Migration
+
+        inst = _load_module(f"silvasonic_install_m1_{kill_point}", _INSTALL_SCRIPT)
+        root, data_dir = _setup_station_root(tmp_path)
+        db_path = data_dir / "database" / "silvasonic.db"
+        _create_station_sqlite_db(db_path, schema_version=1, station_name=f"m1-{kill_point}")
+        rec1 = "silvasonic-recorder@0869-0389-00000001.service"
+        rec2 = "silvasonic-recorder@0869-0389-00000002.service"
+        bin_dir, log_file, _ = _install_fake_tools(tmp_path, root=root, active_units=[rec1, rec2])
+        _init_station_env(bin_dir, root)
+
+        legacy_prev = kill_point == "at_record_move"
+        tb_v1, rel_v1 = _build_stage2_tarball(
+            tmp_path / "v1",
+            version="0.13.0",
+            commit="1" * 40,
+            min_schema_version=1,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=1),
+        )
+        tb_v2, _ = _build_stage2_tarball(
+            tmp_path / "v2",
+            version="0.14.0",
+            commit="2" * 40,
+            min_schema_version=2,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=2),
+        )
+        assert (
+            _run_installer(
+                bin_dir,
+                [
+                    "--root",
+                    str(root),
+                    "install",
+                    "--skip-models",
+                    "--containers-stopped",
+                    "--check-timeout",
+                    "3",
+                    str(tb_v1),
+                ],
+            )[0]
+            == 0
+        )
+        assert (
+            _run_installer(
+                bin_dir,
+                [
+                    "--root",
+                    str(root),
+                    "install",
+                    "--skip-models",
+                    "--check-timeout",
+                    "3",
+                    str(tb_v2),
+                ],
+            )[0]
+            == 0
+        )
+
+        if legacy_prev:
+            # Mark v1's unpacked install.py as pre-P2 so rollback triggers _move_records_to_legacy.
+            v1_install = (
+                root
+                / "opt"
+                / "silvasonic"
+                / "releases"
+                / rel_v1
+                / "deploy"
+                / "native"
+                / "install.py"
+            )
+            v1_install.write_text(
+                '_MANAGED_FILES_REL = "opt/silvasonic/managed-host-files.json"\n',
+                encoding="utf-8",
+            )
+
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.execute("INSERT INTO stations (id, name) VALUES (2, 'operator-kept')")
+            conn.commit()
+        finally:
+            conn.close()
+
+        monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ.get('PATH', '')}")
+        log_file.write_text("", encoding="utf-8")
+        tripped = {"hit": False}
+
+        if kill_point == "at_record_move":
+            orig_move = inst._move_records_to_legacy
+
+            def _kill_at_move(*a: Any, **kw: Any) -> Any:
+                if not tripped["hit"]:
+                    tripped["hit"] = True
+                    raise SystemExit(137)
+                return orig_move(*a, **kw)
+
+            monkeypatch.setattr(inst, "_move_records_to_legacy", _kill_at_move)
+        elif kill_point == "before_current_switch":
+            orig_sym = inst._atomic_symlink
+
+            def _kill_before_cur(link_path: Path, *a: Any, **kw: Any) -> Any:
+                if not tripped["hit"] and link_path == root / "opt" / "silvasonic" / "current":
+                    tripped["hit"] = True
+                    raise SystemExit(137)
+                return orig_sym(link_path, *a, **kw)
+
+            monkeypatch.setattr(inst, "_atomic_symlink", _kill_before_cur)
+        elif kill_point == "after_current_switch":
+            orig_sym = inst._atomic_symlink
+
+            def _kill_after_cur(link_path: Path, *a: Any, **kw: Any) -> Any:
+                res = orig_sym(link_path, *a, **kw)
+                if not tripped["hit"] and link_path == root / "opt" / "silvasonic" / "current":
+                    tripped["hit"] = True
+                    raise SystemExit(137)
+                return res
+
+            monkeypatch.setattr(inst, "_atomic_symlink", _kill_after_cur)
+        elif kill_point == "after_host_files":
+            orig_apply = inst.apply_host_files
+
+            def _kill_after_apply(*a: Any, **kw: Any) -> Any:
+                res = orig_apply(*a, **kw)
+                if not tripped["hit"]:
+                    tripped["hit"] = True
+                    raise SystemExit(137)
+                return res
+
+            monkeypatch.setattr(inst, "apply_host_files", _kill_after_apply)
+        elif kill_point == "at_recorder_restart":
+            orig_rec = inst._restart_recorders_rolling
+
+            def _kill_at_rec(*a: Any, **kw: Any) -> Any:
+                if not tripped["hit"]:
+                    tripped["hit"] = True
+                    raise SystemExit(137)
+                return orig_rec(*a, **kw)
+
+            monkeypatch.setattr(inst, "_restart_recorders_rolling", _kill_at_rec)
+
+        with pytest.raises(SystemExit) as exc_info:
+            inst.main(["--root", str(root), "rollback", "--keep-database", "--check-timeout", "3"])
+        assert exc_info.value.code == 137
+        assert tripped["hit"] is True
+        capsys.readouterr()
+
+        # Verify target stopped BEFORE hold was written as DB owner.
+        calls = _read_calls(log_file)
+        stop_idxs = [
+            i
+            for i, c in enumerate(calls)
+            if c["tool"] == "systemctl" and c["args"] == ["stop", "silvasonic.target"]
+        ]
+        hold_idxs = [
+            i
+            for i, c in enumerate(calls)
+            if c["tool"] == "runuser" and any("hold" in a for a in c["args"])
+        ]
+        assert stop_idxs, f"silvasonic.target was not stopped before kill: {calls}"
+        assert hold_idxs, f"hold was not written before {kill_point}: {calls}"
+        assert stop_idxs[0] < hold_idxs[0], (stop_idxs, hold_idxs)
+
+        # Journal MUST already record hold=true right after the kill.
+        jdoc = json.loads(db_path.with_name("migration-journal.json").read_text(encoding="utf-8"))
+        cand = [e for e in jdoc["entries"] if e["kind"] == "migration" and e["to_version"] == 2][-1]
+        assert cand.get("hold") is True, jdoc
+
+        # Simulated boot of the older v1 release: recover exits 12 and DB stays operator's.
+        v1_steps = [
+            Migration(
+                1,
+                "init",
+                "CREATE TABLE stations (id INTEGER PRIMARY KEY, name TEXT NOT NULL);",
+            )
+        ]
+        rec_rc = db_recover.main(["--database", str(db_path)], available=v1_steps)
+        assert rec_rc == db_recover.EXIT_CANDIDATE_HOLD
+        ver_after, _, rows_after = _read_db_summary(db_path)
+        assert ver_after == 2
+        assert (2, "operator-kept") in rows_after
+        assert list(db_path.parent.glob("silvasonic.db.rollback-*")) == []
+
+        # Re-run rollback --keep-database cleanly to verify convergence.
+        rc_ok, out_ok = _run_installer(
+            bin_dir, ["--root", str(root), "rollback", "--keep-database", "--check-timeout", "3"]
+        )
+        assert rc_ok == 0, out_ok
+        assert out_ok["current"] == rel_v1
+        assert out_ok["database_restored"] is False
+        assert out_ok["stage2_services_started"] is False
+        assert (2, "operator-kept") in _read_db_summary(db_path)[2]
+
+    def test_l1_transient_migration_timeout_and_interrupt_stop_unit_and_set_runtime_max(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """L1: RuntimeMaxSec= is set; timeout/interrupt stops unit; stuck unit keeps switch rec."""
+        # Part A: RuntimeMaxSec= exceeds installer timeout on both migrate and prune units.
+        c_a = tmp_path / "case_a"
+        c_a.mkdir()
+        root_a, data_a = _setup_station_root(c_a)
+        db_a = data_a / "database" / "silvasonic.db"
+        _create_station_sqlite_db(db_a, schema_version=1, station_name="l1-a")
+        bin_a, log_a, _ = _install_fake_tools(c_a, root=root_a)
+        _init_station_env(bin_a, root_a)
+        tb_a1, _ = _build_stage2_tarball(
+            c_a / "v1",
+            version="0.13.0",
+            commit="3" * 40,
+            min_schema_version=1,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=1),
+        )
+        tb_a2, _ = _build_stage2_tarball(
+            c_a / "v2",
+            version="0.14.0",
+            commit="4" * 40,
+            min_schema_version=2,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=2),
+        )
+        assert (
+            _run_installer(
+                bin_a,
+                [
+                    "--root",
+                    str(root_a),
+                    "install",
+                    "--skip-models",
+                    "--containers-stopped",
+                    str(tb_a1),
+                ],
+            )[0]
+            == 0
+        )
+        log_a.write_text("", encoding="utf-8")
+        assert (
+            _run_installer(bin_a, ["--root", str(root_a), "install", "--skip-models", str(tb_a2)])[
+                0
+            ]
+            == 0
+        )
+        sr_calls = [c["args"] for c in _read_calls(log_a) if c["tool"] == "systemd-run"]
+        mig_sr = [a for a in sr_calls if "--prune-set-aside" not in a]
+        prune_sr = [a for a in sr_calls if "--prune-set-aside" in a]
+        assert len(mig_sr) == 1 and len(prune_sr) == 1
+        mig_rmax = [a.split("=", 1)[1] for a in mig_sr[0] if a.startswith("RuntimeMaxSec=")]
+        prune_rmax = [a.split("=", 1)[1] for a in prune_sr[0] if a.startswith("RuntimeMaxSec=")]
+        assert mig_rmax and int(mig_rmax[0].rstrip("s")) > 900, mig_sr[0]
+        assert prune_rmax and int(prune_rmax[0].rstrip("s")) > 120, prune_sr[0]
+
+        # Part B: Timeout stops the transient unit, polls until inactive, clears switch record.
+        c_b = tmp_path / "case_b"
+        c_b.mkdir()
+        root_b, data_b = _setup_station_root(c_b)
+        db_b = data_b / "database" / "silvasonic.db"
+        _create_station_sqlite_db(db_b, schema_version=1, station_name="l1-b")
+        bin_b, log_b, state_b = _install_fake_tools(c_b, root=root_b)
+        _init_station_env(bin_b, root_b)
+        tb_b1, _ = _build_stage2_tarball(
+            c_b / "v1",
+            version="0.13.0",
+            commit="5" * 40,
+            min_schema_version=1,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=1),
+        )
+        tb_b2, _ = _build_stage2_tarball(
+            c_b / "v2",
+            version="0.14.0",
+            commit="6" * 40,
+            min_schema_version=2,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=2),
+        )
+        assert (
+            _run_installer(
+                bin_b,
+                [
+                    "--root",
+                    str(root_b),
+                    "install",
+                    "--skip-models",
+                    "--containers-stopped",
+                    str(tb_b1),
+                ],
+            )[0]
+            == 0
+        )
+
+        st_b = json.loads(state_b.read_text(encoding="utf-8"))
+        st_b["sleep_systemd_run"] = {"silvasonic-database-migrate-pre-switch": 5.0}
+        st_b["unit_is_active_sequence"] = {
+            "silvasonic-database-migrate-pre-switch": ["deactivating", "inactive"]
+        }
+        state_b.write_text(json.dumps(st_b), encoding="utf-8")
+        log_b.write_text("", encoding="utf-8")
+
+        inst_b = _load_module("silvasonic_install_l1_b", _INSTALL_SCRIPT)
+        monkeypatch.setenv("PATH", f"{bin_b}:{os.environ.get('PATH', '')}")
+        monkeypatch.setattr(inst_b, "_DB_MIGRATE_TIMEOUT_S", 0.25)
+        if hasattr(inst_b, "_TRANSIENT_STOP_POLL_S"):
+            monkeypatch.setattr(inst_b, "_TRANSIENT_STOP_POLL_S", 0.02)
+        rc_b = inst_b.main(["--root", str(root_b), "install", "--skip-models", str(tb_b2)])
+        out_b = json.loads(capsys.readouterr().out)
+        assert rc_b != 0 and out_b["ok"] is False, out_b
+
+        calls_b = _read_calls(log_b)
+        sr_b = [c["args"] for c in calls_b if c["tool"] == "systemd-run"]
+        assert len(sr_b) == 1
+        unit_b = next(a.split("=", 1)[1] for a in sr_b[0] if a.startswith("--unit="))
+        sys_b = [c["args"] for c in calls_b if c["tool"] == "systemctl"]
+        assert ["stop", unit_b] in sys_b, sys_b
+        stop_i = sys_b.index(["stop", unit_b])
+        is_act_after = [a for a in sys_b[stop_i + 1 :] if a == ["is-active", unit_b]]
+        assert len(is_act_after) >= 2, sys_b
+        assert out_b.get("transient_unit") == unit_b, out_b
+        assert out_b.get("transient_unit_stopped") is True, out_b
+        assert not (
+            root_b / "var" / "lib" / "silvasonic-install" / "switch-in-progress.json"
+        ).exists()
+
+        # Part C: If the transient unit cannot be stopped, switch-in-progress.json STAYS and
+        # output names the running unit.
+        c_c = tmp_path / "case_c"
+        c_c.mkdir()
+        root_c, data_c = _setup_station_root(c_c)
+        db_c = data_c / "database" / "silvasonic.db"
+        _create_station_sqlite_db(db_c, schema_version=1, station_name="l1-c")
+        bin_c, log_c, state_c = _install_fake_tools(c_c, root=root_c)
+        _init_station_env(bin_c, root_c)
+        tb_c1, _ = _build_stage2_tarball(
+            c_c / "v1",
+            version="0.13.0",
+            commit="7" * 40,
+            min_schema_version=1,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=1),
+        )
+        tb_c2, _ = _build_stage2_tarball(
+            c_c / "v2",
+            version="0.14.0",
+            commit="8" * 40,
+            min_schema_version=2,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=2),
+        )
+        assert (
+            _run_installer(
+                bin_c,
+                [
+                    "--root",
+                    str(root_c),
+                    "install",
+                    "--skip-models",
+                    "--containers-stopped",
+                    str(tb_c1),
+                ],
+            )[0]
+            == 0
+        )
+        st_c = json.loads(state_c.read_text(encoding="utf-8"))
+        st_c["sleep_systemd_run"] = {"silvasonic-database-migrate-pre-switch": 5.0}
+        st_c["fail_stop_prefixes"] = ["silvasonic-database-migrate-pre-switch"]
+        st_c["unit_is_active_sequence"] = {"silvasonic-database-migrate-pre-switch": ["active"]}
+        state_c.write_text(json.dumps(st_c), encoding="utf-8")
+        log_c.write_text("", encoding="utf-8")
+
+        inst_c = _load_module("silvasonic_install_l1_c", _INSTALL_SCRIPT)
+        monkeypatch.setenv("PATH", f"{bin_c}:{os.environ.get('PATH', '')}")
+        monkeypatch.setattr(inst_c, "_DB_MIGRATE_TIMEOUT_S", 0.2)
+        if hasattr(inst_c, "_TRANSIENT_STOP_WAIT_S"):
+            monkeypatch.setattr(inst_c, "_TRANSIENT_STOP_WAIT_S", 0.15)
+        if hasattr(inst_c, "_TRANSIENT_STOP_POLL_S"):
+            monkeypatch.setattr(inst_c, "_TRANSIENT_STOP_POLL_S", 0.02)
+        rc_c = inst_c.main(["--root", str(root_c), "install", "--skip-models", str(tb_c2)])
+        out_c = json.loads(capsys.readouterr().out)
+        assert rc_c != 0 and out_c["ok"] is False, out_c
+        sr_c = [c["args"] for c in _read_calls(log_c) if c["tool"] == "systemd-run"]
+        unit_c = next(a.split("=", 1)[1] for a in sr_c[0] if a.startswith("--unit="))
+        assert out_c.get("transient_unit_stopped") is False, out_c
+        assert out_c.get("running_unit") == unit_c, out_c
+        assert unit_c in out_c["error"], out_c
+        assert (root_c / "var" / "lib" / "silvasonic-install" / "switch-in-progress.json").is_file()
+
+        # Part D: Client interruption (KeyboardInterrupt) stops the transient unit before reporting.
+        c_d = tmp_path / "case_d"
+        c_d.mkdir()
+        root_d, data_d = _setup_station_root(c_d)
+        db_d = data_d / "database" / "silvasonic.db"
+        _create_station_sqlite_db(db_d, schema_version=1, station_name="l1-d")
+        bin_d, log_d, _ = _install_fake_tools(c_d, root=root_d)
+        _init_station_env(bin_d, root_d)
+        tb_d1, _ = _build_stage2_tarball(
+            c_d / "v1",
+            version="0.13.0",
+            commit="9" * 40,
+            min_schema_version=1,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=1),
+        )
+        tb_d2, _ = _build_stage2_tarball(
+            c_d / "v2",
+            version="0.14.0",
+            commit="a" * 40,
+            min_schema_version=2,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=2),
+        )
+        assert (
+            _run_installer(
+                bin_d,
+                [
+                    "--root",
+                    str(root_d),
+                    "install",
+                    "--skip-models",
+                    "--containers-stopped",
+                    str(tb_d1),
+                ],
+            )[0]
+            == 0
+        )
+        log_d.write_text("", encoding="utf-8")
+
+        inst_d = _load_module("silvasonic_install_l1_d", _INSTALL_SCRIPT)
+        monkeypatch.setenv("PATH", f"{bin_d}:{os.environ.get('PATH', '')}")
+        orig_run_tool = inst_d._run_tool
+        captured_unit: dict[str, str] = {}
+
+        def _interrupt_sr(cmd: list[str], *a: Any, **kw: Any) -> Any:
+            if cmd and cmd[0] == "systemd-run":
+                captured_unit["name"] = next(
+                    tok.split("=", 1)[1] for tok in cmd if tok.startswith("--unit=")
+                )
+                raise KeyboardInterrupt("simulated client interrupt")
+            return orig_run_tool(cmd, *a, **kw)
+
+        monkeypatch.setattr(inst_d, "_run_tool", _interrupt_sr)
+        rc_d = inst_d.main(["--root", str(root_d), "install", "--skip-models", str(tb_d2)])
+        out_d = json.loads(capsys.readouterr().out)
+        assert rc_d != 0 and out_d["ok"] is False, out_d
+        unit_d = captured_unit["name"]
+        sys_d = [c["args"] for c in _read_calls(log_d) if c["tool"] == "systemctl"]
+        assert ["stop", unit_d] in sys_d, sys_d
+        assert ["is-active", unit_d] in sys_d, sys_d
+        assert not (
+            root_d / "var" / "lib" / "silvasonic-install" / "switch-in-progress.json"
+        ).exists()
+
+    def test_l2_restore_clears_hold_auto_rollback_keeps_hold_and_preflight_refuses_unusable(
+        self, tmp_path: Path
+    ) -> None:
+        """L2: --restore clears hold, auto-rollback keeps hold, preflight refuses spent/missing."""
+        # Part A: rollback --keep-database followed by rollback --restore-database clears hold,
+        # sets aside the kept DB, restores backup, and names both hold_cleared and set_aside_path.
+        c_a = tmp_path / "case_a"
+        c_a.mkdir()
+        root_a, data_a = _setup_station_root(c_a)
+        db_a = data_a / "database" / "silvasonic.db"
+        _create_station_sqlite_db(db_a, schema_version=1, station_name="l2-a-v1")
+        bin_a, _, _ = _install_fake_tools(c_a, root=root_a)
+        _init_station_env(bin_a, root_a)
+
+        tb_a1, rel_a1 = _build_stage2_tarball(
+            c_a / "v1",
+            version="0.13.0",
+            commit="1" * 40,
+            min_schema_version=1,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=1),
+        )
+        tb_a2, _ = _build_stage2_tarball(
+            c_a / "v2",
+            version="0.14.0",
+            commit="2" * 40,
+            min_schema_version=2,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=2),
+        )
+        assert (
+            _run_installer(
+                bin_a,
+                [
+                    "--root",
+                    str(root_a),
+                    "install",
+                    "--skip-models",
+                    "--containers-stopped",
+                    str(tb_a1),
+                ],
+            )[0]
+            == 0
+        )
+        assert (
+            _run_installer(bin_a, ["--root", str(root_a), "install", "--skip-models", str(tb_a2)])[
+                0
+            ]
+            == 0
+        )
+        conn_a = sqlite3.connect(db_a)
+        try:
+            conn_a.execute("INSERT INTO stations (id, name) VALUES (2, 'kept-then-restored')")
+            conn_a.commit()
+        finally:
+            conn_a.close()
+
+        rc_keep, out_keep = _run_installer(
+            bin_a, ["--root", str(root_a), "rollback", "--keep-database"]
+        )
+        assert rc_keep == 0, out_keep
+        assert out_keep["current"] == rel_a1
+        assert _read_db_summary(db_a)[0] == 2
+
+        proc_rest = _run_installer_raw(
+            bin_a, ["--root", str(root_a), "rollback", "--restore-database"]
+        )
+        assert proc_rest.returncode == 0, f"{proc_rest.stdout}\n{proc_rest.stderr}"
+        out_rest = json.loads(proc_rest.stdout)
+        assert out_rest["ok"] is True
+        assert out_rest["database_restored"] is True
+        assert out_rest["stage2_services_started"] is True
+        assert out_rest.get("hold_cleared") is True, out_rest
+        assert out_rest["database_rollback"].get("hold_cleared") is True, out_rest
+        sa_path_str = out_rest.get("set_aside_path") or out_rest["database_rollback"].get(
+            "set_aside_path"
+        )
+        assert sa_path_str and Path(sa_path_str).is_file(), out_rest
+        assert out_rest.get("set_aside_path") == sa_path_str, out_rest
+        assert (2, "kept-then-restored") in _read_db_summary(Path(sa_path_str))[2]
+        assert "hold" in proc_rest.stderr.lower(), proc_rest.stderr
+        assert _read_db_summary(db_a)[0] == 1
+        jdoc_a = json.loads(db_a.with_name("migration-journal.json").read_text(encoding="utf-8"))
+        cand_a = [
+            e for e in jdoc_a["entries"] if e["kind"] == "migration" and e["to_version"] == 2
+        ][-1]
+        assert cand_a.get("hold") is False, jdoc_a
+        assert any(
+            e["kind"] == "restore" and e["spends_seq"] == cand_a["seq"] for e in jdoc_a["entries"]
+        )
+
+        # Part B: Automatic rollback NEVER clears an existing hold.
+        c_b = tmp_path / "case_b"
+        c_b.mkdir()
+        root_b, data_b = _setup_station_root(c_b)
+        db_b = data_b / "database" / "silvasonic.db"
+        _create_station_sqlite_db(db_b, schema_version=1, station_name="l2-b-v1")
+        rec1 = "silvasonic-recorder@0869-0389-00000001.service"
+        bin_b, _, state_b = _install_fake_tools(c_b, root=root_b, active_units=[rec1])
+        _init_station_env(bin_b, root_b)
+
+        tb_b1, rel_b1 = _build_stage2_tarball(
+            c_b / "v1",
+            version="0.13.0",
+            commit="3" * 40,
+            min_schema_version=1,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=1),
+        )
+        tb_b2, _ = _build_stage2_tarball(
+            c_b / "v2",
+            version="0.14.0",
+            commit="4" * 40,
+            min_schema_version=2,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=2),
+        )
+        tb_b2_bad, _ = _build_stage2_tarball(
+            c_b / "v2_bad",
+            version="0.14.1",
+            commit="5" * 40,
+            min_schema_version=2,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=2),
+        )
+        assert (
+            _run_installer(
+                bin_b,
+                [
+                    "--root",
+                    str(root_b),
+                    "install",
+                    "--skip-models",
+                    "--containers-stopped",
+                    "--check-timeout",
+                    "3",
+                    str(tb_b1),
+                ],
+            )[0]
+            == 0
+        )
+        assert (
+            _run_installer(
+                bin_b,
+                [
+                    "--root",
+                    str(root_b),
+                    "install",
+                    "--skip-models",
+                    "--check-timeout",
+                    "3",
+                    str(tb_b2),
+                ],
+            )[0]
+            == 0
+        )
+        conn_b = sqlite3.connect(db_b)
+        try:
+            conn_b.execute("INSERT INTO stations (id, name) VALUES (2, 'auto-must-not-touch')")
+            conn_b.commit()
+        finally:
+            conn_b.close()
+        assert (
+            _run_installer(
+                bin_b,
+                ["--root", str(root_b), "rollback", "--keep-database", "--check-timeout", "3"],
+            )[0]
+            == 0
+        )
+
+        # Now install v2_bad which fails Recorder check -> automatic rollback back to rel_b1.
+        st_b = json.loads(state_b.read_text(encoding="utf-8"))
+        st_b["fail_modes"][rec1] = "wrong_version"
+        state_b.write_text(json.dumps(st_b), encoding="utf-8")
+        rc_auto, out_auto = _run_installer(
+            bin_b,
+            [
+                "--root",
+                str(root_b),
+                "install",
+                "--skip-models",
+                "--check-timeout",
+                "0.5",
+                str(tb_b2_bad),
+            ],
+        )
+        assert rc_auto == 5, out_auto
+        assert out_auto["rolled_back"] is True, out_auto
+        assert (root_b / "opt" / "silvasonic" / "current").resolve().name == rel_b1
+        assert out_auto["database_restored"] is False, out_auto
+        assert out_auto["stage2_services_started"] is False, out_auto
+        assert out_auto.get("database_hold") is True, out_auto
+        assert out_auto.get("database_rollback_error") is None, out_auto
+        jdoc_b = json.loads(db_b.with_name("migration-journal.json").read_text(encoding="utf-8"))
+        cand_b = [
+            e for e in jdoc_b["entries"] if e["kind"] == "migration" and e["to_version"] == 2
+        ][-1]
+        assert cand_b.get("hold") is True, jdoc_b
+        ver_b, _, rows_b = _read_db_summary(db_b)
+        assert ver_b == 2 and (2, "auto-must-not-touch") in rows_b
+        assert list(db_b.parent.glob("silvasonic.db.rollback-*")) == []
+
+        # Part C: Preflight refuses a SPENT candidate before the first systemctl call.
+        c_c = tmp_path / "case_c"
+        c_c.mkdir()
+        root_c, data_c = _setup_station_root(c_c)
+        db_c = data_c / "database" / "silvasonic.db"
+        _create_station_sqlite_db(db_c, schema_version=1, station_name="l2-c-v1")
+        bin_c, log_c, _ = _install_fake_tools(c_c, root=root_c)
+        _init_station_env(bin_c, root_c)
+        tb_c1, _ = _build_stage2_tarball(
+            c_c / "v1",
+            version="0.13.0",
+            commit="6" * 40,
+            min_schema_version=1,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=1),
+        )
+        tb_c2, rel_c2 = _build_stage2_tarball(
+            c_c / "v2",
+            version="0.14.0",
+            commit="7" * 40,
+            min_schema_version=2,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=2),
+        )
+        assert (
+            _run_installer(
+                bin_c,
+                [
+                    "--root",
+                    str(root_c),
+                    "install",
+                    "--skip-models",
+                    "--containers-stopped",
+                    str(tb_c1),
+                ],
+            )[0]
+            == 0
+        )
+        assert (
+            _run_installer(bin_c, ["--root", str(root_c), "install", "--skip-models", str(tb_c2)])[
+                0
+            ]
+            == 0
+        )
+        # Append a restore entry spending the v2 candidate while DB stays at v2.
+        jp_c = db_c.with_name("migration-journal.json")
+        jdoc_c = json.loads(jp_c.read_text(encoding="utf-8"))
+        cand_c = [
+            e for e in jdoc_c["entries"] if e["kind"] == "migration" and e["to_version"] == 2
+        ][-1]
+        jdoc_c["entries"].append(
+            {
+                "seq": cand_c["seq"] + 1,
+                "kind": "restore",
+                "spends_seq": cand_c["seq"],
+                "from_version": 2,
+                "to_version": 1,
+                "backup": cand_c["backup"],
+                "set_aside": "silvasonic.db.rollback-20261201T000000Z",
+                "recorded_at": "2026-12-20T00:00:00Z",
+                "applied_at": "2026-12-20T00:00:01Z",
+            }
+        )
+        jp_c.write_text(json.dumps(jdoc_c, indent=2) + "\n", encoding="utf-8")
+        lock_c = root_c / "run" / "silvasonic-install.lock"
+        if lock_c.exists():
+            lock_c.unlink()
+        digest_c = _tree_digest(root_c)
+        log_c.write_text("", encoding="utf-8")
+
+        rc_spent, out_spent = _run_installer(
+            bin_c, ["--root", str(root_c), "rollback", "--restore-database"]
+        )
+        assert rc_spent == 3, out_spent
+        assert out_spent["ok"] is False
+        assert "spent" in out_spent["error"].lower(), out_spent
+        assert "--keep-database" in out_spent["error"], out_spent
+        assert _tree_digest(root_c) == digest_c
+        assert not lock_c.exists()
+        assert (root_c / "opt" / "silvasonic" / "current").resolve().name == rel_c2
+        assert not [c for c in _read_calls(log_c) if c["tool"] == "systemctl"]
+
+        # Part D: Preflight refuses a MISSING backup before the first systemctl call.
+        c_d = tmp_path / "case_d"
+        c_d.mkdir()
+        root_d, data_d = _setup_station_root(c_d)
+        db_d = data_d / "database" / "silvasonic.db"
+        _create_station_sqlite_db(db_d, schema_version=1, station_name="l2-d-v1")
+        bin_d, log_d, _ = _install_fake_tools(c_d, root=root_d)
+        _init_station_env(bin_d, root_d)
+        tb_d1, _ = _build_stage2_tarball(
+            c_d / "v1",
+            version="0.13.0",
+            commit="8" * 40,
+            min_schema_version=1,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=1),
+        )
+        tb_d2, rel_d2 = _build_stage2_tarball(
+            c_d / "v2",
+            version="0.14.0",
+            commit="9" * 40,
+            min_schema_version=2,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=2),
+        )
+        assert (
+            _run_installer(
+                bin_d,
+                [
+                    "--root",
+                    str(root_d),
+                    "install",
+                    "--skip-models",
+                    "--containers-stopped",
+                    str(tb_d1),
+                ],
+            )[0]
+            == 0
+        )
+        assert (
+            _run_installer(bin_d, ["--root", str(root_d), "install", "--skip-models", str(tb_d2)])[
+                0
+            ]
+            == 0
+        )
+        for bp in db_d.parent.glob("silvasonic.db.pre-migration-*"):
+            bp.unlink()
+        lock_d = root_d / "run" / "silvasonic-install.lock"
+        if lock_d.exists():
+            lock_d.unlink()
+        digest_d = _tree_digest(root_d)
+        log_d.write_text("", encoding="utf-8")
+
+        rc_miss, out_miss = _run_installer(
+            bin_d, ["--root", str(root_d), "rollback", "--restore-database"]
+        )
+        assert rc_miss == 3, out_miss
+        assert out_miss["ok"] is False
+        assert "missing" in out_miss["error"].lower(), out_miss
+        assert "--keep-database" in out_miss["error"], out_miss
+        assert _tree_digest(root_d) == digest_d
+        assert not lock_d.exists()
+        assert (root_d / "opt" / "silvasonic" / "current").resolve().name == rel_d2
+        assert not [c for c in _read_calls(log_d) if c["tool"] == "systemctl"]
