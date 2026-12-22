@@ -981,6 +981,55 @@ class TestReview1Findings:
         assert captured_kwargs.get("stderr") != subprocess.PIPE
         assert (tmp_path / "work" / "qemu-stderr.log").is_file()
 
+    def test_control_socket_path_stays_bindable_below_a_deep_work_dir(self, tmp_path: Path) -> None:
+        """Linux binds a Unix socket path of at most 107 bytes; pytest's directories are longer."""
+        fw = tmp_path / "OVMF.fd"
+        fw.write_bytes(b"\0" * 1024)
+        sockets: list[Path] = []
+
+        class _FakeProc:
+            pid = 99999
+
+            def poll(self) -> None:
+                return None
+
+            def terminate(self) -> None:
+                pass
+
+            def wait(self, timeout: float = 5.0) -> int:
+                _ = timeout
+                return 0
+
+        def fake_popen(cmd: list[str], **_kwargs: Any) -> _FakeProc:
+            arg = next(a for a in cmd if a.startswith("unix:"))
+            sockets.append(Path(arg.removeprefix("unix:").split(",", 1)[0]))
+            assert sockets[-1].parent.is_dir()
+            return _FakeProc()
+
+        with (
+            patch("silvasonic.test_utils.station_vm.vm.find_uefi_firmware", return_value=fw),
+            patch(
+                "silvasonic.test_utils.station_vm.vm._create_qcow2_overlay",
+                return_value=tmp_path / "disk.qcow2",
+            ),
+            patch("shutil.which", return_value="/usr/bin/qemu-system-x86_64"),
+            patch("subprocess.Popen", side_effect=fake_popen),
+            patch(
+                "silvasonic.test_utils.station_vm.vm._qmp_query_usernet_port", return_value=42000
+            ),
+        ):
+            vm = StationVm(
+                tmp_path / "backing.qcow2",
+                work_dir=tmp_path / ("deep-" + "x" * 100),
+                ssh_key=tmp_path / "id",
+                arch="amd64",
+            )
+            vm._spawn_qemu()
+            vm.close()
+
+        assert len(str(sockets[0])) <= 107
+        assert not sockets[0].parent.exists()
+
     def test_arm64_unpadded_firmware_uses_bios_and_padded_uses_pflash(self, tmp_path: Path) -> None:
         """Arm64 UEFI: unpadded <64 MiB QEMU_EFI.fd uses -bios; 64 MiB pflash uses pflash."""
         disk = tmp_path / "disk.qcow2"

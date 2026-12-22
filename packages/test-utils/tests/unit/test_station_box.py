@@ -289,6 +289,24 @@ class TestPinnedDigestsAndContentKeys:
         assert compute_bundle_content_key(repo, arch="amd64") != k1
         assert compute_bundle_content_key(repo, arch="arm64") != k1
 
+    def test_bundle_content_key_ignores_files_the_web_build_generates(self, tmp_path: Path) -> None:
+        """The first web build of a fresh clone must not move the key its bundle is stored under."""
+        repo = tmp_path / "repo"
+        (repo / "web" / "src" / "lib").mkdir(parents=True)
+        (repo / "web" / "src" / "app.ts").write_text("export {}\n", encoding="utf-8")
+        (repo / "web" / ".gitignore").write_text("src/lib/paraglide\n", encoding="utf-8")
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        before = compute_bundle_content_key(repo, arch="amd64")
+
+        generated = repo / "web" / "src" / "lib" / "paraglide"
+        generated.mkdir()
+        (generated / "messages.js").write_text("// generated\n", encoding="utf-8")
+        assert compute_bundle_content_key(repo, arch="amd64") == before
+
+        # A new source file nobody has added yet is still an input.
+        (repo / "web" / "src" / "new.ts").write_text("export {}\n", encoding="utf-8")
+        assert compute_bundle_content_key(repo, arch="amd64") != before
+
     def test_bundle_content_key_changes_when_containerfile_builder_changes(
         self, tmp_path: Path
     ) -> None:

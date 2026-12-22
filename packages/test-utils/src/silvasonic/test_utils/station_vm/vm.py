@@ -19,6 +19,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -401,7 +402,8 @@ class StationVm:
         else:
             self.disk_path = backing_image
 
-        self.qmp_socket = self.work_dir / "qmp.sock"
+        # Not below work_dir: Linux binds a Unix socket path of at most 107 bytes.
+        self._socket_dir: tempfile.TemporaryDirectory[str] | None = None
         self.serial_log = self.work_dir / "serial.log"
         self.qemu_stderr_log = self.work_dir / "qemu-stderr.log"
         self._proc: subprocess.Popen[bytes] | None = None
@@ -421,12 +423,13 @@ class StationVm:
     def _spawn_qemu(self) -> None:
         if self._proc is not None and self._proc.poll() is None:
             raise VmError(f"VM {self.case_name} is already running (pid={self._proc.pid})")
-        if self.qmp_socket.exists():
-            self.qmp_socket.unlink()
+        self._remove_socket_dir()
+        self._socket_dir = tempfile.TemporaryDirectory(prefix="svm-")
+        qmp_socket = Path(self._socket_dir.name) / "qmp.sock"
         cmd = build_qemu_cmd(
             arch=self.arch,
             disk_path=self.disk_path,
-            qmp_socket=self.qmp_socket,
+            qmp_socket=qmp_socket,
             serial_log=self.serial_log,
             ssh_host_port=0,
             use_kvm=self.use_kvm,
@@ -450,7 +453,12 @@ class StationVm:
             stdout=subprocess.DEVNULL,
             stderr=self._stderr_fh,
         )
-        self.ssh_port = _qmp_query_usernet_port(self.qmp_socket, timeout=20.0)
+        self.ssh_port = _qmp_query_usernet_port(qmp_socket, timeout=20.0)
+
+    def _remove_socket_dir(self) -> None:
+        if self._socket_dir is not None:
+            self._socket_dir.cleanup()
+            self._socket_dir = None
 
     def _close_stderr_fh(self) -> None:
         if self._stderr_fh is not None:
@@ -530,6 +538,7 @@ class StationVm:
     def close(self) -> None:
         """Force-stop QEMU unconditionally so no background emulator leaks."""
         if self._proc is None:
+            self._remove_socket_dir()
             self._close_stderr_fh()
             return
         if self._proc.poll() is None:
@@ -541,6 +550,7 @@ class StationVm:
                 with contextlib.suppress(subprocess.TimeoutExpired):
                     self._proc.wait(timeout=5.0)
         self._proc = None
+        self._remove_socket_dir()
         self._close_stderr_fh()
         self.ssh_port = 0
 
