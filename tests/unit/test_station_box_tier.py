@@ -682,3 +682,48 @@ class TestStationBoxWorkflowAndDocs:
         assert first_stage < first_init, (
             f"init_station_env (line {first_init}) called before stage_tarball (line {first_stage})"
         )
+
+    def test_workflow_fetches_legacy_pre_p3_commit_and_box_case_uses_real_tree(self) -> None:
+        """Review-1 M1: station-box.yml fetches LEGACY_PRE_P3_COMMIT and box test loads it."""
+        import importlib.util
+
+        box_test_path = _ROOT / "tests" / "box" / "test_station_box.py"
+        spec = importlib.util.spec_from_file_location("_test_station_box_p3_check", box_test_path)
+        assert spec is not None and spec.loader is not None
+        box_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(box_mod)
+
+        commit = getattr(box_mod, "LEGACY_PRE_P3_COMMIT", None)
+        assert isinstance(commit, str) and len(commit) == 40, (
+            f"bad LEGACY_PRE_P3_COMMIT: {commit!r}"
+        )
+
+        wf_doc = _load_yaml(_WORKFLOW)
+        steps = wf_doc["jobs"]["station-box"]["steps"]
+        checkout_idx = next(
+            i for i, s in enumerate(steps) if str(s.get("uses", "")).startswith("actions/checkout@")
+        )
+        expected_fetch = f"git fetch --depth=1 origin {commit}"
+        fetch_idxs = [i for i, s in enumerate(steps) if expected_fetch in str(s.get("run", ""))]
+        assert fetch_idxs, f"station-box.yml missing fetch step: {expected_fetch!r}"
+        assert fetch_idxs[0] > checkout_idx
+
+        tree_fn = getattr(box_mod, "_git_show_native_tree", None)
+        assert callable(tree_fn), "missing _git_show_native_tree helper"
+        tree = tree_fn(commit)
+        assert isinstance(tree, dict) and len(tree) >= 20
+        assert "deploy/native/sysusers/silvasonic.conf" not in tree
+        assert (
+            b"EnvironmentFile=/etc/silvasonic/station.env"
+            in tree["deploy/native/stage2/systemd/silvasonic-database-migrate.service"]
+        )
+        assert (
+            b"StateDirectory=silvasonic/network-helper"
+            in tree["deploy/native/stage2/systemd/silvasonic-network-helper.service"]
+        )
+
+        missing_ref = "0" * 40
+        with pytest.raises((AssertionError, pytest.fail.Exception)) as exc_info:
+            tree_fn(missing_ref)
+        assert not isinstance(exc_info.value, pytest.skip.Exception)
+        assert f"git fetch --depth=1 origin {missing_ref}" in str(exc_info.value)

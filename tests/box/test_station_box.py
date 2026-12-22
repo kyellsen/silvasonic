@@ -51,6 +51,7 @@ _BOX_RECORDER_INSTANCE = "0869-0389-00000000BOX1"
 _STATION_DB = "/var/lib/silvasonic/database/silvasonic.db"
 _BOX_HOOK_PATH = "/run/box-hooks:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 LEGACY_PRE_P2_TAG = "v0.9.5"
+LEGACY_PRE_P3_COMMIT = "156a7291010b6090fb6b9cfc8bbd3ab18d0bafa1"
 
 
 def _bootstrap_release_a(box: StationBox, bundles: BoxBundles) -> tuple[str, str]:
@@ -1029,6 +1030,39 @@ def _git_show_tag_file(tag: str, rel_path: str) -> bytes:
     return proc.stdout
 
 
+def _git_show_native_tree(ref: str) -> dict[str, bytes]:
+    """Read every file under ``deploy/native/`` at Git ``ref``; fail loudly if missing."""
+    ls_proc = subprocess.run(
+        ["git", "ls-tree", "-r", "--name-only", ref, "--", "deploy/native/"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if ls_proc.returncode != 0:
+        detail = ls_proc.stderr.strip()
+        pytest.fail(
+            f"git ref {ref!r} is not available locally: {detail}. "
+            f"Fetch it with: git fetch --depth=1 origin {ref}"
+        )
+    tree: dict[str, bytes] = {}
+    for rel in sorted(line.strip() for line in ls_proc.stdout.splitlines() if line.strip()):
+        show_proc = subprocess.run(
+            ["git", "show", f"{ref}:{rel}"],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            check=False,
+        )
+        if show_proc.returncode != 0:
+            detail = show_proc.stderr.decode("utf-8", errors="replace").strip()
+            pytest.fail(
+                f"git ref {ref!r} ({rel}) is not readable locally: {detail}. "
+                f"Fetch it with: git fetch --depth=1 origin {ref}"
+            )
+        tree[rel] = show_proc.stdout
+    return tree
+
+
 def test_case_p2_transient_migration_records_set_aside_pruning_and_hold(
     station_box: StationBox, box_bundles: BoxBundles
 ) -> None:
@@ -1288,7 +1322,12 @@ def test_case_p2_rollback_across_record_move_and_older_installer_update(
 def test_case_p3_operator_only_station_env_update_and_rollback(
     station_box: StationBox, box_bundles: BoxBundles
 ) -> None:
-    """ADR-0056 P3 (R1, R3, R9): existing user & dir mode kept, operator-only station.env."""
+    """ADR-0056 P3 (R1, R3, R9): existing user & dir mode kept, operator-only station.env.
+
+    Rolls back between two P3+ releases (a pre-P3 installer requires both path keys in
+    ``station.env``; real pre-P3 rollback is proven by
+    ``test_case_p3_rollback_to_pre_p3_and_old_installer_runs``).
+    """
     station_box.prepare_empty_station_root()
     uid_before = station_box.exec(["id", "-u", "silvasonic"], check=True).stdout.strip()
     gid_before = station_box.exec(["id", "-g", "silvasonic"], check=True).stdout.strip()
@@ -1412,4 +1451,123 @@ def test_case_p3_deviating_station_env_restart_and_network_helper(
     station_box.exec(["test", "-d", alt_run], check=True)
     station_box.exec(["test", "!", "-e", "/var/lib/silvasonic"], check=True)
     station_box.exec(["test", "!", "-e", "/run/silvasonic"], check=True)
+    _assert_accepted(station_box)
+
+
+def test_case_p3_rollback_to_pre_p3_and_old_installer_runs(
+    station_box: StationBox, box_bundles: BoxBundles, tmp_path: Path
+) -> None:
+    """ADR-0056 P3 (R5 / Review-1 M1): rollback to real 156a7291 predecessor & run its installer."""
+    station_box.prepare_empty_station_root()
+    cache = station_box.stage_models_cache(box_bundles.models_cache)
+
+    pre_p3_files = _git_show_native_tree(LEGACY_PRE_P3_COMMIT)
+    assert "deploy/native/sysusers/silvasonic.conf" not in pre_p3_files
+    pre_p3_drops = frozenset({"deploy/native/sysusers/silvasonic.conf"})
+
+    seed_commit = (
+        box_bundles.release_prev.commit
+        if box_bundles.release_prev is not None
+        else box_bundles.release_b_schema.commit
+    )
+    commit_pre1 = derive_second_commit(seed_commit)
+    commit_pre2 = derive_second_commit(commit_pre1)
+
+    pre1_tb = repack_bundle(
+        box_bundles.release_a.tarball_path,
+        tmp_path / "pre-p3-1",
+        new_commit=commit_pre1,
+        modified_files=pre_p3_files,
+        drop_files=pre_p3_drops,
+    )
+    pre1_info = read_bundle_info(pre1_tb)
+    extra_rel = "deploy/native/stage2/journald/60-box-pre-p3-extra.conf"
+    pre2_tb = repack_bundle(
+        box_bundles.release_a.tarball_path,
+        tmp_path / "pre-p3-2",
+        new_commit=commit_pre2,
+        modified_files=pre_p3_files,
+        drop_files=pre_p3_drops,
+        extra_files={extra_rel: (b"[Journal]\nRateLimitIntervalSec=30s\n", False, "config")},
+    )
+    pre2_info = read_bundle_info(pre2_tb)
+
+    # Pre-P3 station has both path keys plus an operator key in station.env (preserved across P3).
+    orig_env = (
+        "SILVASONIC_DATA_ROOT=/var/lib/silvasonic\n"
+        "SILVASONIC_RUNTIME_PATH=/run/silvasonic\n"
+        "SILVASONIC_API_WRITES_ENABLED=true\n"
+    )
+    station_box.write_file(
+        "/etc/silvasonic/station.env", orig_env, mode=0o640, owner="root:silvasonic"
+    )
+
+    # 1. Install real pre-P3 release 1 with its own 156a7291 install.py.
+    tar_pre1 = station_box.stage_tarball(pre1_tb, refresh_scripts=True)
+    rc1, doc1, res1 = station_box.run_installer(
+        ["install", "--offline-models", "--models-cache", cache, tar_pre1]
+    )
+    assert rc1 == 0 and doc1.get("ok") is True, f"{res1.stdout}\n{res1.stderr}"
+    assert doc1.get("release_id") == pre1_info.release_id
+    station_box.exec(["test", "!", "-e", "/etc/sysusers.d/silvasonic.conf"], check=True)
+    _assert_accepted(station_box)
+
+    # 2. Upgrade to P3 release_b with HEAD's install.py.
+    tar_p3 = station_box.stage_tarball(box_bundles.release_b.tarball_path, refresh_scripts=True)
+    rc2, doc2, res2 = station_box.run_installer(
+        ["install", "--offline-models", "--models-cache", cache, tar_p3]
+    )
+    assert rc2 == 0 and doc2.get("ok") is True, f"{res2.stdout}\n{res2.stderr}"
+    station_box.exec(["test", "-f", "/etc/sysusers.d/silvasonic.conf"], check=True)
+    dropins = station_box.exec(
+        ["find", "/etc/systemd/system", "-name", "10-silvasonic-station.conf"], check=True
+    ).stdout.strip()
+    assert dropins == "", dropins
+    assert station_box.exec(["cat", "/etc/silvasonic/station.env"], check=True).stdout == orig_env
+    _assert_accepted(station_box)
+
+    # 3. Roll back to pre-P3 release 1 -> sysusers.d removed, real pre-P3 units restored, env kept.
+    rb_rc, rb_doc, rb_res = station_box.run_installer(["rollback"])
+    assert rb_rc == 0 and rb_doc.get("ok") is True, f"{rb_res.stdout}\n{rb_res.stderr}"
+    assert rb_doc.get("current") == pre1_info.release_id
+    station_box.exec(["test", "!", "-e", "/etc/sysusers.d/silvasonic.conf"], check=True)
+    mig_unit = station_box.exec(
+        ["cat", "/etc/systemd/system/silvasonic-database-migrate.service"], check=True
+    ).stdout
+    assert "EnvironmentFile=/etc/silvasonic/station.env" in mig_unit, mig_unit
+    nh_unit = station_box.exec(
+        ["cat", "/etc/systemd/system/silvasonic-network-helper.service"], check=True
+    ).stdout
+    assert "StateDirectory=silvasonic/network-helper" in nh_unit, nh_unit
+    assert station_box.exec(["cat", "/etc/silvasonic/station.env"], check=True).stdout == orig_env
+    _assert_accepted(station_box)
+
+    # 4. Run the predecessor's OWN 156a7291 install.py to install pre-P3 release 2.
+    tar_pre2 = station_box.stage_tarball(pre2_tb, refresh_scripts=True)
+    rc4, doc4, res4 = station_box.run_installer(
+        ["install", "--offline-models", "--models-cache", cache, tar_pre2]
+    )
+    assert rc4 == 0 and doc4.get("ok") is True, f"{res4.stdout}\n{res4.stderr}"
+    assert doc4.get("release_id") == pre2_info.release_id
+    station_box.exec(["test", "!", "-e", "/etc/sysusers.d/silvasonic.conf"], check=True)
+    station_box.exec(
+        ["test", "-f", "/etc/systemd/journald.conf.d/60-box-pre-p3-extra.conf"], check=True
+    )
+    assert station_box.exec(["cat", "/etc/silvasonic/station.env"], check=True).stdout == orig_env
+    _assert_accepted(station_box)
+
+    # 5. Re-upgrade to P3 release_b -> sysusers.d returns, pre2's extra file cleaned, env kept.
+    tar_p3_again = station_box.stage_tarball(
+        box_bundles.release_b.tarball_path, refresh_scripts=True
+    )
+    rc5, doc5, res5 = station_box.run_installer(
+        ["install", "--offline-models", "--models-cache", cache, tar_p3_again]
+    )
+    assert rc5 == 0 and doc5.get("ok") is True, f"{res5.stdout}\n{res5.stderr}"
+    assert doc5.get("release_id") == box_bundles.release_b.release_id
+    station_box.exec(["test", "-f", "/etc/sysusers.d/silvasonic.conf"], check=True)
+    station_box.exec(
+        ["test", "!", "-e", "/etc/systemd/journald.conf.d/60-box-pre-p3-extra.conf"], check=True
+    )
+    assert station_box.exec(["cat", "/etc/silvasonic/station.env"], check=True).stdout == orig_env
     _assert_accepted(station_box)
