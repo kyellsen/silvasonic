@@ -918,3 +918,82 @@ class TestRecoverFaultHooksAndHygiene:
                 prune_res = mig.prune_set_aside(db_path)
                 assert prune_res.kept == named_sa
                 assert named_sa.is_file()
+
+    def test_recover_preserves_original_group_and_mode_before_replace(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Recover preserves st_gid (when permitted) and file mode on the restored database."""
+        db_path = tmp_path / "silvasonic.db"
+        _migrate_to_v_plus_1(db_path)
+        os.chmod(db_path, 0o660)
+
+        target_gid = os.getegid() + 77
+        events: list[tuple[str, Any]] = []
+        orig_lstat = os.lstat
+        orig_fchmod = os.fchmod
+        orig_replace = os.replace
+
+        class _FakeStat:
+            def __init__(self, st: os.stat_result, gid: int) -> None:
+                self._st = st
+                self.st_gid = gid
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(self._st, name)
+
+        def _spy_lstat(path: Any, *, dir_fd: int | None = None) -> Any:
+            st = orig_lstat(path, dir_fd=dir_fd)
+            if path == db_path.name and dir_fd is not None:
+                return _FakeStat(st, target_gid)
+            return st
+
+        def _spy_fchown(_fd: int, uid: int, gid: int) -> None:
+            events.append(("fchown", (uid, gid)))
+
+        def _spy_fchmod(fd: int, mode: int) -> None:
+            events.append(("fchmod", mode))
+            orig_fchmod(fd, mode)
+
+        def _spy_replace(src: Any, dst: Any, **kwargs: Any) -> None:
+            events.append(("replace", (str(src), str(dst))))
+            orig_replace(src, dst, **kwargs)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(os, "lstat", _spy_lstat)
+            mp.setattr(os, "fchown", _spy_fchown)
+            mp.setattr(os, "fchmod", _spy_fchmod)
+            mp.setattr(os, "replace", _spy_replace)
+            res = rec.run(db_path)
+
+        assert res.action == "restored"
+        assert (db_path.stat().st_mode & 0o777) == 0o660
+        assert ("fchown", (-1, target_gid)) in events, events
+        assert ("fchmod", 0o660) in events, events
+        fchown_idx = events.index(("fchown", (-1, target_gid)))
+        fchmod_idx = events.index(("fchmod", 0o660))
+        replace_idx = next(
+            i for i, e in enumerate(events) if e[0] == "replace" and e[1][1] == db_path.name
+        )
+        assert fchown_idx < fchmod_idx < replace_idx, events
+
+        # PermissionError from fchown (unprivileged user not in orig_gid) must not abort recovery.
+        db_perm = tmp_path / "perm" / "silvasonic.db"
+        db_perm.parent.mkdir()
+        _migrate_to_v_plus_1(db_perm)
+        os.chmod(db_perm, 0o640)
+
+        def _eperm_lstat(path: Any, *, dir_fd: int | None = None) -> Any:
+            st = orig_lstat(path, dir_fd=dir_fd)
+            if path == db_perm.name and dir_fd is not None:
+                return _FakeStat(st, target_gid)
+            return st
+
+        def _eperm_fchown(_fd: int, _uid: int, _gid: int) -> None:
+            raise PermissionError("not a member of target group")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(os, "lstat", _eperm_lstat)
+            mp.setattr(os, "fchown", _eperm_fchown)
+            res_perm = rec.run(db_perm)
+        assert res_perm.action == "restored"
+        assert (db_perm.stat().st_mode & 0o777) == 0o640
