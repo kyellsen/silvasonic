@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import os
 import subprocess
 from collections.abc import Callable
@@ -288,7 +289,6 @@ class TestRunPlaywright:
                 {"recording": "r1"},
                 results,
                 timeout_s=120,
-                extra_hosts={"test-gateway": "10.89.0.2"},
             )
 
         assert run == _browser.BrowserRun(exit_code=0, output="passed\n")
@@ -299,10 +299,13 @@ class TestRunPlaywright:
             shm_size="1g",
             security_opt=["label=disable"],
             working_dir="/work",
-            extra_hosts={"test-gateway": "10.89.0.2"},
         )
         container.start.assert_called_once()
         container.stop.assert_called_once()
+
+    def test_run_playwright_has_no_dead_extra_hosts_parameter(self) -> None:
+        """L4: container-stack ``extra_hosts`` option is removed once stack E2E is native."""
+        assert "extra_hosts" not in inspect.signature(_browser.run_playwright).parameters
 
     def test_host_network_mode_skips_with_network(self, tmp_path: Path) -> None:
         results = tmp_path / "results"
