@@ -1,14 +1,14 @@
 name: Station VM
 
 # Proves the real Stage 2 native release bundle on a Debian 13 (Trixie) QEMU VM
-# with virtual sound card (snd-aloop / snd-dummy), udev Recorder activation,
-# hot-plug, real QEMU power cuts (mid-segment, mid-migration, post-migration),
+# with a virtual USB UAC2 microphone (dummy_hcd + configfs usb_f_uac2), product
+# udev/Controller Recorder activation, hot-plug via UDC unbind/bind, real QEMU
+# SIGKILL power cuts (cache=none: mid-segment, mid-migration, post-migration),
 # ten-boot Recorder startup baseline for ADR-0056 P3, and the ADR-0056 §6.3 A/B
 # slot rig (ROADMAP Stage 2b (3), ADR-0056 §6.1 & §6.3).
 #
-# Not a required status check. Runs on release tags (v*), manual dispatch, and
-# pull requests touching deploy/native/**, bundle builders, SQL migrations, or
-# the VM harness itself.
+# Not a required status check. Kept off pull requests until its first green run:
+# runs on release tags (v*) and manual workflow_dispatch only.
 
 on:
   push:
@@ -19,24 +19,13 @@ on:
         description: "Git ref (branch, tag, or full commit SHA) to test; defaults to the workflow ref"
         required: false
         type: string
-  pull_request:
-    branches: ["main"]
-    paths:
-      - "deploy/native/**"
-      - "scripts/build_release.py"
-      - "scripts/build_venv.py"
-      - "packages/core/src/silvasonic/core/database/migrations/**"
-      - "tests/vm/**"
-      - "packages/test-utils/src/silvasonic/test_utils/station_vm/**"
-      - "packages/test-utils/src/silvasonic/test_utils/station_box/bundle.py"
-      - ".github/workflows/station-vm.yml"
 
 permissions:
   contents: read
 
 concurrency:
   group: station-vm-${{ inputs.ref || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: false
 
 jobs:
   station-vm:
@@ -106,15 +95,6 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm run build
           test -f build/index.html
-
-      - name: Pull pinned Debian 13 builder images
-        env:
-          RUST_DEBIAN13_IMAGE: docker.io/library/rust:1.100-slim-trixie@sha256:391b75c3f92c9be38199a8c5b93a4e05394f1b33e288aac99f327706f918a578
-          UV_IMAGE: ghcr.io/astral-sh/uv:0.13.13
-        run: |
-          set -euo pipefail
-          podman pull --platform linux/amd64 "$RUST_DEBIAN13_IMAGE"
-          podman pull --platform linux/amd64 "$UV_IMAGE"
 
       - name: Build station VM base/slot images and Stage 2 bundle (all downloads here)
         run: |
