@@ -68,6 +68,17 @@ jobs:
           fi
           podman --version
 
+      - name: Start a systemd user session for rootless Podman
+        run: |
+          set -euo pipefail
+          # Without it Podman has no delegated cgroup, and no unit in the box a memory reading.
+          sudo loginctl enable-linger "$(whoami)"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          echo "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR" >> "$GITHUB_ENV"
+          echo "DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus" >> "$GITHUB_ENV"
+          timeout 30 bash -c 'until systemctl --user is-active --quiet dbus.socket; do sleep 0.5; done'
+          podman info --format 'cgroups: {{.Host.CgroupManager}} {{.Host.CgroupControllers}}'
+
       - name: Setup uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:

@@ -10,13 +10,26 @@ mount --make-rshared /
 # root cgroup and blocks that for the whole life of the box (no process may live beside
 # child groups): no service would have a memory reading. Enable them before anyone asks.
 CG="${BOX_CGROUP_ROOT:-/sys/fs/cgroup}"
+available=" $(cat "$CG/cgroup.controllers") "
+case "$available" in
+    *" memory "*) ;;
+    *)
+        echo "box_init: no memory controller in $CG (found:$available);" \
+            "rootless Podman needs a systemd user session that delegates it" >&2
+        exit 1
+        ;;
+esac
+wanted=""
+for controller in cpu io memory pids; do
+    case "$available" in *" $controller "*) wanted="$wanted +$controller" ;; esac
+done
 mkdir -p "$CG/init.scope"
 echo $$ > "$CG/init.scope/cgroup.procs"
 tries=0
-until echo "+cpu +io +memory +pids" 2>/dev/null > "$CG/cgroup.subtree_control"; do
+until echo "$wanted" 2>/dev/null > "$CG/cgroup.subtree_control"; do
     tries=$((tries + 1))
     if [ "$tries" -ge 100 ]; then
-        echo "box_init: cannot enable the cgroup controllers in $CG" >&2
+        echo "box_init: cannot enable$wanted in $CG" >&2
         exit 1
     fi
     sleep 0.1

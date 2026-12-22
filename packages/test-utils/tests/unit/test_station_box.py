@@ -1132,23 +1132,34 @@ class TestInBoxScriptsSyntaxAndDryCalls:
             tool = tmp_path / name
             tool.write_text(f'#!/bin/sh\necho "{name} $*" >> {log}\n', encoding="utf-8")
             tool.chmod(0o755)
-        proc = subprocess.run(
-            ["sh", str(ASSETS_DIR / "box_init.sh")],
-            env={
-                "PATH": f"{tmp_path}:{os.environ['PATH']}",
-                "BOX_CGROUP_ROOT": str(tmp_path / "cgroup"),
-                "BOX_INIT": str(tmp_path / "init"),
-            },
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        cgroup = tmp_path / "cgroup"
+        cgroup.mkdir()
+
+        def boot(controllers: str) -> subprocess.CompletedProcess[str]:
+            (cgroup / "cgroup.controllers").write_text(f"{controllers}\n", encoding="utf-8")
+            return subprocess.run(
+                ["sh", str(ASSETS_DIR / "box_init.sh")],
+                env={
+                    "PATH": f"{tmp_path}:{os.environ['PATH']}",
+                    "BOX_CGROUP_ROOT": str(cgroup),
+                    "BOX_INIT": str(tmp_path / "init"),
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+        refused = boot("cpuset cpu")
+        assert refused.returncode == 1 and "no memory controller" in refused.stderr
+        assert log.read_text(encoding="utf-8").split() == ["mount", "--make-rshared", "/"]
+        log.unlink()
+
+        proc = boot("cpuset cpu memory pids")
         assert proc.returncode == 0, proc.stderr
         assert log.read_text(encoding="utf-8").split() == ["mount", "--make-rshared", "/", "init"]
-        cgroup = tmp_path / "cgroup"
         assert (cgroup / "init.scope" / "cgroup.procs").read_text(encoding="utf-8").strip()
         controllers = (cgroup / "cgroup.subtree_control").read_text(encoding="utf-8")
-        assert "+memory" in controllers
+        assert controllers.split() == ["+cpu", "+memory", "+pids"]
 
     def test_kill_hook_refills_missing_files_only(self, tmp_path: Path) -> None:
         kept, missing = tmp_path / "kept", tmp_path / "missing"

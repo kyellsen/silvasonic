@@ -963,9 +963,10 @@ class StationBox:
         return self.wait_for_boot(timeout=boot_timeout)
 
     def collect_journal(self, *, lines: int = 300) -> str:
-        """Collect systemd failed units, silvasonic unit list, and journal tail."""
+        """Collect container log, failed units, silvasonic unit list, and journal tail."""
         sections: list[str] = [f"=== Box diagnostics: {self.name} ==="]
         for label, cmd in (
+            ("container log", [self.podman_bin, "logs", "--tail=20", self.name]),
             (
                 "failed units",
                 [self.podman_bin, "exec", self.name, "systemctl", "--failed", "--no-pager"],
