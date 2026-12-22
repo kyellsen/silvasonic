@@ -38,6 +38,8 @@ let {
   height = 200,
   detections = [],
   selected = null,
+  onselect,
+  highlightWindow = null,
 }: {
   recording: Schemas["Recording"];
   /** The height of the image in CSS pixels. */
@@ -46,6 +48,10 @@ let {
   detections?: readonly Schemas["Detection"][];
   /** Currently selected detection id, highlighted when visible in the band. */
   selected?: string | null;
+  /** Optional click callback to select a position in seconds (e.g. time-expansion window). */
+  onselect?: (seconds: number) => void;
+  /** Optional active real-time window highlighted on the spectrogram. */
+  highlightWindow?: { startS: number; endS: number } | null;
 } = $props();
 
 const uid = $props.id();
@@ -199,11 +205,15 @@ let playing = $derived(player.track?.recording?.id === recording.id);
 // In seconds, as the waveform does: a click before the file's length is known
 // still counts, and a paused playback goes on from there.
 function seek(event: MouseEvent): void {
-  if (!playing || !host || !(recording.duration_s > 0)) return;
+  if ((!playing && !onselect) || !host || !(recording.duration_s > 0)) return;
   const box = host.getBoundingClientRect();
   const share = Math.min(1, Math.max(0, (event.clientX - box.left) / box.width));
-  player.seekTo(share * recording.duration_s);
-  if (player.paused) player.toggle();
+  const positionS = share * recording.duration_s;
+  onselect?.(positionS);
+  if (playing) {
+    player.seekTo(positionS);
+    if (player.paused) player.toggle();
+  }
 }
 
 function khz(hz: number): string {
@@ -292,7 +302,7 @@ const PHASE_TEXT: Record<Exclude<Phase, "ok">, () => string> = {
       <div
         bind:this={host}
         class="relative min-w-0 flex-1 overflow-hidden rounded-md border bg-card"
-        class:cursor-pointer={playing}
+        class:cursor-pointer={playing || Boolean(onselect)}
         style:height="{height}px"
         onclick={seek}
       >
@@ -340,6 +350,23 @@ const PHASE_TEXT: Record<Exclude<Phase, "ok">, () => string> = {
               {/if}
             {/each}
           </div>
+        {/if}
+        {#if highlightWindow && phase === "ok" && recording.duration_s > 0}
+          {@const leftPct = Math.max(
+            0,
+            Math.min(100, (highlightWindow.startS / recording.duration_s) * 100),
+          )}
+          {@const rightPct = Math.max(
+            leftPct,
+            Math.min(100, (highlightWindow.endS / recording.duration_s) * 100),
+          )}
+          <div
+            class="pointer-events-none absolute inset-y-0 border-x border-primary/70 bg-primary/10"
+            style:left="{leftPct}%"
+            style:width="{rightPct - leftPct}%"
+            aria-hidden="true"
+            data-testid="spectrogram-window"
+          ></div>
         {/if}
         {#if playing && phase === "ok"}
           <div

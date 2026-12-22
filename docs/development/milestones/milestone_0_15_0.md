@@ -2,7 +2,7 @@
 
 > **Target:** v0.15.0 — On-device bat classification with a permissive model, in the MVP
 >
-> **Status:** 🧩 Begun (the bat worker `bats` is on `dev` since 2026-12-05; 8 of 14 tasks done as of `dev` `f1266e5f`, 2026-12-06. Its module is seeded switched off and stays off on every station until the points of [Before bats is switched on](#before-bats-is-switched-on) are settled)
+> **Status:** 🧩 Begun (the bat worker `bats` is on `dev` since 2026-12-05; 9 of 14 tasks done. Its module is seeded switched off and stays off on every station until the points of [Before bats is switched on](#before-bats-is-switched-on) are settled)
 >
 > **References:** [ADR-0046](../../adr/0046-permissive-analysis-models.md), [ADR-0011](../../adr/0011-audio-recording-strategy.md), [ADR-0018](../../adr/0018-worker-pull-orchestration.md), [ADR-0020](../../adr/0020-resource-limits-qos.md), [ADR-0045](../../adr/0045-rust-signal-kernels.md), [Bats service spec](../../services/bats.md), [ROADMAP.md](https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md)
 >
@@ -62,7 +62,7 @@ The milestone needs v0.9.0 (data model with taxon groups and model provenance) a
 
 - [x] Discover › Bats in the web interface shows bat detections ([Shell and Interaction Model](../../arch/web_interface_shell.md)) (the group switch All · Birds · Bats filters by taxon group, `10deb1ab`, `web/src/lib/discover/filters.test.ts`; Timeline marks and filters recordings with ultrasonic activity, `b9707aa0`, `9ce3fe92`)
 - [ ] Spectrogram of an ultrasonic detection, drawn on the station (first candidate of ADR-0045). Built: the station draws a recording's spectrogram from the Raw stream, ultrasound included, in NumPy (`GET /recordings/{id}/spectrogram`, `b46db726`); Timeline and a recording's inspector show it up to 150 kHz (`271a0508`). Left: a detection's inspector plays the clip but shows no spectrogram of it. Whether the drawing needs a Rust kernel (ADR-0045) is not measured
-- [ ] Bats made audible for listening by time expansion, in the app: the raw samples played at a tenth of their rate, for clips and short windows (decided 2026-12-06 after a probe in Chromium and Firefox, [Listening to bats](../../arch/frontend_features.md#listening-to-bats-time-expansion)). Not built
+- [x] Bats made audible for listening by time expansion, in the app: the raw samples played at a tenth of their rate, for clips and short windows (decided 2026-12-06 after a probe in Chromium and Firefox, [Listening to bats](../../arch/frontend_features.md#listening-to-bats-time-expansion)). Built in `web/src/lib/audio/` (`wav.ts`, `flac.ts`, `time-expansion.ts`, `TimeExpansionPlayer.svelte`) for detection and recording inspectors above 96 kHz, with HTTP `Range` windowing (`<= 10 s`, `< 60 MB`), unit tests (`web/src/lib/audio/time-expansion.test.ts`), and desktop/phone browser specs (`web/e2e/time-expansion.spec.ts`)
 
 ---
 

@@ -90,15 +90,23 @@ The frame around every page — header, menu, inspector, player bar, time range,
 
 ### Listening to bats: time expansion
 
-**AS-IS (measured 2026-12-06, nothing built):** a probe played a 3 s, 16-bit WAV at 384 kHz with a 40 kHz tone (−8 dBFS) and a 3 kHz tone (−14 dBFS) in the pinned Playwright container (Chromium 156, Firefox 157):
+**AS-IS (built in the Station app; probe measured 2026-12-06):**
+
+A probe played a 3 s, 16-bit WAV at 384 kHz with a 40 kHz tone (−8 dBFS) and a 3 kHz tone (−14 dBFS) in the pinned Playwright container (Chromium 156, Firefox 157):
 
 - Both browsers play a 384 kHz WAV through the `<audio>` element.
 - `playbackRate` 0.1 in Chromium lowers 40 kHz to 4 kHz and 3 kHz to 300 Hz, but only with `preservesPitch = false`. With the default (`true`) the 40 kHz tone is lost.
 - Firefox mutes the element by itself below a `playbackRate` of 0.25 (`muted` turns true at 0.1 and 0.0625, not at 0.25), so the `<audio>` element plays no time expansion in Firefox.
-- The way that works in both: the WAV's samples read by hand into an `AudioBuffer` whose `sampleRate` is a tenth of the file's (38.4 kHz). The same samples at a tenth of the rate are an exact time expansion with no resampling in the browser. Rendered offline, 3 s became 30 s, 40 kHz came out at 4 kHz (−8.3 dB in Chromium, −8.0 dB in Firefox) and 3 kHz at 300 Hz (−14 dB in both). Neighbouring frequencies stayed below −95 dB.
+- The way that works in both: the samples read by hand into an `AudioBuffer` whose `sampleRate` is a tenth of the file's (38.4 kHz). The same samples at a tenth of the rate are an exact time expansion with no resampling in the browser. Rendered offline, 3 s became 30 s, 40 kHz came out at 4 kHz (−8.3 dB in Chromium, −8.0 dB in Firefox) and 3 kHz at 300 Hz (−14 dB in both). Neighbouring frequencies stayed below −95 dB.
 - An `AudioBuffer` holds 32-bit floats in memory: about 92 MB for one minute of a 384 kHz stream.
 
-**TO-BE (decided 2026-12-06, built with the bat view):** the app plays bats time-expanded through such an `AudioBuffer` at a tenth of the rate, for clips and for short windows of a recording fetched with a `Range` request. The API serves no stretched stream while no one needs whole raw recordings time-expanded.
+Implementation (`web/src/lib/audio/`):
+
+- Offered beside the normal player in the detection inspector (`DetectionDetails.svelte`) and the recording inspector (`RecordingDetails.svelte`) whenever the clip or raw recording has a sample rate strictly above 96 kHz; below and at 96 kHz nothing changes.
+- Pure-TypeScript RIFF/WAVE and RFC 9639 FLAC decoders (`wav.ts`, `flac.ts`, zero new dependencies, avoiding SecureContext-only WebCodecs) decode samples without browser resampling and copy them into an `AudioBuffer` at `sampleRate / 10`.
+- Long recordings play a real-time window of at most 10 s around the detection or the selected position (also selectable via the spectrogram or a keyboard slider), fetched with HTTP `Range` requests (`data` offset for WAV; `SEEKTABLE` or bounded frame-sync seek for FLAC). Both decoded Float32 PCM per copy and fetched slices are capped at 18 MB (`<= 54 MB` combined peak for decoded samples, `AudioBuffer`, and slice, keeping memory below 60 MB; 384 kHz mono keeps the full 10 s window). The window is stated in words (e.g. "3 s, played as 30 s").
+- Provides play, pause, seekable position, stop, stop on leaving the page, single active sound across the app, keyboard and screen-reader labels in German and English, and 44 px minimum touch targets on phones.
+- The API serves no stretched stream while no one needs whole raw recordings time-expanded.
 
 ---
 
