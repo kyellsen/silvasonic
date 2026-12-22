@@ -2274,6 +2274,11 @@ class TestStage2InstallHostFilesDropinsAndBoundary:
             ["--root", str(root), "install", "--skip-models", "--no-start-target", str(tb1)],
         )
         assert code == 0, out
+        code, out = _run_installer(
+            bin_dir, ["--root", str(root), "--dry-run", "install", "--skip-models", str(tb2)]
+        )
+        assert code == 0, out
+        assert "run systemctl restart caddy.service" in out["actions"], out
         log_file.write_text("", encoding="utf-8")
 
         code, out = _run_installer(
@@ -2364,6 +2369,31 @@ class TestStage2InstallHostFilesDropinsAndBoundary:
                 for i, c in enumerate(calls)
                 if c[0] == "restart" and c[-1].startswith("silvasonic")
             ), calls
+
+    def test_a_refused_start_limit_reset_never_fails_a_run(self, tmp_path: Path) -> None:
+        """The reset exits 1 for a unit systemd has not loaded yet."""
+        root, _ = _setup_station_root(tmp_path)
+        bin_dir, log_file, sys_state = _install_fake_tools(tmp_path, root=root)
+        _init_station_env(bin_dir, root)
+        tb, _ = _build_stage2_tarball(tmp_path, stage=2)
+        args = ["--root", str(root), "install", "--skip-models", str(tb)]
+        code, out = _run_installer(bin_dir, args)
+        assert code == 0, out
+        reset = next(
+            c["args"] for c in _read_calls(log_file) if "reset-failed" in c.get("args", [])
+        )
+
+        # The path that only starts a stopped target resets the counters as well.
+        units = [unit for unit in reset if unit != "caddy.service"]
+        state = json.loads(sys_state.read_text(encoding="utf-8"))
+        state["units"]["silvasonic.target"]["active"] = False
+        state["fail_cmds"] = {" ".join(units): [1, "Unit not loaded."]}
+        sys_state.write_text(json.dumps(state), encoding="utf-8")
+        log_file.write_text("", encoding="utf-8")
+        code, out = _run_installer(bin_dir, args)
+        assert code == 0, out
+        calls = [c["args"] for c in _read_calls(log_file) if c["tool"] == "systemctl"]
+        assert calls.index(units) < calls.index(["start", "silvasonic.target"]), calls
 
     def test_c3_f2_d2_clear_marker_with_inactive_target_starts_and_enables_target(
         self, tmp_path: Path
@@ -5161,6 +5191,8 @@ class TestStage2RollbackAndDataMonotonicity:
         assert _read_db_summary(db1)[0] == 1, "DB left at v2 while v1 code stayed active"
         assert out1["database_restored"] is True, out1
         assert out1["stage2_services_started"] is True, out1
+        resets = [c["args"] for c in _read_calls(log1) if "reset-failed" in c.get("args", [])]
+        assert len(resets) == 1 and "silvasonic-bats.service" in resets[0], resets
 
         # Case B: unparsable backup stdout -> DB cannot restore -> target stopped, exit 5.
         c2 = tmp_path / "case2"

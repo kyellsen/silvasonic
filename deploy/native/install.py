@@ -5679,6 +5679,7 @@ def _run_pre_switch_db_migration(
                         restart_caddy=False,
                         dry_run=False,
                         actions=actions,
+                        release_dir=cur_dir,
                     )
                     stage2_started = True
                 except Exception as s2_exc:
@@ -7309,9 +7310,11 @@ def _cmd_install_unlocked(
                 "actions": actions,
             }
         if is_stage2:
-            restart_caddy_dry = bool(
-                dry_changes.get("caddy_changed", False)
-            ) or _web_bundle_changed(root, current_before, manifest)
+            restart_caddy_dry = (
+                _is_stage2_start_pending(root)
+                or bool(dry_changes.get("caddy_changed", False))
+                or _web_bundle_changed(root, current_before, manifest)
+            )
             _restart_stage2_services(
                 restart_caddy=restart_caddy_dry,
                 dry_run=True,
