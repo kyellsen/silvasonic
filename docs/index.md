@@ -129,6 +129,7 @@
 - [Testing Guide](development/testing.md)
 - [Prior-Art Survey 2026-11](development/research/prior_art_2026_11.md) — Open-source stations, tools, models and standards Silvasonic can learn from or reuse
 - [BSG-BAT Model Check 2026-12](development/research/bsg_bat_check_2026_12.md) — The bat model's files, its input rebuilt with NumPy, cost, and what is still open
+- [Container Exit Inventory 2026-12](development/research/container_exit_inventory.md) — What of the station container stack and Redis remains, what replaces each test, and the Stage 2b removal package cut
 - [Release Checklist](development/release_checklist.md) — Step-by-step guide for tagging a release
 
 ## User Stories
