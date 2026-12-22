@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import signal
@@ -331,7 +332,8 @@ class TestStatusFileReadiness:
     ) -> None:
         script = textwrap.dedent(
             """
-            import json, os, signal, time
+            import importlib.util
+import json, os, signal, time
             from pathlib import Path
 
             stop = False
@@ -932,3 +934,60 @@ class TestRenderNativeCaddyfileVersion:
         )
         assert expected_directive in non_comment
         assert forbidden_directive not in non_comment
+
+    def test_caddy_version_parsing_and_auth_rendering_match_installer(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """L3: ``process_harness`` and ``deploy/native/install.py`` stay in lockstep."""
+        repo_root = Path(__file__).resolve().parents[4]
+        install_path = repo_root / "deploy" / "native" / "install.py"
+        mod_name = "_silvasonic_install_l3"
+        spec = importlib.util.spec_from_file_location(mod_name, install_path)
+        assert spec is not None and spec.loader is not None
+        install_mod = importlib.util.module_from_spec(spec)
+        monkeypatch.setitem(sys.modules, mod_name, install_mod)
+        spec.loader.exec_module(install_mod)
+
+        assert (
+            process_harness._CADDY_BASIC_AUTH_MIN_VERSION
+            == install_mod.CADDY_BASIC_AUTH_MIN_VERSION
+        )
+
+        # Both parsers agree on valid and malformed version strings.
+        for raw in (
+            "v2.6.2 h1:abc\n",
+            "2.6.2-13+deb13u1\n",
+            "2.6.2+dfsg1-1 h1:debian\n",
+            "v2.7.6 h1:mid\n",
+            "v2.8.0\n",
+            "v2.10.0 h1:new\n",
+            "v2.6.2-bad!char\n",
+            "",
+            "unknown\n",
+        ):
+            try:
+                expected_ver: tuple[int, int, int] | None = install_mod.parse_caddy_version(raw)
+            except ValueError:
+                expected_ver = None
+            assert process_harness.parse_caddy_version(raw) == expected_ver, raw
+
+        # Auth directive lines rendered by both match identically across versions.
+        template = repo_root / process_harness.STAGE2_CADDYFILE_RELATIVE
+        raw_bytes = template.read_bytes()
+        for version in ((2, 6, 2), (2, 7, 6), (2, 8, 0), (2, 10, 0)):
+            installer_text = install_mod._render_caddyfile(raw_bytes, version).decode("utf-8")
+            harness_out = process_harness.render_native_caddyfile(
+                template,
+                tmp_path / f"Caddyfile-{version[0]}-{version[1]}-{version[2]}",
+                api_port=18000,
+                web_root=tmp_path / "web",
+                admin_socket=None,
+                caddy_version=version,
+            )
+            harness_text = harness_out.read_text(encoding="utf-8")
+
+            installer_auth = [
+                line for line in installer_text.splitlines() if "basic" in line.lower()
+            ]
+            harness_auth = [line for line in harness_text.splitlines() if "basic" in line.lower()]
+            assert harness_auth == installer_auth, version
