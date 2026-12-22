@@ -307,12 +307,21 @@ class TestBoxTierWiring:
         }
 
     def test_prepare_box_enforces_timeout_and_fails_cleanly(self, tmp_path: Path) -> None:
-        """L3: _prepare_box bounds its wait and kills the entire process group on timeout."""
-        pid_file = tmp_path / "grandchild.pid"
+        """L3: _prepare_box bounds its wait and kills its process group so locks are released."""
+        import fcntl
+
+        lock_file = tmp_path / "grandchild.lock"
+        ready_file = tmp_path / "grandchild.ready"
+        grandchild_code = (
+            "import fcntl, time\n"
+            f"fh = open({str(lock_file)!r}, 'w')\n"
+            "fcntl.flock(fh.fileno(), fcntl.LOCK_EX)\n"
+            f"open({str(ready_file)!r}, 'w').write('locked')\n"
+            "time.sleep(60)\n"
+        )
         sleeper = (
             "import subprocess, sys, time\n"
-            f"p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
-            f"open({str(pid_file)!r}, 'w').write(str(p.pid))\n"
+            f"subprocess.Popen([sys.executable, '-c', {grandchild_code!r}])\n"
             "time.sleep(60)\n"
         )
         with patch.object(test_runner, "configure_podman_env"):
@@ -322,10 +331,10 @@ class TestBoxTierWiring:
             )
         assert rc == 1
         assert env_vars == {}
-        assert pid_file.is_file()
-        grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
-        with pytest.raises(ProcessLookupError):
-            os.kill(grandchild_pid, 0)
+        assert ready_file.is_file(), "grandchild never acquired the lock before timeout"
+        # Killing only the direct child would leave the grandchild holding the lock.
+        with lock_file.open("w", encoding="utf-8") as check_fh:
+            fcntl.flock(check_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
 
     def test_read_db_state_inline_snippet_dry_call_against_real_schema(
         self, tmp_path: Path

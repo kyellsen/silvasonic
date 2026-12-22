@@ -295,7 +295,7 @@ def derive_second_commit(commit: str) -> str:
     return flipped + clean[8:]
 
 
-def _decompress_zstd_to_file(src_zst: Path, dst_tar: Path) -> None:
+def _decompress_zstd_to_file(src_zst: Path, dst_tar: Path, *, timeout: float = 300.0) -> None:
     try:
         stdlib_zstd = importlib.import_module("compression.zstd")
     except ImportError:
@@ -307,17 +307,21 @@ def _decompress_zstd_to_file(src_zst: Path, dst_tar: Path) -> None:
     zstd_bin = shutil.which("zstd")
     if zstd_bin is None:
         raise BoxError("zstd CLI is required to decompress .tar.zst on Python <3.14")
-    proc = subprocess.run(
-        [zstd_bin, "-q", "-d", "-f", "-o", str(dst_tar), str(src_zst)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            [zstd_bin, "-q", "-d", "-f", "-o", str(dst_tar), str(src_zst)],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise BoxError(f"zstd decompression timed out after {timeout}s for {src_zst}") from exc
     if proc.returncode != 0:
         raise BoxError(f"zstd decompression failed for {src_zst}: {proc.stderr.strip()}")
 
 
-def _compress_file_to_zstd(src_tar: Path, dst_zst: Path) -> None:
+def _compress_file_to_zstd(src_tar: Path, dst_zst: Path, *, timeout: float = 300.0) -> None:
     try:
         stdlib_zstd = importlib.import_module("compression.zstd")
     except ImportError:
@@ -336,12 +340,16 @@ def _compress_file_to_zstd(src_tar: Path, dst_zst: Path) -> None:
     zstd_bin = shutil.which("zstd")
     if zstd_bin is None:
         raise BoxError("zstd CLI is required to compress .tar.zst on Python <3.14")
-    proc = subprocess.run(
-        [zstd_bin, "-q", "-3", "-f", "-o", str(dst_zst), str(src_tar)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            [zstd_bin, "-q", "-3", "-f", "-o", str(dst_zst), str(src_tar)],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise BoxError(f"zstd compression timed out after {timeout}s for {src_tar}") from exc
     if proc.returncode != 0:
         raise BoxError(f"zstd compression failed for {src_tar}: {proc.stderr.strip()}")
 
@@ -801,14 +809,18 @@ def create_previous_schema_bundle(
     )
 
 
-def _git_head(repo_root: Path) -> str:
-    proc = subprocess.run(
-        ["git", "rev-parse", "HEAD"],
-        cwd=repo_root,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+def _git_head(repo_root: Path, *, timeout: float = 30.0) -> str:
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise BoxError(f"git rev-parse HEAD timed out after {timeout}s in {repo_root}") from exc
     if proc.returncode != 0:
         raise BoxError(f"failed to resolve git HEAD in {repo_root}: {proc.stderr.strip()}")
     sha = proc.stdout.strip().lower()
@@ -817,8 +829,13 @@ def _git_head(repo_root: Path) -> str:
     return sha
 
 
-def _ensure_web_build(repo_root: Path, web_out_dir: Path) -> Path:
-    """Reuse ``web/build`` only when fresher than ``web/`` inputs, otherwise rebuild (L1)."""
+def _ensure_web_build(
+    repo_root: Path,
+    web_out_dir: Path,
+    *,
+    pnpm_timeout: float = 300.0,
+) -> Path:
+    """Reuse ``web/build`` only when fresher than ``web/`` inputs, otherwise rebuild (L1, L3)."""
     existing = repo_root / "web" / "build"
     if web_build_is_fresh(repo_root):
         return existing
@@ -831,26 +848,51 @@ def _ensure_web_build(repo_root: Path, web_out_dir: Path) -> Path:
             "or pass SILVASONIC_BOX_BUNDLE=<path>"
         )
     web_dir = repo_root / "web"
-    install_res = subprocess.run(
-        [pnpm, "install", "--frozen-lockfile"],
-        cwd=web_dir,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        install_res = subprocess.run(
+            [pnpm, "install", "--frozen-lockfile"],
+            cwd=web_dir,
+            capture_output=True,
+            text=True,
+            timeout=pnpm_timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise BoxError(f"pnpm install timed out after {pnpm_timeout}s in {web_dir}") from exc
     if install_res.returncode != 0:
         raise BoxError(f"pnpm install failed: {install_res.stderr.strip()}")
-    build_res = subprocess.run(
-        [pnpm, "run", "build"],
-        cwd=web_dir,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        build_res = subprocess.run(
+            [pnpm, "run", "build"],
+            cwd=web_dir,
+            capture_output=True,
+            text=True,
+            timeout=pnpm_timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise BoxError(f"pnpm run build timed out after {pnpm_timeout}s in {web_dir}") from exc
     if build_res.returncode != 0 or not (existing / "index.html").is_file():
         raise BoxError(f"pnpm run build failed: {build_res.stderr.strip()}")
     web_out_dir.mkdir(parents=True, exist_ok=True)
     return existing
+
+
+def _builder_shell_command(*, arch: str, commit: str) -> str:
+    """Build the bash script executed inside the Debian 13 Stage 2 bundle builder container."""
+    return (
+        "git config --global --add safe.directory /work && "
+        "python3 scripts/build_release.py "
+        f"--arch {arch} "
+        "--stage 2 "
+        f"--commit {commit} "
+        "--build-venv "
+        "--uv-bin /usr/local/bin/uv "
+        "--web-dir /web-build "
+        "--target-dir /cache/cargo-target "
+        "--output-dir /out "
+        "--verify-debian13-abi"
+    )
 
 
 def ensure_stage2_bundle(
@@ -862,6 +904,7 @@ def ensure_stage2_bundle(
     builder_image: str | None = None,
     podman_bin: str = "podman",
     build_timeout: float = 1800.0,
+    pnpm_timeout: float = 300.0,
 ) -> Path:
     """Return a Stage 2 bundle tarball, building once per input content inside Debian 13.
 
@@ -893,7 +936,7 @@ def ensure_stage2_bundle(
         if existing and existing[0].is_file():
             return repack_bundle(existing[0], bundle_dir, new_commit=commit)
 
-        web_build_dir = _ensure_web_build(repo_root, base_cache / "web")
+        web_build_dir = _ensure_web_build(repo_root, base_cache / "web", pnpm_timeout=pnpm_timeout)
         image = builder_image or ensure_builder_image(
             arch=target_arch, cache_root=repo_root / ".tmp" / "box-images"
         )
@@ -921,19 +964,7 @@ def ensure_stage2_bundle(
             "-euo",
             "pipefail",
             "-c",
-            (
-                "git config --global --add safe.directory /work && "
-                "python3 scripts/build_release.py "
-                f"--arch {target_arch} "
-                "--stage 2 "
-                f"--commit {commit} "
-                "--build-venv "
-                "--uv-bin /usr/local/bin/uv "
-                "--web-dir /web-build "
-                "--target-dir /cache/cargo-target "
-                "--output-dir /out "
-                "--verify-debian13-abi"
-            ),
+            _builder_shell_command(arch=target_arch, commit=commit),
         ]
         try:
             proc = subprocess.run(

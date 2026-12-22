@@ -19,6 +19,7 @@ Usage:
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import json
 import os
@@ -37,7 +38,7 @@ from common import (
     print_header,
     print_success,
 )
-from memory_cap import run_capped
+from memory_cap import end_process_group, run_capped
 from rust_gate import run_rust_tests
 
 # ── Project root = parent of scripts/ ─────────────────────────────────────────
@@ -611,11 +612,20 @@ def run_e2e() -> int:
     return _pytest("E2E", cmd_e2e())
 
 
-def _prepare_box(*, timeout_s: float | None = None) -> tuple[int, dict[str, str]]:
-    """Build or reuse the host-arch box image and Stage 2 bundle before pytest starts (D3, L3)."""
+def _prepare_box(
+    *,
+    timeout_s: float | None = None,
+    cmd: list[str] | None = None,
+) -> tuple[int, dict[str, str]]:
+    """Build or reuse the host-arch box image and Stage 2 bundle before pytest starts (D3, L3).
+
+    Runs in a new session so a timeout or interrupt terminates the entire
+    process group (including any child ``pnpm`` or ``podman`` process holding
+    ``.build.lock``).
+    """
     configure_podman_env()
     print_header("Preparing station-in-a-box image and Stage 2 bundle")
-    cmd = [
+    argv = cmd or [
         "uv",
         "run",
         "--no-progress",
@@ -625,27 +635,37 @@ def _prepare_box(*, timeout_s: float | None = None) -> tuple[int, dict[str, str]
         "prepare",
     ]
     bound = BOX_PREPARE_TIMEOUT_S if timeout_s is None else timeout_s
+    proc = subprocess.Popen(
+        argv,
+        cwd=PROJECT_ROOT,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
     try:
-        proc = subprocess.run(
-            cmd,
-            cwd=PROJECT_ROOT,
-            capture_output=True,
-            text=True,
-            timeout=bound,
-            check=False,
-        )
+        stdout, stderr = proc.communicate(timeout=bound)
     except subprocess.TimeoutExpired:
+        end_process_group(proc.pid, grace_s=1.0, reap=proc.poll)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.communicate(timeout=2.0)
         print_error(f"Station-in-a-box preparation timed out after {bound:g}s.")
         return 1, {}
-    if proc.stderr:
-        print(proc.stderr, end="" if proc.stderr.endswith("\n") else "\n", file=sys.stderr)
+    except BaseException:
+        end_process_group(proc.pid, grace_s=1.0, reap=proc.poll)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.communicate(timeout=2.0)
+        raise
+
+    if stderr:
+        print(stderr, end="" if stderr.endswith("\n") else "\n", file=sys.stderr)
     if proc.returncode != 0:
-        if proc.stdout.strip():
-            print(proc.stdout.strip(), file=sys.stderr)
+        if stdout.strip():
+            print(stdout.strip(), file=sys.stderr)
         print_error(f"Station-in-a-box preparation FAILED (exit {proc.returncode}).")
         return proc.returncode, {}
 
-    lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+    lines = [line.strip() for line in stdout.splitlines() if line.strip()]
     if not lines:
         print_error("Station-in-a-box preparation produced no JSON output.")
         return 1, {}
