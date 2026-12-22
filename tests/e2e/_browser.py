@@ -21,7 +21,6 @@ import os
 import re
 import shutil
 import subprocess
-from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -129,7 +128,6 @@ def run_playwright(
     results: Path,
     timeout_s: float,
     *,
-    extra_hosts: Mapping[str, str] | None = None,
     network_mode: str | None = None,
 ) -> BrowserRun:
     """Run the stack's specs in the Playwright image on ``network`` or ``network_mode``.
@@ -141,8 +139,6 @@ def run_playwright(
         seeded: The ids the seed wrote, handed to the specs as JSON.
         results: Host directory for Playwright's traces and screenshots.
         timeout_s: How long the run may take before it counts as hung.
-        extra_hosts: Optional fixed ``/etc/hosts`` entries (``--add-host``),
-            e.g. pinning the gateway alias to its live address on ``network``.
         network_mode: Optional container network mode (e.g. ``"host"`` for native
             loopback stacks); mutually exclusive with ``network``.
     """
@@ -162,8 +158,6 @@ def run_playwright(
     }
     if network_mode is not None:
         kwargs["network_mode"] = network_mode
-    if extra_hosts:
-        kwargs["extra_hosts"] = dict(extra_hosts)
     browser = (
         DockerContainer(playwright_image())
         .with_kwargs(**kwargs)
