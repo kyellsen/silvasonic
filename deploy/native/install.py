@@ -4834,6 +4834,11 @@ def apply_host_files(
         else False
     )
 
+    # O-1: refuse any symlink at tmpfiles-managed paths beneath data_root before mutating disk.
+    for rel in sorted(desired):
+        if rel.startswith("etc/tmpfiles.d/"):
+            _check_no_tmpfiles_data_symlinks(root, desired[rel], env.data_root)
+
     # Record the union of previously managed and desired files (plus reloads_pending and preserved
     # originals) BEFORE the first write so any rollback, retry, or uninstall knows every host file
     # written, restores any pre-existing foreign file, and re-runs pending reloads on retry.
@@ -8296,8 +8301,30 @@ def _tmpfiles_declared_data_dirs(rendered_bytes: bytes, data_root: str) -> list[
     return declared
 
 
+def _check_no_tmpfiles_data_symlinks(
+    root: Path,
+    rendered_tmpfiles: bytes,
+    data_root: str,
+) -> None:
+    """Refuse symlinks at ``data_root`` or any ``tmpfiles.d``-declared path beneath it (O-1)."""
+    for abs_path in _tmpfiles_declared_data_dirs(rendered_tmpfiles, data_root):
+        candidate = under_root(root, abs_path)
+        if candidate.is_symlink():
+            raise InstallerError(
+                EXIT_PRECONDITION,
+                f"refusing symlink at tmpfiles-managed data directory: {candidate}",
+            )
+
+
 def _release_can_bootstrap_data_root(files: dict[str, bytes], env: StationEnv) -> bool:
-    """Return True if the release ships ``tmpfiles.d`` declaring ``env.data_root``."""
+    """Return True iff ``env.data_root`` is the default data root and ``tmpfiles.d`` declares it.
+
+    A deviating ``SILVASONIC_DATA_ROOT`` must already exist on disk and be owned by a
+    non-root station user (ADR-0056 §2.6): refusing a missing deviating path prevents a
+    mistyped ``station.env`` from silently creating an empty root owned by ``silvasonic``.
+    """
+    if env.data_root.rstrip("/") != _DEFAULT_DATA_ROOT:
+        return False
     _sysusers, tmpfiles = _extract_release_sysusers_and_tmpfiles(files)
     if not tmpfiles:
         return False
@@ -8388,6 +8415,7 @@ def _bootstrap_user_and_dirs(
         missing_any_dir = not data_root_dir.exists()
         for name, payload in sorted(tmpfiles_files.items()):
             rendered = _render_tmpfiles(payload.decode("utf-8"), env, bootstrap_owner)
+            _check_no_tmpfiles_data_symlinks(root, rendered, env.data_root)
             declared = _tmpfiles_declared_data_dirs(rendered, env.data_root)
             if any(not under_root(root, p).exists() for p in declared):
                 missing_any_dir = True
