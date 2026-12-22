@@ -1931,15 +1931,19 @@ class TestNativeInstaller:
         )
         assert f"d {env1.data_root}/recorder " in tmpfiles_rendered
 
-        # 2. Symlink at <data-root>/recorder -> victim outside data_root: install.py performs
-        #    zero filesystem writes below data_root so victim is never touched.
+        # 2. Symlink at <data-root>/recorder -> victim outside data_root is refused before
+        #    systemd-tmpfiles runs, performing zero writes below data_root; victim untouched.
         victim = tmp_path / "victim-dir"
         victim.mkdir()
         os.chmod(victim, 0o700)
         before_victim = victim.stat()
         rec_dir1.symlink_to(victim)
 
-        inst_mod.apply_host_files(root1, env1, owner1, dry_run=False, release_id_override=rel_id1)
+        with pytest.raises(inst_mod.InstallerError) as sym_exc:
+            inst_mod.apply_host_files(
+                root1, env1, owner1, dry_run=False, release_id_override=rel_id1
+            )
+        assert "symlink" in str(sym_exc.value).lower()
         assert (victim.stat().st_mode & 0o777) == 0o700
         assert victim.stat().st_uid == before_victim.st_uid
         assert list(victim.iterdir()) == []

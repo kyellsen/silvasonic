@@ -935,13 +935,14 @@ def _run_installer_raw(
     argv: list[str],
     *,
     isolated_path: bool = False,
+    script: Path = _INSTALL_SCRIPT,
 ) -> subprocess.CompletedProcess[str]:
     path_val = (
         str(bin_dir) if isolated_path else f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"
     )
     env = {**os.environ, "PATH": path_val}
     return subprocess.run(
-        [sys.executable, str(_INSTALL_SCRIPT), *argv],
+        [sys.executable, str(script), *argv],
         capture_output=True,
         text=True,
         env=env,
@@ -954,8 +955,9 @@ def _run_installer(
     argv: list[str],
     *,
     isolated_path: bool = False,
+    script: Path = _INSTALL_SCRIPT,
 ) -> tuple[int, dict[str, Any]]:
-    proc = _run_installer_raw(bin_dir, argv, isolated_path=isolated_path)
+    proc = _run_installer_raw(bin_dir, argv, isolated_path=isolated_path, script=script)
     raw = proc.stdout.strip()
     assert raw, f"expected JSON on stdout, got stderr={proc.stderr!r}"
     return proc.returncode, json.loads(raw)
@@ -12624,10 +12626,98 @@ class TestAdr0056P3UserDirectoriesMountsAndOptionalEnv:
         assert tools_called.index("systemd-sysusers") < tools_called.index("runuser"), calls
         assert tools_called.index("systemd-tmpfiles") < tools_called.index("runuser"), calls
 
+    def test_p3_review1_l2_deviating_missing_data_root_refuses_without_creating(
+        self, tmp_path: Path
+    ) -> None:
+        """Review-1 L2: a deviating station.env naming a missing data root must refuse (exit 3)."""
+        for stage in (2, 1):
+            case_dir = tmp_path / f"stage-{stage}"
+            case_dir.mkdir()
+            root = case_dir / "root"
+            root.mkdir()
+            (root / "proc").mkdir()
+            (root / "proc" / "meminfo").write_text(
+                "MemTotal:        4096000 kB\n", encoding="utf-8"
+            )
+            (root / "etc" / "silvasonic").mkdir(parents=True)
+            if stage == 2:
+                gw_env = root / "etc" / "silvasonic" / "gateway.env"
+                gw_env.write_text(
+                    "SILVASONIC_GATEWAY_USER=admin\n"
+                    "SILVASONIC_GATEWAY_PASSWORD_HASH=$2a$14$fakehash\n",
+                    encoding="utf-8",
+                )
+                gw_env.chmod(0o600)
+            station_env = root / "etc" / "silvasonic" / "station.env"
+            station_env.write_text(
+                "SILVASONIC_DATA_ROOT=/srv/typo-root\nSILVASONIC_RUNTIME_PATH=/run/silvasonic\n",
+                encoding="utf-8",
+            )
+            station_env.chmod(0o640)
+
+            bin_dir, log_file, _ = _install_fake_tools(case_dir, root=root)
+            tb, _ = _build_stage2_tarball(
+                case_dir / "tb",
+                version="0.14.0",
+                commit="4" * 40,
+                stage=stage,
+            )
+
+            for dry_args in (["--dry-run"], []):
+                log_file.write_text("", encoding="utf-8")
+                code, out = _run_installer(
+                    bin_dir,
+                    ["--root", str(root), *dry_args, "install", "--skip-models", str(tb)],
+                )
+                assert code == 3, (stage, dry_args, code, out)
+                assert out["ok"] is False, (stage, dry_args, out)
+                assert "does not exist" in out["error"].lower(), (stage, dry_args, out)
+                assert not (root / "srv" / "typo-root").exists(), (stage, dry_args)
+                assert not (root / "var" / "lib" / "silvasonic").exists(), (stage, dry_args)
+                tools_called = [c["tool"] for c in _read_calls(log_file)]
+                assert "systemd-sysusers" not in tools_called, (stage, dry_args, tools_called)
+                assert "systemd-tmpfiles" not in tools_called, (stage, dry_args, tools_called)
+
     def test_r5_rollback_to_pre_p3_removes_sysusers_preserves_station_env_and_lets_old_run(
         self, tmp_path: Path
     ) -> None:
-        """R5 & ADR-0056 §6.2 P3: rollback to pre-P3 removes sysusers.d and preserves env."""
+        """R5 / Review-1 M1: rollback to real 156a7291 pre-P3 release and run its own installer."""
+        pre_p3_commit = "156a7291010b6090fb6b9cfc8bbd3ab18d0bafa1"
+        ls_proc = subprocess.run(
+            ["git", "ls-tree", "-r", "--name-only", pre_p3_commit, "--", "deploy/native/"],
+            cwd=_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert ls_proc.returncode == 0, (
+            f"pre-P3 commit {pre_p3_commit} missing locally: {ls_proc.stderr.strip()}"
+        )
+        pre_native_files: dict[str, tuple[bytes, bool]] = {}
+        for rel in sorted(ls_proc.stdout.splitlines()):
+            if not rel or rel.endswith("README.md") or rel.endswith("migrate_station.py"):
+                continue
+            show_proc = subprocess.run(
+                ["git", "show", f"{pre_p3_commit}:{rel}"],
+                cwd=_ROOT,
+                capture_output=True,
+                check=True,
+            )
+            is_exec = rel.endswith(".py")
+            pre_native_files[rel] = (show_proc.stdout, is_exec)
+
+        assert "deploy/native/sysusers/silvasonic.conf" not in pre_native_files
+        assert (
+            b"EnvironmentFile=/etc/silvasonic/station.env"
+            in pre_native_files["deploy/native/stage2/systemd/silvasonic-database-migrate.service"][
+                0
+            ]
+        )
+        assert (
+            b"StateDirectory=silvasonic/network-helper"
+            in pre_native_files["deploy/native/stage2/systemd/silvasonic-network-helper.service"][0]
+        )
+
         root, data_dir = _setup_station_root(tmp_path)
         gw_env = root / "etc" / "silvasonic" / "gateway.env"
         gw_env.parent.mkdir(parents=True, exist_ok=True)
@@ -12645,76 +12735,102 @@ class TestAdr0056P3UserDirectoriesMountsAndOptionalEnv:
         station_env.write_text(orig_env_text, encoding="utf-8")
         station_env.chmod(0o640)
 
-        bin_dir, log_file, _ = _install_fake_tools(tmp_path, root=root)
-        sysusers_tool = bin_dir / "systemd-sysusers"
-        sysusers_tool.write_text(
-            f"#!{sys.executable}\n"
-            "import json, sys\n"
-            "from pathlib import Path\n"
-            f"Path({str(log_file)!r}).open('a', encoding='utf-8').write("
-            "json.dumps({'tool': 'systemd-sysusers', 'args': sys.argv[1:]}) + '\\n')\n"
-            "sys.exit(0)\n",
-            encoding="utf-8",
-        )
-        sysusers_tool.chmod(0o755)
+        bin_dir, _log_file, _ = _install_fake_tools(tmp_path, root=root)
 
-        # Pre-P3 release (no sysusers/silvasonic.conf, old tmpfiles with runtime dirs only).
-        tb_pre, rel_pre = _build_stage2_tarball(
-            tmp_path / "pre_p3",
+        # Stage the REAL 156a7291 installer and sibling helpers outside the root.
+        pre_stage = tmp_path / "pre-stage"
+        pre_stage.mkdir()
+        for helper in ("install.py", "ram_dropin.py", "recorder_check.py"):
+            dst = pre_stage / helper
+            dst.write_bytes(pre_native_files[f"deploy/native/{helper}"][0])
+            dst.chmod(0o755 if helper == "install.py" else 0o644)
+        pre_install_script = pre_stage / "install.py"
+
+        # Build two real pre-P3 bundles (all deploy/native/** from 156a7291, no sysusers.d).
+        tb_pre1, rel_pre1 = _build_stage2_tarball(
+            tmp_path / "pre_p3_1",
             version="0.13.0",
             commit="1" * 40,
             stage=2,
             exclude_paths={"deploy/native/sysusers/silvasonic.conf"},
-            extra_files={
-                "deploy/native/tmpfiles/silvasonic.conf": (
-                    b"d /run/silvasonic 0755 silvasonic silvasonic -\n"
-                    b"d /run/silvasonic-network-helper 0750 root silvasonic -\n",
-                    False,
-                ),
-            },
+            extra_files=pre_native_files,
+        )
+        pre2_files = dict(pre_native_files)
+        pre2_files["deploy/native/stage2/journald/60-pre-p3-extra.conf"] = (
+            b"[Journal]\nRateLimitIntervalSec=30s\n",
+            False,
+        )
+        tb_pre2, rel_pre2 = _build_stage2_tarball(
+            tmp_path / "pre_p3_2",
+            version="0.13.1",
+            commit="3" * 40,
+            stage=2,
+            exclude_paths={"deploy/native/sysusers/silvasonic.conf"},
+            extra_files=pre2_files,
         )
         tb_p3, rel_p3 = _build_stage2_tarball(
             tmp_path / "p3",
             version="0.14.0",
             commit="2" * 40,
             stage=2,
-            extra_files={
-                "deploy/native/sysusers/silvasonic.conf": (
-                    (_NATIVE_DIR / "sysusers" / "silvasonic.conf").read_bytes(),
-                    False,
-                ),
-            },
         )
 
-        # 1. Install pre-P3, then upgrade to P3.
-        assert (
-            _run_installer(bin_dir, ["--root", str(root), "install", "--skip-models", str(tb_pre)])[
-                0
-            ]
-            == 0
+        # 1. Install real pre-P3 release 1 using real 156a7291 install.py.
+        code_pre1, out_pre1 = _run_installer(
+            bin_dir,
+            ["--root", str(root), "install", "--skip-models", str(tb_pre1)],
+            script=pre_install_script,
         )
+        assert code_pre1 == 0 and out_pre1["release_id"] == rel_pre1, out_pre1
         assert not (root / "etc" / "sysusers.d" / "silvasonic.conf").exists()
 
+        # 2. Upgrade to P3 using HEAD install.py.
         code_up, out_up = _run_installer(
             bin_dir, ["--root", str(root), "install", "--skip-models", str(tb_p3)]
         )
         assert code_up == 0 and out_up["release_id"] == rel_p3, out_up
         assert (root / "etc" / "sysusers.d" / "silvasonic.conf").is_file()
+        assert "EnvironmentFile=-/etc/silvasonic/station.env" in (
+            root / "etc" / "systemd" / "system" / "silvasonic-database-migrate.service"
+        ).read_text(encoding="utf-8")
         assert station_env.read_text(encoding="utf-8") == orig_env_text
 
-        # 2. Roll back to pre-P3 -> sysusers.d removed, pre-P3 tmpfiles restored, env untouched.
+        # 3. Roll back to pre-P3 release 1 -> sysusers.d removed, real pre-P3 units restored.
         code_rb, out_rb = _run_installer(bin_dir, ["--root", str(root), "rollback"])
-        assert code_rb == 0 and out_rb["current"] == rel_pre, out_rb
+        assert code_rb == 0 and out_rb["current"] == rel_pre1, out_rb
         assert not (root / "etc" / "sysusers.d" / "silvasonic.conf").exists()
         assert "/var/lib/silvasonic" not in (
             root / "etc" / "tmpfiles.d" / "silvasonic.conf"
         ).read_text(encoding="utf-8")
+        assert "EnvironmentFile=/etc/silvasonic/station.env" in (
+            root / "etc" / "systemd" / "system" / "silvasonic-database-migrate.service"
+        ).read_text(encoding="utf-8")
+        assert "StateDirectory=silvasonic/network-helper" in (
+            root / "etc" / "systemd" / "system" / "silvasonic-network-helper.service"
+        ).read_text(encoding="utf-8")
         assert station_env.read_text(encoding="utf-8") == orig_env_text
 
-        # 3. Re-running install of pre-P3 converges cleanly afterwards.
-        code_re, out_re = _run_installer(
-            bin_dir, ["--root", str(root), "install", "--skip-models", str(tb_pre)]
+        # 4. Run the rolled-back release's OWN 156a7291 install.py to install pre-P3 release 2.
+        rolled_back_installer = (
+            root / "opt" / "silvasonic" / "current" / "deploy" / "native" / "install.py"
         )
-        assert code_re == 0 and out_re["already_current"] is True, out_re
+        assert rolled_back_installer.is_file()
+        code_pre2, out_pre2 = _run_installer(
+            bin_dir,
+            ["--root", str(root), "install", "--skip-models", str(tb_pre2)],
+            script=rolled_back_installer,
+        )
+        assert code_pre2 == 0 and out_pre2["release_id"] == rel_pre2, out_pre2
+        assert not (root / "etc" / "sysusers.d" / "silvasonic.conf").exists()
+        assert (root / "etc" / "systemd" / "journald.conf.d" / "60-pre-p3-extra.conf").is_file()
+        assert station_env.read_text(encoding="utf-8") == orig_env_text
+
+        # 5. Re-upgrade from pre-P3 release 2 back to P3 with HEAD install.py.
+        code_up2, out_up2 = _run_installer(
+            bin_dir, ["--root", str(root), "install", "--skip-models", str(tb_p3)]
+        )
+        assert code_up2 == 0 and out_up2["release_id"] == rel_p3, out_up2
+        assert (root / "etc" / "sysusers.d" / "silvasonic.conf").is_file()
+        assert not (root / "etc" / "systemd" / "journald.conf.d" / "60-pre-p3-extra.conf").exists()
         assert station_env.read_text(encoding="utf-8") == orig_env_text
         assert (data_dir / "recorder" / "sample.flac").read_bytes() == b"precious-audio"
