@@ -97,18 +97,26 @@ def _wait_for_segment_count(
     )
 
 
-def _read_db_health(vm: StationVm, database: str = _STATION_DB) -> dict[str, Any]:
-    """Check SQLite integrity, ``user_version``, and seeded station row as ``silvasonic``."""
+def _read_db_health(
+    vm: StationVm,
+    database: str = _STATION_DB,
+    *,
+    probe_table: str = "_vm_slow_schema_probe",
+) -> dict[str, Any]:
+    """Check SQLite integrity, ``user_version``, probe table, and station row as ``silvasonic``."""
     py = (
         "import json, sqlite3\n"
         f"con = sqlite3.connect('file:{database}?mode=ro', uri=True)\n"
         "try:\n"
         "    integrity = con.execute('PRAGMA integrity_check').fetchone()[0]\n"
         "    ver = con.execute('PRAGMA user_version').fetchone()[0]\n"
+        '    q_slow = "SELECT 1 FROM sqlite_master '
+        f"WHERE type='table' AND name='{probe_table}'\"\n"
+        "    has_slow_probe = con.execute(q_slow).fetchone() is not None\n"
         "    row = con.execute(\"SELECT value FROM settings WHERE section='station'\").fetchone()\n"
         "    station_id = json.loads(row[0]).get('id') if row else None\n"
         "    print(json.dumps({'integrity': integrity, 'user_version': ver, "
-        "'station_id': station_id}))\n"
+        "'has_slow_probe': has_slow_probe, 'station_id': station_id}))\n"
         "finally:\n"
         "    con.close()\n"
     )
@@ -118,6 +126,91 @@ def _read_db_health(vm: StationVm, database: str = _STATION_DB) -> dict[str, Any
     )
     parsed: dict[str, Any] = json.loads(res.stdout.strip())
     return parsed
+
+
+def _verify_signal_for_driver(vm: StationVm, driver: SoundDriver, flac_path: str) -> None:
+    """Verify the known 1000 Hz tone on ``snd-aloop``; never silently skip on ``snd-dummy``."""
+    print(f"virtual sound card driver: {driver.kernel_module}")
+    if driver is SoundDriver.ALOOP:
+        signal_report = vm.verify_recorded_signal(
+            flac_path, expected_freq_hz=DEFAULT_SIGNAL_FREQ_HZ
+        )
+        assert signal_report["ok"] is True, signal_report
+        return
+
+    vm.exec(["flac", "-t", "-s", flac_path], check=True)
+    if os.environ.get("SILVASONIC_VM_ALLOW_DUMMY_SILENCE", "").strip() != "1":
+        pytest.fail(
+            "VM kernel shipped only snd-dummy (capture is silence); R2's known-signal check "
+            "could not be verified. Set SILVASONIC_VM_ALLOW_DUMMY_SILENCE=1 to permit "
+            "FLAC-integrity-only verification when snd-aloop is unavailable."
+        )
+
+
+def _assert_segments_survived(
+    vm: StationVm, promoted_before: list[str], *, wait_for_new: bool = True
+) -> None:
+    """Assert every pre-cut promoted FLAC segment survived intact and validates with ``flac -t``."""
+    promoted_after = set(vm.list_recorded_segments())
+    missing = set(promoted_before) - promoted_after
+    assert missing == set(), f"closed segments lost on power cut: {sorted(missing)}"
+    for flac_path in promoted_before:
+        vm.exec(["flac", "-t", "-s", flac_path], check=True)
+    if wait_for_new:
+        _wait_for_segment_count(vm, min_count=len(promoted_before) + 1, timeout=90.0)
+
+
+def _wait_for_migration_intent_in_flight(
+    vm: StationVm,
+    *,
+    target_version: int,
+    base_version: int,
+    journal_path: str = "/var/lib/silvasonic/database/migration-journal.json",
+    timeout: float = 120.0,
+) -> None:
+    """Wait until ``migration-journal.json`` shows an open ``intent`` while DB is still at base."""
+    check_py = (
+        "import json, sqlite3\n"
+        "from pathlib import Path\n"
+        f"jp = Path({journal_path!r})\n"
+        "if not jp.is_file():\n"
+        "    print('WAIT:no-journal')\n"
+        "    raise SystemExit(0)\n"
+        "doc = json.loads(jp.read_text(encoding='utf-8'))\n"
+        "intents = [\n"
+        "    e for e in doc.get('entries', [])\n"
+        "    if e.get('kind') == 'migration' and e.get('state') == 'intent'\n"
+        f"    and e.get('to_version') == {target_version}\n"
+        "]\n"
+        "if not intents:\n"
+        "    print('WAIT:no-intent')\n"
+        "    raise SystemExit(0)\n"
+        f"con = sqlite3.connect('file:{_STATION_DB}?mode=ro', uri=True)\n"
+        "try:\n"
+        "    ver = con.execute('PRAGMA user_version').fetchone()[0]\n"
+        "finally:\n"
+        "    con.close()\n"
+        f"print('READY' if ver == {base_version} else f'COMMITTED:{{ver}}')\n"
+    )
+    deadline = time.monotonic() + timeout
+    last_state = "WAIT:timeout"
+    while time.monotonic() < deadline:
+        res = vm.exec(["python3", "-I", "-B", "-c", check_py], check=False)
+        out = res.stdout.strip()
+        if out == "READY":
+            return
+        if out.startswith("COMMITTED:"):
+            raise VmError(
+                f"slow migration already committed before power cut ({out}); "
+                "increase recursive_steps so the cut lands mid-migration"
+            )
+        if out:
+            last_state = out
+        time.sleep(0.05)
+    raise VmError(
+        f"migration-journal.json never showed in-flight intent for schema {target_version} "
+        f"within {timeout}s (last={last_state})"
+    )
 
 
 def _assert_accepted(vm: StationVm) -> None:
@@ -204,16 +297,7 @@ def test_case_a_fresh_install_udev_recorder_and_known_signal(
 
     segments = _wait_for_segment_count(station_vm, min_count=2, timeout=90.0)
     assert len(segments) >= 2
-
-    if driver is SoundDriver.ALOOP:
-        # Prove real ALSA capture recorded the known 1000 Hz sine wave (not silence).
-        signal_report = station_vm.verify_recorded_signal(
-            segments[-1], expected_freq_hz=DEFAULT_SIGNAL_FREQ_HZ
-        )
-        assert signal_report["ok"] is True, signal_report
-    else:
-        # snd-dummy produces valid FLAC segments without loopback audio injection.
-        station_vm.exec(["flac", "-t", "-s", segments[-1]], check=True)
+    _verify_signal_for_driver(station_vm, driver, segments[-1])
 
     _assert_accepted(station_vm)
 
@@ -245,12 +329,7 @@ def test_case_b_sound_card_hot_unplug_and_replug_while_recording(
         station_vm, min_count=len(before_segments) + 2, timeout=90.0
     )
     assert len(after_segments) >= len(before_segments) + 2
-
-    if driver is SoundDriver.ALOOP:
-        signal_report = station_vm.verify_recorded_signal(
-            after_segments[-1], expected_freq_hz=DEFAULT_SIGNAL_FREQ_HZ
-        )
-        assert signal_report["ok"] is True, signal_report
+    _verify_signal_for_driver(station_vm, driver, after_segments[-1])
 
 
 def test_case_c1_power_cut_mid_segment(station_vm: StationVm, vm_bundles: VmBundleSet) -> None:
@@ -262,7 +341,7 @@ def test_case_c1_power_cut_mid_segment(station_vm: StationVm, vm_bundles: VmBund
 
     rec_unit = f"silvasonic-recorder@{DEFAULT_VM_INSTANCE_ID}.service"
     station_vm.wait_for_recorder_state(expected_state="recording", timeout=60.0)
-    promoted_before = _wait_for_segment_count(station_vm, min_count=2, timeout=90.0)
+    _wait_for_segment_count(station_vm, min_count=2, timeout=90.0)
 
     # Confirm an open segment exists inside .buffer/ before cutting power.
     buf_deadline = time.monotonic() + 30.0
@@ -284,6 +363,10 @@ def test_case_c1_power_cut_mid_segment(station_vm: StationVm, vm_bundles: VmBund
         time.sleep(0.25)
     assert buffer_active, "no open segment observed in .buffer/ before power cut"
 
+    # M3: Snapshot promoted segments immediately before power_cut() so late promotions are checked.
+    promoted_before = station_vm.list_recorded_segments()
+    assert len(promoted_before) >= 2
+
     # Sudden power cut: kill QEMU with SIGKILL.
     station_vm.power_cut()
 
@@ -293,15 +376,7 @@ def test_case_c1_power_cut_mid_segment(station_vm: StationVm, vm_bundles: VmBund
     station_vm.wait_for_unit(rec_unit, state="active", timeout=90.0)
     station_vm.wait_for_recorder_state(expected_state="recording", timeout=60.0)
 
-    # Every promoted segment from before the power cut must still exist and validate.
-    promoted_after = set(station_vm.list_recorded_segments())
-    missing = set(promoted_before) - promoted_after
-    assert missing == set(), f"closed segments lost on power cut: {sorted(missing)}"
-    for flac_path in promoted_before:
-        station_vm.exec(["flac", "-t", "-s", flac_path], check=True)
-
-    # New segments continue to be written after reboot.
-    _wait_for_segment_count(station_vm, min_count=len(promoted_before) + 1, timeout=90.0)
+    _assert_segments_survived(station_vm, promoted_before, wait_for_new=True)
 
     db = _read_db_health(station_vm)
     assert db["integrity"] == "ok", db
@@ -311,11 +386,21 @@ def test_case_c1_power_cut_mid_segment(station_vm: StationVm, vm_bundles: VmBund
 
 def test_case_c2_power_cut_during_migration(station_vm: StationVm, vm_bundles: VmBundleSet) -> None:
     """R3(c.2): QEMU SIGKILL during an in-flight schema migration -> boot recovers clean DB."""
-    _, cache, _ = _bootstrap_station_vm(station_vm, vm_bundles, with_sound_card=False)
+    _, cache, driver = _bootstrap_station_vm(
+        station_vm, vm_bundles, with_sound_card=True, segment_duration_s=5
+    )
+    assert driver is not None
+    rec_unit = f"silvasonic-recorder@{DEFAULT_VM_INSTANCE_ID}.service"
+    station_vm.wait_for_unit(rec_unit, state="active", timeout=60.0)
+    station_vm.wait_for_recorder_state(expected_state="recording", timeout=60.0)
+    _wait_for_segment_count(station_vm, min_count=1, timeout=60.0)
+
     tar_slow = station_vm.stage_tarball(
         vm_bundles.release_b_slow_schema.tarball_path, refresh_scripts=False
     )
     expected_snapshot = _stage_db_continuity_helper(station_vm)
+    base_version = vm_bundles.box_bundles.release_a.min_schema_version
+    target_version = vm_bundles.release_b_slow_schema.min_schema_version
 
     proc = station_vm.spawn_exec(
         [
@@ -330,39 +415,33 @@ def test_case_c2_power_cut_during_migration(station_vm: StationVm, vm_bundles: V
         ]
     )
     try:
-        # Wait until the pre-migration backup appears (the slow SQLite transaction is now running).
-        deadline = time.monotonic() + 120.0
-        migration_started = False
-        while time.monotonic() < deadline:
-            res = station_vm.exec(
-                [
-                    "sh",
-                    "-eu",
-                    "-c",
-                    "ls -1 /var/lib/silvasonic/database/silvasonic.db.pre-migration-* 2>/dev/null "
-                    "| grep -v '\\.partial$' || true",
-                ],
-                check=False,
-            )
-            if res.stdout.strip():
-                migration_started = True
-                break
-            time.sleep(0.1)
-        assert migration_started, "pre-migration backup never appeared before timeout"
+        # M2: Prove migration-journal.json carries an open 'intent' while DB is still at base.
+        _wait_for_migration_intent_in_flight(
+            station_vm,
+            target_version=target_version,
+            base_version=base_version,
+            journal_path="/var/lib/silvasonic/database/migration-journal.json",
+        )
+        promoted_before = station_vm.list_recorded_segments()
+        assert len(promoted_before) >= 1
         station_vm.power_cut()
     finally:
         reap_process(proc)
 
-    # Cold boot after mid-migration power cut: every unit up, DB integrity ok and accepted.
+    # Cold boot after mid-migration power cut: every unit + Recorder up, segments & DB intact.
     station_vm.start_again(boot_timeout=240.0)
     station_vm.wait_for_unit("silvasonic.target", state="active", timeout=90.0)
+    station_vm.wait_for_unit(rec_unit, state="active", timeout=90.0)
+    station_vm.wait_for_recorder_state(expected_state="recording", timeout=60.0)
+    _assert_segments_survived(station_vm, promoted_before, wait_for_new=True)
 
-    db = _read_db_health(station_vm)
+    db = _read_db_health(station_vm, probe_table="_vm_slow_schema_probe")
     assert db["integrity"] == "ok", db
+    assert db["has_slow_probe"] is False, "cut landed after migration committed"
     st_rc, st_doc, _ = station_vm.run_installer(["status"])
     assert st_rc == 0
     assert st_doc.get("current") == vm_bundles.box_bundles.release_a.release_id
-    assert db["user_version"] == vm_bundles.box_bundles.release_a.min_schema_version
+    assert db["user_version"] == base_version
     _verify_db_continuity(station_vm, expected_snapshot)
     _assert_accepted(station_vm)
 
@@ -374,9 +453,9 @@ def test_case_c2_power_cut_during_migration(station_vm: StationVm, vm_bundles: V
         f"re-run after mid-migration power cut failed: {up_res.stdout}\n{up_res.stderr}"
     )
     assert up_doc.get("release_id") == vm_bundles.release_b_slow_schema.release_id
-    assert _read_db_health(station_vm)["user_version"] == (
-        vm_bundles.release_b_slow_schema.min_schema_version
-    )
+    db_after = _read_db_health(station_vm)
+    assert db_after["user_version"] == target_version
+    assert db_after["has_slow_probe"] is True
     _verify_db_continuity(station_vm, expected_snapshot)
     _assert_accepted(station_vm)
 
@@ -385,7 +464,15 @@ def test_case_c3_power_cut_between_migration_and_switch(
     station_vm: StationVm, vm_bundles: VmBundleSet
 ) -> None:
     """R3(c.3): QEMU SIGKILL after migration commits and before switch -> recover restores DB."""
-    _, cache, _ = _bootstrap_station_vm(station_vm, vm_bundles, with_sound_card=False)
+    _, cache, driver = _bootstrap_station_vm(
+        station_vm, vm_bundles, with_sound_card=True, segment_duration_s=5
+    )
+    assert driver is not None
+    rec_unit = f"silvasonic-recorder@{DEFAULT_VM_INSTANCE_ID}.service"
+    station_vm.wait_for_unit(rec_unit, state="active", timeout=60.0)
+    station_vm.wait_for_recorder_state(expected_state="recording", timeout=60.0)
+    _wait_for_segment_count(station_vm, min_count=1, timeout=60.0)
+
     tar_schema = station_vm.stage_tarball(
         vm_bundles.box_bundles.release_b_schema.tarball_path, refresh_scripts=False
     )
@@ -429,17 +516,37 @@ def test_case_c3_power_cut_between_migration_and_switch(
                 break
             time.sleep(0.2)
         assert ready, "kill hook never reached post-migration pre-switch boundary"
+        promoted_before = station_vm.list_recorded_segments()
+        assert len(promoted_before) >= 1
         station_vm.power_cut()
     finally:
         reap_process(proc)
 
-    # Cold boot: current is still Release A and recover unit restores schema-N DB automatically.
+    # Cold boot: current is still Release A, Recorder & units up, recover unit restored schema-N.
     station_vm.start_again(boot_timeout=240.0)
     station_vm.wait_for_unit("silvasonic.target", state="active", timeout=90.0)
+    station_vm.wait_for_unit(rec_unit, state="active", timeout=90.0)
+    station_vm.wait_for_recorder_state(expected_state="recording", timeout=60.0)
+    _assert_segments_survived(station_vm, promoted_before, wait_for_new=True)
 
     st_rc, st_doc, _ = station_vm.run_installer(["status"])
     assert st_rc == 0
     assert st_doc.get("current") == vm_bundles.box_bundles.release_a.release_id
+
+    # M2: Prove migration had committed before the cut via the set-aside DB at schema N+1.
+    set_aside = station_vm.exec(
+        [
+            "sh",
+            "-eu",
+            "-c",
+            "ls -1 /var/lib/silvasonic/database/silvasonic.db.rollback-*"
+            " | grep -vE -- '-(wal|shm)$'",
+        ],
+        check=True,
+    ).stdout.split()
+    assert len(set_aside) == 1, set_aside
+    new_version = vm_bundles.box_bundles.release_b_schema.min_schema_version
+    assert _read_db_health(station_vm, set_aside[0])["user_version"] == new_version
 
     db = _read_db_health(station_vm)
     assert db["integrity"] == "ok", db
@@ -453,9 +560,7 @@ def test_case_c3_power_cut_between_migration_and_switch(
     )
     assert up_rc == 0, f"re-run failed: {up_res.stdout}\n{up_res.stderr}"
     assert up_doc.get("release_id") == vm_bundles.box_bundles.release_b_schema.release_id
-    assert _read_db_health(station_vm)["user_version"] == (
-        vm_bundles.box_bundles.release_b_schema.min_schema_version
-    )
+    assert _read_db_health(station_vm)["user_version"] == new_version
     _verify_db_continuity(station_vm, expected_snapshot)
     _assert_accepted(station_vm)
 
