@@ -2,7 +2,7 @@
 
 > **Target:** Fleet stage 1 — stations report their status; a fleet server shows them and raises an alarm. The roadmap assigns the version.
 >
-> **Status:** 🧩 Begun — **AS-IS:** Phases 1 to 6b are built and tested: the fleet server accepts reports, serves them, judges silence/stalls/station critical alerts (with damping, push budgets, intake bounds and unified two-witness `recording.stalled`) and sends messages; the Fleet-Agent reports (including `/alerts`) to a fleet server container in the system tests; the Console station list, detail view and per-station token management are built in `web/` and carried in the server image; and `deploy/fleet/` is the stations-only deployment template. **TO-BE / Open:** first manual dispatch of `.github/workflows/fleet-image.yml`, live VM rollout under `fleet.silvasonic.de` (decided 2026-12-11, [ADR-0047 §2.7](../../adr/0047-fleet-stage-1-status-reports.md#27-server-and-console)), Playwright against a live seeded fleet server (Phase 6), the release version number in `ROADMAP.md`, and the desk/acceptance check (Phase 7). Public users, OIDC sign-in and multi-organisation tenancy remain in Stage 2 ([ADR-0050](../../adr/0050-fleet-platform-identity-and-tenancy.md)). Checked against the tree on 2026-12-11; the evidence of each ticked item is in brackets.
+> **Status:** 🧩 Begun — **AS-IS:** Phases 1 to 6c are built and tested: the fleet server accepts reports, serves them, judges silence/stalls/station critical alerts (with damping, push budgets, intake bounds and unified two-witness `recording.stalled`) and sends messages; the Fleet-Agent reports natively (`deploy/native/stage2/systemd/silvasonic-fleet-agent.service`); the Console station list, detail view, alert history, per-station token management and full Station-app shell standard (Phase 6c) are built in `web/` and carried in the server image; and `deploy/fleet/` is the stations-only deployment template. **TO-BE / Open:** Playwright against a live seeded fleet server (Phase 6), the release version number in `ROADMAP.md` (Phase 7), the station desk/acceptance check (Phase 7 — needs the station), and optional network fields in the station report (ADR-0048). Public users, OIDC sign-in and multi-organisation tenancy remain in Stage 2 ([ADR-0050](../../adr/0050-fleet-platform-identity-and-tenancy.md)). Checked against the repository on 2026-12-22; the evidence of each ticked item is in brackets.
 >
 > **References:** [ADR-0047](../../adr/0047-fleet-stage-1-status-reports.md), [Fleet API contract](../../api/index.md#fleet-api), [Fleet server](../../services/fleet.md), [Fleet-Agent](../../services/fleet_agent.md), [Fleet Server Deployment](../../deployment/fleet_server.md), [ROADMAP.md](https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md)
 >
@@ -120,14 +120,14 @@ Without `GET /station/status` the stage still works: `status` is `null` in every
 - [x] Scaffold `services/fleet-agent` following the Service Blueprint
 - [x] Build a report from the Station API; round the location; `null` for a part that cannot be read; the remembered `station`
 - [x] The loop: interval with jitter, one attempt, drop and count, `Retry-After`, slow retry after `401`, refusal of `http://` outside the desk test
-- [x] `compose.yml`: service under the profile `fleet` with `mem_limit`, `cpus` and `oom_score_adj`; `.env.example`; port in `docs/arch/port_allocation.md`
+- [x] `compose.yml`: service under the profile `fleet` with `mem_limit`, `cpus` and `oom_score_adj`; `.env.example`; port in `docs/arch/port_allocation.md` *(historical container path; native stations run `deploy/native/stage2/systemd/silvasonic-fleet-agent.service` since v0.9.4, ADR-0042)*
 
 ### Test
 
 - [x] Unit (`httpx.MockTransport`): each part becomes `null` when its request fails; the location leaves with two decimals and no elevation; `dropped_count` rises with failures and returns to zero; a `401` slows the loop; no failure ends it; one report is held, never a list
 - [x] Integration: the agent, in front of a stand-in Station API, delivers to the fleet server's application in one process; the station appears with the right state
-- [x] System: the stack with `api` and `fleet-agent` reports to a fleet server container; with the server unreachable the agent stays healthy and the existing recording system tests pass unchanged (`tests/system/test_fleet_reporting.py`)
-- [x] System: the agent's container has written no file after an hour of failed deliveries (`podman diff`): measured once by hand on 2026-12-05 over 61 minutes, beside a Recorder that wrote 359 segments per stream without an error; the automated test checks the same after one failed delivery
+- [x] System: the stack with `api` and `fleet-agent` reports to a fleet server container; with the server unreachable the agent stays healthy and the existing recording system tests pass unchanged (`tests/system/test_fleet_reporting.py`; a test of the container era, ported in Stage 2b)
+- [x] System: the agent's container has written no file after an hour of failed deliveries (`podman diff`): measured once by hand on 2026-12-05 over 61 minutes, beside a Recorder that wrote 359 segments per stream without an error; the automated test checks the same after one failed delivery (container era; a station's agent is a systemd unit since v0.9.4)
 
 ---
 
@@ -147,7 +147,7 @@ Without `GET /station/status` the stage still works: `status` is `null` in every
 ### Test
 
 - [x] `svelte-check` and the unit tests of the helpers that turn a `FleetStation` into what a card shows (`3e6bdd51`, `9f31ed40`, `ce996b3b`; `web/src/lib/fleet/stations.test.ts`, `tokens.test.ts`, `words.test.ts` in `pnpm run gate`)
-- [ ] End-to-end (Playwright) against a fleet server seeded with one healthy and one silent station: the list shows both states; the detail page shows microphones, storage and timeline; the same on a phone viewport (`web/e2e/fleet.spec.ts` covers both the list and the detail page — microphones, storage, timeline, alerts and tokens — in both the `desktop` and `phone` projects of `web/playwright.config.ts`, against recorded contract fixtures played back in the browser, not yet against a running seeded fleet server)
+- [ ] End-to-end (Playwright) against a fleet server seeded with one healthy and one silent station: the list shows both states; the detail page shows microphones, storage and timeline; the same on a phone viewport *(built in part — `web/e2e/fleet.spec.ts` covers the list, detail page, microphones, storage, timeline, alerts and tokens across desktop and phone viewports against recorded contract fixtures; missing: a Playwright spec in `web/e2e-stack/` running against a live seeded fleet server)*
 - [x] End-to-end: the same build in front of a station still shows the Station app (`3136491c`; `web/e2e/mode.spec.ts`, `web/e2e/fleet.spec.ts`)
 
 ---
@@ -171,23 +171,23 @@ Without `GET /station/status` the stage still works: `status` is `null` in every
 
 ---
 
-## Phase 6c: The Console in the Station App's Standard (TO-BE, by 2026-12-20)
+## Phase 6c: The Console in the Station App's Standard (AS-IS)
 
 **Goal:** The Console looks and works like the Station app: theme and language can be switched, and it is as clean on a phone as on a desktop. Added on 2026-12-15 after a review of the Console against [Web Interface — Shell](../../arch/web_interface_shell.md).
 
-**AS-IS:** the Console uses the shared tokens and components and takes every string from the message catalogues; it follows the device's theme and the browser's language. Its header is a plain title: no theme button, no language menu, no phone head. The browser tests run on a desktop and a phone project, in light and English only.
+**AS-IS (2026-12-22):** Built and tested across desktop and phone viewports, light and dark schemes, and English and German.
 
 ### Tasks
 
-- [ ] Header of the wide shell as §2 of the shell specification where it applies to a fleet: logo, app name, language menu and theme button, from the same components as the Station app
-- [ ] Phone head below the wide-shell width (§7): back where a page has a parent, page title, theme and language one tap away; no horizontal scroll at 360 px; touch targets of 44 px
-- [ ] Desktop widths: the station list and the detail page use the width up to the Station app's content width
-- [ ] Keyboard access with visible focus; every state colour paired with words (§9)
-- [ ] `docs/arch/frontend_design_system.md` (still the retired `db-viewer`'s) becomes a link to the shell specification; the specification gets a short Console section
+- [x] Header of the wide shell as §2 of the shell specification where it applies to a fleet: logo, app name, language menu and theme button, from the same components as the Station app (`web/src/lib/fleet/ConsoleHeader.svelte`, `web/src/routes/(fleet)/+layout.svelte`, tested in `web/e2e/fleet.spec.ts`)
+- [x] Phone head below the wide-shell width (§7): back where a page has a parent, page title, theme and language one tap away; no horizontal scroll at 360 px; touch targets of 44 px (`web/src/lib/fleet/ConsolePhoneHead.svelte`, `web/src/routes/(fleet)/+layout.svelte`, tested in `web/e2e/fleet.spec.ts`)
+- [x] Desktop widths: the station list and the detail page use the width up to the Station app's content width (`web/src/routes/(fleet)/+layout.svelte` `max-w-[1280px]`, tested in `web/e2e/fleet.spec.ts`)
+- [x] Keyboard access with visible focus; every state colour paired with words (§9) (`web/src/routes/(fleet)/+layout.svelte`, `web/src/lib/fleet/ConsoleHeader.svelte`, tested in `web/e2e/fleet.spec.ts`)
+- [x] `docs/arch/frontend_design_system.md` (still the retired `db-viewer`'s) becomes a link to the shell specification; the specification gets a short Console section (`docs/arch/frontend_design_system.md`, `docs/arch/web_interface_shell.md` §10)
 
 ### Test
 
-- [ ] End-to-end: both Console pages at phone and desktop width, light and dark, German and English — no horizontal overflow, the header controls' names in both languages, the theme button switches the theme, the language menu switches the text
+- [x] End-to-end: both Console pages at phone and desktop width, light and dark, German and English — no horizontal overflow, the header controls' names in both languages, the theme button switches the theme, the language menu switches the text (`web/e2e/fleet.spec.ts`, `Console shell across viewports, schemes and languages`)
 
 ---
 
@@ -200,13 +200,13 @@ Without `GET /station/status` the stage still works: `status` is `null` in every
 - [x] `deploy/fleet/`: compose file, Caddyfile, `.env.example` (424daf08; the admin listener's host names and the Console's origin in b0a04c4d)
 - [x] `services/fleet/Containerfile`; the image serves the Console's build (0c5e8e41 and 0ec7ae6a, merged in gate run 18). Its resource limits are set where the container runs, since a Containerfile cannot hold them: `mem_limit: 256m` and `cpus: 0.5` in `deploy/fleet/compose.yml`
 - [x] `services/fleet-agent/README.md`, and its planning document becomes a link-stub (the fleet server's are done)
-- [ ] The documents ADR-0047 names under "On acceptance" — partly done: `docs/arch/port_allocation.md`, `compose.yml` and `.env.example` carry the Fleet-Agent and the `fleet` profile. The status labels beside the links to ADR-0047 are done, and so are `VISION.md` (the fleet-agent in the service table, Deployment & Fleet Management), the glossary's Fleet-Agent, Fleet Server, Console, Station Report and Station Token, and the amendments to ADR-0034 and ADR-0038. Still open: the version in `ROADMAP.md`, which the stage takes when it is released
-- [ ] The desk check of [Fleet Server Deployment §4](../../deployment/fleet_server.md#4-checking-the-stage-without-a-server), with its results recorded here. It uses the stations and Podman on the workstation and needs the approval that hardware work needs. Not started
+- [ ] The documents ADR-0047 names under "On acceptance" — **built in part:** `docs/arch/port_allocation.md`, `compose.yml` (historical container path) and `.env.example` carry the Fleet-Agent and the `fleet` profile; native stations use `deploy/native/stage2/systemd/silvasonic-fleet-agent.service`. The status labels beside the links to ADR-0047, `VISION.md`, the glossary entries and the amendments to ADR-0034 and ADR-0038 are done. **Missing:** the release version number in `ROADMAP.md`, which the stage takes when it is released
+- [ ] The desk check of [Fleet Server Deployment §4](../../deployment/fleet_server.md#4-checking-the-stage-without-a-server), with its results recorded here *(open — needs the station; stations now run natively since v0.9.4 while the fleet server runs as a container on its VM)*
 
 ### Test
 
 - [x] System: fleet server and two simulated stations with periods of seconds — both appear, one stops and is reported, it resumes and the alert resolves (`tests/system/test_fleet_two_stations.py`: the fleet server's image with a 20-second silence period; the test posts both stations' reports, since the Fleet-Agent reports once a minute at most; both stations carry the same name and stay apart by their ids; only the silent one's alert is raised and resolved. The Fleet-Agent in front of the real Station API: `tests/system/test_fleet_reporting.py`)
-- [ ] The desk check, step by step
+- [ ] The desk check, step by step *(open — needs the station)*
 
 ---
 
@@ -214,25 +214,24 @@ Without `GET /station/status` the stage still works: `status` is `null` in every
 
 > **TO-BE.** Added on 2026-12-06 with the acceptance of [ADR-0048](../../adr/0048-network-setup-wifi.md) (§2.7). Not part of the 72-hour goal below.
 
-- [ ] Station report: optional network fields (type, signal, link rate, connected since; no network name, no addresses); ADR-0047 and `docs/api/fleet-openapi.yaml` follow
+- [ ] Station report: optional network fields (type, signal, link rate, connected since; no network name, no addresses); ADR-0047 and `docs/api/fleet-openapi.yaml` follow *(open — not yet in `docs/api/fleet-openapi.yaml` or `packages/core/src/silvasonic/core/schemas/fleet.py`)*
 
 ---
 
-## Remaining Until Two Stations Report for 72 Hours (TO-BE)
+## Remaining Until a Station Reports for 72 Hours (TO-BE)
 
-The goal of the roadmap: two stations report to a running fleet server for 72 hours, and a silence reaches a person. Since 2026-12-17 the goal is proved with one station (no second station in 2026; the two-station behaviour stays covered by `tests/system/test_fleet_two_stations.py`). As of 2026-12-11:
+The goal of the roadmap: a station reports to a running fleet server for 72 hours, and a silence reaches a person (since 2026-12-17 proved with one station; the two-station behaviour stays covered by `tests/system/test_fleet_two_stations.py`). As of 2026-12-22:
 
 **Code**
 
-- The Console in the Station app's standard (Phase 6c, by 2026-12-20).
-- Live seeded fleet-server Playwright run (Phase 6) — recorded browser coverage exists for both desktop and phone viewports (`web/e2e/fleet.spec.ts`).
+- Live seeded fleet-server Playwright run (Phase 6) — recorded browser coverage including Phase 6c exists across desktop and phone viewports (`web/e2e/fleet.spec.ts`).
 
 **Operation**
 
-- **Decided on 2026-12-09 (ADR-0047 §4):** station critical alerts are forwarded (Phase 6b, built) and the alarm channel is **`ntfy` (push) + e-mail** as Apprise URLs in the server's environment, outside every repository.
-- **Amended on 2026-12-11 ([ADR-0047 §2.7](../../adr/0047-fleet-stage-1-status-reports.md#27-server-and-console)):** stage 1 is decided for a small VM under `fleet.silvasonic.de` (provisioned in the VM's own infrastructure repository, including backups and an outside watcher of `GET /api/v1/health` such as Home Assistant on `brain`; not yet live, and `.github/workflows/fleet-image.yml` has not yet been dispatched). Deployment details and accepted stage-1 risks live in [Fleet Server Deployment §2](../../deployment/fleet_server.md#2-what-the-server-has-to-provide).
-- A station token per station, created on the server, and `SILVASONIC_FLEET_URL` with `SILVASONIC_FLEET_TOKEN` placed by hand into `~/silvasonic/.env` (mode `0600`) on each station ([Fleet Server Deployment §3](../../deployment/fleet_server.md#3-what-each-station-needs)).
-- The desk/acceptance check with the stations (Phase 7), which needs the approval for hardware work.
+- **Decided on 2026-12-09 (ADR-0047 §4):** station critical alerts are forwarded (Phase 6b, built) and the alarm channel is **`ntfy` (push) + e-mail** as Apprise URLs in the server's environment, outside every repository (still to be set on the live server per ROADMAP Stage 4).
+- **Amended on 2026-12-11 ([ADR-0047 §2.7](../../adr/0047-fleet-stage-1-status-reports.md#27-server-and-console)):** stage 1 is live at `fleet.silvasonic.de` since 2026-12-13 with the first station reporting. Deployment details and accepted stage-1 risks live in [Fleet Server Deployment §2](../../deployment/fleet_server.md#2-what-the-server-has-to-provide).
+- On native stations (v0.9.4), `SILVASONIC_FLEET_URL` lives in `/etc/silvasonic/fleet.env` and the station token in `/etc/silvasonic/credentials/fleet-token` (`LoadCredential=fleet-token` in `deploy/native/stage2/systemd/silvasonic-fleet-agent.service`, superseding `~/silvasonic/.env`).
+- The desk/acceptance check with the station (Phase 7 — needs the station).
 
 ---
 
