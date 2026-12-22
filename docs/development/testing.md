@@ -223,9 +223,9 @@ that list, visible in review.
 - Screenshots on failure for debugging.
 - Planned for v0.9.0+ when the Web-Interface has sufficient coverage.
 
-### Station-in-a-Box Tests (`@pytest.mark.box`, TO-BE — implemented, awaiting first green live run)
+### Station-in-a-Box Tests (`@pytest.mark.box`, AS-IS)
 
-Exercises the real Stage 2 native release bundle on Debian 13 under systemd (ROADMAP Stage 2b (2), ADR-0056 §6.2) while the container-era `system` tests remain in place. The helper, test cases, and workflow are wired in the repository; live execution under rootless Podman is still awaiting its first green run:
+Exercises the real Stage 2 native release bundle on Debian 13 under systemd (ROADMAP Stage 2b (2), ADR-0056 §6.2) while the container-era `system` tests remain in place. Every case installs, updates or breaks a complete station:
 
 - **Box & helper (`silvasonic.test_utils.station_box`):** Starts isolated rootless Podman containers from the Debian 13 digest pinned in `.github/workflows/stage2-bundle.yml` for the host's architecture (`--platform linux/<arch>`) with systemd as PID 1, Debian's packaged Caddy, `--network=none` (no fixed host ports, no shared state, multiple boxes in parallel), bounded waits (`systemctl is-system-running --wait` with `inotify` for `/run/systemd/private`, `journalctl --follow` with a 0.5 s safety wake, Linux `inotify`, and timeouts on host-side Podman calls), journal collection before removal on failure, and unconditional removal. `just test-box` prepares the architecture-keyed box image, base Stage 2 bundle, and derived test variants once before pytest starts (outside test timeouts), checking that each pinned base image is present locally for the host architecture without pulling automatically; fixtures only locate the prepared artifacts. Set `SILVASONIC_BOX_BUNDLE` to reuse an already-built Stage 2 tarball.
 - **Second release without a second build:** Update tests derive a second release tarball from the finished bundle under a new 40-character commit id by retagging `manifest.json`, `release.env`, `venv/pyvenv.cfg`, `venv/bin/*` shebangs, and the same-length embedded release id in `bin/silvasonic-recorder` without re-running Cargo, `uv`, or `pnpm`.
