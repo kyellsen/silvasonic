@@ -43,6 +43,7 @@ PACKAGES=(
 echo "VM_APT_DOWNLOADS: ${PACKAGES[*]}"
 apt-get update -qq
 apt-get install -y -qq --no-install-recommends "${PACKAGES[@]}"
+dpkg-query -W -f='VM_APT_INSTALLED: ${Package}=${Version}\n' "${PACKAGES[@]}"
 apt-get clean
 rm -rf /var/lib/apt/lists/*
 

@@ -297,11 +297,17 @@ def download_pinned_cloud_image(
 def compute_vm_base_image_key(
     pin: CloudImagePin,
     *,
+    ssh_public_key: str = "",
     assets_dir: Path = VM_ASSETS_DIR,
 ) -> str:
-    """Return a 16-hex-char content key for the prepared Debian 13 base VM image."""
+    """Return a 16-hex-char content key for the prepared Debian 13 base VM image (L4).
+
+    Includes the pinned cloud image digest, the VM SSH public key (so regenerating
+    ``.tmp/vm-images/ssh/`` invalidates the cached base image), and all guest assets.
+    """
     digest = hashlib.sha256()
     digest.update(f"arch={pin.arch}\nrelease={pin.release}\nsha512={pin.sha512}\n".encode())
+    digest.update(f"ssh_pub={ssh_public_key.strip()}\n".encode())
     for name in _BASE_IMAGE_ASSET_FILES:
         path = assets_dir / name
         digest.update(f"F:{name}\0".encode())
@@ -470,6 +476,7 @@ def find_uefi_firmware(arch: str) -> Path:
         ),
         "arm64": (
             "/usr/share/AAVMF/AAVMF_CODE.fd",
+            "/usr/share/edk2/aarch64/QEMU_EFI-pflash.raw",
             "/usr/share/qemu-efi-aarch64/QEMU_EFI.fd",
             "/usr/share/edk2/aarch64/QEMU_EFI.fd",
         ),
@@ -517,13 +524,17 @@ def find_prepared_vm_artifacts(
                 f"station VM images are not built for {target_arch} (cloud image pin missing). "
                 "Run 'just build-vm' first."
             )
-        base_key = compute_vm_base_image_key(pin, assets_dir=assets_dir)
+        priv_key = images_root / "ssh" / "id_ed25519"
+        pub_key_candidate = priv_key.with_suffix(".pub")
+        pub_text = (
+            pub_key_candidate.read_text(encoding="utf-8") if pub_key_candidate.is_file() else ""
+        )
+        base_key = compute_vm_base_image_key(pin, ssh_public_key=pub_text, assets_dir=assets_dir)
         slot_key = compute_slot_image_key(
             base_key=base_key, arch=target_arch, assets_dir=assets_dir
         )
         base_img = images_root / f"station-base-{base_key}-{target_arch}.qcow2"
         slot_img = images_root / f"station-slot-{slot_key}-{target_arch}.qcow2"
-        priv_key = images_root / "ssh" / "id_ed25519"
 
     pub_key = priv_key.with_suffix(".pub")
     missing = [str(p) for p in (base_img, slot_img, priv_key, pub_key) if not p.is_file()]

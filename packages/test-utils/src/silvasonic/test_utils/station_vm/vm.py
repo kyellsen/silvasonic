@@ -33,6 +33,15 @@ from silvasonic.test_utils.station_box.box import (
     reap_process,
 )
 from silvasonic.test_utils.station_box.bundle import acquire_lock_bounded, host_arch
+from silvasonic.test_utils.station_box.guest_ops import (
+    STAGED_RELEASE_DIR,
+    build_accept_station_argv,
+    build_extract_operator_scripts_py,
+    build_gateway_env_content,
+    build_init_env_args,
+    build_installer_argv,
+    build_prepare_station_root_script,
+)
 from silvasonic.test_utils.station_vm.audio import (
     DEFAULT_SIGNAL_FREQ_HZ,
     DEFAULT_VM_INSTANCE_ID,
@@ -134,12 +143,22 @@ def build_qemu_cmd(
         cmd.extend(["-accel", "tcg", "-cpu", "max"])
 
     if firmware_code is not None:
-        cmd.extend(
-            [
-                "-drive",
-                f"if=pflash,format=raw,readonly=on,file={firmware_code}",
-            ]
+        # On arm64 virt, pflash requires a 64 MiB padded image; smaller unpadded
+        # QEMU_EFI.fd files must be loaded via -bios instead.
+        arm64_unpadded = (
+            arch == "arm64"
+            and firmware_code.is_file()
+            and firmware_code.stat().st_size < 64 * 1024 * 1024
         )
+        if arm64_unpadded:
+            cmd.extend(["-bios", str(firmware_code)])
+        else:
+            cmd.extend(
+                [
+                    "-drive",
+                    f"if=pflash,format=raw,readonly=on,file={firmware_code}",
+                ]
+            )
 
     cmd.extend(
         [
@@ -357,7 +376,9 @@ class StationVm:
 
         self.qmp_socket = self.work_dir / "qmp.sock"
         self.serial_log = self.work_dir / "serial.log"
+        self.qemu_stderr_log = self.work_dir / "qemu-stderr.log"
         self._proc: subprocess.Popen[bytes] | None = None
+        self._stderr_fh: Any = None
         self.ssh_port: int = 0
         self.last_diagnostics: str | None = None
 
@@ -393,13 +414,26 @@ class StationVm:
         if emulator_path is None:
             raise VmError(f"QEMU emulator not found on PATH: {cmd[0]}")
         cmd[0] = emulator_path
+        self._close_stderr_fh()
+        self._stderr_fh = self.qemu_stderr_log.open("wb")
         self._proc = subprocess.Popen(
             cmd,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
+            stderr=self._stderr_fh,
         )
         self.ssh_port = _qmp_query_usernet_port(self.qmp_socket, timeout=20.0)
+
+    def _close_stderr_fh(self) -> None:
+        if self._stderr_fh is not None:
+            with contextlib.suppress(OSError):
+                self._stderr_fh.close()
+            self._stderr_fh = None
+
+    def _read_qemu_stderr_tail(self, max_chars: int = 1500) -> str:
+        if not self.qemu_stderr_log.is_file():
+            return ""
+        return self.qemu_stderr_log.read_text(encoding="utf-8", errors="replace")[-max_chars:]
 
     def start(self, *, boot_timeout: float = 180.0, wait_systemd: bool = True) -> SystemdState:
         """Boot QEMU and wait until SSH answers (and optionally systemd settles)."""
@@ -432,6 +466,7 @@ class StationVm:
         with contextlib.suppress(subprocess.TimeoutExpired):
             self._proc.wait(timeout=10.0)
         self._proc = None
+        self._close_stderr_fh()
         self.ssh_port = 0
 
     def shutdown(self, *, timeout: float = 60.0) -> None:
@@ -451,6 +486,7 @@ class StationVm:
                     self._proc.kill()
                     self._proc.wait(timeout=10.0)
         self._proc = None
+        self._close_stderr_fh()
         self.ssh_port = 0
 
     def reboot(self, *, boot_timeout: float = 180.0) -> str:
@@ -466,6 +502,7 @@ class StationVm:
     def close(self) -> None:
         """Force-stop QEMU unconditionally so no background emulator leaks."""
         if self._proc is None:
+            self._close_stderr_fh()
             return
         if self._proc.poll() is None:
             self._proc.terminate()
@@ -476,6 +513,7 @@ class StationVm:
                 with contextlib.suppress(subprocess.TimeoutExpired):
                     self._proc.wait(timeout=5.0)
         self._proc = None
+        self._close_stderr_fh()
         self.ssh_port = 0
 
     def wait_for_ssh(self, *, timeout: float = 180.0) -> None:
@@ -483,9 +521,7 @@ class StationVm:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if self._proc is not None and self._proc.poll() is not None:
-                stderr_tail = ""
-                if self._proc.stderr is not None:
-                    stderr_tail = self._proc.stderr.read().decode("utf-8", errors="replace")[-1000:]
+                stderr_tail = self._read_qemu_stderr_tail(1000)
                 raise VmError(
                     f"QEMU exited prematurely (code={self._proc.returncode}) while waiting for SSH:"
                     f"\n{stderr_tail}"
@@ -637,6 +673,9 @@ class StationVm:
                 self.serial_log.read_text(encoding="utf-8", errors="replace").splitlines()[-80:]
             )
             sections.append(f"--- serial console (last 80 lines) ---\n{serial_tail}")
+        qemu_err = self._read_qemu_stderr_tail(1500).strip()
+        if qemu_err:
+            sections.append(f"--- qemu stderr ---\n{qemu_err}")
 
         if self.ssh_port > 0 and self._proc is not None and self._proc.poll() is None:
             for label, cmd in (
@@ -903,17 +942,10 @@ class StationVm:
 
     def prepare_empty_station_root(self, *, gateway_password: str = "vm-test-password") -> None:
         """Prepare host prerequisites needed before ADR-0056 P3/P4 land."""
-        setup_script = (
-            "id silvasonic >/dev/null 2>&1 || "
-            "useradd --system --home-dir /var/lib/silvasonic --no-create-home "
-            "--shell /usr/sbin/nologin silvasonic\n"
-            "usermod -aG audio silvasonic\n"
-            "install -d -m 0755 -o silvasonic -g silvasonic "
-            "/var/lib/silvasonic /var/lib/silvasonic/recorder /var/lib/silvasonic/config/recorder\n"
-            "install -d -m 0755 /etc/silvasonic\n"
-            "install -d -m 0700 /root/silvasonic-release\n"
+        self.exec(
+            ["sh", "-eu", "-c", build_prepare_station_root_script(add_audio_group=True)],
+            check=True,
         )
-        self.exec(["sh", "-eu", "-c", setup_script], check=True)
         hash_res = self.exec(
             ["/usr/bin/caddy", "hash-password", "--plaintext", gateway_password],
             check=True,
@@ -921,38 +953,23 @@ class StationVm:
         pw_hash = hash_res.stdout.strip().splitlines()[-1].strip()
         self.write_file(
             "/etc/silvasonic/gateway.env",
-            f"SILVASONIC_GATEWAY_USER=admin\nSILVASONIC_GATEWAY_PASSWORD_HASH={pw_hash}\n",
+            build_gateway_env_content(pw_hash),
             mode=0o600,
             owner="root:root",
         )
 
     def stage_tarball(self, tarball_path: Path, *, refresh_scripts: bool = True) -> str:
         """Copy ``tarball_path`` into ``/root/silvasonic-release`` and extract operator scripts."""
-        self.exec(["install", "-d", "-m", "0700", "/root/silvasonic-release"], check=True)
-        dest = f"/root/silvasonic-release/{tarball_path.name}"
+        self.exec(["install", "-d", "-m", "0700", STAGED_RELEASE_DIR], check=True)
+        dest = f"{STAGED_RELEASE_DIR}/{tarball_path.name}"
         self.copy_in(tarball_path, dest)
         self.exec(["chmod", "0644", dest], check=True)
 
         if refresh_scripts:
-            extract_py = (
-                "import os, shutil, subprocess, tarfile, tempfile\n"
-                "from pathlib import Path\n"
-                f"tb = Path({dest!r})\n"
-                "out = Path('/root/silvasonic-release')\n"
-                "with tempfile.TemporaryDirectory() as td:\n"
-                "    raw = Path(td) / 'r.tar'\n"
-                "    cmd = ['zstd', '-q', '-d', '-f', '-o', str(raw), str(tb)]\n"
-                "    subprocess.run(cmd, check=True)\n"
-                "    with tarfile.open(raw, 'r:') as tf:\n"
-                "        for name in ('install.py', 'migrate_station.py', 'recorder_check.py'):\n"
-                "            fh = tf.extractfile(f'deploy/native/{name}')\n"
-                "            if fh is not None:\n"
-                "                dst = out / name\n"
-                "                with fh, dst.open('wb') as wf:\n"
-                "                    shutil.copyfileobj(fh, wf)\n"
-                "                os.chmod(dst, 0o644)\n"
+            self.exec(
+                ["python3", "-I", "-B", "-c", build_extract_operator_scripts_py(dest)],
+                check=True,
             )
-            self.exec(["python3", "-I", "-B", "-c", extract_py], check=True)
         return dest
 
     def stage_models_cache(self, host_cache_dir: Path) -> str:
@@ -965,15 +982,7 @@ class StationVm:
 
     def init_station_env(self) -> dict[str, Any]:
         """Run ``install.py init-env`` for default station paths."""
-        rc, doc, res = self.run_installer(
-            [
-                "init-env",
-                "--data-root",
-                "/var/lib/silvasonic",
-                "--runtime-path",
-                "/run/silvasonic",
-            ]
-        )
+        rc, doc, res = self.run_installer(build_init_env_args())
         if rc != 0 or doc.get("ok") is not True:
             raise VmError(f"install.py init-env failed (exit {rc}): {res.stdout} {res.stderr}")
         return doc
@@ -987,7 +996,7 @@ class StationVm:
     ) -> tuple[int, dict[str, Any], VmCommandResult]:
         """Run staged ``install.py`` inside the VM and parse its JSON stdout."""
         res = self.exec(
-            ["python3", "-I", "/root/silvasonic-release/install.py", *args],
+            build_installer_argv(args),
             env=env,
             timeout=timeout,
             check=False,
@@ -1003,16 +1012,11 @@ class StationVm:
         timeout: float = 120.0,
     ) -> tuple[int, dict[str, Any], VmCommandResult]:
         """Run ``accept_station.py`` from ``/opt/silvasonic/current``."""
-        args = [
-            "python3",
-            "-I",
-            "/opt/silvasonic/current/deploy/native/accept_station.py",
-            "--window",
-            str(window_s),
-        ]
-        if skip_recorder:
-            args.append("--skip-recorder")
-        res = self.exec(args, timeout=timeout, check=False)
+        res = self.exec(
+            build_accept_station_argv(skip_recorder=skip_recorder, window_s=window_s),
+            timeout=timeout,
+            check=False,
+        )
         doc = parse_json_stdout(res.stdout, context="accept_station.py")
         return res.returncode, doc, res
 
@@ -1115,7 +1119,8 @@ def ensure_vm_base_image(
     priv_key, pub_key = ensure_ssh_keypair(images_root / "ssh")
 
     cloud_qcow2, dl_record = download_pinned_cloud_image(pin, cache_dir=cache_dir)
-    base_key = compute_vm_base_image_key(pin, assets_dir=assets_dir)
+    pub_text = pub_key.read_text(encoding="utf-8")
+    base_key = compute_vm_base_image_key(pin, ssh_public_key=pub_text, assets_dir=assets_dir)
     final_base = images_root / f"station-base-{base_key}-{target_arch}.qcow2"
     lock_path = images_root / f".base-{target_arch}.lock"
     downloads_noted: list[str] = [
@@ -1169,7 +1174,7 @@ def ensure_vm_base_image(
                     check=True,
                 )
                 for line in prov_res.stdout.splitlines():
-                    if line.startswith(("VM_APT_DOWNLOADS:", "VM_KERNEL:")):
+                    if line.startswith(("VM_APT_DOWNLOADS:", "VM_APT_INSTALLED:", "VM_KERNEL:")):
                         downloads_noted.append(line)
                 vm.shutdown(timeout=90.0)
             finally:

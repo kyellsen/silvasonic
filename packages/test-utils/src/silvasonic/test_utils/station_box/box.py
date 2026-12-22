@@ -33,6 +33,15 @@ from silvasonic.test_utils.station_box.bundle import (
     acquire_lock_bounded,
     host_arch,
 )
+from silvasonic.test_utils.station_box.guest_ops import (
+    STAGED_RELEASE_DIR,
+    build_accept_station_argv,
+    build_extract_operator_scripts_py,
+    build_gateway_env_content,
+    build_init_env_args,
+    build_installer_argv,
+    build_prepare_station_root_script,
+)
 
 #: Environment variable supplying a pre-built Debian 13 systemd box image tag.
 BOX_IMAGE_ENV: str = "SILVASONIC_BOX_IMAGE"
@@ -1007,16 +1016,10 @@ class StationBox:
         ``silvasonic:silvasonic``, and ``/etc/silvasonic/gateway.env`` (``0600``
         root:root) hashed with Debian 13's own ``/usr/bin/caddy hash-password``.
         """
-        setup_script = (
-            "id silvasonic >/dev/null 2>&1 || "
-            "useradd --system --home-dir /var/lib/silvasonic --no-create-home "
-            "--shell /usr/sbin/nologin silvasonic\n"
-            "install -d -m 0755 -o silvasonic -g silvasonic "
-            "/var/lib/silvasonic /var/lib/silvasonic/recorder\n"
-            "install -d -m 0755 /etc/silvasonic\n"
-            "install -d -m 0700 /root/silvasonic-release\n"
+        self.exec(
+            ["sh", "-eu", "-c", build_prepare_station_root_script(add_audio_group=False)],
+            check=True,
         )
-        self.exec(["sh", "-eu", "-c", setup_script], check=True)
 
         hash_res = self.exec(
             ["/usr/bin/caddy", "hash-password", "--plaintext", gateway_password],
@@ -1025,41 +1028,24 @@ class StationBox:
         pw_hash = hash_res.stdout.strip().splitlines()[-1].strip()
         self.write_file(
             "/etc/silvasonic/gateway.env",
-            f"SILVASONIC_GATEWAY_USER=admin\nSILVASONIC_GATEWAY_PASSWORD_HASH={pw_hash}\n",
+            build_gateway_env_content(pw_hash),
             mode=0o600,
             owner="root:root",
         )
 
     def stage_tarball(self, tarball_path: Path, *, refresh_scripts: bool = True) -> str:
         """Stage ``tarball_path`` and operator scripts in root-only ``/root/silvasonic-release``."""
-        self.exec(["install", "-d", "-m", "0700", "/root/silvasonic-release"], check=True)
-        dest = f"/root/silvasonic-release/{tarball_path.name}"
+        self.exec(["install", "-d", "-m", "0700", STAGED_RELEASE_DIR], check=True)
+        dest = f"{STAGED_RELEASE_DIR}/{tarball_path.name}"
         self.copy_in(tarball_path, dest)
         self.exec(["chown", "root:root", dest], check=True)
         self.exec(["chmod", "0644", dest], check=True)
 
         if refresh_scripts:
-            extract_py = (
-                "import os, shutil, subprocess, tarfile, tempfile\n"
-                "from pathlib import Path\n"
-                f"tb = Path({dest!r})\n"
-                "out = Path('/root/silvasonic-release')\n"
-                "with tempfile.TemporaryDirectory() as td:\n"
-                "    raw = Path(td) / 'r.tar'\n"
-                "    zcmd = ['zstd', '-q', '-d', '-f', '-o', str(raw), str(tb)]\n"
-                "    subprocess.run(zcmd, check=True)\n"
-                "    with tarfile.open(raw, 'r:') as tf:\n"
-                "        for name in ('install.py', 'migrate_station.py', 'recorder_check.py'):\n"
-                "            fh = tf.extractfile(f'deploy/native/{name}')\n"
-                "            if fh is not None:\n"
-                "                dst = out / name\n"
-                "                with fh, dst.open('wb') as wf:\n"
-                "                    shutil.copyfileobj(fh, wf)\n"
-                "                if os.geteuid() == 0:\n"
-                "                    os.chown(dst, 0, 0)\n"
-                "                os.chmod(dst, 0o644)\n"
+            self.exec(
+                ["python3", "-I", "-B", "-c", build_extract_operator_scripts_py(dest)],
+                check=True,
             )
-            self.exec(["python3", "-I", "-B", "-c", extract_py], check=True)
         return dest
 
     def stage_models_cache(self, host_cache_dir: Path) -> str:
@@ -1073,15 +1059,7 @@ class StationBox:
 
     def init_station_env(self) -> dict[str, Any]:
         """Run ``install.py init-env`` for ``/var/lib/silvasonic`` and ``/run/silvasonic``."""
-        rc, doc, res = self.run_installer(
-            [
-                "init-env",
-                "--data-root",
-                "/var/lib/silvasonic",
-                "--runtime-path",
-                "/run/silvasonic",
-            ]
-        )
+        rc, doc, res = self.run_installer(build_init_env_args())
         if rc != 0 or doc.get("ok") is not True:
             raise BoxError(f"install.py init-env failed (exit {rc}): {res.stdout} {res.stderr}")
         return doc
@@ -1095,7 +1073,7 @@ class StationBox:
     ) -> tuple[int, dict[str, Any], BoxCommandResult]:
         """Invoke staged ``install.py`` and return ``(returncode, json_doc, result)``."""
         res = self.exec(
-            ["python3", "-I", "/root/silvasonic-release/install.py", *args],
+            build_installer_argv(args),
             env=env,
             timeout=timeout,
             check=False,
@@ -1111,16 +1089,11 @@ class StationBox:
         timeout: float = 120.0,
     ) -> tuple[int, dict[str, Any], BoxCommandResult]:
         """Invoke ``accept_station.py`` from ``/opt/silvasonic/current``."""
-        args = [
-            "python3",
-            "-I",
-            "/opt/silvasonic/current/deploy/native/accept_station.py",
-            "--window",
-            str(window_s),
-        ]
-        if skip_recorder:
-            args.append("--skip-recorder")
-        res = self.exec(args, timeout=timeout, check=False)
+        res = self.exec(
+            build_accept_station_argv(skip_recorder=skip_recorder, window_s=window_s),
+            timeout=timeout,
+            check=False,
+        )
         doc = parse_json_stdout(res.stdout, context="accept_station.py")
         return res.returncode, doc, res
 

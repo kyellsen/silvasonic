@@ -8,6 +8,8 @@ import sys
 from pathlib import Path
 
 from silvasonic.test_utils.station_box.bundle import (
+    RUST_DEBIAN13_IMAGE,
+    UV_IMAGE,
     BoxError,
     compute_bundle_content_key,
     host_arch,
@@ -19,6 +21,7 @@ from silvasonic.test_utils.station_vm.image import (
     compute_vm_base_image_key,
     load_cloud_image_pins,
     resolve_debian_cloud_pins,
+    validate_cloud_image_pin,
 )
 from silvasonic.test_utils.station_vm.vm import (
     detect_kvm,
@@ -82,8 +85,13 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "print-keys":
             pins = load_cloud_image_pins()
             pin = pins.get(arch)
-            base_key = compute_vm_base_image_key(pin) if pin is not None else ""
-            slot_key = compute_slot_image_key(base_key=base_key, arch=arch) if base_key else ""
+            if pin is None:
+                raise VmError(f"no Debian 13 cloud image pin configured for arch={arch!r}")
+            validate_cloud_image_pin(pin)
+            pub_path = repo_root / ".tmp" / "vm-images" / "ssh" / "id_ed25519.pub"
+            pub_text = pub_path.read_text(encoding="utf-8") if pub_path.is_file() else ""
+            base_key = compute_vm_base_image_key(pin, ssh_public_key=pub_text)
+            slot_key = compute_slot_image_key(base_key=base_key, arch=arch)
             print(
                 json.dumps(
                     {
@@ -100,7 +108,8 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command == "build":
             base_img, ssh_key, dl_rec, pin, downloads = ensure_vm_base_image(repo_root, arch=arch)
-            base_key = compute_vm_base_image_key(pin)
+            pub_text = ssh_key.with_suffix(".pub").read_text(encoding="utf-8")
+            base_key = compute_vm_base_image_key(pin, ssh_public_key=pub_text)
             slot_img = ensure_vm_slot_image(
                 repo_root,
                 base_image=base_img,
@@ -112,6 +121,7 @@ def main(argv: list[str] | None = None) -> int:
             derived_manifest = ""
             slow_bundle = ""
             if not args.skip_bundle:
+                downloads.append(f"BUNDLE_BUILDER_IMAGES: {RUST_DEBIAN13_IMAGE}, {UV_IMAGE}")
                 b_path, d_manifest, s_bundle = ensure_vm_bundles(repo_root, arch=arch)
                 bundle_path = str(b_path)
                 derived_manifest = str(d_manifest)
