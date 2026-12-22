@@ -389,6 +389,13 @@ class TestPodmanCommandBuilders:
 
         e_cmd = exec_cmd("box-1", ["systemctl", "status"], env={"FOO": "bar"})
         assert e_cmd == ["podman", "exec", "-e", "FOO=bar", "box-1", "systemctl", "status"]
+        assert exec_cmd("box-1", ["cat"], interactive=True) == [
+            "podman",
+            "exec",
+            "-i",
+            "box-1",
+            "cat",
+        ]
 
         assert cp_to_cmd(tmp_path / "a.tar.zst", "box-1", "/root/a.tar.zst") == [
             "podman",
@@ -1114,6 +1121,22 @@ class TestInBoxScriptsSyntaxAndDryCalls:
         assert any(cmd[:4] == ["python3", "-I", "-B", "-c"] for cmd in captured)
         for name in scripts:
             assert (out_dir / name).read_text(encoding="utf-8").startswith("#!/usr/bin/env")
+
+    def test_exec_hands_input_text_to_the_command(self, tmp_path: Path) -> None:
+        """Like podman, the fake drops stdin without ``-i``: write_file wrote empty files."""
+        fake_podman = tmp_path / "podman"
+        fake_podman.write_text(
+            '#!/bin/sh\n[ "$1" = exec ] || exit 2\nshift\n'
+            'if [ "$1" = -i ]; then shift; else exec </dev/null; fi\nshift\nexec "$@"\n',
+            encoding="utf-8",
+        )
+        fake_podman.chmod(0o755)
+        box = StationBox(
+            "localhost/silvasonic-box:test-amd64", case_name="stdin", podman_bin=str(fake_podman)
+        )
+        target = tmp_path / "gateway.env"
+        box.write_file(str(target), "KEY=value\n", owner=f"{os.getuid()}:{os.getgid()}")
+        assert target.read_text(encoding="utf-8") == "KEY=value\n"
 
     def test_box_image_does_not_wait_for_a_network_it_never_has(self) -> None:
         """--network=none with CAP_NET_ADMIN: networkd's wait-online blocks the boot for 120 s."""

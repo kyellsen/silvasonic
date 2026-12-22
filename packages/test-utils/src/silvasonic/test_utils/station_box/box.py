@@ -212,10 +212,13 @@ def exec_cmd(
     cmd: Sequence[str],
     *,
     env: Mapping[str, str] | None = None,
+    interactive: bool = False,
     podman_bin: str = "podman",
 ) -> list[str]:
-    """Build a ``podman exec`` command for ``container_name``."""
+    """Build a ``podman exec`` command; without ``interactive`` its stdin is empty."""
     args: list[str] = [podman_bin, "exec"]
+    if interactive:
+        args.append("-i")
     if env:
         for key, value in sorted(env.items()):
             args.extend(["-e", f"{key}={value}"])
@@ -774,7 +777,13 @@ class StationBox:
         input_text: str | None = None,
     ) -> BoxCommandResult:
         """Run ``cmd`` inside the box with a bounded timeout."""
-        full = exec_cmd(self.name, cmd, env=env, podman_bin=self.podman_bin)
+        full = exec_cmd(
+            self.name,
+            cmd,
+            env=env,
+            interactive=input_text is not None,
+            podman_bin=self.podman_bin,
+        )
         try:
             proc = subprocess.run(
                 full,
