@@ -1203,6 +1203,12 @@ class TestInBoxScriptsSyntaxAndDryCalls:
             in containerfile
         )
 
+    def test_box_image_never_takes_a_boot_for_the_first_one(self) -> None:
+        """A first boot enables every shipped unit; a second Caddy then shared port 80."""
+        containerfile = (ASSETS_DIR / "Containerfile.box").read_text(encoding="utf-8")
+        assert ": > /etc/machine-id" in containerfile
+        assert "rm -f /etc/machine-id" not in containerfile
+
     def test_inline_shell_snippets_pass_syntax_and_write_file_dry_call(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

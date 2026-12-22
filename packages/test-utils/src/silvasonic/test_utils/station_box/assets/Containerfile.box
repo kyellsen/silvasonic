@@ -5,6 +5,9 @@ FROM docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91
 ENV DEBIAN_FRONTEND=noninteractive
 ENV container=podman
 
+# An empty machine-id gives every box its own id at boot. Without the file systemd takes the
+# boot for the first one and enables every unit Debian ships, among them caddy-api.service,
+# whose second web server then answers on our port as well.
 RUN apt-get update -qq \
     && apt-get install -y -qq --no-install-recommends \
         ca-certificates \
@@ -24,7 +27,7 @@ RUN apt-get update -qq \
     && mkdir -p /var/log/journal /usr/local/lib/silvasonic-box \
     && chown root:systemd-journal /var/log/journal \
     && chmod 2755 /var/log/journal \
-    && rm -f /etc/machine-id /var/lib/dbus/machine-id \
+    && rm -f /var/lib/dbus/machine-id && : > /etc/machine-id \
     && ln -sf /dev/null /etc/systemd/system/systemd-networkd-wait-online.service \
     && ln -sf /dev/null /etc/systemd/system/systemd-udevd.service \
     && ln -sf /dev/null /etc/systemd/system/systemd-udevd-kernel.socket \

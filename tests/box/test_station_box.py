@@ -167,6 +167,10 @@ def test_case_a_fresh_install_units_acceptance_and_recorder_honesty(
         check=True,
     )
 
+    # As on a real host only our Caddy runs: a second one would share port 80 with it.
+    caddy_api = station_box.exec(["systemctl", "is-enabled", "caddy-api.service"], check=False)
+    assert caddy_api.stdout.strip() == "disabled", caddy_api.stdout
+
     # The generated encryption key reaches the services that load it as a credential.
     for unit in ("silvasonic-controller.service", "silvasonic-processor.service"):
         station_box.exec(["test", "-s", f"/run/credentials/{unit}/encryption-key"], check=True)
