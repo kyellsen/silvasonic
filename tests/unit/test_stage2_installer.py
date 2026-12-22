@@ -9929,3 +9929,357 @@ class TestS218Review1M1DerivedRecorderCheckTimeout:
         calls3 = [c["args"] for c in _read_calls(log_file) if c["tool"] == "systemctl"]
         assert ["restart", "silvasonic-database-recover.service"] not in calls3
         assert ["restart", "silvasonic-database-migrate.service"] in calls3
+
+
+@pytest.mark.unit
+class TestAdr0056P2RecordsAndMove:
+    """ADR-0056 P2 R5 & R6: records in /var/lib/silvasonic-install, boot IDs, rollback move."""
+
+    @staticmethod
+    def _write_boot_id(root: Path, boot_id: str) -> Path:
+        p = root / "proc" / "sys" / "kernel" / "random" / "boot_id"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(f"{boot_id}\n", encoding="utf-8")
+        return p
+
+    def test_r5_records_live_in_var_lib_silvasonic_install_and_opt_holds_releases_only(
+        self, tmp_path: Path
+    ) -> None:
+        """R5: /var/lib/silvasonic-install is 0700; /opt/silvasonic holds releases only."""
+        root, _ = _setup_station_root(tmp_path)
+        self._write_boot_id(root, "11111111-1111-4111-8111-111111111111")
+        # Seed a pre-existing foreign Caddyfile so preserved-host-files is populated.
+        foreign_caddy = root / "etc" / "caddy" / "Caddyfile"
+        foreign_caddy.parent.mkdir(parents=True, exist_ok=True)
+        foreign_caddy.write_text("# pre-existing host caddyfile\n", encoding="utf-8")
+
+        bin_dir, _, _ = _install_fake_tools(tmp_path, root=root)
+        _init_station_env(bin_dir, root)
+
+        tb_v1, _ = _build_stage2_tarball(
+            tmp_path / "v1", version="0.13.0", commit="1" * 40, stage=2
+        )
+        rc1, out1 = _run_installer(
+            bin_dir, ["--root", str(root), "install", "--skip-models", str(tb_v1)]
+        )
+        assert rc1 == 0, out1
+
+        state_dir = root / "var" / "lib" / "silvasonic-install"
+        assert state_dir.is_dir() and not state_dir.is_symlink()
+        assert stat.S_IMODE(state_dir.stat().st_mode) == 0o700
+        assert (state_dir / "managed-host-files.json").is_file()
+        assert (state_dir / "preserved-host-files").is_dir()
+        assert stat.S_IMODE((state_dir / "preserved-host-files").stat().st_mode) == 0o700
+        assert not (state_dir / "switch-in-progress.json").exists()
+
+        opt_entries = {p.name for p in (root / "opt" / "silvasonic").iterdir()}
+        assert opt_entries == {"releases", "current"}, opt_entries
+
+        # Upgrade to v2 -> /opt/silvasonic holds ONLY releases, current, previous.
+        tb_v2, _ = _build_stage2_tarball(
+            tmp_path / "v2", version="0.14.0", commit="2" * 40, stage=2
+        )
+        rc2, out2 = _run_installer(
+            bin_dir, ["--root", str(root), "install", "--skip-models", str(tb_v2)]
+        )
+        assert rc2 == 0, out2
+        opt_entries2 = {p.name for p in (root / "opt" / "silvasonic").iterdir()}
+        assert opt_entries2 == {"releases", "current", "previous"}, opt_entries2
+        assert not (state_dir / "switch-in-progress.json").exists()
+
+    def test_r5_pending_markers_carry_boot_id_and_earlier_boot_is_treated_as_satisfied(
+        self, tmp_path: Path
+    ) -> None:
+        """R5: pending markers carry boot_id; earlier boot is satisfied and re-applies host."""
+        inst = _load_module("silvasonic_install_r5_boot", _INSTALL_SCRIPT)
+        root, _ = _setup_station_root(tmp_path)
+        boot1 = "11111111-1111-4111-8111-111111111111"
+        boot2 = "22222222-2222-4222-8222-222222222222"
+        self._write_boot_id(root, boot1)
+
+        bin_dir, log_file, state_file = _install_fake_tools(tmp_path, root=root)
+        _init_station_env(bin_dir, root)
+
+        tb_v1, _ = _build_stage2_tarball(
+            tmp_path / "v1", version="0.13.0", commit="3" * 40, stage=2
+        )
+        # Install with --no-start-target so stage2_start_pending stays set under boot1.
+        rc1, out1 = _run_installer(
+            bin_dir,
+            ["--root", str(root), "install", "--skip-models", "--no-start-target", str(tb_v1)],
+        )
+        assert rc1 == 0, out1
+
+        state_path = root / "var" / "lib" / "silvasonic-install" / "managed-host-files.json"
+        doc = json.loads(state_path.read_text(encoding="utf-8"))
+        assert doc["stage2_start_pending"] is True
+        assert doc.get("pending_boot_ids", {}).get("stage2_start_pending") == boot1
+        assert inst._is_stage2_start_pending(root) is True
+
+        # Switch to a new boot (simulating reboot, which started silvasonic.target).
+        self._write_boot_id(root, boot2)
+        st = json.loads(state_file.read_text(encoding="utf-8"))
+        st["units"]["silvasonic.target"] = {"active": True, "pid": 0}
+        state_file.write_text(json.dumps(st), encoding="utf-8")
+
+        # Marker from boot1 is treated as satisfied under boot2.
+        assert inst._is_stage2_start_pending(root) is False
+
+        # Re-run install under boot2: clears stale marker without bouncing Stage 2 or Caddy.
+        log_file.write_text("", encoding="utf-8")
+        rc2, out2 = _run_installer(
+            bin_dir, ["--root", str(root), "install", "--skip-models", str(tb_v1)]
+        )
+        assert rc2 == 0, out2
+        calls = [c["args"] for c in _read_calls(log_file) if c["tool"] == "systemctl"]
+        assert ["restart", "silvasonic.target"] not in calls
+        assert ["restart", "caddy.service"] not in calls
+        doc2 = json.loads(state_path.read_text(encoding="utf-8"))
+        assert doc2["stage2_start_pending"] is False
+        assert not doc2.get("pending_boot_ids")
+
+    def test_r5_switch_record_exists_during_interrupted_install_and_clears_on_completion(
+        self, tmp_path: Path
+    ) -> None:
+        """R5: switch-in-progress.json records (from, to) during switch and clears when done."""
+        root, _ = _setup_station_root(tmp_path)
+        self._write_boot_id(root, "33333333-3333-4333-8333-333333333333")
+        bin_dir, _, state_file = _install_fake_tools(tmp_path, root=root)
+        _init_station_env(bin_dir, root)
+
+        tb_v1, rel_v1 = _build_stage2_tarball(
+            tmp_path / "v1", version="0.13.0", commit="4" * 40, stage=2
+        )
+        tb_v2, rel_v2 = _build_stage2_tarball(
+            tmp_path / "v2", version="0.14.0", commit="5" * 40, stage=2
+        )
+        assert (
+            _run_installer(bin_dir, ["--root", str(root), "install", "--skip-models", str(tb_v1)])[
+                0
+            ]
+            == 0
+        )
+
+        # Capture switch-in-progress.json at the moment systemctl restart silvasonic.target runs.
+        snap_file = tmp_path / "switch-snap.json"
+        real_sc = bin_dir / "systemctl"
+        sc_copy = bin_dir / "systemctl.real"
+        shutil.copy2(real_sc, sc_copy)
+        real_sc.write_text(
+            f"#!{sys.executable}\n"
+            "import os, shutil, sys\n"
+            "from pathlib import Path\n"
+            "args = sys.argv[1:]\n"
+            f"sw = Path({str(root / 'var/lib/silvasonic-install/switch-in-progress.json')!r})\n"
+            f"snap = Path({str(snap_file)!r})\n"
+            "if args == ['restart', 'silvasonic.target'] and sw.is_file():\n"
+            "    shutil.copy2(sw, snap)\n"
+            f"os.execv({str(sc_copy)!r}, [{str(sc_copy)!r}, *args])\n",
+            encoding="utf-8",
+        )
+        real_sc.chmod(0o755)
+        _ = state_file
+
+        rc2, out2 = _run_installer(
+            bin_dir, ["--root", str(root), "install", "--skip-models", str(tb_v2)]
+        )
+        assert rc2 == 0, out2
+        assert snap_file.is_file(), "switch-in-progress.json was not present during switch"
+        snap = json.loads(snap_file.read_text(encoding="utf-8"))
+        assert snap["from_release"] == rel_v1
+        assert snap["to_release"] == rel_v2
+        assert snap["boot_id"] == "33333333-3333-4333-8333-333333333333"
+        assert not (root / "var/lib/silvasonic-install/switch-in-progress.json").exists()
+
+    def test_r6_rollback_across_move_leaves_records_in_one_place_and_roundtrips_older_update(
+        self, tmp_path: Path
+    ) -> None:
+        """R6: rollback to pre-P2 moves records back to /opt; older update + re-upgrade work."""
+        root, _ = _setup_station_root(tmp_path)
+        self._write_boot_id(root, "44444444-4444-4444-8444-444444444444")
+        bin_dir, _, _ = _install_fake_tools(tmp_path, root=root)
+        _init_station_env(bin_dir, root)
+
+        legacy_installer_stub = (
+            b"#!/usr/bin/env python3\n"
+            b'_MANAGED_STATE_REL = "opt/silvasonic/managed-host-files.json"\n'
+            b'_PRESERVED_DIR_REL = "opt/silvasonic/preserved-host-files"\n'
+        )
+        p2_installer_stub = (
+            b"#!/usr/bin/env python3\n"
+            b'_INSTALL_STATE_DIR_REL = "var/lib/silvasonic-install"\n'
+            b'_MANAGED_STATE_REL = "var/lib/silvasonic-install/managed-host-files.json"\n'
+        )
+
+        tb_v1, rel_v1 = _build_stage2_tarball(
+            tmp_path / "v1",
+            version="0.13.0",
+            commit="6" * 40,
+            stage=2,
+            extra_files={"deploy/native/install.py": (legacy_installer_stub, True)},
+        )
+        tb_v2, rel_v2 = _build_stage2_tarball(
+            tmp_path / "v2",
+            version="0.14.0",
+            commit="7" * 40,
+            stage=2,
+            extra_files={"deploy/native/install.py": (p2_installer_stub, True)},
+        )
+
+        # Install v1, then place records in legacy /opt/silvasonic/ as pre-P2 installer did.
+        foreign_caddy = root / "etc" / "caddy" / "Caddyfile"
+        foreign_caddy.parent.mkdir(parents=True, exist_ok=True)
+        foreign_caddy.write_text("# pre-existing caddyfile\n", encoding="utf-8")
+        foreign_unit = root / "etc" / "systemd" / "system" / "operator-foreign.service"
+        foreign_unit.parent.mkdir(parents=True, exist_ok=True)
+        foreign_unit.write_text("[Unit]\nDescription=Operator unit\n", encoding="utf-8")
+
+        rc1, out1 = _run_installer(
+            bin_dir, ["--root", str(root), "install", "--skip-models", str(tb_v1)]
+        )
+        assert rc1 == 0, out1
+
+        # Simulate a station that was originally installed by the pre-P2 installer:
+        # move state to /opt/silvasonic and add a legacy last-migration.json.
+        new_state_dir = root / "var" / "lib" / "silvasonic-install"
+        opt_dir = root / "opt" / "silvasonic"
+        if new_state_dir.exists():
+            state_doc = json.loads(
+                (new_state_dir / "managed-host-files.json").read_text(encoding="utf-8")
+            )
+            state_doc.pop("pending_boot_ids", None)
+            if "preserved" in state_doc:
+                (opt_dir / "preserved-host-files").mkdir(mode=0o700, exist_ok=True)
+                for entry in state_doc["preserved"].values():
+                    old_b = Path(entry["backup"])
+                    new_rel = f"opt/silvasonic/preserved-host-files/{old_b.name}"
+                    shutil.copy2(root / old_b, root / new_rel)
+                    entry["backup"] = new_rel
+            (opt_dir / "managed-host-files.json").write_text(
+                json.dumps(state_doc, indent=2) + "\n", encoding="utf-8"
+            )
+            shutil.rmtree(new_state_dir)
+        (opt_dir / "last-migration.json").write_text(
+            json.dumps({"from_release": None, "to_release": rel_v1, "completed": True}) + "\n",
+            encoding="utf-8",
+        )
+
+        # Step 1: Upgrade across the move (pre-P2 v1 -> P2 v2).
+        rc2, out2 = _run_installer(
+            bin_dir, ["--root", str(root), "install", "--skip-models", str(tb_v2)]
+        )
+        assert rc2 == 0, out2
+        assert {p.name for p in opt_dir.iterdir()} == {"releases", "current", "previous"}
+        assert (new_state_dir / "managed-host-files.json").is_file()
+        assert (new_state_dir / "preserved-host-files").is_dir()
+
+        # Step 2: Roll back across the move (P2 v2 -> pre-P2 v1).
+        rc_rb, out_rb = _run_installer(bin_dir, ["--root", str(root), "rollback"])
+        assert rc_rb == 0, out_rb
+        assert out_rb["current"] == rel_v1
+        assert not new_state_dir.exists(), "no record may remain in /var/lib/silvasonic-install"
+        legacy_state_path = opt_dir / "managed-host-files.json"
+        assert legacy_state_path.is_file()
+        legacy_doc = json.loads(legacy_state_path.read_text(encoding="utf-8"))
+        assert "pending_boot_ids" not in legacy_doc
+        assert "etc/caddy/Caddyfile" in legacy_doc.get("preserved", {})
+        assert legacy_doc["preserved"]["etc/caddy/Caddyfile"]["backup"].startswith(
+            "opt/silvasonic/preserved-host-files/"
+        )
+        assert (root / legacy_doc["preserved"]["etc/caddy/Caddyfile"]["backup"]).is_file()
+
+        # Step 3: Older release's installer runs an update adding a host file in /opt state,
+        # without touching foreign_unit.
+        extra_rel = "etc/systemd/system/silvasonic-legacy-extra.service"
+        (root / extra_rel).write_text("[Unit]\nDescription=Legacy extra\n", encoding="utf-8")
+        legacy_doc["files"] = sorted({*legacy_doc["files"], extra_rel})
+        legacy_state_path.write_text(json.dumps(legacy_doc, indent=2) + "\n", encoding="utf-8")
+        assert foreign_unit.is_file()
+
+        # Step 4: Upgrade across the move to P2 v2 again -> carries/reconciles the added file
+        # and leaves foreign_unit untouched.
+        rc3, out3 = _run_installer(
+            bin_dir, ["--root", str(root), "install", "--skip-models", str(tb_v2)]
+        )
+        assert rc3 == 0, out3
+        assert out3["release_id"] == rel_v2
+        assert {p.name for p in opt_dir.iterdir()} == {"releases", "current", "previous"}
+        assert (new_state_dir / "managed-host-files.json").is_file()
+        assert not (root / extra_rel).exists(), "P2 did not carry legacy installer's added file"
+        assert foreign_unit.is_file(), "foreign operator unit must never be removed"
+
+    def test_r6_kill_mid_record_move_and_rerun_converges_to_one_place(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """R6: crash between writing reverse-moved /opt state and deleting /var/lib converges."""
+        inst = _load_module("silvasonic_install_r6_kill", _INSTALL_SCRIPT)
+        root, _ = _setup_station_root(tmp_path)
+        self._write_boot_id(root, "55555555-5555-4555-8555-555555555555")
+        bin_dir, _, _ = _install_fake_tools(tmp_path, root=root)
+        _init_station_env(bin_dir, root)
+
+        legacy_stub = (
+            b"#!/usr/bin/env python3\n"
+            b'_MANAGED_STATE_REL = "opt/silvasonic/managed-host-files.json"\n'
+        )
+        p2_stub = b'#!/usr/bin/env python3\n_INSTALL_STATE_DIR_REL = "var/lib/silvasonic-install"\n'
+        tb_v1, rel_v1 = _build_stage2_tarball(
+            tmp_path / "v1",
+            version="0.13.0",
+            commit="8" * 40,
+            stage=2,
+            extra_files={"deploy/native/install.py": (legacy_stub, True)},
+        )
+        tb_v2, rel_v2 = _build_stage2_tarball(
+            tmp_path / "v2",
+            version="0.14.0",
+            commit="9" * 40,
+            stage=2,
+            extra_files={"deploy/native/install.py": (p2_stub, True)},
+        )
+        assert (
+            _run_installer(bin_dir, ["--root", str(root), "install", "--skip-models", str(tb_v1)])[
+                0
+            ]
+            == 0
+        )
+        assert (
+            _run_installer(bin_dir, ["--root", str(root), "install", "--skip-models", str(tb_v2)])[
+                0
+            ]
+            == 0
+        )
+
+        # Inject a crash immediately after writing /opt/silvasonic/managed-host-files.json
+        # during rollback to pre-P2 v1 (before /var/lib/silvasonic-install is removed or
+        # current is switched).
+        orig_write = inst._atomic_write_bytes
+        tripped = {"hit": False}
+
+        def _crash_after_legacy_write(dest: Path, *args: Any, **kwargs: Any) -> None:
+            orig_write(dest, *args, **kwargs)
+            if (
+                not tripped["hit"]
+                and dest == root / "opt" / "silvasonic" / "managed-host-files.json"
+            ):
+                tripped["hit"] = True
+                raise OSError(5, "simulated power loss mid-move")
+
+        monkeypatch.setattr(inst, "_atomic_write_bytes", _crash_after_legacy_write)
+        monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ.get('PATH', '')}")
+
+        rc_fail = inst.main(["--root", str(root), "rollback"])
+        capsys.readouterr()
+        assert rc_fail != 0
+        assert tripped["hit"] is True
+        # current MUST NOT have switched before the move completed.
+        assert (root / "opt" / "silvasonic" / "current").resolve().name == rel_v2
+
+        # Re-run rollback cleanly: finishes move, leaves records ONLY in /opt/silvasonic.
+        monkeypatch.setattr(inst, "_atomic_write_bytes", orig_write)
+        rc_ok = inst.main(["--root", str(root), "rollback"])
+        out_ok = json.loads(capsys.readouterr().out)
+        assert rc_ok == 0, out_ok
+        assert out_ok["current"] == rel_v1
+        assert (root / "opt" / "silvasonic" / "managed-host-files.json").is_file()
+        assert not (root / "var" / "lib" / "silvasonic-install").exists()
