@@ -635,6 +635,30 @@ class TestStage2UnitSetAndDirectives:
             for target in _tokens(parsed, "Unit", "Before"):
                 forward_edges[target].add(name)
 
+        # Review 3 L6: attach instance drop-ins (e.g. silvasonic-recorder@mic0.service.d)
+        # to their template and connect every slice to its systemd parent slice hierarchy.
+        all_nodes: set[str] = (
+            {name for name, _ in unit_sources}
+            | set(forward_edges.keys())
+            | {t for targets in forward_edges.values() for t in targets}
+            | set(reverse_from_recover.keys())
+            | {t for targets in reverse_from_recover.values() for t in targets}
+            | {"silvasonic-recorder@.service", "silvasonic-capture.slice"}
+        )
+        for node in list(all_nodes):
+            if "@" in node and node.endswith(".service") and not node.endswith("@.service"):
+                template = node.split("@", 1)[0] + "@.service"
+                forward_edges[template].add(node)
+                reverse_from_recover[node].add(template)
+
+            cur_slice = node
+            while cur_slice.endswith(".slice") and cur_slice != "-.slice":
+                stem = cur_slice[:-6]
+                parent_slice = (stem.rsplit("-", 1)[0] + ".slice") if "-" in stem else "-.slice"
+                forward_edges[cur_slice].add(parent_slice)
+                reverse_from_recover[parent_slice].add(cur_slice)
+                cur_slice = parent_slice
+
         def _reachable(graph: dict[str, set[str]], start: str) -> set[str]:
             seen: set[str] = set()
             stack = [start]
@@ -657,6 +681,7 @@ class TestStage2UnitSetAndDirectives:
 
         from_recover = _reachable(reverse_from_recover, "silvasonic-database-recover.service")
         assert "silvasonic-recorder@.service" not in from_recover
+        assert not any(u.startswith("silvasonic-recorder@") for u in from_recover)
         assert "silvasonic-capture.slice" not in from_recover
 
     def test_no_recorder_unit_names_database_recover_directly_or_transitively(self) -> None:
