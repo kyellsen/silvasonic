@@ -7,6 +7,7 @@ import json
 import os
 import shlex
 import shutil
+import stat
 import struct
 import subprocess
 from collections import deque
@@ -449,6 +450,20 @@ def _resolve_library_in_root(
     return None
 
 
+def _preserve_owner_and_mode(src: Path, dst: Path) -> None:
+    """Copy source UID/GID (when running as root) and permission bits onto *dst* (M2)."""
+    try:
+        st = src.lstat()
+    except OSError:
+        return
+    if os.geteuid() == 0:
+        with contextlib.suppress(OSError):
+            os.lchown(dst, st.st_uid, st.st_gid)
+    if not dst.is_symlink():
+        with contextlib.suppress(OSError):
+            os.chmod(dst, stat.S_IMODE(st.st_mode))
+
+
 def _copy_entry_with_symlink_chain(src: Path, root: Path, nextroot: Path) -> list[Path]:
     """Copy *src* (and any symlink targets strictly inside *root*) into *nextroot*."""
     copied_real: list[Path] = []
@@ -482,6 +497,7 @@ def _copy_entry_with_symlink_chain(src: Path, root: Path, nextroot: Path) -> lis
         if cur.is_file():
             if not dst.exists():
                 shutil.copy2(cur, dst)
+            _preserve_owner_and_mode(cur, dst)
             copied_real.append(dst)
         break
     return copied_real
@@ -861,11 +877,18 @@ def build_memroot(
                 dst_alias.parent.mkdir(parents=True, exist_ok=True)
                 os.symlink("/" + src_shell.relative_to(root).as_posix(), dst_alias)
 
-    # 3. Copy seed executables (including sshd-session, sudo, e2fsprogs, python3)
+    # 3. Copy seed executables and ALL OpenSSH helper binaries (including OpenSSH 10 sshd-auth, M1)
     for p in found_required.values():
         _enqueue_from_root(p)
     for p in found_optional:
         _enqueue_from_root(p)
+    for ssh_helper_dir in ("usr/lib/openssh", "usr/libexec/openssh", "lib/openssh"):
+        src_ssh_dir = root / ssh_helper_dir
+        if not src_ssh_dir.is_dir():
+            continue
+        for helper in sorted(src_ssh_dir.iterdir()):
+            if helper.is_file() or helper.is_symlink():
+                _enqueue_from_root(helper)
 
     # 4. Copy Python standard library tree when present under root
     for py_lib_parent in ("usr/lib", "usr/lib64"):
@@ -957,9 +980,20 @@ def build_memroot(
         for auth in sorted(home_dir.glob("*/.ssh/authorized_keys")):
             if auth.is_file() and not auth.is_symlink():
                 _copy_entry_with_symlink_chain(auth, root, nextroot)
+                # Preserve ownership & permissions on ~/.ssh and ~/ so OpenSSH StrictModes passes
+                for anc in (auth.parent.parent, auth.parent):
+                    rel_anc = anc.relative_to(root)
+                    dst_anc = nextroot / rel_anc
+                    if dst_anc.is_dir():
+                        _preserve_owner_and_mode(anc, dst_anc)
     root_auth = under_root(root, "/root/.ssh/authorized_keys")
     if root_auth.is_file() and not root_auth.is_symlink():
         _copy_entry_with_symlink_chain(root_auth, root, nextroot)
+        for anc in (root_auth.parent.parent, root_auth.parent):
+            rel_anc = anc.relative_to(root)
+            dst_anc = nextroot / rel_anc
+            if dst_anc.is_dir():
+                _preserve_owner_and_mode(anc, dst_anc)
 
     # 7. Copy this conversion tool into /opt/silvasonic-convert
     emit_kill_point(hook, "memroot.before_tool_copy")
