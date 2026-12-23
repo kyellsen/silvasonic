@@ -964,3 +964,116 @@ class TestNegativeBundlesAndEvaluators:
             seeded_timestamps=seeded,
         )
         assert any("at most 1" in m for m in bad_count), bad_count
+
+    def test_f1_r12_probe_runs_without_flac_binary_and_verifies_flac_framing(
+        self, tmp_path: Path
+    ) -> None:
+        """F1: R12 guest probe must not call `flac` (absent from deploy/image/packages.lock)."""
+        import os
+        import struct
+
+        from silvasonic.test_utils.station_vm import SlotRehearsalVm, VmCommandResult
+
+        # Fake guest filesystem paths in tmp_path.
+        fake_stat = tmp_path / "proc_stat"
+        fake_stat.write_text("cpu  0 0 0 0\nbtime 1000\n", encoding="utf-8")
+        fake_boot_id = tmp_path / "boot_id"
+        fake_boot_id.write_text("11111111-2222-3333-4444-555555555555\n", encoding="utf-8")
+        rec_dir = tmp_path / "recorder" / "ultramic-384-evo-0001" / "data" / "raw" / "2026"
+        rec_dir.mkdir(parents=True)
+
+        # Build a valid minimal finalized FLAC (fLaC + STREAMINFO + valid frame sync 0xFFF8).
+        sr, ch, bps, total_samples = 48000, 1, 16, 480
+        packed_info = (
+            ((sr & 0xFFFFF) << 44)
+            | (((ch - 1) & 0x7) << 41)
+            | (((bps - 1) & 0x1F) << 36)
+            | (total_samples & 0xFFFFFFFFF)
+        )
+        streaminfo = (
+            struct.pack(">HH", 4096, 4096)
+            + b"\x00\x00\x10"
+            + b"\x00\x00\x40"
+            + packed_info.to_bytes(8, "big")
+            + hashlib.md5(b"pcm-samples").digest()
+        )
+        assert len(streaminfo) == 34
+        valid_flac = (
+            b"fLaC"
+            + bytes([0x80, 0x00, 0x00, 34])
+            + streaminfo
+            + b"\xff\xf8\x69\x08\x00\x00\x00\x00"
+        )
+        seg = rec_dir / "seg_after_boot.flac"
+        seg.write_bytes(valid_flac)
+        os.utime(seg, (2000.0, 2000.0))
+
+        # Stripped PATH containing ONLY a stub `systemctl` — NO `flac` binary!
+        stub_bin = tmp_path / "bin"
+        stub_bin.mkdir()
+        systemctl_stub = stub_bin / "systemctl"
+        systemctl_stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        systemctl_stub.chmod(0o755)
+        stripped_env = {"PATH": str(stub_bin)}
+
+        from collections.abc import Sequence
+
+        class _FakeVm(SlotRehearsalVm):
+            def __init__(self, rec_root: Path) -> None:
+                self.case_name = "test-f1"
+                self._rec_root = rec_root
+
+            def exec(
+                self,
+                cmd: Sequence[str],
+                *,
+                timeout: float = 120.0,
+                check: bool = False,
+                input_text: str | None = None,
+            ) -> VmCommandResult:
+                del input_text
+                cmd_list = list(cmd)
+                assert cmd_list[:4] == ["python3", "-I", "-B", "-c"], cmd_list
+                script = (
+                    cmd_list[4]
+                    .replace("/proc/stat", str(fake_stat))
+                    .replace("/proc/sys/kernel/random/boot_id", str(fake_boot_id))
+                    .replace("/var/lib/silvasonic/recorder", str(self._rec_root))
+                )
+                proc = subprocess.run(
+                    [sys.executable, "-I", "-B", "-c", script],
+                    env=stripped_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                    check=False,
+                )
+                return VmCommandResult(
+                    args=tuple(cmd_list),
+                    returncode=proc.returncode,
+                    stdout=proc.stdout,
+                    stderr=proc.stderr,
+                )
+
+        # 1. Valid FLAC passes without `flac` on PATH!
+        vm_ok = _FakeVm(tmp_path / "recorder")
+        report = vm_ok.wait_for_recorder_segment_after_boot(timeout=3.0)
+        assert report["segments"][0]["flac_ok"] is True
+
+        # 2. Corrupt / truncated FLAC is rejected (flac_ok=False).
+        bad_root = tmp_path / "bad_recorder"
+        bad_dir = bad_root / "mic" / "data" / "raw" / "2026"
+        bad_dir.mkdir(parents=True)
+        bad_seg = bad_dir / "corrupt.flac"
+        bad_seg.write_bytes(b"NOT_A_FLAC_FILE")
+        os.utime(bad_seg, (2000.0, 2000.0))
+        vm_bad = _FakeVm(bad_root)
+        with pytest.raises(VmError, match="no valid promoted FLAC segment"):
+            vm_bad.wait_for_recorder_segment_after_boot(timeout=0.5)
+
+        # 3. Also assert deploy/image/packages.lock lacks `flac` so probe never calls it.
+        lock = json.loads(
+            (_REPO_ROOT / "deploy" / "image" / "packages.lock").read_text(encoding="utf-8")
+        )
+        amd64_pkgs = {p["name"] for p in lock["architectures"]["amd64"]["packages"]}
+        assert "flac" not in amd64_pkgs
