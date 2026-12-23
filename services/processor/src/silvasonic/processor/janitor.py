@@ -59,6 +59,7 @@ from typing import Literal, NamedTuple
 
 import structlog
 from pydantic import ValidationError
+from silvasonic.core.database.models.detections import Detection
 from silvasonic.core.database.models.recordings import Recording
 from silvasonic.core.database.types import to_epoch_us
 from silvasonic.core.disk import used_percent, writable_bytes
@@ -68,7 +69,7 @@ from silvasonic.core.schemas.settings import StorageSettings
 from silvasonic.processor.clips import resolve_clip
 from silvasonic.processor.indexer import JOURNAL_SUPPORTED_MAJOR, parse_journal_date
 from silvasonic.processor.modules.janitor_stats import JanitorStats
-from sqlalchemy import TextClause, bindparam, select, text
+from sqlalchemy import TextClause, bindparam, or_, select, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -2387,3 +2388,296 @@ async def prune_closed_journals_safe(
             error=str(exc),
         )
     return result
+
+
+# ---------------------------------------------------------------------------
+# Targeted path removal (ADR-0044 §5.6 thinning, A-29)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class RemovePathsResult:
+    """Outcome of removing an explicit list of recording files via the Janitor."""
+
+    recordings_deleted: int = 0
+    bytes_freed: int = 0
+    deleted_recording_ids: list[str] = field(default_factory=list)
+    skipped_unindexed: list[str] = field(default_factory=list)
+    skipped_protected: list[str] = field(default_factory=list)
+    skipped_in_buffer: list[str] = field(default_factory=list)
+    skipped_kept: list[str] = field(default_factory=list)
+    errors: int = 0
+    error_details: list[str] = field(default_factory=list)
+
+
+def _normalize_rel_recording_path(recordings_dir: Path, raw_entry: str) -> str | None:
+    """Return POSIX path relative to ``recordings_dir``, or ``None`` if outside."""
+    root = recordings_dir.resolve()
+    p = Path(raw_entry)
+    candidate = p if p.is_absolute() else recordings_dir / p
+    try:
+        resolved = candidate.resolve()
+    except OSError:
+        return None
+    if not resolved.is_relative_to(root):
+        return None
+    return resolved.relative_to(root).as_posix()
+
+
+def _is_finished_segment_relpath(rel_path: str) -> bool:
+    """Return True iff *rel_path* points to a finished audio file under ``<ws>/data/<stream>/``."""
+    parts = Path(rel_path).parts
+    if len(parts) < 4:
+        return False
+    if parts[1] != "data" or parts[2] not in ("raw", "processed"):
+        return False
+    if ".buffer" in parts:
+        return False
+    name = parts[-1]
+    return name.endswith(_AUDIO_SUFFIXES)
+
+
+def _matches_kept(recordings_dir: Path, rel_path: str, kept_roots: Sequence[Path]) -> bool:
+    """Return True if *rel_path* resolves equal to or below any kept path."""
+    if not kept_roots:
+        return False
+    try:
+        resolved = (recordings_dir / rel_path).resolve()
+    except OSError:
+        return True
+    return any(resolved == kept or resolved.is_relative_to(kept) for kept in kept_roots)
+
+
+def _has_running_analysis(analysis_state: object) -> bool:
+    """Return True if any analyzer entry in ``analysis_state`` is currently running."""
+    if not isinstance(analysis_state, dict):
+        return False
+    for entry in analysis_state.values():
+        if isinstance(entry, dict) and entry.get("state") == "running":
+            return True
+    return False
+
+
+async def remove_recordings_by_paths(
+    session: AsyncSession,
+    recordings_dir: Path,
+    paths: Sequence[str],
+    *,
+    keep_paths: Sequence[Path] = (),
+    batch_size: int = 50,
+) -> RemovePathsResult:
+    """Remove eligible recordings matching *paths* through the Janitor's deletion flow.
+
+    Used by conversion tail thinning (ADR-0044 §5.6, A-29) so audio files are
+    removed together with their analyzer clips and soft-deleted in the database
+    without leaving rows pointing at missing files.
+
+    Never deletes:
+    - files inside ``.buffer/`` or outside ``<workspace>/data/{raw,processed}/``;
+    - files equal to or below any path in *keep_paths* (checked on both raw and
+      processed paths of each matched recording);
+    - unindexed files (no live ``recordings`` row);
+    - protected recordings (any reviewed detection ``review_state != 'unreviewed'``,
+      or an analyzer currently in ``state == 'running'``).
+    """
+    outcome = RemovePathsResult()
+    if not paths:
+        return outcome
+
+    root = recordings_dir.resolve()
+    resolved_keeps: list[Path] = []
+    for kp in keep_paths:
+        cand = (kp if kp.is_absolute() else recordings_dir / kp).resolve()
+        if not cand.exists():
+            raise ValueError(
+                f"--keep path does not exist: {kp} (resolved to {cand}); "
+                "refusing to delete recordings"
+            )
+        resolved_keeps.append(cand)
+    kept_roots = tuple(resolved_keeps)
+
+    candidates: list[str] = []
+    seen_inputs: set[str] = set()
+    for raw_entry in paths:
+        rel = _normalize_rel_recording_path(root, raw_entry)
+        if rel is None or not _is_finished_segment_relpath(rel):
+            outcome.skipped_in_buffer.append(raw_entry)
+            continue
+        if rel in seen_inputs:
+            continue
+        seen_inputs.add(rel)
+        if _matches_kept(root, rel, kept_roots):
+            outcome.skipped_kept.append(rel)
+            continue
+        candidates.append(rel)
+
+    if not candidates:
+        return outcome
+
+    @dataclass(slots=True)
+    class _MatchedRow:
+        rec_id: uuid.UUID
+        raw_path: str
+        processed_path: str | None
+        size_bytes: int
+        started_at_us: int
+        analysis_state: object
+
+    matched_rows: dict[uuid.UUID, _MatchedRow] = {}
+    matched_paths: set[str] = set()
+    for first in range(0, len(candidates), _BOOKING_CHUNK):
+        chunk = candidates[first : first + _BOOKING_CHUNK]
+        stmt = select(
+            Recording.id,
+            Recording.raw_path,
+            Recording.processed_path,
+            Recording.raw_size_bytes,
+            Recording.processed_size_bytes,
+            Recording.started_at,
+            Recording.analysis_state,
+        ).where(
+            Recording.deleted_at.is_(None),
+            or_(Recording.raw_path.in_(chunk), Recording.processed_path.in_(chunk)),
+        )
+        for rec_id, raw_p, proc_p, raw_sz, proc_sz, started_at, analysis_st in (
+            await session.execute(stmt)
+        ).all():
+            matched_rows[rec_id] = _MatchedRow(
+                rec_id=rec_id,
+                raw_path=raw_p,
+                processed_path=proc_p,
+                size_bytes=int(raw_sz) + int(proc_sz),
+                started_at_us=to_epoch_us(started_at),
+                analysis_state=analysis_st,
+            )
+            matched_paths.add(raw_p)
+            if proc_p is not None:
+                matched_paths.add(proc_p)
+
+    for rel in candidates:
+        if rel not in matched_paths:
+            outcome.skipped_unindexed.append(rel)
+
+    if not matched_rows:
+        await session.rollback()
+        return outcome
+
+    row_ids = list(matched_rows)
+    reviewed_ids: set[uuid.UUID] = set()
+    for first in range(0, len(row_ids), _BOOKING_CHUNK):
+        id_chunk = row_ids[first : first + _BOOKING_CHUNK]
+        det_stmt = select(Detection.recording_id).where(
+            Detection.recording_id.in_(id_chunk),
+            Detection.review_state != "unreviewed",
+        )
+        for rec_id in (await session.execute(det_stmt)).scalars().all():
+            reviewed_ids.add(rec_id)
+    # Release read transaction before touching disk (ADR-0037).
+    await session.rollback()
+
+    eligible: list[DeletableRecording] = []
+    for rec_id, row in matched_rows.items():
+        if _matches_kept(root, row.raw_path, kept_roots) or (
+            row.processed_path is not None and _matches_kept(root, row.processed_path, kept_roots)
+        ):
+            outcome.skipped_kept.append(row.raw_path)
+            continue
+        if rec_id in reviewed_ids or _has_running_analysis(row.analysis_state):
+            outcome.skipped_protected.append(row.raw_path)
+            continue
+        eligible.append(
+            DeletableRecording(
+                id=rec_id.hex,
+                raw_path=row.raw_path,
+                processed_path=row.processed_path,
+                size_bytes=row.size_bytes,
+                started_at_us=row.started_at_us,
+            )
+        )
+
+    if not eligible:
+        return outcome
+
+    step = max(1, batch_size)
+    janitor_res = JanitorResult(mode=RetentionMode.PANIC, disk_usage_percent=0.0)
+    for first in range(0, len(eligible), step):
+        batch = eligible[first : first + step]
+        removed = await _delete_batch(session, root, batch, janitor_res, stats=None)
+        for item in removed:
+            outcome.deleted_recording_ids.append(item.id)
+            outcome.bytes_freed += item.size_bytes
+    outcome.recordings_deleted = janitor_res.recordings_deleted
+    outcome.errors = janitor_res.errors
+    outcome.error_details = list(janitor_res.error_details)
+    return outcome
+
+
+async def _run_remove_paths_cli(
+    db_path: Path,
+    recordings_dir: Path,
+    paths_file: Path,
+    keep_paths: Sequence[Path],
+    batch_size: int,
+) -> RemovePathsResult:
+    """Open *db_path* and run :func:`remove_recordings_by_paths` for the CLI."""
+    from silvasonic.core.database.session import create_station_engine
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    raw_paths = json.loads(paths_file.read_text(encoding="utf-8"))
+    if not isinstance(raw_paths, list) or not all(isinstance(item, str) for item in raw_paths):
+        raise ValueError("paths file must contain a JSON array of path strings")
+
+    engine = create_station_engine(db_path)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        async with factory() as session:
+            return await remove_recordings_by_paths(
+                session,
+                recordings_dir,
+                raw_paths,
+                keep_paths=keep_paths,
+                batch_size=batch_size,
+            )
+    finally:
+        await engine.dispose()
+
+
+def _cli_main(argv: Sequence[str] | None = None) -> int:
+    """Minimal CLI entrypoint for ``python -m silvasonic.processor.janitor``."""
+    import argparse
+    import sys
+    from dataclasses import asdict
+
+    # Keep stdout strictly for the JSON response; route structured logs to stderr.
+    structlog.configure(logger_factory=structlog.PrintLoggerFactory(file=sys.stderr))
+
+    parser = argparse.ArgumentParser(prog="silvasonic.processor.janitor")
+    sub = parser.add_subparsers(dest="command", required=True)
+    p_rm = sub.add_parser(
+        "remove-paths",
+        help="Remove eligible recordings matching a JSON list of paths.",
+    )
+    p_rm.add_argument("--db-path", type=Path, required=True)
+    p_rm.add_argument("--recordings-dir", type=Path, required=True)
+    p_rm.add_argument("--paths-file", type=Path, required=True)
+    p_rm.add_argument("--keep", type=Path, action="append", default=[])
+    p_rm.add_argument("--batch-size", type=int, default=50)
+
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    if args.command == "remove-paths":
+        res = asyncio.run(
+            _run_remove_paths_cli(
+                db_path=args.db_path,
+                recordings_dir=args.recordings_dir,
+                paths_file=args.paths_file,
+                keep_paths=args.keep,
+                batch_size=args.batch_size,
+            )
+        )
+        print(json.dumps(asdict(res), indent=2))
+        return 0 if res.errors == 0 else 1
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(_cli_main())
