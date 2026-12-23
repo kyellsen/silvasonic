@@ -40,13 +40,15 @@ def _write_dt(dt_root: Path, *, partition: int, tryboot: int = 0) -> None:
     (base / "tryboot").write_bytes(struct.pack(">I", tryboot))
 
 
-def _make_step7_proven_env(tmp_path: Path) -> dict[str, Any]:
+def _make_step7_proven_env(
+    tmp_path: Path, *, shared_readonly: tuple[Path, Path, Path, Path] | None = None
+) -> dict[str, Any]:
     """Build a complete Step-7-proven environment with bootsel dir, boot-b dir, and DT."""
     step7 = _import_convert("_convert.step7")
     slot_bridge = _import_convert("_convert.slot_bridge")
     autoboot_mod = slot_bridge.load_slot_module("autoboot")
 
-    fx = _make_station_and_slot_b_fixture(tmp_path)
+    fx = _make_station_and_slot_b_fixture(tmp_path, shared_readonly=shared_readonly)
     fx["fs_ops"].chown(fx["root"] / "var/lib/silvasonic", 450, 450)
 
     # Seed bootsel dir (partition 1) with today's boot files + autoboot.txt (slot A)

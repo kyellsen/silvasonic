@@ -267,16 +267,12 @@ class TestStationVmConvertRehearsalRigR12R14R15:
 class TestStep9AndStep10KillSweepsR17:
     """R17: Kill after every write point in Step 9 activate/rollback and Step 10 rollback."""
 
-    def test_r17_step9_activate_rollback_and_step10_rollback_kill_sweeps(
-        self, tmp_path: Path
-    ) -> None:
+    @pytest.mark.parametrize("slice_idx", [0, 1, 2])
+    def test_r17_step9_activate_kill_sweep(self, tmp_path: Path, slice_idx: int) -> None:
+        """R17: Killing step 9 activate at EVERY write point and re-running converges."""
         common = _import_convert("_convert.common")
         step9 = _import_convert("_convert.step9")
-        step10 = _import_convert("_convert.step10")
-        slot_bridge = _import_convert("_convert.slot_bridge")
-        autoboot_mod = slot_bridge.load_slot_module("autoboot")
 
-        # 1. Step 9 activate + rollback kill sweep
         base_fx = _make_step7_proven_env(tmp_path / "base9")
         st0 = common.StateStore(base_fx["state_dir"]).load()
         st0["steps"]["8"] = {"status": "proven"}
@@ -308,9 +304,16 @@ class TestStep9AndStep10KillSweepsR17:
 
             return _h
 
-        # Kill after EVERY write point (including before state save!) and re-run cleanly
-        for pt in act_pts:
-            fx = _make_step7_proven_env(tmp_path / f"k9_act_{pt}")
+        shared = (
+            base_fx["disk_img"],
+            base_fx["bundle_path"],
+            base_fx["key_path"],
+            base_fx["cert_path"],
+        )
+        for idx, pt in enumerate(act_pts):
+            if idx % 3 != slice_idx:
+                continue
+            fx = _make_step7_proven_env(tmp_path / f"k9_act_{idx}", shared_readonly=shared)
             st = common.StateStore(fx["state_dir"]).load()
             st["steps"]["8"] = {"status": "proven"}
             common.StateStore(fx["state_dir"]).save(st)
@@ -332,7 +335,6 @@ class TestStep9AndStep10KillSweepsR17:
                     apply=True,
                     hook=_kill_at(pt),
                 )
-            # Re-running converges to armed cleanly!
             res = step9.run_step9_activate(
                 root=fx["root"],
                 disk_path=fx["disk_img"],
@@ -350,7 +352,27 @@ class TestStep9AndStep10KillSweepsR17:
             )
             assert res["status"] == "activated"
 
-        # 2. Step 9 rollback kill sweep (including after last write before state save)
+    def test_r17_step9_and_step10_rollback_kill_sweeps(self, tmp_path: Path) -> None:
+        """R17: Killing step9-rollback or step10-rollback at EVERY write point converges."""
+        common = _import_convert("_convert.common")
+        step9 = _import_convert("_convert.step9")
+        step10 = _import_convert("_convert.step10")
+        slot_bridge = _import_convert("_convert.slot_bridge")
+        autoboot_mod = slot_bridge.load_slot_module("autoboot")
+
+        base_fx = _make_step7_proven_env(tmp_path / "base_rb")
+        st0 = common.StateStore(base_fx["state_dir"]).load()
+        st0["steps"]["8"] = {"status": "proven"}
+        common.StateStore(base_fx["state_dir"]).save(st0)
+
+        def _kill_at(target: str) -> Any:
+            def _h(point: str) -> None:
+                if point == target:
+                    raise common.SimulatedKillError(point)
+
+            return _h
+
+        # 1. Step 9 rollback kill sweep (including after last write before state save)
         rb9_pts: list[str] = []
         autoboot_mod.write_autoboot_in_place(base_fx["bootsel_dir"] / "autoboot.txt", "b")
         step9.run_step9_rollback(
@@ -386,7 +408,7 @@ class TestStep9AndStep10KillSweepsR17:
                 == "valid_a"
             )
 
-        # 3. Step 10 rollback kill sweep (delete autoboot.txt -> killed -> re-run converges)
+        # 2. Step 10 rollback kill sweep (delete autoboot.txt -> killed -> re-run converges)
         rb10_pts: list[str] = []
         autoboot_mod.repair_autoboot_file(base_fx["bootsel_dir"] / "autoboot.txt", "a")
         step10.run_step10_rollback(

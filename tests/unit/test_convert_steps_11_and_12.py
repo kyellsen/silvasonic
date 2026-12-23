@@ -232,8 +232,9 @@ def _assert_both_links_always_resolve(data_dir: Path) -> None:
 class TestStep11AtomicRenameExchangeAndRollbackR8:
     """R8, R17: renameat2 RENAME_EXCHANGE, kept/ + DB consistency, kill at every point."""
 
+    @pytest.mark.parametrize("slice_idx", [0, 1, 2, 3])
     def test_r8_step11_forward_and_rollback_kill_every_point_never_breaks_links(
-        self, tmp_path: Path
+        self, tmp_path: Path, slice_idx: int
     ) -> None:
         common = _import_convert("_convert.common")
         step11 = _import_convert("_convert.step11")
@@ -328,6 +329,8 @@ class TestStep11AtomicRenameExchangeAndRollbackR8:
 
         # 2. Kill sweep at EVERY forward point: invariant holds at kill & re-run converges!
         for idx, pt in enumerate(fwd_pts):
+            if idx % 4 != slice_idx:
+                continue
             fx = _make_step10_proven_layout(
                 tmp_path / f"fwd_{idx}", shared_disk_img=fx0["disk_img"]
             )
@@ -365,7 +368,10 @@ class TestStep11AtomicRenameExchangeAndRollbackR8:
             assert not (fx["data_dir"] / "silvasonic").is_symlink(), pt
             assert not (fx["data_dir"] / "identity").is_symlink(), pt
 
-    def test_r8_step11_rollback_kill_every_point_never_breaks_links(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("slice_idx", [0, 1, 2, 3])
+    def test_r8_step11_rollback_kill_every_point_never_breaks_links(
+        self, tmp_path: Path, slice_idx: int
+    ) -> None:
         """R8, R17: Killing step11-rollback at EVERY write point preserves links and converges."""
         common = _import_convert("_convert.common")
         step11 = _import_convert("_convert.step11")
@@ -393,6 +399,8 @@ class TestStep11AtomicRenameExchangeAndRollbackR8:
 
         # Kill sweep at EVERY rollback point: invariant holds at kill & re-run converges!
         for idx, pt in enumerate(rb_pts):
+            if idx % 4 != slice_idx:
+                continue
             fx = _make_step10_proven_layout(tmp_path / f"rb_{idx}", shared_disk_img=fx0["disk_img"])
             step11.run_step11(
                 disk_path=fx["disk_img"],
