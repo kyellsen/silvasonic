@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import fcntl
 import gzip
 import hashlib
 import json
 import os
 import re
+import stat
+import struct
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -39,12 +42,21 @@ REWRITABLE_MBR_PATHS: frozenset[str] = frozenset(
     }
 )
 
-#: Top-level directories below ``root`` scanned recursively for MBR disk identifier references.
+#: Directories below ``root`` scanned recursively for MBR disk identifier references (L6).
 _MBR_SCAN_DIRS: tuple[str, ...] = (
     "boot",
     "etc",
+    "usr/local",
+    "opt",
+    "var/spool/cron",
+    "var/lib/silvasonic/config",
+    "root",
+    "home",
 )
 _MBR_SCAN_FILES: tuple[str, ...] = ()
+
+#: Linux ``BLKSSZGET`` ioctl to query a block device's logical sector size.
+_BLKSSZGET = 0x1268
 
 #: Built-in Pi 5 Wi-Fi interface name when no custom rename rule alters it.
 _BUILTIN_WIFI_INTERFACES: frozenset[str] = frozenset({"wlan0", "wlan1"})
@@ -317,6 +329,7 @@ def _scan_mbr_references(root: Path, mbr_disk_id: int) -> tuple[dict[str, Any], 
         )
     return {
         "mbr_hex": mbr_hex,
+        "scanned_dirs": list(_MBR_SCAN_DIRS),
         "rewritable": sorted(rewritable),
         "unrewritable": sorted(unrewritable),
     }, blockers
@@ -476,8 +489,8 @@ def _read_service_states(root: Path) -> dict[str, Any]:
 
 
 def _read_nvme_atomic_write_unit(root: Path, disk_path: Path) -> dict[str, str | None]:
-    """Read controller atomic write unit sysfs attributes if present (A-27)."""
-    dev_name = disk_path.name
+    """Read controller atomic write unit and logical block size (sysfs/BLKSSZGET, A-27, M5)."""
+    dev_name = disk_path.resolve().name
     queue_dir = under_root(root, f"/sys/block/{dev_name}/queue")
     out: dict[str, str | None] = {
         "atomic_write_unit_min_bytes": None,
@@ -489,6 +502,18 @@ def _read_nvme_atomic_write_unit(root: Path, disk_path: Path) -> dict[str, str |
             p = queue_dir / key
             if p.is_file():
                 out[key] = p.read_text(encoding="utf-8", errors="replace").strip()
+    if out["logical_block_size"] is None and disk_path.exists():
+        try:
+            if stat.S_ISBLK(os.stat(disk_path).st_mode):
+                fd = os.open(str(disk_path), os.O_RDONLY)
+                try:
+                    buf = bytearray(4)
+                    fcntl.ioctl(fd, _BLKSSZGET, buf, True)
+                    out["logical_block_size"] = str(struct.unpack("<I", buf)[0])
+                finally:
+                    os.close(fd)
+        except OSError:
+            pass
     return out
 
 
@@ -641,6 +666,19 @@ def run_step0(
     services = _read_service_states(root)
     nvme_awun = _read_nvme_atomic_write_unit(root, disk_path)
     changed_pkg_files = _read_changed_package_files(root)
+
+    lbs_raw = nvme_awun.get("logical_block_size")
+    if isinstance(lbs_raw, str) and lbs_raw.isdigit():
+        logical_sector_bytes = int(lbs_raw)
+        if logical_sector_bytes != 512:
+            blockers.append(
+                Blocker(
+                    "unsupported_logical_sector_size",
+                    f"disk logical sector size is {logical_sector_bytes} bytes; "
+                    "conversion only supports 512-byte logical sectors",
+                    f"logical_block_size={logical_sector_bytes}",
+                )
+            )
 
     resolved_boot_uuid = boot_fs_uuid
     if resolved_boot_uuid is None and boot_part_path is not None and boot_part_path.exists():

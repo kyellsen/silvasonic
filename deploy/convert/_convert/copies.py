@@ -77,7 +77,11 @@ def _is_on_converted_disk(
     """Return True if *dest_dir* lies inside *root* or on any partition of the converted disk."""
     resolved_root = root.resolve()
     probe = dest_dir.resolve()
-    if probe == resolved_root or probe.is_relative_to(resolved_root):
+    # For synthetic test roots below tmp_path, a path inside root is always on the converted tree.
+    # For the real host root ``/``, every path is below ``/`` so rely on st_dev / parent disk (L5).
+    if resolved_root != Path("/") and (
+        probe == resolved_root or probe.is_relative_to(resolved_root)
+    ):
         return True
     cur = probe
     while not cur.exists() and cur != cur.parent:
