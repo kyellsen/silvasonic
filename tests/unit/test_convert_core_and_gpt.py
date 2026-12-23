@@ -465,13 +465,21 @@ class TestStep5GptAtomicOrderAndCase12Controls:
             step5.run_step5_rollback(disk_path=no_sec0_img, state_dir=no_sec0_state, apply=True)
         assert no_sec0_img.read_bytes() == gpt_bytes
 
-        # Case 12 control B: rollback in the WRONG order (clear GPT first, kill before sector 0)
-        # -> NEITHER valid MBR nor valid GPT is left! Both our parser and sfdisk fail.
+        # Verify real rollback writes sector 0 BEFORE clearing primary and backup GPT
+        assert rb_points.index("step5_rollback.after_restore_sector0") < rb_points.index(
+            "step5_rollback.before_clear_primary_gpt"
+        )
+        assert rb_points.index("step5_rollback.after_clear_primary_gpt") < rb_points.index(
+            "step5_rollback.before_clear_backup_gpt"
+        )
+
+        # Case 12 control B: executing the rollback steps in the WRONG order (clearing GPT
+        # before restoring sector 0, killed before sector 0) leaves NEITHER MBR nor GPT!
         wrong_img = tmp_path / "wrong_order.img"
         wrong_img.write_bytes(gpt_bytes)
         total_sectors = len(gpt_bytes) // 512
         with wrong_img.open("r+b") as fh:
-            # Wipe primary and backup GPT while leaving protective MBR at sector 0
+            # Reversed rollback: clear primary GPT and backup GPT first, then crash before LBA 0
             fh.seek(1 * 512)
             fh.write(b"\x00" * (33 * 512))
             fh.seek((total_sectors - 33) * 512)
@@ -489,12 +497,12 @@ class TestStep5GptAtomicOrderAndCase12Controls:
         else:
             assert sf_wrong.returncode != 0
 
-        # Case 12 control C: a stray write into the freed room is caught by comparison
+        # Case 12 control C: real verifier passes on clean write, fails on stray freed-room write
         tampered = bytearray(gpt_bytes)
         tampered[(total_sectors - 10_000) * 512] ^= 0xFF
-        middle_start = 34 * 512
-        middle_end = (total_sectors - 33) * 512
-        assert bytes(tampered[middle_start:middle_end]) != pristine_bytes[middle_start:middle_end]
+        step5.verify_only_table_sectors_changed(pristine_bytes, gpt_bytes)
+        with pytest.raises(common.ConvertError, match="outside partition table"):
+            step5.verify_only_table_sectors_changed(pristine_bytes, bytes(tampered))
 
 
 class TestCliGatingAndFingerprintDrift:
@@ -783,3 +791,103 @@ class TestCliGatingAndFingerprintDrift:
         tampered[(200_000 - 10_000) * 512] ^= 0xFF
         with pytest.raises(common.ConvertError, match="outside partition table"):
             step5.verify_only_table_sectors_changed(before_bytes, bytes(tampered), sector_size=512)
+
+    def test_r2_m4_disk_fingerprint_mismatch_refused_in_all_five_commands(
+        self, tmp_path: Path
+    ) -> None:
+        """Review 2 M4: step2, step2-rollback, step3 thin, step3-rollback, step4-rollback."""
+        convert, common, gpt, _ = _import_convert_modules()
+        ext4 = importlib.import_module("_convert.ext4")
+
+        # Original station disk & foreign disk (different MBR ID + size)
+        orig_disk = tmp_path / "orig.img"
+        _make_station_mbr_image(orig_disk, total_sectors=200_000, disk_id=0x11223344)
+        foreign_disk = tmp_path / "foreign.img"
+        _make_station_mbr_image(foreign_disk, total_sectors=220_000, disk_id=0x55667788)
+
+        ext4_img = tmp_path / "root.ext4"
+        with ext4_img.open("wb") as fh:
+            fh.truncate(32 * 1024 * 1024)
+        subprocess.run(["mkfs.ext4", "-q", "-F", "-b", "4096", str(ext4_img)], check=True)
+        e_info = ext4.inspect_ext4(ext4_img)
+
+        boot_img = tmp_path / "boot.vfat"
+        with boot_img.open("wb") as fh:
+            fh.truncate(33 * 1024 * 1024)
+        subprocess.run(
+            ["mkfs.vfat", "-F", "32", "-i", "ABCD1234", str(boot_img)],
+            check=True,
+            capture_output=True,
+        )
+
+        root = tmp_path / "root"
+        (root / "etc").mkdir(parents=True)
+        (root / "var/lib/silvasonic/recorder").mkdir(parents=True)
+        (root / "var/lib/silvasonic/database").mkdir(parents=True)
+        (root / "etc/passwd").write_text(
+            "root:x:0:0:root:/root:/bin/bash\n"
+            "silvasonic:x:996:996::/var/lib/silvasonic:/usr/sbin/nologin\n",
+            encoding="utf-8",
+        )
+        (root / "etc/group").write_text("root:x:0:\nsilvasonic:x:996:\n", encoding="utf-8")
+        (root / "etc/fstab").write_text("UUID=ABCD-1234 /boot/firmware vfat defaults 0 2\n")
+
+        table = gpt.parse_disk_table(orig_disk)
+        layout = gpt.compute_target_layout(
+            disk_size_bytes=orig_disk.stat().st_size,
+            sector_size=512,
+            p1_start=table.partitions[0].start_lba,
+            p1_size=table.partitions[0].size_sectors,
+            p2_start=table.partitions[1].start_lba,
+            fs_block_size=e_info.block_size,
+            boot_slot_bytes=4 * 1024 * 1024,
+            root_slot_bytes=16 * 1024 * 1024,
+            safety_margin_bytes=256 * 1024,
+        )
+        state_dir = tmp_path / "state"
+        state = common.new_initial_state(
+            disk_fingerprint=common.fingerprint_from_table(
+                orig_disk,
+                table,
+                boot_fs_uuid="ABCD-1234",
+                root_fs_uuid=e_info.uuid,
+                root_block_size=e_info.block_size,
+                root_block_count=e_info.block_count,
+            ),
+            target_layout=layout.to_dict(),
+            station_user={"name": "silvasonic", "uid": 996, "gid": 996},
+        )
+        state["copies"]["verified"] = True
+        for n in ("0", "1", "2", "3", "4"):
+            state["steps"][n] = {"status": "proven"}
+        state["step4_backups"] = {
+            "boot/firmware/cmdline.txt": "root=PARTUUID=11223344-02 rootwait\n",
+            "etc/fstab": "PARTUUID=11223344-01 /boot/firmware vfat defaults 0 2\n",
+        }
+        common.StateStore(state_dir).save(state)
+
+        base_flags = [
+            "--allow-non-root",
+            "--root",
+            str(root),
+            "--disk",
+            str(foreign_disk),
+            "--boot-part",
+            str(boot_img),
+            "--root-part",
+            str(ext4_img),
+            "--state-dir",
+            str(state_dir),
+        ]
+        # Every single one of the five commands MUST refuse with EXIT_FINGERPRINT_MISMATCH (5)!
+        for sub_argv in (
+            ["step2"],
+            ["step2-rollback"],
+            ["step3", "--phase", "thin"],
+            ["step3-rollback"],
+            ["step4-rollback"],
+        ):
+            rc = convert.main([*base_flags, *sub_argv])
+            assert rc == common.EXIT_FINGERPRINT_MISMATCH, (
+                f"{sub_argv} returned rc={rc}, expected EXIT_FINGERPRINT_MISMATCH (5)"
+            )

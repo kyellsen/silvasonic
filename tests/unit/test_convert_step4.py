@@ -362,3 +362,35 @@ class TestStep4InPlaceFatAndAtomicFstab:
             assert _extract_root_token(_mcopy_read(fk, "::cmdline.txt")) == f"root=UUID={ROOT_UUID}"
             fstab = (rk / "etc/fstab").read_text(encoding="utf-8")
             assert f"UUID={BOOT_UUID}" in fstab and f"UUID={ROOT_UUID}" in fstab
+
+    def test_r2_m3_step4_rollback_refuses_live_gpt_even_when_step5_not_recorded(
+        self, tmp_path: Path
+    ) -> None:
+        """Review 2 M3: step4-rollback inspects live disk table and refuses on GPT."""
+        common, gpt, _fat, step4 = _import_modules()
+        root, disk, fat_img, state_dir = _setup_step4_env(tmp_path / "m3", common, gpt)
+        step4.run_step4(
+            root=root, disk_path=disk, boot_part_path=fat_img, state_dir=state_dir, apply=True
+        )
+        table = gpt.parse_disk_table(disk)
+        layout = gpt.compute_target_layout(
+            disk_size_bytes=disk.stat().st_size,
+            sector_size=512,
+            p1_start=table.partitions[0].start_lba,
+            p1_size=table.partitions[0].size_sectors,
+            p2_start=table.partitions[1].start_lba,
+            fs_block_size=4096,
+            boot_slot_bytes=4 * 1024 * 1024,
+            root_slot_bytes=16 * 1024 * 1024,
+            safety_margin_bytes=256 * 1024,
+        )
+        # Step 5 killed after protective MBR write, before state.save(): GPT on disk!
+        gpt.write_gpt_in_order(disk, layout, gpt.generate_gpt_identifiers(6))
+        assert gpt.parse_disk_table(disk).table_type == "gpt"
+
+        fat_before = fat_img.read_bytes()
+        with pytest.raises(common.PreconditionError, match="gpt"):
+            step4.run_step4_rollback(
+                root=root, disk_path=disk, boot_part_path=fat_img, state_dir=state_dir, apply=True
+            )
+        assert fat_img.read_bytes() == fat_before

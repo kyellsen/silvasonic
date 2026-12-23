@@ -860,6 +860,80 @@ class TestStep3TimerOrderRealShrinkAndSigkill:
             assert res["status"] == "rolled_back"
             assert res["blocks_after"] == 12_288
 
+    def test_r2_m3_step3_rollback_refuses_live_gpt_even_when_step5_not_recorded(
+        self, tmp_path: Path
+    ) -> None:
+        """Review 2 M3: step3-rollback checks live disk table and refuses while GPT is on disk."""
+        common, ext4, gpt, _, step3, _ = _import_modules()
+        ext4_img = _make_populated_ext4_image(tmp_path / "e", size_mib=32, files={"a": b"x"})
+        disk_img, state_dir, _ = _make_mbr_disk_and_state(
+            tmp_path, ext4_img, common, gpt, ext4, new_fs_blocks_override=6144
+        )
+        # Simulate step 5 killed right after protective MBR write (before state.save()):
+        # disk holds GPT, while state["steps"] has no step 5 entry!
+        layout = gpt.TargetLayout.from_dict(common.StateStore(state_dir).load()["target_layout"])
+        gpt.write_gpt_in_order(disk_img, layout, gpt.generate_gpt_identifiers(6))
+        assert gpt.parse_disk_table(disk_img).table_type == "gpt"
+
+        with pytest.raises(common.PreconditionError, match="gpt"):
+            step3.run_step3_rollback(root_part_path=ext4_img, state_dir=state_dir, apply=False)
+
+    def test_r2_l2_step3_prepare_preview_succeeds_before_thinning_above_2gib(
+        self, tmp_path: Path
+    ) -> None:
+        """Review 2 L2: step3 --phase prepare dry-run prints plan even when tail > max_tail."""
+        common, ext4, gpt, _, step3, _ = _import_modules()
+        img = _make_populated_ext4_image(
+            tmp_path, size_mib=48, files={f"f{i}.bin": b"\x55" * 1024 * 1024 for i in range(30)}
+        )
+        disk, state_dir, _ = _make_mbr_disk_and_state(
+            tmp_path, img, common, gpt, ext4, new_fs_blocks_override=2048
+        )
+        root = tmp_path / "root"
+        (root / "var/lib/silvasonic/recorder").mkdir(parents=True)
+        # Provide minimal programs under root so memroot dry-run preview succeeds
+        for rel in (
+            "usr/lib/systemd/systemd",
+            "usr/bin/systemctl",
+            "usr/sbin/NetworkManager",
+            "usr/sbin/sshd",
+            "usr/sbin/e2fsck",
+            "usr/sbin/resize2fs",
+            "usr/sbin/dumpe2fs",
+            "usr/bin/python3",
+            "usr/bin/sh",
+        ):
+            _make_fake_bin(root / rel, "exit 0\n")
+
+        res = step3.run_step3_prepare(
+            root=root,
+            disk_path=disk,
+            root_part_path=img,
+            state_dir=state_dir,
+            convert_src_dir=CONVERT_DIR,
+            nextroot=tmp_path / "nr",
+            max_tail_bytes=4096,
+            apply=False,
+            trigger_soft_reboot=False,
+        )
+        assert res["status"] == "dry_run"
+        assert res["tail_check"]["exceeds_limit"] is True
+
+        # With --apply and --skip-thinning, the 2 GiB gate MUST still refuse!
+        with pytest.raises(common.PreconditionError, match="tail"):
+            step3.run_step3_prepare(
+                root=root,
+                disk_path=disk,
+                root_part_path=img,
+                state_dir=state_dir,
+                convert_src_dir=CONVERT_DIR,
+                nextroot=tmp_path / "nr",
+                max_tail_bytes=4096,
+                skip_thinning=True,
+                apply=True,
+                trigger_soft_reboot=False,
+            )
+
     def test_step3_kill_hook_every_write_point(self, tmp_path: Path) -> None:
         """R11: Kill at EVERY visited kill point of step 3 execute (100% coverage)."""
         common, ext4, gpt, _, step3, _ = _import_modules()
