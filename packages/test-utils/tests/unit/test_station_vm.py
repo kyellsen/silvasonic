@@ -1082,15 +1082,9 @@ class TestReview1Findings:
         """L8: StationBox and StationVm share guest station-setup/installer helpers."""
         from silvasonic.test_utils.station_box import guest_ops
 
-        assert callable(guest_ops.build_prepare_station_root_script)
         assert callable(guest_ops.build_extract_operator_scripts_py)
         assert callable(guest_ops.build_installer_argv)
         assert callable(guest_ops.build_accept_station_argv)
-
-        script_vm = guest_ops.build_prepare_station_root_script(add_audio_group=True)
-        assert "usermod -aG audio silvasonic" in script_vm
-        script_box = guest_ops.build_prepare_station_root_script(add_audio_group=False)
-        assert "usermod -aG audio silvasonic" not in script_box
 
     @pytest.mark.parametrize("arch", ["amd64", "arm64"])
     def test_rendered_grub_cfg_executes_slot_transitions_and_fallback(

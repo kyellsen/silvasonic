@@ -1017,7 +1017,7 @@ class StationBox:
         root:root) hashed with Debian 13's own ``/usr/bin/caddy hash-password``.
         """
         self.exec(
-            ["sh", "-eu", "-c", build_prepare_station_root_script(add_audio_group=False)],
+            ["sh", "-eu", "-c", build_prepare_station_root_script()],
             check=True,
         )
 

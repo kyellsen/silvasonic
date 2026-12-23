@@ -13,17 +13,13 @@ from collections.abc import Sequence
 STAGED_RELEASE_DIR: str = "/root/silvasonic-release"
 
 
-def build_prepare_station_root_script(*, add_audio_group: bool = False) -> str:
+def build_prepare_station_root_script() -> str:
     """Return the shell script creating minimal station prerequisites before P3/P4 land."""
-    audio_line = "usermod -aG audio silvasonic\n" if add_audio_group else ""
     dirs = "/var/lib/silvasonic /var/lib/silvasonic/recorder"
-    if add_audio_group:
-        dirs += " /var/lib/silvasonic/config/recorder"
     return (
         "id silvasonic >/dev/null 2>&1 || "
         "useradd --system --home-dir /var/lib/silvasonic --no-create-home "
         "--shell /usr/sbin/nologin silvasonic\n"
-        f"{audio_line}"
         f"install -d -m 0755 -o silvasonic -g silvasonic {dirs}\n"
         "install -d -m 0755 /etc/silvasonic\n"
         f"install -d -m 0700 {STAGED_RELEASE_DIR}\n"

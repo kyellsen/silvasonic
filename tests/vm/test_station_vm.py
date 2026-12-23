@@ -66,11 +66,13 @@ def _bootstrap_station_vm(
     *,
     with_usb_mic: bool = True,
 ) -> tuple[str, str, UsbMicSpec | None, str]:
-    """Install Release A onto a blank VM and optionally attach the virtual USB mic."""
-    vm.prepare_empty_station_root()
+    """Install Release A onto a blank VM and optionally attach the virtual USB mic.
+
+    Nothing but ``gateway.env`` is prepared: user, directories and mounts come from the release.
+    """
+    vm.write_gateway_env()
     tar_a = vm.stage_tarball(bundles.box_bundles.release_a.tarball_path)
     cache = vm.stage_models_cache(bundles.box_bundles.models_cache)
-    vm.init_station_env()
 
     rc, doc, res = vm.run_installer(["install", "--offline-models", "--models-cache", cache, tar_a])
     if (
@@ -303,6 +305,15 @@ def test_case_a_fresh_install_udev_recorder_and_known_signal(
     station_vm: StationVm, vm_bundles: VmBundleSet
 ) -> None:
     """R2 & R3(a): install onto blank VM, udev + Controller start Recorder, tone verified."""
+    # Without gateway.env the installer refuses in one clear error and creates nothing (F11).
+    tar_a = station_vm.stage_tarball(vm_bundles.box_bundles.release_a.tarball_path)
+    ref_rc, ref_doc, _ = station_vm.run_installer(["install", "--offline-models", tar_a])
+    assert ref_rc == 3, ref_doc
+    assert "gateway.env" in str(ref_doc.get("error", "")), ref_doc
+    assert station_vm.exec(["id", "silvasonic"], check=False).returncode != 0
+    for absent in ("/var/lib/silvasonic", "/opt/silvasonic", "/etc/silvasonic/station.env"):
+        station_vm.exec(["test", "!", "-e", absent], check=True)
+
     _, _, mic, workspace_name = _bootstrap_station_vm(station_vm, vm_bundles, with_usb_mic=True)
     assert mic is not None
 
@@ -311,6 +322,9 @@ def test_case_a_fresh_install_udev_recorder_and_known_signal(
         instance_id=mic.instance_id, expected_state="recording", timeout=60.0
     )
     assert status.get("version") == vm_bundles.box_bundles.release_a.release_id
+    for flag in ("-u", "-g"):
+        assert station_vm.exec(["id", flag, "silvasonic"], check=True).stdout.strip() == "450"
+    station_vm.exec(["test", "!", "-e", "/etc/silvasonic/station.env"], check=True)
 
     # Verify Controller reconciliation keeps the enrolled microphone's config and recording state.
     time.sleep(5.0)
@@ -735,24 +749,3 @@ def test_slot_rig_root_a_root_b_and_unconfirmed_fallback(slot_vm: StationVm) -> 
         slot_vm.exec(["cat", "/var/lib/silvasonic/slot-rig-marker.txt"], check=True).stdout.strip()
         == "shared-from-A"
     )
-
-
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "Product defect ADR-0056 F11 (deploy/native/install.py is outside this package): "
-        "install.py cannot yet provision a truly blank Debian 13 image without pre-created "
-        "user silvasonic, /var/lib/silvasonic, and /etc/silvasonic/gateway.env."
-    ),
-)
-def test_defect_adr0056_f11_install_into_blank_vm_root(
-    station_vm: StationVm, vm_bundles: VmBundleSet
-) -> None:
-    """Strict xfail capturing ADR-0056 F11 on a truly blank Debian 13 VM."""
-    tar_a = station_vm.stage_tarball(vm_bundles.box_bundles.release_a.tarball_path)
-    cache = station_vm.stage_models_cache(vm_bundles.box_bundles.models_cache)
-    rc, doc, _ = station_vm.run_installer(
-        ["install", "--offline-models", "--models-cache", cache, tar_a]
-    )
-    assert rc == 0 and doc.get("ok") is True, doc

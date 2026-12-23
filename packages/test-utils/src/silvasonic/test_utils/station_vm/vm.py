@@ -46,9 +46,7 @@ from silvasonic.test_utils.station_box.guest_ops import (
     build_accept_station_argv,
     build_extract_operator_scripts_py,
     build_gateway_env_content,
-    build_init_env_args,
     build_installer_argv,
-    build_prepare_station_root_script,
 )
 from silvasonic.test_utils.station_vm.audio import (
     DEFAULT_SIGNAL_AMPLITUDE,
@@ -941,12 +939,8 @@ class StationVm:
 
     # ── Station install helpers (mirroring StationBox) ───────────────────────
 
-    def prepare_empty_station_root(self, *, gateway_password: str = "vm-test-password") -> None:
-        """Prepare host prerequisites needed before ADR-0056 P3/P4 land."""
-        self.exec(
-            ["sh", "-eu", "-c", build_prepare_station_root_script(add_audio_group=True)],
-            check=True,
-        )
+    def write_gateway_env(self, *, gateway_password: str = "vm-test-password") -> None:
+        """Write the one file an empty Debian 13 needs before the install (until ADR-0056 P4)."""
         hash_res = self.exec(
             ["/usr/bin/caddy", "hash-password", "--plaintext", gateway_password],
             check=True,
@@ -980,13 +974,6 @@ class StationVm:
         self.copy_in(host_cache_dir, dest, recursive=True)
         self.exec(["chmod", "0700", dest], check=True)
         return dest
-
-    def init_station_env(self) -> dict[str, Any]:
-        """Run ``install.py init-env`` for default station paths."""
-        rc, doc, res = self.run_installer(build_init_env_args())
-        if rc != 0 or doc.get("ok") is not True:
-            raise VmError(f"install.py init-env failed (exit {rc}): {res.stdout} {res.stderr}")
-        return doc
 
     def run_installer(
         self,
