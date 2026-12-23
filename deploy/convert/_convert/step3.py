@@ -62,6 +62,24 @@ def compute_fallback_reboot_minutes(
     return max(min_minutes, min(max_minutes, derived_min))
 
 
+def verify_disk_for_shrink(
+    state: dict[str, Any], live_fp: dict[str, Any], new_fs_blocks: int
+) -> None:
+    """Compare the disk with step 0, and let a shrink that was cut off be run again.
+
+    A power cut after the last write of ``resize2fs``, or a repair at the next boot that
+    completes it, leaves the file system at its new size and no proof. Only a prepared step 3
+    can have done that; running it again checks the file system and gives the proof.
+    """
+    if (
+        isinstance(state.get("step3_pending"), dict)
+        and live_fp.get("root_block_count") == new_fs_blocks
+    ):
+        print("Note: the file system already has its new size; an earlier shrink was cut off.")
+        live_fp = {**live_fp, "root_block_count": None}
+    verify_disk_fingerprint(state, live_fp)
+
+
 #: The token beside today's ``state.json``, written by the memory system after a clean shrink.
 STEP3_PROOF_FILE = "step3.proof"
 
@@ -222,7 +240,7 @@ def run_step3_prepare(
         root_block_size=ext4_info.block_size,
         root_block_count=ext4_info.block_count,
     )
-    verify_disk_fingerprint(state, live_fp)
+    verify_disk_for_shrink(state, live_fp, layout.new_fs_blocks)
 
     thin_res: dict[str, Any] | None = None
     if not skip_thinning:
@@ -371,7 +389,7 @@ def run_step3_execute(
         root_block_size=before_info.block_size,
         root_block_count=before_info.block_count,
     )
-    verify_disk_fingerprint(state, live_fp)
+    verify_disk_for_shrink(state, live_fp, layout.new_fs_blocks)
 
     # Verify target block count is strictly below partition 2 end as step 5 will write it (R8)
     p2_bytes = layout.partitions[1].size_sectors * layout.sector_size

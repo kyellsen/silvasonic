@@ -207,7 +207,9 @@ sudo python3 deploy/convert/convert.py --disk <disk> --apply step2-rollback
 - **Expected duration:** 5 to 15 minutes inside the memory system (compute your exact 3x silence limit from Step 0's `fsck_ro_elapsed_s` and the VM's Step 3 timing).
 - **The way back:** None needed before Step 5 — the partition table is untouched and today's system boots cleanly on the smaller filesystem. If you wish to grow ext4 back to fill partition 2 before Step 5, run `step3-rollback --apply`.
 
-> **Critical risk note:** A power cut *during* `resize2fs` is the one window where filesystem damage can require a workstation repair or reflash from your verified copies. Keep the tail below 2 GiB so this window stays a few minutes.
+> **Critical risk note:** A power cut *during* `resize2fs` is the one window where the filesystem can be damaged. In the rehearsal, a cut before the last few percent of the writes left the old filesystem intact, and a cut within them left one that does not mount until it is repaired. The initramfs of today's system runs `e2fsck -y` on the root at every boot, and the same command repaired the rehearsal's damaged filesystem completely. Give the station the time of a full check (three times Step 0's `fsck_ro_elapsed_s`) before you touch it. Only if that fails is a repair at a workstation or a reflash from your verified copies needed. Keep the tail below 2 GiB so this window stays short.
+>
+> **After such a cut**, sign in to today's system and start Step 3 again with `--phase prepare`, also where the filesystem already has its new size: without a proof token the step is not done.
 
 ### 1. Thin the tail and enter the memory system
 
