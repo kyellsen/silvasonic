@@ -342,6 +342,42 @@ def _walk_candidates(
     return paths
 
 
+def _drain_pending_restores(
+    *,
+    root: Path,
+    state: dict[str, Any],
+    store: StateStore,
+    ops: FsOps,
+) -> None:
+    """Complete any mode/ACL/time restoration interrupted after ``lchown`` (R2 L1)."""
+    pending = state.get("step2_pending_restore")
+    if not isinstance(pending, dict) or not pending:
+        return
+    for rel_label in sorted(list(pending)):
+        rec = pending[rel_label]
+        if not isinstance(rec, dict):
+            pending.pop(rel_label, None)
+            continue
+        p = root / rel_label
+        try:
+            st = ops.lstat(p)
+        except FileNotFoundError:
+            pending.pop(rel_label, None)
+            continue
+        if not stat.S_ISLNK(st.st_mode):
+            if "mode" in rec:
+                ops.chmod(p, int(rec["mode"]))
+            acls = rec.get("acls")
+            if isinstance(acls, dict):
+                for attr_name, hex_bytes in acls.items():
+                    ops.setxattr(p, str(attr_name), bytes.fromhex(str(hex_bytes)))
+            if "atime_ns" in rec and "mtime_ns" in rec:
+                ops.utime(p, (int(rec["atime_ns"]), int(rec["mtime_ns"])))
+        pending.pop(rel_label, None)
+    state["step2_pending_restore"] = pending
+    store.save(state)
+
+
 def _migrate_single_entry(
     path: Path,
     *,
@@ -352,6 +388,8 @@ def _migrate_single_entry(
     ops: FsOps,
     hook: KillHook | None,
     rel_label: str,
+    state: dict[str, Any] | None = None,
+    store: StateStore | None = None,
 ) -> bool:
     """Migrate owner, group, and POSIX ACLs of one entry while preserving set-id bits and times."""
     try:
@@ -385,6 +423,22 @@ def _migrate_single_entry(
     if not needs_chown and not needs_acl_rewrite:
         return False
 
+    needs_journal = (
+        not is_symlink
+        and state is not None
+        and store is not None
+        and (bool(st.st_mode & (stat.S_ISUID | stat.S_ISGID)) or bool(acl_updates))
+    )
+    if needs_journal and state is not None and store is not None:
+        pending = state.setdefault("step2_pending_restore", {})
+        pending[rel_label] = {
+            "mode": orig_mode,
+            "acls": {attr_name: acl_bytes.hex() for attr_name, acl_bytes, _ in acl_updates},
+            "atime_ns": orig_times[0],
+            "mtime_ns": orig_times[1],
+        }
+        store.save(state)
+
     emit_kill_point(hook, f"step2.before_entry:{rel_label}")
     if needs_chown:
         ops.lchown(path, new_uid, new_gid)
@@ -398,6 +452,11 @@ def _migrate_single_entry(
 
     # Restore original atime/mtime
     ops.utime(path, orig_times)
+    if needs_journal and state is not None and store is not None:
+        pending = state.get("step2_pending_restore")
+        if isinstance(pending, dict):
+            pending.pop(rel_label, None)
+            store.save(state)
     emit_kill_point(hook, f"step2.after_entry:{rel_label}")
     return True
 
@@ -519,6 +578,9 @@ def _migrate_uid_gid(
             hook=hook,
         )
 
+        # Complete any set-id/ACL restoration interrupted after lchown in a prior run (R2 L1)
+        _drain_pending_restores(root=root, state=state, store=store, ops=ops)
+
         # Walk AFTER station units are stopped so no in-flight Recorder files are missed (H5)
         candidates = _walk_candidates(root, excluded_dirs=excluded_dirs)
         migrated_count = 0
@@ -533,6 +595,8 @@ def _migrate_uid_gid(
                 ops=ops,
                 hook=hook,
                 rel_label=rel_label,
+                state=state,
+                store=store,
             ):
                 migrated_count += 1
 
