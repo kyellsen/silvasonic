@@ -21,10 +21,11 @@ import stat
 import subprocess
 import tarfile
 import tempfile
+import threading
 from collections.abc import Generator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 #: Highest ``slot-bundle`` contract major version supported by this switcher.
 SUPPORTED_CONTRACT_VERSION = 1
@@ -161,13 +162,21 @@ def hash_file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _drop_page_cache(fd: int, size_bytes: int) -> None:
+    """Advise the kernel to drop clean pages so read-back reads from the medium (F11)."""
+    if hasattr(os, "posix_fadvise") and size_bytes > 0:
+        with contextlib.suppress(OSError):
+            os.posix_fadvise(fd, 0, size_bytes, os.POSIX_FADV_DONTNEED)
+
+
 def hash_partition_prefix(path: Path, size_bytes: int) -> str:
-    """Read exactly ``size_bytes`` from ``path`` and return its SHA-256 hex digest."""
+    """Read exactly ``size_bytes`` from ``path`` (dropping cache first) and return SHA-256."""
     if size_bytes < 1:
         raise BundleVerificationError("image_size_mismatch", f"invalid size_bytes={size_bytes}")
     digest = hashlib.sha256()
     remaining = size_bytes
     with path.open("rb") as fh:
+        _drop_page_cache(fh.fileno(), size_bytes)
         while remaining > 0:
             chunk = fh.read(min(_CHUNK_BYTES, remaining))
             if not chunk:
@@ -543,6 +552,139 @@ def _low_io_priority() -> Generator[None]:
                 libc.syscall(nr_set, _IOPRIO_WHO_PROCESS, 0, prev)
 
 
+def _iter_decompressed_zstd_chunks(
+    src_fh: IO[bytes],
+    *,
+    member_name: str,
+    expected_size: int,
+) -> Generator[bytes]:
+    """Stream-decompress a Zstandard member in bounded chunks with strict size cap (F3)."""
+    try:
+        stdlib_zstd = importlib.import_module("compression.zstd")
+    except ImportError:
+        stdlib_zstd = None
+
+    total = 0
+    if stdlib_zstd is not None:
+        decompressor = stdlib_zstd.ZstdDecompressor()
+        while chunk := src_fh.read(_CHUNK_BYTES):
+            plain: bytes = decompressor.decompress(chunk)
+            if plain:
+                if total + len(plain) > expected_size:
+                    raise BundleVerificationError(
+                        "image_size_mismatch",
+                        f"{member_name} decompressed beyond expected {expected_size} bytes",
+                    )
+                total += len(plain)
+                yield plain
+        if total != expected_size:
+            raise BundleVerificationError(
+                "image_size_mismatch",
+                f"{member_name} decompressed to {total} bytes, expected {expected_size}",
+            )
+        return
+
+    zstd_bin = shutil.which("zstd")
+    if zstd_bin is None:
+        raise BundleVerificationError("zstd_missing", "zstd CLI required to decompress slot image")
+
+    proc = subprocess.Popen(
+        [zstd_bin, "-d", "-q", "-c"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+
+    feed_error: list[BaseException] = []
+
+    def _feed_stdin() -> None:
+        assert proc.stdin is not None
+        try:
+            while in_chunk := src_fh.read(_CHUNK_BYTES):
+                try:
+                    proc.stdin.write(in_chunk)
+                except BrokenPipeError:
+                    break
+        except BaseException as exc:
+            feed_error.append(exc)
+        finally:
+            with contextlib.suppress(OSError):
+                proc.stdin.close()
+
+    feeder = threading.Thread(target=_feed_stdin, daemon=True)
+    feeder.start()
+
+    try:
+        while out_chunk := proc.stdout.read(_CHUNK_BYTES):
+            if total + len(out_chunk) > expected_size:
+                proc.kill()
+                raise BundleVerificationError(
+                    "image_size_mismatch",
+                    f"{member_name} decompressed beyond expected {expected_size} bytes",
+                )
+            total += len(out_chunk)
+            yield out_chunk
+    finally:
+        with contextlib.suppress(OSError):
+            proc.stdout.close()
+        feeder.join(timeout=5.0)
+        stderr_bytes = b""
+        with contextlib.suppress(OSError):
+            stderr_bytes = proc.stderr.read()
+            proc.stderr.close()
+        rc = proc.wait()
+
+    if feed_error:
+        raise BundleVerificationError(
+            "bundle_invalid_archive", f"error reading {member_name}: {feed_error[0]}"
+        )
+    if rc != 0:
+        raise BundleVerificationError(
+            "bundle_invalid_archive",
+            f"zstd decompression failed for {member_name}: "
+            f"{stderr_bytes.decode('utf-8', 'replace').strip()}",
+        )
+    if total != expected_size:
+        raise BundleVerificationError(
+            "image_size_mismatch",
+            f"{member_name} decompressed to {total} bytes, expected {expected_size}",
+        )
+
+
+def verify_bundle_images(bundle_path: Path, manifest: ParsedBundleManifest) -> None:
+    """Stream-verify both compressed images against ``manifest`` before writing anything (F4)."""
+    checks = (
+        ("boot.img.zst", manifest.boot_size_bytes, manifest.boot_sha256),
+        ("root.img.zst", manifest.root_size_bytes, manifest.root_sha256),
+    )
+    with tarfile.open(bundle_path, "r:") as tf:
+        for member_name, expected_size, expected_sha in checks:
+            try:
+                member = tf.getmember(member_name)
+            except KeyError as exc:
+                raise BundleVerificationError(
+                    "bundle_invalid_archive", f"missing bundle member {member_name!r}"
+                ) from exc
+            src_fh = tf.extractfile(member)
+            if src_fh is None:
+                raise BundleVerificationError(
+                    "bundle_invalid_archive", f"cannot read bundle member {member_name!r}"
+                )
+            digest = hashlib.sha256()
+            for plain in _iter_decompressed_zstd_chunks(
+                src_fh, member_name=member_name, expected_size=expected_size
+            ):
+                digest.update(plain)
+            actual = digest.hexdigest()
+            if actual != expected_sha:
+                raise BundleVerificationError(
+                    "image_hash_mismatch",
+                    f"{member_name} SHA-256 mismatch before write: got {actual}, "
+                    f"expected {expected_sha}",
+                )
+
+
 def stream_decompress_member_to_device(
     bundle_path: Path,
     member_name: str,
@@ -551,12 +693,7 @@ def stream_decompress_member_to_device(
     expected_size: int,
     expected_sha256: str,
 ) -> None:
-    """Stream-decompress ``member_name`` (``.zst``) into ``target_path`` and sync it."""
-    try:
-        stdlib_zstd = importlib.import_module("compression.zstd")
-    except ImportError:
-        stdlib_zstd = None
-
+    """Stream-decompress ``member_name`` (``.zst``) into ``target_path``, sync, and read back."""
     written = 0
     with _low_io_priority(), tarfile.open(bundle_path, "r:") as tf:
         try:
@@ -573,50 +710,13 @@ def stream_decompress_member_to_device(
 
         out_fd = os.open(target_path, os.O_RDWR | os.O_CLOEXEC)
         try:
-            if stdlib_zstd is not None:
-                decompressor = stdlib_zstd.ZstdDecompressor()
-                while chunk := src_fh.read(_CHUNK_BYTES):
-                    plain: bytes = decompressor.decompress(chunk)
-                    if plain:
-                        if written + len(plain) > expected_size:
-                            raise BundleVerificationError(
-                                "image_size_mismatch",
-                                f"{member_name} decompressed beyond expected {expected_size} bytes",
-                            )
-                        os.pwrite(out_fd, plain, written)
-                        written += len(plain)
-            else:
-                zstd_bin = shutil.which("zstd")
-                if zstd_bin is None:
-                    raise BundleVerificationError(
-                        "zstd_missing", "zstd CLI required to decompress slot image"
-                    )
-                proc = subprocess.Popen(
-                    [zstd_bin, "-d", "-q", "-c"],
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                )
-                assert (
-                    proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
-                )
-                compressed_all = src_fh.read()
-                plain_all, err_all = proc.communicate(compressed_all)
-                if proc.returncode != 0:
-                    raise BundleVerificationError(
-                        "bundle_invalid_archive",
-                        f"zstd decompression failed for {member_name}: "
-                        f"{err_all.decode('utf-8', 'replace').strip()}",
-                    )
-                if len(plain_all) != expected_size:
-                    raise BundleVerificationError(
-                        "image_size_mismatch",
-                        f"{member_name} decompressed to {len(plain_all)} bytes, "
-                        f"expected {expected_size}",
-                    )
-                os.pwrite(out_fd, plain_all, 0)
-                written = len(plain_all)
+            for plain in _iter_decompressed_zstd_chunks(
+                src_fh, member_name=member_name, expected_size=expected_size
+            ):
+                os.pwrite(out_fd, plain, written)
+                written += len(plain)
             os.fsync(out_fd)
+            _drop_page_cache(out_fd, expected_size)
         finally:
             os.close(out_fd)
 
@@ -626,7 +726,7 @@ def stream_decompress_member_to_device(
             f"{member_name} wrote {written} bytes, expected {expected_size}",
         )
 
-    # Read back from the target partition/file and compare SHA-256 with the manifest.
+    # Read back from the target partition/file (page cache dropped) and compare SHA-256.
     actual_sha = hash_partition_prefix(target_path, expected_size)
     if actual_sha != expected_sha256:
         raise BundleVerificationError(

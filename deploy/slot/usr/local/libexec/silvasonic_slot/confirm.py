@@ -59,9 +59,12 @@ def load_recorder_check(explicit_path: Path | None = None) -> Any:
     if env_override:
         candidates.append(Path(env_override))
     candidates.append(Path("/opt/silvasonic/current/deploy/native/recorder_check.py"))
-    # Repository layout fallback: deploy/slot/usr/local/libexec/silvasonic_slot/confirm.py -> repo
-    repo_root = Path(__file__).resolve().parents[6]
-    candidates.append(repo_root / "deploy" / "native" / "recorder_check.py")
+    # Repository layout fallback: walk ancestors safely (works at any install depth, F2).
+    for ancestor in Path(__file__).resolve().parents:
+        repo_candidate = ancestor / "deploy" / "native" / "recorder_check.py"
+        if repo_candidate.is_file():
+            candidates.append(repo_candidate)
+            break
 
     chosen: Path | None = None
     for cand in candidates:

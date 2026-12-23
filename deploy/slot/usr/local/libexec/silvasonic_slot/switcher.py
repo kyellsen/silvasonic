@@ -34,6 +34,7 @@ from .bundle import (
     parse_rfc3339_utc,
     stream_decompress_member_to_device,
     verify_and_read_bundle,
+    verify_bundle_images,
 )
 from .confirm import (
     DEFAULT_CONFIRM_TIMEOUT_S,
@@ -532,6 +533,12 @@ class SlotSwitcher:
                 f"host machine-id missing at {self._cfg.machine_id_path}",
             )
         machine_id_bytes = self._cfg.machine_id_path.read_bytes()
+
+        # Verify both compressed images against the signed manifest before writing anything (F4).
+        try:
+            verify_bundle_images(bundle_path, manifest)
+        except BundleVerificationError as exc:
+            raise SlotRefusalError(exc.code, str(exc), details=exc.details) from exc
 
         # --- STEP 2: State: other slot is "writing" ---
         state.slots[target_slot] = SlotRecord(
