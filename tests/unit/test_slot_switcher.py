@@ -3232,3 +3232,46 @@ class TestConfirmationAndTable2Failures:
         import silvasonic.core.database.schema as core_schema
 
         assert build_release.read_min_schema_version(ROOT) == core_schema.SCHEMA_VERSION
+
+    def test_r13_f5_guard_silent_readonly_repair_logs_and_does_not_reboot(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """R13 (F5): a silent no-op repair (read-only card) must not reboot in a loop."""
+        # Case A: partition walk booted slot B while slot A is confirmed and autoboot is garbage.
+        h = _make_harness(tmp_path / "f5-walk")
+        h.boot_backend.autoboot_path.write_bytes(b"corrupted-garbage")
+        h.boot_backend.partition_walk_slot = "b"
+        booted = h.boot_backend.simulate_boot()
+        assert booted.slot == "b" and booted.is_trial is False
+
+        # Fake backend whose repair_autoboot succeeds silently without changing autoboot.txt.
+        monkeypatch.setattr(h.boot_backend, "repair_autoboot", lambda _slot: None)
+        sw = h.make_switcher()
+        res = sw.guard()
+
+        assert res["action"] == "autoboot_repair_failed"
+        assert res["reboot"] is False
+        assert h.boot_backend.reboot_events == []
+        entries = sw.log()
+        assert any(
+            e["result"] == "autoboot_repair_failed" and "read-back" in e["reason"] for e in entries
+        ), entries
+
+        # Case B: missing autoboot.txt on confirmed slot A with silent no-op repair.
+        h2 = _make_harness(tmp_path / "f5-same")
+        h2.boot_backend.autoboot_path.unlink()
+        h2.boot_backend.partition_walk_slot = "a"
+        booted2 = h2.boot_backend.simulate_boot()
+        assert booted2.slot == "a" and booted2.is_trial is False
+
+        monkeypatch.setattr(h2.boot_backend, "repair_autoboot", lambda _slot: None)
+        sw2 = h2.make_switcher()
+        res2 = sw2.guard()
+
+        assert res2["action"] == "autoboot_repair_failed"
+        assert res2["reboot"] is False
+        assert h2.boot_backend.reboot_events == []
+        assert any(
+            e["result"] == "autoboot_repair_failed" and "read-back" in e["reason"]
+            for e in sw2.log()
+        )

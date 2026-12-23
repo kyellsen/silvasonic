@@ -477,6 +477,61 @@ class TestBootBackend:
         assert calls == [["reboot", "0 tryboot"]]
         assert autoboot_file.read_bytes() == pkg.autoboot.autoboot_content_for_slot("a")
 
+    def test_r13_f5_uncached_autoboot_readback_bypasses_page_cache(self, tmp_path: Path) -> None:
+        """R13 (F5): Pi5FirmwareBootBackend.inspect_autoboot_uncached reads raw FAT past cache."""
+        pkg = _load_slot_pkg()
+        content_a = pkg.autoboot.autoboot_content_for_slot("a")
+        content_b = pkg.autoboot.autoboot_content_for_slot("b")
+        fat_img = _make_fat32_image_with_autoboot(tmp_path, content_a)
+
+        dt_root = tmp_path / "dt"
+        dt_boot = dt_root / "chosen" / "bootloader"
+        dt_boot.mkdir(parents=True)
+        (dt_boot / "partition").write_bytes(struct.pack(">I", 3))
+        (dt_boot / "tryboot").write_bytes(struct.pack(">I", 0))
+
+        backend = pkg.boot.Pi5FirmwareBootBackend(
+            device_tree_root=dt_root,
+            bootsel_device=fat_img,
+            mountpoint=tmp_path / "unused-mnt",
+            manage_mounts=True,
+        )
+        assert backend.inspect_autoboot_uncached() == "valid_a"
+        assert pkg.autoboot.inspect_autoboot_fat_image(fat_img, bypass_page_cache=True) == "valid_a"
+
+        pkg.autoboot.write_autoboot_fat_image_in_place(fat_img, "b")
+        assert backend.inspect_autoboot_uncached() == "valid_b"
+
+        # Corrupt AUTOBOOT.TXT -> uncached read-back sees garbage.
+        bad_file = tmp_path / "bad.txt"
+        bad_file.write_bytes(b"X" * 64)
+        subprocess.run(
+            ["mcopy", "-o", "-i", str(fat_img), str(bad_file), "::/autoboot.txt"],
+            check=True,
+            capture_output=True,
+        )
+        assert backend.inspect_autoboot_uncached() == "garbage"
+
+        # Delete AUTOBOOT.TXT -> uncached read-back sees missing.
+        subprocess.run(
+            ["mdel", "-i", str(fat_img), "::/autoboot.txt"],
+            check=True,
+            capture_output=True,
+        )
+        assert backend.inspect_autoboot_uncached() == "missing"
+
+        # Non-managed mountpoint fallback also supports bypass_page_cache=True.
+        mnt = tmp_path / "mnt"
+        mnt.mkdir()
+        (mnt / "autoboot.txt").write_bytes(content_b)
+        backend_file = pkg.boot.Pi5FirmwareBootBackend(
+            device_tree_root=dt_root,
+            bootsel_device=fat_img,
+            mountpoint=mnt,
+            manage_mounts=False,
+        )
+        assert backend_file.inspect_autoboot_uncached() == "valid_b"
+
 
 @pytest.mark.unit
 class TestGuardDecisionTable:
