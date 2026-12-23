@@ -1245,14 +1245,18 @@ class TestConfirmationAndTable2Failures:
             assert sub in proc.stdout
 
     def test_deploy_slot_uses_standard_library_only(self) -> None:
-        """R2: every Python file under deploy/slot/ imports stdlib or silvasonic_slot only."""
+        """R2 / F1: every Python file under deploy/slot/ parses on Python 3.11+ and is stdlib."""
         import ast
 
         stdlib = sys.stdlib_module_names
         py_files = [SLOT_BIN, *sorted((SLOT_LIB / "silvasonic_slot").glob("*.py"))]
         assert len(py_files) >= 8
         for path in py_files:
-            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            tree = ast.parse(
+                path.read_text(encoding="utf-8"),
+                filename=str(path),
+                feature_version=(3, 11),
+            )
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
                     for alias in node.names:
@@ -1265,6 +1269,167 @@ class TestConfirmationAndTable2Failures:
                     assert top in stdlib or top == "silvasonic_slot", (
                         f"{path}: non-stdlib import from {node.module!r}"
                     )
+
+    def test_f2_load_recorder_check_works_from_installed_path(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """F2: installed path /usr/local/libexec/silvasonic_slot/confirm.py must not IndexError."""
+        import silvasonic_slot.confirm as confirm_mod
+
+        fake_rc = tmp_path / "recorder_check.py"
+        shutil.copy2(ROOT / "deploy" / "native" / "recorder_check.py", fake_rc)
+        monkeypatch.setattr(confirm_mod, "_RECORDER_CHECK_CACHE", None)
+        monkeypatch.setattr(
+            confirm_mod, "__file__", "/usr/local/libexec/silvasonic_slot/confirm.py"
+        )
+        monkeypatch.setenv("SILVASONIC_RECORDER_CHECK_PATH", str(fake_rc))
+
+        loaded = confirm_mod.load_recorder_check()
+        assert hasattr(loaded, "verify_recorder_after_switch")
+
+    def test_f3_zstd_cli_fallback_streams_with_bounded_memory_and_size_cap(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """F3: Python <3.14 zstd CLI fallback streams chunks without buffering full image."""
+        import importlib
+        import tracemalloc
+
+        import silvasonic_slot.bundle as bundle_mod
+
+        h = _make_harness(tmp_path / "f3")
+        # 12 MiB compressible image; streaming peak memory must stay far below 12 MiB.
+        big_root = (b"SILVASONIC-SLOT-BLOCK-" + b"X" * 1002) * (12 * 1024)
+        assert len(big_root) == 12 * 1024 * 1024
+        bundle = h.build_bundle(
+            boot_bytes=b"BOOT-" * 512,
+            root_bytes=big_root,
+            name="big.slot.tar",
+        )
+        target = tmp_path / "target-root.img"
+        target.write_bytes(b"\x00" * len(big_root))
+
+        real_import = importlib.import_module
+
+        def mask_stdlib_zstd(name: str, package: str | None = None) -> Any:
+            if name == "compression.zstd":
+                raise ImportError("masked for Python <3.14 fallback test")
+            return real_import(name, package)
+
+        monkeypatch.setattr(bundle_mod.importlib, "import_module", mask_stdlib_zstd)
+
+        tracemalloc.start()
+        try:
+            bundle_mod.stream_decompress_member_to_device(
+                bundle,
+                "root.img.zst",
+                target,
+                expected_size=len(big_root),
+                expected_sha256=hashlib.sha256(big_root).hexdigest(),
+            )
+            _cur, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        assert peak < 6 * 1024 * 1024, f"zstd CLI fallback buffered too much memory: {peak} bytes"
+        assert target.read_bytes() == big_root
+
+        # Size cap must also reject an image larger than expected_size on the CLI path.
+        with pytest.raises(bundle_mod.BundleVerificationError) as exc_info:
+            bundle_mod.stream_decompress_member_to_device(
+                bundle,
+                "root.img.zst",
+                target,
+                expected_size=1024,
+                expected_sha256=hashlib.sha256(big_root[:1024]).hexdigest(),
+            )
+        assert exc_info.value.code == "image_size_mismatch"
+
+    def test_f4_changed_image_bytes_refused_in_step1_before_any_write(self, tmp_path: Path) -> None:
+        """F4 / ADR case 7: tampered boot/root image is refused BEFORE writing inactive slot."""
+        import importlib
+        import io
+
+        from silvasonic_slot.switcher import SlotRefusalError
+
+        h = _make_harness(tmp_path / "f4")
+        good = h.build_bundle(name="good.slot.tar")
+        bad_img_bundle = h.data_dir / "update" / "bad-boot-img.slot.tar"
+
+        # Compress foreign bytes of the same size into boot.img.zst with valid manifest+sig.
+        foreign_boot = b"FOREIGN!" * (len(b"BOOT-V2-" * 512) // 8)
+        zstd_mod = importlib.import_module("compression.zstd")
+        foreign_zst: bytes = zstd_mod.compress(foreign_boot)
+
+        with tarfile.open(good, "r:") as src, tarfile.open(bad_img_bundle, "w:") as dst:
+            for member in src.getmembers():
+                fh = src.extractfile(member)
+                assert fh is not None
+                raw = foreign_zst if member.name == "boot.img.zst" else fh.read()
+                info = tarfile.TarInfo(name=member.name)
+                info.size = len(raw)
+                dst.addfile(info, io.BytesIO(raw))
+
+        before = _snapshot_station(h)
+        with pytest.raises(SlotRefusalError) as exc_info:
+            h.make_switcher().install(bad_img_bundle)
+        assert exc_info.value.code in ("image_hash_mismatch", "image_size_mismatch")
+        assert _snapshot_station(h) == before
+
+    def test_f11_read_back_drops_page_cache_with_fadvise_dontneed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """F11: step 3 drops page cache via POSIX_FADV_DONTNEED before hashing read-back."""
+        import silvasonic_slot.bundle as bundle_mod
+
+        if not hasattr(os, "posix_fadvise"):
+            pytest.skip("posix_fadvise unavailable on platform")
+
+        calls: list[tuple[int, int, int]] = []
+        real_fadvise = os.posix_fadvise
+
+        def spy_fadvise(fd: int, offset: int, length: int, advice: int) -> None:
+            calls.append((offset, length, advice))
+            real_fadvise(fd, offset, length, advice)
+
+        monkeypatch.setattr(os, "posix_fadvise", spy_fadvise)
+        h = _make_harness(tmp_path / "f11")
+        bundle = h.build_bundle(name="f11.slot.tar")
+        target = tmp_path / "boot.out"
+        boot_bytes = b"BOOT-V2-" * 512
+        target.write_bytes(b"\x00" * len(boot_bytes))
+
+        bundle_mod.stream_decompress_member_to_device(
+            bundle,
+            "boot.img.zst",
+            target,
+            expected_size=len(boot_bytes),
+            expected_sha256=hashlib.sha256(boot_bytes).hexdigest(),
+        )
+        dontneed = [c for c in calls if c[2] == os.POSIX_FADV_DONTNEED and c[1] == len(boot_bytes)]
+        assert len(dontneed) >= 1, f"expected POSIX_FADV_DONTNEED call, got {calls}"
+
+    def test_stdlib_manifest_validator_agrees_with_contract_examples(self) -> None:
+        """Stdlib slot-bundle validator matches every valid/invalid contract example."""
+        import silvasonic_slot.bundle as bundle_mod
+
+        examples_dir = ROOT / "contracts" / "slot-bundle" / "examples"
+        valids = sorted(examples_dir.glob("valid_*.json"))
+        invalids = sorted(examples_dir.glob("invalid_*.json"))
+        assert len(valids) >= 2 and len(invalids) >= 2
+
+        for path in valids:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+            parsed = bundle_mod._validate_manifest_doc(
+                doc, bundle_name="example.slot.tar", bundle_sha256="a" * 64
+            )
+            assert parsed.release == doc["release"]
+
+        for path in invalids:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+            with pytest.raises(bundle_mod.BundleVerificationError):
+                bundle_mod._validate_manifest_doc(
+                    doc, bundle_name="example.slot.tar", bundle_sha256="a" * 64
+                )
 
     def test_allow_downgrade_and_schema_head_raise_notice(self, tmp_path: Path) -> None:
         h = _make_harness(tmp_path / "dg", running_release="0.14.0+22222222", db_version=9)
