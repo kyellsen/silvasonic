@@ -994,3 +994,39 @@ class TestSlotUnitsAndRecorderIsolation:
 
         issues = pkg.units.validate_slot_root_units(fake_root)
         assert any("enabled" in issue or "wants" in issue for issue in issues)
+
+    def test_r4_validate_slot_root_refuses_outer_without_force_and_before_recorder(
+        self, tmp_path: Path
+    ) -> None:
+        """R5 validator proof: outer service without forced reboot and Before=Recorder refused."""
+        pkg = _load_slot_pkg()
+
+        # 1. Outer deadline service without forced reboot (--mode normal instead of --mode force).
+        root_no_force = tmp_path / "root-no-force"
+        shutil.copytree(SLOT_ROOT, root_no_force, symlinks=True)
+        outer_svc = (
+            root_no_force / "etc" / "systemd" / "system" / "silvasonic-slot-outer-deadline.service"
+        )
+        outer_svc.write_text(
+            outer_svc.read_text(encoding="utf-8").replace("--mode force", "--mode normal"),
+            encoding="utf-8",
+        )
+        issues_force = pkg.units.validate_slot_root_units(root_no_force)
+        assert any("forced reboot" in issue for issue in issues_force)
+
+        # 2. Switcher unit ordered Before= a Recorder or silvasonic-capture.slice.
+        for forbidden_target in ("silvasonic-recorder@.service", "silvasonic-capture.slice"):
+            root_before = tmp_path / f"root-before-{forbidden_target.replace('@', '_')}"
+            shutil.copytree(SLOT_ROOT, root_before, symlinks=True)
+            guard_svc = root_before / "etc" / "systemd" / "system" / "silvasonic-slot-guard.service"
+            guard_svc.write_text(
+                guard_svc.read_text(encoding="utf-8").replace(
+                    "[Unit]\n", f"[Unit]\nBefore={forbidden_target}\n", 1
+                ),
+                encoding="utf-8",
+            )
+            issues_before = pkg.units.validate_slot_root_units(root_before)
+            assert any(
+                f"Before={forbidden_target}" in issue and "Recorder" in issue
+                for issue in issues_before
+            ), f"expected Before={forbidden_target} refusal, got {issues_before}"

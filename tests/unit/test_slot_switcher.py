@@ -521,13 +521,13 @@ def _make_harness(
     return h
 
 
-def _snapshot_station(h: _Harness) -> dict[str, bytes]:
+def _snapshot_station(h: _Harness) -> dict[str, bytes | None]:
     return {
-        "state": h.state_path.read_bytes(),
+        "state": h.state_path.read_bytes() if h.state_path.exists() else None,
         "autoboot": h.boot_backend.autoboot_path.read_bytes(),
-        "boot-b": h.partitions["boot-b"].read_bytes(),
-        "root-b": h.partitions["root-b"].read_bytes(),
-        "log": h.log_path.read_bytes() if h.log_path.exists() else b"",
+        "boot-b": h.partitions["boot-b"].read_bytes() if h.partitions["boot-b"].exists() else None,
+        "root-b": h.partitions["root-b"].read_bytes() if h.partitions["root-b"].exists() else None,
+        "log": h.log_path.read_bytes() if h.log_path.exists() else None,
     }
 
 
@@ -776,18 +776,15 @@ class TestStep1RefusalsAndSignatures:
         assert exc.value.code == "autoboot_mismatch"
         assert _snapshot_station(h) == before
 
-        # 12. state.json missing (Review 3 F3)
+        # 12. state.json missing (Review 3 F3, Review 4 F2 full snapshot)
         h = _make_harness(tmp_path / "p12")
         bundle = h.build_bundle()
         h.state_path.unlink()
-        ab_before = h.boot_backend.autoboot_path.read_bytes()
-        bb_before = h.partitions["boot-b"].read_bytes()
+        before = _snapshot_station(h)
         with pytest.raises(SlotRefusalError) as exc:
             h.make_switcher().install(bundle)
         assert exc.value.code == "state_missing"
-        assert not h.state_path.exists()
-        assert h.boot_backend.autoboot_path.read_bytes() == ab_before
-        assert h.partitions["boot-b"].read_bytes() == bb_before
+        assert _snapshot_station(h) == before
 
         # 13. /data not mounted during install (Review 3 F3)
         h = _make_harness(tmp_path / "p13")
@@ -799,14 +796,15 @@ class TestStep1RefusalsAndSignatures:
         assert exc.value.code == "data_not_mounted"
         assert _snapshot_station(h) == before
 
-        # 14. Inactive partition missing (Review 3 F3)
+        # 14. Inactive partition missing (Review 3 F3, Review 4 F2 full snapshot)
         h = _make_harness(tmp_path / "p14")
         bundle = h.build_bundle()
         h.partitions["boot-b"].unlink()
+        before = _snapshot_station(h)
         with pytest.raises(SlotRefusalError) as exc:
             h.make_switcher().install(bundle)
         assert exc.value.code == "partition_missing"
-        assert not h.log_path.exists()
+        assert _snapshot_station(h) == before
 
         # 15. Inactive partition smaller than image size (Review 3 F3)
         h = _make_harness(tmp_path / "p15")
@@ -827,6 +825,207 @@ class TestStep1RefusalsAndSignatures:
             h.make_switcher().install(bundle)
         assert exc.value.code == "machine_id_missing"
         assert _snapshot_station(h) == before
+
+    def test_r4_f2_step1_bundle_archive_manifest_keyring_openssl_and_db_refusals(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Review 4 F2: every remaining Step 1 refusal has a full snapshot case (M1/M2/M3/M5)."""
+        import io
+
+        from silvasonic_slot.switcher import SlotRefusalError
+
+        def _sign_manifest_bytes(h: _Harness, manifest_bytes: bytes, tag: str) -> bytes:
+            mf = tmp_path / f"sign-{tag}.json"
+            sig = tmp_path / f"sign-{tag}.cms"
+            mf.write_bytes(manifest_bytes)
+            subprocess.run(
+                [
+                    "openssl",
+                    "cms",
+                    "-sign",
+                    "-binary",
+                    "-nosmimecap",
+                    "-md",
+                    "sha256",
+                    "-signer",
+                    str(h.cert_path),
+                    "-inkey",
+                    str(h.key_path),
+                    "-in",
+                    str(mf),
+                    "-out",
+                    str(sig),
+                    "-outform",
+                    "DER",
+                ],
+                check=True,
+                capture_output=True,
+            )
+            return sig.read_bytes()
+
+        def _read_tar_members(bundle_path: Path) -> list[tuple[str, bytes]]:
+            items: list[tuple[str, bytes]] = []
+            with tarfile.open(bundle_path, "r:") as src:
+                for member in src.getmembers():
+                    fh = src.extractfile(member)
+                    assert fh is not None
+                    items.append((member.name, fh.read()))
+            return items
+
+        def _write_tar_members(dst_path: Path, members: list[tuple[str, bytes]]) -> Path:
+            with tarfile.open(dst_path, "w:") as dst:
+                for name, raw in members:
+                    info = tarfile.TarInfo(name)
+                    info.size = len(raw)
+                    dst.addfile(info, io.BytesIO(raw))
+            return dst_path
+
+        # 1. bundle_missing
+        h = _make_harness(tmp_path / "f2-missing")
+        before = _snapshot_station(h)
+        with pytest.raises(SlotRefusalError) as exc:
+            h.make_switcher().install(h.data_dir / "update" / "does-not-exist.slot.tar")
+        assert exc.value.code == "bundle_missing"
+        assert _snapshot_station(h) == before
+
+        # 2. bundle_invalid_archive — symlinked bundle (kills M3)
+        good = h.build_bundle(name="good.slot.tar")
+        sym_bundle = h.data_dir / "update" / "symlink.slot.tar"
+        sym_bundle.symlink_to(good)
+        before = _snapshot_station(h)
+        with pytest.raises(SlotRefusalError) as exc:
+            h.make_switcher().install(sym_bundle)
+        assert exc.value.code == "bundle_invalid_archive"
+        assert _snapshot_station(h) == before
+
+        # 3. bundle_invalid_archive — non-regular bundle (directory)
+        dir_bundle = h.data_dir / "update" / "dir.slot.tar"
+        dir_bundle.mkdir()
+        before = _snapshot_station(h)
+        with pytest.raises(SlotRefusalError) as exc:
+            h.make_switcher().install(dir_bundle)
+        assert exc.value.code == "bundle_invalid_archive"
+        assert _snapshot_station(h) == before
+
+        base_members = _read_tar_members(good)
+
+        # 4. bundle_invalid_archive — duplicate member (kills M5)
+        dup_tar = _write_tar_members(
+            h.data_dir / "update" / "dup.slot.tar",
+            [*base_members, base_members[0]],
+        )
+        before = _snapshot_station(h)
+        with pytest.raises(SlotRefusalError) as exc:
+            h.make_switcher().install(dup_tar)
+        assert exc.value.code == "bundle_invalid_archive"
+        assert _snapshot_station(h) == before
+
+        # 5. bundle_invalid_archive — unexpected member (kills M2)
+        extra_tar = _write_tar_members(
+            h.data_dir / "update" / "extra.slot.tar",
+            [*base_members, ("unexpected.txt", b"surprise")],
+        )
+        before = _snapshot_station(h)
+        with pytest.raises(SlotRefusalError) as exc:
+            h.make_switcher().install(extra_tar)
+        assert exc.value.code == "bundle_invalid_archive"
+        assert _snapshot_station(h) == before
+
+        # 6. bundle_invalid_archive — missing required member (root.img.zst)
+        missing_root_tar = _write_tar_members(
+            h.data_dir / "update" / "missing-root.slot.tar",
+            [item for item in base_members if item[0] != "root.img.zst"],
+        )
+        before = _snapshot_station(h)
+        with pytest.raises(SlotRefusalError) as exc:
+            h.make_switcher().install(missing_root_tar)
+        assert exc.value.code == "bundle_invalid_archive"
+        assert _snapshot_station(h) == before
+
+        # 7. manifest_invalid behind a valid CMS signature
+        bad_manifest = json.loads(dict(base_members)["manifest.json"].decode("utf-8"))
+        del bad_manifest["platform"]
+        bad_mf_bytes = (json.dumps(bad_manifest, indent=2) + "\n").encode("utf-8")
+        bad_mf_sig = _sign_manifest_bytes(h, bad_mf_bytes, "bad-mf")
+        bad_mf_tar = _write_tar_members(
+            h.data_dir / "update" / "bad-mf.slot.tar",
+            [
+                ("manifest.json", bad_mf_bytes),
+                ("manifest.json.cms", bad_mf_sig),
+                ("boot.img.zst", dict(base_members)["boot.img.zst"]),
+                ("root.img.zst", dict(base_members)["root.img.zst"]),
+            ],
+        )
+        before = _snapshot_station(h)
+        with pytest.raises(SlotRefusalError) as exc:
+            h.make_switcher().install(bad_mf_tar)
+        assert exc.value.code == "manifest_invalid"
+        assert _snapshot_station(h) == before
+
+        # 8. contract_version_unsupported behind a valid CMS signature (kills M1)
+        v2_manifest = json.loads(dict(base_members)["manifest.json"].decode("utf-8"))
+        v2_manifest["contract_version"] = 2
+        v2_mf_bytes = (json.dumps(v2_manifest, indent=2) + "\n").encode("utf-8")
+        v2_mf_sig = _sign_manifest_bytes(h, v2_mf_bytes, "v2-mf")
+        v2_tar = _write_tar_members(
+            h.data_dir / "update" / "v2.slot.tar",
+            [
+                ("manifest.json", v2_mf_bytes),
+                ("manifest.json.cms", v2_mf_sig),
+                ("boot.img.zst", dict(base_members)["boot.img.zst"]),
+                ("root.img.zst", dict(base_members)["root.img.zst"]),
+            ],
+        )
+        before = _snapshot_station(h)
+        with pytest.raises(SlotRefusalError) as exc:
+            h.make_switcher().install(v2_tar)
+        assert exc.value.code == "contract_version_unsupported"
+        assert _snapshot_station(h) == before
+
+        # 9. keyring_missing
+        h_kr = _make_harness(tmp_path / "f2-keyring")
+        kr_bundle = h_kr.build_bundle()
+        h_kr.keyring_path.unlink()
+        before = _snapshot_station(h_kr)
+        with pytest.raises(SlotRefusalError) as exc:
+            h_kr.make_switcher().install(kr_bundle)
+        assert exc.value.code == "keyring_missing"
+        assert _snapshot_station(h_kr) == before
+
+        # 10. openssl_missing
+        h_ssl = _make_harness(tmp_path / "f2-openssl")
+        ssl_bundle = h_ssl.build_bundle()
+        before = _snapshot_station(h_ssl)
+        monkeypatch.setattr("silvasonic_slot.bundle.shutil.which", lambda _name: None)
+        with pytest.raises(SlotRefusalError) as exc:
+            h_ssl.make_switcher().install(ssl_bundle)
+        assert exc.value.code == "openssl_missing"
+        assert _snapshot_station(h_ssl) == before
+        monkeypatch.undo()
+
+        # 11. database_unreadable from install() (both corrupt DB and foreign DB)
+        h_db = _make_harness(tmp_path / "f2-db")
+        db_bundle = h_db.build_bundle()
+        h_db.db_path.write_bytes(b"corrupt-sqlite-bytes")
+        before = _snapshot_station(h_db)
+        with pytest.raises(SlotRefusalError) as exc:
+            h_db.make_switcher().install(db_bundle)
+        assert exc.value.code == "database_unreadable"
+        assert _snapshot_station(h_db) == before
+
+        h_db.db_path.unlink()
+        conn = sqlite3.connect(h_db.db_path)
+        try:
+            conn.execute("PRAGMA application_id = 12345")
+            conn.execute("PRAGMA user_version = 9")
+            conn.commit()
+        finally:
+            conn.close()
+        before = _snapshot_station(h_db)
+        with pytest.raises(SlotRefusalError) as exc:
+            h_db.make_switcher().install(db_bundle)
+        assert exc.value.code == "database_unreadable"
+        assert _snapshot_station(h_db) == before
 
 
 @pytest.mark.unit
@@ -1699,6 +1898,12 @@ class TestConfirmationAndTable2Failures:
         assert exc_info.value.code == "database_unreadable"
         assert _snapshot_station(h) == before
 
+        inst_bundle = h.build_bundle(release="0.16.0+44444444", schema_head=10)
+        with pytest.raises(SlotRefusalError) as exc_inst:
+            sw.install(inst_bundle)
+        assert exc_inst.value.code == "database_unreadable"
+        assert _snapshot_station(h) == before
+
         # Foreign SQLite database (wrong application_id) also refuses fail-closed!
         h.db_path.unlink()
         conn = sqlite3.connect(h.db_path)
@@ -1712,6 +1917,11 @@ class TestConfirmationAndTable2Failures:
         with pytest.raises(SlotRefusalError) as exc_info2:
             sw.rollback()
         assert exc_info2.value.code == "database_unreadable"
+        assert _snapshot_station(h) == before2
+
+        with pytest.raises(SlotRefusalError) as exc_inst2:
+            sw.install(inst_bundle)
+        assert exc_inst2.value.code == "database_unreadable"
         assert _snapshot_station(h) == before2
 
     def test_f14_shared_deadline_config_timeout_and_notice_before_arm(
@@ -2577,3 +2787,82 @@ class TestConfirmationAndTable2Failures:
         import silvasonic_slot.confirm as confirm_mod
 
         assert confirm_mod.STATION_APPLICATION_ID == core_schema.STATION_APPLICATION_ID
+
+    def test_r4_f5_step3_readback_catches_medium_corruption(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Review 4 F5: medium returning altered bytes after Step 3 write is caught (kills M4)."""
+        import silvasonic_slot.bundle as bundle_mod
+        from silvasonic_slot.bundle import (
+            BundleVerificationError,
+            stream_decompress_member_to_device,
+        )
+        from silvasonic_slot.switcher import SlotRefusalError
+
+        def _make_corrupting_runner(corrupt_member: str) -> Any:
+            def _runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+                sep = cmd.index("--")
+                inner = cmd[sep + 1 :]
+                member = inner[inner.index("--member") + 1]
+                target = Path(inner[inner.index("--target") + 1])
+                proc = subprocess.run(
+                    [sys.executable, *inner], capture_output=True, text=True, check=False
+                )
+                assert proc.returncode == 0, proc.stderr
+                if member == corrupt_member:
+                    # Simulate a storage medium that silently flips bytes on read-back!
+                    raw = bytearray(target.read_bytes())
+                    raw[0] ^= 0xFF
+                    target.write_bytes(bytes(raw))
+                return proc
+
+            return _runner
+
+        # Case 1: boot-b read-back returns corrupted bytes -> image_hash_mismatch, status=writing.
+        h_boot = _make_harness(tmp_path / "r4-f5-boot")
+        b_boot = h_boot.build_bundle(release="0.14.0+22222222")
+        sw_boot = h_boot.make_switcher()
+        sw_boot._cfg.slot_bin_path = SLOT_BIN
+        sw_boot._cfg.systemd_io_runner = _make_corrupting_runner("boot.img.zst")
+        with pytest.raises(SlotRefusalError) as exc_b:
+            sw_boot.install(b_boot)
+        assert exc_b.value.code == "image_hash_mismatch"
+        st_b = json.loads(h_boot.state_path.read_text("utf-8"))
+        assert st_b["slots"]["b"]["status"] == "writing"
+        assert any(e["result"] == "install_failed" for e in sw_boot.log())
+
+        # Case 2: root-b read-back returns corrupted bytes -> image_hash_mismatch, status=writing.
+        h_root = _make_harness(tmp_path / "r4-f5-root")
+        b_root = h_root.build_bundle(release="0.14.0+22222222")
+        sw_root = h_root.make_switcher()
+        sw_root._cfg.slot_bin_path = SLOT_BIN
+        sw_root._cfg.systemd_io_runner = _make_corrupting_runner("root.img.zst")
+        with pytest.raises(SlotRefusalError) as exc_r:
+            sw_root.install(b_root)
+        assert exc_r.value.code == "image_hash_mismatch"
+        st_r = json.loads(h_root.state_path.read_text("utf-8"))
+        assert st_r["slots"]["b"]["status"] == "writing"
+        assert any(e["result"] == "install_failed" for e in sw_root.log())
+
+        # Case 3: direct stream_decompress_member_to_device read-back mismatch (bundle.py:737).
+        target_file = tmp_path / "direct-target.img"
+        target_file.write_bytes(b"\x00" * (2 * 1024 * 1024))
+        manifest = bundle_mod.verify_and_read_bundle(
+            b_root,
+            keyring_path=h_root.keyring_path,
+            work_dir=tmp_path,
+        )
+        monkeypatch.setattr(
+            bundle_mod,
+            "hash_partition_prefix",
+            lambda _p, _n: "0" * 64,
+        )
+        with pytest.raises(BundleVerificationError) as exc_d:
+            stream_decompress_member_to_device(
+                b_root,
+                "boot.img.zst",
+                target_file,
+                expected_size=manifest.boot_size_bytes,
+                expected_sha256=manifest.boot_sha256,
+            )
+        assert exc_d.value.code == "image_hash_mismatch"
