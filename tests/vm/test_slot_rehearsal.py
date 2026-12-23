@@ -52,13 +52,18 @@ from silvasonic.test_utils.station_vm import (
     diff_disk_sectors,
     evaluate_case1_guest_report,
     evaluate_case2_persistence,
+    evaluate_case3_pruned_set_asides,
+    evaluate_sshd_effective_policy,
     inject_root_files,
     mutate_boot_cmdline,
     mutate_root_fstab_remove_bind,
-    read_ext4_file,
+    parse_iw_reg_country,
     read_fat_file,
     render_autoboot_txt,
+    scan_vm_ssh_host_keys,
+    snapshot_sqlite_files,
     validate_persistence_table_coverage,
+    verify_pinned_ssh_login,
     write_bootsel_autoboot,
 )
 
@@ -213,10 +218,13 @@ def _collect_case2_observations(
     *,
     journal_marker: str,
     check_station_ssh: bool = True,
+    pinned_host_keys: dict[str, str] | None = None,
+    ssh_key_path: Path | None = None,
+    work_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Read every persistence.tsv item inside the currently booted slot."""
     py = (
-        "import hashlib, json, sqlite3, subprocess\n"
+        "import json, sqlite3, subprocess\n"
         "from pathlib import Path\n"
         "def _read(p):\n"
         "    fp = Path(p)\n"
@@ -232,14 +240,13 @@ def _collect_case2_observations(
         "        sid = json.loads(row[0]).get('id') if row else None\n"
         "    finally:\n"
         "        con.close()\n"
-        "host_keys = {}\n"
-        "for algo in ('ed25519', 'ecdsa', 'rsa'):\n"
-        "    kp = Path(f'/data/host/ssh/ssh_host_{algo}_key.pub')\n"
-        "    if kp.is_file():\n"
-        "        host_keys[algo] = hashlib.sha256(kp.read_bytes()).hexdigest()\n"
         "wc_res = subprocess.run("
         "['systemctl', 'show', 'silvasonic-wifi-country.service', '--property=Result'], "
         "capture_output=True, text=True, check=False).stdout.strip()\n"
+        "iw_out = subprocess.run(['/usr/sbin/iw', 'reg', 'get'], "
+        "capture_output=True, text=True, check=False).stdout\n"
+        "sshd_t = subprocess.run(['/usr/sbin/sshd', '-T', '-C', 'user=station'], "
+        "capture_output=True, text=True, check=False).stdout\n"
         "boots_raw = subprocess.run(['journalctl', '--list-boots', '--no-pager'], "
         "capture_output=True, text=True, check=False).stdout\n"
         "boot_ids = [ln.split()[1] for ln in boots_raw.splitlines() if len(ln.split()) >= 2]\n"
@@ -260,7 +267,8 @@ def _collect_case2_observations(
         "    'rfkill_marker': _read('/var/lib/systemd/rfkill/case2-rfkill-marker'),\n"
         "    'wifi_country': _read('/data/host/wifi-country'),\n"
         "    'wifi_country_unit_ok': wc_res == 'Result=success',\n"
-        "    'ssh_host_keys': host_keys,\n"
+        "    'iw_reg_get': iw_out,\n"
+        "    'sshd_t': sshd_t,\n"
         "    'home_marker': _read('/home/station/case2-home-marker'),\n"
         "    'hostname': host_cmd.stdout.strip(),\n"
         "    'timezone_file': _read('/data/host/timezone'),\n"
@@ -276,6 +284,19 @@ def _collect_case2_observations(
     )
     res = vm.exec(["python3", "-I", "-B", "-c", py], check=True)
     obs: dict[str, Any] = json.loads(res.stdout.strip())
+    obs["wifi_country_effective"] = parse_iw_reg_country(str(obs.pop("iw_reg_get", "")))
+    sshd_t_out = str(obs.pop("sshd_t", ""))
+    assert evaluate_sshd_effective_policy(sshd_t_out) == [], sshd_t_out
+    # Read the SSH host keys sshd actually presents over TCP (M2, not /data/host/ssh/*.pub).
+    obs["ssh_served_host_keys"] = scan_vm_ssh_host_keys(vm.vm.ssh_port)
+    if pinned_host_keys is not None and ssh_key_path is not None and work_dir is not None:
+        obs["ssh_pinned_login_ok"] = verify_pinned_ssh_login(
+            port=vm.vm.ssh_port,
+            key_path=ssh_key_path,
+            served_host_keys=pinned_host_keys,
+            work_dir=work_dir,
+            user="station",
+        )
     if check_station_ssh:
         login_res = vm.exec_as_user("station", ["id", "-un"], check=False)
         sudo_res = vm.exec_as_user("station", ["sudo", "-n", "id", "-u"], check=False)
@@ -416,7 +437,19 @@ def test_case_02_persistence_across_slot_switch(
     vm.wait_for_recorder_segment_after_boot(timeout=120.0)
 
     journal_marker = "AB3B_CASE2_SLOT_A_JOURNAL_MARKER"
-    # Seed distinct non-default values in slot A for every row of persistence.tsv.
+    # Snapshot prep defaults before giving every persistent row a non-default value in slot A (M2).
+    default_served_keys = scan_vm_ssh_host_keys(vm.vm.ssh_port)
+    default_iw_out = vm.exec(["/usr/sbin/iw", "reg", "get"], check=False).stdout
+    default_regdom = parse_iw_reg_country(default_iw_out)
+    target_country = "GB" if default_regdom == "DE" else "DE"
+    non_default_machine_id = (
+        "fedcba9876543210fedcba9876543210"
+        if slot_rehearsal.machine_id != "fedcba9876543210fedcba9876543210"
+        else "abcdef0123456789abcdef0123456789"
+    )
+
+    # Seed distinct non-default values in slot A for every row of persistence.tsv, including
+    # freshly generated SSH host keys, a non-default machine-id, and an active Wi-Fi country.
     seed_script = (
         "set -eu\n"
         "printf 'data-a\\n' > /var/lib/silvasonic/case2-data-marker\n"
@@ -427,7 +460,17 @@ def test_case_02_persistence_across_slot_switch(
         "chmod 0600 /etc/NetworkManager/system-connections/case2-wifi.nmconnection\n"
         "printf 'nm-state-a\\n' > /var/lib/NetworkManager/case2-nm-marker\n"
         "printf 'rfkill-a\\n' > /var/lib/systemd/rfkill/case2-rfkill-marker\n"
-        "printf 'DE\\n' > /data/host/wifi-country\n"
+        f"printf '{target_country}\\n' > /data/host/wifi-country\n"
+        "systemctl restart silvasonic-wifi-country.service\n"
+        "for algo in ed25519 ecdsa rsa; do\n"
+        '  rm -f "/data/host/ssh/ssh_host_${algo}_key" "/data/host/ssh/ssh_host_${algo}_key.pub"\n'
+        '  ssh-keygen -q -t "$algo" -N "" -C "case2" -f "/data/host/ssh/ssh_host_${algo}_key"\n'
+        '  chmod 0600 "/data/host/ssh/ssh_host_${algo}_key"\n'
+        '  chmod 0644 "/data/host/ssh/ssh_host_${algo}_key.pub"\n'
+        "done\n"
+        "systemctl restart ssh.service\n"
+        f"printf '{non_default_machine_id}\\n' > /data/host/machine-id\n"
+        "chmod 0444 /data/host/machine-id\n"
         "printf 'home-a\\n' > /home/station/case2-home-marker\n"
         "chown 1000:1000 /home/station/case2-home-marker\n"
         "printf 'silvasonic-case2\\n' > /data/host/hostname\n"
@@ -442,6 +485,10 @@ def test_case_02_persistence_across_slot_switch(
     vm.exec(["sh", "-c", seed_script], check=True)
     obs_a = _collect_case2_observations(vm, journal_marker=journal_marker)
     obs_a["hostname"] = "silvasonic-case2"
+    obs_a["machine_id"] = non_default_machine_id
+    obs_a["default_machine_id"] = slot_rehearsal.machine_id
+    obs_a["ssh_default_host_keys"] = default_served_keys
+    obs_a["wifi_country_default"] = default_regdom
 
     # Switch slots via the real switcher (A -> B).
     _install_and_activate_bundle(vm, slot_rehearsal.bundle_b_same)
@@ -456,7 +503,13 @@ def test_case_02_persistence_across_slot_switch(
     plan_b = vm.start(boot_timeout=180.0, wait_systemd=True)
     assert (plan_b.partition_index, plan_b.tryboot) == (4, False)
 
-    obs_b = _collect_case2_observations(vm, journal_marker=journal_marker)
+    obs_b = _collect_case2_observations(
+        vm,
+        journal_marker=journal_marker,
+        pinned_host_keys=obs_a["ssh_served_host_keys"],
+        ssh_key_path=slot_rehearsal.ssh_private_key,
+        work_dir=tmp_path,
+    )
     assert evaluate_case2_persistence(obs_a, obs_b, persistence_path=_PERSISTENCE_TSV) == [], (
         json.dumps({"a": obs_a, "b": obs_b}, indent=2)
     )
@@ -469,12 +522,18 @@ def test_case_02_persistence_across_slot_switch(
     assert plan_ctrl.partition_index == 4
     vm.exec(["systemctl", "is-system-running", "--wait"], timeout=120.0, check=False)
     obs_ctrl = _collect_case2_observations(
-        vm, journal_marker=journal_marker, check_station_ssh=False
+        vm,
+        journal_marker=journal_marker,
+        check_station_ssh=False,
+        pinned_host_keys=obs_a["ssh_served_host_keys"],
+        ssh_key_path=slot_rehearsal.ssh_private_key,
+        work_dir=tmp_path,
     )
     obs_ctrl["station_ssh_login_ok"] = True
     obs_ctrl["station_sudo_ok"] = True
     ctrl_findings = evaluate_case2_persistence(obs_a, obs_ctrl, persistence_path=_PERSISTENCE_TSV)
     assert any("/var/lib/caddy" in m for m in ctrl_findings), ctrl_findings
+    vm.wait_for_recorder_segment_after_boot(timeout=120.0)
 
 
 # ── Case 3 (R5, R9, R12) ─────────────────────────────────────────────────────
@@ -525,7 +584,7 @@ def test_case_03_signed_local_update_and_schema_migration(
     assert db_after["user_version"] == slot_rehearsal.image_b_schema.schema_head
     assert db_after["user_version"] > db_before["user_version"]
 
-    # Older set-aside databases pruned (at most the single newest kept per ADR-0056 §2.3).
+    # Older set-aside databases pruned: none of the seeded timestamps survive (L6).
     remaining_sa = vm.exec(
         [
             "sh",
@@ -535,8 +594,9 @@ def test_case_03_signed_local_update_and_schema_migration(
         ],
         check=True,
     ).stdout.split()
-    assert len(remaining_sa) <= 1, remaining_sa
-    assert all("20260101T000001Z" not in p and "20260101T000002Z" not in p for p in remaining_sa)
+    seeded_ts = ("20260101T000001Z", "20260101T000002Z", "20260101T000003Z")
+    prune_findings = evaluate_case3_pruned_set_asides(remaining_sa, seeded_timestamps=seeded_ts)
+    assert prune_findings == [], prune_findings
 
     vm.wait_for_recorder_segment_after_boot(timeout=120.0)
 
@@ -637,7 +697,7 @@ def test_case_07_signature_and_tamper_refusal(
     changed_parts = set(diff_refused.sectors_by_partition().keys())
     assert changed_parts <= {"data"}, f"unexpected disk writes outside data: {changed_parts}"
 
-    # Control: skip the slot's trusted keyring check by supplying the foreign cert -> writes slots!
+    # Control 7a: skip the slot's trusted keyring check (foreign cert) -> writes boot-b & root-b!
     vm.start(boot_timeout=180.0, wait_systemd=True)
     vm.wait_for_recorder_segment_after_boot(timeout=120.0)
     r_ctrl = vm.slot_cmd(
@@ -653,6 +713,36 @@ def test_case_07_signature_and_tamper_refusal(
     diff_ctrl = diff_disk_sectors(before_bad, disk)
     ctrl_parts = set(diff_ctrl.sectors_by_partition().keys())
     assert {"boot-b", "root-b"}.issubset(ctrl_parts), ctrl_parts
+
+    # Control 7b (L1): skip pre-write image-hash check on tampered.slot -> writes boot-b!
+    disk_hash_ctrl = create_case_disk(before_bad, tmp_path / "c7-hash-ctrl.raw", writable_raw=True)
+    vm_hash = open_rehearsal_vm(disk_hash_ctrl, case_name="case07-ctrl-hash")
+    vm_hash.start(boot_timeout=180.0, wait_systemd=True)
+    vm_hash.wait_for_recorder_segment_after_boot(timeout=120.0)
+    skip_hash_py = (
+        "import sys; sys.path.insert(0, '/usr/local/libexec')\n"
+        "from pathlib import Path\n"
+        "import silvasonic_slot.switcher as sw_mod\n"
+        "from silvasonic_slot.boot import Pi5FirmwareBootBackend\n"
+        "from silvasonic_slot.confirm import build_default_confirmation_environment\n"
+        "sw_mod.verify_bundle_images = lambda _bundle, _manifest: None\n"
+        f"dt_str = '/proc/device-tree' if {slot_rehearsal.arch!r} == 'arm64' "
+        "else '/run/silvasonic-dt'\n"
+        "backend = Pi5FirmwareBootBackend(device_tree_root=Path(dt_str))\n"
+        f"cfg = sw_mod.SwitcherConfig(platform={slot_rehearsal.platform!r})\n"
+        "sw = sw_mod.SlotSwitcher(boot_backend=backend, config=cfg, "
+        "confirm_env=build_default_confirmation_environment())\n"
+        "try:\n"
+        "    sw.install(Path('/data/update/bundles/tampered.slot'))\n"
+        "except Exception as exc:\n"
+        "    print(f'expected post-write mismatch: {exc}')\n"
+    )
+    vm_hash.exec(["python3", "-I", "-B", "-c", skip_hash_py], timeout=600.0, check=True)
+    vm_hash.shutdown(timeout=60.0)
+
+    diff_hash_ctrl = diff_disk_sectors(before_bad, disk_hash_ctrl)
+    hash_ctrl_parts = set(diff_hash_ctrl.sectors_by_partition().keys())
+    assert "boot-b" in hash_ctrl_parts, hash_ctrl_parts
 
 
 # ── Case 8 (R7, R9, R11, R12) ────────────────────────────────────────────────
@@ -696,6 +786,7 @@ def test_case_08_autoboot_guard_and_single_sector_commit(
     plan_miss = vm.start(boot_timeout=180.0, wait_systemd=True)
     assert (plan_miss.partition_index, plan_miss.selection_source) == (4, "partition_walk")
     assert vm.slot_status()["autoboot_state"] == "valid_b"
+    vm.wait_for_recorder_segment_after_boot(timeout=120.0)
     vm.shutdown(timeout=60.0)
     assert read_fat_file(disk, "bootsel", "autoboot.txt") == render_autoboot_txt(4, 3)
 
@@ -705,6 +796,7 @@ def test_case_08_autoboot_guard_and_single_sector_commit(
     plan_garb = vm.start(boot_timeout=180.0, wait_systemd=True)
     assert (plan_garb.partition_index, plan_garb.selection_source) == (4, "partition_walk")
     assert vm.slot_status()["autoboot_state"] == "valid_b"
+    vm.wait_for_recorder_segment_after_boot(timeout=120.0)
     vm.shutdown(timeout=60.0)
     assert read_fat_file(disk, "bootsel", "autoboot.txt") == render_autoboot_txt(4, 3)
 
@@ -751,6 +843,7 @@ def test_case_08_autoboot_guard_and_single_sector_commit(
     assert st_ctrl["booted_slot"] == "b"
     assert st_ctrl["confirmed_slot"] == "a"
     assert st_ctrl["autoboot_state"] == "garbage"
+    vm.wait_for_recorder_segment_after_boot(timeout=120.0)
 
 
 # ── Case 13 (R8, R9, R12) ────────────────────────────────────────────────────
@@ -806,16 +899,16 @@ def test_case_13_rollback_and_schema_guard(
     vm1.slot_cmd("rollback", timeout=180.0, check=True)
     assert vm1.wait_for_exit(timeout=120.0).exit_kind == "guest_reset"
 
-    # Snapshot DB bytes on disk right before the failing rollback trial boots.
-    db_before_trial = read_ext4_file(disk1, "data", "/silvasonic/database/silvasonic.db")
+    # Snapshot DB + WAL + SHM bytes on disk right before the failing rollback trial boots (L2).
+    db_before_trial = snapshot_sqlite_files(disk1)
 
     plan_fail_a = vm1.start(boot_timeout=180.0, wait_ssh=False, wait_systemd=False)
     assert (plan_fail_a.partition_index, plan_fail_a.tryboot) == (3, True)
     rec_fb = vm1.wait_for_exit(timeout=180.0)
     assert rec_fb.exit_kind == "guest_reset", rec_fb
 
-    # Database on disk must be byte-for-byte identical after the failed same-schema rollback trial.
-    db_after_trial = read_ext4_file(disk1, "data", "/silvasonic/database/silvasonic.db")
+    # Main DB, -wal, and -shm on disk must be byte-for-byte identical after failed rollback trial.
+    db_after_trial = snapshot_sqlite_files(disk1)
     assert db_after_trial == db_before_trial
 
     # Newer slot B boots again cleanly and records.
