@@ -1,0 +1,27 @@
+# Silvasonic A/B slot outer trial deadline forced-reboot service (ADR-0044 §5.5).
+#
+# Has DefaultDependencies=no so it can run even while local-fs.target is blocked
+# behind a hung fsck, and invokes `systemctl reboot --force` (which queues
+# behind no job) if this boot is an unconfirmed trial.
+
+[Unit]
+Description=Silvasonic A/B Slot Outer Trial Deadline Forced Reboot
+Documentation=https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0044-rollout-ab-os-images.md
+DefaultDependencies=no
+Conflicts=shutdown.target
+Before=shutdown.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/silvasonic-slot deadline --mode force
+
+# Resource Limits & QoS (ADR-0020)
+MemoryHigh=64M
+MemoryMax=128M
+CPUQuota=25%
+IOWeight=100
+OOMScoreAdjust=300
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=silvasonic-slot-outer-deadline

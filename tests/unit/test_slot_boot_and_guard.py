@@ -19,7 +19,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 SLOT_ROOT = ROOT / "deploy" / "slot"
-SLOT_LIB = SLOT_ROOT / "usr" / "local" / "lib"
+SLOT_LIB = SLOT_ROOT / "usr" / "local" / "libexec"
 SLOT_UNITS_DIR = SLOT_ROOT / "etc" / "systemd" / "system"
 NATIVE_SYSTEMD_DIR = ROOT / "deploy" / "native" / "systemd"
 STAGE2_SYSTEMD_DIR = ROOT / "deploy" / "native" / "stage2" / "systemd"

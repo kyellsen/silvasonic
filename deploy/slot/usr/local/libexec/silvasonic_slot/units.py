@@ -1,0 +1,141 @@
+"""Validation of the A/B slot switcher's systemd units inside a target root (ADR-0044 §5.5, R5).
+
+``silvasonic-slot activate`` (and ``rollback``) calls :func:`validate_slot_root_units`
+on the inactive slot's root filesystem before arming any trial boot.  A target
+root is refused if any of the six units is missing or masked, if either unit of
+the outer deadline pair lacks ``DefaultDependencies=no`` (or has it overridden by
+a drop-in), if the outer deadline service does not force reboot, or if any
+switcher unit orders itself before a Recorder.
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+#: All six systemd units required in every A/B slot root (ADR-0044 §5.5).
+REQUIRED_SLOT_UNITS: tuple[str, ...] = (
+    "silvasonic-slot-guard.service",
+    "silvasonic-slot-confirm.service",
+    "silvasonic-slot-deadline.timer",
+    "silvasonic-slot-deadline.service",
+    "silvasonic-slot-outer-deadline.timer",
+    "silvasonic-slot-outer-deadline.service",
+)
+
+#: The outer timer and service that MUST both set ``DefaultDependencies=no``.
+OUTER_PAIR_UNITS: tuple[str, ...] = (
+    "silvasonic-slot-outer-deadline.timer",
+    "silvasonic-slot-outer-deadline.service",
+)
+
+_UNIT_SEARCH_DIRS: tuple[str, ...] = (
+    "etc/systemd/system",
+    "usr/lib/systemd/system",
+)
+
+_FORBIDDEN_BEFORE_PREFIXES: tuple[str, ...] = (
+    "silvasonic-recorder@",
+    "silvasonic-capture.slice",
+)
+
+
+def _parse_unit_sections(text: str) -> dict[str, dict[str, list[str]]]:
+    sections: dict[str, dict[str, list[str]]] = {}
+    current: dict[str, list[str]] | None = None
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith(("#", ";")):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            current = sections.setdefault(line[1:-1].strip(), {})
+            continue
+        if current is None or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        current.setdefault(key.strip(), []).append(value.strip())
+    return sections
+
+
+def _merge_dropins(
+    slot_root: Path, unit_name: str, base_sections: dict[str, dict[str, list[str]]]
+) -> dict[str, dict[str, list[str]]]:
+    merged: dict[str, dict[str, list[str]]] = {
+        sec: {k: list(v) for k, v in kv.items()} for sec, kv in base_sections.items()
+    }
+    # Lower-precedence /usr/lib drop-ins first, then /etc drop-ins (systemd precedence).
+    for rel_dir in reversed(_UNIT_SEARCH_DIRS):
+        dropin_dir = slot_root / rel_dir / f"{unit_name}.d"
+        if not dropin_dir.is_dir():
+            continue
+        for conf in sorted(dropin_dir.glob("*.conf")):
+            if not conf.is_file():
+                continue
+            parsed = _parse_unit_sections(conf.read_text(encoding="utf-8", errors="replace"))
+            for sec, kv in parsed.items():
+                sec_map = merged.setdefault(sec, {})
+                for key, vals in kv.items():
+                    sec_map.setdefault(key, []).extend(vals)
+    return merged
+
+
+def _resolve_unit_path(slot_root: Path, unit_name: str) -> tuple[Path | None, str | None]:
+    """Locate ``unit_name`` inside ``slot_root`` respecting ``/etc`` over ``/usr/lib``."""
+    for rel_dir in _UNIT_SEARCH_DIRS:
+        candidate = slot_root / rel_dir / unit_name
+        if candidate.is_symlink():
+            target = os.readlink(candidate)
+            if target == "/dev/null":
+                return None, f"unit {unit_name} is masked (/dev/null) at {rel_dir}/{unit_name}"
+        if candidate.is_file():
+            return candidate, None
+    return None, f"missing required unit {unit_name}"
+
+
+def validate_slot_root_units(slot_root: Path) -> list[str]:
+    """Return a list of unit contract violations in ``slot_root`` (empty when valid)."""
+    issues: list[str] = []
+    for unit_name in REQUIRED_SLOT_UNITS:
+        unit_path, err = _resolve_unit_path(slot_root, unit_name)
+        if err is not None or unit_path is None:
+            issues.append(err or f"missing required unit {unit_name}")
+            continue
+        try:
+            raw = unit_path.read_text(encoding="utf-8")
+        except OSError as exc:
+            issues.append(f"cannot read unit {unit_name}: {exc}")
+            continue
+        if not raw.strip():
+            issues.append(f"unit {unit_name} is empty")
+            continue
+
+        sections = _merge_dropins(slot_root, unit_name, _parse_unit_sections(raw))
+        unit_sec = sections.get("Unit", {})
+        svc_sec = sections.get("Service", {})
+
+        # No switcher unit may order itself before a Recorder.
+        before_tokens: list[str] = []
+        for val in unit_sec.get("Before", ()):
+            before_tokens.extend(val.split())
+        for tok in before_tokens:
+            if any(tok.startswith(pfx) for pfx in _FORBIDDEN_BEFORE_PREFIXES):
+                issues.append(f"unit {unit_name} orders Before={tok} (forbidden before Recorder)")
+
+        if unit_name in OUTER_PAIR_UNITS:
+            dd_values = [v.lower() for v in unit_sec.get("DefaultDependencies", ())]
+            if not dd_values or dd_values[-1] not in ("no", "false", "0"):
+                issues.append(
+                    f"outer unit {unit_name} must set DefaultDependencies=no "
+                    f"(got {dd_values[-1]!r})"
+                    if dd_values
+                    else f"outer unit {unit_name} is missing DefaultDependencies=no"
+                )
+
+        if unit_name == "silvasonic-slot-outer-deadline.service":
+            exec_starts = svc_sec.get("ExecStart", [])
+            if not any(("--mode force" in cmd or "--force" in cmd) for cmd in exec_starts):
+                issues.append(
+                    "outer deadline service must invoke forced reboot (--mode force / --force)"
+                )
+
+    return issues

@@ -1,0 +1,38 @@
+# Silvasonic A/B slot trial confirmation (ADR-0044 §5.5).
+#
+# On a plain boot, exits 0 immediately after reading the device tree.
+# On a trial boot, checks recording continuity (120 s base, via recorder_check.py)
+# and station health (600 s), then commits autoboot.txt in place (step 9), updates
+# state/log and prunes older set-aside databases (step 10), and writes the
+# confirmation marker in /run/silvasonic-slot/confirmed.
+# Any failure or timeout triggers FailureAction=reboot (plain reboot to [all]).
+# Never requires /data (so a failed /data mount ends the trial immediately) and
+# is never ordered before a Recorder.
+
+[Unit]
+Description=Silvasonic A/B Slot Trial Confirmation
+Documentation=https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0044-rollout-ab-os-images.md
+After=local-fs.target silvasonic-slot-guard.service
+FailureAction=reboot
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=630s
+Environment=SILVASONIC_SLOT_RECORDING_TIMEOUT_S=120
+Environment=SILVASONIC_SLOT_CONFIRM_TIMEOUT_S=600
+ExecStart=/usr/local/sbin/silvasonic-slot confirm
+
+# Resource Limits & QoS (ADR-0020)
+MemoryHigh=128M
+MemoryMax=192M
+CPUQuota=50%
+IOWeight=100
+OOMScoreAdjust=300
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=silvasonic-slot-confirm
+
+[Install]
+WantedBy=multi-user.target
