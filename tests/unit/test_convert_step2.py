@@ -365,7 +365,7 @@ class TestStep2UidMigrationAndRollback:
         sc_a.write_text(
             "#!/bin/sh\n"
             f'if [ "$1" = "stop" ] && [ -f {str(buf_file)!r} ]; then '
-            f'mv {str(buf_file)!r} {str(promoted_file)!r}; fi\n'
+            f"mv {str(buf_file)!r} {str(promoted_file)!r}; fi\n"
             "exit 0\n",
             encoding="utf-8",
         )
@@ -395,9 +395,7 @@ class TestStep2UidMigrationAndRollback:
         sc_log = tmp_path / "scen_b/sc_log.txt"
         sc_b = tmp_path / "scen_b/systemctl"
         sc_b.write_text(
-            "#!/bin/sh\n"
-            f'echo "$1 $2" >> {str(sc_log)!r}\n'
-            "exit 0\n",
+            f'#!/bin/sh\necho "$1 $2" >> {str(sc_log)!r}\nexit 0\n',
             encoding="utf-8",
         )
         sc_b.chmod(0o755)
