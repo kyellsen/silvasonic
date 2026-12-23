@@ -337,6 +337,13 @@ def _recorder_units(services: Sequence[str]) -> list[str]:
     return [name for name in services if name.startswith("silvasonic-recorder@")]
 
 
+#: Runtime directories of the station: a memory file system the walk over the root never enters.
+_RUNTIME_DIRS: tuple[str, ...] = ("/run/silvasonic", "/run/silvasonic-network-helper")
+
+#: A Recorder that cannot work ends within a moment of its start and is started again and again.
+_RECORDER_SETTLE_S = 5.0
+
+
 def _stop_station_units(systemctl_bin: str, services: Sequence[str] = ()) -> None:
     """Stop the station and wait for it: every service is named.
 
@@ -368,6 +375,8 @@ def _start_station_units(systemctl_bin: str, recorders: Sequence[str] = ()) -> N
     for args in ([systemctl_bin, "start", *recorders], [systemctl_bin, "start", STATION_TARGET]):
         if len(args) > 2:
             subprocess.run(args, capture_output=True, text=True, check=False)
+    if recorders:
+        time.sleep(_RECORDER_SETTLE_S)
     silent = [
         name
         for name in recorders
@@ -768,6 +777,11 @@ def _migrate_uid_gid(
 
         # Walk AFTER station units are stopped so no in-flight Recorder files are missed (H5)
         candidates = _walk_candidates(root, excluded_dirs=excluded_dirs)
+        # With files of the old number in there no service starts again before the next boot.
+        for name in _RUNTIME_DIRS:
+            runtime_dir = under_root(root, name)
+            if runtime_dir.is_dir() and not runtime_dir.is_symlink():
+                candidates += [runtime_dir, *_walk_candidates(runtime_dir, excluded_dirs=())]
         migrated_count = 0
         for entry in candidates:
             rel_label = os.path.relpath(entry, root).replace(os.sep, "/")
