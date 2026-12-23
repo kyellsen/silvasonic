@@ -634,6 +634,40 @@ class TestGuardDecisionTable:
         assert d.confirm_refused_reason == "topology_conflict"
         assert d.reboot is False
 
+        # 12. F15: trial_started_unrecorded (trial boot with no matching armed trial).
+        d = decide(
+            gi(
+                booted_slot="b",
+                is_trial=True,
+                data_mounted=True,
+                autoboot_state="valid_a",
+                state_confirmed_slot="a",
+                pending_trial_status="none",
+                pending_trial_target=None,
+            )
+        )
+        assert d.action == "trial_started_unrecorded"
+        assert d.mark_trial_started is True
+        assert d.reboot is False
+
+        # 13. F15: autoboot_corrupt_no_state (missing/garbage autoboot and no confirmed slot).
+        for bad_state in ("missing", "garbage"):
+            d = decide(
+                gi(
+                    booted_slot="a",
+                    is_trial=False,
+                    data_mounted=True,
+                    autoboot_state=bad_state,
+                    state_confirmed_slot=None,
+                    pending_trial_status="none",
+                    pending_trial_target=None,
+                )
+            )
+            assert d.action == "autoboot_corrupt_no_state"
+            assert d.update_state is False
+            assert d.repair_autoboot is None
+            assert d.reboot is False
+
     def _prove_at_most_one_reboot(self, decide_fn: Any) -> int:
         """Exhaustively check every combination in the guard table reboots at most once."""
         pkg = _load_slot_pkg()

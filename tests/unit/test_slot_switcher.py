@@ -987,52 +987,65 @@ class TestFullUpdateRollbackAndKillHook:
 
             else:
                 # step9.after_autoboot_commit and step10.*: commit happened!
-                # Next boot is plain boot of slot B; guard completes step 10 or sees steady state.
+                # Next boot is plain boot of slot B; guard completes step 10 or sees steady state,
+                # and BOTH audit log entry AND set-aside pruning are guaranteed (F13).
                 assert booted.slot == "b"
                 assert h.boot_backend.default_slot() == "b"
-                assert guard_res["action"] in ("commit_completed_by_guard", "steady")
+                assert guard_res["action"] in (
+                    "commit_completed_by_guard",
+                    "step10_finalized_by_guard",
+                    "steady",
+                )
                 status = sw.status()
                 assert status["confirmed_slot"] == "b"
                 assert status["pending_trial"] is None
+                confirmed_logs = [
+                    e for e in sw.log() if e["result"] == "confirmed" and e["to_slot"] == "b"
+                ]
+                assert len(confirmed_logs) == 1, f"point={point}: logs={sw.log()}"
+                assert h.pruned_set_aside_calls >= 1, f"point={point}: prune never ran"
 
     def test_seeded_fault_skipped_step2_allows_arming_half_written_slot(
         self, tmp_path: Path
     ) -> None:
-        """Case 4 negative control: skipping step 2 writing-state lets a half-written slot arm."""
-        from silvasonic_slot.switcher import SwitcherKilledError
+        """Case 4 / F12 control: skipping step 2 lets activate() arm a half-written slot."""
+        from silvasonic_slot.switcher import SlotRefusalError, SwitcherKilledError
 
         h = _make_harness(tmp_path)
-        bundle1 = h.build_bundle(release="0.14.0+22222222", name="b1.slot.tar")
+        shared_boot = b"SHARED-BOOT-" * 512
+        bundle1 = h.build_bundle(
+            release="0.14.0+22222222",
+            boot_bytes=shared_boot,
+            root_bytes=b"ROOT-V1-" * 1024,
+            name="b1.slot.tar",
+        )
         sw = h.make_switcher()
         # First install completes cleanly -> slot B is "written".
         sw.install(bundle1)
 
-        # Now start a second install with different bytes and kill right after boot write,
-        # while seeding the fault of NOT writing step 2's "writing" state (leaving state="written").
+        # Second install keeps same boot_bytes, changes root_bytes, killed right after root write.
         bundle2 = h.build_bundle(
             release="0.15.0+33333333",
-            boot_bytes=b"NEW-BOOT-" * 512,
-            root_bytes=b"NEW-ROOT-" * 1024,
+            boot_bytes=shared_boot,
+            root_bytes=b"ROOT-V2-" * 1024,
             name="b2.slot.tar",
         )
         saved_state = h.state_path.read_bytes()
-        h.active_kill_point = "step3.after_boot_write"
+        h.active_kill_point = "step3.after_root_write"
         with pytest.raises(SwitcherKilledError):
             sw.install(bundle2)
 
-        # Real code marked slot B "writing" -> activate refuses!
+        # Real code wrote step 2 ("writing") -> activate() REFUSES the half-written slot!
         h.active_kill_point = None
-        from silvasonic_slot.switcher import SlotRefusalError
-
-        with pytest.raises(SlotRefusalError):
+        with pytest.raises(SlotRefusalError, match="writing"):
             sw.activate()
+        assert h.boot_backend.tryboot_armed is False
 
-        # Seeded fault: restore pre-step-2 state ("written") -> boot hash check STILL catches
-        # modified boot partition, whereas if boot hadn't been overwritten yet (killed after root
-        # write only), state alone would have allowed arming!
+        # Seeded fault: restore pre-step-2 "written" state (as if step 2 were skipped) ->
+        # activate() actually arms the half-written slot, proving step 2 is load-bearing!
         h.state_path.write_bytes(saved_state)
-        state_doc = json.loads(h.state_path.read_text("utf-8"))
-        assert state_doc["slots"]["b"]["status"] == "written"
+        sw.activate()
+        assert h.boot_backend.tryboot_armed is True
 
 
 @pytest.mark.unit
@@ -1504,6 +1517,249 @@ class TestConfirmationAndTable2Failures:
         h.boot_backend._is_trial = False
         sw.guard()
         assert h.boot_backend.default_slot() == "a"
+
+    def test_f7_unknown_running_release_never_skips_downgrade_or_recorder_checks(
+        self, tmp_path: Path
+    ) -> None:
+        """F7: release=None in state.json never silently skips downgrade or Recorder checks."""
+        from silvasonic_slot.switcher import SlotRefusalError
+
+        h = _make_harness(tmp_path / "f7")
+        state_doc = json.loads(h.state_path.read_text("utf-8"))
+        state_doc["slots"]["a"]["release"] = None
+        state_doc["slots"]["a"]["built_at"] = None
+        h.state_path.write_text(json.dumps(state_doc), encoding="utf-8")
+        h.set_recorder("mic0", release="0.13.0+11111111", state="stopped", active=False)
+
+        older = h.build_bundle(release="0.1.0+00000000", name="old.slot.tar")
+        before = _snapshot_station(h)
+
+        # Without release metadata, install MUST refuse fail-closed (never skip step-1 checks).
+        sw = h.make_switcher()
+        with pytest.raises(SlotRefusalError):
+            sw.install(older)
+        assert _snapshot_station(h) == before
+
+        # When running release metadata exists, guard populates release/built_at on state birth.
+        h.state_path.unlink()
+        sw_meta = h.make_switcher()
+        sw_meta._cfg.running_slot_metadata = lambda: ("0.14.0+22222222", "2026-12-21T00:00:00Z")
+        sw_meta.guard()
+        reborn = json.loads(h.state_path.read_text("utf-8"))
+        assert reborn["slots"]["a"]["release"] == "0.14.0+22222222"
+        assert reborn["slots"]["a"]["built_at"] == "2026-12-21T00:00:00Z"
+
+    def test_f8_rollback_and_install_fail_closed_on_corrupt_or_foreign_database(
+        self, tmp_path: Path
+    ) -> None:
+        """F8: corrupt or foreign DB file fails closed on rollback and install."""
+        from silvasonic_slot.switcher import SlotRefusalError
+
+        h = _make_harness(
+            tmp_path / "f8",
+            running_release="0.15.0+33333333",
+            running_schema_head=10,
+            db_version=10,
+            slot_b_confirmed=True,
+            slot_b_release="0.14.0+22222222",
+            slot_b_schema_head=9,
+        )
+        # Corrupt the database file so sqlite3 cannot read user_version.
+        h.db_path.write_bytes(b"not-a-valid-sqlite-database")
+        before = _snapshot_station(h)
+        sw = h.make_switcher()
+        with pytest.raises(SlotRefusalError) as exc_info:
+            sw.rollback()
+        assert exc_info.value.code == "database_unreadable"
+        assert _snapshot_station(h) == before
+
+        # Foreign SQLite database (wrong application_id) also refuses fail-closed!
+        h.db_path.unlink()
+        conn = sqlite3.connect(h.db_path)
+        try:
+            conn.execute("PRAGMA application_id = 12345")
+            conn.execute("PRAGMA user_version = 99")
+            conn.commit()
+        finally:
+            conn.close()
+        before2 = _snapshot_station(h)
+        with pytest.raises(SlotRefusalError) as exc_info2:
+            sw.rollback()
+        assert exc_info2.value.code == "database_unreadable"
+        assert _snapshot_station(h) == before2
+
+    def test_f14_shared_deadline_config_timeout_and_notice_before_arm(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """F14a/b/c: config timeout in run_confirmation, shared clock, notice before arm."""
+        import silvasonic_slot.confirm as confirm_mod
+
+        # F14a: run_confirmation passes config-derived timeout even when base < 1 s.
+        h = _make_harness(tmp_path / "f14a")
+        cfg_file = h.data_dir / "silvasonic" / "config" / "recorder" / "mic0.json"
+        cfg_file.write_text(
+            json.dumps({"stream": {"segment_duration_s": 90}, "heartbeat_interval_s": 20}),
+            encoding="utf-8",
+        )
+        seen_timeouts: list[float] = []
+        rc = confirm_mod.load_recorder_check()
+        real_verify = rc.verify_recorder_after_switch
+
+        def spy_verify(**kwargs: Any) -> Any:
+            seen_timeouts.append(float(kwargs["timeout_s"]))
+            return real_verify(**kwargs)
+
+        monkeypatch.setattr(rc, "verify_recorder_after_switch", spy_verify)
+        sw = h.make_switcher(recording_timeout_s=0.05, confirm_timeout_s=0.2)
+        confirm_mod.run_confirmation(
+            env=sw._env,
+            expected_release="0.13.0+11111111",
+            expected_schema_head=9,
+            boot_wall_s=0.0,
+            pre_switch_recorders={"mic0": {"state": "recording", "reason": None}},
+            recording_timeout_s=0.05,
+            confirm_timeout_s=0.2,
+        )
+        assert seen_timeouts == [170.0]
+
+        # F14b: Check 1 and Check 2 share ONE start_monotonic clock (no fresh 600 s).
+        clock = [1000.0]
+        monkeypatch.setattr(confirm_mod.time, "monotonic", lambda: clock[0])
+
+        def slow_verify(**_kwargs: Any) -> tuple[bool, str, float, str]:
+            # Check 1 consumes 595 s of the shared 600 s budget.
+            clock[0] += 595.0
+            return True, "ok", 1.0, "recording"
+
+        monkeypatch.setattr(rc, "verify_recorder_after_switch", slow_verify)
+        check2_polls = [0]
+
+        def advance_poll() -> None:
+            check2_polls[0] += 1
+            clock[0] += 2.0
+
+        h.api_healthy = False
+        sw._env.poll_sleep = advance_poll
+        outcome = confirm_mod.run_confirmation(
+            env=sw._env,
+            expected_release="0.13.0+11111111",
+            expected_schema_head=9,
+            boot_wall_s=0.0,
+            pre_switch_recorders={"mic0": {"state": "recording", "reason": None}},
+            recording_timeout_s=120.0,
+            confirm_timeout_s=600.0,
+        )
+        assert outcome.ok is False
+        # Only ~5 s remained from the shared 600 s clock, so at 2 s/poll it stops in <= 4 polls!
+        assert check2_polls[0] <= 4
+
+        # F14c: schema_head raise notice is emitted BEFORE boot_backend.arm() is called.
+        h2 = _make_harness(tmp_path / "f14c", running_release="0.14.0+22222222", db_version=9)
+        bundle = h2.build_bundle(release="0.15.0+33333333", schema_head=10)
+        order: list[str] = []
+        sw2 = h2.make_switcher()
+        sw2._cfg.notice_sink = lambda msg: order.append(f"notice:{msg}")
+        real_arm = h2.boot_backend.arm
+
+        def spy_arm(slot: str) -> None:
+            order.append(f"arm:{slot}")
+            real_arm(slot)
+
+        h2.boot_backend.arm = spy_arm
+        sw2.install(bundle)
+        sw2.activate()
+        assert len(order) == 2
+        assert order[0].startswith("notice:") and "schema_head" in order[0]
+        assert order[1] == "arm:b"
+
+    def test_f15_guard_repair_failure_legacy_follow_and_real_cli_status_log(
+        self, tmp_path: Path
+    ) -> None:
+        """F15: guard repair_fails, legacy slot A follow, and real CLI status/log JSON output."""
+        import struct
+
+        # 1. Failed repair through SlotSwitcher.guard() -> no reboot, reports failure.
+        h1 = _make_harness(tmp_path / "f15-repair")
+        h1.boot_backend.autoboot_path.write_bytes(b"corrupt")
+        h1.boot_backend.repair_fails = True
+        h1.boot_backend.partition_walk_slot = "b"
+        h1.boot_backend.simulate_boot()
+        res = h1.make_switcher().guard()
+        assert res["action"] == "autoboot_repair_failed"
+        assert res["reboot"] is False
+
+        # 2. Legacy slot A followed when autoboot.txt points back to slot A.
+        h2 = _make_harness(
+            tmp_path / "f15-legacy",
+            slot_a_kind="legacy",
+            slot_b_confirmed=True,
+            slot_b_release="0.14.0+22222222",
+            slot_b_schema_head=9,
+        )
+        state_doc = json.loads(h2.state_path.read_text("utf-8"))
+        state_doc["confirmed_slot"] = "b"
+        h2.state_path.write_text(json.dumps(state_doc), encoding="utf-8")
+        h2.boot_backend.seed_autoboot("a")
+        h2.boot_backend._booted_slot = "a"
+        h2.boot_backend._is_trial = False
+        g_leg = h2.make_switcher().guard()
+        assert g_leg["action"] == "state_followed_autoboot"
+        assert g_leg["reboot"] is False
+        after_state = json.loads(h2.state_path.read_text("utf-8"))
+        assert after_state["confirmed_slot"] == "a"
+        assert after_state["slots"]["a"]["kind"] == "legacy"
+
+        # 3. Real CLI invocation of `silvasonic-slot --json status` and `log` against FAT32 image.
+        dt_root = tmp_path / "cli-dt"
+        dt_boot = dt_root / "chosen" / "bootloader"
+        dt_boot.mkdir(parents=True)
+        (dt_boot / "partition").write_bytes(struct.pack(">I", 3))
+        (dt_boot / "tryboot").write_bytes(struct.pack(">I", 0))
+
+        fat_img = tmp_path / "cli-bootsel.img"
+        with fat_img.open("wb") as fh:
+            fh.truncate(33 * 1024 * 1024)
+        subprocess.run(
+            ["mkfs.vfat", "-F", "32", "-n", "BOOTSEL", str(fat_img)],
+            check=True,
+            capture_output=True,
+        )
+        ab_src = tmp_path / "ab.txt"
+        from silvasonic_slot.autoboot import autoboot_content_for_slot
+
+        ab_src.write_bytes(autoboot_content_for_slot("a"))
+        subprocess.run(
+            ["mcopy", "-i", str(fat_img), str(ab_src), "::/autoboot.txt"],
+            check=True,
+            capture_output=True,
+        )
+
+        env = dict(os.environ)
+        env["SILVASONIC_SLOT_DT_ROOT"] = str(dt_root)
+        env["SILVASONIC_SLOT_BOOTSEL_DEV"] = str(fat_img)
+        env["SILVASONIC_SLOT_DATA_DIR"] = str(h2.data_dir)
+        proc_st = subprocess.run(
+            [sys.executable, str(SLOT_BIN), "--json", "status"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc_st.returncode == 0, proc_st.stderr
+        st_json = json.loads(proc_st.stdout)
+        assert st_json["booted_slot"] == "a"
+        assert st_json["autoboot_default_slot"] == "a"
+
+        proc_log = subprocess.run(
+            [sys.executable, str(SLOT_BIN), "--json", "log"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc_log.returncode == 0, proc_log.stderr
+        log_json = json.loads(proc_log.stdout)
+        assert isinstance(log_json, list) and len(log_json) >= 1
 
     def test_allow_downgrade_and_schema_head_raise_notice(self, tmp_path: Path) -> None:
         h = _make_harness(tmp_path / "dg", running_release="0.14.0+22222222", db_version=9)
