@@ -3821,6 +3821,34 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#phase-1b-the-first-station-on-ab-slots-to-be-before-2027-01-01" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Phase 1b: The First Station on A/B Slots (TO-BE, before 2027-01-01)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Phase 1b: The First Station on A/B Slots (TO-BE, before 2027-01-01)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#tasks_1" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Tasks
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#phase-2-versioned-images-update-endpoint-to-be" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3833,7 +3861,7 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
-  <a href="#tasks_1" class="md-nav__link">
+  <a href="#tasks_2" class="md-nav__link">
     <span class="md-ellipsis">
       
         Tasks
@@ -3861,7 +3889,7 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
-  <a href="#tasks_2" class="md-nav__link">
+  <a href="#tasks_3" class="md-nav__link">
     <span class="md-ellipsis">
       
         Tasks
@@ -3889,7 +3917,7 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
-  <a href="#tasks_3" class="md-nav__link">
+  <a href="#tasks_4" class="md-nav__link">
     <span class="md-ellipsis">
       
         Tasks
@@ -4844,6 +4872,34 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#phase-1b-the-first-station-on-ab-slots-to-be-before-2027-01-01" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Phase 1b: The First Station on A/B Slots (TO-BE, before 2027-01-01)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Phase 1b: The First Station on A/B Slots (TO-BE, before 2027-01-01)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#tasks_1" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Tasks
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#phase-2-versioned-images-update-endpoint-to-be" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -4856,7 +4912,7 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
-  <a href="#tasks_1" class="md-nav__link">
+  <a href="#tasks_2" class="md-nav__link">
     <span class="md-ellipsis">
       
         Tasks
@@ -4884,7 +4940,7 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
-  <a href="#tasks_2" class="md-nav__link">
+  <a href="#tasks_3" class="md-nav__link">
     <span class="md-ellipsis">
       
         Tasks
@@ -4912,7 +4968,7 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
-  <a href="#tasks_3" class="md-nav__link">
+  <a href="#tasks_4" class="md-nav__link">
     <span class="md-ellipsis">
       
         Tasks
@@ -4983,7 +5039,7 @@
 <h1 id="milestone-v0140-rollout-updates">Milestone v0.14.0 — Rollout &amp; Updates<a class="headerlink" href="#milestone-v0140-rollout-updates" title="Permanent link">&para;</a></h1>
 <blockquote>
 <p><strong>Target:</strong> v0.14.0 — A station is installed from one image and updates itself in place, with a way back</p>
-<p><strong>Status:</strong> ⏳ Planned</p>
+<p><strong>Status:</strong> 🔨 In Progress — the first station's A/B slots before 2027-01-01 (<a href="../../../adr/0044-rollout-and-updates/">ADR-0044 §5</a>, proposed 2026-12-22; nothing built yet); the update server, the channels, the automatic mode and the update screens stay deferred until after the MVP</p>
 <p><strong>References:</strong> <a href="../../../adr/0044-rollout-and-updates/">ADR-0044</a>, <a href="../../../adr/0033-unified-naming-and-global-identifiers/">ADR-0033</a>, <a href="../../../adr/0037-sqlite-station-database/">ADR-0037</a>, <a href="../../../adr/0038-connection-classes-and-upload-path/">ADR-0038</a>, <a href="../../../adr/0039-schema-migrations/">ADR-0039</a>, <a href="../../../adr/0048-network-setup-wifi/">ADR-0048</a>, <a href="../../../adr/0049-reference-hardware-media-and-platforms/">ADR-0049</a>, <a href="../../../deployment/">Deployment</a>, <a href="../../release_checklist/">Release Checklist</a>, <a href="https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md">ROADMAP.md</a></p>
 <p><strong>User Stories:</strong> <code>n/a</code></p>
 </blockquote>
@@ -4992,7 +5048,8 @@
 <p><strong>AS-IS:</strong> Today a station is updated by <code>git pull</code>, <code>just build</code> and <code>just start</code> on the device, and the images are built there. That is fine for development and not for a station in the field.</p>
 <p><strong>TO-BE:</strong> This milestone executes <strong>right after v0.13.0 and ahead of v0.12.0</strong> (keeping its number so links stay stable) and implements <a href="../../../adr/0044-rollout-and-updates/">ADR-0044</a>: CI-built read-only A/B operating system images for Raspberry Pi 5, signed RAUC bundles published on <code>updates.silvasonic.de</code>, automatic outbound HTTPS pull updates (<code>auto</code> default, user opt-out), hardware-watchdog fallback and automatic pre-migration database restore.</p>
 <p>Kyell decided on 2026-12-05 (formalised in <a href="../../../adr/0044-rollout-and-updates/">ADR-0044</a>, accepted 2026-12-09) that a Raspberry Pi 5 station runs a read-only A/B OS image from its first installation on. On the reference hardware (<a href="../../../adr/0049-reference-hardware-media-and-platforms/">ADR-0049</a>) the image is written onto the endurance SD card; on the larger NVMe configuration it is written over USB (<code>rpiboot</code>). General Linux installations (Debian, Ubuntu, Mint, Fedora on <code>x86_64</code>/<code>arm64</code>, ADR-0049 §2.4) install the lockfile venv and native systemd units without A/B slots. One-level full <code>.raucb</code> bundles are the accepted baseline unless the v0.13.0 Phase 1 <code>udev</code>-Recorder reboot measurement reveals an unexpectedly large recording gap. The four-partition layout (<code>boot</code> + <code>slot-a</code> + <code>slot-b</code> + <code>data</code>) is drawn forward to before 2027-01-01 (<a href="../milestone_0_13_0/">v0.13.0</a>).</p>
-<p>Until this milestone builds the image, the measurement device runs a stock Raspberry Pi OS, flashed the same way (<a href="https://github.com/kyellsen/silvasonic/blob/main/deploy/prototype/README.md">Prototype Station</a>), and later receives the first A/B image onto its system slots without touching <code>data</code>.</p>
+<p><strong>Changed on 2026-12-22 (owner; <a href="../../../adr/0044-rollout-and-updates/">ADR-0044 §5</a>, proposed):</strong> the first station runs completely on A/B system slots before 2027-01-01. The amendment corrects the layout for the firmware of the Raspberry Pi 5, which switches slots at partition level and tries a slot once without counting: six partitions (<code>bootsel</code>, <code>data</code>, <code>boot-a</code>, <code>boot-b</code>, <code>root-a</code>, <code>root-b</code>). For this first step a switcher of the repository's own stands in RAUC's place, the image is built in the repository from pinned packages and the installer, and an update is started by the operator with a signed local file. Phase 1b below is that step. In Phases 2 to 4 every task that names the update server, a channel, the offline root CA, the automatic mode or a screen stays deferred (ADR-0044 §5.1); a task the first step changes carries a note.</p>
+<p>Until this milestone builds the image, the measurement device runs a stock Raspberry Pi OS, flashed the same way (<a href="https://github.com/kyellsen/silvasonic/blob/main/deploy/prototype/README.md">Prototype Station</a>), and later receives the first A/B image onto its system slots without touching <code>data</code>. <em>2026-12-22:</em> how the running station is converted, with its way back, is <a href="../../../adr/0044-rollout-and-updates/">ADR-0044 §5.6</a>: on its own SSD, without a card and with nobody at the device (owner, 2026-12-22).</p>
 <h3 id="prerequisites">Prerequisites<a class="headerlink" href="#prerequisites" title="Permanent link">&para;</a></h3>
 <table>
 <thead>
@@ -5019,12 +5076,41 @@
 <li>[x] <a href="../../../adr/0044-rollout-and-updates/">ADR-0044</a>: rollout, read-only A/B OS images and pull updates (accepted by Kyell on 2026-12-09: RAUC + Pi 5 <code>tryboot</code>, one-level signed <code>.raucb</code> baseline, <code>updates.silvasonic.de</code>, offline Root CA + rotatable signing cert, decoupled <code>silvasonic-updater</code>, strictly local health check, automatic pre-migration DB rollback on slot-A fallback, <code>beta</code> → <code>stable</code> bit-identical promotion with <code>rollout_percent</code>, <code>auto</code> default with <code>notify</code>/<code>manual</code> opt-out, offline/USB <code>.raucb</code> path and local update audit log)</li>
 <li>[x] The A/B operating system image belongs in v1.0.0, from the first installed station on (Kyell, 2026-12-05)</li>
 <li>[x] Reference station flashes its endurance SD card; the NVMe configuration flashes over USB with <code>rpiboot</code> (<a href="../../../adr/0049-reference-hardware-media-and-platforms/">ADR-0049</a>, reconciling the 2026-12-05 NVMe-only note)</li>
-<li>[ ] Confirm the one-level RAUC baseline against the measured reboot recording gap from <a href="../milestone_0_13_0/">v0.13.0</a> Phase 1</li>
+<li>[x] The one-level bundle confirmed against the measured reboot gap of about 17 s (owner, 2026-12-18; <a href="../../../adr/0056-station-state-layout-for-ab-updates/">ADR-0056 §5</a>, decision 1)</li>
+<li>[x] The first station runs completely on A/B system slots before 2027-01-01 (owner, 2026-12-22)</li>
+<li>[ ] <a href="../../../adr/0044-rollout-and-updates/">ADR-0044 §5</a>, the amendment for that step, decided by the owner with the five questions of its §5.9</li>
 </ul>
 <hr />
-<h2 id="phase-2-versioned-images-update-endpoint-to-be">Phase 2: Versioned Images &amp; Update Endpoint (TO-BE)<a class="headerlink" href="#phase-2-versioned-images-update-endpoint-to-be" title="Permanent link">&para;</a></h2>
-<p><strong>Goal:</strong> A station runs the exact bit-identical signed artifact CI built and soaked on <code>beta</code>.</p>
+<h2 id="phase-1b-the-first-station-on-ab-slots-to-be-before-2027-01-01">Phase 1b: The First Station on A/B Slots (TO-BE, before 2027-01-01)<a class="headerlink" href="#phase-1b-the-first-station-on-ab-slots-to-be-before-2027-01-01" title="Permanent link">&para;</a></h2>
+<p><strong>Goal:</strong> The first station records from a read-only slot, takes an update from a signed local file, and returns to its older slot with its database restored when a trial is not confirmed.</p>
+<p>The packages, their files, proofs, tiers and order are <a href="../../../adr/0044-rollout-and-updates/">ADR-0044 §5.8</a>; dates are targets, not commitments.</p>
 <h3 id="tasks_1">Tasks<a class="headerlink" href="#tasks_1" title="Permanent link">&para;</a></h3>
+<ul>
+<li>[x] ADR-0056 P3 (user 450, directories, mount dependencies), merged 2026-12-23</li>
+<li>[ ] ADR-0056 P6b (the workers' memory class at boot)</li>
+<li>[ ] AB1: the image build — a root from pinned Debian and Raspberry Pi packages plus the installer into that root, read-only, with its boot tree (ADR-0044 §5.3)</li>
+<li>[ ] AB2: the slot bundle (contract <code>slot-bundle</code>, signed) and the switcher <code>silvasonic-slot</code> with its guard, confirmation and deadline (ADR-0044 §5.4, §5.5)</li>
+<li>[ ] AB3: the station VM with a stand-in boot loader, and the slot rehearsal in it (ADR-0044 §5.7; ADR-0056 §6.3)</li>
+<li>[ ] AB4a: shrink and table — the reading and the copies, the system in memory, the station user's number, the thinning and the shrink, the command line, the GPT, each with its way back (ADR-0044 §5.6, steps 0 to 5)</li>
+<li>[ ] AB4b: today's system as the first slot, the image as the second, the first trial, retiring today's system (ADR-0044 §5.6, steps 6 to 12)</li>
+<li>[ ] AB5: the acceptance check on an image station</li>
+<li>[ ] The conversion of the first station, step by step, each step after its case in the VM was green and seen to fail once (ADR-0044 §5.6, §5.7)</li>
+<li>[ ] The real <code>tryboot</code> rehearsed on the station's SSD, in trials that end in today's system (ADR-0044 §5.6, step 8)</li>
+<li>
+<p>[ ] The trial that counts, not started after 2026-12-30, and the first update from a local file</p>
+</li>
+<li>
+<p>[ ] AB6, after the first step: a rollback by the operator across a schema change — the reverse of a trial's restore when that trial is not confirmed (ADR-0044 §5.4). Until it is merged the switcher refuses that rollback; when it is due is the owner's question (ADR-0044 §5.9, 4)</p>
+</li>
+</ul>
+<p><strong>Not in this step</strong> (ADR-0044 §5.1): a rollback by the operator to a slot with a lower schema head (AB6), flashing a fresh medium, the update server and pulling, channels and the staged rollout, the offline root CA (a bundle is signed all the same), the modes <code>auto</code> and <code>notify</code>, the update screens, RAUC, the image build in CI on a tag.</p>
+<hr />
+<h2 id="phase-2-versioned-images-update-endpoint-to-be">Phase 2: Versioned Images &amp; Update Endpoint (TO-BE)<a class="headerlink" href="#phase-2-versioned-images-update-endpoint-to-be" title="Permanent link">&para;</a></h2>
+<blockquote>
+<p><em>2026-12-22:</em> deferred with the update server (ADR-0044 §5.1), except that every bundle is signed from the first update on; the first key is the owner's question (ADR-0044 §5.9, 2).</p>
+</blockquote>
+<p><strong>Goal:</strong> A station runs the exact bit-identical signed artifact CI built and soaked on <code>beta</code>.</p>
+<h3 id="tasks_2">Tasks<a class="headerlink" href="#tasks_2" title="Permanent link">&para;</a></h3>
 <ul>
 <li>[ ] Reproducible lockfile install verified across every station package (<code>uv sync --frozen</code>; BirdNET no longer installs past <code>uv.lock</code>)</li>
 <li>[ ] Offline Root CA (15–20 year lifetime) + rotatable intermediate signing certificate workflow for RAUC <code>.raucb</code> bundles</li>
@@ -5035,10 +5121,10 @@
 <hr />
 <h2 id="phase-3-installation-to-be">Phase 3: Installation (TO-BE)<a class="headerlink" href="#phase-3-installation-to-be" title="Permanent link">&para;</a></h2>
 <p><strong>Goal:</strong> A fresh Raspberry Pi 5 becomes a running station by writing one image to its SD card or NVMe.</p>
-<h3 id="tasks_2">Tasks<a class="headerlink" href="#tasks_2" title="Permanent link">&para;</a></h3>
+<h3 id="tasks_3">Tasks<a class="headerlink" href="#tasks_3" title="Permanent link">&para;</a></h3>
 <ul>
-<li>[ ] Image build (<code>rpi-image-gen</code>): read-only OS slot, native systemd units, lockfile venv and static Station app (no Podman or station containers); <code>boot</code> + <code>slot-a</code> (10–12 GB) + <code>slot-b</code> (10–12 GB) + <code>data</code> partition (created/expanded on first boot, or preserving an existing <code>data</code> partition from the 2027-01-01 rollout)</li>
-<li>[ ] One command writes the image to SD card or over USB (<code>rpiboot</code>) for NVMe and sets bootloader boot order; <code>scripts/flash_station.py</code> is its starting point</li>
+<li>[ ] Image build (<code>rpi-image-gen</code>): read-only OS slot, native systemd units, lockfile venv and static Station app (no Podman or station containers); <code>boot</code> + <code>slot-a</code> (10–12 GB) + <code>slot-b</code> (10–12 GB) + <code>data</code> partition (created/expanded on first boot, or preserving an existing <code>data</code> partition from the 2027-01-01 rollout) — <em>2026-12-22:</em> the table is the six partitions of ADR-0044 §5.2, with roots of 12 GiB; the first images are built by AB1 of Phase 1b, and <code>rpi-image-gen</code> is decided again with the build in CI (ADR-0044 §5.3)</li>
+<li>[ ] One command writes the image to SD card or over USB (<code>rpiboot</code>) for NVMe and sets bootloader boot order; <code>scripts/flash_station.py</code> is its starting point — <em>2026-12-22:</em> writing a fresh medium with the six partitions waits for the first station that is flashed fresh (ADR-0044 §5.1); the first station is converted where it stands</li>
 <li>[ ] First boot on <code>data</code>: station UUID, per-unit <code>setup_code</code> (ADR-0034), per-unit setup AP password (ADR-0048)</li>
 <li>[ ] Per-station configuration (name, coordinates) separated from shared defaults (carried over from former v1.0.0 Phase 2)</li>
 <li>[ ] <code>docs/deployment/</code> describes Pi 5 appliance flashing and general Linux installation, replacing its placeholder</li>
@@ -5046,15 +5132,15 @@
 <hr />
 <h2 id="phase-4-update-rollback-user-controls-to-be">Phase 4: Update, Rollback &amp; User Controls (TO-BE)<a class="headerlink" href="#phase-4-update-rollback-user-controls-to-be" title="Permanent link">&para;</a></h2>
 <p><strong>Goal:</strong> An update either confirms locally healthy on the new slot or returns automatically to the previous slot with its pre-migration database intact and recording continuing.</p>
-<h3 id="tasks_3">Tasks<a class="headerlink" href="#tasks_3" title="Permanent link">&para;</a></h3>
+<h3 id="tasks_4">Tasks<a class="headerlink" href="#tasks_4" title="Permanent link">&para;</a></h3>
 <ul>
 <li>[ ] Decoupled pull updater (<code>silvasonic-updater.timer</code> + <code>rauc</code>), independent of Station API and Controller; verifies bundle signature and enforces software anti-rollback (<code>version &gt;= installed</code> in <code>auto</code> mode)</li>
-<li>[ ] Pre-switch safety: <code>VACUUM INTO</code> pre-migration backup on <code>data</code> (ADR-0037) + atomic <code>pending_upgrade.json</code> marker; refuse switch on critical disk pressure, failed backup or metered uplink (ADR-0038)</li>
-<li>[ ] Strictly local slot confirmation (<code>rauc status mark-good</code>): OS boot + DB migration + Recorder writes real audio samples + local Station API healthy (never depends on internet connectivity)</li>
-<li>[ ] Automatic slot-A fallback restore: early one-shot boot unit on slot A detects an unfinished <code>pending_upgrade.json</code> after a watchdog reset and restores the pre-migration SQLite backup before any database client starts (closes the ADR-0039 exit-code-4 gap)</li>
-<li>[ ] Offline / USB / GUI update feeds the exact same signed <code>.raucb</code> bundle into RAUC</li>
+<li>[ ] Pre-switch safety: <code>VACUUM INTO</code> pre-migration backup on <code>data</code> (ADR-0037) + atomic <code>pending_upgrade.json</code> marker; refuse switch on critical disk pressure, failed backup or metered uplink (ADR-0038) — <em>2026-12-22:</em> the backup and its record are the migration step's journal, built (ADR-0056 P1); no <code>pending_upgrade.json</code> is built; the refusals before a switch are step 1 of ADR-0044 §5.4</li>
+<li>[ ] Strictly local slot confirmation (<code>rauc status mark-good</code>): OS boot + DB migration + Recorder writes real audio samples + local Station API healthy (never depends on internet connectivity) — <em>2026-12-22:</em> in the first step the confirmation is one write to <code>autoboot.txt</code> by the switcher, after the two limits of ADR-0044 §5.5 (AB2, AB5)</li>
+<li>[ ] Automatic slot-A fallback restore: early one-shot boot unit on slot A detects an unfinished <code>pending_upgrade.json</code> after a watchdog reset and restores the pre-migration SQLite backup before any database client starts (closes the ADR-0039 exit-code-4 gap) — <em>2026-12-22:</em> the unit is <code>silvasonic-database-recover.service</code>, built for the tarball path (ADR-0056 P1); it decides from the database version and the journal, and its proof on two slots is the slot rehearsal (AB3)</li>
+<li>[ ] Offline / USB / GUI update feeds the exact same signed <code>.raucb</code> bundle into RAUC — <em>2026-12-22:</em> the first step has this path only, with a signed slot bundle and the switcher's command line (ADR-0044 §5.4)</li>
 <li>[ ] User controls &amp; visibility: <code>auto</code> (default) / <code>notify</code> / <code>manual</code> setting, configurable reboot window, local update audit log on <code>data</code> (shown in UI and fleet report), one-click "Boot previous version" rollback in UI</li>
-<li>[ ] Hardware acceptance test on reference Pi 5: install → configure → update → forced failure + automatic watchdog fallback to slot A with DB restore → power cut mid-slot-write → offline <code>.raucb</code> update</li>
+<li>[ ] Hardware acceptance test on reference Pi 5: install → configure → update → forced failure + automatic watchdog fallback to slot A with DB restore → power cut mid-slot-write → offline <code>.raucb</code> update — <em>2026-12-22:</em> for the first station this is steps 8 to 10 of the conversion, on its own SSD; the power cut is shown in the VM only (ADR-0044 §5.6, §5.7)</li>
 </ul>
 <hr />
 <h2 id="network-setup-wi-fi-adr-0048">Network Setup: Wi-Fi (ADR-0048)<a class="headerlink" href="#network-setup-wi-fi-adr-0048" title="Permanent link">&para;</a></h2>
@@ -5062,7 +5148,7 @@
 <p><strong>TO-BE.</strong> Added on 2026-12-06 with the acceptance of <a href="../../../adr/0048-network-setup-wifi/">ADR-0048</a>.</p>
 </blockquote>
 <ul>
-<li>[ ] A/B image: NetworkManager's profiles and the Wi-Fi country live on the persistent <code>data</code> partition (ADR-0044)</li>
+<li>[ ] A/B image: NetworkManager's profiles and the Wi-Fi country live on the persistent <code>data</code> partition (ADR-0044) — <em>2026-12-22:</em> under <code>host/</code> on <code>data</code>, the profiles bound at NetworkManager's path and the country set at boot (ADR-0044 §5.3)</li>
 <li>[ ] The installer asks for the Wi-Fi country and, optionally, the first network</li>
 <li>[ ] Each unit gets the password of its setup access point, printed on the unit</li>
 </ul>
