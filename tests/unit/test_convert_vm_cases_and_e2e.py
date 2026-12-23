@@ -55,6 +55,8 @@ class _FakeVMHarness:
             return (3, "inactive", "") if self.fault == "timer_removed" else (0, "active", "")
         if "step0" in joined:
             return 0, '{"fsck_ro_elapsed_s": 1.25}', ""
+        if "step1" in joined and "verify" in joined:
+            return 0, '{"status": "proven_in_memroot", "proof_token": "deadbeef1234"}', ""
         return 0, "ok", ""
 
     def wait_for_ssh(self, *, timeout_s: float = 60.0) -> bool:

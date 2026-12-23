@@ -121,29 +121,39 @@ sudo python3 deploy/convert/convert.py \
 
 ### 2. Reconnect over SSH and verify read-only
 
-Reconnect to the station over SSH. Your SSH client **must accept the pinned host keys without a warning**. Inside the memory system, run the strictly read-only verification (this **never stops** the dead-man timer and passes `-n` to `e2fsck`):
+Reconnect to the station over SSH. Your SSH client **must accept the pinned host keys without a warning**. Inside the memory system, run the strictly read-only verification (state is staged at `/etc/silvasonic-convert` so `/run` carried across `soft-reboot` cannot shadow it; this **never stops** the dead-man timer and passes `-n` to `e2fsck`):
 
 ```bash
 sudo python3 /opt/silvasonic-convert/convert.py \
-  --state-dir /run/silvasonic-convert \
+  --state-dir /etc/silvasonic-convert \
   --disk <disk> --root-part <root-part> \
   step1 --phase verify
 ```
 
-Then run with `--apply`:
+Then run with `--apply` and note the printed **proof token** before the station reboots:
 
 ```bash
 sudo python3 /opt/silvasonic-convert/convert.py \
-  --state-dir /run/silvasonic-convert \
+  --state-dir /etc/silvasonic-convert \
   --disk <disk> --root-part <root-part> \
   --apply step1 --phase verify
+```
+
+### 3. Confirm Step 1 on the host after reboot
+
+Because `/run/nextroot` lives in RAM, persist the proof into `/var/lib/silvasonic-convert/state.json` once today's system is back online:
+
+```bash
+sudo python3 deploy/convert/convert.py \
+  --apply step1 --phase confirm --proof <proof-token>
 ```
 
 **What must be seen before moving on:**
 
 - SSH connected cleanly with the pinned host keys.
-- `e2fsck -f -n` reported `clean` (exit `0`) or `corrected` (exit `1`), confirming `<root-part>` was completely unmounted and free (A-25).
+- `step1 --phase verify` confirmed `<root-part>` was completely unmounted (checked via `/proc/mounts`, A-25) and strictly read-only `e2fsck -f -n` reported `clean` (exit `0`, no writes).
 - The station rebooted back into today's system and resumed recording.
+- `status` shows `Step 1 (step1): proven` after running `step1 --phase confirm`.
 - Note the measured dry-run duration.
 
 ---
@@ -211,25 +221,35 @@ Reconnect over SSH into the memory system. Preview the shrink plan:
 
 ```bash
 sudo python3 /opt/silvasonic-convert/convert.py \
-  --state-dir /run/silvasonic-convert \
+  --state-dir /etc/silvasonic-convert \
   --disk <disk> --root-part <root-part> \
   step3 --phase execute
 ```
 
-Start the shrink with explicit `--confirm-memroot` and `--apply`. As its **last act before the first write**, the tool stops the 20-minute dead-man timer, verifies it is inactive, detaches from your SSH session, runs `e2fsck -f -p` -> `resize2fs` -> `e2fsck -f -p`, and reboots automatically whether it succeeded or failed:
+Start the shrink with explicit `--confirm-memroot` and `--apply`. Before touching the disk, the tool arms an independent PID 1 fallback reboot timer (`systemd-run --on-active=120min`), then as its **last act before the first write** stops the 20-minute dead-man timer and verifies it is inactive. It ignores `SIGHUP` and `SIGINT`, spawns `e2fsck -f -p` and `resize2fs` in a detached session (`start_new_session=True`), runs `e2fsck -f -p` -> `resize2fs` -> `e2fsck -f -p`, and reboots automatically whether it succeeded or failed:
 
 ```bash
 sudo python3 /opt/silvasonic-convert/convert.py \
-  --state-dir /run/silvasonic-convert \
+  --state-dir /etc/silvasonic-convert \
   --disk <disk> --root-part <root-part> \
-  --apply --confirm-memroot step3 --phase execute
+  --apply step3 --phase execute --confirm-memroot
+```
+
+### 3. Confirm Step 3 on the host after reboot
+
+Because `/run/nextroot` lives in RAM, verify the shrunk block count on disk and record Step 3 in `/var/lib/silvasonic-convert/state.json` once today's system is back online:
+
+```bash
+sudo python3 deploy/convert/convert.py \
+  --disk <disk> --root-part <root-part> \
+  --apply step3 --phase confirm
 ```
 
 **What must be seen before moving on:**
 
 - The station reboots back into today's system within your 3x scaled silence threshold and resumes recording.
 - `dumpe2fs -h <root-part>` shows `Block count` equal to `target_layout.new_fs_blocks` in `/var/lib/silvasonic-convert/state.json` (strictly smaller than partition 2's future GPT size).
-- `status` shows `Step 3 (step3): proven` and `Disk fingerprint: MATCH`.
+- `step3 --phase confirm` succeeds and `status` shows `Step 3 (step3): proven` and `Disk fingerprint: MATCH`.
 
 ### Optional way back from Step 3 (before Step 5)
 
@@ -253,7 +273,7 @@ Because Step 4 writes `cmdline.txt` in place on the FAT32 boot partition (data s
 ```bash
 sudo umount /boot/firmware
 sudo python3 deploy/convert/convert.py \
-  --disk <disk> --boot-part <boot-part> \
+  --disk <disk> --boot-part <boot-part> --root-part <root-part> \
   step4
 ```
 
@@ -261,7 +281,7 @@ Apply and remount `/boot/firmware`:
 
 ```bash
 sudo python3 deploy/convert/convert.py \
-  --disk <disk> --boot-part <boot-part> \
+  --disk <disk> --boot-part <boot-part> --root-part <root-part> \
   --apply step4
 sudo mount /boot/firmware
 ```
@@ -303,8 +323,8 @@ sudo systemctl reboot
 Step 5 writes **only** the partition table in ADR-0044 §5.6 order (backup GPT entries -> backup GPT header -> primary GPT entries -> primary GPT header -> protective MBR at sector 0 last). Partitions 3 to 6 are created as table entries only; nothing in the freed room is formatted yet.
 
 ```bash
-sudo python3 deploy/convert/convert.py --disk <disk> step5
-sudo python3 deploy/convert/convert.py --disk <disk> --apply step5
+sudo python3 deploy/convert/convert.py --disk <disk> --root-part <root-part> step5
+sudo python3 deploy/convert/convert.py --disk <disk> --root-part <root-part> --apply step5
 ```
 
 Reboot once so the Raspberry Pi 5 firmware boots from the GPT and the kernel discovers partitions 3 to 6:
@@ -328,8 +348,8 @@ sudo systemctl reboot
 ### Way back from Step 5
 
 ```bash
-sudo python3 deploy/convert/convert.py --disk <disk> step5-rollback
-sudo python3 deploy/convert/convert.py --disk <disk> --apply step5-rollback
+sudo python3 deploy/convert/convert.py --disk <disk> --root-part <root-part> step5-rollback
+sudo python3 deploy/convert/convert.py --disk <disk> --root-part <root-part> --apply step5-rollback
 sudo systemctl reboot
 ```
 
@@ -352,6 +372,6 @@ If the station fails to come back after a step (signaled by the fleet silence al
 | --- | --- | --- |
 | **Step 3:** filesystem damaged by a power cut during `resize2fs` | Run `e2fsck -f` on partition 2 from the workstation; if it cannot be repaired cleanly, flash the stock system and restore your verified copies (recordings of 5 December are preserved in the copies; the ring buffer is lost) | Minutes of exposure after thinning below 2 GiB |
 | **Step 4:** new `cmdline.txt` does not find the root | Mount partition 1 on the workstation and write the saved `boot/cmdline.txt` from your verified copies back into place | Generated from `dumpe2fs` UUID, verified by readback, and exercised in the VM |
-| **Step 5:** firmware does not boot a GPT from this SSD (A-1) | Write the saved original sector 0 (`disk/disk_first_1mib.bin`, first 512 bytes) back to LBA 0 and sync, **then** zero primary GPT (LBA 1..33) and backup GPT (last 33 sectors) — or run `convert.py --disk <usb-disk> --apply step5-rollback` | Published Raspberry Pi 5 A/B setups use GPT on NVMe |
+| **Step 5:** firmware does not boot a GPT from this SSD (A-1) | Confirm the USB block device is the station's SSD and currently holds the GPT (`sfdisk -d <usb-disk>`). From your verified off-station copies, write the first 512 bytes of `disk/disk_first_1mib.bin` back to LBA 0 and sync (`dd if=disk/disk_first_1mib.bin of=<usb-disk> bs=512 count=1 conv=fsync`), **then** zero the primary GPT (LBA 1..33: `dd if=/dev/zero of=<usb-disk> bs=512 seek=1 count=33 conv=fsync`) and the backup GPT (last 33 sectors) | Published Raspberry Pi 5 A/B setups use GPT on NVMe |
 | **Step 6 (AB4b):** firmware does not follow `autoboot.txt` to partition 3 | Mount partition 1 on the workstation and delete `autoboot.txt` | Partition 3 is booted once by number before `autoboot.txt` is written |
 | **After Step 9 (AB4b):** a confirmed slot fails later | Mount partition 1 on the workstation and point `[all]` in `autoboot.txt` at the other slot (`3` or `4`); the switcher's guard adopts it on next boot | Local acceptance check before commit |

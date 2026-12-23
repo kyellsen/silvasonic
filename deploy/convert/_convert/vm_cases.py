@@ -20,6 +20,43 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
+from _convert.common import EXIT_PRECONDITION
+
+#: Default guest device and state paths for AB3's ``station_vm`` rig.
+VM_DISK = "/dev/vda"
+VM_BOOT_PART = "/dev/vda1"
+VM_ROOT_PART = "/dev/vda2"
+VM_HOST_STATE_DIR = "/var/lib/silvasonic-convert"
+VM_MEMROOT_STATE_DIR = "/etc/silvasonic-convert"
+
+
+def _cli(
+    subcommand: str,
+    *sub_args: str,
+    disk: str | None = None,
+    boot_part: str | None = None,
+    root_part: str | None = None,
+    state_dir: str = VM_HOST_STATE_DIR,
+    apply: bool = False,
+    json_out: bool = False,
+) -> list[str]:
+    """Build a valid ``silvasonic-convert`` argv with top-level flags before *subcommand*."""
+    cmd = ["silvasonic-convert"]
+    if disk is not None:
+        cmd.extend(["--disk", disk])
+    if boot_part is not None:
+        cmd.extend(["--boot-part", boot_part])
+    if root_part is not None:
+        cmd.extend(["--root-part", root_part])
+    cmd.extend(["--state-dir", state_dir])
+    if apply:
+        cmd.append("--apply")
+    if json_out:
+        cmd.append("--json")
+    cmd.append(subcommand)
+    cmd.extend(sub_args)
+    return cmd
+
 
 class VMHarness(Protocol):
     """Minimal interface AB3's ``station_vm`` rig provides to each conversion case."""
@@ -83,10 +120,35 @@ class VMCaseSpec:
     run_fault: Callable[[VMHarness], VMFaultResult]
 
 
+def _extract_proof_token(stdout: str) -> str | None:
+    """Extract ``proof_token`` from ``step1 --phase verify --json`` or plain-text output."""
+    text = stdout.strip()
+    if text:
+        try:
+            payload = json.loads(text)
+            if isinstance(payload, dict) and isinstance(payload.get("proof_token"), str):
+                return payload["proof_token"]
+        except json.JSONDecodeError:
+            pass
+        for line in text.splitlines():
+            if "Proof token:" in line:
+                tok = line.split("Proof token:", 1)[1].strip()
+                if tok:
+                    return tok
+    return None
+
+
 def _case_step1_soft_reboot_and_free_root(harness: VMHarness) -> VMCaseResult:
-    """Enter /run/nextroot via soft-reboot, verify SSH + free root + ro e2fsck, plain reboot."""
+    """Enter /run/nextroot via soft-reboot, verify SSH + free root + ro e2fsck, confirm on host."""
     rc, _out, err = harness.exec_guest(
-        ["silvasonic-convert", "step1", "--phase", "prepare", "--apply"]
+        _cli(
+            "step1",
+            "--phase",
+            "prepare",
+            disk=VM_DISK,
+            root_part=VM_ROOT_PART,
+            apply=True,
+        )
     )
     if rc != 0:
         return VMCaseResult(
@@ -96,29 +158,60 @@ def _case_step1_soft_reboot_and_free_root(harness: VMHarness) -> VMCaseResult:
         return VMCaseResult(
             "vm_step1_soft_reboot_and_free_root", False, "SSH did not answer in memory system"
         )
-    rc_mnt, out_mnt, _ = harness.exec_guest(["findmnt", "-rn", "/dev/vda2"])
+    rc_mnt, out_mnt, _ = harness.exec_guest(["findmnt", "-rn", VM_ROOT_PART])
     if rc_mnt == 0 and out_mnt.strip():
         return VMCaseResult(
             "vm_step1_soft_reboot_and_free_root",
             False,
             f"old root still mounted after soft-reboot: {out_mnt}",
         )
-    rc_v, _out_v, err_v = harness.exec_guest(
-        ["silvasonic-convert", "step1", "--phase", "verify", "--apply"]
+    rc_v, out_v, err_v = harness.exec_guest(
+        _cli(
+            "step1",
+            "--phase",
+            "verify",
+            disk=VM_DISK,
+            root_part=VM_ROOT_PART,
+            state_dir=VM_MEMROOT_STATE_DIR,
+            apply=True,
+            json_out=True,
+        )
     )
     if rc_v != 0:
         return VMCaseResult(
             "vm_step1_soft_reboot_and_free_root", False, f"step1 verify failed: {err_v}"
         )
+    proof_token = _extract_proof_token(out_v)
+    if not proof_token:
+        return VMCaseResult(
+            "vm_step1_soft_reboot_and_free_root",
+            False,
+            f"step1 verify did not return a proof token: {out_v!r}",
+        )
     if not harness.wait_for_reboot_to_host(timeout_s=120.0):
         return VMCaseResult(
             "vm_step1_soft_reboot_and_free_root", False, "station did not return after dry run"
+        )
+    rc_c, _out_c, err_c = harness.exec_guest(
+        _cli(
+            "step1",
+            "--phase",
+            "confirm",
+            "--proof",
+            proof_token,
+            state_dir=VM_HOST_STATE_DIR,
+            apply=True,
+        )
+    )
+    if rc_c != 0:
+        return VMCaseResult(
+            "vm_step1_soft_reboot_and_free_root", False, f"step1 confirm failed: {err_c}"
         )
     elapsed = harness.measure_elapsed_s("step1_dry_run")
     return VMCaseResult(
         "vm_step1_soft_reboot_and_free_root",
         True,
-        "soft-reboot, free root, read-only e2fsck, and return boot succeeded",
+        "soft-reboot, free root, read-only e2fsck, return boot, and host confirmation succeeded",
         metrics={"dry_run_elapsed_s": elapsed},
     )
 
@@ -163,7 +256,7 @@ def _fault_step1_deadman_timer_removed(harness: VMHarness) -> VMFaultResult:
 
 def _case_step2_uid450_live_services(harness: VMHarness) -> VMCaseResult:
     """Migrate UID/GID to 450 on live guest and verify network-helper stays root:root."""
-    rc, _out, err = harness.exec_guest(["silvasonic-convert", "step2", "--apply"])
+    rc, _out, err = harness.exec_guest(_cli("step2", state_dir=VM_HOST_STATE_DIR, apply=True))
     if rc != 0:
         return VMCaseResult("vm_step2_uid450_live_services", False, f"step2 failed: {err}")
     rc_st, out_st, _ = harness.exec_guest(
@@ -197,14 +290,31 @@ def _fault_step2_nh_chowned(harness: VMHarness) -> VMFaultResult:
 
 
 def _case_step3_thinning_shrink_and_downtime(harness: VMHarness) -> VMCaseResult:
-    """Measure step 0 ro-fsck, thin tail, shrink in memroot, and record downtime + scale ratio."""
-    rc0, out0, err0 = harness.exec_guest(["silvasonic-convert", "step0", "--json"])
+    """Measure step 0 ro-fsck, thin tail, shrink in memroot, confirm on host, measure downtime."""
+    rc0, out0, err0 = harness.exec_guest(
+        _cli(
+            "step0",
+            disk=VM_DISK,
+            boot_part=VM_BOOT_PART,
+            root_part=VM_ROOT_PART,
+            state_dir=VM_HOST_STATE_DIR,
+            json_out=True,
+        )
+    )
     if rc0 != 0:
         return VMCaseResult("vm_step3_thinning_shrink_and_downtime", False, f"step0 failed: {err0}")
     ro_elapsed = float(json.loads(out0).get("fsck_ro_elapsed_s", 0.0))
 
     rc_p, _op, err_p = harness.exec_guest(
-        ["silvasonic-convert", "step3", "--phase", "prepare", "--apply"]
+        _cli(
+            "step3",
+            "--phase",
+            "prepare",
+            disk=VM_DISK,
+            root_part=VM_ROOT_PART,
+            state_dir=VM_HOST_STATE_DIR,
+            apply=True,
+        )
     )
     if rc_p != 0:
         return VMCaseResult(
@@ -215,7 +325,16 @@ def _case_step3_thinning_shrink_and_downtime(harness: VMHarness) -> VMCaseResult
             "vm_step3_thinning_shrink_and_downtime", False, "SSH unavailable in memroot"
         )
     rc_e, _oe, err_e = harness.exec_guest(
-        ["silvasonic-convert", "step3", "--phase", "execute", "--confirm-memroot", "--apply"]
+        _cli(
+            "step3",
+            "--phase",
+            "execute",
+            "--confirm-memroot",
+            disk=VM_DISK,
+            root_part=VM_ROOT_PART,
+            state_dir=VM_MEMROOT_STATE_DIR,
+            apply=True,
+        )
     )
     if rc_e != 0:
         return VMCaseResult(
@@ -225,12 +344,27 @@ def _case_step3_thinning_shrink_and_downtime(harness: VMHarness) -> VMCaseResult
         return VMCaseResult(
             "vm_step3_thinning_shrink_and_downtime", False, "guest did not boot back after shrink"
         )
+    rc_c, _oc, err_c = harness.exec_guest(
+        _cli(
+            "step3",
+            "--phase",
+            "confirm",
+            disk=VM_DISK,
+            root_part=VM_ROOT_PART,
+            state_dir=VM_HOST_STATE_DIR,
+            apply=True,
+        )
+    )
+    if rc_c != 0:
+        return VMCaseResult(
+            "vm_step3_thinning_shrink_and_downtime", False, f"step3 confirm failed: {err_c}"
+        )
     shrink_elapsed = harness.measure_elapsed_s("step3_shrink")
     ratio = round(shrink_elapsed / ro_elapsed, 2) if ro_elapsed > 0 else None
     return VMCaseResult(
         "vm_step3_thinning_shrink_and_downtime",
         True,
-        "thinning, memroot shrink, and return boot succeeded",
+        "thinning, memroot shrink, return boot, and host confirmation succeeded",
         metrics={
             "vm_ro_fsck_s": ro_elapsed,
             "vm_shrink_s": shrink_elapsed,
@@ -243,13 +377,33 @@ def _fault_step3_skip_thinning_or_active_timer(harness: VMHarness) -> VMFaultRes
     """Case 12 faults: thinning skipped (>2 GiB refused) and timer still active (write refused)."""
     harness.inject_fault("skip_thinning")
     rc1, _o1, e1 = harness.exec_guest(
-        ["silvasonic-convert", "step3", "--phase", "prepare", "--skip-thinning", "--apply"]
+        _cli(
+            "step3",
+            "--phase",
+            "prepare",
+            "--skip-thinning",
+            disk=VM_DISK,
+            root_part=VM_ROOT_PART,
+            state_dir=VM_HOST_STATE_DIR,
+            apply=True,
+        )
     )
     harness.inject_fault("timer_still_active")
     rc2, _o2, e2 = harness.exec_guest(
-        ["silvasonic-convert", "step3", "--phase", "execute", "--confirm-memroot", "--apply"]
+        _cli(
+            "step3",
+            "--phase",
+            "execute",
+            "--confirm-memroot",
+            disk=VM_DISK,
+            root_part=VM_ROOT_PART,
+            state_dir=VM_MEMROOT_STATE_DIR,
+            apply=True,
+        )
     )
-    caught = (rc1 != 0) and (rc2 != 0)
+    skip_caught = rc1 == EXIT_PRECONDITION and ("tail" in e1.lower() or "2 gib" in e1.lower())
+    timer_caught = rc2 == EXIT_PRECONDITION and "timer" in e2.lower()
+    caught = skip_caught and timer_caught
     return VMFaultResult(
         "vm_step3_thinning_shrink_and_downtime",
         "skip_thinning_and_timer_still_active",
@@ -260,7 +414,16 @@ def _fault_step3_skip_thinning_or_active_timer(harness: VMHarness) -> VMFaultRes
 
 def _case_step4_uuid_boot(harness: VMHarness) -> VMCaseResult:
     """Apply step 4 (in-place cmdline.txt + atomic fstab) and prove initramfs boots by UUID."""
-    rc, _out, err = harness.exec_guest(["silvasonic-convert", "step4", "--apply"])
+    rc, _out, err = harness.exec_guest(
+        _cli(
+            "step4",
+            disk=VM_DISK,
+            boot_part=VM_BOOT_PART,
+            root_part=VM_ROOT_PART,
+            state_dir=VM_HOST_STATE_DIR,
+            apply=True,
+        )
+    )
     if rc != 0:
         return VMCaseResult("vm_step4_uuid_boot", False, f"step4 failed: {err}")
     if not harness.wait_for_reboot_to_host(timeout_s=120.0):
@@ -285,7 +448,15 @@ def _case_step5_gpt_boot_and_rollback(harness: VMHarness) -> VMCaseResult:
     freed_offset = 64 * 1024 * 1024
     freed_len = 4096
     before_freed = harness.read_disk_region(freed_offset, freed_len)
-    rc, _out, err = harness.exec_guest(["silvasonic-convert", "step5", "--apply"])
+    rc, _out, err = harness.exec_guest(
+        _cli(
+            "step5",
+            disk=VM_DISK,
+            root_part=VM_ROOT_PART,
+            state_dir=VM_HOST_STATE_DIR,
+            apply=True,
+        )
+    )
     if rc != 0:
         return VMCaseResult("vm_step5_gpt_boot_and_rollback", False, f"step5 failed: {err}")
     after_freed = harness.read_disk_region(freed_offset, freed_len)
@@ -307,11 +478,20 @@ def _case_step5_gpt_boot_and_rollback(harness: VMHarness) -> VMCaseResult:
 def _fault_step5_case12_controls(harness: VMHarness) -> VMFaultResult:
     """Case 12 controls: withheld sector 0 fails rollback; freed-room write detected."""
     harness.inject_fault("sector0_withheld")
-    rc_rb, _o, err_rb = harness.exec_guest(["silvasonic-convert", "step5-rollback", "--apply"])
-    before = b"\x00" * 4096
+    rc_rb, _o, err_rb = harness.exec_guest(
+        _cli(
+            "step5-rollback",
+            disk=VM_DISK,
+            root_part=VM_ROOT_PART,
+            state_dir=VM_HOST_STATE_DIR,
+            apply=True,
+        )
+    )
+    before = harness.read_disk_region(64 * 1024 * 1024, 4096)
     harness.inject_fault("freed_room_written")
     after = harness.read_disk_region(64 * 1024 * 1024, 4096)
-    caught = (rc_rb != 0) and (after != before)
+    rollback_caught = rc_rb == EXIT_PRECONDITION and "sector 0" in err_rb.lower()
+    caught = rollback_caught and (after != before)
     return VMFaultResult(
         "vm_step5_gpt_boot_and_rollback",
         "sector0_withheld_and_freed_room_written",
