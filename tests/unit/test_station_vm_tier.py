@@ -237,10 +237,21 @@ class TestVmSuiteWiring:
         """M2: c2 must prove cut landed mid-migration; c3 must prove .rollback-* at N+1."""
         src = (_ROOT / "tests" / "vm" / "test_station_vm.py").read_text(encoding="utf-8")
         tree = ast.parse(src)
+        module_strings = {
+            target.id: node.value.value
+            for node in tree.body
+            if isinstance(node, ast.Assign)
+            and isinstance(node.value, ast.Constant)
+            and isinstance(node.value.value, str)
+            for target in node.targets
+            if isinstance(target, ast.Name)
+        }
         funcs = {
             node.name: ast.unparse(node) for node in tree.body if isinstance(node, ast.FunctionDef)
         }
         c2 = funcs["test_case_c2_power_cut_during_migration"]
+        for const_name, const_val in module_strings.items():
+            c2 = re.sub(rf"\b{re.escape(const_name)}\b", lambda _m, v=const_val: repr(v), c2)
         assert "migration-journal.json" in c2, "c2 must observe migration-journal intent before cut"
         assert "intent" in c2
         assert "_vm_slow_schema_probe" in c2, "c2 must prove uncommitted migration did not commit"
