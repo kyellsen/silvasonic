@@ -80,6 +80,7 @@ _STAGE1_BASELINE_MEMBERS: list[tuple[str, int, int]] = [
 
 _STAGE2_SYSTEMD_UNITS: tuple[str, ...] = (
     "silvasonic.target",
+    "silvasonic-memory-class.service",
     "silvasonic-database-recover.service",
     "silvasonic-database-migrate.service",
     "silvasonic-controller.service",
@@ -265,7 +266,7 @@ def _make_stage2_fixture(
     # Stage 1 + Stage 2 deploy/native/**
     native = repo / "deploy" / "native"
     native.mkdir(parents=True)
-    for script in ("install.py", "accept_recorder.py", "ram_dropin.py"):
+    for script in ("install.py", "accept_recorder.py"):
         p = native / script
         p.write_text(f"#!/usr/bin/env python3\n# {script}\n", encoding="utf-8")
         p.chmod(0o755)
@@ -540,7 +541,6 @@ class TestStage2ReleasePackaging:
                 "share/config/profiles/ultramic_384_evo.yml",
                 "deploy/native/install.py",
                 "deploy/native/accept_recorder.py",
-                "deploy/native/ram_dropin.py",
                 "deploy/native/systemd/silvasonic-recorder@.service",
                 "deploy/native/systemd/silvasonic-capture.slice",
                 "deploy/native/systemd/silvasonic.slice",
@@ -612,7 +612,11 @@ class TestStage2ReleasePackaging:
             assert by_path["deploy/native/stage2/caddy/Caddyfile"]["kind"] == "config"
             assert by_path["deploy/native/sysusers/silvasonic.conf"]["kind"] == "config"
             assert by_path["deploy/native/stage2/journald/50-silvasonic.conf"]["kind"] == "config"
-            assert by_path["deploy/native/ram_dropin.py"]["executable"] is True
+            assert (
+                by_path["deploy/native/stage2/systemd/silvasonic-memory-class.service"]["kind"]
+                == "systemd_unit"
+            )
+            assert "deploy/native/ram_dropin.py" not in by_path
 
             # Every packed .pyc in python/ and venv/ is listed in manifest with exact size + sha256.
             pyc_members = [n for n in names if n.endswith(".pyc")]
@@ -1045,7 +1049,10 @@ class TestStage2MissingArtifactsAndValidation:
             ("docs/api/openapi.yaml", r"openapi\.yaml"),
             ("config/defaults.yml", r"defaults\.yml"),
             ("web/build/index.html", r"web/index\.html"),
-            ("deploy/native/ram_dropin.py", r"ram_dropin\.py"),
+            (
+                "deploy/native/stage2/systemd/silvasonic-memory-class.service",
+                r"silvasonic-memory-class\.service",
+            ),
             ("deploy/native/systemd/silvasonic.slice", r"silvasonic\.slice"),
             ("deploy/native/stage2/systemd/silvasonic.target", r"silvasonic\.target"),
             (
@@ -1523,3 +1530,10 @@ class TestStage2CliAndFallbacks:
                 ),
                 bytecode_python_executable=Path(sys.executable),
             )
+
+    def test_p6b_r5_stage2_requires_memory_class_unit_and_drops_ram_dropin(self) -> None:
+        """ADR-0044 §5.8 row P6b / R5: builder requires memory-class oneshot, drops ram_dropin."""
+        mem_unit_rel = "deploy/native/stage2/systemd/silvasonic-memory-class.service"
+        assert mem_unit_rel in build_release.REQUIRED_STAGE2_FILES
+        assert "deploy/native/ram_dropin.py" not in build_release.REQUIRED_STAGE2_FILES
+        assert build_release.classify_artifact_kind(mem_unit_rel, stage=2) == "systemd_unit"

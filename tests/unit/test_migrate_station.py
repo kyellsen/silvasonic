@@ -6973,19 +6973,20 @@ class TestMigrateSecretsBoundaryAndDryRun:
             meminfo = fx.root / "proc" / "meminfo"
             orig_meminfo = meminfo.read_bytes()
 
-            # 1. Corrupt managed-host-files.json + missing <root>/proc/meminfo in check -> exit 3.
+            # 1. Corrupt managed-host-files.json in check -> exit 3 (missing meminfo is fine
+            #    since P6b removed install.py's proc/meminfo read).
             managed.write_text("{corrupt-json", encoding="utf-8")
             meminfo.unlink()
             c_chk, o_chk, _ = fx.run_migrate(_check_argv(fx))
             assert c_chk == 3, o_chk
             names = {p["name"] for p in o_chk["failed_preconditions"]}
-            assert names == {"host_meminfo", "managed_host_state"}, o_chk
+            assert names == {"managed_host_state"}, o_chk
 
-            # Restore both and complete forward cleanly.
+            # Restore managed-host-files.json and complete forward cleanly without proc/meminfo.
             managed.write_bytes(orig_managed)
-            meminfo.write_bytes(orig_meminfo)
             c_f, o_f, _ = fx.run_migrate(_forward_argv(fx))
             assert c_f == 0, o_f
+            meminfo.write_bytes(orig_meminfo)
 
             # 2. Corrupt managed-host-files.json before rollback -> exit 3 before stopping units.
             stage2_managed = managed.read_bytes()

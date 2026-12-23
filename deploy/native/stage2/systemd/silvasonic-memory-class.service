@@ -1,0 +1,60 @@
+# Silvasonic Worker Memory Class Configuration (ADR-0056 §2.7, ADR-0044 §5.8 P6b).
+#
+# Runs at boot on stations above the 4 GB class (ConditionMemory=>4096M) before
+# silvasonic-birdnet.service and silvasonic-bats.service and before nothing else.
+# Applies the large-RAM MemoryHigh/MemoryMax limits via systemd's runtime
+# properties (/run/systemd/system.control/) without touching /etc. On <= 4 GB
+# boards the condition skips this unit cleanly and both workers run with their
+# built-in 4 GB unit defaults (448M/512M).
+#
+# No [Install]: both workers pull it in with Wants=, and nothing enables it.
+
+[Unit]
+Description=Silvasonic Worker Memory Class Configuration
+Documentation=https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0056-station-state-layout-for-ab-updates.md
+ConditionMemory=>4096M
+Before=silvasonic-birdnet.service silvasonic-bats.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+
+User=root
+Group=root
+
+ExecStart=/usr/bin/systemctl set-property --runtime silvasonic-birdnet.service MemoryHigh=1024M MemoryMax=1152M
+ExecStart=/usr/bin/systemctl set-property --runtime silvasonic-bats.service MemoryHigh=512M MemoryMax=640M
+
+# Resource Limits & QoS (ADR-0020; short-lived oneshot, same priority tier as DB oneshots)
+MemoryHigh=32M
+MemoryMax=64M
+CPUQuota=50%
+IOWeight=100
+OOMScoreAdjust=300
+Nice=0
+
+# Host hardening (keeps system D-Bus / systemd private socket accessible via AF_UNIX)
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+LockPersonality=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+DevicePolicy=closed
+MemoryDenyWriteExecute=yes
+PrivateNetwork=yes
+IPAddressDeny=any
+RestrictAddressFamilies=AF_UNIX
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=silvasonic-memory-class
