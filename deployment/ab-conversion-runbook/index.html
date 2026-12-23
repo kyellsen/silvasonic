@@ -1,0 +1,5303 @@
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+        <meta name="description" content="Bioacoustic Monitoring System Documentation">
+      
+      
+        <meta name="author" content="Silvasonic Team">
+      
+      
+        <link rel="canonical" href="https://docs.silvasonic.de/deployment/ab-conversion-runbook/">
+      
+      
+      
+      
+        
+      
+      
+      <link rel="icon" href="../../assets/images/favicon.png">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.2">
+    
+    
+      
+        <title>Station A/B Conversion Runbook (Steps 0 to 5) - Silvasonic</title>
+      
+    
+    
+      <link rel="stylesheet" href="../../assets/stylesheets/main.57a0d79d.min.css">
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Roboto:300,300i,400,400i,700,700i%7CRoboto+Mono:400,400i,700,700i&display=fallback">
+        <style>:root{--md-text-font:"Roboto";--md-code-font:"Roboto Mono"}</style>
+      
+    
+    
+    <script>__md_scope=new URL("../..",location),__md_hash=e=>[...e].reduce(((e,_)=>(e<<5)-e+_.charCodeAt(0)),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    
+      
+
+    
+    
+  </head>
+  
+  
+    <body dir="ltr">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer"></label>
+    <div data-md-component="skip">
+      
+        
+        <a href="#station-ab-conversion-runbook-steps-0-to-5" class="md-skip">
+          Skip to content
+        </a>
+      
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+    
+      
+
+  
+
+<header class="md-header md-header--shadow" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href="../.." title="Silvasonic" class="md-header__button md-logo" aria-label="Silvasonic" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            Silvasonic
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              Station A/B Conversion Runbook (Steps 0 to 5)
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+    
+      <script>var palette=__md_get("__palette");if(palette&&palette.color){if("(prefers-color-scheme)"===palette.color.media){var media=matchMedia("(prefers-color-scheme: light)"),input=document.querySelector(media.matches?"[data-md-color-media='(prefers-color-scheme: light)']":"[data-md-color-media='(prefers-color-scheme: dark)']");palette.color.media=input.getAttribute("data-md-color-media"),palette.color.scheme=input.getAttribute("data-md-color-scheme"),palette.color.primary=input.getAttribute("data-md-color-primary"),palette.color.accent=input.getAttribute("data-md-color-accent")}for(var[key,value]of Object.entries(palette.color))document.body.setAttribute("data-md-color-"+key,value)}</script>
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog">
+  <label class="md-search__overlay" for="__search"></label>
+  <div class="md-search__inner" role="search">
+    <form class="md-search__form" name="search">
+      <input type="text" class="md-search__input" name="query" aria-label="Search" placeholder="Search" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" data-md-component="search-query" required>
+      <label class="md-search__icon md-icon" for="__search">
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+      </label>
+      <nav class="md-search__options" aria-label="Search">
+        
+        <button type="reset" class="md-search__icon md-icon" title="Clear" aria-label="Clear" tabindex="-1">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+        </button>
+      </nav>
+      
+    </form>
+    <div class="md-search__output">
+      <div class="md-search__scrollwrap" tabindex="0" data-md-scrollfix>
+        <div class="md-search-result" data-md-component="search-result">
+          <div class="md-search-result__meta">
+            Initializing search
+          </div>
+          <ol class="md-search-result__list" role="presentation"></ol>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+      
+    
+    
+      <div class="md-header__source">
+        <a href="https://github.com/kyellsen/silvasonic" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    GitHub
+  </div>
+</a>
+      </div>
+    
+  </nav>
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+          
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+
+<nav class="md-nav md-nav--primary" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href="../.." title="Silvasonic" class="md-nav__button md-logo" aria-label="Silvasonic" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    Silvasonic
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/kyellsen/silvasonic" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    GitHub
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../.." class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Home
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../AGENTS/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Agents
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../VISION/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Vision
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../ROADMAP/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Roadmap
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../STRUCTURE/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Documentation Structure
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_6" >
+        
+          
+          <label class="md-nav__link" for="__nav_6" id="__nav_6_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Architecture
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_6_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_6">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Architecture
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/filesystem_governance/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Filesystem Governance
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/messaging_patterns/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Messaging Patterns & Protocols
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/port_allocation/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Port Allocation
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/microphone_profiles/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Microphone Profiles
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/lite_station/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Lite Station (Pi Zero 2 W)
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/lifecycle-configuration/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Lifecycle & Configuration
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../api/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Station API
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    
+    
+    
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_6_8" >
+        
+          
+          <label class="md-nav__link" for="__nav_6_8" id="__nav_6_8_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Data Contracts
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_6_8_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_6_8">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Data Contracts
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/contracts/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Overview
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/contracts/recorder_config/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Recorder Config
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/contracts/service_status/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Service Status
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/contracts/segment_journal/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Segment Journal
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/contracts/release_manifest/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Release Manifest
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/contracts/fleet_report/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Fleet Report
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/contracts/migration_journal/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Migration Journal
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/contracts/slot_bundle/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Slot Bundle
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_7" >
+        
+          
+          <label class="md-nav__link" for="__nav_7" id="__nav_7_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Services
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_7_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_7">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Services
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/controller/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Controller Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/database/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Database Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/recorder/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Recorder Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/redis/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Redis Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/processor/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Processor Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/gateway/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Gateway Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/api/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    API Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/web_interface/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Web-Interface Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/frontend_design_system/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    UI/UX Design System
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/frontend_features/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Web-Interface Feature Specs
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/web_interface_shell/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Web-Interface Shell
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/icecast/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Icecast Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/birdnet/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    BirdNET Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/weather/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Weather Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/bats/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Bats Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/tailscale/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Tailscale Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/fleet_agent/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Fleet-Agent Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/fleet/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Fleet Server
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_8" >
+        
+          
+          <label class="md-nav__link" for="__nav_8" id="__nav_8_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Deployment
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_8_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_8">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Deployment
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Overview
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../fleet_server/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Fleet Server
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_9" >
+        
+          
+          <label class="md-nav__link" for="__nav_9" id="__nav_9_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADRs
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_9_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_9">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    ADRs
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../adr/0001-use-uv/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0001: Use uv
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../adr/0002-use-pyproject-toml/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0002: Use pyproject.toml
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../adr/0003-frontend-architecture/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0003: Frontend Architecture
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../adr/0004-use-podman/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0004: Use Podman
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../adr/0005-two-worlds-separation/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0005: Two-Worlds Separation
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../adr/0006-bind-mounts-over-volumes/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0006: Bind Mounts over Volumes
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../adr/0007-rootless-os-compliance/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0007: Rootless OS Compliance
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../adr/0008-domain-driven-isolation/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0008: Domain-Driven Isolation
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../adr/0009-zero-trust-data-sharing/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0009: Zero-Trust Data Sharing
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../adr/0010-naming-conventions/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0010: Naming Conventions
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../adr/0011-audio-recording-strategy/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0011: Audio Recording Strategy
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../adr/0012-use-pydantic/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0012: Use Pydantic
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../adr/0013-tier2-container-management/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0013: Tier 2 Container Management
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../adr/0014-dual-deployment-strategy/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0014: Dual Deployment Strategy
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../adr/0015-nvme-only-storage/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0015: NVMe-Only Storage Policy
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../adr/0016-hybrid-yaml-db-profiles/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0016: Hybrid YAML/DB Profiles
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../adr/0017-service-state-management/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0017: Service State Management
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../adr/0018-worker-pull-orchestration/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0018: Worker Pull Orchestration
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../adr/0019-unified-service-infrastructure/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0019: Unified Service Infrastructure
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../adr/0020-resource-limits-qos/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0020: Resource Limits & QoS
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../adr/0021-frontend-design-system/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0021: Frontend Design System
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../adr/0022-live-log-streaming/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0022: Live Log Streaming
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../adr/0023-configuration-management/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0023: Configuration Management
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../adr/0024-ffmpeg-audio-engine/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0024: FFmpeg Audio Engine
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../adr/0025-recordings-standard-table/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0025: Recordings Standard Table
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../adr/0026-timescaledb-edge-analytics/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0026: TimescaleDB Edge Analytics
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../adr/0027-birdnet-inference-engine/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0027: BirdNET Inference Engine
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../adr/0028-logging-cadence-and-stats/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0028: Logging Cadence & Stats
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../adr/0029-system-worker-orchestration/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0029: System Worker Orchestration
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../adr/0030-database-resilience/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0030: Database Runtime Resilience
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../adr/0031-runtime-tuning-snapshot-refresh/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0031: Runtime Tuning Snapshot Refresh
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../adr/0032-api-first-station-contract/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0032: API-First Station Contract
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../adr/0033-unified-naming-and-global-identifiers/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0033: Unified Naming and Global Identifiers
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../adr/0034-authentication-and-authorization/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0034: Authentication and Authorization
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../adr/0035-https-and-certificates/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0035: HTTPS and Certificates
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../adr/0036-svelte-spa-frontend/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0036: Svelte SPA Frontend
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../adr/0037-sqlite-station-database/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0037: SQLite Station Database
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../adr/0038-connection-classes-and-upload-path/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0038: Connection Classes and Upload Path
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../adr/0039-schema-migrations/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0039: Schema Migrations
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../adr/0040-storage-classes/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0040: Storage
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../adr/0041-service-status-and-logs-without-redis/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0041: Status and Logs without Redis
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../adr/0042-native-units-rust-first/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0042: Native systemd Units & Rust-First
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../adr/0043-python-3-14/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0043: Python 3.14
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../adr/0044-rollout-and-updates/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0044: Rollout, A/B OS Images and Pull Updates
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../adr/0045-rust-signal-kernels/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0045: Rust Signal Kernels
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../adr/0046-permissive-analysis-models/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0046: Permissive Analysis Models
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../adr/0047-fleet-stage-1-status-reports/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0047: Fleet Stage 1 Status Reports
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../adr/0048-network-setup-wifi/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0048: Network Setup of a Station — Wi-Fi
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../adr/0049-reference-hardware-media-and-platforms/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0049: Reference Hardware, Storage Media and Platforms
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../adr/0050-fleet-platform-identity-and-tenancy/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0050: Fleet Platform Identity, Tenancy and Remote Access
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../adr/0051-rust-recorder-and-flac-first-storage/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0051: Native Rust Recorder & FLAC-First Storage
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../adr/0053-environmental-data-model-and-sources/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0053: Environmental Data Model and Sources
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../adr/0055-agent-native-access-mcp/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0055: Agent-Native Access (MCP)
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../adr/0056-station-state-layout-for-ab-updates/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0056: Station State Layout for A/B Updates
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_10" >
+        
+          
+          <label class="md-nav__link" for="__nav_10" id="__nav_10_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Development
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_10_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_10">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Development
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_1_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.1.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_2_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.2.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_3_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.3.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_4_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.4.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_5_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.5.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_6_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.6.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_7_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.7.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_7_1/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.7.1
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_8_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.8.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_8_1/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.8.1
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_9_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.9.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_9_1/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.9.1
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_9_2/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.9.2
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_9_3/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.9.3
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_9_4/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.9.4
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_9_5/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.9.5
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_10_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.10.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_11_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.11.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_12_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.12.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_13_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.13.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_14_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.14.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_15_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.15.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_16_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.16.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_17_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.17.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_1_0_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v1.0.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_1_2_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v1.2.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_fleet_stage_1/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone Fleet Stage 1
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/_template/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone Template
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/commit/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Commit Message Guidelines
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/service_blueprint/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Service Blueprint
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/testing/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Testing Guide
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/release_checklist/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Release Checklist
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/research/prior_art_2026_11/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Prior-Art Survey 2026-11
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/research/bsg_bat_check_2026_12/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    BSG-BAT Model Check 2026-12
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/research/container_exit_inventory/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Container Exit Inventory 2026-12
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_11" >
+        
+          
+          <label class="md-nav__link" for="__nav_11" id="__nav_11_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    User Stories
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_11_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_11">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    User Stories
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user_stories/controller/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Controller
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user_stories/recorder/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Recorder
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user_stories/birdnet/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    BirdNET
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user_stories/bats/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Bats
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user_stories/processor/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Processor
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user_stories/gateway/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Gateway
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user_stories/icecast/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Icecast
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user_stories/cloud_sync/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Cloud Sync
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user_stories/web_interface/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Web-Interface
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user_stories/dashboard/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Dashboard
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user_stories/api/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    API
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../hardware/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Hardware
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../glossary/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Glossary
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#overview-as-is" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Overview (AS-IS)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Overview (AS-IS)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#safety-rules-before-you-begin" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Safety Rules Before You Begin
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#step-0-prepare-read-only-inventory-and-off-station-copies" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Step 0 — Prepare, Read-Only Inventory, and Off-Station Copies
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Step 0 — Prepare, Read-Only Inventory, and Off-Station Copies">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#1-preview-and-run-step-0" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1. Preview and run Step 0
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#2-take-copies-and-verify-them-on-another-machine" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2. Take copies and verify them on another machine
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#step-1-dry-run-of-the-memory-system" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Step 1 — Dry Run of the Memory System
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Step 1 — Dry Run of the Memory System">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#1-build-runnextroot-and-enter-it-via-systemctl-soft-reboot" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1. Build /run/nextroot and enter it via systemctl soft-reboot
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#2-reconnect-over-ssh-and-verify-read-only" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2. Reconnect over SSH and verify read-only
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#3-confirm-step-1-on-the-host-after-reboot" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        3. Confirm Step 1 on the host after reboot
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#step-2-migrate-the-station-user-and-group-to-450" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Step 2 — Migrate the Station User and Group to 450
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Step 2 — Migrate the Station User and Group to 450">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#1-preview-and-apply-step-2" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1. Preview and apply Step 2
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#way-back-from-step-2" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Way back from Step 2
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#step-3-thin-the-tail-and-shrink-the-ext4-filesystem" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Step 3 — Thin the Tail and Shrink the ext4 Filesystem
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Step 3 — Thin the Tail and Shrink the ext4 Filesystem">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#1-thin-the-tail-and-enter-the-memory-system" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1. Thin the tail and enter the memory system
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#2-confirm-inside-the-memory-system-and-run-the-shrink" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2. Confirm inside the memory system and run the shrink
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#3-confirm-step-3-on-the-host-after-reboot" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        3. Confirm Step 3 on the host after reboot
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#optional-way-back-from-step-3-before-step-5" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Optional way back from Step 3 (before Step 5)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#step-4-leave-the-mbr-identifier-uuid-root-and-etcfstab" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Step 4 — Leave the MBR Identifier (UUID Root and /etc/fstab)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Step 4 — Leave the MBR Identifier (UUID Root and /etc/fstab)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#1-unmount-bootfirmware-preview-and-apply-step-4" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1. Unmount /boot/firmware, preview, and apply Step 4
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#way-back-from-step-4" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Way back from Step 4
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#step-5-write-the-six-partition-gpt" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Step 5 — Write the Six-Partition GPT
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Step 5 — Write the Six-Partition GPT">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#1-preview-and-apply-step-5" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1. Preview and apply Step 5
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#way-back-from-step-5" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Way back from Step 5
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#steps-6-to-12-to-be-package-ab4b" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Steps 6 to 12 (TO-BE — Package AB4b)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#repairs-at-a-workstation-adr-0044-56" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Repairs at a Workstation (ADR-0044 §5.6)
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+              <article class="md-content__inner md-typeset">
+                
+                  
+
+
+  
+  
+
+
+<h1 id="station-ab-conversion-runbook-steps-0-to-5">Station A/B Conversion Runbook (Steps 0 to 5)<a class="headerlink" href="#station-ab-conversion-runbook-steps-0-to-5" title="Permanent link">&para;</a></h1>
+<blockquote>
+<p><strong>Status:</strong> Partial (Steps 0 to 5 implemented in package AB4a; Steps 6 to 12 follow in package AB4b)
+<strong>Specification:</strong> <a href="../../adr/0044-rollout-and-updates/#5-amendment-2026-12-22-the-first-station-on-ab-slots">ADR-0044 §5</a></p>
+</blockquote>
+<h2 id="overview-as-is">Overview (AS-IS)<a class="headerlink" href="#overview-as-is" title="Permanent link">&para;</a></h2>
+<p>This runbook guides a single operator who has never run the conversion before through <strong>Steps 0 to 5</strong> of converting a running Raspberry Pi 5 station on an NVMe SSD from its single-root MBR layout to the six-partition GPT layout of ADR-0044 §5.2 — on its own SSD, without inserting an SD card and without standing at the device.</p>
+<p>Every command is provided by <code>deploy/convert/convert.py</code> (Python standard library only, run as <code>root</code> on Debian 13's system Python).</p>
+<h3 id="safety-rules-before-you-begin">Safety Rules Before You Begin<a class="headerlink" href="#safety-rules-before-you-begin" title="Permanent link">&para;</a></h3>
+<ol>
+<li><strong>Preview before every write.</strong> Every command prints its exact plan first and makes <strong>no changes</strong> until you pass <code>--apply</code>. Always run the preview first and read its output.</li>
+<li><strong>State file and disk fingerprint.</strong> Conversion state is stored outside the converted directories in <code>/var/lib/silvasonic-convert/state.json</code>. Each step refuses to run if the previous step is not <code>proven</code>, if off-station copies have not been verified, or if the disk size, partition table, or filesystem identifiers differ from what Step 0 recorded.</li>
+<li><strong>You may pause after any step.</strong> Every step from 0 to 5 ends with today's system running and recording. You can stop after any step for an hour, a day, or a month.</li>
+<li><strong>Device placeholders.</strong> Replace <code>&lt;disk&gt;</code>, <code>&lt;boot-part&gt;</code>, and <code>&lt;root-part&gt;</code> with the station's NVMe block devices (for example <code>/dev/nvme0n1</code>, <code>/dev/nvme0n1p1</code>, <code>/dev/nvme0n1p2</code>).</li>
+<li><strong>Operator window for Step 3 to Step 5.</strong> Steps 3, 4, and 5 modify the filesystem, boot command line, or partition table. Run them only when a person could reach the station with a USB cable and workstation within a day if a rare power cut or firmware issue occurs (ADR-0044 §5.9, question 1).</li>
+<li><strong>Keep the recordings of 5 December.</strong> Whenever a command accepts <code>--keep</code> (repeatable), pass the path(s) to the recordings of 5 December so they are included in the off-station copies and never removed during Step 3 thinning.</li>
+</ol>
+<hr />
+<h2 id="step-0-prepare-read-only-inventory-and-off-station-copies">Step 0 — Prepare, Read-Only Inventory, and Off-Station Copies<a class="headerlink" href="#step-0-prepare-read-only-inventory-and-off-station-copies" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>What stops recording:</strong> Only the tarball release update beforehand (about 0.24 s per microphone); <code>step0</code>, <code>copies</code>, and <code>verify-copies</code> do <strong>not</strong> stop recording.</li>
+<li><strong>Expected duration:</strong> 2 to 5 minutes for <code>step0</code> (dominated by the timed read-only filesystem check), plus network transfer time to copy the backup archive off the station.</li>
+<li><strong>The way back:</strong> Nothing is changed on the disk or root filesystem.</li>
+</ul>
+<h3 id="1-preview-and-run-step-0">1. Preview and run Step 0<a class="headerlink" href="#1-preview-and-run-step-0" title="Permanent link">&para;</a></h3>
+<p>First update the station on the tarball path to the target release (including ADR-0056 P3 and P6b). That release must hold the Janitor's <code>remove-paths</code> command, because Step 3 thins through it; check it with <code>/opt/silvasonic/current/venv/bin/python -m silvasonic.processor.janitor remove-paths --help</code>.</p>
+<p>The conversion tool is no part of a release. Copy it from a checkout of the repository at the tag of that release, and run every command below from the directory you copied it into:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>rsync<span class="w"> </span>-a<span class="w"> </span>--mkpath<span class="w"> </span>deploy/convert/<span class="w"> </span>&lt;station&gt;:silvasonic/deploy/convert/
+</code></pre></div>
+<p>Then inspect the station read-only:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a>sudo<span class="w"> </span>python3<span class="w"> </span>deploy/convert/convert.py<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a><span class="w">  </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span>--boot-part<span class="w"> </span>&lt;boot-part&gt;<span class="w"> </span>--root-part<span class="w"> </span>&lt;root-part&gt;<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a><span class="w">  </span>step0
+</code></pre></div>
+<p>Read the printed plan, then write the Step 0 report and state under <code>/var/lib/silvasonic-convert/</code>:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a>sudo<span class="w"> </span>python3<span class="w"> </span>deploy/convert/convert.py<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a><span class="w">  </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span>--boot-part<span class="w"> </span>&lt;boot-part&gt;<span class="w"> </span>--root-part<span class="w"> </span>&lt;root-part&gt;<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a><span class="w">  </span>--apply<span class="w"> </span>step0
+</code></pre></div>
+<p><strong>What must be seen before moving on:</strong></p>
+<ul>
+<li>Exit code <code>0</code> (no hard blockers). If Step 0 exits with code <code>4</code> (<code>HARD BLOCKERS FOUND</code>), stop immediately and resolve the named blocker (<code>uid_450_taken</code>, <code>ext4_unshrinkable_feature</code>, <code>memory_too_small</code>, <code>unrewritable_mbr_reference</code>, <code>wifi_interface_name_change</code>, or <code>unsupported_logical_sector_size</code> for non-512-byte 4Kn disks).</li>
+<li>Note <code>fsck_ro_elapsed_s</code> in <code>/var/lib/silvasonic-convert/step0_report.json</code>. Multiply the VM rehearsal's Step 3 shrink time by <code>(station fsck_ro_elapsed_s / vm fsck_ro_elapsed_s)</code> to set your <strong>3x silence threshold</strong> before Step 3 (ADR-0044 §5.6).</li>
+<li>Review <code>crontabs</code>, <code>changed_package_files</code>, <code>services</code> (<code>rpi-connect</code>, <code>silvasonic-network-helper</code>), and <code>kernel_watchdog</code> in the report.</li>
+</ul>
+<h3 id="2-take-copies-and-verify-them-on-another-machine">2. Take copies and verify them on another machine<a class="headerlink" href="#2-take-copies-and-verify-them-on-another-machine" title="Permanent link">&para;</a></h3>
+<p>Stage copies in a directory off the converted disk (or pass <code>--fetch-from-here</code> if staging temporarily on the station before transferring them to your workstation with <code>rsync</code>/<code>scp</code>). Include the recordings of 5 December with repeatable <code>--keep</code>:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a>sudo<span class="w"> </span>python3<span class="w"> </span>deploy/convert/convert.py<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a><span class="w">  </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a><span class="w">  </span>copies<span class="w"> </span>--dest<span class="w"> </span>&lt;copies-dir&gt;<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-3-4" name="__codelineno-3-4" href="#__codelineno-3-4"></a><span class="w">  </span>--keep<span class="w"> </span>&lt;path-to-5-december-recordings&gt;<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-3-5" name="__codelineno-3-5" href="#__codelineno-3-5"></a><span class="w">  </span>--fetch-from-here
+</code></pre></div>
+<p>Then run with <code>--apply</code>:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a>sudo<span class="w"> </span>python3<span class="w"> </span>deploy/convert/convert.py<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a><span class="w">  </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span>--apply<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a><span class="w">  </span>copies<span class="w"> </span>--dest<span class="w"> </span>&lt;copies-dir&gt;<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-4-4" name="__codelineno-4-4" href="#__codelineno-4-4"></a><span class="w">  </span>--keep<span class="w"> </span>&lt;path-to-5-december-recordings&gt;<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-4-5" name="__codelineno-4-5" href="#__codelineno-4-5"></a><span class="w">  </span>--fetch-from-here
+</code></pre></div>
+<p>Transfer <code>&lt;copies-dir&gt;</code> off the station to your workstation (and remove any temporary staging directory on the station once verified). On the <strong>workstation</strong>, run:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a>python3<span class="w"> </span>deploy/convert/convert.py<span class="w"> </span>--allow-non-root<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a><span class="w">  </span>verify-copies<span class="w"> </span>--copies-dir<span class="w"> </span>&lt;fetched-copies-dir&gt;
+</code></pre></div>
+<p><strong>What must be seen before moving on:</strong></p>
+<ul>
+<li><code>Verified &lt;N&gt; file(s) ... (SQLite integrity_check=ok).</code></li>
+<li>A 64-character <code>Verification receipt: &lt;receipt-sha256&gt;</code>.</li>
+</ul>
+<p>Record that receipt back on the station (Step 1 onwards refuses until this succeeds):</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a>sudo<span class="w"> </span>python3<span class="w"> </span>deploy/convert/convert.py<span class="w"> </span>--apply<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a><span class="w">  </span>verify-copies<span class="w"> </span>--record-receipt<span class="w"> </span>&lt;receipt-sha256&gt;
+</code></pre></div>
+<p>Confirm with <code>sudo python3 deploy/convert/convert.py --disk &lt;disk&gt; status</code> that <code>Copies verified: True</code> and <code>Step 0 (step0): proven</code>.</p>
+<hr />
+<h2 id="step-1-dry-run-of-the-memory-system">Step 1 — Dry Run of the Memory System<a class="headerlink" href="#step-1-dry-run-of-the-memory-system" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>What stops recording:</strong> Recording stops for the entire memory-system session.</li>
+<li><strong>Expected duration:</strong> 3 to 5 minutes (20 minutes maximum, enforced automatically by the dead-man timer).</li>
+<li><strong>The way back:</strong> Nothing to undo. A plain reboot (or the 20-minute dead-man timer if SSH/Wi-Fi does not come up) returns directly to today's system.</li>
+</ul>
+<p>The memory system is made of whole Debian packages, taken from today's system by its own package database, on a tmpfs of its own (about 170 MiB). Two nets catch a session that goes wrong: the dead-man timer inside it, and the hardware watchdog, which resets the board after 60 seconds when the memory system does not start at all.</p>
+<h3 id="1-build-runnextroot-and-enter-it-via-systemctl-soft-reboot">1. Build <code>/run/nextroot</code> and enter it via <code>systemctl soft-reboot</code><a class="headerlink" href="#1-build-runnextroot-and-enter-it-via-systemctl-soft-reboot" title="Permanent link">&para;</a></h3>
+<p>Preview first:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a>sudo<span class="w"> </span>python3<span class="w"> </span>deploy/convert/convert.py<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-7-2" name="__codelineno-7-2" href="#__codelineno-7-2"></a><span class="w">  </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span>--root-part<span class="w"> </span>&lt;root-part&gt;<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-7-3" name="__codelineno-7-3" href="#__codelineno-7-3"></a><span class="w">  </span>step1<span class="w"> </span>--phase<span class="w"> </span>prepare
+</code></pre></div>
+<p>Apply (builds <code>/run/nextroot</code>, verifies the derived ELF library closure, enables the 20-minute dead-man timer, turns off swap, and executes <code>systemctl soft-reboot</code>):</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a>sudo<span class="w"> </span>python3<span class="w"> </span>deploy/convert/convert.py<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-8-2" name="__codelineno-8-2" href="#__codelineno-8-2"></a><span class="w">  </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span>--root-part<span class="w"> </span>&lt;root-part&gt;<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-8-3" name="__codelineno-8-3" href="#__codelineno-8-3"></a><span class="w">  </span>--apply<span class="w"> </span>step1<span class="w"> </span>--phase<span class="w"> </span>prepare
+</code></pre></div>
+<h3 id="2-reconnect-over-ssh-and-verify-read-only">2. Reconnect over SSH and verify read-only<a class="headerlink" href="#2-reconnect-over-ssh-and-verify-read-only" title="Permanent link">&para;</a></h3>
+<p>Reconnect to the station over SSH. Your SSH client <strong>must accept the pinned host keys without a warning</strong>. Inside the memory system, run the strictly read-only verification (state is staged at <code>/etc/silvasonic-convert</code> so <code>/run</code> carried across <code>soft-reboot</code> cannot shadow it; this <strong>never stops</strong> the dead-man timer and passes <code>-n</code> to <code>e2fsck</code>):</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-9-1" name="__codelineno-9-1" href="#__codelineno-9-1"></a>sudo<span class="w"> </span>python3<span class="w"> </span>/opt/silvasonic-convert/convert.py<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-9-2" name="__codelineno-9-2" href="#__codelineno-9-2"></a><span class="w">  </span>--state-dir<span class="w"> </span>/etc/silvasonic-convert<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-9-3" name="__codelineno-9-3" href="#__codelineno-9-3"></a><span class="w">  </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span>--root-part<span class="w"> </span>&lt;root-part&gt;<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-9-4" name="__codelineno-9-4" href="#__codelineno-9-4"></a><span class="w">  </span>step1<span class="w"> </span>--phase<span class="w"> </span>verify
+</code></pre></div>
+<p>Then run with <code>--apply</code> and note the printed <strong>proof token</strong>; the station reboots 10 seconds after it. Before the check the tool releases what still holds the old root: a swap file on it backs a loop device, and that one a zram device, which <code>swapoff</code> leaves in place. When the partition stays in use the tool says so and writes nothing, and step 3 must not be started:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-10-1" name="__codelineno-10-1" href="#__codelineno-10-1"></a>sudo<span class="w"> </span>python3<span class="w"> </span>/opt/silvasonic-convert/convert.py<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-10-2" name="__codelineno-10-2" href="#__codelineno-10-2"></a><span class="w">  </span>--state-dir<span class="w"> </span>/etc/silvasonic-convert<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-10-3" name="__codelineno-10-3" href="#__codelineno-10-3"></a><span class="w">  </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span>--root-part<span class="w"> </span>&lt;root-part&gt;<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-10-4" name="__codelineno-10-4" href="#__codelineno-10-4"></a><span class="w">  </span>--apply<span class="w"> </span>step1<span class="w"> </span>--phase<span class="w"> </span>verify
+</code></pre></div>
+<h3 id="3-confirm-step-1-on-the-host-after-reboot">3. Confirm Step 1 on the host after reboot<a class="headerlink" href="#3-confirm-step-1-on-the-host-after-reboot" title="Permanent link">&para;</a></h3>
+<p>Because <code>/run/nextroot</code> lives in RAM, persist the proof into <code>/var/lib/silvasonic-convert/state.json</code> once today's system is back online:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-11-1" name="__codelineno-11-1" href="#__codelineno-11-1"></a>sudo<span class="w"> </span>python3<span class="w"> </span>deploy/convert/convert.py<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-11-2" name="__codelineno-11-2" href="#__codelineno-11-2"></a><span class="w">  </span>--apply<span class="w"> </span>step1<span class="w"> </span>--phase<span class="w"> </span>confirm<span class="w"> </span>--proof<span class="w"> </span>&lt;proof-token&gt;
+</code></pre></div>
+<p><strong>What must be seen before moving on:</strong></p>
+<ul>
+<li>SSH connected cleanly with the pinned host keys.</li>
+<li><code>step1 --phase verify</code> confirmed <code>&lt;root-part&gt;</code> was completely unmounted (checked via <code>/proc/mounts</code>, A-25) and strictly read-only <code>e2fsck -f -n</code> reported <code>clean</code> (exit <code>0</code>, no writes).</li>
+<li>The station rebooted back into today's system and resumed recording.</li>
+<li><code>status</code> shows <code>Step 1 (step1): proven</code> after running <code>step1 --phase confirm</code>.</li>
+<li>Note the measured dry-run duration.</li>
+</ul>
+<hr />
+<h2 id="step-2-migrate-the-station-user-and-group-to-450">Step 2 — Migrate the Station User and Group to 450<a class="headerlink" href="#step-2-migrate-the-station-user-and-group-to-450" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>What stops recording:</strong> Station services (<code>silvasonic.target</code> and Recorders) are stopped during the ownership walk and restarted automatically when finished.</li>
+<li><strong>Expected duration:</strong> 1 to 2 minutes (estimated; verify against the VM measurement).</li>
+<li>
+<p><strong>The way back:</strong> Run <code>step2-rollback</code> (uses the exact same engine with <code>450</code> and the original UID/GID exchanged). If interrupted by a power cut mid-walk, simply re-run <code>step2 --apply</code> to complete it.</p>
+</li>
+<li>
+<p><strong>Your session ends.</strong> Where you sign in with the station's own account, its sessions carry the old number and have to go. The tool says so, waits ten seconds, ends them and goes on by itself as <code>silvasonic-convert-step2-run.service</code>. Sign in again and follow its journal. During the step sshd also reads a copy of your keys that belongs to root (<code>/etc/ssh/silvasonic-convert-keys</code>), so that you can sign in at every moment, also after a power cut in the middle; the finished step removes it.</p>
+</li>
+<li><strong>After a power cut in the middle nothing records</strong> until the step is run again: half of the files belong to the old number. Sign in and run it again at once; it goes on where it stopped.</li>
+</ul>
+<h3 id="1-preview-and-apply-step-2">1. Preview and apply Step 2<a class="headerlink" href="#1-preview-and-apply-step-2" title="Permanent link">&para;</a></h3>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-12-1" name="__codelineno-12-1" href="#__codelineno-12-1"></a>sudo<span class="w"> </span>python3<span class="w"> </span>deploy/convert/convert.py<span class="w"> </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span>step2
+<a id="__codelineno-12-2" name="__codelineno-12-2" href="#__codelineno-12-2"></a>sudo<span class="w"> </span>python3<span class="w"> </span>deploy/convert/convert.py<span class="w"> </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span>--apply<span class="w"> </span>step2
+</code></pre></div>
+<p><strong>What must be seen before moving on:</strong></p>
+<ul>
+<li><code>status</code> shows <code>Step 2 (step2): proven</code>.</li>
+<li><code>sudo journalctl -u silvasonic-convert-step2-run</code> ends without an error, if the step ran detached.</li>
+<li><code>id silvasonic</code> reports <code>uid=450(silvasonic) gid=450(silvasonic)</code>.</li>
+<li><code>stat -c '%u:%g %a' /var/lib/silvasonic/network-helper</code> reports <code>0:0 700</code> (stayed root-owned).</li>
+<li>Station services and the Recorders that ran before are active and writing new segments. The tool starts the Recorders by name, since udev starts them only when a microphone appears; a <code>WARNING: not recording after the restart</code> names one that did not come up.</li>
+</ul>
+<h3 id="way-back-from-step-2">Way back from Step 2<a class="headerlink" href="#way-back-from-step-2" title="Permanent link">&para;</a></h3>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-13-1" name="__codelineno-13-1" href="#__codelineno-13-1"></a>sudo<span class="w"> </span>python3<span class="w"> </span>deploy/convert/convert.py<span class="w"> </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span>step2-rollback
+<a id="__codelineno-13-2" name="__codelineno-13-2" href="#__codelineno-13-2"></a>sudo<span class="w"> </span>python3<span class="w"> </span>deploy/convert/convert.py<span class="w"> </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span>--apply<span class="w"> </span>step2-rollback
+</code></pre></div>
+<hr />
+<h2 id="step-3-thin-the-tail-and-shrink-the-ext4-filesystem">Step 3 — Thin the Tail and Shrink the ext4 Filesystem<a class="headerlink" href="#step-3-thin-the-tail-and-shrink-the-ext4-filesystem" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>What stops recording:</strong> Thinning runs while the station records. Recording stops once you enter the memory system until the station reboots after <code>resize2fs</code>.</li>
+<li><strong>Expected duration:</strong> 5 to 15 minutes inside the memory system (compute your exact 3x silence limit from Step 0's <code>fsck_ro_elapsed_s</code> and the VM's Step 3 timing).</li>
+<li><strong>The way back:</strong> None needed before Step 5 — the partition table is untouched and today's system boots cleanly on the smaller filesystem. If you wish to grow ext4 back to fill partition 2 before Step 5, run <code>step3-rollback --apply</code>.</li>
+</ul>
+<blockquote>
+<p><strong>Critical risk note:</strong> A power cut <em>during</em> <code>resize2fs</code> is the one window where filesystem damage can require a workstation repair or reflash from your verified copies. Keep the tail below 2 GiB so this window stays a few minutes.</p>
+</blockquote>
+<h3 id="1-thin-the-tail-and-enter-the-memory-system">1. Thin the tail and enter the memory system<a class="headerlink" href="#1-thin-the-tail-and-enter-the-memory-system" title="Permanent link">&para;</a></h3>
+<p>Always pass <code>--keep</code> for the recordings of 5 December (repeatable for multiple paths):</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-14-1" name="__codelineno-14-1" href="#__codelineno-14-1"></a>sudo<span class="w"> </span>python3<span class="w"> </span>deploy/convert/convert.py<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-14-2" name="__codelineno-14-2" href="#__codelineno-14-2"></a><span class="w">  </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span>--root-part<span class="w"> </span>&lt;root-part&gt;<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-14-3" name="__codelineno-14-3" href="#__codelineno-14-3"></a><span class="w">  </span>step3<span class="w"> </span>--phase<span class="w"> </span>prepare<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-14-4" name="__codelineno-14-4" href="#__codelineno-14-4"></a><span class="w">  </span>--keep<span class="w"> </span>&lt;path-to-5-december-recordings&gt;
+</code></pre></div>
+<p>Preview the thinning and memory-system plan first (before thinning runs, the preview reports the current tail size even if it is above 2 GiB). Then run with <code>--apply</code> to thin through the Janitor, verify the post-thinning remaining tail is <strong>at or below 2 GiB</strong> (the tool refuses to proceed above 2 GiB), build <code>/run/nextroot</code>, and soft-reboot. Only recordings are removed: other files behind the new end are listed by name and size in the plan when the tail is above the limit:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-15-1" name="__codelineno-15-1" href="#__codelineno-15-1"></a>sudo<span class="w"> </span>python3<span class="w"> </span>deploy/convert/convert.py<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-15-2" name="__codelineno-15-2" href="#__codelineno-15-2"></a><span class="w">  </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span>--root-part<span class="w"> </span>&lt;root-part&gt;<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-15-3" name="__codelineno-15-3" href="#__codelineno-15-3"></a><span class="w">  </span>--apply<span class="w"> </span>step3<span class="w"> </span>--phase<span class="w"> </span>prepare<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-15-4" name="__codelineno-15-4" href="#__codelineno-15-4"></a><span class="w">  </span>--keep<span class="w"> </span>&lt;path-to-5-december-recordings&gt;
+</code></pre></div>
+<h3 id="2-confirm-inside-the-memory-system-and-run-the-shrink">2. Confirm inside the memory system and run the shrink<a class="headerlink" href="#2-confirm-inside-the-memory-system-and-run-the-shrink" title="Permanent link">&para;</a></h3>
+<p>Reconnect over SSH into the memory system. Preview the shrink plan:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-16-1" name="__codelineno-16-1" href="#__codelineno-16-1"></a>sudo<span class="w"> </span>python3<span class="w"> </span>/opt/silvasonic-convert/convert.py<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-16-2" name="__codelineno-16-2" href="#__codelineno-16-2"></a><span class="w">  </span>--state-dir<span class="w"> </span>/etc/silvasonic-convert<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-16-3" name="__codelineno-16-3" href="#__codelineno-16-3"></a><span class="w">  </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span>--root-part<span class="w"> </span>&lt;root-part&gt;<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-16-4" name="__codelineno-16-4" href="#__codelineno-16-4"></a><span class="w">  </span>step3<span class="w"> </span>--phase<span class="w"> </span>execute
+</code></pre></div>
+<p>Start the shrink with explicit <code>--confirm-memroot</code> and <code>--apply</code>. Before touching the disk, the tool arms an independent PID 1 fallback reboot timer (<code>systemd-run</code>, timeout scaled from Step 0's <code>fsck_ro_elapsed_s</code>, 30 to 360 minutes), then as its <strong>last act before the first write</strong> stops the 20-minute dead-man timer and verifies it is inactive. It ignores <code>SIGHUP</code> and <code>SIGINT</code>, spawns <code>e2fsck -f -p</code> and <code>resize2fs</code> in a detached session (<code>start_new_session=True</code>), runs <code>e2fsck -f -p</code> -&gt; <code>resize2fs</code> -&gt; <code>e2fsck -f -p</code>, prints a <strong>Step 3 proof token</strong> only if the post-shrink check passed, and reboots automatically whether it succeeded or failed:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-17-1" name="__codelineno-17-1" href="#__codelineno-17-1"></a>sudo<span class="w"> </span>python3<span class="w"> </span>/opt/silvasonic-convert/convert.py<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-17-2" name="__codelineno-17-2" href="#__codelineno-17-2"></a><span class="w">  </span>--state-dir<span class="w"> </span>/etc/silvasonic-convert<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-17-3" name="__codelineno-17-3" href="#__codelineno-17-3"></a><span class="w">  </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span>--root-part<span class="w"> </span>&lt;root-part&gt;<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-17-4" name="__codelineno-17-4" href="#__codelineno-17-4"></a><span class="w">  </span>--apply<span class="w"> </span>step3<span class="w"> </span>--phase<span class="w"> </span>execute<span class="w"> </span>--confirm-memroot
+</code></pre></div>
+<h3 id="3-confirm-step-3-on-the-host-after-reboot">3. Confirm Step 3 on the host after reboot<a class="headerlink" href="#3-confirm-step-3-on-the-host-after-reboot" title="Permanent link">&para;</a></h3>
+<p>Because <code>/run/nextroot</code> lives in RAM, verify the shrunk block count and the clean <strong>proof token</strong> printed by <code>step3 --phase execute</code> to record Step 3 (and its measured duration) in <code>/var/lib/silvasonic-convert/state.json</code> once today's system is back online. If <code>step3 --phase execute</code> did not print a proof token (because <code>resize2fs</code> or the post-shrink <code>e2fsck</code> failed), do <strong>not</strong> proceed — inspect the failure first. The memory system also leaves the token on the disk (<code>/var/lib/silvasonic-convert/step3.proof</code>); where it did, <code>--proof</code> may be left out, for example after a lost connection:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-18-1" name="__codelineno-18-1" href="#__codelineno-18-1"></a>sudo<span class="w"> </span>python3<span class="w"> </span>deploy/convert/convert.py<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-18-2" name="__codelineno-18-2" href="#__codelineno-18-2"></a><span class="w">  </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span>--root-part<span class="w"> </span>&lt;root-part&gt;<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-18-3" name="__codelineno-18-3" href="#__codelineno-18-3"></a><span class="w">  </span>--apply<span class="w"> </span>step3<span class="w"> </span>--phase<span class="w"> </span>confirm<span class="w"> </span>--proof<span class="w"> </span>&lt;proof-token&gt;
+</code></pre></div>
+<p><strong>What must be seen before moving on:</strong></p>
+<ul>
+<li>The station reboots back into today's system within your 3x scaled silence threshold and resumes recording.</li>
+<li><code>dumpe2fs -h &lt;root-part&gt;</code> shows <code>Block count</code> equal to <code>target_layout.new_fs_blocks</code> in <code>/var/lib/silvasonic-convert/state.json</code> (strictly smaller than partition 2's future GPT size).</li>
+<li><code>step3 --phase confirm</code> succeeds and <code>status</code> shows <code>Step 3 (step3): proven</code> and <code>Disk fingerprint: MATCH</code>.</li>
+</ul>
+<h3 id="optional-way-back-from-step-3-before-step-5">Optional way back from Step 3 (before Step 5)<a class="headerlink" href="#optional-way-back-from-step-3-before-step-5" title="Permanent link">&para;</a></h3>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-19-1" name="__codelineno-19-1" href="#__codelineno-19-1"></a>sudo<span class="w"> </span>python3<span class="w"> </span>deploy/convert/convert.py<span class="w"> </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span>--root-part<span class="w"> </span>&lt;root-part&gt;<span class="w"> </span>step3-rollback
+<a id="__codelineno-19-2" name="__codelineno-19-2" href="#__codelineno-19-2"></a>sudo<span class="w"> </span>python3<span class="w"> </span>deploy/convert/convert.py<span class="w"> </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span>--root-part<span class="w"> </span>&lt;root-part&gt;<span class="w"> </span>--apply<span class="w"> </span>step3-rollback
+</code></pre></div>
+<hr />
+<h2 id="step-4-leave-the-mbr-identifier-uuid-root-and-etcfstab">Step 4 — Leave the MBR Identifier (UUID Root and <code>/etc/fstab</code>)<a class="headerlink" href="#step-4-leave-the-mbr-identifier-uuid-root-and-etcfstab" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>What stops recording:</strong> One plain reboot (about 20 seconds).</li>
+<li><strong>Expected duration:</strong> Under 1 minute including the reboot.</li>
+<li><strong>The way back:</strong> Run <code>step4-rollback --apply</code> to write the saved <code>cmdline.txt</code>, <code>/etc/fstab</code>, and any other Step 0 files back in safe order.</li>
+</ul>
+<p>The tool refuses this step when today's system booted without an initramfs: the kernel alone finds a root by <code>PARTUUID=</code>, never by <code>UUID=</code>.</p>
+<p>It also switches <code>cloud-init</code> off (<code>/etc/cloud/cloud-init.disabled</code>). Its seed lies on the boot partition; where it no longer finds it, it treats the station as a new machine and gives it new SSH host keys. The way back removes the file again, unless it was there before.</p>
+<h3 id="1-unmount-bootfirmware-preview-and-apply-step-4">1. Unmount <code>/boot/firmware</code>, preview, and apply Step 4<a class="headerlink" href="#1-unmount-bootfirmware-preview-and-apply-step-4" title="Permanent link">&para;</a></h3>
+<p>Because Step 4 writes <code>cmdline.txt</code> in place on the FAT32 boot partition (data sector first, directory entry second, leaving <code>root=</code> intact even on a power cut between the two writes), unmount <code>/boot/firmware</code> first so the kernel FAT cache does not conflict with raw sector writes:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-20-1" name="__codelineno-20-1" href="#__codelineno-20-1"></a>sudo<span class="w"> </span>umount<span class="w"> </span>/boot/firmware
+<a id="__codelineno-20-2" name="__codelineno-20-2" href="#__codelineno-20-2"></a>sudo<span class="w"> </span>python3<span class="w"> </span>deploy/convert/convert.py<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-20-3" name="__codelineno-20-3" href="#__codelineno-20-3"></a><span class="w">  </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span>--boot-part<span class="w"> </span>&lt;boot-part&gt;<span class="w"> </span>--root-part<span class="w"> </span>&lt;root-part&gt;<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-20-4" name="__codelineno-20-4" href="#__codelineno-20-4"></a><span class="w">  </span>step4
+</code></pre></div>
+<p>Apply and remount <code>/boot/firmware</code>:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-21-1" name="__codelineno-21-1" href="#__codelineno-21-1"></a>sudo<span class="w"> </span>python3<span class="w"> </span>deploy/convert/convert.py<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-21-2" name="__codelineno-21-2" href="#__codelineno-21-2"></a><span class="w">  </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span>--boot-part<span class="w"> </span>&lt;boot-part&gt;<span class="w"> </span>--root-part<span class="w"> </span>&lt;root-part&gt;<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-21-3" name="__codelineno-21-3" href="#__codelineno-21-3"></a><span class="w">  </span>--apply<span class="w"> </span>step4
+<a id="__codelineno-21-4" name="__codelineno-21-4" href="#__codelineno-21-4"></a>sudo<span class="w"> </span>mount<span class="w"> </span>/boot/firmware
+</code></pre></div>
+<p>Reboot once to prove today's initramfs boots from <code>root=UUID=...</code> while the disk still carries its MBR:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-22-1" name="__codelineno-22-1" href="#__codelineno-22-1"></a>sudo<span class="w"> </span>systemctl<span class="w"> </span>reboot
+</code></pre></div>
+<p><strong>What must be seen before moving on:</strong></p>
+<ul>
+<li>The station comes back online and records normally.</li>
+<li><code>cat /proc/cmdline</code> shows <code>root=UUID=&lt;root-fs-uuid&gt;</code> and no <code>PARTUUID=&lt;mbr-id&gt;</code>.</li>
+<li><code>cat /etc/fstab</code> uses <code>UUID=</code> for both <code>/</code> and <code>/boot/firmware</code>.</li>
+<li><code>status</code> shows <code>Step 4 (step4): proven</code>.</li>
+</ul>
+<h3 id="way-back-from-step-4">Way back from Step 4<a class="headerlink" href="#way-back-from-step-4" title="Permanent link">&para;</a></h3>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-23-1" name="__codelineno-23-1" href="#__codelineno-23-1"></a>sudo<span class="w"> </span>umount<span class="w"> </span>/boot/firmware
+<a id="__codelineno-23-2" name="__codelineno-23-2" href="#__codelineno-23-2"></a>sudo<span class="w"> </span>python3<span class="w"> </span>deploy/convert/convert.py<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-23-3" name="__codelineno-23-3" href="#__codelineno-23-3"></a><span class="w">  </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span>--boot-part<span class="w"> </span>&lt;boot-part&gt;<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-23-4" name="__codelineno-23-4" href="#__codelineno-23-4"></a><span class="w">  </span>--apply<span class="w"> </span>step4-rollback
+<a id="__codelineno-23-5" name="__codelineno-23-5" href="#__codelineno-23-5"></a>sudo<span class="w"> </span>mount<span class="w"> </span>/boot/firmware
+<a id="__codelineno-23-6" name="__codelineno-23-6" href="#__codelineno-23-6"></a>sudo<span class="w"> </span>systemctl<span class="w"> </span>reboot
+</code></pre></div>
+<hr />
+<h2 id="step-5-write-the-six-partition-gpt">Step 5 — Write the Six-Partition GPT<a class="headerlink" href="#step-5-write-the-six-partition-gpt" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>What stops recording:</strong> One plain reboot (about 20 seconds).</li>
+<li><strong>Expected duration:</strong> Under 1 minute including the reboot.</li>
+<li><strong>The way back:</strong> Run <code>step5-rollback --apply</code>, which writes the saved original sector 0 back first (synced), then clears both primary and backup GPT copies.</li>
+</ul>
+<h3 id="1-preview-and-apply-step-5">1. Preview and apply Step 5<a class="headerlink" href="#1-preview-and-apply-step-5" title="Permanent link">&para;</a></h3>
+<p>Step 5 writes <strong>only</strong> the partition table in ADR-0044 §5.6 order (backup GPT entries -&gt; backup GPT header -&gt; primary GPT entries -&gt; primary GPT header -&gt; protective MBR at sector 0 last). Partitions 3 to 6 are created as table entries only; nothing in the freed room is formatted yet.</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-24-1" name="__codelineno-24-1" href="#__codelineno-24-1"></a>sudo<span class="w"> </span>python3<span class="w"> </span>deploy/convert/convert.py<span class="w"> </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span>--root-part<span class="w"> </span>&lt;root-part&gt;<span class="w"> </span>step5
+<a id="__codelineno-24-2" name="__codelineno-24-2" href="#__codelineno-24-2"></a>sudo<span class="w"> </span>python3<span class="w"> </span>deploy/convert/convert.py<span class="w"> </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span>--root-part<span class="w"> </span>&lt;root-part&gt;<span class="w"> </span>--apply<span class="w"> </span>step5
+</code></pre></div>
+<p>Reboot once so the Raspberry Pi 5 firmware boots from the GPT and the kernel discovers partitions 3 to 6:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-25-1" name="__codelineno-25-1" href="#__codelineno-25-1"></a>sudo<span class="w"> </span>systemctl<span class="w"> </span>reboot
+</code></pre></div>
+<p><strong>What must be seen before moving on:</strong></p>
+<ul>
+<li>The station boots cleanly from the GPT and resumes recording.</li>
+<li><code>sudo sfdisk -d &lt;disk&gt;</code> shows <code>label: gpt</code> with 6 partitions in exact order:</li>
+<li><code>bootsel</code> (512 MiB, Basic Data, same start as old partition 1)</li>
+<li><code>data</code> (Linux filesystem, same start as old partition 2)</li>
+<li><code>boot-a</code> (512 MiB, Basic Data)</li>
+<li><code>boot-b</code> (512 MiB, Basic Data)</li>
+<li><code>root-a</code> (12 GiB, Linux filesystem)</li>
+<li><code>root-b</code> (12 GiB, Linux filesystem)</li>
+<li><code>status</code> shows <code>Step 5 (step5): proven</code> and <code>Disk fingerprint: MATCH</code>.</li>
+</ul>
+<h3 id="way-back-from-step-5">Way back from Step 5<a class="headerlink" href="#way-back-from-step-5" title="Permanent link">&para;</a></h3>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-26-1" name="__codelineno-26-1" href="#__codelineno-26-1"></a>sudo<span class="w"> </span>python3<span class="w"> </span>deploy/convert/convert.py<span class="w"> </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span>--root-part<span class="w"> </span>&lt;root-part&gt;<span class="w"> </span>step5-rollback
+<a id="__codelineno-26-2" name="__codelineno-26-2" href="#__codelineno-26-2"></a>sudo<span class="w"> </span>python3<span class="w"> </span>deploy/convert/convert.py<span class="w"> </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span>--root-part<span class="w"> </span>&lt;root-part&gt;<span class="w"> </span>--apply<span class="w"> </span>step5-rollback
+<a id="__codelineno-26-3" name="__codelineno-26-3" href="#__codelineno-26-3"></a>sudo<span class="w"> </span>systemctl<span class="w"> </span>reboot
+</code></pre></div>
+<hr />
+<h2 id="steps-6-to-12-to-be-package-ab4b">Steps 6 to 12 (TO-BE — Package AB4b)<a class="headerlink" href="#steps-6-to-12-to-be-package-ab4b" title="Permanent link">&para;</a></h2>
+<p>Steps 6 to 12 (formatting <code>boot-a</code> as slot A, staging the A/B image into slot B, firmware trials, committing slot B, first local update, and retiring today's system) are added to the same tool and runbook by package <strong>AB4b</strong> (ADR-0044 §5.8).</p>
+<hr />
+<h2 id="repairs-at-a-workstation-adr-0044-56">Repairs at a Workstation (ADR-0044 §5.6)<a class="headerlink" href="#repairs-at-a-workstation-adr-0044-56" title="Permanent link">&para;</a></h2>
+<p>If the station fails to come back after a step (signaled by the fleet silence alarm or after exceeding the 3x silence window in Step 3):</p>
+<ol>
+<li><strong>First cycle power.</strong> Until Step 3 (and after any failed trial in Steps 8–10), power-cycling boots today's system directly.</li>
+<li><strong>If power-cycling does not recover the station</strong>, connect the board to a workstation over USB in mass-storage mode (<code>rpiboot</code>, see <code>scripts/flash_station.py</code>) so the NVMe SSD appears as a block device on the workstation, and apply the matching repair below before considering a full reflash:</li>
+</ol>
+<table>
+<thead>
+<tr>
+<th>What failed</th>
+<th>Repair at a workstation</th>
+<th>What makes it rare</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Step 3:</strong> filesystem damaged by a power cut during <code>resize2fs</code></td>
+<td>Run <code>e2fsck -f</code> on partition 2 from the workstation; if it cannot be repaired cleanly, flash the stock system and restore your verified copies (recordings of 5 December are preserved in the copies; the ring buffer is lost)</td>
+<td>Minutes of exposure after thinning below 2 GiB</td>
+</tr>
+<tr>
+<td><strong>Step 4:</strong> new <code>cmdline.txt</code> does not find the root</td>
+<td>Mount partition 1 on the workstation and write the saved <code>boot/cmdline.txt</code> from your verified copies back into place</td>
+<td>Generated from <code>dumpe2fs</code> UUID, verified by readback, and exercised in the VM</td>
+</tr>
+<tr>
+<td><strong>Step 5:</strong> firmware does not boot a GPT from this SSD (A-1)</td>
+<td>Confirm the USB block device is the station's SSD and currently holds the GPT (<code>sfdisk -d &lt;usb-disk&gt;</code>). From your verified off-station copies, write the first 512 bytes of <code>disk/disk_first_1mib.bin</code> back to LBA 0 and sync (<code>dd if=disk/disk_first_1mib.bin of=&lt;usb-disk&gt; bs=512 count=1 conv=fsync</code>), <strong>then</strong> zero the primary GPT (LBA 1..33: <code>dd if=/dev/zero of=&lt;usb-disk&gt; bs=512 seek=1 count=33 conv=fsync</code>) and the backup GPT (last 33 sectors)</td>
+<td>Published Raspberry Pi 5 A/B setups use GPT on NVMe</td>
+</tr>
+<tr>
+<td><strong>Step 6 (AB4b):</strong> firmware does not follow <code>autoboot.txt</code> to partition 3</td>
+<td>Mount partition 1 on the workstation and delete <code>autoboot.txt</code></td>
+<td>Partition 3 is booted once by number before <code>autoboot.txt</code> is written</td>
+</tr>
+<tr>
+<td><strong>After Step 9 (AB4b):</strong> a confirmed slot fails later</td>
+<td>Mount partition 1 on the workstation and point <code>[all]</code> in <code>autoboot.txt</code> at the other slot (<code>3</code> or <code>4</code>); the switcher's guard adopts it on next boot</td>
+<td>Local acceptance check before commit</td>
+</tr>
+</tbody>
+</table>
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+  
+    Made with
+    <a href="https://squidfunk.github.io/mkdocs-material/" target="_blank" rel="noopener">
+      Material for MkDocs
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      <script id="__config" type="application/json">{"annotate": null, "base": "../..", "features": [], "search": "../../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
+    
+    
+      <script src="../../assets/javascripts/bundle.a5f9d56c.min.js"></script>
+      
+    
+  </body>
+</html>
