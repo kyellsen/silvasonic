@@ -253,6 +253,7 @@ def _cmd_step3(args: argparse.Namespace) -> int:
             db_path=common.under_root(args.root, "var/lib/silvasonic/database/silvasonic.db"),
             new_block_count=layout.new_fs_blocks,
             keep_paths=args.keep,
+            root=args.root,
             janitor_python=args.janitor_python,
             max_tail_bytes=args.max_tail_bytes,
             apply=args.apply,

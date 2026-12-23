@@ -125,6 +125,7 @@ def run_step3_prepare(
             db_path=db_path,
             new_block_count=layout.new_fs_blocks,
             keep_paths=keep_paths,
+            root=root,
             janitor_python=janitor_python,
             max_tail_bytes=max_tail_bytes,
             apply=apply,

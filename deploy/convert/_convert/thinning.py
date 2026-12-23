@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import pwd
 import subprocess
 from collections.abc import Sequence
 from pathlib import Path
@@ -64,6 +65,44 @@ def assert_tail_within_limit(
     }
 
 
+def resolve_and_validate_keep_paths(
+    keep_paths: Sequence[Path],
+    *,
+    root: Path | None = None,
+    recordings_dir: Path | None = None,
+) -> list[Path]:
+    """Resolve every ``--keep`` path against *root* (like ``copies``) and verify it exists.
+
+    Raises ``PreconditionError`` before any deletion if any path does not exist (R3 M1).
+    """
+    resolved: list[Path] = []
+    base = root if root is not None else recordings_dir
+    for kp in keep_paths:
+        cand = kp if kp.is_absolute() else ((base / kp) if base is not None else kp)
+        cand_resolved = cand.resolve()
+        if not cand_resolved.exists():
+            raise PreconditionError(
+                f"--keep path does not exist: {kp} (resolved to {cand_resolved}); "
+                "refusing to remove any recordings"
+            )
+        resolved.append(cand_resolved)
+    return resolved
+
+
+def _resolve_db_owner_user(db_path: Path) -> str | None:
+    """Return the non-root owner username of *db_path*, or None if root-owned / unreadable."""
+    try:
+        uid = db_path.stat().st_uid
+    except OSError:
+        return None
+    if uid == 0:
+        return None
+    try:
+        return pwd.getpwuid(uid).pw_name
+    except KeyError:
+        return str(uid)
+
+
 def _invoke_janitor_remove_paths(
     *,
     janitor_python: str,
@@ -72,13 +111,20 @@ def _invoke_janitor_remove_paths(
     candidate_rel_paths: Sequence[str],
     keep_paths: Sequence[Path],
     work_dir: Path,
+    runuser_bin: str = "runuser",
 ) -> dict[str, Any]:
-    """Invoke ``silvasonic.processor.janitor remove-paths`` via subprocess (stdlib-only caller)."""
+    """Invoke ``silvasonic.processor.janitor remove-paths`` via subprocess (stdlib-only caller).
+
+    When running as root (``os.geteuid() == 0``) against a non-root-owned database,
+    drops to the database owner via ``runuser -u <db_owner> -- ...`` so SQLite never
+    creates root-owned ``-wal``/``-shm`` files (R3 L1).
+    """
     work_dir.mkdir(parents=True, exist_ok=True)
     paths_file = work_dir / f"thin_paths_{os.getpid()}.json"
     paths_file.write_text(json.dumps(list(candidate_rel_paths)), encoding="utf-8")
+    os.chmod(paths_file, 0o644)
     try:
-        cmd = [
+        inner_cmd = [
             janitor_python,
             "-m",
             "silvasonic.processor.janitor",
@@ -91,7 +137,9 @@ def _invoke_janitor_remove_paths(
             str(paths_file),
         ]
         for kp in keep_paths:
-            cmd.extend(["--keep", str(kp)])
+            inner_cmd.extend(["--keep", str(kp)])
+        db_owner = _resolve_db_owner_user(db_path) if os.geteuid() == 0 else None
+        cmd = [runuser_bin, "-u", db_owner, "--", *inner_cmd] if db_owner is not None else inner_cmd
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
         if proc.returncode != 0:
             raise ConvertError(
@@ -117,7 +165,9 @@ def run_thinning(
     db_path: Path,
     new_block_count: int,
     keep_paths: Sequence[Path] = (),
+    root: Path | None = None,
     janitor_python: str = DEFAULT_JANITOR_PYTHON,
+    runuser_bin: str = "runuser",
     max_tail_bytes: int = DEFAULT_MAX_TAIL_MOVE_BYTES,
     image_recordings_prefix: str | None = None,
     dumpe2fs_bin: str = "dumpe2fs",
@@ -132,6 +182,11 @@ def run_thinning(
     points at a missing file, and protected, in-buffer, and ``--keep`` files
     are never removed.
     """
+    # Validate and resolve EVERY --keep path BEFORE touching anything (R3 M1)
+    resolved_keeps = resolve_and_validate_keep_paths(
+        keep_paths, root=root, recordings_dir=recordings_dir
+    )
+
     before_blocks, block_size, before_bytes = count_tail_bytes(
         root_part_path, new_block_count=new_block_count, dumpe2fs_bin=dumpe2fs_bin
     )
@@ -191,8 +246,9 @@ def run_thinning(
             db_path=db_path,
             recordings_dir=recordings_dir,
             candidate_rel_paths=candidate_rel_paths,
-            keep_paths=keep_paths,
+            keep_paths=resolved_keeps,
             work_dir=db_path.parent,
+            runuser_bin=runuser_bin,
         )
         emit_kill_point(hook, "step3.thin.after_janitor")
 

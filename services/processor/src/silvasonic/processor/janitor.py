@@ -2485,9 +2485,16 @@ async def remove_recordings_by_paths(
         return outcome
 
     root = recordings_dir.resolve()
-    kept_roots = tuple(
-        (kp if kp.is_absolute() else recordings_dir / kp).resolve() for kp in keep_paths
-    )
+    resolved_keeps: list[Path] = []
+    for kp in keep_paths:
+        cand = (kp if kp.is_absolute() else recordings_dir / kp).resolve()
+        if not cand.exists():
+            raise ValueError(
+                f"--keep path does not exist: {kp} (resolved to {cand}); "
+                "refusing to delete recordings"
+            )
+        resolved_keeps.append(cand)
+    kept_roots = tuple(resolved_keeps)
 
     candidates: list[str] = []
     seen_inputs: set[str] = set()
