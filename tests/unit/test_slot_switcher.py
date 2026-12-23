@@ -739,6 +739,7 @@ class TestStep1RefusalsAndSignatures:
         # 8. Currently in an unconfirmed trial boot (not confirmed slot)
         h = _make_harness(tmp_path / "p8")
         h.boot_backend._is_trial = True
+        h.boot_backend._booted_slot = "b"
         bundle = h.build_bundle()
         before = _snapshot_station(h)
         with pytest.raises(SlotRefusalError, match=r"trial|confirmed") as exc:
@@ -1882,6 +1883,34 @@ class TestConfirmationAndTable2Failures:
         reborn = json.loads(h.state_path.read_text("utf-8"))
         assert reborn["slots"]["a"]["release"] == "0.14.0+22222222"
         assert reborn["slots"]["a"]["built_at"] == "2026-12-21T00:00:00Z"
+
+    def test_confirmed_trial_boot_can_roll_back_and_install_without_another_reboot(
+        self, tmp_path: Path
+    ) -> None:
+        """The device tree says "trial" until the next boot, long after the commit."""
+        for verb in ("rollback", "install"):
+            h = _make_harness(
+                tmp_path / verb,
+                running_release="0.14.0+22222222",
+                running_schema_head=9,
+                db_version=9,
+                slot_b_confirmed=True,
+                slot_b_release="0.14.0+22222222",
+                slot_b_schema_head=9,
+            )
+            state_doc = json.loads(h.state_path.read_text("utf-8"))
+            state_doc["confirmed_slot"] = "b"
+            h.state_path.write_text(json.dumps(state_doc), encoding="utf-8")
+            h.boot_backend.seed_autoboot("b")
+            h.boot_backend._booted_slot = "b"
+            h.boot_backend._is_trial = True
+
+            if verb == "rollback":
+                assert h.make_switcher().rollback()["target_slot"] == "a"
+                assert h.boot_backend.tryboot_armed
+            else:
+                bundle = h.build_bundle(release="0.14.0+22222222")
+                assert h.make_switcher().install(bundle)["target_slot"] == "a"
 
     def test_f8_rollback_and_install_fail_closed_on_corrupt_or_foreign_database(
         self, tmp_path: Path
