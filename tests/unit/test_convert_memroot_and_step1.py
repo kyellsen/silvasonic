@@ -561,8 +561,7 @@ class TestStep1DryRunReadOnlyAndTimerUntouched:
             "operator ALL=(ALL) NOPASSWD: ALL\n", encoding="utf-8"
         )
         (root / "etc/passwd").write_text(
-            "root:x:0:0:root:/root:/bin/bash\n"
-            "operator:x:1000:1000::/home/operator:/bin/bash\n",
+            "root:x:0:0:root:/root:/bin/bash\noperator:x:1000:1000::/home/operator:/bin/bash\n",
             encoding="utf-8",
         )
 
