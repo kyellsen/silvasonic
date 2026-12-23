@@ -781,7 +781,7 @@ def _migrate_uid_gid(
                 migrated_count += 1
 
         if check_processes and login.has_session(src_uid):
-            # Somebody signed in between the last look and the new number: their shell keeps the old.
+            # Somebody signed in just before the new number: their shell keeps the old one.
             login.end_sessions(src_uid, systemctl_bin=systemctl_bin)
 
         # Verify network-helper/ remained root:root
