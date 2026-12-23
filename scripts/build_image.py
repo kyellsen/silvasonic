@@ -1,0 +1,2652 @@
+#!/usr/bin/env python3
+"""Build immutable A/B slot images (``boot.img``, ``root.img``, manifest).
+
+Implements ADR-0044 §5.2, §5.3, §5.7 (cases 1-2), and §5.8 (package AB1).
+
+The build needs no root privileges on the host:
+1. On the host, :class:`ArchiveFetcher` fetches signed ``InRelease`` and
+   ``Packages`` indices strictly from the two allowed archives
+   (``deb.debian.org`` and ``archive.raspberrypi.com``), verifies ``InRelease``
+   signatures with ``gpgv``, verifies every index and ``.deb`` SHA-256,
+   compares the resolved package set against ``deploy/image/packages.lock``
+   (failing with the diff unless ``--update-lock`` is passed), and caches every
+   file under ``--cache-dir`` so repeat builds work offline (``--offline``).
+2. Inside a rootless container (``podman`` preferred, ``docker`` supported)
+   running the pinned Debian 13 builder image with ``--network=none`` and
+   container ``--user=0:0``, the script assembles the empty root from the
+   verified local ``.deb`` cache, installs the Stage 2 release bundle through
+   ``install.py --root``, overlays :data:`ROOT_OVERLAY_TREES`, cleans up all
+   installer artefacts, runs every static check (including the image's own
+   ``systemd-fstab-generator``), and packs ``boot.img`` (FAT32) and ``root.img``
+   (ext4) without host root or loop mounts.
+
+Standard library only (Python 3.12+).
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import dataclasses
+import datetime as dt
+import gzip
+import hashlib
+import json
+import lzma
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.parse
+import urllib.request
+from collections.abc import Callable, Sequence
+from pathlib import Path
+from typing import Any
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+DEPLOY_IMAGE_DIR = PROJECT_ROOT / "deploy" / "image"
+DEFAULT_PACKAGES_FILE = DEPLOY_IMAGE_DIR / "packages.txt"
+DEFAULT_LOCK_FILE = DEPLOY_IMAGE_DIR / "packages.lock"
+DEFAULT_PERSISTENCE_FILE = DEPLOY_IMAGE_DIR / "persistence.tsv"
+DEFAULT_CONFIG_TXT = DEPLOY_IMAGE_DIR / "boot" / "config.txt"
+DEFAULT_SLOT_KEYRING = DEPLOY_IMAGE_DIR / "keyring" / "slot-keyring.pem"
+DEFAULT_DEBIAN_KEYRING = DEPLOY_IMAGE_DIR / "keyrings" / "debian-archive-keyring.gpg"
+DEFAULT_RPI_KEYRING = DEPLOY_IMAGE_DIR / "keyrings" / "raspberrypi-archive-keyring.gpg"
+CONTAINER_DEBIAN_KEYRING = Path("/usr/share/keyrings/debian-archive-keyring.gpg")
+
+#: Exact Debian 13 slim digest shared with ``stage2-bundle.yml`` and ``Containerfile.box``.
+BUILDER_BASE_IMAGE = (
+    "docker.io/library/debian:trixie-slim"
+    "@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0"
+)
+
+#: Partition and A-3 size limits (ADR-0044 §5.2, §5.10 A-3).
+MIB = 1024 * 1024
+GIB = 1024 * 1024 * 1024
+BOOT_PARTITION_BYTES = 512 * MIB
+ROOT_PARTITION_BYTES = 12 * GIB
+ROOT_SIZE_LIMIT_BYTES = 6 * GIB  # ADR-0044 §5.10 A-3
+
+#: Mapping from GPT boot partition number to slot letter (ADR-0044 §5.2).
+BOOT_PARTITION_SLOTS: dict[int, str] = {
+    3: "a",
+    4: "b",
+}
+
+#: Only the two APT archive hosts named in ADR-0044 §5.3 may ever be contacted.
+ALLOWED_ARCHIVE_HOSTS: frozenset[str] = frozenset(
+    {
+        "deb.debian.org",
+        "archive.raspberrypi.com",
+    }
+)
+
+#: Repository trees overlaid into the target root in order (ADR-0044 §5.8).
+#: Package AB2 appends ``Path("deploy/slot")`` as its last commit so the
+#: switcher enters ``root.img`` via one line here.
+ROOT_OVERLAY_TREES: tuple[Path, ...] = (Path("deploy/image/rootfs"),)
+
+
+class ImageBuildError(Exception):
+    """Raised when any image build invariant, lock check, or verification fails."""
+
+
+@dataclasses.dataclass(frozen=True)
+class ArchiveSpec:
+    """One allowed APT archive (ADR-0044 §5.3)."""
+
+    name: str
+    host: str
+    base_url: str
+    suites: tuple[str, ...]
+    components: tuple[str, ...]
+    security_url: str | None = None
+
+    def suite_base_url(self, suite: str) -> str:
+        """Return the base URL serving ``suite``."""
+        if suite.endswith("-security") and self.security_url is not None:
+            return self.security_url
+        return self.base_url
+
+
+ALLOWED_ARCHIVES: dict[str, ArchiveSpec] = {
+    "debian": ArchiveSpec(
+        name="debian",
+        host="deb.debian.org",
+        base_url="https://deb.debian.org/debian",
+        security_url="https://deb.debian.org/debian-security",
+        suites=("trixie", "trixie-updates", "trixie-security"),
+        components=("main", "non-free-firmware"),
+    ),
+    "raspberrypi": ArchiveSpec(
+        name="raspberrypi",
+        host="archive.raspberrypi.com",
+        base_url="https://archive.raspberrypi.com/debian",
+        suites=("trixie",),
+        components=("main",),
+    ),
+}
+
+
+@dataclasses.dataclass(frozen=True)
+class ArchProfile:
+    """Everything that differs between target architectures (R3, ADR-0044 §5.3)."""
+
+    arch: str
+    platform: str
+    deb_arch: str
+    archives: tuple[str, ...]
+    extra_packages: tuple[str, ...]
+    boot_kind: str
+    console_args: tuple[str, ...]
+
+
+#: One short table of every difference between Raspberry Pi 5 (arm64) and Station VM (amd64).
+ARCH_PROFILES: dict[str, ArchProfile] = {
+    "arm64": ArchProfile(
+        arch="arm64",
+        platform="rpi5-arm64",
+        deb_arch="arm64",
+        archives=("debian", "raspberrypi"),
+        extra_packages=(
+            "linux-image-rpi-2712",
+            "raspi-firmware",
+            "rpi-eeprom",
+            "firmware-brcm80211",
+        ),
+        boot_kind="rpi5",
+        console_args=("console=serial0,115200", "console=tty1"),
+    ),
+    "amd64": ArchProfile(
+        arch="amd64",
+        platform="vm-amd64",
+        deb_arch="amd64",
+        archives=("debian",),
+        extra_packages=("linux-image-amd64",),
+        boot_kind="vm-debian",
+        console_args=("console=ttyS0,115200", "console=tty0"),
+    ),
+}
+
+MACHINE_TO_ARCH: dict[str, str] = {
+    "aarch64": "arm64",
+    "arm64": "arm64",
+    "x86_64": "amd64",
+    "amd64": "amd64",
+}
+
+
+@dataclasses.dataclass(frozen=True)
+class FixedAccount:
+    """Numeric account ID pinned across slots (ADR-0044 §5.3, A-24)."""
+
+    name: str
+    uid: int | None  # None for group-only entries (e.g. systemd-journal)
+    gid: int
+
+
+FIXED_ACCOUNTS: tuple[FixedAccount, ...] = (
+    FixedAccount(name="root", uid=0, gid=0),
+    FixedAccount(name="silvasonic", uid=450, gid=450),
+    FixedAccount(name="caddy", uid=451, gid=451),
+    FixedAccount(name="systemd-timesync", uid=452, gid=452),
+    FixedAccount(name="systemd-journal", uid=None, gid=453),
+    FixedAccount(name="station", uid=1000, gid=1000),
+)
+
+FIXED_UIDS: dict[str, int] = {a.name: a.uid for a in FIXED_ACCOUNTS if a.uid is not None}
+FIXED_GIDS: dict[str, int] = {a.name: a.gid for a in FIXED_ACCOUNTS}
+
+
+@dataclasses.dataclass(frozen=True)
+class TmpfsMount:
+    """Volatile in-memory writable mount for a read-only root (ADR-0044 §5.3)."""
+
+    target: str
+    options: str
+
+
+VOLATILE_TMPFS_MOUNTS: tuple[TmpfsMount, ...] = (
+    TmpfsMount("/tmp", "defaults,nosuid,nodev,mode=1777,size=256M"),
+    TmpfsMount("/var/tmp", "defaults,nosuid,nodev,mode=1777,size=128M"),
+    TmpfsMount("/var/log", "defaults,nosuid,nodev,noexec,mode=0755,size=64M"),
+    TmpfsMount("/var/cache", "defaults,nosuid,nodev,mode=0755,size=128M"),
+    TmpfsMount("/var/spool", "defaults,nosuid,nodev,mode=0755,size=32M"),
+)
+
+#: Units masked to ``/dev/null`` in every slot image (ADR-0044 §5.3, R6).
+MASKED_UNITS: tuple[str, ...] = (
+    # Never update bootloader EEPROM from an A/B slot (ADR-0044 §5.3).
+    "rpi-eeprom-update.service",
+    # Never write into read-only /etc, /usr, or unpersisted /var/lib/systemd at boot.
+    "systemd-firstboot.service",
+    "systemd-machine-id-commit.service",
+    "systemd-sysusers.service",
+    "systemd-update-done.service",
+    "systemd-random-seed.service",
+    "ldconfig.service",
+    "systemd-hwdb-update.service",
+    # Never run package/metadata timers on an immutable OS image.
+    "apt-daily.timer",
+    "apt-daily.service",
+    "apt-daily-upgrade.timer",
+    "apt-daily-upgrade.service",
+    "dpkg-db-backup.timer",
+    "dpkg-db-backup.service",
+    "man-db.timer",
+    "man-db.service",
+    "e2scrub_all.timer",
+    "e2scrub_reap.service",
+    # Prevent Debian's secondary caddy-api server from answering on our port.
+    "caddy-api.service",
+)
+
+#: Units that must never exist in the built root (ADR-0044 §5.3, R6).
+FORBIDDEN_UNITS: tuple[str, ...] = (
+    "cloud-init.service",
+    "cloud-init-local.service",
+    "cloud-config.service",
+    "cloud-final.service",
+    "podman.service",
+    "podman.socket",
+    "podman-auto-update.service",
+    "podman-auto-update.timer",
+    "cron.service",
+    "anacron.service",
+    "anacron.timer",
+    "dphys-swapfile.service",
+    "userconfig.service",
+    "unattended-upgrades.service",
+)
+
+#: Packages that must never be listed or installed (ADR-0044 §5.3, R6).
+FORBIDDEN_PACKAGES: tuple[str, ...] = (
+    "cloud-init",
+    "cloud-guest-utils",
+    "podman",
+    "podman-compose",
+    "buildah",
+    "skopeo",
+    "containers-common",
+    "cron",
+    "anacron",
+    "dphys-swapfile",
+    "unattended-upgrades",
+    "rpi-update",
+    "raspi-config",
+    "rpi-connect",
+    "rpi-connect-lite",
+    "gcc",
+    "g++",
+    "clang",
+    "make",
+    "cmake",
+    "build-essential",
+    "rustc",
+    "cargo",
+)
+
+#: Static enablement links created and verified in the finished root (R1, R6).
+#: Mapping from unit filename to the ``<target>.wants`` directory under
+#: ``/etc/systemd/system``.
+REQUIRED_ENABLED_UNITS: dict[str, str] = {
+    "silvasonic.target": "multi-user.target.wants",
+    "caddy.service": "multi-user.target.wants",
+    "NetworkManager.service": "multi-user.target.wants",
+    "ssh.service": "multi-user.target.wants",
+    "systemd-timesyncd.service": "sysinit.target.wants",
+    "silvasonic-hostname.service": "sysinit.target.wants",
+    "silvasonic-wifi-country.service": "network-pre.target.wants",
+    "silvasonic-wifi-watchdog.timer": "timers.target.wants",
+}
+
+_VALID_PERSISTENCE_KINDS: frozenset[str] = frozenset(
+    {
+        "bind",
+        "data_only",
+        "config_path",
+        "oneshot",
+        "seeded",
+        "converted_unused",
+        "image",
+        "volatile",
+        "absent",
+    }
+)
+
+_REQUIRED_CMDLINE_TOKENS: tuple[str, ...] = (
+    "ro",
+    "rootwait",
+    "fsck.repair=yes",
+    "panic=10",
+    "watchdog.open_timeout=120",
+    "cgroup_enable=memory",
+)
+
+_SYSTEMD_GENERATOR_CANDIDATES: tuple[Path, ...] = (
+    Path("/usr/lib/systemd/system-generators/systemd-fstab-generator"),
+    Path("/lib/systemd/system-generators/systemd-fstab-generator"),
+)
+
+_MACHINE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+_HOSTNAME_RE = re.compile(r"^[a-zA-Z0-9]([a-zA-Z0-9.-]{0,61}[a-zA-Z0-9])?$")
+_WIFI_COUNTRY_RE = re.compile(r"^[A-Z]{2}$")
+_DEP_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9+.-]+")
+_SAFE_ESCAPE_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.:")
+
+
+# ---------------------------------------------------------------------------
+# R4: Persistence table (single source of truth) and derivations
+# ---------------------------------------------------------------------------
+
+
+@dataclasses.dataclass(frozen=True)
+class PersistenceEntry:
+    """One row of ``deploy/image/persistence.tsv`` (ADR-0044 §5.2, §5.3)."""
+
+    adr_item: str
+    kind: str
+    data_rel: str
+    target_path: str
+    owner: str
+    group: str
+    mode: int | None
+    mount_dep_units: tuple[str, ...]
+    notes: str
+
+
+def load_persistence_table(path: Path = DEFAULT_PERSISTENCE_FILE) -> tuple[PersistenceEntry, ...]:
+    """Load and validate ``deploy/image/persistence.tsv``."""
+    raw_lines = [
+        line
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    if not raw_lines:
+        raise ImageBuildError(f"Persistence table {path} is empty")
+    reader = csv.DictReader(raw_lines, delimiter="\t")
+    required_cols = {
+        "adr_item",
+        "kind",
+        "data_rel",
+        "target_path",
+        "owner",
+        "group",
+        "mode",
+        "mount_dep_units",
+        "notes",
+    }
+    if reader.fieldnames is None or not required_cols.issubset(set(reader.fieldnames)):
+        raise ImageBuildError(
+            f"Persistence table {path} missing required columns: {reader.fieldnames}"
+        )
+
+    entries: list[PersistenceEntry] = []
+    seen_targets: set[str] = set()
+    for row_num, row in enumerate(reader, start=2):
+        adr_item = (row["adr_item"] or "").strip()
+        kind = (row["kind"] or "").strip()
+        data_rel = (row["data_rel"] or "").strip().strip("/")
+        target_path = (row["target_path"] or "").strip()
+        owner = (row["owner"] or "").strip()
+        group = (row["group"] or "").strip()
+        mode_raw = (row["mode"] or "").strip()
+        dep_raw = (row["mount_dep_units"] or "").strip()
+        notes = (row["notes"] or "").strip()
+
+        if kind not in _VALID_PERSISTENCE_KINDS:
+            raise ImageBuildError(f"{path}:{row_num}: invalid kind {kind!r}")
+        if kind == "bind":
+            if not data_rel or not target_path.startswith("/"):
+                raise ImageBuildError(
+                    f"{path}:{row_num}: bind row requires data_rel and absolute target_path"
+                )
+            if target_path in seen_targets:
+                raise ImageBuildError(f"{path}:{row_num}: duplicate bind target {target_path}")
+            seen_targets.add(target_path)
+        if data_rel:
+            if owner not in FIXED_UIDS:
+                raise ImageBuildError(
+                    f"{path}:{row_num}: persistent path {data_rel!r} owner {owner!r} "
+                    f"is not in FIXED_UIDS ({sorted(FIXED_UIDS)})"
+                )
+            if group not in FIXED_GIDS:
+                raise ImageBuildError(
+                    f"{path}:{row_num}: persistent path {data_rel!r} group {group!r} "
+                    f"is not in FIXED_GIDS ({sorted(FIXED_GIDS)})"
+                )
+        mode: int | None = int(mode_raw, 8) if mode_raw else None
+        dep_units = tuple(u.strip() for u in dep_raw.split(",") if u.strip())
+        entries.append(
+            PersistenceEntry(
+                adr_item=adr_item,
+                kind=kind,
+                data_rel=data_rel,
+                target_path=target_path,
+                owner=owner,
+                group=group,
+                mode=mode,
+                mount_dep_units=dep_units,
+                notes=notes,
+            )
+        )
+    return tuple(entries)
+
+
+def render_fstab(entries: Sequence[PersistenceEntry]) -> str:
+    """Derive ``/etc/fstab`` from the persistence table and volatile mounts (R4, R8)."""
+    lines = [
+        "# Generated by scripts/build_image.py from deploy/image/persistence.tsv (ADR-0044 §5.2).",
+        "# Root (/) is mounted ro,noatime by the kernel command line (PARTLABEL=root-a|b).",
+        "# data and every bind are wanted, not required, and ordered before local-fs.target.",
+        "",
+        "PARTLABEL=data /data ext4 "
+        "rw,noatime,nodev,nosuid,nofail,x-systemd.before=local-fs.target,"
+        "x-systemd.device-timeout=30s 0 2",
+        "",
+        "# Volatile in-memory mounts for a read-only root",
+    ]
+    tmpfs_targets = tuple(m.target for m in VOLATILE_TMPFS_MOUNTS)
+    for mount in VOLATILE_TMPFS_MOUNTS:
+        lines.append(f"tmpfs {mount.target} tmpfs {mount.options} 0 0")
+
+    lines.append("")
+    lines.append("# Persistent bind mounts derived from deploy/image/persistence.tsv")
+    for entry in entries:
+        if entry.kind != "bind":
+            continue
+        opts = [
+            "bind",
+            "nofail",
+            "x-systemd.before=local-fs.target",
+            "x-systemd.requires-mounts-for=/data",
+        ]
+        # If a bind mount sits beneath a volatile tmpfs (e.g. /var/log/journal under
+        # /var/log), declare explicit ordering after that parent tmpfs too.
+        for parent in tmpfs_targets:
+            if entry.target_path.startswith(f"{parent}/"):
+                opts.append(f"x-systemd.requires-mounts-for={parent}")
+        lines.append(f"/data/{entry.data_rel} {entry.target_path} none {','.join(opts)} 0 0")
+    return "\n".join(lines) + "\n"
+
+
+def render_mount_dropins(entries: Sequence[PersistenceEntry]) -> dict[str, str]:
+    """Derive ``etc/systemd/system/<unit>.d/10-silvasonic-mounts.conf`` from the table (R4)."""
+    per_unit: dict[str, set[str]] = {}
+    for entry in entries:
+        if not entry.mount_dep_units:
+            continue
+        if entry.kind == "bind":
+            mount_path = entry.target_path
+        elif entry.kind in {"config_path", "oneshot", "data_only"}:
+            mount_path = "/data"
+        else:
+            continue
+        for unit in entry.mount_dep_units:
+            per_unit.setdefault(unit, set()).add(mount_path)
+
+    rendered: dict[str, str] = {}
+    for unit, mounts in sorted(per_unit.items()):
+        rel_path = f"etc/systemd/system/{unit}.d/10-silvasonic-mounts.conf"
+        mounts_str = " ".join(sorted(mounts))
+        rendered[rel_path] = (
+            "# Generated by scripts/build_image.py from deploy/image/persistence.tsv.\n"
+            "[Unit]\n"
+            f"RequiresMountsFor={mounts_str}\n"
+        )
+    return rendered
+
+
+def seed_root_mountpoints(
+    root: Path,
+    entries: Sequence[PersistenceEntry],
+    *,
+    apply_chown: bool = False,
+) -> None:
+    """Create empty mountpoint directories and empty ``/etc/machine-id`` inside ``root``."""
+    data_mp = root / "data"
+    data_mp.mkdir(parents=True, exist_ok=True)
+    data_mp.chmod(0o755)
+
+    for mount in VOLATILE_TMPFS_MOUNTS:
+        mp = root / mount.target.lstrip("/")
+        mp.mkdir(parents=True, exist_ok=True)
+
+    for entry in entries:
+        if entry.kind == "bind":
+            mp = root / entry.target_path.lstrip("/")
+            mp.mkdir(parents=True, exist_ok=True)
+            if entry.mode is not None:
+                mp.chmod(entry.mode)
+            if apply_chown:
+                os.chown(mp, FIXED_UIDS[entry.owner], FIXED_GIDS[entry.group])
+        elif entry.kind == "seeded" and entry.target_path:
+            target = root / entry.target_path.lstrip("/")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(b"")
+            target.chmod(entry.mode if entry.mode is not None else 0o444)
+
+
+def seed_data_partition(
+    data_root: Path,
+    entries: Sequence[PersistenceEntry],
+    *,
+    machine_id: str | None = None,
+    hostname: str | None = None,
+    wifi_country: str | None = None,
+    apply_chown: bool = False,
+) -> None:
+    """Create the ``/data`` directory tree and optional seeded files from the table (R4)."""
+    data_root.mkdir(parents=True, exist_ok=True)
+    data_root.chmod(0o755)
+    (data_root / "host").mkdir(parents=True, exist_ok=True)
+    (data_root / "host").chmod(0o755)
+
+    for entry in entries:
+        if not entry.data_rel:
+            continue
+        dest = data_root / entry.data_rel
+        if entry.kind in {"bind", "data_only", "config_path"}:
+            dest.mkdir(parents=True, exist_ok=True)
+            if entry.mode is not None:
+                dest.chmod(entry.mode)
+            if apply_chown:
+                os.chown(dest, FIXED_UIDS[entry.owner], FIXED_GIDS[entry.group])
+            # Also ensure login account home directory exists under host/home.
+            if entry.data_rel == "host/home":
+                station_home = dest / "station"
+                station_home.mkdir(parents=True, exist_ok=True)
+                station_home.chmod(0o750)
+                if apply_chown:
+                    os.chown(station_home, FIXED_UIDS["station"], FIXED_GIDS["station"])
+        elif entry.kind in {"oneshot", "seeded", "converted_unused"}:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+
+    if machine_id is not None:
+        cleaned = machine_id.strip().lower()
+        if not _MACHINE_ID_RE.match(cleaned):
+            raise ImageBuildError(
+                f"Invalid machine-id (expected 32 lowercase hex chars): {cleaned!r}"
+            )
+        mid_path = data_root / "host" / "machine-id"
+        mid_path.write_text(f"{cleaned}\n", encoding="utf-8")
+        mid_path.chmod(0o444)
+
+    if hostname is not None:
+        cleaned_host = hostname.strip()
+        if not _HOSTNAME_RE.match(cleaned_host):
+            raise ImageBuildError(f"Invalid hostname: {cleaned_host!r}")
+        host_path = data_root / "host" / "hostname"
+        host_path.write_text(f"{cleaned_host}\n", encoding="utf-8")
+        host_path.chmod(0o644)
+
+    if wifi_country is not None:
+        cleaned_cc = wifi_country.strip().upper()
+        if not _WIFI_COUNTRY_RE.match(cleaned_cc):
+            raise ImageBuildError(f"Invalid 2-letter Wi-Fi country code: {cleaned_cc!r}")
+        cc_path = data_root / "host" / "wifi-country"
+        cc_path.write_text(f"{cleaned_cc}\n", encoding="utf-8")
+        cc_path.chmod(0o644)
+
+
+def seed_slot_machine_id(slot_root: Path, data_root: Path) -> None:
+    """Seed ``<slot_root>/etc/machine-id`` from ``<data_root>/host/machine-id`` (A-23)."""
+    src = data_root / "host" / "machine-id"
+    if not src.is_file():
+        raise ImageBuildError(f"Missing persisted machine-id source: {src}")
+    value = src.read_text(encoding="utf-8").strip().lower()
+    if not _MACHINE_ID_RE.match(value):
+        raise ImageBuildError(f"Malformed machine-id in {src}: {value!r}")
+    dest = slot_root / "etc" / "machine-id"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.exists():
+        dest.chmod(0o644)
+    dest.write_text(f"{value}\n", encoding="utf-8")
+    dest.chmod(0o444)
+
+
+# ---------------------------------------------------------------------------
+# R5: Boot config (`config.txt`) and kernel command lines (`cmdline-{a,b}.txt`)
+# ---------------------------------------------------------------------------
+
+
+def _require_profile(arch: str) -> ArchProfile:
+    if arch not in ARCH_PROFILES:
+        raise ImageBuildError(
+            f"Unsupported architecture {arch!r}; expected one of {sorted(ARCH_PROFILES)}"
+        )
+    return ARCH_PROFILES[arch]
+
+
+def render_cmdline(slot: str, arch: str) -> str:
+    """Render ``cmdline-a.txt`` or ``cmdline-b.txt`` for ``arch`` (ADR-0044 §5.2)."""
+    if slot not in ("a", "b"):
+        raise ImageBuildError(f"Invalid slot {slot!r}; expected 'a' or 'b'")
+    profile = _require_profile(arch)
+    tokens = [
+        *profile.console_args,
+        f"root=PARTLABEL=root-{slot}",
+        "rootfstype=ext4",
+        "rootflags=noatime",
+        *_REQUIRED_CMDLINE_TOKENS,
+        f"silvasonic.slot={slot}",
+    ]
+    return " ".join(tokens) + "\n"
+
+
+def parse_config_txt_for_partition(config_text: str, partition: int) -> dict[str, str]:
+    """Evaluate Raspberry Pi ``config.txt`` conditional filters for ``boot_partition=N``."""
+    active = True
+    result: dict[str, str] = {}
+    for raw_line in config_text.splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1].strip()
+            if section == "all":
+                active = True
+            elif section.startswith("boot_partition="):
+                try:
+                    num = int(section.split("=", 1)[1].strip())
+                except ValueError:
+                    active = False
+                else:
+                    active = num == partition
+            else:
+                active = False
+            continue
+        if active and "=" in line:
+            key, val = line.split("=", 1)
+            result[key.strip()] = val.strip()
+    return result
+
+
+def stage_boot_tree(
+    boot_dir: Path,
+    *,
+    arch: str,
+    config_src: Path = DEFAULT_CONFIG_TXT,
+    root: Path | None = None,
+) -> None:
+    """Populate ``boot_dir`` with ``config.txt``, ``cmdline-{a,b}.txt``, and kernel/firmware."""
+    profile = _require_profile(arch)
+    boot_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(config_src, boot_dir / "config.txt")
+    for slot in ("a", "b"):
+        (boot_dir / f"cmdline-{slot}.txt").write_text(render_cmdline(slot, arch), encoding="utf-8")
+    stray = boot_dir / "cmdline.txt"
+    if stray.exists():
+        stray.unlink()
+
+    if root is None:
+        return
+
+    if profile.boot_kind == "rpi5":
+        _copy_rpi5_boot_files(root, boot_dir)
+    elif profile.boot_kind == "vm-debian":
+        _copy_vm_debian_boot_files(root, boot_dir)
+    else:
+        raise ImageBuildError(f"Unknown boot_kind {profile.boot_kind!r}")
+
+
+def _copy_rpi5_boot_files(root: Path, boot_dir: Path) -> None:
+    """Copy Pi 5 firmware, device trees, kernel, and initramfs from ``root`` into ``boot_dir``."""
+    firmware_dir = root / "boot" / "firmware"
+    if firmware_dir.is_dir():
+        for item in sorted(firmware_dir.iterdir()):
+            if item.name in {"config.txt", "cmdline.txt", "cmdline-a.txt", "cmdline-b.txt"}:
+                continue
+            dest = boot_dir / item.name
+            if item.is_dir():
+                if dest.exists():
+                    shutil.rmtree(dest)
+                shutil.copytree(item, dest)
+            elif item.is_file():
+                shutil.copy2(item, dest)
+
+    boot_src = root / "boot"
+    if not (boot_dir / "kernel_2712.img").is_file():
+        kernels = sorted(boot_src.glob("vmlinuz-*"))
+        if not kernels:
+            raise ImageBuildError(f"No Pi 5 kernel found under {boot_src} or {firmware_dir}")
+        shutil.copy2(kernels[-1], boot_dir / "kernel_2712.img")
+
+    if not (boot_dir / "initramfs_2712").is_file():
+        initrds = sorted(boot_src.glob("initrd.img-*"))
+        if not initrds:
+            raise ImageBuildError(f"No Pi 5 initramfs found under {boot_src} or {firmware_dir}")
+        shutil.copy2(initrds[-1], boot_dir / "initramfs_2712")
+
+
+def _copy_vm_debian_boot_files(root: Path, boot_dir: Path) -> None:
+    """Copy Debian VM kernel (``vmlinuz``) and initramfs (``initrd.img``) into ``boot_dir``."""
+    boot_src = root / "boot"
+    kernels = sorted(boot_src.glob("vmlinuz-*"))
+    initrds = sorted(boot_src.glob("initrd.img-*"))
+    if not kernels:
+        raise ImageBuildError(f"No Debian kernel vmlinuz-* found under {boot_src}")
+    if not initrds:
+        raise ImageBuildError(f"No Debian initramfs initrd.img-* found under {boot_src}")
+    shutil.copy2(kernels[-1], boot_dir / "vmlinuz")
+    shutil.copy2(initrds[-1], boot_dir / "initrd.img")
+
+
+def validate_boot_tree(boot_dir: Path, *, arch: str) -> list[str]:
+    """Verify R5 invariants: boot partition N can only name root N and carries required flags."""
+    profile = _require_profile(arch)
+    violations: list[str] = []
+
+    if (boot_dir / "cmdline.txt").exists():
+        violations.append("cmdline.txt must not exist on boot partition (ADR-0044 §5.2)")
+
+    config_path = boot_dir / "config.txt"
+    if not config_path.is_file():
+        return [*violations, f"missing {config_path}"]
+
+    config_text = config_path.read_text(encoding="utf-8")
+
+    # Refuse any cmdline= directive outside [boot_partition=N].
+    current_section = "all"
+    seen_boot_sections: set[int] = set()
+    for raw_line in config_text.splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            current_section = line[1:-1].strip()
+            if current_section.startswith("boot_partition="):
+                try:
+                    part_num = int(current_section.split("=", 1)[1].strip())
+                except ValueError:
+                    violations.append(f"invalid boot_partition filter: [{current_section}]")
+                else:
+                    if part_num not in BOOT_PARTITION_SLOTS:
+                        violations.append(
+                            f"unexpected [boot_partition={part_num}] (expected 3 or 4)"
+                        )
+                    else:
+                        seen_boot_sections.add(part_num)
+            continue
+        if "=" in line:
+            key = line.split("=", 1)[0].strip()
+            if key == "cmdline" and not current_section.startswith("boot_partition="):
+                violations.append(
+                    "cmdline= must only appear inside [boot_partition=N], "
+                    f"found in [{current_section}]"
+                )
+
+    if seen_boot_sections != set(BOOT_PARTITION_SLOTS):
+        violations.append(
+            f"config.txt boot_partition sections {sorted(seen_boot_sections)} "
+            f"!= {sorted(BOOT_PARTITION_SLOTS)}"
+        )
+
+    for part_num, slot in sorted(BOOT_PARTITION_SLOTS.items()):
+        resolved = parse_config_txt_for_partition(config_text, part_num)
+        if "kernel_watchdog_timeout" not in resolved:
+            violations.append(
+                f"config.txt for boot_partition={part_num} missing kernel_watchdog_timeout"
+            )
+        expected_file = f"cmdline-{slot}.txt"
+        actual_file = resolved.get("cmdline")
+        if actual_file != expected_file:
+            violations.append(
+                f"boot_partition={part_num} selects cmdline={actual_file!r}, "
+                f"expected {expected_file!r}"
+            )
+            continue
+        cmd_path = boot_dir / actual_file
+        if not cmd_path.is_file():
+            violations.append(f"missing {cmd_path}")
+            continue
+        raw_cmd = cmd_path.read_text(encoding="utf-8")
+        non_empty_lines = [ln for ln in raw_cmd.splitlines() if ln.strip()]
+        if len(non_empty_lines) != 1:
+            violations.append(
+                f"{actual_file} must have exactly one command line, found {len(non_empty_lines)}"
+            )
+            continue
+        tokens = non_empty_lines[0].split()
+        expected_root = f"root=PARTLABEL=root-{slot}"
+        other_slot = "b" if slot == "a" else "a"
+        root_tokens = [tok for tok in tokens if tok.startswith("root=")]
+        if root_tokens != [expected_root]:
+            violations.append(f"{actual_file} root tokens {root_tokens!r} != [{expected_root!r}]")
+        slot_tokens = [tok for tok in tokens if tok.startswith("silvasonic.slot=")]
+        if slot_tokens != [f"silvasonic.slot={slot}"]:
+            violations.append(
+                f"{actual_file} slot tokens {slot_tokens!r} != ['silvasonic.slot={slot}']"
+            )
+        if any(f"root-{other_slot}" in tok for tok in tokens):
+            violations.append(f"{actual_file} references other slot root-{other_slot}")
+        for req in _REQUIRED_CMDLINE_TOKENS:
+            if req not in tokens:
+                violations.append(f"{actual_file} missing required parameter {req!r}")
+        for console in profile.console_args:
+            if console not in tokens:
+                violations.append(f"{actual_file} missing console argument {console!r}")
+        if any("ieee80211_regdom" in tok for tok in tokens):
+            violations.append(f"{actual_file} must not carry Wi-Fi country (ADR-0044 §5.3)")
+
+    return violations
+
+
+# ---------------------------------------------------------------------------
+# R2: Package list, lockfile diff/update, signed archive fetcher, offline cache
+# ---------------------------------------------------------------------------
+
+
+@dataclasses.dataclass(frozen=True)
+class LockedPackage:
+    """One resolved and locked Debian/RPi package entry (R2)."""
+
+    name: str
+    version: str
+    arch: str
+    archive: str
+    filename: str
+    size: int
+    sha256: str
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize to a deterministic JSON-compatible dict."""
+        return {
+            "name": self.name,
+            "version": self.version,
+            "arch": self.arch,
+            "archive": self.archive,
+            "filename": self.filename,
+            "size": self.size,
+            "sha256": self.sha256,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> LockedPackage:
+        """Parse from a lockfile JSON dict."""
+        return cls(
+            name=str(data["name"]),
+            version=str(data["version"]),
+            arch=str(data["arch"]),
+            archive=str(data["archive"]),
+            filename=str(data["filename"]),
+            size=int(data["size"]),
+            sha256=str(data["sha256"]).lower(),
+        )
+
+
+@dataclasses.dataclass(frozen=True)
+class PackageIndexEntry:
+    """One stanza parsed from a verified APT ``Packages`` index."""
+
+    package: LockedPackage
+    depends: tuple[tuple[str, ...], ...]
+    provides: tuple[str, ...]
+    essential: bool
+    priority: str
+
+
+@dataclasses.dataclass(frozen=True)
+class LockDiff:
+    """Difference between locked and resolved package sets."""
+
+    added: tuple[LockedPackage, ...]
+    removed: tuple[LockedPackage, ...]
+    changed: tuple[tuple[LockedPackage, LockedPackage], ...]
+
+    @property
+    def is_empty(self) -> bool:
+        """Return ``True`` when locked and resolved packages are identical."""
+        return not (self.added or self.removed or self.changed)
+
+
+@dataclasses.dataclass(frozen=True)
+class DownloadRecord:
+    """One network download performed during a build (R2)."""
+
+    host: str
+    size_bytes: int
+    url: str
+
+
+def load_package_list(path: Path = DEFAULT_PACKAGES_FILE, arch: str = "arm64") -> tuple[str, ...]:
+    """Read common packages from ``packages.txt`` and add ``ARCH_PROFILES[arch].extra_packages``."""
+    profile = _require_profile(arch)
+    pkgs: list[str] = []
+    seen: set[str] = set()
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        pkg = raw_line.split("#", 1)[0].strip()
+        if not pkg:
+            continue
+        if pkg not in seen:
+            seen.add(pkg)
+            pkgs.append(pkg)
+    for extra in profile.extra_packages:
+        if extra not in seen:
+            seen.add(extra)
+            pkgs.append(extra)
+    forbidden = sorted(set(pkgs) & set(FORBIDDEN_PACKAGES))
+    if forbidden:
+        raise ImageBuildError(f"Forbidden packages in package list: {', '.join(forbidden)}")
+    return tuple(pkgs)
+
+
+def load_package_lock(path: Path = DEFAULT_LOCK_FILE) -> dict[str, Any]:
+    """Load ``deploy/image/packages.lock`` JSON."""
+    if not path.is_file():
+        return {"schema_version": 1, "archives": {}, "architectures": {}}
+    data: Any = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ImageBuildError(f"Malformed lockfile {path}: expected JSON object")
+    return data
+
+
+def save_package_lock(path: Path, lock_data: dict[str, Any]) -> None:
+    """Write ``packages.lock`` deterministically."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(lock_data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def diff_package_lock(
+    locked: Sequence[LockedPackage],
+    resolved: Sequence[LockedPackage],
+) -> LockDiff:
+    """Compare locked and resolved packages by ``(name, arch)``."""
+    locked_map = {(p.name, p.arch): p for p in locked}
+    resolved_map = {(p.name, p.arch): p for p in resolved}
+
+    added = tuple(resolved_map[k] for k in sorted(resolved_map.keys() - locked_map.keys()))
+    removed = tuple(locked_map[k] for k in sorted(locked_map.keys() - resolved_map.keys()))
+    changed_list: list[tuple[LockedPackage, LockedPackage]] = []
+    for key in sorted(locked_map.keys() & resolved_map.keys()):
+        old = locked_map[key]
+        new = resolved_map[key]
+        if (old.version, old.sha256, old.archive, old.filename, old.size) != (
+            new.version,
+            new.sha256,
+            new.archive,
+            new.filename,
+            new.size,
+        ):
+            changed_list.append((old, new))
+    return LockDiff(added=added, removed=removed, changed=tuple(changed_list))
+
+
+def format_lock_diff(diff: LockDiff) -> str:
+    """Format a human-readable package lock diff."""
+    lines: list[str] = []
+    for pkg in diff.added:
+        lines.append(f"+ {pkg.name}:{pkg.arch} {pkg.version} sha256={pkg.sha256[:12]}")
+    for pkg in diff.removed:
+        lines.append(f"- {pkg.name}:{pkg.arch} {pkg.version} sha256={pkg.sha256[:12]}")
+    for old, new in diff.changed:
+        lines.append(
+            f"~ {old.name}:{old.arch} {old.version} ({old.sha256[:12]}) "
+            f"-> {new.version} ({new.sha256[:12]})"
+        )
+    return "\n".join(lines)
+
+
+def enforce_or_update_lock(
+    lock_path: Path,
+    *,
+    arch: str,
+    requested: Sequence[str],
+    resolved: Sequence[LockedPackage],
+    update_lock: bool = False,
+) -> None:
+    """Enforce ``packages.lock`` for ``arch``, or rewrite it when ``update_lock=True`` (R2)."""
+    _require_profile(arch)
+    lock_data = load_package_lock(lock_path)
+    archs = lock_data.setdefault("architectures", {})
+    arch_entry = archs.get(arch, {"requested": [], "packages": []})
+    locked_pkgs = tuple(LockedPackage.from_dict(p) for p in arch_entry.get("packages", []))
+    sorted_resolved = tuple(sorted(resolved, key=lambda p: (p.name, p.arch)))
+
+    if update_lock:
+        lock_data["schema_version"] = 1
+        lock_data["archives"] = {
+            name: {
+                "host": spec.host,
+                "base_url": spec.base_url,
+                **({"security_url": spec.security_url} if spec.security_url else {}),
+                "suites": list(spec.suites),
+                "components": list(spec.components),
+            }
+            for name, spec in sorted(ALLOWED_ARCHIVES.items())
+        }
+        archs[arch] = {
+            "requested": sorted(set(requested)),
+            "packages": [p.to_dict() for p in sorted_resolved],
+        }
+        save_package_lock(lock_path, lock_data)
+        return
+
+    diff = diff_package_lock(locked_pkgs, sorted_resolved)
+    locked_requested = sorted(set(arch_entry.get("requested", [])))
+    wanted_requested = sorted(set(requested))
+    if not diff.is_empty or locked_requested != wanted_requested:
+        parts = [f"Package set for {arch} differs from {lock_path} (pass --update-lock to update):"]
+        if locked_requested != wanted_requested:
+            parts.append(
+                f"  requested packages changed: locked={len(locked_requested)} "
+                f"vs packages.txt={len(wanted_requested)}"
+            )
+        if not diff.is_empty:
+            parts.append(format_lock_diff(diff))
+        raise ImageBuildError("\n".join(parts))
+
+
+def validate_archive_url(url: str) -> str:
+    """Ensure ``url`` uses HTTPS and targets one of the two allowed ADR-0044 archives."""
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "https":
+        raise ImageBuildError(f"Refusing non-HTTPS archive URL: {url}")
+    host = (parsed.hostname or "").lower()
+    if host not in ALLOWED_ARCHIVE_HOSTS:
+        raise ImageBuildError(
+            f"Refusing archive host {host!r} "
+            f"(only {sorted(ALLOWED_ARCHIVE_HOSTS)} are permitted): {url}"
+        )
+    return host
+
+
+def verify_inrelease_signature(
+    inrelease_path: Path,
+    keyring_path: Path,
+    *,
+    gpgv_bin: str = "gpgv",
+) -> str:
+    """Verify a clearsigned APT ``InRelease`` file with ``gpgv`` and return its plaintext."""
+    if not keyring_path.is_file():
+        raise ImageBuildError(
+            f"Missing archive GPG keyring {keyring_path}; refusing unsigned archive metadata"
+        )
+    if not inrelease_path.is_file():
+        raise ImageBuildError(f"Missing InRelease file {inrelease_path}")
+    if shutil.which(gpgv_bin) is None:
+        raise ImageBuildError(f"Required signature verifier {gpgv_bin!r} not found on PATH")
+
+    with tempfile.TemporaryDirectory(dir=inrelease_path.parent) as td:
+        verified_out = Path(td) / "Release.verified"
+        proc = subprocess.run(
+            [
+                gpgv_bin,
+                "--keyring",
+                str(keyring_path),
+                "--output",
+                str(verified_out),
+                str(inrelease_path),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0 or not verified_out.is_file():
+            detail = (proc.stderr or proc.stdout).strip()
+            raise ImageBuildError(
+                f"InRelease signature verification failed for {inrelease_path}: {detail}"
+            )
+        return verified_out.read_text(encoding="utf-8", errors="replace")
+
+
+def parse_inrelease_sha256(plaintext: str) -> dict[str, tuple[str, int]]:
+    """Parse the ``SHA256:`` section of a verified ``InRelease`` plaintext."""
+    entries: dict[str, tuple[str, int]] = {}
+    in_sha256 = False
+    for line in plaintext.splitlines():
+        if not in_sha256:
+            if line.strip() == "SHA256:":
+                in_sha256 = True
+            continue
+        if not line.startswith((" ", "\t")):
+            break
+        parts = line.split()
+        if len(parts) == 3:
+            digest, size_str, rel_path = parts
+            entries[rel_path] = (digest.lower(), int(size_str))
+    return entries
+
+
+def _parse_dep_field(raw: str) -> list[tuple[str, ...]]:
+    """Parse Debian ``Depends`` / ``Pre-Depends`` into alternative name tuples."""
+    groups: list[tuple[str, ...]] = []
+    for clause in raw.split(","):
+        alts: list[str] = []
+        for alt in clause.split("|"):
+            token = alt.strip().split(":", 1)[0].split("(", 1)[0].strip()
+            match = _DEP_NAME_RE.match(token)
+            if match:
+                alts.append(match.group(0))
+        if alts:
+            groups.append(tuple(alts))
+    return groups
+
+
+def parse_packages_index(text: str, *, archive: str) -> list[PackageIndexEntry]:
+    """Parse a Debian ``Packages`` index text into :class:`PackageIndexEntry` records."""
+    stanzas: list[dict[str, str]] = []
+    current: dict[str, str] = {}
+    last_key: str | None = None
+    for line in text.splitlines():
+        if not line.strip():
+            if current:
+                stanzas.append(current)
+                current = {}
+                last_key = None
+            continue
+        if line[0] in (" ", "\t"):
+            if last_key is not None:
+                current[last_key] = current[last_key] + "\n" + line.strip()
+            continue
+        if ":" in line:
+            key, val = line.split(":", 1)
+            last_key = key.strip()
+            current[last_key] = val.strip()
+    if current:
+        stanzas.append(current)
+
+    entries: list[PackageIndexEntry] = []
+    for stanza in stanzas:
+        name = stanza.get("Package")
+        version = stanza.get("Version")
+        arch = stanza.get("Architecture")
+        filename = stanza.get("Filename")
+        size_raw = stanza.get("Size")
+        sha256 = stanza.get("SHA256")
+        if not (name and version and arch and filename and size_raw and sha256):
+            continue
+        deps: list[tuple[str, ...]] = []
+        for field in ("Pre-Depends", "Depends"):
+            if field in stanza:
+                deps.extend(_parse_dep_field(stanza[field]))
+        provides: list[str] = []
+        if "Provides" in stanza:
+            for item in stanza["Provides"].split(","):
+                tok = item.strip().split("(", 1)[0].strip()
+                if tok:
+                    provides.append(tok)
+        entries.append(
+            PackageIndexEntry(
+                package=LockedPackage(
+                    name=name,
+                    version=version,
+                    arch=arch,
+                    archive=archive,
+                    filename=filename,
+                    size=int(size_raw),
+                    sha256=sha256.lower(),
+                ),
+                depends=tuple(deps),
+                provides=tuple(provides),
+                essential=stanza.get("Essential", "").lower() == "yes",
+                priority=stanza.get("Priority", "").lower(),
+            )
+        )
+    return entries
+
+
+def resolve_packages_from_indices(
+    index_entries: Sequence[PackageIndexEntry],
+    requested: Sequence[str],
+    *,
+    include_essential: bool = True,
+) -> tuple[LockedPackage, ...]:
+    """Compute a deterministic dependency closure from parsed ``Packages`` indices."""
+    by_name: dict[str, PackageIndexEntry] = {}
+    providers: dict[str, list[str]] = {}
+    for entry in index_entries:
+        # Later suites (updates, security, raspberrypi) override earlier versions for same name.
+        by_name[entry.package.name] = entry
+        for virtual in entry.provides:
+            providers.setdefault(virtual, []).append(entry.package.name)
+
+    selected: dict[str, PackageIndexEntry] = {}
+    queue: list[str] = []
+    if include_essential:
+        for name, entry in sorted(by_name.items()):
+            if entry.essential or entry.priority == "required":
+                queue.append(name)
+    queue.extend(requested)
+
+    while queue:
+        name = queue.pop(0)
+        if name in selected:
+            continue
+        if name in by_name:
+            chosen = by_name[name]
+        elif providers.get(name):
+            chosen = by_name[sorted(providers[name])[0]]
+        else:
+            raise ImageBuildError(f"Requested or required package not found in indices: {name!r}")
+        if chosen.package.name in FORBIDDEN_PACKAGES:
+            raise ImageBuildError(
+                f"Dependency resolution pulled forbidden package {chosen.package.name!r}"
+            )
+        selected[chosen.package.name] = chosen
+        for alt_group in chosen.depends:
+            if any(alt in selected for alt in alt_group):
+                continue
+            picked: str | None = None
+            for alt in alt_group:
+                if alt in by_name and alt not in FORBIDDEN_PACKAGES:
+                    picked = alt
+                    break
+                if alt in providers:
+                    cands = [c for c in sorted(providers[alt]) if c not in FORBIDDEN_PACKAGES]
+                    if cands:
+                        picked = cands[0]
+                        break
+            if picked is not None and picked not in selected:
+                queue.append(picked)
+
+    return tuple(
+        sorted((entry.package for entry in selected.values()), key=lambda p: (p.name, p.arch))
+    )
+
+
+def _default_url_opener(url: str) -> bytes:
+    validate_archive_url(url)
+    req = urllib.request.Request(url, headers={"User-Agent": "silvasonic-build-image/1"})
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        return bytes(resp.read())
+
+
+class ArchiveFetcher:
+    """Verified, host-allowlisted, cache-backed downloader for Debian/RPi archives (R2)."""
+
+    def __init__(
+        self,
+        cache_dir: Path,
+        *,
+        offline: bool = False,
+        url_opener: Callable[[str], bytes] | None = None,
+        gpgv_bin: str = "gpgv",
+        log: Callable[[str], None] = print,
+    ) -> None:
+        """Initialize the archive fetcher with cache directory and offline policy."""
+        self.cache_dir = cache_dir
+        self.offline = offline
+        self._opener = url_opener if url_opener is not None else _default_url_opener
+        self._gpgv_bin = gpgv_bin
+        self._log = log
+        self.downloads: list[DownloadRecord] = []
+
+    def fetch_bytes(
+        self,
+        url: str,
+        *,
+        cache_rel: Path,
+        expected_sha256: str | None = None,
+    ) -> tuple[bytes, bool]:
+        """Return ``(bytes, from_cache)`` for ``url``, enforcing host allow-list and SHA-256."""
+        host = validate_archive_url(url)
+        cached = self.cache_dir / cache_rel
+        if cached.is_file():
+            data = cached.read_bytes()
+            if (
+                expected_sha256 is None
+                or hashlib.sha256(data).hexdigest() == expected_sha256.lower()
+            ):
+                return data, True
+            if self.offline:
+                raise ImageBuildError(
+                    f"Cached file {cached} failed SHA-256 check in offline mode "
+                    f"(expected {expected_sha256})"
+                )
+
+        if self.offline:
+            raise ImageBuildError(f"Cache miss in --offline mode for {url} ({cached})")
+
+        data = self._opener(url)
+        if expected_sha256 is not None:
+            actual = hashlib.sha256(data).hexdigest()
+            if actual != expected_sha256.lower():
+                raise ImageBuildError(
+                    f"SHA-256 mismatch for {url}: got {actual}, expected {expected_sha256}"
+                )
+        cached.parent.mkdir(parents=True, exist_ok=True)
+        tmp = cached.with_suffix(cached.suffix + ".part")
+        tmp.write_bytes(data)
+        tmp.replace(cached)
+
+        record = DownloadRecord(host=host, size_bytes=len(data), url=url)
+        self.downloads.append(record)
+        self._log(f"download: host={record.host} size={record.size_bytes} url={record.url}")
+        return data, False
+
+    def fetch_verified_inrelease(
+        self,
+        archive: str,
+        suite: str,
+        keyring_path: Path,
+    ) -> tuple[str, dict[str, tuple[str, int]]]:
+        """Download (or load cached) ``InRelease``, verify with ``gpgv``, and parse SHA256 map."""
+        if archive not in ALLOWED_ARCHIVES:
+            raise ImageBuildError(f"Unknown archive {archive!r}")
+        spec = ALLOWED_ARCHIVES[archive]
+        base = spec.suite_base_url(suite)
+        url = f"{base}/dists/{suite}/InRelease"
+        cache_rel = Path("lists") / archive / suite / "InRelease"
+        self.fetch_bytes(url, cache_rel=cache_rel)
+        inrelease_path = self.cache_dir / cache_rel
+        verified = verify_inrelease_signature(inrelease_path, keyring_path, gpgv_bin=self._gpgv_bin)
+        return verified, parse_inrelease_sha256(verified)
+
+    def fetch_verified_packages_index(
+        self,
+        archive: str,
+        suite: str,
+        component: str,
+        deb_arch: str,
+        sha256_map: dict[str, tuple[str, int]],
+    ) -> list[PackageIndexEntry]:
+        """Download and verify ``Packages.{xz,gz,}`` against ``sha256_map`` and parse it."""
+        spec = ALLOWED_ARCHIVES[archive]
+        base = spec.suite_base_url(suite)
+        for suffix in (".xz", ".gz", ""):
+            rel = f"{component}/binary-{deb_arch}/Packages{suffix}"
+            if rel in sha256_map:
+                expected_sha, expected_size = sha256_map[rel]
+                url = f"{base}/dists/{suite}/{rel}"
+                cache_rel = Path("lists") / archive / suite / rel
+                raw, _ = self.fetch_bytes(url, cache_rel=cache_rel, expected_sha256=expected_sha)
+                if len(raw) != expected_size:
+                    raise ImageBuildError(
+                        f"Index size mismatch for {url}: got {len(raw)}, expected {expected_size}"
+                    )
+                if suffix == ".xz":
+                    text = lzma.decompress(raw).decode("utf-8", errors="replace")
+                elif suffix == ".gz":
+                    text = gzip.decompress(raw).decode("utf-8", errors="replace")
+                else:
+                    text = raw.decode("utf-8", errors="replace")
+                return parse_packages_index(text, archive=archive)
+        raise ImageBuildError(
+            f"No Packages index for {component}/binary-{deb_arch} in {archive}/{suite} InRelease"
+        )
+
+    def fetch_package_deb(self, pkg: LockedPackage) -> Path:
+        """Download (or reuse cached) ``.deb`` for ``pkg`` with strict SHA-256 check."""
+        if pkg.archive not in ALLOWED_ARCHIVES:
+            raise ImageBuildError(f"Disallowed archive {pkg.archive!r} for package {pkg.name}")
+        spec = ALLOWED_ARCHIVES[pkg.archive]
+        rel_filename = pkg.filename.lstrip("/")
+        if rel_filename.startswith("pool/updates/") and spec.security_url is not None:
+            base = spec.security_url
+        else:
+            base = spec.base_url
+        url = f"{base}/{rel_filename}"
+        deb_name = Path(rel_filename).name
+        cache_rel = Path("pool") / pkg.sha256[:2] / pkg.sha256 / deb_name
+        data, _ = self.fetch_bytes(url, cache_rel=cache_rel, expected_sha256=pkg.sha256)
+        if len(data) != pkg.size:
+            raise ImageBuildError(
+                f"Size mismatch for {pkg.name} ({url}): got {len(data)}, expected {pkg.size}"
+            )
+        return self.cache_dir / cache_rel
+
+
+def resolve_packages_from_archives(
+    fetcher: ArchiveFetcher,
+    *,
+    arch: str,
+    requested: Sequence[str],
+    keyrings: dict[str, Path],
+) -> tuple[LockedPackage, ...]:
+    """Fetch signed archive indices for ``arch`` and resolve ``requested`` packages."""
+    profile = _require_profile(arch)
+    all_entries: list[PackageIndexEntry] = []
+    for archive_name in profile.archives:
+        spec = ALLOWED_ARCHIVES[archive_name]
+        keyring = keyrings.get(archive_name)
+        if keyring is None or not keyring.is_file():
+            raise ImageBuildError(
+                f"Missing GPG keyring for archive {archive_name!r} ({keyring}); "
+                "refusing unsigned archive metadata"
+            )
+        for suite in spec.suites:
+            _, sha_map = fetcher.fetch_verified_inrelease(archive_name, suite, keyring)
+            for component in spec.components:
+                entries = fetcher.fetch_verified_packages_index(
+                    archive_name, suite, component, profile.deb_arch, sha_map
+                )
+                all_entries.extend(entries)
+    return resolve_packages_from_indices(all_entries, requested)
+
+
+# ---------------------------------------------------------------------------
+# R1 / R6: Overlay trees, watchdog, keyring, cleanup, enablement & static checks
+# ---------------------------------------------------------------------------
+
+
+def apply_overlay_trees(
+    root: Path,
+    repo_root: Path = PROJECT_ROOT,
+    trees: Sequence[Path] = ROOT_OVERLAY_TREES,
+) -> list[str]:
+    """Overlay each tree in ``trees`` into ``root`` preserving symlinks and permissions."""
+    copied: list[str] = []
+    for tree in trees:
+        src_root = tree if tree.is_absolute() else repo_root / tree
+        if not src_root.is_dir():
+            raise ImageBuildError(f"Overlay tree does not exist: {src_root}")
+        for dirpath, _dirnames, filenames in os.walk(src_root):
+            cur = Path(dirpath)
+            rel_dir = cur.relative_to(src_root)
+            dest_dir = root / rel_dir
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            for fname in sorted(filenames):
+                src = cur / fname
+                rel = (rel_dir / fname).as_posix()
+                dest = root / rel
+                if dest.is_symlink() or dest.exists():
+                    dest.unlink()
+                if src.is_symlink():
+                    dest.symlink_to(os.readlink(src))
+                else:
+                    shutil.copy2(src, dest)
+                    if rel.startswith("etc/sudoers.d/"):
+                        dest.chmod(0o440)
+                copied.append(rel)
+    return copied
+
+
+def install_wifi_watchdog(root: Path, repo_root: Path = PROJECT_ROOT) -> None:
+    """Install the Wi-Fi watchdog script and units into ``root`` (ADR-0044 §5.3)."""
+    wd_dir = repo_root / "deploy" / "wifi-watchdog"
+    mapping = (
+        (
+            wd_dir / "silvasonic-wifi-watchdog.py",
+            root / "usr/local/sbin/silvasonic-wifi-watchdog.py",
+            0o755,
+        ),
+        (
+            wd_dir / "silvasonic-wifi-watchdog.service",
+            root / "etc/systemd/system/silvasonic-wifi-watchdog.service",
+            0o644,
+        ),
+        (
+            wd_dir / "silvasonic-wifi-watchdog.timer",
+            root / "etc/systemd/system/silvasonic-wifi-watchdog.timer",
+            0o644,
+        ),
+    )
+    for src, dest, mode in mapping:
+        if not src.is_file():
+            raise ImageBuildError(f"Missing Wi-Fi watchdog file: {src}")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dest)
+        dest.chmod(mode)
+
+
+def install_slot_keyring(root: Path, keyring_cert: Path) -> Path:
+    """Install the public X.509 slot-bundle signing certificate into ``root`` (ADR-0044 §5.3)."""
+    if not keyring_cert.is_file():
+        raise ImageBuildError(f"Missing slot keyring certificate: {keyring_cert}")
+    text = keyring_cert.read_text(encoding="utf-8")
+    if "PRIVATE KEY" in text:
+        raise ImageBuildError(
+            f"Refusing to install private key into image slot keyring: {keyring_cert}"
+        )
+    if "-----BEGIN CERTIFICATE-----" not in text or "-----END CERTIFICATE-----" not in text:
+        raise ImageBuildError(
+            f"Slot keyring {keyring_cert} does not contain a PEM X.509 certificate"
+        )
+    dest = root / "usr" / "share" / "silvasonic" / "slot-keyring.pem"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(text, encoding="utf-8")
+    dest.chmod(0o644)
+    return dest
+
+
+def create_masked_units(root: Path) -> None:
+    """Create ``/dev/null`` mask symlinks under ``<root>/etc/systemd/system/`` (R6)."""
+    sys_dir = root / "etc" / "systemd" / "system"
+    sys_dir.mkdir(parents=True, exist_ok=True)
+    for unit in MASKED_UNITS:
+        link = sys_dir / unit
+        if link.is_symlink() or link.exists():
+            link.unlink()
+        link.symlink_to("/dev/null")
+
+
+def _find_unit_target_in_root(root: Path, unit: str) -> str | None:
+    """Locate an unmasked unit file inside ``root`` and return its absolute in-root path."""
+    for base in ("etc/systemd/system", "usr/lib/systemd/system", "lib/systemd/system"):
+        candidate = root / base / unit
+        if candidate.is_symlink() and os.readlink(candidate) == "/dev/null":
+            continue
+        if candidate.is_file():
+            return f"/{base}/{unit}"
+    return None
+
+
+def create_enablement_links(root: Path) -> None:
+    """Create static systemd enablement symlinks inside ``root`` (ADR-0044 §5.3)."""
+    sys_dir = root / "etc" / "systemd" / "system"
+    for unit, wants_dir_name in sorted(REQUIRED_ENABLED_UNITS.items()):
+        target = _find_unit_target_in_root(root, unit)
+        if target is None:
+            raise ImageBuildError(f"Cannot enable {unit}: unit file not found in {root}")
+        wants_dir = sys_dir / wants_dir_name
+        wants_dir.mkdir(parents=True, exist_ok=True)
+        link = wants_dir / unit
+        if link.is_symlink() or link.exists():
+            link.unlink()
+        link.symlink_to(target)
+
+
+def _empty_directory(path: Path, *, mode: int | None = None) -> None:
+    """Remove every child of ``path`` while keeping ``path`` itself as an empty directory."""
+    if path.is_symlink():
+        path.unlink()
+    path.mkdir(parents=True, exist_ok=True)
+    for child in list(path.iterdir()):
+        if child.is_symlink() or child.is_file():
+            child.unlink()
+        elif child.is_dir():
+            shutil.rmtree(child)
+    if mode is not None:
+        path.chmod(mode)
+
+
+def cleanup_root_after_install(
+    root: Path,
+    entries: Sequence[PersistenceEntry],
+) -> None:
+    """Strip installer artefacts, secrets, and runtime leftovers from ``root`` (ADR-0044 §5.3)."""
+    # 1. Remove installer state directory and any `previous` link.
+    install_state = root / "var" / "lib" / "silvasonic-install"
+    if install_state.is_symlink() or install_state.is_file():
+        install_state.unlink()
+    elif install_state.is_dir():
+        shutil.rmtree(install_state)
+
+    prev_link = root / "opt" / "silvasonic" / "previous"
+    if prev_link.is_symlink() or prev_link.exists():
+        prev_link.unlink()
+
+    # 2. Remove transient /run contents (e.g. silvasonic-install.lock).
+    run_dir = root / "run"
+    if run_dir.is_dir():
+        _empty_directory(run_dir, mode=0o755)
+
+    # 3. Remove any host-specific 10-silvasonic-station.conf drop-ins (standard image has none).
+    sys_dir = root / "etc" / "systemd" / "system"
+    if sys_dir.is_dir():
+        for dropin in sys_dir.glob("*.d/10-silvasonic-station.conf"):
+            dropin.unlink()
+
+    # 4. Empty every bind mountpoint (including /etc/silvasonic and /var/lib/silvasonic).
+    for entry in entries:
+        if entry.kind == "bind":
+            _empty_directory(root / entry.target_path.lstrip("/"), mode=entry.mode)
+
+    # 5. Remove build-time SSH host keys so no shared private key ships in the image.
+    ssh_dir = root / "etc" / "ssh"
+    if ssh_dir.is_dir():
+        for key_file in ssh_dir.glob("ssh_host_*"):
+            if key_file.is_file() or key_file.is_symlink():
+                key_file.unlink()
+
+    # 6. Ensure /etc/resolv.conf points into writable /run (for read-only /etc).
+    resolv = root / "etc" / "resolv.conf"
+    resolv.parent.mkdir(parents=True, exist_ok=True)
+    if resolv.is_symlink() or resolv.exists():
+        resolv.unlink()
+    resolv.symlink_to("/run/NetworkManager/resolv.conf")
+
+    # 7. Ensure UTC timezone symlink and empty 0444 /etc/machine-id.
+    localtime = root / "etc" / "localtime"
+    if localtime.is_symlink() or localtime.exists():
+        localtime.unlink()
+    localtime.symlink_to("/usr/share/zoneinfo/UTC")
+
+    machine_id = root / "etc" / "machine-id"
+    if machine_id.is_symlink():
+        machine_id.unlink()
+    elif machine_id.exists():
+        machine_id.chmod(0o644)
+    machine_id.write_bytes(b"")
+    machine_id.chmod(0o444)
+
+
+# ---------------------------------------------------------------------------
+# R8: systemd-fstab-generator check
+# ---------------------------------------------------------------------------
+
+
+def _systemd_escape_path(path: str) -> str:
+    """Escape an absolute mount path to its systemd ``.mount`` unit base name."""
+    stripped = path.strip("/")
+    if not stripped:
+        return "-"
+    out: list[str] = []
+    for idx, ch in enumerate(stripped):
+        if ch == "/":
+            out.append("-")
+        elif ch in _SAFE_ESCAPE_CHARS and not (idx == 0 and ch == "."):
+            out.append(ch)
+        else:
+            for byte in ch.encode("utf-8"):
+                out.append(f"\\x{byte:02x}")
+    return "".join(out)
+
+
+@dataclasses.dataclass(frozen=True)
+class FstabGeneratorResult:
+    """Outcome of running ``systemd-fstab-generator`` on an image's ``fstab`` (R8)."""
+
+    generator_available: bool
+    generator_path: Path | None
+    skipped_reason: str | None
+    checked_binds: tuple[str, ...]
+    data_mount_checked: bool
+    data_skipped_readonly_sys: bool
+    violations: tuple[str, ...]
+
+
+def _find_fstab_generator(override: Path | None = None) -> Path | None:
+    if override is not None:
+        return override if override.is_file() and os.access(override, os.X_OK) else None
+    for candidate in _SYSTEMD_GENERATOR_CANDIDATES:
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+def _check_static_data_fstab_line(fstab_text: str) -> list[str]:
+    """Statically verify the ``PARTLABEL=data`` line options (ADR-0044 §5.2)."""
+    violations: list[str] = []
+    data_lines = [
+        line.split()
+        for line in fstab_text.splitlines()
+        if line.strip() and not line.lstrip().startswith("#") and line.split()[1] == "/data"
+    ]
+    if len(data_lines) != 1:
+        return [f"expected exactly 1 /data entry in fstab, found {len(data_lines)}"]
+    dev, _mp, fstype, opts_raw, _dump, passno = data_lines[0]
+    if dev != "PARTLABEL=data":
+        violations.append(f"/data device {dev!r} != 'PARTLABEL=data'")
+    if fstype != "ext4":
+        violations.append(f"/data fstype {fstype!r} != 'ext4'")
+    if passno != "2":
+        violations.append(f"/data passno {passno!r} != '2' (fsck before mount required)")
+    opts = set(opts_raw.split(","))
+    for req in (
+        "rw",
+        "noatime",
+        "nodev",
+        "nosuid",
+        "nofail",
+        "x-systemd.before=local-fs.target",
+        "x-systemd.device-timeout=30s",
+    ):
+        if req not in opts:
+            violations.append(f"/data fstab line missing required option {req!r}")
+    return violations
+
+
+def check_fstab_with_generator(
+    fstab_path: Path,
+    entries: Sequence[PersistenceEntry],
+    *,
+    generator_path: Path | None = None,
+    work_dir: Path | None = None,
+) -> FstabGeneratorResult:
+    """Run ``systemd-fstab-generator`` on ``fstab_path`` and verify R8 invariants."""
+    fstab_text = fstab_path.read_text(encoding="utf-8")
+    static_violations = _check_static_data_fstab_line(fstab_text)
+
+    gen = _find_fstab_generator(generator_path)
+    if gen is None:
+        reason = (
+            f"systemd-fstab-generator not found at {generator_path}"
+            if generator_path is not None
+            else "systemd-fstab-generator not found on host"
+        )
+        return FstabGeneratorResult(
+            generator_available=False,
+            generator_path=None,
+            skipped_reason=reason,
+            checked_binds=(),
+            data_mount_checked=False,
+            data_skipped_readonly_sys=False,
+            violations=tuple(static_violations),
+        )
+
+    tmp_ctx: tempfile.TemporaryDirectory[str] | None = None
+    if work_dir is None:
+        tmp_ctx = tempfile.TemporaryDirectory(dir=fstab_path.parent)
+        base_dir = Path(tmp_ctx.name)
+    else:
+        work_dir.mkdir(parents=True, exist_ok=True)
+        base_dir = work_dir
+
+    try:
+        normal = base_dir / "normal"
+        early = base_dir / "early"
+        late = base_dir / "late"
+        for d in (normal, early, late):
+            d.mkdir(parents=True, exist_ok=True)
+
+        env = {**os.environ, "SYSTEMD_FSTAB": str(fstab_path)}
+        proc = subprocess.run(
+            [str(gen), str(normal), str(early), str(late)],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        violations = list(static_violations)
+        if proc.returncode != 0:
+            violations.append(
+                f"systemd-fstab-generator exited {proc.returncode}: {proc.stderr.strip()}"
+            )
+
+        wants_dir = normal / "local-fs.target.wants"
+        requires_dir = normal / "local-fs.target.requires"
+
+        checked_binds: list[str] = []
+        for entry in entries:
+            if entry.kind != "bind":
+                continue
+            unit_name = f"{_systemd_escape_path(entry.target_path)}.mount"
+            unit_file = normal / unit_name
+            if not unit_file.is_file():
+                # On ostree/Fedora Atomic hosts (e.g. /home -> /var/home), the host
+                # generator canonicalizes symlinked mountpoints against host /.
+                real_target = os.path.realpath(entry.target_path)
+                if real_target != entry.target_path:
+                    alt_name = f"{_systemd_escape_path(real_target)}.mount"
+                    alt_file = normal / alt_name
+                    if alt_file.is_file():
+                        unit_name = alt_name
+                        unit_file = alt_file
+            if not unit_file.is_file():
+                violations.append(f"generator did not emit {unit_name} for {entry.target_path}")
+                continue
+            checked_binds.append(entry.target_path)
+            if not (wants_dir / unit_name).is_symlink():
+                violations.append(f"{unit_name} not in local-fs.target.wants")
+            if (requires_dir / unit_name).exists() or (requires_dir / unit_name).is_symlink():
+                violations.append(f"{unit_name} must NOT be in local-fs.target.requires")
+            text = unit_file.read_text(encoding="utf-8")
+            if "Before=local-fs.target" not in text:
+                violations.append(f"{unit_name} missing Before=local-fs.target")
+            if "RequiresMountsFor=" not in text or "/data" not in text:
+                violations.append(f"{unit_name} missing RequiresMountsFor=/data")
+
+        data_unit = normal / "data.mount"
+        data_mount_checked = False
+        data_skipped_ro_sys = False
+        if data_unit.is_file():
+            data_mount_checked = True
+            if not (wants_dir / "data.mount").is_symlink():
+                violations.append("data.mount not in local-fs.target.wants")
+            if (requires_dir / "data.mount").exists() or (requires_dir / "data.mount").is_symlink():
+                violations.append("data.mount must NOT be in local-fs.target.requires")
+            data_text = data_unit.read_text(encoding="utf-8")
+            if "Before=local-fs.target" not in data_text:
+                violations.append("data.mount missing Before=local-fs.target")
+        elif "/sys/ is read-only" in proc.stderr:
+            # ADR-0044 A-22: systemd-fstab-generator ignores block device lines when
+            # /sys is read-only inside a container/sandbox. Record it explicitly.
+            data_skipped_ro_sys = True
+        else:
+            violations.append(f"generator did not emit data.mount (stderr={proc.stderr.strip()!r})")
+
+        return FstabGeneratorResult(
+            generator_available=True,
+            generator_path=gen,
+            skipped_reason=None,
+            checked_binds=tuple(checked_binds),
+            data_mount_checked=data_mount_checked,
+            data_skipped_readonly_sys=data_skipped_ro_sys,
+            violations=tuple(violations),
+        )
+    finally:
+        if tmp_ctx is not None:
+            tmp_ctx.cleanup()
+
+
+# ---------------------------------------------------------------------------
+# R6: Static checks on the finished root without booting it
+# ---------------------------------------------------------------------------
+
+
+def _parse_passwd_uids(passwd_path: Path) -> dict[str, tuple[int, int]]:
+    result: dict[str, tuple[int, int]] = {}
+    if not passwd_path.is_file():
+        return result
+    for line in passwd_path.read_text(encoding="utf-8").splitlines():
+        parts = line.split(":")
+        if len(parts) >= 4 and parts[2].isdigit() and parts[3].isdigit():
+            result[parts[0]] = (int(parts[2]), int(parts[3]))
+    return result
+
+
+def _parse_group_gids(group_path: Path) -> dict[str, int]:
+    result: dict[str, int] = {}
+    if not group_path.is_file():
+        return result
+    for line in group_path.read_text(encoding="utf-8").splitlines():
+        parts = line.split(":")
+        if len(parts) >= 3 and parts[2].isdigit():
+            result[parts[0]] = int(parts[2])
+    return result
+
+
+def _parse_installed_dpkg_packages(status_path: Path) -> set[str]:
+    installed: set[str] = set()
+    if not status_path.is_file():
+        return installed
+    pkg: str | None = None
+    is_installed = False
+    for line in status_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if not line.strip():
+            if pkg and is_installed:
+                installed.add(pkg)
+            pkg = None
+            is_installed = False
+        elif line.startswith("Package: "):
+            pkg = line.split(": ", 1)[1].strip()
+        elif line.startswith("Status: "):
+            is_installed = "installed" in line and "deinstall" not in line
+    if pkg and is_installed:
+        installed.add(pkg)
+    return installed
+
+
+def check_root_static(
+    root: Path,
+    *,
+    arch: str,
+    entries: Sequence[PersistenceEntry] | None = None,
+    check_fstab_generator: bool = True,
+    generator_path: Path | None = None,
+    work_dir: Path | None = None,
+) -> list[str]:
+    """Run all static root checks without booting (ADR-0044 §5.3, §5.7 Case 1, R6, R8)."""
+    _require_profile(arch)
+    pers = entries if entries is not None else load_persistence_table()
+    findings: list[str] = []
+
+    # 1. Fixed numeric UIDs and GIDs (ADR-0044 §5.3, A-24).
+    passwd_uids = _parse_passwd_uids(root / "etc" / "passwd")
+    group_gids = _parse_group_gids(root / "etc" / "group")
+    for acct in FIXED_ACCOUNTS:
+        if acct.uid is not None:
+            got = passwd_uids.get(acct.name)
+            if got != (acct.uid, acct.gid):
+                findings.append(
+                    f"fixed user {acct.name} expected {acct.uid}:{acct.gid} "
+                    f"in /etc/passwd, got {got}"
+                )
+        got_gid = group_gids.get(acct.name)
+        if got_gid != acct.gid:
+            findings.append(
+                f"fixed group {acct.name} expected GID {acct.gid} in /etc/group, got {got_gid}"
+            )
+
+    # 2. Release tree & fixed `current` link; no installer records or `previous`.
+    current_link = root / "opt" / "silvasonic" / "current"
+    if not current_link.is_symlink():
+        findings.append("/opt/silvasonic/current is not a symlink")
+    else:
+        target_rel = os.readlink(current_link)
+        resolved_release = (current_link.parent / target_rel).resolve()
+        if not resolved_release.is_dir():
+            findings.append(f"/opt/silvasonic/current target missing: {target_rel}")
+    if (root / "opt" / "silvasonic" / "previous").exists() or (
+        root / "opt" / "silvasonic" / "previous"
+    ).is_symlink():
+        findings.append("/opt/silvasonic/previous must not exist in an image")
+    if (root / "var" / "lib" / "silvasonic-install").exists() or (
+        root / "var" / "lib" / "silvasonic-install"
+    ).is_symlink():
+        findings.append("/var/lib/silvasonic-install must not exist in an image")
+    if (root / "run" / "silvasonic-install.lock").exists():
+        findings.append("/run/silvasonic-install.lock must not exist in an image")
+
+    # 3. Every bind target directory exists and is completely empty (no secrets under mountpoints).
+    for entry in pers:
+        if entry.kind != "bind":
+            continue
+        mp = root / entry.target_path.lstrip("/")
+        if not mp.is_dir() or mp.is_symlink():
+            findings.append(f"bind mountpoint {entry.target_path} missing or not a directory")
+        else:
+            children = sorted(p.name for p in mp.iterdir())
+            if children:
+                findings.append(
+                    f"bind mountpoint {entry.target_path} must be empty in image, found: {children}"
+                )
+
+    # 4. No baked-in SSH host keys, empty /etc/machine-id, symlinked /etc/resolv.conf.
+    ssh_dir = root / "etc" / "ssh"
+    if ssh_dir.is_dir():
+        baked_keys = sorted(p.name for p in ssh_dir.glob("ssh_host_*"))
+        if baked_keys:
+            findings.append(f"baked SSH host keys must not ship in image: {baked_keys}")
+
+    mid = root / "etc" / "machine-id"
+    if not mid.is_file() or mid.is_symlink() or mid.read_bytes() != b"":
+        findings.append("/etc/machine-id must exist as an empty regular file in the built image")
+
+    resolv = root / "etc" / "resolv.conf"
+    if not resolv.is_symlink() or not os.readlink(resolv).startswith("/run/"):
+        findings.append("/etc/resolv.conf must symlink into /run/ on a read-only root")
+
+    # 5. Masked units must be symlinks to /dev/null.
+    sys_dir = root / "etc" / "systemd" / "system"
+    for unit in MASKED_UNITS:
+        link = sys_dir / unit
+        if not link.is_symlink() or os.readlink(link) != "/dev/null":
+            findings.append(f"unit {unit} must be masked to /dev/null")
+
+    # 6. Forbidden units, packages, and files must be absent.
+    for unit in FORBIDDEN_UNITS:
+        for base in ("etc/systemd/system", "usr/lib/systemd/system", "lib/systemd/system"):
+            cand = root / base / unit
+            if cand.exists() or cand.is_symlink():
+                if cand.is_symlink() and os.readlink(cand) == "/dev/null":
+                    continue
+                findings.append(f"forbidden unit present: /{base}/{unit}")
+
+    installed_pkgs = _parse_installed_dpkg_packages(root / "var" / "lib" / "dpkg" / "status")
+    for pkg in sorted(installed_pkgs & set(FORBIDDEN_PACKAGES)):
+        findings.append(f"forbidden package installed: {pkg}")
+
+    for forbidden_path in (
+        "etc/cloud",
+        "etc/systemd/network/73-usb-net-by-mac.link",
+        "usr/bin/podman",
+        "usr/bin/cloud-init",
+        "etc/crontab",
+    ):
+        cand = root / forbidden_path
+        if cand.exists() or cand.is_symlink():
+            findings.append(f"forbidden path present: /{forbidden_path}")
+
+    if sys_dir.is_dir():
+        stale_dropins = sorted(
+            str(p.relative_to(root)) for p in sys_dir.glob("*.d/10-silvasonic-station.conf")
+        )
+        for rel in stale_dropins:
+            findings.append(f"unexpected host-override drop-in in standard image: /{rel}")
+
+    # 7. Required enablement links must exist and resolve inside root to unmasked units.
+    for unit, wants_dir_name in sorted(REQUIRED_ENABLED_UNITS.items()):
+        link = sys_dir / wants_dir_name / unit
+        if not link.is_symlink():
+            findings.append(f"missing enablement link /etc/systemd/system/{wants_dir_name}/{unit}")
+            continue
+        target = os.readlink(link)
+        target_in_root = root / target.lstrip("/")
+        if not target_in_root.is_file() or (
+            target_in_root.is_symlink() and os.readlink(target_in_root) == "/dev/null"
+        ):
+            findings.append(f"broken enablement link for {unit} -> {target}")
+
+    # 8. fstab and mount drop-ins present and valid.
+    fstab_path = root / "etc" / "fstab"
+    if not fstab_path.is_file():
+        findings.append("missing /etc/fstab")
+    else:
+        if check_fstab_generator:
+            gen_res = check_fstab_with_generator(
+                fstab_path,
+                pers,
+                generator_path=generator_path,
+                work_dir=work_dir,
+            )
+            findings.extend(gen_res.violations)
+        else:
+            findings.extend(_check_static_data_fstab_line(fstab_path.read_text(encoding="utf-8")))
+
+    for rel_dropin in sorted(render_mount_dropins(pers)):
+        if not (root / rel_dropin).is_file():
+            findings.append(f"missing derived mount drop-in /{rel_dropin}")
+
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# R7: Image size checks and manifest
+# ---------------------------------------------------------------------------
+
+
+@dataclasses.dataclass(frozen=True)
+class ImageSizeReport:
+    """Measured image sizes against partition and A-3 limits (R7)."""
+
+    boot_bytes: int
+    root_bytes: int
+    boot_limit_bytes: int = BOOT_PARTITION_BYTES
+    root_limit_bytes: int = ROOT_SIZE_LIMIT_BYTES
+    root_partition_bytes: int = ROOT_PARTITION_BYTES
+
+
+def validate_image_sizes(
+    boot_bytes: int,
+    root_bytes: int,
+    *,
+    log: Callable[[str], None] = print,
+) -> ImageSizeReport:
+    """Print both image sizes and enforce 512 MiB boot and 6 GiB A-3 root limits (R7)."""
+    log(
+        f"image size: boot.img = {boot_bytes / MIB:.1f} MiB ({boot_bytes} bytes) "
+        f"/ limit {BOOT_PARTITION_BYTES / MIB:.1f} MiB"
+    )
+    log(
+        f"image size: root.img = {root_bytes / GIB:.2f} GiB ({root_bytes} bytes) "
+        f"/ A-3 limit {ROOT_SIZE_LIMIT_BYTES / GIB:.2f} GiB "
+        f"(partition {ROOT_PARTITION_BYTES / GIB:.2f} GiB)"
+    )
+
+    errors: list[str] = []
+    if boot_bytes <= 0:
+        errors.append("boot.img is empty")
+    elif boot_bytes > BOOT_PARTITION_BYTES:
+        errors.append(f"boot.img ({boot_bytes / MIB:.1f} MiB) exceeds 512 MiB boot partition limit")
+    if root_bytes <= 0:
+        errors.append("root.img is empty")
+    elif root_bytes > ROOT_SIZE_LIMIT_BYTES:
+        errors.append(
+            f"root.img ({root_bytes / GIB:.2f} GiB) exceeds 6.00 GiB A-3 limit "
+            f"(partition is 12.00 GiB)"
+        )
+    if errors:
+        raise ImageBuildError("; ".join(errors))
+    return ImageSizeReport(boot_bytes=boot_bytes, root_bytes=root_bytes)
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def write_image_manifest(
+    output_dir: Path,
+    *,
+    arch: str,
+    release_id: str,
+    boot_img: Path,
+    root_img: Path,
+    lock_path: Path,
+    package_count: int,
+    built_at: str | None = None,
+) -> Path:
+    """Write ``image-manifest.json`` alongside ``boot.img`` and ``root.img`` (R1)."""
+    profile = _require_profile(arch)
+    timestamp = built_at or dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    manifest = {
+        "schema_version": 1,
+        "arch": profile.arch,
+        "platform": profile.platform,
+        "release_id": release_id,
+        "built_at": timestamp,
+        "package_count": package_count,
+        "packages_lock_sha256": _sha256_file(lock_path) if lock_path.is_file() else None,
+        "boot": {
+            "filename": boot_img.name,
+            "filesystem": "vfat",
+            "partition_bytes": BOOT_PARTITION_BYTES,
+            "size_bytes": boot_img.stat().st_size,
+            "sha256": _sha256_file(boot_img),
+        },
+        "root": {
+            "filename": root_img.name,
+            "filesystem": "ext4",
+            "partition_bytes": ROOT_PARTITION_BYTES,
+            "a3_limit_bytes": ROOT_SIZE_LIMIT_BYTES,
+            "size_bytes": root_img.stat().st_size,
+            "sha256": _sha256_file(root_img),
+        },
+    }
+    manifest_path = output_dir / "image-manifest.json"
+    manifest_path.write_text(
+        json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    return manifest_path
+
+
+# ---------------------------------------------------------------------------
+# Filesystem image creation (no host root, no loop mounts)
+# ---------------------------------------------------------------------------
+
+
+def _dir_size_bytes(directory: Path) -> int:
+    total = 0
+    for dirpath, _dirnames, filenames in os.walk(directory):
+        for fname in filenames:
+            path = Path(dirpath) / fname
+            if not path.is_symlink():
+                total += path.stat().st_size
+    return total
+
+
+def _align_up(value: int, alignment: int) -> int:
+    return ((value + alignment - 1) // alignment) * alignment
+
+
+def build_fat32_image(boot_dir: Path, output_path: Path) -> Path:
+    """Pack ``boot_dir`` into a FAT32 ``boot.img`` without root using ``mkfs.vfat`` + ``mcopy``."""
+    content_bytes = _dir_size_bytes(boot_dir)
+    # FAT32 needs >= 65525 clusters (~33 MiB minimum); allocate compactly with 32 MiB headroom.
+    img_bytes = min(
+        BOOT_PARTITION_BYTES, _align_up(max(64 * MIB, content_bytes + 32 * MIB), 4 * MIB)
+    )
+    if output_path.exists():
+        output_path.unlink()
+    with output_path.open("wb") as fh:
+        fh.truncate(img_bytes)
+    subprocess.run(["mkfs.vfat", "-F", "32", "-n", "BOOT", str(output_path)], check=True)
+    for item in sorted(boot_dir.iterdir()):
+        subprocess.run(["mcopy", "-i", str(output_path), "-s", str(item), "::/"], check=True)
+    return output_path
+
+
+def build_ext4_image(root_dir: Path, output_path: Path) -> Path:
+    """Pack ``root_dir`` into an ext4 ``root.img`` without root using ``mke2fs -d``."""
+    content_bytes = _dir_size_bytes(root_dir)
+    # 20% metadata/inode headroom + 64 MiB, aligned to 4 MiB.
+    img_bytes = _align_up(max(256 * MIB, int(content_bytes * 1.2) + 64 * MIB), 4 * MIB)
+    if img_bytes > ROOT_SIZE_LIMIT_BYTES:
+        raise ImageBuildError(
+            f"Estimated root.img size ({img_bytes / GIB:.2f} GiB) exceeds 6.00 GiB A-3 limit"
+        )
+    if output_path.exists():
+        output_path.unlink()
+    with output_path.open("wb") as fh:
+        fh.truncate(img_bytes)
+    subprocess.run(
+        [
+            "mke2fs",
+            "-t",
+            "ext4",
+            "-d",
+            str(root_dir),
+            "-L",
+            "root",
+            "-m",
+            "0",
+            "-F",
+            str(output_path),
+        ],
+        check=True,
+    )
+    return output_path
+
+
+# ---------------------------------------------------------------------------
+# Rootless container orchestration (R1)
+# ---------------------------------------------------------------------------
+
+
+def detect_container_runtime(preferred: str = "auto") -> str:
+    """Return ``podman`` or ``docker`` for rootless image builds."""
+    if preferred in {"podman", "docker"}:
+        if shutil.which(preferred) is None:
+            raise ImageBuildError(f"Requested container runtime {preferred!r} not found on PATH")
+        return preferred
+    for candidate in ("podman", "docker"):
+        if shutil.which(candidate) is not None:
+            return candidate
+    raise ImageBuildError("Neither podman nor docker found on PATH for rootless image build")
+
+
+def build_container_command(
+    *,
+    runtime: str,
+    repo_root: Path,
+    bundle_path: Path,
+    output_dir: Path,
+    cache_dir: Path,
+    arch: str,
+    slot_keyring: Path | None = None,
+    extra_args: Sequence[str] = (),
+) -> list[str]:
+    """Build the rootless container command running offline root assembly inside Debian 13."""
+    _require_profile(arch)
+    cmd = [
+        runtime,
+        "run",
+        "--rm",
+        "--network=none",
+        "--user=0:0",
+        "-v",
+        f"{repo_root.resolve()}:/work/repo:ro,z",
+        "-v",
+        f"{bundle_path.resolve()}:/work/bundle.tar.zst:ro,z",
+        "-v",
+        f"{cache_dir.resolve()}:/work/cache:ro,z",
+        "-v",
+        f"{output_dir.resolve()}:/work/out:rw,z",
+    ]
+    if slot_keyring is not None and slot_keyring.is_file():
+        cmd.extend(["-v", f"{slot_keyring.resolve()}:/work/slot-keyring.pem:ro,z"])
+    cmd.extend(
+        [
+            BUILDER_BASE_IMAGE,
+            "python3",
+            "/work/repo/scripts/build_image.py",
+            "--in-container",
+            "--arch",
+            arch,
+            "--bundle",
+            "/work/bundle.tar.zst",
+            "--cache-dir",
+            "/work/cache",
+            "--output-dir",
+            "/work/out",
+        ]
+    )
+    if slot_keyring is not None and slot_keyring.is_file():
+        cmd.extend(["--slot-keyring", "/work/slot-keyring.pem"])
+    cmd.extend(extra_args)
+    return cmd
+
+
+# ---------------------------------------------------------------------------
+# In-container assembly from verified local cache (runs with --network=none)
+# ---------------------------------------------------------------------------
+
+
+def _extract_release_installer(bundle_path: Path, staging_dir: Path) -> tuple[Path, str]:
+    """Extract ``install.py``, ``recorder_check.py``, and ``release_id`` from ``bundle_path``."""
+    staging_dir.mkdir(parents=True, exist_ok=True)
+    proc = subprocess.run(
+        [
+            "tar",
+            "--zstd",
+            "-xf",
+            str(bundle_path),
+            "-C",
+            str(staging_dir),
+            "manifest.json",
+            "deploy/native",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise ImageBuildError(
+            f"Failed to extract installer from {bundle_path}: {proc.stderr.strip()}"
+        )
+    manifest = json.loads((staging_dir / "manifest.json").read_text(encoding="utf-8"))
+    release_id = str(manifest.get("release_id") or manifest.get("version") or "unknown")
+    install_py = staging_dir / "deploy" / "native" / "install.py"
+    if not install_py.is_file():
+        raise ImageBuildError(f"Bundle {bundle_path} missing deploy/native/install.py")
+    return install_py, release_id
+
+
+def _create_install_shims(shim_dir: Path) -> None:
+    """Create minimal host-tool shims for ``install.py --root`` without running systemd."""
+    shim_dir.mkdir(parents=True, exist_ok=True)
+    systemctl = shim_dir / "systemctl"
+    systemctl.write_text(
+        '#!/bin/sh\nif [ "${1:-}" = "is-active" ]; then echo "inactive"; exit 3; fi\nexit 0\n',
+        encoding="utf-8",
+    )
+    systemctl.chmod(0o755)
+    for name in ("udevadm", "systemd-tmpfiles", "systemd-sysusers"):
+        script = shim_dir / name
+        script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        script.chmod(0o755)
+
+
+def _assemble_in_container(args: argparse.Namespace) -> int:
+    """Assemble ``boot.img``, ``root.img``, and manifest inside the offline Debian 13 container."""
+    arch: str = args.arch
+    _require_profile(arch)
+    repo_root = Path("/work/repo")
+    lock_path = repo_root / "deploy" / "image" / "packages.lock"
+    persistence_path = repo_root / "deploy" / "image" / "persistence.tsv"
+    config_src = repo_root / "deploy" / "image" / "boot" / "config.txt"
+    bundle_path = Path(args.bundle)
+    cache_dir = Path(args.cache_dir)
+    output_dir = Path(args.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    lock_data = load_package_lock(lock_path)
+    arch_lock = lock_data.get("architectures", {}).get(arch, {})
+    locked_pkgs = [LockedPackage.from_dict(p) for p in arch_lock.get("packages", [])]
+    if not locked_pkgs:
+        raise ImageBuildError(
+            f"No locked packages for {arch} in {lock_path}; run with --update-lock first"
+        )
+
+    fetcher = ArchiveFetcher(cache_dir, offline=True)
+    deb_paths = [fetcher.fetch_package_deb(pkg) for pkg in locked_pkgs]
+    entries = load_persistence_table(persistence_path)
+
+    with tempfile.TemporaryDirectory(dir=output_dir) as work_str:
+        work = Path(work_str)
+        root = work / "root"
+        boot_dir = work / "boot"
+        root.mkdir()
+
+        # 1. Seed base passwd/group and apply fixed sysusers BEFORE package install (A-24).
+        (root / "etc" / "sysusers.d").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(
+            repo_root
+            / "deploy"
+            / "image"
+            / "rootfs"
+            / "etc"
+            / "sysusers.d"
+            / "00-silvasonic-image.conf",
+            root / "etc" / "sysusers.d" / "00-silvasonic-image.conf",
+        )
+        shutil.copy2(
+            repo_root / "deploy" / "native" / "sysusers" / "silvasonic.conf",
+            root / "etc" / "sysusers.d" / "silvasonic.conf",
+        )
+        (root / "etc" / "passwd").write_text("root:x:0:0:root:/root:/bin/bash\n", encoding="utf-8")
+        (root / "etc" / "group").write_text("root:x:0:\n", encoding="utf-8")
+        if shutil.which("systemd-sysusers"):
+            subprocess.run(["systemd-sysusers", f"--root={root}"], check=True)
+
+        # 2. Unpack and configure locked .deb packages from local cache (zero network).
+        (root / "var" / "lib" / "dpkg" / "updates").mkdir(parents=True, exist_ok=True)
+        (root / "var" / "lib" / "dpkg" / "info").mkdir(parents=True, exist_ok=True)
+        (root / "var" / "lib" / "dpkg" / "triggers").mkdir(parents=True, exist_ok=True)
+        (root / "var" / "lib" / "dpkg" / "status").touch()
+
+        policy_rc = root / "usr" / "sbin" / "policy-rc.d"
+        policy_rc.parent.mkdir(parents=True, exist_ok=True)
+        policy_rc.write_text("#!/bin/sh\nexit 101\n", encoding="utf-8")
+        policy_rc.chmod(0o755)
+
+        subprocess.run(
+            [
+                "dpkg",
+                f"--root={root}",
+                f"--admindir={root / 'var' / 'lib' / 'dpkg'}",
+                "--force-depends",
+                "--unpack",
+                *[str(deb) for deb in deb_paths],
+            ],
+            env={**os.environ, "DEBIAN_FRONTEND": "noninteractive"},
+            check=True,
+        )
+        subprocess.run(
+            ["chroot", str(root), "dpkg", "--configure", "-a"],
+            env={**os.environ, "DEBIAN_FRONTEND": "noninteractive"},
+            check=True,
+        )
+        if (root / "sbin" / "ldconfig").is_file() or (root / "usr" / "sbin" / "ldconfig").is_file():
+            subprocess.run(["chroot", str(root), "ldconfig"], check=True)
+        if (root / "usr" / "bin" / "systemd-hwdb").is_file():
+            subprocess.run(["chroot", str(root), "systemd-hwdb", "update"], check=True)
+        if policy_rc.exists():
+            policy_rc.unlink()
+
+        # 3. Install release bundle through `install.py --root` into the root.
+        install_py, release_id = _extract_release_installer(bundle_path, work / "installer")
+        shim_dir = work / "shims"
+        _create_install_shims(shim_dir)
+        seed_root_mountpoints(root, entries, apply_chown=True)
+        # Temporary build-only placeholder for pre-P4 install.py preflight; removed by cleanup.
+        temp_gw = root / "etc" / "silvasonic" / "gateway.env"
+        temp_gw.parent.mkdir(parents=True, exist_ok=True)
+        temp_gw.write_text(
+            "SILVASONIC_GATEWAY_USER=build-placeholder\n"
+            "SILVASONIC_GATEWAY_PASSWORD_HASH=$2a$14$T0vFTVr0QOSNT4/fbg.h0.GFYp9mdKI8iyDF7IdBndoovRnhW.mVa\n",
+            encoding="utf-8",
+        )
+        temp_gw.chmod(0o600)
+
+        install_env = {
+            **os.environ,
+            "PATH": f"{shim_dir}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        }
+        subprocess.run(
+            [
+                "python3",
+                "-I",
+                str(install_py),
+                "--root",
+                str(root),
+                "install",
+                "--skip-models",
+                "--no-start-target",
+                str(bundle_path),
+            ],
+            env=install_env,
+            check=True,
+        )
+
+        # 4. Apply overlay trees (deploy/image/rootfs + AB2's deploy/slot), watchdog, keyring.
+        apply_overlay_trees(root, repo_root, trees=ROOT_OVERLAY_TREES)
+        install_wifi_watchdog(root, repo_root)
+        if args.slot_keyring:
+            install_slot_keyring(root, Path(args.slot_keyring))
+
+        # 5. Write derived fstab, mount drop-ins, masks, enablement links, and run cleanup.
+        (root / "etc" / "fstab").write_text(render_fstab(entries), encoding="utf-8")
+        for rel_dropin, content in render_mount_dropins(entries).items():
+            dest = root / rel_dropin
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(content, encoding="utf-8")
+        create_masked_units(root)
+        create_enablement_links(root)
+        cleanup_root_after_install(root, entries)
+
+        # 6. Run static checks on the finished root (including the root's own fstab generator).
+        root_gen = (
+            root / "usr" / "lib" / "systemd" / "system-generators" / "systemd-fstab-generator"
+        )
+        findings = check_root_static(
+            root,
+            arch=arch,
+            entries=entries,
+            check_fstab_generator=True,
+            generator_path=root_gen if root_gen.is_file() else None,
+            work_dir=work / "fstab-gen",
+        )
+        if findings:
+            raise ImageBuildError(
+                "Static root verification failed:\n  - " + "\n  - ".join(findings)
+            )
+
+        # 7. Stage and validate boot tree.
+        stage_boot_tree(boot_dir, arch=arch, config_src=config_src, root=root)
+        boot_findings = validate_boot_tree(boot_dir, arch=arch)
+        if boot_findings:
+            raise ImageBuildError(
+                "Boot tree verification failed:\n  - " + "\n  - ".join(boot_findings)
+            )
+
+        # 8. Build boot.img (FAT32), root.img (ext4), check & print sizes, write manifest.
+        boot_img = build_fat32_image(boot_dir, output_dir / "boot.img")
+        root_img = build_ext4_image(root, output_dir / "root.img")
+        validate_image_sizes(boot_img.stat().st_size, root_img.stat().st_size)
+        write_image_manifest(
+            output_dir,
+            arch=arch,
+            release_id=release_id,
+            boot_img=boot_img,
+            root_img=root_img,
+            lock_path=lock_path,
+            package_count=len(locked_pkgs),
+        )
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+
+def _default_host_arch() -> str:
+    return MACHINE_TO_ARCH.get(platform.machine().lower(), "amd64")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Create the CLI argument parser for ``scripts/build_image.py``."""
+    parser = argparse.ArgumentParser(
+        description="Build immutable Silvasonic A/B slot images (boot.img, root.img, manifest)."
+    )
+    parser.add_argument(
+        "--arch",
+        choices=sorted(ARCH_PROFILES),
+        default=_default_host_arch(),
+        help="Target architecture: arm64 (Pi 5) or amd64 (Station VM).",
+    )
+    parser.add_argument("--bundle", type=Path, help="Path to Stage 2 release bundle (.tar.zst).")
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=PROJECT_ROOT / ".tmp" / "images",
+        help="Directory for boot.img, root.img, and image-manifest.json.",
+    )
+    parser.add_argument(
+        "--cache-dir",
+        type=Path,
+        default=PROJECT_ROOT / ".tmp" / "image-cache",
+        help="Cache directory for signed APT metadata and .deb packages.",
+    )
+    parser.add_argument(
+        "--offline",
+        action="store_true",
+        help="Fail instead of making any network request (uses populated cache only).",
+    )
+    parser.add_argument(
+        "--update-lock",
+        action="store_true",
+        help="Resolve against signed archives and write a new deploy/image/packages.lock.",
+    )
+    parser.add_argument(
+        "--slot-keyring",
+        type=Path,
+        default=DEFAULT_SLOT_KEYRING,
+        help="Public X.509 certificate installed into the slot for bundle verification.",
+    )
+    parser.add_argument(
+        "--debian-keyring",
+        type=Path,
+        default=DEFAULT_DEBIAN_KEYRING,
+        help="GPG keyring verifying deb.debian.org InRelease signatures.",
+    )
+    parser.add_argument(
+        "--rpi-keyring",
+        type=Path,
+        default=DEFAULT_RPI_KEYRING,
+        help="GPG keyring verifying archive.raspberrypi.com InRelease signatures.",
+    )
+    parser.add_argument(
+        "--container-runtime",
+        choices=("auto", "podman", "docker"),
+        default="auto",
+        help="Rootless container runtime for offline root assembly.",
+    )
+    parser.add_argument(
+        "--check-root",
+        type=Path,
+        help="Run static root checks on an existing root directory and exit.",
+    )
+    parser.add_argument(
+        "--in-container",
+        action="store_true",
+        help=argparse.SUPPRESS,
+    )
+    return parser
+
+
+def _resolve_keyrings(args: argparse.Namespace) -> dict[str, Path]:
+    debian_kr = args.debian_keyring
+    if not debian_kr.is_file() and CONTAINER_DEBIAN_KEYRING.is_file():
+        debian_kr = CONTAINER_DEBIAN_KEYRING
+    return {
+        "debian": debian_kr,
+        "raspberrypi": args.rpi_keyring,
+    }
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Entry point for ``scripts/build_image.py``."""
+    args = build_parser().parse_args(argv)
+    try:
+        if args.in_container:
+            return _assemble_in_container(args)
+
+        if args.check_root is not None:
+            findings = check_root_static(args.check_root, arch=args.arch)
+            if findings:
+                for item in findings:
+                    print(f"FAIL: {item}", file=sys.stderr)
+                return 1
+            print(f"OK: {args.check_root} passed all static slot-image checks ({args.arch})")
+            return 0
+
+        if args.bundle is None:
+            raise ImageBuildError("--bundle is required to build a slot image")
+        if not args.bundle.is_file():
+            raise ImageBuildError(f"Release bundle not found: {args.bundle}")
+
+        requested = load_package_list(DEFAULT_PACKAGES_FILE, args.arch)
+        fetcher = ArchiveFetcher(args.cache_dir, offline=args.offline)
+
+        if args.offline:
+            lock_data = load_package_lock(DEFAULT_LOCK_FILE)
+            arch_lock = lock_data.get("architectures", {}).get(args.arch, {})
+            resolved = tuple(LockedPackage.from_dict(p) for p in arch_lock.get("packages", []))
+            if not resolved:
+                raise ImageBuildError(
+                    f"No locked packages for {args.arch} in {DEFAULT_LOCK_FILE} in --offline mode"
+                )
+        else:
+            resolved = resolve_packages_from_archives(
+                fetcher,
+                arch=args.arch,
+                requested=requested,
+                keyrings=_resolve_keyrings(args),
+            )
+
+        enforce_or_update_lock(
+            DEFAULT_LOCK_FILE,
+            arch=args.arch,
+            requested=requested,
+            resolved=resolved,
+            update_lock=args.update_lock,
+        )
+
+        # Fetch all locked .deb files on the host (strictly two archives, SHA-256 verified, cached).
+        for pkg in resolved:
+            fetcher.fetch_package_deb(pkg)
+
+        args.output_dir.mkdir(parents=True, exist_ok=True)
+        runtime = detect_container_runtime(args.container_runtime)
+        cmd = build_container_command(
+            runtime=runtime,
+            repo_root=PROJECT_ROOT,
+            bundle_path=args.bundle,
+            output_dir=args.output_dir,
+            cache_dir=args.cache_dir,
+            arch=args.arch,
+            slot_keyring=args.slot_keyring if args.slot_keyring.is_file() else None,
+        )
+        subprocess.run(cmd, check=True)
+        return 0
+    except ImageBuildError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    except subprocess.CalledProcessError as exc:
+        print(f"error: command failed (exit {exc.returncode}): {exc.cmd}", file=sys.stderr)
+        return exc.returncode or 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

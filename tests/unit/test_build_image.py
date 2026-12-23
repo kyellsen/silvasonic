@@ -1,6 +1,6 @@
 """Unit tests for the A/B slot image build (ADR-0044 §5, package AB1).
 
-Covers every requirement R1–R9 on fabricated roots and synthetic signed archives
+Covers every requirement R1-R9 on fabricated roots and synthetic signed archives
 without requiring host root, network access, or Podman:
 
 - R1: Overlay trees (including AB2's single-line extension point), release
@@ -31,11 +31,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import lzma
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -106,7 +108,7 @@ def _make_clean_fabricated_root(tmp_path: Path, *, arch: str = "arm64") -> Path:
         "root:x:0:0:root:/root:/bin/bash",
         "silvasonic:x:450:450:Silvasonic Station Service:/var/lib/silvasonic:/usr/sbin/nologin",
         "caddy:x:451:451:Caddy web server:/var/lib/caddy:/usr/sbin/nologin",
-        "systemd-timesync:x:452:452:systemd Time Synchronization:/var/lib/systemd/timesync:/usr/sbin/nologin",
+        "systemd-timesync:x:452:452:systemd Time Sync:/var/lib/systemd/timesync:/usr/sbin/nologin",
         "station:x:1000:1000:Silvasonic Station Operator:/home/station:/bin/bash",
     ]
     group_lines = [
@@ -217,7 +219,7 @@ class TestR1ImageAssembly:
     def test_overlay_trees_exposes_single_line_extension_point_for_ab2(
         self, tmp_path: Path
     ) -> None:
-        assert build_image.ROOT_OVERLAY_TREES == (Path("deploy/image/rootfs"),)
+        assert tuple(build_image.ROOT_OVERLAY_TREES) == (Path("deploy/image/rootfs"),)
 
         # Simulate AB2 adding one extra tree (`deploy/slot`) alongside `deploy/image/rootfs`.
         fake_repo = tmp_path / "repo"
@@ -491,9 +493,10 @@ class TestR2PackagesLockAndArchives:
         )
 
     def test_only_two_adr_archives_are_allowed(self) -> None:
-        assert build_image.ALLOWED_ARCHIVE_HOSTS == frozenset(
-            {"deb.debian.org", "archive.raspberrypi.com"}
-        )
+        assert set(build_image.ALLOWED_ARCHIVE_HOSTS) == {
+            "deb.debian.org",
+            "archive.raspberrypi.com",
+        }
         assert (
             build_image.validate_archive_url("https://deb.debian.org/debian/dists/trixie/InRelease")
             == "deb.debian.org"
@@ -521,41 +524,110 @@ class TestR2PackagesLockAndArchives:
 
         keyring = tmp_path / "archive.gpg"
         other_keyring = tmp_path / "other.gpg"
-        _generate_ephemeral_gpg_key(tmp_path / "gnupg-good", keyring)
-        _generate_ephemeral_gpg_key(tmp_path / "gnupg-other", other_keyring)
+        # gpg-agent Unix sockets have a 108-byte sun_path limit; keep GNUPGHOME short under .tmp/.
+        short_base = _ROOT / ".tmp"
+        short_base.mkdir(exist_ok=True)
+        with (
+            tempfile.TemporaryDirectory(prefix="g1_", dir=short_base) as d1,
+            tempfile.TemporaryDirectory(prefix="g2_", dir=short_base) as d2,
+        ):
+            good_home = Path(d1)
+            other_home = Path(d2)
+            _generate_ephemeral_gpg_key(good_home, keyring)
+            _generate_ephemeral_gpg_key(other_home, other_keyring)
 
-        pkg_payload = b"Package: caddy\nVersion: 2.6.2-10\n"
-        pkg_sha = hashlib.sha256(pkg_payload).hexdigest()
-        release_body = (
-            "Suite: trixie\n"
-            "Codename: trixie\n"
-            "SHA256:\n"
-            f" {pkg_sha} {len(pkg_payload)} main/binary-amd64/Packages\n"
-        )
-        signed = _clearsign_text(tmp_path / "gnupg-good", release_body)
-        inrelease = tmp_path / "InRelease"
-        inrelease.write_bytes(signed)
+            pkg_payload = b"Package: caddy\nVersion: 2.6.2-10\n"
+            pkg_sha = hashlib.sha256(pkg_payload).hexdigest()
+            release_body = (
+                "Suite: trixie\n"
+                "Codename: trixie\n"
+                "SHA256:\n"
+                f" {pkg_sha} {len(pkg_payload)} main/binary-amd64/Packages\n"
+            )
+            signed = _clearsign_text(good_home, release_body)
+            inrelease = tmp_path / "InRelease"
+            inrelease.write_bytes(signed)
 
-        # Valid signature passes and returns the exact SHA256 index entry.
-        verified = build_image.verify_inrelease_signature(inrelease, keyring)
-        entries = build_image.parse_inrelease_sha256(verified)
-        assert entries["main/binary-amd64/Packages"] == (pkg_sha, len(pkg_payload))
+            # Valid signature passes and returns the exact SHA256 index entry.
+            verified = build_image.verify_inrelease_signature(inrelease, keyring)
+            entries = build_image.parse_inrelease_sha256(verified)
+            assert entries["main/binary-amd64/Packages"] == (pkg_sha, len(pkg_payload))
 
-        # Tampered content fails verification.
-        tampered = tmp_path / "InRelease.tampered"
-        tampered.write_bytes(signed.replace(b"trixie", b"evilxx", 1))
-        with pytest.raises(build_image.ImageBuildError, match="signature"):
-            build_image.verify_inrelease_signature(tampered, keyring)
+            # Tampered content fails verification.
+            tampered = tmp_path / "InRelease.tampered"
+            tampered.write_bytes(signed.replace(b"trixie", b"evilxx", 1))
+            with pytest.raises(build_image.ImageBuildError, match="signature"):
+                build_image.verify_inrelease_signature(tampered, keyring)
 
-        # Foreign key fails verification.
-        with pytest.raises(build_image.ImageBuildError, match="signature"):
-            build_image.verify_inrelease_signature(inrelease, other_keyring)
+            # Foreign key fails verification.
+            with pytest.raises(build_image.ImageBuildError, match="signature"):
+                build_image.verify_inrelease_signature(inrelease, other_keyring)
 
-        # Unsigned file fails verification.
-        unsigned = tmp_path / "InRelease.unsigned"
-        unsigned.write_text(release_body, encoding="utf-8")
-        with pytest.raises(build_image.ImageBuildError, match="signature"):
-            build_image.verify_inrelease_signature(unsigned, keyring)
+            # Unsigned file fails verification.
+            unsigned = tmp_path / "InRelease.unsigned"
+            unsigned.write_text(release_body, encoding="utf-8")
+            with pytest.raises(build_image.ImageBuildError, match="signature"):
+                build_image.verify_inrelease_signature(unsigned, keyring)
+
+            # End-to-end signed InRelease + Packages.xz -> dependency closure resolution.
+            pkg_stanzas = (
+                "Package: base-files\n"
+                "Version: 13.8\n"
+                "Architecture: amd64\n"
+                "Essential: yes\n"
+                "Filename: pool/main/b/base-files/base-files_13.8_amd64.deb\n"
+                "Size: 100\n"
+                f"SHA256: {'1' * 64}\n\n"
+                "Package: libdep0\n"
+                "Version: 1.0-1\n"
+                "Architecture: amd64\n"
+                "Filename: pool/main/l/libdep0/libdep0_1.0-1_amd64.deb\n"
+                "Size: 200\n"
+                f"SHA256: {'2' * 64}\n\n"
+                "Package: caddy\n"
+                "Version: 2.6.2-10\n"
+                "Architecture: amd64\n"
+                "Depends: libdep0 (>= 1.0)\n"
+                "Filename: pool/main/c/caddy/caddy_2.6.2-10_amd64.deb\n"
+                "Size: 300\n"
+                f"SHA256: {'3' * 64}\n\n"
+            ).encode()
+            pkg_xz = lzma.compress(pkg_stanzas)
+            pkg_xz_sha = hashlib.sha256(pkg_xz).hexdigest()
+            empty_xz = lzma.compress(b"")
+            empty_xz_sha = hashlib.sha256(empty_xz).hexdigest()
+            rel_body = (
+                "Suite: trixie\n"
+                "SHA256:\n"
+                f" {pkg_xz_sha} {len(pkg_xz)} main/binary-amd64/Packages.xz\n"
+                f" {empty_xz_sha} {len(empty_xz)} non-free-firmware/binary-amd64/Packages.xz\n"
+            )
+            signed_rel = _clearsign_text(good_home, rel_body)
+
+            def fake_archive_opener(url: str) -> bytes:
+                if url.endswith("/InRelease"):
+                    return signed_rel
+                if url.endswith("/main/binary-amd64/Packages.xz"):
+                    return pkg_xz
+                if url.endswith("/non-free-firmware/binary-amd64/Packages.xz"):
+                    return empty_xz
+                raise AssertionError(f"unexpected url: {url}")
+
+            logs: list[str] = []
+            fetcher = build_image.ArchiveFetcher(
+                tmp_path / "idx-cache",
+                offline=False,
+                url_opener=fake_archive_opener,
+                log=logs.append,
+            )
+            resolved = build_image.resolve_packages_from_archives(
+                fetcher,
+                arch="amd64",
+                requested=("caddy",),
+                keyrings={"debian": keyring},
+            )
+            assert [p.name for p in resolved] == ["base-files", "caddy", "libdep0"]
+            assert all(d.host == "deb.debian.org" for d in fetcher.downloads)
 
     def test_downloads_log_host_and_size_and_second_build_works_offline(
         self, tmp_path: Path
@@ -982,7 +1054,7 @@ class TestR7ImageSizes:
         lines: list[str] = []
         boot_bytes = 96 * 1024 * 1024
         root_bytes = 6 * 1024 * 1024 * 1024 + 1
-        with pytest.raises(build_image.ImageBuildError, match="A-3|6\\.00 GiB|6 GiB"):
+        with pytest.raises(build_image.ImageBuildError, match=r"A-3|6\.00 GiB|6 GiB"):
             build_image.validate_image_sizes(boot_bytes, root_bytes, log=lines.append)
         # Both sizes MUST still be printed even when failing.
         joined = "\n".join(lines)
@@ -991,7 +1063,7 @@ class TestR7ImageSizes:
 
     def test_boot_above_512_mib_partition_fails(self) -> None:
         lines: list[str] = []
-        with pytest.raises(build_image.ImageBuildError, match="boot\\.img|512"):
+        with pytest.raises(build_image.ImageBuildError, match=r"boot\.img|512"):
             build_image.validate_image_sizes(
                 512 * 1024 * 1024 + 1, 1 * 1024 * 1024 * 1024, log=lines.append
             )
@@ -1019,9 +1091,9 @@ class TestR8FstabGenerator:
             assert result.skipped_reason is not None
             pytest.skip(result.skipped_reason)
 
-        assert result.violations == [], result.violations
+        assert result.violations == (), result.violations
         assert len(result.checked_binds) == 9
-        # Either `data.mount` was checked directly OR the sandbox read-only /sys skip is explicitly named.
+        # Either `data.mount` was checked OR the sandbox read-only /sys skip is explicitly named.
         assert result.data_mount_checked or result.data_skipped_readonly_sys
 
     def test_seeded_fstab_faults_are_caught_by_generator(self, tmp_path: Path) -> None:
