@@ -394,6 +394,23 @@ class TestR1ImageAssembly:
             assert "usr/bin/mcopy" in names
             assert "bin" in names  # usrmerge symlink
 
+        # `podman import` refuses a path that occurs twice; dash brings its own /usr/bin/sh.
+        dash = _make_synthetic_deb(
+            tmp_path / "dash_0.5_amd64.deb",
+            {"usr/bin/dash": b"#!/bin/true\n", "usr/bin/sh": b"#!/bin/true\n"},
+        )
+        with_dash = build_image.build_builder_tar_from_debs(
+            [deb_path, dash], tmp_path / "dash.tar", arch="amd64"
+        )
+        with tarfile.open(with_dash, "r:") as tf:
+            listed = tf.getnames()
+        assert len(listed) == len(set(listed))
+        assert "usr/bin/sh" in listed
+        with pytest.raises(build_image.ImageBuildError, match="usr/bin/mcopy"):
+            build_image.build_builder_tar_from_debs(
+                [deb_path, deb_path], tmp_path / "twice.tar", arch="amd64"
+            )
+
         # ensure_builder_image imports the local tar with zero docker.io pull or podman build.
         invoked: list[list[str]] = []
 
@@ -429,6 +446,34 @@ class TestR1ImageAssembly:
         assert len(import_cmds) == 1, invoked
         assert not any(c[1] in {"build", "pull"} for c in invoked), invoked
         assert not any("docker.io" in tok for cmd in invoked for tok in cmd), invoked
+
+    def test_installer_runs_the_stations_programs_inside_the_root(self, tmp_path: Path) -> None:
+        """The builder has neither the station's account nor its libraries."""
+        root, shims, tools = tmp_path / "root", tmp_path / "shims", tmp_path / "tools"
+        tools.mkdir()
+        chroot = tools / "chroot"
+        chroot.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n', encoding="utf-8")
+        chroot.chmod(0o755)
+        build_image._create_install_shims(shims, root)
+
+        def runuser(*args: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                [str(shims / "runuser"), *args],
+                env={"PATH": f"{tools}:/usr/bin:/bin"},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+        binary = "opt/silvasonic/releases/x/bin/silvasonic-recorder"
+        proc = runuser("-u", "450", "--", f"{root}/{binary}", "--version")
+        assert proc.stdout.splitlines() == [
+            "--userspec=450",
+            str(root),
+            f"/{binary}",
+            "--version",
+        ]
+        assert runuser("-l", "silvasonic").returncode != 0
 
     def test_verify_builder_tools_refuses_missing_tools_instead_of_skipping(
         self, monkeypatch: pytest.MonkeyPatch

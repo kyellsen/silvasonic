@@ -2708,7 +2708,6 @@ def build_builder_tar_from_debs(
             _add_symlink(out_tf, usr_sub, f"usr/{usr_sub}")
         if arch == "amd64":
             _add_symlink(out_tf, "lib64", "usr/lib64")
-        _add_symlink(out_tf, "usr/bin/sh", "dash")
         _add_file(out_tf, "etc/passwd", _DEBIAN_STATIC_PASSWD.encode("utf-8"))
         _add_file(out_tf, "etc/group", _DEBIAN_STATIC_GROUP.encode("utf-8"))
 
@@ -2716,17 +2715,21 @@ def build_builder_tar_from_debs(
             member_name, payload = _extract_deb_data_tar_bytes(deb)
             with _open_deb_data_tar(member_name, payload) as src_tf:
                 for member in src_tf.getmembers():
-                    clean = member.name.lstrip("./")
-                    if not clean or clean in {"bin", "sbin", "lib", "lib64"}:
+                    clean = member.name.removeprefix("./").rstrip("/")
+                    if clean in {"", ".", "bin", "sbin", "lib", "lib64"}:
                         continue
-                    if clean in seen_paths and member.isdir():
-                        continue
+                    if clean in seen_paths:
+                        if member.isdir():
+                            continue
+                        raise ImageBuildError(f"{deb.name} brings {clean}, which is there already")
                     seen_paths.add(clean)
                     copy_info = tarfile.TarInfo(name=clean)
                     copy_info.type = member.type
                     copy_info.mode = member.mode
                     copy_info.size = member.size if member.isfile() else 0
-                    copy_info.linkname = member.linkname
+                    copy_info.linkname = (
+                        member.linkname.removeprefix("./") if member.islnk() else member.linkname
+                    )
                     copy_info.uid = 0
                     copy_info.gid = 0
                     if member.isfile():
@@ -2965,8 +2968,12 @@ def _extract_release_installer(bundle_path: Path, staging_dir: Path) -> tuple[Pa
     return install_py, release_id
 
 
-def _create_install_shims(shim_dir: Path) -> None:
-    """Create minimal host-tool shims for ``install.py --root`` without running systemd."""
+def _create_install_shims(shim_dir: Path, root: Path) -> None:
+    """Create minimal host-tool shims for ``install.py --root`` without running systemd.
+
+    ``runuser`` runs the station's programs inside ``root``: with its accounts and its libraries,
+    which the builder does not have, so the installer's checks speak about the image itself.
+    """
     shim_dir.mkdir(parents=True, exist_ok=True)
     systemctl = shim_dir / "systemctl"
     systemctl.write_text(
@@ -2978,6 +2985,20 @@ def _create_install_shims(shim_dir: Path) -> None:
         script = shim_dir / name
         script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         script.chmod(0o755)
+    runuser = shim_dir / "runuser"
+    runuser.write_text(
+        f"""#!{sys.executable} -I
+import os, sys
+ROOT = {str(root)!r}
+flag, user, dashes, *command = sys.argv[1:]
+if flag != "-u" or dashes != "--" or not command:
+    sys.exit(f"runuser shim: unexpected call {{sys.argv[1:]}}")
+command = [arg.replace(ROOT + "/", "/") for arg in command]
+os.execvp("chroot", ["chroot", f"--userspec={{user}}", ROOT, *command])
+""",
+        encoding="utf-8",
+    )
+    runuser.chmod(0o755)
 
 
 def _assemble_in_container(args: argparse.Namespace) -> int:
@@ -3015,10 +3036,14 @@ def _assemble_in_container(args: argparse.Namespace) -> int:
         # 1 & 2. Bootstrap fixed sysusers and locked .deb packages offline (H2).
         bootstrap_root_from_debs(root, deb_paths, repo_root=repo_root)
 
-        # 3. Install release bundle through `install.py --root` into the root.
+        # 3. Install release bundle through `install.py --root` into the root. The installer
+        #    names owners from the accounts of the system it runs on, so this throwaway
+        #    container takes the image's.
+        for accounts in ("passwd", "group"):
+            shutil.copyfile(root / "etc" / accounts, Path("/etc") / accounts)
         install_py, release_id = _extract_release_installer(bundle_path, work / "installer")
         shim_dir = work / "shims"
-        _create_install_shims(shim_dir)
+        _create_install_shims(shim_dir, root)
         seed_root_mountpoints(root, entries, apply_chown=True)
         # Temporary build-only placeholder for pre-P4 install.py preflight; removed by cleanup.
         temp_gw = root / "etc" / "silvasonic" / "gateway.env"
@@ -3053,7 +3078,7 @@ def _assemble_in_container(args: argparse.Namespace) -> int:
         # 4. Apply overlay trees (deploy/image/rootfs + AB2's deploy/slot), watchdog, keyring.
         apply_overlay_trees(root, repo_root, trees=ROOT_OVERLAY_TREES)
         install_wifi_watchdog(root, repo_root)
-        if args.slot_keyring:
+        if Path(args.slot_keyring).is_file():
             install_slot_keyring(root, Path(args.slot_keyring))
 
         # 5. Write derived fstab, mount drop-ins, masks, enablement links, and run cleanup.
