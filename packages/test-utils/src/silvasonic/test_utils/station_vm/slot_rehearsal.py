@@ -753,6 +753,11 @@ def build_data_partition_image(
             ssh_login_pub.read_bytes(),
             mode=0o644,
         )
+        _write_file(
+            "host/ssh/authorized_keys/root",
+            ssh_login_pub.read_bytes(),
+            mode=0o644,
+        )
 
         # Identity: gateway.env + random encryption-key.
         _write_file(
@@ -857,13 +862,12 @@ def render_vm_slot_unit_dropin(
 
 
 def render_vm_sshd_dropin() -> str:
-    """Render ``/etc/ssh/sshd_config.d/10-vm.conf`` allowing root and station key logins."""
-    return (
-        "PermitRootLogin prohibit-password\n"
-        "AllowUsers root station\n"
-        "AuthorizedKeysFile /data/host/ssh/authorized_keys/%u "
-        "/data/host/ssh/authorized_keys/station\n"
-    )
+    """Render ``/etc/ssh/sshd_config.d/10-vm.conf`` allowing test-harness root logins.
+
+    Intentionally does NOT override ``HostKey`` or ``AuthorizedKeysFile`` so both
+    come from the image's ``50-silvasonic.conf`` (L3).
+    """
+    return "PermitRootLogin prohibit-password\nAllowUsers root station\n"
 
 
 def _ensure_debugfs_mkdir_chain(path: str, created: set[str], cmds: list[str]) -> None:
@@ -1277,6 +1281,184 @@ def write_bootsel_autoboot(disk_path: Path, content: bytes | None) -> None:
         )
 
 
+def read_ext4_file_optional(disk_path: Path, partition: int | str, guest_path: str) -> bytes | None:
+    """Read a file from an ext4 partition, returning ``None`` when the file is absent."""
+    try:
+        return read_ext4_file(disk_path, partition, guest_path)
+    except (VmError, FileNotFoundError) as exc:
+        low = str(exc).lower()
+        if "not found" in low or "no such file" in low or "does not exist" in low:
+            return None
+        raise
+
+
+def snapshot_sqlite_files(
+    disk_path: Path,
+    *,
+    partition: int | str = "data",
+    db_rel_path: str = "/silvasonic/database/silvasonic.db",
+) -> dict[str, bytes | None]:
+    """Snapshot the main SQLite database plus ``-wal`` and ``-shm`` sidecars (L2)."""
+    base_name = Path(db_rel_path).name
+    return {
+        base_name: read_ext4_file_optional(disk_path, partition, db_rel_path),
+        f"{base_name}-wal": read_ext4_file_optional(disk_path, partition, f"{db_rel_path}-wal"),
+        f"{base_name}-shm": read_ext4_file_optional(disk_path, partition, f"{db_rel_path}-shm"),
+    }
+
+
+def parse_iw_reg_country(iw_output: str) -> str | None:
+    """Extract the active global regulatory domain country code from ``iw reg get`` (M2)."""
+    in_global = False
+    for raw in iw_output.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if line == "global":
+            in_global = True
+            continue
+        if line.startswith("phy#"):
+            in_global = False
+            continue
+        if in_global or not line.startswith("("):
+            m = re.match(r"^country\s+([A-Z0-9]{2}):", line)
+            if m is not None:
+                return m.group(1)
+    return None
+
+
+def scan_vm_ssh_host_keys(
+    port: int,
+    *,
+    host: str = "127.0.0.1",
+    timeout: float = 15.0,
+) -> dict[str, str]:
+    """Read the SSH host public keys actually served by ``sshd`` over TCP via ``ssh-keyscan``."""
+    keyscan = _require_tool("ssh-keyscan")
+    proc = _run_tool(
+        [keyscan, "-T", "5", "-p", str(port), host],
+        timeout=timeout,
+        context=f"ssh-keyscan {host}:{port}",
+    )
+    keys: dict[str, str] = {}
+    for raw in proc.stdout.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        if len(parts) >= 3:
+            keys[parts[1]] = f"{parts[1]} {parts[2]}"
+    if not keys:
+        raise VmError(f"ssh-keyscan returned no host keys from {host}:{port}")
+    return keys
+
+
+def verify_pinned_ssh_login(
+    *,
+    port: int,
+    key_path: Path,
+    served_host_keys: Mapping[str, str],
+    work_dir: Path,
+    user: str = "station",
+    host: str = "127.0.0.1",
+    timeout: float = 15.0,
+) -> bool:
+    """Authenticate via SSH with ``StrictHostKeyChecking=yes`` pinned to ``served_host_keys``."""
+    if not served_host_keys:
+        return False
+    ssh = _require_tool("ssh")
+    kh = work_dir / f"pinned-known-hosts-{port}"
+    kh.parent.mkdir(parents=True, exist_ok=True)
+    host_token = f"[{host}]:{port}"
+    kh.write_text(
+        "".join(f"{host_token} {key_line}\n" for key_line in sorted(served_host_keys.values())),
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        [
+            ssh,
+            "-i",
+            str(key_path),
+            "-p",
+            str(port),
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "StrictHostKeyChecking=yes",
+            "-o",
+            f"UserKnownHostsFile={kh}",
+            "-o",
+            "IdentitiesOnly=yes",
+            "-o",
+            "ConnectTimeout=5",
+            "-o",
+            "LogLevel=ERROR",
+            f"{user}@{host}",
+            "id -un",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+    return proc.returncode == 0 and proc.stdout.strip() == user
+
+
+def evaluate_sshd_effective_policy(sshd_t_output: str) -> list[str]:
+    """Verify ``sshd -T -C user=station`` applies ``50-silvasonic.conf`` HostKey/AuthorizedKeys."""
+    findings: list[str] = []
+    host_keys: list[str] = []
+    auth_keys: list[str] = []
+    for raw in sshd_t_output.splitlines():
+        line = raw.strip()
+        if line.startswith("hostkey "):
+            host_keys.append(line.split(" ", 1)[1].strip())
+        elif line.startswith("authorizedkeysfile "):
+            auth_keys.append(line.split(" ", 1)[1].strip())
+    for expected in (
+        "/data/host/ssh/ssh_host_ed25519_key",
+        "/data/host/ssh/ssh_host_ecdsa_key",
+        "/data/host/ssh/ssh_host_rsa_key",
+    ):
+        if expected not in host_keys:
+            findings.append(f"effective sshd HostKey missing {expected}: {host_keys}")
+    if not any("/data/host/ssh/authorized_keys/%u" in entry.split() for entry in auth_keys):
+        findings.append(
+            f"effective sshd AuthorizedKeysFile missing /data/host/ssh/authorized_keys/%u: "
+            f"{auth_keys}"
+        )
+    return findings
+
+
+def evaluate_case3_pruned_set_asides(
+    remaining_paths: Sequence[str],
+    *,
+    seeded_timestamps: Sequence[str],
+) -> list[str]:
+    """Verify Case 3 step 10 pruned every seeded set-aside and kept at most one newer file (L6)."""
+    findings: list[str] = []
+    if len(remaining_paths) > 1:
+        findings.append(
+            f"expected at most 1 surviving set-aside database, got {len(remaining_paths)}: "
+            f"{list(remaining_paths)}"
+        )
+    seeded_set = set(seeded_timestamps)
+    max_seeded = max(seeded_timestamps) if seeded_timestamps else ""
+    ts_re = re.compile(r"\.rollback-(\d{8}T\d{6}Z)$")
+    for path in remaining_paths:
+        for ts in seeded_set:
+            if ts in path:
+                findings.append(f"seeded set-aside timestamp {ts} was not pruned: {path}")
+        match = ts_re.search(path)
+        if match is None:
+            findings.append(f"unexpected set-aside filename without UTC timestamp: {path}")
+        elif max_seeded and match.group(1) <= max_seeded:
+            findings.append(
+                f"surviving set-aside {path} is not newer than seeded timestamp {max_seeded}"
+            )
+    return findings
+
+
 def make_unsigned_slot_bundle(src_bundle: Path, dst_bundle: Path) -> Path:
     """Derive an unsigned slot bundle by omitting ``manifest.json.cms`` (Case 7)."""
     dst_bundle.parent.mkdir(parents=True, exist_ok=True)
@@ -1469,20 +1651,39 @@ def evaluate_case2_persistence(
             ):
                 findings.append("rfkill state marker under /var/lib/systemd/rfkill lost")
         elif key == ("oneshot", "host/wifi-country", ""):
-            if slot_a.get("wifi_country") != slot_b.get("wifi_country") or not slot_b.get(
-                "wifi_country"
-            ):
-                findings.append(
-                    f"Wi-Fi country mismatch: A={slot_a.get('wifi_country')!r} "
-                    f"B={slot_b.get('wifi_country')!r}"
-                )
+            country_a = slot_a.get("wifi_country")
+            country_b = slot_b.get("wifi_country")
+            if country_a != country_b or not country_b:
+                findings.append(f"Wi-Fi country mismatch: A={country_a!r} B={country_b!r}")
             if slot_b.get("wifi_country_unit_ok") is not True:
                 findings.append("silvasonic-wifi-country.service did not succeed in slot B")
+            eff_b = slot_b.get("wifi_country_effective")
+            if not eff_b or eff_b != country_a:
+                findings.append(
+                    f"effective Wi-Fi regulatory domain (iw reg get) in slot B is {eff_b!r}, "
+                    f"expected {country_a!r}"
+                )
+            default_cc = slot_a.get("wifi_country_default")
+            if default_cc and eff_b == default_cc:
+                findings.append(
+                    f"effective Wi-Fi regulatory domain in slot B still equals "
+                    f"default {default_cc!r}"
+                )
         elif key == ("config_path", "host/ssh", ""):
-            if slot_a.get("ssh_host_keys") != slot_b.get("ssh_host_keys") or not slot_b.get(
-                "ssh_host_keys"
-            ):
-                findings.append("SSH host keys changed across slot switch")
+            served_a = slot_a.get("ssh_served_host_keys")
+            served_b = slot_b.get("ssh_served_host_keys")
+            if not served_a or not served_b or served_a != served_b:
+                findings.append(
+                    f"SSH host keys served by sshd changed across slot switch: "
+                    f"A={served_a!r} B={served_b!r}"
+                )
+            default_keys = slot_a.get("ssh_default_host_keys")
+            if default_keys and served_a == default_keys:
+                findings.append(
+                    "SSH host keys in slot A still equal the prep default keys (not rotated)"
+                )
+            if slot_b.get("ssh_pinned_login_ok") is not True:
+                findings.append("pinned SSH client check against slot A host keys failed in slot B")
         elif key == ("config_path", "host/ssh/authorized_keys", ""):
             if slot_b.get("station_ssh_login_ok") is not True:
                 findings.append("SSH login as operator user 'station' failed in slot B")
@@ -1506,10 +1707,14 @@ def evaluate_case2_persistence(
             ):
                 findings.append("/data/host/timezone marker missing in slot B")
         elif key == ("seeded", "host/machine-id", "/etc/machine-id"):
-            if slot_a.get("machine_id") != slot_b.get("machine_id") or not slot_b.get("machine_id"):
+            mid_a = slot_a.get("machine_id")
+            mid_b = slot_b.get("machine_id")
+            if mid_a != mid_b or not mid_b:
+                findings.append(f"machine-id mismatch: A={mid_a!r} B={mid_b!r}")
+            default_mid = slot_a.get("default_machine_id")
+            if default_mid and mid_b == default_mid:
                 findings.append(
-                    f"machine-id mismatch: A={slot_a.get('machine_id')!r} "
-                    f"B={slot_b.get('machine_id')!r}"
+                    f"machine-id in slot B still equals the prep default {default_mid!r}"
                 )
         elif key == ("bind", "host/journal", "/var/log/journal"):
             boots_b = list(slot_b.get("journal_boot_ids", ()))
@@ -2262,7 +2467,9 @@ __all__ = [
     "ensure_ephemeral_signing_cert",
     "evaluate_case1_guest_report",
     "evaluate_case2_persistence",
+    "evaluate_case3_pruned_set_asides",
     "evaluate_recording_after_boot",
+    "evaluate_sshd_effective_policy",
     "find_prepared_slot_rehearsal",
     "inject_root_files",
     "load_persistence_rows",
@@ -2270,12 +2477,17 @@ __all__ = [
     "make_unsigned_slot_bundle",
     "mutate_boot_cmdline",
     "mutate_root_fstab_remove_bind",
+    "parse_iw_reg_country",
     "prepare_slot_rehearsal",
     "prepare_vm_slot_image",
+    "read_ext4_file_optional",
     "read_host_available_ram_bytes",
     "render_vm_reboot_wrapper",
     "render_vm_slot_unit_dropin",
     "render_vm_sshd_dropin",
+    "scan_vm_ssh_host_keys",
+    "snapshot_sqlite_files",
     "validate_persistence_table_coverage",
+    "verify_pinned_ssh_login",
     "write_bootsel_autoboot",
 ]

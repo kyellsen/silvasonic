@@ -678,7 +678,8 @@ class TestNegativeBundlesAndEvaluators:
             "nm_state_marker": "nm-ok",
             "rfkill_marker": "rf-ok",
             "wifi_country": "DE",
-            "ssh_host_keys": {"ed25519": "SHA256:abc"},
+            "wifi_country_effective": "DE",
+            "ssh_served_host_keys": {"ssh-ed25519": "ssh-ed25519 AAAA123"},
             "home_marker": "home-ok",
             "hostname": "silvasonic-case2",
             "timezone_file": "Europe/Berlin",
@@ -691,6 +692,7 @@ class TestNegativeBundlesAndEvaluators:
         obs_b: dict[str, Any] = {
             **obs_a,
             "wifi_country_unit_ok": True,
+            "ssh_pinned_login_ok": True,
             "station_ssh_login_ok": True,
             "station_sudo_ok": True,
             "journal_boot_ids": ["boot-id-slot-a", "boot-id-slot-b"],
