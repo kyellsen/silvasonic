@@ -2193,3 +2193,319 @@ class TestClosedJournalPruningEfficiency:
         assert first_unlinked_before_last_parse is True, (
             "first journal must be verified and unlinked before all remaining journals are parsed"
         )
+
+
+# ---------------------------------------------------------------------------
+# Targeted path removal (ADR-0044 §5.6 thinning, A-29)
+# ---------------------------------------------------------------------------
+
+
+class TestRemoveRecordingsByPaths:
+    """Tests for remove_recordings_by_paths() and its CLI entrypoint."""
+
+    async def _make_db(self, db_path: Path) -> Any:
+        """Create a real SQLite station database with all tables migrated."""
+        import sqlite3
+
+        from silvasonic.core.database.schema import ensure_schema
+        from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+        raw_conn = sqlite3.connect(str(db_path), isolation_level=None)
+        try:
+            ensure_schema(raw_conn)
+        finally:
+            raw_conn.close()
+        engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
+        return engine, async_sessionmaker(engine, expire_on_commit=False)
+
+    async def _seed_recording(
+        self,
+        session: Any,
+        recordings_dir: Path,
+        *,
+        mic_id: uuid.UUID,
+        raw_rel: str,
+        proc_rel: str | None = None,
+        analysis_state: dict[str, Any] | None = None,
+        review_state: str | None = None,
+        clip_rel: str | None = None,
+        deleted: bool = False,
+    ) -> uuid.UUID:
+        from datetime import UTC, datetime
+
+        from silvasonic.core.database.models.analysis import AnalysisModel
+        from silvasonic.core.database.models.detections import Detection
+        from silvasonic.core.database.models.recordings import Recording
+        from silvasonic.core.database.models.system import Microphone
+
+        if await session.get(Microphone, mic_id) is None:
+            session.add(
+                Microphone(
+                    id=mic_id,
+                    hardware_id=f"hw-{mic_id.hex[:8]}",
+                    name="Test Mic",
+                    serial_number=f"sn-{mic_id.hex[:8]}",
+                    model="TestModel",
+                )
+            )
+            await session.flush()
+
+        raw_file = recordings_dir / raw_rel
+        raw_file.parent.mkdir(parents=True, exist_ok=True)
+        raw_file.write_bytes(b"fLaC" + b"\x00" * 1020)
+
+        proc_size = 0
+        if proc_rel is not None:
+            proc_file = recordings_dir / proc_rel
+            proc_file.parent.mkdir(parents=True, exist_ok=True)
+            proc_file.write_bytes(b"fLaC" + b"\x00" * 508)
+            proc_size = 512
+
+        rec_id = uuid.uuid4()
+        now = datetime(2026, 12, 10, 12, 0, 0, tzinfo=UTC)
+        session.add(
+            Recording(
+                id=rec_id,
+                started_at=now,
+                microphone_id=mic_id,
+                raw_path=raw_rel,
+                processed_path=proc_rel,
+                duration_s=10.0,
+                sample_rate_hz=48000,
+                channels=1,
+                raw_size_bytes=1024,
+                processed_size_bytes=proc_size,
+                deleted_at=now if deleted else None,
+                deletion_reason="retention" if deleted else None,
+                analysis_state=analysis_state or {},
+            )
+        )
+        await session.flush()
+
+        if review_state is not None or clip_rel is not None:
+            model_id = "birdnet-test-v1"
+            if await session.get(AnalysisModel, model_id) is None:
+                session.add(
+                    AnalysisModel(
+                        id=model_id,
+                        analyzer="birdnet",
+                        name="BirdNET Test",
+                        version="1.0",
+                        weights_sha256="0" * 64,
+                        license="MIT",
+                        label_set="birdnet-test",
+                    )
+                )
+                await session.flush()
+            if clip_rel is not None:
+                clip_file = recordings_dir.parent / "birdnet" / clip_rel
+                clip_file.parent.mkdir(parents=True, exist_ok=True)
+                clip_file.write_bytes(b"CLIP")
+            session.add(
+                Detection(
+                    id=uuid.uuid4(),
+                    started_at=now,
+                    ended_at=now,
+                    recording_id=rec_id,
+                    analyzer="birdnet",
+                    model_id=model_id,
+                    confidence=0.9,
+                    label="Turdus merula",
+                    clip_path=clip_rel,
+                    review_state=review_state or "unreviewed",
+                )
+            )
+        await session.commit()
+        return rec_id
+
+    async def test_removes_eligible_recordings_and_clips_leaving_no_dangling_rows(
+        self, tmp_path: Path
+    ) -> None:
+        from silvasonic.core.database.models.detections import Detection
+        from silvasonic.core.database.models.recordings import Recording
+        from silvasonic.processor.janitor import remove_recordings_by_paths
+        from sqlalchemy import select
+
+        data_root = tmp_path / "data"
+        recordings_dir = data_root / "recorder"
+        db_path = data_root / "database" / "silvasonic.db"
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+
+        engine, factory = await self._make_db(db_path)
+        try:
+            mic_id = uuid.uuid4()
+            raw_rel = "mic1/data/raw/2026-12-10T12-00-00Z_10s.flac"
+            proc_rel = "mic1/data/processed/2026-12-10T12-00-00Z_10s.flac"
+            clip_rel = "clips/c1.wav"
+
+            async with factory() as session:
+                rec_id = await self._seed_recording(
+                    session,
+                    recordings_dir,
+                    mic_id=mic_id,
+                    raw_rel=raw_rel,
+                    proc_rel=proc_rel,
+                    review_state="unreviewed",
+                    clip_rel=clip_rel,
+                )
+
+            async with factory() as session:
+                res = await remove_recordings_by_paths(session, recordings_dir, [raw_rel])
+
+            assert res.recordings_deleted == 1
+            assert res.errors == 0
+            assert not (recordings_dir / raw_rel).exists()
+            assert not (recordings_dir / proc_rel).exists()
+            assert not (data_root / "birdnet" / clip_rel).exists()
+
+            async with factory() as session:
+                rec = await session.get(Recording, rec_id)
+                assert rec is not None
+                assert rec.deleted_at is not None
+                assert rec.deletion_reason == "retention"
+                det = (
+                    await session.execute(select(Detection).where(Detection.recording_id == rec_id))
+                ).scalar_one()
+                assert det.clip_path is None
+        finally:
+            await engine.dispose()
+
+    async def test_protects_reviewed_running_buffer_kept_and_unindexed(
+        self, tmp_path: Path
+    ) -> None:
+        from silvasonic.processor.janitor import remove_recordings_by_paths
+
+        data_root = tmp_path / "data"
+        recordings_dir = data_root / "recorder"
+        db_path = data_root / "database" / "silvasonic.db"
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+
+        engine, factory = await self._make_db(db_path)
+        try:
+            mic_id = uuid.uuid4()
+            reviewed_rel = "mic1/data/raw/2026-12-10T12-01-00Z_10s.flac"
+            running_rel = "mic1/data/raw/2026-12-10T12-02-00Z_10s.flac"
+            kept_raw = "mic1/data/raw/2026-12-05T08-00-00Z_10s.flac"
+            kept_proc = "mic1/data/processed/2026-12-05T08-00-00Z_10s.flac"
+            eligible_rel = "mic1/data/raw/2026-12-10T12-03-00Z_10s.flac"
+            buffer_rel = "mic1/.buffer/raw/2026-12-10T12-04-00Z_10s.flac"
+            unindexed_rel = "mic1/data/raw/2026-12-10T12-05-00Z_10s.flac"
+
+            (recordings_dir / buffer_rel).parent.mkdir(parents=True, exist_ok=True)
+            (recordings_dir / buffer_rel).write_bytes(b"INPROGRESS")
+            (recordings_dir / unindexed_rel).parent.mkdir(parents=True, exist_ok=True)
+            (recordings_dir / unindexed_rel).write_bytes(b"UNINDEXED")
+
+            async with factory() as session:
+                await self._seed_recording(
+                    session,
+                    recordings_dir,
+                    mic_id=mic_id,
+                    raw_rel=reviewed_rel,
+                    review_state="confirmed",
+                    clip_rel="clips/kept.wav",
+                )
+                await self._seed_recording(
+                    session,
+                    recordings_dir,
+                    mic_id=mic_id,
+                    raw_rel=running_rel,
+                    analysis_state={"birdnet": {"state": "running"}},
+                )
+                await self._seed_recording(
+                    session,
+                    recordings_dir,
+                    mic_id=mic_id,
+                    raw_rel=kept_raw,
+                    proc_rel=kept_proc,
+                )
+                await self._seed_recording(
+                    session,
+                    recordings_dir,
+                    mic_id=mic_id,
+                    raw_rel=eligible_rel,
+                )
+
+            keep_file = recordings_dir / kept_raw
+            async with factory() as session:
+                res = await remove_recordings_by_paths(
+                    session,
+                    recordings_dir,
+                    [
+                        reviewed_rel,
+                        running_rel,
+                        kept_proc,  # passing the processed sibling of a kept raw file
+                        eligible_rel,
+                        buffer_rel,
+                        unindexed_rel,
+                    ],
+                    keep_paths=[keep_file],
+                )
+
+            assert res.recordings_deleted == 1
+            assert not (recordings_dir / eligible_rel).exists()
+            # Every protected, kept, in-buffer, and unindexed file MUST survive
+            assert (recordings_dir / reviewed_rel).exists()
+            assert (data_root / "birdnet" / "clips" / "kept.wav").exists()
+            assert (recordings_dir / running_rel).exists()
+            assert (recordings_dir / kept_raw).exists()
+            assert (recordings_dir / kept_proc).exists()
+            assert (recordings_dir / buffer_rel).exists()
+            assert (recordings_dir / unindexed_rel).exists()
+            assert len(res.skipped_protected) == 2
+            assert len(res.skipped_kept) == 1
+            assert len(res.skipped_in_buffer) == 1
+            assert len(res.skipped_unindexed) == 1
+        finally:
+            await engine.dispose()
+
+    async def test_cli_entrypoint_removes_listed_paths(self, tmp_path: Path) -> None:
+        import json
+        import subprocess
+        import sys
+
+        data_root = tmp_path / "data"
+        recordings_dir = data_root / "recorder"
+        db_path = data_root / "database" / "silvasonic.db"
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+
+        engine, factory = await self._make_db(db_path)
+        try:
+            mic_id = uuid.uuid4()
+            eligible_rel = "mic1/data/raw/2026-12-10T13-00-00Z_10s.flac"
+            kept_rel = "mic1/data/raw/2026-12-05T09-00-00Z_10s.flac"
+            async with factory() as session:
+                await self._seed_recording(
+                    session, recordings_dir, mic_id=mic_id, raw_rel=eligible_rel
+                )
+                await self._seed_recording(session, recordings_dir, mic_id=mic_id, raw_rel=kept_rel)
+        finally:
+            await engine.dispose()
+
+        paths_file = tmp_path / "paths.json"
+        paths_file.write_text(json.dumps([eligible_rel, kept_rel]), encoding="utf-8")
+
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "silvasonic.processor.janitor",
+                "remove-paths",
+                "--db-path",
+                str(db_path),
+                "--recordings-dir",
+                str(recordings_dir),
+                "--paths-file",
+                str(paths_file),
+                "--keep",
+                str(recordings_dir / kept_rel),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        payload = json.loads(proc.stdout)
+        assert payload["recordings_deleted"] == 1
+        assert not (recordings_dir / eligible_rel).exists()
+        assert (recordings_dir / kept_rel).exists()
