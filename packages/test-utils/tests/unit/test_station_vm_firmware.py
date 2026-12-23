@@ -627,6 +627,33 @@ class TestResolveBootPlanOnFabricatedImages:
         assert fallback.partition_index == 3
         assert fallback.selection_source == "partition_walk"
 
+    def test_l5_invalid_explicit_partition_walk_honors_p1_tryboot_a_b(self, tmp_path: Path) -> None:
+        """L5: walk after invalid explicit partition reads config.txt if p1 has tryboot_a_b=1."""
+        slot_files = {
+            "config.txt": b"[all]\nkernel=vmlinuz\ncmdline=cmdline-a.txt\n",
+            "tryboot.txt": b"[all]\nkernel=vmlinuz-try\ncmdline=cmdline-try.txt\n",
+            "vmlinuz": b"NORMAL_KERNEL",
+            "vmlinuz-try": b"TRYBOOT_KERNEL",
+            "cmdline-a.txt": b"root=PARTLABEL=root-a ro\n",
+            "cmdline-try.txt": b"root=PARTLABEL=root-a ro tryboot_marker=1\n",
+        }
+        disk = _build_ab_gpt_disk(
+            tmp_path / "l5_explicit_walk.raw",
+            bootsel_files={"autoboot.txt": render_autoboot_txt(3, 4)},
+            boot_a_files=slot_files,
+        )
+        plan = resolve_boot_plan(
+            disk,
+            tryboot=True,
+            explicit_partition=99,
+            on_invalid_partition="walk",
+        )
+        assert plan.outcome == "boot"
+        assert plan.selection_source == "partition_walk"
+        assert plan.partition_index == 3
+        assert plan.kernel_name == "vmlinuz"
+        assert plan.cmdline_name == "cmdline-a.txt"
+
 
 class TestTrybootStateMachineAndGuestChannel:
     """R2: tryboot one-shot semantics, plain reboot control, and virtio-serial channel."""
