@@ -641,3 +641,62 @@ class TestStep1DryRunReadOnlyAndTimerUntouched:
                 apply=True,
             )
             assert res["status"] == "built"
+
+    def test_r2_m1_m2_memroot_carries_openssh10_sshd_auth_and_preserves_authorized_keys_owner(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Review 2 M1/M2: derive all OpenSSH helpers (sshd-auth) and chown authorized_keys."""
+        _, _, _, memroot, _, _ = _import_modules()
+        root = _make_minimal_root_for_memroot(tmp_path)
+
+        # M1: Debian 13 OpenSSH 10.0 helper binaries under /usr/lib/openssh/
+        for helper in ("sshd-session", "sshd-auth", "ssh-sk-helper"):
+            _make_fake_bin(root / "usr/lib/openssh" / helper, "exit 0\n")
+
+        # M2: Operator ~/.ssh/authorized_keys with restrictive 0600/0700 modes
+        op_home = root / "home/operator"
+        op_ssh = op_home / ".ssh"
+        op_auth = op_ssh / "authorized_keys"
+        op_ssh.mkdir(parents=True, exist_ok=True)
+        op_auth.write_text("ssh-ed25519 AAAATest operator\n", encoding="utf-8")
+        op_home.chmod(0o750)
+        op_ssh.chmod(0o700)
+        op_auth.chmod(0o600)
+
+        # Pretend we are root (euid == 0) and record every os.lchown call!
+        chown_log: dict[str, tuple[int, int]] = {}
+        nextroot = tmp_path / "nextroot_r2"
+
+        def _fake_lchown(path: Path | str, uid: int, gid: int) -> None:
+            p = Path(path)
+            if p.is_relative_to(nextroot):
+                rel = p.relative_to(nextroot).as_posix()
+                chown_log[rel] = (uid, gid)
+
+        monkeypatch.setattr(os, "geteuid", lambda: 0)
+        monkeypatch.setattr(os, "lchown", _fake_lchown)
+
+        memroot.build_memroot(
+            root=root,
+            nextroot=nextroot,
+            convert_src_dir=CONVERT_DIR,
+            mode="dry_run",
+            apply=True,
+        )
+
+        # M1: ALL OpenSSH helpers derived and copied (including sshd-auth!)
+        for helper in ("sshd-session", "sshd-auth", "ssh-sk-helper"):
+            assert (nextroot / "usr/lib/openssh" / helper).is_file(), f"missing {helper}"
+
+        # M2: home/operator, .ssh, and authorized_keys all chowned to source uid:gid + modes kept
+        src_home_st = op_home.lstat()
+        src_ssh_st = op_ssh.lstat()
+        src_auth_st = op_auth.lstat()
+        assert chown_log.get("home/operator") == (src_home_st.st_uid, src_home_st.st_gid)
+        assert chown_log.get("home/operator/.ssh") == (src_ssh_st.st_uid, src_ssh_st.st_gid)
+        assert chown_log.get("home/operator/.ssh/authorized_keys") == (
+            src_auth_st.st_uid,
+            src_auth_st.st_gid,
+        )
+        assert (nextroot / "home/operator/.ssh").stat().st_mode & 0o777 == 0o700
+        assert (nextroot / "home/operator/.ssh/authorized_keys").stat().st_mode & 0o777 == 0o600
