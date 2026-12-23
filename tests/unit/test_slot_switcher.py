@@ -1243,3 +1243,57 @@ class TestConfirmationAndTable2Failures:
         assert proc.returncode == 0
         for sub in ("status", "install", "activate", "rollback", "log"):
             assert sub in proc.stdout
+
+    def test_deploy_slot_uses_standard_library_only(self) -> None:
+        """R2: every Python file under deploy/slot/ imports stdlib or silvasonic_slot only."""
+        import ast
+
+        stdlib = sys.stdlib_module_names
+        py_files = [SLOT_BIN, *sorted((SLOT_LIB / "silvasonic_slot").glob("*.py"))]
+        assert len(py_files) >= 8
+        for path in py_files:
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        top = alias.name.split(".", 1)[0]
+                        assert top in stdlib or top == "silvasonic_slot", (
+                            f"{path}: non-stdlib import {alias.name!r}"
+                        )
+                elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                    top = node.module.split(".", 1)[0]
+                    assert top in stdlib or top == "silvasonic_slot", (
+                        f"{path}: non-stdlib import from {node.module!r}"
+                    )
+
+    def test_allow_downgrade_and_schema_head_raise_notice(self, tmp_path: Path) -> None:
+        h = _make_harness(tmp_path / "dg", running_release="0.14.0+22222222", db_version=9)
+        older = h.build_bundle(release="0.13.0+11111111", schema_head=10)
+        sw = h.make_switcher()
+
+        sw.install(older, allow_downgrade=True)
+        act = sw.activate()
+        assert any("schema_head" in note for note in act["notices"])
+
+    def test_guard_end_to_end_partition_walk_repairs_and_reboots_once(self, tmp_path: Path) -> None:
+        h = _make_harness(tmp_path / "pwalk")
+        # Corrupt autoboot.txt and simulate firmware partition walk booting slot B instead of A.
+        h.boot_backend.autoboot_path.write_bytes(b"corrupted-garbage")
+        h.boot_backend.partition_walk_slot = "b"
+        booted1 = h.boot_backend.simulate_boot()
+        assert booted1.slot == "b" and booted1.is_trial is False
+
+        sw = h.make_switcher()
+        g1 = sw.guard()
+        assert g1["action"] == "autoboot_repaired_partition_walk_reboot"
+        assert g1["repair_autoboot"] == "a"
+        assert g1["reboot"] is True
+        assert h.boot_backend.default_slot() == "a"
+        assert h.boot_backend.reboot_events[-1] == "plain_reboot"
+
+        # Next boot follows repaired autoboot.txt to slot A and guard never reboots again.
+        booted2 = h.boot_backend.simulate_boot()
+        assert booted2.slot == "a" and booted2.is_trial is False
+        g2 = sw.guard()
+        assert g2["action"] == "steady"
+        assert g2["reboot"] is False
