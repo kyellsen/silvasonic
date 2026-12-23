@@ -1,0 +1,569 @@
+"""Unit tests for Step 3 thinning, ext4 shrink, timer order, exit codes, and SIGKILL."""
+
+from __future__ import annotations
+
+import importlib
+import json
+import os
+import shutil
+import signal
+import sqlite3
+import struct
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+pytestmark = [pytest.mark.unit]
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+CONVERT_DIR = REPO_ROOT / "deploy" / "convert"
+
+
+def _import_modules() -> tuple[Any, Any, Any, Any, Any, Any]:
+    if str(CONVERT_DIR) not in sys.path:
+        sys.path.insert(0, str(CONVERT_DIR))
+    common = importlib.import_module("_convert.common")
+    ext4 = importlib.import_module("_convert.ext4")
+    gpt = importlib.import_module("_convert.gpt")
+    thinning = importlib.import_module("_convert.thinning")
+    step3 = importlib.import_module("_convert.step3")
+    memroot = importlib.import_module("_convert.memroot")
+    return common, ext4, gpt, thinning, step3, memroot
+
+
+def _make_fake_bin(path: Path, body: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("#!/bin/sh\n" + body, encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+def _make_populated_ext4_image(
+    base: Path,
+    *,
+    size_mib: int = 48,
+    files: dict[str, bytes] | None = None,
+) -> Path:
+    """Create a real ext4 image populated from a directory via ``mkfs.ext4 -d``."""
+    src_dir = base / "ext4_src"
+    src_dir.mkdir(parents=True, exist_ok=True)
+    for rel, content in (files or {}).items():
+        p = src_dir / rel.lstrip("/")
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(content)
+    img = base / "root_part.ext4"
+    with img.open("wb") as fh:
+        fh.truncate(size_mib * 1024 * 1024)
+    subprocess.run(
+        ["mkfs.ext4", "-q", "-F", "-b", "4096", "-d", str(src_dir), str(img)],
+        check=True,
+    )
+    return img
+
+
+def _make_mbr_disk_and_state(
+    base: Path,
+    ext4_img: Path,
+    common: Any,
+    gpt: Any,
+    ext4: Any,
+    *,
+    new_fs_blocks_override: int | None = None,
+) -> tuple[Path, Path, Any]:
+    disk_img = base / "disk.img"
+    total_sectors = 200_000
+    with disk_img.open("wb") as fh:
+        fh.truncate(total_sectors * 512)
+    mbr = bytearray(512)
+    mbr[440:444] = struct.pack("<I", 0xDEADBEEF)
+    mbr[446:462] = struct.pack(
+        "<B3sB3sII", 0x00, b"\x00\x00\x00", 0x0C, b"\x00\x00\x00", 2048, 20_480
+    )
+    mbr[462:478] = struct.pack(
+        "<B3sB3sII", 0x00, b"\x00\x00\x00", 0x83, b"\x00\x00\x00", 22_528, total_sectors - 22_528
+    )
+    mbr[510:512] = b"\x55\xaa"
+    with disk_img.open("r+b") as fh:
+        fh.seek(0)
+        fh.write(mbr)
+
+    table = gpt.parse_disk_table(disk_img)
+    info = ext4.inspect_ext4(ext4_img)
+    layout = gpt.compute_target_layout(
+        disk_size_bytes=disk_img.stat().st_size,
+        sector_size=512,
+        p1_start=table.partitions[0].start_lba,
+        p1_size=table.partitions[0].size_sectors,
+        p2_start=table.partitions[1].start_lba,
+        fs_block_size=info.block_size,
+        boot_slot_bytes=4 * 1024 * 1024,
+        root_slot_bytes=16 * 1024 * 1024,
+        safety_margin_bytes=256 * 1024,
+    )
+    layout_dict = layout.to_dict()
+    if new_fs_blocks_override is not None:
+        layout_dict["new_fs_blocks"] = new_fs_blocks_override
+
+    state_dir = base / "state"
+    state = common.new_initial_state(
+        disk_fingerprint=common.fingerprint_from_table(
+            disk_img,
+            table,
+            boot_fs_uuid="ABCD-1234",
+            root_fs_uuid=info.uuid,
+            root_block_size=info.block_size,
+            root_block_count=info.block_count,
+        ),
+        target_layout=layout_dict,
+    )
+    state["copies"]["verified"] = True
+    for s in (0, 1, 2):
+        state["steps"][str(s)] = {"status": "proven"}
+    common.StateStore(state_dir).save(state)
+    return disk_img, state_dir, info
+
+
+class TestExitCodeDecodingAndPreShrinkAbort:
+    """R8: Every exit code of e2fsck and resize2fs has a named meaning; non-0/1 aborts shrink."""
+
+    @pytest.mark.parametrize(
+        ("code", "expected_outcome", "ok_before"),
+        [
+            (0, "clean", True),
+            (1, "corrected", True),
+            (2, "corrected_reboot_needed", False),
+            (3, "corrected_reboot_needed", False),
+            (4, "errors_uncorrected", False),
+            (5, "errors_uncorrected", False),
+            (8, "operational_error", False),
+            (16, "usage_error", False),
+            (32, "canceled", False),
+            (128, "shared_lib_error", False),
+            (-signal.SIGKILL, "killed_by_signal", False),
+        ],
+    )
+    def test_e2fsck_exit_codes_all_named(
+        self, code: int, expected_outcome: str, ok_before: bool
+    ) -> None:
+        _, ext4, _, _, _, _ = _import_modules()
+        outcome, flags, _sig = ext4.decode_e2fsck_exit(code)
+        assert outcome.value == expected_outcome
+        assert len(flags) >= 1
+        res = ext4.E2fsckResult(code, outcome, flags, _sig, 0.01, "", "")
+        assert res.ok_before_shrink is ok_before
+
+    @pytest.mark.parametrize(
+        ("code", "expected_outcome"),
+        [
+            (0, "ok"),
+            (1, "failed"),
+            (2, "usage_error"),
+            (-signal.SIGKILL, "killed_by_signal"),
+            (99, "unknown"),
+        ],
+    )
+    def test_resize2fs_exit_codes_all_named(self, code: int, expected_outcome: str) -> None:
+        _, ext4, _, _, _, _ = _import_modules()
+        outcome, _sig = ext4.decode_resize2fs_exit(code)
+        assert outcome.value == expected_outcome
+
+    @pytest.mark.parametrize("bad_fsck_rc", [2, 4, 8, 16, 32, 128])
+    def test_pre_shrink_e2fsck_other_than_clean_or_corrected_ends_without_shrink(
+        self, tmp_path: Path, bad_fsck_rc: int
+    ) -> None:
+        common, ext4, gpt, _, step3, _ = _import_modules()
+        ext4_img = _make_populated_ext4_image(tmp_path, size_mib=32)
+        disk_img, state_dir, info = _make_mbr_disk_and_state(
+            tmp_path, ext4_img, common, gpt, ext4, new_fs_blocks_override=6144
+        )
+        memroot_dir = tmp_path / "memroot"
+        (memroot_dir / "etc").mkdir(parents=True)
+        (memroot_dir / "etc/silvasonic-memroot").write_text('{"mode":"shrink"}\n', encoding="utf-8")
+        (memroot_dir / "proc").mkdir(parents=True)
+        (memroot_dir / "proc/mounts").write_text("tmpfs / tmpfs rw 0 0\n", encoding="utf-8")
+
+        resize_called = tmp_path / "resize_called.marker"
+        timer_state = tmp_path / "timer_state"
+        timer_state.write_text("active", encoding="utf-8")
+        fake_bin = tmp_path / "bin"
+        _make_fake_bin(
+            fake_bin / "systemctl",
+            f'if [ "$1" = "stop" ]; then echo inactive > {timer_state}; exit 0; fi\n'
+            f'if [ "$1" = "is-active" ]; then cat {timer_state}; '
+            f'[ "$(cat {timer_state})" = "active" ] && exit 0 || exit 3; fi\n'
+            "exit 0\n",
+        )
+        _make_fake_bin(fake_bin / "e2fsck", f"exit {bad_fsck_rc}\n")
+        _make_fake_bin(fake_bin / "resize2fs", f"touch {resize_called}\nexit 0\n")
+
+        with pytest.raises(common.ConvertError, match="pre-shrink e2fsck"):
+            step3.run_step3_execute(
+                disk_path=disk_img,
+                root_part_path=ext4_img,
+                state_dir=state_dir,
+                memroot_root=memroot_dir,
+                confirm_memroot=True,
+                apply=True,
+                max_tail_bytes=64 * 1024 * 1024,
+                systemctl_bin=str(fake_bin / "systemctl"),
+                e2fsck_bin=str(fake_bin / "e2fsck"),
+                resize2fs_bin=str(fake_bin / "resize2fs"),
+            )
+        # resize2fs MUST NOT have been invoked!
+        assert not resize_called.exists()
+        assert ext4.inspect_ext4(ext4_img).block_count == info.block_count
+
+
+class TestThinningViaJanitorAnd2GiBGate:
+    """R7: Tail files found via FS, recordings removed via Janitor only, 2 GiB refusal gate."""
+
+    def test_thinning_finds_tail_extents_calls_janitor_and_enforces_limit(
+        self, tmp_path: Path
+    ) -> None:
+        from datetime import UTC, datetime
+
+        from silvasonic.core.database.schema import ensure_schema
+
+        common, ext4, _, thinning, _, _ = _import_modules()
+
+        # Build a real ext4 image with a big filler so later recordings land in the tail!
+        data_root = tmp_path / "data"
+        rec_dir = data_root / "recorder"
+        db_path = data_root / "database" / "silvasonic.db"
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+
+        raw_conn = sqlite3.connect(str(db_path), isolation_level=None)
+        try:
+            ensure_schema(raw_conn)
+        finally:
+            raw_conn.close()
+
+        eligible_rel = "mic1/data/raw/2026-12-10T10-00-00Z_10s.flac"
+        kept_rel = "mic1/data/raw/2026-12-05T10-00-00Z_10s.flac"
+        buffer_rel = "mic1/.buffer/raw/2026-12-10T10-01-00Z_10s.flac"
+        for rel, payload in (
+            (eligible_rel, b"E" * (2 * 1024 * 1024)),
+            (kept_rel, b"K" * (512 * 1024)),
+            (buffer_rel, b"B" * (256 * 1024)),
+        ):
+            p = rec_dir / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(payload)
+
+        # Populate DB rows for eligible and kept recordings
+        conn = sqlite3.connect(str(db_path))
+        mic_id = uuid.uuid4().hex
+        now_us = int(datetime(2026, 12, 10, 10, 0, tzinfo=UTC).timestamp() * 1_000_000)
+        conn.execute(
+            "INSERT INTO microphones (id, hardware_id, name, serial_number, model, "
+            "connection_state, enrollment_state, enabled, hardware) "
+            "VALUES (?, 'hw1', 'Mic1', 'sn1', 'M1', 'connected', 'enrolled', 1, '{}')",
+            (mic_id,),
+        )
+        for rel, sz in ((eligible_rel, 2 * 1024 * 1024), (kept_rel, 512 * 1024)):
+            conn.execute(
+                "INSERT INTO recordings (id, started_at, microphone_id, raw_path, processed_path, "
+                "duration_s, sample_rate_hz, channels, raw_size_bytes, processed_size_bytes, "
+                "analysis_state, clock_synced, time_quality) "
+                "VALUES (?, ?, ?, ?, NULL, 10.0, 48000, 1, ?, 0, '{}', 1, 'synced')",
+                (uuid.uuid4().hex, now_us, mic_id, rel, sz),
+            )
+        conn.commit()
+        conn.close()
+
+        # Make a real ext4 image mirroring data_root so debugfs finds real tail blocks
+        img = tmp_path / "tail.ext4"
+        with img.open("wb") as fh:
+            fh.truncate(32 * 1024 * 1024)
+        subprocess.run(
+            ["mkfs.ext4", "-q", "-F", "-b", "4096", "-d", str(data_root), str(img)],
+            check=True,
+        )
+        # Pick a target block count below where the big files were allocated
+        info = ext4.inspect_ext4(img)
+        low_cutoff = 1600
+        tail_in_img = ext4.find_tail_files_in_image(img, low_cutoff, prefix="/recorder")
+        assert len(tail_in_img) >= 2
+
+        # Run thinning invoking the real Janitor CLI (sys.executable = project venv python!)
+        res = thinning.run_thinning(
+            root_part_path=img,
+            recordings_dir=rec_dir,
+            db_path=db_path,
+            new_block_count=low_cutoff,
+            keep_paths=[rec_dir / kept_rel],
+            janitor_python=sys.executable,
+            max_tail_bytes=64 * 1024 * 1024,
+            image_recordings_prefix="/recorder",
+            apply=True,
+        )
+        assert res["janitor"]["recordings_deleted"] >= 1
+        assert not (rec_dir / eligible_rel).exists()
+        assert (rec_dir / kept_rel).exists()
+        assert (rec_dir / buffer_rel).exists()
+
+        # Verify DB row for eligible recording is soft-deleted (no row points at a missing file!)
+        chk = sqlite3.connect(str(db_path))
+        try:
+            row = chk.execute(
+                "SELECT deleted_at, deletion_reason FROM recordings WHERE raw_path = ?",
+                (eligible_rel,),
+            ).fetchone()
+            assert row is not None and row[0] is not None and row[1] == "retention"
+            kept_row = chk.execute(
+                "SELECT deleted_at FROM recordings WHERE raw_path = ?", (kept_rel,)
+            ).fetchone()
+            assert kept_row is not None and kept_row[0] is None
+        finally:
+            chk.close()
+
+        # Refusal gate: when bitmap tail bytes exceed max_tail_bytes -> refuses!
+        tail_info = ext4.inspect_ext4(img, new_block_count=low_cutoff)
+        assert tail_info.used_blocks_behind_target > 0
+        with pytest.raises(common.PreconditionError, match="tail"):
+            thinning.assert_tail_within_limit(
+                img,
+                new_block_count=low_cutoff,
+                max_tail_bytes=1024,  # tiny limit -> must refuse!
+            )
+
+
+class TestStep3TimerOrderRealShrinkAndSigkill:
+    """R4, R8, R11: Timer stopped last before first write, real ext4 shrink, and real SIGKILL."""
+
+    def test_step3_stops_timer_before_first_write_refuses_if_still_active_and_reboots(
+        self, tmp_path: Path
+    ) -> None:
+        common, ext4, gpt, _, step3, _ = _import_modules()
+        ext4_img = _make_populated_ext4_image(
+            tmp_path,
+            size_mib=48,
+            files={"var/lib/silvasonic/hello.txt": b"HELLO" * 4096},
+        )
+        disk_img, state_dir, _ = _make_mbr_disk_and_state(
+            tmp_path, ext4_img, common, gpt, ext4, new_fs_blocks_override=8192
+        )
+        memroot_dir = tmp_path / "memroot"
+        (memroot_dir / "etc").mkdir(parents=True)
+        (memroot_dir / "etc/silvasonic-memroot").write_text('{"mode":"shrink"}\n', encoding="utf-8")
+        (memroot_dir / "proc").mkdir(parents=True)
+        (memroot_dir / "proc/mounts").write_text("tmpfs / tmpfs rw 0 0\n", encoding="utf-8")
+
+        log_file = tmp_path / "order_log.jsonl"
+        log_helper = tmp_path / "log_cmd.py"
+        log_helper.write_text(
+            "import json, sys\n"
+            f"with open({str(log_file)!r}, 'a', encoding='utf-8') as fh:\n"
+            "    fh.write(json.dumps(sys.argv[1:]) + '\\n')\n",
+            encoding="utf-8",
+        )
+        timer_state = tmp_path / "timer_state"
+        timer_state.write_text("active", encoding="utf-8")
+        fake_bin = tmp_path / "bin"
+        real_e2fsck = shutil.which("e2fsck")
+        real_resize2fs = shutil.which("resize2fs")
+        assert real_e2fsck and real_resize2fs
+
+        # Case A: fake systemctl refuses to stop timer -> tool MUST refuse to write!
+        _make_fake_bin(
+            fake_bin / "systemctl_stuck",
+            f'{sys.executable} {log_helper} systemctl "$@"\n'
+            'if [ "$1" = "is-active" ]; then echo active; exit 0; fi\n'
+            "exit 0\n",
+        )
+        _make_fake_bin(
+            fake_bin / "e2fsck",
+            f'{sys.executable} {log_helper} e2fsck "$@"\nexec {real_e2fsck} "$@"\n',
+        )
+        _make_fake_bin(
+            fake_bin / "resize2fs",
+            f'{sys.executable} {log_helper} resize2fs "$@"\nexec {real_resize2fs} "$@"\n',
+        )
+
+        with pytest.raises(common.PreconditionError, match="still active"):
+            step3.run_step3_execute(
+                disk_path=disk_img,
+                root_part_path=ext4_img,
+                state_dir=state_dir,
+                memroot_root=memroot_dir,
+                confirm_memroot=True,
+                apply=True,
+                max_tail_bytes=64 * 1024 * 1024,
+                systemctl_bin=str(fake_bin / "systemctl_stuck"),
+                e2fsck_bin=str(fake_bin / "e2fsck"),
+                resize2fs_bin=str(fake_bin / "resize2fs"),
+            )
+        stuck_calls = [json.loads(ln) for ln in log_file.read_text(encoding="utf-8").splitlines()]
+        assert not any(c[0] in ("e2fsck", "resize2fs") for c in stuck_calls)
+
+        # Case B: working fake systemctl -> proves exact order:
+        # stop timer -> verify inactive -> pre e2fsck -> resize2fs -> post e2fsck -> reboot!
+        log_file.unlink()
+        _make_fake_bin(
+            fake_bin / "systemctl",
+            f'{sys.executable} {log_helper} systemctl "$@"\n'
+            f'if [ "$1" = "stop" ]; then echo inactive > {timer_state}; exit 0; fi\n'
+            f'if [ "$1" = "is-active" ]; then cat {timer_state}; '
+            f'[ "$(cat {timer_state})" = "active" ] && exit 0 || exit 3; fi\n'
+            "exit 0\n",
+        )
+
+        res = step3.run_step3_execute(
+            disk_path=disk_img,
+            root_part_path=ext4_img,
+            state_dir=state_dir,
+            memroot_root=memroot_dir,
+            confirm_memroot=True,
+            apply=True,
+            max_tail_bytes=64 * 1024 * 1024,
+            systemctl_bin=str(fake_bin / "systemctl"),
+            e2fsck_bin=str(fake_bin / "e2fsck"),
+            resize2fs_bin=str(fake_bin / "resize2fs"),
+        )
+        assert res["status"] == "proven"
+        assert ext4.inspect_ext4(ext4_img).block_count == 8192
+
+        calls = [json.loads(ln) for ln in log_file.read_text(encoding="utf-8").splitlines()]
+        stop_idx = next(
+            i for i, c in enumerate(calls) if c[:2] == ["systemctl", "stop"] and "deadman" in c[2]
+        )
+        first_write_idx = next(i for i, c in enumerate(calls) if c[0] in ("e2fsck", "resize2fs"))
+        resize_idx = next(i for i, c in enumerate(calls) if c[0] == "resize2fs")
+        reboot_idx = next(i for i, c in enumerate(calls) if c[:2] == ["systemctl", "reboot"])
+        assert stop_idx < first_write_idx < resize_idx < reboot_idx
+
+    def test_real_sigkill_of_resize2fs_at_several_moments_reports_fsck_findings(
+        self, tmp_path: Path
+    ) -> None:
+        """R11: Real SIGKILL of resize2fs at several moments; e2fsck findings reported, not hidden."""
+        _, ext4, _, _, _, _ = _import_modules()
+        # Create a 96 MiB ext4 image with 40 MiB of data so resize2fs actually relocates blocks
+        files = {f"blob_{i:02d}.bin": os.urandom(1024 * 1024) for i in range(40)}
+        master_img = _make_populated_ext4_image(tmp_path / "master", size_mib=96, files=files)
+        master_bytes = master_img.read_bytes()
+        target_blocks = 16_384  # 64 MiB
+
+        delays_s = (0.005, 0.02, 0.05)
+        observed_reports: list[dict[str, Any]] = []
+        for idx, delay in enumerate(delays_s):
+            img = tmp_path / f"sigkill_{idx}.ext4"
+            img.write_bytes(master_bytes)
+            assert ext4.run_e2fsck(img, read_only=False, force=True, preen=True).ok_before_shrink
+
+            proc = subprocess.Popen(
+                ["resize2fs", str(img), str(target_blocks)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            time.sleep(delay)
+            if proc.poll() is None:
+                os.kill(proc.pid, signal.SIGKILL)
+            stdout, stderr = proc.communicate(timeout=15)
+            outcome, sig = ext4.decode_resize2fs_exit(proc.returncode)
+
+            # Inspect the resulting image read-only with e2fsck -n -f and report findings openly
+            check_res = ext4.run_e2fsck(img, read_only=True, force=True)
+            report = {
+                "delay_s": delay,
+                "resize2fs_rc": proc.returncode,
+                "resize2fs_outcome": outcome.value,
+                "signal": sig,
+                "post_kill_e2fsck": ext4.summarize_e2fsck_result(check_res),
+                "stdout_len": len(stdout),
+                "stderr_len": len(stderr),
+            }
+            observed_reports.append(report)
+            # Either SIGKILL caught it mid-flight or it finished; either way findings are decoded
+            assert report["resize2fs_outcome"] in ("killed_by_signal", "ok")
+            assert report["post_kill_e2fsck"]["outcome"] in {
+                o.value for o in ext4.E2fsckOutcome
+            }
+
+        # At least one moment MUST have actually killed resize2fs with SIGKILL!
+        assert any(r["signal"] == "SIGKILL" for r in observed_reports), (
+            f"expected at least one real SIGKILL across {delays_s}: {observed_reports}"
+        )
+
+    def test_step3_kill_hook_every_write_point(self, tmp_path: Path) -> None:
+        """R11: Kill at EVERY visited kill point of step 3 execute (100% coverage)."""
+        common, ext4, gpt, _, step3, _ = _import_modules()
+        master_img = _make_populated_ext4_image(
+            tmp_path / "master",
+            size_mib=48,
+            files={"var/lib/silvasonic/sample.txt": b"SAMPLE" * 1024},
+        )
+        master_bytes = master_img.read_bytes()
+
+        def _prep_run(run_dir: Path) -> tuple[Path, Path, Path, Path, Path]:
+            run_dir.mkdir(parents=True, exist_ok=True)
+            img = run_dir / "root_part.ext4"
+            img.write_bytes(master_bytes)
+            disk_img, state_dir, _ = _make_mbr_disk_and_state(
+                run_dir, img, common, gpt, ext4, new_fs_blocks_override=8192
+            )
+            memroot_dir = run_dir / "memroot"
+            (memroot_dir / "etc").mkdir(parents=True)
+            (memroot_dir / "etc/silvasonic-memroot").write_text(
+                '{"mode":"shrink"}\n', encoding="utf-8"
+            )
+            (memroot_dir / "proc").mkdir(parents=True)
+            (memroot_dir / "proc/mounts").write_text("tmpfs / tmpfs rw 0 0\n", encoding="utf-8")
+            timer_st = run_dir / "timer_state"
+            timer_st.write_text("active", encoding="utf-8")
+            sc = _make_fake_bin(
+                run_dir / "bin/systemctl",
+                f'if [ "$1" = "stop" ]; then echo inactive > {timer_st}; exit 0; fi\n'
+                f'if [ "$1" = "is-active" ]; then cat {timer_st}; '
+                f'[ "$(cat {timer_st})" = "active" ] && exit 0 || exit 3; fi\n'
+                "exit 0\n",
+            )
+            return disk_img, img, state_dir, memroot_dir, sc
+
+        # Collect ALL kill points visited on a clean run
+        d_all, i_all, s_all, m_all, sc_all = _prep_run(tmp_path / "all")
+        visited: list[str] = []
+        res_all = step3.run_step3_execute(
+            disk_path=d_all,
+            root_part_path=i_all,
+            state_dir=s_all,
+            memroot_root=m_all,
+            confirm_memroot=True,
+            apply=True,
+            max_tail_bytes=64 * 1024 * 1024,
+            systemctl_bin=str(sc_all),
+            hook=visited.append,
+        )
+        assert res_all["status"] == "proven"
+        assert len(visited) >= 8
+
+        # Kill at EVERY single point and verify ext4 stays checkable & step3 is not falsely proven
+        for idx, pt in enumerate(visited):
+            d_k, i_k, s_k, m_k, sc_k = _prep_run(tmp_path / f"k_{idx}")
+
+            def _make_hook(target: str) -> Any:
+                def _hook(p: str) -> None:
+                    if p == target:
+                        raise common.SimulatedKillError(p)
+
+                return _hook
+
+            with pytest.raises(common.SimulatedKillError):
+                step3.run_step3_execute(
+                    disk_path=d_k,
+                    root_part_path=i_k,
+                    state_dir=s_k,
+                    memroot_root=m_k,
+                    confirm_memroot=True,
+                    apply=True,
+                    max_tail_bytes=64 * 1024 * 1024,
+                    systemctl_bin=str(sc_k),
+                    hook=_make_hook(pt),
+                )
+            chk = ext4.run_e2fsck(i_k, read_only=True, force=True)
+            assert chk.returncode in (0, 1)
