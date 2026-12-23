@@ -1121,6 +1121,19 @@ class TestStep3TimerOrderRealShrinkAndSigkill:
                 apply=True,
             )
 
+    def test_a_finished_size_is_accepted_only_from_a_prepared_shrink(self) -> None:
+        """Without step 3 behind it a different size is a different disk."""
+        common, _, _, _, step3, _ = _import_modules()
+        state = {"disk_fingerprint": {"root_fs_uuid": "u", "root_block_count": 9000}}
+        shrunk = {"root_fs_uuid": "u", "root_block_count": 8192}
+        with pytest.raises(common.FingerprintMismatchError, match="root_block_count"):
+            step3.verify_disk_for_shrink(state, shrunk, 8192)
+        prepared = {**state, "step3_pending": {"nonce": "n"}}
+        step3.verify_disk_for_shrink(prepared, shrunk, 8192)
+        for other in ({**shrunk, "root_block_count": 8000}, {**shrunk, "root_fs_uuid": "v"}):
+            with pytest.raises(common.FingerprintMismatchError):
+                step3.verify_disk_for_shrink(prepared, other, 8192)
+
     def test_step3_kill_hook_every_write_point(self, tmp_path: Path) -> None:
         """R11: Kill at EVERY visited kill point of step 3 execute (100% coverage)."""
         common, ext4, gpt, _, step3, _ = _import_modules()
@@ -1176,6 +1189,8 @@ class TestStep3TimerOrderRealShrinkAndSigkill:
         # Kill at EVERY single point and verify ext4 stays checkable & step3 is not falsely proven
         for idx, pt in enumerate(visited):
             d_k, i_k, s_k, m_k, sc_k = _prep_run(tmp_path / f"k_{idx}")
+            prepared = common.StateStore(s_k).load()
+            prepared["step3_pending"] = {"nonce": "a" * 64, "target_blocks": 8192}
 
             def _make_hook(target: str) -> Any:
                 def _hook(p: str) -> None:
@@ -1198,6 +1213,24 @@ class TestStep3TimerOrderRealShrinkAndSigkill:
                 )
             chk = ext4.run_e2fsck(i_k, read_only=True, force=True)
             assert chk.returncode in (0, 1)
+
+            # The memory system and its state are gone; today's system still has the state that
+            # was prepared. From there the step can be run again and ends proven.
+            common.StateStore(s_k).save(prepared)
+            (m_k.parent / "timer_state").write_text("active", encoding="utf-8")
+            again = step3.run_step3_execute(
+                disk_path=d_k,
+                root_part_path=i_k,
+                state_dir=s_k,
+                memroot_root=m_k,
+                confirm_memroot=True,
+                apply=True,
+                max_tail_bytes=64 * 1024 * 1024,
+                systemctl_bin=str(sc_k),
+                trigger_reboot=False,  # and with it the wait before a reboot
+            )
+            assert again["status"] == "proven", pt
+            assert again["blocks_after"] == 8192, pt
 
 
 @pytest.mark.unit
