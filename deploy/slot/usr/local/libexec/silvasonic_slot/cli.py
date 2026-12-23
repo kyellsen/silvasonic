@@ -80,7 +80,9 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--keyring",
         type=Path,
-        default=Path(os.environ.get("SILVASONIC_SLOT_KEYRING", "/etc/silvasonic-slot/keyring.pem")),
+        default=Path(
+            os.environ.get("SILVASONIC_SLOT_KEYRING", "/usr/share/silvasonic/slot-keyring.pem")
+        ),
         help="Path to the running slot's PEM keyring.",
     )
     parser.add_argument(

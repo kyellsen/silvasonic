@@ -148,7 +148,7 @@ class SwitcherConfig:
     data_dir: Path = Path("/data")
     identity_dir: Path = Path("/etc/silvasonic")
     run_dir: Path = Path("/run/silvasonic-slot")
-    keyring_path: Path = Path("/etc/silvasonic-slot/keyring.pem")
+    keyring_path: Path = Path("/usr/share/silvasonic/slot-keyring.pem")
     partition_paths: dict[str, Path] | None = None
     slot_root_provider: Callable[[SlotId], Path] | None = None
     is_partition_mounted: Callable[[str], bool] | None = None
@@ -530,7 +530,10 @@ class SlotSwitcher:
 
     def _require_confirmed_running_slot(self) -> tuple[SlotId, SlotState]:
         booted = self._boot.booted_slot()
-        if booted.is_trial:
+        ab_default = self._boot.default_slot()
+        # The device tree calls this boot a trial until the next one, also after the commit;
+        # whether it was committed says autoboot.txt (ADR-0044 §5.4: a valid file is the truth).
+        if booted.is_trial and ab_default != booted.slot:
             raise SlotRefusalError(
                 "in_unconfirmed_trial",
                 f"refusing operation while running in unconfirmed trial slot {booted.slot!r}",
@@ -548,7 +551,6 @@ class SlotSwitcher:
                 f"booted slot {booted.slot!r} does not match confirmed slot "
                 f"{state.confirmed_slot!r}",
             )
-        ab_default = self._boot.default_slot()
         if ab_default != booted.slot:
             raise SlotRefusalError(
                 "autoboot_mismatch",
