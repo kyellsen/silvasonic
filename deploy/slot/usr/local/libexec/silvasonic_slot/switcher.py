@@ -9,11 +9,14 @@ from __future__ import annotations
 
 import contextlib
 import datetime as dt
+import json
 import os
 import secrets
 import shutil
+import sqlite3
 import stat
 import subprocess
+import sys
 import time
 from collections.abc import Callable, Generator
 from dataclasses import dataclass
@@ -42,12 +45,14 @@ from .confirm import (
     DEFAULT_CONFIRM_TIMEOUT_S,
     DEFAULT_RECORDING_TIMEOUT_S,
     ConfirmationEnvironment,
+    DatabaseReadError,
     load_recorder_check,
     run_confirmation,
 )
 from .guard import GuardInput, PendingTrialStatus, decide_guard
 from .state import (
     KillHook,
+    PendingFinalize,
     PendingTrial,
     SlotRecord,
     SlotState,
@@ -126,6 +131,8 @@ class SwitcherConfig:
     now_utc: Callable[[], dt.datetime] | None = None
     systemd_io_runner: CommandRunner | None = None
     slot_bin_path: Path = Path("/usr/local/sbin/silvasonic-slot")
+    running_slot_metadata: Callable[[], tuple[str | None, str | None]] | None = None
+    notice_sink: Callable[[str], None] | None = None
     recording_timeout_s: float = DEFAULT_RECORDING_TIMEOUT_S
     confirm_timeout_s: float = DEFAULT_CONFIRM_TIMEOUT_S
 
@@ -194,6 +201,36 @@ def _default_is_clock_synced() -> bool:
     if proc.returncode == 0:
         return proc.stdout.strip().lower() == "yes"
     return False
+
+
+def _default_running_slot_metadata() -> tuple[str | None, str | None]:
+    """Read running slot's ``(release, built_at)`` from ``/opt/silvasonic/current`` (F7)."""
+    current = Path("/opt/silvasonic/current")
+    release: str | None = None
+    built_at: str | None = None
+    release_env = current / "release.env"
+    if release_env.is_file():
+        with contextlib.suppress(OSError):
+            for raw in release_env.read_text(encoding="utf-8").splitlines():
+                line = raw.strip()
+                if line.startswith("SILVASONIC_RELEASE_VERSION="):
+                    val = line.split("=", 1)[1].strip().strip("'\"")
+                    if val:
+                        release = val
+    manifest_path = current / "manifest.json"
+    if manifest_path.is_file():
+        with contextlib.suppress(OSError, UnicodeDecodeError, json.JSONDecodeError):
+            doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(doc, dict):
+                raw_built = doc.get("built_at")
+                if isinstance(raw_built, str) and raw_built:
+                    built_at = raw_built
+                if release is None:
+                    ver = doc.get("version")
+                    commit = doc.get("commit")
+                    if isinstance(ver, str) and isinstance(commit, str) and len(commit) >= 8:
+                        release = f"{ver}+{commit[:8]}"
+    return release, built_at
 
 
 def _partition_size_bytes(path: Path) -> int:
@@ -318,17 +355,38 @@ class SlotSwitcher:
         finally:
             subprocess.run(["umount", str(mnt)], capture_output=True, check=False)
 
-    def _clock_floor_utc(self, state: SlotState, running_slot: SlotId) -> dt.datetime | None:
+    def _running_metadata(self) -> tuple[str | None, str | None]:
+        if self._cfg.running_slot_metadata is not None:
+            return self._cfg.running_slot_metadata()
+        return _default_running_slot_metadata()
+
+    def _emit_notice(self, message: str) -> None:
+        if self._cfg.notice_sink is not None:
+            self._cfg.notice_sink(message)
+        else:
+            print(f"notice: {message}", file=sys.stderr, flush=True)
+
+    def _read_db_version_strict(self) -> int | None:
+        """Read database schema version fail-closed (F8): corrupt/foreign DB refuses."""
+        try:
+            return self._env.read_db_schema_version()
+        except (DatabaseReadError, sqlite3.Error, OSError) as exc:
+            raise SlotRefusalError("database_unreadable", str(exc)) from exc
+
+    def _clock_floor_utc(
+        self,
+        state: SlotState,
+        running_slot: SlotId,
+        *,
+        extra_built_at: str | None = None,
+    ) -> dt.datetime | None:
         candidates: list[dt.datetime] = []
         running = state.slots[running_slot]
-        if running.built_at:
-            ts = parse_rfc3339_utc(running.built_at)
-            if ts is not None:
-                candidates.append(ts)
-        if state.last_updated_at:
-            ts = parse_rfc3339_utc(state.last_updated_at)
-            if ts is not None:
-                candidates.append(ts)
+        for raw_ts in (running.built_at, extra_built_at, state.last_updated_at):
+            if raw_ts:
+                ts = parse_rfc3339_utc(raw_ts)
+                if ts is not None:
+                    candidates.append(ts)
         return max(candidates) if candidates else None
 
     def _require_confirmed_running_slot(self) -> tuple[SlotId, SlotState]:
@@ -545,7 +603,10 @@ class SlotSwitcher:
                 "topology_conflict", f"partition topology invalid: {topo_reason}"
             )
 
-        clock_floor = self._clock_floor_utc(state, running_slot)
+        meta_release, meta_built_at = self._running_metadata()
+        running_release = running_rec.release or meta_release
+
+        clock_floor = self._clock_floor_utc(state, running_slot, extra_built_at=meta_built_at)
         try:
             manifest = verify_and_read_bundle(
                 bundle_path,
@@ -564,18 +625,22 @@ class SlotSwitcher:
                 f"{self._cfg.platform!r}",
             )
 
-        if (
-            not allow_downgrade
-            and running_rec.release is not None
-            and compare_semver(manifest.release, running_rec.release) < 0
-        ):
+        # F7: refuse fail-closed when running slot release cannot be determined; never skip checks.
+        if running_release is None:
+            raise SlotRefusalError(
+                "running_release_unknown",
+                f"cannot determine running release for slot {running_slot!r}; "
+                "refusing install rather than skipping downgrade and Recorder checks",
+            )
+
+        if not allow_downgrade and compare_semver(manifest.release, running_release) < 0:
             raise SlotRefusalError(
                 "bundle_older_than_running",
                 f"bundle release {manifest.release!r} is older than running release "
-                f"{running_rec.release!r} (pass --allow-downgrade to override)",
+                f"{running_release!r} (pass --allow-downgrade to override)",
             )
 
-        db_ver = self._env.read_db_schema_version()
+        db_ver = self._read_db_version_strict()
         if db_ver is not None and manifest.schema_head < db_ver:
             raise SlotRefusalError(
                 "schema_head_below_db",
@@ -584,9 +649,7 @@ class SlotSwitcher:
 
         self._check_models_on_data(manifest.models)
         self._check_migration_backup_space()
-
-        if running_rec.release is not None:
-            self._check_recorders_for_step1(running_rec.release)
+        self._check_recorders_for_step1(running_release)
 
         boot_label = SLOT_BOOT_PARTLABEL[target_slot]
         root_label = SLOT_ROOT_PARTLABEL[target_slot]
@@ -772,9 +835,9 @@ class SlotSwitcher:
                     f"(got {actual_sha}, expected {target_rec.boot_sha256})",
                 )
 
-        # Notice if this update raises schema_head (ADR-0044 §5.4).
+        # Notice if this update raises schema_head (ADR-0044 §5.4, F14c: say it BEFORE arming).
         notices: list[str] = []
-        db_ver = self._env.read_db_schema_version()
+        db_ver = self._read_db_version_strict()
         if (
             trial_kind == "update"
             and target_rec.schema_head is not None
@@ -810,6 +873,9 @@ class SlotSwitcher:
             before_point="step6.before_state_armed",
             after_point="step6.after_state_armed",
         )
+
+        for note in notices:
+            self._emit_notice(note)
 
         try:
             self._boot.arm(target_slot)
@@ -861,7 +927,7 @@ class SlotSwitcher:
                 f"(status={target_rec.status!r})",
             )
 
-        db_ver = self._env.read_db_schema_version()
+        db_ver = self._read_db_version_strict()
         if db_ver is not None and (
             target_rec.schema_head is None or target_rec.schema_head < db_ver
         ):
@@ -929,6 +995,7 @@ class SlotSwitcher:
 
         now = self._now_utc()
         now_iso = utc_now_iso(now)
+        meta_release, meta_built_at = self._running_metadata()
 
         if decision.update_state and data_mounted:
             if state is None:
@@ -953,12 +1020,21 @@ class SlotSwitcher:
                 if booted.is_trial:
                     slots_init[booted.slot].status = "written"
                     slots_init[booted.slot].confirmed_once = False
+                if meta_release is not None:
+                    slots_init[booted.slot].release = meta_release
+                if meta_built_at is not None:
+                    slots_init[booted.slot].built_at = meta_built_at
                 state = SlotState(
                     confirmed_slot=inferred_confirmed,
                     slots=slots_init,
                     pending_trial=None,
                     last_updated_at=now_iso,
                 )
+            else:
+                if state.slots[booted.slot].release is None and meta_release is not None:
+                    state.slots[booted.slot].release = meta_release
+                if state.slots[booted.slot].built_at is None and meta_built_at is not None:
+                    state.slots[booted.slot].built_at = meta_built_at
             old_pending = state.pending_trial
 
             if decision.mark_trial_started:
@@ -1063,11 +1139,46 @@ class SlotSwitcher:
                 reason=decision.reason,
             )
 
+        # F13: complete any interrupted Step 10 log append / set-aside pruning on steady boot.
+        action_out = decision.action
+        if (
+            data_mounted
+            and not booted.is_trial
+            and state is not None
+            and state.confirmed_slot == booted.slot
+            and state.pending_finalize is not None
+            and decision.action == "steady"
+        ):
+            fin = state.pending_finalize
+            if not fin.log_written:
+                append_audit_log(
+                    self._cfg.log_path,
+                    timestamp=fin.timestamp or now_iso,
+                    from_slot=fin.from_slot,
+                    to_slot=fin.to_slot,
+                    from_release=fin.from_release,
+                    to_release=fin.to_release,
+                    bundle_name=fin.bundle_name,
+                    bundle_sha256=fin.bundle_sha256,
+                    result="confirmed",
+                    reason="trial acceptance passed and committed (finalized by guard)",
+                )
+                fin.log_written = True
+                state.last_updated_at = now_iso
+                write_state_durable(self._cfg.state_path, state)
+            if not fin.pruned:
+                self._env.prune_set_aside()
+                fin.pruned = True
+            state.pending_finalize = None
+            state.last_updated_at = now_iso
+            write_state_durable(self._cfg.state_path, state)
+            action_out = "step10_finalized_by_guard"
+
         if decision.reboot:
             self._boot.reboot_plain(force=False)
 
         return {
-            "action": decision.action,
+            "action": action_out,
             "booted_slot": booted.slot,
             "is_trial": booted.is_trial,
             "repair_autoboot": decision.repair_autoboot,
@@ -1166,6 +1277,17 @@ class SlotSwitcher:
         state.slots[booted.slot].status = "confirmed"
         state.slots[booted.slot].confirmed_once = True
         state.pending_trial = None
+        state.pending_finalize = PendingFinalize(
+            from_slot=prev_slot,
+            to_slot=booted.slot,
+            from_release=prev_release,
+            to_release=state.slots[booted.slot].release,
+            bundle_name=bundle_name,
+            bundle_sha256=bundle_sha,
+            timestamp=now_iso,
+            log_written=False,
+            pruned=False,
+        )
         state.last_updated_at = now_iso
 
         write_state_durable(
@@ -1188,9 +1310,13 @@ class SlotSwitcher:
             result="confirmed",
             reason="trial acceptance passed and committed",
         )
+        state.pending_finalize.log_written = True
+        write_state_durable(self._cfg.state_path, state)
         self._hit_kill_hook("step10.after_log_append")
 
         self._env.prune_set_aside()
+        state.pending_finalize = None
+        write_state_durable(self._cfg.state_path, state)
         self._hit_kill_hook("step10.after_prune_set_aside")
 
         self._write_confirm_marker(booted.slot)

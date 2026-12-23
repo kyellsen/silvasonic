@@ -170,12 +170,55 @@ class PendingTrial:
 
 
 @dataclass
+class PendingFinalize:
+    """Durable Step 10 log/prune completion record surviving a kill after state write (F13)."""
+
+    from_slot: SlotId
+    to_slot: SlotId
+    from_release: str | None
+    to_release: str | None
+    bundle_name: str | None
+    bundle_sha256: str | None
+    timestamp: str
+    log_written: bool = False
+    pruned: bool = False
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> PendingFinalize | None:
+        """Build a :class:`PendingFinalize` from JSON data, or ``None`` if invalid."""
+        from_slot = data.get("from_slot")
+        to_slot = data.get("to_slot")
+        if from_slot not in ("a", "b") or to_slot not in ("a", "b"):
+            return None
+        return cls(
+            from_slot=from_slot,
+            to_slot=to_slot,
+            from_release=(
+                data.get("from_release") if isinstance(data.get("from_release"), str) else None
+            ),
+            to_release=(
+                data.get("to_release") if isinstance(data.get("to_release"), str) else None
+            ),
+            bundle_name=(
+                data.get("bundle_name") if isinstance(data.get("bundle_name"), str) else None
+            ),
+            bundle_sha256=(
+                data.get("bundle_sha256") if isinstance(data.get("bundle_sha256"), str) else None
+            ),
+            timestamp=str(data.get("timestamp", "")),
+            log_written=bool(data.get("log_written", False)),
+            pruned=bool(data.get("pruned", False)),
+        )
+
+
+@dataclass
 class SlotState:
     """Top-level ``data/update/state.json`` state document."""
 
     confirmed_slot: SlotId
     slots: dict[SlotId, SlotRecord]
     pending_trial: PendingTrial | None = None
+    pending_finalize: PendingFinalize | None = None
     last_updated_at: str = ""
     schema_version: int = 1
 
@@ -189,6 +232,9 @@ class SlotState:
                 "b": asdict(self.slots["b"]),
             },
             "pending_trial": asdict(self.pending_trial) if self.pending_trial is not None else None,
+            "pending_finalize": (
+                asdict(self.pending_finalize) if self.pending_finalize is not None else None
+            ),
             "last_updated_at": self.last_updated_at,
         }
 
@@ -207,6 +253,8 @@ class SlotState:
         slot_b_raw: dict[str, Any] = slot_b_val if isinstance(slot_b_val, dict) else {}
         raw_pending = data.get("pending_trial")
         pending = PendingTrial.from_dict(raw_pending) if isinstance(raw_pending, dict) else None
+        raw_fin = data.get("pending_finalize")
+        pending_fin = PendingFinalize.from_dict(raw_fin) if isinstance(raw_fin, dict) else None
         return cls(
             schema_version=int(data.get("schema_version", 1)),
             confirmed_slot=confirmed,
@@ -215,6 +263,7 @@ class SlotState:
                 "b": SlotRecord.from_dict(slot_b_raw, slot="b"),
             },
             pending_trial=pending,
+            pending_finalize=pending_fin,
             last_updated_at=str(data.get("last_updated_at", "")),
         )
 

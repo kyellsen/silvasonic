@@ -170,6 +170,41 @@ def _http_probe(url: str, *, accepted_codes: tuple[int, ...]) -> tuple[bool, str
         return False, f"http_unreachable: {exc}"
 
 
+class DatabaseReadError(RuntimeError):
+    """Raised when an existing SQLite database cannot be read or is foreign (F8)."""
+
+
+def read_station_db_schema_version(db_path: Path) -> int | None:
+    """Return ``PRAGMA user_version`` of ``db_path``, ``None`` if absent, or raise on error.
+
+    Fail-closed (F8): a missing file returns ``None``, while an existing file
+    that is corrupt, unreadable, or lacks ``STATION_APPLICATION_ID`` raises
+    :class:`DatabaseReadError`.
+    """
+    if not db_path.exists() and not db_path.is_symlink():
+        return None
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        try:
+            app_id_row = conn.execute("PRAGMA application_id").fetchone()
+            app_id = app_id_row[0] if app_id_row is not None else None
+            if app_id != STATION_APPLICATION_ID:
+                raise DatabaseReadError(
+                    f"foreign database at {db_path}: application_id={app_id!r}, "
+                    f"expected {STATION_APPLICATION_ID:#x}"
+                )
+            ver_row = conn.execute("PRAGMA user_version").fetchone()
+            if ver_row is None or not isinstance(ver_row[0], int):
+                raise DatabaseReadError(f"cannot read PRAGMA user_version from {db_path}")
+            return int(ver_row[0])
+        finally:
+            conn.close()
+    except DatabaseReadError:
+        raise
+    except (sqlite3.Error, OSError) as exc:
+        raise DatabaseReadError(f"cannot read station database at {db_path}: {exc}") from exc
+
+
 def build_default_confirmation_environment(
     *,
     data_dir: Path = Path("/data"),
@@ -252,20 +287,7 @@ def build_default_confirmation_environment(
         return failed
 
     def _read_db_schema_version() -> int | None:
-        if not db_path.is_file():
-            return None
-        try:
-            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-            try:
-                app_id = conn.execute("PRAGMA application_id").fetchone()[0]
-                if app_id != STATION_APPLICATION_ID:
-                    return None
-                ver: int = conn.execute("PRAGMA user_version").fetchone()[0]
-                return ver
-            finally:
-                conn.close()
-        except sqlite3.Error:
-            return None
+        return read_station_db_schema_version(db_path)
 
     def _has_cgroup_memory() -> bool:
         ctrl = Path("/sys/fs/cgroup/cgroup.controllers")
@@ -386,6 +408,9 @@ def run_confirmation(
     confirm_timeout_s: float = DEFAULT_CONFIRM_TIMEOUT_S,
 ) -> ConfirmationOutcome:
     """Run Check 1 (recording again) and Check 2 (station health) for a trial boot."""
+    # Both time limits count from the same start moment after local-fs.target (ADR §5.5, F14b).
+    start_monotonic = time.monotonic()
+
     # Immediate fail-fast checks that cannot recover by waiting.
     if not env.is_data_mounted():
         return ConfirmationOutcome(
@@ -407,7 +432,7 @@ def run_confirmation(
             ok=False, reason=f"partition topology invalid: {topo_reason}", failed_check="topology"
         )
 
-    # Check 1: Recording again within 120 s (or Recorder wait + 60 s) via recorder_check.py.
+    # Check 1: Recording again within 120 s (or Recorder wait + 60 s) via recorder_check.py (F14a).
     rc = load_recorder_check()
     instances = sorted(pre_switch_recorders.keys()) or env.list_recorder_instances()
     for inst in instances:
@@ -421,12 +446,7 @@ def run_confirmation(
             else None
         )
         cfg_path = env.recorder_config_path(inst)
-        # Only extend beyond base when using real >=120 s timeouts (keep test timeouts fast).
-        eff_timeout = (
-            compute_recording_timeout_s(recording_timeout_s, [cfg_path])
-            if recording_timeout_s >= 1.0
-            else recording_timeout_s
-        )
+        eff_timeout = compute_recording_timeout_s(recording_timeout_s, [cfg_path])
         ok, rec_reason, _rec_ts, _obs = rc.verify_recorder_after_switch(
             unit=f"silvasonic-recorder@{inst}.service",
             instance_id=inst,
@@ -450,8 +470,8 @@ def run_confirmation(
                 failed_check="check1_recorder",
             )
 
-    # Check 2: Everything else within confirm_timeout_s (default 600 s).
-    deadline = time.monotonic() + confirm_timeout_s
+    # Check 2: Everything else within confirm_timeout_s counted from start_monotonic (F14b).
+    deadline = start_monotonic + confirm_timeout_s
     last_reason = "confirmation_timeout"
     last_check = "check2_timeout"
 
@@ -505,7 +525,12 @@ def run_confirmation(
         elif mig_active != "active":
             last_reason, last_check = f"migrate unit state={mig_active}", "migrate_unit"
         else:
-            db_ver = env.read_db_schema_version()
+            try:
+                db_ver = env.read_db_schema_version()
+            except DatabaseReadError as exc:
+                return ConfirmationOutcome(
+                    ok=False, reason=str(exc), failed_check="database_unreadable"
+                )
             if expected_schema_head is not None and db_ver != expected_schema_head:
                 last_reason = (
                     f"database schema version {db_ver!r} != image head {expected_schema_head}"

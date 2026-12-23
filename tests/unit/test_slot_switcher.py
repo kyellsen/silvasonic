@@ -405,17 +405,9 @@ class _Harness:
 
 
 def _read_db_version(db_path: Path) -> int | None:
-    if not db_path.is_file():
-        return None
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-    try:
-        app_id = conn.execute("PRAGMA application_id").fetchone()[0]
-        if app_id != STATION_APPLICATION_ID:
-            return None
-        ver: int = conn.execute("PRAGMA user_version").fetchone()[0]
-        return ver
-    finally:
-        conn.close()
+    from silvasonic_slot.confirm import read_station_db_schema_version
+
+    return read_station_db_schema_version(db_path)
 
 
 def _make_harness(
