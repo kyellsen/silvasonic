@@ -148,7 +148,7 @@ class SwitcherConfig:
     data_dir: Path = Path("/data")
     identity_dir: Path = Path("/etc/silvasonic")
     run_dir: Path = Path("/run/silvasonic-slot")
-    keyring_path: Path = Path("/etc/silvasonic-slot/keyring.pem")
+    keyring_path: Path = Path("/usr/share/silvasonic/slot-keyring.pem")
     partition_paths: dict[str, Path] | None = None
     slot_root_provider: Callable[[SlotId], Path] | None = None
     is_partition_mounted: Callable[[str], bool] | None = None

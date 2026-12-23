@@ -2013,6 +2013,12 @@ def cleanup_root_after_install(
         machine_id.chmod(0o644)
     machine_id.write_bytes(b"")
     machine_id.chmod(0o444)
+    # The dbus package writes an id of its own while it is installed. Without the link every
+    # station of this image would share it, and systemd takes it when /etc/machine-id is empty.
+    dbus_id = root / "var" / "lib" / "dbus" / "machine-id"
+    if dbus_id.is_symlink() or dbus_id.exists():
+        dbus_id.unlink()
+        dbus_id.symlink_to("/etc/machine-id")
 
 
 # ---------------------------------------------------------------------------
@@ -2395,6 +2401,9 @@ def check_root_static(
     mid = root / "etc" / "machine-id"
     if not mid.is_file() or mid.is_symlink() or mid.read_bytes() != b"":
         findings.append("/etc/machine-id must exist as an empty regular file in the built image")
+    dbus_id = root / "var" / "lib" / "dbus" / "machine-id"
+    if dbus_id.exists() and not dbus_id.is_symlink():
+        findings.append("/var/lib/dbus/machine-id must link to /etc/machine-id, not hold an id")
 
     resolv = root / "etc" / "resolv.conf"
     if not resolv.is_symlink() or not os.readlink(resolv).startswith("/run/"):
