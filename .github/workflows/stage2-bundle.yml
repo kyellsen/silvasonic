@@ -353,18 +353,16 @@ jobs:
           FAKE_ROOT="/tmp/silvasonic-fake-root"
           FAKE_BIN="/tmp/silvasonic-fake-bin"
           rm -rf "$FAKE_ROOT" "$FAKE_BIN"
-          install -d -m 0755 "$FAKE_ROOT" "$FAKE_ROOT/proc" "$FAKE_ROOT/usr/bin" "$FAKE_ROOT/var/lib" "$FAKE_ROOT/etc/silvasonic" "$FAKE_BIN"
+          install -d -m 0755 "$FAKE_ROOT" "$FAKE_ROOT/usr/bin" "$FAKE_ROOT/var/lib" "$FAKE_ROOT/etc/silvasonic" "$FAKE_BIN"
           install -d -m 0755 -o silvasonic -g silvasonic \
             "$FAKE_ROOT/var/lib/silvasonic" \
             "$FAKE_ROOT/var/lib/silvasonic/recorder"
           printf 'SILVASONIC_GATEWAY_USER=admin\nSILVASONIC_GATEWAY_PASSWORD_HASH=$2a$14$T0vFTVr0QOSNT4/fbg.h0.GFYp9mdKI8iyDF7IdBndoovRnhW.mVa\n' \
             > "$FAKE_ROOT/etc/silvasonic/gateway.env"
           chmod 0600 "$FAKE_ROOT/etc/silvasonic/gateway.env"
-          printf 'MemTotal:        4194304 kB\nMemFree:          512000 kB\nMemAvailable:    1024000 kB\n' \
-            > "$FAKE_ROOT/proc/meminfo"
           # Stage Debian 13's real /usr/bin/caddy inside --root so install.py's
           # _check_caddy_version probes the real station binary (2.6.2) and renders
-          # etc/caddy/Caddyfile for that version.
+          # etc/caddy/Caddyfile for that version. Fake root has no /proc tree (ADR-0056 §2.7 P6b).
           install -m 0755 /usr/bin/caddy "$FAKE_ROOT/usr/bin/caddy"
 
           cat > "$FAKE_BIN/systemctl" <<'SHIM'
@@ -435,7 +433,9 @@ jobs:
               "opt/silvasonic/current/bin/silvasonic-recorder",
               "etc/systemd/system/silvasonic.target",
               "etc/systemd/system/silvasonic-api.service",
-              "etc/systemd/system/silvasonic-birdnet.service.d/20-silvasonic-ram.conf",
+              "etc/systemd/system/silvasonic-memory-class.service",
+              "etc/systemd/system/silvasonic-birdnet.service",
+              "etc/systemd/system/silvasonic-bats.service",
               "etc/caddy/Caddyfile",
               "etc/systemd/system/caddy.service.d/silvasonic.conf",
               "etc/systemd/journald.conf.d/50-silvasonic.conf",
@@ -444,6 +444,20 @@ jobs:
           ):
               target = fake_root / rel
               assert target.is_file(), f"missing installed host file: {target}"
+
+          mem_unit_text = (
+              fake_root / "etc/systemd/system/silvasonic-memory-class.service"
+          ).read_text(encoding="utf-8")
+          assert "ConditionMemory=>4096M" in mem_unit_text, mem_unit_text
+          assert (
+              "WantedBy=silvasonic-birdnet.service silvasonic-bats.service" in mem_unit_text
+          ), mem_unit_text
+          for worker in ("silvasonic-birdnet.service", "silvasonic-bats.service"):
+              w_text = (fake_root / "etc/systemd/system" / worker).read_text(encoding="utf-8")
+              assert "Wants=silvasonic-memory-class.service" in w_text, f"{worker} missing Wants"
+              assert "silvasonic-memory-class.service" in w_text, f"{worker} missing After"
+              legacy_ram = fake_root / "etc/systemd/system" / f"{worker}.d" / "20-silvasonic-ram.conf"
+              assert not legacy_ram.exists(), f"unexpected legacy drop-in: {legacy_ram}"
           print(f"Verified install.py Stage 2 --root install + status for {release_id}")
           PYEOF
 
@@ -465,8 +479,8 @@ jobs:
           CACHE_TARBALL="/root/silvasonic-stage2-proof/offline-cache-proof.tar.zst"
           rm -rf "$OFFLINE_WORK" "$CACHE_TARBALL"
           install -d -m 0755 \
-            "$OFFLINE_ROOT/proc" "$OFFLINE_ROOT/usr/bin" "$OFFLINE_ROOT/var/lib" "$OFFLINE_ROOT/etc/silvasonic" \
-            "$CACHE_ROOT/proc" "$CACHE_ROOT/usr/bin" "$CACHE_ROOT/var/lib" "$CACHE_ROOT/etc/silvasonic"
+            "$OFFLINE_ROOT/usr/bin" "$OFFLINE_ROOT/var/lib" "$OFFLINE_ROOT/etc/silvasonic" \
+            "$CACHE_ROOT/usr/bin" "$CACHE_ROOT/var/lib" "$CACHE_ROOT/etc/silvasonic"
           install -d -m 0755 -o silvasonic -g silvasonic \
             "$OFFLINE_ROOT/var/lib/silvasonic" "$OFFLINE_ROOT/var/lib/silvasonic/recorder" \
             "$CACHE_ROOT/var/lib/silvasonic" "$CACHE_ROOT/var/lib/silvasonic/recorder"
@@ -476,9 +490,6 @@ jobs:
           cp "$OFFLINE_ROOT/etc/silvasonic/gateway.env" "$CACHE_ROOT/etc/silvasonic/gateway.env"
           chmod 0600 "$CACHE_ROOT/etc/silvasonic/gateway.env"
           install -d -m 0700 "$EMPTY_CACHE" "$POPULATED_CACHE"
-          printf 'MemTotal:        4194304 kB\nMemFree:          512000 kB\nMemAvailable:    1024000 kB\n' \
-            > "$OFFLINE_ROOT/proc/meminfo"
-          cp "$OFFLINE_ROOT/proc/meminfo" "$CACHE_ROOT/proc/meminfo"
           install -m 0755 /usr/bin/caddy "$OFFLINE_ROOT/usr/bin/caddy"
           install -m 0755 /usr/bin/caddy "$CACHE_ROOT/usr/bin/caddy"
 

@@ -89,21 +89,23 @@ CADDY_BASIC_AUTH_MIN_VERSION: tuple[int, int, int] = (2, 8, 0)
 #: Default Caddy binary path matching ``stage2/caddy/caddy.service.d/silvasonic.conf``.
 DEFAULT_CADDY_BINARY: str = "/usr/bin/caddy"
 
-#: Host RAM boundary in MiB separating standard (<= 4 GB) from high-RAM (> 4 GB) stations.
-RAM_CLASS_THRESHOLD_MIB = 4096
+#: Legacy per-RAM-class worker drop-in filename left by pre-P6b releases (ADR-0056 §2.7).
+_LEGACY_RAM_DROPIN_FILENAME = "20-silvasonic-ram.conf"
 
-#: Per-RAM-class worker drop-in filename (matches ``deploy/native/ram_dropin.py``).
-RAM_DROPIN_FILENAME = "20-silvasonic-ram.conf"
+#: Boot-time oneshot unit replacing ``20-silvasonic-ram.conf`` (ADR-0056 §2.7, P6b).
+_MEMORY_CLASS_UNIT = "silvasonic-memory-class.service"
 
-#: Fixed worker memory limits (MemoryHigh MiB, MemoryMax MiB) per host RAM class.
-_STANDARD_RAM_LIMITS: dict[str, tuple[int, int]] = {
-    "silvasonic-birdnet.service": (448, 512),
-    "silvasonic-bats.service": (448, 512),
-}
-_HIGH_RAM_LIMITS: dict[str, tuple[int, int]] = {
-    "silvasonic-birdnet.service": (1024, 1152),
-    "silvasonic-bats.service": (512, 640),
-}
+#: Analysis workers whose memory class is configured at boot by ``silvasonic-memory-class.service``.
+_MEMORY_CLASS_WORKERS: tuple[str, ...] = (
+    "silvasonic-birdnet.service",
+    "silvasonic-bats.service",
+)
+
+#: Legacy worker RAM drop-in paths removed on upgrade to P6b and restored on rollback to pre-P6b.
+_LEGACY_RAM_DROPIN_RELS: tuple[str, ...] = tuple(
+    f"etc/systemd/system/{worker}.d/{_LEGACY_RAM_DROPIN_FILENAME}"
+    for worker in _MEMORY_CLASS_WORKERS
+)
 
 #: Stage 2 venv import verification statement (S11-2 step 2, run with ``-B`` per B4).
 _STAGE2_IMPORT_CHECK_STMT = (
@@ -123,7 +125,6 @@ _CONTRACT_SEMVER_RE = re.compile(
 )
 _CADDY_VERSION_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:[-+][0-9A-Za-z.+~-]+)?$")
 _CADDY_AUTH_DIRECTIVE_RE = re.compile(r"^([ \t]*)(?:basic_auth|basicauth)([ \t]+)")
-_MEMTOTAL_RE = re.compile(r"^MemTotal:\s*(\d+)\s*(kB|mB|MB|B)?\s*$", re.MULTILINE)
 _MODEL_PATH_SEGMENT = (
     r"(?:[A-Za-z0-9_+@-][A-Za-z0-9._+@-]*"
     r"|\.[A-Za-z0-9_+@-][A-Za-z0-9._+@-]*"
@@ -3434,51 +3435,42 @@ def _render_stage2_unit_dropin(
     return None
 
 
-def _parse_meminfo_total_mib(meminfo_text: str) -> int:
-    """Parse ``MemTotal`` from ``/proc/meminfo`` text into whole MiB (matches ``ram_dropin.py``)."""
-    match = _MEMTOTAL_RE.search(meminfo_text)
-    if match is None:
-        raise ValueError("MemTotal line missing or malformed in meminfo")
-    raw_value = int(match.group(1))
-    unit = match.group(2) or "kB"
-    if unit == "kB":
-        total_mib = raw_value // 1024
-    elif unit in {"mB", "MB"}:
-        total_mib = raw_value
-    else:
-        total_mib = raw_value // (1024 * 1024)
-    if total_mib <= 0:
-        raise ValueError(f"MemTotal must be positive, got {raw_value} {unit}")
-    return total_mib
+def _is_legacy_ram_dropin_rel(rel_path: str) -> bool:
+    """Return True iff ``rel_path`` is a legacy pre-P6b worker ``20-silvasonic-ram.conf``."""
+    return rel_path in _LEGACY_RAM_DROPIN_RELS
 
 
-def _read_host_mem_total_mib(root: Path) -> int:
-    """Read host total memory in MiB strictly from ``<root>/proc/meminfo`` (C4/L5)."""
-    meminfo_path = root / "proc" / "meminfo"
-    if meminfo_path.is_symlink():
-        raise InstallerError(EXIT_PRECONDITION, f"refusing symlink meminfo path: {meminfo_path}")
-    try:
-        raw = meminfo_path.read_text(encoding="utf-8")
-        return _parse_meminfo_total_mib(raw)
-    except (OSError, ValueError) as exc:
-        raise InstallerError(
-            EXIT_PRECONDITION, f"cannot determine host RAM from {meminfo_path}: {exc}"
-        ) from exc
+def _clear_worker_runtime_memory_properties(
+    root: Path,
+    *,
+    dry_run: bool,
+    actions: list[str] | None,
+) -> bool:
+    """Remove runtime ``50-Memory{High,Max}.conf`` drop-ins set by ``silvasonic-memory-class``.
 
-
-def _render_ram_dropin(unit_name: str, limits: tuple[int, int], mem_total_mib: int) -> bytes:
-    """Render one per-RAM-class worker drop-in matching ``deploy/native/ram_dropin.py``."""
-    high_mib, max_mib = limits
-    ram_class = "<= 4096 MiB" if mem_total_mib <= RAM_CLASS_THRESHOLD_MIB else "> 4096 MiB"
-    lines = [
-        "# Managed by silvasonic deploy/native/install.py (ADR-0042 §2.10, B-9).",
-        f"# Unit: {unit_name} (host RAM {mem_total_mib} MiB, {ram_class}).",
-        "[Service]",
-        f"MemoryHigh={high_mib}M",
-        f"MemoryMax={max_mib}M",
-        "",
-    ]
-    return "\n".join(lines).encode("utf-8")
+    Called on rollback to a pre-P6b release (or Stage 1 / uninstall) before ``daemon-reload``
+    so stale ``/run/systemd/system.control/`` overrides do not shadow a restored pre-P6b
+    ``20-silvasonic-ram.conf`` in ``/etc``.
+    """
+    changed = False
+    for worker in _MEMORY_CLASS_WORKERS:
+        ctrl_dir = root / "run" / "systemd" / "system.control" / f"{worker}.d"
+        if not ctrl_dir.is_dir() or ctrl_dir.is_symlink():
+            continue
+        for fname in ("50-MemoryHigh.conf", "50-MemoryMax.conf"):
+            target = ctrl_dir / fname
+            if target.is_file() and not target.is_symlink():
+                changed = True
+                if actions is not None:
+                    actions.append(f"remove runtime property drop-in {target}")
+                if not dry_run:
+                    with contextlib.suppress(OSError):
+                        target.unlink()
+        if not dry_run:
+            with contextlib.suppress(OSError):
+                if not any(ctrl_dir.iterdir()):
+                    ctrl_dir.rmdir()
+    return changed
 
 
 def _is_stale_stage1_dropin_text(text: str, env: StationEnv) -> bool:
@@ -3696,7 +3688,6 @@ def _desired_host_files_from_mapping(
     owner: OwnerInfo,
     *,
     stage2: bool = False,
-    mem_total_mib: int | None = None,
     caddy_version: tuple[int, int, int] | None = None,
 ) -> dict[str, bytes]:
     """Compute the exact map of relative ``etc/...`` host files from release archive bytes."""
@@ -3765,16 +3756,6 @@ def _desired_host_files_from_mapping(
             if dropin is not None:
                 desired[f"etc/systemd/system/{unit_name}.d/10-silvasonic-station.conf"] = dropin
 
-    if stage2 and mem_total_mib is not None:
-        table = (
-            _STANDARD_RAM_LIMITS if mem_total_mib <= RAM_CLASS_THRESHOLD_MIB else _HIGH_RAM_LIMITS
-        )
-        for worker_unit, limits in table.items():
-            if f"etc/systemd/system/{worker_unit}" in desired:
-                desired[f"etc/systemd/system/{worker_unit}.d/{RAM_DROPIN_FILENAME}"] = (
-                    _render_ram_dropin(worker_unit, limits, mem_total_mib)
-                )
-
     return desired
 
 
@@ -3805,7 +3786,6 @@ def _desired_host_files(
     owner: OwnerInfo,
     *,
     stage2: bool = False,
-    mem_total_mib: int | None = None,
     caddy_version: tuple[int, int, int] | None = None,
 ) -> dict[str, bytes]:
     """Compute the exact map of relative ``etc/...`` host files for ``release_dir``."""
@@ -3843,7 +3823,6 @@ def _desired_host_files(
         env,
         owner,
         stage2=stage2,
-        mem_total_mib=mem_total_mib,
         caddy_version=caddy_version,
     )
 
@@ -4490,6 +4469,7 @@ def _restore_preserved_host_file(
     *,
     dry_run: bool,
     actions: list[str] | None,
+    unlink_backup: bool = True,
 ) -> bool:
     """Restore a previously preserved unmanaged host file back to ``<root>/<rel_path>``."""
     backup_rel = entry.get("backup")
@@ -4534,9 +4514,20 @@ def _restore_preserved_host_file(
     if not dry_run:
         _ensure_dir_mode(dest.parent, mode=0o755, root=root)
         _write_preserved_bytes_strict(dest, raw, mode=mode, uid=uid, gid=gid)
-        with contextlib.suppress(OSError):
-            backup_path.unlink()
+        if unlink_backup:
+            with contextlib.suppress(OSError):
+                backup_path.unlink()
     return True
+
+
+def _unlink_preserved_backup(root: Path, entry: dict[str, Any], *, dry_run: bool) -> None:
+    """Remove the backup file backing a ``preserved`` entry once no longer needed."""
+    if dry_run:
+        return
+    backup_rel = entry.get("backup")
+    if isinstance(backup_rel, str) and _is_safe_relpath(backup_rel):
+        with contextlib.suppress(OSError):
+            (root / backup_rel).unlink()
 
 
 def _cleanup_empty_preserved_dir(root: Path, *, dry_run: bool, legacy: bool = False) -> None:
@@ -4644,13 +4635,15 @@ def apply_host_files(
 
     Called identically by ``install`` and ``rollback``: copies systemd units,
     slices, udev rules, tmpfiles entries, and (for Stage 2 releases) Stage 2
-    units, Caddyfile, Caddy/journald drop-ins, station user/data-root drop-ins,
-    and per-RAM-class worker drop-ins from ``current`` into ``/etc``, removes
-    previously managed host files absent from that release (plus stale Stage 1
-    home-path Recorder drop-ins), ensures data-root subdirectories as owner and
-    the fresh Stage 2 encryption key (0600 root:root, never overwriting), and
-    reloads systemd, udev, ``systemd-tmpfiles --create``, and ``systemd-journald``
-    when its drop-in changed (never ``udevadm trigger``).
+    units (including ``silvasonic-memory-class.service``), Caddyfile,
+    Caddy/journald drop-ins, and deviating-host station drop-ins from
+    ``current`` into ``/etc``, removes previously managed host files absent
+    from that release (including legacy ``20-silvasonic-ram.conf`` on upgrade
+    to P6b while preserving it in ``preserved-host-files`` for rollback to a
+    pre-P6b Stage 2 release, plus stale Stage 1 home-path Recorder drop-ins),
+    ensures the fresh Stage 2 encryption key (0600 root:root, never
+    overwriting), and reloads systemd, udev, ``systemd-tmpfiles --create``,
+    and ``systemd-journald`` when its drop-in changed (never ``udevadm trigger``).
 
     When ``dry_run=True``, ``release_id_override`` / ``source_files`` let
     ``install`` and ``rollback`` preview the exact target release's actions
@@ -4674,7 +4667,6 @@ def apply_host_files(
                 is_stage2 = False
         else:
             is_stage2 = stage2
-        mem_total_mib = _read_host_mem_total_mib(root) if is_stage2 else None
         effective_caddy_version = caddy_version
         if is_stage2 and effective_caddy_version is None:
             caddy_exec_path = _resolve_caddy_binary_path_from_mapping(source_files, root=root)
@@ -4684,7 +4676,6 @@ def apply_host_files(
             env,
             owner,
             stage2=is_stage2,
-            mem_total_mib=mem_total_mib,
             caddy_version=effective_caddy_version,
         )
     else:
@@ -4699,7 +4690,6 @@ def apply_host_files(
         if not release_dir.is_dir():
             raise InstallerError(EXIT_ERROR, f"current release directory missing: {release_dir}")
         is_stage2 = is_stage2_release_dir(release_dir) if stage2 is None else stage2
-        mem_total_mib = _read_host_mem_total_mib(root) if is_stage2 else None
         effective_caddy_version = caddy_version
         if is_stage2 and effective_caddy_version is None:
             caddy_exec_path = _resolve_caddy_binary_path_from_release(release_dir, root=root)
@@ -4709,7 +4699,6 @@ def apply_host_files(
             env,
             owner,
             stage2=is_stage2,
-            mem_total_mib=mem_total_mib,
             caddy_version=effective_caddy_version,
         )
 
@@ -4747,9 +4736,29 @@ def apply_host_files(
         if needs_write:
             files_to_write.append((rel_path, dest, content))
 
+    has_memory_class = is_stage2 and f"etc/systemd/system/{_MEMORY_CLASS_UNIT}" in desired
     files_to_remove: list[tuple[str, Path]] = []
     files_to_restore: list[tuple[str, dict[str, Any]]] = []
+    kept_legacy_ram_dropins: set[str] = set()
+    discarded_preserved_entries: list[tuple[str, dict[str, Any]]] = []
+
     for rel_path in obsolete:
+        if _is_legacy_ram_dropin_rel(rel_path):
+            if is_stage2 and not has_memory_class:
+                worker_rel = f"etc/systemd/system/{Path(rel_path).parent.name[:-2]}"
+                if worker_rel in desired:
+                    if rel_path in updated_preserved:
+                        files_to_restore.append((rel_path, updated_preserved[rel_path]))
+                        kept_legacy_ram_dropins.add(rel_path)
+                        continue
+                    target = root / rel_path
+                    if target.is_file() and not target.is_symlink():
+                        kept_legacy_ram_dropins.add(rel_path)
+                        continue
+            target = root / rel_path
+            if target.exists() or target.is_symlink():
+                files_to_remove.append((rel_path, target))
+            continue
         if rel_path in updated_preserved:
             files_to_restore.append((rel_path, updated_preserved[rel_path]))
         else:
@@ -4757,14 +4766,54 @@ def apply_host_files(
             if target.exists() or target.is_symlink():
                 files_to_remove.append((rel_path, target))
 
+    # ADR-0056 §2.7 (P6b R4): legacy 20-silvasonic-ram.conf transition inside the existing
+    # managed-host-files / preserved-host-files transaction:
+    # - Upgrading to a P6b+ release (has_memory_class): preserve any existing 20-silvasonic-ram.conf
+    #   for rollback to a pre-P6b release, then remove it from /etc (and rmdir empty .d dir).
+    # - Rolling back to a pre-P6b Stage 2 release (is_stage2 and not has_memory_class): restore any
+    #   preserved 20-silvasonic-ram.conf into /etc and keep it tracked in managed-host-files.json.
+    # - Rolling back to Stage 1 (not is_stage2): discard any preserved 20-silvasonic-ram.conf.
+    queued_restore_set = {rel for rel, _ in files_to_restore}
+    queued_remove_set = {rel for rel, _ in files_to_remove}
+    if is_stage2 and has_memory_class:
+        for ram_rel in _LEGACY_RAM_DROPIN_RELS:
+            target = root / ram_rel
+            if target.exists() or target.is_symlink():
+                if ram_rel not in updated_preserved:
+                    snap = _preserve_pre_existing_host_file(
+                        root,
+                        ram_rel,
+                        dry_run=dry_run,
+                        actions=actions,
+                        allow_dropin=True,
+                        legacy=legacy_state_location,
+                    )
+                    if snap is not None:
+                        updated_preserved[ram_rel] = snap
+                if ram_rel not in queued_remove_set:
+                    files_to_remove.append((ram_rel, target))
+                    queued_remove_set.add(ram_rel)
+    elif is_stage2 and not has_memory_class:
+        for ram_rel in _LEGACY_RAM_DROPIN_RELS:
+            worker_rel = f"etc/systemd/system/{Path(ram_rel).parent.name[:-2]}"
+            if worker_rel in desired and ram_rel in updated_preserved:
+                if ram_rel not in queued_restore_set:
+                    files_to_restore.append((ram_rel, updated_preserved[ram_rel]))
+                    queued_restore_set.add(ram_rel)
+                kept_legacy_ram_dropins.add(ram_rel)
+    else:
+        for ram_rel in _LEGACY_RAM_DROPIN_RELS:
+            if ram_rel in updated_preserved:
+                discarded_preserved_entries.append((ram_rel, updated_preserved[ram_rel]))
+
     # On rollback to Stage 1, restore preserved files that Stage 2 removed without managing —
     # EXCEPT preserved Stage 1 Recorder drop-ins that remain stale against the present
-    # station.env: keep those in preserved-host-files and report them in warnings (L1).
+    # station.env (keep those in preserved-host-files and report them in warnings, L1) and
+    # EXCEPT legacy Stage 2 20-silvasonic-ram.conf (discarded above).
     host_warnings: list[str] = []
     if not is_stage2:
-        queued_restore = {rel for rel, _ in files_to_restore}
         for rel_path in sorted(set(updated_preserved) - set(desired)):
-            if rel_path in queued_restore:
+            if rel_path in queued_restore_set or _is_legacy_ram_dropin_rel(rel_path):
                 continue
             entry = updated_preserved[rel_path]
             if _is_preserved_stale_stage1_dropin(root, rel_path, entry, env):
@@ -4778,7 +4827,8 @@ def apply_host_files(
                     actions.append(f"warning: {warn}")
                 continue
             files_to_restore.append((rel_path, entry))
-        files_to_restore.sort(key=lambda item: item[0])
+            queued_restore_set.add(rel_path)
+    files_to_restore.sort(key=lambda item: item[0])
 
     # Preserve any unmanaged pre-existing file (e.g. prototype silvasonic-network-helper.service
     # or Debian's /etc/caddy/Caddyfile) even when byte-identical to the shipped file (H1, L1, F3).
@@ -4822,8 +4872,18 @@ def apply_host_files(
         _is_caddy_host_rel(r) for r in obsolete_rels
     )
 
+    runtime_mem_cleared = False
+    if not has_memory_class:
+        runtime_mem_cleared = _clear_worker_runtime_memory_properties(
+            root, dry_run=dry_run, actions=actions
+        )
+
     files_changed = bool(
-        files_to_write or files_to_remove or files_to_restore or stale_stage1_dropins
+        files_to_write
+        or files_to_remove
+        or files_to_restore
+        or stale_stage1_dropins
+        or runtime_mem_cleared
     )
     need_reload = files_changed or previous_reloads_pending
     need_journald_restart = journald_changed or previous_journald_pending
@@ -4845,7 +4905,7 @@ def apply_host_files(
     # Stage 1 keeps its exact base keys and order (never writes stage2_start_pending, D2).
     boot_id = None if legacy_state_location else _read_boot_id(root)
     state_path = root / (_LEGACY_MANAGED_STATE_REL if legacy_state_location else _MANAGED_STATE_REL)
-    union_managed = sorted(previous_managed | set(desired))
+    union_managed = sorted(previous_managed | set(desired) | kept_legacy_ram_dropins)
     pre_state_obj: dict[str, Any] = {
         "release": current_id,
         "files": union_managed,
@@ -4889,19 +4949,33 @@ def apply_host_files(
 
     restored_rels: set[str] = set()
     final_preserved = dict(updated_preserved)
+    backups_to_unlink_after_commit: list[dict[str, Any]] = []
     for rel_path, entry in files_to_restore:
-        if _restore_preserved_host_file(root, rel_path, entry, dry_run=dry_run, actions=actions):
+        if _restore_preserved_host_file(
+            root, rel_path, entry, dry_run=dry_run, actions=actions, unlink_backup=False
+        ):
             restored_rels.add(rel_path)
             final_preserved.pop(rel_path, None)
+            backups_to_unlink_after_commit.append(entry)
         else:
             target = root / rel_path
-            if rel_path in previous_managed and (target.exists() or target.is_symlink()):
+            if (
+                rel_path in previous_managed
+                and rel_path not in kept_legacy_ram_dropins
+                and (target.exists() or target.is_symlink())
+            ):
                 if actions is not None:
                     actions.append(f"remove {target}")
                 if not dry_run:
                     target.unlink()
+            if rel_path in kept_legacy_ram_dropins and not (
+                target.is_file() and not target.is_symlink()
+            ):
+                kept_legacy_ram_dropins.discard(rel_path)
             final_preserved.pop(rel_path, None)
-    _cleanup_empty_preserved_dir(root, dry_run=dry_run, legacy=legacy_state_location)
+    for rel_path, entry in discarded_preserved_entries:
+        final_preserved.pop(rel_path, None)
+        backups_to_unlink_after_commit.append(entry)
 
     for stale in stale_stage1_dropins:
         if actions is not None:
@@ -4910,8 +4984,16 @@ def apply_host_files(
             stale.unlink()
 
     # Remove empty drop-in directories whose managed drop-ins are no longer shipped.
-    desired_dropin_dirs = _managed_dropin_dirs(set(desired)) | _managed_dropin_dirs(restored_rels)
-    candidate_dropin_dirs = _managed_dropin_dirs(previous_managed) | {_DROPIN_DIR_REL}
+    desired_dropin_dirs = (
+        _managed_dropin_dirs(set(desired))
+        | _managed_dropin_dirs(restored_rels)
+        | _managed_dropin_dirs(kept_legacy_ram_dropins)
+    )
+    candidate_dropin_dirs = (
+        _managed_dropin_dirs(previous_managed)
+        | _managed_dropin_dirs({rel for rel, _ in files_to_remove})
+        | {_DROPIN_DIR_REL}
+    )
     for rel_dir in sorted(candidate_dropin_dirs - desired_dropin_dirs):
         dropin_dir = root / rel_dir
         if dropin_dir.is_dir() and not dropin_dir.is_symlink():
@@ -4926,7 +5008,7 @@ def apply_host_files(
 
     final_state_obj: dict[str, Any] = {
         "release": current_id,
-        "files": sorted(desired),
+        "files": sorted(set(desired) | kept_legacy_ram_dropins),
         "reloads_pending": False,
     }
     if is_stage2:
@@ -4976,6 +5058,12 @@ def apply_host_files(
                 _ensure_install_state_dir(root)
             _atomic_write_bytes(state_path, state_payload, mode=0o644, uid=0, gid=0, root=root)
 
+    # Remove preserved backup files only AFTER final_state_obj is committed so a crash before
+    # commit still finds the backup on retry or rollback.
+    for entry in backups_to_unlink_after_commit:
+        _unlink_preserved_backup(root, entry, dry_run=dry_run)
+    _cleanup_empty_preserved_dir(root, dry_run=dry_run, legacy=legacy_state_location)
+
     if changes_out is not None:
         changes_out["files_changed"] = files_changed
         changes_out["caddy_changed"] = caddy_changed
@@ -4983,7 +5071,6 @@ def apply_host_files(
         changes_out["restored_host_files"] = sorted(restored_rels)
         changes_out["journald_changed"] = journald_changed
         changes_out["stage2"] = is_stage2
-        changes_out["mem_total_mib"] = mem_total_mib
         if encryption_key_path is not None:
             changes_out["encryption_key_path"] = str(encryption_key_path)
             changes_out["encryption_key_created"] = encryption_key_created
@@ -5005,7 +5092,21 @@ def _remove_all_managed_host_files(
     removed: list[str] = []
     restored: list[str] = []
     journald_removed = False
+    runtime_mem_cleared = _clear_worker_runtime_memory_properties(
+        root, dry_run=False, actions=actions
+    )
     for rel in sorted(managed_set | set(preserved)):
+        if _is_legacy_ram_dropin_rel(rel):
+            if rel in preserved:
+                _unlink_preserved_backup(root, preserved[rel], dry_run=False)
+            target = root / rel
+            if target.exists() or target.is_symlink():
+                if actions is not None:
+                    actions.append(f"remove {target}")
+                removed.append(rel)
+                with contextlib.suppress(OSError):
+                    target.unlink()
+            continue
         if rel in preserved and _restore_preserved_host_file(
             root, rel, preserved[rel], dry_run=False, actions=actions
         ):
@@ -5026,7 +5127,9 @@ def _remove_all_managed_host_files(
                 target.unlink()
     _cleanup_empty_preserved_dir(root, dry_run=False, legacy=False)
     _cleanup_empty_preserved_dir(root, dry_run=False, legacy=True)
-    for rel_dir in sorted(_managed_dropin_dirs(set(managed)) | {_DROPIN_DIR_REL}):
+    for rel_dir in sorted(
+        _managed_dropin_dirs(set(managed) | set(_LEGACY_RAM_DROPIN_RELS)) | {_DROPIN_DIR_REL}
+    ):
         dropin_dir = root / rel_dir
         if dropin_dir.is_dir() and not dropin_dir.is_symlink():
             with contextlib.suppress(OSError):
@@ -5043,7 +5146,7 @@ def _remove_all_managed_host_files(
                 state_path.unlink()
                 _fsync_dir(state_path.parent)
     _cleanup_empty_install_state_dir(root, dry_run=False)
-    if removed or restored:
+    if removed or restored or runtime_mem_cleared:
         if actions is not None:
             actions.append("run systemctl daemon-reload")
             actions.append("run udevadm control --reload")
@@ -7394,14 +7497,13 @@ def _execute_rollback(
     previous_managed = set(prev_files_rb)
     managed_has_target = "etc/systemd/system/silvasonic.target" in previous_managed
 
-    # Probe Stage 2 host preconditions (Caddy binary & meminfo) BEFORE stopping services or
+    # Probe Stage 2 host preconditions (Caddy binary) BEFORE stopping services or
     # switching symlinks so a precondition refusal leaves current and /etc untouched (L1).
     effective_caddy_version = caddy_version
     if prev_is_stage2:
         if effective_caddy_version is None:
             prev_caddy_exec = _resolve_caddy_binary_path_from_release(prev_dir, root=root)
             effective_caddy_version, _ = _check_caddy_version(root, prev_caddy_exec)
-        _read_host_mem_total_mib(root)
 
     # Preload recorder_check.py BEFORE switching `current` so rolling back from a release that
     # ships the helper to a pre-s2-18 release without it succeeds even with standalone install.py,
@@ -8201,10 +8303,14 @@ def _restart_stage2_services(
                 raise InstallerError(
                     exc.code, str(exc), extra={**exc.extra, "failed_unit": "silvasonic.target"}
                 ) from exc
+    release_units = _release_stage2_service_units(release_dir)
     units: list[str] = []
-    if "silvasonic-database-recover.service" in _release_stage2_service_units(release_dir):
+    if "silvasonic-database-recover.service" in release_units:
         units.append("silvasonic-database-recover.service")
-    units.extend(["silvasonic-database-migrate.service", "silvasonic.target"])
+    units.append("silvasonic-database-migrate.service")
+    if _MEMORY_CLASS_UNIT in release_units:
+        units.append(_MEMORY_CLASS_UNIT)
+    units.append("silvasonic.target")
     if restart_caddy:
         units.append("caddy.service")
     _reset_stage2_start_limits(
@@ -8529,7 +8635,6 @@ def cmd_install(args: argparse.Namespace) -> dict[str, Any]:
         _check_gateway_env(root)
         caddy_exec_path = _resolve_caddy_binary_path_from_mapping(files, root=root)
         _check_caddy_version(root, caddy_exec_path)
-        _read_host_mem_total_mib(root)
         _check_no_running_containers(
             root,
             env,
@@ -8608,7 +8713,6 @@ def _cmd_install_unlocked(
         _check_gateway_env(root)
         caddy_exec_path = _resolve_caddy_binary_path_from_mapping(files, root=root)
         caddy_version, _ = _check_caddy_version(root, caddy_exec_path)
-        _read_host_mem_total_mib(root)
         _check_no_running_containers(
             root,
             env,
@@ -9384,7 +9488,6 @@ def cmd_rollback(args: argparse.Namespace) -> dict[str, Any]:
                 _check_caddy_version(
                     root, _resolve_caddy_binary_path_from_release(prev_pre_dir, root=root)
                 )
-                _read_host_mem_total_mib(root)
         _preflight_explicit_rollback_db_choice(
             root, env_pre, owner_pre, db_mode=db_mode, dry_run=False
         )
@@ -9535,9 +9638,20 @@ def cmd_uninstall(args: argparse.Namespace) -> dict[str, Any]:
         restored: list[str] = []
         journald_removed = False
         caddy_touched = False
+        _clear_worker_runtime_memory_properties(root, dry_run=dry_run, actions=actions)
         for rel in sorted(managed_set | set(preserved)):
             if _is_caddy_host_rel(rel):
                 caddy_touched = True
+            if _is_legacy_ram_dropin_rel(rel):
+                if rel in preserved:
+                    _unlink_preserved_backup(root, preserved[rel], dry_run=dry_run)
+                target = root / rel
+                if target.exists() or target.is_symlink():
+                    actions.append(f"remove {target}")
+                    removed.append(rel)
+                    if not dry_run:
+                        target.unlink()
+                continue
             if rel in preserved and _restore_preserved_host_file(
                 root, rel, preserved[rel], dry_run=dry_run, actions=actions
             ):
@@ -9559,7 +9673,9 @@ def cmd_uninstall(args: argparse.Namespace) -> dict[str, Any]:
         _cleanup_empty_preserved_dir(root, dry_run=dry_run, legacy=True)
 
         restored_dropin_dirs = _managed_dropin_dirs(set(restored))
-        for rel_dir in sorted(_managed_dropin_dirs(managed_set) | {_DROPIN_DIR_REL}):
+        for rel_dir in sorted(
+            _managed_dropin_dirs(managed_set | set(_LEGACY_RAM_DROPIN_RELS)) | {_DROPIN_DIR_REL}
+        ):
             if rel_dir in restored_dropin_dirs:
                 continue
             dropin_dir = root / rel_dir

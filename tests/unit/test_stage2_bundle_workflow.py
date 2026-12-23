@@ -122,6 +122,9 @@ def _derive_stage2_entry_modules() -> set[str]:
     ]
     assert stage2_units, "expected Stage 2 systemd service units in REQUIRED_STAGE2_FILES"
     for rel in stage2_units:
+        if rel == "deploy/native/stage2/systemd/silvasonic-memory-class.service":
+            # Plain systemd oneshot calling /usr/bin/systemctl, no Python (ADR-0056 §2.7 P6b).
+            continue
         unit_text = (_ROOT / rel).read_text(encoding="utf-8")
         matches = [
             m.group(1)
