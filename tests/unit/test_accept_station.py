@@ -3208,7 +3208,7 @@ class TestAdr0056P6bWorkerMemoryClassAcceptance:
     def test_r7_memory_class_unit_skipped_on_4gb_passes_and_failed_fails_units(
         self, tmp_path: Path
     ) -> None:
-        """R7: shipped silvasonic-memory-class.service passes when condition-skipped, fails on failed."""
+        """R7: shipped memory-class unit passes when condition-skipped, fails when failed."""
         st = _FakeStage2Station(tmp_path, include_recorder=False)
         try:
             mem_unit_src = (

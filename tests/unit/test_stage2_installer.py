@@ -12832,7 +12832,7 @@ class TestAdr0056P6bInstallerMemoryClass:
     def test_r4_upgrade_from_pre_p6b_removes_ram_dropins_keeps_operator_file_and_rollback_restores(
         self, tmp_path: Path
     ) -> None:
-        """R4: upgrade cleans 20-silvasonic-ram.conf & empty dir, keeps operator file, rollback restores."""
+        """R4: upgrade cleans legacy ram conf, keeps operator file, and rollback restores it."""
         pre_files = self._load_pre_p6b_native_files()
         assert "deploy/native/stage2/systemd/silvasonic-memory-class.service" not in pre_files
 
@@ -12918,7 +12918,9 @@ class TestAdr0056P6bInstallerMemoryClass:
         # 3. Roll back to pre-P6b release (still without proc/meminfo!).
         c3, o3 = _run_installer(bin_dir, ["--root", str(root), "rollback"])
         assert c3 == 0 and o3["current"] == rel_pre, o3
-        assert not (root / "etc" / "systemd" / "system" / "silvasonic-memory-class.service").exists()
+        assert not (
+            root / "etc" / "systemd" / "system" / "silvasonic-memory-class.service"
+        ).exists()
         assert birdnet_ram.read_bytes() == orig_birdnet_ram
         assert bats_ram.read_bytes() == orig_bats_ram
         assert op_file.read_bytes() == op_bytes
@@ -12932,11 +12934,13 @@ class TestAdr0056P6bInstallerMemoryClass:
                 encoding="utf-8"
             )
         )
-        assert "etc/systemd/system/silvasonic-birdnet.service.d/20-silvasonic-ram.conf" in (
-            managed["files"]
+        assert (
+            "etc/systemd/system/silvasonic-birdnet.service.d/20-silvasonic-ram.conf"
+            in (managed["files"])
         )
-        assert "etc/systemd/system/silvasonic-bats.service.d/20-silvasonic-ram.conf" in (
-            managed["files"]
+        assert (
+            "etc/systemd/system/silvasonic-bats.service.d/20-silvasonic-ram.conf"
+            in (managed["files"])
         )
         assert not any(
             rel.endswith("/20-silvasonic-ram.conf") for rel in managed.get("preserved", {})
@@ -12993,11 +12997,15 @@ class TestAdr0056P6bInstallerMemoryClass:
         op_file.write_bytes(b"[Service]\nNice=15\n")
 
         # Unpack P6b release and switch symlinks as cmd_install does, then interrupt at fail_phase.
-        inst = _load_module(f"silvasonic_install_p6b_crash_{fail_phase}_{recovery}", _INSTALL_SCRIPT)
+        inst = _load_module(
+            f"silvasonic_install_p6b_crash_{fail_phase}_{recovery}", _INSTALL_SCRIPT
+        )
         manifest_p6b, files_p6b, _ = inst._read_and_verify_tarball(tb_p6b)
         env = inst.read_station_env(root)
         owner = inst.resolve_data_root_owner(root, env.data_root)
-        inst._unpack_release(root, rel_p6b, manifest_p6b, files_p6b, tarball_path=tb_p6b, owner=owner)
+        inst._unpack_release(
+            root, rel_p6b, manifest_p6b, files_p6b, tarball_path=tb_p6b, owner=owner
+        )
         inst._atomic_symlink(root / "opt/silvasonic/previous", f"releases/{rel_pre}", root=root)
         inst._atomic_symlink(root / "opt/silvasonic/current", f"releases/{rel_p6b}", root=root)
 
@@ -13183,8 +13191,7 @@ class TestAdr0056P6bInstallerMemoryClass:
             assert op_conf.read_text(encoding="utf-8") == "[Service]\nNice=15\n"
             final_state = json.loads(state_path.read_text(encoding="utf-8"))
             assert not any(
-                rel.endswith("/20-silvasonic-ram.conf")
-                for rel in final_state.get("preserved", {})
+                rel.endswith("/20-silvasonic-ram.conf") for rel in final_state.get("preserved", {})
             )
         finally:
             os.environ["PATH"] = old_path

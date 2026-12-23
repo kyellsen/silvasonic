@@ -7500,10 +7500,9 @@ def _execute_rollback(
     # Probe Stage 2 host preconditions (Caddy binary) BEFORE stopping services or
     # switching symlinks so a precondition refusal leaves current and /etc untouched (L1).
     effective_caddy_version = caddy_version
-    if prev_is_stage2:
-        if effective_caddy_version is None:
-            prev_caddy_exec = _resolve_caddy_binary_path_from_release(prev_dir, root=root)
-            effective_caddy_version, _ = _check_caddy_version(root, prev_caddy_exec)
+    if prev_is_stage2 and effective_caddy_version is None:
+        prev_caddy_exec = _resolve_caddy_binary_path_from_release(prev_dir, root=root)
+        effective_caddy_version, _ = _check_caddy_version(root, prev_caddy_exec)
 
     # Preload recorder_check.py BEFORE switching `current` so rolling back from a release that
     # ships the helper to a pre-s2-18 release without it succeeds even with standalone install.py,

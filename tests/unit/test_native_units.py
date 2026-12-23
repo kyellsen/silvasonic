@@ -150,8 +150,7 @@ _ROOT_SERVICE_EXCEPTIONS: dict[str, str] = {
 
 _DBUS_ACCESS_EXCEPTIONS: dict[str, str] = {
     "silvasonic-memory-class.service": (
-        "Calls systemctl set-property --runtime over system D-Bus / systemd socket "
-        "(ADR-0056 §2.7)."
+        "Calls systemctl set-property --runtime over system D-Bus / systemd socket (ADR-0056 §2.7)."
     ),
     "silvasonic-network-helper.service": (
         "Requires /run/dbus/system_bus_socket to manage NetworkManager (ADR-0048)."
@@ -2348,7 +2347,15 @@ class TestAdr0056P6bMemoryClassAtBoot:
             "JoinsNamespaceOf",
             "Conflicts",
         )
-        reverse_keys = ("Before", "PartOf", "Requires", "Wants", "Upholds", "OnFailure", "OnSuccess")
+        reverse_keys = (
+            "Before",
+            "PartOf",
+            "Requires",
+            "Wants",
+            "Upholds",
+            "OnFailure",
+            "OnSuccess",
+        )
         install_reverse_keys = ("RequiredBy", "WantedBy", "UpheldBy", "Also")
 
         forward_edges: dict[str, set[str]] = defaultdict(set)
@@ -2450,9 +2457,7 @@ class TestAdr0056P6bMemoryClassAtBoot:
         shutil.copytree(_STAGE2_SYSTEMD_DIR, s2_dir2)
         dropin = s1_dir2 / "silvasonic-recorder@.service.d"
         dropin.mkdir()
-        (dropin / "10-seed.conf").write_text(
-            f"[Unit]\nWants={self._UNIT_NAME}\n", encoding="utf-8"
-        )
+        (dropin / "10-seed.conf").write_text(f"[Unit]\nWants={self._UNIT_NAME}\n", encoding="utf-8")
         with pytest.raises(AssertionError):
             self._assert_recorder_isolated_from_memory_class(
                 (s1_dir2, s2_dir2),

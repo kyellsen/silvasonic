@@ -1156,7 +1156,7 @@ def _check_units(
         }
 
     # 2c. silvasonic-memory-class.service (when shipped by the release, ADR-0056 §2.7 P6b).
-    # Active/exited on > 4096 MiB hosts, condition-skipped (inactive/dead, Result=success) on <= 4096 MiB.
+    # Active/exited on > 4096 MiB hosts; skipped (inactive/dead, Result=success) on <= 4096 MiB.
     has_memory_class_unit = _MEMORY_CLASS_UNIT in inst._release_stage2_service_units(release_dir)
     mc_summary: dict[str, Any] = {"checked": False}
     if has_memory_class_unit:
@@ -1603,9 +1603,7 @@ def _check_resources(
     else:
         memory_class = "high" if eff_mem_bytes > _MEMORY_CLASS_THRESHOLD_BYTES else "standard"
         expected_table = (
-            _HIGH_WORKER_LIMITS_BYTES
-            if memory_class == "high"
-            else _STANDARD_WORKER_LIMITS_BYTES
+            _HIGH_WORKER_LIMITS_BYTES if memory_class == "high" else _STANDARD_WORKER_LIMITS_BYTES
         )
         for worker_unit, (exp_high, exp_max) in expected_table.items():
             props = unit_props.get(worker_unit)
