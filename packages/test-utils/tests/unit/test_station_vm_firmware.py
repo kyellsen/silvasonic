@@ -519,6 +519,114 @@ class TestResolveBootPlanOnFabricatedImages:
         assert walk_none.outcome == "halt"
         assert walk_none.selection_source == "partition_walk"
 
+    def test_r11_trial_boot_without_valid_autoboot_reads_tryboot_txt(self, tmp_path: Path) -> None:
+        """R11(1): a trial boot without a valid autoboot.txt reads tryboot.txt, not config.txt."""
+        slot_files = {
+            "config.txt": b"[all]\nkernel=vmlinuz\ncmdline=cmdline-a.txt\n",
+            "tryboot.txt": b"[all]\nkernel=vmlinuz-try\ncmdline=cmdline-try.txt\n",
+            "vmlinuz": b"NORMAL_KERNEL",
+            "vmlinuz-try": b"TRYBOOT_KERNEL",
+            "cmdline-a.txt": b"root=PARTLABEL=root-a ro\n",
+            "cmdline-try.txt": b"root=PARTLABEL=root-a ro tryboot_marker=1\n",
+        }
+        for label, bootsel_files in (
+            ("missing", {}),
+            ("garbage", {"autoboot.txt": b"\x00\xffcorrupt"}),
+        ):
+            disk = _build_ab_gpt_disk(
+                tmp_path / f"r11_tryboot_{label}.raw",
+                bootsel_files=bootsel_files,
+                boot_a_files=slot_files,
+            )
+            plain = resolve_boot_plan(disk, tryboot=False)
+            assert plain.selection_source == "partition_walk"
+            assert plain.kernel_name == "vmlinuz"
+            assert plain.kernel_bytes == b"NORMAL_KERNEL"
+            assert plain.cmdline_name == "cmdline-a.txt"
+
+            trial = resolve_boot_plan(disk, tryboot=True)
+            assert trial.selection_source == "partition_walk"
+            assert trial.kernel_name == "vmlinuz-try"
+            assert trial.kernel_bytes == b"TRYBOOT_KERNEL"
+            assert trial.cmdline_name == "cmdline-try.txt"
+            assert "tryboot_marker=1" in trial.cmdline
+
+        # Also when config.txt names a missing kernel but tryboot.txt names an existing kernel.
+        disk_only_try = _build_ab_gpt_disk(
+            tmp_path / "r11_tryboot_kernel_only_in_tryboot.raw",
+            bootsel_files={},
+            boot_a_files={
+                "config.txt": b"[all]\nkernel=missing.img\ncmdline=cmdline-a.txt\n",
+                "tryboot.txt": b"[all]\nkernel=vmlinuz-try\ncmdline=cmdline-try.txt\n",
+                "vmlinuz-try": b"TRYBOOT_ONLY_KERNEL",
+                "cmdline-try.txt": b"root=PARTLABEL=root-a ro tryboot_only=1\n",
+            },
+        )
+        plan_try = resolve_boot_plan(disk_only_try, tryboot=True)
+        assert plan_try.partition_index == 3
+        assert plan_try.kernel_name == "vmlinuz-try"
+
+    def test_r11_autoboot_txt_is_read_from_partition_1_only(self, tmp_path: Path) -> None:
+        """R11(2): autoboot.txt is read from partition 1 only, never from another FAT partition."""
+        disk = _build_ab_gpt_disk(
+            tmp_path / "r11_p1_only.raw",
+            bootsel_files={},
+            boot_a_files={
+                # Rogue autoboot.txt placed on partition 3 pointing at partition 4.
+                "autoboot.txt": render_autoboot_txt(4, 3),
+                "config.txt": (
+                    b"[all]\nkernel=vmlinuz\ninitramfs initrd.img followkernel\n"
+                    b"[boot_partition=3]\ncmdline=cmdline-a.txt\n"
+                ),
+                "vmlinuz": b"KERNEL_A",
+                "initrd.img": b"INITRD_A",
+                "cmdline-a.txt": b"root=PARTLABEL=root-a ro\n",
+            },
+        )
+        # Wipe partition 1's FAT boot sector so partition 3 becomes the first readable FAT.
+        with disk.open("r+b") as fh:
+            fh.seek(2048 * _SECTOR)
+            fh.write(b"\x00" * _SECTOR)
+
+        plan = resolve_boot_plan(disk, tryboot=False)
+        assert plan.selection_source == "partition_walk"
+        assert plan.partition_index == 3
+        assert "root=PARTLABEL=root-a" in plan.cmdline
+
+    def test_r11_partition_walk_can_prefer_slot_b_while_a_is_confirmed(
+        self, tmp_path: Path
+    ) -> None:
+        """R11(3): partition walk can be told which bootable slot to start (e.g. p4 / boot-b)."""
+        disk_missing = _build_ab_gpt_disk(tmp_path / "r11_walk_b.raw", bootsel_files={})
+        plan_b = resolve_boot_plan(disk_missing, tryboot=False, walk_preferred_partition=4)
+        assert plan_b.outcome == "boot"
+        assert plan_b.selection_source == "partition_walk"
+        assert plan_b.partition_index == 4
+        assert "root=PARTLABEL=root-b" in plan_b.cmdline
+
+        # Via FirmwareStateMachine as used by FirmwareStationVm.
+        sm = FirmwareStateMachine(walk_preferred_partition=4)
+        sm_plan = sm.plan_next_boot(disk_missing)
+        assert sm_plan.partition_index == 4
+        assert sm_plan.selection_source == "partition_walk"
+
+        # Valid autoboot.txt on partition 1 still wins over walk_preferred_partition.
+        disk_valid = _build_ab_gpt_disk(tmp_path / "r11_valid_a.raw")
+        valid_plan = sm.plan_next_boot(disk_valid)
+        assert valid_plan.partition_index == 3
+        assert valid_plan.selection_source == "autoboot"
+
+        # If the preferred partition is unbootable, the walk falls back to ascending order (p3).
+        disk_b_broken = _build_ab_gpt_disk(
+            tmp_path / "r11_walk_b_broken.raw",
+            bootsel_files={},
+            boot_b_files={"README.txt": b"no kernel"},
+        )
+        fallback = resolve_boot_plan(disk_b_broken, tryboot=False, walk_preferred_partition=4)
+        assert fallback.outcome == "boot"
+        assert fallback.partition_index == 3
+        assert fallback.selection_source == "partition_walk"
+
 
 class TestTrybootStateMachineAndGuestChannel:
     """R2: tryboot one-shot semantics, plain reboot control, and virtio-serial channel."""
