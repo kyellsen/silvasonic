@@ -27,6 +27,7 @@ from unittest.mock import patch
 import pytest
 from silvasonic.test_utils.station_vm.errors import VmError
 from silvasonic.test_utils.station_vm.firmware import (
+    BootloaderError,
     BootPlan,
     FirmwareBootClient,
 )
@@ -36,6 +37,7 @@ from silvasonic.test_utils.station_vm.firmware_vm import (
     classify_qmp_exit,
     power_cut_on_file,
     power_cut_on_line,
+    resolve_open_timeout_s,
 )
 
 pytestmark = pytest.mark.unit
@@ -74,6 +76,8 @@ class TestFirmwareQemuCommandAndQmpClassification:
         assert "watchdog=poweroff" in cmd_wd
         assert "i6300esb" in cmd_wd
         assert "pvpanic-pci" in cmd_wd
+        # Review 2 M1: pvpanic must report GUEST_PANICKED without ending QEMU so panic= is tested.
+        assert "panic=none" in cmd_wd
         assert any("org.silvasonic.bootctl" in arg for arg in cmd_wd)
         assert any(f"path={bootctl}" in arg for arg in cmd_wd)
         assert any(f"file={disk},if=virtio,format=raw,cache=writeback" == arg for arg in cmd_wd)
@@ -175,6 +179,66 @@ class TestFirmwareQemuCommandAndQmpClassification:
             classify_qmp_exit([], returncode=1, killed_by_host=False, open_timeout_fired=False)
             == "unexpected_exit"
         )
+
+    def test_resolve_open_timeout_uses_kernel_watchdog_timeout_and_open_timeout(self) -> None:
+        """Review 2 L2: host open-timeout honours both watchdog.open_timeout and kernel_watchdog."""
+        base = BootPlan(
+            partition_index=3,
+            partition_label="boot-a",
+            tryboot=False,
+            selection_source="autoboot",
+            kernel_name="vmlinuz",
+            kernel_bytes=b"K",
+            initramfs_name="initrd.img",
+            initramfs_bytes=b"I",
+            cmdline_name="cmdline-a.txt",
+            cmdline="root=PARTLABEL=root-a",
+            kernel_watchdog_timeout_s=15,
+            watchdog_open_timeout_s=120,
+            panic_timeout_s=10,
+        )
+        assert resolve_open_timeout_s(base, explicit_override=None) == 135.0
+        assert resolve_open_timeout_s(base, explicit_override=30.0) == 30.0
+
+        kernel_only = BootPlan(
+            **{**base.__dict__, "watchdog_open_timeout_s": None, "kernel_watchdog_timeout_s": 15}
+        )
+        assert resolve_open_timeout_s(kernel_only, explicit_override=None) == 15.0
+
+        neither = BootPlan(
+            **{**base.__dict__, "watchdog_open_timeout_s": None, "kernel_watchdog_timeout_s": None}
+        )
+        assert resolve_open_timeout_s(neither, explicit_override=None) is None
+
+    def test_amd64_missing_initramfs_fails_loudly_instead_of_dropping_r3_files(
+        self, tmp_path: Path
+    ) -> None:
+        """Review 2 L3: amd64 DT stand-in requires an initramfs; missing initrd must fail loudly."""
+        disk = tmp_path / "disk.raw"
+        disk.write_bytes(b"\x00" * 4096)
+        vm = FirmwareStationVm(
+            disk,
+            work_dir=tmp_path / "work",
+            ssh_key=tmp_path / "id_ed25519",
+            arch="amd64",
+        )
+        plan_no_initrd = BootPlan(
+            partition_index=3,
+            partition_label="boot-a",
+            tryboot=False,
+            selection_source="autoboot",
+            kernel_name="vmlinuz",
+            kernel_bytes=b"K",
+            initramfs_name=None,
+            initramfs_bytes=None,
+            cmdline_name="cmdline.txt",
+            cmdline="root=PARTLABEL=root-a",
+            kernel_watchdog_timeout_s=None,
+            watchdog_open_timeout_s=None,
+            panic_timeout_s=None,
+        )
+        with pytest.raises(BootloaderError, match="initramfs"):
+            vm._prepare_boot_artifacts(plan_no_initrd, qemu_bin="/usr/bin/qemu-system-x86_64")
 
 
 class TestHostOpenTimeoutWatchdogAndShortSockets:
@@ -296,6 +360,76 @@ class TestHostOpenTimeoutWatchdogAndShortSockets:
                 assert vm_armed.is_running is True
             finally:
                 vm_armed.close()
+
+    def test_open_timeout_disarms_automatically_when_guest_watchdog_sysfs_is_active(
+        self, tmp_path: Path
+    ) -> None:
+        """Review 2 H1: healthy guest with active /dev/watchdog outlives watchdog_open_timeout."""
+        disk = tmp_path / "disk.raw"
+        disk.write_bytes(b"\x00" * 4096)
+        real_popen = subprocess.Popen
+
+        def spawn_sleep_proc(cmd: list[str], **kwargs: Any) -> subprocess.Popen[bytes]:
+            _ = cmd
+            return real_popen(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                stdin=kwargs.get("stdin"),
+                stdout=kwargs.get("stdout"),
+                stderr=kwargs.get("stderr"),
+            )
+
+        # 1. Guest reports /sys/class/watchdog/watchdog0/state == "active" (systemd opened it):
+        #    host open-timeout timer disarms without any test-only bootctl message!
+        vm_healthy = FirmwareStationVm(
+            disk,
+            work_dir=tmp_path / "healthy",
+            ssh_key=tmp_path / "id_ed25519",
+            arch="amd64",
+            watchdog_enabled=True,
+            watchdog_open_timeout_s=0.35,
+            watchdog_probe_interval_s=0.05,
+        )
+        with (
+            patch.object(
+                vm_healthy.state_machine, "plan_next_boot", return_value=self._dummy_boot_plan()
+            ),
+            patch("shutil.which", return_value="/usr/bin/qemu-system-x86_64"),
+            patch("subprocess.Popen", side_effect=spawn_sleep_proc),
+            patch.object(vm_healthy, "_attach_qmp_monitor", return_value=42010),
+            patch.object(vm_healthy, "_probe_guest_watchdog_active", return_value=True),
+        ):
+            vm_healthy.start(wait_ssh=False)
+            try:
+                time.sleep(0.75)  # > 2x watchdog_open_timeout_s
+                assert vm_healthy.is_running is True
+            finally:
+                vm_healthy.close()
+
+        # 2. Guest reports "inactive" (never opened /dev/watchdog): timer still fires.
+        vm_unopened = FirmwareStationVm(
+            disk,
+            work_dir=tmp_path / "unopened",
+            ssh_key=tmp_path / "id_ed25519",
+            arch="amd64",
+            watchdog_enabled=True,
+            watchdog_open_timeout_s=0.3,
+            watchdog_probe_interval_s=0.05,
+        )
+        with (
+            patch.object(
+                vm_unopened.state_machine, "plan_next_boot", return_value=self._dummy_boot_plan()
+            ),
+            patch("shutil.which", return_value="/usr/bin/qemu-system-x86_64"),
+            patch("subprocess.Popen", side_effect=spawn_sleep_proc),
+            patch.object(vm_unopened, "_attach_qmp_monitor", return_value=42011),
+            patch.object(vm_unopened, "_probe_guest_watchdog_active", return_value=False),
+        ):
+            vm_unopened.start(wait_ssh=False)
+            rec = vm_unopened.wait_for_exit(timeout=5.0)
+            vm_unopened.close()
+        assert rec.exit_kind == "watchdog_open_timeout"
+        assert rec.guest_reset is False
+        assert rec.guest_panicked is False
 
 
 class TestPowerCutTriggers:
