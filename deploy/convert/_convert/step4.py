@@ -81,6 +81,24 @@ def require_initramfs_boot(root: Path) -> None:
         )
 
 
+#: cloud-init looks for this file before it does anything.
+CLOUD_INIT_DISABLED = "/etc/cloud/cloud-init.disabled"
+
+
+def _disable_cloud_init(root: Path) -> bool:
+    """Keep cloud-init from taking the converted system for a new one; true if this did it.
+
+    Its seed lies on the boot partition. Where it does not find it there any more, it treats the
+    boot as the first of a new machine: new SSH host keys, the network and the account as in the
+    seed. The station has long been set up, so it is not needed.
+    """
+    marker = under_root(root, CLOUD_INIT_DISABLED)
+    if not marker.parent.is_dir() or marker.exists():
+        return False
+    atomic_write_bytes(marker, b"Disabled by step 4 of the Silvasonic conversion.\n", mode=0o644)
+    return True
+
+
 def run_step4(
     *,
     root: Path,
@@ -199,6 +217,7 @@ def run_step4(
         f"root=PARTUUID={mbr_hex}-02 -> root=UUID={root_uuid}",
         f"  - Atomic write-sync-rename-sync files ({len(planned_files)}): "
         f"{', '.join(rel for rel, _, _, _ in planned_files)}",
+        f"  - Switch cloud-init off, where it is installed ({CLOUD_INIT_DISABLED})",
     ]
     for line in plan:
         print(line)
@@ -220,7 +239,11 @@ def run_step4(
         if rel not in backups:
             backups[rel] = old_b.decode("utf-8")
     state["step4_backups"] = backups
+    # Recorded before it is done: a way back that finds nothing to remove does no harm.
+    if not under_root(root, CLOUD_INIT_DISABLED).exists():
+        state["step4_disabled_cloud_init"] = True
     store.save(state, hook=hook)
+    _disable_cloud_init(root)
 
     # 1. Write cmdline.txt in place on the FAT32 volume (data sector first, dir entry second)
     if not cmdline_already_written:
@@ -359,6 +382,8 @@ def run_step4_rollback(
             hook=hook,
             hook_prefix=f"step4_rollback.file:{rel}",
         )
+    if state.pop("step4_disabled_cloud_init", False):
+        under_root(root, CLOUD_INIT_DISABLED).unlink(missing_ok=True)
 
     state["steps"]["4"] = {
         "status": "rolled_back",
