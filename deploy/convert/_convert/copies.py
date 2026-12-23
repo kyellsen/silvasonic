@@ -125,6 +125,9 @@ def _backup_sqlite_database(src_db: Path, dst_db: Path, *, hook: KillHook | None
     try:
         src_conn.backup(dst_conn)
         dst_conn.commit()
+        chk = dst_conn.execute("PRAGMA integrity_check").fetchone()
+        if chk is None or chk[0] != "ok":
+            raise ConvertError(f"SQLite online backup integrity check failed: {chk}")
     finally:
         dst_conn.close()
         src_conn.close()
@@ -142,9 +145,18 @@ def _copy_file_with_meta(
     source_label: str,
     entries: list[dict[str, Any]],
 ) -> None:
-    """Copy one regular file and append its SHA-256 metadata to *entries* (never prints content)."""
+    """Copy one regular file, verify SHA-256 matches source, and record metadata (R3 L3)."""
     dst.parent.mkdir(parents=True, exist_ok=True)
+    src_sha_before = sha256_file(src)
     shutil.copy2(src, dst)
+    dst_sha = sha256_file(dst)
+    src_sha_after = sha256_file(src)
+    if dst_sha != src_sha_before or dst_sha != src_sha_after:
+        dst.unlink(missing_ok=True)
+        raise ConvertError(
+            f"copy SHA-256 mismatch for {source_label}: source={src_sha_before}, "
+            f"destination={dst_sha}, source_after={src_sha_after}"
+        )
     st = src.lstat()
     entries.append(
         {
@@ -152,7 +164,7 @@ def _copy_file_with_meta(
             "source": source_label,
             "category": category,
             "size_bytes": dst.stat().st_size,
-            "sha256": sha256_file(dst),
+            "sha256": dst_sha,
             "mode": oct(stat.S_IMODE(st.st_mode)),
         }
     )

@@ -464,6 +464,51 @@ def _migrate_single_entry(
     return True
 
 
+#: PID 1 recovery guard timer restarting silvasonic.target if step 2 is SIGKILLed (R3 L4).
+STEP2_RESTART_GUARD_UNIT = "silvasonic-convert-step2-guard"
+DEFAULT_STEP2_GUARD_MINUTES = 15
+
+
+def _arm_step2_restart_guard(
+    *,
+    systemd_run_bin: str,
+    systemctl_bin: str,
+    root: Path,
+    timeout_minutes: int = DEFAULT_STEP2_GUARD_MINUTES,
+) -> bool:
+    """Arm an independent PID 1 timer to restart ``silvasonic.target`` if step 2 dies (R3 L4)."""
+    is_live_systemd = (root / "run/systemd/system").is_dir()
+    if systemd_run_bin == "systemd-run" and not is_live_systemd:
+        return False
+    cmd = [
+        systemd_run_bin,
+        f"--unit={STEP2_RESTART_GUARD_UNIT}",
+        f"--on-active={timeout_minutes}min",
+        "--timer-property=AccuracySec=1s",
+        "--description=Silvasonic Step 2 recovery guard restarting station target",
+        systemctl_bin,
+        "start",
+        "silvasonic.target",
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        raise PreconditionError(
+            f"failed to arm step 2 restart guard via {systemd_run_bin}: "
+            f"rc={proc.returncode} stderr={proc.stderr.strip()!r}"
+        )
+    return True
+
+
+def _cancel_step2_restart_guard(systemctl_bin: str) -> None:
+    """Cancel the Step 2 PID 1 recovery guard timer once station units are back up."""
+    subprocess.run(
+        [systemctl_bin, "stop", f"{STEP2_RESTART_GUARD_UNIT}.timer"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
 def _migrate_uid_gid(
     *,
     root: Path,
@@ -477,6 +522,7 @@ def _migrate_uid_gid(
     data_root_rel: str,
     rollback: bool,
     systemctl_bin: str,
+    systemd_run_bin: str,
     fs_ops: FsOps | None,
     check_processes: bool,
     apply: bool,
@@ -553,9 +599,12 @@ def _migrate_uid_gid(
     for line in plan:
         print(line)
 
-    # Ignore SIGHUP so dropping the operator's SSH connection never aborts mid-migration
+    # Ignore SIGHUP and SIGINT so SSH drop / Ctrl-C never aborts mid-migration (R3 L4)
     prev_sighup = signal.getsignal(signal.SIGHUP)
+    prev_sigint = signal.getsignal(signal.SIGINT)
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    guard_armed = False
     units_stopped = False
     units_restarted = False
     simulated_kill = False
@@ -572,6 +621,11 @@ def _migrate_uid_gid(
         }
         store.save(state, hook=hook)
 
+        guard_armed = _arm_step2_restart_guard(
+            systemd_run_bin=systemd_run_bin,
+            systemctl_bin=systemctl_bin,
+            root=root,
+        )
         _stop_station_units(systemctl_bin)
         units_stopped = True
         if check_processes:
@@ -629,6 +683,9 @@ def _migrate_uid_gid(
 
         _start_station_units(systemctl_bin)
         units_restarted = True
+        if guard_armed:
+            _cancel_step2_restart_guard(systemctl_bin)
+            guard_armed = False
 
         state["step2_migration"]["in_progress"] = False
         state["step2_migration"]["completed_at"] = utc_now_iso()
@@ -657,7 +714,10 @@ def _migrate_uid_gid(
     finally:
         if units_stopped and not units_restarted and not simulated_kill:
             _start_station_units(systemctl_bin)
+            if guard_armed:
+                _cancel_step2_restart_guard(systemctl_bin)
         signal.signal(signal.SIGHUP, prev_sighup)
+        signal.signal(signal.SIGINT, prev_sigint)
 
 
 def run_step2(
@@ -667,6 +727,7 @@ def run_step2(
     disk_path: Path | None = None,
     data_root_rel: str = "var/lib/silvasonic",
     systemctl_bin: str = "systemctl",
+    systemd_run_bin: str = "systemd-run",
     fs_ops: FsOps | None = None,
     check_processes: bool = True,
     apply: bool = False,
@@ -689,6 +750,7 @@ def run_step2(
         data_root_rel=data_root_rel,
         rollback=False,
         systemctl_bin=systemctl_bin,
+        systemd_run_bin=systemd_run_bin,
         fs_ops=fs_ops,
         check_processes=check_processes,
         apply=apply,
@@ -703,6 +765,7 @@ def run_step2_rollback(
     disk_path: Path | None = None,
     data_root_rel: str = "var/lib/silvasonic",
     systemctl_bin: str = "systemctl",
+    systemd_run_bin: str = "systemd-run",
     fs_ops: FsOps | None = None,
     check_processes: bool = True,
     apply: bool = False,
@@ -725,6 +788,7 @@ def run_step2_rollback(
         data_root_rel=data_root_rel,
         rollback=True,
         systemctl_bin=systemctl_bin,
+        systemd_run_bin=systemd_run_bin,
         fs_ops=fs_ops,
         check_processes=check_processes,
         apply=apply,
