@@ -359,9 +359,11 @@ class TestCiWorkflowRustMatrix:
         assert not missing, f"ci recorder step missing packages from rust job: {sorted(missing)}"
         assert "ffmpeg" not in ci_recorder_packages
 
-        # Fast job never installs native build packages or Rust.
+        # Fast job never installs native build packages or Rust. The flac program is none: the
+        # unit tests of the station VM's tone check encode and decode with it.
         fast_packages = self._apt_install_packages(fast_steps)
-        assert not (fast_packages & rust_packages), (
+        assert "flac" in fast_packages
+        assert not (fast_packages & (rust_packages - {"flac"})), (
             f"fast job unexpectedly installs native build packages: {fast_packages}"
         )
         fast_runs = "\n".join(str(step.get("run", "")) for step in fast_steps)
