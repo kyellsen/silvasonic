@@ -118,9 +118,10 @@ jobs:
 
       - name: Install tools the unit tests call
         run: |
-          # flac: the tone check of the station VM; dosfstools and mtools: boot partitions
+          # flac: the tone check of the station VM; dosfstools and mtools: boot partitions;
+          # qemu-utils: qemu-img, for the disk images of the station VM
           sudo apt-get update -qq
-          sudo apt-get install -y -qq flac dosfstools mtools
+          sudo apt-get install -y -qq flac dosfstools mtools qemu-utils
 
       - name: Run static gate and push tiers
         env:
