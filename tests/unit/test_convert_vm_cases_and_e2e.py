@@ -111,6 +111,67 @@ class TestPreparedVmCasesR13:
                 f"{spec.case_id} did not catch its seeded fault {spec.fault_name}"
             )
 
+    def test_m4_every_vm_case_cli_command_parses_and_faults_reject_usage_error(self) -> None:
+        """M4: Every emitted silvasonic-convert argv parses; exit 2 never satisfies faults."""
+        vm_cases = _import_vm_cases()
+        convert = importlib.import_module("convert")
+        parser = convert.build_parser()
+
+        captured_cmds: list[list[str]] = []
+
+        class _RecordingHarness(_FakeVMHarness):
+            def exec_guest(
+                self, cmd: list[str], *, timeout_s: float = 60.0
+            ) -> tuple[int, str, str]:
+                captured_cmds.append(list(cmd))
+                return super().exec_guest(cmd, timeout_s=timeout_s)
+
+        for spec in vm_cases.list_vm_cases():
+            spec.run(_RecordingHarness())
+            spec.run_fault(_RecordingHarness())
+
+        cli_cmds = [c for c in captured_cmds if c and c[0] == "silvasonic-convert"]
+        assert len(cli_cmds) >= 10
+        for cmd in cli_cmds:
+            # Must parse cleanly without SystemExit(2)!
+            ns = parser.parse_args(cmd[1:])
+            assert ns.state_dir is not None
+            if ns.command in ("step0", "step3", "step4", "step5", "step5-rollback"):
+                assert ns.disk is not None, f"missing --disk in {cmd}"
+            if ns.command in ("step0", "step4"):
+                assert ns.boot_part is not None, f"missing --boot-part in {cmd}"
+            if ns.command in ("step0", "step3", "step5"):
+                assert ns.root_part is not None, f"missing --root-part in {cmd}"
+
+        # Usage error (exit 2) MUST NOT count as catching a seeded fault!
+        class _UsageErrorHarness(_FakeVMHarness):
+            def exec_guest(
+                self, cmd: list[str], *, timeout_s: float = 60.0
+            ) -> tuple[int, str, str]:
+                if cmd and cmd[0] == "silvasonic-convert":
+                    return 2, "", "usage: silvasonic-convert: error: unrecognized arguments"
+                return super().exec_guest(cmd, timeout_s=timeout_s)
+
+        by_id = {c.case_id: c for c in vm_cases.list_vm_cases()}
+        f3 = by_id["vm_step3_thinning_shrink_and_downtime"].run_fault(_UsageErrorHarness())
+        assert f3.fault_caught is False, "exit code 2 usage error must not satisfy step3 fault"
+
+        f5 = by_id["vm_step5_gpt_boot_and_rollback"].run_fault(_UsageErrorHarness())
+        assert f5.fault_caught is False, "exit code 2 usage error must not satisfy step5 fault"
+
+        # Step 5 freed-room fault must compare against a prior read, not literal zeros!
+        class _NonZeroUnchangedDiskHarness(_FakeVMHarness):
+            def read_disk_region(self, offset: int, length: int) -> bytes:
+                self.events.append(f"read_disk:{offset}:{length}")
+                return b"\xaa" * length  # non-zero, NEVER changed by inject_fault!
+
+        h_unchanged = _NonZeroUnchangedDiskHarness()
+        f5_unchanged = by_id["vm_step5_gpt_boot_and_rollback"].run_fault(h_unchanged)
+        assert f5_unchanged.fault_caught is False, (
+            "unchanged non-zero freed room must NOT be treated as a detected write"
+        )
+        assert sum(1 for e in h_unchanged.events if e.startswith("read_disk:")) >= 2
+
 
 class TestRunbookR12:
     """R12: Operator runbook exists, covers steps 0-5 + repairs table, and has no leaks."""
@@ -143,6 +204,28 @@ class TestRunbookR12:
         # Public repository rule: no IPv4 addresses, no private domains, no emails
         assert re.search(r"\b(?:10|172\.(?:1[6-9]|2\d|3[01])|192\.168)\.\d+\.\d+\b", text) is None
         assert "@" not in text
+
+        # Machine-decidable check: every bash convert.py command example in the runbook MUST parse!
+        if str(CONVERT_DIR) not in sys.path:
+            sys.path.insert(0, str(CONVERT_DIR))
+        convert = importlib.import_module("convert")
+        parser = convert.build_parser()
+        import shlex
+
+        parsed_examples = 0
+        for block in re.findall(r"```bash\n(.*?)```", text, flags=re.DOTALL):
+            # Join backslash-continued lines
+            joined = re.sub(r"\\\n\s*", " ", block)
+            for raw_line in joined.splitlines():
+                line = raw_line.strip()
+                if "convert.py" not in line or line.startswith("#"):
+                    continue
+                tokens = shlex.split(line)
+                idx = next(i for i, t in enumerate(tokens) if t.endswith("convert.py"))
+                argv = tokens[idx + 1 :]
+                parser.parse_args(argv)
+                parsed_examples += 1
+        assert parsed_examples >= 15
 
 
 class TestEndToEndSteps0To5Chain:
@@ -218,11 +301,15 @@ class TestEndToEndSteps0To5Chain:
         conn.commit()
         conn.close()
 
-        # Real FAT32 boot partition image
+        # Real FAT32 boot partition image (volume ID matches step 0 live read)
         boot_img = tmp_path / "boot.vfat"
         with boot_img.open("wb") as fh:
             fh.truncate(64 * 1024 * 1024)
-        subprocess.run(["mkfs.vfat", "-F", "32", str(boot_img)], check=True, capture_output=True)
+        subprocess.run(
+            ["mkfs.vfat", "-F", "32", "-i", "CAFEBABE", str(boot_img)],
+            check=True,
+            capture_output=True,
+        )
         subprocess.run(
             [
                 "mcopy",
@@ -270,8 +357,8 @@ class TestEndToEndSteps0To5Chain:
             root=root,
             disk_path=disk_img,
             root_part_path=ext4_img,
+            boot_part_path=boot_img,
             state_dir=state_dir,
-            boot_fs_uuid="CAFE-BABE",
             boot_slot_bytes=4 * 1024 * 1024,
             root_slot_bytes=16 * 1024 * 1024,
             safety_margin_bytes=256 * 1024,
