@@ -758,6 +758,11 @@ def _migrate_uid_gid(
             hook=hook,
         )
 
+        if check_processes and login.has_session(src_uid):
+            # Somebody signed in just before the new number: their shell keeps the old one. It
+            # ends before the walk, so that what it writes last is walked too.
+            login.end_sessions(src_uid, systemctl_bin=systemctl_bin)
+
         # Complete any set-id/ACL restoration interrupted after lchown in a prior run (R2 L1)
         _drain_pending_restores(root=root, state=state, store=store, ops=ops)
 
@@ -779,10 +784,6 @@ def _migrate_uid_gid(
                 store=store,
             ):
                 migrated_count += 1
-
-        if check_processes and login.has_session(src_uid):
-            # Somebody signed in just before the new number: their shell keeps the old one.
-            login.end_sessions(src_uid, systemctl_bin=systemctl_bin)
 
         # Verify network-helper/ remained root:root
         if network_helper_dir.exists():
