@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import importlib
 import json
 import os
 import shutil
@@ -529,6 +530,20 @@ def _snapshot_station(h: _Harness) -> dict[str, bytes | None]:
         "root-b": h.partitions["root-b"].read_bytes() if h.partitions["root-b"].exists() else None,
         "log": h.log_path.read_bytes() if h.log_path.exists() else None,
     }
+
+
+@pytest.fixture(autouse=True)
+def _no_station_of_the_host(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the tests from reading ``/opt/silvasonic/current`` where a station is installed."""
+    import silvasonic_slot.confirm as slot_confirm
+    import silvasonic_slot.switcher as slot_switcher
+
+    monkeypatch.setenv(
+        "SILVASONIC_RECORDER_CHECK_PATH", str(ROOT / "deploy" / "native" / "recorder_check.py")
+    )
+    monkeypatch.setattr(slot_confirm, "_RECORDER_CHECK_CACHE", None)
+    monkeypatch.setattr(slot_switcher, "_default_running_slot_metadata", lambda: (None, None))
+    monkeypatch.setattr(slot_switcher, "_default_running_slot_schema_head", lambda: None)
 
 
 @pytest.mark.unit
@@ -3116,6 +3131,100 @@ class TestConfirmationAndTable2Failures:
             assert len(installed_logs) == 1, (
                 f"{point}: expected 1 installed log, got {installed_logs}"
             )
+
+    def test_r6_guard_writes_the_installed_entry_once_at_every_kill_point(
+        self, tmp_path: Path
+    ) -> None:
+        """The guard owes the entry of an install that was cut off; it is cut off here too."""
+        from silvasonic_slot.switcher import GUARD_WRITE_KILL_POINTS, SwitcherKilledError
+
+        points = [p for p in GUARD_WRITE_KILL_POINTS if p.startswith("guard.install_log.")]
+        assert len(points) == 2
+        for point in points:
+            h = _make_harness(tmp_path / point)
+            sw = h.make_switcher()
+            h.active_kill_point = "step5.after_state_written"
+            with pytest.raises(SwitcherKilledError):
+                sw.install(h.build_bundle(release="0.14.0+22222222"))
+            h.boot_backend.simulate_boot()
+            h.active_kill_point = point
+            with pytest.raises(SwitcherKilledError) as exc:
+                sw.guard()
+            assert exc.value.point == point
+            h.active_kill_point = None
+            h.boot_backend.simulate_boot()
+            sw.guard()
+            assert [e["result"] for e in sw.log()].count("installed") == 1, point
+            assert json.loads(h.state_path.read_text("utf-8"))["pending_install_log"] is None
+
+    def test_r6_second_install_in_the_same_boot_keeps_the_first_entry(self, tmp_path: Path) -> None:
+        """No guard runs between the two, so the second install writes what the first one owes."""
+        from silvasonic_slot.switcher import SwitcherKilledError
+
+        h = _make_harness(tmp_path)
+        first = h.build_bundle(release="0.14.0+22222222", name="b1.slot.tar")
+        second = h.build_bundle(
+            release="0.15.0+33333333", root_bytes=b"ROOT-V3-" * 1024, name="b2.slot.tar"
+        )
+        sw = h.make_switcher()
+        h.active_kill_point = "step5.after_state_written"
+        with pytest.raises(SwitcherKilledError):
+            sw.install(first)
+        h.active_kill_point = None
+        sw.install(second)
+        names = [e["bundle_name"] for e in sw.log() if e["result"] == "installed"]
+        assert names == ["b1.slot.tar", "b2.slot.tar"]
+
+    def test_r6_deadline_during_the_prune_leaves_a_committed_slot_alone(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The prune may take a minute; the slot is committed by then."""
+        h = _make_harness(tmp_path)
+        sw = h.make_switcher()
+        sw.install(h.build_bundle(release="0.14.0+22222222"))
+        sw.activate()
+        h.boot_backend.simulate_boot()
+        sw.guard()
+        h.set_recorder("mic0", release="0.14.0+22222222")
+        during: list[dict[str, Any]] = []
+        finalize = sw._finalize_step10
+
+        def slow_finalize(*args: Any, **kwargs: Any) -> None:
+            during.append(sw.deadline(mode="normal"))
+            finalize(*args, **kwargs)
+
+        monkeypatch.setattr(sw, "_finalize_step10", slow_finalize)
+        assert sw.confirm()["result"] == "confirmed"
+        assert [(d["rebooted"], d["reason"]) for d in during] == [(False, "already_confirmed")]
+
+    def test_r6_install_without_a_zstd_program_changes_nothing(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Before Python 3.14 the standard library cannot unpack an image by itself."""
+        import silvasonic_slot.bundle as slot_bundle
+        from silvasonic_slot.switcher import SlotRefusalError
+
+        h = _make_harness(tmp_path)
+        bundle = h.build_bundle(release="0.14.0+22222222")
+        before = _snapshot_station(h)
+        real_import = importlib.import_module
+        real_which = shutil.which
+
+        def no_zstd_module(name: str, package: str | None = None) -> Any:
+            if name == "compression.zstd":
+                raise ImportError(name)
+            return real_import(name, package)
+
+        monkeypatch.setattr(slot_bundle.importlib, "import_module", no_zstd_module)
+        monkeypatch.setattr(
+            slot_bundle.shutil,
+            "which",
+            lambda name, *a, **k: None if name == "zstd" else real_which(name, *a, **k),
+        )
+        with pytest.raises(SlotRefusalError) as exc:
+            h.make_switcher().install(bundle)
+        assert exc.value.code == "zstd_missing"
+        assert _snapshot_station(h) == before
 
     def test_r5_build_release_min_schema_version_equals_schema_head(self) -> None:
         """Verify build_release.read_min_schema_version matches core schema.SCHEMA_VERSION."""
