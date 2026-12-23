@@ -934,6 +934,101 @@ class TestStep3TimerOrderRealShrinkAndSigkill:
                 trigger_soft_reboot=False,
             )
 
+    def test_r3_m1_l1_thinning_validates_keep_paths_and_uses_runuser_as_root(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Review 3 M1/L1: validate --keep (typo & root-relative) and invoke Janitor via runuser."""
+        from datetime import UTC, datetime
+
+        from silvasonic.core.database.schema import ensure_schema
+
+        common, _ext4, _, thinning, _, _ = _import_modules()
+        root = tmp_path / "root"
+        data_root = root / "var/lib/silvasonic"
+        rec_dir = data_root / "recorder"
+        db_path = data_root / "database/silvasonic.db"
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        raw_conn = sqlite3.connect(str(db_path), isolation_level=None)
+        try:
+            ensure_schema(raw_conn)
+        finally:
+            raw_conn.close()
+
+        eligible_rel = "mic1/data/raw/2026-12-10T10-00-00Z_10s.flac"
+        kept_rel = "mic1/data/raw/2026-12-05T10-00-00Z_10s.flac"
+        for rel, sz in ((eligible_rel, 64 * 1024), (kept_rel, 32 * 1024)):
+            p = rec_dir / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(os.urandom(sz))
+        conn = sqlite3.connect(str(db_path))
+        mic_id = uuid.uuid4().hex
+        now_us = int(datetime(2026, 12, 10, 10, 0, tzinfo=UTC).timestamp() * 1_000_000)
+        conn.execute(
+            "INSERT INTO microphones (id, hardware_id, name, serial_number, model, "
+            "connection_state, enrollment_state, enabled, hardware) "
+            "VALUES (?, 'hw1', 'Mic1', 'sn1', 'M1', 'connected', 'enrolled', 1, '{}')",
+            (mic_id,),
+        )
+        for rel, sz in ((eligible_rel, 64 * 1024), (kept_rel, 32 * 1024)):
+            conn.execute(
+                "INSERT INTO recordings (id, started_at, microphone_id, raw_path, processed_path, "
+                "duration_s, sample_rate_hz, channels, raw_size_bytes, processed_size_bytes, "
+                "analysis_state, clock_synced, time_quality) "
+                "VALUES (?, ?, ?, ?, NULL, 10.0, 48000, 1, ?, 0, '{}', 1, 'synced')",
+                (uuid.uuid4().hex, now_us, mic_id, rel, sz),
+            )
+        conn.commit()
+        conn.close()
+        dummy_img = _make_populated_ext4_image(tmp_path / "img", size_mib=32)
+
+        # M1a: typo absolute --keep MUST raise PreconditionError BEFORE deleting anything
+        with pytest.raises(common.PreconditionError, match="--keep"):
+            thinning.run_thinning(
+                root_part_path=dummy_img,
+                recordings_dir=rec_dir,
+                db_path=db_path,
+                new_block_count=1,
+                keep_paths=[rec_dir / "mic1/data/raw/2026-12-5"],
+                janitor_python=sys.executable,
+                max_tail_bytes=64 * 1024 * 1024,
+                root=root,
+                apply=True,
+            )
+        assert (rec_dir / kept_rel).exists()
+        assert (rec_dir / eligible_rel).exists()
+
+        # M1b: root-relative --keep (exact form `copies` accepts) resolves against root and
+        # preserves the 5 December recording!
+        # L1: when running as root (geteuid() == 0), Janitor is invoked via `runuser -u <db_owner>`
+        runuser_log = tmp_path / "runuser.jsonl"
+        fake_runuser = _make_fake_bin(
+            tmp_path / "bin/runuser",
+            f'{sys.executable} -c "import json, sys; '
+            f"open({str(runuser_log)!r}, 'a').write(json.dumps(sys.argv[1:]) + '\\n')\" \"$@\"\n"
+            # Strip `-u <user> --` and exec the real command in this unprivileged test
+            'shift 3\nexec "$@"\n',
+        )
+        monkeypatch.setattr(os, "geteuid", lambda: 0)
+        res = thinning.run_thinning(
+            root_part_path=dummy_img,
+            recordings_dir=rec_dir,
+            db_path=db_path,
+            new_block_count=1,
+            keep_paths=[Path(f"var/lib/silvasonic/recorder/{kept_rel}")],
+            janitor_python=sys.executable,
+            max_tail_bytes=64 * 1024 * 1024,
+            root=root,
+            runuser_bin=str(fake_runuser),
+            apply=True,
+        )
+        assert res["janitor"]["recordings_deleted"] == 1
+        assert not (rec_dir / eligible_rel).exists()
+        assert (rec_dir / kept_rel).exists()
+        logged = [json.loads(ln) for ln in runuser_log.read_text(encoding="utf-8").splitlines()]
+        assert len(logged) == 1
+        assert logged[0][0] == "-u" and logged[0][2] == "--"
+        assert logged[0][3] == sys.executable
+
     def test_step3_kill_hook_every_write_point(self, tmp_path: Path) -> None:
         """R11: Kill at EVERY visited kill point of step 3 execute (100% coverage)."""
         common, ext4, gpt, _, step3, _ = _import_modules()

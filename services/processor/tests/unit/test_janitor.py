@@ -2509,3 +2509,34 @@ class TestRemoveRecordingsByPaths:
         assert payload["recordings_deleted"] == 1
         assert not (recordings_dir / eligible_rel).exists()
         assert (recordings_dir / kept_rel).exists()
+
+    async def test_remove_recordings_by_paths_refuses_nonexistent_keep_path(
+        self, tmp_path: Path
+    ) -> None:
+        """Review 3 M1: a non-existent --keep path (typo/wrong base) must fail before deleting."""
+        from silvasonic.processor.janitor import remove_recordings_by_paths
+
+        data_root = tmp_path / "data"
+        recordings_dir = data_root / "recorder"
+        db_path = data_root / "database" / "silvasonic.db"
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        engine, factory = await self._make_db(db_path)
+        try:
+            mic_id = uuid.uuid4()
+            rec_rel = "mic1/data/raw/2026-12-05T10-00-00Z_10s.flac"
+            async with factory() as session:
+                await self._seed_recording(session, recordings_dir, mic_id=mic_id, raw_rel=rec_rel)
+
+            async with factory() as session:
+                with pytest.raises(ValueError, match="does not exist"):
+                    await remove_recordings_by_paths(
+                        session,
+                        recordings_dir,
+                        [rec_rel],
+                        keep_paths=[recordings_dir / "mic1/data/raw/2026-12-5"],
+                    )
+
+            # Recording MUST still exist on disk and remain active in DB!
+            assert (recordings_dir / rec_rel).exists()
+        finally:
+            await engine.dispose()
