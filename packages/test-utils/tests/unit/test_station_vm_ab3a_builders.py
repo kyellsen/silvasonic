@@ -187,7 +187,9 @@ class TestTrivialSlotsLayoutAndDocsAndAssets:
 
     def test_firmware_slot_rig_vm_tests_use_sparse_copy_panic_reset_and_hang_control(self) -> None:
         """Review 2 H1/M1/M2/M3/L4: verify VM rig test covers controls and sparse snapshots."""
-        src = (_REPO_ROOT / "tests" / "vm" / "test_firmware_slot_rig.py").read_text(encoding="utf-8")
+        src = (_REPO_ROOT / "tests" / "vm" / "test_firmware_slot_rig.py").read_text(
+            encoding="utf-8"
+        )
         # M3: never shutil.copyfile a 1 TiB sparse image (densifies on ext4).
         assert "shutil.copyfile" not in src
         assert "copy_sparse_file" in src

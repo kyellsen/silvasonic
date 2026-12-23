@@ -130,6 +130,18 @@ def main(argv: list[str] | None = None) -> int:
             shutil.copyfile(cfg_dir / f"fstab-{slot}", root_mp / "etc" / "fstab")
             os.chmod(root_mp / "etc" / "fstab", 0o644)
 
+            # Preload i6300esb and configure systemd RuntimeWatchdogSec so systemd opens
+            # /dev/watchdog at boot and disarms the host open-timeout monitor (H1).
+            mod_load = root_mp / "etc" / "modules-load.d"
+            mod_load.mkdir(parents=True, exist_ok=True)
+            (mod_load / "i6300esb.conf").write_text("i6300esb\n", encoding="utf-8")
+            os.chmod(mod_load / "i6300esb.conf", 0o644)
+
+            wd_dir = root_mp / "etc" / "systemd" / "system.conf.d"
+            wd_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(cfg_dir / "10-watchdog.conf", wd_dir / "10-watchdog.conf")
+            os.chmod(wd_dir / "10-watchdog.conf", 0o644)
+
             vm_lib = root_mp / "usr" / "local" / "lib" / "silvasonic-vm"
             vm_lib.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(cfg_dir / "vm_boot_channel.py", vm_lib / "vm_boot_channel.py")

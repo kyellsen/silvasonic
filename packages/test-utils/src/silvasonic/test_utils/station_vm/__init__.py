@@ -148,6 +148,7 @@ from silvasonic.test_utils.station_vm.trivial_slots import (
     render_trivial_config_txt,
     render_trivial_slot_cmdline,
     render_trivial_slot_fstab,
+    render_trivial_watchdog_conf,
 )
 from silvasonic.test_utils.station_vm.vm import (
     StationVm,
@@ -295,6 +296,7 @@ __all__ = [
     "render_trivial_config_txt",
     "render_trivial_slot_cmdline",
     "render_trivial_slot_fstab",
+    "render_trivial_watchdog_conf",
     "render_usb_mic_service_unit",
     "resolve_boot_plan",
     "resolve_debian_cloud_pins",

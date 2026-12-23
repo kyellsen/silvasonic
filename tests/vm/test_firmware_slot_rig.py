@@ -5,16 +5,22 @@ Runs under KVM against the prepared Debian 13 VM base image and Stage 2 bundle
 1. ``test_firmware_slot_rig_two_trivial_slots``: exercises the complete host-side
    Pi 5 bootloader stand-in on a 6-partition ADR-0044 §5.2 GPT disk with two
    trivial Debian 13 slots (without AB1's read-only image or AB2's switcher):
-   - boot slot A (``partition=3, tryboot=False``) + plain reboot control stays in A;
+   - boot slot A (``partition=3, tryboot=False``) + H1 check that systemd opens
+     ``/dev/watchdog`` so the healthy guest outlives ``watchdog_open_timeout_s``;
+   - plain reboot control stays in slot A (R2);
    - one-shot ``reboot '0 tryboot'`` boots slot B (``partition=4, tryboot=True``),
      plain reboot without confirmation returns to slot A;
-   - kernel panic in a trial of B (``panic=2``) ends in slot A;
-   - hang in a trial of B (guest stops feeding ``/dev/watchdog`` on QEMU's
-     ``i6300esb`` device) ends in slot A, plus control with watchdog disabled
-     where the hanging guest stays up until the test's own limit;
-   - commit of B by overwriting ``autoboot.txt`` in place on ``bootsel`` (plus
-     R6 host-side sector diff confirming only ``bootsel`` sectors changed) makes
-     B the permanent default across plain reboots.
+   - kernel panic in a trial of B (``panic=2``, with ``-action panic=none`` so
+     ``pvpanic`` never terminates QEMU) ends via ``guest_reset`` in slot A, plus
+     a ``panic=0`` control that must NOT reset within the case's limit (M1);
+   - hang in a trial of B (guest opens ``/dev/watchdog`` on QEMU's ``i6300esb``,
+     sets 5 s timeout, feeds once, and stops feeding) ends with ``watchdog`` in
+     slot A, plus a watchdog-disabled control that repeats the same hang script
+     and stays up past 2x the watchdog timeout (M2);
+   - commit of B by overwriting ``autoboot.txt`` in place on ``bootsel`` makes B
+     the permanent default across plain reboots, with R6 sparse snapshot diff
+     confirming ``bootsel`` changed by 1..4 sectors while ``boot-a``/``boot-b``
+     remained untouched (L4).
 2. ``test_legacy_station_guest_boots_through_firmware_standin``: builds a 1 TiB
    sparse MBR disk shaped like today's station (R5: FAT32 boot + ext4 root
    filling the rest, Debian 13 + Stage 2 release installed by ``install.py``,
@@ -22,13 +28,12 @@ Runs under KVM against the prepared Debian 13 VM base image and Stage 2 bundle
    SSH host keys, unwritten-extent fill and tail fill), boots it through R1,
    verifies every property inside the guest, triggers an R6 power cut on a
    printed line, and inspects partitions, a FAT file, an ext4 file, and a
-   sector-by-sector diff on the host without root.
+   sparse-copied sector-by-sector diff on the host without root (M3).
 """
 
 from __future__ import annotations
 
 import json
-import shutil
 import time
 from pathlib import Path
 
@@ -41,6 +46,7 @@ from silvasonic.test_utils.station_vm import (
     VmError,
     build_legacy_station_disk,
     build_trivial_slots_disk,
+    copy_sparse_file,
     diff_disk_sectors,
     read_ext4_file,
     read_fat_file,
@@ -52,6 +58,17 @@ pytestmark = pytest.mark.vm
 
 #: WDIOC_SETTIMEOUT (_IOWR('W', 6, int)) on Linux x86_64 and arm64.
 _WDIOC_SETTIMEOUT = 0xC0045706
+
+#: Hang script run in both the positive R4 watchdog trial and the watchdog-disabled control (M2).
+_HANG_WATCHDOG_PY = (
+    "import array, fcntl, os, time\n"
+    "if os.path.exists('/dev/watchdog'):\n"
+    "    fd = os.open('/dev/watchdog', os.O_RDWR)\n"
+    "    buf = array.array('i', [5])\n"
+    f"    fcntl.ioctl(fd, {_WDIOC_SETTIMEOUT}, buf, True)\n"
+    "    os.write(fd, b'\\n')\n"
+    "time.sleep(120)\n"
+)
 
 
 def _commit_autoboot_in_place(vm: FirmwareStationVm, *, default_part: int, trial_part: int) -> None:
@@ -93,6 +110,7 @@ def test_firmware_slot_rig_two_trivial_slots(
         open_timeout_s=60,
     )
 
+    open_timeout_s = 12.0
     vm = FirmwareStationVm(
         disk,
         work_dir=tmp_path / "run-ab",
@@ -102,15 +120,28 @@ def test_firmware_slot_rig_two_trivial_slots(
         restrict_network=True,
         disk_cache="none",
         watchdog_enabled=True,
-        watchdog_open_timeout_s=60.0,
+        watchdog_open_timeout_s=open_timeout_s,
     )
     try:
         # 1. Initial boot lands on slot A (partition 3, tryboot=False).
+        boot_t0 = time.monotonic()
         plan_a = vm.start(boot_timeout=120.0, wait_systemd=True)
         assert (plan_a.partition_index, plan_a.tryboot) == (3, False)
         assert vm.exec(["cat", "/etc/silvasonic-slot"], check=True).stdout.strip() == "a"
         st_a = vm.read_guest_boot_state()
         assert (st_a.partition, st_a.tryboot) == (3, False)
+
+        # H1 proof: systemd opened /dev/watchdog, disarming the host open-timeout monitor so a
+        # healthy guest stays up past watchdog_open_timeout_s.
+        wd_state = vm.exec(
+            ["sh", "-c", "cat /sys/class/watchdog/watchdog*/state"], check=True
+        ).stdout
+        assert "active" in wd_state.splitlines(), wd_state
+        wait_past = (open_timeout_s + 2.0) - (time.monotonic() - boot_t0)
+        if wait_past > 0:
+            time.sleep(wait_past)
+        assert vm.is_running is True
+        vm.exec(["true"], check=True)
 
         # Control (R2): plain reboot does NOT enter the trial.
         plan_ctrl = vm.reboot(boot_timeout=120.0, wait_systemd=True)
@@ -129,7 +160,7 @@ def test_firmware_slot_rig_two_trivial_slots(
         assert (plan_back.partition_index, plan_back.tryboot) == (3, False)
         assert vm.exec(["cat", "/etc/silvasonic-slot"], check=True).stdout.strip() == "a"
 
-        # 4. Panic in a trial of B -> panic=2 reboots -> host returns to A.
+        # 4. Panic in a trial of B -> panic=2 reboots via guest_reset (-action panic=none) -> A.
         plan_panic_trial = vm.tryboot(arg="0 tryboot", boot_timeout=120.0, wait_systemd=True)
         assert (plan_panic_trial.partition_index, plan_panic_trial.tryboot) == (4, True)
         vm.exec(
@@ -142,24 +173,30 @@ def test_firmware_slot_rig_two_trivial_slots(
         )
         panic_exit = vm.wait_for_exit(timeout=30.0)
         assert panic_exit.exit_kind in ("panic", "guest_reset"), panic_exit
+        assert panic_exit.guest_reset is True, panic_exit
         plan_after_panic = vm.start(boot_timeout=120.0, wait_systemd=True)
         assert (plan_after_panic.partition_index, plan_after_panic.tryboot) == (3, False)
         assert vm.exec(["cat", "/etc/silvasonic-slot"], check=True).stdout.strip() == "a"
 
-        # 5. Hang in a trial of B -> guest opens real i6300esb /dev/watchdog (5s),
-        #    feeds once, then stops feeding -> QEMU watchdog powers off -> returns to A.
+        # 5. Hang in a trial of B -> release systemd's handle, open real i6300esb /dev/watchdog
+        #    with 5 s timeout, feed once, and stop feeding -> QEMU watchdog powers off -> A.
         plan_hang_trial = vm.tryboot(arg="0 tryboot", boot_timeout=120.0, wait_systemd=True)
         assert (plan_hang_trial.partition_index, plan_hang_trial.tryboot) == (4, True)
-        vm.exec(["modprobe", "i6300esb"], check=True)
-        hang_py = (
-            "import array, fcntl, os, time\n"
-            "fd = os.open('/dev/watchdog', os.O_RDWR)\n"
-            f"buf = array.array('i', [5])\n"
-            f"fcntl.ioctl(fd, {_WDIOC_SETTIMEOUT}, buf, True)\n"
-            "os.write(fd, b'\\n')\n"
-            "time.sleep(120)\n"
+        vm.exec(
+            [
+                "busctl",
+                "set-property",
+                "org.freedesktop.systemd1",
+                "/org/freedesktop/systemd1",
+                "org.freedesktop.systemd1.Manager",
+                "RuntimeWatchdogUSec",
+                "t",
+                "0",
+            ],
+            check=True,
         )
-        vm.spawn_exec(["python3", "-I", "-B", "-c", hang_py])
+        vm.exec(["modprobe", "i6300esb"], check=True)
+        vm.spawn_exec(["python3", "-I", "-B", "-c", _HANG_WATCHDOG_PY])
         wd_exit = vm.wait_for_exit(timeout=30.0)
         assert wd_exit.exit_kind == "watchdog", wd_exit
 
@@ -168,15 +205,10 @@ def test_firmware_slot_rig_two_trivial_slots(
         assert vm.exec(["cat", "/etc/silvasonic-slot"], check=True).stdout.strip() == "a"
 
         # 6. Commit of B by overwriting the two lines of autoboot.txt in place.
-        plan_commit_trial = vm.tryboot(arg="0 tryboot", boot_timeout=120.0, wait_systemd=True)
-        assert (plan_commit_trial.partition_index, plan_commit_trial.tryboot) == (4, True)
         vm.shutdown(timeout=60.0)
-
-        # Snapshot disk before commit so R6 sector diff proves commit touches bootsel cleanly.
         before_commit = tmp_path / "before-commit.raw"
-        shutil.copyfile(disk, before_commit)
+        copy_sparse_file(disk, before_commit)
 
-        # Re-enter trial of B and perform the in-place commit.
         vm.start(boot_timeout=120.0, wait_systemd=True)
         vm.tryboot(arg="0 tryboot", boot_timeout=120.0, wait_systemd=True)
         _commit_autoboot_in_place(vm, default_part=4, trial_part=3)
@@ -187,21 +219,28 @@ def test_firmware_slot_rig_two_trivial_slots(
         assert (st_committed.partition, st_committed.tryboot) == (4, False)
         vm.shutdown(timeout=60.0)
 
-        # R6 check: host reads committed autoboot.txt without root and diffs sectors.
+        # R6 & L4: host reads committed autoboot.txt without root; bootsel changed only a few
+        # FAT sectors while boot-a and boot-b stayed completely untouched.
         ab_raw = read_fat_file(disk, "bootsel", "autoboot.txt")
         assert ab_raw == render_autoboot_txt(4, 3)
         diff = diff_disk_sectors(before_commit, disk)
-        assert "bootsel" in diff.sectors_by_partition()
+        grouped = diff.sectors_by_partition()
+        assert "bootsel" in grouped
+        assert 1 <= len(grouped["bootsel"]) <= 4, grouped["bootsel"]
+        assert "boot-a" not in grouped
+        assert "boot-b" not in grouped
     finally:
         vm.close()
 
-    # 7. Watchdog control (R4): with watchdog disabled, a hanging guest stays up past the limit.
+    # 7. Watchdog & panic=0 controls (M2, M1): with watchdog taken out, repeating the hang
+    #    script stays up past 2x the 5 s hardware watchdog timeout; and a panic with panic=0
+    #    does not reset the VM (proving pvpanic does not silently reboot without panic=).
     ctrl_vm = FirmwareStationVm(
         disk,
         work_dir=tmp_path / "run-wd-control",
         ssh_key=vm_artifacts.ssh_private_key,
         arch=vm_artifacts.arch,
-        case_name="watchdog-disabled-control",
+        case_name="watchdog-and-panic0-controls",
         restrict_network=True,
         disk_cache="writeback",
         watchdog_enabled=False,
@@ -210,10 +249,24 @@ def test_firmware_slot_rig_two_trivial_slots(
     try:
         ctrl_vm.start(boot_timeout=120.0, wait_systemd=True)
         assert ctrl_vm.exec(["test", "!", "-e", "/dev/watchdog"], check=False).returncode == 0
+        ctrl_vm.spawn_exec(["python3", "-I", "-B", "-c", _HANG_WATCHDOG_PY])
         with pytest.raises(VmError, match="did not exit"):
-            ctrl_vm.wait_for_exit(timeout=8.0)
+            ctrl_vm.wait_for_exit(timeout=12.0)
         assert ctrl_vm.is_running is True
-        ctrl_vm.shutdown(timeout=60.0)
+
+        # M1 control: panic=0 (set via kernel.panic=0) must NOT reboot on kernel panic.
+        ctrl_vm.exec(["sysctl", "-w", "kernel.panic=0"], check=True)
+        ctrl_vm.exec(
+            [
+                "sh",
+                "-c",
+                "echo 1 > /proc/sys/kernel/sysrq && (sleep 0.2; echo c > /proc/sysrq-trigger) &",
+            ],
+            check=False,
+        )
+        with pytest.raises(VmError, match="did not exit"):
+            ctrl_vm.wait_for_exit(timeout=6.0)
+        assert ctrl_vm.is_running is True
     finally:
         ctrl_vm.close()
 
@@ -258,9 +311,10 @@ def test_legacy_station_guest_boots_through_firmware_standin(
     cmdline_fat = read_fat_file(legacy.disk_path, 1, "cmdline.txt").decode("utf-8")
     assert f"root=PARTUUID={spec.root_partuuid}" in cmdline_fat
 
-    # Snapshot disk before boot for R6 sector diff.
+    # Snapshot 1 TiB disk sparsely (M3: stays sparse on ext4 too) for R6 sector diff.
     before_cut = tmp_path / "legacy-before-cut.raw"
-    shutil.copyfile(legacy.disk_path, before_cut)
+    copy_sparse_file(legacy.disk_path, before_cut)
+    assert before_cut.stat().st_blocks * 512 < 8 * 1024 * 1024 * 1024
 
     vm = FirmwareStationVm(
         legacy.disk_path,
@@ -302,7 +356,8 @@ def test_legacy_station_guest_boots_through_firmware_standin(
         assert legacy.fill_report.get("fill_fraction_actual", 0.0) >= 0.60
         assert legacy.fill_report.get("tail_fill_fraction_actual", 0.0) >= 0.50
 
-        # R6: Power cut at a named printed line after writing a synced marker file.
+        # R6: Power cut on a named printed line after syncing the marker file (guest blocks
+        # after printing so SIGKILL lands before any further guest work).
         marker_text = f"power-cut-marker-{int(time.time())}\n"
         cut_cmd = [
             "python3",
@@ -326,7 +381,7 @@ def test_legacy_station_guest_boots_through_firmware_standin(
 
     # R6: Host reads MBR partitions, FAT file, ext4 marker file, and sector diff without root.
     assert read_partition_table(legacy.disk_path).scheme == "mbr"
-    assert f"PARTUUID={spec.root_partuuid}" in read_fat_file(
+    assert f"root=PARTUUID={spec.root_partuuid}" in read_fat_file(
         legacy.disk_path, 1, "cmdline.txt"
     ).decode("utf-8")
     ext4_marker = read_ext4_file(

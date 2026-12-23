@@ -79,6 +79,11 @@ def render_trivial_slot_fstab(*, slot: Literal["a", "b"]) -> str:
     )
 
 
+def render_trivial_watchdog_conf(*, runtime_watchdog_s: int = 15) -> str:
+    """Render systemd drop-in enabling ``RuntimeWatchdogSec`` on trivial slots (H1)."""
+    return f"[Manager]\nRuntimeWatchdogSec={runtime_watchdog_s}s\n"
+
+
 def build_trivial_slots_disk(
     output_path: Path,
     *,
@@ -113,6 +118,9 @@ def build_trivial_slots_disk(
     )
     (cfg_stage / "fstab-a").write_text(render_trivial_slot_fstab(slot="a"), encoding="utf-8")
     (cfg_stage / "fstab-b").write_text(render_trivial_slot_fstab(slot="b"), encoding="utf-8")
+    (cfg_stage / "10-watchdog.conf").write_text(
+        render_trivial_watchdog_conf(runtime_watchdog_s=15), encoding="utf-8"
+    )
     shutil.copyfile(assets_dir / "vm_boot_channel.py", cfg_stage / "vm_boot_channel.py")
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -172,4 +180,5 @@ __all__ = [
     "render_trivial_config_txt",
     "render_trivial_slot_cmdline",
     "render_trivial_slot_fstab",
+    "render_trivial_watchdog_conf",
 ]
