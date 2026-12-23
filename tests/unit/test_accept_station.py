@@ -3039,3 +3039,217 @@ class TestAdr0056P2AcceptStation:
             _assert_only_check_failed(res_bad, "host_files")
         finally:
             st_bad.close()
+
+
+@pytest.mark.unit
+class TestAdr0056P6bWorkerMemoryClassAcceptance:
+    """ADR-0044 §5.8 row P6b / R7: accept_station checks effective worker memory limits in force."""
+
+    @staticmethod
+    def _set_host_mem(
+        station: _FakeStage2Station,
+        mem_total_kb: int | None,
+        *,
+        cgroup_max: str | None = None,
+    ) -> None:
+        meminfo = station.root / "proc" / "meminfo"
+        if mem_total_kb is None:
+            if meminfo.exists():
+                meminfo.unlink()
+        else:
+            meminfo.parent.mkdir(parents=True, exist_ok=True)
+            meminfo.write_text(
+                f"MemTotal:       {mem_total_kb:8d} kB\nMemFree:          512000 kB\n",
+                encoding="utf-8",
+            )
+        cg_max = station.root / "sys" / "fs" / "cgroup" / "memory.max"
+        if cgroup_max is not None:
+            cg_max.parent.mkdir(parents=True, exist_ok=True)
+            cg_max.write_text(f"{cgroup_max}\n", encoding="utf-8")
+        elif cg_max.exists():
+            cg_max.unlink()
+
+    @staticmethod
+    def _set_worker_limits(
+        station: _FakeStage2Station,
+        *,
+        birdnet: tuple[int | str, int | str],
+        bats: tuple[int | str, int | str],
+    ) -> None:
+        b_high, b_max = birdnet
+        t_high, t_max = bats
+        station.systemctl_state["units"]["silvasonic-birdnet.service"]["MemoryHigh"] = b_high
+        station.systemctl_state["units"]["silvasonic-birdnet.service"]["MemoryMax"] = b_max
+        station.systemctl_state["units"]["silvasonic-bats.service"]["MemoryHigh"] = t_high
+        station.systemctl_state["units"]["silvasonic-bats.service"]["MemoryMax"] = t_max
+        station.save_systemctl_state()
+
+    def test_r7_4gb_host_accepts_4gb_limits_and_fails_wrong_class_without_dropin_file(
+        self, tmp_path: Path
+    ) -> None:
+        """R7: real 4 GB Pi 5 passes with 448M/512M (no drop-in file) and fails on 8 GB limits."""
+        st = _FakeStage2Station(tmp_path, include_recorder=False)
+        try:
+            self._set_host_mem(st, 4_126_720)
+            self._set_worker_limits(
+                st, birdnet=(448 * _MIB, 512 * _MIB), bats=(448 * _MIB, 512 * _MIB)
+            )
+            # Confirm no 20-silvasonic-ram.conf file exists anywhere in /etc.
+            assert not list((st.root / "etc").rglob("20-silvasonic-ram.conf"))
+
+            ok_res = st.run_cli(st.default_argv(extra=["--skip-recorder"]))
+            assert ok_res.returncode == 0, ok_res.stdout
+            resources = ok_res.check("resources")
+            assert resources["memory_class"] == "standard"
+
+            # Wrong BirdNET class (8 GB limits on 4 GB host) -> fails resources only.
+            self._set_worker_limits(
+                st, birdnet=(1024 * _MIB, 1152 * _MIB), bats=(448 * _MIB, 512 * _MIB)
+            )
+            bad_b = st.run_cli(st.default_argv(extra=["--skip-recorder"]))
+            _assert_only_check_failed(bad_b, "resources")
+
+            # Wrong Bats class (8 GB limits on 4 GB host) -> fails resources only.
+            self._set_worker_limits(
+                st, birdnet=(448 * _MIB, 512 * _MIB), bats=(512 * _MIB, 640 * _MIB)
+            )
+            bad_t = st.run_cli(st.default_argv(extra=["--skip-recorder"]))
+            _assert_only_check_failed(bad_t, "resources")
+        finally:
+            st.close()
+
+    def test_r7_8gb_host_accepts_8gb_limits_and_fails_4gb_limits_or_bad_max(
+        self, tmp_path: Path
+    ) -> None:
+        """R7: real 8 GB Pi 5 passes with 1024M/1152M & 512M/640M, fails on 4 GB or bad Max."""
+        st = _FakeStage2Station(tmp_path, include_recorder=False)
+        try:
+            self._set_host_mem(st, 8_255_488)
+            self._set_worker_limits(
+                st, birdnet=(1024 * _MIB, 1152 * _MIB), bats=(512 * _MIB, 640 * _MIB)
+            )
+            ok_res = st.run_cli(st.default_argv(extra=["--skip-recorder"]))
+            assert ok_res.returncode == 0, ok_res.stdout
+            assert ok_res.check("resources")["memory_class"] == "high"
+
+            # BirdNET stuck on 4 GB class -> fails resources only.
+            self._set_worker_limits(
+                st, birdnet=(448 * _MIB, 512 * _MIB), bats=(512 * _MIB, 640 * _MIB)
+            )
+            _assert_only_check_failed(
+                st.run_cli(st.default_argv(extra=["--skip-recorder"])), "resources"
+            )
+
+            # Bats stuck on 4 GB class -> fails resources only.
+            self._set_worker_limits(
+                st, birdnet=(1024 * _MIB, 1152 * _MIB), bats=(448 * _MIB, 512 * _MIB)
+            )
+            _assert_only_check_failed(
+                st.run_cli(st.default_argv(extra=["--skip-recorder"])), "resources"
+            )
+
+            # BirdNET right MemoryHigh but wrong MemoryMax -> fails resources only.
+            self._set_worker_limits(
+                st, birdnet=(1024 * _MIB, 512 * _MIB), bats=(512 * _MIB, 640 * _MIB)
+            )
+            _assert_only_check_failed(
+                st.run_cli(st.default_argv(extra=["--skip-recorder"])), "resources"
+            )
+
+            # BirdNET unset MemoryMax -> fails resources only.
+            self._set_worker_limits(
+                st, birdnet=(1024 * _MIB, "infinity"), bats=(512 * _MIB, 640 * _MIB)
+            )
+            _assert_only_check_failed(
+                st.run_cli(st.default_argv(extra=["--skip-recorder"])), "resources"
+            )
+        finally:
+            st.close()
+
+    def test_r7_container_cgroup_memory_max_caps_class_and_missing_meminfo_fails(
+        self, tmp_path: Path
+    ) -> None:
+        """R7: cgroup memory.max <= 4 GiB selects small class; missing proc/meminfo fails."""
+        st = _FakeStage2Station(tmp_path, include_recorder=False)
+        try:
+            # 16 GB host capped at exact 4 GiB via cgroup v2 memory.max -> standard class.
+            self._set_host_mem(st, 16 * 1024 * 1024, cgroup_max=str(4 * 1024 * 1024 * 1024))
+            self._set_worker_limits(
+                st, birdnet=(448 * _MIB, 512 * _MIB), bats=(448 * _MIB, 512 * _MIB)
+            )
+            ok_res = st.run_cli(st.default_argv(extra=["--skip-recorder"]))
+            assert ok_res.returncode == 0, ok_res.stdout
+            assert ok_res.check("resources")["memory_class"] == "standard"
+
+            self._set_worker_limits(
+                st, birdnet=(1024 * _MIB, 1152 * _MIB), bats=(512 * _MIB, 640 * _MIB)
+            )
+            _assert_only_check_failed(
+                st.run_cli(st.default_argv(extra=["--skip-recorder"])), "resources"
+            )
+
+            # Missing <root>/proc/meminfo fails resources only (never falls back to host).
+            self._set_host_mem(st, None)
+            _assert_only_check_failed(
+                st.run_cli(st.default_argv(extra=["--skip-recorder"])), "resources"
+            )
+        finally:
+            st.close()
+
+    def test_r7_memory_class_unit_skipped_on_4gb_passes_and_failed_fails_units(
+        self, tmp_path: Path
+    ) -> None:
+        """R7: shipped silvasonic-memory-class.service passes when condition-skipped, fails on failed."""
+        st = _FakeStage2Station(tmp_path, include_recorder=False)
+        try:
+            mem_unit_src = (
+                _ROOT
+                / "deploy"
+                / "native"
+                / "stage2"
+                / "systemd"
+                / "silvasonic-memory-class.service"
+            )
+            (
+                st.release_dir
+                / "deploy"
+                / "native"
+                / "stage2"
+                / "systemd"
+                / "silvasonic-memory-class.service"
+            ).write_text(mem_unit_src.read_text(encoding="utf-8"), encoding="utf-8")
+
+            self._set_host_mem(st, 4_126_720)
+            self._set_worker_limits(
+                st, birdnet=(448 * _MIB, 512 * _MIB), bats=(448 * _MIB, 512 * _MIB)
+            )
+            st.systemctl_state["units"]["silvasonic-memory-class.service"] = {
+                "active": False,
+                "enabled": False,
+                "ActiveState": "inactive",
+                "SubState": "dead",
+                "Result": "success",
+                "MainPID": 0,
+                "NRestarts": 0,
+                "User": "root",
+            }
+            st.save_systemctl_state()
+            ok_4gb = st.run_cli(st.default_argv(extra=["--skip-recorder"]))
+            assert ok_4gb.returncode == 0, ok_4gb.stdout
+
+            # Failed oneshot -> fails units check.
+            st.systemctl_state["units"]["silvasonic-memory-class.service"] = {
+                "active": False,
+                "enabled": False,
+                "ActiveState": "failed",
+                "SubState": "failed",
+                "Result": "exit-code",
+                "MainPID": 0,
+                "NRestarts": 0,
+                "User": "root",
+            }
+            st.save_systemctl_state()
+            bad = st.run_cli(st.default_argv(extra=["--skip-recorder"]))
+            _assert_only_check_failed(bad, "units")
+        finally:
+            st.close()
