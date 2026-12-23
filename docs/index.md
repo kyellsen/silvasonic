@@ -37,7 +37,8 @@
 
 ## Deployment
 
-- [Deployment Guide (Placeholder)](deployment/README.md)
+- [Deployment Guide](deployment/README.md)
+- [Station A/B Conversion Runbook (Steps 0 to 5)](deployment/ab-conversion-runbook.md) *(partial)*
 - [Fleet Server Deployment](deployment/fleet_server.md) *(TO-BE)*
 
 ## ADRs
