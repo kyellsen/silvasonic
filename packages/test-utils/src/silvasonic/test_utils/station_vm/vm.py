@@ -504,6 +504,32 @@ class StationVm:
         self._close_stderr_fh()
         self.ssh_port = 0
 
+    def power_cut_on_file(
+        self,
+        cmd: Sequence[str],
+        *,
+        trigger_file: str,
+        env: Mapping[str, str] | None = None,
+        timeout: float = 120.0,
+    ) -> None:
+        """Run ``cmd`` in the guest and ``SIGKILL`` QEMU once ``trigger_file`` appears (R6)."""
+        from silvasonic.test_utils.station_vm.firmware_vm import power_cut_on_file as _cut_on_file
+
+        _cut_on_file(self, cmd, trigger_file=trigger_file, env=env, timeout=timeout)
+
+    def power_cut_on_line(
+        self,
+        cmd: Sequence[str],
+        *,
+        pattern: str | re.Pattern[str],
+        env: Mapping[str, str] | None = None,
+        timeout: float = 120.0,
+    ) -> str:
+        """Run ``cmd`` in the guest and ``SIGKILL`` QEMU on a line matching ``pattern`` (R6)."""
+        from silvasonic.test_utils.station_vm.firmware_vm import power_cut_on_line as _cut_on_line
+
+        return _cut_on_line(self, cmd, pattern=pattern, env=env, timeout=timeout)
+
     def shutdown(self, *, timeout: float = 60.0) -> None:
         """Power off the guest cleanly so filesystems unmount before QEMU exits."""
         if self._proc is None:

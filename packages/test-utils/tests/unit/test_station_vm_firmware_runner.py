@@ -19,6 +19,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -202,6 +203,7 @@ class TestHostOpenTimeoutWatchdogAndShortSockets:
         deep_work = tmp_path / ("nested-" + "x" * 110)
 
         observed_sockets: list[Path] = []
+        real_popen = subprocess.Popen
 
         def spawn_sleep_proc(cmd: list[str], **kwargs: Any) -> subprocess.Popen[bytes]:
             for arg in cmd:
@@ -212,7 +214,7 @@ class TestHostOpenTimeoutWatchdogAndShortSockets:
                         if part.startswith("path="):
                             observed_sockets.append(Path(part.removeprefix("path=")))
             # Real child process that sleeps until killed by the host watchdog open_timeout.
-            return subprocess.Popen(
+            return real_popen(
                 [sys.executable, "-c", "import time; time.sleep(30)"],
                 stdin=kwargs.get("stdin"),
                 stdout=kwargs.get("stdout"),
@@ -229,7 +231,9 @@ class TestHostOpenTimeoutWatchdogAndShortSockets:
             watchdog_open_timeout_s=0.3,
         )
         with (
-            patch.object(vm_wd.state_machine, "plan_next_boot", return_value=self._dummy_boot_plan()),
+            patch.object(
+                vm_wd.state_machine, "plan_next_boot", return_value=self._dummy_boot_plan()
+            ),
             patch("shutil.which", return_value="/usr/bin/qemu-system-x86_64"),
             patch("subprocess.Popen", side_effect=spawn_sleep_proc),
             patch.object(vm_wd, "_attach_qmp_monitor", return_value=42001),
@@ -304,11 +308,11 @@ class TestPowerCutTriggers:
             self.procs: list[subprocess.Popen[str]] = []
 
         def spawn_exec(
-            self, cmd: list[str], *, env: dict[str, str] | None = None
+            self, cmd: Sequence[str], *, env: Mapping[str, str] | None = None
         ) -> subprocess.Popen[str]:
             _ = env
             proc = subprocess.Popen(
-                cmd,
+                list(cmd),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
