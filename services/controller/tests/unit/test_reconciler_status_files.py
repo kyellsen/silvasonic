@@ -1,10 +1,10 @@
-"""A broken status file is reported in health, never removes config or calls Podman (ADR-0041, rc2).
+"""A broken status file is reported in health and never removes Recorder config (ADR-0041, rc2).
 
-With the native Rust Recorder cut-over (ADR-0042, ADR-0051), the Controller
-learns Recorder health strictly from ``<runtime>/<instance>/status.json`` (never
-Redis) and NEVER starts, stops, restarts, or removes a Recorder process, unit,
-container, or config file in response to a missing, stale, malformed, or
-unreadable status file or runtime directory.
+With the native Rust Recorder (ADR-0042, ADR-0051), the Controller learns
+Recorder health strictly from ``<runtime>/<instance>/status.json`` and NEVER
+starts, stops, restarts, or removes a Recorder process, unit, or config file in
+response to a missing, stale, malformed, or unreadable status file or runtime
+directory.
 """
 
 from __future__ import annotations
@@ -17,13 +17,15 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from silvasonic.controller.reconciler import (
+from silvasonic.controller.native_reconciler import (
     MicrophoneStateEvaluator,
-    ReconciliationLoop,
+    NativeReconciliationLoop,
+    StatusFilesMonitor,
 )
 from silvasonic.controller.recorder_config import RecorderConfigStore
 from silvasonic.controller.recorder_health import RecorderHealthMonitor
-from silvasonic.controller.worker_evaluator import SystemWorkerEvaluator
+from silvasonic.controller.worker_markers import WORKER_MODULES
+from silvasonic.core.database.models.system import Module
 from silvasonic.core.health import HealthMonitor
 from silvasonic.core.runtime_status import STATUS_FILE, Freshness
 from silvasonic.core.schemas.recorder import (
@@ -45,9 +47,21 @@ class _StaticRecorders(MicrophoneStateEvaluator):
         return list(self._configs)
 
 
-class _NoWorkers(SystemWorkerEvaluator):
-    async def evaluate(self, session: Any) -> list[Any]:
-        return []
+def _empty_modules_session() -> AsyncMock:
+    session = AsyncMock()
+
+    async def fake_execute(stmt: Any) -> MagicMock:
+        res = MagicMock()
+        if "modules" in str(stmt):
+            res.scalars.return_value.all.return_value = [
+                Module(id=w, enabled=False) for w in WORKER_MODULES
+            ]
+        else:
+            res.scalars.return_value.all.return_value = []
+        return res
+
+    session.execute = AsyncMock(side_effect=fake_execute)
+    return session
 
 
 def _stale_file(runtime: Path) -> None:
@@ -127,10 +141,10 @@ class TestBrokenStatusFileReportsHealthAndNeverDisruptsRecorder:
     """Any broken status file or runtime dir is reported unhealthy without disrupting recording."""
 
     @pytest.mark.parametrize("state", list(BROKEN_STATES), ids=list(BROKEN_STATES))
-    async def test_recorder_config_kept_and_zero_podman_or_redis_calls(
+    async def test_recorder_config_kept_across_broken_status_states(
         self, state: str, tmp_path: Path
     ) -> None:
-        """Three cycles over 100 s: health reports unhealthy, config stays, zero Podman/Redis."""
+        """Three cycles over 100 s: health reports unhealthy, config stays untouched."""
         runtime = tmp_path / "runtime"
         runtime.mkdir()
         BROKEN_STATES[state](runtime)
@@ -147,44 +161,36 @@ class TestBrokenStatusFileReportsHealthAndNeverDisruptsRecorder:
             output_format="flac",
         )
 
-        mgr = MagicMock()
-        mgr.list_managed.return_value = []
-        mgr.sync_state.return_value = set()
-
         mono_now = 1_000.0
         health = HealthMonitor()
-        loop = ReconciliationLoop(
-            mgr,
+        loop = NativeReconciliationLoop(
             hardware_evaluator=_StaticRecorders([cfg]),
-            sys_evaluator=_NoWorkers(),
-            recorder_config_store=RecorderConfigStore(config_dir),
+            recorder_config_store=RecorderConfigStore(
+                config_dir, recorder_dir=tmp_path / "recorder"
+            ),
+            worker_markers_dir=tmp_path / "config" / "modules",
             recorder_health=RecorderHealthMonitor(
                 runtime, freshness=Freshness(monotonic=lambda: mono_now)
             ),
+            status_files_monitor=StatusFilesMonitor(
+                runtime, freshness=Freshness(monotonic=lambda: mono_now)
+            ),
+            runtime_path=runtime,
             interval=1.0,
-            redis_url="redis://fake:6379/0",
         )
         loop.set_health(health)
 
-        redis = AsyncMock()
-        redis.get = AsyncMock(return_value=None)
-        redis.aclose = AsyncMock()
-
+        db_session = _empty_modules_session()
         try:
             with (
-                patch("silvasonic.controller.reconciler.get_session") as session,
+                patch("silvasonic.controller.native_reconciler.get_session") as session,
                 patch(
-                    "silvasonic.core.redis.get_redis_connection",
-                    new_callable=AsyncMock,
-                    return_value=redis,
-                ),
-                patch(
-                    "silvasonic.controller.reconciler.asyncio.to_thread",
+                    "silvasonic.controller.native_reconciler.asyncio.to_thread",
                     new_callable=AsyncMock,
                     side_effect=lambda fn, *a, **kw: fn(*a, **kw),
                 ),
             ):
-                session.return_value.__aenter__ = AsyncMock(return_value=AsyncMock())
+                session.return_value.__aenter__ = AsyncMock(return_value=db_session)
                 session.return_value.__aexit__ = AsyncMock()
                 for _ in range(3):
                     await loop._reconcile_once()
@@ -198,9 +204,3 @@ class TestBrokenStatusFileReportsHealthAndNeverDisruptsRecorder:
                 runtime.chmod(0o700)
                 for path in runtime.rglob("*"):
                     path.chmod(0o700)
-
-        mgr.start.assert_not_called()
-        mgr.stop.assert_not_called()
-        mgr.remove.assert_not_called()
-        mgr.stop_and_remove.assert_not_called()
-        redis.get.assert_not_called()

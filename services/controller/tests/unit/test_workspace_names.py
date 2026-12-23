@@ -1,7 +1,12 @@
-"""Unit tests for the workspace-name suffix of ``container_spec`` (K-02)."""
+"""Unit tests for workspace naming helpers (``workspace_names.py``, K-02)."""
+
+from __future__ import annotations
+
+from unittest.mock import MagicMock
 
 import pytest
-from silvasonic.controller.container_spec import generate_workspace_name
+from silvasonic.controller.recorder_config import build_recorder_config
+from silvasonic.controller.workspace_names import generate_workspace_name
 from silvasonic.core.database.models.system import Microphone
 
 
@@ -15,6 +20,8 @@ def _mic(bus_path: str, workspace_name: str | None = None) -> Microphone:
 
 @pytest.mark.unit
 class TestWorkspaceNameSuffix:
+    """K-02: serial, hub-port, stored-name, and card-index fallback rules."""
+
     def test_hub_ports_get_distinct_names(self) -> None:
         """Serial-less microphones on one hub must not share a workspace name."""
         names = {
@@ -58,3 +65,52 @@ class TestWorkspaceNameSuffix:
     def test_empty_hardware_names_card_zero(self) -> None:
         mic = Microphone(hardware_id="0d8c-0014-none", hardware={})
         assert generate_workspace_name("generic_usb", mic) == "generic-usb-c000"
+
+
+@pytest.mark.unit
+class TestWorkspaceNameContract:
+    """Verify generate_workspace_name matches ``build_recorder_config().workspace_name``."""
+
+    def test_workspace_name_matches_config_dir_serial(self) -> None:
+        """generate_workspace_name matches build_recorder_config workspace_name (serial)."""
+        microphone = MagicMock()
+        microphone.hardware_id = "0869-0389-00000000034F"
+        microphone.workspace_name = None
+        microphone.hardware = {
+            "alsa_device": "hw:2,0",
+            "usb_serial": "00000000034F",
+            "usb_vendor_id": "0869",
+            "usb_product_id": "0389",
+        }
+
+        profile = MagicMock()
+        profile.slug = "ultramic_384_evo"
+        profile.config = {"audio": {"sample_rate_hz": 384000, "channels": 1}}
+
+        ws = generate_workspace_name(profile.slug, microphone)
+        cfg = build_recorder_config(microphone, profile)
+
+        assert ws == cfg.workspace_name
+        assert ws == "ultramic-384-evo-034f"
+
+    def test_workspace_name_matches_config_dir_bus_path(self) -> None:
+        """generate_workspace_name matches build_recorder_config workspace_name (bus path)."""
+        microphone = MagicMock()
+        microphone.hardware_id = "19f7-0003-port3-6"
+        microphone.workspace_name = None
+        microphone.hardware = {
+            "alsa_device": "hw:1,0",
+            "usb_vendor_id": "19f7",
+            "usb_product_id": "0003",
+            "usb_bus_path": "3-6",
+        }
+
+        profile = MagicMock()
+        profile.slug = "rode_nt_usb"
+        profile.config = {"audio": {"sample_rate_hz": 48000, "channels": 2}}
+
+        ws = generate_workspace_name(profile.slug, microphone)
+        cfg = build_recorder_config(microphone, profile)
+
+        assert ws == cfg.workspace_name
+        assert ws == "rode-nt-usb-p3d6"

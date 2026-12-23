@@ -18,7 +18,6 @@ from typing import Any, Protocol
 import structlog
 import yaml
 from pydantic import ValidationError
-from silvasonic.controller.worker_registry import SYSTEM_WORKERS
 from silvasonic.core.database.models.profiles import MicrophoneProfile as MicProfileDB
 from silvasonic.core.database.models.system import Module, SettingsSection
 from silvasonic.core.ids import uuid7
@@ -34,8 +33,15 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger()
 
-#: Module implemented by the Processor's upload worker, not a Tier-2 container.
+#: Module implemented by the Processor's upload worker, not a standalone worker unit.
 CLOUD_SYNC_MODULE = "cloud_sync"
+
+#: Default enabled state of optional analysis worker modules seeded into ``modules``.
+#: ``birdnet`` starts enabled; ``bats`` starts disabled (for 384 kHz stations only).
+DEFAULT_WORKER_MODULES: tuple[tuple[str, bool], ...] = (
+    ("birdnet", True),
+    ("bats", False),
+)
 
 
 # ---------------------------------------------------------------------------
@@ -561,13 +567,12 @@ class ArchiveBudgetSeeder:
 
 
 class ModuleSeeder:
-    """Seed ``modules`` with the switch of every optional feature (ADR-0029).
+    """Seed ``modules`` with the switch of every optional feature (ADR-0029, ADR-0042).
 
-    One row per Tier-2 singleton worker the Controller orchestrates
-    (switched on or off as its registry entry says) and one for
-    ``cloud_sync`` (switched off until a remote target is configured).
-    Tier-1 services (processor, controller) are managed externally via
-    Compose and are not modules.
+    One row per optional analysis worker unit the Controller activates via
+    marker files (``birdnet`` on, ``bats`` off) and one for ``cloud_sync``
+    (switched off until a remote target is configured). Always-on native
+    services (processor, controller, api) are not modules.
     """
 
     name = "modules"
@@ -575,9 +580,9 @@ class ModuleSeeder:
     async def seed(self, session: AsyncSession) -> None:
         """Insert default module rows (ON CONFLICT DO NOTHING)."""
         defaults: list[tuple[str, bool]] = [
-            (worker.name, worker.enabled_by_default) for worker in SYSTEM_WORKERS
+            *DEFAULT_WORKER_MODULES,
+            (CLOUD_SYNC_MODULE, False),
         ]
-        defaults.append((CLOUD_SYNC_MODULE, False))
 
         for module_id, enabled in defaults:
             existing = await session.get(Module, module_id)

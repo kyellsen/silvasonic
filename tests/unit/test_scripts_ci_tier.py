@@ -222,6 +222,21 @@ class TestPlanCiDecisions:
         assert plan.need_recorder is True
         assert plan.need_e2e is True
 
+    def test_smoke_without_e2e_still_builds_the_web_app(self) -> None:
+        """Native smoke serves ``web/build`` through Caddy, with or without the e2e tier."""
+        for selected, expected in (({"smoke"}, True), ({"e2e"}, True), ({"system"}, False)):
+            plan = ci_tier.plan_ci(
+                "pull_request",
+                "refs/pull/42/merge",
+                pr_base_sha=self._BASE,
+                selection=tiers.TierSelection(
+                    tiers=frozenset({"unit", *selected}), all_selected=False, reason="synthetic"
+                ),
+                statuses=[],
+            )
+            assert plan.need_web_build is expected, selected
+            assert plan.github_outputs()["need_web_build"] == str(expected).lower()
+
     def test_push_to_main_narrows_by_before_sha_and_ignores_local_ci(self) -> None:
         plan = ci_tier.plan_ci(
             "push",

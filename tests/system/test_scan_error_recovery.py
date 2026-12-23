@@ -1,34 +1,42 @@
-"""System test: a card list that cannot be read stops no native Recorder.
+"""System test: scan errors, refused DB, and Controller restarts stop no native Recorder.
 
-Runs the Controller's full ``ReconciliationLoop`` (real ``DeviceScanner`` on a
-cards file, real ``ProfileMatcher``, real ``MicrophoneStateEvaluator``, real
-``RecorderConfigStore``, and real ``RecorderHealthMonitor``) against its own
-SQLite database alongside a real native ``silvasonic-recorder`` process with a
-synthetic sysfs root and mock source. No Podman daemon is required.
+Runs the Controller's full ``NativeReconciliationLoop`` (and real
+``python -m silvasonic.controller`` subprocesses across ``SIGTERM``, ``SIGKILL``,
+and a refused SQLite database) alongside a real native ``silvasonic-recorder``
+process with a synthetic sysfs root and mock source. No Podman daemon is required.
 """
 
 from __future__ import annotations
 
+import json
+import os
+import signal
+import socket
+import sqlite3
+import subprocess
+import sys
+import tempfile
 import time
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
-from unittest.mock import Mock
 
 import pytest
 from silvasonic.controller.device_scanner import DeviceScanner, UsbInfo
+from silvasonic.controller.native_reconciler import NativeReconciliationLoop
 from silvasonic.controller.profile_matcher import ProfileMatcher
-from silvasonic.controller.reconciler import ReconciliationLoop
 from silvasonic.controller.recorder_config import RecorderConfigStore
 from silvasonic.controller.recorder_health import RecorderHealthMonitor
-from silvasonic.controller.seeder import ConfigSeeder, ProfileBootstrapper
+from silvasonic.controller.seeder import ConfigSeeder, ModuleSeeder, ProfileBootstrapper
 from silvasonic.core.database.models.system import Microphone
+from silvasonic.core.database.schema import SCHEMA_VERSION
 from silvasonic.core.database.session import (
     create_station_engine,
     override_engine,
     reset_engine,
 )
 from silvasonic.core.health import HealthMonitor
+from silvasonic.core.schemas.status import HeartbeatPayload
 from silvasonic.test_utils.recorder_binary import NativeRecorderProcess
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -47,10 +55,36 @@ pytestmark = [
     pytest.mark.system,
 ]
 
+REPO_ROOT = Path(__file__).resolve().parents[2]
 CARD_INDEX = 7
 #: Short, so that the test can wait it out: a microphone missing from a
 #: readable card list for this long is marked disconnected.
 GRACE_PERIOD_S = 1.0
+
+# Boots ``python -m silvasonic.controller`` in a real subprocess whose
+# DeviceScanner reads the test's synthetic ``/proc/asound/cards`` file and
+# returns the matching synthetic UsbInfo from env vars.
+_CONTROLLER_SUBPROCESS_HARNESS = """
+import os, runpy
+from pathlib import Path
+import silvasonic.controller.device_scanner as ds
+
+_CARDS = Path(os.environ["TEST_CARDS_PATH"])
+_USB = ds.UsbInfo(
+    vendor_id=os.environ["TEST_USB_VID"],
+    product_id=os.environ["TEST_USB_PID"],
+    serial=os.environ["TEST_USB_SERIAL"],
+    bus_path=os.environ["TEST_USB_BUS_PATH"],
+)
+_ORIG_INIT = ds.DeviceScanner.__init__
+
+def _patched_init(self, cards_path=None):
+    _ORIG_INIT(self, cards_path=_CARDS if cards_path is None else cards_path)
+
+ds.DeviceScanner.__init__ = _patched_init
+ds._get_usb_info_for_card = lambda _index: _USB
+runpy.run_module("silvasonic.controller", run_name="__main__")
+"""
 
 
 def _cards_with(mic: HwMicConfig) -> str:
@@ -62,14 +96,6 @@ def _cards_with(mic: HwMicConfig) -> str:
 
 
 NO_CARDS = "--- no soundcards ---\n"
-
-
-def _fake_worker_manager() -> Mock:
-    """Stand-in ``ContainerManager`` proving Controller makes zero Podman calls for Recorders."""
-    mgr = Mock()
-    mgr.list_managed.return_value = []
-    mgr.sync_state.return_value = set()
-    return mgr
 
 
 @pytest.fixture
@@ -146,19 +172,23 @@ class TestScanErrorRecovery:
         async with factory() as session:
             await ConfigSeeder(defaults_path=seed_test_defaults(tmp_path)).seed(session)
             await ProfileBootstrapper(profiles_dir=seed_primary_profile(tmp_path)).seed(session)
+            await ModuleSeeder().seed(session)
             await session.commit()
 
         cards = tmp_path / "cards"
         cards.write_text(_cards_with(mic), encoding="utf-8")
 
-        config_store = RecorderConfigStore(data_root / "config" / "recorder")
+        config_store = RecorderConfigStore(
+            data_root / "config" / "recorder",
+            recorder_dir=data_root / "recorder",
+        )
         health_monitor = RecorderHealthMonitor(runtime_root)
-        mgr = _fake_worker_manager()
         health = HealthMonitor()
-        loop = ReconciliationLoop(
-            mgr,
+        loop = NativeReconciliationLoop(
             recorder_config_store=config_store,
             recorder_health=health_monitor,
+            worker_markers_dir=data_root / "config" / "modules",
+            runtime_path=runtime_root,
             device_scanner=DeviceScanner(cards_path=cards),
             profile_matcher=ProfileMatcher(),
             interval=1.0,
@@ -199,10 +229,6 @@ class TestScanErrorRecovery:
         rec_beat = recorder.wait_for_state("recording", timeout=15.0)
         assert rec_beat.recorder is not None
         first_start_count = rec_beat.recorder.start_count
-
-        # Controller never touched Podman for the Recorder.
-        mgr.start.assert_not_called()
-        mgr.stop.assert_not_called()
 
         # 2. Unreadable: config file stays untouched past grace period; Recorder keeps recording.
         cards.unlink()
@@ -247,4 +273,294 @@ class TestScanErrorRecovery:
         assert standby_beat.recorder is not None
         assert standby_beat.recorder.state == "standby"
         wait_until("Recorder still alive in standby", lambda: recorder.is_running, timeout=2.0)
+        assert recorder.stop(timeout=15.0) == 0
+
+    def test_refused_database_and_controller_restart_keep_native_recorder_recording(
+        self,
+        tmp_path: Path,
+        tmp_path_factory: pytest.TempPathFactory,
+        native_recorder: Callable[..., NativeRecorderProcess],
+    ) -> None:
+        """Real Controller SIGTERM, SIGKILL, restart, and refused DB never interrupt a Recorder.
+
+        Runs real ``python -m silvasonic.controller`` subprocesses alongside a live
+        native ``silvasonic-recorder`` process:
+        1. Controller #1 seeds SQLite, writes ``<id>.json`` (rev 1) and
+           ``birdnet.enabled``, and the live Recorder transitions to ``recording``.
+        2. Controller #1 stops cleanly on ``SIGTERM``; config and marker stay
+           untouched and the Recorder keeps recording with unchanged ``start_count``.
+        3. Controller #2 restarts, adopts config without rewrite, and is killed
+           abruptly with ``SIGKILL``; the live Recorder keeps recording uninterrupted.
+        4. Controller #3 restarts after ``SIGKILL``, adopts config without rewrite,
+           and stops cleanly on ``SIGTERM``; the Recorder keeps the same run.
+        5. SQLite ``user_version`` advances ahead of ``SCHEMA_VERSION`` (refused DB);
+           Controller #4 boots, logs ``database.schema_version_refused``, marks
+           ``database`` unhealthy, leaves config and marker untouched, and the live
+           Recorder keeps recording uninterrupted until stopped cleanly.
+        """
+        mic = require_primary_mic()
+        data_root = tmp_path / "data"
+        (data_root / "database").mkdir(parents=True)
+        db_path = data_root / "database" / "silvasonic.db"
+        runtime_root = tmp_path / "runtime"
+        runtime_root.mkdir(parents=True)
+        sysfs_root = tmp_path / "sysfs"
+        logs_dir = tmp_path / "controller-logs"
+        logs_dir.mkdir(parents=True)
+
+        seed_config_dir = tmp_path / "seed-config"
+        seed_config_dir.mkdir(parents=True)
+        seed_test_defaults(seed_config_dir)
+        seed_primary_profile(seed_config_dir)
+
+        serial = f"CONT{TEST_RUN_ID.upper()}"
+        instance_id = f"{mic.vid}-{mic.pid}-{serial}"
+        cards = tmp_path / "cards"
+        cards.write_text(_cards_with(mic), encoding="utf-8")
+
+        cfg_path = data_root / "config" / "recorder" / f"{instance_id}.json"
+        birdnet_marker = data_root / "config" / "modules" / "birdnet.enabled"
+        controller_status_path = runtime_root / "controller" / "status.json"
+
+        recorder = native_recorder(
+            instance_id=instance_id,
+            workspace_name="pending",
+            data_root=data_root,
+            runtime_root=runtime_root,
+            sysfs_root=sysfs_root,
+            card_index=CARD_INDEX,
+            vendor_id=mic.vid,
+            product_id=mic.pid,
+            serial=serial,
+            bus_path="1-4",
+            write_config=False,
+            fast_mock=True,
+        )
+        recorder.wait_for_state("standby", reason="no_config", timeout=15.0)
+
+        sock_parent = tmp_path_factory.getbasetemp()
+        if len(str(sock_parent)) > 88 and sock_parent.parent.is_dir():
+            sock_parent = sock_parent.parent
+
+        with tempfile.TemporaryDirectory(prefix="sn-", dir=sock_parent) as sock_dir:
+            sock_path = str(Path(sock_dir) / "s")
+            with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+                sock.bind(sock_path)
+                sock.settimeout(0.2)
+
+                base_env = {
+                    k: v
+                    for k, v in os.environ.items()
+                    if not k.startswith("SILVASONIC_")
+                    and k not in ("NOTIFY_SOCKET", "WATCHDOG_USEC", "WATCHDOG_PID")
+                }
+                py_path = (
+                    f"{REPO_ROOT / 'packages/core/src'}:{REPO_ROOT / 'services/controller/src'}"
+                )
+                base_env.update(
+                    {
+                        "PYTHONPATH": py_path,
+                        "PYTHONDONTWRITEBYTECODE": "1",
+                        "SILVASONIC_DATA_ROOT": str(data_root),
+                        "SILVASONIC_DB_PATH": str(db_path),
+                        "SILVASONIC_RUNTIME_PATH": str(runtime_root),
+                        "SILVASONIC_CONFIG_DIR": str(seed_config_dir),
+                        "SILVASONIC_HEALTH_HTTP_ENABLED": "false",
+                        "SILVASONIC_RECONCILE_INTERVAL_S": "0.1",
+                        "SILVASONIC_HEARTBEAT_INTERVAL_S": "0.2",
+                        "SILVASONIC_CONTROLLER_MONITOR_POLL_INTERVAL_S": "0.2",
+                        "NOTIFY_SOCKET": sock_path,
+                        "TEST_CARDS_PATH": str(cards),
+                        "TEST_USB_VID": mic.vid,
+                        "TEST_USB_PID": mic.pid,
+                        "TEST_USB_SERIAL": serial,
+                        "TEST_USB_BUS_PATH": "1-4",
+                    }
+                )
+
+                def _drain() -> None:
+                    sock.setblocking(False)
+                    try:
+                        while True:
+                            try:
+                                sock.recv(1024)
+                            except BlockingIOError:
+                                break
+                    finally:
+                        sock.settimeout(0.2)
+
+                def _read_logs(stdout_log: Path, stderr_log: Path) -> str:
+                    err = stderr_log.read_text(encoding="utf-8", errors="replace")
+                    out = stdout_log.read_text(encoding="utf-8", errors="replace")
+                    return f"{err}\n{out}"
+
+                run_idx = 0
+
+                def _start_controller() -> tuple[subprocess.Popen[bytes], Path, Path]:
+                    nonlocal run_idx
+                    run_idx += 1
+                    out_log = logs_dir / f"ctrl_{run_idx}.stdout.log"
+                    err_log = logs_dir / f"ctrl_{run_idx}.stderr.log"
+                    _drain()
+                    with out_log.open("wb") as out_fh, err_log.open("wb") as err_fh:
+                        proc = subprocess.Popen(
+                            [sys.executable, "-c", _CONTROLLER_SUBPROCESS_HARNESS],
+                            env=base_env,
+                            stdout=out_fh,
+                            stderr=err_fh,
+                        )
+                    deadline = time.monotonic() + 15.0
+                    seen: list[bytes] = []
+                    while time.monotonic() < deadline:
+                        try:
+                            data = sock.recv(1024)
+                        except TimeoutError:
+                            if proc.poll() is not None:
+                                raise AssertionError(
+                                    f"Controller #{run_idx} exited early ({proc.returncode}): "
+                                    f"{_read_logs(out_log, err_log)}"
+                                ) from None
+                            continue
+                        seen.append(data)
+                        if data == b"READY=1":
+                            return proc, out_log, err_log
+                    proc.kill()
+                    proc.wait(timeout=5.0)
+                    raise AssertionError(
+                        f"Controller #{run_idx} timed out waiting for READY=1; seen={seen}\n"
+                        f"{_read_logs(out_log, err_log)}"
+                    )
+
+                def _assert_untouched_and_recording(
+                    cfg_bytes: bytes,
+                    cfg_stat: os.stat_result,
+                    marker_bytes: bytes,
+                    marker_stat: os.stat_result,
+                    expected_start_count: int,
+                ) -> None:
+                    assert cfg_path.is_file()
+                    assert cfg_path.read_bytes() == cfg_bytes
+                    assert cfg_path.stat().st_ino == cfg_stat.st_ino
+                    assert cfg_path.stat().st_mtime_ns == cfg_stat.st_mtime_ns
+                    assert birdnet_marker.is_file()
+                    assert birdnet_marker.read_bytes() == marker_bytes
+                    assert birdnet_marker.stat().st_ino == marker_stat.st_ino
+                    assert recorder.is_running
+                    beat = recorder.read_status()
+                    assert beat is not None and beat.recorder is not None
+                    assert beat.recorder.state == "recording"
+                    assert beat.recorder.start_count == expected_start_count
+
+                # 1. Controller #1 writes config & marker; live Recorder enters recording.
+                p1, out1, err1 = _start_controller()
+                try:
+                    wait_until(
+                        "Controller writes Recorder config and worker marker",
+                        lambda: cfg_path.is_file() and birdnet_marker.is_file(),
+                        timeout=15.0,
+                    )
+                    rec_beat = recorder.wait_for_state("recording", timeout=15.0)
+                    assert rec_beat.recorder is not None
+                    first_start_count = rec_beat.recorder.start_count
+
+                    time.sleep(0.35)
+                    cfg_bytes = cfg_path.read_bytes()
+                    cfg_stat = cfg_path.stat()
+                    marker_bytes = birdnet_marker.read_bytes()
+                    marker_stat = birdnet_marker.stat()
+                    assert json.loads(cfg_bytes)["revision"] == 1
+
+                    # 2. Clean SIGTERM stop leaves Recorder recording uninterrupted.
+                    p1.send_signal(signal.SIGTERM)
+                    p1.wait(timeout=10.0)
+                    assert p1.returncode == 0, _read_logs(out1, err1)
+                finally:
+                    if p1.poll() is None:
+                        p1.kill()
+                        p1.wait(timeout=5.0)
+
+                _assert_untouched_and_recording(
+                    cfg_bytes, cfg_stat, marker_bytes, marker_stat, first_start_count
+                )
+
+                # 3. Controller #2 restarts, adopts config, then dies abruptly via SIGKILL.
+                p2, _out2, _err2 = _start_controller()
+                try:
+                    time.sleep(0.35)
+                    _assert_untouched_and_recording(
+                        cfg_bytes, cfg_stat, marker_bytes, marker_stat, first_start_count
+                    )
+                    p2.kill()
+                    p2.wait(timeout=5.0)
+                    assert p2.returncode == -signal.SIGKILL
+                finally:
+                    if p2.poll() is None:
+                        p2.kill()
+                        p2.wait(timeout=5.0)
+
+                _assert_untouched_and_recording(
+                    cfg_bytes, cfg_stat, marker_bytes, marker_stat, first_start_count
+                )
+
+                # 4. Controller #3 recovers after SIGKILL without rewriting config or interrupting.
+                p3, out3, err3 = _start_controller()
+                try:
+                    time.sleep(0.35)
+                    _assert_untouched_and_recording(
+                        cfg_bytes, cfg_stat, marker_bytes, marker_stat, first_start_count
+                    )
+                    p3.send_signal(signal.SIGTERM)
+                    p3.wait(timeout=10.0)
+                    assert p3.returncode == 0, _read_logs(out3, err3)
+                finally:
+                    if p3.poll() is None:
+                        p3.kill()
+                        p3.wait(timeout=5.0)
+
+                # 5. Database becomes refused (newer schema version): Controller #4 refuses it,
+                #    marks database unhealthy, leaves config & marker intact, Recorder keeps going.
+                raw = sqlite3.connect(db_path, isolation_level=None)
+                try:
+                    raw.execute(f"PRAGMA user_version = {SCHEMA_VERSION + 1}")
+                finally:
+                    raw.close()
+
+                p4, out4, err4 = _start_controller()
+                try:
+
+                    def _db_marked_unhealthy() -> bool:
+                        if not controller_status_path.is_file():
+                            return False
+                        try:
+                            beat = HeartbeatPayload.model_validate_json(
+                                controller_status_path.read_text(encoding="utf-8")
+                            )
+                        except Exception:
+                            return False
+                        db_comp = beat.health.get("components", {}).get("database", {})
+                        return db_comp.get("healthy") is False
+
+                    wait_until(
+                        "Controller #4 marks refused database unhealthy",
+                        _db_marked_unhealthy,
+                        timeout=10.0,
+                    )
+                    time.sleep(0.35)
+                    _assert_untouched_and_recording(
+                        cfg_bytes, cfg_stat, marker_bytes, marker_stat, first_start_count
+                    )
+
+                    p4.send_signal(signal.SIGTERM)
+                    p4.wait(timeout=10.0)
+                    assert p4.returncode == 0, _read_logs(out4, err4)
+                finally:
+                    if p4.poll() is None:
+                        p4.kill()
+                        p4.wait(timeout=5.0)
+
+                assert "database.schema_version_refused" in _read_logs(out4, err4)
+                _assert_untouched_and_recording(
+                    cfg_bytes, cfg_stat, marker_bytes, marker_stat, first_start_count
+                )
+
         assert recorder.stop(timeout=15.0) == 0

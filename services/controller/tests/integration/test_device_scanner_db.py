@@ -24,7 +24,7 @@ from silvasonic.controller.device_scanner import (
     DeviceScanner,
 )
 from silvasonic.controller.microphone_repository import upsert_microphone
-from silvasonic.controller.reconciler import ReconciliationLoop
+from silvasonic.controller.native_reconciler import NativeReconciliationLoop
 from silvasonic.core.database.session import create_station_engine
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -301,8 +301,7 @@ class TestACardUnreadableForOneScan:
         """An unreadable ``serial`` makes the card unknown, not a new, port-bound microphone."""
         cards = tmp_path / "cards"
         cards.write_text(" 2 [M500            ]: USB-Audio - Pettersson M500\n")
-        loop = ReconciliationLoop(
-            MagicMock(),
+        loop = NativeReconciliationLoop(
             device_scanner=DeviceScanner(cards_path=cards),
             interval=1.0,
             grace_period_s=0.0,

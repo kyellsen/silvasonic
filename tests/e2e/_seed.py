@@ -32,10 +32,10 @@ import yaml
 from silvasonic.birdnet.models import BIRDNET_V2_4
 from silvasonic.birdnet.service import write_clip
 from silvasonic.birdnet.species import ensure_species, label_species_id, v24_label
-from silvasonic.controller.container_spec import generate_workspace_name
 from silvasonic.controller.device_scanner import DeviceInfo
 from silvasonic.controller.microphone_repository import upsert_microphone
 from silvasonic.controller.seeder import ConfigSeeder, ProfileBootstrapper
+from silvasonic.controller.workspace_names import generate_workspace_name
 from silvasonic.core.database.analysis_models import register_analysis_model
 from silvasonic.core.database.models.detections import Detection
 from silvasonic.core.database.models.recordings import Recording

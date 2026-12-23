@@ -965,13 +965,11 @@ class TestRecorderConfigStore:
 
 @pytest.mark.unit
 class TestWorkspaceNamesExtraction:
-    """S8-1: workspace_names.py owns naming helpers and container_spec re-exports them."""
+    """S8-1: workspace_names.py owns naming helpers without container dependencies."""
 
-    def test_workspace_names_module_and_container_spec_reexport(self) -> None:
-        from silvasonic.controller import container_spec, workspace_names
+    def test_workspace_names_module_generates_expected_name(self) -> None:
+        from silvasonic.controller import workspace_names
 
-        assert workspace_names.generate_workspace_name is container_spec.generate_workspace_name
-        assert workspace_names._device_suffix is container_spec._device_suffix
         mic = _make_mic(workspace_name="")
         assert workspace_names.generate_workspace_name("ultramic_384_evo", mic) == (
             "ultramic-384-evo-cafe"

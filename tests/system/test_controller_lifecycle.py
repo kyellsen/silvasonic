@@ -1,29 +1,24 @@
-"""System lifecycle tests — Controller config lever, native Recorder, and Podman workers.
+"""System lifecycle tests — Controller config lever and native Recorder capture.
 
 Tests:
 1. ``TestSeedingAndDevicePipeline`` (no Podman needed): seeding + mocked ALSA scan +
    profile matching + DB upsert + ``MicrophoneStateEvaluator`` + ``RecorderConfigStore``.
-2. ``TestContainerLifecycle`` (real Podman): ``ContainerManager`` start/stop/sync/shutdown
-   against lightweight Tier 2 worker stand-in containers.
-3. ``TestRecorderMockCapture`` (no Podman needed): native Rust ``silvasonic-recorder``
+2. ``TestRecorderMockCapture`` (no Podman needed): native Rust ``silvasonic-recorder``
    binary with mock audio source producing lossless ``.flac`` segments.
 """
 
 from __future__ import annotations
 
-import contextlib
 from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 import soundfile as sf
-from silvasonic.controller.container_manager import ContainerManager
 from silvasonic.controller.device_scanner import DeviceScanner, UsbInfo
 from silvasonic.controller.microphone_repository import upsert_microphone
-from silvasonic.controller.podman_client import SilvasonicPodmanClient
+from silvasonic.controller.native_reconciler import MicrophoneStateEvaluator
 from silvasonic.controller.profile_matcher import ProfileMatcher
-from silvasonic.controller.reconciler import MicrophoneStateEvaluator
 from silvasonic.controller.recorder_config import RecorderConfigStore
 from silvasonic.controller.seeder import ConfigSeeder, ProfileBootstrapper
 from silvasonic.test_utils.recorder_binary import NativeRecorderProcess
@@ -32,11 +27,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from ._hw_helpers import verify_flac_integrity
 from ._system_helpers import wait_for_segments
 from .conftest import (
-    PODMAN_SOCKET,
     PRIMARY_MIC,
-    SOCKET_AVAILABLE,
     TEST_RUN_ID,
-    make_worker_test_spec,
     seed_test_defaults,
     seed_test_profile,
 )
@@ -175,164 +167,6 @@ class TestSeedingAndDevicePipeline:
         sync_res = store.sync(matching)
         assert sync_res.written == frozenset({MOCK_STABLE_ID})
         assert (tmp_path / "config" / "recorder" / f"{MOCK_STABLE_ID}.json").is_file()
-
-
-@pytest.mark.skipif(
-    not SOCKET_AVAILABLE,
-    reason=f"Podman socket not found at {PODMAN_SOCKET}",
-)
-@pytest.mark.timeout(60)
-class TestContainerLifecycle:
-    """Verify real Podman Tier 2 worker container start/stop/reconcile."""
-
-    def test_start_and_stop_worker(
-        self,
-        tmp_path: Path,
-        system_network: str,
-    ) -> None:
-        """Start a Tier 2 worker container, verify it runs, stop and remove it."""
-        container_name = f"silvasonic-birdnet-system-test-lifecycle-{TEST_RUN_ID}"
-        workspace = tmp_path / "worker" / "lifecycle"
-        workspace.mkdir(parents=True, exist_ok=True)
-        spec = make_worker_test_spec(
-            container_name,
-            "system-test-lifecycle",
-            workspace,
-            network=system_network,
-        )
-
-        client = SilvasonicPodmanClient(
-            socket_path=PODMAN_SOCKET,
-            max_retries=2,
-            retry_delay=0.5,
-        )
-        client.connect()
-
-        try:
-            mgr = ContainerManager(client, owner_profile=f"controller-test-{TEST_RUN_ID}")
-
-            info = mgr.start(spec)
-            assert info is not None, "start() must return container info"
-            assert info.get("name") == container_name
-
-            running = mgr.get(container_name)
-            assert running is not None, "Container must be visible after start"
-
-            managed = mgr.list_managed()
-            managed_names = [str(c.get("name", "")) for c in managed]
-            assert container_name in managed_names
-
-            assert mgr.stop(container_name) is True
-            assert mgr.remove(container_name) is True
-            assert mgr.get(container_name) is None
-        finally:
-            with contextlib.suppress(Exception):
-                client.containers.get(container_name).remove(force=True)
-            client.close()
-
-    def test_sync_state_starts_and_stops(
-        self,
-        tmp_path: Path,
-        system_network: str,
-    ) -> None:
-        """sync_state() starts missing and stops orphaned worker containers."""
-        name_desired = f"silvasonic-birdnet-system-test-desired-{TEST_RUN_ID}"
-        name_orphan = f"silvasonic-birdnet-system-test-orphan-{TEST_RUN_ID}"
-
-        workspace_d = tmp_path / "worker" / "desired"
-        workspace_d.mkdir(parents=True, exist_ok=True)
-        workspace_o = tmp_path / "worker" / "orphan"
-        workspace_o.mkdir(parents=True, exist_ok=True)
-
-        spec_desired = make_worker_test_spec(
-            name_desired,
-            "desired-worker",
-            workspace_d,
-            network=system_network,
-        )
-        spec_orphan = make_worker_test_spec(
-            name_orphan,
-            "orphan-worker",
-            workspace_o,
-            network=system_network,
-        )
-
-        client = SilvasonicPodmanClient(
-            socket_path=PODMAN_SOCKET,
-            max_retries=2,
-            retry_delay=0.5,
-        )
-        client.connect()
-
-        try:
-            mgr = ContainerManager(client, owner_profile=f"controller-test-{TEST_RUN_ID}")
-
-            mgr.start(spec_orphan)
-            assert mgr.get(name_orphan) is not None
-
-            actual = mgr.list_managed()
-            mgr.sync_state(desired=[spec_desired], actual=actual)
-
-            assert mgr.get(name_desired) is not None, "desired must be started"
-            assert mgr.get(name_orphan) is None, "orphan must be removed"
-
-            mgr.stop(name_desired)
-            mgr.remove(name_desired)
-        finally:
-            for name in [name_desired, name_orphan]:
-                with contextlib.suppress(Exception):
-                    client.containers.get(name).remove(force=True)
-            client.close()
-
-    def test_graceful_shutdown_stops_all(
-        self,
-        tmp_path: Path,
-        system_network: str,
-    ) -> None:
-        """Simulated graceful shutdown stops all managed Tier 2 worker containers."""
-        names = [
-            f"silvasonic-birdnet-system-test-shutdown-a-{TEST_RUN_ID}",
-            f"silvasonic-birdnet-system-test-shutdown-b-{TEST_RUN_ID}",
-        ]
-
-        client = SilvasonicPodmanClient(
-            socket_path=PODMAN_SOCKET,
-            max_retries=2,
-            retry_delay=0.5,
-        )
-        client.connect()
-
-        try:
-            mgr = ContainerManager(client, owner_profile=f"controller-test-{TEST_RUN_ID}")
-            for i, name in enumerate(names):
-                workspace = tmp_path / "worker" / f"shutdown-{i}"
-                workspace.mkdir(parents=True, exist_ok=True)
-                spec = make_worker_test_spec(
-                    name,
-                    f"shutdown-worker-{i}",
-                    workspace,
-                    network=system_network,
-                )
-                mgr.start(spec)
-
-            managed = mgr.list_managed()
-            managed_names = [str(c.get("name", "")) for c in managed]
-            for name in names:
-                assert name in managed_names
-
-            for c in managed:
-                cname = str(c.get("name", ""))
-                if cname in names:
-                    mgr.stop(cname)
-                    mgr.remove(cname)
-
-            for name in names:
-                assert mgr.get(name) is None
-        finally:
-            for name in names:
-                with contextlib.suppress(Exception):
-                    client.containers.get(name).remove(force=True)
-            client.close()
 
 
 @pytest.mark.timeout(60)

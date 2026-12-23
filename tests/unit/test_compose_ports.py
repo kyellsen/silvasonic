@@ -77,3 +77,36 @@ class TestContainerPortIsPinned:
         """The healthcheck probes the port the service listens on."""
         service = _service(name)
         assert _environment(service)[variable] == _healthcheck_port(service)
+
+
+@pytest.mark.unit
+def test_controller_healthcheck_enables_native_http_health(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When compose probes Controller's HTTP /healthy endpoint, its env enables it.
+
+    NativeControllerService opens zero TCP ports unless
+    ``SILVASONIC_HEALTH_HTTP_ENABLED`` is truthy (ADR-0042 §2.4).  If
+    ``compose.yml`` probes ``http://localhost:<port>/healthy`` without enabling
+    it, ``controller`` never becomes healthy and services waiting on
+    ``condition: service_healthy`` never start.
+    """
+    from silvasonic.controller.native_service import (
+        HEALTH_HTTP_ENABLED_ENV,
+        _is_native_health_http_enabled,
+    )
+
+    service = _service("controller")
+    test = service["healthcheck"]["test"]
+    command = " ".join(str(part) for part in test) if isinstance(test, list) else str(test)
+    assert "/healthy" in command
+
+    env = _environment(service)
+    monkeypatch.delenv(HEALTH_HTTP_ENABLED_ENV, raising=False)
+    if HEALTH_HTTP_ENABLED_ENV in env:
+        monkeypatch.setenv(HEALTH_HTTP_ENABLED_ENV, env[HEALTH_HTTP_ENABLED_ENV])
+
+    assert _is_native_health_http_enabled() is True, (
+        "compose.yml probes controller's HTTP /healthy endpoint, so "
+        f"services.controller.environment must set {HEALTH_HTTP_ENABLED_ENV} to a truthy value"
+    )

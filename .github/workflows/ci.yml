@@ -44,6 +44,7 @@ jobs:
       need_images: ${{ steps.plan.outputs.need_images }}
       need_recorder: ${{ steps.plan.outputs.need_recorder }}
       need_e2e: ${{ steps.plan.outputs.need_e2e }}
+      need_web_build: ${{ steps.plan.outputs.need_web_build }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -270,13 +271,13 @@ jobs:
           python3 scripts/pull_images.py --no-browser
 
       - name: Setup pnpm
-        if: needs.plan.outputs.need_e2e == 'true'
+        if: needs.plan.outputs.need_web_build == 'true'
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           package_json_file: web/package.json
 
       - name: Setup Node
-        if: needs.plan.outputs.need_e2e == 'true'
+        if: needs.plan.outputs.need_web_build == 'true'
         # zizmor: ignore[cache-poisoning] -- ci.yml is read-only and publishes no artifacts
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -285,7 +286,7 @@ jobs:
           cache-dependency-path: web/pnpm-lock.yaml
 
       - name: Install and build the Station app
-        if: needs.plan.outputs.need_e2e == 'true'
+        if: needs.plan.outputs.need_web_build == 'true'
         # Native smoke (test_native_health.py) and E2E (test_app_recorded.py,
         # test_native_app_on_stack.py) serve web/build/ through native Caddy
         # and run web/'s Playwright specs with web/node_modules. The skipped

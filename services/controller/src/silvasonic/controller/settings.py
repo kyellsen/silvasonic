@@ -1,10 +1,11 @@
 """Pydantic settings for the Controller service.
 
 All fields read from ``SILVASONIC_*`` environment variables at startup.
-See ``.env.example`` for documentation on each variable.
+Unknown ``SILVASONIC_*`` variables (including legacy container-era variables
+such as ``SILVASONIC_CONTROLLER_MODE`` or ``SILVASONIC_REDIS_URL`` that an
+existing station's environment may still carry) are ignored so the Controller
+starts cleanly in its single native mode.
 """
-
-from typing import Literal
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -16,39 +17,29 @@ class ControllerSettings(BaseSettings):
     with sensible defaults for development.
     """
 
-    model_config = SettingsConfigDict(env_prefix="SILVASONIC_")
-
-    # --- Mode ---
-
-    # Runtime orchestration mode: "container" (legacy Podman/Redis, E-5 default)
-    # or "native" (Stage 2 pure-native config + presence-only worker markers).
-    CONTROLLER_MODE: Literal["container", "native"] = "container"
+    model_config = SettingsConfigDict(env_prefix="SILVASONIC_", extra="ignore")
 
     # --- Service Infrastructure ---
 
-    # TCP port for the /healthy endpoint (compose.yml exposes this)
+    # Optional TCP port when SILVASONIC_HEALTH_HTTP_ENABLED=true (off by default).
     CONTROLLER_PORT: int = 9100
 
-    # Redis connection URL for heartbeats and Pub/Sub messaging
-    REDIS_URL: str = "redis://localhost:6379/0"
+    # --- Status File Heartbeat ---
 
-    # --- Heartbeat ---
-
-    # How often (seconds) to publish a heartbeat to Redis.
-    # Lower = faster dashboard updates, higher = less Redis traffic.
+    # How often (seconds) to refresh <runtime>/controller/status.json.
     # Range: 1-60.  Default 10 is a good balance.
     HEARTBEAT_INTERVAL_S: float = 10.0
 
     # --- Reconciliation Loop ---
 
-    # How often (seconds) the controller checks desired vs actual container state.
-    # Lower = faster reaction to device changes, higher = less CPU.
+    # How often (seconds) the controller reconciles hardware, Recorder configs,
+    # and worker activation markers.
     # Range: 0.5-10.  Default 1.0 is responsive without busy-looping.
     RECONCILE_INTERVAL_S: float = 1.0
 
     # How long (seconds) to wait before marking a missing microphone disconnected.
     # Debounces momentary USB hotplugging or 'flapping'.
-    # Default: 3.0 allows for quick ALSA reinits without destroying the running container.
+    # Default: 3.0 allows for quick ALSA reinits without removing the Recorder config.
     DEVICE_OFFLINE_GRACE_PERIOD_S: float = 3.0
 
     # --- Logging: Two-Phase Strategy ---
@@ -61,16 +52,12 @@ class ControllerSettings(BaseSettings):
     CONTROLLER_LOG_STARTUP_S: float = 300.0
 
     # Interval (seconds) between steady-state log summaries.
-    # Each summary includes reconciliation stats, container counts, and uptime.
+    # Each summary includes reconciliation stats, Recorder/worker counts, and uptime.
     # Range: 60-3600.  Default 300 (5 min) provides regular visibility.
     CONTROLLER_LOG_SUMMARY_INTERVAL_S: float = 300.0
 
     # --- Background Monitor Intervals ---
 
-    # How often (seconds) to check Database and Podman connectivity.
-    # Range: 5-60.  Default 10 keeps dashboards responsive.
+    # How often (seconds) to check SQLite connectivity.
+    # Range: 5-60.  Default 10 keeps status reporting responsive.
     CONTROLLER_MONITOR_POLL_INTERVAL_S: float = 10.0
-
-    # How often (seconds) the LogForwarder polls for new/removed containers.
-    # Range: 0.5-10.  Default 1.0 provides near real-time log streaming.
-    LOG_FORWARDER_POLL_INTERVAL_S: float = 1.0

@@ -1,8 +1,6 @@
-"""Shared reconciliation core and pure-native Controller loop (ADR-0042 §2.5).
+"""Pure-native Controller reconciliation core and loop (ADR-0042 §2.5).
 
-This module contains the single reconciliation core shared by both native mode
-(:class:`NativeReconciliationLoop`) and container mode
-(:class:`silvasonic.controller.reconciler.ReconciliationLoop`):
+This module contains the native Controller's reconciliation components:
 
 1. :class:`MicrophoneStateEvaluator` — evaluates eligible microphones from SQLite
    and builds contract-valid ``RecorderConfig`` objects while preserving K-01
@@ -20,11 +18,9 @@ This module contains the single reconciliation core shared by both native mode
 from __future__ import annotations
 
 import asyncio
-import sys
 import time as time
-from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, NoReturn
+from typing import TYPE_CHECKING, NoReturn
 
 import structlog
 from pydantic import ValidationError
@@ -79,7 +75,6 @@ UNHEALTHY_AFTER_FAILED_CYCLES = 3
 #: A cycle running this long is logged once (``reconciler.cycle_slow``).
 CYCLE_SLOW_S = 10.0
 #: A cycle running this long turns the ``reconciler`` component unhealthy.
-#: Above the longest single Podman call (a start may take 120 s to answer).
 CYCLE_STUCK_S = 180.0
 #: How often the watchdog looks at the running cycle.
 CYCLE_WATCH_INTERVAL_S = 5.0
@@ -129,8 +124,6 @@ class MicrophoneStateEvaluator:
     # scan to claim their workspace_name (distinct from invalid configs in health).
     awaiting_workspace_ids: frozenset[str] = frozenset()
 
-    _module_name: ClassVar[str] = __name__
-
     def __init__(self) -> None:
         """Initialize with empty rate-limiting sets for warnings."""
         self._warned_profiles: set[str] = set()
@@ -138,26 +131,12 @@ class MicrophoneStateEvaluator:
         self._held: dict[tuple[str, str], int] = {}
         self._held_now: dict[tuple[str, str], int] = {}
 
-    def _mod(self) -> Any:
-        return sys.modules[self._module_name]
-
-    def _log(self) -> Any:
-        """Return the module logger for this evaluator's mode."""
-        return self._mod().log
-
-    def _build_recorder_config(
-        self, microphone: Microphone, profile: MicProfileDB
-    ) -> RecorderConfig:
-        """Build one ``RecorderConfig`` through this evaluator's module binding."""
-        return self._mod().build_recorder_config(microphone, profile)
-
     async def evaluate(self, session: AsyncSession) -> list[RecorderConfig]:
         """Query eligible microphones and build native ``RecorderConfig`` objects.
 
         Returns:
             List of contract-valid ``RecorderConfig`` objects to sync to disk.
         """
-        logger = self._log()
         stmt = select(Microphone).where(
             and_(
                 Microphone.connection_state == "connected",
@@ -183,14 +162,14 @@ class MicrophoneStateEvaluator:
                 failed.add(microphone.hardware_id)
                 cache_key = f"{microphone.hardware_id}:{microphone.profile_slug}"
                 if cache_key not in self._warned_profiles:
-                    logger.warning(
+                    log.warning(
                         "reconciler.missing_profile",
                         hardware_id=microphone.hardware_id,
                         slug=microphone.profile_slug,
                     )
                     self._warned_profiles.add(cache_key)
                 else:
-                    logger.debug(
+                    log.debug(
                         "reconciler.missing_profile",
                         hardware_id=microphone.hardware_id,
                         slug=microphone.profile_slug,
@@ -210,12 +189,12 @@ class MicrophoneStateEvaluator:
                 continue
 
             try:
-                cfg = self._build_recorder_config(microphone, profile)
+                cfg = build_recorder_config(microphone, profile)
             except Exception:
                 # A profile whose config no longer validates must not remove a
                 # Recorder's existing valid config file (K-01)
                 failed.add(microphone.hardware_id)
-                logger.exception(
+                log.exception(
                     "reconciler.config_build_failed",
                     hardware_id=microphone.hardware_id,
                 )
@@ -226,7 +205,7 @@ class MicrophoneStateEvaluator:
         self.failed_hardware_ids = frozenset(failed)
         self.awaiting_workspace_ids = frozenset(awaiting_workspace)
         self._release_holds({m.hardware_id for m, _ in built} - failed)
-        logger.debug("reconciler.evaluated", eligible_count=len(configs))
+        log.debug("reconciler.evaluated", eligible_count=len(configs))
         return configs
 
     def _one_config_per_workspace(
@@ -256,22 +235,20 @@ class MicrophoneStateEvaluator:
         self, event: str, microphone: Microphone, *, warn_after: int, **facts: object
     ) -> None:
         """Log a held microphone: a warning each time it enters the hold."""
-        logger = self._log()
         key = (event, microphone.hardware_id)
         cycles = self._held.get(key, 0) + 1
         self._held_now[key] = cycles
         if cycles == warn_after:
-            logger.warning(event, hardware_id=microphone.hardware_id, cycles=cycles, **facts)
+            log.warning(event, hardware_id=microphone.hardware_id, cycles=cycles, **facts)
         elif cycles == 1:
-            logger.info(event, hardware_id=microphone.hardware_id, cycles=cycles, **facts)
+            log.info(event, hardware_id=microphone.hardware_id, cycles=cycles, **facts)
         else:
-            logger.debug(event, hardware_id=microphone.hardware_id, cycles=cycles, **facts)
+            log.debug(event, hardware_id=microphone.hardware_id, cycles=cycles, **facts)
 
     def _release_holds(self, recording: set[str]) -> None:
         """Forget the holds this ``evaluate()`` did not see again."""
-        logger = self._log()
         for event, hardware_id in self._held.keys() - self._held_now.keys():
-            logger.info(
+            log.info(
                 "reconciler.microphone_released"
                 if hardware_id in recording
                 else "reconciler.microphone_hold_ended",
@@ -354,14 +331,12 @@ class StatusFilesMonitor:
 
 
 class ReconciliationCore:
-    """Shared reconciliation core used by both native and container modes.
+    """Reconciliation core for the native Controller.
 
     Owns hardware USB scanning, profile matching, microphone upsert, disconnect
     hysteresis, atomic ``recorder-config`` syncing, native Recorder health
     monitoring, and cycle timing / slow-stuck detection.
     """
-
-    _module_name: ClassVar[str] = __name__
 
     def __init__(
         self,
@@ -403,7 +378,7 @@ class ReconciliationCore:
         # Changes of the scan's state in a row, for the damped log, and when
         # the last one was (monotonic)
         self._scan_changes = 0
-        self._scan_changed_at = -self._scan_quiet_s()
+        self._scan_changed_at = -SCAN_QUIET_S
         self._trigger_event = asyncio.Event()
         self._stats: ControllerStats | None = None
         self._health: HealthMonitor | None = None
@@ -413,49 +388,6 @@ class ReconciliationCore:
         # Whether the running cycle was already reported slow / stuck
         self._cycle_slow_reported = False
         self._cycle_stuck_reported = False
-
-    # ------------------------------------------------------------------
-    # Module-bound lookups (one copy shared across native & container modes)
-    # ------------------------------------------------------------------
-
-    def _mod(self) -> Any:
-        return sys.modules[self._module_name]
-
-    def _get_session(self) -> Any:
-        return self._mod().get_session()
-
-    async def _upsert_microphone(
-        self,
-        device_info: DeviceInfo,
-        session: AsyncSession,
-        *,
-        profile_slug: str | None = None,
-        enrollment_state: str = "pending",
-    ) -> Microphone:
-        return await self._mod().upsert_microphone(
-            device_info,
-            session,
-            profile_slug=profile_slug,
-            enrollment_state=enrollment_state,
-        )
-
-    def _monotonic(self) -> float:
-        return float(self._mod().time.monotonic())
-
-    async def _to_thread(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-        return await self._mod().asyncio.to_thread(fn, *args, **kwargs)
-
-    def _cycle_slow_s(self) -> float:
-        return float(self._mod().CYCLE_SLOW_S)
-
-    def _cycle_stuck_s(self) -> float:
-        return float(self._mod().CYCLE_STUCK_S)
-
-    def _cycle_watch_interval_s(self) -> float:
-        return float(self._mod().CYCLE_WATCH_INTERVAL_S)
-
-    def _scan_quiet_s(self) -> float:
-        return float(self._mod().SCAN_QUIET_S)
 
     # ------------------------------------------------------------------
     # Stats, health, and scan-error reporting
@@ -495,8 +427,8 @@ class ReconciliationCore:
 
     def _log_scan_change(self) -> bool:
         """Return whether to log this change of the scan's state (power-of-2 damped)."""
-        now = self._monotonic()
-        if now - self._scan_changed_at >= self._scan_quiet_s():
+        now = time.monotonic()
+        if now - self._scan_changed_at >= SCAN_QUIET_S:
             self._scan_changes = 0
         self._scan_changed_at = now
         self._scan_changes += 1
@@ -545,7 +477,7 @@ class ReconciliationCore:
 
     async def _run_cycle_once(self) -> None:
         """Execute exactly one reconciliation cycle and record stats/progress."""
-        self._cycle_started = self._monotonic()
+        self._cycle_started = time.monotonic()
         self._cycle_slow_reported = False
         self._cycle_stuck_reported = False
         try:
@@ -570,10 +502,10 @@ class ReconciliationCore:
         self._cycle_started = None
         if started is None:
             return
-        duration_s = round(self._monotonic() - started, 1)
+        duration_s = round(time.monotonic() - started, 1)
         if self._cycle_stuck_reported:
             log.warning("reconciler.cycle_recovered", duration_s=duration_s)
-        elif duration_s >= self._cycle_slow_s() and not self._cycle_slow_reported:
+        elif duration_s >= CYCLE_SLOW_S and not self._cycle_slow_reported:
             log.warning("reconciler.cycle_slow", duration_s=duration_s)
 
     def check_cycle(self) -> None:
@@ -581,11 +513,11 @@ class ReconciliationCore:
         started = self._cycle_started
         if started is None:
             return
-        running_s = self._monotonic() - started
-        if running_s >= self._cycle_slow_s() and not self._cycle_slow_reported:
+        running_s = time.monotonic() - started
+        if running_s >= CYCLE_SLOW_S and not self._cycle_slow_reported:
             self._cycle_slow_reported = True
             log.warning("reconciler.cycle_slow", running_s=round(running_s, 1))
-        if running_s >= self._cycle_stuck_s():
+        if running_s >= CYCLE_STUCK_S:
             if not self._cycle_stuck_reported:
                 self._cycle_stuck_reported = True
                 log.error("reconciler.cycle_stuck", running_s=round(running_s, 1))
@@ -597,7 +529,7 @@ class ReconciliationCore:
     async def _watch_cycles(self) -> NoReturn:
         """Call :meth:`check_cycle` every ``CYCLE_WATCH_INTERVAL_S``."""
         while True:
-            await asyncio.sleep(self._cycle_watch_interval_s())
+            await asyncio.sleep(CYCLE_WATCH_INTERVAL_S)
             try:
                 self.check_cycle()
             except Exception:
@@ -637,7 +569,7 @@ class ReconciliationCore:
         sync_error: str | None = None
         try:
             scan_ok = not scan_failed and not self._unknown_cards
-            sync_result = await self._to_thread(
+            sync_result = await asyncio.to_thread(
                 self._recorder_config_store.sync,
                 desired_recorders,
                 preserve_ids=self._evaluator.failed_hardware_ids,
@@ -650,7 +582,7 @@ class ReconciliationCore:
             sync_error = str(exc)[:200]
             log.exception("reconciler.recorder_config_sync_failed")
 
-        recorder_obs = await self._to_thread(
+        recorder_obs = await asyncio.to_thread(
             self._recorder_health.check,
             [cfg.instance_id for cfg in desired_recorders],
         )
@@ -676,7 +608,7 @@ class ReconciliationCore:
         if self._scanner is None:
             return 0
 
-        scan = await self._to_thread(self._scanner.scan)
+        scan = await asyncio.to_thread(self._scanner.scan)
         devices = scan.devices
         scan_health_changed = False
         if scan.unknown_cards != self._unknown_cards:
@@ -703,7 +635,7 @@ class ReconciliationCore:
         if scan_health_changed:
             self._report_scan()
 
-        async with self._get_session() as session:
+        async with get_session() as session:
             await self._upsert_detected_devices(devices, session)
             if not scan.unknown_cards:
                 present_ids = {d.stable_device_id for d in devices} | set(
@@ -738,7 +670,7 @@ class ReconciliationCore:
                 profile_slug = None
                 enrollment = "pending"
 
-            await self._upsert_microphone(
+            await upsert_microphone(
                 device_info,
                 session,
                 profile_slug=profile_slug,
@@ -751,7 +683,7 @@ class ReconciliationCore:
         session: AsyncSession,
     ) -> None:
         """Mark connected microphones disconnected once missing past grace period."""
-        now = self._monotonic()
+        now = time.monotonic()
 
         reappeared_ids = current_ids.intersection(self._missing_microphones)
         for device_id in reappeared_ids:
@@ -866,7 +798,7 @@ class NativeReconciliationLoop(ReconciliationCore):
         desired_recorders: list[RecorderConfig] = []
         module_states: WorkerModuleStates | None = None
         modules_error: str | None = None
-        async with self._get_session() as session:
+        async with get_session() as session:
             try:
                 desired_recorders = await self._evaluator.evaluate(session)
             except Exception:
@@ -912,7 +844,7 @@ class NativeReconciliationLoop(ReconciliationCore):
             )
 
         # Step 5: Read-only observability over /run/silvasonic/*/status.json.
-        sf_healthy, sf_details = await self._to_thread(self._status_files_monitor.check)
+        sf_healthy, sf_details = await asyncio.to_thread(self._status_files_monitor.check)
         if self._health is not None:
             self._health.update_status("status_files", sf_healthy, sf_details, required=False)
 
@@ -924,7 +856,7 @@ class NativeReconciliationLoop(ReconciliationCore):
         sync_error: str | None = None
         sync_failed: frozenset[str] = frozenset()
         try:
-            result = await self._to_thread(
+            result = await asyncio.to_thread(
                 self._worker_marker_store.sync,
                 module_states.enabled,
                 preserve_workers=module_states.missing,

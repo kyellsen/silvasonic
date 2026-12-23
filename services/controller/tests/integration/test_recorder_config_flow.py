@@ -1,25 +1,22 @@
 """Integration tests: Controller config-file lever and status-file health (rc2 R1).
 
 Exercises real SQLite DB, DeviceScanner, ProfileMatcher, MicrophoneStateEvaluator,
-RecorderConfigStore, RecorderHealthMonitor, and ReconciliationLoop with a fake
-ContainerManager asserting zero Podman calls for any Recorder.
+RecorderConfigStore, RecorderHealthMonitor, and NativeReconciliationLoop.
 """
 
 from __future__ import annotations
 
 import time
 from pathlib import Path
-from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 from silvasonic.controller.device_scanner import DeviceInfo, DeviceScanner, ScanResult
+from silvasonic.controller.native_reconciler import NativeReconciliationLoop
 from silvasonic.controller.profile_matcher import ProfileMatcher
-from silvasonic.controller.reconciler import ReconciliationLoop
 from silvasonic.controller.recorder_config import RecorderConfigStore
 from silvasonic.controller.recorder_health import RecorderHealthMonitor
-from silvasonic.controller.seeder import ConfigSeeder, ProfileBootstrapper
-from silvasonic.controller.worker_evaluator import SystemWorkerEvaluator
+from silvasonic.controller.seeder import ConfigSeeder, ModuleSeeder, ProfileBootstrapper
 from silvasonic.core.database.models.profiles import MicrophoneProfile as MicProfileDB
 from silvasonic.core.database.models.system import Microphone, SettingsSection
 from silvasonic.core.database.session import get_session
@@ -55,11 +52,6 @@ class _FakeScanner(DeviceScanner):
 
     def scan(self) -> ScanResult:
         return ScanResult(devices=list(self.devices))
-
-
-class _NoWorkers(SystemWorkerEvaluator):
-    async def evaluate(self, session: Any) -> list[Any]:
-        return []
 
 
 def _write_recording_status(runtime: Path, instance_id: str, *, revision: int = 1) -> Path:
@@ -98,21 +90,20 @@ class TestRecorderConfigLeverFlow:
         async with get_session() as session:
             await ConfigSeeder().seed(session)
             await ProfileBootstrapper().seed(session)
+            await ModuleSeeder().seed(session)
             await session.commit()
 
         config_dir = tmp_path / "workspace" / "config" / "recorder"
         scanner = _FakeScanner([MIC_A, MIC_B])
-        mgr = MagicMock()
-        mgr.list_managed.return_value = []
-        mgr.sync_state.return_value = set()
 
         health = HealthMonitor()
-        loop = ReconciliationLoop(
-            mgr,
+        loop = NativeReconciliationLoop(
             device_scanner=scanner,
             profile_matcher=ProfileMatcher(),
-            sys_evaluator=_NoWorkers(),
-            recorder_config_store=RecorderConfigStore(config_dir),
+            recorder_config_store=RecorderConfigStore(
+                config_dir, recorder_dir=tmp_path / "workspace" / "recorder"
+            ),
+            worker_markers_dir=tmp_path / "workspace" / "config" / "modules",
             runtime_path=runtime_dir,
             interval=1.0,
             grace_period_s=0.05,
@@ -137,10 +128,6 @@ class TestRecorderConfigLeverFlow:
         assert cfg_b.device.kind == "usb_port"
         assert cfg_a.output_format == "flac"
         assert cfg_b.output_format == "flac"
-
-        # Controller passed ZERO Recorder specs or containers to Podman.
-        assert mgr.sync_state.call_args.args == ([], [])
-        mgr.stop_and_remove.assert_not_called()
 
         # 2. Second cycle with unchanged state writes neither file.
         ino_a, ino_b = file_a.stat().st_ino, file_b.stat().st_ino
@@ -194,10 +181,6 @@ class TestRecorderConfigLeverFlow:
         await loop._reconcile_once()
         assert not file_b.exists()
 
-        # Still zero Recorder specs or containers passed to Podman across the entire lifecycle.
-        assert mgr.sync_state.call_args_list
-        assert all(c.args == ([], []) for c in mgr.sync_state.call_args_list)
-        mgr.stop_and_remove.assert_not_called()
         # No non-dot config files or stray temp files remain in config_dir.
         assert [p for p in config_dir.iterdir() if not p.name.startswith(".")] == []
         assert [p for p in config_dir.iterdir() if p.name.endswith(".tmp")] == []
@@ -208,12 +191,10 @@ class TestRecorderConfigLeverFlow:
         async with get_session() as session:
             await ConfigSeeder().seed(session)
             await ProfileBootstrapper().seed(session)
+            await ModuleSeeder().seed(session)
             await session.commit()
 
         config_dir = tmp_path / "workspace" / "config" / "recorder"
-        mgr = MagicMock()
-        mgr.list_managed.return_value = []
-        mgr.sync_state.return_value = set()
 
         mono_now = 100.0
         recorder_health = RecorderHealthMonitor(
@@ -221,12 +202,14 @@ class TestRecorderConfigLeverFlow:
             freshness=Freshness(monotonic=lambda: mono_now),
         )
         health = HealthMonitor()
-        loop = ReconciliationLoop(
-            mgr,
+        loop = NativeReconciliationLoop(
             device_scanner=_FakeScanner([MIC_A]),
             profile_matcher=ProfileMatcher(),
-            sys_evaluator=_NoWorkers(),
-            recorder_config_store=RecorderConfigStore(config_dir),
+            recorder_config_store=RecorderConfigStore(
+                config_dir, recorder_dir=tmp_path / "workspace" / "recorder"
+            ),
+            worker_markers_dir=tmp_path / "workspace" / "config" / "modules",
+            runtime_path=runtime_dir,
             recorder_health=recorder_health,
             interval=1.0,
         )
@@ -259,31 +242,25 @@ class TestRecorderConfigLeverFlow:
         assert health.get_status()["components"]["recorders"]["healthy"] is False
         assert "stale" in health.get_status()["components"]["recorders"]["details"]
 
-        # Zero Recorder specs or containers passed to Podman across all unhealthy transitions.
-        assert mgr.sync_state.call_args_list
-        assert all(c.args == ([], []) for c in mgr.sync_state.call_args_list)
-        mgr.stop_and_remove.assert_not_called()
-
     async def test_replug_reactivates_same_device_with_bumped_revision(
         self, tmp_path: Path, runtime_dir: Path
     ) -> None:
         async with get_session() as session:
             await ConfigSeeder().seed(session)
             await ProfileBootstrapper().seed(session)
+            await ModuleSeeder().seed(session)
             await session.commit()
 
         config_dir = tmp_path / "workspace" / "config" / "recorder"
         scanner = _FakeScanner([MIC_A])
-        mgr = MagicMock()
-        mgr.list_managed.return_value = []
-        mgr.sync_state.return_value = set()
 
-        loop = ReconciliationLoop(
-            mgr,
+        loop = NativeReconciliationLoop(
             device_scanner=scanner,
             profile_matcher=ProfileMatcher(),
-            sys_evaluator=_NoWorkers(),
-            recorder_config_store=RecorderConfigStore(config_dir),
+            recorder_config_store=RecorderConfigStore(
+                config_dir, recorder_dir=tmp_path / "workspace" / "recorder"
+            ),
+            worker_markers_dir=tmp_path / "workspace" / "config" / "modules",
             runtime_path=runtime_dir,
             interval=1.0,
             grace_period_s=0.05,
@@ -313,6 +290,7 @@ class TestRecorderConfigLeverFlow:
         async with get_session() as session:
             await ConfigSeeder().seed(session)
             await ProfileBootstrapper().seed(session)
+            await ModuleSeeder().seed(session)
             await session.flush()
             rec = await session.get(SettingsSection, "recording")
             assert rec is not None
@@ -320,16 +298,14 @@ class TestRecorderConfigLeverFlow:
             await session.commit()
 
         config_dir = tmp_path / "workspace" / "config" / "recorder"
-        mgr = MagicMock()
-        mgr.list_managed.return_value = []
-        mgr.sync_state.return_value = set()
 
-        loop = ReconciliationLoop(
-            mgr,
+        loop = NativeReconciliationLoop(
             device_scanner=_FakeScanner([MIC_A]),
             profile_matcher=ProfileMatcher(),
-            sys_evaluator=_NoWorkers(),
-            recorder_config_store=RecorderConfigStore(config_dir),
+            recorder_config_store=RecorderConfigStore(
+                config_dir, recorder_dir=tmp_path / "workspace" / "recorder"
+            ),
+            worker_markers_dir=tmp_path / "workspace" / "config" / "modules",
             runtime_path=runtime_dir,
             interval=1.0,
         )
@@ -350,6 +326,7 @@ class TestRecorderConfigLeverFlow:
         async with get_session() as session:
             await ConfigSeeder().seed(session)
             await ProfileBootstrapper().seed(session)
+            await ModuleSeeder().seed(session)
             await session.commit()
 
         unknown = DeviceInfo(
@@ -362,16 +339,14 @@ class TestRecorderConfigLeverFlow:
             usb_bus_path="1-4",
         )
         config_dir = tmp_path / "workspace" / "config" / "recorder"
-        mgr = MagicMock()
-        mgr.list_managed.return_value = []
-        mgr.sync_state.return_value = set()
 
-        loop = ReconciliationLoop(
-            mgr,
+        loop = NativeReconciliationLoop(
             device_scanner=_FakeScanner([unknown]),
             profile_matcher=ProfileMatcher(),
-            sys_evaluator=_NoWorkers(),
-            recorder_config_store=RecorderConfigStore(config_dir),
+            recorder_config_store=RecorderConfigStore(
+                config_dir, recorder_dir=tmp_path / "workspace" / "recorder"
+            ),
+            worker_markers_dir=tmp_path / "workspace" / "config" / "modules",
             runtime_path=runtime_dir,
             interval=1.0,
         )

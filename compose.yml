@@ -117,15 +117,15 @@ services:
     cpus: 1.0
     env_file: .env
     environment:
-      SILVASONIC_CONTAINER_SOCKET: /var/run/container.sock
       SILVASONIC_NETWORK: silvasonic-net
       SILVASONIC_REDIS_URL: redis://redis:6379/0
       SILVASONIC_CONTROLLER_PORT: "9100"  # Container port; .env picks the host port
+      # NativeControllerService opens no TCP port by default (ADR-0042 §2.4);
+      # Compose probes http://localhost:9100/healthy so it enables HTTP health here.
+      SILVASONIC_HEALTH_HTTP_ENABLED: "true"
       SILVASONIC_DB_PATH: /data/database/silvasonic.db
       SILVASONIC_RECORDER_CONFIG_DIR: /data/config/recorder
       SILVASONIC_RUNTIME_PATH: /run/silvasonic
-      # Where Podman finds it, for the Tier 2 containers' mounts
-      SILVASONIC_RUNTIME_HOST_PATH: ${SILVASONIC_RUNTIME_PATH}
     ports:
       - "${SILVASONIC_INTERNAL_BIND_ADDRESS:-127.0.0.1}:${SILVASONIC_CONTROLLER_PORT:-9100}:9100"
     volumes:
@@ -135,7 +135,6 @@ services:
       - ${SILVASONIC_WORKSPACE_PATH}/controller:/app/workspace:z
       # Native Recorder config files written atomically by the Controller (ADR-0042, ADR-0051).
       - ${SILVASONIC_WORKSPACE_PATH}/config/recorder:/data/config/recorder:z
-      - ${SILVASONIC_PODMAN_SOCKET}:/var/run/container.sock:z
       - ${SILVASONIC_RUNTIME_PATH}:/run/silvasonic:z  # Runtime directory (ADR-0041)
       - ./config:/app/config:ro,z  # Factory defaults + microphone profiles
     depends_on:
@@ -227,16 +226,15 @@ services:
       timeout: 5s
       retries: 5
       start_period: 10s
-    # Resource Limits & QoS (ADR-0020) — template only. The Controller's worker
-    # registry holds the values a station runs with; a unit test keeps these
-    # equal to them (tests/unit/test_compose_limits.py).
+    # Resource Limits & QoS (ADR-0020) — template only: no Controller starts this
+    # container. A station runs the native units and their limits; a unit test
+    # keeps these equal to the worker registry (tests/unit/test_compose_limits.py).
     mem_limit: 512m
     cpus: 1.0
     oom_score_adj: 500
 
   # --- Bats (Inference Worker) ---
-  # Tier 2 background worker. Controlled via runtime profiles. The limits a
-  # station runs it with are in the Controller's worker registry (ADR-0020).
+  # Tier 2 background worker, template only: a station runs its native unit.
   bats:
     build:
       context: .

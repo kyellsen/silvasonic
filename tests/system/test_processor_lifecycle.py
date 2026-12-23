@@ -22,17 +22,16 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import cast
-from unittest.mock import Mock
 
 import pytest
 from redis import Redis
 from silvasonic.api.heartbeats import FileStatusSource
 from silvasonic.controller.device_scanner import DeviceScanner, UsbInfo
+from silvasonic.controller.native_reconciler import NativeReconciliationLoop
 from silvasonic.controller.profile_matcher import ProfileMatcher
-from silvasonic.controller.reconciler import ReconciliationLoop
 from silvasonic.controller.recorder_config import RecorderConfigStore
 from silvasonic.controller.recorder_health import RecorderHealthMonitor
-from silvasonic.controller.seeder import ConfigSeeder, ProfileBootstrapper
+from silvasonic.controller.seeder import ConfigSeeder, ModuleSeeder, ProfileBootstrapper
 from silvasonic.core.database.models.recordings import Recording
 from silvasonic.core.database.models.system import Microphone
 from silvasonic.core.database.session import (
@@ -135,6 +134,7 @@ class TestControllerBinaryIndexerChain:
             async with factory() as session:
                 await ConfigSeeder(defaults_path=seed_test_defaults(tmp_path)).seed(session)
                 await ProfileBootstrapper(profiles_dir=seed_primary_profile(tmp_path)).seed(session)
+                await ModuleSeeder().seed(session)
                 await session.commit()
 
             cards_file = tmp_path / "cards"
@@ -159,29 +159,22 @@ class TestControllerBinaryIndexerChain:
             assert len(scanned) == 1
             assert scanned[0].stable_device_id == expected_id
 
-            mgr = Mock()
-            mgr.list_managed.return_value = []
-            mgr.sync_state.return_value = set()
-
-            config_store = RecorderConfigStore(data_root / "config" / "recorder")
+            config_store = RecorderConfigStore(
+                data_root / "config" / "recorder",
+                recorder_dir=data_root / "recorder",
+            )
             health_monitor = RecorderHealthMonitor(runtime_root)
-            loop = ReconciliationLoop(
-                mgr,
+            loop = NativeReconciliationLoop(
                 recorder_config_store=config_store,
                 recorder_health=health_monitor,
+                worker_markers_dir=data_root / "config" / "modules",
+                runtime_path=runtime_root,
                 device_scanner=scanner,
                 profile_matcher=ProfileMatcher(),
                 interval=1.0,
             )
 
             await loop._reconcile_once()
-            mgr.sync_state.assert_called_once()
-            desired_specs, actual_containers = mgr.sync_state.call_args.args
-            assert all(
-                spec.labels.get("io.silvasonic.service") != "recorder" for spec in desired_specs
-            )
-            assert actual_containers == []
-            mgr.stop_and_remove.assert_not_called()
 
             cfg_path = data_root / "config" / "recorder" / f"{expected_id}.json"
             assert cfg_path.is_file(), "Controller did not write Recorder config file"

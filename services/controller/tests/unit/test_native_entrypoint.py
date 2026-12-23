@@ -1,15 +1,16 @@
 """Unit tests for native Controller entrypoint, signal safety, and honest watchdog (R4).
 
 Verifies:
-- ``python -m silvasonic.controller`` under ``SILVASONIC_CONTROLLER_MODE=native``
-  with ``SILVASONIC_DATA_ROOT``, ``SILVASONIC_HEALTH_HTTP_ENABLED=false``,
-  ``SILVASONIC_REDIS_URL=""``, and a fake ``NOTIFY_SOCKET`` emits ``READY=1``,
-  ``WATCHDOG=1``, and ``STOPPING=1`` (on both ``SIGTERM`` and ``SIGINT``), opens
-  zero TCP listening ports, and imports zero Podman or Redis modules;
+- ``python -m silvasonic.controller`` with ``SILVASONIC_DATA_ROOT``,
+  ``SILVASONIC_HEALTH_HTTP_ENABLED=false``, and a fake ``NOTIFY_SOCKET`` emits
+  ``READY=1``, ``WATCHDOG=1``, and ``STOPPING=1`` (on both ``SIGTERM`` and
+  ``SIGINT``), opens zero TCP listening ports, and imports zero Podman or Redis
+  modules;
 - signal handlers record and return without raising (Chief addendum #5);
 - ``WATCHDOG=1`` is sent strictly from reconciliation loop progress and stops
   completely while a scan blocks (Chief addendum #6);
-- ``SILVASONIC_CONTROLLER_MODE=container`` remains the default (E-5).
+- ``main()`` always runs ``NativeControllerService`` regardless of whether
+  ``SILVASONIC_CONTROLLER_MODE`` is unset or still present in the environment (R3).
 """
 
 from __future__ import annotations
@@ -297,7 +298,7 @@ class TestNativeSignalHandlersAndWatchdogHonesty:
     ) -> None:
         monkeypatch.setenv("SILVASONIC_DATA_ROOT", str(tmp_path / "data"))
         monkeypatch.setenv("SILVASONIC_RUNTIME_PATH", str(tmp_path / "run"))
-        cfg = ControllerSettings(CONTROLLER_MODE="native")
+        cfg = ControllerSettings()
         svc = NativeControllerService(cfg=cfg)
 
         # Handler records signal and sets shutdown event without raising.
@@ -350,7 +351,6 @@ class TestNativeSignalHandlersAndWatchdogHonesty:
             return True
 
         cfg = ControllerSettings(
-            CONTROLLER_MODE="native",
             RECONCILE_INTERVAL_S=0.02,
             HEARTBEAT_INTERVAL_S=60.0,
             CONTROLLER_MONITOR_POLL_INTERVAL_S=60.0,
@@ -453,7 +453,6 @@ class TestNativeSignalHandlersAndWatchdogHonesty:
         notifications: list[str] = []
 
         cfg = ControllerSettings(
-            CONTROLLER_MODE="native",
             RECONCILE_INTERVAL_S=0.05,
             HEARTBEAT_INTERVAL_S=60.0,
             CONTROLLER_MONITOR_POLL_INTERVAL_S=60.0,
@@ -540,7 +539,6 @@ class TestNativeSignalHandlersAndWatchdogHonesty:
         notifications: list[str] = []
 
         cfg = ControllerSettings(
-            CONTROLLER_MODE="native",
             RECONCILE_INTERVAL_S=0.05,
             HEARTBEAT_INTERVAL_S=60.0,
             CONTROLLER_MONITOR_POLL_INTERVAL_S=60.0,
@@ -621,7 +619,6 @@ class TestNativeSignalHandlersAndWatchdogHonesty:
                 return ScanResult(devices=[])
 
         cfg = ControllerSettings(
-            CONTROLLER_MODE="native",
             RECONCILE_INTERVAL_S=30.0,
             HEARTBEAT_INTERVAL_S=60.0,
             CONTROLLER_MONITOR_POLL_INTERVAL_S=60.0,
@@ -697,15 +694,18 @@ class TestNativeSignalHandlersAndWatchdogHonesty:
         gaps = [b - a for a, b in itertools.pairwise(watchdog_times)]
         assert all(gap < 10.0 for gap in gaps), f"WatchdogSec (10 s) exceeded: {gaps}"
 
-    def test_default_mode_dispatches_container_service(
-        self, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize("legacy_mode", [None, "native", "container"])
+    def test_main_always_starts_native_controller_even_with_legacy_mode_env(
+        self, monkeypatch: pytest.MonkeyPatch, legacy_mode: str | None
     ) -> None:
-        """Without SILVASONIC_CONTROLLER_MODE=native, main() selects container mode (E-5)."""
-        monkeypatch.delenv("SILVASONIC_CONTROLLER_MODE", raising=False)
+        """R3: main() runs NativeControllerService with mode env unset or set."""
+        if legacy_mode is None:
+            monkeypatch.delenv("SILVASONIC_CONTROLLER_MODE", raising=False)
+        else:
+            monkeypatch.setenv("SILVASONIC_CONTROLLER_MODE", legacy_mode)
         from silvasonic.controller import __main__ as entry
 
-        fake_cls = MagicMock()
-        with patch.object(entry, "_get_container_service_cls", return_value=fake_cls):
+        with patch.object(entry, "NativeControllerService") as fake_cls:
             entry.main()
         fake_cls.return_value.start.assert_called_once()
 
@@ -729,3 +729,182 @@ class TestNativeSignalHandlersAndWatchdogHonesty:
         else:
             monkeypatch.setenv("SILVASONIC_HEALTH_HTTP_ENABLED", raw)
         assert _is_native_health_http_enabled() is expected
+
+
+@pytest.mark.unit
+class TestNativeMonitorDatabase:
+    """DB connectivity checks update health and log transitions (ported from test_controller)."""
+
+    async def test_database_connected_and_failed_transitions(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from structlog.testing import capture_logs
+
+        monkeypatch.setenv("SILVASONIC_DATA_ROOT", str(tmp_path / "data"))
+        monkeypatch.setenv("SILVASONIC_RUNTIME_PATH", str(tmp_path / "run"))
+        cfg = ControllerSettings(CONTROLLER_MONITOR_POLL_INTERVAL_S=0.0)
+        svc = NativeControllerService(cfg=cfg)
+
+        with (
+            patch(
+                "silvasonic.controller.native_service.check_database_connection",
+                new_callable=AsyncMock,
+                side_effect=[True, False, True],
+            ),
+            capture_logs() as logs,
+        ):
+            await svc._maybe_check_database()
+            assert svc.health.get_status()["components"]["database"] == {
+                "healthy": True,
+                "details": "Connected",
+                "required": True,
+            }
+            await svc._maybe_check_database()
+            assert svc.health.get_status()["components"]["database"] == {
+                "healthy": False,
+                "details": "Connection failed",
+                "required": True,
+            }
+            await svc._maybe_check_database()
+            assert svc.health.get_status()["components"]["database"] == {
+                "healthy": True,
+                "details": "Connected",
+                "required": True,
+            }
+
+        assert [e["event"] for e in logs] == [
+            "controller.database_connected",
+            "controller.database_disconnected",
+            "controller.database_reconnected",
+        ]
+
+    async def test_initial_database_unreachable_logged(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from structlog.testing import capture_logs
+
+        monkeypatch.setenv("SILVASONIC_DATA_ROOT", str(tmp_path / "data"))
+        monkeypatch.setenv("SILVASONIC_RUNTIME_PATH", str(tmp_path / "run"))
+        svc = NativeControllerService(cfg=ControllerSettings())
+
+        with (
+            patch(
+                "silvasonic.controller.native_service.check_database_connection",
+                new_callable=AsyncMock,
+                return_value=False,
+            ),
+            capture_logs() as logs,
+        ):
+            await svc._maybe_check_database()
+
+        assert svc.health.get_status()["components"]["database"]["healthy"] is False
+        assert [e["event"] for e in logs] == ["controller.database_unreachable"]
+
+
+@pytest.mark.unit
+class TestNativeLoadConfig:
+    """load_config() decouples seeding from initial scan (K-01, ported from test_controller)."""
+
+    async def test_load_config_calls_seeders_then_initial_scan(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("SILVASONIC_DATA_ROOT", str(tmp_path / "data"))
+        monkeypatch.setenv("SILVASONIC_RUNTIME_PATH", str(tmp_path / "run"))
+        svc = NativeControllerService(cfg=ControllerSettings())
+        svc._reconciliation_loop.scan_and_sync_devices = AsyncMock(return_value=1)
+
+        with (
+            patch("silvasonic.controller.native_service.get_session_factory") as mock_factory,
+            patch(
+                "silvasonic.controller.native_service.run_all_seeders",
+                new_callable=AsyncMock,
+                return_value=[],
+            ) as mock_seeders,
+        ):
+            await svc.load_config()
+
+        mock_seeders.assert_awaited_once_with(mock_factory.return_value)
+        svc._reconciliation_loop.scan_and_sync_devices.assert_awaited_once()
+
+    async def test_scan_runs_even_if_seeding_fails(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Data Capture Integrity (K-01): hardware scan still runs if seeders raise."""
+        monkeypatch.setenv("SILVASONIC_DATA_ROOT", str(tmp_path / "data"))
+        monkeypatch.setenv("SILVASONIC_RUNTIME_PATH", str(tmp_path / "run"))
+        svc = NativeControllerService(cfg=ControllerSettings())
+        svc._reconciliation_loop.scan_and_sync_devices = AsyncMock(return_value=2)
+
+        with (
+            patch("silvasonic.controller.native_service.get_session_factory"),
+            patch(
+                "silvasonic.controller.native_service.run_all_seeders",
+                new_callable=AsyncMock,
+                side_effect=RuntimeError("IntegrityError: duplicate key"),
+            ),
+        ):
+            await svc.load_config()
+
+        svc._reconciliation_loop.scan_and_sync_devices.assert_awaited_once()
+
+    async def test_scan_failure_does_not_propagate(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """load_config() logs and swallows initial scan errors so the service still starts."""
+        from structlog.testing import capture_logs
+
+        monkeypatch.setenv("SILVASONIC_DATA_ROOT", str(tmp_path / "data"))
+        monkeypatch.setenv("SILVASONIC_RUNTIME_PATH", str(tmp_path / "run"))
+        svc = NativeControllerService(cfg=ControllerSettings())
+        svc._reconciliation_loop.scan_and_sync_devices = AsyncMock(
+            side_effect=OSError("sysfs unavailable"),
+        )
+
+        with (
+            patch("silvasonic.controller.native_service.get_session_factory"),
+            patch(
+                "silvasonic.controller.native_service.run_all_seeders",
+                new_callable=AsyncMock,
+                return_value=[],
+            ),
+            capture_logs() as logs,
+        ):
+            await svc.load_config()
+
+        assert any(e["event"] == "controller.initial_scan_failed" for e in logs)
+
+
+@pytest.mark.unit
+class TestNativeEmitStatusSummary:
+    """Periodic summary logs native recorder configs, worker markers, DB state, and stats."""
+
+    def test_emit_status_summary_logs_native_fields(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from structlog.testing import capture_logs
+
+        monkeypatch.setenv("SILVASONIC_DATA_ROOT", str(tmp_path / "data"))
+        monkeypatch.setenv("SILVASONIC_RUNTIME_PATH", str(tmp_path / "run"))
+        svc = NativeControllerService(cfg=ControllerSettings())
+        svc._db_was_connected = True
+        svc._reconciliation_loop._last_desired_recorders = ["0869-0389-TEST0001"]
+        svc._reconciliation_loop._last_enabled_workers = ["birdnet"]
+
+        summary: dict[str, object] = {
+            "interval_s": 300.0,
+            "interval_reconcile_cycles": 300,
+            "total_reconcile_cycles": 600,
+            "uptime_s": 600.0,
+        }
+        with capture_logs() as logs:
+            svc._emit_status_summary(summary)
+
+        summary_events = [e for e in logs if e["event"] == "controller.summary"]
+        assert len(summary_events) == 1
+        event = summary_events[0]
+        assert event["mode"] == "native"
+        assert event["recorder_configs"] == ["0869-0389-TEST0001"]
+        assert event["worker_markers"] == ["birdnet"]
+        assert event["db_connected"] is True
+        assert event["interval_reconcile_cycles"] == 300
+        assert event["total_reconcile_cycles"] == 600

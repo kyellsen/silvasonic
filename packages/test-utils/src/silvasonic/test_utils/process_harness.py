@@ -1502,7 +1502,6 @@ class NativeStationHarness:
                 "OPENBLAS_NUM_THREADS": "1",
                 "SILVASONIC_DATA_ROOT": str(self.data_root),
                 "SILVASONIC_RUNTIME_PATH": str(self.runtime_path),
-                "SILVASONIC_CONTROLLER_MODE": "native",
                 "SILVASONIC_HEALTH_HTTP_ENABLED": "false",
                 "SILVASONIC_REDIS_URL": "",
                 "SILVASONIC_DEVELOPMENT_MODE": "false",
