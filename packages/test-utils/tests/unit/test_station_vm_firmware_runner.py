@@ -397,10 +397,12 @@ class TestHostOpenTimeoutWatchdogAndShortSockets:
             finally:
                 vm_armed.close()
 
-    def test_open_timeout_disarms_automatically_when_guest_watchdog_sysfs_is_active(
+    def test_open_timeout_disarms_over_bootctl_without_ssh_and_has_no_ssh_probe(
         self, tmp_path: Path
     ) -> None:
-        """Review 2 H1: healthy guest with active /dev/watchdog outlives watchdog_open_timeout."""
+        """Review 3 M1: guest whose SSH is refused stays up via bootctl; SSH probe is gone."""
+        assert not hasattr(FirmwareStationVm, "_probe_guest_watchdog_active")
+
         disk = tmp_path / "disk.raw"
         disk.write_bytes(b"\x00" * 4096)
         real_popen = subprocess.Popen
@@ -414,42 +416,48 @@ class TestHostOpenTimeoutWatchdogAndShortSockets:
                 stderr=kwargs.get("stderr"),
             )
 
-        # 1. Guest reports /sys/class/watchdog/watchdog0/state == "active" (systemd opened it):
-        #    host open-timeout timer disarms without any test-only bootctl message!
-        vm_healthy = FirmwareStationVm(
+        # 1. Fake guest whose SSH is refused (missing key, closed port) notifies watchdog_armed
+        #    via no-reply virtio-serial message -> stays up past 2x watchdog_open_timeout_s.
+        vm_no_ssh = FirmwareStationVm(
             disk,
-            work_dir=tmp_path / "healthy",
-            ssh_key=tmp_path / "id_ed25519",
+            work_dir=tmp_path / "no-ssh",
+            ssh_key=tmp_path / "nonexistent-ssh-key",
             arch="amd64",
             watchdog_enabled=True,
             watchdog_open_timeout_s=0.35,
-            watchdog_probe_interval_s=0.05,
         )
         with (
             patch.object(
-                vm_healthy.state_machine, "plan_next_boot", return_value=self._dummy_boot_plan()
+                vm_no_ssh.state_machine, "plan_next_boot", return_value=self._dummy_boot_plan()
             ),
             patch("shutil.which", return_value="/usr/bin/qemu-system-x86_64"),
             patch("subprocess.Popen", side_effect=spawn_sleep_proc),
-            patch.object(vm_healthy, "_attach_qmp_monitor", return_value=42010),
-            patch.object(vm_healthy, "_probe_guest_watchdog_active", return_value=True),
+            patch.object(vm_no_ssh, "_attach_qmp_monitor", return_value=1),
         ):
-            vm_healthy.start(wait_ssh=False)
+            vm_no_ssh.start(wait_ssh=False)
             try:
-                time.sleep(0.75)  # > 2x watchdog_open_timeout_s
-                assert vm_healthy.is_running is True
-            finally:
-                vm_healthy.close()
+                assert vm_no_ssh.bootctl_socket is not None
+                import socket as _socket
 
-        # 2. Guest reports "inactive" (never opened /dev/watchdog): timer still fires.
+                s = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+                try:
+                    s.connect(str(vm_no_ssh.bootctl_socket))
+                    s.sendall(b'{"cmd":"watchdog_armed","no_reply":true}\n')
+                finally:
+                    s.close()
+                time.sleep(0.75)  # > 2x watchdog_open_timeout_s
+                assert vm_no_ssh.is_running is True
+            finally:
+                vm_no_ssh.close()
+
+        # 2. Control: fake guest that never opens /dev/watchdog is ended at the limit.
         vm_unopened = FirmwareStationVm(
             disk,
             work_dir=tmp_path / "unopened",
-            ssh_key=tmp_path / "id_ed25519",
+            ssh_key=tmp_path / "nonexistent-ssh-key",
             arch="amd64",
             watchdog_enabled=True,
             watchdog_open_timeout_s=0.3,
-            watchdog_probe_interval_s=0.05,
         )
         with (
             patch.object(
@@ -457,8 +465,7 @@ class TestHostOpenTimeoutWatchdogAndShortSockets:
             ),
             patch("shutil.which", return_value="/usr/bin/qemu-system-x86_64"),
             patch("subprocess.Popen", side_effect=spawn_sleep_proc),
-            patch.object(vm_unopened, "_attach_qmp_monitor", return_value=42011),
-            patch.object(vm_unopened, "_probe_guest_watchdog_active", return_value=False),
+            patch.object(vm_unopened, "_attach_qmp_monitor", return_value=1),
         ):
             vm_unopened.start(wait_ssh=False)
             rec = vm_unopened.wait_for_exit(timeout=5.0)
@@ -466,6 +473,50 @@ class TestHostOpenTimeoutWatchdogAndShortSockets:
         assert rec.exit_kind == "watchdog_open_timeout"
         assert rec.guest_reset is False
         assert rec.guest_panicked is False
+
+    def test_start_reports_halt_outcome_without_launching_qemu_and_clears_tryboot(
+        self, tmp_path: Path
+    ) -> None:
+        """Review 3 L2: start() returns halt outcome without spawning QEMU or raising."""
+        disk = tmp_path / "disk.raw"
+        disk.write_bytes(b"\x00" * 4096)
+        halt_plan = BootPlan(
+            partition_index=9,
+            partition_label=None,
+            tryboot=True,
+            selection_source="autoboot",
+            kernel_name="",
+            kernel_bytes=b"",
+            initramfs_name=None,
+            initramfs_bytes=None,
+            cmdline_name="",
+            cmdline="",
+            kernel_watchdog_timeout_s=None,
+            watchdog_open_timeout_s=None,
+            panic_timeout_s=None,
+            outcome="halt",
+            halt_reason="autoboot.txt selects missing partition 9",
+        )
+        vm = FirmwareStationVm(
+            disk,
+            work_dir=tmp_path / "halt-start",
+            ssh_key=tmp_path / "id_ed25519",
+            arch="amd64",
+            on_invalid_partition="halt",
+        )
+        vm.state_machine.record_guest_exit("guest_reset", pending_reboot_arg="0 tryboot")
+        with (
+            patch(
+                "silvasonic.test_utils.station_vm.firmware.resolve_boot_plan",
+                return_value=halt_plan,
+            ),
+            patch("subprocess.Popen", side_effect=AssertionError("QEMU must not launch on halt")),
+        ):
+            result = vm.start(wait_ssh=False)
+        assert result.outcome == "halt"
+        assert result.halt_reason == "autoboot.txt selects missing partition 9"
+        assert vm.is_running is False
+        assert vm.state_machine.next_tryboot is False
 
 
 class TestPowerCutTriggers:

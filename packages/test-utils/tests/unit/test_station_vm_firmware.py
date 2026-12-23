@@ -298,6 +298,18 @@ class TestAutobootAndConfigParsers:
         with pytest.raises(BootloaderError, match=r"boot_partition|invalid"):
             parse_autoboot_txt(b"[all]\nboot_partition=three\n", tryboot=False)
 
+    def test_autoboot_skips_stray_line_without_equals(self) -> None:
+        """Review 3 L1: lines without '=' are skipped (unverified firmware assumption)."""
+        cfg = parse_autoboot_txt(
+            b"[all]\nboot_partition=4\nstray_line_without_equals\n",
+            tryboot=False,
+        )
+        assert cfg.boot_partition == 4
+
+        # A file with only stray lines still defines no boot_partition and fails.
+        with pytest.raises(BootloaderError, match="no valid boot_partition"):
+            parse_autoboot_txt(b"[all]\nonly_stray_line\n", tryboot=False)
+
     def test_config_txt_filters_boot_partition_and_parses_initramfs_and_watchdog(self) -> None:
         raw = (
             b"[all]\n"
@@ -431,16 +443,26 @@ class TestResolveBootPlanOnFabricatedImages:
         assert plan.initramfs_bytes == b"LEGACY_INITRD"
         assert "root=PARTUUID=51a71001-02" in plan.cmdline
 
-    def test_fails_loudly_on_missing_or_garbage_boot_partition_files(self, tmp_path: Path) -> None:
-        # autoboot names nonexistent partition 9.
+    def test_missing_or_unbootable_named_partition_is_halt_or_walk_outcome(
+        self, tmp_path: Path
+    ) -> None:
+        """Review 3 L2: invalid named partition is an outcome ('halt' default or 'walk')."""
+        # 1. autoboot names nonexistent partition 9.
         bad_part = _build_ab_gpt_disk(
             tmp_path / "bad_part.raw",
             bootsel_files={"autoboot.txt": b"[all]\nboot_partition=9\n"},
         )
-        with pytest.raises(BootloaderError, match="partition 9"):
-            resolve_boot_plan(bad_part, tryboot=False)
+        halt_p9 = resolve_boot_plan(bad_part, tryboot=False)
+        assert halt_p9.outcome == "halt"
+        assert halt_p9.partition_index == 9
+        assert halt_p9.halt_reason is not None and "partition 9" in halt_p9.halt_reason
 
-        # Named initramfs missing.
+        walk_p9 = resolve_boot_plan(bad_part, tryboot=False, on_invalid_partition="walk")
+        assert walk_p9.outcome == "boot"
+        assert walk_p9.partition_index == 3
+        assert walk_p9.selection_source == "partition_walk"
+
+        # 2. Named initramfs missing on boot-a (boot-b intact).
         missing_initrd = _build_ab_gpt_disk(
             tmp_path / "missing_initrd.raw",
             boot_a_files={
@@ -449,10 +471,16 @@ class TestResolveBootPlanOnFabricatedImages:
                 "cmdline.txt": b"root=PARTLABEL=root-a\n",
             },
         )
-        with pytest.raises(BootloaderError, match=r"missing\.img"):
-            resolve_boot_plan(missing_initrd, tryboot=False)
+        halt_initrd = resolve_boot_plan(missing_initrd, tryboot=False)
+        assert halt_initrd.outcome == "halt"
+        assert halt_initrd.halt_reason is not None and "missing.img" in halt_initrd.halt_reason
 
-        # Binary garbage cmdline file rejected.
+        walk_initrd = resolve_boot_plan(missing_initrd, tryboot=False, on_invalid_partition="walk")
+        assert walk_initrd.outcome == "boot"
+        assert walk_initrd.partition_index == 4
+        assert walk_initrd.selection_source == "partition_walk"
+
+        # 3. Binary garbage cmdline file on boot-a (boot-b intact).
         bad_cmdline = _build_ab_gpt_disk(
             tmp_path / "bad_cmdline.raw",
             boot_a_files={
@@ -460,8 +488,36 @@ class TestResolveBootPlanOnFabricatedImages:
                 "cmdline.txt": b"\xff\xfe\x00binary",
             },
         )
-        with pytest.raises(BootloaderError, match=r"cmdline|UTF-8|binary"):
-            resolve_boot_plan(bad_cmdline, tryboot=False)
+        halt_cmd = resolve_boot_plan(bad_cmdline, tryboot=False)
+        assert halt_cmd.outcome == "halt"
+        assert halt_cmd.halt_reason is not None and any(
+            tok in halt_cmd.halt_reason for tok in ("cmdline", "UTF-8", "binary")
+        )
+
+        walk_cmd = resolve_boot_plan(bad_cmdline, tryboot=False, on_invalid_partition="walk")
+        assert walk_cmd.outcome == "boot"
+        assert walk_cmd.partition_index == 4
+        assert walk_cmd.selection_source == "partition_walk"
+
+        # 4. Explicit partition override naming missing partition 9.
+        halt_exp = resolve_boot_plan(bad_part, tryboot=False, explicit_partition=9)
+        assert halt_exp.outcome == "halt"
+        assert halt_exp.selection_source == "explicit_partition"
+        walk_exp = resolve_boot_plan(
+            bad_part, tryboot=False, explicit_partition=9, on_invalid_partition="walk"
+        )
+        assert walk_exp.outcome == "boot"
+        assert walk_exp.partition_index == 3
+
+        # 5. When no partition on the disk is bootable, even 'walk' ends in 'halt'.
+        all_broken = _build_ab_gpt_disk(
+            tmp_path / "all_broken.raw",
+            boot_a_files={"README.txt": b"no kernel"},
+            boot_b_files={"README.txt": b"no kernel"},
+        )
+        walk_none = resolve_boot_plan(all_broken, tryboot=False, on_invalid_partition="walk")
+        assert walk_none.outcome == "halt"
+        assert walk_none.selection_source == "partition_walk"
 
 
 class TestTrybootStateMachineAndGuestChannel:
@@ -555,6 +611,22 @@ class TestTrybootStateMachineAndGuestChannel:
                 client.notify_watchdog_armed()
                 assert server.watchdog_armed.wait(timeout=2.0) is True
 
+                # Review 3 M1: fire-and-forget no_reply watchdog_armed sends zero reply bytes so
+                # the host->guest virtio-serial ring stays empty for later reboot ACKs.
+                server.reset_boot_state()
+                import socket as _socket
+
+                raw_sock = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+                try:
+                    raw_sock.connect(str(sock_path))
+                    raw_sock.sendall(b'{"cmd":"watchdog_armed","no_reply":true}\n')
+                    assert server.watchdog_armed.wait(timeout=2.0) is True
+                    raw_sock.settimeout(0.15)
+                    with pytest.raises(TimeoutError):
+                        raw_sock.recv(64)
+                finally:
+                    raw_sock.close()
+
                 # Review 2 L1: a plain reboot must clear any stale pending tryboot argument.
                 client.reboot_tryboot()
                 assert server.pending_reboot_arg == "0 tryboot"
@@ -611,25 +683,45 @@ class TestDeviceTreeEncodingOverlayAndFdtPatcher:
         cpio = build_dt_initramfs_overlay(partition=4, tryboot=True)
         assert len(cpio) % 4 == 0
 
-        # Parse every newc CPIO member back out and verify exact files + sh -n syntax.
-        members: dict[str, bytes] = {}
-        pos = 0
-        while pos < len(cpio):
-            assert cpio[pos : pos + 6] == b"070701"
-            filesize = int(cpio[pos + 54 : pos + 62], 16)
-            namesize = int(cpio[pos + 94 : pos + 102], 16)
-            name_start = pos + 110
-            name = cpio[name_start : name_start + namesize - 1].decode("ascii")
-            data_start = (name_start + namesize + 3) & ~3
-            data = cpio[data_start : data_start + filesize]
-            pos = (data_start + filesize + 3) & ~3
-            if name == "TRAILER!!!":
-                break
-            members[name] = data
+        def _unpack_cpio(blob: bytes) -> dict[str, bytes]:
+            out: dict[str, bytes] = {}
+            pos = 0
+            while pos < len(blob):
+                assert blob[pos : pos + 6] == b"070701"
+                filesize = int(blob[pos + 54 : pos + 62], 16)
+                namesize = int(blob[pos + 94 : pos + 102], 16)
+                name_start = pos + 110
+                name = blob[name_start : name_start + namesize - 1].decode("ascii")
+                data_start = (name_start + namesize + 3) & ~3
+                data = blob[data_start : data_start + filesize]
+                pos = (data_start + filesize + 3) & ~3
+                if name == "TRAILER!!!":
+                    break
+                out[name] = data
+            return out
 
+        members = _unpack_cpio(cpio)
         assert members[".silvasonic-dt/partition"] == b"\x00\x00\x00\x04"
         assert members[".silvasonic-dt/tryboot"] == b"\x00\x00\x00\x01"
-        for script_name in (".silvasonic-dt/hook", ".silvasonic-dt/init"):
+        # Review 3 M1: overlay installs no-SSH watchdog watcher unit under /run/systemd/system.
+        assert ".silvasonic-dt/watchdog-watch.sh" in members
+        assert ".silvasonic-dt/watchdog-watch.service" in members
+        unit_txt = members[".silvasonic-dt/watchdog-watch.service"].decode("ascii")
+        assert "DefaultDependencies=no" in unit_txt
+        assert "WantedBy=sysinit.target" in unit_txt
+        assert "ExecStart=/bin/sh /run/silvasonic-dt/watchdog-watch.sh" in unit_txt
+        hook_txt = members[".silvasonic-dt/hook"].decode("ascii")
+        assert "/run/systemd/system/silvasonic-vm-watchdog-watch.service" in hook_txt
+        assert (
+            "/run/systemd/system/sysinit.target.wants/silvasonic-vm-watchdog-watch.service"
+            in hook_txt
+        )
+
+        for script_name in (
+            ".silvasonic-dt/hook",
+            ".silvasonic-dt/init",
+            ".silvasonic-dt/watchdog-watch.sh",
+        ):
             res = subprocess.run(
                 ["sh", "-n"],
                 input=members[script_name],
@@ -637,6 +729,14 @@ class TestDeviceTreeEncodingOverlayAndFdtPatcher:
                 check=False,
             )
             assert res.returncode == 0, f"sh -n failed on {script_name}: {res.stderr!r}"
+
+        # With watch_watchdog=False, watcher unit/script are omitted while DT files stay.
+        no_wd = _unpack_cpio(
+            build_dt_initramfs_overlay(partition=3, tryboot=False, watch_watchdog=False)
+        )
+        assert no_wd[".silvasonic-dt/partition"] == b"\x00\x00\x00\x03"
+        assert ".silvasonic-dt/watchdog-watch.sh" not in no_wd
+        assert ".silvasonic-dt/watchdog-watch.service" not in no_wd
 
     def test_fdt_patcher_adds_chosen_bootloader_partition_and_tryboot(self) -> None:
         base_dtb = _make_minimal_fdt()

@@ -24,9 +24,12 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
+from silvasonic.test_utils.station_vm.assets import vm_extent_fill
 from silvasonic.test_utils.station_vm.assets.vm_extent_fill import (
     ChunkExtents,
+    FiemapExtent,
     fallocate_unwritten,
+    fill_filesystem_unwritten,
     read_fiemap_extents,
     select_chunks_for_fill,
 )
@@ -255,6 +258,74 @@ class TestUnwrittenExtentFillPlannerAndFiemap:
         assert abs(kept_tail - 18 * gib) <= 1 * gib
         assert abs(kept_body - 680 * gib) <= 5 * gib
         assert len(keep) + len(drop) == len(chunks)
+
+    def test_fill_filesystem_unwritten_uses_partition_size_not_statvfs_for_tail(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Review 3 M2: tail boundary must use block device size, not ext4 statvfs f_blocks."""
+        gib = 1024 * 1024 * 1024
+        mib = 1024 * 1024
+        part_size = 1023 * gib
+        # Simulate 17 GiB ext4 metadata overhead so statvfs reports 1006 GiB < 1023 GiB.
+        fs_total = 1006 * gib
+        fs_free = 1004 * gib
+        tail_size = 26112 * mib  # 25.5 GiB
+        expected_tail_start = part_size - tail_size
+
+        class _FakeStatVfs:
+            f_frsize = 4096
+            f_blocks = fs_total // 4096
+            f_bfree = fs_free // 4096
+
+        # Assign synthetic physical offsets across the full 1023 GiB partition, including the
+        # ~1.7 % per-block-group metadata gap that separates statvfs f_blocks from device size.
+        stride_ratio = part_size / fs_total
+        cursor = [2 * gib]
+        chunk_extents: dict[str, list[FiemapExtent]] = {}
+
+        def fake_fallocate(path: Path, size_bytes: int) -> None:
+            path.write_bytes(b"")
+            phys = min(cursor[0], max(0, part_size - size_bytes))
+            cursor[0] = min(part_size, phys + int(size_bytes * stride_ratio))
+            chunk_extents[path.name] = [
+                FiemapExtent(logical=0, physical=phys, length=size_bytes, flags=1)
+            ]
+
+        def fake_fiemap(path: Path, **_kwargs: Any) -> list[FiemapExtent]:
+            return chunk_extents[path.name]
+
+        monkeypatch.setattr(vm_extent_fill.os, "statvfs", lambda _p: _FakeStatVfs())
+        monkeypatch.setattr(vm_extent_fill.os, "sync", lambda: None)
+        monkeypatch.setattr(
+            vm_extent_fill,
+            "get_block_device_size_bytes",
+            lambda _p: part_size,
+            raising=False,
+        )
+        monkeypatch.setattr(vm_extent_fill, "fallocate_unwritten", fake_fallocate)
+        monkeypatch.setattr(vm_extent_fill, "read_fiemap_extents", fake_fiemap)
+
+        fill_dir = tmp_path / "vm-fill"
+        report = fill_filesystem_unwritten(
+            fill_dir,
+            fill_fraction=0.70,
+            tail_fill_fraction=0.70,
+            tail_size_bytes=tail_size,
+        )
+        assert report["partition_size_bytes"] == part_size
+        assert report["tail_start_bytes"] == expected_tail_start
+
+        # Verify actual kept files' physical extents inside the TRUE last 25.5 GiB meet target.
+        kept_names = {p.name for p in fill_dir.glob("chunk-*.bin")}
+        true_tail_bytes = 0
+        for name in kept_names:
+            for ext in chunk_extents[name]:
+                s = max(ext.physical, expected_tail_start)
+                e = ext.physical + ext.length
+                if e > s:
+                    true_tail_bytes += e - s
+        assert true_tail_bytes == report["tail_used_bytes"]
+        assert true_tail_bytes / tail_size >= 0.60
 
     def test_fallocate_unwritten_and_fiemap_on_scratch_file(self, tmp_path: Path) -> None:
         probe = tmp_path / "unwritten.bin"
