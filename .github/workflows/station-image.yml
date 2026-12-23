@@ -1,0 +1,111 @@
+name: Station A/B Slot Image (arm64)
+
+# Manual workflow building immutable A/B slot images (boot.img, root.img,
+# image-manifest.json) natively on ubuntu-24.04-arm for Raspberry Pi 5 stations
+# (ADR-0044 §5.3, §5.8 AB1). Never triggers automatically on pull requests or pushes.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Git ref to check out (branch, tag, or commit SHA)"
+        required: false
+        default: "main"
+        type: string
+      bundle_run_id:
+        description: "Workflow run ID of stage2-bundle.yml providing the arm64 .tar.zst bundle"
+        required: true
+        type: string
+      update_lock:
+        description: "Resolve against signed archives and emit updated packages.lock as an artifact"
+        required: false
+        default: false
+        type: boolean
+
+permissions: {}
+
+concurrency:
+  group: station-image-arm64-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-arm64-image:
+    name: Build arm64 A/B slot image
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - name: Ensure host tools (gpgv, podman or docker)
+        run: |
+          set -euo pipefail
+          command -v gpgv
+          if command -v podman >/dev/null 2>&1; then
+            podman --version
+          elif command -v docker >/dev/null 2>&1; then
+            docker --version
+          else
+            echo "Neither podman nor docker is available on this runner" >&2
+            exit 1
+          fi
+
+      - name: Download Stage 2 arm64 release bundle
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUNDLE_RUN_ID: ${{ inputs.bundle_run_id }}
+        run: |
+          set -euo pipefail
+          mkdir -p .tmp/bundle
+          gh run download "$BUNDLE_RUN_ID" --dir .tmp/bundle
+          BUNDLE="$(find .tmp/bundle -type f -name 'silvasonic-*-linux-arm64.tar.zst' | head -n 1)"
+          if [ -z "$BUNDLE" ] || [ ! -f "$BUNDLE" ]; then
+            echo "No arm64 Stage 2 bundle found in run $BUNDLE_RUN_ID" >&2
+            exit 1
+          fi
+          echo "BUNDLE_PATH=$BUNDLE" >> "$GITHUB_ENV"
+
+      - name: Build arm64 slot image
+        env:
+          UPDATE_LOCK: ${{ inputs.update_lock }}
+        run: |
+          set -euo pipefail
+          EXTRA_ARGS=()
+          if [ "$UPDATE_LOCK" = "true" ]; then
+            EXTRA_ARGS+=(--update-lock)
+          fi
+          python3 scripts/build_image.py \
+            --arch arm64 \
+            --bundle "$BUNDLE_PATH" \
+            --output-dir .tmp/images/arm64 \
+            --cache-dir .tmp/image-cache \
+            "${EXTRA_ARGS[@]}"
+
+      - name: Write SHA-256 summary
+        run: |
+          set -euo pipefail
+          {
+            echo "## Silvasonic arm64 Slot Image"
+            echo ""
+            echo '```'
+            sha256sum .tmp/images/arm64/boot.img .tmp/images/arm64/root.img .tmp/images/arm64/image-manifest.json
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload arm64 slot image artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: silvasonic-image-${{ github.sha }}-arm64
+          path: |
+            .tmp/images/arm64/boot.img
+            .tmp/images/arm64/root.img
+            .tmp/images/arm64/image-manifest.json
+          retention-days: 30
+          if-no-files-found: error
