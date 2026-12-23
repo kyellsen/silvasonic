@@ -53,6 +53,7 @@ from silvasonic.test_utils.station_vm.disk_io import detect_disk_format
 from silvasonic.test_utils.station_vm.errors import VmError
 from silvasonic.test_utils.station_vm.firmware import (
     BootctlServer,
+    BootloaderError,
     BootPlan,
     FirmwareStateMachine,
     GuestExitKind,
@@ -98,6 +99,31 @@ class GuestExitRecord:
     qmp_events: tuple[dict[str, Any], ...]
     boot_plan: BootPlan
     elapsed_s: float
+    guest_panicked: bool = False
+    guest_reset: bool = False
+
+
+def resolve_open_timeout_s(
+    plan: BootPlan, *, explicit_override: float | None = None
+) -> float | None:
+    """Compute the host-side pre-open watchdog budget from ``plan`` and any test override (L2).
+
+    Matches ADR-0044 §5.5:
+    - An explicit positive test override wins.
+    - When ``watchdog.open_timeout`` is on the kernel command line, adds
+      ``kernel_watchdog_timeout`` from ``config.txt`` (if present), because the
+      hardware watchdog expires that many seconds after the kernel stops
+      servicing it.
+    - When only ``kernel_watchdog_timeout`` is set in ``config.txt``, uses it
+      as the host stand-in for the firmware-armed kernel watchdog.
+    """
+    if explicit_override is not None:
+        return explicit_override if explicit_override > 0 else None
+    if plan.watchdog_open_timeout_s is not None:
+        return float(plan.watchdog_open_timeout_s + (plan.kernel_watchdog_timeout_s or 0))
+    if plan.kernel_watchdog_timeout_s is not None:
+        return float(plan.kernel_watchdog_timeout_s)
+    return None
 
 
 def build_firmware_qemu_cmd(
@@ -173,8 +199,9 @@ def build_firmware_qemu_cmd(
         ]
     )
 
-    # Guest kernel panic notification via QMP GUEST_PANICKED.
-    cmd.extend(["-device", "pvpanic-pci"])
+    # Guest kernel panic notification via QMP GUEST_PANICKED without stopping QEMU so
+    # `panic=<N>` on the kernel command line is genuinely exercised (M1).
+    cmd.extend(["-device", "pvpanic-pci", "-action", "panic=none"])
 
     # Hardware PCI watchdog fed by guest kernel `i6300esb` (R4).
     if watchdog_enabled:
@@ -411,6 +438,7 @@ class FirmwareStationVm:
         cpus: int = 2,
         watchdog_enabled: bool = True,
         watchdog_open_timeout_s: float | None = None,
+        watchdog_probe_interval_s: float = 1.0,
         state_machine: FirmwareStateMachine | None = None,
     ) -> None:
         """Create a firmware-booted VM handle (not yet started)."""
@@ -431,6 +459,7 @@ class FirmwareStationVm:
         self.cpus = cpus
         self.watchdog_enabled = watchdog_enabled
         self.watchdog_open_timeout_s = watchdog_open_timeout_s
+        self.watchdog_probe_interval_s = watchdog_probe_interval_s
         self.use_kvm = detect_kvm(target_arch=self.arch)
         self.accel = "kvm" if self.use_kvm else "tcg"
         self.state_machine = state_machine or FirmwareStateMachine()
@@ -513,35 +542,64 @@ class FirmwareStationVm:
             dtb_path.write_bytes(patched)
         else:
             # amd64 has no device tree: prepend 4-byte-aligned newc CPIO overlay with R3 files.
+            if plan.initramfs_bytes is None:
+                raise BootloaderError(
+                    f"amd64 DT stand-in requires an initramfs to expose {plan.partition_index}/"
+                    f"tryboot={plan.tryboot}, but partition {plan.partition_index} has none"
+                )
             overlay = build_dt_initramfs_overlay(
                 partition=plan.partition_index, tryboot=plan.tryboot
             )
-            if plan.initramfs_bytes is not None:
-                initrd_path = boot_dir / "initrd"
-                initrd_path.write_bytes(overlay + plan.initramfs_bytes)
-                if "rdinit=" not in cmdline:
-                    cmdline = f"{cmdline} rdinit=/.silvasonic-dt/init"
+            initrd_path = boot_dir / "initrd"
+            initrd_path.write_bytes(overlay + plan.initramfs_bytes)
+            if "rdinit=" not in cmdline:
+                cmdline = f"{cmdline} rdinit=/.silvasonic-dt/init"
 
         return kernel_path, initrd_path, cmdline, dtb_path
+
+    def _probe_guest_watchdog_active(self) -> bool:
+        """Return True iff the guest kernel reports an active ``/dev/watchdog*`` via sysfs."""
+        if self.ssh_port <= 0 or not self.ssh_key.is_file():
+            return False
+        argv = build_ssh_cmd(
+            port=self.ssh_port,
+            key_path=self.ssh_key,
+            remote_cmd=["sh", "-c", "cat /sys/class/watchdog/watchdog*/state 2>/dev/null"],
+            connect_timeout=2,
+        )
+        try:
+            proc = subprocess.run(argv, capture_output=True, text=True, timeout=3.0, check=False)
+        except OSError, subprocess.TimeoutExpired:
+            return False
+        return proc.returncode == 0 and any(
+            line.strip() == "active" for line in proc.stdout.splitlines()
+        )
 
     def _start_open_timeout_watchdog(self, plan: BootPlan) -> None:
         if not self.watchdog_enabled:
             return
-        limit: float | None = self.watchdog_open_timeout_s
-        if limit is None and plan.watchdog_open_timeout_s is not None:
-            limit = float(plan.watchdog_open_timeout_s)
+        limit = resolve_open_timeout_s(plan, explicit_override=self.watchdog_open_timeout_s)
         if limit is None or limit <= 0:
             return
 
         self._open_timeout_cancel.clear()
         self._open_timeout_fired = False
         bootctl = self._bootctl_server
+        probe_interval = max(0.02, self.watchdog_probe_interval_s)
 
         def _watch() -> None:
             deadline = time.monotonic() + limit
+            next_probe = time.monotonic() + min(probe_interval, limit / 2.0)
             while not self._open_timeout_cancel.is_set():
                 if bootctl is not None and bootctl.watchdog_armed.is_set():
                     return
+                now = time.monotonic()
+                if now >= next_probe:
+                    if self._probe_guest_watchdog_active():
+                        if bootctl is not None:
+                            bootctl.watchdog_armed.set()
+                        return
+                    next_probe = time.monotonic() + probe_interval
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     proc = self._proc
@@ -677,6 +735,14 @@ class FirmwareStationVm:
             killed_by_host=self._killed_by_host,
             open_timeout_fired=self._open_timeout_fired,
         )
+        guest_panicked = any(ev.get("event") == "GUEST_PANICKED" for ev in events)
+        guest_reset = any(
+            ev.get("event") == "SHUTDOWN"
+            and isinstance(ev.get("data"), Mapping)
+            and bool(ev["data"].get("guest"))
+            and str(ev["data"].get("reason", "")) == "guest-reset"
+            for ev in events
+        )
         self.state_machine.record_guest_exit(exit_kind, pending_reboot_arg=pending_arg)
         record = GuestExitRecord(
             exit_kind=exit_kind,
@@ -684,6 +750,8 @@ class FirmwareStationVm:
             qmp_events=events,
             boot_plan=self._current_plan,
             elapsed_s=elapsed,
+            guest_panicked=guest_panicked,
+            guest_reset=guest_reset,
         )
         self.last_exit = record
         self._proc = None
@@ -936,7 +1004,11 @@ class FirmwareStationVm:
         env: Mapping[str, str] | None = None,
         timeout: float = 120.0,
     ) -> GuestExitRecord:
-        """Run ``cmd`` in the guest and ``SIGKILL`` QEMU when ``trigger_file`` appears (R6)."""
+        """Run ``cmd`` and ``SIGKILL`` QEMU once a 20 ms SSH poll observes ``trigger_file`` (R6).
+
+        Because observation happens over a second SSH session, the guest program
+        keeps running after writing ``trigger_file`` unless it blocks/waits there.
+        """
         power_cut_on_file(self, cmd, trigger_file=trigger_file, env=env, timeout=timeout)
         assert self.last_exit is not None
         return self.last_exit
@@ -949,7 +1021,11 @@ class FirmwareStationVm:
         env: Mapping[str, str] | None = None,
         timeout: float = 120.0,
     ) -> tuple[GuestExitRecord, str]:
-        """Run ``cmd`` in the guest and ``SIGKILL`` QEMU on a line matching ``pattern`` (R6)."""
+        """Run ``cmd`` and ``SIGKILL`` QEMU once SSH stdout delivers a matching line (R6).
+
+        For a deterministic cut point, the guest program should flush and block
+        after printing the marker line.
+        """
         matched = power_cut_on_line(self, cmd, pattern=pattern, env=env, timeout=timeout)
         assert self.last_exit is not None
         return self.last_exit, matched
@@ -987,10 +1063,13 @@ def power_cut_on_file(
     env: Mapping[str, str] | None = None,
     timeout: float = 120.0,
 ) -> None:
-    """Spawn ``cmd`` inside ``vm`` and call ``vm.power_cut()`` the moment ``trigger_file`` exists.
+    """Spawn ``cmd`` inside ``vm`` and call ``vm.power_cut()`` once ``trigger_file`` is observed.
 
-    Fails loudly if ``cmd`` exits before ``trigger_file`` is created or if
-    ``timeout`` elapses.
+    A second SSH session polls for ``trigger_file`` every 20 ms; the guest
+    program therefore continues executing between creating ``trigger_file`` and
+    receiving ``SIGKILL`` unless the program itself blocks after creating the
+    marker (as ``kill_hook.sh`` does). Fails loudly if ``cmd`` exits before
+    ``trigger_file`` is created or if ``timeout`` elapses.
     """
     watcher_cmd = [
         "sh",
@@ -1049,8 +1128,11 @@ def power_cut_on_line(
 ) -> str:
     """Spawn ``cmd`` inside ``vm`` and call ``vm.power_cut()`` on the first matching output line.
 
-    Returns the matched line (stripped of trailing newline). Fails loudly if
-    ``cmd`` exits without printing a matching line or if ``timeout`` elapses.
+    Reads ``cmd``'s SSH stdout stream incrementally. Because delivery over SSH
+    is asynchronous, a program that must be cut before a subsequent write should
+    flush stdout and block after printing the marker line. Returns the matched
+    line (stripped of trailing newline). Fails loudly if ``cmd`` exits without
+    printing a matching line or if ``timeout`` elapses.
     """
     regex = re.compile(pattern) if isinstance(pattern, str) else pattern
     program = vm.spawn_exec(cmd, env=env)
@@ -1128,4 +1210,5 @@ __all__ = [
     "classify_qmp_exit",
     "power_cut_on_file",
     "power_cut_on_line",
+    "resolve_open_timeout_s",
 ]

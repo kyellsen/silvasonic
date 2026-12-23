@@ -15,6 +15,7 @@ Covers ab3a R4, R6, and R9:
 
 from __future__ import annotations
 
+import dataclasses
 import subprocess
 import sys
 import threading
@@ -200,13 +201,13 @@ class TestFirmwareQemuCommandAndQmpClassification:
         assert resolve_open_timeout_s(base, explicit_override=None) == 135.0
         assert resolve_open_timeout_s(base, explicit_override=30.0) == 30.0
 
-        kernel_only = BootPlan(
-            **{**base.__dict__, "watchdog_open_timeout_s": None, "kernel_watchdog_timeout_s": 15}
+        kernel_only = dataclasses.replace(
+            base, watchdog_open_timeout_s=None, kernel_watchdog_timeout_s=15
         )
         assert resolve_open_timeout_s(kernel_only, explicit_override=None) == 15.0
 
-        neither = BootPlan(
-            **{**base.__dict__, "watchdog_open_timeout_s": None, "kernel_watchdog_timeout_s": None}
+        neither = dataclasses.replace(
+            base, watchdog_open_timeout_s=None, kernel_watchdog_timeout_s=None
         )
         assert resolve_open_timeout_s(neither, explicit_override=None) is None
 

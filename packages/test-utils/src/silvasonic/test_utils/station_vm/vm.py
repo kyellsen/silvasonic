@@ -517,7 +517,11 @@ class StationVm:
         env: Mapping[str, str] | None = None,
         timeout: float = 120.0,
     ) -> None:
-        """Run ``cmd`` in the guest and ``SIGKILL`` QEMU once ``trigger_file`` appears (R6)."""
+        """Run ``cmd`` and ``SIGKILL`` QEMU once a 20 ms SSH poll observes ``trigger_file`` (R6).
+
+        The guest program should block after creating ``trigger_file`` if it
+        must not execute past that point before ``SIGKILL`` arrives.
+        """
         from silvasonic.test_utils.station_vm.firmware_vm import power_cut_on_file as _cut_on_file
 
         _cut_on_file(self, cmd, trigger_file=trigger_file, env=env, timeout=timeout)
@@ -530,7 +534,11 @@ class StationVm:
         env: Mapping[str, str] | None = None,
         timeout: float = 120.0,
     ) -> str:
-        """Run ``cmd`` in the guest and ``SIGKILL`` QEMU on a line matching ``pattern`` (R6)."""
+        """Run ``cmd`` and ``SIGKILL`` QEMU once SSH stdout delivers a matching line (R6).
+
+        The guest program should flush stdout and block after printing the
+        marker line if it must not advance past that point before ``SIGKILL``.
+        """
         from silvasonic.test_utils.station_vm.firmware_vm import power_cut_on_line as _cut_on_line
 
         return _cut_on_line(self, cmd, pattern=pattern, env=env, timeout=timeout)

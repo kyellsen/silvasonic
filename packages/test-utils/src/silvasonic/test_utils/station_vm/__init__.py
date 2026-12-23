@@ -92,6 +92,7 @@ from silvasonic.test_utils.station_vm.firmware_vm import (
     classify_qmp_exit,
     power_cut_on_file,
     power_cut_on_line,
+    resolve_open_timeout_s,
 )
 from silvasonic.test_utils.station_vm.image import (
     DEBIAN13_CLOUD_BASE_URL,
@@ -297,6 +298,7 @@ __all__ = [
     "render_usb_mic_service_unit",
     "resolve_boot_plan",
     "resolve_debian_cloud_pins",
+    "resolve_open_timeout_s",
     "save_baseline",
     "serialize_grubenv",
     "simulate_grub_boot",
