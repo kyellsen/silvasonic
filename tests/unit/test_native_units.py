@@ -39,7 +39,6 @@ _CADDYFILE = _CADDY_DIR / "Caddyfile"
 _CADDY_DROPIN = _CADDY_DIR / "caddy.service.d" / "silvasonic.conf"
 _JOURNALD_CONF = _STAGE2_DIR / "journald" / "50-silvasonic.conf"
 _TMPFILES_CONF = _NATIVE_DIR / "tmpfiles" / "silvasonic.conf"
-_RAM_DROPIN_PY = _NATIVE_DIR / "ram_dropin.py"
 _INSTALL_PY = _NATIVE_DIR / "install.py"
 _BUILD_RELEASE_PY = _ROOT / "scripts" / "build_release.py"
 _PROTOTYPE_HELPER_UNIT = _ROOT / "deploy" / "network-helper" / "silvasonic-network-helper.service"
@@ -88,6 +87,7 @@ _VERIFY_MISSING_UNIT_MARKERS: tuple[str, ...] = (
 _EXPECTED_STAGE2_UNITS: frozenset[str] = frozenset(
     {
         "silvasonic.target",
+        "silvasonic-memory-class.service",
         "silvasonic-database-recover.service",
         "silvasonic-database-migrate.service",
         "silvasonic-controller.service",
@@ -138,6 +138,10 @@ _DB_CLIENT_SERVICES: frozenset[str] = frozenset(
 # Named per-unit hardening exceptions with explicit reasons (Addendum #8).
 # Any unit in deploy/native/systemd/ absent from an exception table MUST meet the baseline.
 _ROOT_SERVICE_EXCEPTIONS: dict[str, str] = {
+    "silvasonic-memory-class.service": (
+        "Boot-time oneshot calling systemctl set-property --runtime on worker units "
+        "(ADR-0056 §2.7)."
+    ),
     "silvasonic-network-helper.service": (
         "Host link-control daemon talking to NetworkManager over system D-Bus and AF_NETLINK "
         "(ADR-0048)."
@@ -145,6 +149,10 @@ _ROOT_SERVICE_EXCEPTIONS: dict[str, str] = {
 }
 
 _DBUS_ACCESS_EXCEPTIONS: dict[str, str] = {
+    "silvasonic-memory-class.service": (
+        "Calls systemctl set-property --runtime over system D-Bus / systemd socket "
+        "(ADR-0056 §2.7)."
+    ),
     "silvasonic-network-helper.service": (
         "Requires /run/dbus/system_bus_socket to manage NetworkManager (ADR-0048)."
     ),
@@ -185,6 +193,9 @@ _PROTECT_CLOCK_EXCEPTIONS: dict[str, str] = {
 }
 
 _NO_WATCHDOG_EXCEPTIONS: dict[str, str] = {
+    "silvasonic-memory-class.service": (
+        "Type=oneshot worker memory-class setup exits on completion."
+    ),
     "silvasonic-database-recover.service": "Type=oneshot schema recovery exits on completion.",
     "silvasonic-database-migrate.service": "Type=oneshot schema migration exits on completion.",
     "silvasonic-network-helper.service": (
@@ -1472,6 +1483,7 @@ class TestNativeMemoryBudgetAndQos:
         expected_limits: dict[str, tuple[int, int, str | None, str | None, str, int, int]] = {
             # name: (MemHigh, MemMax, CPUWeight, CPUQuota, IOWeight, OOM, Nice)
             "caddy.service.d/silvasonic.conf": (48, 64, "50", "50%", "50", 300, 0),
+            "silvasonic-memory-class.service": (32, 64, None, "50%", "100", 300, 0),
             "silvasonic-database-recover.service": (192, 256, None, "50%", "100", 300, 0),
             "silvasonic-database-migrate.service": (192, 256, None, "50%", "100", 300, 0),
             "silvasonic-controller.service": (128, 160, "100", "100%", "100", 300, 0),
@@ -1511,6 +1523,7 @@ class TestNativeMemoryBudgetAndQos:
         recorder = _oom(_SYSTEMD_DIR / "silvasonic-recorder@.service")
         infra = {
             "caddy": _oom(_CADDY_DROPIN),
+            "memory-class": _oom(_STAGE2_SYSTEMD_DIR / "silvasonic-memory-class.service"),
             "database-recover": _oom(_STAGE2_SYSTEMD_DIR / "silvasonic-database-recover.service"),
             "database-migrate": _oom(_STAGE2_SYSTEMD_DIR / "silvasonic-database-migrate.service"),
             "controller": _oom(_STAGE2_SYSTEMD_DIR / "silvasonic-controller.service"),
@@ -1544,10 +1557,11 @@ class TestSystemdAnalyzeVerify:
         unit_dir = root / "etc" / "systemd" / "system"
         unit_dir.mkdir(parents=True)
 
-        # Stub release executables, env files, credentials, and directories under --root.
+        # Stub release and host executables, env files, credentials, and directories under --root.
         for exe_rel in (
             "opt/silvasonic/current/venv/bin/python",
             "opt/silvasonic/current/bin/silvasonic-recorder",
+            "usr/bin/systemctl",
         ):
             exe = root / exe_rel
             exe.parent.mkdir(parents=True, exist_ok=True)
@@ -1624,14 +1638,6 @@ class TestSystemdAnalyzeVerify:
                 else:
                     verify_targets.append(f"/etc/systemd/system/{src.name}")
         verify_targets.append("/etc/systemd/system/caddy.service")
-
-        # Also install rendered 8 GB worker drop-ins to prove systemd accepts them too.
-        ram_mod = _load_module_by_path("silvasonic_ram_dropin_verify", _RAM_DROPIN_PY)
-        for rel_path, content in ram_mod.render_dropin_files(8062).items():
-            target = root / rel_path
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(content)
-            target.chmod(0o644)
 
         proc = subprocess.run(
             [
@@ -2006,87 +2012,6 @@ class TestTmpfilesJournaldAndReadWritePathsParity:
 
 
 @pytest.mark.unit
-class TestRamDropinGenerator:
-    """R3 & Rule 3: stdlib-only per-RAM-class worker drop-in generator."""
-
-    def test_ram_dropin_uses_stdlib_imports_only_and_no_type_ignore(self) -> None:
-        assert _RAM_DROPIN_PY.is_file(), f"Missing {_RAM_DROPIN_PY}"
-        source = _RAM_DROPIN_PY.read_text(encoding="utf-8")
-        assert not re.search(r"#\s*type:\s*ignore\b", source), (
-            "deploy/native/ram_dropin.py must not contain # type: ignore"
-        )
-        tree = ast.parse(source, filename=str(_RAM_DROPIN_PY))
-        imported: set[str] = set()
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    imported.add(alias.name.split(".", 1)[0])
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                imported.add(node.module.split(".", 1)[0])
-        non_stdlib = sorted(m for m in imported if m not in sys.stdlib_module_names)
-        assert not non_stdlib, f"ram_dropin.py imports non-stdlib module(s): {non_stdlib}"
-
-    @pytest.mark.parametrize(
-        ("label", "mem_total_kb", "expected_birdnet", "expected_bats"),
-        [
-            ("2gb", 2 * 1024 * 1024, ("448M", "512M"), ("448M", "512M")),
-            ("4gb-rpi5", 4_126_720, ("448M", "512M"), ("448M", "512M")),
-            ("4gb-exact-boundary", 4096 * 1024, ("448M", "512M"), ("448M", "512M")),
-            ("above-4gb-boundary", 4097 * 1024, ("1024M", "1152M"), ("512M", "640M")),
-            ("8gb-rpi5", 8_255_488, ("1024M", "1152M"), ("512M", "640M")),
-            ("16gb", 16 * 1024 * 1024, ("1024M", "1152M"), ("512M", "640M")),
-        ],
-    )
-    def test_meminfo_fixtures_render_expected_worker_dropins(
-        self,
-        tmp_path: Path,
-        label: str,
-        mem_total_kb: int,
-        expected_birdnet: tuple[str, str],
-        expected_bats: tuple[str, str],
-    ) -> None:
-        ram_mod = _load_module_by_path("silvasonic_ram_dropin_test", _RAM_DROPIN_PY)
-        meminfo = tmp_path / f"meminfo-{label}"
-        meminfo.write_text(
-            f"MemTotal:       {mem_total_kb:8d} kB\n"
-            f"MemFree:          512000 kB\n"
-            f"MemAvailable:    1024000 kB\n",
-            encoding="utf-8",
-        )
-        total_mib = ram_mod.read_mem_total_mib(meminfo)
-        assert total_mib == mem_total_kb // 1024
-
-        dropins = ram_mod.render_worker_dropins(total_mib)
-        assert set(dropins) == {"silvasonic-birdnet.service", "silvasonic-bats.service"}
-
-        birdnet = _parse_unit_text(dropins["silvasonic-birdnet.service"])["Service"]
-        bats = _parse_unit_text(dropins["silvasonic-bats.service"])["Service"]
-        assert (birdnet["MemoryHigh"][-1], birdnet["MemoryMax"][-1]) == expected_birdnet
-        assert (bats["MemoryHigh"][-1], bats["MemoryMax"][-1]) == expected_bats
-
-        files = ram_mod.render_dropin_files(total_mib)
-        assert set(files) == {
-            f"etc/systemd/system/silvasonic-birdnet.service.d/{ram_mod.DROPIN_FILENAME}",
-            f"etc/systemd/system/silvasonic-bats.service.d/{ram_mod.DROPIN_FILENAME}",
-        }
-
-    @pytest.mark.parametrize(
-        "bad_meminfo",
-        [
-            "",
-            "MemFree: 1024 kB\n",
-            "MemTotal: 0 kB\n",
-            "MemTotal: -4096 kB\n",
-            "MemTotal: notanumber kB\n",
-        ],
-    )
-    def test_invalid_meminfo_raises_value_error(self, bad_meminfo: str) -> None:
-        ram_mod = _load_module_by_path("silvasonic_ram_dropin_err", _RAM_DROPIN_PY)
-        with pytest.raises(ValueError):
-            ram_mod.parse_meminfo_total_mib(bad_meminfo)
-
-
-@pytest.mark.unit
 class TestAdr0056P3SysusersTmpfilesMountsAndRecorderChain:
     """ADR-0056 P3 (R1, R2, R3, R6): sysusers.d, tmpfiles.d, RequiresMountsFor, and chain."""
 
@@ -2219,7 +2144,10 @@ class TestAdr0056P3SysusersTmpfilesMountsAndRecorderChain:
             assert "/etc/silvasonic/station.env" not in env_files, (
                 f"{unit_path.name} still requires /etc/silvasonic/station.env without leading '-'"
             )
-            if unit_path.name != "silvasonic-network-helper.service":
+            if unit_path.name not in (
+                "silvasonic-network-helper.service",
+                "silvasonic-memory-class.service",
+            ):
                 assert "-/etc/silvasonic/station.env" in env_files, (
                     f"{unit_path.name} should load optional -/etc/silvasonic/station.env"
                 )
@@ -2227,6 +2155,7 @@ class TestAdr0056P3SysusersTmpfilesMountsAndRecorderChain:
     def test_r6_recorder_critical_chain_names_no_adr0056_or_stage2_unit(self) -> None:
         """ADR-0056 rule 3 & R6: Recorder dependency/ordering closure contains no ADR-0056 unit."""
         forbidden_in_chain = {
+            "silvasonic-memory-class.service",
             "silvasonic-database-recover.service",
             "silvasonic-database-migrate.service",
             "silvasonic-controller.service",
@@ -2646,7 +2575,15 @@ class TestAdr0056P6bMemoryClassAtBoot:
             if not base.is_dir():
                 continue
             for py_file in sorted(base.rglob("*.py")):
-                text = py_file.read_text(encoding="utf-8")
-                assert "ram_dropin" not in text, (
-                    f"Leftover reference to ram_dropin in {py_file.relative_to(_ROOT)}"
-                )
+                source = py_file.read_text(encoding="utf-8")
+                tree = ast.parse(source, filename=str(py_file))
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.Import):
+                        for alias in node.names:
+                            assert "ram_dropin" not in alias.name, (
+                                f"Leftover import of ram_dropin in {py_file.relative_to(_ROOT)}"
+                            )
+                    elif isinstance(node, ast.ImportFrom) and node.module:
+                        assert "ram_dropin" not in node.module, (
+                            f"Leftover import of ram_dropin in {py_file.relative_to(_ROOT)}"
+                        )

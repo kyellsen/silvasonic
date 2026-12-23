@@ -3,14 +3,16 @@
 # Runs offline with no network access (species portraits are fetched exclusively
 # by silvasonic-processor.service). Idles cheaply until the Controller's module
 # enable marker exists (SILVASONIC_WORKER_MARKER_REQUIRED=true).
-# Base 4 GB defaults below are overridden per host RAM class by ram_dropin.py.
+# Base 4 GB defaults below are raised at boot on > 4096 MiB hosts by
+# silvasonic-memory-class.service (ADR-0056 §2.7).
 
 [Unit]
 Description=Silvasonic BirdNET Analysis Worker
 Documentation=https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0042-native-units-rust-first.md
 PartOf=silvasonic.target
 Requires=silvasonic-database-migrate.service
-After=local-fs.target systemd-tmpfiles-setup.service silvasonic-database-migrate.service
+Wants=silvasonic-memory-class.service
+After=local-fs.target systemd-tmpfiles-setup.service silvasonic-database-migrate.service silvasonic-memory-class.service
 RequiresMountsFor=/var/lib/silvasonic /etc/silvasonic
 StartLimitBurst=5
 StartLimitIntervalSec=600s
@@ -40,8 +42,8 @@ EnvironmentFile=-/opt/silvasonic/current/release.env
 
 ExecStart=/opt/silvasonic/current/venv/bin/python -m silvasonic.birdnet
 
-# Resource Limits & QoS (ADR-0020, ADR-0042 §2.10; 4 GB Pi 5 default, overridden
-# on > 4096 MiB hosts by the installer drop-in from deploy/native/ram_dropin.py).
+# Resource Limits & QoS (ADR-0020, ADR-0042 §2.10, ADR-0056 §2.7; 4 GB Pi 5 default,
+# raised at boot on > 4096 MiB hosts by silvasonic-memory-class.service).
 MemoryHigh=448M
 MemoryMax=512M
 CPUWeight=50
