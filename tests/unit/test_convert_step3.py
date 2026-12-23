@@ -1234,6 +1234,33 @@ class TestStep3TimerOrderRealShrinkAndSigkill:
 
 
 @pytest.mark.unit
+class TestReadOfALiveFileSystem:
+    """The Recorder writes while step 3 is prepared."""
+
+    @pytest.mark.parametrize(("bad_reads", "passes"), [(2, True), (99, False)])
+    def test_a_checksum_caught_mid_write_is_read_again(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_reads: int, passes: bool
+    ) -> None:
+        common, ext4, _, _, _, _ = _import_modules()
+        img = _make_populated_ext4_image(tmp_path, size_mib=8)
+        monkeypatch.setattr(ext4, "LIVE_READ_WAITS_S", (0.0, 0.0, 0.0))
+        count = tmp_path / "reads"
+        fake = _make_fake_bin(
+            tmp_path / "bin/dumpe2fs",
+            f"echo x >> {count}\n"
+            f'if [ "$(wc -l < {count})" -le {bad_reads} ]; then\n'
+            '  echo "Block bitmap checksum does not match bitmap" >&2; exit 156\nfi\n'
+            f'exec {shutil.which("dumpe2fs")} "$@"\n',
+        )
+        if passes:
+            assert ext4.inspect_ext4(img, dumpe2fs_bin=str(fake)).block_count == 2048
+        else:
+            with pytest.raises(common.ConvertError, match="checksum"):
+                ext4.inspect_ext4(img, dumpe2fs_bin=str(fake))
+        assert len(count.read_text(encoding="utf-8").splitlines()) == (3 if passes else 4)
+
+
+@pytest.mark.unit
 class TestProofKeptOnTheDisk:
     """A connection that drops during the shrink must not cost a second session."""
 

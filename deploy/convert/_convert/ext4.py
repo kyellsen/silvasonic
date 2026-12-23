@@ -176,6 +176,11 @@ def _parse_block_ranges(spec: str) -> list[tuple[int, int]]:
     return ranges
 
 
+#: On a mounted file system a bitmap can be read between its change and its checksum's; such a
+#: read is repeated after these waits. A checksum that stays wrong is an error.
+LIVE_READ_WAITS_S = (0.5, 1.0, 2.0)
+
+
 def inspect_ext4(
     target: Path,
     *,
@@ -187,12 +192,13 @@ def inspect_ext4(
     When *new_block_count* is provided, computes the exact count of used blocks
     at block index ``>= new_block_count`` directly from the block group bitmaps.
     """
-    proc = subprocess.run(
-        [dumpe2fs_bin, str(target)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    for wait_s in (*LIVE_READ_WAITS_S, None):
+        proc = subprocess.run(
+            [dumpe2fs_bin, str(target)], capture_output=True, text=True, check=False
+        )
+        if proc.returncode == 0 or wait_s is None or "checksum does not match" not in proc.stderr:
+            break
+        time.sleep(wait_s)
     if proc.returncode != 0:
         raise ConvertError(f"dumpe2fs failed on {target} (rc={proc.returncode}): {proc.stderr}")
 
