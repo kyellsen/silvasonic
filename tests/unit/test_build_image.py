@@ -30,7 +30,9 @@ without requiring host root, network access, or Podman:
 from __future__ import annotations
 
 import dataclasses
+import datetime as dt
 import hashlib
+import io
 import json
 import lzma
 import os
@@ -38,6 +40,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import urllib.request
 from pathlib import Path
@@ -211,6 +214,30 @@ def _clearsign_text(gnupg_home: Path, text: str) -> bytes:
     return res.stdout
 
 
+def _make_synthetic_deb(path: Path, files: dict[str, bytes]) -> Path:
+    """Create a real POSIX ``ar`` ``.deb`` archive with ``debian-binary`` and ``data.tar.xz``."""
+    tar_buf = io.BytesIO()
+    with tarfile.open(fileobj=tar_buf, mode="w:xz") as tf:
+        for rel, content in sorted(files.items()):
+            info = tarfile.TarInfo(name=f"./{rel.lstrip('/')}")
+            info.size = len(content)
+            info.mode = 0o755 if rel.startswith(("usr/bin/", "usr/sbin/")) else 0o644
+            tf.addfile(info, io.BytesIO(content))
+    data_xz = tar_buf.getvalue()
+
+    def _ar_member(name: str, payload: bytes) -> bytes:
+        hdr = f"{name:<16}{0:<12}{0:<6}{0:<6}{100644:<8}{len(payload):<10}`\n".encode("ascii")
+        assert len(hdr) == 60
+        pad = b"\n" if len(payload) % 2 == 1 else b""
+        return hdr + payload + pad
+
+    ar_bytes = (
+        b"!<arch>\n" + _ar_member("debian-binary", b"2.0\n") + _ar_member("data.tar.xz", data_xz)
+    )
+    path.write_bytes(ar_bytes)
+    return path
+
+
 # ---------------------------------------------------------------------------
 # R1: Overlay trees, installer cleanup, slot keyring, container cmd, manifest
 # ---------------------------------------------------------------------------
@@ -336,13 +363,13 @@ class TestR1ImageAssembly:
         assert "--in-container" in cmd
         assert "sudo" not in cmd
 
-    def test_builder_containerfile_installs_all_required_tools_on_pinned_debian13(self) -> None:
-        cf_path = _DEPLOY_IMAGE / "Containerfile.builder"
-        assert cf_path.is_file(), f"missing builder Containerfile: {cf_path}"
-        text = cf_path.read_text(encoding="utf-8")
-        assert f"FROM {build_image.BUILDER_BASE_IMAGE}" in text
-        for pkg in build_image.BUILDER_PACKAGES:
-            assert pkg in text, f"Containerfile.builder missing required builder package {pkg!r}"
+    def test_builder_image_is_imported_from_locked_debs_without_docker_io_or_apt_get(
+        self, tmp_path: Path
+    ) -> None:
+        """M1: builder container comes from locked deb.debian.org .debs via `import`, not docker.io."""
+        assert not (_DEPLOY_IMAGE / "Containerfile.builder").exists(), (
+            "Containerfile.builder must not pull from docker.io or run unlogged apt-get"
+        )
         for required_pkg in (
             "python3",
             "zstd",
@@ -350,10 +377,44 @@ class TestR1ImageAssembly:
             "mtools",
             "e2fsprogs",
             "systemd",
-            "debian-archive-keyring",
-            "gpgv",
+            "dpkg",
+            "tar",
         ):
             assert required_pkg in build_image.BUILDER_PACKAGES
+
+        deb_path = _make_synthetic_deb(
+            tmp_path / "mtools_4.0_amd64.deb",
+            {"usr/bin/mcopy": b"#!/bin/sh\nexit 0\n"},
+        )
+        tar_out = build_image.build_builder_tar_from_debs(
+            [deb_path], tmp_path / "builder.tar", arch="amd64"
+        )
+        with tarfile.open(tar_out, "r:") as tf:
+            names = set(tf.getnames())
+            assert "usr/bin/mcopy" in names
+            assert "bin" in names  # usrmerge symlink
+
+        # ensure_builder_image imports the local tar with zero docker.io pull or podman build.
+        invoked: list[list[str]] = []
+
+        def fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+            invoked.append(list(cmd))
+            if cmd[1:3] == ["image", "exists"]:
+                return subprocess.CompletedProcess(cmd, 1, b"", b"")
+            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+        tag = build_image.ensure_builder_image(
+            "podman",
+            builder_deb_paths=[deb_path],
+            arch="amd64",
+            work_dir=tmp_path / "bwork",
+            runner=fake_run,
+        )
+        assert tag == build_image.BUILDER_IMAGE_TAG
+        import_cmds = [c for c in invoked if len(c) >= 2 and c[1] == "import"]
+        assert len(import_cmds) == 1, invoked
+        assert not any(c[1] in {"build", "pull"} for c in invoked), invoked
+        assert not any("docker.io" in tok for cmd in invoked for tok in cmd), invoked
 
     def test_verify_builder_tools_refuses_missing_tools_instead_of_skipping(
         self, monkeypatch: pytest.MonkeyPatch
@@ -405,11 +466,41 @@ class TestR1ImageAssembly:
         assert "systemd-sysusers" in cmd_heads
         assert "dpkg-deb" in cmd_heads
         assert "dpkg" in cmd_heads
+        assert cmd_heads.index("dpkg-deb") < cmd_heads.index("systemd-sysusers")
         assert cmd_heads.index("systemd-sysusers") < cmd_heads.index("dpkg")
-        assert cmd_heads.index("dpkg-deb") < cmd_heads.index("dpkg")
         assert any(c[:3] == ["chroot", str(root), "dpkg"] for c in calls)
         assert policy_seen_during_dpkg and all(policy_seen_during_dpkg)
         assert not (root / "usr" / "sbin" / "policy-rc.d").exists()
+
+    def test_bootstrap_seeds_debian_static_groups_before_sysusers_runs(
+        self, tmp_path: Path
+    ) -> None:
+        """L1: sudo/audio/adm must keep Debian static GIDs (27/29/4), not dynamic 999/998/997."""
+        root = tmp_path / "root-sysu"
+        root.mkdir()
+        deb_a = tmp_path / "base-passwd_3.6_amd64.deb"
+        deb_a.write_bytes(b"a")
+
+        group_before_sysusers: list[str] = []
+
+        def fake_runner(cmd: list[str], **_kwargs: Any) -> None:
+            if cmd[0] == "systemd-sysusers":
+                group_before_sysusers.append((root / "etc" / "group").read_text(encoding="utf-8"))
+                if shutil.which("systemd-sysusers"):
+                    subprocess.run(cmd, check=True)
+
+        build_image.bootstrap_root_from_debs(root, [deb_a], repo_root=_ROOT, runner=fake_runner)
+        assert len(group_before_sysusers) == 1
+        gids = build_image._parse_group_gids(root / "etc" / "group")
+        assert gids.get("adm") == 4, gids
+        assert gids.get("sudo") == 27, gids
+        assert gids.get("audio") == 29, gids
+        if shutil.which("systemd-sysusers"):
+            assert gids.get("silvasonic") == 450, gids
+            assert gids.get("caddy") == 451, gids
+            assert gids.get("systemd-timesync") == 452, gids
+            assert gids.get("systemd-journal") == 453, gids
+            assert gids.get("station") == 1000, gids
 
     def test_image_manifest_records_arch_platform_release_sizes_and_hashes(
         self, tmp_path: Path
@@ -631,40 +722,137 @@ class TestR2PackagesLockAndArchives:
         assert redirected is not None
         assert redirected.full_url == "https://deb.debian.org/debian/dists/trixie/Release"
 
-    def test_debian_keyring_falls_back_to_extracting_from_builder_container(
+    def test_debian_keyring_lookup_uses_repo_host_or_cache_without_hidden_container_pull(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        """M1/M3: keyring lookup uses repo, host, or local cache and never pulls a third source."""
         missing_repo_kr = tmp_path / "no-repo-debian.gpg"
-        missing_host_kr = tmp_path / "no-host-debian.gpg"
+        host_kr = tmp_path / "host-debian.gpg"
+        host_kr.write_bytes(b"HOST-DEBIAN-KEYRING")
         cache_dir = tmp_path / "cache"
-        extracted_calls: list[Path] = []
 
-        def fake_extract(
-            runtime: str,
-            image_tag: str,
-            container_path: Path,
-            dest_path: Path,
-        ) -> Path:
-            assert runtime == "podman"
-            assert image_tag == build_image.BUILDER_IMAGE_TAG
-            assert container_path == build_image.CONTAINER_DEBIAN_KEYRING
-            dest_path.parent.mkdir(parents=True, exist_ok=True)
-            dest_path.write_bytes(b"FAKE-DEBIAN-KEYRING")
-            extracted_calls.append(dest_path)
-            return dest_path
-
-        monkeypatch.setattr(build_image, "CONTAINER_DEBIAN_KEYRING", missing_host_kr)
-        monkeypatch.setattr(build_image, "extract_keyring_from_builder", fake_extract)
-
+        monkeypatch.setattr(build_image, "CONTAINER_DEBIAN_KEYRING", host_kr)
         keyrings = build_image.resolve_archive_keyrings(
             arch="amd64",
             debian_keyring=missing_repo_kr,
             rpi_keyring=tmp_path / "no-rpi.gpg",
             cache_dir=cache_dir,
-            runtime="podman",
         )
-        assert extracted_calls == [cache_dir / "keyrings" / "debian-archive-keyring.gpg"]
-        assert keyrings["debian"].is_file()
+        assert keyrings["debian"] == host_kr
+
+        # When neither repo nor host keyring exists, falls back to cache_dir/keyrings if present.
+        host_kr.unlink()
+        cached_kr = cache_dir / "keyrings" / "debian-archive-keyring.gpg"
+        cached_kr.parent.mkdir(parents=True, exist_ok=True)
+        cached_kr.write_bytes(b"CACHED-DEBIAN-KEYRING")
+        keyrings2 = build_image.resolve_archive_keyrings(
+            arch="amd64",
+            debian_keyring=missing_repo_kr,
+            rpi_keyring=tmp_path / "no-rpi.gpg",
+            cache_dir=cache_dir,
+        )
+        assert keyrings2["debian"] == cached_kr
+
+    def test_online_mode_refetches_inrelease_and_rejects_expired_valid_until(
+        self, tmp_path: Path
+    ) -> None:
+        """M2: online mode never serves stale cached InRelease; expired Valid-Until fails."""
+        cache_dir = tmp_path / "cache"
+        stale_path = cache_dir / "lists" / "debian" / "trixie" / "InRelease"
+        stale_path.parent.mkdir(parents=True, exist_ok=True)
+        stale_path.write_bytes(b"STALE-INRELEASE")
+
+        calls: list[str] = []
+
+        def fresh_opener(url: str) -> bytes:
+            calls.append(url)
+            return b"FRESH-INRELEASE"
+
+        fetcher_online = build_image.ArchiveFetcher(
+            cache_dir, offline=False, url_opener=fresh_opener, log=lambda _m: None
+        )
+        data, from_cache = fetcher_online.fetch_bytes(
+            "https://deb.debian.org/debian/dists/trixie/InRelease",
+            cache_rel=Path("lists/debian/trixie/InRelease"),
+            expected_sha256=None,
+        )
+        assert from_cache is False
+        assert data == b"FRESH-INRELEASE"
+        assert len(calls) == 1
+
+        # Offline mode MUST reuse the cached InRelease with zero network calls.
+        fetcher_offline = build_image.ArchiveFetcher(
+            cache_dir,
+            offline=True,
+            url_opener=lambda u: (_ for _ in ()).throw(AssertionError(f"network call {u}")),
+            log=lambda _m: None,
+        )
+        data_off, from_cache_off = fetcher_offline.fetch_bytes(
+            "https://deb.debian.org/debian/dists/trixie/InRelease",
+            cache_rel=Path("lists/debian/trixie/InRelease"),
+            expected_sha256=None,
+        )
+        assert from_cache_off is True
+        assert data_off == b"FRESH-INRELEASE"
+
+        # Valid-Until check rejects expired InRelease in online mode, allows in offline mode.
+        now = dt.datetime(2026, 12, 23, 0, 0, tzinfo=dt.UTC)
+        expired_release = "Suite: trixie\nValid-Until: Mon, 01 Jan 2024 00:00:00 UTC\n"
+        with pytest.raises(build_image.ImageBuildError, match="expired|Valid-Until"):
+            build_image.check_inrelease_valid_until(expired_release, now=now, allow_expired=False)
+        build_image.check_inrelease_valid_until(expired_release, now=now, allow_expired=True)
+
+        valid_release = "Suite: trixie\nValid-Until: Thu, 31 Dec 2026 00:00:00 UTC\n"
+        build_image.check_inrelease_valid_until(valid_release, now=now, allow_expired=False)
+
+    def test_resolver_picks_highest_debian_version_and_fails_on_unsatisfied_depends(self) -> None:
+        """L6: highest Debian version wins regardless of order; unsatisfied Depends fails."""
+        assert build_image.compare_debian_versions("2.6.2-11", "2.6.2-10") > 0
+        assert build_image.compare_debian_versions("1:1.0-1", "2.0-1") > 0
+        assert build_image.compare_debian_versions("2.0~rc1-1", "2.0-1") < 0
+
+        # Newer version listed BEFORE older version -> newer MUST win.
+        newer_first_index = (
+            "Package: caddy\n"
+            "Version: 2.6.2-11\n"
+            "Architecture: amd64\n"
+            "Filename: pool/main/c/caddy/caddy_2.6.2-11_amd64.deb\n"
+            "Size: 300\n"
+            f"SHA256: {'a' * 64}\n\n"
+            "Package: caddy\n"
+            "Version: 2.6.2-10\n"
+            "Architecture: amd64\n"
+            "Filename: pool/main/c/caddy/caddy_2.6.2-10_amd64.deb\n"
+            "Size: 290\n"
+            f"SHA256: {'b' * 64}\n\n"
+        )
+        entries = build_image.parse_packages_index(newer_first_index, archive="debian")
+        resolved = build_image.resolve_packages_from_indices(
+            entries, ("caddy",), include_essential=False
+        )
+        assert [(p.name, p.version) for p in resolved] == [("caddy", "2.6.2-11")]
+
+        # Unresolvable or version-mismatched dependency MUST raise ImageBuildError.
+        unsat_index = (
+            "Package: libfoo\n"
+            "Version: 1.0-1\n"
+            "Architecture: amd64\n"
+            "Filename: pool/main/l/libfoo/libfoo_1.0-1_amd64.deb\n"
+            "Size: 100\n"
+            f"SHA256: {'c' * 64}\n\n"
+            "Package: app\n"
+            "Version: 1.0-1\n"
+            "Architecture: amd64\n"
+            "Depends: libfoo (>= 2.0)\n"
+            "Filename: pool/main/a/app/app_1.0-1_amd64.deb\n"
+            "Size: 100\n"
+            f"SHA256: {'d' * 64}\n\n"
+        )
+        unsat_entries = build_image.parse_packages_index(unsat_index, archive="debian")
+        with pytest.raises(build_image.ImageBuildError, match="libfoo"):
+            build_image.resolve_packages_from_indices(
+                unsat_entries, ("app",), include_essential=False
+            )
 
     def test_gpgv_signature_verification_accepts_valid_and_rejects_tampered_or_foreign(
         self, tmp_path: Path
@@ -1537,6 +1725,60 @@ class TestR8FstabGenerator:
         elif not res.generator_available:
             assert any("systemd-fstab-generator" in line for line in logs), logs
 
+    def test_chroot_fstab_generator_runs_inside_root_and_cleans_up_run_dir(
+        self, tmp_path: Path
+    ) -> None:
+        """L5: inside the container, the root's own fstab generator runs via chroot <root>."""
+        root = _make_clean_fabricated_root(tmp_path)
+        entries = build_image.load_persistence_table(_DEPLOY_IMAGE / "persistence.tsv")
+        gen_in_root = (
+            root / "usr" / "lib" / "systemd" / "system-generators" / "systemd-fstab-generator"
+        )
+        gen_in_root.parent.mkdir(parents=True, exist_ok=True)
+        gen_in_root.write_text("#!/bin/sh\n", encoding="utf-8")
+        gen_in_root.chmod(0o755)
+
+        calls: list[list[str]] = []
+
+        def fake_runner(
+            cmd: list[str], *, env: dict[str, str], **_kwargs: Any
+        ) -> subprocess.CompletedProcess[str]:
+            calls.append(list(cmd))
+            assert cmd[:3] == [
+                "chroot",
+                str(root),
+                "/usr/lib/systemd/system-generators/systemd-fstab-generator",
+            ]
+            assert env.get("SYSTEMD_FSTAB") == "/etc/fstab"
+            normal_dir = root / cmd[3].lstrip("/")
+            wants = normal_dir / "local-fs.target.wants"
+            wants.mkdir(parents=True, exist_ok=True)
+            for entry in entries:
+                if entry.kind != "bind":
+                    continue
+                unit = f"{build_image._systemd_escape_path(entry.target_path)}.mount"
+                (normal_dir / unit).write_text(
+                    "[Unit]\nBefore=local-fs.target\nRequiresMountsFor=/data\n",
+                    encoding="utf-8",
+                )
+                (wants / unit).symlink_to(f"../{unit}")
+            (normal_dir / "data.mount").write_text(
+                "[Unit]\nBefore=local-fs.target\n", encoding="utf-8"
+            )
+            (wants / "data.mount").symlink_to("../data.mount")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        res = build_image.check_fstab_with_generator(
+            root / "etc" / "fstab",
+            entries,
+            chroot_root=root,
+            runner=fake_runner,
+        )
+        assert len(calls) == 1
+        assert res.violations == ()
+        assert res.data_mount_checked is True
+        assert not (root / "run" / "silvasonic-fstab-gen").exists()
+
 
 # ---------------------------------------------------------------------------
 # R9: justfile recipe, deploy/image/README.md, manual arm64 workflow
@@ -1594,3 +1836,12 @@ class TestR9RecipeDocsAndWorkflow:
             "deploy/image/packages.lock" in str(step.get("with", {}).get("path", ""))
             for step in upload_steps
         ), "workflow must upload updated deploy/image/packages.lock when update_lock is true"
+
+        # L4: artifact names MUST use the checked-out commit SHA (git rev-parse HEAD), not github.sha.
+        assert "git rev-parse HEAD" in commands
+        for step in upload_steps:
+            art_name = str(step.get("with", {}).get("name", ""))
+            assert "github.sha" not in art_name, (
+                f"artifact {art_name!r} uses github.sha instead of checked-out commit SHA"
+            )
+            assert "steps." in art_name and ".outputs.sha" in art_name, art_name
