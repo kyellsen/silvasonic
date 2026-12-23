@@ -294,10 +294,13 @@ def run_e2fsck(
     force: bool = True,
     preen: bool = True,
     e2fsck_bin: str = "e2fsck",
+    detached: bool = False,
 ) -> E2fsckResult:
     """Run ``e2fsck`` on *target* and decode its exit code.
 
     When ``read_only=True``, ALWAYS passes ``-n`` (never opens for writing).
+    When ``detached=True``, spawns in its own session (``start_new_session=True``)
+    so operator Ctrl-C / SSH SIGHUP cannot interrupt a live repair.
     """
     cmd = [e2fsck_bin]
     if force:
@@ -309,7 +312,13 @@ def run_e2fsck(
     cmd.append(str(target))
 
     t0 = time.monotonic()
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        check=False,
+        start_new_session=detached,
+    )
     elapsed = time.monotonic() - t0
     outcome, flags, sig = decode_e2fsck_exit(proc.returncode)
     return E2fsckResult(
@@ -329,8 +338,14 @@ def run_resize2fs(
     *,
     resize2fs_bin: str = "resize2fs",
     progress: bool = False,
+    detached: bool = False,
 ) -> Resize2fsResult:
-    """Run ``resize2fs`` to shrink (or grow when *new_blocks* is None) *target*."""
+    """Run ``resize2fs`` to shrink (or grow when *new_blocks* is None) *target*.
+
+    When ``detached=True``, runs in a new session (``start_new_session=True``)
+    so operator Ctrl-C (SIGINT to foreground group) or SSH disconnect (SIGHUP)
+    cannot terminate ``resize2fs`` mid-move.
+    """
     cmd = [resize2fs_bin]
     if progress:
         cmd.append("-p")
@@ -339,7 +354,13 @@ def run_resize2fs(
         cmd.append(str(new_blocks))
 
     t0 = time.monotonic()
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        check=False,
+        start_new_session=detached,
+    )
     elapsed = time.monotonic() - t0
     outcome, sig = decode_resize2fs_exit(proc.returncode)
     return Resize2fsResult(

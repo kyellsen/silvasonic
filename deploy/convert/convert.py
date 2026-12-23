@@ -292,6 +292,7 @@ def _cmd_step4(args: argparse.Namespace) -> int:
         root=args.root,
         disk_path=Path(args.disk),
         boot_part_path=Path(args.boot_part),
+        root_part_path=Path(args.root_part) if args.root_part is not None else None,
         state_dir=args.state_dir,
         apply=args.apply,
     )

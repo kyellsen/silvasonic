@@ -43,6 +43,7 @@ def _make_real_fat32_image(
     base: Path, cmdline_text: str = STATION_CMDLINE, volume_id: str = "ABCD1234"
 ) -> Path:
     """Create a real 64 MiB FAT32 image with cmdline.txt and config.txt via mkfs.vfat + mcopy."""
+    base.mkdir(parents=True, exist_ok=True)
     fat_img = base / "boot.vfat"
     with fat_img.open("wb") as fh:
         fh.truncate(64 * 1024 * 1024)

@@ -6,7 +6,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from _convert import fat, gpt
+from _convert import ext4, fat, gpt, memroot
 from _convert.common import (
     KillHook,
     PreconditionError,
@@ -72,6 +72,8 @@ def run_step4(
     disk_path: Path,
     boot_part_path: Path,
     state_dir: Path,
+    root_part_path: Path | None = None,
+    dumpe2fs_bin: str = "dumpe2fs",
     apply: bool = False,
     hook: KillHook | None = None,
 ) -> dict[str, Any]:
@@ -80,6 +82,13 @@ def run_step4(
     state = store.load()
     require_copies_verified(state)
     require_step_proven(state, 3)
+
+    proc_mounts = under_root(root, "/proc/mounts")
+    if memroot.is_device_mounted(boot_part_path, proc_mounts=proc_mounts):
+        raise PreconditionError(
+            f"refusing to write raw FAT32 sectors: {boot_part_path} is currently mounted "
+            "(unmount /boot/firmware first)"
+        )
 
     fp = state["disk_fingerprint"]
     mbr_hex = fp.get("mbr_disk_id")
@@ -92,20 +101,58 @@ def run_step4(
     if not isinstance(root_uuid, str) or not root_uuid:
         raise PreconditionError("state file has no recorded root_fs_uuid")
 
+    # Read LIVE filesystem UUIDs from disk/partitions instead of echoing recorded values (M3)
     table = gpt.parse_disk_table(disk_path, sector_size=int(fp.get("sector_size", 512)))
+    live_boot_uuid = fat.read_fat32_volume_uuid(boot_part_path)
+    live_root_uuid: str | None = None
+    if root_part_path is not None:
+        live_root_uuid = ext4.inspect_ext4(root_part_path, dumpe2fs_bin=dumpe2fs_bin).uuid
     live_fp = fingerprint_from_table(
         disk_path,
         table,
-        boot_fs_uuid=boot_uuid,
-        root_fs_uuid=root_uuid,
+        boot_fs_uuid=live_boot_uuid,
+        root_fs_uuid=live_root_uuid,
     )
     verify_disk_fingerprint(state, live_fp)
 
-    # Read current cmdline.txt directly from the FAT32 boot partition
+    # Read current cmdline.txt directly from the FAT32 boot partition; support clean resume
+    # if a previous run was killed after writing cmdline.txt data sector or dir entry (M3).
     loc = fat.locate_fat32_file(boot_part_path, "cmdline.txt")
-    old_cmdline = loc.content.decode("utf-8")
-    new_cmdline = _rewrite_cmdline(old_cmdline, mbr_hex=mbr_hex, root_uuid=root_uuid)
-    new_cmdline_bytes = new_cmdline.encode("utf-8")
+    current_cmdline = loc.content.decode("utf-8")
+    existing_backups = state.get("step4_backups")
+    saved_old_cmdline = (
+        str(existing_backups["boot/firmware/cmdline.txt"])
+        if isinstance(existing_backups, dict) and "boot/firmware/cmdline.txt" in existing_backups
+        else None
+    )
+
+    cmdline_already_written = False
+    if saved_old_cmdline is not None:
+        expected_new = _rewrite_cmdline(saved_old_cmdline, mbr_hex=mbr_hex, root_uuid=root_uuid)
+        expected_new_bytes = expected_new.encode("utf-8")
+        saved_old_bytes = saved_old_cmdline.encode("utf-8")
+        if current_cmdline == expected_new:
+            old_cmdline = saved_old_cmdline
+            new_cmdline = expected_new
+            new_cmdline_bytes = expected_new_bytes
+            cmdline_already_written = True
+        elif (
+            len(loc.content) == len(saved_old_bytes)
+            and expected_new_bytes.startswith(loc.content)
+            and loc.content != saved_old_bytes
+        ):
+            # Interrupted strictly between data sector write and directory entry update
+            old_cmdline = saved_old_cmdline
+            new_cmdline = expected_new
+            new_cmdline_bytes = expected_new_bytes
+        else:
+            old_cmdline = current_cmdline
+            new_cmdline = _rewrite_cmdline(old_cmdline, mbr_hex=mbr_hex, root_uuid=root_uuid)
+            new_cmdline_bytes = new_cmdline.encode("utf-8")
+    else:
+        old_cmdline = current_cmdline
+        new_cmdline = _rewrite_cmdline(old_cmdline, mbr_hex=mbr_hex, root_uuid=root_uuid)
+        new_cmdline_bytes = new_cmdline.encode("utf-8")
 
     # Collect other rewritable files recorded by step 0 (always including etc/fstab)
     other_rels = sorted(
@@ -159,13 +206,14 @@ def run_step4(
     store.save(state, hook=hook)
 
     # 1. Write cmdline.txt in place on the FAT32 volume (data sector first, dir entry second)
-    fat.write_fat32_file_in_place(
-        boot_part_path,
-        "cmdline.txt",
-        new_cmdline_bytes,
-        hook=hook,
-        hook_prefix="step4.cmdline",
-    )
+    if not cmdline_already_written:
+        fat.write_fat32_file_in_place(
+            boot_part_path,
+            "cmdline.txt",
+            new_cmdline_bytes,
+            hook=hook,
+            hook_prefix="step4.cmdline",
+        )
 
     # 2. Rewrite /etc/fstab and other step-0 files by write-temp, fsync, rename, fsync-dir
     for rel, path, _old_b, new_b in planned_files:
@@ -204,6 +252,12 @@ def run_step4_rollback(
     """Restore saved cmdline.txt (in place, dir entry first when shrinking) and atomic fstab."""
     store = StateStore(state_dir)
     state = store.load()
+    proc_mounts = under_root(root, "/proc/mounts")
+    if memroot.is_device_mounted(boot_part_path, proc_mounts=proc_mounts):
+        raise PreconditionError(
+            f"refusing to write raw FAT32 sectors: {boot_part_path} is currently mounted "
+            "(unmount /boot/firmware first)"
+        )
     if state.get("steps", {}).get("5", {}).get("status") == "proven":
         raise PreconditionError(
             "cannot restore MBR PARTUUID boot entries while GPT is active; roll back step 5 first"

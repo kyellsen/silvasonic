@@ -26,6 +26,44 @@ from _convert.common import (
     verify_disk_fingerprint,
 )
 
+#: Fallback reboot guard timer armed in PID 1 before stopping the 20-min dead-man timer.
+FALLBACK_REBOOT_GUARD_UNIT = "silvasonic-convert-shrink-guard"
+DEFAULT_FALLBACK_REBOOT_MINUTES = 120
+
+
+def _arm_fallback_reboot_guard(
+    *,
+    systemd_run_bin: str,
+    systemctl_bin: str,
+    memroot_root: Path,
+    timeout_minutes: int = DEFAULT_FALLBACK_REBOOT_MINUTES,
+) -> bool:
+    """Arm an independent PID 1 reboot timer so even SIGKILL/OOM of convert.py still reboots.
+
+    Runs on any real systemd host (``/run/systemd/system`` present) or whenever an
+    explicit *systemd_run_bin* is supplied by caller/tests.
+    """
+    is_live_systemd = (memroot_root / "run/systemd/system").is_dir()
+    if systemd_run_bin == "systemd-run" and not is_live_systemd:
+        return False
+    cmd = [
+        systemd_run_bin,
+        f"--unit={FALLBACK_REBOOT_GUARD_UNIT}",
+        f"--on-active={timeout_minutes}min",
+        "--timer-property=AccuracySec=1s",
+        "--description=Silvasonic fallback reboot guard during Step 3 shrink",
+        systemctl_bin,
+        "reboot",
+        "--force",
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        raise PreconditionError(
+            f"failed to arm fallback reboot guard timer via {systemd_run_bin}: "
+            f"rc={proc.returncode} stderr={proc.stderr.strip()!r}"
+        )
+    return True
+
 
 def _force_or_plain_reboot(systemctl_bin: str) -> None:
     """Reboot the station, falling back to ``systemctl reboot --force`` if needed."""
@@ -147,6 +185,8 @@ def run_step3_execute(
     apply: bool = False,
     max_tail_bytes: int = DEFAULT_MAX_TAIL_MOVE_BYTES,
     systemctl_bin: str = "systemctl",
+    systemd_run_bin: str = "systemd-run",
+    fallback_reboot_minutes: int = DEFAULT_FALLBACK_REBOOT_MINUTES,
     e2fsck_bin: str = "e2fsck",
     resize2fs_bin: str = "resize2fs",
     dumpe2fs_bin: str = "dumpe2fs",
@@ -236,19 +276,31 @@ def run_step3_execute(
         )
 
     prev_sighup = signal.getsignal(signal.SIGHUP)
+    prev_sigint = signal.getsignal(signal.SIGINT)
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
     timer_stopped = False
     simulated_kill = False
     t_start = time.monotonic()
 
     try:
+        # Arm an independent PID 1 fallback reboot timer BEFORE stopping the 20-min dead-man
+        # timer so even SIGKILL or OOM of this process still reboots the station (M2, R4).
+        if trigger_reboot:
+            _arm_fallback_reboot_guard(
+                systemd_run_bin=systemd_run_bin,
+                systemctl_bin=systemctl_bin,
+                memroot_root=memroot_root,
+                timeout_minutes=fallback_reboot_minutes,
+            )
+
         # LAST ACT BEFORE FIRST WRITE: stop the dead-man timer and verify it is inactive (R4)
         emit_kill_point(hook, "step3.before_stop_deadman_timer")
         memroot.stop_deadman_timer(systemctl_bin=systemctl_bin)
         timer_stopped = True
         emit_kill_point(hook, "step3.after_stop_deadman_timer")
 
-        # 1. Pre-shrink e2fsck -f -p
+        # 1. Pre-shrink e2fsck -f -p (detached in its own session so Ctrl-C/HUP cannot hit it)
         emit_kill_point(hook, "step3.before_pre_e2fsck")
         pre_fsck = ext4.run_e2fsck(
             root_part_path,
@@ -256,6 +308,7 @@ def run_step3_execute(
             force=True,
             preen=True,
             e2fsck_bin=e2fsck_bin,
+            detached=True,
         )
         emit_kill_point(hook, "step3.after_pre_e2fsck")
         if not pre_fsck.ok_before_shrink:
@@ -265,18 +318,23 @@ def run_step3_execute(
                 f"stderr={pre_fsck.stderr.strip()!r}"
             )
 
-        # 2. Shrink via resize2fs to computed block count
+        # 2. Shrink via resize2fs to computed block count (detached in its own session)
         emit_kill_point(hook, "step3.before_resize2fs")
         r2fs = ext4.run_resize2fs(
             root_part_path,
             new_blocks=layout.new_fs_blocks,
             resize2fs_bin=resize2fs_bin,
+            detached=True,
         )
         emit_kill_point(hook, "step3.after_resize2fs")
         if r2fs.returncode != 0:
             # Inspect and report openly what the filesystem check finds; never hide it (R11)
             diag = ext4.run_e2fsck(
-                root_part_path, read_only=True, force=True, e2fsck_bin=e2fsck_bin
+                root_part_path,
+                read_only=True,
+                force=True,
+                e2fsck_bin=e2fsck_bin,
+                detached=True,
             )
             raise ConvertError(
                 f"resize2fs failed: rc={r2fs.returncode} outcome={r2fs.outcome.value} "
@@ -285,7 +343,7 @@ def run_step3_execute(
                 f"stderr={r2fs.stderr.strip()!r}"
             )
 
-        # 3. Post-shrink e2fsck -f -p
+        # 3. Post-shrink e2fsck -f -p (detached in its own session)
         emit_kill_point(hook, "step3.before_post_e2fsck")
         post_fsck = ext4.run_e2fsck(
             root_part_path,
@@ -293,6 +351,7 @@ def run_step3_execute(
             force=True,
             preen=True,
             e2fsck_bin=e2fsck_bin,
+            detached=True,
         )
         emit_kill_point(hook, "step3.after_post_e2fsck")
         if not post_fsck.ok_before_shrink:
@@ -334,6 +393,7 @@ def run_step3_execute(
         raise
     finally:
         signal.signal(signal.SIGHUP, prev_sighup)
+        signal.signal(signal.SIGINT, prev_sigint)
         # Once the dead-man timer is stopped, ALWAYS reboot whatever happens (R4)
         if timer_stopped and trigger_reboot and not simulated_kill:
             _force_or_plain_reboot(systemctl_bin)
