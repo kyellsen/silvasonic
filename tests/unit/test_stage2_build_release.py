@@ -1523,3 +1523,10 @@ class TestStage2CliAndFallbacks:
                 ),
                 bytecode_python_executable=Path(sys.executable),
             )
+
+    def test_p6b_r5_stage2_requires_memory_class_unit_and_drops_ram_dropin(self) -> None:
+        """ADR-0044 §5.8 row P6b / R5: builder requires memory-class oneshot, drops ram_dropin."""
+        mem_unit_rel = "deploy/native/stage2/systemd/silvasonic-memory-class.service"
+        assert mem_unit_rel in build_release.REQUIRED_STAGE2_FILES
+        assert "deploy/native/ram_dropin.py" not in build_release.REQUIRED_STAGE2_FILES
+        assert build_release.classify_artifact_kind(mem_unit_rel, stage=2) == "systemd_unit"

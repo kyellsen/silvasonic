@@ -2282,3 +2282,371 @@ class TestAdr0056P3SysusersTmpfilesMountsAndRecorderChain:
                     assert "silvasonic-recorder" not in tok, (
                         f"{unit_path.name} injects {section}.{key}={tok} into Recorder chain"
                     )
+
+
+@pytest.mark.unit
+class TestAdr0056P6bMemoryClassAtBoot:
+    """ADR-0056 §2.7 / ADR-0044 §5.8 row P6b (R1, R2, R3, R5): boot-time worker memory class."""
+
+    _MEMORY_CLASS_UNIT = _STAGE2_SYSTEMD_DIR / "silvasonic-memory-class.service"
+    _UNIT_NAME = "silvasonic-memory-class.service"
+    _WORKER_UNITS = ("silvasonic-birdnet.service", "silvasonic-bats.service")
+
+    @staticmethod
+    def _parse_condition_memory(expr: str) -> tuple[str, int]:
+        """Parse systemd ``ConditionMemory=`` expression into ``(operator, bytes)`` (base 1024)."""
+        match = re.fullmatch(r"(<=|>=|==|!=|<>|=|<|>)?\s*(\d+)([BKMGTPE]?)", expr.strip())
+        assert match is not None, f"unrecognized ConditionMemory expression: {expr!r}"
+        op = match.group(1) or ">="
+        num = int(match.group(2))
+        suffix = match.group(3)
+        multipliers = {
+            "": 1,
+            "B": 1,
+            "K": 1024,
+            "M": 1024**2,
+            "G": 1024**3,
+            "T": 1024**4,
+            "P": 1024**5,
+            "E": 1024**6,
+        }
+        return op, num * multipliers[suffix]
+
+    @classmethod
+    def _eval_condition_memory(cls, expr: str, mem_total_bytes: int) -> bool:
+        """Evaluate ``ConditionMemory=<expr>`` against ``mem_total_bytes``."""
+        op, threshold = cls._parse_condition_memory(expr)
+        if op == ">":
+            return mem_total_bytes > threshold
+        if op == ">=":
+            return mem_total_bytes >= threshold
+        if op == "<":
+            return mem_total_bytes < threshold
+        if op == "<=":
+            return mem_total_bytes <= threshold
+        if op in ("=", "=="):
+            return mem_total_bytes == threshold
+        if op in ("!=", "<>"):
+            return mem_total_bytes != threshold
+        raise AssertionError(f"unsupported operator {op!r}")
+
+    def test_r1_memory_class_unit_directives_plain_systemd_no_python(self) -> None:
+        """R1: plain-systemd oneshot sets runtime properties before the two workers only."""
+        assert self._MEMORY_CLASS_UNIT.is_file(), f"Missing {self._MEMORY_CLASS_UNIT}"
+        unit = _parse_unit(self._MEMORY_CLASS_UNIT)
+        unit_sec = unit["Unit"]
+        service = unit["Service"]
+        install_sec = unit["Install"]
+
+        assert service.get("Type") == ["oneshot"]
+        assert service.get("RemainAfterExit") == ["yes"]
+        assert service.get("User") == ["root"]
+        assert service.get("Group") == ["root"]
+
+        # Ordered before the two workers and before nothing else.
+        before = set(_tokens(unit, "Unit", "Before"))
+        assert before == set(self._WORKER_UNITS), (
+            f"{self._UNIT_NAME} Before= must name only the two workers, got {sorted(before)}"
+        )
+
+        # ConditionMemory= (no script parsing /proc/meminfo).
+        cond_mem = unit_sec.get("ConditionMemory", [])
+        assert len(cond_mem) == 1, f"expected single ConditionMemory=, got {cond_mem!r}"
+
+        # Plain systemctl set-property --runtime calls, no Python.
+        exec_starts = service.get("ExecStart", [])
+        assert len(exec_starts) == 2, f"expected two ExecStart= lines, got {exec_starts!r}"
+        for line in exec_starts:
+            assert "python" not in line.lower(), f"R1 forbids Python in {self._UNIT_NAME}: {line!r}"
+            assert "/proc/meminfo" not in line, f"R1 forbids /proc/meminfo parsing: {line!r}"
+            assert line.startswith("/usr/bin/systemctl set-property --runtime "), (
+                f"unexpected ExecStart= in {self._UNIT_NAME}: {line!r}"
+            )
+        assert (
+            "/usr/bin/systemctl set-property --runtime "
+            "silvasonic-birdnet.service MemoryHigh=1024M MemoryMax=1152M"
+        ) in exec_starts
+        assert (
+            "/usr/bin/systemctl set-property --runtime "
+            "silvasonic-bats.service MemoryHigh=512M MemoryMax=640M"
+        ) in exec_starts
+
+        # Enablement metadata wires the oneshot to both workers (not multi-user or Recorder).
+        wanted_by = set(_tokens(unit, "Install", "WantedBy"))
+        assert wanted_by == set(self._WORKER_UNITS), (
+            f"{self._UNIT_NAME} WantedBy= must name only the two workers, got {sorted(wanted_by)}"
+        )
+        assert not install_sec.get("RequiredBy"), (
+            f"{self._UNIT_NAME} must be WantedBy, never RequiredBy"
+        )
+        assert "RequiresMountsFor" not in unit_sec
+
+    @staticmethod
+    def _assert_recorder_isolated_from_memory_class(
+        unit_dirs: tuple[Path, ...],
+        extra_dropins: tuple[tuple[str, Path], ...],
+        udev_rule_path: Path,
+    ) -> None:
+        """Prove no Recorder unit or capture slice reaches silvasonic-memory-class.service."""
+        udev_rule = udev_rule_path.read_text(encoding="utf-8")
+        assert "silvasonic-memory-class" not in udev_rule
+
+        unit_sources: list[tuple[str, Path]] = list(extra_dropins)
+        for directory in unit_dirs:
+            if not directory.is_dir():
+                continue
+            for entry in sorted(directory.iterdir()):
+                if entry.is_file():
+                    unit_sources.append((entry.name, entry))
+                elif entry.is_dir() and entry.name.endswith(".d"):
+                    parent_unit = entry.name[:-2]
+                    for conf in sorted(entry.glob("*.conf")):
+                        if conf.is_file():
+                            unit_sources.append((parent_unit, conf))
+
+        forward_keys = (
+            "Requires",
+            "Wants",
+            "BindsTo",
+            "PartOf",
+            "Requisite",
+            "Upholds",
+            "After",
+            "OnFailure",
+            "OnSuccess",
+            "PropagatesReloadTo",
+            "ReloadPropagatedFrom",
+            "JoinsNamespaceOf",
+            "Conflicts",
+        )
+        reverse_keys = ("Before", "PartOf", "Requires", "Wants", "Upholds", "OnFailure", "OnSuccess")
+        install_reverse_keys = ("RequiredBy", "WantedBy", "UpheldBy", "Also")
+
+        forward_edges: dict[str, set[str]] = defaultdict(set)
+        reverse_edges: dict[str, set[str]] = defaultdict(set)
+        for name, path in unit_sources:
+            parsed = _parse_unit(path)
+            for key in forward_keys:
+                for target in _tokens(parsed, "Unit", key):
+                    forward_edges[name].add(target)
+            for target in _tokens(parsed, "Service", "Slice"):
+                forward_edges[name].add(target)
+            for key in reverse_keys:
+                for target in _tokens(parsed, "Unit", key):
+                    reverse_edges[name].add(target)
+            for key in install_reverse_keys:
+                for target in _tokens(parsed, "Install", key):
+                    reverse_edges[name].add(target)
+                    forward_edges[target].add(name)
+            for target in _tokens(parsed, "Unit", "Before"):
+                forward_edges[target].add(name)
+
+        all_nodes: set[str] = (
+            {name for name, _ in unit_sources}
+            | set(forward_edges.keys())
+            | {t for targets in forward_edges.values() for t in targets}
+            | set(reverse_edges.keys())
+            | {t for targets in reverse_edges.values() for t in targets}
+            | {"silvasonic-recorder@.service", "silvasonic-capture.slice"}
+        )
+        for node in list(all_nodes):
+            if "@" in node and node.endswith(".service") and not node.endswith("@.service"):
+                template = node.split("@", 1)[0] + "@.service"
+                forward_edges[template].add(node)
+                reverse_edges[node].add(template)
+            cur_slice = node
+            while cur_slice.endswith(".slice") and cur_slice != "-.slice":
+                stem = cur_slice[:-6]
+                parent_slice = (stem.rsplit("-", 1)[0] + ".slice") if "-" in stem else "-.slice"
+                forward_edges[cur_slice].add(parent_slice)
+                reverse_edges[parent_slice].add(cur_slice)
+                cur_slice = parent_slice
+
+        def _reachable(graph: dict[str, set[str]], start: str) -> set[str]:
+            seen: set[str] = set()
+            stack = [start]
+            while stack:
+                node = stack.pop()
+                for nxt in graph.get(node, ()):
+                    if nxt not in seen:
+                        seen.add(nxt)
+                        stack.append(nxt)
+            return seen
+
+        for recorder_root in ("silvasonic-recorder@.service", "silvasonic-capture.slice"):
+            deps = _reachable(forward_edges, recorder_root)
+            assert "silvasonic-memory-class.service" not in deps, (
+                f"{recorder_root} transitively reaches silvasonic-memory-class.service: {deps}"
+            )
+
+        from_mem = _reachable(reverse_edges, "silvasonic-memory-class.service")
+        assert "silvasonic-recorder@.service" not in from_mem
+        assert not any(u.startswith("silvasonic-recorder@") for u in from_mem)
+        assert "silvasonic-capture.slice" not in from_mem
+
+    def test_r1_recorder_chain_excludes_memory_class_with_seeded_faults(
+        self, tmp_path: Path
+    ) -> None:
+        """R1: no Recorder has silvasonic-memory-class.service in its start chain."""
+        assert self._MEMORY_CLASS_UNIT.is_file(), f"Missing {self._MEMORY_CLASS_UNIT}"
+        self._assert_recorder_isolated_from_memory_class(
+            (_SYSTEMD_DIR, _STAGE2_SYSTEMD_DIR),
+            (("caddy.service", _CADDY_DROPIN),),
+            _NATIVE_DIR / "udev" / "90-silvasonic-recorder.rules",
+        )
+
+        # Negative control 1: ordering memory-class Before=silvasonic-recorder@.service must fail.
+        s1_dir = tmp_path / "seed1-s1"
+        s2_dir = tmp_path / "seed1-s2"
+        shutil.copytree(_SYSTEMD_DIR, s1_dir)
+        shutil.copytree(_STAGE2_SYSTEMD_DIR, s2_dir)
+        mc = s2_dir / self._UNIT_NAME
+        mc.write_text(
+            mc.read_text(encoding="utf-8").replace(
+                "Before=", "Before=silvasonic-recorder@.service ", 1
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(AssertionError):
+            self._assert_recorder_isolated_from_memory_class(
+                (s1_dir, s2_dir),
+                (("caddy.service", _CADDY_DROPIN),),
+                _NATIVE_DIR / "udev" / "90-silvasonic-recorder.rules",
+            )
+
+        # Negative control 2: Recorder drop-in wanting memory-class must fail.
+        s1_dir2 = tmp_path / "seed2-s1"
+        s2_dir2 = tmp_path / "seed2-s2"
+        shutil.copytree(_SYSTEMD_DIR, s1_dir2)
+        shutil.copytree(_STAGE2_SYSTEMD_DIR, s2_dir2)
+        dropin = s1_dir2 / "silvasonic-recorder@.service.d"
+        dropin.mkdir()
+        (dropin / "10-seed.conf").write_text(
+            f"[Unit]\nWants={self._UNIT_NAME}\n", encoding="utf-8"
+        )
+        with pytest.raises(AssertionError):
+            self._assert_recorder_isolated_from_memory_class(
+                (s1_dir2, s2_dir2),
+                (("caddy.service", _CADDY_DROPIN),),
+                _NATIVE_DIR / "udev" / "90-silvasonic-recorder.rules",
+            )
+
+    @pytest.mark.parametrize("worker_unit", _WORKER_UNITS)
+    def test_r2_workers_carry_4gb_defaults_and_want_without_requiring_memory_class(
+        self, worker_unit: str
+    ) -> None:
+        """R2: workers carry 4 GB defaults, want and order after oneshot, never require it."""
+        path = _STAGE2_SYSTEMD_DIR / worker_unit
+        raw = path.read_text(encoding="utf-8")
+        assert "ram_dropin.py" not in raw, f"{worker_unit} still references removed ram_dropin.py"
+        unit = _parse_unit(path)
+        service = unit["Service"]
+        assert service["MemoryHigh"][-1] == "448M"
+        assert service["MemoryMax"][-1] == "512M"
+
+        assert self._UNIT_NAME in _tokens(unit, "Unit", "Wants"), (
+            f"{worker_unit} must declare Wants={self._UNIT_NAME}"
+        )
+        assert self._UNIT_NAME in _tokens(unit, "Unit", "After"), (
+            f"{worker_unit} must declare After=... {self._UNIT_NAME}"
+        )
+        for hard_dep in ("Requires", "BindsTo", "Requisite"):
+            assert self._UNIT_NAME not in _tokens(unit, "Unit", hard_dep), (
+                f"{worker_unit} must NOT declare {hard_dep}={self._UNIT_NAME}"
+            )
+
+    def test_r3_memory_condition_classifies_real_4gb_and_8gb_boards_with_systemd_analyze(
+        self,
+    ) -> None:
+        """R3: real 4 GB Pi 5 falls in small class, real 8 GB Pi 5 in large class."""
+        assert self._MEMORY_CLASS_UNIT.is_file(), f"Missing {self._MEMORY_CLASS_UNIT}"
+        unit = _parse_unit(self._MEMORY_CLASS_UNIT)
+        cond_values = unit["Unit"].get("ConditionMemory", [])
+        assert len(cond_values) == 1
+        cond_expr = cond_values[0]
+
+        # Real Raspberry Pi 5 MemTotal values reported in /proc/meminfo (KiB -> bytes):
+        # - 4 GB Pi 5: 4_126_720 kB (~4030 MiB; firmware/reserved pages reduce below 4096 MiB)
+        # - 8 GB Pi 5: 8_255_488 kB (~8062 MiB; firmware/reserved pages reduce below 8192 MiB)
+        cases = [
+            ("2gb-board", 2 * 1024 * 1024 * 1024, False),
+            ("4gb-rpi5-real-4126720kB", 4_126_720 * 1024, False),
+            ("4gb-exact-4096MiB", 4096 * 1024 * 1024, False),
+            ("above-4gb-4097MiB", 4097 * 1024 * 1024, True),
+            ("8gb-rpi5-real-8255488kB", 8_255_488 * 1024, True),
+            ("16gb-board", 16 * 1024 * 1024 * 1024, True),
+        ]
+        for label, mem_bytes, expect_large in cases:
+            got = self._eval_condition_memory(cond_expr, mem_bytes)
+            assert got is expect_large, (
+                f"{label} ({mem_bytes} B): ConditionMemory={cond_expr} evaluated to {got}, "
+                f"expected {expect_large}"
+            )
+
+        # Negative controls: bad thresholds fail one of the real boards.
+        assert self._eval_condition_memory(">=8G", 8_255_488 * 1024) is False
+        assert self._eval_condition_memory(">4000M", 4_126_720 * 1024) is True
+
+        # Live systemd-analyze condition verification where the host has systemd-analyze.
+        systemd_analyze = shutil.which("systemd-analyze")
+        if systemd_analyze is not None:
+            proc = subprocess.run(
+                [systemd_analyze, "condition", f"ConditionMemory={cond_expr}"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert proc.returncode in (0, 1), (
+                f"systemd-analyze condition rejected ConditionMemory={cond_expr}: "
+                f"rc={proc.returncode} stderr={proc.stderr!r}"
+            )
+            # Determine host effective memory (MemTotal capped by cgroup v2 memory.max if finite).
+            meminfo_match = re.search(
+                r"^MemTotal:\s*(\d+)\s*kB",
+                Path("/proc/meminfo").read_text(encoding="utf-8"),
+                re.MULTILINE,
+            )
+            assert meminfo_match is not None
+            host_bytes = int(meminfo_match.group(1)) * 1024
+            cg_max_path = Path("/sys/fs/cgroup/memory.max")
+            if cg_max_path.is_file():
+                raw_cg = cg_max_path.read_text(encoding="utf-8").strip()
+                if raw_cg.isdigit():
+                    host_bytes = min(host_bytes, int(raw_cg))
+            expected_rc = 0 if self._eval_condition_memory(cond_expr, host_bytes) else 1
+            assert proc.returncode == expected_rc, (
+                f"systemd-analyze condition ConditionMemory={cond_expr} returned {proc.returncode} "
+                f"on host with {host_bytes} B (expected {expected_rc}): {proc.stderr}"
+            )
+
+            # Confirm live systemd uses exact binary MiB suffixes and strict '>' comparison.
+            host_mib = host_bytes // (1024 * 1024)
+            gt_below = subprocess.run(
+                [systemd_analyze, "condition", f"ConditionMemory=>{host_mib - 1}M"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            gt_above = subprocess.run(
+                [systemd_analyze, "condition", f"ConditionMemory=>{host_mib + 1}M"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert gt_below.returncode == 0, gt_below.stderr
+            assert gt_above.returncode == 1, gt_above.stderr
+
+    def test_r5_ram_dropin_removed_and_not_imported_anywhere(self) -> None:
+        """R5: deploy/native/ram_dropin.py is gone and nothing in the codebase imports it."""
+        assert not (_NATIVE_DIR / "ram_dropin.py").exists(), (
+            "deploy/native/ram_dropin.py must be removed"
+        )
+        for search_dir in ("deploy", "scripts", "packages", "services"):
+            base = _ROOT / search_dir
+            if not base.is_dir():
+                continue
+            for py_file in sorted(base.rglob("*.py")):
+                text = py_file.read_text(encoding="utf-8")
+                assert "ram_dropin" not in text, (
+                    f"Leftover reference to ram_dropin in {py_file.relative_to(_ROOT)}"
+                )
