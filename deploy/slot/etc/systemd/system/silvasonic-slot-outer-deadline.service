@@ -6,7 +6,7 @@
 
 [Unit]
 Description=Silvasonic A/B Slot Outer Trial Deadline Forced Reboot
-Documentation=https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0044-rollout-ab-os-images.md
+Documentation=https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0044-rollout-and-updates.md
 DefaultDependencies=no
 Conflicts=shutdown.target
 Before=shutdown.target

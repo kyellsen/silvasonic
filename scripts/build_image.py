@@ -140,9 +140,8 @@ ALLOWED_ARCHIVE_HOSTS: frozenset[str] = frozenset(
 )
 
 #: Repository trees overlaid into the target root in order (ADR-0044 §5.8).
-#: Package AB2 appends ``Path("deploy/slot")`` as its last commit so the
-#: switcher enters ``root.img`` via one line here.
-ROOT_OVERLAY_TREES: tuple[Path, ...] = (Path("deploy/image/rootfs"),)
+#: ``deploy/slot`` is the slot switcher: nothing else puts it into ``root.img``.
+ROOT_OVERLAY_TREES: tuple[Path, ...] = (Path("deploy/image/rootfs"), Path("deploy/slot"))
 
 
 class ImageBuildError(Exception):

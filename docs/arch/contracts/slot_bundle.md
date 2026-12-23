@@ -3,7 +3,7 @@
 > **Status:** Normative (**AS-IS**) · **Version:** `1.0.0`
 > **Source Model:** `silvasonic.core.schemas.slot_bundle.SlotBundleManifest`
 > **JSON Schema:** [`contracts/slot-bundle/schema.json`](https://github.com/kyellsen/silvasonic/blob/main/contracts/slot-bundle/schema.json)
-> **Authority:** [ADR-0044](../../adr/0044-rollout-ab-os-images.md) (§5.4), [ADR-0042](../../adr/0042-native-units-rust-first.md) (B-2)
+> **Authority:** [ADR-0044](../../adr/0044-rollout-and-updates.md) (§5.4), [ADR-0042](../../adr/0042-native-units-rust-first.md) (B-2)
 
 ## 1. Purpose (AS-IS)
 

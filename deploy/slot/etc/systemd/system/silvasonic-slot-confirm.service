@@ -11,7 +11,7 @@
 
 [Unit]
 Description=Silvasonic A/B Slot Trial Confirmation
-Documentation=https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0044-rollout-ab-os-images.md
+Documentation=https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0044-rollout-and-updates.md
 After=local-fs.target silvasonic-slot-guard.service
 FailureAction=reboot
 

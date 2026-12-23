@@ -5,7 +5,7 @@
 
 [Unit]
 Description=Silvasonic A/B Slot Confirmation Deadline Fallback
-Documentation=https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0044-rollout-ab-os-images.md
+Documentation=https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0044-rollout-and-updates.md
 After=local-fs.target
 
 [Service]

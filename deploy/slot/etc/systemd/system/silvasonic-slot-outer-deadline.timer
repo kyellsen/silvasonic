@@ -7,7 +7,7 @@
 
 [Unit]
 Description=Silvasonic A/B Slot Outer Trial Deadline Timer (1 h from kernel start)
-Documentation=https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0044-rollout-ab-os-images.md
+Documentation=https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0044-rollout-and-updates.md
 DefaultDependencies=no
 Conflicts=shutdown.target
 Before=shutdown.target

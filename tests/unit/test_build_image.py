@@ -248,9 +248,12 @@ class TestR1ImageAssembly:
     def test_overlay_trees_exposes_single_line_extension_point_for_ab2(
         self, tmp_path: Path
     ) -> None:
-        assert tuple(build_image.ROOT_OVERLAY_TREES) == (Path("deploy/image/rootfs"),)
+        assert tuple(build_image.ROOT_OVERLAY_TREES) == (
+            Path("deploy/image/rootfs"),
+            Path("deploy/slot"),
+        )
 
-        # Simulate AB2 adding one extra tree (`deploy/slot`) alongside `deploy/image/rootfs`.
+        # One extra tree (`deploy/slot`) alongside `deploy/image/rootfs`.
         fake_repo = tmp_path / "repo"
         (fake_repo / "deploy" / "image" / "rootfs" / "etc").mkdir(parents=True)
         (fake_repo / "deploy" / "image" / "rootfs" / "etc" / "hostname").write_text(

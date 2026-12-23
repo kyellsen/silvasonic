@@ -7,7 +7,7 @@
 
 [Unit]
 Description=Silvasonic A/B Slot Boot Guard
-Documentation=https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0044-rollout-ab-os-images.md
+Documentation=https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0044-rollout-and-updates.md
 After=local-fs.target
 Before=silvasonic-database-recover.service silvasonic-slot-confirm.service
 
