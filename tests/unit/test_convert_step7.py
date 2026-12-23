@@ -629,6 +629,32 @@ class TestStep7StagingAndPersistenceR3R13R14:
         assert fx["boot_b_dev"].read_bytes() == boot_before
         assert not (fx["root"] / "host").exists()
 
+    def test_make_slot_write_runner_requires_root_even_on_systemd_host(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """System-bus systemd-run (IOWeight=50) requires root; unprivileged must return None."""
+        slot_bridge = _import_convert("_convert.slot_bridge")
+        fake_bin = tmp_path / "silvasonic-slot"
+        fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_bin.chmod(0o755)
+
+        monkeypatch.setattr(slot_bridge.shutil, "which", lambda name: "/usr/bin/systemd-run")
+        orig_is_dir = Path.is_dir
+        monkeypatch.setattr(
+            Path,
+            "is_dir",
+            lambda self: True if str(self) == "/run/systemd/system" else orig_is_dir(self),
+        )
+
+        # Unprivileged user on a real systemd host MUST get None (avoids Access denied / polkit)
+        monkeypatch.setattr(slot_bridge.os, "geteuid", lambda: 1000)
+        assert slot_bridge.make_slot_write_runner(slot_bin=fake_bin) is None
+
+        # Root on a real systemd host MUST get a callable systemd-run runner
+        monkeypatch.setattr(slot_bridge.os, "geteuid", lambda: 0)
+        runner = slot_bridge.make_slot_write_runner(slot_bin=fake_bin)
+        assert callable(runner)
+
 
 class TestPreActivationVerificationR4:
     """R4: Every pre-activation finding names what is missing and what the operator does."""
