@@ -468,7 +468,11 @@ class TestStep1DryRunReadOnlyAndTimerUntouched:
         with pytest.raises(common.PreconditionError, match="proof"):
             step1.run_step1_confirm(state_dir=host_state, proof_token="0" * 64, apply=True)
         step1.run_step1_confirm(state_dir=host_state, proof_token=proof_token, apply=True)
-        assert common.StateStore(host_state).load()["steps"]["1"]["status"] == "proven"
+        st1_confirmed = common.StateStore(host_state).load()
+        assert st1_confirmed["steps"]["1"]["status"] == "proven"
+        # Review 3 L5: measured elapsed_s survives reboot into persistent host state!
+        assert isinstance(st1_confirmed["steps"]["1"].get("elapsed_s"), float)
+        assert st1_confirmed["steps"]["1"]["elapsed_s"] >= 0.0
 
         # Now mark step 2 proven and test Step 3 across reboot!
         st2 = common.StateStore(host_state).load()
@@ -491,7 +495,7 @@ class TestStep1DryRunReadOnlyAndTimerUntouched:
         assert (nextroot3 / "etc/silvasonic-convert/state.json").is_file()
         (nextroot3 / "proc/mounts").write_text("tmpfs / tmpfs rw 0 0\n", encoding="utf-8")
         timer_st.write_text("active", encoding="utf-8")
-        step3.run_step3_execute(
+        exec3 = step3.run_step3_execute(
             disk_path=disk_img,
             root_part_path=ext4_img,
             state_dir=nextroot3 / "etc/silvasonic-convert",
@@ -502,6 +506,7 @@ class TestStep1DryRunReadOnlyAndTimerUntouched:
             systemctl_bin=str(fake_sc),
             trigger_reboot=False,
         )
+        step3_proof = exec3["proof_token"]
         # Wipe RAM (reboot) — host state still has old block_count until confirm runs!
         shutil.rmtree(nextroot3)
 
@@ -509,12 +514,16 @@ class TestStep1DryRunReadOnlyAndTimerUntouched:
             disk_path=disk_img,
             root_part_path=ext4_img,
             state_dir=host_state,
+            proof_token=step3_proof,
             apply=True,
         )
         assert c3["status"] == "proven"
         st3 = common.StateStore(host_state).load()
         assert st3["steps"]["3"]["status"] == "proven"
         assert st3["disk_fingerprint"]["root_block_count"] == 8192
+        # Review 3 L5: measured elapsed_s survives reboot into persistent host state!
+        assert isinstance(st3["steps"]["3"].get("elapsed_s"), float)
+        assert st3["steps"]["3"]["elapsed_s"] >= 0.0
 
     def test_h4_memroot_copies_unit_graph_derived_execs_sshd_session_shell_and_sudo(
         self, tmp_path: Path

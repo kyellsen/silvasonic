@@ -1029,6 +1029,89 @@ class TestStep3TimerOrderRealShrinkAndSigkill:
         assert logged[0][0] == "-u" and logged[0][2] == "--"
         assert logged[0][3] == sys.executable
 
+    def test_r3_m2_l2_l5_step3_confirm_requires_clean_proof_scales_guard_and_persists_elapsed(
+        self, tmp_path: Path
+    ) -> None:
+        """Review 3 M2/L2/L5: failed post-e2fsck blocks confirm, stdout reported, guard scales."""
+        common, ext4, gpt, _, step3, _ = _import_modules()
+        ext4_img = _make_populated_ext4_image(
+            tmp_path, size_mib=48, files={"var/lib/silvasonic/hello.txt": b"HELLO" * 4096}
+        )
+        disk_img, state_dir, _ = _make_mbr_disk_and_state(
+            tmp_path, ext4_img, common, gpt, ext4, new_fs_blocks_override=8192
+        )
+        # Seed step 0 fsck_ro_elapsed_s = 600s (10 min) -> derived guard > 120 min (L2)!
+        st = common.StateStore(state_dir).load()
+        st["steps"]["0"]["fsck_ro_elapsed_s"] = 600.0
+        st["step3_pending"] = {"nonce": "a" * 64, "target_blocks": 8192}
+        common.StateStore(state_dir).save(st)
+
+        # L2: verify guard minutes scales from fsck_ro_elapsed_s
+        derived_min = step3.compute_fallback_reboot_minutes(st)
+        assert derived_min > 120
+
+        memroot_dir = tmp_path / "memroot"
+        (memroot_dir / "etc").mkdir(parents=True)
+        (memroot_dir / "etc/silvasonic-memroot").write_text('{"mode":"shrink"}\n', encoding="utf-8")
+        (memroot_dir / "proc").mkdir(parents=True)
+        (memroot_dir / "proc/mounts").write_text("tmpfs / tmpfs rw 0 0\n", encoding="utf-8")
+        timer_state = tmp_path / "timer_state"
+        timer_state.write_text("active", encoding="utf-8")
+        counter = tmp_path / "fsck_count"
+        fake_bin = tmp_path / "bin"
+        real_e2fsck = shutil.which("e2fsck")
+        assert real_e2fsck is not None
+
+        _make_fake_bin(
+            fake_bin / "systemctl",
+            f'if [ "$1" = "stop" ]; then echo inactive > {timer_state}; exit 0; fi\n'
+            f'if [ "$1" = "is-active" ]; then cat {timer_state}; '
+            f'[ "$(cat {timer_state})" = "active" ] && exit 0 || exit 3; fi\n'
+            "exit 0\n",
+        )
+        # First call (pre-shrink) runs real e2fsck; second call (post-shrink) fails with rc=4
+        _make_fake_bin(
+            fake_bin / "e2fsck",
+            f"n=$(cat {counter} 2>/dev/null || echo 0); n=$((n+1)); echo $n > {counter}\n"
+            'if [ "$n" -ge 2 ]; then echo "Inode 12 has corrupt extent tree"; exit 4; fi\n'
+            f'exec {real_e2fsck} "$@"\n',
+        )
+
+        # M2a: failure surfaces post-e2fsck stdout openly in the error message
+        with pytest.raises(common.ConvertError, match="Inode 12 has corrupt extent tree"):
+            step3.run_step3_execute(
+                disk_path=disk_img,
+                root_part_path=ext4_img,
+                state_dir=state_dir,
+                memroot_root=memroot_dir,
+                confirm_memroot=True,
+                apply=True,
+                max_tail_bytes=64 * 1024 * 1024,
+                systemctl_bin=str(fake_bin / "systemctl"),
+                e2fsck_bin=str(fake_bin / "e2fsck"),
+                trigger_reboot=False,
+            )
+
+        # M2b: host confirm WITHOUT a clean proof token MUST refuse (never mark proven!)
+        with pytest.raises(common.PreconditionError, match="proof"):
+            step3.run_step3_confirm(
+                disk_path=disk_img,
+                root_part_path=ext4_img,
+                state_dir=state_dir,
+                apply=True,
+            )
+        assert common.StateStore(state_dir).load()["steps"].get("3", {}).get("status") != "proven"
+
+        # M2c: host confirm with a wrong proof token MUST also refuse
+        with pytest.raises(common.PreconditionError, match="proof"):
+            step3.run_step3_confirm(
+                disk_path=disk_img,
+                root_part_path=ext4_img,
+                state_dir=state_dir,
+                proof_token="0" * 64,
+                apply=True,
+            )
+
     def test_step3_kill_hook_every_write_point(self, tmp_path: Path) -> None:
         """R11: Kill at EVERY visited kill point of step 3 execute (100% coverage)."""
         common, ext4, gpt, _, step3, _ = _import_modules()
