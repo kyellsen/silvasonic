@@ -1431,6 +1431,80 @@ class TestConfirmationAndTable2Failures:
                     doc, bundle_name="example.slot.tar", bundle_sha256="a" * 64
                 )
 
+    def test_f6_step3_writes_images_via_systemd_run_at_workers_io_weight(
+        self, tmp_path: Path
+    ) -> None:
+        """F6: step 3 runs image writes in a transient systemd-run unit at workers' IOWeight=50."""
+        import silvasonic_slot.switcher as switcher_mod
+
+        # Verify IOWeight matches analysis workers (50 = 1/20 of Recorder's 1000).
+        recorder_unit = (
+            ROOT / "deploy" / "native" / "systemd" / "silvasonic-recorder@.service"
+        ).read_text(encoding="utf-8")
+        worker_unit = (
+            ROOT / "deploy" / "native" / "stage2" / "systemd" / "silvasonic-birdnet.service"
+        ).read_text(encoding="utf-8")
+        assert "IOWeight=1000" in recorder_unit
+        assert "IOWeight=50" in worker_unit
+        assert switcher_mod.WORKER_IO_WEIGHT == 50
+
+        h = _make_harness(tmp_path / "f6")
+        bundle = h.build_bundle(release="0.14.0+22222222", name="f6.slot.tar")
+
+        recorded_cmds: list[list[str]] = []
+
+        def fake_systemd_runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+            recorded_cmds.append(list(cmd))
+            # Execute the wrapped `stream-image` CLI directly to prove end-to-end streaming.
+            sep = cmd.index("--")
+            inner = cmd[sep + 1 :]
+            # Replace installed path /usr/local/sbin/silvasonic-slot with repo script for test.
+            assert inner[0].endswith("silvasonic-slot")
+            proc = subprocess.run(
+                [sys.executable, str(SLOT_BIN), *inner[1:]],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            return proc
+
+        sw = h.make_switcher()
+        sw._cfg.systemd_io_runner = fake_systemd_runner
+        sw.install(bundle)
+
+        assert len(recorded_cmds) == 2
+        for cmd in recorded_cmds:
+            assert cmd[0] == "systemd-run"
+            assert "--wait" in cmd
+            assert "--service-type=oneshot" in cmd
+            assert "IOWeight=50" in cmd
+            assert "stream-image" in cmd
+
+    def test_f10_trial_without_state_json_never_marks_trial_slot_confirmed(
+        self, tmp_path: Path
+    ) -> None:
+        """F10 / R4: a trial with missing state.json never names the unpassed slot confirmed."""
+        h = _make_harness(tmp_path / "f10")
+        h.state_path.unlink()
+        h.boot_backend.seed_autoboot("a")
+        h.boot_backend._booted_slot = "b"
+        h.boot_backend._is_trial = True
+
+        sw = h.make_switcher()
+        sw.guard()
+
+        # State created during trial MUST keep confirmed_slot == "a" (NEVER unpassed trial "b"!).
+        state_doc = json.loads(h.state_path.read_text(encoding="utf-8"))
+        assert state_doc["confirmed_slot"] == "a"
+        assert state_doc["slots"]["b"]["confirmed_once"] is False
+
+        # Even if autoboot.txt is subsequently lost and slot a boots plainly, guard repairs to "a".
+        h.boot_backend.autoboot_path.unlink()
+        h.boot_backend._booted_slot = "a"
+        h.boot_backend._is_trial = False
+        sw.guard()
+        assert h.boot_backend.default_slot() == "a"
+
     def test_allow_downgrade_and_schema_head_raise_notice(self, tmp_path: Path) -> None:
         h = _make_harness(tmp_path / "dg", running_release="0.14.0+22222222", db_version=9)
         older = h.build_bundle(release="0.13.0+11111111", schema_head=10)

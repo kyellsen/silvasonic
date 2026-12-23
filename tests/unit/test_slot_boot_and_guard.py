@@ -236,6 +236,53 @@ class TestAutobootInPlace:
         assert _diff_sectors(before_rt, after_rt) == changed_sectors
         assert after_rt == before_bytes
 
+    def test_f9_pi5_firmware_backend_commit_changes_exactly_one_sector_on_real_fat32(
+        self, tmp_path: Path
+    ) -> None:
+        """F9: real Pi5FirmwareBootBackend.commit() changes exactly 1 sector on a FAT32 image."""
+        pkg = _load_slot_pkg()
+        content_a = pkg.autoboot.autoboot_content_for_slot("a")
+        content_b = pkg.autoboot.autoboot_content_for_slot("b")
+        fat_img = _make_fat32_image_with_autoboot(tmp_path, content_a)
+
+        dt_root = tmp_path / "dt"
+        dt_boot = dt_root / "chosen" / "bootloader"
+        dt_boot.mkdir(parents=True)
+        (dt_boot / "partition").write_bytes(struct.pack(">I", 4))
+        (dt_boot / "tryboot").write_bytes(struct.pack(">I", 0))
+
+        backend = pkg.boot.Pi5FirmwareBootBackend(
+            device_tree_root=dt_root,
+            bootsel_device=fat_img,
+            mountpoint=tmp_path / "unused-mnt",
+            manage_mounts=True,
+        )
+        assert backend.default_slot() == "a"
+
+        # Non-trial boot: commit MUST refuse and touch 0 sectors.
+        before = fat_img.read_bytes()
+        with pytest.raises(pkg.boot.BootBackendError):
+            backend.commit("b")
+        assert fat_img.read_bytes() == before
+
+        # Trial boot on slot b: real Pi5FirmwareBootBackend.commit("b") touches exactly 1 sector.
+        (dt_boot / "tryboot").write_bytes(struct.pack(">I", 1))
+        backend.commit("b")
+        after = fat_img.read_bytes()
+
+        changed = _diff_sectors(before, after)
+        assert len(changed) == 1, f"Pi5FirmwareBootBackend.commit changed {len(changed)} sectors"
+        assert backend.default_slot() == "b"
+
+        read_back = subprocess.run(
+            ["mcopy", "-i", str(fat_img), "::/autoboot.txt", "-"],
+            check=True,
+            capture_output=True,
+        ).stdout
+        assert read_back == content_b
+        fsck = subprocess.run(["fsck.vfat", "-n", str(fat_img)], capture_output=True, check=False)
+        assert fsck.returncode == 0, fsck.stdout.decode("utf-8", "replace")
+
     def test_seeded_fault_non_in_place_fat_write_changes_more_than_one_sector(
         self, tmp_path: Path
     ) -> None:
@@ -809,3 +856,49 @@ class TestSlotUnitsAndRecorderIsolation:
             _assert_no_switcher_unit_before_recorder(
                 (NATIVE_SYSTEMD_DIR, STAGE2_SYSTEMD_DIR, slot_copy)
             )
+
+    def test_f5_confirm_unit_gates_failure_action_reboot_on_trial_boot(
+        self, tmp_path: Path
+    ) -> None:
+        """F5: FailureAction=reboot in confirm unit is gated by ExecCondition on tryboot."""
+        pkg = _load_slot_pkg()
+        confirm_path = SLOT_UNITS_DIR / "silvasonic-slot-confirm.service"
+        confirm_parsed = _parse_unit_text(confirm_path.read_text(encoding="utf-8"))
+        exec_conds = confirm_parsed.get("Service", {}).get("ExecCondition", [])
+        assert exec_conds, "silvasonic-slot-confirm.service must gate reboot with ExecCondition="
+        cond_cmd = exec_conds[0]
+        assert "chosen/bootloader/tryboot" in cond_cmd
+
+        # Execute the exact ExecCondition command against fabricated DT files.
+        dt_file = tmp_path / "tryboot"
+        sh_script = cond_cmd.replace("/proc/device-tree/chosen/bootloader/tryboot", str(dt_file))
+
+        # 1. Missing file -> exit 1 (condition false -> skipped cleanly, NO FailureAction=reboot).
+        r_missing = subprocess.run(sh_script, shell=True, check=False)
+        assert 1 <= r_missing.returncode <= 254
+
+        # 2. Plain boot (0x00000000) -> exit 1 (skipped cleanly, NO FailureAction=reboot).
+        dt_file.write_bytes(struct.pack(">I", 0))
+        r_plain = subprocess.run(sh_script, shell=True, check=False)
+        assert 1 <= r_plain.returncode <= 254
+
+        # 3. Trial boot (0x00000001) -> exit 0 (unit runs!).
+        dt_file.write_bytes(struct.pack(">I", 1))
+        r_trial = subprocess.run(sh_script, shell=True, check=False)
+        assert r_trial.returncode == 0
+
+        # 4. Validator catches removing ExecCondition= when FailureAction=reboot is set.
+        fake_root = tmp_path / "slot-root"
+        shutil.copytree(SLOT_ROOT, fake_root, symlinks=True)
+        bad_confirm = fake_root / "etc" / "systemd" / "system" / "silvasonic-slot-confirm.service"
+        bad_confirm.write_text(
+            "\n".join(
+                line
+                for line in bad_confirm.read_text(encoding="utf-8").splitlines()
+                if not line.strip().startswith("ExecCondition=")
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        issues = pkg.units.validate_slot_root_units(fake_root)
+        assert any("ExecCondition" in issue for issue in issues)
