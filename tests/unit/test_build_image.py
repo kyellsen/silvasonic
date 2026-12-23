@@ -29,6 +29,7 @@ without requiring host root, network access, or Podman:
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import lzma
@@ -38,6 +39,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -330,9 +332,84 @@ class TestR1ImageAssembly:
         assert cmd[0] == "podman"
         assert "--network=none" in cmd
         assert "--user=0:0" in cmd
-        assert build_image.BUILDER_BASE_IMAGE in cmd
+        assert build_image.BUILDER_IMAGE_TAG in cmd
         assert "--in-container" in cmd
         assert "sudo" not in cmd
+
+    def test_builder_containerfile_installs_all_required_tools_on_pinned_debian13(self) -> None:
+        cf_path = _DEPLOY_IMAGE / "Containerfile.builder"
+        assert cf_path.is_file(), f"missing builder Containerfile: {cf_path}"
+        text = cf_path.read_text(encoding="utf-8")
+        assert f"FROM {build_image.BUILDER_BASE_IMAGE}" in text
+        for pkg in build_image.BUILDER_PACKAGES:
+            assert pkg in text, f"Containerfile.builder missing required builder package {pkg!r}"
+        for required_pkg in (
+            "python3",
+            "zstd",
+            "dosfstools",
+            "mtools",
+            "e2fsprogs",
+            "systemd",
+            "debian-archive-keyring",
+            "gpgv",
+        ):
+            assert required_pkg in build_image.BUILDER_PACKAGES
+
+    def test_verify_builder_tools_refuses_missing_tools_instead_of_skipping(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            build_image.shutil,
+            "which",
+            lambda name: (
+                None if name in {"zstd", "mcopy", "systemd-sysusers"} else f"/usr/bin/{name}"
+            ),
+        )
+        with pytest.raises(build_image.ImageBuildError) as exc_info:
+            build_image.verify_builder_tools()
+        msg = str(exc_info.value)
+        for missing in ("zstd", "mcopy", "systemd-sysusers"):
+            assert missing in msg
+
+    def test_bootstrap_root_extracts_essential_and_runs_sysusers_before_dpkg_unpack(
+        self, tmp_path: Path
+    ) -> None:
+        root = tmp_path / "root"
+        root.mkdir()
+        deb_a = tmp_path / "base-files_13.8_amd64.deb"
+        deb_b = tmp_path / "caddy_2.6.2-10_amd64.deb"
+        deb_a.write_bytes(b"a")
+        deb_b.write_bytes(b"b")
+
+        calls: list[list[str]] = []
+        policy_seen_during_dpkg: list[bool] = []
+
+        def fake_runner(cmd: list[str], **_kwargs: Any) -> None:
+            calls.append(list(cmd))
+            if cmd[0] in {"dpkg", "chroot"}:
+                policy_seen_during_dpkg.append((root / "usr" / "sbin" / "policy-rc.d").is_file())
+
+        build_image.bootstrap_root_from_debs(
+            root,
+            [deb_a, deb_b],
+            repo_root=_ROOT,
+            runner=fake_runner,
+        )
+        # Usrmerge symlinks created before package extraction.
+        assert (root / "bin").is_symlink() and os.readlink(root / "bin") == "usr/bin"
+        assert (root / "sbin").is_symlink() and os.readlink(root / "sbin") == "usr/sbin"
+        assert (root / "lib").is_symlink() and os.readlink(root / "lib") == "usr/lib"
+
+        # Ordering: dpkg-deb -x bootstrap AND systemd-sysusers MUST precede dpkg --unpack.
+        cmd_heads = [c[0] for c in calls]
+        assert "systemd-sysusers" in cmd_heads
+        assert "dpkg-deb" in cmd_heads
+        assert "dpkg" in cmd_heads
+        assert cmd_heads.index("systemd-sysusers") < cmd_heads.index("dpkg")
+        assert cmd_heads.index("dpkg-deb") < cmd_heads.index("dpkg")
+        assert any(c[:3] == ["chroot", str(root), "dpkg"] for c in calls)
+        assert policy_seen_during_dpkg and all(policy_seen_during_dpkg)
+        assert not (root / "usr" / "sbin" / "policy-rc.d").exists()
 
     def test_image_manifest_records_arch_platform_release_sizes_and_hashes(
         self, tmp_path: Path
@@ -515,6 +592,79 @@ class TestR2PackagesLockAndArchives:
         ):
             with pytest.raises(build_image.ImageBuildError):
                 build_image.validate_archive_url(bad_url)
+
+    def test_redirect_handler_refuses_disallowed_hosts_and_https_downgrades(self) -> None:
+        handler = build_image._AllowlistedRedirectHandler()
+        orig_req = urllib.request.Request("https://deb.debian.org/debian/dists/trixie/InRelease")
+
+        # Redirect to another host MUST be refused (L2).
+        with pytest.raises(build_image.ImageBuildError):
+            handler.redirect_request(
+                orig_req,
+                None,  # ty: ignore[invalid-argument-type]  # redirect_request ignores fp
+                302,
+                "Found",
+                {},  # ty: ignore[invalid-argument-type]  # redirect_request ignores headers
+                "https://mirror.example.invalid/debian/dists/trixie/InRelease",
+            )
+
+        # Redirect downgrading HTTPS -> HTTP MUST be refused (L2).
+        with pytest.raises(build_image.ImageBuildError):
+            handler.redirect_request(
+                orig_req,
+                None,  # ty: ignore[invalid-argument-type]  # redirect_request ignores fp
+                301,
+                "Moved",
+                {},  # ty: ignore[invalid-argument-type]  # redirect_request ignores headers
+                "http://deb.debian.org/debian/dists/trixie/InRelease",
+            )
+
+        # Redirect staying within allowed HTTPS hosts succeeds.
+        redirected = handler.redirect_request(
+            orig_req,
+            None,  # ty: ignore[invalid-argument-type]  # redirect_request ignores fp
+            302,
+            "Found",
+            {},  # ty: ignore[invalid-argument-type]  # redirect_request ignores headers
+            "https://deb.debian.org/debian/dists/trixie/Release",
+        )
+        assert redirected is not None
+        assert redirected.full_url == "https://deb.debian.org/debian/dists/trixie/Release"
+
+    def test_debian_keyring_falls_back_to_extracting_from_builder_container(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        missing_repo_kr = tmp_path / "no-repo-debian.gpg"
+        missing_host_kr = tmp_path / "no-host-debian.gpg"
+        cache_dir = tmp_path / "cache"
+        extracted_calls: list[Path] = []
+
+        def fake_extract(
+            runtime: str,
+            image_tag: str,
+            container_path: Path,
+            dest_path: Path,
+        ) -> Path:
+            assert runtime == "podman"
+            assert image_tag == build_image.BUILDER_IMAGE_TAG
+            assert container_path == build_image.CONTAINER_DEBIAN_KEYRING
+            dest_path.parent.mkdir(parents=True, exist_ok=True)
+            dest_path.write_bytes(b"FAKE-DEBIAN-KEYRING")
+            extracted_calls.append(dest_path)
+            return dest_path
+
+        monkeypatch.setattr(build_image, "CONTAINER_DEBIAN_KEYRING", missing_host_kr)
+        monkeypatch.setattr(build_image, "extract_keyring_from_builder", fake_extract)
+
+        keyrings = build_image.resolve_archive_keyrings(
+            arch="amd64",
+            debian_keyring=missing_repo_kr,
+            rpi_keyring=tmp_path / "no-rpi.gpg",
+            cache_dir=cache_dir,
+            runtime="podman",
+        )
+        assert extracted_calls == [cache_dir / "keyrings" / "debian-archive-keyring.gpg"]
+        assert keyrings["debian"].is_file()
 
     def test_gpgv_signature_verification_accepts_valid_and_rejects_tampered_or_foreign(
         self, tmp_path: Path
@@ -725,55 +875,188 @@ class TestR3ArchitectureProfiles:
 
 @pytest.mark.unit
 class TestR4PersistenceTableAndDerivation:
-    def test_persistence_table_matches_adr_0044_row_by_row(self) -> None:
-        adr_text = _ADR_0044.read_text(encoding="utf-8")
+    @staticmethod
+    def _compare_persistence_with_adr(
+        entries: tuple[build_image.PersistenceEntry, ...],
+        adr_text: str,
+    ) -> list[str]:
+        """Compare persistence table row by row against ADR-0044 §5.2 and §5.3 (M2)."""
+        errors: list[str] = []
         s52_rows = _parse_markdown_table(adr_text, "**The directories of `data`.**")
         s53_rows = _parse_markdown_table(
             adr_text, "The list of what persists is the table below, and it is closed"
         )
-        assert len(s52_rows) == 4
-        assert len(s53_rows) >= 24
+        if len(s52_rows) != 4:
+            errors.append(f"expected 4 rows in ADR §5.2, found {len(s52_rows)}")
 
-        entries = build_image.load_persistence_table(_DEPLOY_IMAGE / "persistence.tsv")
+        by_data_rel = {e.data_rel.rstrip("/"): e for e in entries if e.data_rel}
         entries_by_item: dict[str, list[build_image.PersistenceEntry]] = {}
         for entry in entries:
             entries_by_item.setdefault(entry.adr_item, []).append(entry)
 
-        # Every row of §5.3's table MUST appear in persistence.tsv with matching data paths.
+        # 1. Verify every row of §5.2 ("The directories of data"): directory, owner, mode, target.
+        for row in s52_rows:
+            dir_name = row[0].strip("`/ ")
+            owner_col = row[1]
+            seen_at_col = row[2]
+            if dir_name == "host":
+                if not any(rel.startswith("host/") for rel in by_data_rel):
+                    errors.append("§5.2 host/ has no entries in persistence.tsv")
+                continue
+            entry = by_data_rel.get(dir_name)
+            if entry is None:
+                errors.append(f"§5.2 directory {dir_name!r} missing from persistence.tsv")
+                continue
+            if "450" in owner_col:
+                if entry.owner != "silvasonic" or build_image.FIXED_UIDS[entry.owner] != 450:
+                    errors.append(
+                        f"§5.2 {dir_name}: expected owner silvasonic (450), got {entry.owner}"
+                    )
+            elif owner_col.startswith("root"):
+                if entry.owner != "root":
+                    errors.append(f"§5.2 {dir_name}: expected owner root, got {entry.owner}")
+            mode_match = re.search(r"`(0[0-7]{3})`", owner_col)
+            if mode_match:
+                expected_mode = int(mode_match.group(1), 8)
+                if entry.mode != expected_mode:
+                    errors.append(
+                        f"§5.2 {dir_name}: expected mode {oct(expected_mode)}, got {entry.mode}"
+                    )
+            if "not bound" in seen_at_col:
+                if entry.kind != "data_only" or entry.target_path != "":
+                    errors.append(
+                        f"§5.2 {dir_name}: must be data_only and unbound, got {entry.kind}"
+                    )
+            else:
+                target_match = re.search(r"`(/[^`]+)`", seen_at_col)
+                if target_match:
+                    if entry.kind != "bind" or entry.target_path != target_match.group(1):
+                        errors.append(
+                            f"§5.2 {dir_name}: expected bind at {target_match.group(1)!r}, "
+                            f"got {entry.kind} at {entry.target_path!r}"
+                        )
+
+        # 2. Verify every row of §5.3: title, data paths, bind kind, and exact bind target path.
         for row in s53_rows:
-            item_name = row[0]
-            image_col = row[2]
-            assert item_name in entries_by_item, (
-                f"ADR-0044 §5.3 row missing from deploy/image/persistence.tsv: {item_name!r}"
-            )
-            matched = entries_by_item[item_name]
-            # Every `host/...` or `identity/` path mentioned in the ADR row's image column
-            # must be accounted for in the matching persistence table entries.
+            item_name, today_col, image_col = row[0], row[1], row[2]
+            matched = entries_by_item.get(item_name)
+            if not matched:
+                errors.append(f"§5.3 row missing: {item_name!r}")
+                continue
             adr_data_paths = {
                 p.rstrip("/")
                 for p in re.findall(r"`((?:host|identity)/[A-Za-z0-9_./-]+|identity/)`", image_col)
             }
             table_data_paths = {e.data_rel.rstrip("/") for e in matched if e.data_rel}
-            assert adr_data_paths == table_data_paths, (
-                f"ADR-0044 §5.3 row {item_name!r} data paths {sorted(adr_data_paths)} "
-                f"!= persistence.tsv {sorted(table_data_paths)}"
-            )
+            if adr_data_paths != table_data_paths:
+                errors.append(
+                    f"§5.3 {item_name!r}: data paths {sorted(adr_data_paths)} "
+                    f"!= {sorted(table_data_paths)}"
+                )
 
-        # Every top-level data directory from §5.2 (`silvasonic`, `identity`, `host/*`, `update`)
-        # MUST be present.
-        data_rels = {e.data_rel.rstrip("/") for e in entries if e.data_rel}
-        assert "silvasonic" in data_rels
-        assert "identity" in data_rels
-        assert "update" in data_rels
-        assert any(rel.startswith("host/") for rel in data_rels)
+            # Determine expected bind targets directly from the ADR row wording.
+            explicit_bound_at = re.findall(r"bound at `(/[^`]+)`", image_col)
+            table_binds = [e for e in matched if e.kind == "bind"]
+            if explicit_bound_at:
+                got_targets = sorted(e.target_path for e in table_binds)
+                if got_targets != sorted(explicit_bound_at):
+                    errors.append(
+                        f"§5.3 {item_name!r}: expected bind targets {sorted(explicit_bound_at)}, "
+                        f"got {got_targets}"
+                    )
+            elif "bound at that path" in image_col or re.search(r",\s*bound\b", image_col):
+                today_paths = sorted(p.rstrip("/*") for p in re.findall(r"`(/[^`]+)`", today_col))
+                got_targets = sorted(e.target_path for e in table_binds)
+                if got_targets != today_paths:
+                    errors.append(
+                        f"§5.3 {item_name!r}: expected bind targets {today_paths}, got {got_targets}"
+                    )
+            elif item_name == "`/etc/silvasonic/**`":
+                if [(e.kind, e.target_path) for e in matched] != [("bind", "/etc/silvasonic")]:
+                    errors.append(
+                        f"§5.3 {item_name!r}: expected bind at /etc/silvasonic, got {matched}"
+                    )
+            elif table_binds:
+                errors.append(f"§5.3 {item_name!r}: unexpected bind entries {table_binds}")
 
-        # Every row in persistence.tsv MUST map back to an ADR §5.2 or §5.3 item (closed table).
+        # 3. Verify named account owners from §5.3.
+        expected_owners = {
+            "host/journal": ("root", "systemd-journal"),
+            "host/timesync": ("systemd-timesync", "systemd-timesync"),
+            "host/caddy": ("caddy", "caddy"),
+        }
+        for rel, (exp_owner, exp_group) in expected_owners.items():
+            entry = by_data_rel.get(rel)
+            if entry is None or (entry.owner, entry.group) != (exp_owner, exp_group):
+                errors.append(
+                    f"§5.3 {rel}: expected owner:group {exp_owner}:{exp_group}, got {entry}"
+                )
+
+        # 4. Closed table: no undocumented rows outside ADR §5.2 and §5.3.
         adr_items = {row[0] for row in s53_rows} | {
             "Data root (`silvasonic/`)",
             "Update state (`update/`)",
         }
         extra = set(entries_by_item) - adr_items
-        assert not extra, f"Undocumented persistence rows not in ADR-0044: {sorted(extra)}"
+        if extra:
+            errors.append(f"undocumented persistence rows not in ADR-0044: {sorted(extra)}")
+        return errors
+
+    def test_persistence_table_matches_adr_0044_row_by_row(self) -> None:
+        adr_text = _ADR_0044.read_text(encoding="utf-8")
+        entries = build_image.load_persistence_table(_DEPLOY_IMAGE / "persistence.tsv")
+        assert self._compare_persistence_with_adr(entries, adr_text) == []
+
+        # Negative controls (M2): wrong bind target, wrong data-root owner, bind -> data_only.
+        wrong_target = tuple(
+            dataclasses.replace(e, target_path="/var/log/journal-wrong")
+            if e.data_rel == "host/journal"
+            else e
+            for e in entries
+        )
+        assert self._compare_persistence_with_adr(wrong_target, adr_text), (
+            "missed wrong bind target"
+        )
+
+        wrong_owner = tuple(
+            dataclasses.replace(e, owner="root", group="root") if e.data_rel == "silvasonic" else e
+            for e in entries
+        )
+        assert self._compare_persistence_with_adr(wrong_owner, adr_text), "missed wrong owner"
+
+        wrong_kind = tuple(
+            dataclasses.replace(e, kind="data_only", target_path="")
+            if e.data_rel == "host/caddy"
+            else e
+            for e in entries
+        )
+        assert self._compare_persistence_with_adr(wrong_kind, adr_text), "missed bind->data_only"
+
+    def test_seeded_ssh_authorized_keys_path_is_searchable_by_station_user(
+        self, tmp_path: Path
+    ) -> None:
+        """H1: sshd drops to user `station` (1000) before opening AuthorizedKeysFile."""
+        entries = build_image.load_persistence_table(_DEPLOY_IMAGE / "persistence.tsv")
+        data_root = tmp_path / "data"
+        build_image.seed_data_partition(data_root, entries)
+
+        sshd_conf = (
+            _DEPLOY_IMAGE / "rootfs" / "etc" / "ssh" / "sshd_config.d" / "50-silvasonic.conf"
+        ).read_text(encoding="utf-8")
+        match = re.search(r"^AuthorizedKeysFile\s+(\S+)", sshd_conf, re.MULTILINE)
+        assert match is not None
+        auth_dir_rel = match.group(1).removeprefix("/data/").removesuffix("/%u")
+
+        # Every ancestor directory from data_root down to authorized_keys MUST have o+x (0o001).
+        cur = data_root
+        for part in Path(auth_dir_rel).parts:
+            cur = cur / part
+            assert cur.is_dir(), f"missing seeded SSH directory {cur}"
+            mode = cur.stat().st_mode & 0o777
+            assert mode & 0o001, (
+                f"{cur} mode {oct(mode)} lacks other-execute (0o001); "
+                "sshd cannot traverse to AuthorizedKeysFile as user station"
+            )
 
     def test_binds_mount_dropins_and_seeding_are_derived_from_persistence_table(
         self, tmp_path: Path
@@ -951,6 +1234,28 @@ class TestR5BootConfigAndCmdlines:
         )
         assert build_image.validate_boot_tree(d_wifi, arch="arm64")
 
+    def test_pi5_boot_tree_requires_device_tree_overlays_kernel_and_initramfs(
+        self, tmp_path: Path
+    ) -> None:
+        """L4: require_payload=True enforces Pi 5 DTB, overlays, kernel, and initramfs."""
+        boot_dir = tmp_path / "boot-pi5"
+        build_image.stage_boot_tree(
+            boot_dir, arch="arm64", config_src=_DEPLOY_IMAGE / "boot" / "config.txt"
+        )
+        (boot_dir / "kernel_2712.img").write_bytes(b"kernel")
+        (boot_dir / "initramfs_2712").write_bytes(b"initrd")
+
+        # Missing bcm2712*.dtb and overlays/ MUST fail when require_payload=True.
+        missing_dtb = build_image.validate_boot_tree(boot_dir, arch="arm64", require_payload=True)
+        assert any("bcm2712" in v for v in missing_dtb), missing_dtb
+        assert any("overlays" in v for v in missing_dtb), missing_dtb
+
+        # Adding Pi 5 DTB and overlays/*.dtbo makes validation pass.
+        (boot_dir / "bcm2712-rpi-5-b.dtb").write_bytes(b"dtb")
+        (boot_dir / "overlays").mkdir()
+        (boot_dir / "overlays" / "disable-bt.dtbo").write_bytes(b"dtbo")
+        assert build_image.validate_boot_tree(boot_dir, arch="arm64", require_payload=True) == []
+
 
 # ---------------------------------------------------------------------------
 # R6: Static root checks on fabricated roots (masked/forbidden units, UIDs, etc.)
@@ -1031,6 +1336,46 @@ class TestR6StaticRootChecks:
         findings = build_image.check_root_static(root, arch="arm64", check_fstab_generator=False)
         assert any("silvasonic.target" in f for f in findings), findings
 
+    def test_wifi_country_oneshot_is_wanted_by_active_boot_target_not_passive(self) -> None:
+        """M1: network-pre.target is passive; wifi-country must be wanted by an active target."""
+        passive_wants = {
+            "network-pre.target.wants",
+            "network.target.wants",
+            "time-sync.target.wants",
+        }
+        for unit, wants_dir in build_image.REQUIRED_ENABLED_UNITS.items():
+            assert wants_dir not in passive_wants, (
+                f"{unit} is enabled under passive target {wants_dir} and would never start"
+            )
+
+        unit_text = (
+            _DEPLOY_IMAGE
+            / "rootfs"
+            / "etc"
+            / "systemd"
+            / "system"
+            / "silvasonic-wifi-country.service"
+        ).read_text(encoding="utf-8")
+        assert "WantedBy=multi-user.target" in unit_text
+        assert "Before=network-pre.target" in unit_text
+        assert "NetworkManager.service" in unit_text
+
+    def test_rootfs_helper_scripts_are_executable_and_static_check_catches_non_exec(
+        self, tmp_path: Path
+    ) -> None:
+        """L3: helper scripts under usr/local/sbin must be executable in repo and built root."""
+        sbin_dir = _DEPLOY_IMAGE / "rootfs" / "usr" / "local" / "sbin"
+        scripts = sorted(p for p in sbin_dir.iterdir() if p.is_file())
+        assert scripts
+        for script in scripts:
+            assert script.stat().st_mode & 0o111 == 0o111, f"{script} is not executable"
+
+        root = _make_clean_fabricated_root(tmp_path)
+        helper = root / "usr" / "local" / "sbin" / "silvasonic-set-hostname"
+        helper.chmod(0o644)
+        findings = build_image.check_root_static(root, arch="arm64", check_fstab_generator=False)
+        assert any("silvasonic-set-hostname" in f for f in findings), findings
+
 
 # ---------------------------------------------------------------------------
 # R7: Image sizes (512 MiB boot, 12 GiB root partition, 6 GiB A-3 limit)
@@ -1068,6 +1413,25 @@ class TestR7ImageSizes:
                 512 * 1024 * 1024 + 1, 1 * 1024 * 1024 * 1024, log=lines.append
             )
         assert any("boot.img" in line for line in lines)
+
+    def test_build_ext4_above_a3_limit_still_prints_both_boot_and_root_sizes(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """L1: failing above 6 GiB in build_ext4_image prints both boot.img and root.img sizes."""
+        root_dir = tmp_path / "root"
+        root_dir.mkdir()
+        monkeypatch.setattr(build_image, "_dir_size_bytes", lambda _d: 6 * build_image.GIB)
+        lines: list[str] = []
+        with pytest.raises(build_image.ImageBuildError, match=r"6\.00 GiB|A-3"):
+            build_image.build_ext4_image(
+                root_dir,
+                tmp_path / "root.img",
+                boot_bytes=96 * build_image.MIB,
+                log=lines.append,
+            )
+        joined = "\n".join(lines)
+        assert "boot.img" in joined and "96.0 MiB" in joined
+        assert "root.img" in joined
 
 
 # ---------------------------------------------------------------------------
@@ -1136,15 +1500,41 @@ class TestR8FstabGenerator:
         fstab_path = tmp_path / "fstab"
         fstab_path.write_text(build_image.render_fstab(entries), encoding="utf-8")
 
+        logs: list[str] = []
         result = build_image.check_fstab_with_generator(
             fstab_path,
             entries,
             generator_path=tmp_path / "nonexistent-generator",
             work_dir=tmp_path / "gen-missing",
+            log=logs.append,
         )
         assert result.generator_available is False
         assert result.skipped_reason is not None
         assert "systemd-fstab-generator" in result.skipped_reason
+        assert any("systemd-fstab-generator" in line for line in logs)
+
+    def test_skipped_data_mount_is_logged_in_build_output(self, tmp_path: Path) -> None:
+        """L5: when /sys is read-only, check_root_static prints a clear notice naming data.mount."""
+        root = _make_clean_fabricated_root(tmp_path)
+        logs: list[str] = []
+        findings = build_image.check_root_static(
+            root,
+            arch="arm64",
+            check_fstab_generator=True,
+            work_dir=tmp_path / "gen-l5",
+            log=logs.append,
+        )
+        assert findings == []
+        # On a sandbox with read-only /sys (or missing generator), the skip MUST be named in logs.
+        res = build_image.check_fstab_with_generator(
+            root / "etc" / "fstab",
+            build_image.load_persistence_table(_DEPLOY_IMAGE / "persistence.tsv"),
+            work_dir=tmp_path / "gen-l5-probe",
+        )
+        if res.data_skipped_readonly_sys:
+            assert any("data.mount" in line and "/sys" in line for line in logs), logs
+        elif not res.generator_available:
+            assert any("systemd-fstab-generator" in line for line in logs), logs
 
 
 # ---------------------------------------------------------------------------
@@ -1192,3 +1582,14 @@ class TestR9RecipeDocsAndWorkflow:
         commands = "\n".join(str(step.get("run", "")) for step in job["steps"])
         assert "scripts/build_image.py" in commands
         assert "--arch arm64" in commands
+
+        # M3: when update_lock is true, the workflow MUST upload deploy/image/packages.lock.
+        upload_steps = [
+            step
+            for step in job["steps"]
+            if str(step.get("uses", "")).startswith("actions/upload-artifact@")
+        ]
+        assert any(
+            "deploy/image/packages.lock" in str(step.get("with", {}).get("path", ""))
+            for step in upload_steps
+        ), "workflow must upload updated deploy/image/packages.lock when update_lock is true"
