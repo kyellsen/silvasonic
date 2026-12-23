@@ -56,11 +56,41 @@ DEFAULT_SLOT_KEYRING = DEPLOY_IMAGE_DIR / "keyring" / "slot-keyring.pem"
 DEFAULT_DEBIAN_KEYRING = DEPLOY_IMAGE_DIR / "keyrings" / "debian-archive-keyring.gpg"
 DEFAULT_RPI_KEYRING = DEPLOY_IMAGE_DIR / "keyrings" / "raspberrypi-archive-keyring.gpg"
 CONTAINER_DEBIAN_KEYRING = Path("/usr/share/keyrings/debian-archive-keyring.gpg")
+BUILDER_CONTAINERFILE = DEPLOY_IMAGE_DIR / "Containerfile.builder"
 
 #: Exact Debian 13 slim digest shared with ``stage2-bundle.yml`` and ``Containerfile.box``.
 BUILDER_BASE_IMAGE = (
     "docker.io/library/debian:trixie-slim"
     "@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0"
+)
+
+#: Local builder container tag built from ``deploy/image/Containerfile.builder`` (H2).
+BUILDER_IMAGE_TAG = "localhost/silvasonic-image-builder:trixie"
+
+#: Debian 13 packages installed into ``deploy/image/Containerfile.builder`` (H2).
+BUILDER_PACKAGES: tuple[str, ...] = (
+    "debian-archive-keyring",
+    "dosfstools",
+    "e2fsprogs",
+    "gpgv",
+    "mtools",
+    "python3",
+    "systemd",
+    "zstd",
+)
+
+#: External tools checked up front inside the builder container before assembly (H2).
+BUILDER_REQUIRED_TOOLS: tuple[str, ...] = (
+    "python3",
+    "tar",
+    "zstd",
+    "dpkg",
+    "dpkg-deb",
+    "chroot",
+    "systemd-sysusers",
+    "mke2fs",
+    "mkfs.vfat",
+    "mcopy",
 )
 
 #: Partition and A-3 size limits (ADR-0044 §5.2, §5.10 A-3).
@@ -299,9 +329,25 @@ REQUIRED_ENABLED_UNITS: dict[str, str] = {
     "ssh.service": "multi-user.target.wants",
     "systemd-timesyncd.service": "sysinit.target.wants",
     "silvasonic-hostname.service": "sysinit.target.wants",
-    "silvasonic-wifi-country.service": "network-pre.target.wants",
+    "silvasonic-wifi-country.service": "multi-user.target.wants",
     "silvasonic-wifi-watchdog.timer": "timers.target.wants",
 }
+
+#: Passive systemd synchronization targets that must never be used in ``WantedBy=`` (M1).
+_PASSIVE_SYSTEMD_WANTS: frozenset[str] = frozenset(
+    {
+        "network-pre.target.wants",
+        "network.target.wants",
+        "time-sync.target.wants",
+    }
+)
+
+#: Helper scripts installed into ``/usr/local/sbin`` that must carry executable bits (L3).
+_REQUIRED_EXECUTABLE_HELPERS: tuple[str, ...] = (
+    "usr/local/sbin/silvasonic-set-hostname",
+    "usr/local/sbin/silvasonic-set-wifi-country",
+    "usr/local/sbin/silvasonic-wifi-watchdog.py",
+)
 
 _VALID_PERSISTENCE_KINDS: frozenset[str] = frozenset(
     {
@@ -721,6 +767,16 @@ def _copy_rpi5_boot_files(root: Path, boot_dir: Path) -> None:
             raise ImageBuildError(f"No Pi 5 initramfs found under {boot_src} or {firmware_dir}")
         shutil.copy2(initrds[-1], boot_dir / "initramfs_2712")
 
+    # Fallback: Debian's linux-image-rpi-2712 puts DTBs under /usr/lib/linux-image-*/broadcom/.
+    if not list(boot_dir.glob("bcm2712*.dtb")):
+        for dtb in sorted(root.glob("usr/lib/linux-image-*/broadcom/bcm2712*.dtb")):
+            shutil.copy2(dtb, boot_dir / dtb.name)
+    if not (boot_dir / "overlays").is_dir():
+        for ov_dir in sorted(root.glob("usr/lib/linux-image-*/overlays")):
+            if ov_dir.is_dir():
+                shutil.copytree(ov_dir, boot_dir / "overlays")
+                break
+
 
 def _copy_vm_debian_boot_files(root: Path, boot_dir: Path) -> None:
     """Copy Debian VM kernel (``vmlinuz``) and initramfs (``initrd.img``) into ``boot_dir``."""
@@ -735,8 +791,13 @@ def _copy_vm_debian_boot_files(root: Path, boot_dir: Path) -> None:
     shutil.copy2(initrds[-1], boot_dir / "initrd.img")
 
 
-def validate_boot_tree(boot_dir: Path, *, arch: str) -> list[str]:
-    """Verify R5 invariants: boot partition N can only name root N and carries required flags."""
+def validate_boot_tree(
+    boot_dir: Path,
+    *,
+    arch: str,
+    require_payload: bool = False,
+) -> list[str]:
+    """Verify R5/L4 invariants: boot partition N only names root N and carries kernel/DTB."""
     profile = _require_profile(arch)
     violations: list[str] = []
 
@@ -831,6 +892,23 @@ def validate_boot_tree(boot_dir: Path, *, arch: str) -> list[str]:
                 violations.append(f"{actual_file} missing console argument {console!r}")
         if any("ieee80211_regdom" in tok for tok in tokens):
             violations.append(f"{actual_file} must not carry Wi-Fi country (ADR-0044 §5.3)")
+
+    if require_payload:
+        if profile.boot_kind == "rpi5":
+            if not (boot_dir / "kernel_2712.img").is_file():
+                violations.append("missing Pi 5 kernel kernel_2712.img in boot tree")
+            if not (boot_dir / "initramfs_2712").is_file():
+                violations.append("missing Pi 5 initramfs initramfs_2712 in boot tree")
+            if not list(boot_dir.glob("bcm2712*.dtb")):
+                violations.append("missing Pi 5 device tree (bcm2712*.dtb) in boot tree")
+            overlays_dir = boot_dir / "overlays"
+            if not overlays_dir.is_dir() or not list(overlays_dir.glob("*.dtbo")):
+                violations.append("missing Pi 5 overlays/ directory with .dtbo files in boot tree")
+        elif profile.boot_kind == "vm-debian":
+            if not (boot_dir / "vmlinuz").is_file():
+                violations.append("missing VM kernel vmlinuz in boot tree")
+            if not (boot_dir / "initrd.img").is_file():
+                violations.append("missing VM initramfs initrd.img in boot tree")
 
     return violations
 
@@ -1248,10 +1326,27 @@ def resolve_packages_from_indices(
     )
 
 
+class _AllowlistedRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse HTTP redirects to any host outside ``ALLOWED_ARCHIVE_HOSTS`` or non-HTTPS (L2)."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        validate_archive_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def _default_url_opener(url: str) -> bytes:
     validate_archive_url(url)
+    opener = urllib.request.build_opener(_AllowlistedRedirectHandler)
     req = urllib.request.Request(url, headers={"User-Agent": "silvasonic-build-image/1"})
-    with urllib.request.urlopen(req, timeout=60) as resp:
+    with opener.open(req, timeout=60) as resp:
         return bytes(resp.read())
 
 
@@ -1697,6 +1792,7 @@ def check_fstab_with_generator(
     *,
     generator_path: Path | None = None,
     work_dir: Path | None = None,
+    log: Callable[[str], None] = print,
 ) -> FstabGeneratorResult:
     """Run ``systemd-fstab-generator`` on ``fstab_path`` and verify R8 invariants."""
     fstab_text = fstab_path.read_text(encoding="utf-8")
@@ -1709,6 +1805,7 @@ def check_fstab_with_generator(
             if generator_path is not None
             else "systemd-fstab-generator not found on host"
         )
+        log(f"fstab-generator: skipped ({reason})")
         return FstabGeneratorResult(
             generator_available=False,
             generator_path=None,
@@ -1795,8 +1892,12 @@ def check_fstab_with_generator(
                 violations.append("data.mount missing Before=local-fs.target")
         elif "/sys/ is read-only" in proc.stderr:
             # ADR-0044 A-22: systemd-fstab-generator ignores block device lines when
-            # /sys is read-only inside a container/sandbox. Record it explicitly.
+            # /sys is read-only inside a container/sandbox. Record and log it explicitly (L5).
             data_skipped_ro_sys = True
+            log(
+                "fstab-generator: data.mount skipped (/sys is read-only in container/sandbox; "
+                "verified PARTLABEL=data options statically, ADR-0044 A-22)"
+            )
         else:
             violations.append(f"generator did not emit data.mount (stderr={proc.stderr.strip()!r})")
 
@@ -1870,6 +1971,7 @@ def check_root_static(
     check_fstab_generator: bool = True,
     generator_path: Path | None = None,
     work_dir: Path | None = None,
+    log: Callable[[str], None] = print,
 ) -> list[str]:
     """Run all static root checks without booting (ADR-0044 §5.3, §5.7 Case 1, R6, R8)."""
     _require_profile(arch)
@@ -1980,8 +2082,12 @@ def check_root_static(
         for rel in stale_dropins:
             findings.append(f"unexpected host-override drop-in in standard image: /{rel}")
 
-    # 7. Required enablement links must exist and resolve inside root to unmasked units.
+    # 7. Required enablement links must exist, resolve to unmasked units, and use active targets.
     for unit, wants_dir_name in sorted(REQUIRED_ENABLED_UNITS.items()):
+        if wants_dir_name in _PASSIVE_SYSTEMD_WANTS:
+            findings.append(
+                f"unit {unit} enabled under passive target {wants_dir_name} (would never start)"
+            )
         link = sys_dir / wants_dir_name / unit
         if not link.is_symlink():
             findings.append(f"missing enablement link /etc/systemd/system/{wants_dir_name}/{unit}")
@@ -1992,6 +2098,14 @@ def check_root_static(
             target_in_root.is_symlink() and os.readlink(target_in_root) == "/dev/null"
         ):
             findings.append(f"broken enablement link for {unit} -> {target}")
+
+    # 7b. Helper scripts installed in /usr/local/sbin must be executable (L3).
+    for helper_rel in _REQUIRED_EXECUTABLE_HELPERS:
+        helper_path = root / helper_rel
+        if not helper_path.is_file():
+            findings.append(f"missing helper script /{helper_rel}")
+        elif (helper_path.stat().st_mode & 0o111) != 0o111:
+            findings.append(f"helper script /{helper_rel} is not executable")
 
     # 8. fstab and mount drop-ins present and valid.
     fstab_path = root / "etc" / "fstab"
@@ -2004,6 +2118,7 @@ def check_root_static(
                 pers,
                 generator_path=generator_path,
                 work_dir=work_dir,
+                log=log,
             )
             findings.extend(gen_res.violations)
         else:
@@ -2155,15 +2270,30 @@ def build_fat32_image(boot_dir: Path, output_path: Path) -> Path:
     return output_path
 
 
-def build_ext4_image(root_dir: Path, output_path: Path) -> Path:
+def build_ext4_image(
+    root_dir: Path,
+    output_path: Path,
+    *,
+    boot_bytes: int | None = None,
+    log: Callable[[str], None] = print,
+) -> Path:
     """Pack ``root_dir`` into an ext4 ``root.img`` without root using ``mke2fs -d``."""
     content_bytes = _dir_size_bytes(root_dir)
     # 20% metadata/inode headroom + 64 MiB, aligned to 4 MiB.
     img_bytes = _align_up(max(256 * MIB, int(content_bytes * 1.2) + 64 * MIB), 4 * MIB)
     if img_bytes > ROOT_SIZE_LIMIT_BYTES:
-        raise ImageBuildError(
-            f"Estimated root.img size ({img_bytes / GIB:.2f} GiB) exceeds 6.00 GiB A-3 limit"
-        )
+        # Always print both sizes before failing above A-3 (R7, L1).
+        if boot_bytes is not None:
+            validate_image_sizes(boot_bytes, img_bytes, log=log)
+        else:
+            log(
+                f"image size: root.img (estimated) = {img_bytes / GIB:.2f} GiB ({img_bytes} bytes) "
+                f"/ A-3 limit {ROOT_SIZE_LIMIT_BYTES / GIB:.2f} GiB "
+                f"(partition {ROOT_PARTITION_BYTES / GIB:.2f} GiB)"
+            )
+            raise ImageBuildError(
+                f"Estimated root.img size ({img_bytes / GIB:.2f} GiB) exceeds 6.00 GiB A-3 limit"
+            )
     if output_path.exists():
         output_path.unlink()
     with output_path.open("wb") as fh:
@@ -2188,8 +2318,97 @@ def build_ext4_image(root_dir: Path, output_path: Path) -> Path:
 
 
 # ---------------------------------------------------------------------------
-# Rootless container orchestration (R1)
+# Rootless container orchestration (R1, H2, M3)
 # ---------------------------------------------------------------------------
+
+
+def verify_builder_tools(tools: Sequence[str] = BUILDER_REQUIRED_TOOLS) -> None:
+    """Ensure every external tool required inside the builder container is on PATH (H2)."""
+    missing = [tool for tool in tools if shutil.which(tool) is None]
+    if missing:
+        raise ImageBuildError(
+            "Builder container is missing required tools: "
+            f"{', '.join(missing)} (rebuild {BUILDER_IMAGE_TAG} from {BUILDER_CONTAINERFILE})"
+        )
+
+
+def ensure_builder_image(
+    runtime: str,
+    repo_root: Path = PROJECT_ROOT,
+    *,
+    offline: bool = False,
+) -> str:
+    """Ensure ``BUILDER_IMAGE_TAG`` exists locally, building from ``Containerfile.builder``."""
+    check = subprocess.run(
+        [runtime, "image", "exists", BUILDER_IMAGE_TAG],
+        capture_output=True,
+        check=False,
+    )
+    if check.returncode == 0:
+        return BUILDER_IMAGE_TAG
+    if offline:
+        raise ImageBuildError(
+            f"Builder image {BUILDER_IMAGE_TAG} not present locally in --offline mode; "
+            f"build once online from {repo_root / 'deploy' / 'image' / 'Containerfile.builder'}"
+        )
+    cf_path = repo_root / "deploy" / "image" / "Containerfile.builder"
+    if not cf_path.is_file():
+        raise ImageBuildError(f"Missing builder Containerfile: {cf_path}")
+    subprocess.run(
+        [runtime, "build", "-t", BUILDER_IMAGE_TAG, "-f", str(cf_path), str(cf_path.parent)],
+        check=True,
+    )
+    return BUILDER_IMAGE_TAG
+
+
+def extract_keyring_from_builder(
+    runtime: str,
+    image_tag: str,
+    container_path: Path,
+    dest_path: Path,
+) -> Path:
+    """Extract a public GPG keyring file from the pinned builder container (M3)."""
+    proc = subprocess.run(
+        [runtime, "run", "--rm", "--network=none", image_tag, "cat", str(container_path)],
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode != 0 or not proc.stdout:
+        detail = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise ImageBuildError(f"Failed to extract {container_path} from {image_tag}: {detail}")
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest_path.with_suffix(dest_path.suffix + ".part")
+    tmp.write_bytes(proc.stdout)
+    tmp.replace(dest_path)
+    return dest_path
+
+
+def resolve_archive_keyrings(
+    *,
+    arch: str,
+    debian_keyring: Path,
+    rpi_keyring: Path,
+    cache_dir: Path,
+    runtime: str | None = None,
+) -> dict[str, Path]:
+    """Locate archive GPG keyrings, extracting Debian's from the builder container if needed."""
+    _require_profile(arch)
+    debian_kr = debian_keyring
+    if not debian_kr.is_file():
+        if CONTAINER_DEBIAN_KEYRING.is_file():
+            debian_kr = CONTAINER_DEBIAN_KEYRING
+        else:
+            cached_kr = cache_dir / "keyrings" / "debian-archive-keyring.gpg"
+            if cached_kr.is_file():
+                debian_kr = cached_kr
+            elif runtime is not None:
+                debian_kr = extract_keyring_from_builder(
+                    runtime, BUILDER_IMAGE_TAG, CONTAINER_DEBIAN_KEYRING, cached_kr
+                )
+    return {
+        "debian": debian_kr,
+        "raspberrypi": rpi_keyring,
+    }
 
 
 def detect_container_runtime(preferred: str = "auto") -> str:
@@ -2236,7 +2455,7 @@ def build_container_command(
         cmd.extend(["-v", f"{slot_keyring.resolve()}:/work/slot-keyring.pem:ro,z"])
     cmd.extend(
         [
-            BUILDER_BASE_IMAGE,
+            BUILDER_IMAGE_TAG,
             "python3",
             "/work/repo/scripts/build_image.py",
             "--in-container",
@@ -2254,6 +2473,84 @@ def build_container_command(
         cmd.extend(["--slot-keyring", "/work/slot-keyring.pem"])
     cmd.extend(extra_args)
     return cmd
+
+
+def bootstrap_root_from_debs(
+    root: Path,
+    deb_paths: Sequence[Path],
+    *,
+    repo_root: Path = PROJECT_ROOT,
+    runner: Callable[..., Any] = subprocess.run,
+) -> None:
+    """Bootstrap an empty Debian 13 root from locked ``.deb`` files offline (H2)."""
+    # 1. Debian 13 usrmerge symlinks so /bin/sh and /lib resolve consistently before unpack.
+    for usr_sub in ("bin", "sbin", "lib"):
+        (root / "usr" / usr_sub).mkdir(parents=True, exist_ok=True)
+        link = root / usr_sub
+        if not link.exists() and not link.is_symlink():
+            link.symlink_to(f"usr/{usr_sub}")
+
+    # 2. Apply fixed UIDs/GIDs via systemd-sysusers BEFORE any package install (A-24, H2c).
+    (root / "etc" / "sysusers.d").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(
+        repo_root
+        / "deploy"
+        / "image"
+        / "rootfs"
+        / "etc"
+        / "sysusers.d"
+        / "00-silvasonic-image.conf",
+        root / "etc" / "sysusers.d" / "00-silvasonic-image.conf",
+    )
+    shutil.copy2(
+        repo_root / "deploy" / "native" / "sysusers" / "silvasonic.conf",
+        root / "etc" / "sysusers.d" / "silvasonic.conf",
+    )
+    (root / "etc" / "passwd").write_text("root:x:0:0:root:/root:/bin/bash\n", encoding="utf-8")
+    (root / "etc" / "group").write_text("root:x:0:\n", encoding="utf-8")
+    runner(["systemd-sysusers", f"--root={root}"], check=True)
+
+    # 3. Stage A: extract .deb payloads first via dpkg-deb -x so /bin/sh and libc exist
+    #    before dpkg --unpack invokes any package preinst script inside the root (H2d).
+    for deb in deb_paths:
+        runner(["dpkg-deb", "-x", str(deb), str(root)], check=True)
+
+    # 4. Initialize dpkg admindir and prevent maintainer scripts from starting daemons.
+    (root / "var" / "lib" / "dpkg" / "updates").mkdir(parents=True, exist_ok=True)
+    (root / "var" / "lib" / "dpkg" / "info").mkdir(parents=True, exist_ok=True)
+    (root / "var" / "lib" / "dpkg" / "triggers").mkdir(parents=True, exist_ok=True)
+    (root / "var" / "lib" / "dpkg" / "status").touch()
+
+    policy_rc = root / "usr" / "sbin" / "policy-rc.d"
+    policy_rc.parent.mkdir(parents=True, exist_ok=True)
+    policy_rc.write_text("#!/bin/sh\nexit 101\n", encoding="utf-8")
+    policy_rc.chmod(0o755)
+    dpkg_env = {**os.environ, "DEBIAN_FRONTEND": "noninteractive"}
+    try:
+        runner(
+            [
+                "dpkg",
+                f"--root={root}",
+                f"--admindir={root / 'var' / 'lib' / 'dpkg'}",
+                "--force-depends",
+                "--unpack",
+                *[str(deb) for deb in deb_paths],
+            ],
+            env=dpkg_env,
+            check=True,
+        )
+        runner(
+            ["chroot", str(root), "dpkg", "--configure", "-a"],
+            env=dpkg_env,
+            check=True,
+        )
+        if (root / "sbin" / "ldconfig").is_file() or (root / "usr" / "sbin" / "ldconfig").is_file():
+            runner(["chroot", str(root), "ldconfig"], check=True)
+        if (root / "usr" / "bin" / "systemd-hwdb").is_file():
+            runner(["chroot", str(root), "systemd-hwdb", "update"], check=True)
+    finally:
+        if policy_rc.exists():
+            policy_rc.unlink()
 
 
 # ---------------------------------------------------------------------------
@@ -2308,6 +2605,7 @@ def _create_install_shims(shim_dir: Path) -> None:
 
 def _assemble_in_container(args: argparse.Namespace) -> int:
     """Assemble ``boot.img``, ``root.img``, and manifest inside the offline Debian 13 container."""
+    verify_builder_tools()
     arch: str = args.arch
     _require_profile(arch)
     repo_root = Path("/work/repo")
@@ -2337,61 +2635,8 @@ def _assemble_in_container(args: argparse.Namespace) -> int:
         boot_dir = work / "boot"
         root.mkdir()
 
-        # 1. Seed base passwd/group and apply fixed sysusers BEFORE package install (A-24).
-        (root / "etc" / "sysusers.d").mkdir(parents=True, exist_ok=True)
-        shutil.copy2(
-            repo_root
-            / "deploy"
-            / "image"
-            / "rootfs"
-            / "etc"
-            / "sysusers.d"
-            / "00-silvasonic-image.conf",
-            root / "etc" / "sysusers.d" / "00-silvasonic-image.conf",
-        )
-        shutil.copy2(
-            repo_root / "deploy" / "native" / "sysusers" / "silvasonic.conf",
-            root / "etc" / "sysusers.d" / "silvasonic.conf",
-        )
-        (root / "etc" / "passwd").write_text("root:x:0:0:root:/root:/bin/bash\n", encoding="utf-8")
-        (root / "etc" / "group").write_text("root:x:0:\n", encoding="utf-8")
-        if shutil.which("systemd-sysusers"):
-            subprocess.run(["systemd-sysusers", f"--root={root}"], check=True)
-
-        # 2. Unpack and configure locked .deb packages from local cache (zero network).
-        (root / "var" / "lib" / "dpkg" / "updates").mkdir(parents=True, exist_ok=True)
-        (root / "var" / "lib" / "dpkg" / "info").mkdir(parents=True, exist_ok=True)
-        (root / "var" / "lib" / "dpkg" / "triggers").mkdir(parents=True, exist_ok=True)
-        (root / "var" / "lib" / "dpkg" / "status").touch()
-
-        policy_rc = root / "usr" / "sbin" / "policy-rc.d"
-        policy_rc.parent.mkdir(parents=True, exist_ok=True)
-        policy_rc.write_text("#!/bin/sh\nexit 101\n", encoding="utf-8")
-        policy_rc.chmod(0o755)
-
-        subprocess.run(
-            [
-                "dpkg",
-                f"--root={root}",
-                f"--admindir={root / 'var' / 'lib' / 'dpkg'}",
-                "--force-depends",
-                "--unpack",
-                *[str(deb) for deb in deb_paths],
-            ],
-            env={**os.environ, "DEBIAN_FRONTEND": "noninteractive"},
-            check=True,
-        )
-        subprocess.run(
-            ["chroot", str(root), "dpkg", "--configure", "-a"],
-            env={**os.environ, "DEBIAN_FRONTEND": "noninteractive"},
-            check=True,
-        )
-        if (root / "sbin" / "ldconfig").is_file() or (root / "usr" / "sbin" / "ldconfig").is_file():
-            subprocess.run(["chroot", str(root), "ldconfig"], check=True)
-        if (root / "usr" / "bin" / "systemd-hwdb").is_file():
-            subprocess.run(["chroot", str(root), "systemd-hwdb", "update"], check=True)
-        if policy_rc.exists():
-            policy_rc.unlink()
+        # 1 & 2. Bootstrap fixed sysusers and locked .deb packages offline (H2).
+        bootstrap_root_from_debs(root, deb_paths, repo_root=repo_root)
 
         # 3. Install release bundle through `install.py --root` into the root.
         install_py, release_id = _extract_release_installer(bundle_path, work / "installer")
@@ -2461,9 +2706,9 @@ def _assemble_in_container(args: argparse.Namespace) -> int:
                 "Static root verification failed:\n  - " + "\n  - ".join(findings)
             )
 
-        # 7. Stage and validate boot tree.
+        # 7. Stage and validate boot tree (including kernel, initramfs, and Pi 5 DTB/overlays).
         stage_boot_tree(boot_dir, arch=arch, config_src=config_src, root=root)
-        boot_findings = validate_boot_tree(boot_dir, arch=arch)
+        boot_findings = validate_boot_tree(boot_dir, arch=arch, require_payload=True)
         if boot_findings:
             raise ImageBuildError(
                 "Boot tree verification failed:\n  - " + "\n  - ".join(boot_findings)
@@ -2471,7 +2716,9 @@ def _assemble_in_container(args: argparse.Namespace) -> int:
 
         # 8. Build boot.img (FAT32), root.img (ext4), check & print sizes, write manifest.
         boot_img = build_fat32_image(boot_dir, output_dir / "boot.img")
-        root_img = build_ext4_image(root, output_dir / "root.img")
+        root_img = build_ext4_image(
+            root, output_dir / "root.img", boot_bytes=boot_img.stat().st_size
+        )
         validate_image_sizes(boot_img.stat().st_size, root_img.stat().st_size)
         write_image_manifest(
             output_dir,
@@ -2565,16 +2812,6 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _resolve_keyrings(args: argparse.Namespace) -> dict[str, Path]:
-    debian_kr = args.debian_keyring
-    if not debian_kr.is_file() and CONTAINER_DEBIAN_KEYRING.is_file():
-        debian_kr = CONTAINER_DEBIAN_KEYRING
-    return {
-        "debian": debian_kr,
-        "raspberrypi": args.rpi_keyring,
-    }
-
-
 def main(argv: Sequence[str] | None = None) -> int:
     """Entry point for ``scripts/build_image.py``."""
     args = build_parser().parse_args(argv)
@@ -2597,6 +2834,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise ImageBuildError(f"Release bundle not found: {args.bundle}")
 
         requested = load_package_list(DEFAULT_PACKAGES_FILE, args.arch)
+        runtime = detect_container_runtime(args.container_runtime)
+        ensure_builder_image(runtime, PROJECT_ROOT, offline=args.offline)
         fetcher = ArchiveFetcher(args.cache_dir, offline=args.offline)
 
         if args.offline:
@@ -2608,11 +2847,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                     f"No locked packages for {args.arch} in {DEFAULT_LOCK_FILE} in --offline mode"
                 )
         else:
+            keyrings = resolve_archive_keyrings(
+                arch=args.arch,
+                debian_keyring=args.debian_keyring,
+                rpi_keyring=args.rpi_keyring,
+                cache_dir=args.cache_dir,
+                runtime=runtime,
+            )
             resolved = resolve_packages_from_archives(
                 fetcher,
                 arch=args.arch,
                 requested=requested,
-                keyrings=_resolve_keyrings(args),
+                keyrings=keyrings,
             )
 
         enforce_or_update_lock(
@@ -2628,7 +2874,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             fetcher.fetch_package_deb(pkg)
 
         args.output_dir.mkdir(parents=True, exist_ok=True)
-        runtime = detect_container_runtime(args.container_runtime)
         cmd = build_container_command(
             runtime=runtime,
             repo_root=PROJECT_ROOT,

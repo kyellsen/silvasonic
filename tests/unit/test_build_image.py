@@ -601,10 +601,10 @@ class TestR2PackagesLockAndArchives:
         with pytest.raises(build_image.ImageBuildError):
             handler.redirect_request(
                 orig_req,
-                None,  # ty: ignore[invalid-argument-type]  # redirect_request ignores fp
+                None,
                 302,
                 "Found",
-                {},  # ty: ignore[invalid-argument-type]  # redirect_request ignores headers
+                {},
                 "https://mirror.example.invalid/debian/dists/trixie/InRelease",
             )
 
@@ -612,20 +612,20 @@ class TestR2PackagesLockAndArchives:
         with pytest.raises(build_image.ImageBuildError):
             handler.redirect_request(
                 orig_req,
-                None,  # ty: ignore[invalid-argument-type]  # redirect_request ignores fp
+                None,
                 301,
                 "Moved",
-                {},  # ty: ignore[invalid-argument-type]  # redirect_request ignores headers
+                {},
                 "http://deb.debian.org/debian/dists/trixie/InRelease",
             )
 
         # Redirect staying within allowed HTTPS hosts succeeds.
         redirected = handler.redirect_request(
             orig_req,
-            None,  # ty: ignore[invalid-argument-type]  # redirect_request ignores fp
+            None,
             302,
             "Found",
-            {},  # ty: ignore[invalid-argument-type]  # redirect_request ignores headers
+            {},
             "https://deb.debian.org/debian/dists/trixie/Release",
         )
         assert redirected is not None
@@ -912,9 +912,8 @@ class TestR4PersistenceTableAndDerivation:
                     errors.append(
                         f"§5.2 {dir_name}: expected owner silvasonic (450), got {entry.owner}"
                     )
-            elif owner_col.startswith("root"):
-                if entry.owner != "root":
-                    errors.append(f"§5.2 {dir_name}: expected owner root, got {entry.owner}")
+            elif owner_col.startswith("root") and entry.owner != "root":
+                errors.append(f"§5.2 {dir_name}: expected owner root, got {entry.owner}")
             mode_match = re.search(r"`(0[0-7]{3})`", owner_col)
             if mode_match:
                 expected_mode = int(mode_match.group(1), 8)
@@ -929,12 +928,13 @@ class TestR4PersistenceTableAndDerivation:
                     )
             else:
                 target_match = re.search(r"`(/[^`]+)`", seen_at_col)
-                if target_match:
-                    if entry.kind != "bind" or entry.target_path != target_match.group(1):
-                        errors.append(
-                            f"§5.2 {dir_name}: expected bind at {target_match.group(1)!r}, "
-                            f"got {entry.kind} at {entry.target_path!r}"
-                        )
+                if target_match and (
+                    entry.kind != "bind" or entry.target_path != target_match.group(1)
+                ):
+                    errors.append(
+                        f"§5.2 {dir_name}: expected bind at {target_match.group(1)!r}, "
+                        f"got {entry.kind} at {entry.target_path!r}"
+                    )
 
         # 2. Verify every row of §5.3: title, data paths, bind kind, and exact bind target path.
         for row in s53_rows:
@@ -969,7 +969,8 @@ class TestR4PersistenceTableAndDerivation:
                 got_targets = sorted(e.target_path for e in table_binds)
                 if got_targets != today_paths:
                     errors.append(
-                        f"§5.3 {item_name!r}: expected bind targets {today_paths}, got {got_targets}"
+                        f"§5.3 {item_name!r}: expected bind targets {today_paths}, "
+                        f"got {got_targets}"
                     )
             elif item_name == "`/etc/silvasonic/**`":
                 if [(e.kind, e.target_path) for e in matched] != [("bind", "/etc/silvasonic")]:
