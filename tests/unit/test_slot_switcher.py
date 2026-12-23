@@ -1232,10 +1232,19 @@ class TestFullUpdateRollbackAndKillHook:
                 assert sw.confirm()["result"] == "confirmed"
                 assert h.boot_backend.default_slot() == "b"
 
-            elif point in ("step5.after_state_written", "step6.before_state_armed"):
+            elif point in (
+                "step5.after_state_written",
+                "step5.after_install_log_append_before_state",
+                "step5.after_install_log_append",
+                "step6.before_state_armed",
+            ):
                 # Complete slot written, not armed; old slot boots; activate finishes update.
                 assert booted.slot == "a"
                 assert h.boot_backend.default_slot() == "a"
+                installed_logs = [
+                    e for e in sw.log() if e["result"] == "installed" and e["to_slot"] == "b"
+                ]
+                assert len(installed_logs) == 1
                 sw.activate()
                 h.boot_backend.simulate_boot()
                 sw.guard()

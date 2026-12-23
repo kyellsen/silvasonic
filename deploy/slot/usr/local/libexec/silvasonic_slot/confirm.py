@@ -178,6 +178,7 @@ class ConfirmationOutcome:
     ok: bool
     reason: str
     failed_check: str | None = None
+    check1_note: str | None = None
 
 
 def _systemctl_show(unit: str, props: list[str]) -> dict[str, str]:
@@ -602,6 +603,7 @@ def run_confirmation(
     expected_schema_head: int | None,
     boot_wall_s: float,
     pre_switch_recorders: dict[str, dict[str, Any]],
+    recorders_known: bool | None = None,
     confirm_refused_reason: str | None = None,
     recording_timeout_s: float = DEFAULT_RECORDING_TIMEOUT_S,
     confirm_timeout_s: float = DEFAULT_CONFIRM_TIMEOUT_S,
@@ -632,9 +634,24 @@ def run_confirmation(
         )
 
     # Check 1: Recording again within 120 s (or Recorder wait + 60 s), counted from
-    # start_monotonic as ONE shared limit across all Recorders (ADR §5.5, F14a, Review 4 F1).
+    # start_monotonic as ONE shared limit across all Recorders (ADR §5.5, F14a, R4 F1, R5 G1).
     rc = load_recorder_check()
-    instances = sorted(pre_switch_recorders.keys()) or env.list_recorder_instances()
+    known = recorders_known if recorders_known is not None else bool(pre_switch_recorders)
+    check1_note: str | None = None
+    if known:
+        instances = sorted(pre_switch_recorders.keys())
+        if not instances:
+            check1_note = "no Recorders were recording before switch; Check 1 skipped"
+    else:
+        # Not known (guard rebuilt state or older state.json): demand every configured
+        # Recorder whose unit is switched on (active or failed).
+        switched_on = {
+            inst
+            for inst in env.list_recorder_instances()
+            if env.is_unit_active(f"silvasonic-recorder@{inst}.service")
+            or env.unit_status(f"silvasonic-recorder@{inst}.service")[0] == "failed"
+        }
+        instances = sorted(set(pre_switch_recorders.keys()) | switched_on)
     ordered_instances = sorted(
         (
             (
@@ -768,7 +785,9 @@ def run_confirmation(
                         if not gw_ok:
                             last_reason, last_check = f"gateway: {gw_reason}", "gateway_health"
                         else:
-                            return ConfirmationOutcome(ok=True, reason="ok")
+                            return ConfirmationOutcome(
+                                ok=True, reason="ok", check1_note=check1_note
+                            )
 
         if time.monotonic() >= deadline:
             return ConfirmationOutcome(ok=False, reason=last_reason, failed_check=last_check)

@@ -11,6 +11,7 @@ switcher unit orders itself before a Recorder.
 from __future__ import annotations
 
 import os
+import stat
 from pathlib import Path
 
 #: All six systemd units required in every A/B slot root (ADR-0044 §5.5).
@@ -65,6 +66,77 @@ def _parse_unit_sections(text: str) -> dict[str, dict[str, list[str]]]:
     return sections
 
 
+def _resolve_in_root(
+    slot_root: Path, path: Path, *, max_hops: int = 32
+) -> tuple[Path | None, bool]:
+    """Resolve ``path`` strictly inside ``slot_root`` without following host symlinks (G4).
+
+    Returns ``(resolved_regular_file, is_masked)``. Absolute symlink targets are
+    rebased onto ``slot_root``; relative escapes outside ``slot_root``, host-only
+    targets, missing files, and symlink loops return ``(None, False)``. A symlink
+    to ``/dev/null`` returns ``(None, True)``.
+    """
+    root = slot_root.resolve()
+    cur = path
+    for _ in range(max_hops):
+        # Ensure lexical containment inside slot_root before probing lstat.
+        try:
+            rel = cur.relative_to(root)
+        except ValueError:
+            # Normalize relative '..' components against root.
+            norm_str = os.path.normpath(str(cur))
+            norm_path = Path(norm_str)
+            if not norm_path.is_relative_to(root):
+                return None, False
+            cur = norm_path
+            rel = cur.relative_to(root)
+        # Walk each path component so intermediate symlinks are also resolved inside root.
+        parts = rel.parts
+        restarted = False
+        walk = root
+        for idx, part in enumerate(parts):
+            if part in ("", "."):
+                continue
+            if part == "..":
+                if walk == root:
+                    return None, False
+                walk = walk.parent
+                continue
+            nxt = walk / part
+            try:
+                st = os.lstat(nxt)
+            except OSError:
+                return None, False
+            if stat.S_ISLNK(st.st_mode):
+                target = os.readlink(nxt)
+                if target == "/dev/null":
+                    return None, True
+                rest = parts[idx + 1 :]
+                if target.startswith("/"):
+                    rebased = os.path.normpath(target.lstrip("/"))
+                    if rebased == ".." or rebased.startswith("../"):
+                        return None, False
+                    base = root if rebased == "." else root / rebased
+                else:
+                    combined = Path(os.path.normpath(str(walk / target)))
+                    if not combined.is_relative_to(root):
+                        return None, False
+                    base = combined
+                cur = base.joinpath(*rest) if rest else base
+                restarted = True
+                break
+            walk = nxt
+        if not restarted:
+            try:
+                st_final = os.lstat(walk)
+            except OSError:
+                return None, False
+            if stat.S_ISREG(st_final.st_mode):
+                return walk, False
+            return None, False
+    return None, False
+
+
 def _merge_dropins(
     slot_root: Path, unit_name: str, base_sections: dict[str, dict[str, list[str]]]
 ) -> dict[str, dict[str, list[str]]]:
@@ -77,9 +149,12 @@ def _merge_dropins(
         if not dropin_dir.is_dir():
             continue
         for conf in sorted(dropin_dir.glob("*.conf")):
-            if not conf.is_file():
+            resolved_conf, _masked = _resolve_in_root(slot_root, conf)
+            if resolved_conf is None:
                 continue
-            parsed = _parse_unit_sections(conf.read_text(encoding="utf-8", errors="replace"))
+            parsed = _parse_unit_sections(
+                resolved_conf.read_text(encoding="utf-8", errors="replace")
+            )
             for sec, kv in parsed.items():
                 sec_map = merged.setdefault(sec, {})
                 for key, vals in kv.items():
@@ -91,12 +166,11 @@ def _resolve_unit_path(slot_root: Path, unit_name: str) -> tuple[Path | None, st
     """Locate ``unit_name`` inside ``slot_root`` respecting ``/etc`` over ``/usr/lib``."""
     for rel_dir in _UNIT_SEARCH_DIRS:
         candidate = slot_root / rel_dir / unit_name
-        if candidate.is_symlink():
-            target = os.readlink(candidate)
-            if target == "/dev/null":
-                return None, f"unit {unit_name} is masked (/dev/null) at {rel_dir}/{unit_name}"
-        if candidate.is_file():
-            return candidate, None
+        resolved, masked = _resolve_in_root(slot_root, candidate)
+        if masked:
+            return None, f"unit {unit_name} is masked (/dev/null) at {rel_dir}/{unit_name}"
+        if resolved is not None:
+            return resolved, None
     return None, f"missing required unit {unit_name}"
 
 
@@ -161,11 +235,8 @@ def validate_slot_root_units(slot_root: Path) -> list[str]:
         for rel_base in _UNIT_SEARCH_DIRS:
             for wants_dir in wants_dirs:
                 link_path = slot_root / rel_base / wants_dir / unit_name
-                if link_path.is_symlink():
-                    if os.readlink(link_path) != "/dev/null" and link_path.is_file():
-                        enabled = True
-                        break
-                elif link_path.is_file():
+                resolved, masked = _resolve_in_root(slot_root, link_path)
+                if not masked and resolved is not None and resolved.name == unit_name:
                     enabled = True
                     break
             if enabled:

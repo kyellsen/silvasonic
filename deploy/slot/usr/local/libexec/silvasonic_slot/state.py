@@ -119,6 +119,7 @@ class PendingTrial:
     started_at: str | None = None
     boot_wall_s: float = 0.0
     recorders: dict[str, dict[str, Any]] = field(default_factory=dict)
+    recorders_known: bool = False
     confirm_refused_reason: str | None = None
     trial_id: str = ""
 
@@ -137,6 +138,9 @@ class PendingTrial:
         recorders: dict[str, dict[str, Any]] = (
             dict(raw_recorders) if isinstance(raw_recorders, dict) else {}
         )
+        # G1: an older state.json without recorders_known reads as not known (False).
+        raw_known = data.get("recorders_known")
+        recorders_known = raw_known if isinstance(raw_known, bool) else False
         raw_wall = data.get("boot_wall_s", 0.0)
         boot_wall_s = float(raw_wall) if isinstance(raw_wall, (int, float)) else 0.0
         raw_armed = str(data.get("armed_at", ""))
@@ -165,12 +169,51 @@ class PendingTrial:
             ),
             boot_wall_s=boot_wall_s,
             recorders=recorders,
+            recorders_known=recorders_known,
             confirm_refused_reason=(
                 data.get("confirm_refused_reason")
                 if isinstance(data.get("confirm_refused_reason"), str)
                 else None
             ),
             trial_id=trial_id,
+        )
+
+
+@dataclass
+class PendingInstallLog:
+    """Durable Step 5 ``installed`` audit log record surviving a kill after state write (G3)."""
+
+    from_slot: SlotId
+    to_slot: SlotId
+    from_release: str | None
+    to_release: str | None
+    bundle_name: str | None
+    bundle_sha256: str | None
+    timestamp: str
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> PendingInstallLog | None:
+        """Build a :class:`PendingInstallLog` from JSON data, or ``None`` if invalid."""
+        from_slot = data.get("from_slot")
+        to_slot = data.get("to_slot")
+        if from_slot not in ("a", "b") or to_slot not in ("a", "b"):
+            return None
+        return cls(
+            from_slot=from_slot,
+            to_slot=to_slot,
+            from_release=(
+                data.get("from_release") if isinstance(data.get("from_release"), str) else None
+            ),
+            to_release=(
+                data.get("to_release") if isinstance(data.get("to_release"), str) else None
+            ),
+            bundle_name=(
+                data.get("bundle_name") if isinstance(data.get("bundle_name"), str) else None
+            ),
+            bundle_sha256=(
+                data.get("bundle_sha256") if isinstance(data.get("bundle_sha256"), str) else None
+            ),
+            timestamp=str(data.get("timestamp", "")),
         )
 
 
@@ -187,6 +230,7 @@ class PendingFinalize:
     timestamp: str
     log_written: bool = False
     pruned: bool = False
+    reason_note: str | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> PendingFinalize | None:
@@ -213,6 +257,9 @@ class PendingFinalize:
             timestamp=str(data.get("timestamp", "")),
             log_written=bool(data.get("log_written", False)),
             pruned=bool(data.get("pruned", False)),
+            reason_note=(
+                data.get("reason_note") if isinstance(data.get("reason_note"), str) else None
+            ),
         )
 
 
@@ -223,6 +270,7 @@ class SlotState:
     confirmed_slot: SlotId
     slots: dict[SlotId, SlotRecord]
     pending_trial: PendingTrial | None = None
+    pending_install_log: PendingInstallLog | None = None
     pending_finalize: PendingFinalize | None = None
     last_updated_at: str = ""
     schema_version: int = 1
@@ -237,6 +285,9 @@ class SlotState:
                 "b": asdict(self.slots["b"]),
             },
             "pending_trial": asdict(self.pending_trial) if self.pending_trial is not None else None,
+            "pending_install_log": (
+                asdict(self.pending_install_log) if self.pending_install_log is not None else None
+            ),
             "pending_finalize": (
                 asdict(self.pending_finalize) if self.pending_finalize is not None else None
             ),
@@ -258,6 +309,10 @@ class SlotState:
         slot_b_raw: dict[str, Any] = slot_b_val if isinstance(slot_b_val, dict) else {}
         raw_pending = data.get("pending_trial")
         pending = PendingTrial.from_dict(raw_pending) if isinstance(raw_pending, dict) else None
+        raw_inst_log = data.get("pending_install_log")
+        pending_inst = (
+            PendingInstallLog.from_dict(raw_inst_log) if isinstance(raw_inst_log, dict) else None
+        )
         raw_fin = data.get("pending_finalize")
         pending_fin = PendingFinalize.from_dict(raw_fin) if isinstance(raw_fin, dict) else None
         return cls(
@@ -268,6 +323,7 @@ class SlotState:
                 "b": SlotRecord.from_dict(slot_b_raw, slot="b"),
             },
             pending_trial=pending,
+            pending_install_log=pending_inst,
             pending_finalize=pending_fin,
             last_updated_at=str(data.get("last_updated_at", "")),
         )

@@ -207,6 +207,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             result = switcher.log(limit=args.limit)
         elif args.command == "guard":
             result = switcher.guard()
+            if result.get("action") == "slot_lock_timeout":
+                _emit(result, as_json=args.json)
+                return EXIT_ERROR
         elif args.command == "confirm":
             result = switcher.confirm()
             if result.get("result") == "failed":

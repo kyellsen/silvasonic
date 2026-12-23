@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import contextlib
 import datetime as dt
+import errno
+import fcntl
 import json
 import os
 import secrets
@@ -53,6 +55,7 @@ from .guard import GuardInput, PendingTrialStatus, decide_guard
 from .state import (
     KillHook,
     PendingFinalize,
+    PendingInstallLog,
     PendingTrial,
     SlotRecord,
     SlotState,
@@ -70,6 +73,9 @@ MIGRATION_SPACE_FACTOR = 3
 #: Analysis workers' cgroup IOWeight (1/20 of capture's IOWeight=1000, ADR-0056 §2.8, F6).
 WORKER_IO_WEIGHT = 50
 
+#: Bounded lock wait timeout (seconds) for guard and confirm (Review 5 G2).
+DEFAULT_LOCK_WAIT_TIMEOUT_S = 30.0
+
 #: Complete ordered registry of every write kill-hook point across steps 2 to 10 (R3).
 ALL_WRITE_KILL_POINTS: tuple[str, ...] = (
     "step2.before_state_writing",
@@ -82,6 +88,8 @@ ALL_WRITE_KILL_POINTS: tuple[str, ...] = (
     "step4.after_root_unmount",
     "step5.before_state_written",
     "step5.after_state_written",
+    "step5.after_install_log_append_before_state",
+    "step5.after_install_log_append",
     "step6.before_state_armed",
     "step6.after_state_armed",
     "step8.before_trial_started_state",
@@ -95,16 +103,22 @@ ALL_WRITE_KILL_POINTS: tuple[str, ...] = (
     "step10.after_prune_set_aside",
 )
 
-#: Ordered registry of guard recovery and finalization write kill-hook points (Review 4 F9).
+#: Ordered registry of guard recovery and finalization write kill-hook points (Review 4 F9 / G3).
 GUARD_WRITE_KILL_POINTS: tuple[str, ...] = (
     "guard.after_recovery_log_before_state",
     "guard.after_recovery_state",
+    "guard.install_log.after_append_before_state",
+    "guard.install_log.after_append",
     "guard.commit.before_state_confirmed",
     "guard.commit.after_state_confirmed",
     "guard.finalize.after_log_append_before_state",
     "guard.finalize.after_log_append",
     "guard.finalize.after_prune_set_aside",
 )
+
+
+class _SlotLockTimeoutError(RuntimeError):
+    """Internal exception raised when bounded wait on ``slot.lock`` expires (G2)."""
 
 
 class SlotRefusalError(RuntimeError):
@@ -148,6 +162,12 @@ class SwitcherConfig:
     notice_sink: Callable[[str], None] | None = None
     recording_timeout_s: float = DEFAULT_RECORDING_TIMEOUT_S
     confirm_timeout_s: float = DEFAULT_CONFIRM_TIMEOUT_S
+    lock_wait_timeout_s: float = DEFAULT_LOCK_WAIT_TIMEOUT_S
+
+    @property
+    def lock_path(self) -> Path:
+        """Path to ``/run/silvasonic-slot/slot.lock`` (G2)."""
+        return self.run_dir / "slot.lock"
 
     @property
     def state_path(self) -> Path:
@@ -220,17 +240,24 @@ def _default_is_clock_synced() -> bool:
 
 
 def _default_running_slot_schema_head() -> int | None:
-    """Resolve the running slot's expected SQLite schema head from its own release (F4)."""
+    """Resolve the running slot's expected SQLite schema head from its own release (F4).
+
+    Prefers an explicit ``schema_head`` in ``manifest.json``, then the running
+    release's own migration files (``silvasonic.core.database.schema.migrations()``),
+    falling back to ``min_schema_version`` (which ``scripts/build_release.py`` sets
+    to the exact migration count) only when the venv is unavailable.
+    """
     current = Path("/opt/silvasonic/current")
+    manifest_doc: dict[str, Any] | None = None
     manifest_path = current / "manifest.json"
     if manifest_path.is_file():
         with contextlib.suppress(OSError, UnicodeDecodeError, json.JSONDecodeError):
-            doc = json.loads(manifest_path.read_text(encoding="utf-8"))
-            if isinstance(doc, dict):
-                for key in ("schema_head", "min_schema_version"):
-                    val = doc.get(key)
-                    if isinstance(val, int) and not isinstance(val, bool) and val >= 1:
-                        return val
+            parsed = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                manifest_doc = parsed
+                val = parsed.get("schema_head")
+                if isinstance(val, int) and not isinstance(val, bool) and val >= 1:
+                    return val
     venv_py = current / "venv" / "bin" / "python"
     if venv_py.is_file():
         with contextlib.suppress(OSError, subprocess.SubprocessError):
@@ -254,6 +281,10 @@ def _default_running_slot_schema_head() -> int | None:
                 raw = proc.stdout.strip()
                 if raw.isdigit() and int(raw) >= 1:
                     return int(raw)
+    if manifest_doc is not None:
+        val = manifest_doc.get("min_schema_version")
+        if isinstance(val, int) and not isinstance(val, bool) and val >= 1:
+            return val
     return None
 
 
@@ -382,6 +413,55 @@ class SlotSwitcher:
         if self._cfg.free_space_bytes is not None:
             return self._cfg.free_space_bytes(path)
         return _default_free_space_bytes(path)
+
+    @contextlib.contextmanager
+    def _acquire_lock(self, *, wait_timeout_s: float | None) -> Generator[None]:
+        """Acquire exclusive ``flock`` on ``slot.lock`` under ``run_dir`` before reading state.
+
+        When ``wait_timeout_s`` is ``None`` (operator commands ``install``, ``activate``,
+        ``rollback``), refuses immediately with ``slot_lock_busy``. When set (``guard``
+        and ``confirm``), polls up to ``wait_timeout_s`` and raises
+        :class:`_SlotLockTimeoutError` so a held operator lock cannot strand a trial.
+        """
+        lock_file = self._cfg.lock_path
+        lock_file.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(lock_file, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+        acquired = False
+        try:
+            if wait_timeout_s is None:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    acquired = True
+                except OSError as exc:
+                    if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                        raise SlotRefusalError(
+                            "slot_lock_busy",
+                            f"another silvasonic-slot command holds exclusive lock {lock_file}",
+                        ) from exc
+                    raise
+            else:
+                deadline = time.monotonic() + max(0.0, wait_timeout_s)
+                while True:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        acquired = True
+                        break
+                    except OSError as exc:
+                        if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK):
+                            raise
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise _SlotLockTimeoutError(
+                                f"timed out after {wait_timeout_s:g}s waiting for exclusive lock "
+                                f"{lock_file}"
+                            ) from exc
+                        time.sleep(min(0.02, remaining))
+            yield
+        finally:
+            if acquired:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
 
     @contextlib.contextmanager
     def _mount_slot_root(self, slot: SlotId, *, writable: bool) -> Generator[Path]:
@@ -682,6 +762,57 @@ class SlotSwitcher:
             expected_sha256=expected_sha256,
         )
 
+    def _has_installed_log_entry(
+        self, *, timestamp: str, to_slot: SlotId, bundle_sha256: str | None
+    ) -> bool:
+        """Return True iff ``update-log.jsonl`` already holds this installed outcome (G3)."""
+        for entry in read_audit_log(self._cfg.log_path):
+            if (
+                entry.get("result") == "installed"
+                and entry.get("to_slot") == to_slot
+                and entry.get("timestamp") == timestamp
+                and entry.get("bundle_sha256") == bundle_sha256
+            ):
+                return True
+        return False
+
+    def _finalize_step5_install_log(
+        self, state: SlotState, *, now_iso: str, by_guard: bool
+    ) -> None:
+        """Complete Step 5 ``installed`` audit log entry idempotently and clear pending flag."""
+        pend = state.pending_install_log
+        if pend is None:
+            return
+        ts = pend.timestamp or now_iso
+        if not self._has_installed_log_entry(
+            timestamp=ts, to_slot=pend.to_slot, bundle_sha256=pend.bundle_sha256
+        ):
+            append_audit_log(
+                self._cfg.log_path,
+                timestamp=ts,
+                from_slot=pend.from_slot,
+                to_slot=pend.to_slot,
+                from_release=pend.from_release,
+                to_release=pend.to_release,
+                bundle_name=pend.bundle_name,
+                bundle_sha256=pend.bundle_sha256,
+                result="installed",
+                reason=f"slot {pend.to_slot} written and verified (not armed)",
+            )
+        before_pt = (
+            "guard.install_log.after_append_before_state"
+            if by_guard
+            else "step5.after_install_log_append_before_state"
+        )
+        after_pt = (
+            "guard.install_log.after_append" if by_guard else "step5.after_install_log_append"
+        )
+        self._hit_kill_hook(before_pt)
+        state.pending_install_log = None
+        state.last_updated_at = now_iso
+        write_state_durable(self._cfg.state_path, state)
+        self._hit_kill_hook(after_pt)
+
     def _has_confirmed_log_entry(
         self, *, timestamp: str, to_slot: SlotId, bundle_sha256: str | None
     ) -> bool:
@@ -719,6 +850,8 @@ class SlotSwitcher:
                     if by_guard
                     else "trial acceptance passed and committed"
                 )
+                if fin.reason_note:
+                    reason = f"{reason} ({fin.reason_note})"
                 append_audit_log(
                     self._cfg.log_path,
                     timestamp=ts,
@@ -766,6 +899,10 @@ class SlotSwitcher:
         # while transient systemd-run units (cwd="/") always receive an absolute path (F2).
         bundle_path = Path(os.path.abspath(bundle_path))
 
+        with self._acquire_lock(wait_timeout_s=None):
+            return self._install_locked(bundle_path, allow_downgrade=allow_downgrade)
+
+    def _install_locked(self, bundle_path: Path, *, allow_downgrade: bool) -> dict[str, Any]:
         # --- STEP 1: All checks before ANY write ---
         running_slot, state = self._require_confirmed_running_slot()
         target_slot = other_slot(running_slot)
@@ -950,7 +1087,8 @@ class SlotSwitcher:
             self._hit_kill_hook("step4.after_machine_id_write")
         self._hit_kill_hook("step4.after_root_unmount")
 
-        # --- STEP 5: State: "written" with image identifier ---
+        # --- STEP 5: State: "written" with image identifier + durable installed log (G3) ---
+        now_step5 = utc_now_iso(self._now_utc())
         state.slots[target_slot] = SlotRecord(
             slot=target_slot,
             status="written",
@@ -967,7 +1105,16 @@ class SlotSwitcher:
             bundle_name=manifest.bundle_name,
             bundle_sha256=manifest.bundle_sha256,
         )
-        state.last_updated_at = utc_now_iso(self._now_utc())
+        state.pending_install_log = PendingInstallLog(
+            from_slot=running_slot,
+            to_slot=target_slot,
+            from_release=running_release,
+            to_release=manifest.release,
+            bundle_name=manifest.bundle_name,
+            bundle_sha256=manifest.bundle_sha256,
+            timestamp=now_step5,
+        )
+        state.last_updated_at = now_step5
         write_state_durable(
             self._cfg.state_path,
             state,
@@ -975,18 +1122,7 @@ class SlotSwitcher:
             before_point="step5.before_state_written",
             after_point="step5.after_state_written",
         )
-        append_audit_log(
-            self._cfg.log_path,
-            timestamp=state.last_updated_at,
-            from_slot=running_slot,
-            to_slot=target_slot,
-            from_release=running_release,
-            to_release=manifest.release,
-            bundle_name=manifest.bundle_name,
-            bundle_sha256=manifest.bundle_sha256,
-            result="installed",
-            reason=f"slot {target_slot} written and verified (not armed)",
-        )
+        self._finalize_step5_install_log(state, now_iso=now_step5, by_guard=False)
 
         return {
             "target_slot": target_slot,
@@ -1057,6 +1193,8 @@ class SlotSwitcher:
         running_release = running_rec.release or meta_release
         recorders = self._capture_recorders_for_trial(running_release)
         now = self._now_utc()
+        if state.pending_install_log is not None:
+            self._finalize_step5_install_log(state, now_iso=utc_now_iso(now), by_guard=True)
         state.pending_trial = PendingTrial(
             kind=trial_kind,
             from_slot=running_slot,
@@ -1070,6 +1208,7 @@ class SlotSwitcher:
             started_at=None,
             boot_wall_s=now.timestamp(),
             recorders=recorders,
+            recorders_known=True,
             trial_id=secrets.token_hex(8),
         )
         state.last_updated_at = utc_now_iso(now)
@@ -1099,62 +1238,80 @@ class SlotSwitcher:
 
     def activate(self) -> dict[str, Any]:
         """Execute step 6: validate target root, re-hash boot, record trial, arm tryboot."""
-        running_slot, state = self._require_confirmed_running_slot()
-        target_slot = other_slot(running_slot)
-        target_rec = state.slots[target_slot]
-        if target_rec.status != "written":
-            raise SlotRefusalError(
-                "slot_not_written",
-                f"refusing to activate slot {target_slot!r}: status is {target_rec.status!r}, "
-                "expected 'written'",
+        with self._acquire_lock(wait_timeout_s=None):
+            running_slot, state = self._require_confirmed_running_slot()
+            target_slot = other_slot(running_slot)
+            target_rec = state.slots[target_slot]
+            if target_rec.status != "written":
+                raise SlotRefusalError(
+                    "slot_not_written",
+                    f"refusing to activate slot {target_slot!r}: status is {target_rec.status!r}, "
+                    "expected 'written'",
+                )
+            return self._arm_trial(
+                running_slot=running_slot,
+                target_slot=target_slot,
+                state=state,
+                trial_kind="update",
             )
-        return self._arm_trial(
-            running_slot=running_slot,
-            target_slot=target_slot,
-            state=state,
-            trial_kind="update",
-        )
 
     def rollback(self) -> dict[str, Any]:
         """Arm a trial of the other slot if previously confirmed, same schema head, not legacy."""
-        running_slot, state = self._require_confirmed_running_slot()
-        target_slot = other_slot(running_slot)
-        target_rec = state.slots[target_slot]
+        with self._acquire_lock(wait_timeout_s=None):
+            running_slot, state = self._require_confirmed_running_slot()
+            target_slot = other_slot(running_slot)
+            target_rec = state.slots[target_slot]
 
-        if target_rec.kind == "legacy":
-            raise SlotRefusalError(
-                "rollback_legacy_slot",
-                f"refusing rollback to slot {target_slot!r}: it holds today's legacy system, "
-                "which cannot confirm a trial — use the conversion tool to return to it",
-            )
-        if not target_rec.confirmed_once or target_rec.status != "confirmed":
-            raise SlotRefusalError(
-                "rollback_target_unconfirmed",
-                f"refusing rollback to slot {target_slot!r}: slot has never been confirmed "
-                f"(status={target_rec.status!r})",
-            )
+            if target_rec.kind == "legacy":
+                raise SlotRefusalError(
+                    "rollback_legacy_slot",
+                    f"refusing rollback to slot {target_slot!r}: it holds today's legacy system, "
+                    "which cannot confirm a trial — use the conversion tool to return to it",
+                )
+            if not target_rec.confirmed_once or target_rec.status != "confirmed":
+                raise SlotRefusalError(
+                    "rollback_target_unconfirmed",
+                    f"refusing rollback to slot {target_slot!r}: slot has never been confirmed "
+                    f"(status={target_rec.status!r})",
+                )
 
-        db_ver = self._read_db_version_strict()
-        if db_ver is not None and (
-            target_rec.schema_head is None or target_rec.schema_head < db_ver
-        ):
-            raise SlotRefusalError(
-                "rollback_schema_head_below_db",
-                f"refusing rollback to slot {target_slot!r}: its schema_head "
-                f"({target_rec.schema_head!r}) is below database version {db_ver} "
-                "(rollback across a schema change waits for AB6)",
-            )
+            db_ver = self._read_db_version_strict()
+            if db_ver is not None and (
+                target_rec.schema_head is None or target_rec.schema_head < db_ver
+            ):
+                raise SlotRefusalError(
+                    "rollback_schema_head_below_db",
+                    f"refusing rollback to slot {target_slot!r}: its schema_head "
+                    f"({target_rec.schema_head!r}) is below database version {db_ver} "
+                    "(rollback across a schema change waits for AB6)",
+                )
 
-        return self._arm_trial(
-            running_slot=running_slot,
-            target_slot=target_slot,
-            state=state,
-            trial_kind="rollback",
-        )
+            return self._arm_trial(
+                running_slot=running_slot,
+                target_slot=target_slot,
+                state=state,
+                trial_kind="rollback",
+            )
 
     def guard(self) -> dict[str, Any]:
         """Execute boot guard (step 8 & fallback/repair reconciliation via pure decision table)."""
         booted = self._boot.booted_slot()
+        try:
+            with self._acquire_lock(wait_timeout_s=self._cfg.lock_wait_timeout_s):
+                return self._guard_locked(booted)
+        except _SlotLockTimeoutError as exc:
+            if booted.is_trial:
+                self._boot.reboot_plain(force=False)
+            return {
+                "action": "slot_lock_timeout",
+                "booted_slot": booted.slot,
+                "is_trial": booted.is_trial,
+                "repair_autoboot": None,
+                "reboot": booted.is_trial,
+                "reason": str(exc),
+            }
+
+    def _guard_locked(self, booted: Any) -> dict[str, Any]:
         data_mounted = self._env.is_data_mounted()
         ab_state = self._boot.inspect_autoboot()
         state = read_state(self._cfg.state_path) if data_mounted else None
@@ -1268,6 +1425,7 @@ class SlotSwitcher:
                         started_at=now_iso,
                         boot_wall_s=now.timestamp(),
                         recorders={},
+                        recorders_known=False,
                         confirm_refused_reason=decision.confirm_refused_reason,
                         trial_id=secrets.token_hex(8),
                     )
@@ -1398,6 +1556,15 @@ class SlotSwitcher:
                 reason=decision.reason,
             )
 
+        # G3: recover any pending Step 5 'installed' audit log entry after a power cut.
+        if (
+            data_mounted
+            and state is not None
+            and state.pending_install_log is not None
+            and not decision.reboot
+        ):
+            self._finalize_step5_install_log(state, now_iso=now_iso, by_guard=True)
+
         # F13 / F6: complete any interrupted Step 10 log append / set-aside pruning idempotently.
         action_out = decision.action
         if (
@@ -1436,6 +1603,33 @@ class SlotSwitcher:
         if not booted.is_trial:
             return {"result": "not_a_trial", "slot": booted.slot}
 
+        try:
+            with self._acquire_lock(wait_timeout_s=self._cfg.lock_wait_timeout_s):
+                return self._confirm_locked(booted)
+        except _SlotLockTimeoutError as exc:
+            if self._env.is_data_mounted():
+                with contextlib.suppress(OSError):
+                    append_audit_log(
+                        self._cfg.log_path,
+                        timestamp=utc_now_iso(self._now_utc()),
+                        from_slot=None,
+                        to_slot=booted.slot,
+                        from_release=None,
+                        to_release=None,
+                        bundle_name=None,
+                        bundle_sha256=None,
+                        result="confirm_failed",
+                        reason=str(exc),
+                    )
+            self._boot.reboot_plain(force=False)
+            return {
+                "result": "failed",
+                "slot": booted.slot,
+                "failed_check": "slot_lock_timeout",
+                "reason": str(exc),
+            }
+
+    def _confirm_locked(self, booted: Any) -> dict[str, Any]:
         data_mounted = self._env.is_data_mounted()
         state = read_state(self._cfg.state_path) if data_mounted else None
         slot_rec = state.slots[booted.slot] if state is not None else None
@@ -1451,6 +1645,7 @@ class SlotSwitcher:
         ) or self._running_schema_head()
         boot_wall_s = pending.boot_wall_s if pending is not None else time.time() - 5.0
         pre_recorders = pending.recorders if pending is not None else {}
+        recorders_known = pending.recorders_known if pending is not None else False
         refused_reason = pending.confirm_refused_reason if pending is not None else None
 
         outcome = run_confirmation(
@@ -1459,6 +1654,7 @@ class SlotSwitcher:
             expected_schema_head=expected_schema,
             boot_wall_s=boot_wall_s,
             pre_switch_recorders=pre_recorders,
+            recorders_known=recorders_known,
             confirm_refused_reason=refused_reason,
             recording_timeout_s=self._cfg.recording_timeout_s,
             confirm_timeout_s=self._cfg.confirm_timeout_s,
@@ -1526,6 +1722,7 @@ class SlotSwitcher:
             timestamp=now_iso,
             log_written=False,
             pruned=False,
+            reason_note=outcome.check1_note,
         )
         state.last_updated_at = now_iso
 
