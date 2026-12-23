@@ -40,6 +40,7 @@ from silvasonic.test_utils.station_vm.trivial_slots import (
     render_trivial_config_txt,
     render_trivial_slot_cmdline,
     render_trivial_slot_fstab,
+    render_trivial_watchdog_conf,
 )
 
 pytestmark = pytest.mark.unit
@@ -175,6 +176,36 @@ class TestTrivialSlotsLayoutAndDocsAndAssets:
 
         fstab_a = render_trivial_slot_fstab(slot="a")
         assert "PARTLABEL=root-a" in fstab_a and "PARTLABEL=data" in fstab_a
+
+        # Review 2 H1: trivial slots preload i6300esb and configure systemd RuntimeWatchdogSec.
+        wd_conf = render_trivial_watchdog_conf(runtime_watchdog_s=15)
+        assert "[Manager]" in wd_conf
+        assert "RuntimeWatchdogSec=15s" in wd_conf
+        builder_src = (VM_ASSETS_DIR / "build_trivial_slots_disk.py").read_text(encoding="utf-8")
+        assert "modules-load.d" in builder_src and "i6300esb" in builder_src
+        assert "10-watchdog.conf" in builder_src
+
+    def test_firmware_slot_rig_vm_tests_use_sparse_copy_panic_reset_and_hang_control(self) -> None:
+        """Review 2 H1/M1/M2/M3/L4: verify VM rig test covers controls and sparse snapshots."""
+        src = (_REPO_ROOT / "tests" / "vm" / "test_firmware_slot_rig.py").read_text(encoding="utf-8")
+        # M3: never shutil.copyfile a 1 TiB sparse image (densifies on ext4).
+        assert "shutil.copyfile" not in src
+        assert "copy_sparse_file" in src
+        # M1: positive panic asserts guest_reset (not pvpanic stop) + panic=0 control.
+        assert "panic_exit.guest_reset is True" in src
+        assert "panic=0" in src
+        # M2: watchdog-disabled control runs the hang program too and waits past 2x timeout.
+        tree = ast.parse(src)
+        trivial_fn = next(
+            n
+            for n in tree.body
+            if isinstance(n, ast.FunctionDef)
+            and n.name == "test_firmware_slot_rig_two_trivial_slots"
+        )
+        fn_text = ast.unparse(trivial_fn)
+        assert fn_text.count("_HANG_WATCHDOG_PY") >= 2
+        # L4: commit diff checks bootsel count and zero changes in boot-a / boot-b.
+        assert "boot-a" in fn_text and "boot-b" in fn_text
 
     def test_base_provision_installs_network_manager_disabled_by_default(self) -> None:
         script = (VM_ASSETS_DIR / "vm_provision_base.sh").read_text(encoding="utf-8")
