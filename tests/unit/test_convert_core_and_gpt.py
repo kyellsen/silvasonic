@@ -1,9 +1,10 @@
-"""Unit tests for conversion CLI core, state gating, block math, and Step 5 GPT (R1, R8, R10, R11)."""
+"""Unit tests for conversion CLI core, state gating, block math, and Step 5 GPT."""
 
 from __future__ import annotations
 
 import ast
 import hashlib
+import importlib
 import json
 import struct
 import subprocess
@@ -78,9 +79,10 @@ def _import_convert_modules() -> tuple[Any, Any, Any, Any]:
     """Import convert CLI and core modules."""
     if str(CONVERT_DIR) not in sys.path:
         sys.path.insert(0, str(CONVERT_DIR))
-    import convert
-    from _convert import common, gpt, step5
-
+    convert = importlib.import_module("convert")
+    common = importlib.import_module("_convert.common")
+    gpt = importlib.import_module("_convert.gpt")
+    step5 = importlib.import_module("_convert.step5")
     return convert, common, gpt, step5
 
 
@@ -156,7 +158,7 @@ class TestBlockAndPartitionArithmetic:
         # Non-overlapping, ordered, within usable LBA range
         assert layout.partitions[0].start_lba >= layout.first_usable_lba
         assert layout.partitions[5].last_lba <= layout.last_usable_lba
-        for prev, curr in zip(layout.partitions, layout.partitions[1:], strict=True):
+        for prev, curr in zip(layout.partitions[:-1], layout.partitions[1:], strict=True):
             assert prev.last_lba < curr.start_lba
 
     @pytest.mark.parametrize(
@@ -203,7 +205,7 @@ class TestBlockAndPartitionArithmetic:
 
 
 class TestStep5GptAtomicOrderAndCase12Controls:
-    """R10 & R11: Step 5 GPT write order, every kill point, sfdisk agreement, and Case 12 controls."""
+    """R10 & R11: Step 5 GPT write order, kill points, sfdisk agreement, and Case 12 controls."""
 
     def _seed_state_through_step4(
         self,
@@ -489,7 +491,7 @@ class TestStep5GptAtomicOrderAndCase12Controls:
 
 
 class TestCliGatingAndFingerprintDrift:
-    """R1: Print-first without --apply, prerequisite step gating, and fingerprint mismatch naming."""
+    """R1: Print-first without --apply, step gating, and fingerprint mismatch naming."""
 
     def test_status_and_step5_dry_run_and_gating(self, tmp_path: Path) -> None:
         convert, common, gpt, _ = _import_convert_modules()
