@@ -150,6 +150,13 @@ class TestBlockAndPartitionArithmetic:
         assert layout.partitions[5].size_sectors * sector_size == 12 * 1024 * 1024 * 1024
         # Shrunk ext4 size in blocks is strictly below the end of partition 2
         p2_bytes = layout.partitions[1].size_sectors * sector_size
+        # Exact §5.2 arithmetic: p6 ends at align_down(1953525135, 2048) = 1953523712;
+        # 4 slots = 25 GiB = 52428800 sectors -> p3_start = 1901094912;
+        # p2_size = 1901094912 - 1056768 = 1900038144 sectors = 972819529728 bytes;
+        # minus 1 MiB safety margin -> exactly 237504512 blocks of 4096 bytes.
+        assert layout.partitions[2].start_lba == 1_901_094_912
+        assert layout.partitions[1].size_sectors == 1_900_038_144
+        assert layout.new_fs_blocks == 237_504_512
         assert layout.new_fs_blocks * 4096 < p2_bytes
         assert (
             layout.partitions[1].start_lba * sector_size + layout.new_fs_blocks * 4096
@@ -602,3 +609,169 @@ class TestCliGatingAndFingerprintDrift:
         assert "deadbeef" in msg
         assert "cafebabe" in msg
         assert "root_fs_uuid" in msg
+
+    def test_h2_step5_rollback_refuses_untouched_mbr_and_wrong_disk(self, tmp_path: Path) -> None:
+        """H2: step5-rollback must refuse on an MBR disk or foreign disk without zeroing sectors."""
+        _, common, gpt, step5 = _import_convert_modules()
+        img = tmp_path / "untouched.img"
+        saved_sec0 = _make_station_mbr_image(img)
+        before_bytes = img.read_bytes()
+
+        state_dir = tmp_path / "state"
+        table = gpt.parse_disk_table(img)
+        layout = gpt.compute_target_layout(
+            disk_size_bytes=img.stat().st_size,
+            sector_size=512,
+            p1_start=table.partitions[0].start_lba,
+            p1_size=table.partitions[0].size_sectors,
+            p2_start=table.partitions[1].start_lba,
+            fs_block_size=4096,
+            boot_slot_bytes=4 * 1024 * 1024,
+            root_slot_bytes=16 * 1024 * 1024,
+            safety_margin_bytes=256 * 1024,
+        )
+        sec0_file = state_dir / "saved_sector0.bin"
+        sec0_file.parent.mkdir(parents=True, exist_ok=True)
+        sec0_file.write_bytes(saved_sec0)
+        state = common.new_initial_state(
+            disk_fingerprint=common.fingerprint_from_table(
+                img, table, root_block_size=4096, root_block_count=layout.new_fs_blocks
+            ),
+            target_layout=layout.to_dict(),
+            saved_sector0_path=str(sec0_file),
+            saved_sector0_sha256=hashlib.sha256(saved_sec0).hexdigest(),
+        )
+        state["copies"]["verified"] = True
+        for s in range(5):
+            state["steps"][str(s)] = {"status": "proven"}
+        common.StateStore(state_dir).save(state)
+
+        # Untouched MBR disk (step 5 never ran): MUST refuse and leave 0 bytes changed!
+        with pytest.raises(common.PreconditionError, match="GPT"):
+            step5.run_step5_rollback(disk_path=img, state_dir=state_dir, apply=True)
+        assert img.read_bytes() == before_bytes
+
+        # Now run step 5 on img, then try step5-rollback against a DIFFERENT GPT disk!
+        step5.run_step5(disk_path=img, state_dir=state_dir, apply=True)
+        foreign_img = tmp_path / "foreign.img"
+        _make_station_mbr_image(foreign_img, disk_id=0xCAFEBABE)
+        foreign_ids = gpt.generate_gpt_identifiers(6)
+        gpt.write_gpt_in_order(foreign_img, layout, foreign_ids)
+        foreign_before = foreign_img.read_bytes()
+
+        with pytest.raises(common.FingerprintMismatchError, match="gpt_disk_guid"):
+            step5.run_step5_rollback(disk_path=foreign_img, state_dir=state_dir, apply=True)
+        assert foreign_img.read_bytes() == foreign_before
+
+    def test_h2_m3_step5_live_ext4_check_uuid_boot_check_resume_and_table_diff(
+        self, tmp_path: Path
+    ) -> None:
+        """H2/M3/M5: step5 checks live ext4 size, /proc/cmdline UUID boot, resumes after kill."""
+        _, common, gpt, step5 = _import_convert_modules()
+        img = tmp_path / "disk.img"
+        saved_sec0 = _make_station_mbr_image(img)
+        before_bytes = img.read_bytes()
+
+        # Real 64 MiB ext4 image (16384 blocks of 4096 B), larger than tiny target p2 (~39 MiB)!
+        ext4_big = tmp_path / "big.ext4"
+        with ext4_big.open("wb") as fh:
+            fh.truncate(64 * 1024 * 1024)
+        subprocess.run(["mkfs.ext4", "-q", "-F", "-b", "4096", str(ext4_big)], check=True)
+        ext4_mod = importlib.import_module("_convert.ext4")
+        big_info = ext4_mod.inspect_ext4(ext4_big)
+
+        table = gpt.parse_disk_table(img)
+        layout = gpt.compute_target_layout(
+            disk_size_bytes=img.stat().st_size,
+            sector_size=512,
+            p1_start=table.partitions[0].start_lba,
+            p1_size=table.partitions[0].size_sectors,
+            p2_start=table.partitions[1].start_lba,
+            fs_block_size=4096,
+            boot_slot_bytes=4 * 1024 * 1024,
+            root_slot_bytes=16 * 1024 * 1024,
+            safety_margin_bytes=256 * 1024,
+        )
+        assert big_info.block_count * 4096 > layout.partitions[1].size_sectors * 512
+
+        state_dir = tmp_path / "state"
+        sec0_file = state_dir / "saved_sector0.bin"
+        sec0_file.parent.mkdir(parents=True, exist_ok=True)
+        sec0_file.write_bytes(saved_sec0)
+        state = common.new_initial_state(
+            disk_fingerprint=common.fingerprint_from_table(
+                img,
+                table,
+                boot_fs_uuid="ABCD-1234",
+                root_fs_uuid=big_info.uuid,
+                root_block_size=4096,
+                root_block_count=layout.new_fs_blocks,
+            ),
+            target_layout=layout.to_dict(),
+            saved_sector0_path=str(sec0_file),
+            saved_sector0_sha256=hashlib.sha256(saved_sec0).hexdigest(),
+        )
+        state["copies"]["verified"] = True
+        for s in range(5):
+            state["steps"][str(s)] = {"status": "proven"}
+        common.StateStore(state_dir).save(state)
+
+        # H2: live ext4 grown past partition 2 end -> step 5 MUST refuse!
+        with pytest.raises((common.PreconditionError, common.FingerprintMismatchError)):
+            step5.run_step5(
+                disk_path=img,
+                root_part_path=ext4_big,
+                state_dir=state_dir,
+                apply=True,
+            )
+        assert img.read_bytes() == before_bytes
+
+        # M3: /proc/cmdline still boots by PARTUUID (not rebooted onto UUID) -> MUST refuse!
+        proc_cmdline_old = tmp_path / "cmdline_partuuid"
+        proc_cmdline_old.write_text(
+            "console=tty1 root=PARTUUID=deadbeef-02 rootwait\n", encoding="utf-8"
+        )
+        with pytest.raises(common.PreconditionError, match="UUID"):
+            step5.run_step5(
+                disk_path=img,
+                state_dir=state_dir,
+                proc_cmdline_path=proc_cmdline_old,
+                apply=True,
+            )
+        assert img.read_bytes() == before_bytes
+
+        # M3: /proc/cmdline boots by UUID -> succeeds; if killed right after protective MBR
+        # (before state save), re-running step5 --apply resumes cleanly!
+        proc_cmdline_ok = tmp_path / "cmdline_uuid"
+        proc_cmdline_ok.write_text(
+            f"console=tty1 root=UUID={big_info.uuid} rootwait\n", encoding="utf-8"
+        )
+
+        def _kill_after_mbr(pt: str) -> None:
+            if pt == "step5.after_protective_mbr":
+                raise common.SimulatedKillError(pt)
+
+        with pytest.raises(common.SimulatedKillError):
+            step5.run_step5(
+                disk_path=img,
+                state_dir=state_dir,
+                proc_cmdline_path=proc_cmdline_ok,
+                apply=True,
+                hook=_kill_after_mbr,
+            )
+        # Re-running step5 --apply after protective MBR was written resumes cleanly!
+        resumed = step5.run_step5(
+            disk_path=img,
+            state_dir=state_dir,
+            proc_cmdline_path=proc_cmdline_ok,
+            apply=True,
+        )
+        assert resumed["status"] == "proven"
+
+        # M5 Case 12 control C: real verifier passes on clean write, fails on freed-room write
+        after_bytes = img.read_bytes()
+        step5.verify_only_table_sectors_changed(before_bytes, after_bytes, sector_size=512)
+        tampered = bytearray(after_bytes)
+        tampered[(200_000 - 10_000) * 512] ^= 0xFF
+        with pytest.raises(common.ConvertError, match="outside partition table"):
+            step5.verify_only_table_sectors_changed(before_bytes, bytes(tampered), sector_size=512)
