@@ -231,7 +231,7 @@ class TestPartitionTableParser:
         with disk.open("r+b") as fh:
             fh.seek(14000 * _SECTOR)
             fh.write(_make_mbr_bytes(disk_id=0, entries=[(0x83, 64, 2048), (0x05, 0, 4000)]))
-        with pytest.raises(VmError, match="cycle|loop|EBR"):
+        with pytest.raises(VmError, match=r"cycle|loop|EBR"):
             read_partition_table(disk)
 
     def test_parses_gpt_six_partition_layout_and_falls_back_to_backup_header(
@@ -290,12 +290,12 @@ class TestPartitionTableParser:
     def test_rejects_truncated_and_garbage_partition_tables(self, tmp_path: Path) -> None:
         tiny = tmp_path / "tiny.img"
         tiny.write_bytes(b"\x00" * 100)
-        with pytest.raises(VmError, match="small|truncated|512"):
+        with pytest.raises(VmError, match=r"small|truncated|512"):
             read_partition_table(tiny)
 
         garbage = tmp_path / "garbage.img"
         garbage.write_bytes(b"\xaa" * 4096)
-        with pytest.raises(VmError, match="signature|MBR"):
+        with pytest.raises(VmError, match=r"signature|MBR"):
             read_partition_table(garbage)
 
         # MBR partition extends past end of truncated image.
@@ -304,14 +304,14 @@ class TestPartitionTableParser:
             fh.truncate(4096)
             fh.seek(0)
             fh.write(_make_mbr_bytes(entries=[(0x0C, 2048, 8192)]))
-        with pytest.raises(VmError, match="past|exceeds|bounds|truncated"):
+        with pytest.raises(VmError, match=r"past|exceeds|bounds|truncated"):
             read_partition_table(trunc)
 
 
 class TestFatAndExt4ReadersAndQcow2:
     """Rootless FAT12/16/32 and ext4 reading on raw images and QCOW2 overlays."""
 
-    @pytest.mark.parametrize("fat_bits,size_mib", [(16, 4), (32, 36)])
+    @pytest.mark.parametrize("fat_bits,size_mib", [(12, 2), (16, 10), (32, 36)])
     def test_reads_short_lfn_and_nested_fat_files_on_raw_and_qcow2_overlay(
         self, tmp_path: Path, fat_bits: int, size_mib: int
     ) -> None:
@@ -355,13 +355,23 @@ class TestFatAndExt4ReadersAndQcow2:
             read_fat_file(raw_disk, 1, "overlays/sub-dir/long-filename-test.txt")
             == b"nested-lfn-ok"
         )
-        with pytest.raises(FatError, match="not found|missing"):
+        with pytest.raises(FatError, match=r"not found|missing"):
             read_fat_file(raw_disk, 1, "does-not-exist.txt")
 
         # Convert to compressed QCOW2 base + overlay and verify identical reads.
         base_qcow2 = tmp_path / f"fat{fat_bits}-base.qcow2"
         subprocess.run(
-            ["qemu-img", "convert", "-c", "-f", "raw", "-O", "qcow2", str(raw_disk), str(base_qcow2)],
+            [
+                "qemu-img",
+                "convert",
+                "-c",
+                "-f",
+                "raw",
+                "-O",
+                "qcow2",
+                str(raw_disk),
+                str(base_qcow2),
+            ],
             check=True,
         )
         overlay = tmp_path / f"fat{fat_bits}-overlay.qcow2"
@@ -398,14 +408,15 @@ class TestFatAndExt4ReadersAndQcow2:
 
         # Build valid FAT16 then corrupt the FAT entry of a multi-cluster file into a self-loop.
         disk_loop = tmp_path / "loop_fat.raw"
+        part_sectors = 10 * 2048
         with disk_loop.open("wb") as fh:
-            fh.truncate(6 * 1024 * 1024)
+            fh.truncate((2048 + part_sectors) * _SECTOR)
             fh.seek(0)
-            fh.write(_make_mbr_bytes(entries=[(0x0E, 2048, 8192)]))
+            fh.write(_make_mbr_bytes(entries=[(0x0E, 2048, part_sectors)]))
         _format_fat_region(
             disk_loop,
             offset_bytes=2048 * _SECTOR,
-            size_bytes=8192 * _SECTOR,
+            size_bytes=part_sectors * _SECTOR,
             fat_bits=16,
             files={"big.bin": b"A" * 32768},
         )
@@ -420,7 +431,7 @@ class TestFatAndExt4ReadersAndQcow2:
             fh.seek(fat_off + 2 * 2)
             for cl in range(2, 20):
                 fh.write(struct.pack("<H", cl))
-        with pytest.raises(FatError, match="loop|cycle|corrupt"):
+        with pytest.raises(FatError, match=r"loop|cycle|corrupt"):
             read_fat_file(disk_loop, 1, "big.bin")
 
     def test_reads_ext4_file_without_root_from_raw_and_qcow2(self, tmp_path: Path) -> None:
@@ -455,7 +466,7 @@ class TestFatAndExt4ReadersAndQcow2:
 
         assert read_ext4_file(raw_disk, 1, "/etc/hostname") == b"station-legacy\n"
         assert read_ext4_file(raw_disk, 1, "/etc/binary.dat") == b"\x00\x01\xff\xfe\x42"
-        with pytest.raises(VmError, match="not found|missing|debugfs"):
+        with pytest.raises(VmError, match=r"not found|missing|debugfs"):
             read_ext4_file(raw_disk, 1, "/etc/no-such-file")
 
         # Same read against a QCOW2 image.
@@ -465,8 +476,7 @@ class TestFatAndExt4ReadersAndQcow2:
             check=True,
         )
         assert (
-            read_ext4_file(qcow2_disk, 1, "/etc/hostname", work_dir=tmp_path)
-            == b"station-legacy\n"
+            read_ext4_file(qcow2_disk, 1, "/etc/hostname", work_dir=tmp_path) == b"station-legacy\n"
         )
 
 
@@ -485,7 +495,7 @@ class TestSectorDiffAndSparseOneTerabyte:
         _make_gpt_disk(before, total_sectors=16384, partitions=parts)
         after.write_bytes(before.read_bytes())
 
-        # Mutate 1 sector in bootsel (LBA 2050), 1 in data (LBA 4100), and 1 unallocated (LBA 10000).
+        # Mutate 1 sector in bootsel (2050), 1 in data (4100), and 1 unallocated (10000).
         with after.open("r+b") as fh:
             for lba, byte in ((2050, b"X"), (4100, b"Y"), (10000, b"Z")):
                 fh.seek(lba * _SECTOR)
