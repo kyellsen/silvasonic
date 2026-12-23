@@ -167,6 +167,7 @@ sudo python3 deploy/convert/convert.py \
 - **The way back:** Run `step2-rollback` (uses the exact same engine with `450` and the original UID/GID exchanged). If interrupted by a power cut mid-walk, simply re-run `step2 --apply` to complete it.
 
 - **Your session ends.** Where you sign in with the station's own account, its sessions carry the old number and have to go. The tool says so, waits ten seconds, ends them and goes on by itself as `silvasonic-convert-step2-run.service`. Sign in again and follow its journal. During the step sshd also reads a copy of your keys that belongs to root (`/etc/ssh/silvasonic-convert-keys`), so that you can sign in at every moment, also after a power cut in the middle; the finished step removes it.
+- **After a power cut in the middle nothing records** until the step is run again: half of the files belong to the old number. Sign in and run it again at once; it goes on where it stopped.
 
 ### 1. Preview and apply Step 2
 
