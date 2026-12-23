@@ -54,6 +54,11 @@ _STATION_DB = "/var/lib/silvasonic/database/silvasonic.db"
 _VM_HOOK_PATH = "/run/vm-hooks:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 
+#: How long the background installer may take to reach its migration. Unpacking a release syncs
+#: every file, about three minutes on a ``cache=none`` disk; an installer that ends is seen at once.
+_INSTALL_TIMEOUT_S = 600.0
+
+
 def _bootstrap_station_vm(
     vm: StationVm,
     bundles: VmBundleSet,
@@ -175,7 +180,7 @@ def _wait_for_migration_intent_in_flight(
     target_version: int,
     base_version: int,
     journal_path: str = "/var/lib/silvasonic/database/migration-journal.json",
-    timeout: float = 120.0,
+    timeout: float = _INSTALL_TIMEOUT_S,
 ) -> None:
     """Wait until ``migration-journal.json`` shows an open ``intent`` while DB is still at base."""
     check_py = (
@@ -565,7 +570,7 @@ def test_case_c3_power_cut_between_migration_and_switch(
         env={"PATH": _VM_HOOK_PATH},
     )
     try:
-        deadline = time.monotonic() + 120.0
+        deadline = time.monotonic() + _INSTALL_TIMEOUT_S
         ready = False
         while time.monotonic() < deadline:
             chk = power_cut_vm.exec(["test", "-f", "/run/vm-kill-ready"], check=False)
