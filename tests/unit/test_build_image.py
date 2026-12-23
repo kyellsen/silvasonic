@@ -447,6 +447,34 @@ class TestR1ImageAssembly:
         assert not any(c[1] in {"build", "pull"} for c in invoked), invoked
         assert not any("docker.io" in tok for cmd in invoked for tok in cmd), invoked
 
+    def test_state_of_the_first_boot_is_made_at_build_time(self, tmp_path: Path) -> None:
+        """On a read-only root logind fails when its state directory is still to be made."""
+        root = tmp_path / "root"
+        units = root / "usr/lib/systemd/system"
+        units.mkdir(parents=True)
+        for name, body in {
+            "systemd-logind.service": "StateDirectory=systemd/linger",
+            "systemd-rfkill.service": "StateDirectory=systemd/rfkill",
+            "secret.service": "StateDirectory=one two:alias\nStateDirectoryMode=0700",
+            "capsule@.service": "DynamicUser=yes\nStateDirectory=capsules/%i",
+        }.items():
+            (units / name).write_text(f"[Service]\n{body}\n", encoding="utf-8")
+        (root / "var/lib/systemd/rfkill").mkdir(parents=True)
+        calls: list[list[str]] = []
+        entries = build_image.load_persistence_table(_DEPLOY_IMAGE / "persistence.tsv")
+        build_image.create_first_boot_state(
+            root, entries, runner=lambda cmd, **_kwargs: calls.append(cmd)
+        )
+        state = root / "var/lib"
+        assert (state / "systemd/linger").stat().st_mode & 0o777 == 0o755
+        assert (state / "one").stat().st_mode & 0o777 == 0o700
+        assert (state / "two").is_dir()
+        assert sorted(p.name for p in state.iterdir()) == ["one", "systemd", "two"]
+        (tmpfiles,) = calls
+        assert tmpfiles[:4] == ["systemd-tmpfiles", f"--root={root}", "--create", "--boot"]
+        for path in ("/run", "/tmp", "/var/log", "/var/lib/silvasonic", "/etc/silvasonic"):
+            assert f"--exclude-prefix={path}" in tmpfiles
+
     def test_installer_runs_the_stations_programs_inside_the_root(self, tmp_path: Path) -> None:
         """The builder has neither the station's account nor its libraries."""
         root, shims, tools = tmp_path / "root", tmp_path / "shims", tmp_path / "tools"

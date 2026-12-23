@@ -2095,6 +2095,15 @@
         {
           "arch": "amd64",
           "archive": "debian",
+          "filename": "pool/main/s/systemd/libnss-myhostname_257.13-1~deb13u1_amd64.deb",
+          "name": "libnss-myhostname",
+          "sha256": "5b7ac96d265e0645f2c550ee04567f3653aa4461af71fbe0fe661a96ebda5489",
+          "size": 114164,
+          "version": "257.13-1~deb13u1"
+        },
+        {
+          "arch": "amd64",
+          "archive": "debian",
           "filename": "pool/main/n/nss/libnss3_3.110-1+deb13u5_amd64.deb",
           "name": "libnss3",
           "sha256": "7059839165c39e734ff59c712fde83ef5ea01328872819dfbabd1c08e75f3116",
@@ -3112,6 +3121,7 @@
         "less",
         "libasound2t64",
         "libflac14",
+        "libnss-myhostname",
         "libsoxr0",
         "linux-image-amd64",
         "locales",

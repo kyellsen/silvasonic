@@ -1902,6 +1902,59 @@ def _empty_directory(path: Path, *, mode: int | None = None) -> None:
         path.chmod(mode)
 
 
+def create_first_boot_state(
+    root: Path,
+    entries: Sequence[PersistenceEntry],
+    *,
+    runner: Callable[..., Any] = subprocess.run,
+) -> None:
+    """Create now what the first boot would create below a writable ``/etc`` and ``/var/lib``.
+
+    Two mechanisms do that on a normal system: ``systemd-tmpfiles`` and ``StateDirectory=``. On
+    a read-only root both find their work done and write nothing. Paths that are mounted at boot
+    are left out: they belong to the data partition or to memory.
+    """
+    mounted = [e.target_path for e in entries if e.kind == "bind"]
+    excluded = [
+        "/dev",
+        "/proc",
+        "/run",
+        "/sys",
+        *(m.target for m in VOLATILE_TMPFS_MOUNTS),
+        *mounted,
+    ]
+    runner(
+        [
+            "systemd-tmpfiles",
+            f"--root={root}",
+            "--create",
+            "--boot",
+            *[f"--exclude-prefix={path}" for path in excluded],
+        ],
+        check=True,
+    )
+
+    owners = _parse_passwd_uids(root / "etc" / "passwd")
+    for unit in sorted((root / "usr" / "lib" / "systemd" / "system").glob("*.service")):
+        settings = dict(
+            line.split("=", 1)
+            for line in unit.read_text(encoding="utf-8").splitlines()
+            if line.startswith(("StateDirectory=", "StateDirectoryMode=", "User=", "DynamicUser="))
+        )
+        if settings.get("DynamicUser", "no").strip().lower() in {"yes", "true", "1", "on"}:
+            continue
+        for name in settings.get("StateDirectory", "").split():
+            directory = root / "var" / "lib" / name.split(":")[0]
+            if "%" in name or directory.exists():
+                continue
+            if any(f"/var/lib/{name}".startswith(f"{path}/") for path in mounted):
+                continue
+            directory.mkdir(parents=True)
+            directory.chmod(int(settings.get("StateDirectoryMode", "0755"), 8))
+            if (user := settings.get("User", "root").strip()) != "root":
+                os.chown(directory, *owners[user])
+
+
 def cleanup_root_after_install(
     root: Path,
     entries: Sequence[PersistenceEntry],
@@ -3089,6 +3142,7 @@ def _assemble_in_container(args: argparse.Namespace) -> int:
             dest.write_text(content, encoding="utf-8")
         create_masked_units(root)
         create_enablement_links(root)
+        create_first_boot_state(root, entries)
         cleanup_root_after_install(root, entries)
 
         # 6. Run static checks on the finished root (running the root's own fstab generator

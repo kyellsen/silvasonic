@@ -30,6 +30,7 @@ tzdata
 locales
 
 # Networking, Wi-Fi regulatory domain, SSH, privilege elevation
+libnss-myhostname
 network-manager
 wpasupplicant
 wireless-regdb
