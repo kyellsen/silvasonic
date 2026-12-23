@@ -815,3 +815,106 @@ class TestCopiesAndVerifyCopies:
             )
             ver = copies.run_verify_copies(copies_dir=dd)
             assert ver["verified"] is True
+
+    def test_r2_m5_l5_l6_step0_blocks_4kn_scans_extra_dirs_and_copies_root_slash_usb(
+        self, tmp_path: Path
+    ) -> None:
+        """Review 2 M5/L5/L6: block 4Kn SSDs, scan usr/local+opt+cron, allow external USB at /."""
+        _, common, _, step0, copies = _import_modules()
+
+        # M5: 4096-byte logical block size MUST produce a hard blocker (BlockedError)
+        env4k = _build_fabricated_station(tmp_path / "s4k")
+        q = env4k["root"] / "sys" / "block" / env4k["disk"].name / "queue"
+        q.mkdir(parents=True)
+        (q / "logical_block_size").write_text("4096\n", encoding="utf-8")
+        with pytest.raises(common.BlockedError, match="unsupported_logical_sector_size"):
+            step0.run_step0(
+                root=env4k["root"],
+                disk_path=env4k["disk"],
+                root_part_path=env4k["ext4"],
+                state_dir=tmp_path / "state4k",
+                apply=False,
+                boot_slot_bytes=4 * 1024 * 1024,
+                root_slot_bytes=16 * 1024 * 1024,
+                safety_margin_bytes=256 * 1024,
+                boot_fs_uuid="ABCD-1234",
+            )
+
+        # L6: MBR ID reference under /usr/local/sbin/custom.sh MUST be detected and block
+        env_l6 = _build_fabricated_station(tmp_path / "sl6")
+        custom_script = env_l6["root"] / "usr" / "local" / "sbin" / "custom-mount.sh"
+        custom_script.parent.mkdir(parents=True)
+        custom_script.write_text("#!/bin/sh\nmount PARTUUID=deadbeef-02 /mnt\n", encoding="utf-8")
+        with pytest.raises(common.BlockedError, match="unrewritable_mbr_reference"):
+            step0.run_step0(
+                root=env_l6["root"],
+                disk_path=env_l6["disk"],
+                root_part_path=env_l6["ext4"],
+                state_dir=tmp_path / "statel6",
+                apply=False,
+                boot_slot_bytes=4 * 1024 * 1024,
+                root_slot_bytes=16 * 1024 * 1024,
+                safety_margin_bytes=256 * 1024,
+                boot_fs_uuid="ABCD-1234",
+            )
+
+        # L5: With --root /, external USB device mounted under /mnt/usb MUST return False,
+        # while partition 1 & 2 of the same disk MUST still return True!
+        sys_root = tmp_path / "sys_l5"
+        nvme = sys_root / "devices" / "nvme0n1"
+        nvme_p1 = nvme / "nvme0n1p1"
+        nvme_p2 = nvme / "nvme0n1p2"
+        usb = sys_root / "devices" / "sda"
+        usb_p1 = usb / "sda1"
+        for d in (nvme_p1, nvme_p2, usb_p1):
+            d.mkdir(parents=True)
+        (nvme / "dev").write_text("259:0\n", encoding="utf-8")
+        (nvme_p1 / "dev").write_text("259:1\n", encoding="utf-8")
+        (nvme_p1 / "partition").write_text("1\n", encoding="utf-8")
+        (nvme_p2 / "dev").write_text("259:2\n", encoding="utf-8")
+        (nvme_p2 / "partition").write_text("2\n", encoding="utf-8")
+        (usb / "dev").write_text("8:0\n", encoding="utf-8")
+        (usb_p1 / "dev").write_text("8:1\n", encoding="utf-8")
+        (usb_p1 / "partition").write_text("1\n", encoding="utf-8")
+
+        sys_dev_block = sys_root / "dev_block"
+        sys_dev_block.mkdir(parents=True)
+        os.symlink(nvme, sys_dev_block / "259:0")
+        os.symlink(nvme_p1, sys_dev_block / "259:1")
+        os.symlink(nvme_p2, sys_dev_block / "259:2")
+        os.symlink(usb, sys_dev_block / "8:0")
+        os.symlink(usb_p1, sys_dev_block / "8:1")
+
+        usb_mnt = tmp_path / "mnt_usb_l5"
+        boot_mnt = tmp_path / "mnt_boot_l5"
+        usb_mnt.mkdir()
+        boot_mnt.mkdir()
+
+        def _stat_dev(p: Path) -> int:
+            rp = p.resolve()
+            if rp == Path("/"):
+                return os.makedev(259, 2)
+            if rp == boot_mnt.resolve():
+                return os.makedev(259, 1)
+            if rp == usb_mnt.resolve():
+                return os.makedev(8, 1)
+            return os.makedev(259, 2)
+
+        assert (
+            copies._is_on_converted_disk(
+                usb_mnt / "copies",
+                Path("/"),
+                sys_dev_block=sys_dev_block,
+                stat_dev_fn=_stat_dev,
+            )
+            is False
+        )
+        assert (
+            copies._is_on_converted_disk(
+                boot_mnt / "copies",
+                Path("/"),
+                sys_dev_block=sys_dev_block,
+                stat_dev_fn=_stat_dev,
+            )
+            is True
+        )
