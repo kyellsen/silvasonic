@@ -13,7 +13,7 @@
 
 ### Why a Rootless Container (AS-IS)
 
-The builder requires **no root on the host**. It downloads and verifies all `.deb` packages on the host (logging host and byte size for every download, verifying `InRelease` signatures with `gpgv`, and checking every package against `deploy/image/packages.lock`), then runs root assembly, `install.py --root`, `systemd-sysusers`, `systemd-fstab-generator`, `mke2fs -d`, and `mkfs.vfat`/`mcopy` inside a **rootless container** (`podman` preferred, `docker` supported on Ubuntu CI runners) pinned to `docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0` with `--network=none` and `--user=0:0`.
+The builder requires **no root on the host**. It builds a reusable local builder image (`localhost/silvasonic-image-builder:trixie`) from `deploy/image/Containerfile.builder` (pinned to `docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0`, installing `debian-archive-keyring`, `dosfstools`, `e2fsprogs`, `gpgv`, `mtools`, `python3`, `systemd`, and `zstd`). On the host, it downloads and verifies all `.deb` packages strictly from the two allowed archives (logging host and byte size for every download, verifying `InRelease` signatures with `gpgv`, refusing cross-host or non-HTTPS redirects, and checking every package against `deploy/image/packages.lock`). It then runs root assembly, fixed `systemd-sysusers`, `install.py --root`, `systemd-fstab-generator`, `mke2fs -d`, and `mkfs.vfat`/`mcopy` inside that rootless container (`podman` preferred, `docker` supported on Ubuntu CI runners) with `--network=none` and `--user=0:0`.
 
 A rootless container was chosen over a bare host `unshare` namespace because:
 

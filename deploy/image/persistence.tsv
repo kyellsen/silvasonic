@@ -25,7 +25,7 @@ NetworkManager's state and the radio's switch	bind	host/NetworkManager/state	/va
 NetworkManager's state and the radio's switch	bind	host/rfkill	/var/lib/systemd/rfkill	root	root	0755	systemd-rfkill.service	Persisted radio kill-switch state
 Wired connection, loopback	image						NetworkManager automatic default profile; no persistent file
 Wi-Fi country	oneshot	host/wifi-country		root	root	0644	silvasonic-wifi-country.service	Applied via iw reg set before NetworkManager starts (A-7)
-SSH host keys	config_path	host/ssh		root	root	0700	ssh.service	Referenced via HostKey in /etc/ssh/sshd_config.d/50-silvasonic.conf
+SSH host keys	config_path	host/ssh		root	root	0755	ssh.service	0755 dir (so sshd can traverse to authorized_keys as user station) holding 0600 HostKey pairs
 SSH server settings	image						Image /etc/ssh/sshd_config.d/50-silvasonic.conf (keys only, no root login)
 Login account, its key, `sudo`	config_path	host/ssh/authorized_keys		root	root	0755	ssh.service	Referenced via AuthorizedKeysFile in /etc/ssh/sshd_config.d/50-silvasonic.conf
 Login account, its key, `sudo`	bind	host/home	/home	root	root	0755	ssh.service	Home directory tree for login account station (UID 1000)

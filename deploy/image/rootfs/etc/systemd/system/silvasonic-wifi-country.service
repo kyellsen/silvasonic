@@ -5,7 +5,8 @@
 [Unit]
 Description=Apply Silvasonic persisted Wi-Fi regulatory domain
 After=local-fs.target
-Before=NetworkManager.service wpa_supplicant.service
+Wants=network-pre.target
+Before=network-pre.target NetworkManager.service wpa_supplicant.service
 RequiresMountsFor=/data
 ConditionPathExists=/data/host/wifi-country
 
@@ -15,4 +16,4 @@ RemainAfterExit=yes
 ExecStart=/usr/local/sbin/silvasonic-set-wifi-country /data/host/wifi-country
 
 [Install]
-WantedBy=network-pre.target
+WantedBy=multi-user.target
