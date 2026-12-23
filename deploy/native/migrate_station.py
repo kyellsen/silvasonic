@@ -2632,12 +2632,7 @@ def _evaluate_check(
     if _lookup_group(root, "audio") is None:
         _fail("station_user_and_audio_group", "required system group 'audio' does not exist")
 
-    # Installer host-file & meminfo preflight checks (wp/s11c C4/C5): catch before Step 11.
-    try:
-        _install._read_host_mem_total_mib(root)
-    except _install.InstallerError as exc:
-        _fail("host_meminfo", str(exc))
-
+    # Installer host-file state preflight check (wp/s11c C5): catch before Step 11.
     try:
         _install._read_managed_host_state_raw(root)
     except _install.InstallerError as exc:

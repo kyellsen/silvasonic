@@ -41,7 +41,6 @@ from silvasonic.core.schemas.release import ReleaseManifest
 _ROOT = Path(__file__).resolve().parents[2]
 _NATIVE_DIR = _ROOT / "deploy" / "native"
 _INSTALL_SCRIPT = _NATIVE_DIR / "install.py"
-_RAM_DROPIN_SCRIPT = _NATIVE_DIR / "ram_dropin.py"
 
 _ARCH_MAP: dict[str, tuple[str, str]] = {
     "aarch64": ("arm64", "aarch64"),
@@ -1925,78 +1924,6 @@ class TestStage2InstallHostFilesDropinsAndBoundary:
         )
         assert ctrl.returncode == 0, ctrl.stderr
         assert list(rel_dir.rglob("*.pyc")), "control without -B must produce .pyc bytecode"
-
-    @pytest.mark.parametrize(
-        ("mem_mib", "expected_birdnet", "expected_bats"),
-        [
-            (4096, ("448M", "512M"), ("448M", "512M")),
-            (8192, ("1024M", "1152M"), ("512M", "640M")),
-        ],
-    )
-    def test_ram_dropins_written_from_root_meminfo_matching_ram_dropin_py(
-        self,
-        tmp_path: Path,
-        mem_mib: int,
-        expected_birdnet: tuple[str, str],
-        expected_bats: tuple[str, str],
-    ) -> None:
-        """R2(b): 4 GB vs 8 GB /proc/meminfo writes exact worker RAM drop-ins."""
-        ram_mod = _load_module("silvasonic_ram_dropin_s11b", _RAM_DROPIN_SCRIPT)
-        root, _ = _setup_station_root(tmp_path, mem_mib=mem_mib)
-        bin_dir, _, _ = _install_fake_tools(tmp_path, root=root)
-        _init_station_env(bin_dir, root)
-        tb, _ = _build_stage2_tarball(tmp_path, stage=2)
-
-        code, out = _run_installer(
-            bin_dir, ["--root", str(root), "install", "--skip-models", str(tb)]
-        )
-        assert code == 0, out
-
-        birdnet_dropin = (
-            root
-            / "etc"
-            / "systemd"
-            / "system"
-            / "silvasonic-birdnet.service.d"
-            / ram_mod.DROPIN_FILENAME
-        )
-        bats_dropin = (
-            root
-            / "etc"
-            / "systemd"
-            / "system"
-            / "silvasonic-bats.service.d"
-            / ram_mod.DROPIN_FILENAME
-        )
-        assert birdnet_dropin.is_file()
-        assert bats_dropin.is_file()
-
-        b_svc = _parse_unit_text(birdnet_dropin.read_text(encoding="utf-8"))["Service"]
-        t_svc = _parse_unit_text(bats_dropin.read_text(encoding="utf-8"))["Service"]
-        assert (b_svc["MemoryHigh"][-1], b_svc["MemoryMax"][-1]) == expected_birdnet
-        assert (t_svc["MemoryHigh"][-1], t_svc["MemoryMax"][-1]) == expected_bats
-
-    def test_c4_l5_stage2_under_root_without_meminfo_refuses_exit_3_before_any_change(
-        self, tmp_path: Path
-    ) -> None:
-        """C4 (L5): --root without <root>/proc/meminfo never falls back to host /proc/meminfo."""
-        root, _ = _setup_station_root(tmp_path)
-        meminfo = root / "proc" / "meminfo"
-        meminfo.unlink()
-        bin_dir, log_file, _ = _install_fake_tools(tmp_path, root=root)
-        _init_station_env(bin_dir, root)
-        tb, _ = _build_stage2_tarball(tmp_path, stage=2)
-        before = _tree_digest(root)
-
-        code, out = _run_installer(
-            bin_dir, ["--root", str(root), "install", "--skip-models", str(tb)]
-        )
-        assert code == 3, out
-        assert out["ok"] is False
-        assert "meminfo" in out["error"].lower(), out
-        assert _tree_digest(root) == before
-        calls = [c for c in _read_calls(log_file) if c["tool"] == "systemctl"]
-        assert not calls, calls
 
     @pytest.mark.parametrize(
         ("data_root", "expect_protect_home", "expect_rw_rewrite"),
@@ -12475,7 +12402,6 @@ class TestAdr0056P3UserDirectoriesMountsAndOptionalEnv:
             std_env,
             std_owner,
             stage2=True,
-            mem_total_mib=4096,
             caddy_version=(2, 6, 2),
         )
         assert not any(rel.endswith("/10-silvasonic-station.conf") for rel in std_desired), sorted(
@@ -12494,7 +12420,6 @@ class TestAdr0056P3UserDirectoriesMountsAndOptionalEnv:
             dev_env,
             dev_owner,
             stage2=True,
-            mem_total_mib=4096,
             caddy_version=(2, 6, 2),
         )
         tmpfiles_rendered = dev_desired["etc/tmpfiles.d/silvasonic.conf"].decode("utf-8")
@@ -12838,3 +12763,435 @@ class TestAdr0056P3UserDirectoriesMountsAndOptionalEnv:
         assert not (root / "etc" / "systemd" / "journald.conf.d" / "60-pre-p3-extra.conf").exists()
         assert station_env.read_text(encoding="utf-8") == orig_env_text
         assert (data_dir / "recorder" / "sample.flac").read_bytes() == b"precious-audio"
+
+
+@pytest.mark.unit
+class TestAdr0056P6bInstallerMemoryClass:
+    """ADR-0044 §5.8 row P6b / ADR-0056 §2.7 (R4, R6): no meminfo, upgrade cleanup, rollback."""
+
+    _PRE_P6B_COMMIT = "9314a619"
+
+    @classmethod
+    def _load_pre_p6b_native_files(cls) -> dict[str, tuple[bytes, bool]]:
+        ls_proc = subprocess.run(
+            ["git", "ls-tree", "-r", "--name-only", cls._PRE_P6B_COMMIT, "--", "deploy/native/"],
+            cwd=_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert ls_proc.returncode == 0, (
+            f"pre-P6b commit {cls._PRE_P6B_COMMIT} missing locally: {ls_proc.stderr.strip()}"
+        )
+        pre_files: dict[str, tuple[bytes, bool]] = {}
+        for rel in sorted(ls_proc.stdout.splitlines()):
+            if not rel or rel.endswith("README.md") or rel.endswith("migrate_station.py"):
+                continue
+            show_proc = subprocess.run(
+                ["git", "show", f"{cls._PRE_P6B_COMMIT}:{rel}"],
+                cwd=_ROOT,
+                capture_output=True,
+                check=True,
+            )
+            pre_files[rel] = (show_proc.stdout, rel.endswith(".py"))
+        return pre_files
+
+    def test_r4_r6_install_without_proc_meminfo_writes_oneshot_and_runs_before_target(
+        self, tmp_path: Path
+    ) -> None:
+        """R4 & R6: Stage 2 install needs no proc/meminfo, writes no 20-silvasonic-ram.conf."""
+        root, _ = _setup_station_root(tmp_path)
+        shutil.rmtree(root / "proc")
+        assert not (root / "proc" / "meminfo").exists()
+
+        bin_dir, log_file, _ = _install_fake_tools(tmp_path, root=root)
+        tb, rel_id = _build_stage2_tarball(tmp_path / "p6b", stage=2)
+
+        code, out = _run_installer(
+            bin_dir, ["--root", str(root), "install", "--skip-models", str(tb)]
+        )
+        assert code == 0, out
+        assert out["ok"] is True and out["release_id"] == rel_id
+        assert (root / "etc" / "systemd" / "system" / "silvasonic-memory-class.service").is_file()
+        for worker in ("silvasonic-birdnet.service", "silvasonic-bats.service"):
+            dropin = root / "etc" / "systemd" / "system" / f"{worker}.d" / "20-silvasonic-ram.conf"
+            assert not dropin.exists(), f"unexpected legacy drop-in written: {dropin}"
+
+        # Oneshot runs before silvasonic.target restarts the workers (no reboot needed).
+        restarts = [
+            c["args"][1]
+            for c in _read_calls(log_file)
+            if c["tool"] == "systemctl" and len(c["args"]) >= 2 and c["args"][0] == "restart"
+        ]
+        assert "silvasonic-memory-class.service" in restarts, restarts
+        assert "silvasonic.target" in restarts, restarts
+        assert restarts.index("silvasonic-memory-class.service") < restarts.index(
+            "silvasonic.target"
+        ), restarts
+
+    def test_r4_upgrade_from_pre_p6b_removes_ram_dropins_keeps_operator_file_and_rollback_restores(
+        self, tmp_path: Path
+    ) -> None:
+        """R4: upgrade cleans legacy ram conf, keeps operator file, and rollback restores it."""
+        pre_files = self._load_pre_p6b_native_files()
+        assert "deploy/native/stage2/systemd/silvasonic-memory-class.service" not in pre_files
+
+        root, _ = _setup_station_root(tmp_path, mem_mib=8192)
+        bin_dir, log_file, _ = _install_fake_tools(tmp_path, root=root)
+
+        pre_stage = tmp_path / "pre-stage"
+        pre_stage.mkdir()
+        for helper in ("install.py", "ram_dropin.py", "recorder_check.py"):
+            dst = pre_stage / helper
+            dst.write_bytes(pre_files[f"deploy/native/{helper}"][0])
+            dst.chmod(0o755 if helper == "install.py" else 0o644)
+
+        tb_pre, rel_pre = _build_stage2_tarball(
+            tmp_path / "pre",
+            version="0.13.0",
+            commit="1" * 40,
+            stage=2,
+            exclude_paths={"deploy/native/stage2/systemd/silvasonic-memory-class.service"},
+            extra_files=pre_files,
+        )
+        tb_p6b, rel_p6b = _build_stage2_tarball(
+            tmp_path / "p6b",
+            version="0.14.0",
+            commit="2" * 40,
+            stage=2,
+        )
+
+        # 1. Install real pre-P6b release with its own installer on an 8 GB root.
+        c1, o1 = _run_installer(
+            bin_dir,
+            ["--root", str(root), "install", "--skip-models", str(tb_pre)],
+            script=pre_stage / "install.py",
+        )
+        assert c1 == 0 and o1["release_id"] == rel_pre, o1
+        birdnet_dir = root / "etc" / "systemd" / "system" / "silvasonic-birdnet.service.d"
+        bats_dir = root / "etc" / "systemd" / "system" / "silvasonic-bats.service.d"
+        birdnet_ram = birdnet_dir / "20-silvasonic-ram.conf"
+        bats_ram = bats_dir / "20-silvasonic-ram.conf"
+        assert birdnet_ram.is_file() and bats_ram.is_file()
+        orig_birdnet_ram = birdnet_ram.read_bytes()
+        orig_bats_ram = bats_ram.read_bytes()
+        assert b"MemoryHigh=1024M" in orig_birdnet_ram
+        assert b"MemoryHigh=512M" in orig_bats_ram
+
+        # Operator puts a custom drop-in beside BirdNET's 20-silvasonic-ram.conf.
+        op_file = birdnet_dir / "99-operator.conf"
+        op_bytes = b"[Service]\nNice=15\n"
+        op_file.write_bytes(op_bytes)
+
+        # Remove proc/meminfo before upgrading to prove P6b installer does not read it.
+        (root / "proc" / "meminfo").unlink()
+        log_file.write_text("", encoding="utf-8")
+
+        # 2. Upgrade to P6b release.
+        c2, o2 = _run_installer(
+            bin_dir, ["--root", str(root), "install", "--skip-models", str(tb_p6b)]
+        )
+        assert c2 == 0 and o2["release_id"] == rel_p6b, o2
+        assert (root / "etc" / "systemd" / "system" / "silvasonic-memory-class.service").is_file()
+        assert not birdnet_ram.exists()
+        assert not bats_ram.exists()
+        assert [p.name for p in bats_dir.iterdir()] == ["10-silvasonic-station.conf"]
+        assert birdnet_dir.is_dir(), "non-empty drop-in dir with operator file must stay"
+        assert op_file.read_bytes() == op_bytes
+
+        restarts = [
+            c["args"][1]
+            for c in _read_calls(log_file)
+            if c["tool"] == "systemctl" and len(c["args"]) >= 2 and c["args"][0] == "restart"
+        ]
+        assert restarts.index("silvasonic-memory-class.service") < restarts.index(
+            "silvasonic.target"
+        ), restarts
+
+        # Simulate runtime properties that silvasonic-memory-class.service wrote in /run.
+        for unit in ("silvasonic-birdnet.service", "silvasonic-bats.service"):
+            ctrl_dir = root / "run" / "systemd" / "system.control" / f"{unit}.d"
+            ctrl_dir.mkdir(parents=True, exist_ok=True)
+            (ctrl_dir / "50-MemoryHigh.conf").write_text("[Service]\nMemoryHigh=1024M\n")
+            (ctrl_dir / "50-MemoryMax.conf").write_text("[Service]\nMemoryMax=1152M\n")
+
+        # 3. Roll back to pre-P6b release (still without proc/meminfo!).
+        c3, o3 = _run_installer(bin_dir, ["--root", str(root), "rollback"])
+        assert c3 == 0 and o3["current"] == rel_pre, o3
+        assert not (
+            root / "etc" / "systemd" / "system" / "silvasonic-memory-class.service"
+        ).exists()
+        assert birdnet_ram.read_bytes() == orig_birdnet_ram
+        assert bats_ram.read_bytes() == orig_bats_ram
+        assert op_file.read_bytes() == op_bytes
+        for unit in ("silvasonic-birdnet.service", "silvasonic-bats.service"):
+            ctrl_dir = root / "run" / "systemd" / "system.control" / f"{unit}.d"
+            assert not (ctrl_dir / "50-MemoryHigh.conf").exists()
+            assert not (ctrl_dir / "50-MemoryMax.conf").exists()
+
+        managed = json.loads(
+            (root / "var" / "lib" / "silvasonic-install" / "managed-host-files.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        assert (
+            "etc/systemd/system/silvasonic-birdnet.service.d/20-silvasonic-ram.conf"
+            in (managed["files"])
+        )
+        assert (
+            "etc/systemd/system/silvasonic-bats.service.d/20-silvasonic-ram.conf"
+            in (managed["files"])
+        )
+        assert not any(
+            rel.endswith("/20-silvasonic-ram.conf") for rel in managed.get("preserved", {})
+        )
+
+    @pytest.mark.parametrize(
+        "fail_phase",
+        ["after_switch_before_apply", "after_pre_state_before_unlink", "after_unlink_before_final"],
+    )
+    @pytest.mark.parametrize("recovery", ["retry_install", "rollback"])
+    def test_r4_interrupted_upgrade_ends_in_one_of_the_two_states(
+        self, tmp_path: Path, fail_phase: str, recovery: str
+    ) -> None:
+        """R4: crash during pre-P6b -> P6b upgrade converges cleanly on retry or rollback."""
+        pre_files = self._load_pre_p6b_native_files()
+        root, _ = _setup_station_root(tmp_path, mem_mib=8192)
+        bin_dir, _, _ = _install_fake_tools(tmp_path, root=root)
+
+        pre_stage = tmp_path / "pre-stage"
+        pre_stage.mkdir()
+        for helper in ("install.py", "ram_dropin.py", "recorder_check.py"):
+            dst = pre_stage / helper
+            dst.write_bytes(pre_files[f"deploy/native/{helper}"][0])
+            dst.chmod(0o755 if helper == "install.py" else 0o644)
+
+        tb_pre, rel_pre = _build_stage2_tarball(
+            tmp_path / "pre",
+            version="0.13.0",
+            commit="1" * 40,
+            stage=2,
+            exclude_paths={"deploy/native/stage2/systemd/silvasonic-memory-class.service"},
+            extra_files=pre_files,
+        )
+        tb_p6b, rel_p6b = _build_stage2_tarball(
+            tmp_path / "p6b",
+            version="0.14.0",
+            commit="2" * 40,
+            stage=2,
+        )
+
+        c1, o1 = _run_installer(
+            bin_dir,
+            ["--root", str(root), "install", "--skip-models", str(tb_pre)],
+            script=pre_stage / "install.py",
+        )
+        assert c1 == 0, o1
+        birdnet_dir = root / "etc" / "systemd" / "system" / "silvasonic-birdnet.service.d"
+        bats_dir = root / "etc" / "systemd" / "system" / "silvasonic-bats.service.d"
+        birdnet_ram = birdnet_dir / "20-silvasonic-ram.conf"
+        bats_ram = bats_dir / "20-silvasonic-ram.conf"
+        orig_birdnet_ram = birdnet_ram.read_bytes()
+        orig_bats_ram = bats_ram.read_bytes()
+        op_file = birdnet_dir / "99-operator.conf"
+        op_file.write_bytes(b"[Service]\nNice=15\n")
+
+        # Unpack P6b release and switch symlinks as cmd_install does, then interrupt at fail_phase.
+        inst = _load_module(
+            f"silvasonic_install_p6b_crash_{fail_phase}_{recovery}", _INSTALL_SCRIPT
+        )
+        manifest_p6b, files_p6b, _ = inst._read_and_verify_tarball(tb_p6b)
+        env = inst.read_station_env(root)
+        owner = inst.resolve_data_root_owner(root, env.data_root)
+        inst._unpack_release(
+            root, rel_p6b, manifest_p6b, files_p6b, tarball_path=tb_p6b, owner=owner
+        )
+        inst._atomic_symlink(root / "opt/silvasonic/previous", f"releases/{rel_pre}", root=root)
+        inst._atomic_symlink(root / "opt/silvasonic/current", f"releases/{rel_p6b}", root=root)
+
+        if fail_phase != "after_switch_before_apply":
+            orig_atomic = inst._atomic_write_bytes
+            orig_run_tool = inst._run_tool
+            state_writes = {"count": 0}
+
+            def _fault_atomic(
+                dest: Path, data: bytes, *, mode: int, uid: int, gid: int, root: Path | None = None
+            ) -> None:
+                if dest.name == "managed-host-files.json":
+                    state_writes["count"] += 1
+                    orig_atomic(dest, data, mode=mode, uid=uid, gid=gid, root=root)
+                    if fail_phase == "after_pre_state_before_unlink" and state_writes["count"] == 1:
+                        raise RuntimeError("simulated power cut after pre_state")
+                    return
+                orig_atomic(dest, data, mode=mode, uid=uid, gid=gid, root=root)
+
+            def _fault_run_tool(cmd: list[str], **kwargs: Any) -> Any:
+                if fail_phase == "after_unlink_before_final" and cmd[:2] == [
+                    "systemctl",
+                    "daemon-reload",
+                ]:
+                    raise RuntimeError("simulated power cut before final_state")
+                return orig_run_tool(cmd, **kwargs)
+
+            inst._atomic_write_bytes = _fault_atomic
+            inst._run_tool = _fault_run_tool
+            old_path = os.environ.get("PATH", "")
+            os.environ["PATH"] = f"{bin_dir}{os.pathsep}{old_path}"
+            try:
+                with pytest.raises(RuntimeError, match="simulated power cut"):
+                    inst.apply_host_files(root, env, owner, stage2=True, caddy_version=(2, 6, 2))
+            finally:
+                os.environ["PATH"] = old_path
+
+        # Recover without proc/meminfo.
+        (root / "proc" / "meminfo").unlink()
+        if recovery == "retry_install":
+            rc, res = _run_installer(
+                bin_dir, ["--root", str(root), "install", "--skip-models", str(tb_p6b)]
+            )
+            assert rc == 0 and res["release_id"] == rel_p6b, res
+            assert (root / "etc/systemd/system/silvasonic-memory-class.service").is_file()
+            assert not birdnet_ram.exists()
+            assert not bats_ram.exists()
+            assert [p.name for p in bats_dir.iterdir()] == ["10-silvasonic-station.conf"]
+            assert op_file.read_bytes() == b"[Service]\nNice=15\n"
+        else:
+            rc, res = _run_installer(bin_dir, ["--root", str(root), "rollback"])
+            assert rc == 0 and res["current"] == rel_pre, res
+            assert not (root / "etc/systemd/system/silvasonic-memory-class.service").exists()
+            assert birdnet_ram.read_bytes() == orig_birdnet_ram
+            assert bats_ram.read_bytes() == orig_bats_ram
+            assert op_file.read_bytes() == b"[Service]\nNice=15\n"
+
+    def test_r4_uninstall_and_stage1_rollback_do_not_restore_legacy_ram_dropin(
+        self, tmp_path: Path
+    ) -> None:
+        """R4: uninstall and Stage 1 rollback discard preserved legacy 20-silvasonic-ram.conf."""
+        pre_files = self._load_pre_p6b_native_files()
+        pre_stage = tmp_path / "pre-stage"
+        pre_stage.mkdir()
+        for helper in ("install.py", "ram_dropin.py", "recorder_check.py"):
+            dst = pre_stage / helper
+            dst.write_bytes(pre_files[f"deploy/native/{helper}"][0])
+            dst.chmod(0o755 if helper == "install.py" else 0o644)
+
+        tb_pre, _ = _build_stage2_tarball(
+            tmp_path / "pre",
+            version="0.13.0",
+            commit="1" * 40,
+            stage=2,
+            exclude_paths={"deploy/native/stage2/systemd/silvasonic-memory-class.service"},
+            extra_files=pre_files,
+        )
+        tb_p6b, _ = _build_stage2_tarball(
+            tmp_path / "p6b",
+            version="0.14.0",
+            commit="2" * 40,
+            stage=2,
+        )
+
+        # Case 1: upgrade pre-P6b -> P6b, then uninstall -> no 20-silvasonic-ram.conf left.
+        u_dir = tmp_path / "u"
+        u_dir.mkdir()
+        root1, _ = _setup_station_root(u_dir, mem_mib=8192)
+        bin1, _, _ = _install_fake_tools(u_dir, root=root1)
+        assert (
+            _run_installer(
+                bin1,
+                ["--root", str(root1), "install", "--skip-models", str(tb_pre)],
+                script=pre_stage / "install.py",
+            )[0]
+            == 0
+        )
+        assert (
+            _run_installer(bin1, ["--root", str(root1), "install", "--skip-models", str(tb_p6b)])[0]
+            == 0
+        )
+        rc_u, out_u = _run_installer(bin1, ["--root", str(root1), "uninstall"])
+        assert rc_u == 0, out_u
+        for worker in ("silvasonic-birdnet.service", "silvasonic-bats.service"):
+            assert not (
+                root1 / "etc/systemd/system" / f"{worker}.d" / "20-silvasonic-ram.conf"
+            ).exists()
+            assert not (root1 / "etc/systemd/system" / f"{worker}.d").exists()
+
+        # Case 2: standard host (user=silvasonic, no 10-silvasonic-station.conf) upgrade removes
+        # empty .d dir when 20-silvasonic-ram.conf is its only file, while keeping non-empty .d
+        # dir with an operator drop-in beside it.
+        s_dir = tmp_path / "std"
+        s_dir.mkdir()
+        std_root, _ = _setup_station_root(s_dir)
+        std_bin, _, _ = _install_fake_tools(s_dir, root=std_root)
+        inst = _load_module("silvasonic_install_p6b_std_rmdir", _INSTALL_SCRIPT)
+        std_env = inst.StationEnv(data_root="/var/lib/silvasonic", runtime_path="/run/silvasonic")
+        std_owner = inst.OwnerInfo(uid=450, gid=450, user="silvasonic", group="silvasonic")
+
+        # Seed pre-P6b state on standard host with both 20-silvasonic-ram.conf files.
+        b_dir = std_root / "etc/systemd/system/silvasonic-birdnet.service.d"
+        t_dir = std_root / "etc/systemd/system/silvasonic-bats.service.d"
+        b_dir.mkdir(parents=True)
+        t_dir.mkdir(parents=True)
+        (b_dir / "20-silvasonic-ram.conf").write_text("[Service]\nMemoryHigh=1024M\n")
+        (t_dir / "20-silvasonic-ram.conf").write_text("[Service]\nMemoryHigh=512M\n")
+        op_conf = b_dir / "99-operator.conf"
+        op_conf.write_text("[Service]\nNice=15\n")
+        state_path = std_root / "var/lib/silvasonic-install/managed-host-files.json"
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        state_path.write_text(
+            json.dumps(
+                {
+                    "release": "0.13.0+11111111",
+                    "files": [
+                        "etc/systemd/system/silvasonic-birdnet.service.d/20-silvasonic-ram.conf",
+                        "etc/systemd/system/silvasonic-bats.service.d/20-silvasonic-ram.conf",
+                    ],
+                    "reloads_pending": False,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # Apply P6b release onto standard host.
+        _, files_p6b, rel_p6b = inst._read_and_verify_tarball(tb_p6b)
+        old_path = os.environ.get("PATH", "")
+        os.environ["PATH"] = f"{std_bin}{os.pathsep}{old_path}"
+        try:
+            inst.apply_host_files(
+                std_root,
+                std_env,
+                std_owner,
+                release_id_override=rel_p6b,
+                source_files=files_p6b,
+                stage2=True,
+                caddy_version=(2, 6, 2),
+            )
+            assert not (b_dir / "20-silvasonic-ram.conf").exists()
+            assert not (t_dir / "20-silvasonic-ram.conf").exists()
+            assert not t_dir.exists(), "empty drop-in directory on standard host must be rmdir'd"
+            assert b_dir.is_dir(), "drop-in directory with operator file must stay"
+            assert op_conf.read_text(encoding="utf-8") == "[Service]\nNice=15\n"
+
+            # Now apply Stage 1 release (rollback to Stage 1): must discard preserved ram drop-in,
+            # NOT restore it into /etc!
+            tb_s1, rel_s1 = _build_stage2_tarball(
+                s_dir / "s1", version="0.12.0", commit="9" * 40, stage=1
+            )
+            _, files_s1, _ = inst._read_and_verify_tarball(tb_s1)
+            inst.apply_host_files(
+                std_root,
+                std_env,
+                std_owner,
+                release_id_override=rel_s1,
+                source_files=files_s1,
+                stage2=False,
+            )
+            assert not (b_dir / "20-silvasonic-ram.conf").exists()
+            assert not (t_dir / "20-silvasonic-ram.conf").exists()
+            assert not t_dir.exists()
+            assert op_conf.read_text(encoding="utf-8") == "[Service]\nNice=15\n"
+            final_state = json.loads(state_path.read_text(encoding="utf-8"))
+            assert not any(
+                rel.endswith("/20-silvasonic-ram.conf") for rel in final_state.get("preserved", {})
+            )
+        finally:
+            os.environ["PATH"] = old_path
