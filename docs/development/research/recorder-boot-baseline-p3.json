@@ -1,0 +1,99 @@
+{
+  "schema_version": 1,
+  "git_commit": "b8a80d6cc6b9da101cea3a82a94856b2fd8839da",
+  "release_id": "0.9.5+b8a80d6c",
+  "arch": "amd64",
+  "accel": "kvm",
+  "sound_driver": "vhci_hcd+uac1",
+  "boots_count": 10,
+  "summary": {
+    "min_s": 3.895347,
+    "max_s": 4.322688,
+    "median_s": 4.019944,
+    "mean_s": 4.069267,
+    "p95_s": 4.313999,
+    "spread_s": 0.427341
+  },
+  "samples": [
+    {
+      "boot_index": 1,
+      "boot_id": "b3c788e5-0871-48ba-911b-9f260d46e5bc",
+      "kernel_to_userspace_s": 1.619771,
+      "kernel_to_recorder_exec_s": 4.034169,
+      "kernel_to_recording_s": 4.068855,
+      "critical_chain": "The time when unit became active or started is printed after the \"@\" character.\nThe time the unit took to start is printed after the \"+\" character.\n\nsilvasonic-recorder@0869-0389-VM000001.service +24ms\n\u2514\u2500sound.target @2.413s\n  \u2514\u2500alsa-restore.service @2.396s +16ms\n    \u2514\u2500basic.target @1.675s\n      \u2514\u2500sockets.target @1.675s\n        \u2514\u2500uuidd.socket @1.675s\n          \u2514\u2500sysinit.target @1.669s\n            \u2514\u2500apparmor.service @1.564s +103ms\n              \u2514\u2500local-fs.target @1.562s\n                \u2514\u2500run-user-0.mount @2.520s\n                  \u2514\u2500local-fs-pre.target @634ms\n                    \u2514\u2500systemd-tmpfiles-setup-dev.service @609ms +23ms\n                      \u2514\u2500systemd-tmpfiles-setup-dev-early.service @552ms +30ms\n                        \u2514\u2500kmod-static-nodes.service @482ms +39ms\n                          \u2514\u2500systemd-journald.socket @448ms\n                            \u2514\u2500-.mount @405ms\n                              \u2514\u2500-.slice @405ms"
+    },
+    {
+      "boot_index": 2,
+      "boot_id": "ac819036-4191-490b-9b73-a2d3b68e2741",
+      "kernel_to_userspace_s": 1.589533,
+      "kernel_to_recorder_exec_s": 3.982051,
+      "kernel_to_recording_s": 4.008505,
+      "critical_chain": "The time when unit became active or started is printed after the \"@\" character.\nThe time the unit took to start is printed after the \"+\" character.\n\nsilvasonic-recorder@0869-0389-VM000001.service +24ms\n\u2514\u2500sound.target @2.391s\n  \u2514\u2500alsa-restore.service @2.366s +22ms\n    \u2514\u2500basic.target @1.638s\n      \u2514\u2500sockets.target @1.637s\n        \u2514\u2500uuidd.socket @1.637s\n          \u2514\u2500sysinit.target @1.631s\n            \u2514\u2500apparmor.service @1.523s +106ms\n              \u2514\u2500local-fs.target @1.521s\n                \u2514\u2500run-user-0.mount @2.480s\n                  \u2514\u2500local-fs-pre.target @585ms\n                    \u2514\u2500systemd-tmpfiles-setup-dev.service @575ms +9ms\n                      \u2514\u2500systemd-tmpfiles-setup-dev-early.service @523ms +27ms\n                        \u2514\u2500kmod-static-nodes.service @449ms +39ms\n                          \u2514\u2500systemd-journald.socket @427ms\n                            \u2514\u2500-.mount @386ms\n                              \u2514\u2500-.slice @386ms"
+    },
+    {
+      "boot_index": 3,
+      "boot_id": "97ef4a8a-f444-466e-9aff-b352ad2dd206",
+      "kernel_to_userspace_s": 1.565209,
+      "kernel_to_recorder_exec_s": 3.865758,
+      "kernel_to_recording_s": 3.895347,
+      "critical_chain": "The time when unit became active or started is printed after the \"@\" character.\nThe time the unit took to start is printed after the \"+\" character.\n\nsilvasonic-recorder@0869-0389-VM000001.service +25ms\n\u2514\u2500sound.target @2.298s\n  \u2514\u2500alsa-restore.service @2.275s +21ms\n    \u2514\u2500basic.target @1.581s\n      \u2514\u2500sockets.target @1.581s\n        \u2514\u2500uuidd.socket @1.580s\n          \u2514\u2500sysinit.target @1.574s\n            \u2514\u2500apparmor.service @1.482s +91ms\n              \u2514\u2500local-fs.target @1.479s\n                \u2514\u2500run-user-0.mount @2.574s\n                  \u2514\u2500local-fs-pre.target @559ms\n                    \u2514\u2500systemd-tmpfiles-setup-dev.service @551ms +7ms\n                      \u2514\u2500systemd-tmpfiles-setup-dev-early.service @487ms +16ms\n                        \u2514\u2500kmod-static-nodes.service @373ms +74ms\n                          \u2514\u2500systemd-journald.socket @351ms\n                            \u2514\u2500system.slice @307ms\n                              \u2514\u2500-.slice @307ms"
+    },
+    {
+      "boot_index": 4,
+      "boot_id": "dca76865-d7ec-4323-b859-a28a58018e6b",
+      "kernel_to_userspace_s": 1.584872,
+      "kernel_to_recorder_exec_s": 3.9782,
+      "kernel_to_recording_s": 4.004735,
+      "critical_chain": "The time when unit became active or started is printed after the \"@\" character.\nThe time the unit took to start is printed after the \"+\" character.\n\nsilvasonic-recorder@0869-0389-VM000001.service +23ms\n\u2514\u2500sound.target @2.392s\n  \u2514\u2500alsa-restore.service @2.363s +28ms\n    \u2514\u2500basic.target @1.665s\n      \u2514\u2500sockets.target @1.665s\n        \u2514\u2500uuidd.socket @1.664s\n          \u2514\u2500sysinit.target @1.658s\n            \u2514\u2500apparmor.service @1.566s +91ms\n              \u2514\u2500local-fs.target @1.564s\n                \u2514\u2500run-user-0.mount @2.521s\n                  \u2514\u2500local-fs-pre.target @650ms\n                    \u2514\u2500systemd-tmpfiles-setup-dev.service @641ms +9ms\n                      \u2514\u2500systemd-tmpfiles-setup-dev-early.service @568ms +21ms\n                        \u2514\u2500kmod-static-nodes.service @483ms +47ms\n                          \u2514\u2500systemd-journald.socket @441ms\n                            \u2514\u2500system.slice @392ms\n                              \u2514\u2500-.slice @392ms"
+    },
+    {
+      "boot_index": 5,
+      "boot_id": "9ff2b5f4-f48c-4e0f-a58c-8a8d1b98a1ce",
+      "kernel_to_userspace_s": 1.569158,
+      "kernel_to_recorder_exec_s": 4.021069,
+      "kernel_to_recording_s": 4.050539,
+      "critical_chain": "The time when unit became active or started is printed after the \"@\" character.\nThe time the unit took to start is printed after the \"+\" character.\n\nsilvasonic-recorder@0869-0389-VM000001.service +20ms\n\u2514\u2500sound.target @2.451s\n  \u2514\u2500alsa-restore.service @2.435s +8ms\n    \u2514\u2500basic.target @1.689s\n      \u2514\u2500sockets.target @1.689s\n        \u2514\u2500uuidd.socket @1.688s\n          \u2514\u2500sysinit.target @1.683s\n            \u2514\u2500apparmor.service @1.579s +102ms\n              \u2514\u2500local-fs.target @1.577s\n                \u2514\u2500run-user-0.mount @2.534s\n                  \u2514\u2500local-fs-pre.target @651ms\n                    \u2514\u2500systemd-tmpfiles-setup-dev.service @645ms +5ms\n                      \u2514\u2500systemd-tmpfiles-setup-dev-early.service @585ms +21ms\n                        \u2514\u2500kmod-static-nodes.service @493ms +54ms\n                          \u2514\u2500systemd-journald.socket @455ms\n                            \u2514\u2500-.mount @411ms\n                              \u2514\u2500-.slice @411ms"
+    },
+    {
+      "boot_index": 6,
+      "boot_id": "56685ad2-276e-4ab7-87df-f028db4e0b08",
+      "kernel_to_userspace_s": 1.631239,
+      "kernel_to_recorder_exec_s": 4.273689,
+      "kernel_to_recording_s": 4.303379,
+      "critical_chain": "The time when unit became active or started is printed after the \"@\" character.\nThe time the unit took to start is printed after the \"+\" character.\n\nsilvasonic-recorder@0869-0389-VM000001.service +9ms\n\u2514\u2500sound.target @2.640s\n  \u2514\u2500alsa-restore.service @2.610s +16ms\n    \u2514\u2500basic.target @1.827s\n      \u2514\u2500sockets.target @1.827s\n        \u2514\u2500uuidd.socket @1.826s\n          \u2514\u2500sysinit.target @1.818s\n            \u2514\u2500apparmor.service @1.708s +109ms\n              \u2514\u2500local-fs.target @1.705s\n                \u2514\u2500run-user-0.mount @2.669s\n                  \u2514\u2500local-fs-pre.target @816ms\n                    \u2514\u2500systemd-tmpfiles-setup-dev.service @807ms +8ms\n                      \u2514\u2500systemd-tmpfiles-setup-dev-early.service @697ms +57ms\n                        \u2514\u2500kmod-static-nodes.service @607ms +67ms\n                          \u2514\u2500systemd-journald.socket @548ms\n                            \u2514\u2500system.slice @476ms\n                              \u2514\u2500-.slice @476ms"
+    },
+    {
+      "boot_index": 7,
+      "boot_id": "beba7cfe-2365-405a-9c84-bb16e1e15ad4",
+      "kernel_to_userspace_s": 1.730653,
+      "kernel_to_recorder_exec_s": 4.295078,
+      "kernel_to_recording_s": 4.322688,
+      "critical_chain": "The time when unit became active or started is printed after the \"@\" character.\nThe time the unit took to start is printed after the \"+\" character.\n\nsilvasonic-recorder@0869-0389-VM000001.service +18ms\n\u2514\u2500sound.target @2.561s\n  \u2514\u2500alsa-restore.service @2.538s +21ms\n    \u2514\u2500basic.target @1.795s\n      \u2514\u2500sockets.target @1.794s\n        \u2514\u2500uuidd.socket @1.793s\n          \u2514\u2500sysinit.target @1.787s\n            \u2514\u2500apparmor.service @1.678s +108ms\n              \u2514\u2500local-fs.target @1.673s\n                \u2514\u2500run-user-0.mount @2.628s\n                  \u2514\u2500local-fs-pre.target @763ms\n                    \u2514\u2500systemd-tmpfiles-setup-dev.service @751ms +10ms\n                      \u2514\u2500systemd-tmpfiles-setup-dev-early.service @693ms +12ms\n                        \u2514\u2500kmod-static-nodes.service @580ms +57ms\n                          \u2514\u2500systemd-journald.socket @537ms\n                            \u2514\u2500-.mount @449ms\n                              \u2514\u2500-.slice @449ms"
+    },
+    {
+      "boot_index": 8,
+      "boot_id": "9a8c47ab-498d-44ad-a9a3-a1769b0e4f27",
+      "kernel_to_userspace_s": 1.585749,
+      "kernel_to_recorder_exec_s": 3.986425,
+      "kernel_to_recording_s": 4.019281,
+      "critical_chain": "The time when unit became active or started is printed after the \"@\" character.\nThe time the unit took to start is printed after the \"+\" character.\n\nsilvasonic-recorder@0869-0389-VM000001.service +25ms\n\u2514\u2500sound.target @2.399s\n  \u2514\u2500alsa-restore.service @2.381s +17ms\n    \u2514\u2500basic.target @1.677s\n      \u2514\u2500sockets.target @1.676s\n        \u2514\u2500uuidd.socket @1.676s\n          \u2514\u2500sysinit.target @1.670s\n            \u2514\u2500apparmor.service @1.578s +90ms\n              \u2514\u2500local-fs.target @1.576s\n                \u2514\u2500run-user-0.mount @2.531s\n                  \u2514\u2500local-fs-pre.target @647ms\n                    \u2514\u2500systemd-tmpfiles-setup-dev.service @636ms +9ms\n                      \u2514\u2500systemd-tmpfiles-setup-dev-early.service @577ms +18ms\n                        \u2514\u2500kmod-static-nodes.service @485ms +52ms\n                          \u2514\u2500systemd-journald.socket @446ms\n                            \u2514\u2500system.slice @404ms\n                              \u2514\u2500-.slice @404ms"
+    },
+    {
+      "boot_index": 9,
+      "boot_id": "af58681d-78dd-4a52-bd17-61fbe89e8bd7",
+      "kernel_to_userspace_s": 1.602911,
+      "kernel_to_recorder_exec_s": 3.990298,
+      "kernel_to_recording_s": 4.020607,
+      "critical_chain": "The time when unit became active or started is printed after the \"@\" character.\nThe time the unit took to start is printed after the \"+\" character.\n\nsilvasonic-recorder@0869-0389-VM000001.service +25ms\n\u2514\u2500sound.target @2.386s\n  \u2514\u2500alsa-restore.service @2.360s +24ms\n    \u2514\u2500basic.target @1.638s\n      \u2514\u2500sockets.target @1.637s\n        \u2514\u2500uuidd.socket @1.637s\n          \u2514\u2500sysinit.target @1.630s\n            \u2514\u2500apparmor.service @1.504s +124ms\n              \u2514\u2500local-fs.target @1.499s\n                \u2514\u2500run-user-0.mount @2.560s\n                  \u2514\u2500local-fs-pre.target @577ms\n                    \u2514\u2500systemd-tmpfiles-setup-dev.service @563ms +12ms\n                      \u2514\u2500systemd-tmpfiles-setup-dev-early.service @501ms +16ms\n                        \u2514\u2500kmod-static-nodes.service @400ms +63ms\n                          \u2514\u2500systemd-journald.socket @357ms\n                            \u2514\u2500system.slice @303ms\n                              \u2514\u2500-.slice @303ms"
+    },
+    {
+      "boot_index": 10,
+      "boot_id": "0daf9219-78c9-4bf3-8512-f531415bd675",
+      "kernel_to_userspace_s": 1.593859,
+      "kernel_to_recorder_exec_s": 3.97198,
+      "kernel_to_recording_s": 3.998731,
+      "critical_chain": "The time when unit became active or started is printed after the \"@\" character.\nThe time the unit took to start is printed after the \"+\" character.\n\nsilvasonic-recorder@0869-0389-VM000001.service +16ms\n\u2514\u2500sound.target @2.376s\n  \u2514\u2500alsa-restore.service @2.357s +18ms\n    \u2514\u2500basic.target @1.657s\n      \u2514\u2500sockets.target @1.657s\n        \u2514\u2500uuidd.socket @1.656s\n          \u2514\u2500sysinit.target @1.650s\n            \u2514\u2500apparmor.service @1.557s +92ms\n              \u2514\u2500local-fs.target @1.555s\n                \u2514\u2500run-user-0.mount @2.512s\n                  \u2514\u2500local-fs-pre.target @630ms\n                    \u2514\u2500systemd-tmpfiles-setup-dev.service @622ms +6ms\n                      \u2514\u2500systemd-tmpfiles-setup-dev-early.service @552ms +25ms\n                        \u2514\u2500kmod-static-nodes.service @473ms +47ms\n                          \u2514\u2500systemd-journald.socket @431ms\n                            \u2514\u2500-.mount @384ms\n                              \u2514\u2500-.slice @384ms"
+    }
+  ]
+}

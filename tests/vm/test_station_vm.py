@@ -52,7 +52,9 @@ pytestmark = pytest.mark.vm
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _STATION_DB = "/var/lib/silvasonic/database/silvasonic.db"
 _MIGRATION_JOURNAL = "/var/lib/silvasonic/database/migration-journal.json"
-_VM_HOOK_PATH = "/run/vm-hooks:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+# Not below /run: Debian mounts it noexec, and a hook there is passed over without a word.
+_VM_HOOK_DIR = "/usr/local/lib/silvasonic-vm/hooks"
+_VM_HOOK_PATH = f"{_VM_HOOK_DIR}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 
 #: How long the background installer may take to reach its migration. Unpacking a release syncs
@@ -238,6 +240,10 @@ def _assert_accepted(vm: StationVm) -> None:
     assert rc == 0 and doc.get("ok") is True, json.dumps(failed, indent=1)
 
 
+#: As a program is found: ``access(2)`` knows a noexec mount, a shell's ``command -v`` does not.
+_WHICH_PY = "import shutil, sys; print(shutil.which(sys.argv[1], path=sys.argv[2]))"
+
+
 def _install_vm_kill_hook(
     vm: StationVm,
     *,
@@ -245,15 +251,19 @@ def _install_vm_kill_hook(
     real_binary: str,
     config: Mapping[str, str],
 ) -> str:
-    """Place ``kill_hook.sh`` (reused from ``station_box``) into ephemeral ``/run/vm-hooks/``."""
+    """Place ``kill_hook.sh`` (reused from ``station_box``) into the VM and prove it can run."""
     vm.exec(["test", "-x", real_binary], check=True)
     hook_text = (BOX_ASSETS_DIR / "kill_hook.sh").read_text(encoding="utf-8")
-    hook_path = f"/run/vm-hooks/{binary_name}"
+    hook_path = f"{_VM_HOOK_DIR}/{binary_name}"
     vm.write_file(hook_path, hook_text, mode=0o755, owner="root:root")
     conf_lines = [f"BOX_HOOK_REAL={shlex.quote(real_binary)}"]
     for key, value in sorted(config.items()):
         conf_lines.append(f"{key}={shlex.quote(value)}")
     vm.write_file(f"{hook_path}.conf", "\n".join(conf_lines) + "\n", mode=0o644, owner="root:root")
+    found = vm.exec(
+        ["python3", "-I", "-c", _WHICH_PY, binary_name, _VM_HOOK_PATH], check=True
+    ).stdout.strip()
+    assert found == hook_path, f"{binary_name} resolves to {found!r}, not to the hook"
     return hook_path
 
 
