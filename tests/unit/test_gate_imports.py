@@ -138,6 +138,11 @@ RULES = (
         ("podman", "redis", "silvasonic.core.redis"),
     ),
     Rule(
+        "the Controller seeder does not import worker_registry",
+        ("silvasonic.controller.seeder",),
+        ("silvasonic.controller.worker_registry",),
+    ),
+    Rule(
         "the fleet server imports no station model, settings schema or core.redis",
         ("silvasonic.fleet",),
         (

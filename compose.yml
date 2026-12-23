@@ -121,6 +121,9 @@ services:
       SILVASONIC_NETWORK: silvasonic-net
       SILVASONIC_REDIS_URL: redis://redis:6379/0
       SILVASONIC_CONTROLLER_PORT: "9100"  # Container port; .env picks the host port
+      # NativeControllerService opens no TCP port by default (ADR-0042 §2.4);
+      # Compose probes http://localhost:9100/healthy so it enables HTTP health here.
+      SILVASONIC_HEALTH_HTTP_ENABLED: "true"
       SILVASONIC_DB_PATH: /data/database/silvasonic.db
       SILVASONIC_RECORDER_CONFIG_DIR: /data/config/recorder
       SILVASONIC_RUNTIME_PATH: /run/silvasonic

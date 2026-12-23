@@ -157,6 +157,7 @@ class TestNativeControllerLifecycleIntegration:
     def test_recorder_config_and_markers_survive_controller_restart_and_sigkill(
         self,
         tmp_path: Path,
+        tmp_path_factory: pytest.TempPathFactory,
         station_db: Path,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
@@ -174,26 +175,32 @@ class TestNativeControllerLifecycleIntegration:
         ro_cwd.chmod(0o555)
         monkeypatch.chdir(ro_cwd)
         try:
-            self._run_restart_and_sigkill_continuity(tmp_path, station_db)
+            self._run_restart_and_sigkill_continuity(tmp_path, tmp_path_factory, station_db)
         finally:
             ro_cwd.chmod(0o755)
 
     def _run_restart_and_sigkill_continuity(
         self,
         tmp_path: Path,
+        tmp_path_factory: pytest.TempPathFactory,
         station_db: Path,
     ) -> None:
         data_root = tmp_path / "station-data"
         runtime_dir = tmp_path / "run"
         runtime_dir.mkdir(parents=True)
+        logs_dir = tmp_path / "controller-logs"
+        logs_dir.mkdir(parents=True)
         instance_id = "0869-0389-TEST0001CONT"
         cfg_file = data_root / "config" / "recorder" / f"{instance_id}.json"
         birdnet_marker = data_root / "config" / "modules" / "birdnet.enabled"
 
-        tmp_root = Path.cwd() / ".tmp"
-        tmp_root.mkdir(exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix="ctrl-cont-", dir=tmp_root) as sock_dir:
-            sock_path = str(Path(sock_dir) / "n.sock")
+        # Place the AF_UNIX notify socket inside pytest's basetemp (never cwd) with
+        # a short name to stay well below Linux's 108-byte sun_path limit.
+        sock_parent = tmp_path_factory.getbasetemp()
+        if len(str(sock_parent)) > 88 and sock_parent.parent.is_dir():
+            sock_parent = sock_parent.parent
+        with tempfile.TemporaryDirectory(prefix="sn-", dir=sock_parent) as sock_dir:
+            sock_path = str(Path(sock_dir) / "s")
             with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
                 sock.bind(sock_path)
                 sock.settimeout(0.2)
@@ -235,15 +242,26 @@ class TestNativeControllerLifecycleIntegration:
                         sock.settimeout(0.2)
                     return out
 
-                def _start_and_wait_ready() -> subprocess.Popen[str]:
+                def _format_logs(stdout_log: Path, stderr_log: Path) -> str:
+                    err = stderr_log.read_text(encoding="utf-8", errors="replace")
+                    out = stdout_log.read_text(encoding="utf-8", errors="replace")
+                    return f"{err}\n{out}"
+
+                run_counter = 0
+
+                def _start_and_wait_ready() -> tuple[subprocess.Popen[bytes], Path, Path]:
+                    nonlocal run_counter
+                    run_counter += 1
+                    stdout_log = logs_dir / f"ctrl_{run_counter}.stdout.log"
+                    stderr_log = logs_dir / f"ctrl_{run_counter}.stderr.log"
                     _drain()
-                    proc = subprocess.Popen(
-                        [sys.executable, "-c", _CONTINUITY_HARNESS],
-                        env=base_env,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                        text=True,
-                    )
+                    with stdout_log.open("wb") as out_fh, stderr_log.open("wb") as err_fh:
+                        proc = subprocess.Popen(
+                            [sys.executable, "-c", _CONTINUITY_HARNESS],
+                            env=base_env,
+                            stdout=out_fh,
+                            stderr=err_fh,
+                        )
                     deadline = time.monotonic() + 15.0
                     seen: list[bytes] = []
                     while time.monotonic() < deadline:
@@ -251,18 +269,19 @@ class TestNativeControllerLifecycleIntegration:
                             data = sock.recv(1024)
                         except TimeoutError:
                             if proc.poll() is not None:
-                                out, err = proc.communicate(timeout=2.0)
                                 raise AssertionError(
-                                    f"Controller exited early ({proc.returncode}): {err}\n{out}"
+                                    f"Controller exited early ({proc.returncode}): "
+                                    f"{_format_logs(stdout_log, stderr_log)}"
                                 ) from None
                             continue
                         seen.append(data)
                         if data == b"READY=1":
-                            return proc
+                            return proc, stdout_log, stderr_log
                     proc.kill()
-                    out, err = proc.communicate(timeout=5.0)
+                    proc.wait(timeout=5.0)
                     raise AssertionError(
-                        f"Timed out waiting for READY=1; seen={seen}\n{err}\n{out}"
+                        f"Timed out waiting for READY=1; seen={seen}\n"
+                        f"{_format_logs(stdout_log, stderr_log)}"
                     )
 
                 def _wait_for_files() -> None:
@@ -274,7 +293,7 @@ class TestNativeControllerLifecycleIntegration:
                     raise AssertionError("Controller did not write config and worker marker")
 
                 # 1. Boot Controller #1 -> writes config (rev 1) and birdnet.enabled.
-                p1 = _start_and_wait_ready()
+                p1, out1, err1 = _start_and_wait_ready()
                 try:
                     _wait_for_files()
                     # Wait for at least one main-loop reconcile cycle.
@@ -287,12 +306,12 @@ class TestNativeControllerLifecycleIntegration:
 
                     # 2. Clean SIGTERM stop leaves both files untouched on disk.
                     p1.send_signal(signal.SIGTERM)
-                    out1, err1 = p1.communicate(timeout=10.0)
-                    assert p1.returncode == 0, f"{err1}\n{out1}"
+                    p1.wait(timeout=10.0)
+                    assert p1.returncode == 0, _format_logs(out1, err1)
                 finally:
                     if p1.poll() is None:
                         p1.kill()
-                        p1.communicate(timeout=5.0)
+                        p1.wait(timeout=5.0)
 
                 assert cfg_file.read_bytes() == cfg_bytes
                 assert cfg_file.stat().st_ino == cfg_stat.st_ino
@@ -301,7 +320,7 @@ class TestNativeControllerLifecycleIntegration:
                 assert birdnet_marker.stat().st_ino == marker_stat.st_ino
 
                 # 3. Boot Controller #2 (restart) -> adopts files without rewriting, then SIGKILL.
-                p2 = _start_and_wait_ready()
+                p2, _out2, _err2 = _start_and_wait_ready()
                 try:
                     time.sleep(0.3)
                     assert cfg_file.read_bytes() == cfg_bytes
@@ -312,12 +331,12 @@ class TestNativeControllerLifecycleIntegration:
 
                     # Abrupt SIGKILL must leave config and marker intact on disk.
                     p2.kill()
-                    p2.communicate(timeout=5.0)
+                    p2.wait(timeout=5.0)
                     assert p2.returncode == -signal.SIGKILL
                 finally:
                     if p2.poll() is None:
                         p2.kill()
-                        p2.communicate(timeout=5.0)
+                        p2.wait(timeout=5.0)
 
                 assert cfg_file.read_bytes() == cfg_bytes
                 assert cfg_file.stat().st_ino == cfg_stat.st_ino
@@ -326,7 +345,7 @@ class TestNativeControllerLifecycleIntegration:
                 assert birdnet_marker.stat().st_ino == marker_stat.st_ino
 
                 # 4. Boot Controller #3 after SIGKILL -> adopts without rewrite, exits cleanly.
-                p3 = _start_and_wait_ready()
+                p3, out3, err3 = _start_and_wait_ready()
                 try:
                     time.sleep(0.3)
                     assert cfg_file.read_bytes() == cfg_bytes
@@ -337,9 +356,9 @@ class TestNativeControllerLifecycleIntegration:
                     assert birdnet_marker.stat().st_ino == marker_stat.st_ino
 
                     p3.send_signal(signal.SIGTERM)
-                    out3, err3 = p3.communicate(timeout=10.0)
-                    assert p3.returncode == 0, f"{err3}\n{out3}"
+                    p3.wait(timeout=10.0)
+                    assert p3.returncode == 0, _format_logs(out3, err3)
                 finally:
                     if p3.poll() is None:
                         p3.kill()
-                        p3.communicate(timeout=5.0)
+                        p3.wait(timeout=5.0)
