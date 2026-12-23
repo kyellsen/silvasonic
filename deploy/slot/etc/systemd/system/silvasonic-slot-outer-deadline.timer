@@ -1,0 +1,21 @@
+# Silvasonic A/B slot outer trial deadline timer (ADR-0044 §5.5).
+#
+# Starts before any filesystem check (DefaultDependencies=no) and counts one
+# hour from kernel start (OnBootSec=3600s) so an unbounded fsck on /data cannot
+# strand a trial boot forever. Triggers silvasonic-slot-outer-deadline.service,
+# which forces a reboot unless the boot is not a trial or is already confirmed.
+
+[Unit]
+Description=Silvasonic A/B Slot Outer Trial Deadline Timer (1 h from kernel start)
+Documentation=https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0044-rollout-and-updates.md
+DefaultDependencies=no
+Conflicts=shutdown.target
+Before=shutdown.target
+
+[Timer]
+OnBootSec=3600s
+AccuracySec=1s
+Unit=silvasonic-slot-outer-deadline.service
+
+[Install]
+WantedBy=sysinit.target

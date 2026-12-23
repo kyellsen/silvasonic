@@ -248,9 +248,12 @@ class TestR1ImageAssembly:
     def test_overlay_trees_exposes_single_line_extension_point_for_ab2(
         self, tmp_path: Path
     ) -> None:
-        assert tuple(build_image.ROOT_OVERLAY_TREES) == (Path("deploy/image/rootfs"),)
+        assert tuple(build_image.ROOT_OVERLAY_TREES) == (
+            Path("deploy/image/rootfs"),
+            Path("deploy/slot"),
+        )
 
-        # Simulate AB2 adding one extra tree (`deploy/slot`) alongside `deploy/image/rootfs`.
+        # One extra tree (`deploy/slot`) alongside `deploy/image/rootfs`.
         fake_repo = tmp_path / "repo"
         (fake_repo / "deploy" / "image" / "rootfs" / "etc").mkdir(parents=True)
         (fake_repo / "deploy" / "image" / "rootfs" / "etc" / "hostname").write_text(
@@ -300,9 +303,13 @@ class TestR1ImageAssembly:
         (root / "etc" / "ssh").mkdir(parents=True, exist_ok=True)
         (root / "etc" / "ssh" / "ssh_host_ed25519_key").write_text("PRIVATE\n", encoding="utf-8")
 
+        (root / "var" / "lib" / "dbus").mkdir(parents=True)
+        (root / "var" / "lib" / "dbus" / "machine-id").write_text("0" * 32 + "\n", "utf-8")
+
         # Before cleanup, static checks MUST fail on every one of those leftovers.
         before = build_image.check_root_static(root, arch="arm64", check_fstab_generator=False)
-        assert len(before) >= 6
+        assert len(before) >= 7
+        assert any("/var/lib/dbus/machine-id" in finding for finding in before)
 
         build_image.cleanup_root_after_install(root, entries)
 
@@ -317,6 +324,7 @@ class TestR1ImageAssembly:
         assert (root / "etc" / "localtime").is_symlink()
         assert os.readlink(root / "etc" / "localtime") == "/usr/share/zoneinfo/UTC"
         assert (root / "etc" / "machine-id").read_bytes() == b""
+        assert os.readlink(root / "var" / "lib" / "dbus" / "machine-id") == "/etc/machine-id"
 
         after = build_image.check_root_static(root, arch="arm64", check_fstab_generator=False)
         assert after == []
@@ -332,6 +340,10 @@ class TestR1ImageAssembly:
         dest = build_image.install_slot_keyring(root, pub)
         assert dest == root / "usr" / "share" / "silvasonic" / "slot-keyring.pem"
         assert dest.read_text(encoding="utf-8") == pub.read_text(encoding="utf-8")
+        # The switcher of the same image must look for the key where the build puts it.
+        switcher = _ROOT / "deploy/slot/usr/local/libexec/silvasonic_slot"
+        for module in ("cli.py", "switcher.py"):
+            assert f'"/{dest.relative_to(root)}"' in (switcher / module).read_text(encoding="utf-8")
 
         priv = tmp_path / "bad.pem"
         priv.write_text(

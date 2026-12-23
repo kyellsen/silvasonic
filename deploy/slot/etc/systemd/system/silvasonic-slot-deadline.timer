@@ -1,0 +1,18 @@
+# Silvasonic A/B slot trial confirmation deadline timer (ADR-0044 §5.5).
+#
+# Independent safety net behind silvasonic-slot-confirm.service: starts after
+# local-fs.target (so a slow fsck of /data never consumes this budget) and
+# triggers a plain reboot at 600 s unless /run/silvasonic-slot/confirmed exists.
+
+[Unit]
+Description=Silvasonic A/B Slot Confirmation Deadline Timer (600 s after local-fs)
+Documentation=https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0044-rollout-and-updates.md
+After=local-fs.target
+
+[Timer]
+OnActiveSec=600s
+AccuracySec=1s
+Unit=silvasonic-slot-deadline.service
+
+[Install]
+WantedBy=timers.target
