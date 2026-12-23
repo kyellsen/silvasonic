@@ -52,7 +52,8 @@ The packages, their files, proofs, tiers and order are [ADR-0044 §5.8](../../ad
 
 ### Tasks
 
-- [ ] ADR-0056 P3 (user 450, directories, mount dependencies), then P6b (the workers' memory class at boot)
+- [x] ADR-0056 P3 (user 450, directories, mount dependencies), merged 2026-12-23
+- [ ] ADR-0056 P6b (the workers' memory class at boot)
 - [ ] AB1: the image build — a root from pinned Debian and Raspberry Pi packages plus the installer into that root, read-only, with its boot tree (ADR-0044 §5.3)
 - [ ] AB2: the slot bundle (contract `slot-bundle`, signed) and the switcher `silvasonic-slot` with its guard, confirmation and deadline (ADR-0044 §5.4, §5.5)
 - [ ] AB3: the station VM with a stand-in boot loader, and the slot rehearsal in it (ADR-0044 §5.7; ADR-0056 §6.3)
