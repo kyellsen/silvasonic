@@ -22,6 +22,7 @@ from silvasonic.test_utils.station_vm.image import (
     resolve_debian_cloud_pins,
     validate_cloud_image_pin,
 )
+from silvasonic.test_utils.station_vm.slot_rehearsal import prepare_slot_rehearsal
 from silvasonic.test_utils.station_vm.vm import (
     detect_kvm,
     ensure_builder_images_pulled,
@@ -55,6 +56,16 @@ def main(argv: list[str] | None = None) -> int:
         "--write",
         action="store_true",
         help="Update station_vm/assets/cloud_image_pins.json in place.",
+    )
+    p_slots = sub.add_parser(
+        "build-slots",
+        help="Build cached A/B slot images, test certs, signed bundles, and base GPT disk.",
+    )
+    p_slots.add_argument("--arch", default=None, help="Target architecture (amd64 or arm64).")
+    p_slots.add_argument(
+        "--offline",
+        action="store_true",
+        help="Build slot images using only the already-populated APT cache.",
     )
     sub.add_parser("print-keys", help="Print content keys for base image, slot image, and bundle.")
     args = parser.parse_args(argv)
@@ -100,6 +111,33 @@ def main(argv: list[str] | None = None) -> int:
                         "base_image_key": base_key,
                         "slot_image_key": slot_key,
                         "bundle_content_key": compute_bundle_content_key(repo_root, arch=arch),
+                    },
+                    indent=2,
+                )
+            )
+            return 0
+
+        if args.command == "build-slots":
+            prepared = prepare_slot_rehearsal(
+                repo_root,
+                arch=arch,
+                offline_image_cache=bool(args.offline),
+            )
+            print(
+                json.dumps(
+                    {
+                        "arch": prepared.arch,
+                        "platform": prepared.platform,
+                        "kvm": detect_kvm(target_arch=prepared.arch),
+                        "rehearsal_dir": str(prepared.rehearsal_dir),
+                        "base_disk": str(prepared.base_disk),
+                        "ssh_key": str(prepared.ssh_private_key),
+                        "signing_cert": str(prepared.signing_cert),
+                        "bundle_b_same": str(prepared.bundle_b_same),
+                        "bundle_b_schema": str(prepared.bundle_b_schema),
+                        "bundle_unsigned": str(prepared.bundle_unsigned),
+                        "bundle_foreign": str(prepared.bundle_foreign),
+                        "bundle_tampered": str(prepared.bundle_tampered),
                     },
                     indent=2,
                 )
