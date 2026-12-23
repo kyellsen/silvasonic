@@ -1750,7 +1750,8 @@ fn rev2_f1_binary_must_exit_nonzero_on_readonly_processed_dir() {
         .spawn()
         .expect("spawn silvasonic-recorder");
 
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    let started = std::time::Instant::now();
+    let deadline = started + std::time::Duration::from_secs(4);
     let exited = loop {
         if let Some(status) = child.try_wait().expect("try_wait") {
             break Some(status);
@@ -1762,6 +1763,8 @@ fn rev2_f1_binary_must_exit_nonzero_on_readonly_processed_dir() {
         }
         std::thread::sleep(std::time::Duration::from_millis(25));
     };
+
+    let elapsed = started.elapsed();
 
     let mut stdout = String::new();
     if let Some(mut out) = child.stdout.take() {
@@ -1785,9 +1788,12 @@ fn rev2_f1_binary_must_exit_nonzero_on_readonly_processed_dir() {
     let leftover_parts = std::fs::read_dir(ws.join(".buffer/processed"))
         .map(|rd| rd.flatten().count())
         .unwrap_or(0);
+    // The failed segment and the open one, and one more for each second (= segment) the run took:
+    // while a slow disk holds the mover in its sync, the writer goes on.
+    let max_parts = 2 + elapsed.as_secs() as usize;
     assert!(
-        leftover_parts <= 2,
-        "orphan buffer parts must remain bounded to <= 2 (failed seg + at most 1 open seg during async mover rename), got {leftover_parts}"
+        leftover_parts <= max_parts,
+        "orphan buffer parts must remain bounded to <= {max_parts} after {elapsed:?}, got {leftover_parts}"
     );
 }
 

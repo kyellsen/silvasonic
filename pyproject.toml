@@ -113,7 +113,7 @@ target-version = "py314"
 # them with `python3`, CI on ubuntu-latest and the station run them there. That
 # is 3.12 on ubuntu-24.04: keep ruff from writing newer syntax (e.g. 3.14's
 # `except A, B:`) into them. What must parse newer code runs under `uv run`.
-per-file-target-version = { "scripts/**" = "py312", "deploy/convert/**" = "py313", "deploy/slot/**" = "py311", "packages/test-utils/src/silvasonic/test_utils/station_vm/assets/**" = "py313", "packages/test-utils/src/silvasonic/test_utils/station_box/assets/**" = "py313" }
+per-file-target-version = { "scripts/**" = "py312", "deploy/slot/**" = "py311", "packages/test-utils/src/silvasonic/test_utils/station_vm/assets/**" = "py313", "packages/test-utils/src/silvasonic/test_utils/station_box/assets/**" = "py313", "deploy/convert/**" = "py313" }
 exclude = [
     ".git",
     ".ruff_cache",
