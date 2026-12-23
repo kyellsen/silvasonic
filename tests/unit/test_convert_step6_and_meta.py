@@ -36,6 +36,7 @@ def _make_gpt_disk_and_state(
     common = _import_convert("_convert.common")
     gpt = _import_convert("_convert.gpt")
 
+    tmp_path.mkdir(parents=True, exist_ok=True)
     disk_img = tmp_path / "disk.img"
     total_sectors = 200_000
     sector_size = 512

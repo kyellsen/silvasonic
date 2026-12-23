@@ -177,7 +177,7 @@ class StepSpec:
     implemented: bool = True
 
 
-#: Registry of conversion steps; AB4b adds steps 6..12 with ``implemented=True``.
+#: Registry of all conversion steps (ADR-0044 §5.6, steps 0 to 12).
 STEP_REGISTRY: tuple[StepSpec, ...] = (
     StepSpec(0, "step0", "Prepare and read-only inventory", has_rollback=False),
     StepSpec(1, "step1", "Dry run of the memory system", has_rollback=False),
@@ -185,6 +185,13 @@ STEP_REGISTRY: tuple[StepSpec, ...] = (
     StepSpec(3, "step3", "Thin tail and shrink ext4 filesystem", has_rollback=True),
     StepSpec(4, "step4", "Leave MBR identifier (UUID root & fstab)", has_rollback=True),
     StepSpec(5, "step5", "Write 6-partition GPT in atomic order", has_rollback=True),
+    StepSpec(6, "step6", "Today's system becomes slot A", has_rollback=True),
+    StepSpec(7, "step7", "Stage A/B image into slot B and data layout", has_rollback=True),
+    StepSpec(8, "step8", "Run firmware trials on slot B", has_rollback=False),
+    StepSpec(9, "step9", "Clean rewrite of slot B, activate, and commit", has_rollback=True),
+    StepSpec(10, "step10", "First switcher update into slot A", has_rollback=True),
+    StepSpec(11, "step11", "Retire today's system by atomic renames", has_rollback=True),
+    StepSpec(12, "step12", "Remove retired legacy-root and legacy-boot", has_rollback=False),
 )
 
 
