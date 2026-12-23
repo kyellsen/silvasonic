@@ -358,7 +358,7 @@ class TestStep1DryRunReadOnlyAndTimerUntouched:
         self, tmp_path: Path
     ) -> None:
         """H3: Staged state is under /etc/silvasonic-convert (not /run) and survives reboot."""
-        common, _, _, memroot, step1, gpt = _import_modules()
+        common, _, _, _memroot, step1, gpt = _import_modules()
         ext4_mod = importlib.import_module("_convert.ext4")
         step3 = importlib.import_module("_convert.step3")
 
@@ -519,7 +519,7 @@ class TestStep1DryRunReadOnlyAndTimerUntouched:
     def test_h4_memroot_copies_unit_graph_derived_execs_sshd_session_shell_and_sudo(
         self, tmp_path: Path
     ) -> None:
-        """H4: Memory root derives systemd unit graph, ExecStart binaries, sshd-session, shell, sudo."""
+        """H4: Memory root derives unit graph, ExecStart binaries, sshd-session, shell, sudo."""
         _, _, _, memroot, _, _ = _import_modules()
         root = _make_minimal_root_for_memroot(tmp_path)
 

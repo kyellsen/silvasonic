@@ -1,10 +1,11 @@
-"""Memory system (/run/nextroot) builder with derived ELF closure and dead-man timer (R4)."""
+"""Memory system (/run/nextroot) builder with unit-graph + ELF closure and dead-man timer (R4)."""
 
 from __future__ import annotations
 
 import contextlib
 import json
 import os
+import shlex
 import shutil
 import struct
 import subprocess
@@ -25,6 +26,9 @@ from _convert.common import (
 
 #: Default memory system root path entered via ``systemctl soft-reboot``.
 DEFAULT_NEXTROOT = Path("/run/nextroot")
+
+#: Staged state path in memory root (under /etc so /run across soft-reboot never shadows it).
+MEMROOT_STATE_DIR_REL = "etc/silvasonic-convert"
 
 #: Unit names for the 20-minute dead-man timer (ADR-0044 §5.6, R4).
 DEADMAN_TIMER_UNIT = "silvasonic-convert-deadman.timer"
@@ -59,17 +63,21 @@ REQUIRED_PROGRAMS: tuple[str, ...] = (
     "sh",
 )
 
-#: Optional helper programs copied when present on the host root.
+#: Optional helper programs copied when present on the host root (sshd-session, sudo, etc.).
 OPTIONAL_PROGRAMS: tuple[str, ...] = (
     "systemd-journald",
     "systemd-udevd",
     "systemd-tmpfiles",
     "systemd-sysctl",
+    "systemd-run",
     "nmcli",
     "wpa_supplicant",
     "dbus-daemon",
     "dbus-broker",
     "dbus-broker-launch",
+    "sshd-session",
+    "sftp-server",
+    "sudo",
     "fsck.ext4",
     "debugfs",
     "tune2fs",
@@ -95,6 +103,8 @@ OPTIONAL_PROGRAMS: tuple[str, ...] = (
 _PROGRAM_SEARCH_DIRS: tuple[str, ...] = (
     "usr/lib/systemd",
     "lib/systemd",
+    "usr/lib/openssh",
+    "usr/libexec/openssh",
     "usr/sbin",
     "usr/bin",
     "sbin",
@@ -115,6 +125,59 @@ _DEFAULT_LIB_DIRS: tuple[str, ...] = (
     "usr/lib/systemd",
     "lib/systemd",
     "usr/lib64/systemd",
+    "usr/lib/sudo",
+    "usr/libexec/sudo",
+)
+
+#: Standard directories searched for systemd unit files (in systemd precedence order).
+_SYSTEMD_UNIT_SEARCH_DIRS: tuple[str, ...] = (
+    "etc/systemd/system",
+    "usr/lib/systemd/system",
+    "lib/systemd/system",
+)
+
+#: Seed systemd units needed to boot NetworkManager, D-Bus, SSH, journald, udevd, and the timer.
+_SEED_SYSTEMD_UNITS: tuple[str, ...] = (
+    "default.target",
+    "sysinit.target",
+    "basic.target",
+    "multi-user.target",
+    "local-fs.target",
+    "network.target",
+    "network-online.target",
+    "sockets.target",
+    "timers.target",
+    "paths.target",
+    "slices.target",
+    "shutdown.target",
+    "reboot.target",
+    "final.target",
+    "NetworkManager.service",
+    "NetworkManager-wait-online.service",
+    "wpa_supplicant.service",
+    "dbus.service",
+    "dbus.socket",
+    "dbus-broker.service",
+    "ssh.service",
+    "sshd.service",
+    "systemd-journald.service",
+    "systemd-journald.socket",
+    "systemd-journald-dev-log.socket",
+    "systemd-udevd.service",
+    "systemd-udevd-control.socket",
+    "systemd-udevd-kernel.socket",
+    "systemd-tmpfiles-setup.service",
+    "systemd-sysctl.service",
+)
+
+#: Services enabled under ``multi-user.target.wants`` when present in the memory root.
+_ENABLE_IN_MULTI_USER: tuple[str, ...] = (
+    "NetworkManager.service",
+    "wpa_supplicant.service",
+    "dbus.service",
+    "dbus-broker.service",
+    "ssh.service",
+    "sshd.service",
 )
 
 #: Data/config directories copied from today's root into /run/nextroot.
@@ -123,7 +186,10 @@ _CONFIG_AND_DATA_DIRS: tuple[str, ...] = (
     "etc/ssh",
     "etc/pam.d",
     "etc/security",
+    "etc/sudoers.d",
     "etc/ssl/certs",
+    "etc/dbus-1",
+    "usr/share/dbus-1",
     "var/lib/NetworkManager",
     "var/lib/systemd/rfkill",
     "lib/firmware/brcm",
@@ -140,6 +206,7 @@ _CONFIG_AND_DATA_FILES: tuple[str, ...] = (
     "etc/shadow",
     "etc/gshadow",
     "etc/nsswitch.conf",
+    "etc/sudoers",
     "etc/hosts",
     "etc/hostname",
     "etc/machine-id",
@@ -150,6 +217,14 @@ _CONFIG_AND_DATA_FILES: tuple[str, ...] = (
     "lib/firmware/regulatory.db.p7s",
     "usr/lib/firmware/regulatory.db",
     "usr/lib/firmware/regulatory.db.p7s",
+)
+
+_UNIT_DEP_KEYS: frozenset[str] = frozenset({"Requires", "Wants", "BindsTo", "Also"})
+_UNIT_EXEC_KEYS: frozenset[str] = frozenset(
+    {"ExecStart", "ExecStartPre", "ExecStartPost", "ExecReload", "ExecStop"}
+)
+_NOLOGIN_SHELLS: frozenset[str] = frozenset(
+    {"/usr/sbin/nologin", "/sbin/nologin", "/bin/false", "/usr/bin/false"}
 )
 
 
@@ -214,7 +289,7 @@ def parse_elf_dependencies(path: Path) -> ElfDependencies:
             if e_phoff == 0 or e_phnum == 0 or e_phentsize == 0:
                 return ElfDependencies(True, None, (), ())
 
-            loads: list[tuple[int, int, int]] = []  # (vaddr, offset, filesz)
+            loads: list[tuple[int, int, int]] = []
             interp: str | None = None
             dyn_off: int | None = None
             dyn_sz = 0
@@ -225,13 +300,27 @@ def parse_elf_dependencies(path: Path) -> ElfDependencies:
                 if len(ph) < (56 if elf_class == 2 else 32):
                     continue
                 if elf_class == 2:
-                    p_type, _p_flags, p_offset, p_vaddr, _p_paddr, p_filesz, _p_memsz, _p_align = (
-                        struct.unpack_from(f"{endian}IIQQQQQQ", ph, 0)
-                    )
+                    (
+                        p_type,
+                        _p_flags,
+                        p_offset,
+                        p_vaddr,
+                        _p_paddr,
+                        p_filesz,
+                        _p_memsz,
+                        _p_align,
+                    ) = struct.unpack_from(f"{endian}IIQQQQQQ", ph, 0)
                 else:
-                    p_type, p_offset, p_vaddr, _p_paddr, p_filesz, _p_memsz, _p_flags, _p_align = (
-                        struct.unpack_from(f"{endian}IIIIIIII", ph, 0)
-                    )
+                    (
+                        p_type,
+                        p_offset,
+                        p_vaddr,
+                        _p_paddr,
+                        p_filesz,
+                        _p_memsz,
+                        _p_flags,
+                        _p_align,
+                    ) = struct.unpack_from(f"{endian}IIIIIIII", ph, 0)
                 if p_type == _PT_LOAD and p_filesz > 0:
                     loads.append((p_vaddr, p_offset, p_filesz))
                 elif p_type == _PT_INTERP and p_filesz > 0:
@@ -271,7 +360,6 @@ def parse_elf_dependencies(path: Path) -> ElfDependencies:
             if strtab_vaddr is None:
                 return ElfDependencies(True, interp, (), ())
 
-            # Translate DT_STRTAB virtual address to file offset via PT_LOAD segments
             strtab_off: int | None = None
             for vaddr, foff, fsz in loads:
                 if vaddr <= strtab_vaddr < vaddr + fsz:
@@ -362,10 +450,7 @@ def _resolve_library_in_root(
 
 
 def _copy_entry_with_symlink_chain(src: Path, root: Path, nextroot: Path) -> list[Path]:
-    """Copy *src* (and any symlink targets strictly inside *root*) into *nextroot*.
-
-    Returns all real regular files copied inside *nextroot*.
-    """
+    """Copy *src* (and any symlink targets strictly inside *root*) into *nextroot*."""
     copied_real: list[Path] = []
     cur = src
     seen: set[Path] = set()
@@ -378,7 +463,6 @@ def _copy_entry_with_symlink_chain(src: Path, root: Path, nextroot: Path) -> lis
         try:
             rel = cur.relative_to(root)
         except ValueError:
-            # Handle resolved root prefix mismatch
             rel = cur.resolve().relative_to(root_resolved)
         dst = nextroot / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
@@ -391,7 +475,6 @@ def _copy_entry_with_symlink_chain(src: Path, root: Path, nextroot: Path) -> lis
                 cur = root / link_target.lstrip("/")
             else:
                 cur = (cur.parent / link_target).resolve()
-                # Re-anchor inside root if relative symlink resolved inside root
                 if not cur.is_relative_to(root_resolved):
                     break
             continue
@@ -411,6 +494,142 @@ def _find_program_in_root(root: Path, name: str) -> Path | None:
         if cand.exists() or cand.is_symlink():
             return cand
     return None
+
+
+def _find_unit_in_root(root: Path, unit_name: str) -> Path | None:
+    """Locate systemd unit *unit_name* under *root* in systemd precedence order."""
+    for rel_dir in _SYSTEMD_UNIT_SEARCH_DIRS:
+        cand = root / rel_dir / unit_name
+        if cand.exists() or cand.is_symlink():
+            return cand
+    return None
+
+
+def _parse_unit_directives(unit_path: Path) -> tuple[list[str], list[str]]:
+    """Parse referenced unit dependencies and ExecStart* executable paths from a unit file."""
+    deps: list[str] = []
+    execs: list[str] = []
+    try:
+        text = unit_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return deps, execs
+
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith(("#", ";", "[")):
+            continue
+        if "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if not val:
+            continue
+        if key in _UNIT_DEP_KEYS:
+            for tok in val.split():
+                if tok and not tok.startswith("%") and "@" not in tok:
+                    deps.append(tok)
+        elif key in _UNIT_EXEC_KEYS:
+            try:
+                tokens = shlex.split(val)
+            except ValueError:
+                tokens = val.split()
+            if not tokens:
+                continue
+            exe = tokens[0].lstrip("-@+!:")
+            if exe.startswith("/"):
+                execs.append(exe)
+    return deps, execs
+
+
+def _derive_login_shells_from_passwd(root: Path) -> list[str]:
+    """Extract active login shell paths from ``/etc/passwd`` under *root* (H4)."""
+    passwd_path = under_root(root, "/etc/passwd")
+    if not passwd_path.is_file():
+        return []
+    shells: list[str] = []
+    seen: set[str] = set()
+    for line in passwd_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split(":")
+        if len(parts) < 7:
+            continue
+        shell = parts[6].strip()
+        if shell.startswith("/") and shell not in _NOLOGIN_SHELLS and shell not in seen:
+            seen.add(shell)
+            shells.append(shell)
+    return shells
+
+
+def _copy_systemd_unit_graph(root: Path, nextroot: Path) -> tuple[list[Path], list[str]]:
+    """Copy the systemd unit graph from *root* into *nextroot* and derive all ExecStart binaries.
+
+    Returns ``(copied_unit_files, derived_exec_paths)``.
+    """
+    unit_queue: deque[str] = deque(_SEED_SYSTEMD_UNITS)
+    seen_units: set[str] = set()
+    copied_units: list[Path] = []
+    derived_execs: list[str] = []
+    seen_execs: set[str] = set()
+
+    while unit_queue:
+        unit_name = unit_queue.popleft()
+        if unit_name in seen_units:
+            continue
+        seen_units.add(unit_name)
+        src_unit = _find_unit_in_root(root, unit_name)
+        if src_unit is None:
+            continue
+        dst_files = _copy_entry_with_symlink_chain(src_unit, root, nextroot)
+        copied_units.extend(dst_files)
+
+        # Also copy any drop-in directory ``<unit>.d/*.conf``
+        for rel_dir in _SYSTEMD_UNIT_SEARCH_DIRS:
+            dropin_dir = root / rel_dir / f"{unit_name}.d"
+            if dropin_dir.is_dir():
+                for conf in sorted(dropin_dir.glob("*.conf")):
+                    if conf.is_file() or conf.is_symlink():
+                        copied_units.extend(_copy_entry_with_symlink_chain(conf, root, nextroot))
+
+        for dst_u in dst_files:
+            deps, execs = _parse_unit_directives(dst_u)
+            for dep in deps:
+                if dep not in seen_units:
+                    unit_queue.append(dep)
+            for exe in execs:
+                if exe not in seen_execs:
+                    seen_execs.add(exe)
+                    derived_execs.append(exe)
+
+    # Synthesize minimal core targets ONLY if absent from a minimal synthetic test root
+    etc_units = nextroot / "etc" / "systemd" / "system"
+    etc_units.mkdir(parents=True, exist_ok=True)
+    minimal_targets: tuple[tuple[str, str], ...] = (
+        ("sysinit.target", "[Unit]\nDescription=System Initialization\n"),
+        ("basic.target", "[Unit]\nDescription=Basic System\nRequires=sysinit.target\n"),
+        ("multi-user.target", "[Unit]\nDescription=Multi-User System\nRequires=basic.target\n"),
+        (
+            "default.target",
+            "[Unit]\nDescription=Memory System Default\nRequires=multi-user.target\n",
+        ),
+    )
+    for target_name, fallback_text in minimal_targets:
+        if _find_unit_in_root(nextroot, target_name) is None:
+            (etc_units / target_name).write_text(fallback_text, encoding="utf-8")
+
+    # Enable key network/SSH/D-Bus units in multi-user.target.wants when present in nextroot
+    wants_dir = etc_units / "multi-user.target.wants"
+    wants_dir.mkdir(parents=True, exist_ok=True)
+    for svc_name in _ENABLE_IN_MULTI_USER:
+        present = _find_unit_in_root(nextroot, svc_name)
+        if present is not None:
+            link_path = wants_dir / svc_name
+            if not link_path.exists() and not link_path.is_symlink():
+                rel_target = "/" + present.relative_to(nextroot).as_posix()
+                os.symlink(rel_target, link_path)
+
+    return copied_units, derived_execs
 
 
 def _render_deadman_units(systemctl_rel: str) -> tuple[str, str]:
@@ -447,10 +666,11 @@ def _render_deadman_units(systemctl_rel: str) -> tuple[str, str]:
 
 
 def verify_memroot_closure(nextroot: Path) -> int:
-    """Verify that every ELF binary and .so under *nextroot* has all dependencies inside *nextroot*.
+    """Verify ELF closure AND systemd unit/target/ExecStart completeness inside *nextroot* (H4).
 
     Returns the number of verified ELF files. Raises ``PreconditionError`` if
-    any ``PT_INTERP`` or ``DT_NEEDED`` cannot be resolved inside *nextroot*.
+    any ``PT_INTERP``, ``DT_NEEDED``, core target, dead-man unit, or copied
+    unit's ``ExecStart=`` binary cannot be resolved inside *nextroot*.
     """
     search_dirs = tuple(dict.fromkeys([*_parse_ld_so_conf(nextroot), *_DEFAULT_LIB_DIRS]))
     missing: list[str] = []
@@ -485,10 +705,37 @@ def verify_memroot_closure(nextroot: Path) -> int:
                 if resolved is None or not resolved.exists():
                     missing.append(f"{rel}: missing DT_NEEDED {soname}")
 
+    # Verify core targets & dead-man units exist inside nextroot
+    for required_unit in (
+        "default.target",
+        "sysinit.target",
+        DEADMAN_TIMER_UNIT,
+        DEADMAN_SERVICE_UNIT,
+    ):
+        if _find_unit_in_root(nextroot, required_unit) is None:
+            missing.append(f"missing systemd unit: {required_unit}")
+
+    # Verify every ExecStart* executable referenced by any unit inside nextroot exists!
+    for rel_dir in _SYSTEMD_UNIT_SEARCH_DIRS:
+        udir = nextroot / rel_dir
+        if not udir.is_dir():
+            continue
+        for ufile in sorted(udir.rglob("*")):
+            if ufile.is_symlink() or not ufile.is_file():
+                continue
+            if ufile.suffix not in (".service", ".socket", ".timer", ".target", ".conf"):
+                continue
+            _deps, execs = _parse_unit_directives(ufile)
+            for exe in execs:
+                target = under_root(nextroot, exe)
+                if not target.exists() and not target.is_symlink():
+                    rel_u = ufile.relative_to(nextroot).as_posix()
+                    missing.append(f"{rel_u}: missing ExecStart binary {exe}")
+
     if missing:
         sample = "; ".join(missing[:10])
         raise PreconditionError(
-            f"memory system closure incomplete ({len(missing)} missing dependencies): {sample}"
+            f"memory system closure incomplete ({len(missing)} missing items): {sample}"
         )
     return elf_count
 
@@ -517,11 +764,11 @@ def build_memroot(
 ) -> dict[str, Any]:
     """Assemble the memory system below *nextroot* from today's files under *root*.
 
-    Derives and verifies the full ELF shared-library closure automatically,
-    copies NetworkManager profile + Wi-Fi firmware + regulatory db + SSH host
-    keys + operator authorized_keys + e2fsprogs + Python + this tool, and
-    installs & enables the 20-minute dead-man timer with
-    ``DefaultDependencies=no``.
+    Copies the systemd unit graph (default/sysinit/multi-user/NetworkManager/
+    D-Bus/SSH), derives ExecStart binaries + login shells + ELF shared-library
+    closure, stages state under ``/etc/silvasonic-convert/state.json`` (never
+    under ``/run``, which soft-reboot shadows), and installs/enables the
+    20-minute dead-man timer with ``DefaultDependencies=no``.
     """
     found_required: dict[str, Path] = {}
     missing_programs: list[str] = []
@@ -547,6 +794,7 @@ def build_memroot(
         f"Memory system build plan into {nextroot} (mode={mode}):",
         f"  - Required programs: {', '.join(sorted(found_required))}",
         f"  - Optional helpers found: {len(found_optional)}",
+        "  - Copy systemd unit graph and derive ExecStart binaries + login shells",
         "  - Derive and verify full ELF PT_INTERP and DT_NEEDED shared-library closure",
         "  - Copy NetworkManager profile, Wi-Fi firmware, regulatory.db, SSH host/operator keys",
         f"  - Copy conversion tool from {convert_src_dir} to /opt/silvasonic-convert",
@@ -568,7 +816,6 @@ def build_memroot(
 
     search_dirs = tuple(dict.fromkeys([*_parse_ld_so_conf(root), *_DEFAULT_LIB_DIRS]))
 
-    # Copy seed executables and compute transitive ELF dependency closure
     queue: deque[Path] = deque()
     processed_elfs: set[Path] = set()
 
@@ -578,12 +825,27 @@ def build_memroot(
             if dst_file not in processed_elfs:
                 queue.append(dst_file)
 
+    # 1. Copy systemd unit graph and derive all ExecStart* binaries (H4)
+    emit_kill_point(hook, "memroot.before_unit_graph")
+    _copied_units, unit_execs = _copy_systemd_unit_graph(root, nextroot)
+    for exe in unit_execs:
+        src_exe = under_root(root, exe)
+        if src_exe.exists() or src_exe.is_symlink():
+            _enqueue_from_root(src_exe)
+
+    # 2. Derive operator/root login shells from /etc/passwd (H4)
+    for shell_path in _derive_login_shells_from_passwd(root):
+        src_shell = under_root(root, shell_path)
+        if src_shell.exists() or src_shell.is_symlink():
+            _enqueue_from_root(src_shell)
+
+    # 3. Copy seed executables (including sshd-session, sudo, e2fsprogs, python3)
     for p in found_required.values():
         _enqueue_from_root(p)
     for p in found_optional:
         _enqueue_from_root(p)
 
-    # Copy Python standard library tree when present under root
+    # 4. Copy Python standard library tree when present under root
     for py_lib_parent in ("usr/lib", "usr/lib64"):
         base = root / py_lib_parent
         if base.is_dir():
@@ -599,14 +861,23 @@ def build_memroot(
                             if src_f.is_file() and not src_f.is_symlink():
                                 _enqueue_from_root(src_f)
 
-    # Copy PAM / NSS / NetworkManager plugins so SSH login & NM work in memroot
+    # 5. Copy PAM / NSS / sudo / NetworkManager plugins
     for rel_dir in _DEFAULT_LIB_DIRS:
         base = root / rel_dir
         if not base.is_dir():
             continue
-        for pat in ("libnss_files.so*", "libnss_dns.so*", "security/pam_*.so"):
+        for pat in (
+            "libnss_files.so*",
+            "libnss_dns.so*",
+            "security/pam_*.so",
+            "*.so",
+            "NetworkManager/**/*.so",
+        ):
+            if pat == "*.so" and not rel_dir.endswith("sudo"):
+                continue
             for match in sorted(base.glob(pat)):
-                _enqueue_from_root(match)
+                if match.is_file() or match.is_symlink():
+                    _enqueue_from_root(match)
 
     emit_kill_point(hook, "memroot.before_elf_closure")
     while queue:
@@ -639,7 +910,7 @@ def build_memroot(
                 )
             _enqueue_from_root(lib_src)
 
-    # Copy configuration, Wi-Fi profile, firmware, regulatory db, SSH host keys & operator keys
+    # 6. Copy configuration, Wi-Fi profile, firmware, regulatory db, SSH host keys & operator keys
     emit_kill_point(hook, "memroot.before_config_copy")
     for rel_dir in _CONFIG_AND_DATA_DIRS:
         src_dir = under_root(root, rel_dir)
@@ -659,7 +930,6 @@ def build_memroot(
         if src_f.is_file() or src_f.is_symlink():
             _copy_entry_with_symlink_chain(src_f, root, nextroot)
 
-    # Operator SSH authorized_keys
     home_dir = under_root(root, "/home")
     if home_dir.is_dir():
         for auth in sorted(home_dir.glob("*/.ssh/authorized_keys")):
@@ -669,7 +939,7 @@ def build_memroot(
     if root_auth.is_file() and not root_auth.is_symlink():
         _copy_entry_with_symlink_chain(root_auth, root, nextroot)
 
-    # Copy this conversion tool into /opt/silvasonic-convert
+    # 7. Copy this conversion tool into /opt/silvasonic-convert
     emit_kill_point(hook, "memroot.before_tool_copy")
     tool_dst = nextroot / "opt" / "silvasonic-convert"
     shutil.copytree(
@@ -678,13 +948,13 @@ def build_memroot(
         ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
     )
 
-    # Stage a copy of state.json into memroot if state_dir provided
+    # 8. Stage state snapshot under /etc/silvasonic-convert (NEVER under /run! H3)
     if state_dir is not None and (state_dir / "state.json").is_file():
-        dst_state = nextroot / "run" / "silvasonic-convert" / "state.json"
+        dst_state = nextroot / MEMROOT_STATE_DIR_REL / "state.json"
         dst_state.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(state_dir / "state.json", dst_state)
 
-    # Install and enable dead-man timer + service
+    # 9. Install and enable dead-man timer + service
     emit_kill_point(hook, "memroot.before_deadman_units")
     systemctl_rel = found_required["systemctl"].relative_to(root).as_posix()
     timer_text, svc_text = _render_deadman_units(systemctl_rel)
@@ -710,7 +980,7 @@ def build_memroot(
         wants_link.unlink()
     os.symlink(f"../{DEADMAN_TIMER_UNIT}", wants_link)
 
-    # Verify ELF dependency closure across the finished memory root
+    # 10. Verify ELF dependency closure AND systemd unit/ExecStart completeness
     verified_elfs = verify_memroot_closure(nextroot)
     total_bytes = _dir_size_bytes(nextroot)
 

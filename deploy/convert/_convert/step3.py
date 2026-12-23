@@ -99,6 +99,13 @@ def run_step3_prepare(
         max_tail_bytes=max_tail_bytes,
     )
 
+    if apply:
+        state["step3_pending"] = {
+            "target_blocks": layout.new_fs_blocks,
+            "prepared_at": utc_now_iso(),
+        }
+        store.save(state, hook=hook)
+
     build_res = memroot.build_memroot(
         root=root,
         nextroot=nextroot,
@@ -330,6 +337,78 @@ def run_step3_execute(
         # Once the dead-man timer is stopped, ALWAYS reboot whatever happens (R4)
         if timer_stopped and trigger_reboot and not simulated_kill:
             _force_or_plain_reboot(systemctl_bin)
+
+
+def run_step3_confirm(
+    *,
+    disk_path: Path,
+    root_part_path: Path,
+    state_dir: Path,
+    dumpe2fs_bin: str = "dumpe2fs",
+    apply: bool = False,
+    hook: KillHook | None = None,
+) -> dict[str, Any]:
+    """Host post-reboot phase of Step 3: verify shrunk block count on disk and persist state."""
+    store = StateStore(state_dir)
+    state = store.load()
+    require_copies_verified(state)
+    require_step_proven(state, 2)
+
+    layout = gpt.TargetLayout.from_dict(state["target_layout"])
+    table = gpt.parse_disk_table(disk_path, sector_size=layout.sector_size)
+    live_ext4 = ext4.inspect_ext4(root_part_path, dumpe2fs_bin=dumpe2fs_bin)
+
+    # Verify disk table & FS identity (UUID, block size) still match step 0, while block count
+    # now matches the shrunk target!
+    rec_fp = state["disk_fingerprint"]
+    live_fp_check = fingerprint_from_table(
+        disk_path,
+        table,
+        root_fs_uuid=live_ext4.uuid,
+        root_block_size=live_ext4.block_size,
+        root_block_count=None,  # checked explicitly against target below
+    )
+    verify_disk_fingerprint(state, live_fp_check)
+
+    if live_ext4.block_count != layout.new_fs_blocks:
+        raise PreconditionError(
+            f"ext4 block count on {root_part_path} is {live_ext4.block_count}, "
+            f"expected shrunk target {layout.new_fs_blocks}"
+        )
+
+    plan = [
+        f"Step 3 post-reboot confirmation plan for {root_part_path}:",
+        f"  - Verified live ext4 UUID={live_ext4.uuid}, "
+        f"block_count={live_ext4.block_count} (matches target {layout.new_fs_blocks})",
+        "  - Update persistent on-disk state fingerprint and mark Step 3 proven",
+    ]
+    for line in plan:
+        print(line)
+
+    if not apply:
+        return {
+            "status": "dry_run",
+            "plan": plan,
+            "blocks_after": live_ext4.block_count,
+        }
+
+    blocks_before = rec_fp.get("root_block_count")
+    state["disk_fingerprint"]["root_block_count"] = live_ext4.block_count
+    state["steps"]["3"] = {
+        "status": "proven",
+        "completed_at": utc_now_iso(),
+        "blocks_before": blocks_before,
+        "blocks_after": live_ext4.block_count,
+        "confirmed_on_host": True,
+    }
+    state.pop("step3_pending", None)
+    store.save(state, hook=hook)
+    return {
+        "status": "proven",
+        "blocks_before": blocks_before,
+        "blocks_after": live_ext4.block_count,
+        "confirmed_on_host": True,
+    }
 
 
 def run_step3_rollback(

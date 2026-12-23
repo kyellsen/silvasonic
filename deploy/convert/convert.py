@@ -147,11 +147,19 @@ def _cmd_status(args: argparse.Namespace) -> int:
 
 
 def _cmd_step1(args: argparse.Namespace) -> int:
-    """Run or preview Step 1 (memory-system dry run: prepare or verify)."""
+    """Run or preview Step 1 (memory-system dry run: prepare, verify, or confirm)."""
     common.ensure_root(args.allow_non_root)
-    if args.disk is None or args.root_part is None:
-        raise common.PreconditionError("--disk and --root-part are required for step1")
-    if args.phase == "prepare":
+    if args.phase == "confirm":
+        if not args.proof:
+            raise common.PreconditionError("--proof is required for step1 --phase confirm")
+        res = step1.run_step1_confirm(
+            state_dir=args.state_dir,
+            proof_token=args.proof,
+            apply=args.apply,
+        )
+    elif args.phase == "prepare":
+        if args.disk is None or args.root_part is None:
+            raise common.PreconditionError("--disk and --root-part are required for step1")
         res = step1.run_step1_prepare(
             root=args.root,
             disk_path=Path(args.disk),
@@ -163,6 +171,8 @@ def _cmd_step1(args: argparse.Namespace) -> int:
             trigger_soft_reboot=not args.no_reboot,
         )
     else:
+        if args.disk is None or args.root_part is None:
+            raise common.PreconditionError("--disk and --root-part are required for step1")
         res = step1.run_step1_verify(
             disk_path=Path(args.disk),
             root_part_path=Path(args.root_part),
@@ -229,6 +239,13 @@ def _cmd_step3(args: argparse.Namespace) -> int:
             skip_thinning=args.skip_thinning,
             apply=args.apply,
             trigger_soft_reboot=not args.no_reboot,
+        )
+    elif args.phase == "confirm":
+        res = step3.run_step3_confirm(
+            disk_path=Path(args.disk),
+            root_part_path=Path(args.root_part),
+            state_dir=args.state_dir,
+            apply=args.apply,
         )
     else:
         res = step3.run_step3_execute(
@@ -435,9 +452,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_step1.add_argument(
         "--phase",
-        choices=("prepare", "verify"),
+        choices=("prepare", "verify", "confirm"),
         default="prepare",
-        help="prepare: build /run/nextroot & soft-reboot; verify: run read-only check in memroot.",
+        help="prepare (build+soft-reboot) | verify (ro check in memroot) | confirm (save on host).",
+    )
+    p_step1.add_argument(
+        "--proof",
+        type=str,
+        default=None,
+        help="Proof token printed by step1 --phase verify for post-reboot confirmation.",
     )
     p_step1.add_argument(
         "--nextroot",
@@ -465,9 +488,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_step3.add_argument(
         "--phase",
-        choices=("thin", "prepare", "execute"),
+        choices=("thin", "prepare", "execute", "confirm"),
         default="prepare",
-        help="thin: thin tail only; prepare: thin+memroot+soft-reboot; execute: shrink in memroot.",
+        help="thin | prepare (thin+memroot+soft-reboot) | execute (memroot) | confirm (host).",
     )
     p_step3.add_argument(
         "--keep",

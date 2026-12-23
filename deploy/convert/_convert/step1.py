@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+import secrets
 import subprocess
 import time
 from pathlib import Path
@@ -21,6 +24,13 @@ from _convert.common import (
 )
 
 
+def compute_step1_proof_token(nonce: str, disk_fingerprint: dict[str, Any]) -> str:
+    """Compute a deterministic proof token binding the memroot dry run to on-disk state (H3)."""
+    fp_canonical = json.dumps(disk_fingerprint, sort_keys=True, separators=(",", ":"))
+    raw = f"silvasonic-step1-proven:v1:{nonce}:{fp_canonical}".encode()
+    return hashlib.sha256(raw).hexdigest()
+
+
 def run_step1_prepare(
     *,
     root: Path,
@@ -35,7 +45,7 @@ def run_step1_prepare(
     trigger_soft_reboot: bool = True,
     hook: KillHook | None = None,
 ) -> dict[str, Any]:
-    """Host phase of Step 1: verify preconditions, build /run/nextroot, and soft-reboot."""
+    """Host phase of Step 1: record nonce, build /run/nextroot, and enter via soft-reboot."""
     store = StateStore(state_dir)
     state = store.load()
     require_step_proven(state, 0)
@@ -51,6 +61,16 @@ def run_step1_prepare(
         root_block_count=ext4_info.block_count,
     )
     verify_disk_fingerprint(state, live_fp)
+
+    if apply:
+        # Persist a fresh random nonce in on-disk state BEFORE staging state into /run/nextroot
+        # so the read-only dry run inside RAM can prove itself after the kernel reboot (H3).
+        nonce = secrets.token_hex(32)
+        state["step1_pending"] = {
+            "nonce": nonce,
+            "prepared_at": utc_now_iso(),
+        }
+        store.save(state, hook=hook)
 
     build_res = memroot.build_memroot(
         root=root,
@@ -127,7 +147,7 @@ def run_step1_verify(
         f"Step 1 dry-run verification plan on {root_part_path}:",
         "  - Dead-man timer remains ACTIVE (never stopped in step 1)",
         "  - Run strictly read-only check: e2fsck -f -n (disk never opened for writing)",
-        "  - Record dry-run duration and trigger plain reboot back to today's system",
+        "  - Print proof token for post-reboot confirmation and reboot to today's system",
     ]
     for line in plan:
         print(line)
@@ -144,11 +164,16 @@ def run_step1_verify(
     )
     elapsed_s = round(time.monotonic() - t0, 3)
 
-    if fsck_res.returncode not in (0, 1):
+    # With -n, e2fsck never writes; 0 means clean, 4 means errors were detected read-only.
+    if fsck_res.returncode != 0:
         raise ConvertError(
             f"step 1 read-only e2fsck failed: rc={fsck_res.returncode} "
             f"({fsck_res.outcome.value}): {fsck_res.stderr.strip()}"
         )
+
+    pending = state.get("step1_pending")
+    nonce = str(pending["nonce"]) if isinstance(pending, dict) and pending.get("nonce") else ""
+    proof_token = compute_step1_proof_token(nonce, state["disk_fingerprint"])
 
     state["steps"]["1"] = {
         "status": "proven",
@@ -156,8 +181,12 @@ def run_step1_verify(
         "elapsed_s": elapsed_s,
         "e2fsck": ext4.summarize_e2fsck_result(fsck_res),
         "deadman_timer_stopped": False,
+        "proof_token": proof_token,
     }
     store.save(state, hook=hook)
+
+    print(f"Step 1 dry-run passed in {elapsed_s}s (e2fsck -f -n: clean).")
+    print(f"Step 1 proof token (record on host after reboot): {proof_token}")
 
     if trigger_reboot:
         proc = subprocess.run(
@@ -173,4 +202,42 @@ def run_step1_verify(
         "elapsed_s": elapsed_s,
         "e2fsck": ext4.summarize_e2fsck_result(fsck_res),
         "deadman_timer_stopped": False,
+        "proof_token": proof_token,
     }
+
+
+def run_step1_confirm(
+    *,
+    state_dir: Path,
+    proof_token: str,
+    apply: bool = False,
+    hook: KillHook | None = None,
+) -> dict[str, Any]:
+    """Host post-reboot phase of Step 1: validate proof token from memroot and persist on disk."""
+    store = StateStore(state_dir)
+    state = store.load()
+    require_step_proven(state, 0)
+    require_copies_verified(state)
+
+    pending = state.get("step1_pending")
+    if not isinstance(pending, dict) or not isinstance(pending.get("nonce"), str):
+        raise PreconditionError(
+            "no pending step 1 session in state; run step1 --phase prepare --apply first"
+        )
+    expected = compute_step1_proof_token(pending["nonce"], state["disk_fingerprint"])
+    if proof_token.strip().lower() != expected.lower():
+        raise PreconditionError("step 1 proof token does not match the prepared dry-run session")
+
+    print("Will record Step 1 dry run as proven in persistent on-disk state.")
+    if not apply:
+        return {"status": "dry_run"}
+
+    state["steps"]["1"] = {
+        "status": "proven",
+        "completed_at": utc_now_iso(),
+        "deadman_timer_stopped": False,
+        "confirmed_via_proof": True,
+    }
+    state.pop("step1_pending", None)
+    store.save(state, hook=hook)
+    return {"status": "proven", "confirmed_via_proof": True}
