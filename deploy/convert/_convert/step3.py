@@ -62,6 +62,10 @@ def compute_fallback_reboot_minutes(
     return max(min_minutes, min(max_minutes, derived_min))
 
 
+#: The token beside today's ``state.json``, written by the memory system after a clean shrink.
+STEP3_PROOF_FILE = "step3.proof"
+
+
 def compute_step3_proof_token(
     nonce: str,
     disk_fingerprint: dict[str, Any],
@@ -101,6 +105,40 @@ def verify_step3_proof_token(
             "(do not confirm if post-shrink e2fsck failed)"
         )
     return round(elapsed_ms / 1000.0, 3)
+
+
+def _keep_proof_on_disk(
+    root_part_path: Path, memroot_root: Path, proof_token: str, *, mount_bin: str, umount_bin: str
+) -> bool:
+    """Write the token into today's state directory, so that a lost connection does not lose it.
+
+    The file system was just checked and the reboot mounts it anyway. Nothing depends on this:
+    whatever fails here, the operator still has the printed token.
+    """
+    mountpoint = memroot_root / "run" / "silvasonic-convert-root"
+    mounted = False
+    try:
+        mountpoint.mkdir(parents=True, exist_ok=True)
+        mount = [mount_bin, "-t", "ext4", str(root_part_path), str(mountpoint)]
+        subprocess.run(mount, capture_output=True, check=True, timeout=60)
+        mounted = True
+        state_dir = mountpoint / common.DEFAULT_STATE_DIR.relative_to("/")
+        if not state_dir.is_dir():
+            return False
+        common.atomic_write_bytes(
+            state_dir / STEP3_PROOF_FILE, f"{proof_token}\n".encode(), mode=0o600
+        )
+        return True
+    except (OSError, subprocess.SubprocessError) as exc:
+        with contextlib.suppress(OSError):
+            print(f"Could not keep the proof token on the disk: {exc}", file=sys.stderr)
+        return False
+    finally:
+        if mounted:
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                subprocess.run(
+                    [umount_bin, str(mountpoint)], capture_output=True, check=False, timeout=60
+                )
 
 
 def _arm_fallback_reboot_guard(
@@ -230,6 +268,7 @@ def run_step3_prepare(
             )
 
     if apply:
+        (state_dir / STEP3_PROOF_FILE).unlink(missing_ok=True)  # of an earlier session
         state["step3_pending"] = {
             "nonce": secrets.token_hex(32),
             "target_blocks": layout.new_fs_blocks,
@@ -284,6 +323,8 @@ def run_step3_execute(
     e2fsck_bin: str = "e2fsck",
     resize2fs_bin: str = "resize2fs",
     dumpe2fs_bin: str = "dumpe2fs",
+    mount_bin: str = "mount",
+    umount_bin: str = "umount",
     trigger_reboot: bool = True,
     hook: KillHook | None = None,
 ) -> dict[str, Any]:
@@ -502,6 +543,9 @@ def run_step3_execute(
             "proof_token": proof_token,
         }
         store.save(state, hook=hook)
+        _keep_proof_on_disk(
+            root_part_path, memroot_root, proof_token, mount_bin=mount_bin, umount_bin=umount_bin
+        )
         print(
             f"Step 3 shrink passed in {elapsed_s}s (post-shrink e2fsck: {post_fsck.outcome.value})."
         )
@@ -549,6 +593,9 @@ def run_step3_confirm(
         raise PreconditionError(
             "no pending step 3 session in state; run step3 --phase prepare --apply first"
         )
+    kept_proof = state_dir / STEP3_PROOF_FILE
+    if not proof_token and kept_proof.is_file():
+        proof_token = kept_proof.read_text(encoding="utf-8").strip()
     if not proof_token:
         raise PreconditionError(
             "step 3 proof token is required (--proof <token> from a clean step3 --phase execute); "
@@ -617,6 +664,7 @@ def run_step3_confirm(
     }
     state.pop("step3_pending", None)
     store.save(state, hook=hook)
+    kept_proof.unlink(missing_ok=True)
     return {
         "status": "proven",
         "elapsed_s": verified_elapsed_s,

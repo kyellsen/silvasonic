@@ -296,6 +296,7 @@ def run_step5_rollback(
     # 3. Inspect live partition table and verify it holds THIS conversion's GPT
     #    (or is an interrupted rollback whose sector 0 is already restored while our own
     #    GPT header still lingers at LBA 1 / last LBA).
+    only_state_missing = False
     live_table = gpt.parse_disk_table(disk_path, sector_size=layout.sector_size)
     if live_table.table_type == "gpt":
         if live_table.gpt_disk_guid != expected_guid:
@@ -305,10 +306,16 @@ def run_step5_rollback(
     else:
         with disk_path.open("rb") as fh:
             live_sec0 = fh.read(layout.sector_size)
-        resuming_interrupted_rb = live_sec0 == saved_sec0 and _has_lingering_own_gpt_header(
+        own_header_left = _has_lingering_own_gpt_header(
             disk_path, expected_guid, sector_size=layout.sector_size
         )
-        if not resuming_interrupted_rb:
+        # A rollback that was cut off after its last write: the disk is done, the state is not.
+        only_state_missing = (
+            live_sec0 == saved_sec0
+            and not own_header_left
+            and state.get("steps", {}).get("5", {}).get("status") == "proven"
+        )
+        if live_sec0 != saved_sec0 or not (own_header_left or only_state_missing):
             raise PreconditionError(
                 "disk does not hold this conversion's GPT (found MBR without matching GPT header); "
                 "refusing to overwrite sectors"
@@ -331,15 +338,21 @@ def run_step5_rollback(
         f"  Verified target GPT Disk GUID: {expected_guid}",
         "  1. Write saved original sector 0 (MBR) back to LBA 0 and fsync (deciding sector)",
         "  2. Zero primary GPT header (LBA 1) and entries (LBA 2..33) and fsync",
-        "  3. Zero backup GPT header and entries at end of disk and fsync",
+        "  3. Zero backup GPT entries and header at end of disk and fsync",
     ]
+    if only_state_missing:
+        plan = [
+            f"Step 5 rollback plan for {disk_path}:",
+            "  The disk already holds the saved MBR and no GPT; only the state file is updated",
+        ]
     for line in plan:
         print(line)
 
     if not apply:
         return {"status": "dry_run", "plan": plan}
 
-    gpt.rollback_gpt_in_order(disk_path, saved_sec0, sector_size=layout.sector_size, hook=hook)
+    if not only_state_missing:
+        gpt.rollback_gpt_in_order(disk_path, saved_sec0, sector_size=layout.sector_size, hook=hook)
 
     after_table = gpt.parse_disk_table(disk_path, sector_size=layout.sector_size)
     if after_table.table_type != "mbr":
