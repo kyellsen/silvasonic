@@ -542,6 +542,20 @@ def _parse_unit_directives(unit_path: Path) -> tuple[list[str], list[str]]:
     return deps, execs
 
 
+def _resolve_usr_merged_path(root: Path, abs_path: str) -> Path | None:
+    """Resolve an executable path under *root*, handling Debian usr-merge (/bin <-> /usr/bin)."""
+    candidates = [abs_path]
+    if abs_path.startswith(("/bin/", "/sbin/")):
+        candidates.append("/usr" + abs_path)
+    elif abs_path.startswith(("/usr/bin/", "/usr/sbin/")):
+        candidates.append(abs_path[4:])
+    for cand_str in candidates:
+        cand = under_root(root, cand_str)
+        if cand.exists() or cand.is_symlink():
+            return cand
+    return None
+
+
 def _derive_login_shells_from_passwd(root: Path) -> list[str]:
     """Extract active login shell paths from ``/etc/passwd`` under *root* (H4)."""
     passwd_path = under_root(root, "/etc/passwd")
@@ -829,15 +843,23 @@ def build_memroot(
     emit_kill_point(hook, "memroot.before_unit_graph")
     _copied_units, unit_execs = _copy_systemd_unit_graph(root, nextroot)
     for exe in unit_execs:
-        src_exe = under_root(root, exe)
-        if src_exe.exists() or src_exe.is_symlink():
+        src_exe = _resolve_usr_merged_path(root, exe)
+        if src_exe is not None:
             _enqueue_from_root(src_exe)
+            dst_alias = under_root(nextroot, exe)
+            if not dst_alias.exists() and not dst_alias.is_symlink():
+                dst_alias.parent.mkdir(parents=True, exist_ok=True)
+                os.symlink("/" + src_exe.relative_to(root).as_posix(), dst_alias)
 
-    # 2. Derive operator/root login shells from /etc/passwd (H4)
+    # 2. Derive operator/root login shells from /etc/passwd (H4, handling usr-merge)
     for shell_path in _derive_login_shells_from_passwd(root):
-        src_shell = under_root(root, shell_path)
-        if src_shell.exists() or src_shell.is_symlink():
+        src_shell = _resolve_usr_merged_path(root, shell_path)
+        if src_shell is not None:
             _enqueue_from_root(src_shell)
+            dst_alias = under_root(nextroot, shell_path)
+            if not dst_alias.exists() and not dst_alias.is_symlink():
+                dst_alias.parent.mkdir(parents=True, exist_ok=True)
+                os.symlink("/" + src_shell.relative_to(root).as_posix(), dst_alias)
 
     # 3. Copy seed executables (including sshd-session, sudo, e2fsprogs, python3)
     for p in found_required.values():
