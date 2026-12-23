@@ -29,6 +29,7 @@ from _convert import (  # noqa: E402
     step1,
     step2,
     step3,
+    step4,
     step5,
     thinning,
 )
@@ -258,6 +259,40 @@ def _cmd_step3_rollback(args: argparse.Namespace) -> int:
     return common.EXIT_OK
 
 
+def _cmd_step4(args: argparse.Namespace) -> int:
+    """Run or preview Step 4 (in-place FAT32 cmdline.txt and atomic fstab updates)."""
+    common.ensure_root(args.allow_non_root)
+    if args.disk is None or args.boot_part is None:
+        raise common.PreconditionError("--disk and --boot-part are required for step4")
+    res = step4.run_step4(
+        root=args.root,
+        disk_path=Path(args.disk),
+        boot_part_path=Path(args.boot_part),
+        state_dir=args.state_dir,
+        apply=args.apply,
+    )
+    if args.json:
+        print(json.dumps(res, indent=2, sort_keys=True))
+    return common.EXIT_OK
+
+
+def _cmd_step4_rollback(args: argparse.Namespace) -> int:
+    """Run or preview Step 4 rollback (restore saved cmdline.txt and fstab)."""
+    common.ensure_root(args.allow_non_root)
+    if args.disk is None or args.boot_part is None:
+        raise common.PreconditionError("--disk and --boot-part are required for step4-rollback")
+    res = step4.run_step4_rollback(
+        root=args.root,
+        disk_path=Path(args.disk),
+        boot_part_path=Path(args.boot_part),
+        state_dir=args.state_dir,
+        apply=args.apply,
+    )
+    if args.json:
+        print(json.dumps(res, indent=2, sort_keys=True))
+    return common.EXIT_OK
+
+
 def _cmd_step5(args: argparse.Namespace) -> int:
     """Run or preview Step 5 (write GPT in ADR-0044 §5.6 order)."""
     common.ensure_root(args.allow_non_root)
@@ -466,6 +501,16 @@ def build_parser() -> argparse.ArgumentParser:
         "step3-rollback", help="Step 3 optional way back: grow ext4 back to fill partition 2."
     )
     p_step3_rb.set_defaults(func=_cmd_step3_rollback)
+
+    p_step4 = sub.add_parser(
+        "step4", help="Step 4: rewrite cmdline.txt in place on FAT32 and fstab atomically."
+    )
+    p_step4.set_defaults(func=_cmd_step4)
+
+    p_step4_rb = sub.add_parser(
+        "step4-rollback", help="Step 4 way back: restore saved cmdline.txt and fstab."
+    )
+    p_step4_rb.set_defaults(func=_cmd_step4_rollback)
 
     p_step5 = sub.add_parser("step5", help="Step 5: write the 6-partition GPT in atomic order.")
     p_step5.set_defaults(func=_cmd_step5)
