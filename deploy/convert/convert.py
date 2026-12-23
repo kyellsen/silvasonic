@@ -266,7 +266,7 @@ def _cmd_step3(args: argparse.Namespace) -> int:
             root_block_size=live_ext4.block_size,
             root_block_count=live_ext4.block_count,
         )
-        common.verify_disk_fingerprint(state, live_fp)
+        step3.verify_disk_for_shrink(state, live_fp, layout.new_fs_blocks)
         res = thinning.run_thinning(
             root_part_path=Path(args.root_part),
             recordings_dir=common.under_root(args.root, "var/lib/silvasonic/recorder"),
