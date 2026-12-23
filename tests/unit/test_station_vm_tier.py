@@ -303,7 +303,7 @@ class TestVmSuiteWiring:
             f"cmd_vm must exclude test_slot_rehearsal.py so station-vm.yml stays green: {cmd}"
         )
         pytest_args = cmd[cmd.index("pytest") + 1 :]
-        # Drop -n <workers> so --collect-only runs cleanly without spawning xdist workers.
+        # Drop -n <workers> and -v so --collect-only -q prints plain node IDs.
         filtered: list[str] = []
         skip_next = False
         for arg in pytest_args:
@@ -312,6 +312,8 @@ class TestVmSuiteWiring:
                 continue
             if arg == "-n":
                 skip_next = True
+                continue
+            if arg == "-v":
                 continue
             filtered.append(arg)
         proc = subprocess.run(

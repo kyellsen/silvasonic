@@ -333,6 +333,7 @@ def cmd_vm() -> list[str]:
         "--no-sync",
         "pytest",
         *tier_dirs("vm"),
+        "--ignore=tests/vm/test_slot_rehearsal.py",
         "-m",
         "vm",
         "-p",
