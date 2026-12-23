@@ -326,7 +326,7 @@ def _case_step3_thinning_shrink_and_downtime(harness: VMHarness) -> VMCaseResult
         return VMCaseResult(
             "vm_step3_thinning_shrink_and_downtime", False, "SSH unavailable in memroot"
         )
-    rc_e, _oe, err_e = harness.exec_guest(
+    rc_e, out_e, err_e = harness.exec_guest(
         _cli(
             "step3",
             "--phase",
@@ -336,11 +336,19 @@ def _case_step3_thinning_shrink_and_downtime(harness: VMHarness) -> VMCaseResult
             root_part=VM_ROOT_PART,
             state_dir=VM_MEMROOT_STATE_DIR,
             apply=True,
+            json_out=True,
         )
     )
     if rc_e != 0:
         return VMCaseResult(
             "vm_step3_thinning_shrink_and_downtime", False, f"step3 execute failed: {err_e}"
+        )
+    step3_proof = _extract_proof_token(out_e)
+    if not step3_proof:
+        return VMCaseResult(
+            "vm_step3_thinning_shrink_and_downtime",
+            False,
+            f"step3 execute did not return a proof token: {out_e!r}",
         )
     if not harness.wait_for_reboot_to_host(timeout_s=120.0):
         return VMCaseResult(
@@ -351,6 +359,8 @@ def _case_step3_thinning_shrink_and_downtime(harness: VMHarness) -> VMCaseResult
             "step3",
             "--phase",
             "confirm",
+            "--proof",
+            step3_proof,
             disk=VM_DISK,
             root_part=VM_ROOT_PART,
             state_dir=VM_HOST_STATE_DIR,

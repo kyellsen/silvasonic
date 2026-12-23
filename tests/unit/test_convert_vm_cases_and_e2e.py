@@ -57,6 +57,8 @@ class _FakeVMHarness:
             return 0, '{"fsck_ro_elapsed_s": 1.25}', ""
         if "step1" in joined and "verify" in joined:
             return 0, '{"status": "proven_in_memroot", "proof_token": "deadbeef1234"}', ""
+        if "step3" in joined and "execute" in joined:
+            return 0, '{"status": "proven", "proof_token": "feedface5678"}', ""
         return 0, "ok", ""
 
     def wait_for_ssh(self, *, timeout_s: float = 60.0) -> bool:

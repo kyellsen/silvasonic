@@ -226,7 +226,7 @@ sudo python3 /opt/silvasonic-convert/convert.py \
   step3 --phase execute
 ```
 
-Start the shrink with explicit `--confirm-memroot` and `--apply`. Before touching the disk, the tool arms an independent PID 1 fallback reboot timer (`systemd-run --on-active=120min`), then as its **last act before the first write** stops the 20-minute dead-man timer and verifies it is inactive. It ignores `SIGHUP` and `SIGINT`, spawns `e2fsck -f -p` and `resize2fs` in a detached session (`start_new_session=True`), runs `e2fsck -f -p` -> `resize2fs` -> `e2fsck -f -p`, and reboots automatically whether it succeeded or failed:
+Start the shrink with explicit `--confirm-memroot` and `--apply`. Before touching the disk, the tool arms an independent PID 1 fallback reboot timer (`systemd-run`, timeout scaled from Step 0's `fsck_ro_elapsed_s`, 30 to 360 minutes), then as its **last act before the first write** stops the 20-minute dead-man timer and verifies it is inactive. It ignores `SIGHUP` and `SIGINT`, spawns `e2fsck -f -p` and `resize2fs` in a detached session (`start_new_session=True`), runs `e2fsck -f -p` -> `resize2fs` -> `e2fsck -f -p`, prints a **Step 3 proof token** only if the post-shrink check passed, and reboots automatically whether it succeeded or failed:
 
 ```bash
 sudo python3 /opt/silvasonic-convert/convert.py \
@@ -237,12 +237,12 @@ sudo python3 /opt/silvasonic-convert/convert.py \
 
 ### 3. Confirm Step 3 on the host after reboot
 
-Because `/run/nextroot` lives in RAM, verify the shrunk block count on disk and record Step 3 in `/var/lib/silvasonic-convert/state.json` once today's system is back online:
+Because `/run/nextroot` lives in RAM, verify the shrunk block count and the clean **proof token** printed by `step3 --phase execute` to record Step 3 (and its measured duration) in `/var/lib/silvasonic-convert/state.json` once today's system is back online. If `step3 --phase execute` did not print a proof token (because `resize2fs` or the post-shrink `e2fsck` failed), do **not** proceed — inspect the failure first:
 
 ```bash
 sudo python3 deploy/convert/convert.py \
   --disk <disk> --root-part <root-part> \
-  --apply step3 --phase confirm
+  --apply step3 --phase confirm --proof <proof-token>
 ```
 
 **What must be seen before moving on:**

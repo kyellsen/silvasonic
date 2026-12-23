@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import secrets
 import subprocess
@@ -24,11 +25,29 @@ from _convert.common import (
 )
 
 
-def compute_step1_proof_token(nonce: str, disk_fingerprint: dict[str, Any]) -> str:
-    """Compute a deterministic proof token binding the memroot dry run to on-disk state (H3)."""
+def compute_step1_proof_token(
+    nonce: str, disk_fingerprint: dict[str, Any], elapsed_s: float = 0.0
+) -> str:
+    """Compute a 64-hex proof token encoding ``elapsed_s`` and binding the dry run to disk state."""
+    elapsed_ms = max(0, min(0xFFFFFFFF, round(elapsed_s * 1000)))
+    prefix = f"{elapsed_ms:08x}"
     fp_canonical = json.dumps(disk_fingerprint, sort_keys=True, separators=(",", ":"))
-    raw = f"silvasonic-step1-proven:v1:{nonce}:{fp_canonical}".encode()
-    return hashlib.sha256(raw).hexdigest()
+    raw = f"silvasonic-step1-proven:v1:{nonce}:{prefix}:{fp_canonical}".encode()
+    mac = hashlib.sha256(raw).hexdigest()[:56]
+    return prefix + mac
+
+
+def verify_step1_proof_token(token: str, nonce: str, disk_fingerprint: dict[str, Any]) -> float:
+    """Verify a Step 1 proof token and return the encoded ``elapsed_s`` (R3 L5)."""
+    cleaned = token.strip().lower()
+    if len(cleaned) != 64 or any(c not in "0123456789abcdef" for c in cleaned):
+        raise PreconditionError("step 1 proof token does not match the prepared dry-run session")
+    prefix = cleaned[:8]
+    elapsed_ms = int(prefix, 16)
+    expected = compute_step1_proof_token(nonce, disk_fingerprint, elapsed_ms / 1000.0)
+    if not hmac.compare_digest(cleaned, expected):
+        raise PreconditionError("step 1 proof token does not match the prepared dry-run session")
+    return round(elapsed_ms / 1000.0, 3)
 
 
 def run_step1_prepare(
@@ -173,7 +192,7 @@ def run_step1_verify(
 
     pending = state.get("step1_pending")
     nonce = str(pending["nonce"]) if isinstance(pending, dict) and pending.get("nonce") else ""
-    proof_token = compute_step1_proof_token(nonce, state["disk_fingerprint"])
+    proof_token = compute_step1_proof_token(nonce, state["disk_fingerprint"], elapsed_s)
 
     state["steps"]["1"] = {
         "status": "proven",
@@ -224,20 +243,24 @@ def run_step1_confirm(
         raise PreconditionError(
             "no pending step 1 session in state; run step1 --phase prepare --apply first"
         )
-    expected = compute_step1_proof_token(pending["nonce"], state["disk_fingerprint"])
-    if proof_token.strip().lower() != expected.lower():
-        raise PreconditionError("step 1 proof token does not match the prepared dry-run session")
+    verified_elapsed_s = verify_step1_proof_token(
+        proof_token, pending["nonce"], state["disk_fingerprint"]
+    )
 
-    print("Will record Step 1 dry run as proven in persistent on-disk state.")
+    print(
+        f"Will record Step 1 dry run as proven in persistent on-disk state "
+        f"(elapsed_s={verified_elapsed_s})."
+    )
     if not apply:
-        return {"status": "dry_run"}
+        return {"status": "dry_run", "elapsed_s": verified_elapsed_s}
 
     state["steps"]["1"] = {
         "status": "proven",
         "completed_at": utc_now_iso(),
+        "elapsed_s": verified_elapsed_s,
         "deadman_timer_stopped": False,
         "confirmed_via_proof": True,
     }
     state.pop("step1_pending", None)
     store.save(state, hook=hook)
-    return {"status": "proven", "confirmed_via_proof": True}
+    return {"status": "proven", "elapsed_s": verified_elapsed_s, "confirmed_via_proof": True}

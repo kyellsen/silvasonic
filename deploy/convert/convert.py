@@ -274,10 +274,13 @@ def _cmd_step3(args: argparse.Namespace) -> int:
             trigger_soft_reboot=not args.no_reboot,
         )
     elif args.phase == "confirm":
+        if not args.proof:
+            raise common.PreconditionError("--proof is required for step3 --phase confirm")
         res = step3.run_step3_confirm(
             disk_path=Path(args.disk),
             root_part_path=Path(args.root_part),
             state_dir=args.state_dir,
+            proof_token=args.proof,
             apply=args.apply,
         )
     else:
@@ -564,6 +567,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--confirm-memroot",
         action="store_true",
         help="Confirm execution from inside the memory system before stopping dead-man timer.",
+    )
+    p_step3.add_argument(
+        "--proof",
+        type=str,
+        default=None,
+        help="Proof token printed by a clean step3 --phase execute for post-reboot confirmation.",
     )
     p_step3.add_argument(
         "--no-reboot",

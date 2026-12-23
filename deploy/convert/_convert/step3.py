@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import json
+import math
+import secrets
 import signal
 import subprocess
+import sys
 import time
 import uuid
 from collections.abc import Sequence
@@ -30,6 +36,70 @@ from _convert.common import (
 #: Fallback reboot guard timer armed in PID 1 before stopping the 20-min dead-man timer.
 FALLBACK_REBOOT_GUARD_UNIT = "silvasonic-convert-shrink-guard"
 DEFAULT_FALLBACK_REBOOT_MINUTES = 120
+MIN_FALLBACK_REBOOT_MINUTES = 30
+MAX_FALLBACK_REBOOT_MINUTES = 360
+
+
+def compute_fallback_reboot_minutes(
+    state: dict[str, Any],
+    *,
+    min_minutes: int = MIN_FALLBACK_REBOOT_MINUTES,
+    max_minutes: int = MAX_FALLBACK_REBOOT_MINUTES,
+) -> int:
+    """Derive PID 1 fallback reboot guard timeout from Step 0's timed ``fsck_ro_elapsed_s`` (L2).
+
+    Provides generous headroom (``12 * fsck_ro_elapsed_s + 30 min``, clamped to
+    ``[min_minutes, max_minutes]``) so PID 1 never forces a reboot during a healthy
+    ``resize2fs`` while still recovering if ``convert.py`` is killed.
+    """
+    step0_info = state.get("steps", {}).get("0")
+    raw_elapsed = step0_info.get("fsck_ro_elapsed_s") if isinstance(step0_info, dict) else None
+    if not isinstance(raw_elapsed, (int, float)) or raw_elapsed <= 0:
+        return DEFAULT_FALLBACK_REBOOT_MINUTES
+    derived_s = float(raw_elapsed) * 12.0 + 30.0 * 60.0
+    derived_min = math.ceil(derived_s / 60.0)
+    return max(min_minutes, min(max_minutes, derived_min))
+
+
+def compute_step3_proof_token(
+    nonce: str,
+    disk_fingerprint: dict[str, Any],
+    target_blocks: int,
+    elapsed_s: float = 0.0,
+) -> str:
+    """Compute a 64-hex proof token binding a clean post-shrink check and ``elapsed_s`` (M2/L5)."""
+    elapsed_ms = max(0, min(0xFFFFFFFF, round(elapsed_s * 1000)))
+    prefix = f"{elapsed_ms:08x}"
+    fp_canonical = json.dumps(disk_fingerprint, sort_keys=True, separators=(",", ":"))
+    raw = (f"silvasonic-step3-proven:v1:{nonce}:{target_blocks}:{prefix}:{fp_canonical}").encode()
+    mac = hashlib.sha256(raw).hexdigest()[:56]
+    return prefix + mac
+
+
+def verify_step3_proof_token(
+    token: str,
+    nonce: str,
+    disk_fingerprint: dict[str, Any],
+    target_blocks: int,
+) -> float:
+    """Verify a Step 3 proof token and return the encoded ``elapsed_s`` (R3 M2/L5)."""
+    cleaned = token.strip().lower()
+    if len(cleaned) != 64 or any(c not in "0123456789abcdef" for c in cleaned):
+        raise PreconditionError(
+            "step 3 proof token does not match the prepared shrink session "
+            "(do not confirm if post-shrink e2fsck failed)"
+        )
+    prefix = cleaned[:8]
+    elapsed_ms = int(prefix, 16)
+    expected = compute_step3_proof_token(
+        nonce, disk_fingerprint, target_blocks, elapsed_ms / 1000.0
+    )
+    if not hmac.compare_digest(cleaned, expected):
+        raise PreconditionError(
+            "step 3 proof token does not match the prepared shrink session "
+            "(do not confirm if post-shrink e2fsck failed)"
+        )
+    return round(elapsed_ms / 1000.0, 3)
 
 
 def _arm_fallback_reboot_guard(
@@ -160,6 +230,7 @@ def run_step3_prepare(
 
     if apply:
         state["step3_pending"] = {
+            "nonce": secrets.token_hex(32),
             "target_blocks": layout.new_fs_blocks,
             "prepared_at": utc_now_iso(),
         }
@@ -207,7 +278,7 @@ def run_step3_execute(
     max_tail_bytes: int = DEFAULT_MAX_TAIL_MOVE_BYTES,
     systemctl_bin: str = "systemctl",
     systemd_run_bin: str = "systemd-run",
-    fallback_reboot_minutes: int = DEFAULT_FALLBACK_REBOOT_MINUTES,
+    fallback_reboot_minutes: int | None = None,
     e2fsck_bin: str = "e2fsck",
     resize2fs_bin: str = "resize2fs",
     dumpe2fs_bin: str = "dumpe2fs",
@@ -275,6 +346,11 @@ def run_step3_execute(
         dumpe2fs_bin=dumpe2fs_bin,
     )
 
+    guard_minutes = (
+        fallback_reboot_minutes
+        if fallback_reboot_minutes is not None
+        else compute_fallback_reboot_minutes(state)
+    )
     plan = [
         f"Step 3 ext4 shrink plan on {root_part_path}:",
         f"  - Current blocks: {before_info.block_count} (block_size={before_info.block_size} B)",
@@ -282,8 +358,9 @@ def run_step3_execute(
         f"({layout.new_fs_blocks * before_info.block_size} B < p2 {p2_bytes} B)",
         f"  - Tail to move:   {tail_info['used_tail_bytes']} bytes "
         f"(limit {tail_info['max_tail_bytes']} bytes)",
+        f"  - PID 1 fallback reboot guard: {guard_minutes} min (derived from step 0 fsck timing)",
         f"  - Last act before first write: stop {memroot.DEADMAN_TIMER_UNIT} & verify inactive",
-        "  - Run: e2fsck -f -p -> resize2fs -> e2fsck -f -p -> reboot",
+        "  - Run: e2fsck -f -p -> resize2fs -> e2fsck -f -p -> print proof token -> reboot",
     ]
     for line in plan:
         print(line)
@@ -306,13 +383,13 @@ def run_step3_execute(
 
     try:
         # Arm an independent PID 1 fallback reboot timer BEFORE stopping the 20-min dead-man
-        # timer so even SIGKILL or OOM of this process still reboots the station (M2, R4).
+        # timer so even SIGKILL or OOM of this process still reboots the station (M2, R4, L2).
         if trigger_reboot:
             _arm_fallback_reboot_guard(
                 systemd_run_bin=systemd_run_bin,
                 systemctl_bin=systemctl_bin,
                 memroot_root=memroot_root,
-                timeout_minutes=fallback_reboot_minutes,
+                timeout_minutes=guard_minutes,
             )
 
         # LAST ACT BEFORE FIRST WRITE: stop the dead-man timer and verify it is inactive (R4)
@@ -349,7 +426,7 @@ def run_step3_execute(
         )
         emit_kill_point(hook, "step3.after_resize2fs")
         if r2fs.returncode != 0:
-            # Inspect and report openly what the filesystem check finds; never hide it (R11)
+            # Inspect and report openly what the filesystem check finds; never hide it (R11, M2)
             diag = ext4.run_e2fsck(
                 root_part_path,
                 read_only=True,
@@ -357,11 +434,17 @@ def run_step3_execute(
                 e2fsck_bin=e2fsck_bin,
                 detached=True,
             )
+            diag_out = diag.stdout.strip()
+            diag_err = diag.stderr.strip()
+            if diag_out:
+                print(f"Post-failure e2fsck -f -n stdout:\n{diag_out}", file=sys.stderr)
+            if diag_err:
+                print(f"Post-failure e2fsck -f -n stderr:\n{diag_err}", file=sys.stderr)
             raise ConvertError(
                 f"resize2fs failed: rc={r2fs.returncode} outcome={r2fs.outcome.value} "
                 f"signal={r2fs.signal_name}; post-failure e2fsck -n found "
                 f"rc={diag.returncode} outcome={diag.outcome.value} flags={list(diag.flags)} "
-                f"stderr={r2fs.stderr.strip()!r}"
+                f"stdout={diag_out!r} stderr={r2fs.stderr.strip()!r}"
             )
 
         # 3. Post-shrink e2fsck -f -p (detached in its own session)
@@ -376,10 +459,16 @@ def run_step3_execute(
         )
         emit_kill_point(hook, "step3.after_post_e2fsck")
         if not post_fsck.ok_before_shrink:
+            post_out = post_fsck.stdout.strip()
+            post_err = post_fsck.stderr.strip()
+            if post_out:
+                print(f"Post-shrink e2fsck stdout:\n{post_out}", file=sys.stderr)
+            if post_err:
+                print(f"Post-shrink e2fsck stderr:\n{post_err}", file=sys.stderr)
             raise ConvertError(
                 f"post-shrink e2fsck reported problems: rc={post_fsck.returncode} "
                 f"outcome={post_fsck.outcome.value} flags={list(post_fsck.flags)} "
-                f"stderr={post_fsck.stderr.strip()!r}"
+                f"stdout={post_out!r} stderr={post_err!r}"
             )
 
         after_info = ext4.inspect_ext4(root_part_path, dumpe2fs_bin=dumpe2fs_bin)
@@ -390,6 +479,12 @@ def run_step3_execute(
             )
 
         elapsed_s = round(time.monotonic() - t_start, 3)
+        fp_before_shrink = dict(state["disk_fingerprint"])
+        pending = state.get("step3_pending")
+        nonce = str(pending["nonce"]) if isinstance(pending, dict) and pending.get("nonce") else ""
+        proof_token = compute_step3_proof_token(
+            nonce, fp_before_shrink, layout.new_fs_blocks, elapsed_s
+        )
         state["disk_fingerprint"]["root_block_count"] = after_info.block_count
         state["steps"]["3"] = {
             "status": "proven",
@@ -399,8 +494,13 @@ def run_step3_execute(
             "blocks_after": after_info.block_count,
             "pre_e2fsck": ext4.summarize_e2fsck_result(pre_fsck),
             "post_e2fsck": ext4.summarize_e2fsck_result(post_fsck),
+            "proof_token": proof_token,
         }
         store.save(state, hook=hook)
+        print(
+            f"Step 3 shrink passed in {elapsed_s}s (post-shrink e2fsck: {post_fsck.outcome.value})."
+        )
+        print(f"Step 3 proof token (record on host after reboot): {proof_token}")
         return {
             "status": "proven",
             "elapsed_s": elapsed_s,
@@ -408,6 +508,7 @@ def run_step3_execute(
             "blocks_after": after_info.block_count,
             "pre_e2fsck": ext4.summarize_e2fsck_result(pre_fsck),
             "post_e2fsck": ext4.summarize_e2fsck_result(post_fsck),
+            "proof_token": proof_token,
         }
     except SimulatedKillError:
         simulated_kill = True
@@ -425,22 +526,38 @@ def run_step3_confirm(
     disk_path: Path,
     root_part_path: Path,
     state_dir: Path,
+    proof_token: str | None = None,
     dumpe2fs_bin: str = "dumpe2fs",
     apply: bool = False,
     hook: KillHook | None = None,
 ) -> dict[str, Any]:
-    """Host post-reboot phase of Step 3: verify shrunk block count on disk and persist state."""
+    """Host post-reboot phase of Step 3: verify proof token & shrunk block count, persist state."""
     store = StateStore(state_dir)
     state = store.load()
     require_copies_verified(state)
     require_step_proven(state, 2)
 
+    pending = state.get("step3_pending")
+    if not isinstance(pending, dict) or not isinstance(pending.get("nonce"), str):
+        raise PreconditionError(
+            "no pending step 3 session in state; run step3 --phase prepare --apply first"
+        )
+    if not proof_token:
+        raise PreconditionError(
+            "step 3 proof token is required (--proof <token> from a clean step3 --phase execute); "
+            "do not confirm if post-shrink e2fsck failed"
+        )
+
     layout = gpt.TargetLayout.from_dict(state["target_layout"])
+    verified_elapsed_s = verify_step3_proof_token(
+        proof_token, pending["nonce"], state["disk_fingerprint"], layout.new_fs_blocks
+    )
+
     table = gpt.parse_disk_table(disk_path, sector_size=layout.sector_size)
     live_ext4 = ext4.inspect_ext4(root_part_path, dumpe2fs_bin=dumpe2fs_bin)
 
     # Verify disk table & FS identity (UUID, block size) still match step 0, while block count
-    # now matches the shrunk target!
+    # now matches the shrunk target and filesystem state reports no errors!
     rec_fp = state["disk_fingerprint"]
     live_fp_check = fingerprint_from_table(
         disk_path,
@@ -456,10 +573,16 @@ def run_step3_confirm(
             f"ext4 block count on {root_part_path} is {live_ext4.block_count}, "
             f"expected shrunk target {layout.new_fs_blocks}"
         )
+    if "with errors" in live_ext4.state.lower():
+        raise PreconditionError(
+            f"ext4 filesystem state on {root_part_path} reports errors ({live_ext4.state!r}); "
+            "refusing to confirm step 3"
+        )
 
     plan = [
         f"Step 3 post-reboot confirmation plan for {root_part_path}:",
-        f"  - Verified live ext4 UUID={live_ext4.uuid}, "
+        f"  - Verified clean proof token (elapsed_s={verified_elapsed_s})",
+        f"  - Verified live ext4 UUID={live_ext4.uuid}, state={live_ext4.state!r}, "
         f"block_count={live_ext4.block_count} (matches target {layout.new_fs_blocks})",
         "  - Update persistent on-disk state fingerprint and mark Step 3 proven",
     ]
@@ -471,6 +594,7 @@ def run_step3_confirm(
             "status": "dry_run",
             "plan": plan,
             "blocks_after": live_ext4.block_count,
+            "elapsed_s": verified_elapsed_s,
         }
 
     blocks_before = rec_fp.get("root_block_count")
@@ -478,17 +602,21 @@ def run_step3_confirm(
     state["steps"]["3"] = {
         "status": "proven",
         "completed_at": utc_now_iso(),
+        "elapsed_s": verified_elapsed_s,
         "blocks_before": blocks_before,
         "blocks_after": live_ext4.block_count,
         "confirmed_on_host": True,
+        "confirmed_via_proof": True,
     }
     state.pop("step3_pending", None)
     store.save(state, hook=hook)
     return {
         "status": "proven",
+        "elapsed_s": verified_elapsed_s,
         "blocks_before": blocks_before,
         "blocks_after": live_ext4.block_count,
         "confirmed_on_host": True,
+        "confirmed_via_proof": True,
     }
 
 
