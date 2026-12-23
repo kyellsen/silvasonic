@@ -1381,3 +1381,32 @@ class TestStage2BundleWorkflow:
             rel = f"deploy/native/{fname}"
             assert rel in members, f"{rel} missing from packed tarball members"
             assert rel in manifest_paths, f"{rel} missing from packed tarball manifest.json"
+
+    def test_p6b_r6_workflow_proofs_omit_proc_meminfo_and_assert_memory_class_unit(self) -> None:
+        """ADR-0044 §5.8 row P6b / R6: Proof 4 & 6 drop proc/meminfo and prove memory-class unit."""
+        steps: list[dict[str, Any]] = _load(_WORKFLOW)["jobs"]["bundle"]["steps"]
+        proof_run = str(next(step for step in steps if step.get("id") == "prove")["run"])
+        p4_start = proof_run.index('echo "=== Proof 4:')
+        p4_and_after = proof_run[p4_start:]
+
+        assert "proc/meminfo" not in p4_and_after, (
+            "Proof 4 and Proof 6 fake roots must no longer create proc/meminfo"
+        )
+        assert "etc/systemd/system/silvasonic-memory-class.service" in p4_and_after, (
+            "Proof 4 must assert etc/systemd/system/silvasonic-memory-class.service"
+        )
+        assert "silvasonic-birdnet.service.d/20-silvasonic-ram.conf" in p4_and_after or (
+            "20-silvasonic-ram.conf" in p4_and_after
+        )
+        # Ensure Proof 4 does not require 20-silvasonic-ram.conf to exist (asserts its absence).
+        p4_end = proof_run.index('echo "=== Proof 5:')
+        p4_block = proof_run[p4_start:p4_end]
+        assert '"etc/systemd/system/silvasonic-birdnet.service.d/20-silvasonic-ram.conf",' not in (
+            p4_block
+        ), "Proof 4 must not assert 20-silvasonic-ram.conf exists"
+        assert "Wants=silvasonic-memory-class.service" in p4_block, (
+            "Proof 4 must verify worker units enable/want silvasonic-memory-class.service"
+        )
+        assert "WantedBy=" in p4_block, (
+            "Proof 4 must verify silvasonic-memory-class.service [Install] WantedBy= enablement"
+        )
