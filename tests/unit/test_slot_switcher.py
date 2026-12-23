@@ -432,6 +432,7 @@ def _make_harness(
     from silvasonic_slot.boot import FakeBootBackend
     from silvasonic_slot.state import SlotRecord, SlotState, write_state_durable
 
+    tmp_path.mkdir(parents=True, exist_ok=True)
     key_path, cert_path = _generate_cert(tmp_path, name="trusted")
     bootsel_dir = tmp_path / "bootsel"
     data_dir = tmp_path / "data"
