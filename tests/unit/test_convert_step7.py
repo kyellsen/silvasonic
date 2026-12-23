@@ -735,7 +735,8 @@ class TestPreActivationVerificationR4:
         assert any(f.code == "ssh_host_key_mode" and f.missing and f.action for f in f5)
         assert any(f.code == "ssh_login_key_mode" and f.missing and f.action for f in f5)
 
-    def test_r17_step7_forward_kill_sweep_converges(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("slice_idx", [0, 1, 2, 3])
+    def test_r17_step7_forward_kill_sweep_converges(self, tmp_path: Path, slice_idx: int) -> None:
         """R17: Cutting off step 7 at EVERY forward write point and re-running converges."""
         common = _import_convert("_convert.common")
         step7 = _import_convert("_convert.step7")
@@ -762,6 +763,8 @@ class TestPreActivationVerificationR4:
 
         shared = (fx0["disk_img"], fx0["bundle_path"], fx0["key_path"], fx0["cert_path"])
         for idx, pt in enumerate(fwd_pts):
+            if idx % 4 != slice_idx:
+                continue
             fx = _make_station_and_slot_b_fixture(tmp_path / f"fwd_{idx}", shared_readonly=shared)
             fx["fs_ops"].chown(fx["root"] / "var/lib/silvasonic", 450, 450)
 
