@@ -155,9 +155,7 @@ class TestStep6RegistrationAndKernelCheck:
         numbers = [s.number for s in common.STEP_REGISTRY]
         assert numbers == list(range(13))
 
-    def test_r2_refuses_when_kernel_partition_list_missing_or_differs(
-        self, tmp_path: Path
-    ) -> None:
+    def test_r2_refuses_when_kernel_partition_list_missing_or_differs(self, tmp_path: Path) -> None:
         common = _import_convert("_convert.common")
         step6 = _import_convert("_convert.step6")
         disk_img, boot_p1, boot_a_img, boot_src_dir, sys_block, state_dir = (
@@ -333,7 +331,7 @@ class TestStep6RegistrationAndKernelCheck:
         assert p1_after_rb == p1_before_snapshot
 
     def test_r17_step6_and_rollback_kill_sweep_resumes_cleanly(self, tmp_path: Path) -> None:
-        """R17: Cutting off step 6 or step6-rollback at EVERY write point and re-running converges."""
+        """R17: Cutting off step 6 or step6-rollback at EVERY write point converges on re-run."""
         common = _import_convert("_convert.common")
         step6 = _import_convert("_convert.step6")
         slot_bridge = _import_convert("_convert.slot_bridge")

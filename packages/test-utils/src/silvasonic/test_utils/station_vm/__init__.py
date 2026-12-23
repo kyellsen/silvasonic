@@ -1,5 +1,6 @@
 """Station VM helper: Debian 13 under QEMU, virtual USB mic, baseline, and A/B slot rigs."""
 
+from silvasonic.test_utils.station_vm import convert_rehearsal
 from silvasonic.test_utils.station_vm.audio import (
     DEFAULT_SIGNAL_AMPLITUDE,
     DEFAULT_SIGNAL_FREQ_HZ,
@@ -24,7 +25,6 @@ from silvasonic.test_utils.station_vm.baseline import (
     parse_journal_recording_monotonic_s,
     save_baseline,
 )
-from silvasonic.test_utils.station_vm import convert_rehearsal
 from silvasonic.test_utils.station_vm.bundles import (
     VmBundleSet,
     create_slow_migration_bundle,

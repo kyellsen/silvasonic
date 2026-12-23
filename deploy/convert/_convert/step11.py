@@ -29,7 +29,6 @@ import os
 import platform
 import pwd
 import sqlite3
-import stat
 import subprocess
 import sys
 from collections.abc import Sequence
@@ -175,7 +174,8 @@ def _run_db_recording_update(
         "        if ids:\n"
         "            iph = ','.join('?' for _ in ids)\n"
         "            conn.execute(\n"
-        "                f\"UPDATE recordings SET deleted_at = ?, deletion_reason = 'retention' \"\n"
+        '                "UPDATE recordings SET deleted_at = ?, "\n'
+        "                \"deletion_reason = 'retention' \"\n"
         "                f'WHERE id IN ({iph})',\n"
         "                [req['now_us'], *ids],\n"
         "            )\n"
@@ -194,7 +194,7 @@ def _run_db_recording_update(
         "            rels = req['rel_paths']\n"
         "            ph = ','.join('?' for _ in rels)\n"
         "            conn.execute(\n"
-        "                f\"UPDATE recordings SET deleted_at = NULL, deletion_reason = NULL \"\n"
+        '                f"UPDATE recordings SET deleted_at = NULL, deletion_reason = NULL "\n'
         "                f\"WHERE deletion_reason = 'retention' \"\n"
         "                f'AND (raw_path IN ({ph}) OR processed_path IN ({ph}))',\n"
         "                [*rels, *rels],\n"
@@ -269,14 +269,12 @@ def _run_db_recording_update(
         conn.close()
 
 
-def _collect_kept_rel_files(
-    recorder_root: Path, keep_paths: Sequence[Path]
-) -> list[str]:
-    """Resolve ``--keep`` paths relative to *recorder_root* and return sorted relative file paths."""
+def _collect_kept_rel_files(recorder_root: Path, keep_paths: Sequence[Path]) -> list[str]:
+    """Resolve ``--keep`` paths relative to *recorder_root* into sorted relative file paths."""
     rec_resolved = recorder_root.resolve()
     rels: set[str] = set()
     for kp in keep_paths:
-        # Accept paths relative to recorder_root, or paths starting with /var/lib/silvasonic/recorder/
+        # Accept paths relative to recorder_root or under /var/lib/silvasonic/recorder/
         kp_str = str(kp)
         if kp_str.startswith("/var/lib/silvasonic/recorder/"):
             cand = recorder_root / kp_str.removeprefix("/var/lib/silvasonic/recorder/")

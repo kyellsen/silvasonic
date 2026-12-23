@@ -1,4 +1,4 @@
-"""Unit tests for R12, R14, R15 VM rehearsal cases & rig functions, plus Step 9/10 R17 kill sweeps."""
+"""Unit tests for R12, R14, R15 VM rehearsal cases & rig, plus Step 9/10 R17 kill sweeps."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+
 from tests.unit.test_convert_steps_8_to_10 import _make_step7_proven_env
 
 pytestmark = [pytest.mark.unit]
@@ -43,16 +44,36 @@ class _Ab4bFakeVMHarness:
             return 3, "", "ERROR: bundle signature verification failed"
         if "verify-slot-b" in joined and self.fault == "missing_credential":
             return 3, "", "ERROR: verify-slot-b found missing credential"
-        if "step8" in joined and "--trial" in joined and "held" in joined and self.fault == "out_of_order_trial":
+        if (
+            "step8" in joined
+            and "--trial" in joined
+            and "held" in joined
+            and self.fault == "out_of_order_trial"
+        ):
             return 3, "", "ERROR: previous trial plain is not recorded as passed"
-        if "step9" in joined and "--phase" in joined and "activate" in joined and self.fault == "step8_fault_left_behind":
+        if (
+            "step9" in joined
+            and "--phase" in joined
+            and "activate" in joined
+            and self.fault == "step8_fault_left_behind"
+        ):
             return 3, "", "ERROR: seeded step 8 fault file still exists in slot B"
-        if "step10" in joined and "--phase" in joined and "post" in joined and self.fault == "p1_legacy_boot_broken":
+        if (
+            "step10" in joined
+            and "--phase" in joined
+            and "post" in joined
+            and self.fault == "p1_legacy_boot_broken"
+        ):
             return 3, "", "ERROR: partition 1 legacy boot file hash mismatch"
         if "step11" in joined and self.fault == "broken_link_after_swap":
             return 3, "", "ERROR: silvasonic link did not resolve to data root"
         if "silvasonic-slot" in joined and "status" in joined:
-            return 0, '{"confirmed_slot": "a", "slots": {"a": {"kind": "image"}, "b": {"kind": "image"}}}', ""
+            return (
+                0,
+                '{"confirmed_slot": "a", "slots": '
+                '{"a": {"kind": "image"}, "b": {"kind": "image"}}}',
+                "",
+            )
         return 0, '{"status": "proven", "ok": true}', ""
 
     def wait_for_ssh(self, *, timeout_s: float = 60.0) -> bool:
@@ -144,7 +165,9 @@ class _MockFirmwareVm:
         self.reboots = 0
         self.tryboots = 0
 
-    def exec(self, cmd: list[str], *, check: bool = False, timeout: float = 60.0) -> _MockExecResult:
+    def exec(
+        self, cmd: list[str], *, check: bool = False, timeout: float = 60.0
+    ) -> _MockExecResult:
         _ = timeout
         self.commands.append(list(cmd))
         joined = " ".join(cmd)
@@ -158,13 +181,10 @@ class _MockFirmwareVm:
                 f"FLAC {owner} 12345 2026-12-23T10-00-00Z_10s.flac\n",
                 "",
             )
-        if check and False:
-            raise AssertionError
+        _ = check
         return _MockExecResult(0, "ok\n", "")
 
-    def exec_as_user(
-        self, user: str, command: str, *, timeout: float = 120.0
-    ) -> _MockExecResult:
+    def exec_as_user(self, user: str, command: str, *, timeout: float = 120.0) -> _MockExecResult:
         _ = timeout
         self.user_commands.append((user, command))
         if user == "station" and self.bad_station_ssh:
@@ -245,7 +265,7 @@ class TestStationVmConvertRehearsalRigR12R14R15:
 
 
 class TestStep9AndStep10KillSweepsR17:
-    """R17: Kill after every write point in Step 9 activate/rollback and Step 10 rollback converges."""
+    """R17: Kill after every write point in Step 9 activate/rollback and Step 10 rollback."""
 
     def test_r17_step9_activate_rollback_and_step10_rollback_kill_sweeps(
         self, tmp_path: Path
@@ -288,7 +308,7 @@ class TestStep9AndStep10KillSweepsR17:
 
             return _h
 
-        # Kill after EVERY write point (including after last write before state save!) and re-run cleanly
+        # Kill after EVERY write point (including before state save!) and re-run cleanly
         for pt in act_pts:
             fx = _make_step7_proven_env(tmp_path / f"k9_act_{pt}")
             st = common.StateStore(fx["state_dir"]).load()
@@ -361,9 +381,12 @@ class TestStep9AndStep10KillSweepsR17:
                 apply=True,
             )
             assert res_rb9["status"] == "rolled_back"
-            assert autoboot_mod.inspect_autoboot_file(base_fx["bootsel_dir"] / "autoboot.txt") == "valid_a"
+            assert (
+                autoboot_mod.inspect_autoboot_file(base_fx["bootsel_dir"] / "autoboot.txt")
+                == "valid_a"
+            )
 
-        # 3. Step 10 rollback kill sweep (deleting autoboot.txt -> killed before state save -> re-run succeeds!)
+        # 3. Step 10 rollback kill sweep (delete autoboot.txt -> killed -> re-run converges)
         rb10_pts: list[str] = []
         autoboot_mod.repair_autoboot_file(base_fx["bootsel_dir"] / "autoboot.txt", "a")
         step10.run_step10_rollback(

@@ -420,8 +420,16 @@ def _cmd_step6(args: argparse.Namespace) -> int:
     if args.disk is None:
         raise common.PreconditionError("--disk is required for step6")
     disk = Path(args.disk)
-    boot_p1 = Path(args.boot_part) if args.boot_part is not None else slot_bridge.resolve_partition_device(disk, 1)
-    boot_a = Path(args.boot_a_part) if args.boot_a_part is not None else slot_bridge.resolve_partition_device(disk, 3)
+    boot_p1 = (
+        Path(args.boot_part)
+        if args.boot_part is not None
+        else slot_bridge.resolve_partition_device(disk, 1)
+    )
+    boot_a = (
+        Path(args.boot_a_part)
+        if args.boot_a_part is not None
+        else slot_bridge.resolve_partition_device(disk, 3)
+    )
 
     if args.phase == "format":
         res = step6.run_step6_format(
@@ -465,7 +473,11 @@ def _cmd_step6_rollback(args: argparse.Namespace) -> int:
     if args.disk is None:
         raise common.PreconditionError("--disk is required for step6-rollback")
     disk = Path(args.disk)
-    boot_p1 = Path(args.boot_part) if args.boot_part is not None else slot_bridge.resolve_partition_device(disk, 1)
+    boot_p1 = (
+        Path(args.boot_part)
+        if args.boot_part is not None
+        else slot_bridge.resolve_partition_device(disk, 1)
+    )
     res = step6.run_step6_rollback(
         disk_path=disk,
         state_dir=args.state_dir,
@@ -483,8 +495,16 @@ def _cmd_step7(args: argparse.Namespace) -> int:
     if args.disk is None:
         raise common.PreconditionError("--disk is required for step7")
     disk = Path(args.disk)
-    boot_b = Path(args.boot_b_part) if args.boot_b_part is not None else slot_bridge.resolve_partition_device(disk, 4)
-    root_b = Path(args.root_b_part) if args.root_b_part is not None else slot_bridge.resolve_partition_device(disk, 6)
+    boot_b = (
+        Path(args.boot_b_part)
+        if args.boot_b_part is not None
+        else slot_bridge.resolve_partition_device(disk, 4)
+    )
+    root_b = (
+        Path(args.root_b_part)
+        if args.root_b_part is not None
+        else slot_bridge.resolve_partition_device(disk, 6)
+    )
     res = step7.run_step7(
         root=args.root,
         disk_path=disk,
@@ -535,7 +555,11 @@ def _cmd_verify_slot_b(args: argparse.Namespace) -> int:
         )
     else:
         disk = Path(args.disk)
-        root_b = Path(args.root_b_part) if args.root_b_part is not None else slot_bridge.resolve_partition_device(disk, 6)
+        root_b = (
+            Path(args.root_b_part)
+            if args.root_b_part is not None
+            else slot_bridge.resolve_partition_device(disk, 6)
+        )
         with slot_bridge.mount_partition(
             root_b, fstype="ext4", mountpoint=step7.DEFAULT_ROOT_B_MOUNT, writable=False
         ) as mnt:
@@ -554,7 +578,9 @@ def _cmd_verify_slot_b(args: argparse.Namespace) -> int:
         for f in findings:
             print(f"FINDING: {f.message}")
     if findings:
-        raise common.PreconditionError(f"slot B verification failed with {len(findings)} finding(s)")
+        raise common.PreconditionError(
+            f"slot B verification failed with {len(findings)} finding(s)"
+        )
     return common.EXIT_OK
 
 
@@ -573,9 +599,21 @@ def _cmd_step8(args: argparse.Namespace) -> int:
         if args.disk is None:
             raise common.PreconditionError("--disk is required for step8")
         disk = Path(args.disk)
-        boot_p1 = Path(args.boot_part) if args.boot_part is not None else slot_bridge.resolve_partition_device(disk, 1)
-        boot_b = Path(args.boot_b_part) if args.boot_b_part is not None else slot_bridge.resolve_partition_device(disk, 4)
-        root_b = Path(args.root_b_part) if args.root_b_part is not None else slot_bridge.resolve_partition_device(disk, 6)
+        boot_p1 = (
+            Path(args.boot_part)
+            if args.boot_part is not None
+            else slot_bridge.resolve_partition_device(disk, 1)
+        )
+        boot_b = (
+            Path(args.boot_b_part)
+            if args.boot_b_part is not None
+            else slot_bridge.resolve_partition_device(disk, 4)
+        )
+        root_b = (
+            Path(args.root_b_part)
+            if args.root_b_part is not None
+            else slot_bridge.resolve_partition_device(disk, 6)
+        )
         if args.phase == "arm":
             res = step8.run_step8_arm(
                 trial=args.trial,
@@ -608,14 +646,26 @@ def _cmd_step9(args: argparse.Namespace) -> int:
     if args.disk is None:
         raise common.PreconditionError("--disk is required for step9")
     disk = Path(args.disk)
-    boot_p1 = Path(args.boot_part) if args.boot_part is not None else slot_bridge.resolve_partition_device(disk, 1)
+    boot_p1 = (
+        Path(args.boot_part)
+        if args.boot_part is not None
+        else slot_bridge.resolve_partition_device(disk, 1)
+    )
     if args.phase == "activate":
         if args.bundle is None or args.keyring is None:
             raise common.PreconditionError(
                 "--bundle and --keyring are required for step9 --phase activate"
             )
-        boot_b = Path(args.boot_b_part) if args.boot_b_part is not None else slot_bridge.resolve_partition_device(disk, 4)
-        root_b = Path(args.root_b_part) if args.root_b_part is not None else slot_bridge.resolve_partition_device(disk, 6)
+        boot_b = (
+            Path(args.boot_b_part)
+            if args.boot_b_part is not None
+            else slot_bridge.resolve_partition_device(disk, 4)
+        )
+        root_b = (
+            Path(args.root_b_part)
+            if args.root_b_part is not None
+            else slot_bridge.resolve_partition_device(disk, 6)
+        )
         res = step9.run_step9_activate(
             root=args.root,
             disk_path=disk,
@@ -648,7 +698,11 @@ def _cmd_step9_rollback(args: argparse.Namespace) -> int:
     if args.disk is None:
         raise common.PreconditionError("--disk is required for step9-rollback")
     disk = Path(args.disk)
-    boot_p1 = Path(args.boot_part) if args.boot_part is not None else slot_bridge.resolve_partition_device(disk, 1)
+    boot_p1 = (
+        Path(args.boot_part)
+        if args.boot_part is not None
+        else slot_bridge.resolve_partition_device(disk, 1)
+    )
     res = step9.run_step9_rollback(
         disk_path=disk,
         data_dir=args.data_dir,
@@ -668,7 +722,11 @@ def _cmd_step10(args: argparse.Namespace) -> int:
     if args.disk is None:
         raise common.PreconditionError("--disk is required for step10")
     disk = Path(args.disk)
-    boot_p1 = Path(args.boot_part) if args.boot_part is not None else slot_bridge.resolve_partition_device(disk, 1)
+    boot_p1 = (
+        Path(args.boot_part)
+        if args.boot_part is not None
+        else slot_bridge.resolve_partition_device(disk, 1)
+    )
     if args.phase == "pre":
         res = step10.run_step10_pre(
             disk_path=disk,
@@ -696,7 +754,11 @@ def _cmd_step10_rollback(args: argparse.Namespace) -> int:
     if args.disk is None:
         raise common.PreconditionError("--disk is required for step10-rollback")
     disk = Path(args.disk)
-    boot_p1 = Path(args.boot_part) if args.boot_part is not None else slot_bridge.resolve_partition_device(disk, 1)
+    boot_p1 = (
+        Path(args.boot_part)
+        if args.boot_part is not None
+        else slot_bridge.resolve_partition_device(disk, 1)
+    )
     res = step10.run_step10_rollback(
         disk_path=disk,
         data_dir=args.data_dir,
@@ -715,7 +777,11 @@ def _cmd_step11(args: argparse.Namespace) -> int:
     if args.disk is None:
         raise common.PreconditionError("--disk is required for step11")
     disk = Path(args.disk)
-    boot_p1 = Path(args.boot_part) if args.boot_part is not None else slot_bridge.resolve_partition_device(disk, 1)
+    boot_p1 = (
+        Path(args.boot_part)
+        if args.boot_part is not None
+        else slot_bridge.resolve_partition_device(disk, 1)
+    )
     res = step11.run_step11(
         disk_path=disk,
         data_dir=args.data_dir,
@@ -735,7 +801,11 @@ def _cmd_step11_rollback(args: argparse.Namespace) -> int:
     if args.disk is None:
         raise common.PreconditionError("--disk is required for step11-rollback")
     disk = Path(args.disk)
-    boot_p1 = Path(args.boot_part) if args.boot_part is not None else slot_bridge.resolve_partition_device(disk, 1)
+    boot_p1 = (
+        Path(args.boot_part)
+        if args.boot_part is not None
+        else slot_bridge.resolve_partition_device(disk, 1)
+    )
     res = step11.run_step11_rollback(
         disk_path=disk,
         data_dir=args.data_dir,
@@ -754,7 +824,11 @@ def _cmd_step12(args: argparse.Namespace) -> int:
     if args.disk is None:
         raise common.PreconditionError("--disk is required for step12")
     disk = Path(args.disk)
-    boot_p1 = Path(args.boot_part) if args.boot_part is not None else slot_bridge.resolve_partition_device(disk, 1)
+    boot_p1 = (
+        Path(args.boot_part)
+        if args.boot_part is not None
+        else slot_bridge.resolve_partition_device(disk, 1)
+    )
     res = step12.run_step12(
         disk_path=disk,
         data_dir=args.data_dir,
@@ -986,7 +1060,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_step5_rb.set_defaults(func=_cmd_step5_rollback)
 
     p_step6 = sub.add_parser(
-        "step6", help="Step 6: today's system becomes slot A (format, test-boot, autoboot, confirm)."
+        "step6",
+        help="Step 6: today's system becomes slot A (format, test-boot, autoboot, confirm).",
     )
     p_step6.add_argument(
         "--phase",
@@ -1008,11 +1083,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_step7.add_argument("--bundle", type=Path, required=True, help="Signed slot bundle file.")
     p_step7.add_argument("--keyring", type=Path, required=True, help="PEM signing keyring file.")
-    p_step7.add_argument("--platform", default="rpi5-arm64", help="Target platform (default: rpi5-arm64).")
+    p_step7.add_argument(
+        "--platform", default="rpi5-arm64", help="Target platform (default: rpi5-arm64)."
+    )
     p_step7.add_argument("--boot-b-part", type=Path, default=None, help="Partition 4 (boot-b).")
     p_step7.add_argument("--root-b-part", type=Path, default=None, help="Partition 6 (root-b).")
-    p_step7.add_argument("--persistence-tsv", type=Path, default=None, help="Path to persistence.tsv.")
-    p_step7.add_argument("--models-dir", type=Path, default=None, help="Optional source directory for models.")
+    p_step7.add_argument(
+        "--persistence-tsv", type=Path, default=None, help="Path to persistence.tsv."
+    )
+    p_step7.add_argument(
+        "--models-dir", type=Path, default=None, help="Optional source directory for models."
+    )
     p_step7.set_defaults(func=_cmd_step7)
 
     p_step7_rb = sub.add_parser(
@@ -1024,8 +1105,12 @@ def build_parser() -> argparse.ArgumentParser:
         "verify-slot-b", help="Run R4 pre-activation verification on slot B."
     )
     p_verify_b.add_argument("--root-b-part", type=Path, default=None, help="Partition 6 (root-b).")
-    p_verify_b.add_argument("--slot-b-root", type=Path, default=None, help="Mounted slot B root dir.")
-    p_verify_b.add_argument("--data-dir", type=Path, default=None, help="Data root (default: --root).")
+    p_verify_b.add_argument(
+        "--slot-b-root", type=Path, default=None, help="Mounted slot B root dir."
+    )
+    p_verify_b.add_argument(
+        "--data-dir", type=Path, default=None, help="Data root (default: --root)."
+    )
     p_verify_b.set_defaults(func=_cmd_verify_slot_b)
 
     p_step8 = sub.add_parser(
@@ -1041,11 +1126,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--phase",
         choices=("arm", "check", "record"),
         required=True,
-        help="arm (on today's system) | check (inside held trial) | record (back on today's system).",
+        help=(
+            "arm (on today's system) | check (inside held trial) | record (back on today's system)."
+        ),
     )
     p_step8.add_argument("--boot-b-part", type=Path, default=None, help="Partition 4 (boot-b).")
     p_step8.add_argument("--root-b-part", type=Path, default=None, help="Partition 6 (root-b).")
-    p_step8.add_argument("--data-dir", type=Path, default=Path("/data"), help="Data mount in held trial.")
+    p_step8.add_argument(
+        "--data-dir", type=Path, default=Path("/data"), help="Data mount in held trial."
+    )
     p_step8.add_argument(
         "--accept-script",
         type=Path,
@@ -1066,7 +1155,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_step9.add_argument("--bundle", type=Path, default=None, help="Signed slot bundle file.")
     p_step9.add_argument("--keyring", type=Path, default=None, help="PEM signing keyring file.")
-    p_step9.add_argument("--platform", default="rpi5-arm64", help="Target platform (default: rpi5-arm64).")
+    p_step9.add_argument(
+        "--platform", default="rpi5-arm64", help="Target platform (default: rpi5-arm64)."
+    )
     p_step9.add_argument("--boot-b-part", type=Path, default=None, help="Partition 4 (boot-b).")
     p_step9.add_argument("--root-b-part", type=Path, default=None, help="Partition 6 (root-b).")
     p_step9.add_argument("--data-dir", type=Path, default=Path("/data"), help="Data mount point.")
@@ -1076,7 +1167,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_step9_rb = sub.add_parser(
         "step9-rollback", help="Step 9 one-command way back: autoboot.txt back to slot A."
     )
-    p_step9_rb.add_argument("--data-dir", type=Path, default=Path("/data"), help="Data mount point.")
+    p_step9_rb.add_argument(
+        "--data-dir", type=Path, default=Path("/data"), help="Data mount point."
+    )
     p_step9_rb.add_argument("--no-reboot", action="store_true", help="Do not invoke reboot.")
     p_step9_rb.set_defaults(func=_cmd_step9_rollback)
 
@@ -1084,7 +1177,10 @@ def build_parser() -> argparse.ArgumentParser:
         "step10", help="Step 10: pre/post conversion checks around switcher update into slot A."
     )
     p_step10.add_argument(
-        "--phase", choices=("pre", "post"), required=True, help="pre (on slot B) | post (on slot A)."
+        "--phase",
+        choices=("pre", "post"),
+        required=True,
+        help="pre (on slot B) | post (on slot A).",
     )
     p_step10.add_argument("--data-dir", type=Path, default=Path("/data"), help="Data mount point.")
     p_step10.set_defaults(func=_cmd_step10)
@@ -1092,7 +1188,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_step10_rb = sub.add_parser(
         "step10-rollback", help="Step 10 way back to today's system: delete autoboot.txt."
     )
-    p_step10_rb.add_argument("--data-dir", type=Path, default=Path("/data"), help="Data mount point.")
+    p_step10_rb.add_argument(
+        "--data-dir", type=Path, default=Path("/data"), help="Data mount point."
+    )
     p_step10_rb.set_defaults(func=_cmd_step10_rollback)
 
     p_step11 = sub.add_parser(
@@ -1111,7 +1209,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_step11_rb = sub.add_parser(
         "step11-rollback", help="Step 11 way back: move everything back and re-exchange links."
     )
-    p_step11_rb.add_argument("--data-dir", type=Path, default=Path("/data"), help="Data mount point.")
+    p_step11_rb.add_argument(
+        "--data-dir", type=Path, default=Path("/data"), help="Data mount point."
+    )
     p_step11_rb.set_defaults(func=_cmd_step11_rollback)
 
     p_step12 = sub.add_parser(

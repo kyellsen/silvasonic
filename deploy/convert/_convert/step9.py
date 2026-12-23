@@ -298,7 +298,7 @@ def run_step9_confirm(
     booted_part, _is_trial = slot_bridge.read_raw_dt_boot_info(dt_root)
     if booted_part != 4:
         raise PreconditionError(
-            f"step 9 confirmation expects booted partition 4 (slot B), found partition {booted_part}"
+            f"step 9 confirmation expects partition 4 (slot B), found partition {booted_part}"
         )
 
     autoboot_mod = slot_bridge.load_slot_module("autoboot", slot_lib_dir=slot_lib_dir)
@@ -377,8 +377,7 @@ def run_step9_rollback(
 
     if state.get("steps", {}).get("11", {}).get("status") == "proven":
         raise PreconditionError(
-            "cannot roll back to today's system after step 11 retired it; "
-            "run step11-rollback first"
+            "cannot roll back to today's system after step 11 retired it; run step11-rollback first"
         )
 
     autoboot_mod = slot_bridge.load_slot_module("autoboot", slot_lib_dir=slot_lib_dir)

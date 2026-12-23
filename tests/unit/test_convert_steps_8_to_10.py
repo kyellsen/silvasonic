@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import datetime as dt
 import hashlib
 import importlib
 import json
@@ -16,9 +15,9 @@ from typing import Any
 
 import pytest
 from silvasonic.test_utils.station_vm.firmware import resolve_boot_plan
+
 from tests.unit.test_convert_step7 import (
     PERSISTENCE_TSV,
-    _build_signed_slot_bundle,
     _make_station_and_slot_b_fixture,
 )
 
@@ -54,7 +53,10 @@ def _make_step7_proven_env(tmp_path: Path) -> dict[str, Any]:
     bootsel_dir = tmp_path / "bootsel"
     bootsel_dir.mkdir(parents=True)
     p1_files = {
-        "config.txt": b"[all]\narm_64bit=1\nkernel=vmlinuz\ninitramfs initrd.img followkernel\ncmdline=cmdline.txt\n",
+        "config.txt": (
+            b"[all]\narm_64bit=1\nkernel=vmlinuz\n"
+            b"initramfs initrd.img followkernel\ncmdline=cmdline.txt\n"
+        ),
         "cmdline.txt": b"console=tty1 root=UUID=11111111-2222-3333-4444-555555555555 rootwait\n",
         "vmlinuz": b"LEGACY-KERNEL" * 64,
         "initrd.img": b"LEGACY-INITRD" * 64,
@@ -109,7 +111,7 @@ def _make_step7_proven_env(tmp_path: Path) -> dict[str, Any]:
 
 
 class TestStep8FirmwareTrialsR5:
-    """R5: Ordered trials (plain, held, panic, no-root) + control, fault injection, and failure stop."""
+    """R5: Ordered trials (plain, held, panic, no-root) + control, fault injection, failure stop."""
 
     def test_r5_strict_order_fault_injection_held_accept_and_failure_stops_order(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
@@ -201,7 +203,10 @@ class TestStep8FirmwareTrialsR5:
                     "trial_id": trial_id_plain,
                     "partition": 4,
                     "tryboot": True,
-                    "cmdline": "root=PARTLABEL=root-b ro panic=10 watchdog.open_timeout=120 silvasonic.slot=b",
+                    "cmdline": (
+                        "root=PARTLABEL=root-b ro panic=10 "
+                        "watchdog.open_timeout=120 silvasonic.slot=b"
+                    ),
                 }
             ),
             encoding="utf-8",
@@ -233,7 +238,7 @@ class TestStep8FirmwareTrialsR5:
         assert r_pr["trial_status"] == "passed"
         assert r_pr["elapsed_s"] == pytest.approx(140.0)
 
-        # 2. held: removes plain mask, adds hold drop-in + marker, prints checklist, runs accept_station.py
+        # 2. held: removes plain mask, adds hold drop-in + marker, prints checklist
         capsys.readouterr()
         r_ha = step8.run_step8_arm(
             trial="held",
@@ -260,12 +265,13 @@ class TestStep8FirmwareTrialsR5:
             / "etc/systemd/system/silvasonic-slot-confirm.service.d/99-convert-hold.conf"
         ).is_file()
 
-        # Inside held trial (DT partition 4, tryboot=1): run held --phase check -> calls accept_station.py!
+        # Inside held trial (DT partition 4, tryboot=1): held --phase check calls accept_station.py
         dt_b = tmp_path / "dt_b"
         _write_dt(dt_b, partition=4, tryboot=1)
         fake_accept = tmp_path / "fake_accept.py"
         fake_accept.write_text(
-            '#!/usr/bin/env python3\nimport json\nprint(json.dumps({"ok": True, "checks": ["resources"]}))\n',
+            "#!/usr/bin/env python3\n"
+            'import json\nprint(json.dumps({"ok": True, "checks": ["resources"]}))\n',
             encoding="utf-8",
         )
         fake_accept.chmod(0o755)
@@ -286,7 +292,10 @@ class TestStep8FirmwareTrialsR5:
                     "trial_id": trial_id_held,
                     "partition": 4,
                     "tryboot": True,
-                    "cmdline": "root=PARTLABEL=root-b ro panic=10 watchdog.open_timeout=120 silvasonic.slot=b",
+                    "cmdline": (
+                        "root=PARTLABEL=root-b ro panic=10 "
+                        "watchdog.open_timeout=120 silvasonic.slot=b"
+                    ),
                 }
             ),
             encoding="utf-8",
@@ -342,7 +351,10 @@ class TestStep8FirmwareTrialsR5:
                     "trial_id": r_pna["trial_id"],
                     "partition": 4,
                     "tryboot": True,
-                    "cmdline": "root=PARTLABEL=root-b ro panic=10 watchdog.open_timeout=120 silvasonic.slot=b",
+                    "cmdline": (
+                        "root=PARTLABEL=root-b ro panic=10 "
+                        "watchdog.open_timeout=120 silvasonic.slot=b"
+                    ),
                 }
             ),
             encoding="utf-8",
@@ -399,7 +411,7 @@ class TestStep8FirmwareTrialsR5:
         assert st_failed["step8"]["trials"]["no-root"]["status"] == "failed"
         assert st_failed["steps"].get("8", {}).get("status") != "proven"
 
-        # Re-record with realistic watchdog timeout (135s >= 120*0.75) -> passes & marks Step 8 proven!
+        # Re-record with realistic watchdog timeout (135s >= 120*0.75) -> Step 8 proven!
         r_nrr = step8.run_step8_record(
             trial="no-root",
             root=fx["root"],
@@ -417,7 +429,7 @@ class TestStep8FirmwareTrialsR5:
 
 
 class TestStep9CleanRewriteActivateAndRollbackR6:
-    """R6, R13, R17: Step 9 wipes every Step 8 fault, activates via switcher, confirms, and rolls back."""
+    """R6, R13, R17: Step 9 wipes Step 8 faults, activates via switcher, confirms, rolls back."""
 
     def test_r6_step9_wipes_seeded_step8_faults_activates_confirms_and_rolls_back(
         self, tmp_path: Path
@@ -436,7 +448,9 @@ class TestStep9CleanRewriteActivateAndRollbackR6:
 
         # Corrupt boot-b and root-b partition images with Step 8 fault markers
         fx["boot_b_dev"].write_bytes(b"NO-ROOT-FAULT" * 2048 + b"\x00" * (256 * 1024 - 26624))
-        fx["root_b_dev"].write_bytes(b"PANIC-HOLD-MASK-FAULT" * 2048 + b"\x00" * (512 * 1024 - 43008))
+        fx["root_b_dev"].write_bytes(
+            b"PANIC-HOLD-MASK-FAULT" * 2048 + b"\x00" * (512 * 1024 - 43008)
+        )
         (fx["root"] / "update/last-trial-probe.json").write_text("{}\n", encoding="utf-8")
         (fx["root"] / "update/held-trial-acceptance.json").write_text("{}\n", encoding="utf-8")
 
@@ -665,12 +679,14 @@ class TestStep10PrePostAndLegacyFallbackR7:
         assert not (fx["bootsel_dir"] / "autoboot.txt").exists()
 
         # Remove autoboot.txt from rig_p1.vfat and write back into rig_disk
-        subprocess.run(["mdel", "-i", str(p1_fat), "::autoboot.txt"], check=True, capture_output=True)
+        subprocess.run(
+            ["mdel", "-i", str(p1_fat), "::autoboot.txt"], check=True, capture_output=True
+        )
         with rig_disk.open("r+b") as fh:
             fh.seek(rig_layout.partitions[0].start_lba * 512)
             fh.write(p1_fat.read_bytes())
 
-        # After deleting autoboot.txt: stand-in firmware partition-walks to partition 1 (today's system)!
+        # After deleting autoboot.txt: firmware walks to partition 1 (today's system)!
         plan_after = resolve_boot_plan(rig_disk)
         assert plan_after.outcome == "boot"
         assert plan_after.partition_index == 1

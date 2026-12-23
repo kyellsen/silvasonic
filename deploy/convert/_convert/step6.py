@@ -100,8 +100,7 @@ def verify_kernel_partitions_match_table(
             )
         elif actual != expected:
             diffs.append(
-                f"partition {part.number} ({part.label}) differs: "
-                f"kernel={actual}, gpt={expected}"
+                f"partition {part.number} ({part.label}) differs: kernel={actual}, gpt={expected}"
             )
 
     if diffs:
@@ -111,7 +110,9 @@ def verify_kernel_partitions_match_table(
     return kernel_parts
 
 
-def _collect_tree_hashes(base: Path, *, exclude_names: frozenset[str] = frozenset()) -> dict[str, str]:
+def _collect_tree_hashes(
+    base: Path, *, exclude_names: frozenset[str] = frozenset()
+) -> dict[str, str]:
     """Return ``{rel_posix_path: sha256}`` for all regular files under *base*."""
     result: dict[str, str] = {}
     for dirpath, dirnames, filenames in os.walk(base):
@@ -264,7 +265,7 @@ def run_step6_format(
 
     plan = [
         f"Step 6 (part 1 — format boot-a) plan for {boot_a_part_path}:",
-        f"  - Verified running kernel knows all {len(table.partitions)} GPT partitions at exact LBAs",
+        f"  - Verified kernel knows all {len(table.partitions)} GPT partitions at exact LBAs",
         f"  - Format {boot_a_part_path} as FAT32 (label BOOT-A) with a fresh volume UUID",
         f"  - Copy today's boot files from {boot_source_dir or boot_part_path} into boot-a "
         "(partition 1 is read-only / untouched)",
@@ -328,9 +329,7 @@ def run_step6_format(
             ) as ro_dir:
                 ro_hashes = _collect_tree_hashes(ro_dir)
                 if ro_hashes != file_hashes:
-                    raise ConvertError(
-                        "boot-a readback verification failed after unmount/remount"
-                    )
+                    raise ConvertError("boot-a readback verification failed after unmount/remount")
 
     step6_state = dict(state.get("step6") or {})
     step6_state.update(

@@ -1,4 +1,4 @@
-"""Unit tests for Step 7 staging, R3 persistence.tsv, R4 pre-activation, R13 state, R14 login, R17."""
+"""Unit tests for Step 7 staging (R3), R4 verification, R13 state, R14 login, R17 kill sweeps."""
 
 from __future__ import annotations
 
@@ -133,6 +133,7 @@ def _make_station_and_slot_b_fixture(
     station_uid: int = 450,
     with_fleet_env: bool = False,
     with_fleet_token: bool = False,
+    shared_readonly: tuple[Path, Path, Path, Path] | None = None,
 ) -> dict[str, Any]:
     """Create a complete synthetic station tree, slot-b root tree, GPT disk, and signed bundle."""
     common = _import_convert("_convert.common")
@@ -141,10 +142,7 @@ def _make_station_and_slot_b_fixture(
     tmp_path.mkdir(parents=True, exist_ok=True)
 
     # 1. GPT disk & state proven through step 6
-    disk_img = tmp_path / "disk.img"
     total_sectors = 200_000
-    with disk_img.open("wb") as fh:
-        fh.truncate(total_sectors * 512)
     layout = gpt.compute_target_layout(
         disk_size_bytes=total_sectors * 512,
         sector_size=512,
@@ -157,7 +155,13 @@ def _make_station_and_slot_b_fixture(
         safety_margin_bytes=256 * 1024,
     )
     ids = gpt.generate_gpt_identifiers(6)
-    gpt.write_gpt_in_order(disk_img, layout, ids)
+    if shared_readonly is not None:
+        disk_img = shared_readonly[0]
+    else:
+        disk_img = tmp_path / "disk.img"
+        with disk_img.open("wb") as fh:
+            fh.truncate(total_sectors * 512)
+        gpt.write_gpt_in_order(disk_img, layout, ids)
     table = gpt.parse_disk_table(disk_img)
 
     state_dir = tmp_path / "state"
@@ -251,7 +255,9 @@ def _make_station_and_slot_b_fixture(
         os.chmod(pub, 0o644)
 
     auth_keys = root / "home/silvasonic/.ssh/authorized_keys"
-    auth_keys.write_text("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITESTKEY operator\n", encoding="utf-8")
+    auth_keys.write_text(
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITESTKEY operator\n", encoding="utf-8"
+    )
     os.chmod(auth_keys, 0o600)
     # Extra files in old home that must NOT be copied automatically, only listed by name & size!
     (root / "home/silvasonic/notes/field_log.txt").write_text(
@@ -284,7 +290,9 @@ def _make_station_and_slot_b_fixture(
         f"SILVASONIC_RELEASE_VERSION={station_release}\n", encoding="utf-8"
     )
     (root / "opt/silvasonic/current/manifest.json").write_text(
-        json.dumps({"version": station_release.split("+")[0], "min_schema_version": station_schema_head}),
+        json.dumps(
+            {"version": station_release.split("+")[0], "min_schema_version": station_schema_head}
+        ),
         encoding="utf-8",
     )
     db_path = root / "var/lib/silvasonic/database/silvasonic.db"
@@ -380,15 +388,18 @@ def _make_station_and_slot_b_fixture(
     )
 
     # 4. Signed bundle & target partition image files for slot B
-    key_path, cert_path = _generate_signing_cert(tmp_path)
-    bundle_path = _build_signed_slot_bundle(
-        tmp_path,
-        key_path=key_path,
-        cert_path=cert_path,
-        release=image_release,
-        schema_head=image_schema_head,
-        models=models_spec,
-    )
+    if shared_readonly is not None:
+        _, bundle_path, key_path, cert_path = shared_readonly
+    else:
+        key_path, cert_path = _generate_signing_cert(tmp_path)
+        bundle_path = _build_signed_slot_bundle(
+            tmp_path,
+            key_path=key_path,
+            cert_path=cert_path,
+            release=image_release,
+            schema_head=image_schema_head,
+            models=models_spec,
+        )
     boot_b_dev = tmp_path / "boot-b.img"
     root_b_dev = tmp_path / "root-b.img"
     boot_b_dev.write_bytes(b"\x00" * (256 * 1024))
@@ -422,7 +433,7 @@ class TestStep7StagingAndPersistenceR3R13R14:
         fs_ops: _RecordingFsOps = fx["fs_ops"]
         fs_ops.chown(fx["root"] / "var/lib/silvasonic", 450, 450)
 
-        # Preview announces sign-in name change (silvasonic -> station), lists old home & stray files
+        # Preview announces sign-in name change (silvasonic -> station), lists old home & stray
         # by name/size only, NEVER printing file contents, and writes nothing!
         preview = step7.run_step7(
             root=fx["root"],
@@ -473,14 +484,14 @@ class TestStep7StagingAndPersistenceR3R13R14:
         assert (root / "identity").is_symlink()
         assert os.readlink(root / "identity") == "etc/silvasonic"
 
-        # R3: host/ owned by the IMAGE's numeric UIDs/GIDs (451/452/453/1000), NOT station's (111/996/999)!
+        # R3: host/ owned by IMAGE numeric UIDs/GIDs (451/452/453/1000), not station's!
         assert fs_ops.get_owner(root / "host/caddy") == (451, 451)
         assert fs_ops.get_owner(root / "host/caddy/autosave.json") == (451, 451)
         assert fs_ops.get_owner(root / "host/timesync") == (452, 452)
         assert fs_ops.get_owner(root / "host/journal") == (0, 453)
         assert fs_ops.get_owner(root / "host/home/station") == (1000, 1000)
 
-        # R14: silvasonic's authorized_keys -> host/ssh/authorized_keys/station; nothing else copied from old home!
+        # R14: silvasonic authorized_keys -> host/ssh/authorized_keys/station; old home uncopied!
         st_keys = root / "host/ssh/authorized_keys/station"
         assert st_keys.is_file()
         assert "AAAAC3NzaC1lZDI1NTE5AAAAITESTKEY" in st_keys.read_text(encoding="utf-8")
@@ -502,7 +513,7 @@ class TestStep7StagingAndPersistenceR3R13R14:
         assert "cutover-state.json" in res["unreferenced_identity_files"]
         assert "legacy-notes.txt" in res["unreferenced_identity_files"]
 
-        # R13: state.json has COMPLETE switcher SlotRecord metadata, AND real SlotSwitcher.activate() arms it!
+        # R13: state.json has complete SlotRecord metadata and real SlotSwitcher.activate() arms it!
         slot_state_mod = slot_bridge.load_slot_module("state")
         slot_boot_mod = slot_bridge.load_slot_module("boot")
         slot_switcher_mod = slot_bridge.load_slot_module("switcher")
@@ -528,7 +539,9 @@ class TestStep7StagingAndPersistenceR3R13R14:
 
         # R13 proof: real SlotSwitcher arms slot B directly from the state Step 7 wrote!
         bootsel_dir = tmp_path / "bootsel"
-        backend = slot_boot_mod.FakeBootBackend(bootsel_dir=bootsel_dir, booted_slot="a", is_trial=False)
+        backend = slot_boot_mod.FakeBootBackend(
+            bootsel_dir=bootsel_dir, booted_slot="a", is_trial=False
+        )
         backend.seed_autoboot("a")
         cfg = slot_switcher_mod.SwitcherConfig(
             platform="rpi5-arm64",
@@ -560,9 +573,7 @@ class TestStep7StagingAndPersistenceR3R13R14:
             recorder_config_path=lambda _i: tmp_path / "none",
             prune_set_aside=lambda: None,
         )
-        switcher = slot_switcher_mod.SlotSwitcher(
-            boot_backend=backend, config=cfg, confirm_env=env
-        )
+        switcher = slot_switcher_mod.SlotSwitcher(boot_backend=backend, config=cfg, confirm_env=env)
         act = switcher.activate()
         assert act["target_slot"] == "b"
         assert backend.tryboot_armed is True
@@ -574,7 +585,8 @@ class TestStep7StagingAndPersistenceR3R13R14:
         bad_tsv = tmp_path / "persistence_unknown.tsv"
         bad_tsv.write_text(
             PERSISTENCE_TSV.read_text(encoding="utf-8")
-            + "\nFuture service state\tbind\thost/mystery\t/var/lib/mystery\troot\troot\t0755\t\tUnknown row\n",
+            + "\nFuture service state\tbind\thost/mystery\t/var/lib/mystery\t"
+            "root\troot\t0755\t\tUnknown row\n",
             encoding="utf-8",
         )
         with pytest.raises(common.PreconditionError, match="host/mystery"):
@@ -599,7 +611,7 @@ class TestStep7StagingAndPersistenceR3R13R14:
         fx = _make_station_and_slot_b_fixture(tmp_path)
         _other_k, other_cert = _generate_signing_cert(tmp_path, name="foreign")
         boot_before = fx["boot_b_dev"].read_bytes()
-        with pytest.raises(common.PreconditionError, match="signature|untrusted|certificate"):
+        with pytest.raises(common.PreconditionError, match=r"signature|untrusted|certificate"):
             step7.run_step7(
                 root=fx["root"],
                 disk_path=fx["disk_img"],
@@ -678,7 +690,7 @@ class TestPreActivationVerificationR4:
             json.dumps({"version": "0.14.0", "schema_head": 12}), encoding="utf-8"
         )
 
-        # Defect 3: missing LoadCredential (encryption-key) & conditional fleet-token when fleet.env exists
+        # Defect 3: missing LoadCredential (encryption-key) and conditional fleet-token
         enc = fx["root"] / "etc/silvasonic/credentials/encryption-key"
         saved_enc = enc.read_bytes()
         enc.unlink()
@@ -723,11 +735,11 @@ class TestPreActivationVerificationR4:
         assert any(f.code == "ssh_host_key_mode" and f.missing and f.action for f in f5)
         assert any(f.code == "ssh_login_key_mode" and f.missing and f.action for f in f5)
 
-    def test_r17_step7_and_rollback_kill_sweep_converges(self, tmp_path: Path) -> None:
+    def test_r17_step7_forward_kill_sweep_converges(self, tmp_path: Path) -> None:
+        """R17: Cutting off step 7 at EVERY forward write point and re-running converges."""
         common = _import_convert("_convert.common")
         step7 = _import_convert("_convert.step7")
 
-        # Discover kill points
         fx0 = _make_station_and_slot_b_fixture(tmp_path / "disc")
         fx0["fs_ops"].chown(fx0["root"] / "var/lib/silvasonic", 450, 450)
         fwd_pts: list[str] = []
@@ -747,19 +759,10 @@ class TestPreActivationVerificationR4:
             hook=fwd_pts.append,
         )
         assert len(fwd_pts) >= 6
-        rb_pts: list[str] = []
-        step7.run_step7_rollback(
-            root=fx0["root"],
-            disk_path=fx0["disk_img"],
-            state_dir=fx0["state_dir"],
-            apply=True,
-            hook=rb_pts.append,
-        )
-        assert len(rb_pts) >= 4
 
-        # Kill at every forward write point -> re-run converges cleanly
+        shared = (fx0["disk_img"], fx0["bundle_path"], fx0["key_path"], fx0["cert_path"])
         for idx, pt in enumerate(fwd_pts):
-            fx = _make_station_and_slot_b_fixture(tmp_path / f"fwd_{idx}")
+            fx = _make_station_and_slot_b_fixture(tmp_path / f"fwd_{idx}", shared_readonly=shared)
             fx["fs_ops"].chown(fx["root"] / "var/lib/silvasonic", 450, 450)
 
             def _kill(target: str) -> Any:
@@ -801,9 +804,40 @@ class TestPreActivationVerificationR4:
             )
             assert res["status"] == "proven", pt
 
-        # Kill at every rollback write point -> re-run converges cleanly
+    def test_r17_step7_rollback_kill_sweep_converges(self, tmp_path: Path) -> None:
+        """R17: Cutting off step7-rollback at EVERY write point and re-running converges."""
+        common = _import_convert("_convert.common")
+        step7 = _import_convert("_convert.step7")
+
+        fx0 = _make_station_and_slot_b_fixture(tmp_path / "disc")
+        fx0["fs_ops"].chown(fx0["root"] / "var/lib/silvasonic", 450, 450)
+        step7.run_step7(
+            root=fx0["root"],
+            disk_path=fx0["disk_img"],
+            boot_b_part_path=fx0["boot_b_dev"],
+            root_b_part_path=fx0["root_b_dev"],
+            bundle_path=fx0["bundle_path"],
+            keyring_path=fx0["cert_path"],
+            state_dir=fx0["state_dir"],
+            persistence_path=PERSISTENCE_TSV,
+            slot_b_root_dir=fx0["slot_b_root"],
+            chown_fn=fx0["fs_ops"].chown,
+            owner_fn=fx0["fs_ops"].get_owner,
+            apply=True,
+        )
+        rb_pts: list[str] = []
+        step7.run_step7_rollback(
+            root=fx0["root"],
+            disk_path=fx0["disk_img"],
+            state_dir=fx0["state_dir"],
+            apply=True,
+            hook=rb_pts.append,
+        )
+        assert len(rb_pts) >= 4
+
+        shared = (fx0["disk_img"], fx0["bundle_path"], fx0["key_path"], fx0["cert_path"])
         for idx, pt in enumerate(rb_pts):
-            fx = _make_station_and_slot_b_fixture(tmp_path / f"rb_{idx}")
+            fx = _make_station_and_slot_b_fixture(tmp_path / f"rb_{idx}", shared_readonly=shared)
             fx["fs_ops"].chown(fx["root"] / "var/lib/silvasonic", 450, 450)
             step7.run_step7(
                 root=fx["root"],

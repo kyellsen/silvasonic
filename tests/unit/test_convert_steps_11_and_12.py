@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import datetime as dt
 import importlib
-import json
 import os
 import sqlite3
 import struct
@@ -34,7 +33,9 @@ def _write_dt(dt_root: Path, *, partition: int, tryboot: int = 0) -> None:
     (base / "tryboot").write_bytes(struct.pack(">I", tryboot))
 
 
-def _make_step10_proven_layout(tmp_path: Path) -> dict[str, Any]:
+def _make_step10_proven_layout(
+    tmp_path: Path, *, shared_disk_img: Path | None = None
+) -> dict[str, Any]:
     """Create a realistic post-Step-10 ``data`` dir, ``bootsel`` dir, SQLite DB, and GPT disk."""
     common = _import_convert("_convert.common")
     gpt = _import_convert("_convert.gpt")
@@ -45,10 +46,7 @@ def _make_step10_proven_layout(tmp_path: Path) -> dict[str, Any]:
     tmp_path.mkdir(parents=True, exist_ok=True)
 
     # GPT disk + conversion state through Step 10
-    disk_img = tmp_path / "disk.img"
     total_sectors = 200_000
-    with disk_img.open("wb") as fh:
-        fh.truncate(total_sectors * 512)
     layout = gpt.compute_target_layout(
         disk_size_bytes=total_sectors * 512,
         sector_size=512,
@@ -61,7 +59,13 @@ def _make_step10_proven_layout(tmp_path: Path) -> dict[str, Any]:
         safety_margin_bytes=256 * 1024,
     )
     ids = gpt.generate_gpt_identifiers(6)
-    gpt.write_gpt_in_order(disk_img, layout, ids)
+    if shared_disk_img is not None:
+        disk_img = shared_disk_img
+    else:
+        disk_img = tmp_path / "disk.img"
+        with disk_img.open("wb") as fh:
+            fh.truncate(total_sectors * 512)
+        gpt.write_gpt_in_order(disk_img, layout, ids)
     table = gpt.parse_disk_table(disk_img)
 
     state_dir = tmp_path / "state"
@@ -85,7 +89,7 @@ def _make_step10_proven_layout(tmp_path: Path) -> dict[str, Any]:
         state["steps"][str(s)] = {"status": "proven"}
     common.StateStore(state_dir).save(state)
 
-    # Data partition tree (before Step 11: old root + symlinks silvasonic & identity + host/ + update/)
+    # Data partition tree (before Step 11: old root + symlinks + host/ + update/)
     data_dir = tmp_path / "data"
     for rel in (
         "var/lib/silvasonic/database",
@@ -109,9 +113,13 @@ def _make_step10_proven_layout(tmp_path: Path) -> dict[str, Any]:
     (data_dir / "opt/silvasonic/releases/old").write_bytes(b"OLDREL" * 200)
 
     # Identity + cut-over file excluded by §5.3
-    (data_dir / "etc/silvasonic/credentials/encryption-key").write_text("ENCKEY\n", encoding="utf-8")
+    (data_dir / "etc/silvasonic/credentials/encryption-key").write_text(
+        "ENCKEY\n", encoding="utf-8"
+    )
     (data_dir / "etc/silvasonic/gateway.env").write_text("HASH=abc\n", encoding="utf-8")
-    (data_dir / "etc/silvasonic/cutover-state.json").write_text('{"cutover":true}\n', encoding="utf-8")
+    (data_dir / "etc/silvasonic/cutover-state.json").write_text(
+        '{"cutover":true}\n', encoding="utf-8"
+    )
 
     # Recordings: kept (5 Dec) and regular (23 Dec)
     kept_rel_1 = "mic1/data/raw/2026-12-05/2026-12-05T08-00-00Z_10s.flac"
@@ -167,10 +175,18 @@ def _make_step10_proven_layout(tmp_path: Path) -> dict[str, Any]:
         confirmed_slot="a",
         slots={
             "a": state_mod.SlotRecord(
-                slot="a", status="confirmed", kind="image", confirmed_once=True, release="0.14.1+22222222"
+                slot="a",
+                status="confirmed",
+                kind="image",
+                confirmed_once=True,
+                release="0.14.1+22222222",
             ),
             "b": state_mod.SlotRecord(
-                slot="b", status="confirmed", kind="image", confirmed_once=True, release="0.14.0+11111111"
+                slot="b",
+                status="confirmed",
+                kind="image",
+                confirmed_once=True,
+                release="0.14.0+11111111",
             ),
         },
         pending_trial=None,
@@ -204,7 +220,7 @@ def _make_step10_proven_layout(tmp_path: Path) -> dict[str, Any]:
 
 
 def _assert_both_links_always_resolve(data_dir: Path) -> None:
-    """Invariant of R8: at EVERY instant, silvasonic and identity lead to real data root & identity."""
+    """Invariant of R8: silvasonic and identity always lead to real data root & identity."""
     silv = (data_dir / "silvasonic").resolve(strict=True)
     ident = (data_dir / "identity").resolve(strict=True)
     assert silv.is_dir(), f"silvasonic did not resolve to dir: {silv}"
@@ -248,7 +264,7 @@ class TestStep11AtomicRenameExchangeAndRollbackR8:
         assert not (dd / "usr").exists()
         assert not (dd / "etc").exists()
 
-        # Kept recordings moved to kept/ and DB rows soft-deleted like Janitor (no dangling live row!)
+        # Kept recordings moved to kept/ and DB rows soft-deleted like Janitor
         for krel in fx0["kept_rels"]:
             assert (dd / "kept" / krel).is_file()
             assert not (dd / "silvasonic/recorder" / krel).exists()
@@ -310,9 +326,11 @@ class TestStep11AtomicRenameExchangeAndRollbackR8:
             assert (dd / "silvasonic/recorder" / krel).is_file()
             assert rb_rows[krel] == (None, None)
 
-        # 2. Kill sweep at EVERY forward point: invariant holds at kill AND re-run converges (R8, R17)!
+        # 2. Kill sweep at EVERY forward point: invariant holds at kill & re-run converges!
         for idx, pt in enumerate(fwd_pts):
-            fx = _make_step10_proven_layout(tmp_path / f"fwd_{idx}")
+            fx = _make_step10_proven_layout(
+                tmp_path / f"fwd_{idx}", shared_disk_img=fx0["disk_img"]
+            )
 
             def _kill(target: str) -> Any:
                 def _h(point: str) -> None:
@@ -347,9 +365,35 @@ class TestStep11AtomicRenameExchangeAndRollbackR8:
             assert not (fx["data_dir"] / "silvasonic").is_symlink(), pt
             assert not (fx["data_dir"] / "identity").is_symlink(), pt
 
-        # 3. Kill sweep at EVERY rollback point: invariant holds at kill AND re-run converges (R8, R17)!
+    def test_r8_step11_rollback_kill_every_point_never_breaks_links(self, tmp_path: Path) -> None:
+        """R8, R17: Killing step11-rollback at EVERY write point preserves links and converges."""
+        common = _import_convert("_convert.common")
+        step11 = _import_convert("_convert.step11")
+
+        fx0 = _make_step10_proven_layout(tmp_path / "disc")
+        step11.run_step11(
+            disk_path=fx0["disk_img"],
+            data_dir=fx0["data_dir"],
+            state_dir=fx0["state_dir"],
+            bootsel_mount_dir=fx0["bootsel_dir"],
+            keep_paths=[fx0["keep_dir"]],
+            apply=True,
+        )
+        rb_pts: list[str] = []
+        res_rb = step11.run_step11_rollback(
+            disk_path=fx0["disk_img"],
+            data_dir=fx0["data_dir"],
+            state_dir=fx0["state_dir"],
+            bootsel_mount_dir=fx0["bootsel_dir"],
+            apply=True,
+            hook=rb_pts.append,
+        )
+        assert res_rb["status"] == "rolled_back"
+        assert len(rb_pts) >= 10
+
+        # Kill sweep at EVERY rollback point: invariant holds at kill & re-run converges!
         for idx, pt in enumerate(rb_pts):
-            fx = _make_step10_proven_layout(tmp_path / f"rb_{idx}")
+            fx = _make_step10_proven_layout(tmp_path / f"rb_{idx}", shared_disk_img=fx0["disk_img"])
             step11.run_step11(
                 disk_path=fx["disk_img"],
                 data_dir=fx["data_dir"],
@@ -425,7 +469,7 @@ class TestStep12RemovalGuardsR9:
 
         # 1. Refused while Step 11 is younger than 7 days (e.g. only 3 days old)
         too_soon = dt.datetime(2026, 12, 26, 12, 0, 0, tzinfo=dt.UTC)
-        with pytest.raises(common.PreconditionError, match="younger|wait|days"):
+        with pytest.raises(common.PreconditionError, match=r"younger|wait|days"):
             step12.run_step12(
                 disk_path=fx["disk_img"],
                 data_dir=fx["data_dir"],
@@ -445,7 +489,7 @@ class TestStep12RemovalGuardsR9:
         assert slot_st is not None
         slot_st.confirmed_slot = "b"
         state_mod.write_state_durable(fx["data_dir"] / "update/state.json", slot_st)
-        with pytest.raises(common.PreconditionError, match="confirmed|trial"):
+        with pytest.raises(common.PreconditionError, match=r"confirmed|trial"):
             step12.run_step12(
                 disk_path=fx["disk_img"],
                 data_dir=fx["data_dir"],

@@ -159,7 +159,10 @@ class TestWorkstationRepairsR10:
         disk_img, layout = _build_gpt_disk_with_fat_partitions(
             tmp_path,
             p1_files={
-                "config.txt": b"[all]\narm_64bit=1\nkernel=vmlinuz\ninitramfs initrd.img followkernel\ncmdline=cmdline.txt\n",
+                "config.txt": (
+                    b"[all]\narm_64bit=1\nkernel=vmlinuz\n"
+                    b"initramfs initrd.img followkernel\ncmdline=cmdline.txt\n"
+                ),
                 "cmdline.txt": broken_cmdline,
                 "vmlinuz": b"KERNEL" * 32,
                 "initrd.img": b"INITRD" * 32,
@@ -304,8 +307,13 @@ class TestWorkstationRepairsR10:
             tmp_path,
             p1_files={
                 "autoboot.txt": render_autoboot_txt(4, 3),  # points to empty unbootable p4!
-                "config.txt": b"[all]\narm_64bit=1\nkernel=vmlinuz\ninitramfs initrd.img followkernel\ncmdline=cmdline.txt\n",
-                "cmdline.txt": b"console=tty1 root=UUID=11111111-2222-3333-4444-555555555555 rootwait\n",
+                "config.txt": (
+                    b"[all]\narm_64bit=1\nkernel=vmlinuz\n"
+                    b"initramfs initrd.img followkernel\ncmdline=cmdline.txt\n"
+                ),
+                "cmdline.txt": (
+                    b"console=tty1 root=UUID=11111111-2222-3333-4444-555555555555 rootwait\n"
+                ),
                 "vmlinuz": b"LEGACY-KERNEL" * 32,
                 "initrd.img": b"LEGACY-INITRD" * 32,
             },
@@ -343,14 +351,24 @@ class TestWorkstationRepairsR10:
                 "autoboot.txt": autoboot_mod.autoboot_content_for_slot("b"),
             },
             p3_files={
-                "config.txt": b"[all]\narm_64bit=1\nkernel=vmlinuz-a\ninitramfs initrd-a followkernel\ncmdline=cmdline-a.txt\n",
-                "cmdline-a.txt": b"console=tty1 root=PARTLABEL=root-a ro rootwait silvasonic.slot=a\n",
+                "config.txt": (
+                    b"[all]\narm_64bit=1\nkernel=vmlinuz-a\n"
+                    b"initramfs initrd-a followkernel\ncmdline=cmdline-a.txt\n"
+                ),
+                "cmdline-a.txt": (
+                    b"console=tty1 root=PARTLABEL=root-a ro rootwait silvasonic.slot=a\n"
+                ),
                 "vmlinuz-a": b"KERNEL-A" * 32,
                 "initrd-a": b"INITRD-A" * 32,
             },
             p4_files={
-                "config.txt": b"[all]\narm_64bit=1\nkernel=vmlinuz-b\ninitramfs initrd-b followkernel\ncmdline=cmdline-b.txt\n",
-                "cmdline-b.txt": b"console=tty1 root=PARTLABEL=root-b ro rootwait silvasonic.slot=b\n",
+                "config.txt": (
+                    b"[all]\narm_64bit=1\nkernel=vmlinuz-b\n"
+                    b"initramfs initrd-b followkernel\ncmdline=cmdline-b.txt\n"
+                ),
+                "cmdline-b.txt": (
+                    b"console=tty1 root=PARTLABEL=root-b ro rootwait silvasonic.slot=b\n"
+                ),
                 "vmlinuz-b": b"KERNEL-B" * 32,
                 "initrd-b": b"INITRD-B" * 32,
             },
@@ -421,7 +439,9 @@ class TestRunbookSteps6To12R10R11:
             "What must be seen before moving on:",
         ):
             count = steps_6_12_body.count(field_label)
-            assert count >= 7, f"expected >= 7 occurrences of {field_label!r} in Steps 6-12, got {count}"
+            assert count >= 7, (
+                f"expected >= 7 occurrences of {field_label!r} in Steps 6-12, got {count}"
+            )
 
         # Key operational topics required by R8, R9, R10, R11, R14
         for required in (

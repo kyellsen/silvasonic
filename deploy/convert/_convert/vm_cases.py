@@ -535,7 +535,9 @@ def _case_step6_boot_a_and_autoboot(harness: VMHarness) -> VMCaseResult:
             )
         )
         if rc != 0:
-            return VMCaseResult("vm_step6_boot_a_and_autoboot", False, f"{phase_args} failed: {err}")
+            return VMCaseResult(
+                "vm_step6_boot_a_and_autoboot", False, f"{phase_args} failed: {err}"
+            )
     if not harness.wait_for_reboot_to_host(timeout_s=120.0):
         return VMCaseResult("vm_step6_boot_a_and_autoboot", False, "test-boot of p3 did not return")
     rc_ab, _o_ab, err_ab = harness.exec_guest(
@@ -550,9 +552,13 @@ def _case_step6_boot_a_and_autoboot(harness: VMHarness) -> VMCaseResult:
         )
     )
     if rc_ab != 0:
-        return VMCaseResult("vm_step6_boot_a_and_autoboot", False, f"step6 autoboot failed: {err_ab}")
+        return VMCaseResult(
+            "vm_step6_boot_a_and_autoboot", False, f"step6 autoboot failed: {err_ab}"
+        )
     if not harness.wait_for_reboot_to_host(timeout_s=120.0):
-        return VMCaseResult("vm_step6_boot_a_and_autoboot", False, "plain reboot via autoboot failed")
+        return VMCaseResult(
+            "vm_step6_boot_a_and_autoboot", False, "plain reboot via autoboot failed"
+        )
     rc_cf, _o_cf, err_cf = harness.exec_guest(
         _cli(
             "step6",
@@ -565,7 +571,9 @@ def _case_step6_boot_a_and_autoboot(harness: VMHarness) -> VMCaseResult:
         )
     )
     if rc_cf != 0:
-        return VMCaseResult("vm_step6_boot_a_and_autoboot", False, f"step6 confirm failed: {err_cf}")
+        return VMCaseResult(
+            "vm_step6_boot_a_and_autoboot", False, f"step6 confirm failed: {err_cf}"
+        )
     _ = p1_before
     return VMCaseResult(
         "vm_step6_boot_a_and_autoboot",

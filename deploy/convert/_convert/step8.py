@@ -17,12 +17,10 @@ to run ``accept_station.py`` while signed in to slot B as ``station``.
 from __future__ import annotations
 
 import contextlib
-import datetime as dt
 import json
 import os
 import re
 import secrets
-import shutil
 import subprocess
 import sys
 import time
@@ -61,9 +59,13 @@ _RECORDER_MASK_REL = "etc/systemd/system/silvasonic-recorder@.service"
 _HOLD_DROPIN_REL = "etc/systemd/system/silvasonic-slot-confirm.service.d/99-convert-hold.conf"
 _HOLD_MARKER_REL = "etc/silvasonic-convert-hold-confirm"
 _PANIC_UNIT_REL = "etc/systemd/system/silvasonic-convert-trial-panic.service"
-_PANIC_WANTS_REL = "etc/systemd/system/multi-user.target.wants/silvasonic-convert-trial-panic.service"
+_PANIC_WANTS_REL = (
+    "etc/systemd/system/multi-user.target.wants/silvasonic-convert-trial-panic.service"
+)
 _PROBE_UNIT_REL = "etc/systemd/system/silvasonic-convert-trial-probe.service"
-_PROBE_WANTS_REL = "etc/systemd/system/multi-user.target.wants/silvasonic-convert-trial-probe.service"
+_PROBE_WANTS_REL = (
+    "etc/systemd/system/multi-user.target.wants/silvasonic-convert-trial-probe.service"
+)
 _PROBE_SCRIPT_REL = "usr/local/sbin/silvasonic-convert-trial-probe"
 
 _OPEN_TIMEOUT_RE = re.compile(r"(?:^|\s)watchdog\.open_timeout=(\d+)(?:\s|$)")
@@ -134,8 +136,10 @@ def _install_trial_probe(slot_b_root: Path, *, trial_id: str) -> None:
         "dt = Path('/proc/device-tree/chosen/bootloader')\n"
         "if not dt.is_dir():\n"
         "    dt = Path('/run/silvasonic-dt/chosen/bootloader')\n"
-        "part = struct.unpack('>I', (dt / 'partition').read_bytes())[0] if (dt / 'partition').is_file() else 0\n"
-        "tb = (struct.unpack('>I', (dt / 'tryboot').read_bytes())[0] == 1) if (dt / 'tryboot').is_file() else False\n"
+        "pf = dt / 'partition'\n"
+        "tf = dt / 'tryboot'\n"
+        "part = struct.unpack('>I', pf.read_bytes())[0] if pf.is_file() else 0\n"
+        "tb = (struct.unpack('>I', tf.read_bytes())[0] == 1) if tf.is_file() else False\n"
         "cmdline = Path('/proc/cmdline').read_text(encoding='utf-8', errors='replace').strip()\n"
         "out = Path('/data/update/last-trial-probe.json')\n"
         "out.parent.mkdir(parents=True, exist_ok=True)\n"
@@ -197,16 +201,14 @@ def _inject_fault_into_slot_b(
         marker = slot_b_root / _HOLD_MARKER_REL
         dropin = slot_b_root / _HOLD_DROPIN_REL
         emit_kill_point(hook, "step8.held.before_hold_marker")
-        atomic_write_bytes(
-            marker, b"Hold confirmation for step 8 held trial.\n", mode=0o644
-        )
+        atomic_write_bytes(marker, b"Hold confirmation for step 8 held trial.\n", mode=0o644)
         atomic_write_bytes(
             dropin,
             (
                 "# Step 8 held trial: withhold confirmation so deadline timer ends trial.\n"
                 "[Unit]\n"
                 f"ConditionPathExists=!/{_HOLD_MARKER_REL}\n"
-            ).encode("utf-8"),
+            ).encode(),
             mode=0o644,
         )
         emit_kill_point(hook, "step8.held.after_hold_marker")
@@ -224,7 +226,7 @@ def _inject_fault_into_slot_b(
             "\n"
             "[Service]\n"
             "Type=oneshot\n"
-            'ExecCondition=/usr/bin/sh -c \'test "$(od -An -tx1 -N4 '
+            "ExecCondition=/usr/bin/sh -c 'test \"$(od -An -tx1 -N4 "
             '/proc/device-tree/chosen/bootloader/tryboot 2>/dev/null | tr -d " \\n")" '
             '= "00000001" -o "$(od -An -tx1 -N4 '
             '/run/silvasonic-dt/chosen/bootloader/tryboot 2>/dev/null | tr -d " \\n")" '
@@ -253,9 +255,7 @@ def _inject_fault_into_slot_b(
         orig = cmdline_path.read_text(encoding="utf-8").strip()
         m_open = _OPEN_TIMEOUT_RE.search(orig)
         if m_open is None:
-            raise PreconditionError(
-                f"cmdline-b.txt lacks watchdog.open_timeout=<N>: {orig!r}"
-            )
+            raise PreconditionError(f"cmdline-b.txt lacks watchdog.open_timeout=<N>: {orig!r}")
         open_timeout_s = int(m_open.group(1))
         # Replace root= with a nonexistent PARTLABEL and REMOVE panic= completely (ADR-0044 §5.7)
         modified = _ROOT_TOKEN_RE.sub(" root=PARTLABEL=silvasonic-nonexistent-root", orig)
@@ -362,11 +362,7 @@ def _build_conversion_switcher(
         run_dir=run_dir,
         partition_paths={"boot-b": boot_b_part_path, "root-b": root_b_part_path},
         slot_root_provider=(lambda _slot: slot_b_root_dir) if slot_b_root_dir is not None else None,
-        is_partition_mounted=(
-            (lambda _lbl: False)
-            if slot_b_root_dir is not None
-            else None
-        ),
+        is_partition_mounted=((lambda _lbl: False) if slot_b_root_dir is not None else None),
         running_slot_metadata=lambda: (slot_bridge.read_release_info(root)[0], None),
         running_slot_schema_head=lambda: slot_bridge.read_release_info(root)[1],
     )
@@ -456,10 +452,11 @@ def run_step8_arm(
                     "  - WHILE SIGNED IN TO SLOT B (held trial checklist):",
                     "      1. Sign in over SSH as 'station' (NOT 'silvasonic') and verify pinned "
                     "host keys are accepted without warning",
-                    "      2. Verify Wi-Fi profile, country (`iw reg get`), and read-only root (`findmnt /`)",
+                    "      2. Verify Wi-Fi profile, country (`iw reg get`), "
+                    "and read-only root (`findmnt /`)",
                     "      3. Run: sudo python3 deploy/convert/convert.py --apply step8 "
                     "--trial held --phase check",
-                    "         (this runs accept_station.py with its resource check and saves the result)",
+                    "         (runs accept_station.py with its resource check and saves result)",
                     "      4. Wait for the 600 s deadline timer to reboot back to today's system",
                 ]
             )
@@ -711,7 +708,9 @@ def run_step8_record(
         )
 
     booted_part, is_trial = slot_bridge.read_raw_dt_boot_info(dt_root)
-    back_wall = boot_back_wall_s if boot_back_wall_s is not None else _estimate_boot_back_wall_s(root)
+    back_wall = (
+        boot_back_wall_s if boot_back_wall_s is not None else _estimate_boot_back_wall_s(root)
+    )
     armed_wall = float(armed_rec.get("armed_wall_s", back_wall))
     elapsed_s = round(max(0.0, back_wall - armed_wall), 2)
 
@@ -762,7 +761,11 @@ def run_step8_record(
         reason_summary = "plain reboot stayed on partition 3 without entering trial"
 
     elif trial == "plain":
-        if probe_doc.get("trial_id") != trial_id or probe_doc.get("partition") != 4 or not probe_doc.get("tryboot"):
+        if (
+            probe_doc.get("trial_id") != trial_id
+            or probe_doc.get("partition") != 4
+            or not probe_doc.get("tryboot")
+        ):
             failures.append("slot B did not record a trial probe for partition 4 (tryboot=True)")
         cmdline = str(probe_doc.get("cmdline", ""))
         if "root=PARTLABEL=root-b" not in cmdline or "silvasonic.slot=b" not in cmdline:
@@ -770,7 +773,8 @@ def run_step8_record(
         matching_fail = [
             e
             for e in audit_entries
-            if e.get("result") == "confirm_failed" and "recorder" in str(e.get("reason", "")).lower()
+            if e.get("result") == "confirm_failed"
+            and "recorder" in str(e.get("reason", "")).lower()
         ]
         if not matching_fail:
             failures.append("update-log.jsonl lacks expected confirm_failed (recorder) entry")
@@ -778,11 +782,17 @@ def run_step8_record(
             reason_summary = str(matching_fail[-1].get("reason", "confirm_failed"))
 
     elif trial == "held":
-        if probe_doc.get("trial_id") != trial_id or probe_doc.get("partition") != 4 or not probe_doc.get("tryboot"):
+        if (
+            probe_doc.get("trial_id") != trial_id
+            or probe_doc.get("partition") != 4
+            or not probe_doc.get("tryboot")
+        ):
             failures.append("slot B did not record a trial probe for partition 4 (tryboot=True)")
         acc_path = root / "update" / "held-trial-acceptance.json"
         if not acc_path.is_file():
-            failures.append("held trial acceptance check was not recorded (run --phase check in slot B)")
+            failures.append(
+                "held trial acceptance check was not recorded (run --phase check in slot B)"
+            )
         else:
             acc = json.loads(acc_path.read_text(encoding="utf-8"))
             if acc.get("ok") is not True:
@@ -794,7 +804,11 @@ def run_step8_record(
             reason_summary = str(dl_entries[-1].get("reason", "deadline_timeout"))
 
     elif trial == "panic":
-        if probe_doc.get("trial_id") != trial_id or probe_doc.get("partition") != 4 or not probe_doc.get("tryboot"):
+        if (
+            probe_doc.get("trial_id") != trial_id
+            or probe_doc.get("partition") != 4
+            or not probe_doc.get("tryboot")
+        ):
             failures.append("slot B did not record a trial probe for partition 4 (tryboot=True)")
         cmdline = str(probe_doc.get("cmdline", ""))
         if "panic=" not in cmdline:
@@ -807,9 +821,12 @@ def run_step8_record(
         open_timeout_s = int(armed_rec.get("open_timeout_s", 120))
         if probe_doc.get("trial_id") == trial_id:
             failures.append("no-root trial unexpectedly reached user space")
-        if slot_st is not None and slot_st.pending_trial is not None:
-            if slot_st.pending_trial.status == "started":
-                failures.append("no-root trial unexpectedly ran slot B's guard")
+        if (
+            slot_st is not None
+            and slot_st.pending_trial is not None
+            and slot_st.pending_trial.status == "started"
+        ):
+            failures.append("no-root trial unexpectedly ran slot B's guard")
         min_expected_s = open_timeout_s * 0.75
         if elapsed_s < min_expected_s:
             failures.append(

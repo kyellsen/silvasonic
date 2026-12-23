@@ -221,7 +221,7 @@ def _list_old_home_entries(home_dir: Path) -> list[dict[str, Any]]:
 
 
 def _list_unreferenced_identity_files(root: Path, slot_b_root: Path | None) -> list[str]:
-    """Return relative names under ``/etc/silvasonic`` not read by image units (never content, R3)."""
+    """Return relative names under ``/etc/silvasonic`` not read by image units (names only, R3)."""
     id_dir = under_root(root, "/etc/silvasonic")
     if not id_dir.is_dir():
         return []
@@ -680,8 +680,14 @@ def verify_slot_b_ready(
         st_group = {}
 
     if "silvasonic" in im_passwd and "silvasonic" in st_passwd:
-        im_uid, im_gid = im_passwd["silvasonic"][0], im_group.get("silvasonic", im_passwd["silvasonic"][1])
-        st_uid, st_gid = st_passwd["silvasonic"][0], st_group.get("silvasonic", st_passwd["silvasonic"][1])
+        im_uid, im_gid = (
+            im_passwd["silvasonic"][0],
+            im_group.get("silvasonic", im_passwd["silvasonic"][1]),
+        )
+        st_uid, st_gid = (
+            st_passwd["silvasonic"][0],
+            st_group.get("silvasonic", st_passwd["silvasonic"][1]),
+        )
         if (st_uid, st_gid) != (im_uid, im_gid):
             findings.append(
                 VerificationFinding(
@@ -925,7 +931,9 @@ def verify_slot_b_ready(
             VerificationFinding(
                 code="slot_unit_invalid",
                 missing=f"slot B unit contract violation: {issue}",
-                action="Rebuild the slot bundle with valid silvasonic-slot-* units and re-run step 7.",
+                action=(
+                    "Rebuild the slot bundle with valid silvasonic-slot-* units and re-run step 7."
+                ),
             )
         )
 
@@ -942,9 +950,10 @@ def verify_slot_b_ready(
                 action="Re-run `step7 --apply` so machine-id is written to host/ and slot B.",
             )
         )
-    elif host_mid_path.read_text(encoding="utf-8").strip() != slot_mid_path.read_text(
-        encoding="utf-8"
-    ).strip():
+    elif (
+        host_mid_path.read_text(encoding="utf-8").strip()
+        != slot_mid_path.read_text(encoding="utf-8").strip()
+    ):
         findings.append(
             VerificationFinding(
                 code="machine_id_mismatch",
@@ -1052,7 +1061,9 @@ def run_step7(
             "/etc/ssh",
         )
     )
-    needed_data_bytes = host_copy_bytes + switcher_mod.MIGRATION_SPACE_FACTOR * (db_bytes + wal_bytes)
+    needed_data_bytes = host_copy_bytes + switcher_mod.MIGRATION_SPACE_FACTOR * (
+        db_bytes + wal_bytes
+    )
     avail_bytes = (
         free_space_fn(root) if free_space_fn is not None else int(shutil.disk_usage(root).free)
     )
@@ -1271,12 +1282,12 @@ def run_step7(
                     else "silvasonic"
                 )
                 atomic_write_bytes(
-                    dst, f"{hn}\n".encode("utf-8"), mode=mode, hook=hook, hook_prefix="step7.host"
+                    dst, f"{hn}\n".encode(), mode=mode, hook=hook, hook_prefix="step7.host"
                 )
                 chown_fn(dst, uid, gid)
             elif rel == "host/timezone":
                 tz = _read_timezone(root)
-                atomic_write_bytes(dst, f"{tz}\n".encode("utf-8"), mode=mode)
+                atomic_write_bytes(dst, f"{tz}\n".encode(), mode=mode)
                 chown_fn(dst, uid, gid)
             elif rel == "host/machine-id":
                 atomic_write_bytes(

@@ -1,4 +1,4 @@
-"""Step 12: Owner-confirmed removal of ``legacy-root/`` and ``legacy-boot/`` (ADR-0044 §5.6, R9, R17).
+"""Step 12: Owner-confirmed removal of legacy-root/ and legacy-boot/ (ADR-0044 §5.6, R9, R17).
 
 Safety gates:
 1. Step 11 must be ``proven`` and disk fingerprint must match.

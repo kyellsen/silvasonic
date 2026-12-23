@@ -312,9 +312,14 @@ def make_boot_command_runner(
             arg = cmd[1] if len(cmd) > 1 else ""
             _send_vm_bootctl_reboot(arg, bootctl_device=bootctl_device)
             return runner(["reboot"])
-        if cmd and cmd[0] == "systemctl" and len(cmd) >= 2 and cmd[1] == "reboot":
-            if bootctl_device.exists():
-                _send_vm_bootctl_reboot("", bootctl_device=bootctl_device)
+        if (
+            cmd
+            and cmd[0] == "systemctl"
+            and len(cmd) >= 2
+            and cmd[1] == "reboot"
+            and bootctl_device.exists()
+        ):
+            _send_vm_bootctl_reboot("", bootctl_device=bootctl_device)
         return runner(cmd)
 
     return _run

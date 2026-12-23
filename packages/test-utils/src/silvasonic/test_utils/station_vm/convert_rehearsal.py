@@ -53,9 +53,13 @@ class SupportsGuestExec(Protocol):
     """Minimal guest execution interface satisfied by :class:`FirmwareStationVm` and unit mocks."""
 
     @property
-    def ssh_port(self) -> int: ...
+    def ssh_port(self) -> int:
+        """Loopback TCP port forwarded to guest SSH."""
+        ...
 
-    def exec(self, cmd: list[str], *, check: bool = False, timeout: float = 60.0) -> Any: ...
+    def exec(self, cmd: list[str], *, check: bool = False, timeout: float = 60.0) -> Any:
+        """Execute *cmd* inside the guest."""
+        ...
 
 
 @dataclasses.dataclass
@@ -137,7 +141,7 @@ def assert_operator_session_and_sudo(
     expected_uid: int,
     ssh_key: Path | None = None,
 ) -> dict[str, Any]:
-    """Verify SSH login as *user*, exact UID, ``loginctl`` session visibility, and passwordless sudo (R14)."""
+    """Verify SSH login as *user*, exact UID, and passwordless sudo (R14)."""
     key = ssh_key if ssh_key is not None else Path("/dev/null")
     res = exec_as_operator(
         vm,
@@ -152,7 +156,12 @@ def assert_operator_session_and_sudo(
             f"rc={res.returncode} stderr={res.stderr.strip()!r}"
         )
     lines = [line.strip() for line in res.stdout.splitlines() if line.strip()]
-    if len(lines) < 3 or lines[0] != user or int(lines[1]) != expected_uid or "SUDO_OK" not in lines:
+    if (
+        len(lines) < 3
+        or lines[0] != user
+        or int(lines[1]) != expected_uid
+        or "SUDO_OK" not in lines
+    ):
         raise AssertionError(
             f"unexpected operator identity/sudo output for {user!r}: {res.stdout!r}"
         )
@@ -164,9 +173,11 @@ def install_virtual_usb_mic(
     *,
     repo_root: Path | None = None,
 ) -> str:
-    """Install and start the virtual USB mic under ``USB_MIC_UNIT`` (never ``silvasonic-*``, R15)."""
+    """Install and start the virtual USB mic under ``USB_MIC_UNIT`` (R15)."""
     if USB_MIC_UNIT.startswith("silvasonic-"):
-        raise AssertionError(f"virtual USB mic unit must not use silvasonic-* prefix: {USB_MIC_UNIT}")
+        raise AssertionError(
+            f"virtual USB mic unit must not use silvasonic-* prefix: {USB_MIC_UNIT}"
+        )
 
     unit_text = render_usb_mic_service_unit(DEFAULT_USB_MIC)
     copy_in = getattr(vm, "copy_in", None)
@@ -208,7 +219,7 @@ def assert_recorder_finished_flac(
     data_root: str = "/var/lib/silvasonic",
     max_age_s: int = 30,
 ) -> dict[str, Any]:
-    """Verify the Recorder is active and has finished a non-empty FLAC under *expected_uid*:*expected_gid* (R15)."""
+    """Verify Recorder is active and finished a non-empty FLAC under expected UID:GID (R15)."""
     cmd = [
         "sh",
         "-c",
@@ -243,7 +254,7 @@ def assert_recorder_finished_flac(
 
 
 def stage_convert_and_bundle_in_guest(ctx: RehearsalContext) -> None:
-    """Copy ``deploy/convert``, ``deploy/slot``, ``persistence.tsv``, and the signed bundle into the guest."""
+    """Copy ``deploy/convert``, ``deploy/slot``, ``persistence.tsv``, and bundle into the guest."""
     ctx.vm.exec(["rm", "-rf", GUEST_CONVERT_DIR, GUEST_SLOT_DIR], check=True)
     ctx.vm.copy_in(ctx.repo_root / "deploy" / "convert", GUEST_CONVERT_DIR, recursive=True)
     ctx.vm.copy_in(ctx.repo_root / "deploy" / "slot", GUEST_SLOT_DIR, recursive=True)
@@ -288,10 +299,12 @@ class FirmwareVmHarness:
     """Adapter wrapping :class:`FirmwareStationVm` to satisfy ``_convert.vm_cases.VMHarness``."""
 
     def __init__(self, ctx: RehearsalContext) -> None:
+        """Bind *ctx* to this VMHarness adapter."""
         self.ctx = ctx
         self._timings: dict[str, float] = {}
 
     def exec_guest(self, cmd: list[str], *, timeout_s: float = 60.0) -> tuple[int, str, str]:
+        """Execute *cmd* inside the guest, rewriting ``silvasonic-convert``."""
         rewritten = list(cmd)
         if rewritten and rewritten[0] == "silvasonic-convert":
             rewritten = ["python3", "-I", "-B", GUEST_CONVERT_PY, *rewritten[1:]]
@@ -301,6 +314,7 @@ class FirmwareVmHarness:
         return res.returncode, res.stdout, res.stderr
 
     def wait_for_ssh(self, *, timeout_s: float = 60.0) -> bool:
+        """Wait until guest SSH answers within *timeout_s*."""
         deadline = time.monotonic() + timeout_s
         while time.monotonic() < deadline:
             res = self.ctx.vm.exec(["true"], check=False, timeout=10.0)
@@ -310,6 +324,7 @@ class FirmwareVmHarness:
         return False
 
     def wait_for_reboot_to_host(self, *, timeout_s: float = 120.0) -> bool:
+        """Wait for the guest to exit and boot back into systemd."""
         try:
             self.ctx.vm.wait_for_exit(timeout=timeout_s)
             self.ctx.vm.start(boot_timeout=timeout_s, wait_systemd=True)
@@ -318,14 +333,17 @@ class FirmwareVmHarness:
             return False
 
     def read_disk_region(self, offset: int, length: int) -> bytes:
+        """Read *length* raw bytes from the VM disk at *offset*."""
         with self.ctx.disk_path.open("rb") as fh:
             fh.seek(offset)
             return fh.read(length)
 
     def inject_fault(self, name: str) -> None:
+        """Record a fault hook name for compatibility with ``VMHarness``."""
         _ = name
 
     def measure_elapsed_s(self, label: str) -> float:
+        """Return measured seconds for *label*."""
         return self._timings.get(label, self._timings.get("last_exec", 0.0))
 
 
@@ -392,8 +410,8 @@ def rehearse_step6(ctx: RehearsalContext) -> RehearsalStepResult:
         6,
         "step6",
         True,
-        "boot-a formatted, p3 proven via DT, autoboot.txt confirmed on plain reboot, recorder active",
-        metrics={"flac": flac, "changed_sectors": len(diff.changed_sectors)},
+        "boot-a formatted, p3 proven via DT, autoboot.txt confirmed, recorder active",
+        metrics={"flac": flac, "changed_sectors": diff.total_changed_sectors},
     )
 
 
@@ -506,7 +524,7 @@ def fault_step7(ctx: RehearsalContext) -> RehearsalStepResult:
 
 
 def rehearse_step8(ctx: RehearsalContext) -> RehearsalStepResult:
-    """R5, R14, R15: Control + ordered trials (plain, held with station SSH & accept, panic, no-root)."""
+    """R5, R14, R15: Control + ordered trials (plain, held with station SSH, panic, no-root)."""
     for trial in ("control", "plain", "held", "panic", "no-root"):
         ctx.vm.exec(
             _convert_cmd(
@@ -552,7 +570,7 @@ def rehearse_step8(ctx: RehearsalContext) -> RehearsalStepResult:
             # Wait for deadline timer to reboot back to slot A
             _wait_reboot_and_start(ctx.vm, timeout_s=720.0)
         else:
-            # Trial reboots and returns to slot A (control stays on p3; plain/panic/no-root fall back)
+            # Trial reboots and returns to slot A (control stays on p3; others fall back)
             _wait_reboot_and_start(ctx.vm, timeout_s=360.0)
             if trial != "control":
                 # After tryboot failure exit, FirmwareStationVm starts slot A on next boot
@@ -642,7 +660,9 @@ def rehearse_step9(ctx: RehearsalContext) -> RehearsalStepResult:
         timeout=120.0,
     )
     if conf.returncode != 0:
-        return RehearsalStepResult(9, "step9", False, f"step9 confirm as station failed: {conf.stderr}")
+        return RehearsalStepResult(
+            9, "step9", False, f"step9 confirm as station failed: {conf.stderr}"
+        )
     flac = assert_recorder_finished_flac(
         ctx.vm, expected_uid=450, expected_gid=450, data_root="/data/silvasonic"
     )
@@ -701,7 +721,7 @@ def rehearse_step9(ctx: RehearsalContext) -> RehearsalStepResult:
         9,
         "step9",
         True,
-        "slot B rewritten cleanly, confirmed as station, one-command rollback verified, re-confirmed",
+        "slot B rewritten cleanly, confirmed as station, rollback verified, re-confirmed",
         metrics={"flac": flac},
     )
 
@@ -736,14 +756,17 @@ def fault_step9(ctx: RehearsalContext) -> RehearsalStepResult:
 
 
 def rehearse_step10(ctx: RehearsalContext) -> RehearsalStepResult:
-    """R7, R15: Pre-check on slot B, real switcher update into slot A, post-check, prove p1 fallback."""
+    """R7, R15: Pre-check on slot B, real switcher update into slot A, post-check p1 fallback."""
     for cmd_str in (
-        f"sudo python3 -I -B {GUEST_DATA_STATE_DIR}/convert.py --state-dir {GUEST_DATA_STATE_DIR} "
-        f"--disk {GUEST_DISK} --boot-part {GUEST_BOOT_PART} --apply step10 --phase pre --data-dir /data",
+        f"sudo python3 -I -B {GUEST_DATA_STATE_DIR}/convert.py "
+        f"--state-dir {GUEST_DATA_STATE_DIR} --disk {GUEST_DISK} "
+        f"--boot-part {GUEST_BOOT_PART} --apply step10 --phase pre --data-dir /data",
         f"sudo silvasonic-slot stage {ctx.guest_bundle_path}",
         "sudo silvasonic-slot activate",
     ):
-        res = exec_as_operator(ctx.vm, user="station", ssh_key=ctx.ssh_key, command=cmd_str, timeout=600.0)
+        res = exec_as_operator(
+            ctx.vm, user="station", ssh_key=ctx.ssh_key, command=cmd_str, timeout=600.0
+        )
         if "activate" not in cmd_str and res.returncode != 0:
             return RehearsalStepResult(10, "step10", False, f"{cmd_str} failed: {res.stderr}")
 
@@ -804,7 +827,8 @@ def rehearse_step11(ctx: RehearsalContext) -> RehearsalStepResult:
     keep_flags = " ".join(f"--keep {shlex.quote(p)}" for p in ctx.keep_paths)
     base = (
         f"sudo python3 -I -B {GUEST_DATA_STATE_DIR}/convert.py "
-        f"--state-dir {GUEST_DATA_STATE_DIR} --disk {GUEST_DISK} --boot-part {GUEST_BOOT_PART} --apply"
+        f"--state-dir {GUEST_DATA_STATE_DIR} --disk {GUEST_DISK} "
+        f"--boot-part {GUEST_BOOT_PART} --apply"
     )
     for sub in (
         f"step11 --data-dir /data {keep_flags}".strip(),
@@ -852,12 +876,32 @@ def fault_step11(ctx: RehearsalContext) -> RehearsalStepResult:
 
 
 _REHEARSAL_STEPS_6_TO_11: tuple[RehearsalStepSpec, ...] = (
-    RehearsalStepSpec(6, "step6_boot_a_and_autoboot", "step6_fault_no_dt_p3", rehearse_step6, fault_step6),
-    RehearsalStepSpec(7, "step7_stage_slot_b_and_verify", "step7_fault_foreign_sig", rehearse_step7, fault_step7),
-    RehearsalStepSpec(8, "step8_ordered_firmware_trials", "step8_fault_out_of_order", rehearse_step8, fault_step8),
-    RehearsalStepSpec(9, "step9_clean_rewrite_and_commit", "step9_fault_missing_bundle", rehearse_step9, fault_step9),
-    RehearsalStepSpec(10, "step10_first_local_update", "step10_fault_missing_state", rehearse_step10, fault_step10),
-    RehearsalStepSpec(11, "step11_atomic_retire_and_rollback", "step11_fault_precondition", rehearse_step11, fault_step11),
+    RehearsalStepSpec(
+        6, "step6_boot_a_and_autoboot", "step6_fault_no_dt_p3", rehearse_step6, fault_step6
+    ),
+    RehearsalStepSpec(
+        7, "step7_stage_slot_b_and_verify", "step7_fault_foreign_sig", rehearse_step7, fault_step7
+    ),
+    RehearsalStepSpec(
+        8, "step8_ordered_firmware_trials", "step8_fault_out_of_order", rehearse_step8, fault_step8
+    ),
+    RehearsalStepSpec(
+        9,
+        "step9_clean_rewrite_and_commit",
+        "step9_fault_missing_bundle",
+        rehearse_step9,
+        fault_step9,
+    ),
+    RehearsalStepSpec(
+        10, "step10_first_local_update", "step10_fault_missing_state", rehearse_step10, fault_step10
+    ),
+    RehearsalStepSpec(
+        11,
+        "step11_atomic_retire_and_rollback",
+        "step11_fault_precondition",
+        rehearse_step11,
+        fault_step11,
+    ),
 )
 
 

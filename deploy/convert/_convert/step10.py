@@ -129,7 +129,9 @@ def _verify_p1_boots_today_system(
         fstab = data_dir / "etc" / "fstab"
         if not fstab.is_file():
             raise PreconditionError(f"today's /etc/fstab missing on data at {fstab}")
-        if root_uuid and f"UUID={root_uuid}" not in fstab.read_text(encoding="utf-8", errors="replace"):
+        if root_uuid and f"UUID={root_uuid}" not in fstab.read_text(
+            encoding="utf-8", errors="replace"
+        ):
             raise PreconditionError(f"today's /etc/fstab on data no longer names UUID={root_uuid}")
 
     return {
@@ -202,7 +204,8 @@ def run_step10_pre(
     plan = [
         "Step 10 pre-check plan:",
         "  - Confirmed slot B is running and committed (autoboot.txt == valid_b)",
-        "  - Verified partition 1 still holds today's intact boot files (way back: delete autoboot.txt)",
+        "  - Verified partition 1 still holds today's intact boot files "
+        "(way back: delete autoboot.txt)",
         "  - Verified slot A (boot-a, root-a) is unmounted and safe to overwrite",
         "  - Next: run `sudo silvasonic-slot install <bundle>` and `sudo silvasonic-slot activate`",
         "  - After slot A boots and commits, run `step10 --phase post --apply`",
@@ -281,7 +284,8 @@ def run_step10_post(
     plan = [
         "Step 10 post-check plan:",
         f"  - Verified confirmed image slot A ({slot_st.slots['a'].release}) on partition 3",
-        "  - Verified both slot A and slot B are confirmed_once (silvasonic-slot rollback available)",
+        "  - Verified both slot A and slot B are confirmed_once "
+        "(silvasonic-slot rollback available)",
         "  - Re-verified partition 1 still holds today's intact boot files "
         "(way back to today's system: delete autoboot.txt)",
         "  - Mark Step 10 as proven in conversion state.json",
@@ -343,9 +347,10 @@ def run_step10_rollback(
 
     plan = [
         "Step 10 way back to today's system plan:",
-        "  - Verified partition 1 still holds today's intact boot files (cmdline.txt, config.txt, kernel)",
+        "  - Verified partition 1 still holds today's intact boot files "
+        "(cmdline.txt, config.txt, kernel)",
         "  - Remove autoboot.txt from partition 1 (leaving all legacy boot files intact)",
-        "  - On next plain reboot, firmware partition-walks to partition 1 and boots today's system",
+        "  - On next plain reboot, firmware partition-walks to p1 and boots today's system",
     ]
     for line in plan:
         print(line)
