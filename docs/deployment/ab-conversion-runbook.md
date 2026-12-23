@@ -166,6 +166,8 @@ sudo python3 deploy/convert/convert.py \
 - **Expected duration:** 1 to 2 minutes (estimated; verify against the VM measurement).
 - **The way back:** Run `step2-rollback` (uses the exact same engine with `450` and the original UID/GID exchanged). If interrupted by a power cut mid-walk, simply re-run `step2 --apply` to complete it.
 
+- **Your session ends.** Where you sign in with the station's own account, its sessions carry the old number and have to go. The tool says so, waits ten seconds, ends them and goes on by itself as `silvasonic-convert-step2-run.service`. Sign in again and follow its journal. During the step sshd also reads a copy of your keys that belongs to root (`/etc/ssh/silvasonic-convert-keys`), so that you can sign in at every moment, also after a power cut in the middle; the finished step removes it.
+
 ### 1. Preview and apply Step 2
 
 ```bash
@@ -176,6 +178,7 @@ sudo python3 deploy/convert/convert.py --disk <disk> --apply step2
 **What must be seen before moving on:**
 
 - `status` shows `Step 2 (step2): proven`.
+- `sudo journalctl -u silvasonic-convert-step2-run` ends without an error, if the step ran detached.
 - `id silvasonic` reports `uid=450(silvasonic) gid=450(silvasonic)`.
 - `stat -c '%u:%g %a' /var/lib/silvasonic/network-helper` reports `0:0 700` (stayed root-owned).
 - Station services and the Recorders that ran before are active and writing new segments. The tool starts the Recorders by name, since udev starts them only when a microphone appears; a `WARNING: not recording after the restart` names one that did not come up.

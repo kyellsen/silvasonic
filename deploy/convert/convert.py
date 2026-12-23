@@ -25,6 +25,7 @@ from _convert import (  # noqa: E402
     copies,
     ext4,
     gpt,
+    login,
     memroot,
     step0,
     step1,
@@ -194,11 +195,28 @@ def _cmd_step1(args: argparse.Namespace) -> int:
     return common.EXIT_OK
 
 
+def _step2_detaches(args: argparse.Namespace, *, rollback: bool) -> bool:
+    """Start step 2 again outside the session it will end, if there is one."""
+    if not args.apply or args.detached or args.root != Path("/"):
+        return False
+    if not step2.needs_detaching(args.state_dir, rollback=rollback):
+        return False
+    # Every refusal that is known beforehand is said here, not in a journal nobody looks at.
+    run = step2.run_step2_rollback if rollback else step2.run_step2
+    run(root=args.root, state_dir=args.state_dir, disk_path=Path(args.disk), apply=False)
+    login.run_detached(
+        [sys.executable, "-I", "-B", str(Path(__file__).resolve()), *sys.argv[1:], "--detached"]
+    )
+    return True
+
+
 def _cmd_step2(args: argparse.Namespace) -> int:
     """Run or preview Step 2 (migrate station user/group to 450)."""
     common.ensure_root(args.allow_non_root)
     if args.disk is None:
         raise common.PreconditionError("--disk is required for step2")
+    if _step2_detaches(args, rollback=False):
+        return common.EXIT_OK
     res = step2.run_step2(
         root=args.root,
         state_dir=args.state_dir,
@@ -215,6 +233,8 @@ def _cmd_step2_rollback(args: argparse.Namespace) -> int:
     common.ensure_root(args.allow_non_root)
     if args.disk is None:
         raise common.PreconditionError("--disk is required for step2-rollback")
+    if _step2_detaches(args, rollback=True):
+        return common.EXIT_OK
     res = step2.run_step2_rollback(
         root=args.root,
         state_dir=args.state_dir,
@@ -518,11 +538,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_step2 = sub.add_parser("step2", help="Step 2: migrate station user and group to 450.")
     p_step2.set_defaults(func=_cmd_step2)
+    p_step2.add_argument("--detached", action="store_true", help=argparse.SUPPRESS)
 
     p_step2_rb = sub.add_parser(
         "step2-rollback", help="Step 2 way back: restore original UID and GID."
     )
     p_step2_rb.set_defaults(func=_cmd_step2_rollback)
+    p_step2_rb.add_argument("--detached", action="store_true", help=argparse.SUPPRESS)
 
     p_step3 = sub.add_parser(
         "step3", help="Step 3: thin tail via Janitor, enter memroot, and shrink ext4."
