@@ -25,6 +25,7 @@ from silvasonic.core.schemas.migration_journal import MigrationJournal
 from silvasonic.core.schemas.recorder import RecorderConfig
 from silvasonic.core.schemas.release import ReleaseManifest
 from silvasonic.core.schemas.segment_journal import SegmentJournalEntry
+from silvasonic.core.schemas.slot_bundle import SlotBundleManifest
 from silvasonic.core.schemas.status import HeartbeatPayload
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -84,6 +85,12 @@ CONTRACTS: tuple[ContractSpec, ...] = (
         version="1.0.0",
         model=MigrationJournal,
         prose_doc="docs/arch/contracts/migration_journal.md",
+    ),
+    ContractSpec(
+        name="slot-bundle",
+        version="1.0.0",
+        model=SlotBundleManifest,
+        prose_doc="docs/arch/contracts/slot_bundle.md",
     ),
 )
 

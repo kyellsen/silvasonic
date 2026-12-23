@@ -77,13 +77,24 @@ from .settings import (
     SyncSettings,
     TimeWindow,
 )
+from .slot_bundle import (
+    DEFAULT_SLOT_PLATFORM,
+    SLOT_BUNDLE_CONTRACT_VERSION,
+    SLOT_PLATFORM_PATTERN,
+    SlotBundleManifest,
+    SlotBundleModelRef,
+    SlotImageSpec,
+)
 from .status import HeartbeatPayload, RecorderState, RecorderStatus, RecorderStatusReason
 
 __all__ = [
     "BARE_FILENAME_PATTERN",
+    "DEFAULT_SLOT_PLATFORM",
     "MIGRATION_JOURNAL_CONTRACT_VERSION",
     "QUANTITIES",
     "QUANTITY_CATALOGUE",
+    "SLOT_BUNDLE_CONTRACT_VERSION",
+    "SLOT_PLATFORM_PATTERN",
     "Aggregation",
     "AlsaDeviceSelector",
     "AnalysisState",
@@ -127,6 +138,9 @@ __all__ = [
     "SegmentFileEntry",
     "SegmentFiles",
     "SegmentJournalEntry",
+    "SlotBundleManifest",
+    "SlotBundleModelRef",
+    "SlotImageSpec",
     "SourceKind",
     "StationSettings",
     "StorageSettings",

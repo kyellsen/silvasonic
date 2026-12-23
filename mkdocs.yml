@@ -34,6 +34,7 @@ nav:
           - Release Manifest: arch/contracts/release_manifest.md
           - Fleet Report: arch/contracts/fleet_report.md
           - Migration Journal: arch/contracts/migration_journal.md
+          - Slot Bundle: arch/contracts/slot_bundle.md
   - Services:
       - Controller Service: services/controller.md
       - Database Service: services/database.md

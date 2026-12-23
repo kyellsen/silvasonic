@@ -29,6 +29,7 @@ The prose specification for each contract lives in [`docs/arch/contracts/`](../d
 | `release-manifest` | `silvasonic.core.schemas.release.ReleaseManifest` | [Release Manifest](../docs/arch/contracts/release_manifest.md) | `1.1.0` |
 | `fleet-report` | `silvasonic.core.schemas.fleet.StationReport` | [Fleet Report](../docs/arch/contracts/fleet_report.md) | `1.0.0` |
 | `migration-journal` | `silvasonic.core.schemas.migration_journal.MigrationJournal` | [Migration Journal](../docs/arch/contracts/migration_journal.md) | `1.0.0` |
+| `slot-bundle` | `silvasonic.core.schemas.slot_bundle.SlotBundleManifest` | [Slot Bundle](../docs/arch/contracts/slot_bundle.md) | `1.0.0` |
 
 HTTP APIs remain specified in OpenAPI 3.1 under `docs/api/openapi.yaml` and `docs/api/fleet-openapi.yaml`; `fleet-report` exports the station report envelope directly from `StationReport` (which reuses the Station API's Pydantic models) and is tested for agreement with `docs/api/openapi.yaml`.
 
@@ -52,6 +53,7 @@ Each contract carries a Semantic Version in `x-contract-version` (`MAJOR.MINOR.P
 | `release-manifest` | `contract_version` (integer `>= 1`) | `1` |
 | `fleet-report` | `protocol_version` (integer `>= 1`) | `1` |
 | `migration-journal` | `contract_version` (integer `>= 1`) | `1` |
+| `slot-bundle` | `contract_version` (integer `>= 1`) | `1` |
 
 *   **Tolerant reading (B-2):** Within one major version, readers in both Python and Rust **ignore unknown fields at every level**. Neither `#[serde(deny_unknown_fields)]` nor Pydantic `extra="forbid"` is permitted in these contracts, except inside the closed discriminated union that needs it to distinguish variants (`DeviceSelector` variants in `recorder-config`). A reader refuses a document for version mismatch **only** when its major version field is greater than the highest major version the reader supports.
 *   **Unknown-field proof fixtures:** Every contract ships at least `examples/valid_unknown_top_level_field.json` and `examples/valid_unknown_nested_field.json`, which both JSON Schema validation and Pydantic / Rust readers must accept.
