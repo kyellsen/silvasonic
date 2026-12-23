@@ -33,11 +33,11 @@ Runs under KVM against the prepared Debian 13 VM base image and Stage 2 bundle
 
 from __future__ import annotations
 
-import json
 import time
 from pathlib import Path
 
 import pytest
+from silvasonic.test_utils.station_box.box import parse_json_stdout, reap_process
 from silvasonic.test_utils.station_vm import (
     FirmwareStationVm,
     LegacyStationSpec,
@@ -136,7 +136,7 @@ def test_firmware_slot_rig_two_trivial_slots(
         wd_state = vm.exec(
             ["sh", "-c", "cat /sys/class/watchdog/watchdog*/state"], check=True
         ).stdout
-        assert "active" in wd_state.splitlines(), wd_state
+        assert wd_state.splitlines() == ["active"], f"expected exactly one watchdog: {wd_state!r}"
         wait_past = (open_timeout_s + 2.0) - (time.monotonic() - boot_t0)
         if wait_past > 0:
             time.sleep(wait_past)
@@ -249,24 +249,27 @@ def test_firmware_slot_rig_two_trivial_slots(
     try:
         ctrl_vm.start(boot_timeout=120.0, wait_systemd=True)
         assert ctrl_vm.exec(["test", "!", "-e", "/dev/watchdog"], check=False).returncode == 0
-        ctrl_vm.spawn_exec(["python3", "-I", "-B", "-c", _HANG_WATCHDOG_PY])
-        with pytest.raises(VmError, match="did not exit"):
-            ctrl_vm.wait_for_exit(timeout=12.0)
-        assert ctrl_vm.is_running is True
+        hang_proc = ctrl_vm.spawn_exec(["python3", "-I", "-B", "-c", _HANG_WATCHDOG_PY])
+        try:
+            with pytest.raises(VmError, match="did not exit"):
+                ctrl_vm.wait_for_exit(timeout=12.0)
+            assert ctrl_vm.is_running is True
+        finally:
+            reap_process(hang_proc, timeout=2.0)
 
         # M1 control: panic=0 (set via kernel.panic=0) must NOT reboot on kernel panic.
         ctrl_vm.exec(["sysctl", "-w", "kernel.panic=0"], check=True)
-        ctrl_vm.exec(
-            [
-                "sh",
-                "-c",
-                "echo 1 > /proc/sys/kernel/sysrq && (sleep 0.2; echo c > /proc/sysrq-trigger) &",
-            ],
-            check=False,
+        # Not `exec`: a guest that stays in its panic never closes the SSH session.
+        panic_proc = ctrl_vm.spawn_exec(
+            ["sh", "-c", "echo 1 > /proc/sys/kernel/sysrq; echo c > /proc/sysrq-trigger"]
         )
-        with pytest.raises(VmError, match="did not exit"):
-            ctrl_vm.wait_for_exit(timeout=6.0)
-        assert ctrl_vm.is_running is True
+        try:
+            ctrl_vm.wait_for_panic(timeout=10.0)
+            with pytest.raises(VmError, match="did not exit"):
+                ctrl_vm.wait_for_exit(timeout=6.0)
+            assert ctrl_vm.is_running is True
+        finally:
+            reap_process(panic_proc, timeout=2.0)
     finally:
         ctrl_vm.close()
 
@@ -338,7 +341,7 @@ def test_legacy_station_guest_boots_through_firmware_standin(
         st_res = vm.exec(
             ["python3", "-I", "/root/silvasonic-release/install.py", "status"], check=True
         )
-        st_doc = json.loads(st_res.stdout.strip().splitlines()[-1])
+        st_doc = parse_json_stdout(st_res.stdout, context="install.py status")
         assert st_doc.get("current") == legacy.release_id
 
         swaps = vm.exec(["cat", "/proc/swaps"], check=True).stdout

@@ -15,7 +15,6 @@ Produces an MBR disk image with:
 from __future__ import annotations
 
 import dataclasses
-import json
 import os
 import shutil
 import subprocess
@@ -23,6 +22,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
 
+from silvasonic.test_utils.station_box.box import parse_json_stdout
 from silvasonic.test_utils.station_box.guest_ops import (
     STAGED_RELEASE_DIR,
     build_extract_operator_scripts_py,
@@ -405,7 +405,7 @@ def build_legacy_station_disk(
             timeout=240.0,
             check=False,
         )
-        inst_doc: dict[str, Any] = json.loads(inst_res.stdout.strip().splitlines()[-1])
+        inst_doc: dict[str, Any] = parse_json_stdout(inst_res.stdout, context="install.py install")
         if (
             inst_res.returncode != 0
             or inst_doc.get("ok") is not True
@@ -435,7 +435,7 @@ def build_legacy_station_disk(
                 timeout=120.0,
                 check=True,
             )
-            fill_report = json.loads(fill_res.stdout.strip().splitlines()[-1])
+            fill_report = parse_json_stdout(fill_res.stdout, context="vm_extent_fill.py")
 
         install_vm.shutdown(timeout=60.0)
     finally:

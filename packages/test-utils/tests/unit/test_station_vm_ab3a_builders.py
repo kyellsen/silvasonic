@@ -54,6 +54,36 @@ pytestmark = pytest.mark.unit
 _REPO_ROOT = Path(__file__).resolve().parents[4]
 
 
+def _mounts_text() -> str:
+    return Path("/proc/self/mounts").read_text(encoding="utf-8")
+
+
+def _fstype_for_path(path: Path) -> str | None:
+    resolved = str(path.resolve())
+    best_len = -1
+    best_fstype: str | None = None
+    for line in _mounts_text().splitlines():
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        mnt = (
+            parts[1]
+            .replace("\\040", " ")
+            .replace("\\011", "\t")
+            .replace("\\012", "\n")
+            .replace("\\134", "\\")
+        )
+        fstype = parts[2]
+        if (
+            resolved == mnt
+            or (mnt == "/" and resolved.startswith("/"))
+            or resolved.startswith(mnt.rstrip("/") + "/")
+        ) and len(mnt) > best_len:
+            best_len = len(mnt)
+            best_fstype = fstype
+    return best_fstype
+
+
 class TestLegacyStationSpecAndRenderers:
     """R5: legacy station MBR layout parameters, PARTUUID boot files, loop swap, NM, SSH keys."""
 
@@ -229,9 +259,14 @@ class TestUnwrittenExtentFillPlannerAndFiemap:
     def test_fallocate_unwritten_and_fiemap_on_scratch_file(self, tmp_path: Path) -> None:
         probe = tmp_path / "unwritten.bin"
         size = 2 * 1024 * 1024
-        fallocate_unwritten(probe, size)
-        assert probe.stat().st_size == size
-        extents = read_fiemap_extents(probe)
+        try:
+            fallocate_unwritten(probe, size)
+            assert probe.stat().st_size == size
+            extents = read_fiemap_extents(probe)
+        except OSError as exc:
+            if exc.errno == errno.EOPNOTSUPP and _fstype_for_path(tmp_path) == "tmpfs":
+                pytest.skip("fallocate/FS_IOC_FIEMAP is not supported on tmpfs")
+            raise
         assert extents, "expected at least one extent reported by FS_IOC_FIEMAP"
         assert sum(ext.length for ext in extents) >= size
 

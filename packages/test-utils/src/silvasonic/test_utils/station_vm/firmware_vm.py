@@ -153,7 +153,9 @@ def build_firmware_qemu_cmd(
             f"unsupported disk_cache={disk_cache!r}; expected one of {sorted(_VALID_DISK_CACHES)}"
         )
     emulator = qemu_bin or qemu_binary_for_arch(arch)
-    machine = "q35" if arch == "amd64" else "virt"
+    # `pc`, not `q35`: q35's chipset brings a second hardware watchdog (iTCO), and the board has
+    # one. With two, the guest could open the wrong one, and a control without any still had one.
+    machine = "pc" if arch == "amd64" else "virt"
     cmd: list[str] = [
         emulator,
         "-machine",
@@ -757,6 +759,28 @@ class FirmwareStationVm:
         self._proc = None
         self._cleanup_runtime_resources()
         return record
+
+    def wait_for_panic(self, *, timeout: float = 10.0) -> Literal["qmp", "serial"]:
+        """Wait until QMP reports ``GUEST_PANICKED`` or the serial log records a kernel panic."""
+        deadline = time.monotonic() + timeout
+        while True:
+            monitor = self._qmp_monitor
+            if monitor is not None and any(
+                ev.get("event") == "GUEST_PANICKED" for ev in monitor.events
+            ):
+                return "qmp"
+            if self.serial_log.is_file():
+                with contextlib.suppress(OSError):
+                    if "Kernel panic" in self.serial_log.read_text(
+                        encoding="utf-8", errors="replace"
+                    ):
+                        return "serial"
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise VmError(
+                    f"VM {self.case_name} did not record a kernel panic within {timeout}s"
+                )
+            time.sleep(min(0.05, remaining))
 
     def wait_for_exit(self, *, timeout: float = 120.0) -> GuestExitRecord:
         """Wait for the running QEMU process to exit and update ``FirmwareStateMachine``."""
