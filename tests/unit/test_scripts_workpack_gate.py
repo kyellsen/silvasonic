@@ -774,3 +774,29 @@ class TestR3NotRunHereNotice:
         assert "tests/system/test_bats_real_inference.py" not in block
         assert "tests/system/test_fleet_two_stations.py" not in block
         assert "tests/smoke/conftest.py" not in block
+
+    def test_native_unit_change_runs_the_rust_tests_that_read_the_units(
+        self, tmp_path: Path
+    ) -> None:
+        """``crates/silvasonic-recorder/tests/native_units.rs`` pins files of ``deploy/native``."""
+        harness = _build_harness(tmp_path)
+        harness.commit({"Cargo.toml": "[workspace]\n"})
+        base = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=harness.clone,
+            env=_clean_git_env(),
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        harness.commit({"deploy/native/systemd/silvasonic.slice": "[Slice]\n"})
+
+        result, calls, _socket = harness.run_gate(
+            with_socket=False, extra_env={"WORKPACK_GATE_BASE": base}
+        )
+
+        assert result.returncode == 0, result.stdout + result.stderr
+        cargo = [call["argv"] for call in calls if call["tool"] == "cargo"]
+        assert len(cargo) == 1
+        assert cargo[0][0] == "test"
+        assert cargo[0][-4:] == ["-p", "silvasonic-recorder", "--test", "native_units"]

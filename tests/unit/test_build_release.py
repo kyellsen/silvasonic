@@ -109,6 +109,11 @@ def _make_fake_repo(tmp_path: Path, *, with_units: bool = True) -> tuple[Path, P
         (native / "tmpfiles" / "silvasonic.conf").write_text(
             "d /run/silvasonic 0755 silvasonic silvasonic -\n", encoding="utf-8"
         )
+        (native / "sysusers").mkdir()
+        (native / "sysusers" / "silvasonic.conf").write_text(
+            'u silvasonic 450 "Silvasonic Station Service" /var/lib/silvasonic /usr/sbin/nologin\n',
+            encoding="utf-8",
+        )
 
     binary = tmp_path / "silvasonic-recorder"
     binary.write_bytes(b"\x7fELFfake-recorder-binary-bytes")
@@ -148,6 +153,7 @@ class TestBuildReleasePackaging:
             assert "deploy/native/systemd/silvasonic-recorder@.service" in names
             assert "deploy/native/udev/90-silvasonic-recorder.rules" in names
             assert "deploy/native/tmpfiles/silvasonic.conf" in names
+            assert "deploy/native/sysusers/silvasonic.conf" in names
 
             manifest_fh = tf.extractfile("manifest.json")
             assert manifest_fh is not None
@@ -183,6 +189,7 @@ class TestBuildReleasePackaging:
             )
             assert by_path["deploy/native/udev/90-silvasonic-recorder.rules"]["kind"] == "udev_rule"
             assert by_path["deploy/native/tmpfiles/silvasonic.conf"]["kind"] == "tmpfiles_conf"
+            assert by_path["deploy/native/sysusers/silvasonic.conf"]["kind"] == "config"
             assert by_path["deploy/native/install.py"]["kind"] == "other"
 
             for path, entry in by_path.items():
@@ -735,3 +742,32 @@ class TestCiReleaseJobAndJustfile:
             manifest = json.loads(mf_fh.read().decode("utf-8"))
         assert build_release.is_stage2_manifest(manifest) is False
         assert not any(a["kind"] == "python_env" for a in manifest["artifacts"])
+
+    def test_r7_stage1_requires_sysusers_and_classifies_as_config(self, tmp_path: Path) -> None:
+        """ADR-0056 P3 R7: builder requires deploy/native/sysusers/silvasonic.conf -> config."""
+        assert "deploy/native/sysusers/silvasonic.conf" in build_release.REQUIRED_NATIVE_FILES
+        assert (
+            build_release.classify_artifact_kind("deploy/native/sysusers/silvasonic.conf", stage=1)
+            == "config"
+        )
+        assert (
+            build_release.classify_artifact_kind("deploy/native/sysusers/silvasonic.conf", stage=2)
+            == "config"
+        )
+
+        repo, binary = _make_fake_repo(tmp_path)
+        sysusers_file = repo / "deploy" / "native" / "sysusers" / "silvasonic.conf"
+        if sysusers_file.exists():
+            sysusers_file.unlink()
+        with pytest.raises(
+            build_release.ReleaseBuildError,
+            match=r"deploy/native/sysusers/silvasonic\.conf",
+        ):
+            build_release.package_release(
+                repo_root=repo,
+                binary_path=binary,
+                arch="arm64",
+                commit="0123456789abcdef0123456789abcdef01234567",
+                output_dir=tmp_path / "out-missing-sysusers",
+                built_at="2026-12-10T14:00:00Z",
+            )

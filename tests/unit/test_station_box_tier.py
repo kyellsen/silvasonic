@@ -153,14 +153,16 @@ class TestBoxTierWiring:
                 assert marks == {"box"}, f"{tf}::{name} has marks {marks}"
 
     def test_r5_xfail_tests_are_strict_narrow_and_cover_f11(self) -> None:
-        """M1: strict xfail tests must narrow raises=AssertionError and cover F11."""
+        """M1 / ADR-0056 P3 R8: any xfail is strict/narrow; F11 is now a passing empty-root test."""
         test_file = _ROOT / "tests" / "box" / "test_station_box.py"
         tree = ast.parse(test_file.read_text(encoding="utf-8"), filename=str(test_file))
 
+        all_funcs: dict[str, ast.FunctionDef] = {}
         xfail_funcs: dict[str, tuple[ast.FunctionDef, ast.Call]] = {}
         for node in tree.body:
             if not isinstance(node, ast.FunctionDef) or not node.name.startswith("test_"):
                 continue
+            all_funcs[node.name] = node
             for dec in node.decorator_list:
                 if (
                     isinstance(dec, ast.Call)
@@ -169,7 +171,6 @@ class TestBoxTierWiring:
                 ):
                     xfail_funcs[node.name] = (node, dec)
 
-        assert xfail_funcs, "expected strict xfail tests for known product defects"
         for name, (_fn, dec) in xfail_funcs.items():
             kw = {k.arg: k.value for k in dec.keywords if k.arg is not None}
             strict_node = kw.get("strict")
@@ -179,11 +180,14 @@ class TestBoxTierWiring:
                 f"{name}: xfail must specify raises=AssertionError so harness errors fail loudly"
             )
 
-        # F11 xfail exists and tests a truly empty root without prepare_empty_station_root.
-        f11_names = [n for n in xfail_funcs if "f11" in n]
+        # ADR-0056 P3 R8: F11 turned into a passing empty-root test without
+        # prepare_empty_station_root or init_station_env.
+        f11_names = [n for n in all_funcs if "f11" in n]
         assert len(f11_names) == 1, f11_names
-        f11_src = ast.unparse(xfail_funcs[f11_names[0]][0])
+        assert f11_names[0] not in xfail_funcs, "F11 must pass without xfail after ADR-0056 P3"
+        f11_src = ast.unparse(all_funcs[f11_names[0]])
         assert "prepare_empty_station_root" not in f11_src
+        assert "init_station_env" not in f11_src
 
     def test_box_tier_fails_loudly_without_podman_instead_of_skipping(self, tmp_path: Path) -> None:
         """M2: running the box tier without Podman must fail, never silently skip with exit 0."""
@@ -678,3 +682,48 @@ class TestStationBoxWorkflowAndDocs:
         assert first_stage < first_init, (
             f"init_station_env (line {first_init}) called before stage_tarball (line {first_stage})"
         )
+
+    def test_workflow_fetches_legacy_pre_p3_commit_and_box_case_uses_real_tree(self) -> None:
+        """Review-1 M1: station-box.yml fetches LEGACY_PRE_P3_COMMIT and box test loads it."""
+        import importlib.util
+
+        box_test_path = _ROOT / "tests" / "box" / "test_station_box.py"
+        spec = importlib.util.spec_from_file_location("_test_station_box_p3_check", box_test_path)
+        assert spec is not None and spec.loader is not None
+        box_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(box_mod)
+
+        commit = getattr(box_mod, "LEGACY_PRE_P3_COMMIT", None)
+        assert isinstance(commit, str) and len(commit) == 40, (
+            f"bad LEGACY_PRE_P3_COMMIT: {commit!r}"
+        )
+
+        wf_doc = _load_yaml(_WORKFLOW)
+        steps = wf_doc["jobs"]["station-box"]["steps"]
+        checkout_idx = next(
+            i for i, s in enumerate(steps) if str(s.get("uses", "")).startswith("actions/checkout@")
+        )
+        expected_fetch = f"git fetch --depth=1 origin {commit}"
+        fetch_idxs = [i for i, s in enumerate(steps) if expected_fetch in str(s.get("run", ""))]
+        assert fetch_idxs, f"station-box.yml missing fetch step: {expected_fetch!r}"
+        assert fetch_idxs[0] > checkout_idx
+
+        tree_fn = getattr(box_mod, "_git_show_native_tree", None)
+        assert callable(tree_fn), "missing _git_show_native_tree helper"
+        tree = tree_fn(commit)
+        assert isinstance(tree, dict) and len(tree) >= 20
+        assert "deploy/native/sysusers/silvasonic.conf" not in tree
+        assert (
+            b"EnvironmentFile=/etc/silvasonic/station.env"
+            in tree["deploy/native/stage2/systemd/silvasonic-database-migrate.service"]
+        )
+        assert (
+            b"StateDirectory=silvasonic/network-helper"
+            in tree["deploy/native/stage2/systemd/silvasonic-network-helper.service"]
+        )
+
+        missing_ref = "0" * 40
+        with pytest.raises((AssertionError, pytest.fail.Exception)) as exc_info:
+            tree_fn(missing_ref)
+        assert not isinstance(exc_info.value, pytest.skip.Exception)
+        assert f"git fetch --depth=1 origin {missing_ref}" in str(exc_info.value)

@@ -11,6 +11,7 @@ Documentation=https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0042-nat
 PartOf=silvasonic.target
 Requires=silvasonic-database-migrate.service
 After=local-fs.target systemd-tmpfiles-setup.service silvasonic-database-migrate.service
+RequiresMountsFor=/var/lib/silvasonic /etc/silvasonic
 StartLimitBurst=5
 StartLimitIntervalSec=600s
 
