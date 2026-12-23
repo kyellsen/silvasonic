@@ -199,4 +199,6 @@ class TestTrivialSlotsLayoutAndDocsAndAssets:
             "build_trivial_slots_disk.py",
         } <= names
         for py_file in py_files:
-            ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file), feature_version=(3, 13))
+            ast.parse(
+                py_file.read_text(encoding="utf-8"), filename=str(py_file), feature_version=(3, 13)
+            )

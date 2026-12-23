@@ -187,10 +187,15 @@ def build_qemu_cmd(
         ]
     )
     if extra_disk is not None:
+        extra_fmt = "qcow2"
+        if extra_disk.is_file():
+            from silvasonic.test_utils.station_vm.disk_io import detect_disk_format
+
+            extra_fmt = detect_disk_format(extra_disk)
         cmd.extend(
             [
                 "-drive",
-                f"file={extra_disk},if=virtio,format=qcow2,cache={disk_cache}",
+                f"file={extra_disk},if=virtio,format={extra_fmt},cache={disk_cache}",
             ]
         )
     if seed_iso is not None:
