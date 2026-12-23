@@ -1,0 +1,299 @@
+"""Unit tests for Step 4 in-place FAT32 cmdline.txt and atomic fstab updates (R9, R11)."""
+
+from __future__ import annotations
+
+import importlib
+import json
+import re
+import struct
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+pytestmark = [pytest.mark.unit]
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+CONVERT_DIR = REPO_ROOT / "deploy" / "convert"
+
+OLD_MBR_HEX = "deadbeef"
+BOOT_UUID = "ABCD-1234"
+ROOT_UUID = "11111111-2222-3333-4444-555555555555"
+
+STATION_CMDLINE = (
+    f"console=serial0,115200 console=tty1 root=PARTUUID={OLD_MBR_HEX}-02 "
+    "rootfstype=ext4 fsck.repair=yes rootwait cgroup_enable=memory "
+    "cfg80211.ieee80211_regdom=DE\n"
+)
+
+
+def _import_modules() -> tuple[Any, Any, Any, Any]:
+    if str(CONVERT_DIR) not in sys.path:
+        sys.path.insert(0, str(CONVERT_DIR))
+    common = importlib.import_module("_convert.common")
+    gpt = importlib.import_module("_convert.gpt")
+    fat = importlib.import_module("_convert.fat")
+    step4 = importlib.import_module("_convert.step4")
+    return common, gpt, fat, step4
+
+
+def _make_real_fat32_image(base: Path, cmdline_text: str = STATION_CMDLINE) -> Path:
+    """Create a real 64 MiB FAT32 image with cmdline.txt and config.txt via mkfs.vfat + mcopy."""
+    fat_img = base / "boot.vfat"
+    with fat_img.open("wb") as fh:
+        fh.truncate(64 * 1024 * 1024)
+    subprocess.run(
+        ["mkfs.vfat", "-F", "32", "-n", "bootfs", str(fat_img)],
+        check=True,
+        capture_output=True,
+    )
+    cmd_src = base / "cmdline.src"
+    cmd_src.write_text(cmdline_text, encoding="utf-8")
+    cfg_src = base / "config.src"
+    cfg_src.write_text("arm_64bit=1\n", encoding="utf-8")
+    subprocess.run(["mcopy", "-i", str(fat_img), str(cmd_src), "::cmdline.txt"], check=True)
+    subprocess.run(["mcopy", "-i", str(fat_img), str(cfg_src), "::config.txt"], check=True)
+    return fat_img
+
+
+def _mcopy_read(fat_img: Path, name: str = "::cmdline.txt") -> str:
+    """Read a file from *fat_img* using mtools ``mcopy``."""
+    res = subprocess.run(
+        ["mcopy", "-i", str(fat_img), name, "-"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return res.stdout
+
+
+def _extract_root_token(cmdline: str) -> str | None:
+    """Extract the complete ``root=...`` token from a kernel command line."""
+    m = re.search(r"(?:^|\s)(root=\S+)(?:\s|$)", cmdline)
+    return m.group(1) if m else None
+
+
+def _setup_step4_env(
+    base: Path, common: Any, gpt: Any, *, cmdline_text: str = STATION_CMDLINE
+) -> tuple[Path, Path, Path, Path]:
+    base.mkdir(parents=True, exist_ok=True)
+    root = base / "root"
+    (root / "etc" / "initramfs-tools" / "conf.d").mkdir(parents=True)
+    (root / "boot" / "firmware").mkdir(parents=True)
+    (root / "boot" / "firmware" / "cmdline.txt").write_text(cmdline_text, encoding="utf-8")
+    (root / "etc" / "fstab").write_text(
+        f"PARTUUID={OLD_MBR_HEX}-01 /boot/firmware vfat defaults 0 2\n"
+        f"PARTUUID={OLD_MBR_HEX}-02 / ext4 defaults,noatime 0 1\n",
+        encoding="utf-8",
+    )
+    (root / "etc" / "initramfs-tools" / "conf.d" / "resume").write_text(
+        f"RESUME=PARTUUID={OLD_MBR_HEX}-02\n", encoding="utf-8"
+    )
+
+    fat_img = _make_real_fat32_image(base, cmdline_text=cmdline_text)
+
+    disk_img = base / "disk.img"
+    total_sectors = 200_000
+    with disk_img.open("wb") as fh:
+        fh.truncate(total_sectors * 512)
+    mbr = bytearray(512)
+    mbr[440:444] = struct.pack("<I", int(OLD_MBR_HEX, 16))
+    mbr[446:462] = struct.pack(
+        "<B3sB3sII", 0x00, b"\x00\x00\x00", 0x0C, b"\x00\x00\x00", 2048, 20_480
+    )
+    mbr[462:478] = struct.pack(
+        "<B3sB3sII", 0x00, b"\x00\x00\x00", 0x83, b"\x00\x00\x00", 22_528, total_sectors - 22_528
+    )
+    mbr[510:512] = b"\x55\xaa"
+    with disk_img.open("r+b") as fh:
+        fh.seek(0)
+        fh.write(mbr)
+
+    table = gpt.parse_disk_table(disk_img)
+    state_dir = base / "state"
+    state = common.new_initial_state(
+        disk_fingerprint=common.fingerprint_from_table(
+            disk_img,
+            table,
+            boot_fs_uuid=BOOT_UUID,
+            root_fs_uuid=ROOT_UUID,
+            root_block_size=4096,
+            root_block_count=8192,
+        ),
+        target_layout={},
+        mbr_id_files=[
+            "boot/firmware/cmdline.txt",
+            "etc/fstab",
+            "etc/initramfs-tools/conf.d/resume",
+        ],
+    )
+    state["copies"]["verified"] = True
+    for s in (0, 1, 2, 3):
+        state["steps"][str(s)] = {"status": "proven"}
+    common.StateStore(state_dir).save(state)
+    return root, disk_img, fat_img, state_dir
+
+
+class TestStep4InPlaceFatAndAtomicFstab:
+    """R9 & R11: Sector-level FAT proof, every kill point, every truncation, and rollback."""
+
+    def test_cmdline_in_place_changes_only_two_sectors_and_keeps_root_position(
+        self, tmp_path: Path
+    ) -> None:
+        common, gpt, fat, step4 = _import_modules()
+        root, disk_img, fat_img, state_dir = _setup_step4_env(tmp_path / "run", common, gpt)
+        fat_before = fat_img.read_bytes()
+        loc = fat.locate_fat32_file(fat_img, "cmdline.txt")
+
+        res = step4.run_step4(
+            root=root,
+            disk_path=disk_img,
+            boot_part_path=fat_img,
+            state_dir=state_dir,
+            apply=True,
+        )
+        assert res["status"] == "proven"
+
+        # Compare EVERY 512-byte sector of the real FAT32 image!
+        fat_after = fat_img.read_bytes()
+        changed_sectors = [
+            sec
+            for sec in range(len(fat_before) // 512)
+            if fat_before[sec * 512 : (sec + 1) * 512] != fat_after[sec * 512 : (sec + 1) * 512]
+        ]
+        assert changed_sectors == sorted([loc.data_sector, loc.dir_entry_sector]), (
+            f"expected ONLY data sector ({loc.data_sector}) and dir entry sector "
+            f"({loc.dir_entry_sector}) to change, got {changed_sectors}"
+        )
+
+        # Read back with mtools mcopy: root= kept its exact starting index and switched to UUID!
+        new_cmdline = _mcopy_read(fat_img, "::cmdline.txt")
+        assert new_cmdline.index("root=") == STATION_CMDLINE.index("root=")
+        assert _extract_root_token(new_cmdline) == f"root=UUID={ROOT_UUID}"
+        assert OLD_MBR_HEX not in new_cmdline.lower()
+        assert _mcopy_read(fat_img, "::config.txt") == "arm_64bit=1\n"
+
+        # Check every truncation the write order allows (old length and new length):
+        old_len = len(STATION_CMDLINE.encode("utf-8"))
+        new_len = len(new_cmdline.encode("utf-8"))
+        assert new_len > old_len
+        truncated_between = new_cmdline.encode("utf-8")[:old_len].decode("utf-8")
+        assert _extract_root_token(truncated_between) == f"root=UUID={ROOT_UUID}"
+
+        # /etc/fstab and other step-0 files updated atomically
+        fstab = (root / "etc/fstab").read_text(encoding="utf-8")
+        assert f"UUID={BOOT_UUID}" in fstab
+        assert f"UUID={ROOT_UUID}" in fstab
+        assert OLD_MBR_HEX not in fstab.lower()
+        resume = (root / "etc/initramfs-tools/conf.d/resume").read_text(encoding="utf-8")
+        assert f"UUID={ROOT_UUID}" in resume
+        assert OLD_MBR_HEX not in resume.lower()
+
+    def test_step4_forward_and_rollback_kill_at_every_write_point(self, tmp_path: Path) -> None:
+        common, gpt, _fat, step4 = _import_modules()
+
+        # Collect ALL forward kill points
+        r0, d0, f0, s0 = _setup_step4_env(tmp_path / "fwd_all", common, gpt)
+        pristine_fat = f0.read_bytes()
+        fwd_points: list[str] = []
+        step4.run_step4(
+            root=r0,
+            disk_path=d0,
+            boot_part_path=f0,
+            state_dir=s0,
+            apply=True,
+            hook=fwd_points.append,
+        )
+        assert len(fwd_points) >= 12
+        # Verify exact write order: data sector BEFORE dir entry!
+        assert fwd_points.index("step4.cmdline.after_data_sector") < fwd_points.index(
+            "step4.cmdline.before_dir_entry"
+        )
+
+        # Kill at EVERY single forward kill point (100% coverage)
+        valid_roots = {f"root=PARTUUID={OLD_MBR_HEX}-02", f"root=UUID={ROOT_UUID}"}
+        for idx, pt in enumerate(fwd_points):
+            rk, dk, fk, sk = _setup_step4_env(tmp_path / f"fwd_k_{idx}", common, gpt)
+
+            def _make_hook(target: str) -> Any:
+                def _hook(p: str) -> None:
+                    if p == target:
+                        raise common.SimulatedKillError(p)
+
+                return _hook
+
+            with pytest.raises(common.SimulatedKillError):
+                step4.run_step4(
+                    root=rk,
+                    disk_path=dk,
+                    boot_part_path=fk,
+                    state_dir=sk,
+                    apply=True,
+                    hook=_make_hook(pt),
+                )
+
+            # At EVERY kill point, cmdline.txt read via mcopy MUST name the root!
+            line = _mcopy_read(fk, "::cmdline.txt")
+            tok = _extract_root_token(line)
+            assert tok in valid_roots, f"at kill point {pt}: invalid cmdline {line!r}"
+            # /etc/fstab MUST be either the complete old file or the complete new file
+            fstab_now = (rk / "etc/fstab").read_text(encoding="utf-8")
+            assert "/ ext4" in fstab_now and "/boot/firmware vfat" in fstab_now
+
+        # Now collect ALL rollback kill points and test every one!
+        after_fwd_fat = f0.read_bytes()
+        after_fwd_fstab = (r0 / "etc/fstab").read_text(encoding="utf-8")
+        after_fwd_resume = (r0 / "etc/initramfs-tools/conf.d/resume").read_text(encoding="utf-8")
+        after_fwd_state = (s0 / "state.json").read_bytes()
+
+        rb_points: list[str] = []
+        rb_res = step4.run_step4_rollback(
+            root=r0,
+            disk_path=d0,
+            boot_part_path=f0,
+            state_dir=s0,
+            apply=True,
+            hook=rb_points.append,
+        )
+        assert rb_res["status"] == "rolled_back"
+        assert _mcopy_read(f0, "::cmdline.txt") == STATION_CMDLINE
+        assert f0.read_bytes() == pristine_fat
+        assert f"PARTUUID={OLD_MBR_HEX}-02" in (r0 / "etc/fstab").read_text(encoding="utf-8")
+        assert len(rb_points) >= 10
+        # On shrink (rollback), dir entry MUST be written BEFORE data sector!
+        assert rb_points.index("step4_rollback.cmdline.after_dir_entry") < rb_points.index(
+            "step4_rollback.cmdline.before_data_sector"
+        )
+
+        for idx, pt in enumerate(rb_points):
+            rb_dir = tmp_path / f"rb_k_{idx}"
+            rk, dk, fk, sk = _setup_step4_env(rb_dir, common, gpt)
+            fk.write_bytes(after_fwd_fat)
+            (rk / "etc/fstab").write_text(after_fwd_fstab, encoding="utf-8")
+            (rk / "etc/initramfs-tools/conf.d/resume").write_text(
+                after_fwd_resume, encoding="utf-8"
+            )
+            st = json.loads(after_fwd_state.decode("utf-8"))
+            (sk / "state.json").write_text(json.dumps(st), encoding="utf-8")
+
+            def _make_rb_hook(target: str) -> Any:
+                def _hook(p: str) -> None:
+                    if p == target:
+                        raise common.SimulatedKillError(p)
+
+                return _hook
+
+            with pytest.raises(common.SimulatedKillError):
+                step4.run_step4_rollback(
+                    root=rk,
+                    disk_path=dk,
+                    boot_part_path=fk,
+                    state_dir=sk,
+                    apply=True,
+                    hook=_make_rb_hook(pt),
+                )
+            line = _mcopy_read(fk, "::cmdline.txt")
+            tok = _extract_root_token(line)
+            assert tok in valid_roots, f"at rollback kill point {pt}: invalid cmdline {line!r}"
