@@ -1,0 +1,5 @@
+# Compressed memory swap (2 GiB zram, ADR-0044 §5.3, A-9).
+# No swap file is carried because it would lie inside the read-only slot.
+ALGO=zstd
+SIZE=2048
+PRIORITY=100

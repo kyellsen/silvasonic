@@ -1,0 +1,22 @@
+#!/bin/sh
+# Apply the persisted hostname from /data/host/hostname without writing to /etc.
+set -eu
+
+src="${1:-/data/host/hostname}"
+if [ ! -f "$src" ]; then
+    exit 0
+fi
+
+name="$(tr -d ' \t\r\n' < "$src")"
+if [ -z "$name" ]; then
+    exit 0
+fi
+
+case "$name" in
+    *[!a-zA-Z0-9.-]*|-*|*-)
+        echo "silvasonic-set-hostname: invalid hostname in $src" >&2
+        exit 1
+        ;;
+esac
+
+printf '%s\n' "$name" > /proc/sys/kernel/hostname

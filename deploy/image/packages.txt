@@ -1,0 +1,63 @@
+# Common Debian 13 (trixie) packages for Silvasonic A/B slot images (ADR-0044 §5.3).
+#
+# Architecture-specific kernel/firmware packages live in ARCH_PROFILES in
+# scripts/build_image.py (and are summarized in deploy/image/README.md):
+#   - arm64 (Raspberry Pi 5): linux-image-rpi-2712, raspi-firmware, rpi-eeprom, firmware-brcm80211
+#   - amd64 (Station VM):     linux-image-amd64
+#
+# Explicitly excluded (enforced by static root checks):
+#   cloud-init, podman*, compilers, cron/anacron, rpi-update, raspi-config,
+#   rpi-connect*, dphys-swapfile, unattended-upgrades.
+
+# Base system, init, initramfs, filesystems, and compressed memory swap
+systemd
+systemd-sysv
+systemd-timesyncd
+dbus
+udev
+initramfs-tools
+kmod
+zram-tools
+e2fsprogs
+dosfstools
+util-linux
+mount
+findutils
+coreutils
+procps
+ca-certificates
+tzdata
+locales
+
+# Networking, Wi-Fi regulatory domain, SSH, privilege elevation
+network-manager
+wpasupplicant
+wireless-regdb
+iw
+iproute2
+iputils-ping
+openssh-server
+sudo
+rfkill
+avahi-daemon
+
+# Silvasonic runtime host requirements (ADR-0056 §2.9, deploy/prototype/station.yml)
+caddy
+libasound2t64
+libflac14
+libsoxr0
+zstd
+python3
+openssl
+rclone
+
+# Operator diagnostics (short curated list)
+alsa-utils
+curl
+jq
+less
+nano
+nvme-cli
+pciutils
+sqlite3
+usbutils
