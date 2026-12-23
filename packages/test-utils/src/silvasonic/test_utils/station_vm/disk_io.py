@@ -1205,6 +1205,43 @@ def _iter_aligned_chunks(
             pos += step
 
 
+def copy_sparse_file(src: Path, dst: Path, *, chunk_bytes: int = 4 * 1024 * 1024) -> Path:
+    """Copy ``src`` to ``dst`` while preserving sparse holes on any filesystem (M3).
+
+    Uses ``SEEK_DATA``/``SEEK_HOLE`` via :class:`RawDiskReader` and skips
+    all-zero 4 KiB blocks when writing so a 1 TiB sparse image never turns
+    dense on non-reflink filesystems such as ext4.
+    """
+    if chunk_bytes <= 0:
+        raise VmError(f"chunk_bytes must be > 0, got {chunk_bytes}")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    block = 4096
+    zero_block = b"\x00" * block
+    with RawDiskReader(src) as reader:
+        total = reader.size_bytes
+        ranges = reader.allocated_ranges()
+        dst_fd = os.open(dst, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o644)
+        try:
+            os.ftruncate(dst_fd, total)
+            for start, end in ranges:
+                pos = start
+                while pos < end:
+                    step = min(chunk_bytes, end - pos)
+                    data = reader.read_at(pos, step)
+                    if any(data):
+                        for rel in range(0, len(data), block):
+                            piece = data[rel : rel + block]
+                            if piece != zero_block and any(piece):
+                                os.pwrite(dst_fd, piece, pos + rel)
+                    pos += step
+        except BaseException:
+            os.close(dst_fd)
+            dst.unlink(missing_ok=True)
+            raise
+        os.close(dst_fd)
+    return dst
+
+
 def diff_disk_sectors(
     before_path: Path,
     after_path: Path,
@@ -1271,6 +1308,7 @@ __all__ = [
     "SectorDiff",
     "SectorOwner",
     "classify_sector",
+    "copy_sparse_file",
     "detect_disk_format",
     "diff_disk_sectors",
     "is_fat_partition",

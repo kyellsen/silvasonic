@@ -17,6 +17,7 @@ can be adopted directly underneath the slot switcher's boot interface:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
 import json
 import os
@@ -198,14 +199,27 @@ class FirmwareBootClient:
             self._send_bootctl({"cmd": "watchdog_armed"})
 
     def request_reboot(self, arg: str = "") -> None:
-        """Reboot the guest, delivering ``arg`` via ``bootctl`` in the VM or ``reboot <arg>``."""
+        """Reboot the guest, delivering ``arg`` via ``bootctl`` in the VM or ``reboot <arg>``.
+
+        Inside a VM (when ``bootctl_device`` exists), every reboot — including a
+        plain reboot (``arg=""``) — sends ``{"cmd": "reboot", "arg": arg}`` so
+        any stale trial request from an earlier failed/inhibited reboot is
+        cleared. If the local reboot command raises after sending a non-empty
+        argument, the pending request is rolled back with an empty argument.
+        """
         cleaned = arg.strip()
         parse_reboot_arg(cleaned)
-        if not cleaned:
-            self._reboot_runner(["reboot"])
-            return
         if self.bootctl_device.exists():
             self._send_bootctl({"cmd": "reboot", "arg": cleaned})
+            try:
+                self._reboot_runner(["reboot"])
+            except BaseException:
+                if cleaned:
+                    with contextlib.suppress(Exception):
+                        self._send_bootctl({"cmd": "reboot", "arg": ""})
+                raise
+            return
+        if not cleaned:
             self._reboot_runner(["reboot"])
             return
         self._reboot_runner(["reboot", cleaned])
