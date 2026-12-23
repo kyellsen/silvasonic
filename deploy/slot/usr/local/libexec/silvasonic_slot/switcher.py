@@ -90,6 +90,7 @@ ALL_WRITE_KILL_POINTS: tuple[str, ...] = (
     "step9.after_autoboot_commit",
     "step10.before_state_confirmed",
     "step10.after_state_confirmed",
+    "step10.after_log_append_before_state",
     "step10.after_log_append",
     "step10.after_prune_set_aside",
 )
@@ -590,6 +591,63 @@ class SlotSwitcher:
             expected_sha256=expected_sha256,
         )
 
+    def _has_confirmed_log_entry(
+        self, *, timestamp: str, to_slot: SlotId, bundle_sha256: str | None
+    ) -> bool:
+        """Return True iff ``update-log.jsonl`` already holds this confirmed outcome (F6)."""
+        for entry in read_audit_log(self._cfg.log_path):
+            if (
+                entry.get("result") == "confirmed"
+                and entry.get("to_slot") == to_slot
+                and entry.get("timestamp") == timestamp
+                and entry.get("bundle_sha256") == bundle_sha256
+            ):
+                return True
+        return False
+
+    def _finalize_step10(self, state: SlotState, *, now_iso: str, by_guard: bool) -> None:
+        """Complete Step 10 log append (idempotently) and set-aside pruning durably (F6)."""
+        fin = state.pending_finalize
+        if fin is None:
+            return
+        ts = fin.timestamp or now_iso
+        if not fin.log_written:
+            if not self._has_confirmed_log_entry(
+                timestamp=ts, to_slot=fin.to_slot, bundle_sha256=fin.bundle_sha256
+            ):
+                reason = (
+                    "trial acceptance passed and committed (finalized by guard)"
+                    if by_guard
+                    else "trial acceptance passed and committed"
+                )
+                append_audit_log(
+                    self._cfg.log_path,
+                    timestamp=ts,
+                    from_slot=fin.from_slot,
+                    to_slot=fin.to_slot,
+                    from_release=fin.from_release,
+                    to_release=fin.to_release,
+                    bundle_name=fin.bundle_name,
+                    bundle_sha256=fin.bundle_sha256,
+                    result="confirmed",
+                    reason=reason,
+                )
+            if not by_guard:
+                self._hit_kill_hook("step10.after_log_append_before_state")
+            fin.log_written = True
+            state.last_updated_at = now_iso
+            write_state_durable(self._cfg.state_path, state)
+            if not by_guard:
+                self._hit_kill_hook("step10.after_log_append")
+        if not fin.pruned:
+            self._env.prune_set_aside()
+            fin.pruned = True
+        state.pending_finalize = None
+        state.last_updated_at = now_iso
+        write_state_durable(self._cfg.state_path, state)
+        if not by_guard:
+            self._hit_kill_hook("step10.after_prune_set_aside")
+
     def install(self, bundle_path: Path, *, allow_downgrade: bool = False) -> dict[str, Any]:
         """Execute steps 1 to 5 of ADR-0044 §5.4: check, mark writing, stream, machine-id, mark."""
         # Absolutize without following a trailing symlink so Step 1 still rejects symlink bundles
@@ -739,6 +797,19 @@ class SlotSwitcher:
                 raise BundleVerificationError("image_hash_mismatch", "root partition verify failed")
             self._hit_kill_hook("step3.after_root_verify")
         except BundleVerificationError as exc:
+            with contextlib.suppress(OSError):
+                append_audit_log(
+                    self._cfg.log_path,
+                    timestamp=utc_now_iso(self._now_utc()),
+                    from_slot=running_slot,
+                    to_slot=target_slot,
+                    from_release=running_release,
+                    to_release=manifest.release,
+                    bundle_name=manifest.bundle_name,
+                    bundle_sha256=manifest.bundle_sha256,
+                    result="install_failed",
+                    reason=str(exc),
+                )
             raise SlotRefusalError(exc.code, str(exc), details=exc.details) from exc
 
         # --- STEP 4: Write /etc/machine-id atomically into new root and unmount ---
@@ -790,6 +861,18 @@ class SlotSwitcher:
             kill_hook=self._kill_hook,
             before_point="step5.before_state_written",
             after_point="step5.after_state_written",
+        )
+        append_audit_log(
+            self._cfg.log_path,
+            timestamp=state.last_updated_at,
+            from_slot=running_slot,
+            to_slot=target_slot,
+            from_release=running_release,
+            to_release=manifest.release,
+            bundle_name=manifest.bundle_name,
+            bundle_sha256=manifest.bundle_sha256,
+            result="installed",
+            reason=f"slot {target_slot} written and verified (not armed)",
         )
 
         return {
@@ -1076,52 +1159,76 @@ class SlotSwitcher:
                 )
             else:
                 prev_confirmed = state.confirmed_slot
-                if decision.new_confirmed_slot is not None:
-                    state.confirmed_slot = decision.new_confirmed_slot
-                    rec = state.slots[decision.new_confirmed_slot]
+                log_from_slot = old_pending.from_slot if old_pending is not None else prev_confirmed
+                log_to_slot = old_pending.to_slot if old_pending is not None else booted.slot
+                log_from_release = (
+                    old_pending.from_release
+                    if old_pending is not None
+                    else state.slots[prev_confirmed].release
+                )
+                log_to_release = (
+                    old_pending.to_release
+                    if old_pending is not None
+                    else state.slots[booted.slot].release
+                )
+                log_bundle_name = old_pending.bundle_name if old_pending is not None else None
+                log_bundle_sha = old_pending.bundle_sha256 if old_pending is not None else None
+
+                if decision.action == "commit_completed_by_guard":
+                    # Track via pending_finalize so even a kill mid-guard completes log+prune (F6).
+                    state.confirmed_slot = booted.slot
+                    rec = state.slots[booted.slot]
                     rec.status = "confirmed"
                     rec.confirmed_once = True
-                if decision.clear_pending_trial:
                     state.pending_trial = None
-                state.last_updated_at = now_iso
-                write_state_durable(self._cfg.state_path, state)
-
-                if decision.action in (
-                    "trial_never_started",
-                    "trial_fallback",
-                    "commit_completed_by_guard",
-                    "state_followed_autoboot",
-                ):
-                    append_audit_log(
-                        self._cfg.log_path,
+                    state.pending_finalize = PendingFinalize(
+                        from_slot=log_from_slot,
+                        to_slot=log_to_slot,
+                        from_release=log_from_release,
+                        to_release=log_to_release,
+                        bundle_name=log_bundle_name,
+                        bundle_sha256=log_bundle_sha,
                         timestamp=now_iso,
-                        from_slot=(
-                            old_pending.from_slot if old_pending is not None else prev_confirmed
-                        ),
-                        to_slot=(old_pending.to_slot if old_pending is not None else booted.slot),
-                        from_release=(
-                            old_pending.from_release
-                            if old_pending is not None
-                            else state.slots[prev_confirmed].release
-                        ),
-                        to_release=(
-                            old_pending.to_release
-                            if old_pending is not None
-                            else state.slots[booted.slot].release
-                        ),
-                        bundle_name=(old_pending.bundle_name if old_pending is not None else None),
-                        bundle_sha256=(
-                            old_pending.bundle_sha256 if old_pending is not None else None
-                        ),
-                        result=(
-                            "confirmed"
-                            if decision.action == "commit_completed_by_guard"
-                            else decision.action
-                        ),
-                        reason=decision.reason,
+                        log_written=False,
+                        pruned=False,
                     )
+                    state.last_updated_at = now_iso
+                    write_state_durable(self._cfg.state_path, state)
+                    self._finalize_step10(state, now_iso=now_iso, by_guard=True)
+                else:
+                    # Append audit log BEFORE clearing pending_trial so a kill never loses it (F6).
+                    if decision.action in (
+                        "trial_never_started",
+                        "trial_fallback",
+                        "state_followed_autoboot",
+                    ):
+                        append_audit_log(
+                            self._cfg.log_path,
+                            timestamp=now_iso,
+                            from_slot=log_from_slot,
+                            to_slot=log_to_slot,
+                            from_release=log_from_release,
+                            to_release=log_to_release,
+                            bundle_name=log_bundle_name,
+                            bundle_sha256=log_bundle_sha,
+                            result=decision.action,
+                            reason=decision.reason,
+                        )
+                    if decision.new_confirmed_slot is not None:
+                        state.confirmed_slot = decision.new_confirmed_slot
+                        rec = state.slots[decision.new_confirmed_slot]
+                        rec.status = "confirmed"
+                        rec.confirmed_once = True
+                    if decision.clear_pending_trial:
+                        state.pending_trial = None
+                    state.last_updated_at = now_iso
+                    write_state_durable(self._cfg.state_path, state)
 
-        if decision.prune_set_aside and data_mounted:
+        if (
+            decision.prune_set_aside
+            and decision.action != "commit_completed_by_guard"
+            and data_mounted
+        ):
             self._env.prune_set_aside()
 
         if (
@@ -1147,7 +1254,7 @@ class SlotSwitcher:
                 reason=decision.reason,
             )
 
-        # F13: complete any interrupted Step 10 log append / set-aside pruning on steady boot.
+        # F13 / F6: complete any interrupted Step 10 log append / set-aside pruning idempotently.
         action_out = decision.action
         if (
             data_mounted
@@ -1157,29 +1264,7 @@ class SlotSwitcher:
             and state.pending_finalize is not None
             and decision.action == "steady"
         ):
-            fin = state.pending_finalize
-            if not fin.log_written:
-                append_audit_log(
-                    self._cfg.log_path,
-                    timestamp=fin.timestamp or now_iso,
-                    from_slot=fin.from_slot,
-                    to_slot=fin.to_slot,
-                    from_release=fin.from_release,
-                    to_release=fin.to_release,
-                    bundle_name=fin.bundle_name,
-                    bundle_sha256=fin.bundle_sha256,
-                    result="confirmed",
-                    reason="trial acceptance passed and committed (finalized by guard)",
-                )
-                fin.log_written = True
-                state.last_updated_at = now_iso
-                write_state_durable(self._cfg.state_path, state)
-            if not fin.pruned:
-                self._env.prune_set_aside()
-                fin.pruned = True
-            state.pending_finalize = None
-            state.last_updated_at = now_iso
-            write_state_durable(self._cfg.state_path, state)
+            self._finalize_step10(state, now_iso=now_iso, by_guard=True)
             action_out = "step10_finalized_by_guard"
 
         if decision.reboot:
@@ -1306,26 +1391,7 @@ class SlotSwitcher:
             after_point="step10.after_state_confirmed",
         )
 
-        append_audit_log(
-            self._cfg.log_path,
-            timestamp=now_iso,
-            from_slot=prev_slot,
-            to_slot=booted.slot,
-            from_release=prev_release,
-            to_release=state.slots[booted.slot].release,
-            bundle_name=bundle_name,
-            bundle_sha256=bundle_sha,
-            result="confirmed",
-            reason="trial acceptance passed and committed",
-        )
-        state.pending_finalize.log_written = True
-        write_state_durable(self._cfg.state_path, state)
-        self._hit_kill_hook("step10.after_log_append")
-
-        self._env.prune_set_aside()
-        state.pending_finalize = None
-        write_state_durable(self._cfg.state_path, state)
-        self._hit_kill_hook("step10.after_prune_set_aside")
+        self._finalize_step10(state, now_iso=now_iso, by_guard=False)
 
         self._write_confirm_marker(booted.slot)
         return {
