@@ -728,3 +728,39 @@ class TestNegativeBundlesAndEvaluators:
             find_prepared_slot_rehearsal(
                 tmp_path, arch="amd64", env={VM_SLOT_REHEARSAL_DIR_ENV: str(tmp_path / "missing")}
             )
+
+    def test_l4_content_key_changes_when_audio_or_vm_assets_change(self, tmp_path: Path) -> None:
+        """L4: cached slot images include audio.py and VM guest assets; edits must bust the key."""
+        from silvasonic.test_utils.station_vm.slot_rehearsal import compute_slot_rehearsal_key
+
+        vm_pkg = (
+            tmp_path
+            / "packages"
+            / "test-utils"
+            / "src"
+            / "silvasonic"
+            / "test_utils"
+            / "station_vm"
+        )
+        assets = vm_pkg / "assets"
+        assets.mkdir(parents=True)
+        tracked = [
+            vm_pkg / "audio.py",
+            assets / "vm_boot_channel.py",
+            assets / "vm_usb_mic.py",
+            assets / "vm_audio_verify.py",
+        ]
+        for idx, path in enumerate(tracked):
+            path.write_text(f"# initial {idx}\n", encoding="utf-8")
+
+        base_key = compute_slot_rehearsal_key(
+            tmp_path, arch="amd64", bundle_key="b" * 16, cert_sha256="c" * 64
+        )
+        for path in tracked:
+            original = path.read_text(encoding="utf-8")
+            path.write_text(original + "# changed\n", encoding="utf-8")
+            changed_key = compute_slot_rehearsal_key(
+                tmp_path, arch="amd64", bundle_key="b" * 16, cert_sha256="c" * 64
+            )
+            assert changed_key != base_key, f"editing {path.name} did not change rehearsal key"
+            path.write_text(original, encoding="utf-8")
