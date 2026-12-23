@@ -5891,7 +5891,7 @@ that list, visible in review.</p>
 </tr>
 <tr>
 <td><code>test_gate_imports.py</code></td>
-<td>No service imports another, <code>core</code> no service, <code>core.schemas</code> not <code>core.database</code>; the Recorder reaches neither the database nor the Station API's schemas and the Fleet Agent not <code>core.database</code> through any chain of load-time imports; the fleet server imports no station model, settings schema or <code>core.redis</code>. Read with <code>ast</code>, nothing is imported.</td>
+<td>No service imports another, <code>core</code> no service, <code>core.schemas</code> not <code>core.database</code>; the Recorder reaches neither the database nor the Station API's schemas and the Fleet Agent not <code>core.database</code> through any chain of load-time imports; the Controller imports neither <code>podman</code> nor <code>redis</code>/<code>core.redis</code>; the fleet server imports no station model, settings schema or <code>core.redis</code>. Read with <code>ast</code>, nothing is imported.</td>
 </tr>
 </tbody>
 </table>
@@ -5904,12 +5904,12 @@ that list, visible in review.</p>
 </ul>
 <h3 id="system-tests-pytestmarksystem">System Tests (<code>@pytest.mark.system</code>)<a class="headerlink" href="#system-tests-pytestmarksystem" title="Permanent link">&para;</a></h3>
 <ul>
-<li>Test the full Controller lifecycle pipeline with <strong>real Podman</strong> but <strong>mocked hardware</strong>.</li>
-<li>Each test gets its own <strong>isolated Podman network</strong> (<code>silvasonic-test-{run_id}</code>) via the <code>system_network</code> fixture.</li>
-<li>Use the <code>system_db</code> fixture for the database (a directory mounted into the containers) and <code>testcontainers</code> or <code>podman_run()</code> for Redis.</li>
+<li>Test the native Controller config-lever / native Recorder pipelines and the remaining containerized Processor / BirdNET / Bats / Fleet / migration pipelines with mocked hardware.</li>
+<li>Each containerized test gets its own <strong>isolated Podman network</strong> (<code>silvasonic-test-{run_id}</code>) via the <code>system_network</code> fixture.</li>
+<li>Use the <code>system_db</code> fixture for the database (a directory mounted into the containers) and <code>testcontainers</code> or <code>podman_run()</code> for Redis where still exercised.</li>
 <li>Mock <code>/proc/asound/cards</code> and sysfs to simulate device detection without hardware.</li>
 <li>Skip gracefully when Podman socket is absent or images aren't built.</li>
-<li>Tests cover: seeding, device scanning, profile matching, reconciliation, container start/stop, crash recovery.</li>
+<li>Tests cover: seeding, device scanning, profile matching, native Recorder config reconciliation and scan/DB fault recovery, full Processor/BirdNET/Bats pipelines, database migrations, and Fleet reporting.</li>
 <li><strong>Fully isolated from production</strong> — no shared network with <code>just start</code>.</li>
 </ul>
 <h3 id="hardware-system-tests-pytestmarksystem_hw_auto-system_hw_manual">Hardware System Tests (<code>@pytest.mark.system_hw_auto</code> / <code>.system_hw_manual</code>)<a class="headerlink" href="#hardware-system-tests-pytestmarksystem_hw_auto-system_hw_manual" title="Permanent link">&para;</a></h3>
@@ -6417,7 +6417,7 @@ where <code>HEAD</code> was already pushed). Both support <code>--dry-run</code>
 <tr>
 <td>Test file</td>
 <td><code>test_&lt;module&gt;.py</code></td>
-<td><code>test_controller.py</code></td>
+<td><code>test_native_reconciler.py</code></td>
 </tr>
 <tr>
 <td>Test class</td>
@@ -6503,8 +6503,8 @@ where <code>HEAD</code> was already pushed). Both support <code>--dry-run</code>
 <li><code>hw_redis</code> fixture — creates per-session Podman network for hardware tests.</li>
 <li><code>TEST_RUN_ID</code> (UUID per session) / <code>run_id</code> (UUID per test) — prevent container name collisions.</li>
 <li>Owner label <code>io.silvasonic.owner=controller-test-&lt;ID&gt;</code> prevents <code>just stop</code> from removing test containers.</li>
-<li><code>podman_run(network=...)</code> and <code>make_test_spec(..., network=...)</code> require the network parameter (compile-time guarantee).</li>
-<li>The Controller's integration tests get their workspace under <code>tmp_path</code> from an autouse fixture (<code>services/controller/tests/integration/conftest.py</code>), and its <code>mount_dir_guard</code> fails a test that would make a mount directory outside the pytest temporary directory.</li>
+<li><code>podman_run(network=...)</code> requires the network parameter (compile-time guarantee).</li>
+<li>The Controller's integration tests get their workspace (<code>SILVASONIC_DATA_ROOT</code>, <code>SILVASONIC_RECORDER_CONFIG_DIR</code>) and runtime directory (<code>SILVASONIC_RUNTIME_PATH</code>) under <code>tmp_path</code> from autouse fixtures in <code>services/controller/tests/integration/conftest.py</code>.</li>
 </ul>
 <h3 id="environment-from-env">Environment from <code>.env</code><a class="headerlink" href="#environment-from-env" title="Permanent link">&para;</a></h3>
 <p><code>pytest-dotenv</code> (0.5.2) loads <code>.env</code> (the ini option <code>env_files</code>) before the conftest files and fills only the variables the shell leaves unset: a value set in the shell wins, even an empty one. <code>--envfile FILE</code> loads <code>FILE</code> at session start and overrides the shell. <code>.env</code> is looked for from the working directory upward, so a git worktree inside the checkout (<code>.claude/worktrees/</code>) reads the main checkout's <code>.env</code>, and one outside it reads none. A test that depends on a path sets it itself with <code>monkeypatch.setenv</code> instead of taking the machine's <code>.env</code>.</p>
