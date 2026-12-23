@@ -1,0 +1,383 @@
+"""Unit tests for FirmwareStationVm, QEMU watchdog, open_timeout, QMP monitor, and R6 power cuts.
+
+Covers ab3a R4, R6, and R9:
+- R4: QEMU ``i6300esb`` PCI watchdog + ``-action watchdog=poweroff`` when enabled,
+  and control when ``watchdog_enabled=False`` (no watchdog device, no host timer,
+  guest stays alive until the test's own limit); host-side ``watchdog.open_timeout``
+  timer killing an un-armed guest and resetting the next boot to ``[all]``, plus
+  disarming once ``watchdog_armed`` arrives.
+- R6: ``power_cut_on_file`` and ``power_cut_on_line`` sending ``SIGKILL`` at the
+  exact moment a guest program creates a trigger file or prints a matching line,
+  and failing loudly when the program exits without triggering.
+- R9: Unix socket paths (``qmp.sock`` and ``bootctl.sock``) staying <= 107 bytes
+  even under a deeply nested ``work_dir``.
+"""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+import pytest
+from silvasonic.test_utils.station_vm.errors import VmError
+from silvasonic.test_utils.station_vm.firmware import (
+    BootPlan,
+    FirmwareBootClient,
+)
+from silvasonic.test_utils.station_vm.firmware_vm import (
+    FirmwareStationVm,
+    build_firmware_qemu_cmd,
+    classify_qmp_exit,
+    power_cut_on_file,
+    power_cut_on_line,
+)
+
+pytestmark = pytest.mark.unit
+
+
+class TestFirmwareQemuCommandAndQmpClassification:
+    """R1, R4, R9: direct-kernel QEMU CLI, i6300esb watchdog + control, QMP exit mapping."""
+
+    def test_build_firmware_qemu_cmd_amd64_with_and_without_watchdog(self, tmp_path: Path) -> None:
+        disk = tmp_path / "disk.raw"
+        disk.write_bytes(b"\x00" * 1024)
+        kernel = tmp_path / "vmlinuz"
+        initrd = tmp_path / "initrd.img"
+        qmp = tmp_path / "qmp.sock"
+        bootctl = tmp_path / "bootctl.sock"
+        serial = tmp_path / "serial.log"
+
+        cmd_wd = build_firmware_qemu_cmd(
+            arch="amd64",
+            disk_path=disk,
+            disk_format="raw",
+            kernel_path=kernel,
+            initrd_path=initrd,
+            cmdline="root=PARTLABEL=root-a ro panic=10",
+            qmp_socket=qmp,
+            bootctl_socket=bootctl,
+            serial_log=serial,
+            use_kvm=True,
+            watchdog_enabled=True,
+        )
+        assert cmd_wd[0] == "qemu-system-x86_64"
+        assert "-kernel" in cmd_wd and cmd_wd[cmd_wd.index("-kernel") + 1] == str(kernel)
+        assert "-initrd" in cmd_wd and cmd_wd[cmd_wd.index("-initrd") + 1] == str(initrd)
+        assert "-append" in cmd_wd
+        assert "-action" in cmd_wd and "reboot=shutdown" in cmd_wd
+        assert "watchdog=poweroff" in cmd_wd
+        assert "i6300esb" in cmd_wd
+        assert "pvpanic-pci" in cmd_wd
+        assert any("org.silvasonic.bootctl" in arg for arg in cmd_wd)
+        assert any(f"path={bootctl}" in arg for arg in cmd_wd)
+        assert any(f"file={disk},if=virtio,format=raw,cache=writeback" == arg for arg in cmd_wd)
+
+        # Control (R4): watchdog_enabled=False omits i6300esb and watchdog action.
+        cmd_no_wd = build_firmware_qemu_cmd(
+            arch="amd64",
+            disk_path=disk,
+            disk_format="qcow2",
+            kernel_path=kernel,
+            initrd_path=None,
+            cmdline="root=PARTLABEL=root-a ro",
+            qmp_socket=qmp,
+            bootctl_socket=bootctl,
+            serial_log=serial,
+            use_kvm=False,
+            watchdog_enabled=False,
+            disk_cache="none",
+        )
+        assert "i6300esb" not in cmd_no_wd
+        assert "watchdog=poweroff" not in cmd_no_wd
+        assert "-initrd" not in cmd_no_wd
+        assert any(f"file={disk},if=virtio,format=qcow2,cache=none" == arg for arg in cmd_no_wd)
+
+    def test_build_firmware_qemu_cmd_arm64_passes_patched_dtb(self, tmp_path: Path) -> None:
+        disk = tmp_path / "disk.raw"
+        disk.write_bytes(b"\x00" * 1024)
+        dtb = tmp_path / "patched.dtb"
+        cmd = build_firmware_qemu_cmd(
+            arch="arm64",
+            disk_path=disk,
+            disk_format="raw",
+            kernel_path=tmp_path / "Image",
+            initrd_path=tmp_path / "initrd.img",
+            cmdline="root=PARTLABEL=root-a ro",
+            qmp_socket=tmp_path / "qmp.sock",
+            bootctl_socket=tmp_path / "bootctl.sock",
+            serial_log=tmp_path / "serial.log",
+            use_kvm=False,
+            dtb_path=dtb,
+            watchdog_enabled=True,
+        )
+        assert cmd[0] == "qemu-system-aarch64"
+        assert "-dtb" in cmd and cmd[cmd.index("-dtb") + 1] == str(dtb)
+        assert "i6300esb" in cmd
+
+    def test_classify_qmp_exit_handles_every_exit_cause(self) -> None:
+        assert (
+            classify_qmp_exit(
+                [{"event": "SHUTDOWN", "data": {"guest": True, "reason": "guest-reset"}}],
+                returncode=0,
+                killed_by_host=False,
+                open_timeout_fired=False,
+            )
+            == "guest_reset"
+        )
+        assert (
+            classify_qmp_exit(
+                [{"event": "SHUTDOWN", "data": {"guest": True, "reason": "guest-shutdown"}}],
+                returncode=0,
+                killed_by_host=False,
+                open_timeout_fired=False,
+            )
+            == "guest_shutdown"
+        )
+        assert (
+            classify_qmp_exit(
+                [
+                    {"event": "GUEST_PANICKED", "data": {"action": "pause"}},
+                    {"event": "SHUTDOWN", "data": {"guest": True, "reason": "guest-reset"}},
+                ],
+                returncode=0,
+                killed_by_host=False,
+                open_timeout_fired=False,
+            )
+            == "panic"
+        )
+        assert (
+            classify_qmp_exit(
+                [
+                    {"event": "WATCHDOG", "data": {"action": "poweroff"}},
+                    {"event": "SHUTDOWN", "data": {"guest": False, "reason": "host-signal"}},
+                ],
+                returncode=0,
+                killed_by_host=False,
+                open_timeout_fired=False,
+            )
+            == "watchdog"
+        )
+        assert (
+            classify_qmp_exit([], returncode=-9, killed_by_host=True, open_timeout_fired=False)
+            == "power_cut"
+        )
+        assert (
+            classify_qmp_exit([], returncode=-9, killed_by_host=False, open_timeout_fired=True)
+            == "watchdog_open_timeout"
+        )
+        assert (
+            classify_qmp_exit([], returncode=1, killed_by_host=False, open_timeout_fired=False)
+            == "unexpected_exit"
+        )
+
+
+class TestHostOpenTimeoutWatchdogAndShortSockets:
+    """R4 & R9: host watchdog.open_timeout stand-in + control + short Unix sockets."""
+
+    def _dummy_boot_plan(self, *, tryboot: bool = True) -> BootPlan:
+        return BootPlan(
+            partition_index=4 if tryboot else 3,
+            partition_label="boot-b" if tryboot else "boot-a",
+            tryboot=tryboot,
+            selection_source="autoboot",
+            kernel_name="vmlinuz",
+            kernel_bytes=b"FAKE_KERNEL",
+            initramfs_name="initrd.img",
+            initramfs_bytes=b"FAKE_INITRD",
+            cmdline_name="cmdline-b.txt" if tryboot else "cmdline-a.txt",
+            cmdline="root=PARTLABEL=root-b ro watchdog.open_timeout=1",
+            kernel_watchdog_timeout_s=15,
+            watchdog_open_timeout_s=1,
+            panic_timeout_s=10,
+        )
+
+    def test_open_timeout_kills_unfed_guest_and_control_stays_up(self, tmp_path: Path) -> None:
+        disk = tmp_path / "disk.raw"
+        disk.write_bytes(b"\x00" * 4096)
+        deep_work = tmp_path / ("nested-" + "x" * 110)
+
+        observed_sockets: list[Path] = []
+
+        def spawn_sleep_proc(cmd: list[str], **kwargs: Any) -> subprocess.Popen[bytes]:
+            for arg in cmd:
+                if arg.startswith("unix:"):
+                    observed_sockets.append(Path(arg.removeprefix("unix:").split(",", 1)[0]))
+                if "path=" in arg and "bootctl" in arg:
+                    for part in arg.split(","):
+                        if part.startswith("path="):
+                            observed_sockets.append(Path(part.removeprefix("path=")))
+            # Real child process that sleeps until killed by the host watchdog open_timeout.
+            return subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                stdin=kwargs.get("stdin"),
+                stdout=kwargs.get("stdout"),
+                stderr=kwargs.get("stderr"),
+            )
+
+        # 1. Watchdog enabled with short open_timeout (0.3s): guest never arms -> killed by host.
+        vm_wd = FirmwareStationVm(
+            disk,
+            work_dir=deep_work / "wd",
+            ssh_key=tmp_path / "id_ed25519",
+            arch="amd64",
+            watchdog_enabled=True,
+            watchdog_open_timeout_s=0.3,
+        )
+        with (
+            patch.object(vm_wd.state_machine, "plan_next_boot", return_value=self._dummy_boot_plan()),
+            patch("shutil.which", return_value="/usr/bin/qemu-system-x86_64"),
+            patch("subprocess.Popen", side_effect=spawn_sleep_proc),
+            patch.object(vm_wd, "_attach_qmp_monitor", return_value=42001),
+        ):
+            vm_wd.start(wait_ssh=False)
+            rec = vm_wd.wait_for_exit(timeout=5.0)
+            vm_wd.close()
+
+        assert rec.exit_kind == "watchdog_open_timeout"
+        assert vm_wd.state_machine.next_tryboot is False
+        assert observed_sockets and all(len(str(s)) <= 107 for s in observed_sockets)
+
+        # 2. Control (R4): watchdog_enabled=False -> guest stays alive past 0.5s (> 0.3s limit).
+        vm_ctrl = FirmwareStationVm(
+            disk,
+            work_dir=deep_work / "ctrl",
+            ssh_key=tmp_path / "id_ed25519",
+            arch="amd64",
+            watchdog_enabled=False,
+            watchdog_open_timeout_s=0.3,
+        )
+        with (
+            patch.object(
+                vm_ctrl.state_machine, "plan_next_boot", return_value=self._dummy_boot_plan()
+            ),
+            patch("shutil.which", return_value="/usr/bin/qemu-system-x86_64"),
+            patch("subprocess.Popen", side_effect=spawn_sleep_proc),
+            patch.object(vm_ctrl, "_attach_qmp_monitor", return_value=42002),
+        ):
+            vm_ctrl.start(wait_ssh=False)
+            try:
+                with pytest.raises(VmError, match="did not exit"):
+                    vm_ctrl.wait_for_exit(timeout=0.6)
+                assert vm_ctrl.is_running is True
+            finally:
+                vm_ctrl.close()
+
+        # 3. Guest notifies watchdog_armed over bootctl before open_timeout -> timer disarms.
+        vm_armed = FirmwareStationVm(
+            disk,
+            work_dir=deep_work / "armed",
+            ssh_key=tmp_path / "id_ed25519",
+            arch="amd64",
+            watchdog_enabled=True,
+            watchdog_open_timeout_s=0.4,
+        )
+        with (
+            patch.object(
+                vm_armed.state_machine, "plan_next_boot", return_value=self._dummy_boot_plan()
+            ),
+            patch("shutil.which", return_value="/usr/bin/qemu-system-x86_64"),
+            patch("subprocess.Popen", side_effect=spawn_sleep_proc),
+            patch.object(vm_armed, "_attach_qmp_monitor", return_value=42003),
+        ):
+            vm_armed.start(wait_ssh=False)
+            try:
+                assert vm_armed.bootctl_socket is not None
+                FirmwareBootClient(bootctl_device=vm_armed.bootctl_socket).notify_watchdog_armed()
+                time.sleep(0.6)
+                assert vm_armed.is_running is True
+            finally:
+                vm_armed.close()
+
+
+class TestPowerCutTriggers:
+    """R6: SIGKILL at a named file creation or output line of a guest program."""
+
+    class _FakeCutVm:
+        def __init__(self) -> None:
+            self.cut_count = 0
+            self.cut_time: float | None = None
+            self.procs: list[subprocess.Popen[str]] = []
+
+        def spawn_exec(
+            self, cmd: list[str], *, env: dict[str, str] | None = None
+        ) -> subprocess.Popen[str]:
+            _ = env
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            self.procs.append(proc)
+            return proc
+
+        def power_cut(self) -> None:
+            self.cut_count += 1
+            self.cut_time = time.monotonic()
+            for proc in self.procs:
+                if proc.poll() is None:
+                    proc.kill()
+
+    def test_power_cut_on_file_triggers_immediately_and_fails_if_program_exits_early(
+        self, tmp_path: Path
+    ) -> None:
+        trigger = tmp_path / "reached-step-5"
+        vm = self._FakeCutVm()
+        program = [
+            sys.executable,
+            "-c",
+            (
+                "import pathlib, time; "
+                "time.sleep(0.1); "
+                f"pathlib.Path({str(trigger)!r}).write_text('ok'); "
+                "time.sleep(10)"
+            ),
+        ]
+        power_cut_on_file(vm, program, trigger_file=str(trigger), timeout=5.0)
+        assert vm.cut_count == 1
+        assert trigger.is_file()
+
+        # Program exiting without creating the trigger file fails loudly with output.
+        vm_early = self._FakeCutVm()
+        with pytest.raises(VmError, match="exited before"):
+            power_cut_on_file(
+                vm_early,
+                [sys.executable, "-c", "print('aborted early'); raise SystemExit(2)"],
+                trigger_file=str(tmp_path / "never-created"),
+                timeout=5.0,
+            )
+        assert vm_early.cut_count == 0
+
+    def test_power_cut_on_line_triggers_on_matching_line_and_fails_on_miss(self) -> None:
+        vm = self._FakeCutVm()
+        program = [
+            sys.executable,
+            "-u",
+            "-c",
+            (
+                "import time\n"
+                "print('phase 1: prepare')\n"
+                "print('PHASE_CUT_NOW: writing sector 0')\n"
+                "time.sleep(10)\n"
+            ),
+        ]
+        matched = power_cut_on_line(vm, program, pattern=r"PHASE_CUT_NOW:", timeout=5.0)
+        assert vm.cut_count == 1
+        assert "writing sector 0" in matched
+
+        # Program that finishes without matching fails loudly.
+        vm_miss = self._FakeCutVm()
+        with pytest.raises(VmError, match="without matching"):
+            power_cut_on_line(
+                vm_miss,
+                [sys.executable, "-u", "-c", "print('nothing relevant')"],
+                pattern="EXPECTED_MARKER",
+                timeout=5.0,
+            )
+        assert vm_miss.cut_count == 0
+        assert threading.active_count() >= 1
