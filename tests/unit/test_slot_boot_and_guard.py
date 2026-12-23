@@ -1030,3 +1030,108 @@ class TestSlotUnitsAndRecorderIsolation:
                 f"Before={forbidden_target}" in issue and "Recorder" in issue
                 for issue in issues_before
             ), f"expected Before={forbidden_target} refusal, got {issues_before}"
+
+    def test_r5_g4_enablement_and_unit_symlinks_resolve_inside_slot_root(
+        self, tmp_path: Path
+    ) -> None:
+        """Review 5 G4: absolute symlinks resolve against slot_root, never against the host."""
+        pkg = _load_slot_pkg()
+
+        # 1. Host-only absolute link must be refused (test_d3).
+        root_host = tmp_path / "root-host-link"
+        shutil.copytree(SLOT_ROOT, root_host, symlinks=True)
+        link = (
+            root_host / "etc/systemd/system/multi-user.target.wants/silvasonic-slot-guard.service"
+        )
+        link.unlink()
+        host_file = tmp_path / "host-only.service"
+        host_file.write_text("[Unit]\n", encoding="utf-8")
+        os.symlink(str(host_file), link)
+        assert not (root_host / str(host_file).lstrip("/")).exists()
+        issues_host = pkg.units.validate_slot_root_units(root_host)
+        assert any("silvasonic-slot-guard.service" in i and "enabled" in i for i in issues_host), (
+            issues_host
+        )
+
+        # 2. Valid in-slot absolute link (/etc/systemd/system/...) MUST be accepted even when
+        #    absent on the host.
+        root_abs = tmp_path / "root-in-slot-abs"
+        shutil.copytree(SLOT_ROOT, root_abs, symlinks=True)
+        abs_link = (
+            root_abs / "etc/systemd/system/multi-user.target.wants/silvasonic-slot-guard.service"
+        )
+        abs_link.unlink()
+        os.symlink("/etc/systemd/system/silvasonic-slot-guard.service", abs_link)
+        assert pkg.units.validate_slot_root_units(root_abs) == []
+
+        # 3. Relative symlink escaping slot_root must be refused.
+        root_esc = tmp_path / "root-escape"
+        shutil.copytree(SLOT_ROOT, root_esc, symlinks=True)
+        esc_link = (
+            root_esc / "etc/systemd/system/multi-user.target.wants/silvasonic-slot-guard.service"
+        )
+        esc_link.unlink()
+        os.symlink("../../../../../../../../etc/hostname", esc_link)
+        issues_esc = pkg.units.validate_slot_root_units(root_esc)
+        assert any("silvasonic-slot-guard.service" in i and "enabled" in i for i in issues_esc)
+
+    def test_r5_guard_never_ordered_before_transient_prune_default_dependencies(
+        self, tmp_path: Path
+    ) -> None:
+        """Guard must have no transitive Before= path to targets a transient unit waits on."""
+        transient_prereqs = {
+            "sysinit.target",
+            "basic.target",
+            "local-fs.target",
+            "slices.target",
+            "paths.target",
+            "sockets.target",
+            "timers.target",
+        }
+
+        def _reachable_before(unit_dirs: tuple[Path, ...], start: str) -> set[str]:
+            edges: dict[str, set[str]] = {}
+            for d in unit_dirs:
+                for p in sorted(d.glob("*")):
+                    if not p.is_file():
+                        continue
+                    parsed = _parse_unit_text(p.read_text(encoding="utf-8"))
+                    for tok in _tokens(parsed, "Unit", "Before"):
+                        edges.setdefault(p.name, set()).add(tok)
+                    for tok in _tokens(parsed, "Unit", "After"):
+                        edges.setdefault(tok, set()).add(p.name)
+                    for tok in _tokens(parsed, "Install", "WantedBy") + _tokens(
+                        parsed, "Install", "RequiredBy"
+                    ):
+                        edges.setdefault(p.name, set()).add(tok)
+            seen: set[str] = set()
+            stack = [start]
+            while stack:
+                cur = stack.pop()
+                for nxt in edges.get(cur, ()):
+                    if nxt not in seen:
+                        seen.add(nxt)
+                        stack.append(nxt)
+            return seen
+
+        dirs = (NATIVE_SYSTEMD_DIR, STAGE2_SYSTEMD_DIR, SLOT_UNITS_DIR)
+        reached = _reachable_before(dirs, "silvasonic-slot-guard.service")
+        assert reached.isdisjoint(transient_prereqs), (
+            f"guard ordered before transient prune prerequisites: {reached & transient_prereqs}"
+        )
+
+        # Negative control: adding Before=basic.target to guard must fail the proof.
+        slot_copy = tmp_path / "slot_units_deadlock"
+        shutil.copytree(SLOT_UNITS_DIR, slot_copy, symlinks=True)
+        guard_f = slot_copy / "silvasonic-slot-guard.service"
+        guard_f.write_text(
+            guard_f.read_text(encoding="utf-8").replace(
+                "[Unit]\n", "[Unit]\nBefore=basic.target\n", 1
+            ),
+            encoding="utf-8",
+        )
+        reached_bad = _reachable_before(
+            (NATIVE_SYSTEMD_DIR, STAGE2_SYSTEMD_DIR, slot_copy),
+            "silvasonic-slot-guard.service",
+        )
+        assert not reached_bad.isdisjoint(transient_prereqs)

@@ -2866,3 +2866,222 @@ class TestConfirmationAndTable2Failures:
                 expected_sha256=manifest.boot_sha256,
             )
         assert exc_d.value.code == "image_hash_mismatch"
+
+    def test_r5_g1_empty_recorder_snapshot_distinguishes_none_recorded_vs_not_known(
+        self, tmp_path: Path
+    ) -> None:
+        """Review 5 G1: none recorded vs guard-rebuilt not known vs older state.json."""
+        # 1. None recorded: operator stopped the only mic before activate() -> Check 1 passes
+        #    without demanding mic0, and the confirmed log entry records that none recorded.
+        h1 = _make_harness(tmp_path / "r5-g1-none")
+        sw1 = h1.make_switcher()
+        sw1.install(h1.build_bundle(release="0.14.0+22222222"))
+        h1.set_recorder("mic0", release="0.13.0+11111111", state="recording", active=False)
+        sw1.activate()
+        st1 = json.loads(h1.state_path.read_text("utf-8"))
+        assert st1["pending_trial"]["recorders"] == {}
+        assert st1["pending_trial"]["recorders_known"] is True
+        h1.boot_backend.simulate_boot()
+        sw1.guard()
+        h1.set_recorder("mic0", release="0.14.0+22222222", state="recording", active=False)
+        res1 = sw1.confirm()
+        assert res1["result"] == "confirmed", res1
+        conf_logs = [e for e in sw1.log() if e["result"] == "confirmed"]
+        assert len(conf_logs) == 1
+        assert "no recorder" in conf_logs[0]["reason"].lower()
+
+        # 2. Not known (guard rebuilt corrupt state.json): every configured Recorder whose unit
+        #    is switched on is demanded; a switched-off Recorder is not demanded.
+        h2 = _make_harness(tmp_path / "r5-g1-rebuilt")
+        sw2 = h2.make_switcher()
+        sw2.install(h2.build_bundle(release="0.14.0+22222222", schema_head=9))
+        sw2.activate()
+        h2.boot_backend.simulate_boot()
+        h2.state_path.write_text("{", "utf-8")
+        sw2._cfg.running_slot_metadata = lambda: ("0.14.0+22222222", None)
+        sw2._cfg.running_slot_schema_head = lambda: 9
+        sw2.guard()
+        st2 = json.loads(h2.state_path.read_text("utf-8"))
+        assert st2["pending_trial"]["recorders_known"] is False
+        # mic0 switched on but not recording -> must fail Check 1!
+        h2.set_recorder("mic0", release="0.14.0+22222222", state="stopped", active=True)
+        h2.set_recorder("mic1", release="0.14.0+22222222", state="stopped", active=False)
+        res2_fail = sw2.confirm()
+        assert res2_fail["result"] == "failed"
+        assert res2_fail["failed_check"] == "check1_recorder"
+        # Once mic0 records (mic1 stays switched off) -> confirms!
+        h2.set_recorder("mic0", release="0.14.0+22222222", state="recording", active=True)
+        assert sw2.confirm()["result"] == "confirmed"
+
+        # 3. Older state.json lacking recorders_known reads as not known -> demands switched-on.
+        h3 = _make_harness(tmp_path / "r5-g1-legacy-state")
+        sw3 = h3.make_switcher()
+        sw3.install(h3.build_bundle(release="0.14.0+22222222", schema_head=9))
+        h3.set_recorder("mic0", release="0.13.0+11111111", state="recording", active=False)
+        sw3.activate()
+        h3.boot_backend.simulate_boot()
+        sw3.guard()
+        raw_st3 = json.loads(h3.state_path.read_text("utf-8"))
+        raw_st3["pending_trial"].pop("recorders_known", None)
+        raw_st3["pending_trial"]["recorders"] = {}
+        h3.state_path.write_text(json.dumps(raw_st3), "utf-8")
+        # Switched-on mic0 is stopped -> must be demanded and fail Check 1!
+        h3.set_recorder("mic0", release="0.14.0+22222222", state="stopped", active=True)
+        h3.set_recorder("mic1", release="0.14.0+22222222", state="stopped", active=False)
+        res3_fail = sw3.confirm()
+        assert res3_fail["result"] == "failed"
+        assert res3_fail["failed_check"] == "check1_recorder"
+        # Switched-on mic0 recording (mic1 off) -> confirms!
+        h3.set_recorder("mic0", release="0.14.0+22222222", state="recording", active=True)
+        assert sw3.confirm()["result"] == "confirmed"
+
+    def test_r5_g2_exclusive_lock_blocks_concurrent_commands_and_releases_on_kill(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Review 5 G2: exclusive flock under run_dir, immediate refusal, bounded wait, kill."""
+        from silvasonic_slot.switcher import SlotRefusalError
+
+        # 1. Interleaving install() while activate() holds lock refuses install immediately!
+        h_int = _make_harness(tmp_path / "r5-g2-interleave")
+        b1 = h_int.build_bundle(release="0.14.0+22222222", name="b1.slot.tar")
+        b2 = h_int.build_bundle(
+            release="0.15.0+33333333", boot_bytes=b"BOOT-V3-" * 512, name="b2.slot.tar"
+        )
+        sw_first = h_int.make_switcher()
+        sw_first.install(b1)
+
+        sw_inst = h_int.make_switcher()
+        sw_act = h_int.make_switcher()
+        real_capture = sw_act._capture_recorders_for_trial
+
+        def _capture_with_concurrent_install(expected_release: str | None) -> dict[str, Any]:
+            with pytest.raises(SlotRefusalError) as exc:
+                sw_inst.install(b2)
+            assert exc.value.code == "slot_lock_busy"
+            return real_capture(expected_release)
+
+        monkeypatch.setattr(
+            sw_act, "_capture_recorders_for_trial", _capture_with_concurrent_install
+        )
+        sw_act.activate()
+        boot_b = h_int.partitions["boot-b"].read_bytes()[: len(b"BOOT-V3-") * 512]
+        assert boot_b != b"BOOT-V3-" * 512
+
+        # 2. Second process holds flock on slot.lock:
+        #    - install, activate, rollback refuse immediately with slot_lock_busy (snapshot intact)
+        #    - guard & confirm wait bounded and end via their failure paths
+        #    - killing the holder (SIGKILL) releases the lock immediately so install succeeds!
+        h = _make_harness(
+            tmp_path / "r5-g2-proc",
+            slot_b_confirmed=True,
+            slot_b_release="0.12.0+00000000",
+            slot_b_schema_head=9,
+        )
+        bundle = h.build_bundle(release="0.14.0+22222222")
+        lock_file = h.run_dir / "slot.lock"
+        lock_file.parent.mkdir(parents=True, exist_ok=True)
+        holder_code = (
+            "import fcntl, os, sys, time\n"
+            "fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o600)\n"
+            "fcntl.flock(fd, fcntl.LOCK_EX)\n"
+            "print('LOCKED', flush=True)\n"
+            "time.sleep(60)\n"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-c", holder_code, str(lock_file)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            assert proc.stdout is not None
+            assert proc.stdout.readline().strip() == "LOCKED"
+            before = _snapshot_station(h)
+            sw = h.make_switcher()
+            sw._cfg.lock_wait_timeout_s = 0.15
+
+            for op_name, fn in (
+                ("install", lambda: sw.install(bundle)),
+                ("activate", lambda: sw.activate()),
+                ("rollback", lambda: sw.rollback()),
+            ):
+                with pytest.raises(SlotRefusalError, match="lock") as exc:
+                    fn()
+                assert exc.value.code == "slot_lock_busy", op_name
+            assert _snapshot_station(h) == before
+
+            # Guard on plain boot waits bounded and ends without rebooting.
+            t0 = time.monotonic()
+            g_plain = sw.guard()
+            assert time.monotonic() - t0 >= 0.12
+            assert g_plain["action"] == "slot_lock_timeout"
+            assert g_plain["reboot"] is False
+
+            # Guard and confirm on trial boot wait bounded and end with plain reboot.
+            h.boot_backend._is_trial = True
+            h.boot_backend._booted_slot = "b"
+            g_trial = sw.guard()
+            assert g_trial["action"] == "slot_lock_timeout"
+            assert g_trial["reboot"] is True
+            assert h.boot_backend.reboot_events[-1] == "plain_reboot"
+
+            c_trial = sw.confirm()
+            assert c_trial["result"] == "failed"
+            assert c_trial["failed_check"] == "slot_lock_timeout"
+            assert h.boot_backend.reboot_events[-1] == "plain_reboot"
+
+            # Kill holder with SIGKILL -> kernel releases flock immediately -> install succeeds!
+            h.boot_backend._is_trial = False
+            h.boot_backend._booted_slot = "a"
+            proc.kill()
+            proc.wait(timeout=5.0)
+            res = sw.install(bundle)
+            assert res["target_slot"] == "b"
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5.0)
+
+    def test_r5_g3_kill_after_step5_recovers_installed_log_without_duplicates(
+        self, tmp_path: Path
+    ) -> None:
+        """Review 5 G3: kill after Step 5 state or log append recovers exact-once installed log."""
+        from silvasonic_slot.switcher import ALL_WRITE_KILL_POINTS, SwitcherKilledError
+
+        assert "step5.after_install_log_append_before_state" in ALL_WRITE_KILL_POINTS
+        assert "step5.after_install_log_append" in ALL_WRITE_KILL_POINTS
+
+        for point in (
+            "step5.after_state_written",
+            "step5.after_install_log_append_before_state",
+            "step5.after_install_log_append",
+        ):
+            h = _make_harness(tmp_path / f"r5-g3-{point}")
+            bundle = h.build_bundle(release="0.14.0+22222222")
+            h.active_kill_point = point
+            sw = h.make_switcher()
+            with pytest.raises(SwitcherKilledError) as exc:
+                sw.install(bundle)
+            assert exc.value.point == point
+
+            h.active_kill_point = None
+            h.boot_backend.simulate_boot()
+            sw.guard()
+            sw.activate()
+            h.boot_backend.simulate_boot()
+            sw.guard()
+            h.set_recorder("mic0", release="0.14.0+22222222", state="recording")
+            assert sw.confirm()["result"] == "confirmed"
+            installed_logs = [
+                e for e in sw.log() if e["result"] == "installed" and e["to_slot"] == "b"
+            ]
+            assert len(installed_logs) == 1, (
+                f"{point}: expected 1 installed log, got {installed_logs}"
+            )
+
+    def test_r5_build_release_min_schema_version_equals_schema_head(self) -> None:
+        """Verify build_release.read_min_schema_version matches core schema.SCHEMA_VERSION."""
+        import build_release
+        import silvasonic.core.database.schema as core_schema
+
+        assert build_release.read_min_schema_version(ROOT) == core_schema.SCHEMA_VERSION
