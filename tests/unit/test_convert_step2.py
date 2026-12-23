@@ -415,3 +415,42 @@ class TestStep2UidMigrationAndRollback:
         assert any(line.startswith("start silvasonic.target") for line in logged), (
             f"units were left stopped after failure: {logged}"
         )
+
+    def test_r2_l1_step2_kill_between_lchown_and_chmod_preserves_setid_and_acls(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Review 2 L1: Kill between lchown and chmod must still restore set-id bits on rerun."""
+        common, step2 = _import_modules()
+        root, state_dir, ops, fake_systemctl = _setup_step2_fixture(tmp_path, common)
+        target = root / "var/lib/silvasonic/recorder/special_acl.bin"
+        real_chmod = ops.chmod
+
+        def _chmod_killing(path: Path, mode: int) -> None:
+            if path == target:
+                raise common.SimulatedKillError("power cut after lchown, before chmod")
+            real_chmod(path, mode)
+
+        monkeypatch.setattr(ops, "chmod", _chmod_killing)
+        with pytest.raises(common.SimulatedKillError):
+            step2.run_step2(
+                root=root,
+                state_dir=state_dir,
+                systemctl_bin=str(fake_systemctl),
+                fs_ops=ops,
+                check_processes=False,
+                apply=True,
+            )
+
+        monkeypatch.setattr(ops, "chmod", real_chmod)
+        res = step2.run_step2(
+            root=root,
+            state_dir=state_dir,
+            systemctl_bin=str(fake_systemctl),
+            fs_ops=ops,
+            check_processes=False,
+            apply=True,
+        )
+        assert res["status"] == "proven"
+        key = "var/lib/silvasonic/recorder/special_acl.bin"
+        assert ops.owners[key] == (450, 450)
+        assert ops.modes[key] & (stat.S_ISUID | stat.S_ISGID) == (stat.S_ISUID | stat.S_ISGID)
