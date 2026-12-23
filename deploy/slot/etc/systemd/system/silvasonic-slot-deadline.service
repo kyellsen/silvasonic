@@ -1,0 +1,25 @@
+# Silvasonic A/B slot trial confirmation deadline service (ADR-0044 §5.5).
+#
+# Started by silvasonic-slot-deadline.timer at the second time limit. Reboots
+# plainly to [all] if this boot is an unconfirmed trial; exits 0 otherwise.
+
+[Unit]
+Description=Silvasonic A/B Slot Confirmation Deadline Fallback
+Documentation=https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0044-rollout-ab-os-images.md
+After=local-fs.target
+
+[Service]
+Type=oneshot
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/local/sbin/silvasonic-slot deadline --mode normal
+
+# Resource Limits & QoS (ADR-0020)
+MemoryHigh=64M
+MemoryMax=128M
+CPUQuota=25%
+IOWeight=100
+OOMScoreAdjust=300
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=silvasonic-slot-deadline

@@ -29,6 +29,7 @@ contracts/<name>/schema.json                     (Checked-in Draft 2020-12 JSON 
 | `release-manifest` | `/opt/silvasonic/releases/<version>+<sha>/manifest.json` | CI → Station installer / Fleet | **TO-BE** | [Release Manifest](release_manifest.md) |
 | `fleet-report` | Outbound HTTPS `POST /api/v1/reports` | Fleet-Agent → Fleet Server | **AS-IS** (`protocol_version` **TO-BE** in services) | [Fleet Report](fleet_report.md) |
 | `migration-journal` | `<data_root>/database/migration-journal.json` | Database Migrate ↔ Database Recover | **AS-IS** | [Migration Journal](migration_journal.md) |
+| `slot-bundle` | `manifest.json` inside `<release>-<platform>.slot.tar` | Slot Bundle Builder → `silvasonic-slot` | **AS-IS** | [Slot Bundle](slot_bundle.md) |
 
 Versioning, tolerant-reading rules, and the procedure for changing a contract are maintained in [`contracts/README.md`](https://github.com/kyellsen/silvasonic/blob/main/contracts/README.md).
 
