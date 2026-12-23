@@ -82,6 +82,18 @@ _FORBIDDEN_PORTS: frozenset[int] = frozenset({6379, 9100, 9200, 9500})
 _IDLE_WORKERS: tuple[str, ...] = ("birdnet", "bats")
 _IDLE_WORKER_MAX_MIB = 100
 _IDLE_WORKER_MAX_BYTES = _IDLE_WORKER_MAX_MIB * 1024 * 1024
+_MIB = 1024 * 1024
+_MEMORY_CLASS_UNIT = "silvasonic-memory-class.service"
+_MEMORY_CLASS_THRESHOLD_BYTES = 4096 * _MIB
+_STANDARD_WORKER_LIMITS_BYTES: dict[str, tuple[int, int]] = {
+    "silvasonic-birdnet.service": (448 * _MIB, 512 * _MIB),
+    "silvasonic-bats.service": (448 * _MIB, 512 * _MIB),
+}
+_HIGH_WORKER_LIMITS_BYTES: dict[str, tuple[int, int]] = {
+    "silvasonic-birdnet.service": (1024 * _MIB, 1152 * _MIB),
+    "silvasonic-bats.service": (512 * _MIB, 640 * _MIB),
+}
+_MEMTOTAL_RE = re.compile(r"^MemTotal:\s*(\d+)\s*(kB|KiB|mB|MB|MiB|B)?\s*$", re.MULTILINE)
 _UINT64_MAX = (1 << 64) - 1
 _HTTP_TIMEOUT_S = 10.0
 _MAX_SECRET_SCAN_BYTES = 64 * 1024
@@ -100,6 +112,7 @@ _NO_STATUS_FILE_UNITS: frozenset[str] = frozenset(
     {
         "caddy.service",
         "silvasonic-network-helper.service",
+        "silvasonic-memory-class.service",
         "silvasonic-database-migrate.service",
         "silvasonic-database-recover.service",
     }
@@ -816,6 +829,46 @@ def _read_proc_vm_rss_bytes(root: Path, pid: int) -> tuple[int | None, str | Non
     return value * 1024, None
 
 
+def _read_effective_memory_bytes(root: Path) -> tuple[int | None, str | None]:
+    """Read host effective memory in bytes strictly under ``root`` (matching ``ConditionMemory=``).
+
+    Reads ``MemTotal`` from ``<root>/proc/meminfo`` (never falling back to host
+    ``/proc/meminfo``) and caps it by ``<root>/sys/fs/cgroup/memory.max`` when that
+    file holds a finite positive byte limit (the container memory limit systemd's
+    ``ConditionMemory=`` evaluates against).
+    """
+    meminfo_path = root / "proc" / "meminfo"
+    if meminfo_path.is_symlink():
+        return None, f"refusing symlink meminfo path: {meminfo_path}"
+    try:
+        raw = meminfo_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        return None, f"cannot read host memory from {meminfo_path}: {exc}"
+    match = _MEMTOTAL_RE.search(raw)
+    if match is None:
+        return None, f"MemTotal line missing or malformed in {meminfo_path}"
+    raw_val = int(match.group(1))
+    unit = (match.group(2) or "kB").lower()
+    if unit == "b":
+        total_bytes = raw_val
+    elif unit in ("mb", "mib"):
+        total_bytes = raw_val * 1024 * 1024
+    else:
+        total_bytes = raw_val * 1024
+    if total_bytes <= 0:
+        return None, f"MemTotal must be positive in {meminfo_path}, got {raw_val}"
+
+    cg_max_path = root / "sys" / "fs" / "cgroup" / "memory.max"
+    if cg_max_path.is_file() and not cg_max_path.is_symlink():
+        with contextlib.suppress(OSError, UnicodeDecodeError):
+            cg_raw = cg_max_path.read_text(encoding="utf-8").strip()
+            if cg_raw.isdigit():
+                cg_bytes = int(cg_raw)
+                if cg_bytes > 0:
+                    total_bytes = min(total_bytes, cg_bytes)
+    return total_bytes, None
+
+
 def _parse_ss_local_addr(local: str) -> tuple[str, int] | None:
     """Parse an ``ss`` local ``address:port`` column into ``(host, port)``."""
     raw = local.strip()
@@ -977,6 +1030,7 @@ def _check_units(
             "User",
             "MemoryCurrent",
             "MemoryHigh",
+            "MemoryMax",
         ]
         if extra_props:
             query_props.extend(extra_props)
@@ -1101,6 +1155,38 @@ def _check_units(
             "issues": rdb_issues,
         }
 
+    # 2c. silvasonic-memory-class.service (when shipped by the release, ADR-0056 §2.7 P6b).
+    # Active/exited on > 4096 MiB hosts, condition-skipped (inactive/dead, Result=success) on <= 4096 MiB.
+    has_memory_class_unit = _MEMORY_CLASS_UNIT in inst._release_stage2_service_units(release_dir)
+    mc_summary: dict[str, Any] = {"checked": False}
+    if has_memory_class_unit:
+        mc_active, mc_state = _systemctl_is_active_state(_MEMORY_CLASS_UNIT)
+        mc_props, mc_err = _systemctl_show(
+            _MEMORY_CLASS_UNIT, ["Result", "ActiveState", "SubState", "NRestarts"]
+        )
+        cached_props[_MEMORY_CLASS_UNIT] = mc_props
+        mc_result = mc_props.get("Result", "")
+        mc_active_state = mc_props.get("ActiveState", mc_state)
+        mc_nr_before = before_nrestarts.get(_MEMORY_CLASS_UNIT)
+        mc_nr_after = after_nrestarts.get(_MEMORY_CLASS_UNIT)
+        mc_issues: list[str] = []
+        if mc_err:
+            mc_issues.append(mc_err)
+        if mc_active_state == "failed" or mc_state == "failed":
+            mc_issues.append(f"unit entered failed state (state={mc_active_state})")
+        if mc_result != "success":
+            mc_issues.append(f"Result={mc_result!r}, expected 'success'")
+        if mc_nr_before is not None and mc_nr_after is not None and mc_nr_after != mc_nr_before:
+            mc_issues.append(f"NRestarts changed during window ({mc_nr_before} -> {mc_nr_after})")
+        issues.extend(f"{_MEMORY_CLASS_UNIT}: {msg}" for msg in mc_issues)
+        mc_summary = {
+            "checked": True,
+            "active": mc_active,
+            "state": mc_active_state,
+            "result": mc_result,
+            "issues": mc_issues,
+        }
+
     # 3. caddy.service
     caddy_info = _inspect_long_running_unit(
         "caddy.service", expected_active=True, check_release_exe=False
@@ -1140,6 +1226,7 @@ def _check_units(
             "issues": mig_issues,
         },
         "database_recover": rec_db_summary,
+        "memory_class": mc_summary,
         "caddy": {
             "active": caddy_info["active"],
             "n_restarts_before": caddy_info["n_restarts_before"],
@@ -1507,10 +1594,52 @@ def _check_resources(
         }
         issues.extend(f"{unit}: {msg}" for msg in w_issues)
 
+    # 4. Worker MemoryHigh/MemoryMax limits in force match the host's memory class (ADR-0056 §2.7).
+    eff_mem_bytes, mem_err = _read_effective_memory_bytes(root)
+    memory_class: str | None = None
+    worker_limits_out: dict[str, dict[str, Any]] = {}
+    if mem_err is not None or eff_mem_bytes is None:
+        issues.append(mem_err or "host effective memory unavailable")
+    else:
+        memory_class = "high" if eff_mem_bytes > _MEMORY_CLASS_THRESHOLD_BYTES else "standard"
+        expected_table = (
+            _HIGH_WORKER_LIMITS_BYTES
+            if memory_class == "high"
+            else _STANDARD_WORKER_LIMITS_BYTES
+        )
+        for worker_unit, (exp_high, exp_max) in expected_table.items():
+            props = unit_props.get(worker_unit)
+            if props is None or "MemoryHigh" not in props or "MemoryMax" not in props:
+                props, _ = _systemctl_show(worker_unit, ["MemoryHigh", "MemoryMax"])
+            obs_high = _parse_uint_prop(props.get("MemoryHigh"))
+            obs_max = _parse_uint_prop(props.get("MemoryMax"))
+            wl_issues: list[str] = []
+            if obs_high != exp_high:
+                wl_issues.append(
+                    f"MemoryHigh={obs_high!r} bytes, expected {exp_high} bytes "
+                    f"({exp_high // _MIB}M) for {memory_class} memory class"
+                )
+            if obs_max != exp_max:
+                wl_issues.append(
+                    f"MemoryMax={obs_max!r} bytes, expected {exp_max} bytes "
+                    f"({exp_max // _MIB}M) for {memory_class} memory class"
+                )
+            worker_limits_out[worker_unit] = {
+                "memory_high": obs_high,
+                "expected_memory_high": exp_high,
+                "memory_max": obs_max,
+                "expected_memory_max": exp_max,
+                "issues": wl_issues,
+            }
+            issues.extend(f"{worker_unit}: {msg}" for msg in wl_issues)
+
     return {
         "name": "resources",
         "ok": not issues,
         "issues": issues,
+        "memory_class": memory_class,
+        "effective_memory_bytes": eff_mem_bytes,
+        "worker_limits": worker_limits_out,
         "recorders": recorders_out,
         "memory": memory_out,
         "idle_workers": idle_workers_out,
@@ -2464,9 +2593,9 @@ def _run_checks(
     before_recorders, before_recorders_err = _systemctl_list_active_recorders()
 
     inst = _install_mod()
-    has_recover_unit = "silvasonic-database-recover.service" in inst._release_stage2_service_units(
-        release_dir
-    )
+    release_stage2_units = inst._release_stage2_service_units(release_dir)
+    has_recover_unit = "silvasonic-database-recover.service" in release_stage2_units
+    has_memory_class_unit = _MEMORY_CLASS_UNIT in release_stage2_units
     monitored_units: list[str] = []
     for unit in (
         *[
@@ -2476,6 +2605,7 @@ def _run_checks(
         ],
         *(["silvasonic-database-recover.service"] if has_recover_unit else []),
         "silvasonic-database-migrate.service",
+        *([_MEMORY_CLASS_UNIT] if has_memory_class_unit else []),
         "caddy.service",
         *(["silvasonic-network-helper.service"] if network_helper_enabled else []),
         *before_recorders,

@@ -557,7 +557,14 @@ class _FakeStage2Station:
         if include_recorder:
             self.write_recorder_status(version=release_id)
 
-        # Fake /proc/<pid>/{exe,status,cgroup}
+        # Fake /proc/meminfo (4 GB Pi 5 default matching 448M/512M worker limits below)
+        # and /proc/<pid>/{exe,status,cgroup}.
+        meminfo_path = self.root / "proc" / "meminfo"
+        meminfo_path.parent.mkdir(parents=True, exist_ok=True)
+        meminfo_path.write_text(
+            "MemTotal:        4126720 kB\nMemFree:          512000 kB\n",
+            encoding="utf-8",
+        )
         for unit, pid in _UNIT_PIDS.items():
             if unit == "caddy.service":
                 self.set_proc(pid, exe=Path("/usr/bin/caddy"), rss_mib=24, cgroup_unit=unit)
@@ -668,6 +675,7 @@ class _FakeStage2Station:
                     "User": self.user,
                     "MemoryCurrent": worker_rss_mib * _MIB,
                     "MemoryHigh": 448 * _MIB,
+                    "MemoryMax": 512 * _MIB,
                 },
                 "silvasonic-bats.service": {
                     "active": True,
@@ -680,6 +688,7 @@ class _FakeStage2Station:
                     "User": self.user,
                     "MemoryCurrent": worker_rss_mib * _MIB,
                     "MemoryHigh": 448 * _MIB,
+                    "MemoryMax": 512 * _MIB,
                 },
                 "silvasonic-fleet-agent.service": {
                     "active": fleet_enabled,
