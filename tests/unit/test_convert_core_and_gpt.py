@@ -95,7 +95,9 @@ class TestStdlibOnlyAndPython313Compat:
         assert len(py_files) >= 3
         stdlib = sys.stdlib_module_names | {"_convert", "convert"}
         for path in py_files:
-            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            source = path.read_text(encoding="utf-8")
+            # Must parse cleanly as Python 3.13 (Debian 13's system Python, no PEP 758 syntax).
+            tree = ast.parse(source, filename=str(path), feature_version=(3, 13))
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
                     for alias in node.names:
@@ -104,8 +106,6 @@ class TestStdlibOnlyAndPython313Compat:
                 elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
                     top = node.module.split(".")[0]
                     assert top in stdlib, f"{path}: non-stdlib import {node.module}"
-                # Ensure no Python 3.14-only unparenthesized except tuples (PEP 758)
-                # by verifying AST parses cleanly (checked separately with syntax check).
 
 
 class TestBlockAndPartitionArithmetic:
