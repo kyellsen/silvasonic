@@ -187,10 +187,15 @@ def build_qemu_cmd(
         ]
     )
     if extra_disk is not None:
+        extra_fmt = "qcow2"
+        if extra_disk.is_file():
+            from silvasonic.test_utils.station_vm.disk_io import detect_disk_format
+
+            extra_fmt = detect_disk_format(extra_disk)
         cmd.extend(
             [
                 "-drive",
-                f"file={extra_disk},if=virtio,format=qcow2,cache={disk_cache}",
+                f"file={extra_disk},if=virtio,format={extra_fmt},cache={disk_cache}",
             ]
         )
     if seed_iso is not None:
@@ -503,6 +508,40 @@ class StationVm:
         self._proc = None
         self._close_stderr_fh()
         self.ssh_port = 0
+
+    def power_cut_on_file(
+        self,
+        cmd: Sequence[str],
+        *,
+        trigger_file: str,
+        env: Mapping[str, str] | None = None,
+        timeout: float = 120.0,
+    ) -> None:
+        """Run ``cmd`` and ``SIGKILL`` QEMU once a 20 ms SSH poll observes ``trigger_file`` (R6).
+
+        The guest program should block after creating ``trigger_file`` if it
+        must not execute past that point before ``SIGKILL`` arrives.
+        """
+        from silvasonic.test_utils.station_vm.firmware_vm import power_cut_on_file as _cut_on_file
+
+        _cut_on_file(self, cmd, trigger_file=trigger_file, env=env, timeout=timeout)
+
+    def power_cut_on_line(
+        self,
+        cmd: Sequence[str],
+        *,
+        pattern: str | re.Pattern[str],
+        env: Mapping[str, str] | None = None,
+        timeout: float = 120.0,
+    ) -> str:
+        """Run ``cmd`` and ``SIGKILL`` QEMU once SSH stdout delivers a matching line (R6).
+
+        The guest program should flush stdout and block after printing the
+        marker line if it must not advance past that point before ``SIGKILL``.
+        """
+        from silvasonic.test_utils.station_vm.firmware_vm import power_cut_on_line as _cut_on_line
+
+        return _cut_on_line(self, cmd, pattern=pattern, env=env, timeout=timeout)
 
     def shutdown(self, *, timeout: float = 60.0) -> None:
         """Power off the guest cleanly so filesystems unmount before QEMU exits."""
