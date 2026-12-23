@@ -281,7 +281,6 @@ class TestStep0ReadOnlyAndBlockers:
             "SUPER_SECRET_WIFI_PSK_112233",
         ):
             assert secret not in blob
-
         # State recorded step 0 as proven
         state = common.StateStore(state_dir).load()
         assert state["steps"]["0"]["status"] == "proven"
@@ -443,3 +442,376 @@ class TestCopiesAndVerifyCopies:
             "SUPER_SECRET_WIFI_PSK_112233",
         ):
             assert secret not in blob
+
+    def test_m1_step0_rerun_refuses_to_overwrite_existing_progress(self, tmp_path: Path) -> None:
+        _, common, _, step0, copies = _import_modules()
+        env = _build_fabricated_station(tmp_path)
+        state_dir = tmp_path / "state"
+
+        step0.run_step0(
+            root=env["root"],
+            disk_path=env["disk"],
+            root_part_path=env["ext4"],
+            state_dir=state_dir,
+            apply=True,
+            boot_slot_bytes=4 * 1024 * 1024,
+            root_slot_bytes=16 * 1024 * 1024,
+            safety_margin_bytes=256 * 1024,
+            boot_fs_uuid="ABCD-1234",
+        )
+        dest_dir = tmp_path / "external_copies"
+        copies.run_copies(
+            root=env["root"],
+            disk_path=env["disk"],
+            state_dir=state_dir,
+            dest_dir=dest_dir,
+            keep_paths=[env["kept_rec"]],
+            fetch_from_here=True,
+            apply=True,
+        )
+        verify = copies.run_verify_copies(copies_dir=dest_dir)
+        copies.record_copies_verification(
+            state_dir=state_dir, receipt_sha256=verify["receipt_sha256"], apply=True
+        )
+        store = common.StateStore(state_dir)
+        state = store.load()
+        state["gpt_identifiers"] = {"disk_guid": "11111111-1111-4111-8111-111111111111"}
+        state["step4_backups"] = {"cmdline_txt_hex": "616263"}
+        store.save(state)
+        before_raw = (state_dir / "state.json").read_bytes()
+
+        # Re-running step0 --apply MUST refuse and preserve all recorded state
+        with pytest.raises(common.PreconditionError, match="already exists"):
+            step0.run_step0(
+                root=env["root"],
+                disk_path=env["disk"],
+                root_part_path=env["ext4"],
+                state_dir=state_dir,
+                apply=True,
+                boot_slot_bytes=4 * 1024 * 1024,
+                root_slot_bytes=16 * 1024 * 1024,
+                safety_margin_bytes=256 * 1024,
+                boot_fs_uuid="ABCD-1234",
+            )
+        assert (state_dir / "state.json").read_bytes() == before_raw
+
+    def test_l1_step0_reads_sessions_scans_all_etc_boot_and_reads_fat32_uuid(
+        self, tmp_path: Path
+    ) -> None:
+        convert, common, _, step0, _ = _import_modules()
+        env = _build_fabricated_station(tmp_path)
+        state_dir = tmp_path / "state"
+
+        # Add station user active process + systemd session
+        (env["root"] / "proc" / "4242").mkdir(parents=True)
+        (env["root"] / "proc" / "4242" / "status").write_text(
+            "Name:\tsilvasonic-rec\nUid:\t996\t996\t996\t996\nGid:\t996\t996\t996\t996\n",
+            encoding="utf-8",
+        )
+        (env["root"] / "run" / "systemd" / "sessions").mkdir(parents=True)
+        (env["root"] / "run" / "systemd" / "sessions" / "1").write_text(
+            "USER=silvasonic\nUID=996\nSTATE=active\n", encoding="utf-8"
+        )
+
+        # Put an unrewritable MBR reference outside the old 6 subdirectories (/etc/rc.local)
+        rc_local = env["root"] / "etc" / "rc.local"
+        rc_local.write_text("#!/bin/sh\necho PARTUUID=deadbeef-02\n", encoding="utf-8")
+
+        with pytest.raises(common.BlockedError, match="unrewritable_mbr_reference"):
+            step0.run_step0(
+                root=env["root"],
+                disk_path=env["disk"],
+                root_part_path=env["ext4"],
+                state_dir=state_dir,
+                apply=False,
+                boot_slot_bytes=4 * 1024 * 1024,
+                root_slot_bytes=16 * 1024 * 1024,
+                safety_margin_bytes=256 * 1024,
+                boot_fs_uuid="ABCD-1234",
+            )
+        rc_local.unlink()
+
+        # Create a real FAT32 boot image and read its volume UUID without blkid or boot_fs_uuid
+        boot_img = tmp_path / "boot.vfat"
+        with boot_img.open("wb") as fh:
+            fh.truncate(33 * 1024 * 1024)
+        subprocess.run(
+            ["mkfs.vfat", "-F", "32", "-i", "1A2B3C4D", str(boot_img)],
+            check=True,
+            stdout=subprocess.DEVNULL,
+        )
+
+        report = step0.run_step0(
+            root=env["root"],
+            disk_path=env["disk"],
+            root_part_path=env["ext4"],
+            boot_part_path=boot_img,
+            state_dir=state_dir,
+            apply=True,
+            boot_slot_bytes=4 * 1024 * 1024,
+            root_slot_bytes=16 * 1024 * 1024,
+            safety_margin_bytes=256 * 1024,
+        )
+        assert report["disk_fingerprint"]["boot_fs_uuid"] == "1A2B-3C4D"
+        assert any(p["pid"] == 4242 for p in report["station_user"]["active_pids"])
+        assert "1" in report["station_user"]["active_sessions"]
+
+        # CLI step0 without --boot-part MUST refuse early (rather than failing later at step 4)
+        rc = convert.main(
+            [
+                "--allow-non-root",
+                "--root",
+                str(env["root"]),
+                "--disk",
+                str(env["disk"]),
+                "--root-part",
+                str(env["ext4"]),
+                "--state-dir",
+                str(tmp_path / "state_cli"),
+                "step0",
+            ]
+        )
+        assert rc == common.EXIT_PRECONDITION
+
+    def test_l2_copies_same_disk_partition_symlink_resume_and_status_redacts_receipt(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        convert, common, _, step0, copies = _import_modules()
+        env = _build_fabricated_station(tmp_path)
+        state_dir = tmp_path / "state"
+
+        # 1. Same-disk check via parent block device in sysfs: partition 1 shares parent disk 259:0
+        sys_root = tmp_path / "sys_block_tree"
+        disk_node = sys_root / "devices" / "nvme0n1"
+        p1_node = disk_node / "nvme0n1p1"
+        p2_node = disk_node / "nvme0n1p2"
+        usb_disk = sys_root / "devices" / "sda"
+        usb_p1 = usb_disk / "sda1"
+        for d in (p1_node, p2_node, usb_p1):
+            d.mkdir(parents=True)
+        (disk_node / "dev").write_text("259:0\n", encoding="utf-8")
+        (p1_node / "dev").write_text("259:1\n", encoding="utf-8")
+        (p1_node / "partition").write_text("1\n", encoding="utf-8")
+        (p2_node / "dev").write_text("259:2\n", encoding="utf-8")
+        (p2_node / "partition").write_text("2\n", encoding="utf-8")
+        (usb_disk / "dev").write_text("8:0\n", encoding="utf-8")
+        (usb_p1 / "dev").write_text("8:1\n", encoding="utf-8")
+        (usb_p1 / "partition").write_text("1\n", encoding="utf-8")
+
+        sys_dev_block = sys_root / "dev_block"
+        sys_dev_block.mkdir(parents=True)
+        os.symlink(disk_node, sys_dev_block / "259:0")
+        os.symlink(p1_node, sys_dev_block / "259:1")
+        os.symlink(p2_node, sys_dev_block / "259:2")
+        os.symlink(usb_disk, sys_dev_block / "8:0")
+        os.symlink(usb_p1, sys_dev_block / "8:1")
+
+        ext_boot_mount = tmp_path / "mnt_p1"
+        ext_usb_mount = tmp_path / "mnt_usb"
+        ext_boot_mount.mkdir()
+        ext_usb_mount.mkdir()
+
+        dev_map = {
+            env["root"].resolve(): os.makedev(259, 2),
+            ext_boot_mount.resolve(): os.makedev(259, 1),
+            ext_usb_mount.resolve(): os.makedev(8, 1),
+        }
+        assert (
+            copies._is_on_converted_disk(
+                ext_boot_mount / "copies",
+                env["root"],
+                sys_dev_block=sys_dev_block,
+                stat_dev_fn=lambda p: dev_map[p.resolve()],
+            )
+            is True
+        )
+        assert (
+            copies._is_on_converted_disk(
+                ext_usb_mount / "copies",
+                env["root"],
+                sys_dev_block=sys_dev_block,
+                stat_dev_fn=lambda p: dev_map[p.resolve()],
+            )
+            is False
+        )
+
+        # 2. Symlink under /etc/silvasonic + rewritable etc/initramfs-tools/conf.d/resume
+        os.symlink(
+            "credentials/encryption-key",
+            env["root"] / "etc" / "silvasonic" / "active-key.link",
+        )
+        resume_file = env["root"] / "etc" / "initramfs-tools" / "conf.d" / "resume"
+        resume_file.parent.mkdir(parents=True)
+        resume_file.write_text("RESUME=PARTUUID=deadbeef-02\n", encoding="utf-8")
+
+        step0.run_step0(
+            root=env["root"],
+            disk_path=env["disk"],
+            root_part_path=env["ext4"],
+            state_dir=state_dir,
+            apply=True,
+            boot_slot_bytes=4 * 1024 * 1024,
+            root_slot_bytes=16 * 1024 * 1024,
+            safety_margin_bytes=256 * 1024,
+            boot_fs_uuid="ABCD-1234",
+        )
+        dest_dir = tmp_path / "external_copies"
+        copies.run_copies(
+            root=env["root"],
+            disk_path=env["disk"],
+            state_dir=state_dir,
+            dest_dir=dest_dir,
+            keep_paths=[env["kept_rec"]],
+            fetch_from_here=True,
+            apply=True,
+        )
+
+        # Symlink preserved and verified
+        copied_link = dest_dir / "identity" / "active-key.link"
+        assert copied_link.is_symlink()
+        assert os.readlink(copied_link) == "credentials/encryption-key"
+
+        # Rewritable resume file included in copies & manifest
+        manifest = json.loads((dest_dir / "manifest.json").read_text(encoding="utf-8"))
+        sources = {e["source"] for e in manifest["files"]}
+        assert "/etc/initramfs-tools/conf.d/resume" in sources
+
+        verify_res = copies.run_verify_copies(copies_dir=dest_dir)
+        receipt = verify_res["receipt_sha256"]
+
+        # Tampering with symlink target MUST fail verify-copies
+        copied_link.unlink()
+        os.symlink("credentials/wrong", copied_link)
+        with pytest.raises(common.ConvertError, match="symlink"):
+            copies.run_verify_copies(copies_dir=dest_dir)
+        copied_link.unlink()
+        os.symlink("credentials/encryption-key", copied_link)
+
+        # 3. status --json MUST NOT leak expected_receipt_sha256
+        capsys.readouterr()
+        rc = convert.main(["--state-dir", str(state_dir), "--json", "status"])
+        assert rc == common.EXIT_OK
+        status_out = capsys.readouterr().out
+        assert "expected_receipt_sha256" not in status_out
+        assert receipt not in status_out
+
+    def test_r11_step0_and_copies_interruptible_at_every_kill_point(self, tmp_path: Path) -> None:
+        _, common, _, step0, copies = _import_modules()
+        env = _build_fabricated_station(tmp_path)
+
+        # Discover all kill points in step0
+        state_disc = tmp_path / "state_disc"
+        s0_points: list[str] = []
+
+        def _rec_s0(name: str) -> None:
+            s0_points.append(name)
+
+        step0.run_step0(
+            root=env["root"],
+            disk_path=env["disk"],
+            root_part_path=env["ext4"],
+            state_dir=state_disc,
+            apply=True,
+            boot_slot_bytes=4 * 1024 * 1024,
+            root_slot_bytes=16 * 1024 * 1024,
+            safety_margin_bytes=256 * 1024,
+            boot_fs_uuid="ABCD-1234",
+            hook=_rec_s0,
+        )
+        assert len(s0_points) >= 4
+
+        for idx, pt in enumerate(s0_points):
+            sd = tmp_path / f"s0_kill_{idx}"
+
+            def _kill(name: str, target: str = pt) -> None:
+                if name == target:
+                    raise common.SimulatedKillError(name)
+
+            with pytest.raises(common.SimulatedKillError):
+                step0.run_step0(
+                    root=env["root"],
+                    disk_path=env["disk"],
+                    root_part_path=env["ext4"],
+                    state_dir=sd,
+                    apply=True,
+                    boot_slot_bytes=4 * 1024 * 1024,
+                    root_slot_bytes=16 * 1024 * 1024,
+                    safety_margin_bytes=256 * 1024,
+                    boot_fs_uuid="ABCD-1234",
+                    hook=_kill,
+                )
+            # Clean re-run after kill succeeds
+            rep = step0.run_step0(
+                root=env["root"],
+                disk_path=env["disk"],
+                root_part_path=env["ext4"],
+                state_dir=sd,
+                apply=True,
+                boot_slot_bytes=4 * 1024 * 1024,
+                root_slot_bytes=16 * 1024 * 1024,
+                safety_margin_bytes=256 * 1024,
+                boot_fs_uuid="ABCD-1234",
+            )
+            assert rep["status"] == "proven"
+
+        # Discover all kill points in copies + record_copies_verification
+        copies_points: list[str] = []
+
+        def _rec_cp(name: str) -> None:
+            copies_points.append(name)
+
+        dest_disc = tmp_path / "dest_disc"
+        copies.run_copies(
+            root=env["root"],
+            disk_path=env["disk"],
+            state_dir=state_disc,
+            dest_dir=dest_disc,
+            keep_paths=[env["kept_rec"]],
+            fetch_from_here=True,
+            apply=True,
+            hook=_rec_cp,
+        )
+        assert len(copies_points) >= 6
+
+        for idx, pt in enumerate(copies_points):
+            sd = tmp_path / f"cp_state_{idx}"
+            dd = tmp_path / f"cp_dest_{idx}"
+            step0.run_step0(
+                root=env["root"],
+                disk_path=env["disk"],
+                root_part_path=env["ext4"],
+                state_dir=sd,
+                apply=True,
+                boot_slot_bytes=4 * 1024 * 1024,
+                root_slot_bytes=16 * 1024 * 1024,
+                safety_margin_bytes=256 * 1024,
+                boot_fs_uuid="ABCD-1234",
+            )
+
+            def _kill_cp(name: str, target: str = pt) -> None:
+                if name == target:
+                    raise common.SimulatedKillError(name)
+
+            with pytest.raises(common.SimulatedKillError):
+                copies.run_copies(
+                    root=env["root"],
+                    disk_path=env["disk"],
+                    state_dir=sd,
+                    dest_dir=dd,
+                    keep_paths=[env["kept_rec"]],
+                    fetch_from_here=True,
+                    apply=True,
+                    hook=_kill_cp,
+                )
+            # Re-run cleanly and verify
+            copies.run_copies(
+                root=env["root"],
+                disk_path=env["disk"],
+                state_dir=sd,
+                dest_dir=dd,
+                keep_paths=[env["kept_rec"]],
+                fetch_from_here=True,
+                apply=True,
+            )
+            ver = copies.run_verify_copies(copies_dir=dd)
+            assert ver["verified"] is True
