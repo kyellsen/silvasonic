@@ -122,6 +122,10 @@ class BootBackend(abc.ABC):
     def inspect_autoboot(self) -> AutobootState:
         """Return ``'valid_a'``, ``'valid_b'``, ``'missing'``, or ``'garbage'`` (read-only)."""
 
+    def inspect_autoboot_uncached(self) -> AutobootState:
+        """Read ``autoboot.txt`` back past the kernel page cache (F5 read-back check)."""
+        return self.inspect_autoboot()
+
     @abc.abstractmethod
     def booted_slot(self) -> BootedInfo:
         """Return which slot booted and whether the firmware booted it as a trial."""
@@ -200,6 +204,15 @@ class Pi5FirmwareBootBackend(BootBackend):
         except AutobootError:
             with self._mount_bootsel(writable=False) as mnt:
                 return inspect_autoboot_file(mnt / "autoboot.txt")
+
+    def inspect_autoboot_uncached(self) -> AutobootState:
+        """Read ``autoboot.txt`` back from the medium past the page cache (F5)."""
+        if not self._manage_mounts:
+            return inspect_autoboot_file(self._mountpoint / "autoboot.txt", bypass_page_cache=True)
+        try:
+            return inspect_autoboot_fat_image(self._bootsel_device, bypass_page_cache=True)
+        except AutobootError:
+            return "garbage"
 
     def default_slot(self) -> SlotId | None:
         """Return the slot currently named by ``[all]`` in ``autoboot.txt``."""
