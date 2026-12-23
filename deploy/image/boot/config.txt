@@ -1,0 +1,21 @@
+# Silvasonic A/B slot boot configuration (ADR-0044 §5.2, §5.5).
+#
+# Both boot-a (partition 3) and boot-b (partition 4) hold identical bytes.
+# The Raspberry Pi 5 firmware selects the kernel command-line file by the
+# partition it booted from ([boot_partition=N], supported since 2025-03-10).
+# There is no bare cmdline= in [all] and no cmdline.txt on the partition, so
+# a boot partition with number N can only name root N.
+
+[all]
+arm_64bit=1
+auto_initramfs=1
+enable_uart=1
+# Firmware arms the BCM2835 hardware watchdog before starting the kernel
+# (ADR-0044 §5.5, A-12; hardware maximum ~15 s).
+kernel_watchdog_timeout=15
+
+[boot_partition=3]
+cmdline=cmdline-a.txt
+
+[boot_partition=4]
+cmdline=cmdline-b.txt

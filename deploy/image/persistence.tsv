@@ -1,0 +1,49 @@
+# Single source of truth for station persistence (ADR-0044 §5.2 and §5.3).
+#
+# Every row of ADR-0044 §5.2 ("The directories of data") and §5.3 ("The list of
+# what persists is the table below, and it is closed") is one line here.
+# scripts/build_image.py derives /etc/fstab binds, systemd mount-dependency
+# drop-ins, empty root mountpoints, and /data + /etc/machine-id seeding directly
+# from this table. Any path not listed here as persistent is volatile.
+#
+# Columns (tab-separated):
+#   adr_item        Exact row title from ADR-0044 §5.2 / §5.3
+#   kind            bind | data_only | config_path | oneshot | seeded | converted_unused | image | volatile | absent
+#   data_rel        Path relative to /data (empty when not stored on data)
+#   target_path     Absolute mountpoint or slot target path (empty when not bound/seeded)
+#   owner           Fixed account name (root, silvasonic, caddy, systemd-timesync, station)
+#   group           Fixed group name (root, silvasonic, caddy, systemd-timesync, systemd-journal, station)
+#   mode            Octal mode for directory/file seeding (empty when not on data)
+#   mount_dep_units Comma-separated host systemd units that get a generated 10-silvasonic-mounts.conf drop-in
+#   notes           Short rationale
+adr_item	kind	data_rel	target_path	owner	group	mode	mount_dep_units	notes
+Data root (`silvasonic/`)	bind	silvasonic	/var/lib/silvasonic	silvasonic	silvasonic	0755		Station data root (ADR-0056 §2.2); release units carry RequiresMountsFor=/var/lib/silvasonic
+Update state (`update/`)	data_only	update		root	root	0700		Switcher state, update log, and staged local bundles (ADR-0044 §5.2, §5.4)
+Kernel command line	image						Image boot files cmdline-a.txt and cmdline-b.txt selected by boot_partition (ADR-0044 §5.2)
+Wi-Fi profile with its key	bind	host/NetworkManager/system-connections	/etc/NetworkManager/system-connections	root	root	0700	NetworkManager.service	Saved Wi-Fi connection profiles
+NetworkManager's state and the radio's switch	bind	host/NetworkManager/state	/var/lib/NetworkManager	root	root	0755	NetworkManager.service	NetworkManager runtime/persistent state
+NetworkManager's state and the radio's switch	bind	host/rfkill	/var/lib/systemd/rfkill	root	root	0755	systemd-rfkill.service	Persisted radio kill-switch state
+Wired connection, loopback	image						NetworkManager automatic default profile; no persistent file
+Wi-Fi country	oneshot	host/wifi-country		root	root	0644	silvasonic-wifi-country.service	Applied via iw reg set before NetworkManager starts (A-7)
+SSH host keys	config_path	host/ssh		root	root	0700	ssh.service	Referenced via HostKey in /etc/ssh/sshd_config.d/50-silvasonic.conf
+SSH server settings	image						Image /etc/ssh/sshd_config.d/50-silvasonic.conf (keys only, no root login)
+Login account, its key, `sudo`	config_path	host/ssh/authorized_keys		root	root	0755	ssh.service	Referenced via AuthorizedKeysFile in /etc/ssh/sshd_config.d/50-silvasonic.conf
+Login account, its key, `sudo`	bind	host/home	/home	root	root	0755	ssh.service	Home directory tree for login account station (UID 1000)
+Host name	oneshot	host/hostname		root	root	0644	silvasonic-hostname.service	Applied before network-pre.target; image ships generic name silvasonic
+Time zone and locale	converted_unused	host/timezone		root	root	0644		Image uses UTC and C.UTF-8; conversion records previous zone here (A-8)
+`machine-id`	seeded	host/machine-id	/etc/machine-id	root	root	0444		Only file written into a slot by the switcher at install time (A-23)
+Journal	bind	host/journal	/var/log/journal	root	systemd-journal	2755	systemd-journal-flush.service	Shared persistent systemd journal under 50-silvasonic.conf cap
+Saved clock	bind	host/timesync	/var/lib/systemd/timesync	systemd-timesync	systemd-timesync	0755	systemd-timesyncd.service	Saved clock timestamp across reboots without RTC battery (ADR-0056 §2.2)
+Caddy's state	bind	host/caddy	/var/lib/caddy	caddy	caddy	0750	caddy.service	Caddy autosave and TLS state directory
+`/etc/silvasonic/**`	bind	identity	/etc/silvasonic	root	root	0755		Identity and operator settings (ADR-0056 §2.1); release units and caddy drop-in carry RequiresMountsFor=/etc/silvasonic
+Units, drop-ins, udev rule, `tmpfiles.d`, journald and Caddy drop-ins, `Caddyfile`	image						Shipped verbatim/rendered in image from release bundle; no 10-silvasonic-station.conf
+Wi-Fi watchdog	image						Installed by image build from deploy/wifi-watchdog/ until P4 retires it
+cloud-init and its seed	absent						Not installed in the image; seed stays off the device
+Remote access	absent						None in the first image (A-6); host/ gains a directory when v0.12.0 adds one
+Files of the stock image's set-up (a udev rule for the keyboard, `userconfig.service`, the override of `sshd.service`, the users' socket links, `passwd` and `group`), changed package files (`avahi-daemon.conf`, `login.defs`, `useradd`, `.bashrc`, `initramfs.conf`), package sources, `fstab`, `hosts`	image						Image ships its own clean configuration; stock setup files are not carried
+`73-usb-net-by-mac.link`	absent						Not carried; USB holds the microphone only
+cron	absent						Not installed in the image
+`/opt/silvasonic` and the installer's records	image						One release with fixed /opt/silvasonic/current link; no installer records or previous link
+Staged bundles and the model cache in root's home	absent						Not carried; models live on data
+Swap	volatile						2 GiB compressed memory swap via zram-tools; no swap file in slot (A-9)
+Packages added by hand	absent						Not installed; packages change only through the image list and lock

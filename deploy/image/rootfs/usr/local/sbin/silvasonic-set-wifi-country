@@ -1,0 +1,24 @@
+#!/bin/sh
+# Apply the persisted ISO 3166-1 alpha-2 Wi-Fi regulatory domain via `iw reg set`.
+set -eu
+
+src="${1:-/data/host/wifi-country}"
+if [ ! -f "$src" ]; then
+    exit 0
+fi
+
+country="$(tr -d ' \t\r\n' < "$src" | tr '[:lower:]' '[:upper:]')"
+if [ -z "$country" ]; then
+    exit 0
+fi
+
+case "$country" in
+    [A-Z][A-Z])
+        ;;
+    *)
+        echo "silvasonic-set-wifi-country: invalid 2-letter country code in $src" >&2
+        exit 1
+        ;;
+esac
+
+exec /usr/sbin/iw reg set "$country"

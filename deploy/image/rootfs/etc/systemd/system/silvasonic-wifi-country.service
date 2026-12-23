@@ -1,0 +1,18 @@
+# Set Wi-Fi regulatory domain from /data/host/wifi-country before NetworkManager
+# starts (ADR-0044 §5.3, A-7). Replaces cfg80211.ieee80211_regdom on the kernel
+# command line so boot images stay identical across stations.
+
+[Unit]
+Description=Apply Silvasonic persisted Wi-Fi regulatory domain
+After=local-fs.target
+Before=NetworkManager.service wpa_supplicant.service
+RequiresMountsFor=/data
+ConditionPathExists=/data/host/wifi-country
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/silvasonic-set-wifi-country /data/host/wifi-country
+
+[Install]
+WantedBy=network-pre.target

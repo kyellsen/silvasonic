@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "archives": {
+    "debian": {
+      "host": "deb.debian.org",
+      "base_url": "https://deb.debian.org/debian",
+      "security_url": "https://deb.debian.org/debian-security",
+      "suites": [
+        "trixie",
+        "trixie-updates",
+        "trixie-security"
+      ],
+      "components": [
+        "main",
+        "non-free-firmware"
+      ]
+    },
+    "raspberrypi": {
+      "host": "archive.raspberrypi.com",
+      "base_url": "https://archive.raspberrypi.com/debian",
+      "suites": [
+        "trixie"
+      ],
+      "components": [
+        "main"
+      ]
+    }
+  },
+  "architectures": {
+    "amd64": {
+      "requested": [],
+      "packages": []
+    },
+    "arm64": {
+      "requested": [],
+      "packages": []
+    }
+  }
+}
