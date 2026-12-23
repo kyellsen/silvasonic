@@ -1463,7 +1463,16 @@ def test_case_p3_rollback_to_pre_p3_and_old_installer_runs(
 
     pre_p3_files = _git_show_native_tree(LEGACY_PRE_P3_COMMIT)
     assert "deploy/native/sysusers/silvasonic.conf" not in pre_p3_files
-    pre_p3_drops = frozenset({"deploy/native/sysusers/silvasonic.conf"})
+    # The predecessor's tree as it was: P3 and P6b added two files and took one away.
+    pre_p3_drops = frozenset(
+        {
+            "deploy/native/sysusers/silvasonic.conf",
+            "deploy/native/stage2/systemd/silvasonic-memory-class.service",
+        }
+    )
+    assert not pre_p3_drops & set(pre_p3_files)
+    ram_dropin = "deploy/native/ram_dropin.py"
+    pre_p3_extras = {ram_dropin: (pre_p3_files.pop(ram_dropin), True, "other")}
 
     seed_commit = (
         box_bundles.release_prev.commit
@@ -1479,6 +1488,7 @@ def test_case_p3_rollback_to_pre_p3_and_old_installer_runs(
         new_commit=commit_pre1,
         modified_files=pre_p3_files,
         drop_files=pre_p3_drops,
+        extra_files=pre_p3_extras,
     )
     pre1_info = read_bundle_info(pre1_tb)
     extra_rel = "deploy/native/stage2/journald/60-box-pre-p3-extra.conf"
@@ -1488,9 +1498,23 @@ def test_case_p3_rollback_to_pre_p3_and_old_installer_runs(
         new_commit=commit_pre2,
         modified_files=pre_p3_files,
         drop_files=pre_p3_drops,
-        extra_files={extra_rel: (b"[Journal]\nRateLimitIntervalSec=30s\n", False, "config")},
+        extra_files={
+            **pre_p3_extras,
+            extra_rel: (b"[Journal]\nRateLimitIntervalSec=30s\n", False, "config"),
+        },
     )
     pre2_info = read_bundle_info(pre2_tb)
+
+    def assert_memory_limits_come_from(*, dropins: bool) -> None:
+        """The predecessor writes two drop-ins into /etc; P6b sets the limits at boot instead."""
+        found = station_box.exec(
+            ["find", "/etc/systemd/system", "-name", "20-silvasonic-ram.conf"], check=True
+        ).stdout.split()
+        assert len(found) == (2 if dropins else 0), found
+        unit = station_box.exec(
+            ["test", "-e", "/etc/systemd/system/silvasonic-memory-class.service"], check=False
+        )
+        assert (unit.returncode == 0) is not dropins
 
     # Pre-P3 station has both path keys plus an operator key in station.env (preserved across P3).
     orig_env = (
@@ -1510,6 +1534,7 @@ def test_case_p3_rollback_to_pre_p3_and_old_installer_runs(
     assert rc1 == 0 and doc1.get("ok") is True, f"{res1.stdout}\n{res1.stderr}"
     assert doc1.get("release_id") == pre1_info.release_id
     station_box.exec(["test", "!", "-e", "/etc/sysusers.d/silvasonic.conf"], check=True)
+    assert_memory_limits_come_from(dropins=True)
     _assert_accepted(station_box)
 
     # 2. Upgrade to P3 release_b with HEAD's install.py.
@@ -1524,6 +1549,7 @@ def test_case_p3_rollback_to_pre_p3_and_old_installer_runs(
     ).stdout.strip()
     assert dropins == "", dropins
     assert station_box.exec(["cat", "/etc/silvasonic/station.env"], check=True).stdout == orig_env
+    assert_memory_limits_come_from(dropins=False)
     _assert_accepted(station_box)
 
     # 3. Roll back to pre-P3 release 1 -> sysusers.d removed, real pre-P3 units restored, env kept.
@@ -1540,6 +1566,7 @@ def test_case_p3_rollback_to_pre_p3_and_old_installer_runs(
     ).stdout
     assert "StateDirectory=silvasonic/network-helper" in nh_unit, nh_unit
     assert station_box.exec(["cat", "/etc/silvasonic/station.env"], check=True).stdout == orig_env
+    assert_memory_limits_come_from(dropins=True)
     _assert_accepted(station_box)
 
     # 4. Run the predecessor's OWN 156a7291 install.py to install pre-P3 release 2.
@@ -1554,6 +1581,7 @@ def test_case_p3_rollback_to_pre_p3_and_old_installer_runs(
         ["test", "-f", "/etc/systemd/journald.conf.d/60-box-pre-p3-extra.conf"], check=True
     )
     assert station_box.exec(["cat", "/etc/silvasonic/station.env"], check=True).stdout == orig_env
+    assert_memory_limits_come_from(dropins=True)
     _assert_accepted(station_box)
 
     # 5. Re-upgrade to P3 release_b -> sysusers.d returns, pre2's extra file cleaned, env kept.
@@ -1570,4 +1598,5 @@ def test_case_p3_rollback_to_pre_p3_and_old_installer_runs(
         ["test", "!", "-e", "/etc/systemd/journald.conf.d/60-box-pre-p3-extra.conf"], check=True
     )
     assert station_box.exec(["cat", "/etc/silvasonic/station.env"], check=True).stdout == orig_env
+    assert_memory_limits_come_from(dropins=False)
     _assert_accepted(station_box)
