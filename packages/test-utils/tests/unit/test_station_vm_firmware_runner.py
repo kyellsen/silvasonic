@@ -70,12 +70,15 @@ class TestFirmwareQemuCommandAndQmpClassification:
             watchdog_enabled=True,
         )
         assert cmd_wd[0] == "qemu-system-x86_64"
+        # Live run 1: `pc` (not `q35`, which adds a second iTCO watchdog).
+        assert cmd_wd[cmd_wd.index("-machine") + 1] == "pc"
         assert "-kernel" in cmd_wd and cmd_wd[cmd_wd.index("-kernel") + 1] == str(kernel)
         assert "-initrd" in cmd_wd and cmd_wd[cmd_wd.index("-initrd") + 1] == str(initrd)
         assert "-append" in cmd_wd
         assert "-action" in cmd_wd and "reboot=shutdown" in cmd_wd
         assert "watchdog=poweroff" in cmd_wd
-        assert "i6300esb" in cmd_wd
+        # Exactly one watchdog device when enabled, none when disabled.
+        assert cmd_wd.count("i6300esb") == 1
         assert "pvpanic-pci" in cmd_wd
         # Review 2 M1: pvpanic must report GUEST_PANICKED without ending QEMU so panic= is tested.
         assert "panic=none" in cmd_wd
@@ -83,7 +86,7 @@ class TestFirmwareQemuCommandAndQmpClassification:
         assert any(f"path={bootctl}" in arg for arg in cmd_wd)
         assert any(f"file={disk},if=virtio,format=raw,cache=writeback" == arg for arg in cmd_wd)
 
-        # Control (R4): watchdog_enabled=False omits i6300esb and watchdog action.
+        # Control (R4): watchdog_enabled=False omits i6300esb and watchdog action, still on `pc`.
         cmd_no_wd = build_firmware_qemu_cmd(
             arch="amd64",
             disk_path=disk,
@@ -98,6 +101,7 @@ class TestFirmwareQemuCommandAndQmpClassification:
             watchdog_enabled=False,
             disk_cache="none",
         )
+        assert cmd_no_wd[cmd_no_wd.index("-machine") + 1] == "pc"
         assert "i6300esb" not in cmd_no_wd
         assert "watchdog=poweroff" not in cmd_no_wd
         assert "-initrd" not in cmd_no_wd
@@ -240,6 +244,37 @@ class TestFirmwareQemuCommandAndQmpClassification:
         )
         with pytest.raises(BootloaderError, match="initramfs"):
             vm._prepare_boot_artifacts(plan_no_initrd, qemu_bin="/usr/bin/qemu-system-x86_64")
+
+    def test_wait_for_panic_detects_qmp_event_or_serial_log_and_fails_when_absent(
+        self, tmp_path: Path
+    ) -> None:
+        """Live run 4: panic=0 control must prove the kernel actually panicked before stay-up."""
+        disk = tmp_path / "disk.raw"
+        disk.write_bytes(b"\x00" * 4096)
+        vm = FirmwareStationVm(
+            disk,
+            work_dir=tmp_path / "panic-check",
+            ssh_key=tmp_path / "id_ed25519",
+            arch="amd64",
+        )
+
+        # Neither QMP event nor serial log panic -> fails loudly.
+        vm.serial_log.write_text("booted ok\n", encoding="utf-8")
+        with pytest.raises(VmError, match="panic"):
+            vm.wait_for_panic(timeout=0.15)
+
+        # Serial log records Kernel panic -> detected cleanly.
+        vm.serial_log.write_text("[   5.12] Kernel panic - not syncing: SysRq\n", encoding="utf-8")
+        assert vm.wait_for_panic(timeout=0.5) == "serial"
+
+        # QMP GUEST_PANICKED event -> detected cleanly even without serial line.
+        vm.serial_log.write_text("booted ok\n", encoding="utf-8")
+
+        class _FakeMon:
+            events = ({"event": "GUEST_PANICKED", "data": {"action": "none"}},)
+
+        with patch.object(vm, "_qmp_monitor", _FakeMon()):
+            assert vm.wait_for_panic(timeout=0.5) == "qmp"
 
 
 class TestHostOpenTimeoutWatchdogAndShortSockets:

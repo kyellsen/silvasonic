@@ -16,7 +16,12 @@ Covers ab3a R5, R7 (pure helpers), R8, and guest asset Python 3.13 compatibility
 from __future__ import annotations
 
 import ast
+import errno
+import json
+import sys
 from pathlib import Path
+from typing import Any
+from unittest.mock import patch
 
 import pytest
 from silvasonic.test_utils.station_vm.assets.vm_extent_fill import (
@@ -28,6 +33,7 @@ from silvasonic.test_utils.station_vm.assets.vm_extent_fill import (
 from silvasonic.test_utils.station_vm.errors import VM_ASSETS_DIR, VmError
 from silvasonic.test_utils.station_vm.legacy_station import (
     LegacyStationSpec,
+    build_legacy_station_disk,
     ensure_fixed_ssh_host_keys,
     render_legacy_cmdline,
     render_legacy_config_txt,
@@ -114,6 +120,88 @@ class TestLegacyStationSpecAndRenderers:
             assert "PRIVATE KEY" in priv, algo
             assert pub.startswith(("ssh-ed25519 ", "ecdsa-sha2-", "ssh-rsa ")), algo
 
+    def test_build_legacy_station_disk_parses_indented_multiline_install_py_json(
+        self, tmp_path: Path
+    ) -> None:
+        """Live run 2: install.py emits pretty-printed multi-line JSON; parser must accept it."""
+        from silvasonic.test_utils.station_box.bundle import BundleInfo, DerivedBundleSet
+        from silvasonic.test_utils.station_vm.bundles import VmBundleSet
+        from silvasonic.test_utils.station_vm.vm import VmCommandResult
+
+        tar_a = tmp_path / "silvasonic-0.9.5+11111111-linux-amd64.tar.zst"
+        tar_a.write_bytes(b"tar")
+        models_cache = tmp_path / "models"
+        models_cache.mkdir()
+        rel_a = BundleInfo(
+            tarball_path=tar_a,
+            version="0.9.5",
+            commit="1111111122222222333333334444444455555555",
+            release_id="0.9.5+11111111",
+            min_schema_version=7,
+            target_arch="x86_64",
+        )
+        bundles = VmBundleSet(
+            box_bundles=DerivedBundleSet(
+                base_bundle=tar_a,
+                models_cache=models_cache,
+                release_a=rel_a,
+                release_b=rel_a,
+                release_b_failing=rel_a,
+                release_b_schema=rel_a,
+                release_prev=None,
+            ),
+            release_b_slow_schema=rel_a,
+        )
+
+        # Real install.py output is indented across multiple lines.
+        indented_install_json = (
+            json.dumps({"ok": True, "release_id": rel_a.release_id, "action": "install"}, indent=2)
+            + "\n"
+        )
+
+        class _FakeVm:
+            def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+                pass
+
+            def start(self, **_kwargs: Any) -> None:
+                pass
+
+            def copy_in(self, *_args: Any, **_kwargs: Any) -> None:
+                pass
+
+            def write_file(self, *_args: Any, **_kwargs: Any) -> None:
+                pass
+
+            def exec(self, cmd: list[str], **_kwargs: Any) -> VmCommandResult:
+                if any("caddy" in part for part in cmd):
+                    return VmCommandResult(tuple(cmd), 0, "$2a$14$hash\n", "")
+                if any("install.py" in part for part in cmd):
+                    return VmCommandResult(tuple(cmd), 0, indented_install_json, "")
+                return VmCommandResult(tuple(cmd), 0, "", "")
+
+            def shutdown(self, **_kwargs: Any) -> None:
+                pass
+
+            def close(self) -> None:
+                pass
+
+        with (
+            patch("silvasonic.test_utils.station_vm.legacy_station.StationVm", _FakeVm),
+            patch("silvasonic.test_utils.station_vm.legacy_station.FirmwareStationVm", _FakeVm),
+        ):
+            built = build_legacy_station_disk(
+                tmp_path / "legacy.raw",
+                base_image=tmp_path / "base.qcow2",
+                ssh_key=tmp_path / "id_ed25519",
+                bundles=bundles,
+                work_dir=tmp_path / "work",
+                arch="amd64",
+                spec=LegacyStationSpec(
+                    disk_size_gib=8.0, fill_fraction=0.0, tail_fill_fraction=0.0
+                ),
+            )
+        assert built.release_id == rel_a.release_id
+
 
 class TestUnwrittenExtentFillPlannerAndFiemap:
     """R5: unwritten-extent fill hits overall fill and tail fill with minimal host blocks."""
@@ -146,6 +234,37 @@ class TestUnwrittenExtentFillPlannerAndFiemap:
         extents = read_fiemap_extents(probe)
         assert extents, "expected at least one extent reported by FS_IOC_FIEMAP"
         assert sum(ext.length for ext in extents) >= size
+
+    def test_fiemap_test_skips_on_tmpfs_eopnotsupp_and_raises_on_ext4_or_btrfs(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Live run 3: EOPNOTSUPP skips only on tmpfs, never on ext4 or btrfs."""
+        eopnotsupp = OSError(errno.EOPNOTSUPP, "Operation not supported")
+        resolved_dir = str(tmp_path.resolve())
+        mod = sys.modules[__name__]
+
+        monkeypatch.setattr(
+            mod, "read_fiemap_extents", lambda *_a, **_kw: (_ for _ in ()).throw(eopnotsupp)
+        )
+        monkeypatch.setattr(
+            mod,
+            "_mounts_text",
+            lambda: f"tmpfs {resolved_dir} tmpfs rw,nosuid,nodev 0 0\n",
+            raising=False,
+        )
+        with pytest.raises(pytest.skip.Exception, match="tmpfs"):
+            self.test_fallocate_unwritten_and_fiemap_on_scratch_file(tmp_path)
+
+        for fs_type in ("ext4", "btrfs"):
+            monkeypatch.setattr(
+                mod,
+                "_mounts_text",
+                lambda ft=fs_type: f"/dev/nvme0n1p2 {resolved_dir} {ft} rw 0 0\n",
+                raising=False,
+            )
+            with pytest.raises(OSError) as exc_info:
+                self.test_fallocate_unwritten_and_fiemap_on_scratch_file(tmp_path)
+            assert exc_info.value.errno == errno.EOPNOTSUPP
 
 
 class TestTrivialSlotsLayoutAndDocsAndAssets:
