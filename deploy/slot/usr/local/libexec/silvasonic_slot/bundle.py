@@ -21,7 +21,7 @@ import stat
 import subprocess
 import tarfile
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Generator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -514,7 +514,7 @@ _SYS_IOPRIO_GET: dict[str, int] = {"x86_64": 252, "aarch64": 31}
 
 
 @contextlib.contextmanager
-def _low_io_priority() -> Iterator[None]:
+def _low_io_priority() -> Generator[None]:
     """Best-effort lowest best-effort I/O priority during slot image streaming (ADR-0044 §5.4).
 
     Aligns image streaming with the analysis workers' I/O weight (1/20 of capture)

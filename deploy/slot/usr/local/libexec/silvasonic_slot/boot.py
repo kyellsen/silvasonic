@@ -17,7 +17,7 @@ import abc
 import contextlib
 import struct
 import subprocess
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -171,7 +171,7 @@ class Pi5FirmwareBootBackend(BootBackend):
         self._manage_mounts = manage_mounts
 
     @contextlib.contextmanager
-    def _mount_bootsel(self, *, writable: bool) -> Iterator[Path]:
+    def _mount_bootsel(self, *, writable: bool) -> Generator[Path]:
         if not self._manage_mounts:
             yield self._mountpoint
             return

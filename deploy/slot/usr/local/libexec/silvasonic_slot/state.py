@@ -201,8 +201,10 @@ class SlotState:
         raw_slots = data.get("slots")
         if not isinstance(raw_slots, dict):
             raw_slots = {}
-        slot_a_raw = raw_slots.get("a") if isinstance(raw_slots.get("a"), dict) else {}
-        slot_b_raw = raw_slots.get("b") if isinstance(raw_slots.get("b"), dict) else {}
+        slot_a_val = raw_slots.get("a")
+        slot_b_val = raw_slots.get("b")
+        slot_a_raw: dict[str, Any] = slot_a_val if isinstance(slot_a_val, dict) else {}
+        slot_b_raw: dict[str, Any] = slot_b_val if isinstance(slot_b_val, dict) else {}
         raw_pending = data.get("pending_trial")
         pending = PendingTrial.from_dict(raw_pending) if isinstance(raw_pending, dict) else None
         return cls(

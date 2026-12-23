@@ -14,7 +14,7 @@ import shutil
 import stat
 import subprocess
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -243,7 +243,7 @@ class SlotSwitcher:
         return _default_free_space_bytes(path)
 
     @contextlib.contextmanager
-    def _mount_slot_root(self, slot: SlotId, *, writable: bool) -> Iterator[Path]:
+    def _mount_slot_root(self, slot: SlotId, *, writable: bool) -> Generator[Path]:
         if self._cfg.slot_root_provider is not None:
             yield self._cfg.slot_root_provider(slot)
             return
