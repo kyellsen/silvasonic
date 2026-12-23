@@ -26,12 +26,14 @@ Standard library only (Python 3.12+).
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import csv
 import dataclasses
 import datetime as dt
 import email.utils
 import gzip
 import hashlib
+import inspect
 import io
 import json
 import lzma
@@ -58,7 +60,6 @@ DEFAULT_CONFIG_TXT = DEPLOY_IMAGE_DIR / "boot" / "config.txt"
 DEFAULT_SLOT_KEYRING = DEPLOY_IMAGE_DIR / "keyring" / "slot-keyring.pem"
 DEFAULT_DEBIAN_KEYRING = DEPLOY_IMAGE_DIR / "keyrings" / "debian-archive-keyring.gpg"
 DEFAULT_RPI_KEYRING = DEPLOY_IMAGE_DIR / "keyrings" / "raspberrypi-archive-keyring.gpg"
-CONTAINER_DEBIAN_KEYRING = Path("/usr/share/keyrings/debian-archive-keyring.gpg")
 
 #: Local builder container tag imported from locked Debian 13 ``.deb`` files (M1).
 #: Zero ``docker.io`` pull and zero ``apt-get`` outside ``ArchiveFetcher``.
@@ -1562,7 +1563,7 @@ class _AllowlistedRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 def _default_url_opener(url: str) -> bytes:
-    validate_archive_url(url)
+    # A mirror is the operator's own choice and may be plain HTTP: its files are checked by digest.
     opener = urllib.request.build_opener(_AllowlistedRedirectHandler)
     req = urllib.request.Request(url, headers={"User-Agent": "silvasonic-build-image/1"})
     with opener.open(req, timeout=60) as resp:
@@ -1579,9 +1580,15 @@ class ArchiveFetcher:
         offline: bool = False,
         url_opener: Callable[[str], bytes] | None = None,
         gpgv_bin: str = "gpgv",
+        debian_mirror: str | None = None,
         log: Callable[[str], None] = print,
     ) -> None:
-        """Initialize the archive fetcher with cache directory and offline policy."""
+        """Initialize the archive fetcher with cache directory and offline policy.
+
+        ``debian_mirror`` serves only files whose SHA-256 the signed metadata or the lock already
+        names; the metadata itself always comes from the archive.
+        """
+        self._mirror = debian_mirror.rstrip("/") if debian_mirror else None
         self.cache_dir = cache_dir
         self.offline = offline
         self._opener = url_opener if url_opener is not None else _default_url_opener
@@ -1618,7 +1625,22 @@ class ArchiveFetcher:
         if self.offline:
             raise ImageBuildError(f"Cache miss in --offline mode for {url} ({cached})")
 
-        data = self._opener(url)
+        debian_base = f"{ALLOWED_ARCHIVES['debian'].base_url}/"
+        data: bytes | None = None
+        if self._mirror and expected_sha256 is not None and url.startswith(debian_base):
+            mirror_url = f"{self._mirror}/{url.removeprefix(debian_base)}"
+            try:
+                candidate = self._opener(mirror_url)
+            except OSError as exc:
+                self._log(f"mirror: {mirror_url}: {exc}; asking {host}")
+            else:
+                if hashlib.sha256(candidate).hexdigest() == expected_sha256.lower():
+                    data, url = candidate, mirror_url
+                    host = urllib.parse.urlparse(mirror_url).hostname or host
+                else:
+                    self._log(f"mirror: {mirror_url} has other content; asking {host}")
+        if data is None:
+            data = self._opener(url)
         if expected_sha256 is not None:
             actual = hashlib.sha256(data).hexdigest()
             if actual != expected_sha256.lower():
@@ -1706,6 +1728,11 @@ class ArchiveFetcher:
                 f"Size mismatch for {pkg.name} ({url}): got {len(data)}, expected {pkg.size}"
             )
         return self.cache_dir / cache_rel
+
+    def fetch_package_debs(self, pkgs: Sequence[LockedPackage]) -> list[Path]:
+        """Fetch several ``.deb`` files at once and return their paths in the given order."""
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            return list(pool.map(self.fetch_package_deb, pkgs))
 
 
 def resolve_packages_from_archives(
@@ -2143,7 +2170,13 @@ def check_fstab_with_generator(
             text = unit_file.read_text(encoding="utf-8")
             if "Before=local-fs.target" not in text:
                 violations.append(f"{unit_name} missing Before=local-fs.target")
-            if "RequiresMountsFor=" not in text or "/data" not in text:
+            mounts_for = [
+                path
+                for line in text.splitlines()
+                if line.startswith("RequiresMountsFor=")
+                for path in line.partition("=")[2].split()
+            ]
+            if "/data" not in mounts_for:
                 violations.append(f"{unit_name} missing RequiresMountsFor=/data")
 
         data_unit = normal / "data.mount"
@@ -2713,7 +2746,16 @@ def ensure_builder_image(
     image_tag: str = BUILDER_IMAGE_TAG,
     runner: Callable[..., Any] = subprocess.run,
 ) -> str:
-    """Import ``BUILDER_IMAGE_TAG`` locally from locked Debian 13 ``.deb`` files (M1)."""
+    """Import the builder image from locked Debian 13 ``.deb`` files (M1) and return its tag.
+
+    The tag carries a digest of the packages and of the code that unpacks them, so an image of
+    another lock is never reused.
+    """
+    digest = hashlib.sha256(inspect.getsource(build_builder_tar_from_debs).encode())
+    for deb in sorted(builder_deb_paths, key=lambda p: p.name):
+        with deb.open("rb") as fh:
+            digest.update(hashlib.file_digest(fh, "sha256").digest())
+    image_tag = f"{image_tag}-{digest.hexdigest()[:12]}"
     check = runner(
         [runtime, "image", "exists", image_tag],
         capture_output=True,
@@ -2734,29 +2776,6 @@ def ensure_builder_image(
         if tar_path.exists():
             tar_path.unlink()
     return image_tag
-
-
-def resolve_archive_keyrings(
-    *,
-    arch: str,
-    debian_keyring: Path,
-    rpi_keyring: Path,
-    cache_dir: Path,
-) -> dict[str, Path]:
-    """Locate archive GPG keyrings from repo, host, or local cache (M1, M3)."""
-    _require_profile(arch)
-    debian_kr = debian_keyring
-    if not debian_kr.is_file():
-        if CONTAINER_DEBIAN_KEYRING.is_file():
-            debian_kr = CONTAINER_DEBIAN_KEYRING
-        else:
-            cached_kr = cache_dir / "keyrings" / "debian-archive-keyring.gpg"
-            if cached_kr.is_file():
-                debian_kr = cached_kr
-    return {
-        "debian": debian_kr,
-        "raspberrypi": rpi_keyring,
-    }
 
 
 def detect_container_runtime(preferred: str = "auto") -> str:
@@ -2781,6 +2800,7 @@ def build_container_command(
     arch: str,
     slot_keyring: Path | None = None,
     extra_args: Sequence[str] = (),
+    image_tag: str = BUILDER_IMAGE_TAG,
 ) -> list[str]:
     """Build the rootless container command running offline root assembly inside Debian 13."""
     _require_profile(arch)
@@ -2803,7 +2823,7 @@ def build_container_command(
         cmd.extend(["-v", f"{slot_keyring.resolve()}:/work/slot-keyring.pem:ro,z"])
     cmd.extend(
         [
-            BUILDER_IMAGE_TAG,
+            image_tag,
             "python3",
             "/work/repo/scripts/build_image.py",
             "--in-container",
@@ -3148,6 +3168,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="GPG keyring verifying archive.raspberrypi.com InRelease signatures.",
     )
     parser.add_argument(
+        "--debian-mirror",
+        metavar="URL",
+        help="Debian mirror to ask first for files whose SHA-256 is already known, e.g. "
+        "http://ftp.nl.debian.org/debian. Signed metadata always comes from deb.debian.org.",
+    )
+    parser.add_argument(
         "--container-runtime",
         choices=("auto", "podman", "docker"),
         default="auto",
@@ -3182,13 +3208,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"OK: {args.check_root} passed all static slot-image checks ({args.arch})")
             return 0
 
-        if args.bundle is None:
-            raise ImageBuildError("--bundle is required to build a slot image")
-        if not args.bundle.is_file():
-            raise ImageBuildError(f"Release bundle not found: {args.bundle}")
+        if not args.update_lock:
+            if args.bundle is None:
+                raise ImageBuildError("--bundle is required to build a slot image")
+            if not args.bundle.is_file():
+                raise ImageBuildError(f"Release bundle not found: {args.bundle}")
+        elif args.offline:
+            raise ImageBuildError("--update-lock needs the archives; it excludes --offline")
 
         requested = load_package_list(DEFAULT_PACKAGES_FILE, args.arch)
-        fetcher = ArchiveFetcher(args.cache_dir, offline=args.offline)
+        fetcher = ArchiveFetcher(
+            args.cache_dir, offline=args.offline, debian_mirror=args.debian_mirror
+        )
 
         if args.offline:
             lock_data = load_package_lock(DEFAULT_LOCK_FILE)
@@ -3202,12 +3233,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     f"No locked packages for {args.arch} in {DEFAULT_LOCK_FILE} in --offline mode"
                 )
         else:
-            keyrings = resolve_archive_keyrings(
-                arch=args.arch,
-                debian_keyring=args.debian_keyring,
-                rpi_keyring=args.rpi_keyring,
-                cache_dir=args.cache_dir,
-            )
+            keyrings = {"debian": args.debian_keyring, "raspberrypi": args.rpi_keyring}
             resolved = resolve_packages_from_archives(
                 fetcher,
                 arch=args.arch,
@@ -3231,15 +3257,23 @@ def main(argv: Sequence[str] | None = None) -> int:
             builder_resolved=builder_resolved,
             update_lock=args.update_lock,
         )
+        if args.update_lock:
+            print(f"Wrote {DEFAULT_LOCK_FILE}: review and commit it, then build without the flag.")
+            return 0
 
         # Fetch all locked target and builder .deb files strictly via ArchiveFetcher (M1, R2).
-        for pkg in resolved:
-            fetcher.fetch_package_deb(pkg)
-        builder_deb_paths = [fetcher.fetch_package_deb(pkg) for pkg in builder_resolved]
+        fetcher.fetch_package_debs(resolved)
+        builder_deb_paths = fetcher.fetch_package_debs(builder_resolved)
 
         args.output_dir.mkdir(parents=True, exist_ok=True)
         runtime = detect_container_runtime(args.container_runtime)
-        ensure_builder_image(
+        if not args.slot_keyring.is_file():
+            print(
+                f"WARNING: no certificate at {args.slot_keyring}: the switcher in this image "
+                "refuses every slot bundle",
+                file=sys.stderr,
+            )
+        image_tag = ensure_builder_image(
             runtime,
             builder_deb_paths=builder_deb_paths,
             arch=args.arch,
@@ -3253,6 +3287,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             cache_dir=args.cache_dir,
             arch=args.arch,
             slot_keyring=args.slot_keyring if args.slot_keyring.is_file() else None,
+            image_tag=image_tag,
         )
         subprocess.run(cmd, check=True)
         return 0

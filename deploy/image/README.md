@@ -38,9 +38,10 @@ Both architectures build the exact same root filesystem, persistence table, stat
 - **Common packages:** `deploy/image/packages.txt`
 - **Lock file:** `deploy/image/packages.lock` (records `name`, `version`, `arch`, `archive`, `filename`, `size`, and `sha256` per architecture).
 - **Strict lock check:** a build without `--update-lock` fails immediately and prints every added, removed, or changed package whenever the resolved set differs from `deploy/image/packages.lock`.
-- **Updating the lock:** pass `--update-lock` to resolve against the signed archives, verify signatures and SHA-256 digests, and write a new `deploy/image/packages.lock` for review and commit.
+- **Updating the lock:** `--update-lock` resolves against the signed archives, writes a new `deploy/image/packages.lock` and stops. No image is built from a lock that is not committed.
 - **Allowed archives:** strictly `deb.debian.org` (Debian 13 `trixie`, `trixie-updates`, `trixie-security`) and `archive.raspberrypi.com` (`trixie`, `arm64` only). Every network download prints `download: host=<host> size=<bytes> url=<url>`.
-- **Offline rebuilds:** once `--cache-dir` holds the verified `.deb` files matching `packages.lock`, pass `--offline` (or run again with the same cache) to build with zero network requests.
+- **Offline rebuilds:** once `--cache-dir` holds the verified `.deb` files matching `packages.lock`, pass `--offline` to build with zero network requests. Without the flag a build asks the archives again and fails when they have moved on from the lock.
+- **A faster mirror:** `--debian-mirror http://ftp.nl.debian.org/debian` is asked first for files whose SHA-256 the signed metadata or the lock already names. The metadata itself, and every file the mirror lacks or has with other content, comes from `deb.debian.org`.
 
 ## Persistence Single Source of Truth (AS-IS)
 
@@ -56,20 +57,18 @@ Any path not listed as persistent in `deploy/image/persistence.tsv` is volatile.
 
 > **Prerequisite (ADR-0044 §5.8 P6b):** The Stage 2 release bundle passed to `--bundle` must include package **P6b** (workers' memory class at boot). Before P6b lands, `install.py --root` refuses to install into a root that has no `/proc/meminfo`.
 
-Prerequisites: a P6b-capable Stage 2 `amd64` release bundle (`just release-local --stage 2 --build-venv` or an existing `.tar.zst`), Debian's archive keyring (`deploy/image/keyrings/debian-archive-keyring.gpg` or `/usr/share/keyrings/debian-archive-keyring.gpg`), and rootless `podman` (or `docker`).
+Prerequisites: a P6b-capable Stage 2 `amd64` release bundle (`just release-local --stage 2 --build-venv` or an existing `.tar.zst`), and rootless `podman` (or `docker`).
 
-1. First build (populates `deploy/image/packages.lock` for `amd64` and fills `.tmp/image-cache`):
+1. Only when `packages.txt` changed or the archives have moved on: write the lock, review `git diff deploy/image/packages.lock` and commit it.
 
 ```bash
-just image-vm --bundle .tmp/releases/silvasonic-*-linux-amd64.tar.zst --update-lock
+just image-vm --update-lock
 ```
 
-Review `git diff deploy/image/packages.lock` and commit the updated lock.
-
-2. Locked online or offline rebuild (reuses `.tmp/image-cache`, zero network with `--offline`):
+2. Build. The first build fills `.tmp/image-cache`; later ones take `--offline`.
 
 ```bash
-just image-vm --bundle .tmp/releases/silvasonic-*-linux-amd64.tar.zst --offline
+just image-vm --bundle .tmp/releases/silvasonic-*-linux-amd64.tar.zst
 ```
 
 Outputs are written to `.tmp/images/vm/` (`boot.img`, `root.img`, `image-manifest.json`), and both image sizes are printed against the 512 MiB boot partition and 6 GiB A-3 root cap.

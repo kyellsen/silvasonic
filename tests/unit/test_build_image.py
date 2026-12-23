@@ -410,7 +410,21 @@ class TestR1ImageAssembly:
             work_dir=tmp_path / "bwork",
             runner=fake_run,
         )
-        assert tag == build_image.BUILDER_IMAGE_TAG
+        assert tag.startswith(f"{build_image.BUILDER_IMAGE_TAG}-")
+
+        # L3: other locked packages are another image; a stale one is never reused.
+        other_deb = _make_synthetic_deb(
+            tmp_path / "mtools_4.1_amd64.deb",
+            {"usr/bin/mcopy": b"#!/bin/sh\nexit 1\n"},
+        )
+        other_tag = build_image.ensure_builder_image(
+            "podman",
+            builder_deb_paths=[other_deb],
+            arch="amd64",
+            work_dir=tmp_path / "bwork",
+            runner=lambda cmd, **_kwargs: subprocess.CompletedProcess(cmd, 0, b"", b""),
+        )
+        assert other_tag != tag
         import_cmds = [c for c in invoked if len(c) >= 2 and c[1] == "import"]
         assert len(import_cmds) == 1, invoked
         assert not any(c[1] in {"build", "pull"} for c in invoked), invoked
@@ -722,36 +736,92 @@ class TestR2PackagesLockAndArchives:
         assert redirected is not None
         assert redirected.full_url == "https://deb.debian.org/debian/dists/trixie/Release"
 
-    def test_debian_keyring_lookup_uses_repo_host_or_cache_without_hidden_container_pull(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    def test_debian_keyring_is_committed_and_holds_debians_trixie_keys(self) -> None:
+        """L5: the trust anchor lies in the repository and is not looked for anywhere else."""
+        assert build_image.DEFAULT_DEBIAN_KEYRING.is_file()
+        gpg = shutil.which("gpg")
+        if gpg is None:
+            pytest.skip("gpg not on PATH")
+        proc = subprocess.run(
+            [gpg, "--show-keys", "--with-colons", str(build_image.DEFAULT_DEBIAN_KEYRING)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            pytest.skip(f"gpg cannot run here: {proc.stderr.strip()}")
+        fingerprints = {
+            line.split(":")[9] for line in proc.stdout.splitlines() if line.startswith("fpr:")
+        }
+        assert {
+            "04B54C3CDCA79751B16BC6B5225629DF75B188BD",
+            "5E04A1E3223A19A20706E20F9904613D4CCE68C6",
+            "41587F7DB8C774BCCF131416762F67A0B2C39DE4",
+        } <= fingerprints
+
+    def test_mirror_serves_only_files_whose_digest_is_already_known(self, tmp_path: Path) -> None:
+        """Signed metadata comes from the archive itself; a bad or silent mirror is passed over."""
+        good, evil = b"the real file", b"something else"
+        origin = "https://deb.debian.org/debian/pool/a.deb"
+        mirrored = "http://mirror.example/debian/pool/a.deb"
+        calls: list[str] = []
+        answers: dict[str, bytes] = {origin: good, mirrored: good}
+
+        def opener(url: str) -> bytes:
+            calls.append(url)
+            return answers.get(url, good)
+
+        def fetch(cache: str, url: str, sha: str | None) -> bytes:
+            fetcher = build_image.ArchiveFetcher(
+                tmp_path / cache,
+                url_opener=opener,
+                debian_mirror="http://mirror.example/debian/",
+                log=lambda _line: None,
+            )
+            data, _ = fetcher.fetch_bytes(url, cache_rel=Path("f"), expected_sha256=sha)
+            return bytes(data)
+
+        sha = hashlib.sha256(good).hexdigest()
+        assert fetch("a", origin, sha) == good
+        assert calls == [mirrored]
+
+        calls.clear()
+        answers[mirrored] = evil
+        assert fetch("b", origin, sha) == good
+        assert calls == [mirrored, origin]
+
+        calls.clear()
+        inrelease = "https://deb.debian.org/debian/dists/trixie/InRelease"
+        fetch("c", inrelease, None)
+        security = "https://deb.debian.org/debian-security/pool/updates/b.deb"
+        fetch("d", security, sha)
+        assert calls == [inrelease, security]
+
+    def test_update_lock_writes_the_lock_and_builds_nothing(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
     ) -> None:
-        """M1/M3: keyring lookup uses repo, host, or local cache and never pulls a third source."""
-        missing_repo_kr = tmp_path / "no-repo-debian.gpg"
-        host_kr = tmp_path / "host-debian.gpg"
-        host_kr.write_bytes(b"HOST-DEBIAN-KEYRING")
-        cache_dir = tmp_path / "cache"
-
-        monkeypatch.setattr(build_image, "CONTAINER_DEBIAN_KEYRING", host_kr)
-        keyrings = build_image.resolve_archive_keyrings(
+        """L6: an image is never built from a lock nobody has committed."""
+        pkg = build_image.LockedPackage(
+            name="zstd",
+            version="1",
             arch="amd64",
-            debian_keyring=missing_repo_kr,
-            rpi_keyring=tmp_path / "no-rpi.gpg",
-            cache_dir=cache_dir,
+            archive="debian",
+            filename="pool/z.deb",
+            size=1,
+            sha256="0" * 64,
         )
-        assert keyrings["debian"] == host_kr
+        lock = tmp_path / "packages.lock"
+        monkeypatch.setattr(build_image, "DEFAULT_LOCK_FILE", lock)
+        monkeypatch.setattr(build_image, "resolve_packages_from_archives", lambda *_a, **_k: (pkg,))
 
-        # When neither repo nor host keyring exists, falls back to cache_dir/keyrings if present.
-        host_kr.unlink()
-        cached_kr = cache_dir / "keyrings" / "debian-archive-keyring.gpg"
-        cached_kr.parent.mkdir(parents=True, exist_ok=True)
-        cached_kr.write_bytes(b"CACHED-DEBIAN-KEYRING")
-        keyrings2 = build_image.resolve_archive_keyrings(
-            arch="amd64",
-            debian_keyring=missing_repo_kr,
-            rpi_keyring=tmp_path / "no-rpi.gpg",
-            cache_dir=cache_dir,
-        )
-        assert keyrings2["debian"] == cached_kr
+        def forbidden(*_args: Any, **_kwargs: Any) -> Any:
+            raise AssertionError("--update-lock must not download packages or start a container")
+
+        monkeypatch.setattr(build_image.ArchiveFetcher, "fetch_package_deb", forbidden)
+        monkeypatch.setattr(build_image, "detect_container_runtime", forbidden)
+        assert build_image.main(["--arch", "amd64", "--update-lock"]) == 0
+        assert json.loads(lock.read_text())["architectures"]["amd64"]["packages"]
+        assert "commit" in capsys.readouterr().out
 
     def test_online_mode_refetches_inrelease_and_rejects_expired_valid_until(
         self, tmp_path: Path
