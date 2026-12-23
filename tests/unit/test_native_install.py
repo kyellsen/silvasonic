@@ -16,7 +16,6 @@ import io
 import json
 import os
 import platform
-import pwd
 import stat
 import subprocess
 import sys
@@ -274,6 +273,7 @@ def _build_test_tarball(
     (native / "systemd").mkdir(parents=True, exist_ok=True)
     (native / "udev").mkdir(parents=True, exist_ok=True)
     (native / "tmpfiles").mkdir(parents=True, exist_ok=True)
+    (native / "sysusers").mkdir(parents=True, exist_ok=True)
     for s in ("install.py", "accept_recorder.py"):
         p = native / s
         p.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
@@ -286,7 +286,14 @@ def _build_test_tarball(
         (native / "systemd" / extra_name).write_text(extra_body, encoding="utf-8")
     (native / "udev" / "90-silvasonic-recorder.rules").write_text(udev_content, encoding="utf-8")
     (native / "tmpfiles" / "silvasonic.conf").write_text(
-        "d /run/silvasonic 0755 silvasonic silvasonic -\n", encoding="utf-8"
+        "d /run/silvasonic 0755 silvasonic silvasonic -\n"
+        "d /var/lib/silvasonic :0755 :silvasonic :silvasonic -\n"
+        "d /var/lib/silvasonic/recorder :0755 :silvasonic :silvasonic -\n",
+        encoding="utf-8",
+    )
+    (native / "sysusers" / "silvasonic.conf").write_text(
+        'u silvasonic 450 "Silvasonic Station Service" /var/lib/silvasonic /usr/sbin/nologin\n',
+        encoding="utf-8",
     )
 
     bin_path = _make_fake_recorder_binary(
@@ -494,7 +501,7 @@ sys.exit(0)
 """,
     )
 
-    for simple_tool in ("udevadm", "systemd-tmpfiles"):
+    for simple_tool in ("udevadm", "systemd-tmpfiles", "systemd-sysusers"):
         _write_exec(
             simple_tool,
             f"""
@@ -626,6 +633,32 @@ class TestNativeInstaller:
         assert out2["ok"] is True
         assert out2["changed"] is False
         assert env_file.read_text(encoding="utf-8").splitlines() == lines
+
+    def test_init_env_refuses_paths_an_existing_file_does_not_carry(self, tmp_path: Path) -> None:
+        """An operator-only file cannot make a host deviate without saying so (ADR-0056 §2.6)."""
+        root, _ = _setup_station_root(tmp_path)
+        bin_dir, _, _ = _install_fake_tools(tmp_path, root=root)
+        env_file = root / "etc" / "silvasonic" / "station.env"
+        env_file.parent.mkdir(parents=True, exist_ok=True)
+        env_file.write_text("SILVASONIC_API_WRITES_ENABLED=true\n", encoding="utf-8")
+        (root / "other-data").mkdir()
+
+        def init_env(data_root: str, runtime_path: str) -> tuple[int, dict[str, Any]]:
+            paths = ["--data-root", data_root, "--runtime-path", runtime_path]
+            return _run_installer(bin_dir, ["--root", str(root), "init-env", *paths])
+
+        for data_root, runtime_path, key in (
+            ("/other-data", "/run/silvasonic", "SILVASONIC_DATA_ROOT"),
+            ("/var/lib/silvasonic", "/run/other", "SILVASONIC_RUNTIME_PATH"),
+        ):
+            code, out = init_env(data_root, runtime_path)
+            assert code == 3
+            assert key in out["error"]
+        assert env_file.read_text(encoding="utf-8") == "SILVASONIC_API_WRITES_ENABLED=true\n"
+
+        code, out = init_env("/var/lib/silvasonic", "/run/silvasonic")
+        assert code == 0
+        assert out["changed"] is False
 
     def test_refuses_root_owned_or_missing_data_root(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
@@ -1859,14 +1892,15 @@ class TestNativeInstaller:
     def test_o1_root_delegates_data_root_recorder_mkdir_and_refuses_symlink(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """O-1: install creates <data-root>/recorder as owner and refuses symlinks."""
+        """O-1 / ADR-0056 P3: install never writes below data_root; delegates to tmpfiles."""
         spec = importlib.util.spec_from_file_location("silvasonic_install_o1", _INSTALL_SCRIPT)
         assert spec is not None and spec.loader is not None
         inst_mod = importlib.util.module_from_spec(spec)
         sys.modules[spec.name] = inst_mod
         spec.loader.exec_module(inst_mod)
 
-        # 1. Missing <data-root>/recorder is created via runuser as owner, never by root.
+        # 1. Missing <data-root>/recorder is never created by install.py (neither as root nor
+        #    via ReadWritePaths=/runuser mkdir); apply_host_files delegates to systemd-tmpfiles.
         case1 = tmp_path / "case1"
         case1.mkdir()
         root1, data_root1 = _setup_station_root(case1)
@@ -1887,43 +1921,49 @@ class TestNativeInstaller:
             ],
         )
         assert code_env == 0
-        # Unpack once and point current at rel_id1, then remove <data-root>/recorder and run
-        # apply_host_files as faked root with root-write guard active.
         code_inst, _ = _run_installer(bin_dir1, ["--root", str(root1), "install", str(tarball1)])
         assert code_inst == 0
         rec_dir1 = data_root1 / "recorder"
-        assert rec_dir1.is_dir()
-        import shutil as _shutil
+        if rec_dir1.exists():
+            import shutil as _shutil
 
-        _shutil.rmtree(rec_dir1)
+            _shutil.rmtree(rec_dir1)
         assert not rec_dir1.exists()
 
         env1 = inst_mod.read_station_env(root1)
         owner1 = inst_mod.resolve_data_root_owner(root1, env1.data_root)
         monkeypatch.setattr(inst_mod.os, "geteuid", lambda: 0)
+        monkeypatch.setattr(os, "chown", lambda *_a, **_kw: None)
+        monkeypatch.setattr(os, "fchown", lambda *_a, **_kw: None)
         monkeypatch.setenv("PATH", f"{bin_dir1}{os.pathsep}{os.environ.get('PATH', '')}")
         _forbid_root_writes_below(monkeypatch, data_root1)
 
+        log_file1.write_text("", encoding="utf-8")
+        (root1 / "etc" / "tmpfiles.d" / "silvasonic.conf").unlink()
         inst_mod.apply_host_files(root1, env1, owner1, dry_run=False, release_id_override=rel_id1)
-        assert rec_dir1.is_dir() and not rec_dir1.is_symlink()
-        assert (rec_dir1.stat().st_mode & 0o777) == 0o755
-        owner_user = pwd.getpwuid(data_root1.stat().st_uid).pw_name
         calls1 = [
             json.loads(line)
             for line in log_file1.read_text(encoding="utf-8").splitlines()
             if line.strip()
         ]
         assert any(
-            c["tool"] == "runuser" and c["args"][:2] == ["-u", owner_user] and "-c" in c["args"]
+            c["tool"] == "systemd-tmpfiles"
+            and "--create" in c["args"]
+            and any(a.endswith("etc/tmpfiles.d/silvasonic.conf") for a in c["args"])
             for c in calls1
         )
+        assert not any(c["tool"] == "runuser" and "-c" in c["args"] for c in calls1)
+        tmpfiles_rendered = (root1 / "etc" / "tmpfiles.d" / "silvasonic.conf").read_text(
+            encoding="utf-8"
+        )
+        assert f"d {env1.data_root}/recorder " in tmpfiles_rendered
 
-        # 2. Symlink at <data-root>/recorder -> victim outside data_root is refused; untouched.
+        # 2. Symlink at <data-root>/recorder -> victim outside data_root is refused before
+        #    systemd-tmpfiles runs, performing zero writes below data_root; victim untouched.
         victim = tmp_path / "victim-dir"
         victim.mkdir()
         os.chmod(victim, 0o700)
         before_victim = victim.stat()
-        rec_dir1.rmdir()
         rec_dir1.symlink_to(victim)
 
         with pytest.raises(inst_mod.InstallerError) as sym_exc:

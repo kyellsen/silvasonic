@@ -1086,6 +1086,7 @@ class TestStage2BundleWorkflow:
             ),
             ("udevadm", "#!/bin/sh\nexit 0\n"),
             ("systemd-tmpfiles", "#!/bin/sh\nexit 0\n"),
+            ("systemd-sysusers", "#!/bin/sh\nexit 0\n"),
         ):
             t = fake_bin / tool_name
             t.write_text(body, encoding="utf-8")

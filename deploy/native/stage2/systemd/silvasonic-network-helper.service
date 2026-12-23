@@ -13,6 +13,7 @@ Documentation=https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0048-net
 PartOf=silvasonic.target
 After=NetworkManager.service dbus.service systemd-tmpfiles-setup.service
 Wants=NetworkManager.service
+RequiresMountsFor=/var/lib/silvasonic /etc/silvasonic
 
 [Service]
 Type=notify
@@ -23,8 +24,6 @@ TimeoutStopSec=15s
 
 User=root
 Group=root
-StateDirectory=silvasonic/network-helper
-StateDirectoryMode=0700
 
 Environment=PYTHONUNBUFFERED=1
 Environment=PYTHONDONTWRITEBYTECODE=1

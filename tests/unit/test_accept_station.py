@@ -2997,3 +2997,45 @@ class TestAdr0056P2AcceptStation:
             ), res_stray.check("host_files")
         finally:
             station.close()
+
+    def test_p3_r3_station_env_optional_absent_operator_only_and_both_keys(
+        self, tmp_path: Path
+    ) -> None:
+        """ADR-0056 P3 R3: accept_station passes with no station.env, operator-only, or both."""
+        # 1. No station.env at all -> passes on default paths.
+        st_none = _FakeStage2Station(tmp_path / "none", include_recorder=False)
+        try:
+            st_none.station_env_path.unlink()
+            res_none = st_none.run_cli(st_none.default_argv(extra=["--skip-recorder"]))
+            assert res_none.returncode == 0, res_none.stdout
+            hf = res_none.check("host_files")
+            assert hf["ok"] is True, hf
+            assert hf["station_env"]["exists"] is False
+            assert hf["station_env"]["ok"] is True
+        finally:
+            st_none.close()
+
+        # 2. station.env holding only operator keys -> passes and keeps file intact.
+        st_op = _FakeStage2Station(tmp_path / "op", include_recorder=False)
+        try:
+            op_text = "SILVASONIC_API_WRITES_ENABLED=true\n"
+            st_op.station_env_path.write_text(op_text, encoding="utf-8")
+            st_op.station_env_path.chmod(0o640)
+            res_op = st_op.run_cli(st_op.default_argv(extra=["--skip-recorder"]))
+            assert res_op.returncode == 0, res_op.stdout
+            assert res_op.check("host_files")["station_env"]["ok"] is True
+            assert st_op.station_env_path.read_text(encoding="utf-8") == op_text
+        finally:
+            st_op.close()
+
+        # 3. station.env with invalid path value when present -> still fails host_files.
+        st_bad = _FakeStage2Station(tmp_path / "bad", include_recorder=False)
+        try:
+            st_bad.station_env_path.write_text(
+                "SILVASONIC_DATA_ROOT=relative/not-abs\n", encoding="utf-8"
+            )
+            st_bad.station_env_path.chmod(0o640)
+            res_bad = st_bad.run_cli(st_bad.default_argv(extra=["--skip-recorder"]))
+            _assert_only_check_failed(res_bad, "host_files")
+        finally:
+            st_bad.close()

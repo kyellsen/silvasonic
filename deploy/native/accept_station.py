@@ -1623,42 +1623,43 @@ def _check_host_files(
 
     issues.extend(dr_issues)
 
-    # 2. station.env
+    # 2. station.env (optional per ADR-0056 §2.6; path keys optional when file exists)
     station_env_path = root / _STATION_ENV_REL
-    st_env_stat, st_env_issues = _check_mode_and_owner(
-        station_env_path,
-        label="station.env",
-        expect_dir=False,
-        expected_mode=0o640,
-        expected_uid=expected_root_uid,
-        expected_gid=dr_gid,
-    )
+    st_env_stat: os.stat_result | None = None
+    st_env_issues: list[str] = []
     forbidden_keys: list[str] = []
-    if st_env_stat is not None and stat.S_ISREG(st_env_stat.st_mode):
-        try:
-            entries, parse_errs = _parse_env_file_raw(station_env_path)
-            st_env_issues.extend(parse_errs)
-            seen_keys = {k for k, _ in entries}
-            env_map = dict(entries)
-            for req_key in ("SILVASONIC_DATA_ROOT", "SILVASONIC_RUNTIME_PATH"):
-                if req_key not in env_map:
-                    st_env_issues.append(f"station.env is missing required key {req_key}")
-                else:
-                    try:
-                        inst._validate_abs_env_path(req_key, env_map[req_key])
-                    except Exception as exc:
-                        st_env_issues.append(f"station.env invalid {req_key}: {exc}")
-            if "SILVASONIC_REDIS_URL" in seen_keys:
-                forbidden_keys.append("SILVASONIC_REDIS_URL")
-                st_env_issues.append("station.env must not define SILVASONIC_REDIS_URL")
-            for key in sorted(seen_keys):
-                if key.upper().endswith(_FORBIDDEN_STATION_ENV_KEY_SUFFIXES):
-                    forbidden_keys.append(key)
-                    st_env_issues.append(f"station.env contains forbidden secret key {key}")
-        except UnicodeDecodeError as _exc:
-            st_env_issues.append("station.env is not valid UTF-8")
-        except OSError as exc:
-            st_env_issues.append(f"cannot read station.env: {exc}")
+    if station_env_path.exists() or station_env_path.is_symlink():
+        st_env_stat, st_env_issues = _check_mode_and_owner(
+            station_env_path,
+            label="station.env",
+            expect_dir=False,
+            expected_mode=0o640,
+            expected_uid=expected_root_uid,
+            expected_gid=dr_gid,
+        )
+        if st_env_stat is not None and stat.S_ISREG(st_env_stat.st_mode):
+            try:
+                entries, parse_errs = _parse_env_file_raw(station_env_path)
+                st_env_issues.extend(parse_errs)
+                seen_keys = {k for k, _ in entries}
+                env_map = dict(entries)
+                for opt_path_key in ("SILVASONIC_DATA_ROOT", "SILVASONIC_RUNTIME_PATH"):
+                    if opt_path_key in env_map:
+                        try:
+                            inst._validate_abs_env_path(opt_path_key, env_map[opt_path_key])
+                        except Exception as exc:
+                            st_env_issues.append(f"station.env invalid {opt_path_key}: {exc}")
+                if "SILVASONIC_REDIS_URL" in seen_keys:
+                    forbidden_keys.append("SILVASONIC_REDIS_URL")
+                    st_env_issues.append("station.env must not define SILVASONIC_REDIS_URL")
+                for key in sorted(seen_keys):
+                    if key.upper().endswith(_FORBIDDEN_STATION_ENV_KEY_SUFFIXES):
+                        forbidden_keys.append(key)
+                        st_env_issues.append(f"station.env contains forbidden secret key {key}")
+            except UnicodeDecodeError as _exc:
+                st_env_issues.append("station.env is not valid UTF-8")
+            except OSError as exc:
+                st_env_issues.append(f"cannot read station.env: {exc}")
     issues.extend(st_env_issues)
 
     # 3. gateway.env (reports booleans ONLY, never values)

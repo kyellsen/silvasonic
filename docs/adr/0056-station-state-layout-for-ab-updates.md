@@ -3,6 +3,8 @@
 > **Status:** Accepted • **Date:** 2026-12-18 • **Decided by the owner on 2026-12-18:** the six questions of §5
 > **Adds fact notes to:** ADR-0042 (§2.4, §2.8) and ADR-0044 (§2.1 to §2.3); their decisions stay
 > **Related:** [ADR-0020](0020-resource-limits-qos.md), [ADR-0037](0037-sqlite-station-database.md), [ADR-0039](0039-schema-migrations.md), [ADR-0049](0049-reference-hardware-media-and-platforms.md)
+>
+> **Fact note 2026-12-22 ([ADR-0044 §5](0044-rollout-and-updates.md), proposed):** The owner decided on 2026-12-22 that the first station runs on A/B slots before 2027-01-01, and ADR-0044 §5 designs what §2.11 left for later. One fact of this ADR is corrected with it: the firmware of the Raspberry Pi 5 has no counter of boot attempts. It tries the other slot exactly once, and every reset before the confirmation boots the old slot. Where this ADR says "the count of boot attempts" or "the count runs out" (§2.5, §2.10, §5 with decision 1 and the owner's bar, §7), read: the one trial boot ends unconfirmed, by a watchdog, a reset or its deadline (ADR-0044 §5.5). §2.11 and §6.3 are corrected in place. The decisions of §5 stand.
 
 This is a design. It changes no code, no test and no unit file. Line numbers are those of commit `7ee18234`; `install.py`, `migrate_station.py` and the unit files are the ones under `deploy/native/`.
 
@@ -250,21 +252,21 @@ The last two rows are the largest numbers on this page. The owner decided them o
 
 ### 2.11 What changes now, and what waits for RAUC
 
-**The target (§5, decision 1).** Under A/B the application is part of the slot: one image holds the operating system, the units and the release tree, as [ADR-0044 §2.2](0044-rollout-and-updates.md) decides. An update writes the other slot while the station records and then switches the slot with a reboot. A boot that fails, or one whose acceptance fails, is not confirmed, and the count of boot attempts returns the station to the other slot; ADR-0044 §2.3 names the mechanism on the Raspberry Pi 5, the firmware's `tryboot` and the hardware watchdog. There the recover unit finds a database newer than its code and restores the backup the journal names before a database client starts (§2.4). The Recorder is started by udev on either slot and waits for none of this (rule 3). In an image `/opt/silvasonic/current` is a fixed link and never a switch.
+**The target (§5, decision 1).** Under A/B the application is part of the slot: one image holds the operating system, the units and the release tree, as [ADR-0044 §2.2](0044-rollout-and-updates.md) decides. An update writes the other slot while the station records and then switches the slot with a reboot. A boot that fails, or one whose acceptance fails, is not confirmed, and the station returns to the other slot. *Corrected 2026-12-22:* the firmware of the Raspberry Pi 5 tries the new slot once and counts nothing; a watchdog, any reset or the deadline of the acceptance ends an unconfirmed trial, and the next boot is the old slot ([ADR-0044 §5.4, §5.5](0044-rollout-and-updates.md)). There the recover unit finds a database newer than its code and restores the backup the journal names before a database client starts (§2.4). The Recorder is started by udev on either slot and waits for none of this (rule 3). In an image `/opt/silvasonic/current` is a fixed link and never a switch.
 
 **Now**, on the single-partition station, in this order (§6): the migration journal and the recover unit; the installer's records out of `/opt`; fixed user, directories and mount dependency; identity with its own commands, and the Wi-Fi watchdog retired on proof; the manifest's new fields; verbatim files through `current` and the memory class at boot; models by content.
 
-**Waits for RAUC**, and is not designed here:
+**Waited for RAUC until 2026-12-22.** The owner then decided that the first station runs on A/B slots before 2027-01-01, and [ADR-0044 §5](0044-rollout-and-updates.md) designs each item for that station, with a switcher of the repository's own in RAUC's place for the first step:
 
-- the partition table; the name of the identity directory on the data partition and the unit that binds it at `/etc/silvasonic` (that it is a directory of that partition is decided, §5, decision 4); the mount options, and what a station does when the partition does not mount;
-- the read-only root, and how the identity and data items marked "outside the package" in §2.2 are persisted;
-- the image build that consumes the manifest; signing and the trust anchor;
-- `tryboot`, the watchdog, the health check, `pending_upgrade.json` and the update audit log. The recover unit decides from the database version and the journal, not from that marker, so it needs none of them;
-- the step that confirms a slot after its acceptance, which is also what calls the removal of older set-aside databases (§2.3);
-- turning the first station, with its own user number, into an image station;
-- the end of the tarball-only parts on an image station: `previous`, the host-file list, the preserved files, the links of §2.7, the restore inside `install.py`.
+- the partition table; the name of the identity directory on the data partition and how it is bound at `/etc/silvasonic` (that it is a directory of that partition is decided, §5, decision 4); the mount options, and what a station does when the partition does not mount: ADR-0044 §5.2;
+- the read-only root, and how the identity and data items marked "outside the package" in §2.2 are persisted: ADR-0044 §5.3;
+- the image build: ADR-0044 §5.3. It installs the bundle with `install.py --root` and reads the manifest's host part once P5 has added it. Signing: ADR-0044 §5.1 and §5.4. The offline root CA still waits;
+- `tryboot`, the watchdogs, the local acceptance and the update log: ADR-0044 §5.4 and §5.5. No `pending_upgrade.json` is built: the recover unit decides from the database version and the journal, and the switcher keeps its own state;
+- the step that confirms a slot after its acceptance, which is also what calls the removal of older set-aside databases (§2.3): ADR-0044 §5.4, step 10;
+- turning the first station, with its own user number, into an image station: ADR-0044 §5.6. The conversion is the reflash at which the number becomes 450 (§2.6);
+- the end of the tarball-only parts on an image station: `previous`, the host-file list, the preserved files, the links of §2.7, the restore inside `install.py`. An image holds none of them (ADR-0044 §5.3); what the converted station held of them stays in its `legacy-root/` until the owner removes it (ADR-0044 §5.6).
 
-No station is switched by slot before the switch and the fallback have passed the slot rehearsal in the station VM (§6.3).
+No station is switched by slot before the switch and the fallback have passed the slot rehearsal in the station VM (§6.3) (ADR-0044 §5.7). What only the firmware can show has no place before the station since the owner decided on 2026-12-22 that no card is inserted: it is shown on the station's own SSD, in trials that end in today's system (ADR-0044 §5.6, step 8).
 
 **Outside this ADR, before and after RAUC:** the review's three guards for the tarball path (F10): a checksum or attestation that the installer or the fetch tool requires, the build time taken from the commit, and bundling only a commit whose CI run is green. They change the bundle workflow, `fetch_release.py` and one argument of `install.py`, and the place of no state. They are in none of the seven packages and need one of their own.
 
@@ -374,19 +376,19 @@ P1 and P2 close the defect that exists today and come first. P3 and P4 come befo
 
 ### 6.3 The slot switch is proven in the VM before a station sees it
 
-The seven packages switch no slot on a station: they put its state where two slots can share it. What they prove of A/B is the **slot rehearsal** in the station VM. Its rig is two root file systems, each holding one release, one data partition that carries the data root and the identity directory, and a boot loader that counts boot attempts. The roots are built from each release's manifest alone from P5 on, and by the installer into an empty root before that. The slot proofs of P1, P3, P4 and P7 are its parts, and with P7 it is complete. It then runs these cases, each from a station that records on the older root:
+The seven packages switch no slot on a station: they put its state where two slots can share it. What they prove of A/B is the **slot rehearsal** in the station VM. Its rig is two root file systems, each holding one release, one data partition that carries the data root and the identity directory, and a boot loader that tries the other root once (*corrected 2026-12-22:* it stands in for a firmware that has no counter; the first wording was "a boot loader that counts boot attempts"). The roots are built by the image build of [ADR-0044 §5.3](0044-rollout-and-updates.md), which installs each release with the installer into an empty root, and from each release's manifest alone from P5 on. The slot proofs of P1, P3, P4 and P7 are its parts, and with P7 it is complete. *Pulled forward 2026-12-22:* the first station is converted when the slot proofs of P1 and P3 and the cases of ADR-0044 §5.7 have passed; the slot proofs of P4 and P7 follow with those packages, under the conditions of ADR-0044 §5.8. It then runs these cases, each from a station that records on the older root:
 
 | Case | Must end in |
 | --- | --- |
 | the newer root boots, migrates, passes acceptance and is confirmed | the newer root stays; set-aside databases older than the newest are gone |
-| the newer root never reaches its target | the count runs out and the older root boots; no migration ran, the recover unit does nothing, the database clients start |
+| the newer root never reaches its target | the one trial ends, by a watchdog, a reset or its deadline, and the older root boots; no migration ran, the recover unit does nothing, the database clients start |
 | the newer root boots and migrates, and its acceptance fails | it is not confirmed; the older root boots, the recover unit restores the backup the journal names, the database clients start, one more set-aside database exists |
 | the power is cut while the newer root migrates | whichever root boots next ends with a database it accepts (§2.3, §2.4) |
 | the fallback finds the journal's backup missing | the recover unit refuses with its reason, the database clients stay down, the Recorder records |
 
 In every case the recordings made before, during and after are on the data partition with no gap beyond the reboots themselves, both roots sign in with the same login and report the same station identifier, and each root loads its own models. Each case is seen to fail once, with the recover unit or the journal's write taken out.
 
-The rig's boot loader stands in for the firmware's `tryboot` of the Raspberry Pi 5; RAUC, the signature and the hardware watchdog are not in it. They are built with ADR-0044, after the MVP. Its first package repeats the rehearsal with the real mechanism, in the VM as far as the VM can carry it and then on the test station, and no other station is switched by slot before both have passed.
+The rig's boot loader stands in for the firmware's `tryboot` of the Raspberry Pi 5 and follows its rules: one trial, the flag cleared before the slot starts, the default slot after every other reset. *Changed 2026-12-22:* the switcher, the signature check and the deadline of the acceptance are built before 2027-01-01 (ADR-0044 §5.8) and are part of the rig; RAUC is not. What only the firmware and the hardware watchdog can show is rehearsed on the station's own SSD, between today's system as the first slot and the image in the second, in trials that are not meant to be confirmed (owner, 2026-12-22: no card is inserted; ADR-0044 §5.6, §5.7). No station is switched by slot before the VM has passed, and the first station commits its second slot only after those trials.
 
 ## 7. What Was Verified and What Was Not
 

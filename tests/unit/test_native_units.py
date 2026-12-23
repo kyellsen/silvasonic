@@ -498,7 +498,7 @@ class TestStage2UnitSetAndDirectives:
         assert service.get("RemainAfterExit") == ["yes"]
         assert service.get("User") == ["silvasonic"]
         assert service.get("Group") == ["silvasonic"]
-        assert "/etc/silvasonic/station.env" in service.get("EnvironmentFile", [])
+        assert "-/etc/silvasonic/station.env" in service.get("EnvironmentFile", [])
         assert service["ExecStart"] == [
             "/opt/silvasonic/current/venv/bin/python -m silvasonic.core.database.migrate "
             '--database "${SILVASONIC_DATA_ROOT}/database/silvasonic.db"'
@@ -520,7 +520,7 @@ class TestStage2UnitSetAndDirectives:
         assert service.get("RemainAfterExit") == ["yes"]
         assert service.get("User") == ["silvasonic"]
         assert service.get("Group") == ["silvasonic"]
-        assert "/etc/silvasonic/station.env" in service.get("EnvironmentFile", [])
+        assert "-/etc/silvasonic/station.env" in service.get("EnvironmentFile", [])
         assert service["ExecStart"] == [
             "/opt/silvasonic/current/venv/bin/python -m silvasonic.core.database.recover "
             '--database "${SILVASONIC_DATA_ROOT}/database/silvasonic.db"'
@@ -895,7 +895,7 @@ class TestStage2UnitSetAndDirectives:
         assert "silvasonic.target" in _tokens(unit, "Unit", "PartOf")
         assert "silvasonic.target" in _tokens(unit, "Install", "WantedBy")
         env_files = service.get("EnvironmentFile", [])
-        assert "/etc/silvasonic/station.env" in env_files
+        assert "-/etc/silvasonic/station.env" in env_files
         assert "/etc/silvasonic/fleet.env" in env_files
         assert service.get("Restart") == ["on-failure"]
         assert service.get("RestartSec") == ["10s"]
@@ -1147,17 +1147,28 @@ class TestStationUserRenderingViaInstaller:
             "-",
         ]
 
-        # Every added singleton line is create-only (`d`, never removing anything), sits strictly
-        # under the station's runtime_path, and is owned by the station user/group.
+        # Every added runtime singleton line sits under runtime_path; every persistent data-root
+        # line sits under env.data_root with create-only ':' mode/owner/group (ADR-0056 §2.6).
         for orig, out in zip(orig_entries[2:], rendered_entries[2:], strict=True):
             assert out[0] == "d", f"Added tmpfiles line must be create-only 'd', got {out}"
-            assert out[1].startswith(f"{runtime_path}/"), (
-                f"Added tmpfiles path must live under {runtime_path}/: {orig[1]} -> {out[1]}"
-            )
-            assert out[2] == "0755"
-            assert out[3] == owner.user
-            assert out[4] == owner.group
-            assert out[5] == "-"
+            if orig[1].startswith("/run/"):
+                assert out[1].startswith(f"{runtime_path}/"), (
+                    f"Added runtime tmpfiles path must live under {runtime_path}/: "
+                    f"{orig[1]} -> {out[1]}"
+                )
+                assert out[2] == "0755"
+                assert out[3] == owner.user
+                assert out[4] == owner.group
+                assert out[5] == "-"
+            else:
+                assert out[1] == env.data_root or out[1].startswith(f"{env.data_root}/"), (
+                    f"Added data tmpfiles path must live under {env.data_root}: "
+                    f"{orig[1]} -> {out[1]}"
+                )
+                if orig[1].endswith("/network-helper"):
+                    assert out[2:] == [":0700", ":root", ":root", "-"]
+                else:
+                    assert out[2:] == [":0755", f":{owner.user}", f":{owner.group}", "-"]
 
     def _render_stage2_via_installer(self, module_suffix: str) -> tuple[Any, dict[str, bytes]]:
         install_mod = _load_module_by_path(f"silvasonic_install_s2_3_{module_suffix}", _INSTALL_PY)
@@ -2073,3 +2084,201 @@ class TestRamDropinGenerator:
         ram_mod = _load_module_by_path("silvasonic_ram_dropin_err", _RAM_DROPIN_PY)
         with pytest.raises(ValueError):
             ram_mod.parse_meminfo_total_mib(bad_meminfo)
+
+
+@pytest.mark.unit
+class TestAdr0056P3SysusersTmpfilesMountsAndRecorderChain:
+    """ADR-0056 P3 (R1, R2, R3, R6): sysusers.d, tmpfiles.d, RequiresMountsFor, and chain."""
+
+    def test_r1_sysusers_declares_fixed_uid_gid_450_no_login_shell(self) -> None:
+        sysusers_conf = _NATIVE_DIR / "sysusers" / "silvasonic.conf"
+        assert sysusers_conf.is_file(), f"Missing {sysusers_conf}"
+        lines = [
+            line.strip()
+            for line in sysusers_conf.read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        ]
+        assert len(lines) == 1, f"expected single u line in {sysusers_conf}, got {lines}"
+        line = lines[0]
+        assert line.startswith(("u silvasonic 450 ", "u! silvasonic 450 ")), line
+        assert "/var/lib/silvasonic" in line
+        assert "/usr/sbin/nologin" in line
+
+    def test_r1_tmpfiles_declares_data_root_and_all_subdirs_without_mutating_existing(
+        self,
+    ) -> None:
+        raw = _TMPFILES_CONF.read_text(encoding="utf-8")
+        entries: dict[str, tuple[str, str, str, str, str]] = {}
+        for line in raw.splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            parts = stripped.split()
+            assert len(parts) == 6, f"unexpected tmpfiles entry: {line!r}"
+            entries[parts[1]] = (parts[0], parts[2], parts[3], parts[4], parts[5])
+
+        expected_station_dirs = (
+            "/var/lib/silvasonic",
+            "/var/lib/silvasonic/recorder",
+            "/var/lib/silvasonic/config",
+            "/var/lib/silvasonic/config/recorder",
+            "/var/lib/silvasonic/database",
+            "/var/lib/silvasonic/models",
+            "/var/lib/silvasonic/controller",
+            "/var/lib/silvasonic/processor",
+            "/var/lib/silvasonic/birdnet",
+            "/var/lib/silvasonic/bats",
+        )
+        for path in expected_station_dirs:
+            assert path in entries, f"tmpfiles.d missing data directory {path}"
+            kind, mode, user, group, age = entries[path]
+            assert kind == "d"
+            assert mode == ":0755", f"{path} must use create-only :0755 mode, got {mode!r}"
+            assert user == ":silvasonic", f"{path} must use create-only :silvasonic, got {user!r}"
+            assert group == ":silvasonic", (
+                f"{path} must use create-only :silvasonic group, got {group!r}"
+            )
+            assert age == "-"
+
+        assert "/var/lib/silvasonic/network-helper" in entries
+        assert entries["/var/lib/silvasonic/network-helper"] == (
+            "d",
+            ":0700",
+            ":root",
+            ":root",
+            "-",
+        )
+
+    def test_r2_requires_mounts_for_etc_and_data_root_and_no_state_directory(self) -> None:
+        etc_units = {
+            "silvasonic-database-recover.service",
+            "silvasonic-database-migrate.service",
+            "silvasonic-controller.service",
+            "silvasonic-processor.service",
+            "silvasonic-api.service",
+            "silvasonic-birdnet.service",
+            "silvasonic-bats.service",
+            "silvasonic-fleet-agent.service",
+            "silvasonic-network-helper.service",
+        }
+        data_units = {
+            "silvasonic-recorder@.service",
+            "silvasonic-database-recover.service",
+            "silvasonic-database-migrate.service",
+            "silvasonic-controller.service",
+            "silvasonic-processor.service",
+            "silvasonic-api.service",
+            "silvasonic-birdnet.service",
+            "silvasonic-bats.service",
+            "silvasonic-network-helper.service",
+        }
+
+        for unit_path in _discovered_service_units():
+            name = unit_path.name
+            unit = _parse_unit(unit_path)
+            mounts = set(_tokens(unit, "Unit", "RequiresMountsFor"))
+            if name in etc_units:
+                assert "/etc/silvasonic" in mounts, (
+                    f"{name} must list /etc/silvasonic in RequiresMountsFor=, got {mounts}"
+                )
+            else:
+                assert "/etc/silvasonic" not in mounts, (
+                    f"{name} must NOT list /etc/silvasonic in RequiresMountsFor= (ADR-0056 rule 3)"
+                )
+            if name in data_units:
+                assert "/var/lib/silvasonic" in mounts, (
+                    f"{name} must list /var/lib/silvasonic in RequiresMountsFor=, got {mounts}"
+                )
+            else:
+                assert "/var/lib/silvasonic" not in mounts, (
+                    f"{name} does not use data root, should not list /var/lib/silvasonic: {mounts}"
+                )
+
+        caddy_dropin = _parse_unit(_CADDY_DROPIN)
+        caddy_mounts = set(_tokens(caddy_dropin, "Unit", "RequiresMountsFor"))
+        assert "/etc/silvasonic" in caddy_mounts, (
+            f"Caddy drop-in must list /etc/silvasonic in RequiresMountsFor=, got {caddy_mounts}"
+        )
+        assert "/var/lib/silvasonic" not in caddy_mounts
+
+        # Recorder drops the leading '-' on /var/lib/silvasonic/recorder.
+        recorder = _parse_unit(_SYSTEMD_DIR / "silvasonic-recorder@.service")
+        rw_tokens = _tokens(recorder, "Service", "ReadWritePaths")
+        assert "/var/lib/silvasonic/recorder" in rw_tokens
+        assert "-/var/lib/silvasonic/recorder" not in rw_tokens
+
+        # Network helper drops StateDirectory= and StateDirectoryMode=.
+        helper = _parse_unit(_STAGE2_SYSTEMD_DIR / "silvasonic-network-helper.service")
+        assert "StateDirectory" not in helper["Service"]
+        assert "StateDirectoryMode" not in helper["Service"]
+
+    def test_r3_station_env_is_optional_in_every_unit(self) -> None:
+        for unit_path in _discovered_service_units():
+            unit = _parse_unit(unit_path)
+            env_files = unit["Service"].get("EnvironmentFile", [])
+            assert "/etc/silvasonic/station.env" not in env_files, (
+                f"{unit_path.name} still requires /etc/silvasonic/station.env without leading '-'"
+            )
+            if unit_path.name != "silvasonic-network-helper.service":
+                assert "-/etc/silvasonic/station.env" in env_files, (
+                    f"{unit_path.name} should load optional -/etc/silvasonic/station.env"
+                )
+
+    def test_r6_recorder_critical_chain_names_no_adr0056_or_stage2_unit(self) -> None:
+        """ADR-0056 rule 3 & R6: Recorder dependency/ordering closure contains no ADR-0056 unit."""
+        forbidden_in_chain = {
+            "silvasonic-database-recover.service",
+            "silvasonic-database-migrate.service",
+            "silvasonic-controller.service",
+            "silvasonic-processor.service",
+            "silvasonic-api.service",
+            "silvasonic-birdnet.service",
+            "silvasonic-bats.service",
+            "silvasonic-fleet-agent.service",
+            "silvasonic-network-helper.service",
+            "silvasonic.target",
+            "caddy.service",
+            "systemd-sysusers.service",
+            "systemd-tmpfiles-setup.service",
+        }
+
+        def _check_recorder_unit(parsed_rec: dict[str, dict[str, list[str]]]) -> list[str]:
+            violations: list[str] = []
+            deps: set[str] = set()
+            for key in ("After", "Requires", "Wants", "BindsTo", "PartOf", "Requisite", "Upholds"):
+                deps.update(_tokens(parsed_rec, "Unit", key))
+            bad_deps = sorted(deps & forbidden_in_chain)
+            if bad_deps:
+                violations.append(f"forbidden deps: {bad_deps}")
+            mounts = set(_tokens(parsed_rec, "Unit", "RequiresMountsFor"))
+            if "/etc/silvasonic" in mounts:
+                violations.append("forbidden RequiresMountsFor=/etc/silvasonic")
+            if "/var/lib/silvasonic" not in mounts:
+                violations.append("missing RequiresMountsFor=/var/lib/silvasonic")
+            return violations
+
+        # Negative control (seeded faults): check catches forbidden ordering and /etc mount.
+        seeded_bad = _parse_unit_text(
+            "[Unit]\n"
+            "After=local-fs.target systemd-tmpfiles-setup.service\n"
+            "RequiresMountsFor=/var/lib/silvasonic /etc/silvasonic\n"
+        )
+        assert len(_check_recorder_unit(seeded_bad)) == 2
+
+        recorder = _parse_unit(_SYSTEMD_DIR / "silvasonic-recorder@.service")
+        assert _check_recorder_unit(recorder) == []
+
+        # Also check no other unit injects itself Before= or RequiredBy= the Recorder.
+        for unit_path in (*_discovered_service_units(), _STAGE2_SYSTEMD_DIR / "silvasonic.target"):
+            if unit_path.name == "silvasonic-recorder@.service":
+                continue
+            parsed = _parse_unit(unit_path)
+            for section, key in (
+                ("Unit", "Before"),
+                ("Install", "RequiredBy"),
+                ("Install", "WantedBy"),
+            ):
+                for tok in _tokens(parsed, section, key):
+                    assert "silvasonic-recorder" not in tok, (
+                        f"{unit_path.name} injects {section}.{key}={tok} into Recorder chain"
+                    )

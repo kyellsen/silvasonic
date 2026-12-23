@@ -6349,3 +6349,62 @@ class TestCgroupStabilityAndMemory:
         assert inst2["inactive_file"] == 160_000_000
         assert inst2["memory_events_high_delta"] == 2500
         assert inst2["memory_events_oom_kill_delta"] == 0
+
+
+@pytest.mark.unit
+class TestAdr0056P3OptionalStationEnv:
+    """ADR-0056 P3 R3: accept_recorder.py accepts absent, operator-only, and full station.env."""
+
+    def test_r3_read_station_env_absent_operator_only_and_both_keys(self, tmp_path: Path) -> None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("silvasonic_accept_p3_r3", _ACCEPT_SCRIPT)
+        assert spec is not None and spec.loader is not None
+        accept_mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = accept_mod
+        spec.loader.exec_module(accept_mod)
+
+        # 1. Absent default station.env -> defaults.
+        r_none = tmp_path / "none"
+        r_none.mkdir()
+        assert accept_mod._read_station_env(r_none, None) == (
+            "/var/lib/silvasonic",
+            "/run/silvasonic",
+        )
+
+        # 2. Operator-only station.env -> defaults.
+        r_op = tmp_path / "op"
+        op_file = r_op / "etc" / "silvasonic" / "station.env"
+        op_file.parent.mkdir(parents=True)
+        op_file.write_text("SILVASONIC_API_WRITES_ENABLED=true\n", encoding="utf-8")
+        assert accept_mod._read_station_env(r_op, None) == (
+            "/var/lib/silvasonic",
+            "/run/silvasonic",
+        )
+
+        # 3. Both path keys -> custom paths.
+        r_both = tmp_path / "both"
+        both_file = r_both / "etc" / "silvasonic" / "station.env"
+        both_file.parent.mkdir(parents=True)
+        both_file.write_text(
+            "SILVASONIC_DATA_ROOT=/srv/silvasonic-alt\n"
+            "SILVASONIC_RUNTIME_PATH=/run/silvasonic-alt\n"
+            "SILVASONIC_API_WRITES_ENABLED=true\n",
+            encoding="utf-8",
+        )
+        assert accept_mod._read_station_env(r_both, None) == (
+            "/srv/silvasonic-alt",
+            "/run/silvasonic-alt",
+        )
+
+        # 4. Explicit missing --env-file still raises.
+        with pytest.raises(RuntimeError, match=r"missing station\.env"):
+            accept_mod._read_station_env(r_none, Path("/etc/silvasonic/does-not-exist.env"))
+
+        # 5. Present invalid path value still raises.
+        r_bad = tmp_path / "bad"
+        bad_file = r_bad / "etc" / "silvasonic" / "station.env"
+        bad_file.parent.mkdir(parents=True)
+        bad_file.write_text("SILVASONIC_DATA_ROOT=not/absolute\n", encoding="utf-8")
+        with pytest.raises(RuntimeError, match="SILVASONIC_DATA_ROOT"):
+            accept_mod._read_station_env(r_bad, None)

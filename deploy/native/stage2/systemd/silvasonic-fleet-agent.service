@@ -12,6 +12,7 @@ ConditionPathExists=/etc/silvasonic/fleet.env
 PartOf=silvasonic.target
 After=local-fs.target systemd-tmpfiles-setup.service silvasonic-api.service network-online.target
 Wants=network-online.target
+RequiresMountsFor=/etc/silvasonic
 
 [Service]
 Type=notify
@@ -31,7 +32,7 @@ Environment=SILVASONIC_FLEET_STATION_API_URL=http://127.0.0.1:8000
 Environment=SILVASONIC_HEALTH_HTTP_ENABLED=false
 Environment=SILVASONIC_REDIS_URL=
 Environment=SILVASONIC_DEVELOPMENT_MODE=false
-EnvironmentFile=/etc/silvasonic/station.env
+EnvironmentFile=-/etc/silvasonic/station.env
 EnvironmentFile=/etc/silvasonic/fleet.env
 EnvironmentFile=-/opt/silvasonic/current/release.env
 

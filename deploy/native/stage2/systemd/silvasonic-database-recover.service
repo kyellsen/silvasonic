@@ -11,6 +11,7 @@ Description=Silvasonic Database Schema Recovery
 Documentation=https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0056-station-state-layout-for-ab-updates.md
 After=local-fs.target
 Before=silvasonic-database-migrate.service
+RequiresMountsFor=/var/lib/silvasonic /etc/silvasonic
 
 [Service]
 Type=oneshot
@@ -23,7 +24,7 @@ Environment=PYTHONUNBUFFERED=1
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=SILVASONIC_DATA_ROOT=/var/lib/silvasonic
 Environment=SILVASONIC_DEVELOPMENT_MODE=false
-EnvironmentFile=/etc/silvasonic/station.env
+EnvironmentFile=-/etc/silvasonic/station.env
 EnvironmentFile=-/opt/silvasonic/current/release.env
 
 ExecStart=/opt/silvasonic/current/venv/bin/python -m silvasonic.core.database.recover --database "${SILVASONIC_DATA_ROOT}/database/silvasonic.db"
