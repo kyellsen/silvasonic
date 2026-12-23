@@ -158,6 +158,7 @@ class TestNativeControllerLifecycleIntegration:
         self,
         tmp_path: Path,
         station_db: Path,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """K-01: SIGTERM restart and SIGKILL leave Recorder config & worker markers untouched.
 
@@ -168,6 +169,20 @@ class TestNativeControllerLifecycleIntegration:
         crash, and restart, both files keep identical bytes, inode, mtime, and
         revision 1 so a running native Recorder never sees a config removal or reload.
         """
+        ro_cwd = tmp_path / "ro-cwd"
+        ro_cwd.mkdir()
+        ro_cwd.chmod(0o555)
+        monkeypatch.chdir(ro_cwd)
+        try:
+            self._run_restart_and_sigkill_continuity(tmp_path, station_db)
+        finally:
+            ro_cwd.chmod(0o755)
+
+    def _run_restart_and_sigkill_continuity(
+        self,
+        tmp_path: Path,
+        station_db: Path,
+    ) -> None:
         data_root = tmp_path / "station-data"
         runtime_dir = tmp_path / "run"
         runtime_dir.mkdir(parents=True)

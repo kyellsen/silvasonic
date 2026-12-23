@@ -403,3 +403,17 @@ class TestReader:
                 "silvasonic.core.heartbeat -> silvasonic.core.database",
             )
         }
+
+    def test_controller_seeder_cannot_import_worker_registry(self) -> None:
+        """R4: gate rules catch a re-introduced seeder -> worker_registry import."""
+        graph = _graph_of(
+            {
+                "silvasonic.controller/": "",
+                "silvasonic.controller.seeder": (
+                    "from silvasonic.controller.worker_registry import SYSTEM_WORKERS\n"
+                ),
+                "silvasonic.controller.worker_registry": "SYSTEM_WORKERS = {}\n",
+            }
+        )
+        broken = set().union(*(violations(graph, rule) for rule in RULES))
+        assert ("silvasonic.controller.seeder", "silvasonic.controller.worker_registry") in broken
