@@ -51,7 +51,8 @@ class _SimulatedFsOps:
         self.times: dict[str, tuple[int, int]] = {}
 
     def _key(self, path: Path) -> str:
-        return path.resolve(strict=False).relative_to(self.root.resolve()).as_posix()
+        # Never resolve the final symlink component: lstat/lchown operate on the link itself!
+        return os.path.relpath(path, self.root).replace(os.sep, "/")
 
     def seed(
         self,

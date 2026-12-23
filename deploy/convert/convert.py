@@ -20,7 +20,7 @@ _SELF_DIR = Path(__file__).resolve().parent
 if str(_SELF_DIR) not in sys.path:
     sys.path.insert(0, str(_SELF_DIR))
 
-from _convert import common, copies, gpt, memroot, step0, step1, step5  # noqa: E402
+from _convert import common, copies, gpt, memroot, step0, step1, step2, step5  # noqa: E402
 
 
 def _cmd_step0(args: argparse.Namespace) -> int:
@@ -159,6 +159,24 @@ def _cmd_step1(args: argparse.Namespace) -> int:
             apply=args.apply,
             trigger_reboot=not args.no_reboot,
         )
+    if args.json:
+        print(json.dumps(res, indent=2, sort_keys=True))
+    return common.EXIT_OK
+
+
+def _cmd_step2(args: argparse.Namespace) -> int:
+    """Run or preview Step 2 (migrate station user/group to 450)."""
+    common.ensure_root(args.allow_non_root)
+    res = step2.run_step2(root=args.root, state_dir=args.state_dir, apply=args.apply)
+    if args.json:
+        print(json.dumps(res, indent=2, sort_keys=True))
+    return common.EXIT_OK
+
+
+def _cmd_step2_rollback(args: argparse.Namespace) -> int:
+    """Run or preview Step 2 rollback (migrate 450 back to original UID/GID)."""
+    common.ensure_root(args.allow_non_root)
+    res = step2.run_step2_rollback(root=args.root, state_dir=args.state_dir, apply=args.apply)
     if args.json:
         print(json.dumps(res, indent=2, sort_keys=True))
     return common.EXIT_OK
@@ -308,6 +326,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Do not invoke systemctl soft-reboot / reboot automatically.",
     )
     p_step1.set_defaults(func=_cmd_step1)
+
+    p_step2 = sub.add_parser("step2", help="Step 2: migrate station user and group to 450.")
+    p_step2.set_defaults(func=_cmd_step2)
+
+    p_step2_rb = sub.add_parser(
+        "step2-rollback", help="Step 2 way back: restore original UID and GID."
+    )
+    p_step2_rb.set_defaults(func=_cmd_step2_rollback)
 
     p_step5 = sub.add_parser("step5", help="Step 5: write the 6-partition GPT in atomic order.")
     p_step5.set_defaults(func=_cmd_step5)
