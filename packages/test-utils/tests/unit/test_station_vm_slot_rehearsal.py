@@ -1016,7 +1016,7 @@ class TestNegativeBundlesAndEvaluators:
         systemctl_stub.chmod(0o755)
         stripped_env = {"PATH": str(stub_bin)}
 
-        from collections.abc import Sequence
+        from collections.abc import Mapping, Sequence
 
         class _FakeVm(SlotRehearsalVm):
             def __init__(self, rec_root: Path) -> None:
@@ -1027,11 +1027,12 @@ class TestNegativeBundlesAndEvaluators:
                 self,
                 cmd: Sequence[str],
                 *,
+                env: Mapping[str, str] | None = None,
                 timeout: float = 120.0,
                 check: bool = False,
                 input_text: str | None = None,
             ) -> VmCommandResult:
-                del input_text
+                del env, input_text
                 cmd_list = list(cmd)
                 assert cmd_list[:4] == ["python3", "-I", "-B", "-c"], cmd_list
                 script = (
