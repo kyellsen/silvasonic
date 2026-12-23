@@ -38,8 +38,10 @@ from _convert import (  # noqa: E402
 def _cmd_step0(args: argparse.Namespace) -> int:
     """Run or preview Step 0 (read-only inventory and hard-blocker checks)."""
     common.ensure_root(args.allow_non_root)
-    if args.disk is None or args.root_part is None:
-        raise common.PreconditionError("--disk and --root-part are required for step0")
+    if args.disk is None or args.boot_part is None or args.root_part is None:
+        raise common.PreconditionError(
+            "--disk, --boot-part, and --root-part are required for step0"
+        )
     res = step0.run_step0(
         root=args.root,
         disk_path=Path(args.disk),
@@ -111,7 +113,12 @@ def _cmd_status(args: argparse.Namespace) -> int:
     }
     if store.exists():
         state = store.load()
-        out["copies"] = state.get("copies", {})
+        raw_copies = state.get("copies", {})
+        out["copies"] = (
+            {k: v for k, v in raw_copies.items() if k != "expected_receipt_sha256"}
+            if isinstance(raw_copies, dict)
+            else {}
+        )
         out["steps"] = state.get("steps", {})
         out["recorded_fingerprint"] = state.get("disk_fingerprint", {})
         if args.disk is not None and Path(args.disk).exists():

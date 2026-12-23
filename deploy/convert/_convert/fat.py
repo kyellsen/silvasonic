@@ -53,6 +53,32 @@ def _pwrite_sync(fd: int, offset: int, data: bytes) -> None:
     os.fsync(fd)
 
 
+def read_fat32_volume_uuid(fat_path: Path) -> str:
+    """Read the 32-bit FAT32 volume serial number directly from the BPB as ``XXXX-XXXX``."""
+    with fat_path.open("rb") as fh:
+        bpb = fh.read(512)
+    if len(bpb) < 512 or bpb[510:512] != b"\x55\xaa":
+        raise FatParseError(f"{fat_path} lacks a valid FAT boot sector signature")
+
+    bytes_per_sector = struct.unpack_from("<H", bpb, 11)[0]
+    sectors_per_cluster = bpb[13]
+    root_entry_count = struct.unpack_from("<H", bpb, 17)[0]
+    sectors_per_fat_16 = struct.unpack_from("<H", bpb, 22)[0]
+    sectors_per_fat_32 = struct.unpack_from("<I", bpb, 36)[0]
+    if (
+        bytes_per_sector < 512
+        or (bytes_per_sector & (bytes_per_sector - 1)) != 0
+        or sectors_per_cluster == 0
+        or root_entry_count != 0
+        or sectors_per_fat_16 != 0
+        or sectors_per_fat_32 == 0
+    ):
+        raise FatParseError(f"{fat_path} is not a valid FAT32 volume")
+
+    vol_id = struct.unpack_from("<I", bpb, 67)[0]
+    return f"{vol_id >> 16:04X}-{vol_id & 0xFFFF:04X}"
+
+
 def locate_fat32_file(fat_path: Path, filename: str) -> Fat32FileLocation:
     """Locate *filename* in the root directory of a FAT32 image/partition without mounting."""
     target_83 = _to_83_name(filename)

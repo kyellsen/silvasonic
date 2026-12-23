@@ -8,7 +8,7 @@ import os
 import shutil
 import sqlite3
 import stat
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -33,20 +33,82 @@ FIRST_MIB_BYTES = 1024 * 1024
 REQUIRED_CATEGORIES: frozenset[str] = frozenset({"database", "identity", "disk", "boot", "fstab"})
 
 
-def _is_on_converted_disk(dest_dir: Path, root: Path) -> bool:
-    """Return True if *dest_dir* lies inside *root* or on the same filesystem device as *root*."""
+def _parse_dev_number(raw: str) -> tuple[int, int] | None:
+    """Parse a sysfs ``dev`` file containing ``MAJOR:MINOR``."""
+    stripped = raw.strip()
+    if ":" not in stripped:
+        return None
+    maj_s, min_s = stripped.split(":", 1)
+    if not (maj_s.isdigit() and min_s.isdigit()):
+        return None
+    return int(maj_s), int(min_s)
+
+
+def _parent_block_dev(
+    dev: int, *, sys_dev_block: Path = Path("/sys/dev/block")
+) -> tuple[int, int] | None:
+    """Resolve *dev* (st_dev or st_rdev) to its whole-disk ``(major, minor)`` via sysfs."""
+    maj, min_ = os.major(dev), os.minor(dev)
+    entry = sys_dev_block / f"{maj}:{min_}"
+    if not entry.exists():
+        return None
+    try:
+        resolved = entry.resolve()
+        if (resolved / "partition").exists():
+            parent_dev_file = resolved.parent / "dev"
+            if parent_dev_file.is_file():
+                return _parse_dev_number(parent_dev_file.read_text(encoding="utf-8"))
+        dev_file = resolved / "dev"
+        if dev_file.is_file():
+            return _parse_dev_number(dev_file.read_text(encoding="utf-8"))
+    except OSError:
+        return None
+    return None
+
+
+def _is_on_converted_disk(
+    dest_dir: Path,
+    root: Path,
+    *,
+    disk_path: Path | None = None,
+    sys_dev_block: Path = Path("/sys/dev/block"),
+    stat_dev_fn: Callable[[Path], int] | None = None,
+) -> bool:
+    """Return True if *dest_dir* lies inside *root* or on any partition of the converted disk."""
     resolved_root = root.resolve()
-    # Find deepest existing ancestor of dest_dir to stat its st_dev
     probe = dest_dir.resolve()
     if probe == resolved_root or probe.is_relative_to(resolved_root):
         return True
     cur = probe
     while not cur.exists() and cur != cur.parent:
         cur = cur.parent
+    get_dev = stat_dev_fn if stat_dev_fn is not None else (lambda p: os.stat(p).st_dev)
     try:
-        return os.stat(cur).st_dev == os.stat(resolved_root).st_dev
+        dest_dev = get_dev(cur)
+        root_dev = get_dev(resolved_root)
     except OSError:
         return True
+    if dest_dev == root_dev:
+        return True
+
+    dest_parent = _parent_block_dev(dest_dev, sys_dev_block=sys_dev_block)
+    root_parent = _parent_block_dev(root_dev, sys_dev_block=sys_dev_block)
+    if dest_parent is not None and root_parent is not None and dest_parent == root_parent:
+        return True
+
+    if disk_path is not None and disk_path.exists():
+        try:
+            disk_st = os.stat(disk_path)
+            if stat.S_ISBLK(disk_st.st_mode):
+                disk_parent = _parent_block_dev(disk_st.st_rdev, sys_dev_block=sys_dev_block) or (
+                    os.major(disk_st.st_rdev),
+                    os.minor(disk_st.st_rdev),
+                )
+                if dest_parent is not None and dest_parent == disk_parent:
+                    return True
+        except OSError:
+            pass
+    return False
 
 
 def _backup_sqlite_database(src_db: Path, dst_db: Path, *, hook: KillHook | None = None) -> None:
@@ -92,6 +154,35 @@ def _copy_file_with_meta(
     )
 
 
+def _copy_symlink_with_meta(
+    src: Path,
+    dst: Path,
+    *,
+    dest_root: Path,
+    category: str,
+    source_label: str,
+    entries: list[dict[str, Any]],
+) -> None:
+    """Preserve a symbolic link in *dst* and record its link target hash in *entries*."""
+    target = os.readlink(src)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.is_symlink() or dst.exists():
+        dst.unlink()
+    os.symlink(target, dst)
+    entries.append(
+        {
+            "path": dst.relative_to(dest_root).as_posix(),
+            "source": source_label,
+            "category": category,
+            "type": "symlink",
+            "link_target": target,
+            "size_bytes": 0,
+            "sha256": hashlib.sha256(target.encode("utf-8")).hexdigest(),
+            "mode": "0o777",
+        }
+    )
+
+
 def _copy_tree_files(
     src_dir: Path,
     dst_dir: Path,
@@ -101,7 +192,7 @@ def _copy_tree_files(
     category: str,
     entries: list[dict[str, Any]],
 ) -> None:
-    """Recursively copy regular files from *src_dir* into *dst_dir*."""
+    """Recursively copy regular files and preserve symlinks from *src_dir* into *dst_dir*."""
     if not src_dir.is_dir():
         return
     for dirpath, dirnames, filenames in os.walk(src_dir):
@@ -110,8 +201,6 @@ def _copy_tree_files(
         cur = Path(dirpath)
         for name in filenames:
             src = cur / name
-            if src.is_symlink() or not src.is_file():
-                continue
             rel = src.relative_to(src_dir)
             dst = dst_dir / rel
             source_label = (
@@ -119,14 +208,24 @@ def _copy_tree_files(
                 if src.is_relative_to(root_prefix)
                 else str(src)
             )
-            _copy_file_with_meta(
-                src,
-                dst,
-                dest_root=dest_root,
-                category=category,
-                source_label=source_label,
-                entries=entries,
-            )
+            if src.is_symlink():
+                _copy_symlink_with_meta(
+                    src,
+                    dst,
+                    dest_root=dest_root,
+                    category=category,
+                    source_label=source_label,
+                    entries=entries,
+                )
+            elif src.is_file():
+                _copy_file_with_meta(
+                    src,
+                    dst,
+                    dest_root=dest_root,
+                    category=category,
+                    source_label=source_label,
+                    entries=entries,
+                )
 
 
 def _format_partition_table_text(disk_path: Path, table: gpt.DiskTable) -> str:
@@ -181,7 +280,7 @@ def run_copies(
     state = store.load()
     require_step_proven(state, 0)
 
-    on_same_disk = _is_on_converted_disk(dest_dir, root)
+    on_same_disk = _is_on_converted_disk(dest_dir, root, disk_path=disk_path)
     if on_same_disk and not fetch_from_here:
         raise PreconditionError(
             f"destination {dest_dir} lies on the disk being converted; "
@@ -347,7 +446,7 @@ def run_copies(
         entries=entries,
     )
 
-    # 8. /etc/fstab (and any other rewritable file step 0 found)
+    # 8. /etc/fstab and every other rewritable file Step 0 found (e.g. initramfs resume)
     fstab_src = under_root(root, "/etc/fstab")
     if fstab_src.is_file() and not fstab_src.is_symlink():
         _copy_file_with_meta(
@@ -358,6 +457,21 @@ def run_copies(
             source_label="/etc/fstab",
             entries=entries,
         )
+    rewritable_extras = set(state.get("mbr_id_files", []))
+    rewritable_extras.add("etc/initramfs-tools/conf.d/resume")
+    for rel_str in sorted(rewritable_extras):
+        if rel_str == "etc/fstab" or rel_str.startswith("boot/firmware/"):
+            continue
+        extra_src = under_root(root, rel_str)
+        if extra_src.is_file() and not extra_src.is_symlink():
+            _copy_file_with_meta(
+                extra_src,
+                dest_dir / "rewritable" / rel_str,
+                dest_root=dest_dir,
+                category="fstab",
+                source_label="/" + rel_str.lstrip("/"),
+                entries=entries,
+            )
 
     # 9. Kept recordings / operator-named paths (e.g. 5 December recordings)
     for idx, kp in enumerate(keep_paths):
@@ -452,6 +566,22 @@ def run_verify_copies(*, copies_dir: Path) -> dict[str, Any]:
         categories_seen.add(cat)
 
         fpath = copies_dir / rel
+        if entry.get("type") == "symlink":
+            if not fpath.is_symlink():
+                raise ConvertError(f"missing copied symlink: {rel}")
+            actual_target = os.readlink(fpath)
+            expected_target = str(entry.get("link_target", ""))
+            if actual_target != expected_target:
+                raise ConvertError(
+                    f"symlink target mismatch for {rel}: "
+                    f"expected {expected_target!r}, got {actual_target!r}"
+                )
+            actual_sha = hashlib.sha256(actual_target.encode("utf-8")).hexdigest()
+            if actual_sha != expected_sha:
+                raise ConvertError(
+                    f"symlink SHA-256 mismatch for {rel}: expected {expected_sha}, got {actual_sha}"
+                )
+            continue
         if not fpath.is_file():
             raise ConvertError(f"missing copied file: {rel}")
         actual_size = fpath.stat().st_size

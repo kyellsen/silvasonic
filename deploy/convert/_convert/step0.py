@@ -12,12 +12,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from _convert import ext4, gpt
+from _convert import ext4, fat, gpt
 from _convert.common import (
     TARGET_STATION_GID,
     TARGET_STATION_UID,
     BlockedError,
     KillHook,
+    PreconditionError,
     StateStore,
     atomic_write_bytes,
     fingerprint_from_table,
@@ -38,19 +39,12 @@ REWRITABLE_MBR_PATHS: frozenset[str] = frozenset(
     }
 )
 
-#: Directories below ``root`` scanned for references to the MBR disk identifier.
+#: Top-level directories below ``root`` scanned recursively for MBR disk identifier references.
 _MBR_SCAN_DIRS: tuple[str, ...] = (
-    "boot/firmware",
-    "etc/initramfs-tools",
-    "etc/systemd",
-    "etc/udev",
-    "etc/default",
-    "etc/silvasonic",
+    "boot",
+    "etc",
 )
-_MBR_SCAN_FILES: tuple[str, ...] = (
-    "etc/fstab",
-    "etc/crypttab",
-)
+_MBR_SCAN_FILES: tuple[str, ...] = ()
 
 #: Built-in Pi 5 Wi-Fi interface name when no custom rename rule alters it.
 _BUILTIN_WIFI_INTERFACES: frozenset[str] = frozenset({"wlan0", "wlan1"})
@@ -157,7 +151,70 @@ def _read_passwd_and_group(
         "uid_450_holder": uid_450_holder,
         "gid_450_holder": gid_450_holder,
     }
+    info.update(_read_station_user_sessions(root, user_uid, station_user))
     return info, blockers
+
+
+def _read_station_user_sessions(
+    root: Path, station_uid: int | None, station_user: str
+) -> dict[str, Any]:
+    """Read active processes, logind sessions, and linger state of the station user (row 0)."""
+    active_pids: list[dict[str, Any]] = []
+    proc_dir = under_root(root, "/proc")
+    if station_uid is not None and proc_dir.is_dir():
+        for entry in sorted(proc_dir.iterdir(), key=lambda p: p.name):
+            if not entry.name.isdigit():
+                continue
+            status_file = entry / "status"
+            try:
+                raw = status_file.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            proc_name = ""
+            uid_match = False
+            for line in raw.splitlines():
+                if line.startswith("Name:"):
+                    proc_name = line.split(":", 1)[1].strip()
+                elif line.startswith("Uid:"):
+                    parts = line.split()
+                    if any(tok.isdigit() and int(tok) == station_uid for tok in parts[1:]):
+                        uid_match = True
+            if uid_match:
+                active_pids.append({"pid": int(entry.name), "name": proc_name})
+
+    active_sessions: list[str] = []
+    sessions_dir = under_root(root, "/run/systemd/sessions")
+    if sessions_dir.is_dir():
+        for entry in sorted(sessions_dir.iterdir(), key=lambda p: p.name):
+            if not entry.is_file() or entry.is_symlink() or entry.name.endswith(".ref"):
+                continue
+            try:
+                text = entry.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            sess_user: str | None = None
+            sess_uid: int | None = None
+            for line in text.splitlines():
+                if line.startswith("USER="):
+                    sess_user = line.split("=", 1)[1].strip()
+                elif line.startswith("UID="):
+                    val = line.split("=", 1)[1].strip()
+                    if val.isdigit():
+                        sess_uid = int(val)
+            if sess_user == station_user or (station_uid is not None and sess_uid == station_uid):
+                active_sessions.append(entry.name)
+
+    runtime_dir_exists = (
+        under_root(root, f"/run/user/{station_uid}").is_dir() if station_uid is not None else False
+    )
+    linger_enabled = under_root(root, f"/var/lib/systemd/linger/{station_user}").is_file()
+
+    return {
+        "active_pids": active_pids,
+        "active_sessions": active_sessions,
+        "user_runtime_dir_exists": runtime_dir_exists,
+        "linger_enabled": linger_enabled,
+    }
 
 
 def _read_memory_info(
@@ -436,16 +493,42 @@ def _read_nvme_atomic_write_unit(root: Path, disk_path: Path) -> dict[str, str |
 
 
 def _read_changed_package_files(root: Path) -> list[str]:
-    """Return changed package files via ``dpkg --verify`` when running on live Debian root."""
-    if root != Path("/"):
+    """Return changed package files via ``dpkg --verify`` when dpkg status exists under *root*."""
+    if not under_root(root, "/var/lib/dpkg/status").is_file():
         return []
+    cmd = ["dpkg", "--verify"]
+    if root != Path("/"):
+        cmd.append(f"--root={root}")
     try:
-        proc = subprocess.run(
-            ["dpkg", "--verify"], capture_output=True, text=True, check=False, timeout=30
-        )
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=30)
     except (OSError, subprocess.SubprocessError):
         return []
     return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+
+
+def _has_later_conversion_progress(state: dict[str, Any]) -> bool:
+    """Return True if *state* already holds copies or progress beyond step 0."""
+    copies_section = state.get("copies")
+    if isinstance(copies_section, dict) and (
+        copies_section.get("taken") or copies_section.get("verified")
+    ):
+        return True
+    if (
+        state.get("saved_sector0_path")
+        or state.get("gpt_identifiers")
+        or state.get("step4_backups")
+    ):
+        return True
+    steps = state.get("steps")
+    if isinstance(steps, dict):
+        for step_num, info in steps.items():
+            if (
+                str(step_num) != "0"
+                and isinstance(info, dict)
+                and info.get("status", "pending") != "pending"
+            ):
+                return True
+    return False
 
 
 def run_step0(
@@ -561,7 +644,10 @@ def run_step0(
 
     resolved_boot_uuid = boot_fs_uuid
     if resolved_boot_uuid is None and boot_part_path is not None and boot_part_path.exists():
-        resolved_boot_uuid = ext4.probe_vfat_uuid(boot_part_path)
+        try:
+            resolved_boot_uuid = fat.read_fat32_volume_uuid(boot_part_path)
+        except fat.FatParseError:
+            resolved_boot_uuid = ext4.probe_vfat_uuid(boot_part_path)
 
     with disk_path.open("rb") as fh:
         sector0_bytes = fh.read(table.sector_size)
@@ -615,6 +701,16 @@ def run_step0(
             print(f"  [{blk.code}] {blk.reason} ({blk.detail})")
 
     if apply:
+        store = StateStore(state_dir)
+        existing_state: dict[str, Any] | None = None
+        if store.exists():
+            existing_state = store.load()
+            if _has_later_conversion_progress(existing_state):
+                raise PreconditionError(
+                    "conversion state already exists with later progress (copies or steps > 0); "
+                    "refusing to overwrite existing state — inspect it with `status`"
+                )
+
         state_dir.mkdir(parents=True, exist_ok=True)
         report_path = state_dir / "step0_report.json"
         atomic_write_bytes(
@@ -625,15 +721,22 @@ def run_step0(
             hook_prefix="step0_report",
         )
 
-        store = StateStore(state_dir)
-        state = new_initial_state(
-            disk_fingerprint=disk_fp,
-            target_layout=target_layout_dict,
-            saved_sector0_path=None,
-            saved_sector0_sha256=sector0_sha256,
-            station_user=user_info,
-            mbr_id_files=mbr_refs["rewritable"],
-        )
+        if existing_state is not None:
+            state = existing_state
+            state["disk_fingerprint"] = disk_fp
+            state["target_layout"] = target_layout_dict
+            state["saved_sector0_sha256"] = sector0_sha256
+            state["station_user"] = user_info
+            state["mbr_id_files"] = list(mbr_refs["rewritable"])
+        else:
+            state = new_initial_state(
+                disk_fingerprint=disk_fp,
+                target_layout=target_layout_dict,
+                saved_sector0_path=None,
+                saved_sector0_sha256=sector0_sha256,
+                station_user=user_info,
+                mbr_id_files=mbr_refs["rewritable"],
+            )
         state["steps"]["0"] = {
             "status": status,
             "completed_at": utc_now_iso(),
