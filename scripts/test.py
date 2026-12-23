@@ -27,6 +27,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from collections.abc import Callable, Mapping, MutableMapping
 from pathlib import Path
 
@@ -787,7 +788,21 @@ def run_vm() -> int:
 
 def run_vm_slots() -> int:
     """Run real-image A/B slot rehearsal offline against images from ``just build-vm-slots``."""
-    return _pytest("VM-Slots", cmd_vm_slots())
+    raw_budget = os.environ.get("SILVASONIC_VM_SLOT_MAX_TOTAL_S", "600").strip()
+    try:
+        max_total_s = float(raw_budget) if raw_budget else 600.0
+    except ValueError:
+        max_total_s = 600.0
+    start = time.monotonic()
+    rc = _pytest("VM-Slots", cmd_vm_slots())
+    elapsed = time.monotonic() - start
+    if rc == 0 and max_total_s > 0 and elapsed > max_total_s:
+        print_error(
+            f"VM-Slots took {elapsed:.1f}s, exceeding the R9 wall-clock budget of "
+            f"{max_total_s:.0f}s (set SILVASONIC_VM_SLOT_MAX_TOTAL_S=0 to disable for TCG)."
+        )
+        return 1
+    return rc
 
 
 def run_rust() -> int:
