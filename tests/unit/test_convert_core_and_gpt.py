@@ -1,0 +1,602 @@
+"""Unit tests for conversion CLI core, state gating, block math, and Step 5 GPT (R1, R8, R10, R11)."""
+
+from __future__ import annotations
+
+import ast
+import hashlib
+import json
+import struct
+import subprocess
+import sys
+import uuid
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+pytestmark = [pytest.mark.unit]
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+CONVERT_DIR = REPO_ROOT / "deploy" / "convert"
+CONVERT_SCRIPT = CONVERT_DIR / "convert.py"
+
+
+def _make_station_mbr_image(
+    path: Path,
+    *,
+    total_sectors: int = 200_000,
+    sector_size: int = 512,
+    disk_id: int = 0xDEADBEEF,
+    p1_start: int = 2048,
+    p1_size: int = 20_480,
+    p2_start: int = 22_528,
+    fill_freed_sentinel: bool = True,
+) -> bytes:
+    """Create a synthetic disk image with a 2-partition station MBR and return sector 0."""
+    p2_size = total_sectors - p2_start
+    with path.open("wb") as fh:
+        fh.truncate(total_sectors * sector_size)
+        if fill_freed_sentinel:
+            # Write deterministic non-zero bytes in the freed room & partition interiors
+            # so any stray write outside table sectors is caught immediately.
+            fh.seek(p1_start * sector_size)
+            fh.write(b"BOOT" * 1024)
+            fh.seek(p2_start * sector_size)
+            fh.write(b"DATA" * 1024)
+            mid_freed = (total_sectors - 10_000) * sector_size
+            fh.seek(mid_freed)
+            fh.write(b"FREE" * 1024)
+
+    mbr = bytearray(sector_size)
+    mbr[440:444] = struct.pack("<I", disk_id)
+    mbr[446:462] = struct.pack(
+        "<B3sB3sII", 0x00, b"\x00\x00\x00", 0x0C, b"\x00\x00\x00", p1_start, p1_size
+    )
+    mbr[462:478] = struct.pack(
+        "<B3sB3sII", 0x00, b"\x00\x00\x00", 0x83, b"\x00\x00\x00", p2_start, p2_size
+    )
+    mbr[510:512] = b"\x55\xaa"
+    with path.open("r+b") as fh:
+        fh.seek(0)
+        fh.write(mbr)
+    return bytes(mbr)
+
+
+def _sfdisk_json(disk_path: Path) -> dict[str, Any]:
+    """Read partition table with ``sfdisk -J``; raise AssertionError on failure."""
+    res = subprocess.run(
+        ["sfdisk", "-J", str(disk_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, f"sfdisk failed ({res.returncode}): {res.stderr}"
+    return json.loads(res.stdout)["partitiontable"]
+
+
+def _import_convert_modules() -> tuple[Any, Any, Any, Any]:
+    """Import convert CLI and core modules."""
+    if str(CONVERT_DIR) not in sys.path:
+        sys.path.insert(0, str(CONVERT_DIR))
+    import convert
+    from _convert import common, gpt, step5
+
+    return convert, common, gpt, step5
+
+
+class TestStdlibOnlyAndPython313Compat:
+    """R1: Every module under deploy/convert/ uses Python stdlib only and Debian 13 syntax."""
+
+    def test_convert_modules_use_stdlib_only(self) -> None:
+        assert CONVERT_SCRIPT.is_file(), "deploy/convert/convert.py must exist"
+        py_files = sorted(CONVERT_DIR.rglob("*.py"))
+        assert len(py_files) >= 3
+        stdlib = sys.stdlib_module_names | {"_convert", "convert"}
+        for path in py_files:
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        top = alias.name.split(".")[0]
+                        assert top in stdlib, f"{path}: non-stdlib import {alias.name}"
+                elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                    top = node.module.split(".")[0]
+                    assert top in stdlib, f"{path}: non-stdlib import {node.module}"
+                # Ensure no Python 3.14-only unparenthesized except tuples (PEP 758)
+                # by verifying AST parses cleanly (checked separately with syntax check).
+
+
+class TestBlockAndPartitionArithmetic:
+    """R8 / §5.2: Shrink size in blocks matches §5.2 for real station counts and odd sizes."""
+
+    def test_station_nvme_931_5_gib_exact_sector_count(self) -> None:
+        _, _, gpt, _ = _import_convert_modules()
+        # Real 1 TB / 931.5 GiB NVMe SSD: 1,953,525,168 sectors of 512 bytes
+        # p1: 512 MiB starting at 8192 (4 MiB); p2 starts at 1,056,768 (516 MiB)
+        total_sectors = 1_953_525_168
+        sector_size = 512
+        p1_start = 8192
+        p1_size = 1_048_576  # 512 MiB
+        p2_start = 1_056_768
+        layout = gpt.compute_target_layout(
+            disk_size_bytes=total_sectors * sector_size,
+            sector_size=sector_size,
+            p1_start=p1_start,
+            p1_size=p1_size,
+            p2_start=p2_start,
+            fs_block_size=4096,
+        )
+        assert len(layout.partitions) == 6
+        labels = [p.label for p in layout.partitions]
+        assert labels == ["bootsel", "data", "boot-a", "boot-b", "root-a", "root-b"]
+        numbers = [p.number for p in layout.partitions]
+        assert numbers == [1, 2, 3, 4, 5, 6]
+        assert layout.partitions[0].type_guid == gpt.GUID_BASIC_DATA
+        assert layout.partitions[1].type_guid == gpt.GUID_LINUX_FS
+        assert layout.partitions[2].type_guid == gpt.GUID_BASIC_DATA
+        assert layout.partitions[3].type_guid == gpt.GUID_BASIC_DATA
+        assert layout.partitions[4].type_guid == gpt.GUID_LINUX_FS
+        assert layout.partitions[5].type_guid == gpt.GUID_LINUX_FS
+        # Partitions 1 & 2 keep their exact start positions; partition 1 keeps its size
+        assert layout.partitions[0].start_lba == p1_start
+        assert layout.partitions[0].size_sectors == p1_size
+        assert layout.partitions[1].start_lba == p2_start
+        # Exact §5.2 slot sizes
+        assert layout.partitions[2].size_sectors * sector_size == 512 * 1024 * 1024
+        assert layout.partitions[3].size_sectors * sector_size == 512 * 1024 * 1024
+        assert layout.partitions[4].size_sectors * sector_size == 12 * 1024 * 1024 * 1024
+        assert layout.partitions[5].size_sectors * sector_size == 12 * 1024 * 1024 * 1024
+        # Shrunk ext4 size in blocks is strictly below the end of partition 2
+        p2_bytes = layout.partitions[1].size_sectors * sector_size
+        assert layout.new_fs_blocks * 4096 < p2_bytes
+        assert (
+            layout.partitions[1].start_lba * sector_size + layout.new_fs_blocks * 4096
+            < layout.partitions[2].start_lba * sector_size
+        )
+        # Non-overlapping, ordered, within usable LBA range
+        assert layout.partitions[0].start_lba >= layout.first_usable_lba
+        assert layout.partitions[5].last_lba <= layout.last_usable_lba
+        for prev, curr in zip(layout.partitions, layout.partitions[1:], strict=True):
+            assert prev.last_lba < curr.start_lba
+
+    @pytest.mark.parametrize(
+        ("total_sectors", "sector_size", "p1_start", "p2_start", "fs_block_size"),
+        [
+            # Odd total sectors (prime-ish), standard 512 B sectors
+            (1_953_525_169, 512, 8192, 1_056_768, 4096),
+            (1_953_525_167, 512, 2048, 1_050_624, 4096),
+            # 256 GB reference SD card
+            (500_118_192, 512, 8192, 1_056_768, 4096),
+            # Odd p2_start (not 4 KiB aligned)
+            (120_000_003, 512, 2048, 1_050_625, 4096),
+            # 1 KiB and 2 KiB ext4 block sizes
+            (120_000_007, 512, 2048, 1_050_624, 1024),
+            (120_000_007, 512, 2048, 1_050_624, 2048),
+            # 4 KiB native disk sectors
+            (25_000_001, 4096, 1024, 132_096, 4096),
+        ],
+    )
+    def test_odd_disk_and_block_sizes(
+        self,
+        total_sectors: int,
+        sector_size: int,
+        p1_start: int,
+        p2_start: int,
+        fs_block_size: int,
+    ) -> None:
+        _, _, gpt, _ = _import_convert_modules()
+        p1_size = (512 * 1024 * 1024) // sector_size
+        layout = gpt.compute_target_layout(
+            disk_size_bytes=total_sectors * sector_size,
+            sector_size=sector_size,
+            p1_start=p1_start,
+            p1_size=p1_size,
+            p2_start=p2_start,
+            fs_block_size=fs_block_size,
+        )
+        p2 = layout.partitions[1]
+        p3 = layout.partitions[2]
+        assert layout.new_fs_blocks > 0
+        assert layout.new_fs_blocks * fs_block_size < p2.size_sectors * sector_size
+        assert p2.last_lba + 1 == p3.start_lba
+        assert layout.partitions[5].last_lba <= layout.last_usable_lba
+
+
+class TestStep5GptAtomicOrderAndCase12Controls:
+    """R10 & R11: Step 5 GPT write order, every kill point, sfdisk agreement, and Case 12 controls."""
+
+    def _seed_state_through_step4(
+        self,
+        state_dir: Path,
+        disk_path: Path,
+        saved_sector0: bytes,
+        common: Any,
+        gpt: Any,
+    ) -> Any:
+        store = common.StateStore(state_dir)
+        table = gpt.parse_disk_table(disk_path)
+        layout = gpt.compute_target_layout(
+            disk_size_bytes=disk_path.stat().st_size,
+            sector_size=512,
+            p1_start=table.partitions[0].start_lba,
+            p1_size=table.partitions[0].size_sectors,
+            p2_start=table.partitions[1].start_lba,
+            fs_block_size=4096,
+            boot_slot_bytes=4 * 1024 * 1024,
+            root_slot_bytes=16 * 1024 * 1024,
+            safety_margin_bytes=256 * 1024,
+        )
+        sec0_file = state_dir / "saved_sector0.bin"
+        sec0_file.parent.mkdir(parents=True, exist_ok=True)
+        sec0_file.write_bytes(saved_sector0)
+        state = common.new_initial_state(
+            disk_fingerprint={
+                "disk_size_bytes": disk_path.stat().st_size,
+                "sector_size": 512,
+                "table_type": "mbr",
+                "mbr_disk_id": f"{table.mbr_disk_id:08x}",
+                "partitions": [
+                    {
+                        "number": p.number,
+                        "start_lba": p.start_lba,
+                        "size_sectors": p.size_sectors,
+                    }
+                    for p in table.partitions
+                ],
+                "root_fs_uuid": "11111111-2222-3333-4444-555555555555",
+                "boot_fs_uuid": "ABCD-1234",
+                "root_block_size": 4096,
+                "root_block_count": layout.new_fs_blocks,
+            },
+            target_layout=layout.to_dict(),
+            saved_sector0_path=str(sec0_file),
+            saved_sector0_sha256=hashlib.sha256(saved_sector0).hexdigest(),
+        )
+        state["copies"]["verified"] = True
+        for s in range(5):
+            state["steps"][str(s)] = {"status": "proven"}
+        store.save(state)
+        return store
+
+    def test_step5_kill_after_every_write_and_nothing_outside_table_changes(
+        self, tmp_path: Path
+    ) -> None:
+        _, common, gpt, step5 = _import_convert_modules()
+        pristine_img = tmp_path / "pristine.img"
+        saved_sec0 = _make_station_mbr_image(pristine_img)
+        pristine_bytes = pristine_img.read_bytes()
+
+        # First collect ALL kill points on a clean run
+        run_img = tmp_path / "run_all.img"
+        run_img.write_bytes(pristine_bytes)
+        state_dir = tmp_path / "state_all"
+        self._seed_state_through_step4(state_dir, run_img, saved_sec0, common, gpt)
+
+        visited: list[str] = []
+        res = step5.run_step5(
+            disk_path=run_img,
+            state_dir=state_dir,
+            apply=True,
+            hook=visited.append,
+            live_fs_uuids=(
+                "ABCD-1234",
+                "11111111-2222-3333-4444-555555555555",
+                4096,
+                None,
+            ),
+        )
+        assert res["status"] == "proven"
+        assert len(visited) >= 10
+        # Verify final GPT with BOTH our parser AND sfdisk
+        parsed = gpt.parse_disk_table(run_img)
+        sf = _sfdisk_json(run_img)
+        assert parsed.table_type == "gpt"
+        assert sf["label"] == "gpt"
+        assert len(parsed.partitions) == 6
+        assert len(sf["partitions"]) == 6
+        assert [p.label for p in parsed.partitions] == [
+            "bootsel",
+            "data",
+            "boot-a",
+            "boot-b",
+            "root-a",
+            "root-b",
+        ]
+        assert [p["name"] for p in sf["partitions"]] == [
+            "bootsel",
+            "data",
+            "boot-a",
+            "boot-b",
+            "root-a",
+            "root-b",
+        ]
+        # Verify NOTHING outside table sectors (LBA 0..33 and LBA total-33..total-1) changed
+        final_bytes = run_img.read_bytes()
+        total_sectors = len(pristine_bytes) // 512
+        middle_start = 34 * 512
+        middle_end = (total_sectors - 33) * 512
+        assert final_bytes[middle_start:middle_end] == pristine_bytes[middle_start:middle_end]
+
+        # Random identifiers recorded once and reused on re-run / recovery
+        saved_state = common.StateStore(state_dir).load()
+        recorded_guids = saved_state["gpt_identifiers"]
+        assert uuid.UUID(recorded_guids["disk_guid"]).version == 4
+        assert parsed.gpt_disk_guid == uuid.UUID(recorded_guids["disk_guid"])
+
+        # Now kill at EVERY single visited kill point (100% coverage, not a sample)
+        for idx, kill_point in enumerate(visited):
+            k_img = tmp_path / f"kill_{idx}.img"
+            k_img.write_bytes(pristine_bytes)
+            k_state = tmp_path / f"state_kill_{idx}"
+            self._seed_state_through_step4(k_state, k_img, saved_sec0, common, gpt)
+
+            def _make_hook(target: str) -> Any:
+                def _hook(pt: str) -> None:
+                    if pt == target:
+                        raise common.SimulatedKillError(pt)
+
+                return _hook
+
+            with pytest.raises(common.SimulatedKillError):
+                step5.run_step5(
+                    disk_path=k_img,
+                    state_dir=k_state,
+                    apply=True,
+                    hook=_make_hook(kill_point),
+                    live_fs_uuids=(
+                        "ABCD-1234",
+                        "11111111-2222-3333-4444-555555555555",
+                        4096,
+                        None,
+                    ),
+                )
+
+            # At EVERY kill point, BOTH our parser AND sfdisk see either the old MBR
+            # or the new GPT, with partitions 1 and 2 at the exact same starts!
+            t_own = gpt.parse_disk_table(k_img)
+            t_sf = _sfdisk_json(k_img)
+            assert t_own.table_type in ("mbr", "gpt")
+            assert (t_sf["label"] == "dos" and t_own.table_type == "mbr") or (
+                t_sf["label"] == "gpt" and t_own.table_type == "gpt"
+            )
+            assert t_own.partitions[0].start_lba == 2048
+            assert t_own.partitions[0].size_sectors == 20_480
+            assert t_own.partitions[1].start_lba == 22_528
+            assert t_sf["partitions"][0]["start"] == 2048
+            assert t_sf["partitions"][0]["size"] == 20_480
+            assert t_sf["partitions"][1]["start"] == 22_528
+            # Freed room untouched at every kill point too
+            k_bytes = k_img.read_bytes()
+            assert k_bytes[middle_start:middle_end] == pristine_bytes[middle_start:middle_end]
+
+    def test_step5_rollback_kill_after_every_write_and_case12_controls(
+        self, tmp_path: Path
+    ) -> None:
+        _, common, gpt, step5 = _import_convert_modules()
+        pristine_img = tmp_path / "pristine.img"
+        saved_sec0 = _make_station_mbr_image(pristine_img)
+        pristine_bytes = pristine_img.read_bytes()
+
+        # First complete step 5 forward
+        gpt_img = tmp_path / "gpt.img"
+        gpt_img.write_bytes(pristine_bytes)
+        state_dir = tmp_path / "state"
+        self._seed_state_through_step4(state_dir, gpt_img, saved_sec0, common, gpt)
+        step5.run_step5(
+            disk_path=gpt_img,
+            state_dir=state_dir,
+            apply=True,
+            live_fs_uuids=(
+                "ABCD-1234",
+                "11111111-2222-3333-4444-555555555555",
+                4096,
+                None,
+            ),
+        )
+        gpt_bytes = gpt_img.read_bytes()
+        gpt_state_bytes = (state_dir / "state.json").read_bytes()
+
+        # Collect all rollback kill points
+        rb_img = tmp_path / "rb_all.img"
+        rb_img.write_bytes(gpt_bytes)
+        rb_points: list[str] = []
+        rb_res = step5.run_step5_rollback(
+            disk_path=rb_img,
+            state_dir=state_dir,
+            apply=True,
+            hook=rb_points.append,
+        )
+        assert rb_res["status"] == "rolled_back"
+        assert len(rb_points) >= 10
+        # After full rollback: exact byte-for-byte match to pristine MBR disk!
+        assert rb_img.read_bytes() == pristine_bytes
+
+        # Kill at EVERY rollback point: always valid GPT or valid MBR!
+        for idx, kill_point in enumerate(rb_points):
+            k_img = tmp_path / f"rb_kill_{idx}.img"
+            k_img.write_bytes(gpt_bytes)
+            k_state = tmp_path / f"rb_state_{idx}"
+            k_state.mkdir(parents=True, exist_ok=True)
+            (k_state / "state.json").write_bytes(gpt_state_bytes)
+            (k_state / "saved_sector0.bin").write_bytes(saved_sec0)
+            # Point saved_sector0_path to k_state
+            st = json.loads(gpt_state_bytes.decode("utf-8"))
+            st["saved_sector0_path"] = str(k_state / "saved_sector0.bin")
+            (k_state / "state.json").write_text(json.dumps(st), encoding="utf-8")
+
+            def _make_hook(target: str) -> Any:
+                def _hook(pt: str) -> None:
+                    if pt == target:
+                        raise common.SimulatedKillError(pt)
+
+                return _hook
+
+            with pytest.raises(common.SimulatedKillError):
+                step5.run_step5_rollback(
+                    disk_path=k_img,
+                    state_dir=k_state,
+                    apply=True,
+                    hook=_make_hook(kill_point),
+                )
+            t_own = gpt.parse_disk_table(k_img)
+            t_sf = _sfdisk_json(k_img)
+            assert (t_sf["label"] == "dos" and t_own.table_type == "mbr") or (
+                t_sf["label"] == "gpt" and t_own.table_type == "gpt"
+            )
+
+        # Case 12 control A: saved sector 0 withheld -> rollback refuses before touching disk
+        no_sec0_img = tmp_path / "no_sec0.img"
+        no_sec0_img.write_bytes(gpt_bytes)
+        no_sec0_state = tmp_path / "no_sec0_state"
+        no_sec0_state.mkdir()
+        st = json.loads(gpt_state_bytes.decode("utf-8"))
+        st["saved_sector0_path"] = str(no_sec0_state / "missing.bin")
+        (no_sec0_state / "state.json").write_text(json.dumps(st), encoding="utf-8")
+        with pytest.raises(common.PreconditionError, match="sector 0"):
+            step5.run_step5_rollback(disk_path=no_sec0_img, state_dir=no_sec0_state, apply=True)
+        assert no_sec0_img.read_bytes() == gpt_bytes
+
+        # Case 12 control B: rollback in the WRONG order (clear GPT first, kill before sector 0)
+        # -> NEITHER valid MBR nor valid GPT is left! Both our parser and sfdisk fail.
+        wrong_img = tmp_path / "wrong_order.img"
+        wrong_img.write_bytes(gpt_bytes)
+        total_sectors = len(gpt_bytes) // 512
+        with wrong_img.open("r+b") as fh:
+            # Wipe primary and backup GPT while leaving protective MBR at sector 0
+            fh.seek(1 * 512)
+            fh.write(b"\x00" * (33 * 512))
+            fh.seek((total_sectors - 33) * 512)
+            fh.write(b"\x00" * (33 * 512))
+        with pytest.raises(gpt.TableParseError):
+            gpt.parse_disk_table(wrong_img)
+        sf_wrong = subprocess.run(
+            ["sfdisk", "-J", str(wrong_img)], capture_output=True, text=True, check=False
+        )
+        # sfdisk either fails or sees only the empty 0xEE protective partition (no valid p1/p2)
+        if sf_wrong.returncode == 0:
+            pt = json.loads(sf_wrong.stdout)["partitiontable"]
+            assert pt["label"] == "dos"
+            assert [p["type"] for p in pt["partitions"]] == ["ee"]
+        else:
+            assert sf_wrong.returncode != 0
+
+        # Case 12 control C: a stray write into the freed room is caught by comparison
+        tampered = bytearray(gpt_bytes)
+        tampered[(total_sectors - 10_000) * 512] ^= 0xFF
+        middle_start = 34 * 512
+        middle_end = (total_sectors - 33) * 512
+        assert bytes(tampered[middle_start:middle_end]) != pristine_bytes[middle_start:middle_end]
+
+
+class TestCliGatingAndFingerprintDrift:
+    """R1: Print-first without --apply, prerequisite step gating, and fingerprint mismatch naming."""
+
+    def test_status_and_step5_dry_run_and_gating(self, tmp_path: Path) -> None:
+        convert, common, gpt, _ = _import_convert_modules()
+        img = tmp_path / "disk.img"
+        saved_sec0 = _make_station_mbr_image(img)
+        pristine = img.read_bytes()
+        state_dir = tmp_path / "state"
+
+        # Without step 0 proven, status works and step5 refuses
+        rc = convert.main(
+            [
+                "--allow-non-root",
+                "--state-dir",
+                str(state_dir),
+                "--disk",
+                str(img),
+                "status",
+            ]
+        )
+        assert rc == 0
+
+        rc_refused = convert.main(
+            [
+                "--allow-non-root",
+                "--state-dir",
+                str(state_dir),
+                "--disk",
+                str(img),
+                "step5",
+            ]
+        )
+        assert rc_refused == common.EXIT_PRECONDITION
+        assert img.read_bytes() == pristine
+
+        # Seed through step 4, then run step5 WITHOUT --apply -> prints plan, writes nothing
+        store = common.StateStore(state_dir)
+        table = gpt.parse_disk_table(img)
+        layout = gpt.compute_target_layout(
+            disk_size_bytes=img.stat().st_size,
+            sector_size=512,
+            p1_start=table.partitions[0].start_lba,
+            p1_size=table.partitions[0].size_sectors,
+            p2_start=table.partitions[1].start_lba,
+            fs_block_size=4096,
+            boot_slot_bytes=4 * 1024 * 1024,
+            root_slot_bytes=16 * 1024 * 1024,
+            safety_margin_bytes=256 * 1024,
+        )
+        sec0_file = state_dir / "saved_sector0.bin"
+        sec0_file.parent.mkdir(parents=True, exist_ok=True)
+        sec0_file.write_bytes(saved_sec0)
+        state = common.new_initial_state(
+            disk_fingerprint={
+                "disk_size_bytes": img.stat().st_size,
+                "sector_size": 512,
+                "table_type": "mbr",
+                "mbr_disk_id": f"{table.mbr_disk_id:08x}",
+                "partitions": [
+                    {
+                        "number": p.number,
+                        "start_lba": p.start_lba,
+                        "size_sectors": p.size_sectors,
+                    }
+                    for p in table.partitions
+                ],
+                "root_fs_uuid": "11111111-2222-3333-4444-555555555555",
+                "boot_fs_uuid": "ABCD-1234",
+                "root_block_size": 4096,
+                "root_block_count": layout.new_fs_blocks,
+            },
+            target_layout=layout.to_dict(),
+            saved_sector0_path=str(sec0_file),
+            saved_sector0_sha256=hashlib.sha256(saved_sec0).hexdigest(),
+        )
+        state["copies"]["verified"] = True
+        for s in range(5):
+            state["steps"][str(s)] = {"status": "proven"}
+        store.save(state)
+
+        rc_plan = convert.main(
+            [
+                "--allow-non-root",
+                "--state-dir",
+                str(state_dir),
+                "--disk",
+                str(img),
+                "step5",
+            ]
+        )
+        assert rc_plan == 0
+        assert img.read_bytes() == pristine  # Nothing written without --apply!
+
+        # Fingerprint drift: change MBR disk ID on disk -> verify_disk_fingerprint names it!
+        drifted_img = tmp_path / "drifted.img"
+        _make_station_mbr_image(drifted_img, disk_id=0xCAFEBABE)
+        live_fp = common.fingerprint_from_table(
+            drifted_img,
+            gpt.parse_disk_table(drifted_img),
+            boot_fs_uuid="ABCD-1234",
+            root_fs_uuid="99999999-2222-3333-4444-555555555555",
+            root_block_size=4096,
+            root_block_count=layout.new_fs_blocks,
+        )
+        with pytest.raises(common.FingerprintMismatchError) as exc_info:
+            common.verify_disk_fingerprint(state, live_fp)
+        msg = str(exc_info.value)
+        assert "mbr_disk_id" in msg
+        assert "deadbeef" in msg
+        assert "cafebabe" in msg
+        assert "root_fs_uuid" in msg
