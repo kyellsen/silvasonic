@@ -554,6 +554,25 @@ class TestTrybootStateMachineAndGuestChannel:
                 assert server.watchdog_armed.is_set() is False
                 client.notify_watchdog_armed()
                 assert server.watchdog_armed.wait(timeout=2.0) is True
+
+                # Review 2 L1: a plain reboot must clear any stale pending tryboot argument.
+                client.reboot_tryboot()
+                assert server.pending_reboot_arg == "0 tryboot"
+                client.request_reboot("")
+                assert server.pending_reboot_arg is None
+
+                # Review 2 L1: if the reboot command fails/is inhibited, pending tryboot is cleared.
+                def failing_runner(argv: list[str]) -> None:
+                    _ = argv
+                    raise RuntimeError("reboot inhibited")
+
+                failing_client = FirmwareBootClient(
+                    bootctl_device=sock_path,
+                    reboot_runner=failing_runner,
+                )
+                with pytest.raises(RuntimeError, match="inhibited"):
+                    failing_client.reboot_tryboot()
+                assert server.pending_reboot_arg is None
             finally:
                 server.close()
 

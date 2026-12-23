@@ -24,6 +24,7 @@ from silvasonic.test_utils.station_vm.disk_io import (
     FatError,
     SectorOwner,
     classify_sector,
+    copy_sparse_file,
     diff_disk_sectors,
     open_disk_image,
     read_ext4_file,
@@ -554,3 +555,27 @@ class TestSectorDiffAndSparseOneTerabyte:
             assert reader.size_bytes == one_tib
             assert reader.read_at(tail_lba * _SECTOR, 4) == b"TTTT"
         assert os.path.getsize(d2) == one_tib
+
+    def test_copy_sparse_file_preserves_sparsity_on_one_terabyte_image(
+        self, tmp_path: Path
+    ) -> None:
+        """Review 2 M3: sparse snapshot copy must never turn a 1 TiB sparse image dense."""
+        one_tib = 1024 * 1024 * 1024 * 1024
+        src = tmp_path / "src_1t.raw"
+        dst = tmp_path / "dst_1t.raw"
+        tail_offset = one_tib - 4096
+        with src.open("wb") as fh:
+            fh.truncate(one_tib)
+            fh.seek(0)
+            fh.write(b"HEAD_MAGIC_01234")
+            fh.seek(tail_offset)
+            fh.write(b"TAIL_MAGIC_56789")
+
+        copy_sparse_file(src, dst)
+        st = dst.stat()
+        assert st.st_size == one_tib
+        assert st.st_blocks * 512 < 1024 * 1024
+        with open_disk_image(dst) as reader:
+            assert reader.read_at(0, 16) == b"HEAD_MAGIC_01234"
+            assert reader.read_at(tail_offset, 16) == b"TAIL_MAGIC_56789"
+            assert reader.read_at(1024 * 1024, 16) == b"\x00" * 16
