@@ -1001,6 +1001,12 @@ class SlotSwitcher:
         except BundleVerificationError as exc:
             raise SlotRefusalError(exc.code, str(exc), details=exc.details) from exc
 
+        # An install that was cut off after step 5 in this same boot still owes its log entry.
+        if state.pending_install_log is not None:
+            self._finalize_step5_install_log(
+                state, now_iso=utc_now_iso(self._now_utc()), by_guard=True
+            )
+
         # --- STEP 2: State: other slot is "writing" ---
         state.slots[target_slot] = SlotRecord(
             slot=target_slot,
@@ -1736,9 +1742,10 @@ class SlotSwitcher:
             after_point="step10.after_state_confirmed",
         )
 
-        self._finalize_step10(state, now_iso=now_iso, by_guard=False)
-
+        # The slot is committed: the marker comes before the prune, which may take a minute and
+        # during which the deadline timer must not reboot the station.
         self._write_confirm_marker(booted.slot)
+        self._finalize_step10(state, now_iso=now_iso, by_guard=False)
         return {
             "result": "confirmed",
             "slot": booted.slot,
