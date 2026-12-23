@@ -155,6 +155,22 @@ def render_legacy_fstab(*, mbr_disk_id: int, noinit_itable: bool = False) -> str
     )
 
 
+#: The station's account as its first set-up made it: user and group 1000, administrator.
+_OPERATOR_ACCOUNT_SH = """
+old="$(getent passwd 1000 | cut -d: -f1)"
+[ -z "$old" ] || userdel -r "$old" 2>/dev/null || true
+getent group 1000 >/dev/null && groupdel "$(getent group 1000 | cut -d: -f1)"
+groupadd --gid 1000 silvasonic
+useradd --uid 1000 --gid 1000 --groups adm,sudo,audio,users --create-home \\
+  --shell /bin/bash silvasonic
+install -d -o silvasonic -g silvasonic -m 0700 /home/silvasonic/.ssh
+install -o silvasonic -g silvasonic -m 0600 /root/.ssh/authorized_keys \\
+  /home/silvasonic/.ssh/authorized_keys
+printf 'silvasonic ALL=(ALL) NOPASSWD:ALL\\n' > /etc/sudoers.d/010-operator
+chmod 0440 /etc/sudoers.d/010-operator
+"""
+
+
 def render_loop_swap_service(swap_path: str = "/var/swap") -> str:
     """Render the systemd unit activating a swap file on a loop device (ADR-0044 §5.6 A-25)."""
     return (
@@ -386,26 +402,11 @@ def build_legacy_station_disk(
             mode=0o600,
             owner="root:root",
         )
-        # Today's station was installed before the fixed number 450 (ADR-0056 P3): its account has
-        # one that the system chose. Without this the change of the number would never be tried.
+        # Today's station was installed before the fixed number 450 (ADR-0056 P3). Its station
+        # user is the first account of the system, the one the operator signs in with: a key,
+        # sudo without a password, a home of its own. Step 2 changes the number below them.
         install_vm.exec(["rm", "-rf", "/root/legacy-cfg"], check=True)
-        install_vm.exec(["groupadd", "--gid", "987", "silvasonic"], check=True)
-        install_vm.exec(
-            [
-                "useradd",
-                "--uid",
-                "987",
-                "--gid",
-                "987",
-                "--no-create-home",
-                "--home-dir",
-                "/var/lib/silvasonic",
-                "--shell",
-                "/usr/sbin/nologin",
-                "silvasonic",
-            ],
-            check=True,
-        )
+        install_vm.exec(["sh", "-eu", "-c", _OPERATOR_ACCOUNT_SH], check=True)
         install_vm.exec(["install", "-d", "-m", "0700", STAGED_RELEASE_DIR], check=True)
         tarball = bundles.box_bundles.release_a.tarball_path
         remote_tar = f"{STAGED_RELEASE_DIR}/{tarball.name}"
