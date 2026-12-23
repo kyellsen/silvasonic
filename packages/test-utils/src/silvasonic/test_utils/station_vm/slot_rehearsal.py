@@ -1591,6 +1591,10 @@ def compute_slot_rehearsal_key(
         "deploy/image/packages.lock",
         "deploy/image/persistence.tsv",
         "deploy/image/boot/config.txt",
+        "packages/test-utils/src/silvasonic/test_utils/station_vm/audio.py",
+        "packages/test-utils/src/silvasonic/test_utils/station_vm/assets/vm_boot_channel.py",
+        "packages/test-utils/src/silvasonic/test_utils/station_vm/assets/vm_usb_mic.py",
+        "packages/test-utils/src/silvasonic/test_utils/station_vm/assets/vm_audio_verify.py",
     ):
         p = repo_root / rel
         if p.is_file():
