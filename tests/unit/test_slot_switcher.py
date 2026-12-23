@@ -12,9 +12,11 @@ import json
 import os
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tarfile
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -2148,3 +2150,433 @@ class TestConfirmationAndTable2Failures:
         g2 = sw.guard()
         assert g2["action"] == "steady"
         assert g2["reboot"] is False
+
+    def test_r4_f1_check1_shares_one_limit_across_recorders_and_honors_longer_wait(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Review 4 F1: Check 1 counts one shared limit from start across all Recorders."""
+        import silvasonic_slot.confirm as confirm_mod
+
+        # Sub-case A (inverted demo d1): 0.4 s shared limit, mic0 at 0.3 s, mic1 at 0.5 s -> fail!
+        h = _make_harness(tmp_path / "r4-f1-a")
+        rel = "0.14.0+22222222"
+        h.set_recorder("mic0", release=rel)
+        h.set_recorder("mic1", release=rel)
+        sw = h.make_switcher()
+        t0 = time.monotonic()
+        ready_at = {"mic0": 0.25, "mic1": 0.55}
+
+        def status_a(path: Path, inst: str) -> tuple[dict[str, Any] | None, Any, str | None]:
+            st = path.stat()
+            segs = 3 if time.monotonic() - t0 >= ready_at[inst] else 0
+            doc = _make_valid_status_doc(instance_id=inst, release=rel, segments_promoted=segs)
+            return doc, st, None
+
+        sw._env.read_and_validate_status = status_a
+        sw._env.poll_sleep = lambda: time.sleep(0.01)
+        out = confirm_mod.run_confirmation(
+            env=sw._env,
+            expected_release=rel,
+            expected_schema_head=9,
+            boot_wall_s=time.time() - 5.0,
+            pre_switch_recorders={
+                "mic0": {"state": "recording", "reason": None},
+                "mic1": {"state": "recording", "reason": None},
+            },
+            recording_timeout_s=0.4,
+            confirm_timeout_s=5.0,
+        )
+        elapsed = time.monotonic() - t0
+        assert out.ok is False
+        assert out.failed_check == "check1_recorder"
+        assert elapsed < 0.55
+
+        # Sub-case B: mic1 with its own longer wait (0.6 s from start) keeps that longer end,
+        # counted from start_monotonic (passes at 0.45 s, fails at 0.75 s before 0.72 s).
+        monkeypatch.setattr(
+            confirm_mod,
+            "compute_recording_timeout_s",
+            lambda base, cfgs, **_kw: 0.6 if any("mic1" in str(p) for p in cfgs) else float(base),
+        )
+        t1 = time.monotonic()
+        ready_b_ok = {"mic0": 0.2, "mic1": 0.45}
+
+        def status_b_ok(path: Path, inst: str) -> tuple[dict[str, Any] | None, Any, str | None]:
+            st = path.stat()
+            segs = 3 if time.monotonic() - t1 >= ready_b_ok[inst] else 0
+            doc = _make_valid_status_doc(instance_id=inst, release=rel, segments_promoted=segs)
+            return doc, st, None
+
+        sw._env.read_and_validate_status = status_b_ok
+        out_ok = confirm_mod.run_confirmation(
+            env=sw._env,
+            expected_release=rel,
+            expected_schema_head=9,
+            boot_wall_s=time.time() - 5.0,
+            pre_switch_recorders={
+                "mic0": {"state": "recording", "reason": None},
+                "mic1": {"state": "recording", "reason": None},
+            },
+            recording_timeout_s=0.3,
+            confirm_timeout_s=5.0,
+        )
+        assert out_ok.ok is True
+
+        t2 = time.monotonic()
+        ready_b_late = {"mic0": 0.2, "mic1": 0.8}
+
+        def status_b_late(path: Path, inst: str) -> tuple[dict[str, Any] | None, Any, str | None]:
+            st = path.stat()
+            segs = 3 if time.monotonic() - t2 >= ready_b_late[inst] else 0
+            doc = _make_valid_status_doc(instance_id=inst, release=rel, segments_promoted=segs)
+            return doc, st, None
+
+        sw._env.read_and_validate_status = status_b_late
+        out_late = confirm_mod.run_confirmation(
+            env=sw._env,
+            expected_release=rel,
+            expected_schema_head=9,
+            boot_wall_s=time.time() - 5.0,
+            pre_switch_recorders={
+                "mic0": {"state": "recording", "reason": None},
+                "mic1": {"state": "recording", "reason": None},
+            },
+            recording_timeout_s=0.3,
+            confirm_timeout_s=5.0,
+        )
+        elapsed_late = time.monotonic() - t2
+        assert out_late.ok is False
+        assert out_late.failed_check == "check1_recorder"
+        assert elapsed_late < 0.72
+
+    def test_r4_f3_synced_clock_ignores_future_state_floor_while_unsynced_keeps_floor(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Review 4 F3: synced clock counts as it is; unsynced/unreadable keeps the floor."""
+        import silvasonic_slot.switcher as switcher_mod
+        from silvasonic_slot.switcher import SlotRefusalError
+
+        # Inverted demo d2: future last_updated_at + synced clock -> valid bundle installs!
+        h = _make_harness(tmp_path / "r4-f3-synced")
+        doc = json.loads(h.state_path.read_text("utf-8"))
+        doc["last_updated_at"] = (dt.datetime.now(dt.UTC) + dt.timedelta(days=400)).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
+        h.state_path.write_text(json.dumps(doc), "utf-8")
+        h.clock_synced = True
+        bundle = h.build_bundle()
+        res = h.make_switcher().install(bundle)
+        assert res["target_slot"] == "b"
+
+        # Control: when clock is NOT synced, the floor still holds and refuses as expired.
+        h2 = _make_harness(tmp_path / "r4-f3-unsynced")
+        doc2 = json.loads(h2.state_path.read_text("utf-8"))
+        doc2["last_updated_at"] = (dt.datetime.now(dt.UTC) + dt.timedelta(days=400)).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
+        h2.state_path.write_text(json.dumps(doc2), "utf-8")
+        h2.clock_synced = False
+        bundle2 = h2.build_bundle()
+        with pytest.raises(SlotRefusalError) as exc:
+            h2.make_switcher().install(bundle2)
+        assert exc.value.code == "certificate_expired"
+
+        # If timedatectl cannot be read (OSError), _default_is_clock_synced returns False.
+        def _missing_timedatectl(*_args: Any, **_kwargs: Any) -> Any:
+            raise FileNotFoundError("timedatectl not found")
+
+        monkeypatch.setattr(switcher_mod.subprocess, "run", _missing_timedatectl)
+        assert switcher_mod._default_is_clock_synced() is False
+
+    def test_r4_f4_unknown_schema_head_refuses_commit_unless_resolved_from_release(
+        self, tmp_path: Path
+    ) -> None:
+        """Review 4 F4: trial with unknown schema_head is not committed; release head is used."""
+        # Inverted demo d3: state.json corrupt, running release yields no schema_head -> fail!
+        h = _make_harness(tmp_path / "r4-f4-unknown")
+        sw = h.make_switcher()
+        sw.install(h.build_bundle(schema_head=9))
+        sw.activate()
+        h.boot_backend.simulate_boot()
+        h.state_path.write_text("{", "utf-8")
+        sw._cfg.running_slot_metadata = lambda: ("0.14.0+22222222", None)
+        sw._cfg.running_slot_schema_head = lambda: None
+        sw.guard()
+        _create_station_db(h.db_path, user_version=8)
+        h.set_recorder("mic0", release="0.14.0+22222222")
+        res = sw.confirm()
+        assert res["result"] == "failed"
+        assert res["failed_check"] == "schema_version"
+        assert h.boot_backend.reboot_events[-1] == "plain_reboot"
+
+        # When release exposes schema_head=9, DB at 8 fails schema_version and DB at 9 commits.
+        h2 = _make_harness(tmp_path / "r4-f4-resolved")
+        sw2 = h2.make_switcher()
+        sw2.install(h2.build_bundle(schema_head=9))
+        sw2.activate()
+        h2.boot_backend.simulate_boot()
+        h2.state_path.write_text("{", "utf-8")
+        sw2._cfg.running_slot_metadata = lambda: ("0.14.0+22222222", None)
+        sw2._cfg.running_slot_schema_head = lambda: 9
+        sw2.guard()
+        h2.set_recorder("mic0", release="0.14.0+22222222")
+        _create_station_db(h2.db_path, user_version=8)
+        res_bad = sw2.confirm()
+        assert res_bad["result"] == "failed"
+        assert res_bad["failed_check"] == "schema_version"
+
+        _create_station_db(h2.db_path, user_version=9)
+        res_ok = sw2.confirm()
+        assert res_ok["result"] == "confirmed"
+
+    def test_r4_f6_set_aside_prune_uses_db_owner_isolated_python_and_logs_failure(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Review 4 F6: prune runs as DB owner with -I; failure is logged and non-fatal."""
+        import grp
+        import pwd
+
+        import silvasonic_slot.confirm as confirm_mod
+
+        data_dir = tmp_path / "data"
+        db_path = data_dir / "silvasonic" / "database" / "silvasonic.db"
+        _create_station_db(db_path, user_version=9)
+        rel_dir = tmp_path / "release"
+        venv_py = rel_dir / "venv" / "bin" / "python"
+        venv_py.parent.mkdir(parents=True, exist_ok=True)
+        venv_py.write_text("#!/bin/sh\n", encoding="utf-8")
+
+        st = os.lstat(db_path)
+        expected_user = pwd.getpwuid(st.st_uid).pw_name
+        expected_group = grp.getgrgid(st.st_gid).gr_name
+
+        cmd = confirm_mod.build_set_aside_prune_cmd(
+            release_dir=rel_dir,
+            data_root=data_dir / "silvasonic",
+            db_path=db_path,
+        )
+        assert cmd[0] == "systemd-run"
+        assert f"User={expected_user}" in cmd
+        assert f"Group={expected_group}" in cmd
+        assert f"ReadWritePaths={db_path.parent}" in cmd
+        sep = cmd.index("--")
+        py_cmd = cmd[sep + 1 :]
+        assert py_cmd[:4] == [str(venv_py), "-I", "-B", "-m"]
+        assert "silvasonic.core.database.migrate" in py_cmd
+        assert "--prune-set-aside" in py_cmd
+        assert str(db_path) in py_cmd
+
+        # Root-owned database must be refused (never execute release python as root).
+        fake_root_stat = os.stat_result(
+            (
+                st.st_mode,
+                st.st_ino,
+                st.st_dev,
+                st.st_nlink,
+                0,
+                0,
+                st.st_size,
+                st.st_atime,
+                st.st_mtime,
+                st.st_ctime,
+            )
+        )
+        monkeypatch.setattr(confirm_mod.os, "lstat", lambda _p: fake_root_stat)
+        with pytest.raises(RuntimeError, match="root"):
+            confirm_mod.build_set_aside_prune_cmd(
+                release_dir=rel_dir,
+                data_root=data_dir / "silvasonic",
+                db_path=db_path,
+            )
+        monkeypatch.undo()
+
+        # A failing prune is logged to update-log.jsonl and does NOT fail confirmation.
+        h = _make_harness(tmp_path / "r4-f6-fail")
+        sw = h.make_switcher()
+        sw.install(h.build_bundle(release="0.14.0+22222222"))
+        sw.activate()
+        h.boot_backend.simulate_boot()
+        sw.guard()
+        h.set_recorder("mic0", release="0.14.0+22222222")
+
+        def _failing_prune() -> None:
+            raise RuntimeError("transient prune unit exited 1: disk busy")
+
+        sw._env.prune_set_aside = _failing_prune
+        out = sw.confirm()
+        assert out["result"] == "confirmed"
+        assert sw._cfg.confirm_marker_path.is_file()
+        prune_logs = [e for e in sw.log() if e["result"] == "prune_set_aside_failed"]
+        assert len(prune_logs) == 1
+        assert "disk busy" in prune_logs[0]["reason"]
+
+    def test_r4_f8_activate_skips_stopped_recorders_and_refuses_when_none_records(
+        self, tmp_path: Path
+    ) -> None:
+        """Review 4 F8: stopped Recorders are not demanded; 0 recording with mic on refuses."""
+        from silvasonic_slot.switcher import SlotRefusalError
+
+        # Sub-case A: mic0 recording, mic1 stopped at activate() -> mic1 not demanded in trial.
+        h = _make_harness(tmp_path / "r4-f8-partial")
+        sw = h.make_switcher()
+        sw.install(h.build_bundle(release="0.14.0+22222222"))
+        h.set_recorder("mic1", release="0.13.0+11111111", state="stopped", active=True)
+        sw.activate()
+
+        st_doc = json.loads(h.state_path.read_text("utf-8"))
+        assert "mic0" in st_doc["pending_trial"]["recorders"]
+        assert "mic1" not in st_doc["pending_trial"]["recorders"]
+
+        h.boot_backend.simulate_boot()
+        sw.guard()
+        h.set_recorder("mic0", release="0.14.0+22222222", state="recording", active=True)
+        h.set_recorder("mic1", release="0.14.0+22222222", state="stopped", active=False)
+        assert sw.confirm()["result"] == "confirmed"
+
+        # Sub-case B: mic0 switched on (unit active) but stopped, 0 recording -> activate refuses!
+        h2 = _make_harness(tmp_path / "r4-f8-none")
+        sw2 = h2.make_switcher()
+        sw2.install(h2.build_bundle(release="0.14.0+22222222"))
+        h2.set_recorder("mic0", release="0.13.0+11111111", state="stopped", active=True)
+        before = _snapshot_station(h2)
+        with pytest.raises(SlotRefusalError) as exc:
+            sw2.activate()
+        assert exc.value.code == "recorders_not_recording"
+        assert _snapshot_station(h2) == before
+
+    def test_r4_f9_guard_kill_points_prevent_duplicate_fallback_and_complete_commit(
+        self, tmp_path: Path
+    ) -> None:
+        """Review 4 F9: guard kill points prevent duplicate fallback logs and complete commits."""
+        from silvasonic_slot.switcher import GUARD_WRITE_KILL_POINTS, SwitcherKilledError
+
+        assert "guard.after_recovery_log_before_state" in GUARD_WRITE_KILL_POINTS
+        assert "guard.after_recovery_state" in GUARD_WRITE_KILL_POINTS
+        assert "guard.commit.before_state_confirmed" in GUARD_WRITE_KILL_POINTS
+        assert "guard.commit.after_state_confirmed" in GUARD_WRITE_KILL_POINTS
+        assert "guard.finalize.after_log_append_before_state" in GUARD_WRITE_KILL_POINTS
+        assert "guard.finalize.after_log_append" in GUARD_WRITE_KILL_POINTS
+        assert "guard.finalize.after_prune_set_aside" in GUARD_WRITE_KILL_POINTS
+
+        # 1. Trial fallback killed between log append and state write -> exactly 1 fallback log!
+        for point in ("guard.after_recovery_log_before_state", "guard.after_recovery_state"):
+            h = _make_harness(tmp_path / f"r4-f9-fb-{point}")
+            sw = h.make_switcher()
+            sw.install(h.build_bundle(release="0.14.0+22222222"))
+            sw.activate()
+            h.boot_backend.simulate_boot()
+            sw.guard()
+            # Trial fails and falls back to slot A.
+            h.boot_backend.simulate_boot()
+            h.kill_at = point
+            sw_kill = h.make_switcher()
+            with pytest.raises(SwitcherKilledError) as exc:
+                sw_kill.guard()
+            assert exc.value.point == point
+
+            # Next boot recovers cleanly without duplicating trial_fallback in update-log.jsonl.
+            h.kill_at = None
+            sw_rec = h.make_switcher()
+            sw_rec.guard()
+            fb_logs = [e for e in sw_rec.log() if e["result"] == "trial_fallback"]
+            assert len(fb_logs) == 1, f"{point}: expected 1 trial_fallback log, got {fb_logs}"
+            st = json.loads(h.state_path.read_text("utf-8"))
+            assert st["pending_trial"] is None
+
+        # 2. commit_completed_by_guard killed at every commit/finalize write point -> recovers!
+        for point in (
+            "guard.commit.before_state_confirmed",
+            "guard.commit.after_state_confirmed",
+            "guard.finalize.after_log_append_before_state",
+            "guard.finalize.after_log_append",
+            "guard.finalize.after_prune_set_aside",
+        ):
+            h = _make_harness(tmp_path / f"r4-f9-cm-{point}")
+            sw = h.make_switcher()
+            sw.install(h.build_bundle(release="0.14.0+22222222"))
+            sw.activate()
+            h.boot_backend.simulate_boot()
+            sw.guard()
+            h.set_recorder("mic0", release="0.14.0+22222222")
+            # Kill right after autoboot commit (Step 9) so guard must complete the commit.
+            h.kill_at = "step9.after_autoboot_commit"
+            with pytest.raises(SwitcherKilledError):
+                h.make_switcher().confirm()
+
+            # Next boot runs guard, which is killed at `point`.
+            h.boot_backend.simulate_boot()
+            h.kill_at = point
+            with pytest.raises(SwitcherKilledError) as exc:
+                h.make_switcher().guard()
+            assert exc.value.point == point
+
+            # Subsequent boot finishes recovery cleanly: confirmed once, pruned >= 1, no pending.
+            h.kill_at = None
+            sw_done = h.make_switcher()
+            sw_done.guard()
+            st = json.loads(h.state_path.read_text("utf-8"))
+            assert st["confirmed_slot"] == "b"
+            assert st["pending_finalize"] is None
+            conf_logs = [
+                e for e in sw_done.log() if e["result"] == "confirmed" and e["to_slot"] == "b"
+            ]
+            assert len(conf_logs) == 1, f"{point}: expected 1 confirmed log, got {conf_logs}"
+            assert h.pruned_set_aside_calls >= 1
+
+    def test_r4_ab1_no_exec_under_run_and_no_writes_outside_data_and_run(
+        self, tmp_path: Path
+    ) -> None:
+        """AB1 image contract: no exec under /run, no writes outside /data and /run, 0444 id."""
+        units_dir = ROOT / "deploy" / "slot" / "etc" / "systemd" / "system"
+        for unit_file in sorted(units_dir.glob("silvasonic-slot-*")):
+            if not unit_file.is_file():
+                continue
+            text = unit_file.read_text(encoding="utf-8")
+            for raw in text.splitlines():
+                line = raw.strip()
+                if line.startswith(("ExecStart=", "ExecCondition=", "ExecStartPre=", "ExecStop=")):
+                    cmd_str = line.split("=", 1)[1].strip().lstrip("-+@!:")
+                    first_tok = cmd_str.split()[0]
+                    assert not first_tok.startswith("/run"), (
+                        f"{unit_file.name} executes under /run (noexec on Debian 13): {line}"
+                    )
+                if line.startswith(("ReadWritePaths=", "WorkingDirectory=")):
+                    val = line.split("=", 1)[1].strip()
+                    assert val.startswith(("/data", "/run")), (
+                        f"{unit_file.name} writes outside /data and /run: {line}"
+                    )
+            if unit_file.suffix == ".service":
+                assert "Environment=PYTHONDONTWRITEBYTECODE=1" in text, (
+                    f"{unit_file.name} should disable bytecode writes on read-only root"
+                )
+
+        # Bundle placed in a read-only (0555) directory outside /data and /run + pre-existing
+        # empty 0444 /etc/machine-id in target slot root (matching AB1's seed_slot_machine_id).
+        h = _make_harness(tmp_path / "r4-ab1")
+        bundle_src = h.build_bundle(release="0.14.0+22222222")
+        ro_dir = tmp_path / "ro-usb-mount"
+        ro_dir.mkdir()
+        ro_bundle = ro_dir / "release.slot.tar"
+        shutil.copy2(bundle_src, ro_bundle)
+        os.chmod(ro_dir, 0o555)
+        try:
+            mid_dst = h.slot_roots["b"] / "etc" / "machine-id"
+            mid_dst.parent.mkdir(parents=True, exist_ok=True)
+            mid_dst.write_bytes(b"")
+            os.chmod(mid_dst, 0o444)
+
+            sw = h.make_switcher()
+            res = sw.install(ro_bundle)
+            assert res["target_slot"] == "b"
+            assert list(ro_dir.iterdir()) == [ro_bundle]
+            assert mid_dst.read_bytes() == h.machine_id_path.read_bytes()
+            assert stat.S_IMODE(os.lstat(mid_dst).st_mode) == 0o444
+        finally:
+            os.chmod(ro_dir, 0o755)
+
+    def test_confirm_station_application_id_matches_core_schema(self) -> None:
+        """Confirm switcher STATION_APPLICATION_ID matches silvasonic.core.database.schema."""
+        import silvasonic.core.database.schema as core_schema
+        import silvasonic_slot.confirm as confirm_mod
+
+        assert confirm_mod.STATION_APPLICATION_ID == core_schema.STATION_APPLICATION_ID
