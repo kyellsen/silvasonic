@@ -5350,7 +5350,7 @@
 <td><code>20-silvasonic-ram.conf</code></td>
 <td>derived</td>
 <td>rendered once from <code>/proc/meminfo</code> into <code>/etc</code> (<code>install.py:3703-3711</code>)</td>
-<td>set at every boot (§2.7)</td>
+<td>set at every boot (§2.7). <em>Implemented 2026-12-23 (P6b): <code>ram_dropin.py</code> and <code>install.py</code>'s <code>/proc/meminfo</code> rendering are removed; <code>silvasonic-memory-class.service</code> sets runtime <code>MemoryHigh</code>/<code>MemoryMax</code> at boot under <code>ConditionMemory=&gt;4096M</code>, and upgrades remove legacy <code>20-silvasonic-ram.conf</code> (preserving it in <code>preserved-host-files/</code> for rollback to pre-P6b releases)</em></td>
 </tr>
 <tr>
 <td><code>/etc/caddy/Caddyfile</code></td>
@@ -5626,7 +5626,7 @@
 <tr>
 <td>Worker memory class</td>
 <td>the board's RAM</td>
-<td>at every boot, by a oneshot of the release ordered before the two workers and before nothing else, through the service manager's own runtime properties under a memory condition; the units carry the 4 GB values, so a station where the oneshot fails runs with the safe class</td>
+<td>at every boot, by a oneshot of the release ordered before the two workers and before nothing else, through the service manager's own runtime properties under a memory condition; the units carry the 4 GB values, so a station where the oneshot fails runs with the safe class. <em>Implemented 2026-12-23 (P6b): <code>silvasonic-memory-class.service</code> (<code>Type=oneshot</code>, <code>RemainAfterExit=yes</code>, <code>ConditionMemory=&gt;4096M</code>, <code>Before=silvasonic-birdnet.service silvasonic-bats.service</code>; plain <code>/usr/bin/systemctl set-property --runtime</code> calls, no Python); workers <code>Wants=</code> and <code>After=</code> it</em></td>
 <td>the oneshot</td>
 </tr>
 <tr>
@@ -5938,7 +5938,7 @@
 </tr>
 <tr>
 <td>P6</td>
-<td><strong>Verbatim files through <code>current</code> (tarball path), memory class at boot</strong></td>
+<td><strong>Verbatim files through <code>current</code> (tarball path), memory class at boot</strong> <em>(2026-12-23: memory class at boot split out and implemented as P6b per ADR-0044 §5.8; <code>ram_dropin.py</code> removed and replaced by <code>silvasonic-memory-class.service</code>; verbatim links through <code>current</code> stay open for the first half of P6)</em></td>
 <td><code>deploy/native/install.py</code> (the apply function), <code>deploy/native/stage2/systemd/</code> (the oneshot), <code>deploy/native/ram_dropin.py</code>, <code>scripts/build_release.py</code> (the required files, <code>:107-130</code>)</td>
 <td>First: the service manager loads linked units, the linked template and linked drop-ins through <code>current</code>. Then: the switch plus one reload is the whole update; a power cut between switch and reload boots one release; both memory classes get their limits; a rollback to a release from before the links leaves that release's copies in place and no link</td>
 <td>box (unit loading, switch, restart, rollback across the links); VM (power cut between switch and reload; the Recorder started by udev from a linked unit; a 4 GB and an 8 GB machine)</td>

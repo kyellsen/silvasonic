@@ -4249,6 +4249,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#station-vm-tests-pytestmarkvm-as-is" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Station VM Tests (@pytest.mark.vm, AS-IS)
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -5301,6 +5312,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#station-vm-tests-pytestmarkvm-as-is" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Station VM Tests (@pytest.mark.vm, AS-IS)
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -5645,6 +5667,11 @@
 <td>&lt; 15 min total (4 cores, once bundle exists)</td>
 </tr>
 <tr>
+<td><code>vm</code></td>
+<td>❌ Dedicated workflow (<code>station-vm.yml</code>)</td>
+<td>&lt; 30 min target (KVM, once VM images exist; not yet measured)</td>
+</tr>
+<tr>
 <td><code>system_hw_auto</code></td>
 <td>❌ Never</td>
 <td>&lt; 60s/test</td>
@@ -5709,6 +5736,10 @@ Only cross-cutting tests (multi-service, stack-level) belong in root <code>tests
 <td><code>tests/box/</code></td>
 <td><code>@pytest.mark.box</code></td>
 </tr>
+<tr>
+<td><code>tests/vm/</code></td>
+<td><code>@pytest.mark.vm</code></td>
+</tr>
 </tbody>
 </table>
 <blockquote>
@@ -5735,9 +5766,11 @@ a test stage that collects no test fails instead of passing empty.</p>
 <a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>just<span class="w"> </span>test-smoke<span class="w">      </span><span class="c1"># Smoke tests (native station services + built fleet server image)</span>
 <a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>just<span class="w"> </span>test-e2e<span class="w">        </span><span class="c1"># End-to-end browser tests (Playwright)</span>
 <a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a>just<span class="w"> </span>test-box<span class="w">        </span><span class="c1"># Station-in-a-box tests (Debian 13 + systemd under rootless Podman)</span>
-<a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a>just<span class="w"> </span><span class="nb">test</span><span class="w">            </span><span class="c1"># Quick dev: Unit + Integration</span>
-<a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a>just<span class="w"> </span>test-all<span class="w">        </span><span class="c1"># All tests except hardware (Unit+Int+System+Smoke+E2E)</span>
-<a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a>just<span class="w"> </span>test-cov-all<span class="w">    </span><span class="c1"># Combined coverage map (Unit+Int+System+Smoke+E2E)</span>
+<a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a>just<span class="w"> </span>build-vm<span class="w">        </span><span class="c1"># Build Debian 13 station VM base/slot images and Stage 2 bundle once per content</span>
+<a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a>just<span class="w"> </span>test-vm<span class="w">         </span><span class="c1"># Station VM tests offline (QEMU: udev, hot-plug, power cuts, baseline, slot rig)</span>
+<a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a>just<span class="w"> </span><span class="nb">test</span><span class="w">            </span><span class="c1"># Quick dev: Unit + Integration</span>
+<a id="__codelineno-0-13" name="__codelineno-0-13" href="#__codelineno-0-13"></a>just<span class="w"> </span>test-all<span class="w">        </span><span class="c1"># All tests except hardware (Unit+Int+System+Smoke+E2E)</span>
+<a id="__codelineno-0-14" name="__codelineno-0-14" href="#__codelineno-0-14"></a>just<span class="w"> </span>test-cov-all<span class="w">    </span><span class="c1"># Combined coverage map (Unit+Int+System+Smoke+E2E)</span>
 </code></pre></div>
 <h3 id="quality-gates">Quality Gates<a class="headerlink" href="#quality-gates" title="Permanent link">&para;</a></h3>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a>just<span class="w"> </span>c<span class="w">               </span><span class="c1"># Static quality gate only (~2-5s, no tests; run by pre-commit):</span>
@@ -5943,6 +5976,18 @@ that list, visible in review.</p>
 <li><strong>Offline stand-in models &amp; kill limits:</strong> Models are never downloaded. Tests exercise <code>install.py --offline-models --models-cache</code> with deterministic stand-in files (direct + archive member) and unreachable <code>https://127.0.0.1:1/</code> URLs, leaving upstream HTTPS model downloads, large-archive I/O, and live ML inference weights outside this tier (covered by <code>test_model_assets.py</code> and the pipeline tests). Likewise, <code>podman kill --signal=SIGKILL</code> abruptly kills all processes in the box without discarding host kernel page-cache writes, so missing <code>fsync</code>/rename durability against physical power loss stays unproved here.</li>
 <li><strong>Cases (<code>tests/box/</code>):</strong> (a) fresh install into a pre-seeded root and <code>accept_station.py</code>, (b) update to a second bundle with active stand-in Recorder, (c) automatic rollback when a service fails after the switch (keeping the stand-in Recorder recording), (d) manual <code>rollback</code> (keeping the stand-in Recorder recording), (e) hard container <code>SIGKILL</code> + restart during unpack, after the switch, and between a pre-switch migration and the switch, where the station must come back on its own, (f) update across a schema change, rollback (<code>--restore-database</code>), and update again over seeded <code>recordings</code>/<code>detections</code>/<code>settings</code> rows for both a synthetic <code>N -&gt; N+1 -&gt; N -&gt; N+1</code> upgrade and the real <code>N-1 -&gt; N -&gt; N-1 -&gt; N</code> migration built with the product migrator, (g) ADR-0056 P2 transient migration, <code>/var/lib/silvasonic-install</code> records, set-aside pruning, hold, and rollback across the record move with a real <code>v0.9.5</code> legacy installer update, and (h) ADR-0056 P3 truly empty Debian 13 root (refusing missing <code>gateway.env</code> before changing anything, then provisioning UID/GID <code>450</code> and directories with only <code>gateway.env</code>, verifying <code>RequiresMountsFor=</code> and Recorder <code>critical-chain</code>), operator-only <code>station.env</code> update and rollback preserving existing user UID/GID and directory modes, deviating <code>station.env</code> with <code>silvasonic-network-helper.service</code> started and restarted without creating anything under <code>/var/lib/silvasonic</code> or <code>/run/silvasonic</code>, and rollback to the real pre-P3 release (<code>156a7291</code>) followed by running its own installer and re-upgrading. Missing or unusable Podman fails the tier instead of silently skipping.</li>
 <li><strong>Triggering (<code>just test-box</code>, <code>.github/workflows/station-box.yml</code>):</strong> Path-scoped in <code>[tool.tiers.paths].box</code> so only <code>deploy/native/**</code>, <code>scripts/build_release.py</code>, <code>scripts/build_venv.py</code>, SQL migrations, and the box itself select it on pull requests; always runs on <code>v*</code> tags and manual dispatch. Not yet a required check.</li>
+</ul>
+<h3 id="station-vm-tests-pytestmarkvm-as-is">Station VM Tests (<code>@pytest.mark.vm</code>, AS-IS)<a class="headerlink" href="#station-vm-tests-pytestmarkvm-as-is" title="Permanent link">&para;</a></h3>
+<p>Exercises the real Stage 2 native release bundle on a headless Debian 13 (Trixie) QEMU virtual machine (ROADMAP Stage 2b (3), ADR-0056 §6.1 &amp; §6.3) outside the default CI tiers:</p>
+<ul>
+<li><strong>Two commands, rootless on host, downloads in build only:</strong> <code>just build-vm</code> (<code>python -m silvasonic.test_utils.station_vm build</code>) downloads the pinned Debian 13 <code>generic</code> cloud image from <code>packages/test-utils/src/silvasonic/test_utils/station_vm/assets/cloud_image_pins.json</code> (<code>generic</code>, never <code>genericcloud</code> whose kernel disables <code>CONFIG_SOUND</code>; verified by immutable release URL, SHA-512, and byte size), pulls any missing Stage 2 Podman builder images for the host architecture, names the cloud image, the builder images and every installed Debian package version in its output (not what the bundle build itself fetches), provisions the content-keyed base VM disk and ADR-0056 §6.3 A/B slot disk once per content, and reuses <code>silvasonic.test_utils.station_box.bundle</code> to build the Stage 2 release bundle and derived variants. <code>SILVASONIC_VM_APT_MIRROR=http://&lt;mirror&gt;/debian just build-vm</code> takes the packages from another mirror of the Debian archive when the default one is slow. <code>just test-vm</code> (<code>scripts/test.py vm</code>) performs zero downloads (<code>uv run --offline --no-sync</code>), boots ephemeral QCOW2 overlays with <code>-display none</code>, KVM where <code>/dev/kvm</code> exists (TCG fallback otherwise), a runtime-chosen loopback SSH port, and <code>-nic user,restrict=on</code>, and fails loudly if QEMU or prepared images are missing.</li>
+<li><strong>Virtual USB microphone &amp; known signal:</strong> <code>vm_usb_mic.py</code> is a USB Audio Class microphone in user space (mono, 16-bit <code>S16_LE</code>, 384 kHz), attached to the guest kernel's <code>vhci_hcd</code> (<code>dummy_hcd</code> has no isochronous transfers and so no USB audio) presenting <code>config/profiles/ultramic_384_evo.yml</code>'s USB Vendor/Product ID (<code>0869:0389</code>, serial <code>VM000001</code>). There is no hand-written Recorder config and no test-only udev rule: the product's own <code>90-silvasonic-recorder.rules</code>, <code>silvasonic-recorder udev-identify</code>, and Controller <code>DeviceScanner</code> / <code>ProfileMatcher</code> auto-enroll the microphone, write <code>/var/lib/silvasonic/config/recorder/0869-0389-VM000001.json</code>, and start <code>silvasonic-recorder@0869-0389-VM000001.service</code>. It carries a 4000 Hz sine wave in real time, and tests decode promoted 384 kHz <code>.flac</code> segments under <code>/var/lib/silvasonic/recorder/ultramic-384-evo-0001/data/raw/</code> to verify non-silent tone energy. The device exists while <code>silvasonic-vm-mic.service</code> runs: stopping and starting that unit is the hot-unplug and re-plug.</li>
+<li><strong>Cases &amp; power-cut limits (<code>tests/vm/test_station_vm.py</code>):</strong> (a) fresh install onto a blank Debian 13 image, Recorder started by product udev and kept configured by the Controller, FLAC segments written with verified tone; (b) virtual USB microphone hot-unplugged and re-plugged while recording; (c) real QEMU <code>SIGKILL</code> power cuts mid-segment (snapshotting promoted segments immediately before the cut), during an in-flight schema migration (observed via <code>migration-journal.json</code> <code>intent</code> while <code>user_version</code> is still at base), and between migration and switch (verifying the set-aside <code>.rollback-*</code> database at schema <code>N+1</code>), all with the Recorder active and checking that every unit and pre-cut promoted segment survive. The power-cut cases boot QEMU with <code>cache=none</code> so guest writes bypass the host page cache before <code>SIGKILL</code>; a killed QEMU process still does not model the volatile write cache of a real SD card or SSD, so power-loss durability of the physical storage medium itself stays outside what QEMU can prove. Case (d) measures ten boots of kernel-start to Recorder recording (<code>pipeline.starting</code> <code>__MONOTONIC_TIMESTAMP</code> in journald). Every case starts from a blank Debian 13 on which only <code>gateway.env</code> was written; without it the installer refuses and creates nothing (ADR-0056 F11, part of case a).</li>
+<li><strong>Ten boots, kernel start to recording (case d):</strong> two runs are kept under <code>docs/development/research/</code>: <code>recorder-boot-baseline-pre-p3.json</code> (before ADR-0056 P3, median 4.75 s, longest 5.33 s) and <code>recorder-boot-baseline-p3.json</code> (with it, median 4.02 s, longest 4.32 s). P3's mount dependencies did not delay the Recorder. The two runs had different load on the workstation, so the difference is no gain to count on. Measure again with:
+  <div class="highlight"><pre><span></span><code><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="nv">SILVASONIC_VM_BASELINE_OUT</span><span class="o">=</span>.tmp/recorder-boot.json<span class="w"> </span>just<span class="w"> </span>test-vm
+</code></pre></div></li>
+<li><strong>A/B slot rig (ADR-0056 §6.3):</strong> Four-partition GPT disk (<code>SILVA_ESP</code>, <code>SILVA_ROOT_A</code>, <code>SILVA_ROOT_B</code>, <code>SILVA_DATA</code>) with an attempt-counting GRUB EFI <code>grubenv</code> boot loader standing in for Raspberry Pi 5 <code>tryboot</code>. Exercises booting root A with shared <code>/var/lib/silvasonic</code> and <code>/etc/silvasonic</code>, booting and confirming root B, and verifying that an unconfirmed root B exhausts its attempts and automatically falls back to root A.</li>
+<li><strong>Triggering (<code>.github/workflows/station-vm.yml</code>):</strong> Dedicated non-required workflow kept off pull requests until its first green run: triggers on <code>v*</code> release tags and manual <code>workflow_dispatch</code> only, uploading <code>recorder-boot-baseline.json</code> as an artifact.</li>
 </ul>
 <hr />
 <h2 id="5-vertrauensanker-end-to-end-tests">5. "Vertrauensanker" End-to-End Tests<a class="headerlink" href="#5-vertrauensanker-end-to-end-tests" title="Permanent link">&para;</a></h2>
@@ -6240,7 +6285,7 @@ stage prints one line (<code>skipped (no changed path needs it)</code>),
 or <code>smoke</code> — building only <code>fleet</code> when <code>system</code> and <code>images</code> are not selected),
 and <code>Build Recorder</code> runs only when <code>system</code> or <code>smoke</code> is
 selected. Inspect what a diff selects at any time with:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a>python3<span class="w"> </span>scripts/tiers.py<span class="w"> </span>--base<span class="w"> </span>origin/main
+<div class="highlight"><pre><span></span><code><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a>python3<span class="w"> </span>scripts/tiers.py<span class="w"> </span>--base<span class="w"> </span>origin/main
 </code></pre></div>
 <h3 id="github-actions-two-job-pipeline-as-is">GitHub Actions Two-Job Pipeline (AS-IS)<a class="headerlink" href="#github-actions-two-job-pipeline-as-is" title="Permanent link">&para;</a></h3>
 <p>In <code>.github/workflows/ci.yml</code>, one planning job (<code>plan</code>, running
