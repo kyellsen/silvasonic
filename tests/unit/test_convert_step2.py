@@ -344,3 +344,76 @@ class TestStep2UidMigrationAndRollback:
             assert ops_k.snapshot() == expected_final_snap
             assert "silvasonic:x:450:450:" in (r_dir / "etc/passwd").read_text(encoding="utf-8")
             assert "silvasonic:x:450:" in (r_dir / "etc/group").read_text(encoding="utf-8")
+
+    def test_h5_walks_after_stopping_units_and_restarts_units_on_failure(
+        self, tmp_path: Path
+    ) -> None:
+        """H5: Files promoted while stopping are migrated, and any failure restarts units."""
+        common, step2 = _import_modules()
+
+        # Scenario A: Recorder promotes .buffer/in_flight.flac -> data/raw/promoted.flac
+        # during `systemctl stop`!
+        root_a, state_a, ops_a, _ = _setup_step2_fixture(tmp_path / "scen_a", common)
+        buf_file = root_a / "var/lib/silvasonic/recorder/.buffer/in_flight.flac"
+        buf_file.parent.mkdir(parents=True, exist_ok=True)
+        buf_file.write_bytes(b"INFLIGHT")
+        promoted_file = root_a / "var/lib/silvasonic/recorder/promoted.flac"
+        ops_a.seed(buf_file, 996, 995, 0o644)
+        ops_a.seed(promoted_file, 996, 995, 0o644)
+
+        sc_a = tmp_path / "scen_a/systemctl"
+        sc_a.write_text(
+            "#!/bin/sh\n"
+            f'if [ "$1" = "stop" ] && [ -f {str(buf_file)!r} ]; then '
+            f'mv {str(buf_file)!r} {str(promoted_file)!r}; fi\n'
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        sc_a.chmod(0o755)
+
+        res_a = step2.run_step2(
+            root=root_a,
+            state_dir=state_a,
+            systemctl_bin=str(sc_a),
+            fs_ops=ops_a,
+            check_processes=False,
+            apply=True,
+        )
+        assert res_a["status"] == "proven"
+        # Promoted file MUST have been discovered (walk ran after stop) and chowned to 450:450!
+        assert ops_a.owners["var/lib/silvasonic/recorder/promoted.flac"] == (450, 450)
+
+        # Scenario B: Failure after stopping units (e.g. UID 450 conflict in /etc/passwd)
+        # MUST restart station units so recording is not left down!
+        root_b, state_b, ops_b, _ = _setup_step2_fixture(tmp_path / "scen_b", common)
+        (root_b / "etc/passwd").write_text(
+            "root:x:0:0:root:/root:/bin/bash\n"
+            "silvasonic:x:996:995:Silvasonic:/var/lib/silvasonic:/usr/sbin/nologin\n"
+            "conflict:x:450:450:Conflict:/nonexistent:/usr/sbin/nologin\n",
+            encoding="utf-8",
+        )
+        sc_log = tmp_path / "scen_b/sc_log.txt"
+        sc_b = tmp_path / "scen_b/systemctl"
+        sc_b.write_text(
+            "#!/bin/sh\n"
+            f'echo "$1 $2" >> {str(sc_log)!r}\n'
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        sc_b.chmod(0o755)
+
+        with pytest.raises(common.PreconditionError, match="450"):
+            step2.run_step2(
+                root=root_b,
+                state_dir=state_b,
+                systemctl_bin=str(sc_b),
+                fs_ops=ops_b,
+                check_processes=False,
+                apply=True,
+            )
+
+        logged = sc_log.read_text(encoding="utf-8").splitlines()
+        assert any(line.startswith("stop ") for line in logged)
+        assert any(line.startswith("start silvasonic.target") for line in logged), (
+            f"units were left stopped after failure: {logged}"
+        )
