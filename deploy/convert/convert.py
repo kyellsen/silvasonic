@@ -20,7 +20,65 @@ _SELF_DIR = Path(__file__).resolve().parent
 if str(_SELF_DIR) not in sys.path:
     sys.path.insert(0, str(_SELF_DIR))
 
-from _convert import common, gpt, step5  # noqa: E402
+from _convert import common, copies, gpt, step0, step5  # noqa: E402
+
+
+def _cmd_step0(args: argparse.Namespace) -> int:
+    """Run or preview Step 0 (read-only inventory and hard-blocker checks)."""
+    common.ensure_root(args.allow_non_root)
+    if args.disk is None or args.root_part is None:
+        raise common.PreconditionError("--disk and --root-part are required for step0")
+    res = step0.run_step0(
+        root=args.root,
+        disk_path=Path(args.disk),
+        root_part_path=Path(args.root_part),
+        boot_part_path=Path(args.boot_part) if args.boot_part is not None else None,
+        state_dir=args.state_dir,
+        apply=args.apply,
+        min_memory_mib=args.min_memory_mib,
+    )
+    if args.json:
+        print(json.dumps(res, indent=2, sort_keys=True))
+    return common.EXIT_OK
+
+
+def _cmd_copies(args: argparse.Namespace) -> int:
+    """Take off-station copies with SQLite online backup and SHA-256 manifest."""
+    common.ensure_root(args.allow_non_root)
+    if args.disk is None:
+        raise common.PreconditionError("--disk is required for copies")
+    res = copies.run_copies(
+        root=args.root,
+        disk_path=Path(args.disk),
+        state_dir=args.state_dir,
+        dest_dir=args.dest,
+        keep_paths=args.keep,
+        fetch_from_here=args.fetch_from_here,
+        apply=args.apply,
+    )
+    if args.json:
+        print(json.dumps(res, indent=2, sort_keys=True))
+    return common.EXIT_OK
+
+
+def _cmd_verify_copies(args: argparse.Namespace) -> int:
+    """Verify fetched copies against manifest (off-host) or record receipt into state."""
+    if args.record_receipt:
+        common.ensure_root(args.allow_non_root)
+        res = copies.record_copies_verification(
+            state_dir=args.state_dir,
+            receipt_sha256=args.record_receipt,
+            apply=args.apply,
+        )
+    elif args.copies_dir is not None:
+        res = copies.run_verify_copies(copies_dir=args.copies_dir)
+    else:
+        raise common.PreconditionError(
+            "verify-copies requires either --copies-dir (off-host) or --record-receipt (station)"
+        )
+    if args.json:
+        print(json.dumps(res, indent=2, sort_keys=True))
+    return common.EXIT_OK
 
 
 def _cmd_status(args: argparse.Namespace) -> int:
@@ -119,6 +177,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Whole-disk block device or disk image path (e.g. /dev/nvme0n1).",
     )
     parser.add_argument(
+        "--boot-part",
+        type=Path,
+        default=None,
+        help="Partition 1 (FAT boot) block device or image path (e.g. /dev/nvme0n1p1).",
+    )
+    parser.add_argument(
+        "--root-part",
+        type=Path,
+        default=None,
+        help="Partition 2 (ext4 root/data) block device or image path (e.g. /dev/nvme0n1p2).",
+    )
+    parser.add_argument(
         "--state-dir",
         type=Path,
         default=common.DEFAULT_STATE_DIR,
@@ -144,6 +214,48 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_status = sub.add_parser("status", help="Show conversion state and disk fingerprint status.")
     p_status.set_defaults(func=_cmd_status)
+
+    p_step0 = sub.add_parser("step0", help="Step 0: read-only inventory and hard-blocker check.")
+    p_step0.add_argument(
+        "--min-memory-mib",
+        type=int,
+        default=step0.DEFAULT_MIN_MEMORY_MIB,
+        help=f"Minimum RAM in MiB for memory system (default: {step0.DEFAULT_MIN_MEMORY_MIB}).",
+    )
+    p_step0.set_defaults(func=_cmd_step0)
+
+    p_copies = sub.add_parser(
+        "copies", help="Take off-station backup copies with SQLite backup and SHA-256 manifest."
+    )
+    p_copies.add_argument("--dest", type=Path, required=True, help="Destination directory.")
+    p_copies.add_argument(
+        "--keep",
+        type=Path,
+        action="append",
+        default=[],
+        help="Repeatable path (file or directory) to include as kept recordings.",
+    )
+    p_copies.add_argument(
+        "--fetch-from-here",
+        action="store_true",
+        help="Allow staging copies on the converted disk when they will be fetched off-host.",
+    )
+    p_copies.set_defaults(func=_cmd_copies)
+
+    p_verify = sub.add_parser(
+        "verify-copies",
+        help="Verify a fetched copy directory against manifest.json, or record its receipt.",
+    )
+    p_verify.add_argument(
+        "--copies-dir", type=Path, default=None, help="Fetched copies directory to verify."
+    )
+    p_verify.add_argument(
+        "--record-receipt",
+        type=str,
+        default=None,
+        help="Verification receipt printed by off-host verify-copies to unlock step 1.",
+    )
+    p_verify.set_defaults(func=_cmd_verify_copies)
 
     p_step5 = sub.add_parser("step5", help="Step 5: write the 6-partition GPT in atomic order.")
     p_step5.set_defaults(func=_cmd_step5)
