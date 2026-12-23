@@ -68,29 +68,25 @@ def run_detached(argv: Sequence[str], *, systemd_run_bin: str = "systemd-run") -
     )
 
 
-def end_sessions(
+def announce_end(
     uid: int,
     *,
-    systemctl_bin: str,
     notice_s: float = REBOOT_NOTICE_S,
     session_probe: Callable[[int], bool] = has_session,
-    attempts: int = 3,
 ) -> None:
-    """End every session of *uid* and its user manager, after a notice."""
-    if not session_probe(uid):
-        return
-    time.sleep(notice_s)
-    for _ in range(attempts):
-        subprocess.run(
-            [systemctl_bin, "stop", f"user-{uid}.slice", f"user@{uid}.service"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if not session_probe(uid):
-            return
-        time.sleep(1.0)
-    raise PreconditionError(f"sessions of UID {uid} did not end; nothing was changed")
+    """Give an operator whose session is about to end the time to read what comes next."""
+    if session_probe(uid):
+        time.sleep(notice_s)
+
+
+def end_sessions(uid: int, *, systemctl_bin: str) -> None:
+    """End every session of *uid* and its user manager."""
+    subprocess.run(
+        [systemctl_bin, "stop", f"user-{uid}.slice", f"user@{uid}.service"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
 
 
 def _keys_files(sshd_bin: str) -> list[str]:
