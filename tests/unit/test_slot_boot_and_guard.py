@@ -283,6 +283,43 @@ class TestAutobootInPlace:
         fsck = subprocess.run(["fsck.vfat", "-n", str(fat_img)], capture_output=True, check=False)
         assert fsck.returncode == 0, fsck.stdout.decode("utf-8", "replace")
 
+    def test_r3_f1_pi5_commit_follows_udev_by_partlabel_symlink(self, tmp_path: Path) -> None:
+        """Review 3 F1: commit must follow udev /dev/disk/by-partlabel/bootsel symlink."""
+        pkg = _load_slot_pkg()
+        content_a = pkg.autoboot.autoboot_content_for_slot("a")
+        content_b = pkg.autoboot.autoboot_content_for_slot("b")
+        fat_img = _make_fat32_image_with_autoboot(tmp_path, content_a)
+
+        by_partlabel = tmp_path / "by-partlabel"
+        by_partlabel.mkdir()
+        bootsel_link = by_partlabel / "bootsel"
+        bootsel_link.symlink_to(fat_img)
+
+        dt_root = tmp_path / "dt"
+        dt_boot = dt_root / "chosen" / "bootloader"
+        dt_boot.mkdir(parents=True)
+        (dt_boot / "partition").write_bytes(struct.pack(">I", 4))
+        (dt_boot / "tryboot").write_bytes(struct.pack(">I", 1))
+
+        backend = pkg.boot.Pi5FirmwareBootBackend(
+            device_tree_root=dt_root,
+            bootsel_device=bootsel_link,
+            mountpoint=tmp_path / "unused-mnt",
+            manage_mounts=True,
+        )
+        assert backend.default_slot() == "a"
+        before = fat_img.read_bytes()
+        backend.commit("b")
+        after = fat_img.read_bytes()
+        assert len(_diff_sectors(before, after)) == 1
+        assert backend.default_slot() == "b"
+        read_back = subprocess.run(
+            ["mcopy", "-i", str(fat_img), "::/autoboot.txt", "-"],
+            check=True,
+            capture_output=True,
+        ).stdout
+        assert read_back == content_b
+
     def test_seeded_fault_non_in_place_fat_write_changes_more_than_one_sector(
         self, tmp_path: Path
     ) -> None:
@@ -936,3 +973,24 @@ class TestSlotUnitsAndRecorderIsolation:
         )
         issues = pkg.units.validate_slot_root_units(fake_root)
         assert any("ExecCondition" in issue for issue in issues)
+
+    @pytest.mark.parametrize(
+        "wants_rel",
+        [
+            "etc/systemd/system/multi-user.target.wants/silvasonic-slot-guard.service",
+            "etc/systemd/system/multi-user.target.wants/silvasonic-slot-confirm.service",
+            "etc/systemd/system/timers.target.wants/silvasonic-slot-deadline.timer",
+            "etc/systemd/system/sysinit.target.wants/silvasonic-slot-outer-deadline.timer",
+        ],
+    )
+    def test_r3_f10b_validate_slot_root_refuses_missing_enablement_link(
+        self, tmp_path: Path, wants_rel: str
+    ) -> None:
+        """Review 3 F10b: missing .wants/ enablement symlink must fail root validation."""
+        pkg = _load_slot_pkg()
+        fake_root = tmp_path / "slot-root"
+        shutil.copytree(SLOT_ROOT, fake_root, symlinks=True)
+        (fake_root / wants_rel).unlink()
+
+        issues = pkg.units.validate_slot_root_units(fake_root)
+        assert any("enabled" in issue or "wants" in issue for issue in issues)

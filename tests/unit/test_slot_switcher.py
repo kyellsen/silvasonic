@@ -1753,6 +1753,85 @@ class TestConfirmationAndTable2Failures:
         log_json = json.loads(proc_log.stdout)
         assert isinstance(log_json, list) and len(log_json) >= 1
 
+    def test_r3_f2_install_relative_bundle_path_works_when_systemd_run_uses_root_cwd(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Review 3 F2: relative bundle path succeeds when transient unit runs in cwd='/'."""
+        h = _make_harness(tmp_path / "r3-f2")
+        bundle = h.build_bundle(release="0.14.0+22222222", name="rel.slot.tar")
+
+        def root_cwd_systemd_runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+            sep = cmd.index("--")
+            inner = cmd[sep + 1 :]
+            return subprocess.run(
+                [sys.executable, str(SLOT_BIN), *inner[1:]],
+                cwd="/",
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+        sw = h.make_switcher()
+        sw._cfg.systemd_io_runner = root_cwd_systemd_runner
+        monkeypatch.chdir(bundle.parent)
+        res = sw.install(Path(bundle.name))
+        assert res["target_slot"] == "b"
+
+    def test_r3_f7_stdlib_zstd_streams_highly_compressible_image_with_bounded_memory(
+        self, tmp_path: Path
+    ) -> None:
+        """Review 3 F7: Python 3.14 compression.zstd bounds per-chunk decompression memory."""
+        import tracemalloc
+
+        import silvasonic_slot.bundle as bundle_mod
+
+        h = _make_harness(tmp_path / "r3-f7")
+        # 64 MiB of zeros compresses to a few kilobytes; unbounded decompress() allocates 64 MiB.
+        zero_root = b"\x00" * (64 * 1024 * 1024)
+        bundle = h.build_bundle(
+            boot_bytes=b"BOOT-" * 512,
+            root_bytes=zero_root,
+            name="zeros.slot.tar",
+        )
+        manifest = bundle_mod.verify_and_read_bundle(
+            bundle, keyring_path=h.keyring_path, now_utc=dt.datetime.now(dt.UTC)
+        )
+        tracemalloc.start()
+        try:
+            bundle_mod.verify_bundle_images(bundle, manifest)
+            _cur, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert peak < 12 * 1024 * 1024, (
+            f"Python 3.14 stdlib zstd allocated too much memory: {peak} bytes"
+        )
+
+    def test_r3_f8_rollback_refuses_slot_without_recorded_boot_hash(self, tmp_path: Path) -> None:
+        """Review 3 F8: step 6 refuses arming a slot whose record lacks boot_sha256."""
+        from silvasonic_slot.switcher import SlotRefusalError
+
+        h = _make_harness(
+            tmp_path / "r3-f8",
+            running_release="0.14.0+22222222",
+            running_schema_head=9,
+            db_version=9,
+            slot_b_confirmed=True,
+            slot_b_release="0.13.0+11111111",
+            slot_b_schema_head=9,
+        )
+        state_doc = json.loads(h.state_path.read_text("utf-8"))
+        state_doc["slots"]["b"]["boot_sha256"] = None
+        state_doc["slots"]["b"]["boot_size_bytes"] = None
+        h.state_path.write_text(json.dumps(state_doc), encoding="utf-8")
+        h.partitions["boot-b"].write_bytes(b"\xff" * 4096)
+
+        before = _snapshot_station(h)
+        with pytest.raises(SlotRefusalError) as exc_info:
+            h.make_switcher().rollback()
+        assert exc_info.value.code == "boot_hash_missing"
+        assert h.boot_backend.tryboot_armed is False
+        assert _snapshot_station(h) == before
+
     def test_allow_downgrade_and_schema_head_raise_notice(self, tmp_path: Path) -> None:
         h = _make_harness(tmp_path / "dg", running_release="0.14.0+22222222", db_version=9)
         older = h.build_bundle(release="0.13.0+11111111", schema_head=10)
