@@ -2299,14 +2299,9 @@ class TestAdr0056P6bMemoryClassAtBoot:
             "silvasonic-bats.service MemoryHigh=512M MemoryMax=640M"
         ) in exec_starts
 
-        # Enablement metadata wires the oneshot to both workers (not multi-user or Recorder).
-        wanted_by = set(_tokens(unit, "Install", "WantedBy"))
-        assert wanted_by == set(self._WORKER_UNITS), (
-            f"{self._UNIT_NAME} WantedBy= must name only the two workers, got {sorted(wanted_by)}"
-        )
-        assert not install_sec.get("RequiredBy"), (
-            f"{self._UNIT_NAME} must be WantedBy, never RequiredBy"
-        )
+        # The workers' Wants= is the only thing that starts it; an [Install] nobody enables
+        # would read as a second way.
+        assert not install_sec, f"{self._UNIT_NAME} must have no [Install] section"
         assert "RequiresMountsFor" not in unit_sec
 
     @staticmethod
@@ -2522,8 +2517,17 @@ class TestAdr0056P6bMemoryClassAtBoot:
         assert self._eval_condition_memory(">4000M", 4_126_720 * 1024) is True
 
         # Live systemd-analyze condition verification where the host has systemd-analyze.
+        # A control that is true everywhere tells "the condition is false" from "the tool cannot
+        # run here" (a sandbox): both end with 1.
         systemd_analyze = shutil.which("systemd-analyze")
-        if systemd_analyze is not None:
+        if systemd_analyze is not None and (
+            subprocess.run(
+                [systemd_analyze, "condition", "ConditionMemory=>0"],
+                capture_output=True,
+                check=False,
+            ).returncode
+            == 0
+        ):
             proc = subprocess.run(
                 [systemd_analyze, "condition", f"ConditionMemory={cond_expr}"],
                 capture_output=True,

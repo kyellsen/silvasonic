@@ -449,13 +449,16 @@ jobs:
               fake_root / "etc/systemd/system/silvasonic-memory-class.service"
           ).read_text(encoding="utf-8")
           assert "ConditionMemory=>4096M" in mem_unit_text, mem_unit_text
-          assert (
-              "WantedBy=silvasonic-birdnet.service silvasonic-bats.service" in mem_unit_text
-          ), mem_unit_text
           for worker in ("silvasonic-birdnet.service", "silvasonic-bats.service"):
               w_text = (fake_root / "etc/systemd/system" / worker).read_text(encoding="utf-8")
-              assert "Wants=silvasonic-memory-class.service" in w_text, f"{worker} missing Wants"
-              assert "silvasonic-memory-class.service" in w_text, f"{worker} missing After"
+              for key in ("Wants", "After"):
+                  names = [
+                      name
+                      for line in w_text.splitlines()
+                      if line.startswith(f"{key}=")
+                      for name in line.partition("=")[2].split()
+                  ]
+                  assert "silvasonic-memory-class.service" in names, f"{worker} missing {key}"
               legacy_ram = fake_root / "etc/systemd/system" / f"{worker}.d" / "20-silvasonic-ram.conf"
               assert not legacy_ram.exists(), f"unexpected legacy drop-in: {legacy_ram}"
           print(f"Verified install.py Stage 2 --root install + status for {release_id}")

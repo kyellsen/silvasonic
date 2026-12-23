@@ -6,6 +6,8 @@
 # properties (/run/systemd/system.control/) without touching /etc. On <= 4 GB
 # boards the condition skips this unit cleanly and both workers run with their
 # built-in 4 GB unit defaults (448M/512M).
+#
+# No [Install]: both workers pull it in with Wants=, and nothing enables it.
 
 [Unit]
 Description=Silvasonic Worker Memory Class Configuration
@@ -56,6 +58,3 @@ RestrictAddressFamilies=AF_UNIX
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=silvasonic-memory-class
-
-[Install]
-WantedBy=silvasonic-birdnet.service silvasonic-bats.service

@@ -1398,18 +1398,13 @@ class TestStage2BundleWorkflow:
         assert "etc/systemd/system/silvasonic-memory-class.service" in p4_and_after, (
             "Proof 4 must assert etc/systemd/system/silvasonic-memory-class.service"
         )
-        assert "silvasonic-birdnet.service.d/20-silvasonic-ram.conf" in p4_and_after or (
-            "20-silvasonic-ram.conf" in p4_and_after
-        )
+        assert "assert not legacy_ram.exists()" in p4_and_after
         # Ensure Proof 4 does not require 20-silvasonic-ram.conf to exist (asserts its absence).
         p4_end = proof_run.index('echo "=== Proof 5:')
         p4_block = proof_run[p4_start:p4_end]
         assert '"etc/systemd/system/silvasonic-birdnet.service.d/20-silvasonic-ram.conf",' not in (
             p4_block
         ), "Proof 4 must not assert 20-silvasonic-ram.conf exists"
-        assert "Wants=silvasonic-memory-class.service" in p4_block, (
-            "Proof 4 must verify worker units enable/want silvasonic-memory-class.service"
-        )
-        assert "WantedBy=" in p4_block, (
-            "Proof 4 must verify silvasonic-memory-class.service [Install] WantedBy= enablement"
+        assert 'for key in ("Wants", "After"):' in p4_block, (
+            "Proof 4 must verify that both workers want and follow silvasonic-memory-class.service"
         )
