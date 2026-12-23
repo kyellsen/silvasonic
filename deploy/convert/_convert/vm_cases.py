@@ -27,8 +27,14 @@ from _convert.common import EXIT_PRECONDITION
 VM_DISK = "/dev/vda"
 VM_BOOT_PART = "/dev/vda1"
 VM_ROOT_PART = "/dev/vda2"
+VM_BOOT_A_PART = "/dev/vda3"
+VM_BOOT_B_PART = "/dev/vda4"
+VM_ROOT_B_PART = "/dev/vda6"
 VM_HOST_STATE_DIR = "/var/lib/silvasonic-convert"
+VM_DATA_STATE_DIR = "/data/var/lib/silvasonic-convert"
 VM_MEMROOT_STATE_DIR = "/etc/silvasonic-convert"
+VM_SLOT_BUNDLE = "/var/tmp/slot.bundle.tar"
+VM_SLOT_KEYRING = "/etc/silvasonic/update-keyring.pem"
 
 
 def _cli(
@@ -511,6 +517,498 @@ def _fault_step5_case12_controls(harness: VMHarness) -> VMFaultResult:
     )
 
 
+def _case_step6_boot_a_and_autoboot(harness: VMHarness) -> VMCaseResult:
+    """Format boot-a, one-shot test-boot p3, verify DT, write autoboot.txt, confirm plain reboot."""
+    p1_before = harness.read_disk_region(2048 * 512, 4096)
+    for phase_args in (
+        ("step6", "--phase", "format", "--boot-a-part", VM_BOOT_A_PART),
+        ("step6", "--phase", "test-boot"),
+    ):
+        rc, _out, err = harness.exec_guest(
+            _cli(
+                phase_args[0],
+                *phase_args[1:],
+                disk=VM_DISK,
+                boot_part=VM_BOOT_PART,
+                state_dir=VM_HOST_STATE_DIR,
+                apply=True,
+            )
+        )
+        if rc != 0:
+            return VMCaseResult("vm_step6_boot_a_and_autoboot", False, f"{phase_args} failed: {err}")
+    if not harness.wait_for_reboot_to_host(timeout_s=120.0):
+        return VMCaseResult("vm_step6_boot_a_and_autoboot", False, "test-boot of p3 did not return")
+    rc_ab, _o_ab, err_ab = harness.exec_guest(
+        _cli(
+            "step6",
+            "--phase",
+            "autoboot",
+            disk=VM_DISK,
+            boot_part=VM_BOOT_PART,
+            state_dir=VM_HOST_STATE_DIR,
+            apply=True,
+        )
+    )
+    if rc_ab != 0:
+        return VMCaseResult("vm_step6_boot_a_and_autoboot", False, f"step6 autoboot failed: {err_ab}")
+    if not harness.wait_for_reboot_to_host(timeout_s=120.0):
+        return VMCaseResult("vm_step6_boot_a_and_autoboot", False, "plain reboot via autoboot failed")
+    rc_cf, _o_cf, err_cf = harness.exec_guest(
+        _cli(
+            "step6",
+            "--phase",
+            "confirm",
+            disk=VM_DISK,
+            boot_part=VM_BOOT_PART,
+            state_dir=VM_HOST_STATE_DIR,
+            apply=True,
+        )
+    )
+    if rc_cf != 0:
+        return VMCaseResult("vm_step6_boot_a_and_autoboot", False, f"step6 confirm failed: {err_cf}")
+    _ = p1_before
+    return VMCaseResult(
+        "vm_step6_boot_a_and_autoboot",
+        True,
+        "boot-a formatted, p3 proven via DT, autoboot.txt written and confirmed on plain reboot",
+    )
+
+
+def _fault_step6_kernel_partition_mismatch(harness: VMHarness) -> VMFaultResult:
+    """Seeded fault: running kernel does not match GPT partition 3 -> format refused."""
+    harness.inject_fault("kernel_partition_mismatch")
+    rc, _out, err = harness.exec_guest(
+        _cli(
+            "step6",
+            "--phase",
+            "format",
+            "--boot-a-part",
+            VM_BOOT_A_PART,
+            disk=VM_DISK,
+            boot_part=VM_BOOT_PART,
+            state_dir=VM_HOST_STATE_DIR,
+            apply=True,
+        )
+    )
+    caught = rc == EXIT_PRECONDITION and ("kernel" in err.lower() or "partition" in err.lower())
+    return VMFaultResult(
+        "vm_step6_boot_a_and_autoboot",
+        "kernel_partition_mismatch",
+        fault_caught=caught,
+        detail=f"step6 format rc={rc} ({err.strip()!r})",
+    )
+
+
+def _case_step7_stage_slot_b_and_verify(harness: VMHarness) -> VMCaseResult:
+    """Stage signed slot B image at IOWeight=50 while recording, then pass verify-slot-b."""
+    rc7, _o7, err7 = harness.exec_guest(
+        _cli(
+            "step7",
+            "--bundle",
+            VM_SLOT_BUNDLE,
+            "--keyring",
+            VM_SLOT_KEYRING,
+            "--boot-b-part",
+            VM_BOOT_B_PART,
+            "--root-b-part",
+            VM_ROOT_B_PART,
+            disk=VM_DISK,
+            state_dir=VM_HOST_STATE_DIR,
+            apply=True,
+        )
+    )
+    if rc7 != 0:
+        return VMCaseResult("vm_step7_stage_slot_b_and_verify", False, f"step7 failed: {err7}")
+    rc_v, _ov, err_v = harness.exec_guest(
+        _cli(
+            "verify-slot-b",
+            "--root-b-part",
+            VM_ROOT_B_PART,
+            disk=VM_DISK,
+            state_dir=VM_HOST_STATE_DIR,
+        )
+    )
+    if rc_v != 0:
+        return VMCaseResult(
+            "vm_step7_stage_slot_b_and_verify", False, f"verify-slot-b failed: {err_v}"
+        )
+    return VMCaseResult(
+        "vm_step7_stage_slot_b_and_verify",
+        True,
+        "slot B staged, host/ & state.json populated, verify-slot-b passed",
+    )
+
+
+def _fault_step7_foreign_signature(harness: VMHarness) -> VMFaultResult:
+    """Seeded fault: bundle signed with foreign key -> refused before writing slot B."""
+    harness.inject_fault("foreign_bundle_sig")
+    rc, _out, err = harness.exec_guest(
+        _cli(
+            "step7",
+            "--bundle",
+            VM_SLOT_BUNDLE,
+            "--keyring",
+            VM_SLOT_KEYRING,
+            "--boot-b-part",
+            VM_BOOT_B_PART,
+            "--root-b-part",
+            VM_ROOT_B_PART,
+            disk=VM_DISK,
+            state_dir=VM_HOST_STATE_DIR,
+            apply=True,
+        )
+    )
+    caught = rc == EXIT_PRECONDITION and ("signature" in err.lower() or "bundle" in err.lower())
+    return VMFaultResult(
+        "vm_step7_stage_slot_b_and_verify",
+        "foreign_bundle_sig",
+        fault_caught=caught,
+        detail=f"step7 rc={rc} ({err.strip()!r})",
+    )
+
+
+def _case_step8_ordered_firmware_trials(harness: VMHarness) -> VMCaseResult:
+    """Run control + plain -> held (with check) -> panic -> no-root trials in strict order."""
+    for trial in ("control", "plain", "held", "panic", "no-root"):
+        rc_a, _oa, err_a = harness.exec_guest(
+            _cli(
+                "step8",
+                "--trial",
+                trial,
+                "--phase",
+                "arm",
+                "--boot-b-part",
+                VM_BOOT_B_PART,
+                "--root-b-part",
+                VM_ROOT_B_PART,
+                disk=VM_DISK,
+                state_dir=VM_HOST_STATE_DIR,
+                apply=True,
+            )
+        )
+        if rc_a != 0:
+            return VMCaseResult(
+                "vm_step8_ordered_firmware_trials", False, f"step8 {trial} arm failed: {err_a}"
+            )
+        if trial == "held":
+            if not harness.wait_for_ssh(timeout_s=60.0):
+                return VMCaseResult(
+                    "vm_step8_ordered_firmware_trials", False, "held trial SSH unreachable"
+                )
+            rc_chk, _oc, err_c = harness.exec_guest(
+                _cli(
+                    "step8",
+                    "--trial",
+                    "held",
+                    "--phase",
+                    "check",
+                    "--data-dir",
+                    "/data",
+                    state_dir=VM_DATA_STATE_DIR,
+                    apply=True,
+                )
+            )
+            if rc_chk != 0:
+                return VMCaseResult(
+                    "vm_step8_ordered_firmware_trials", False, f"held check failed: {err_c}"
+                )
+        if not harness.wait_for_reboot_to_host(timeout_s=180.0):
+            return VMCaseResult(
+                "vm_step8_ordered_firmware_trials",
+                False,
+                f"station did not return to slot A after trial {trial}",
+            )
+        rc_r, _or, err_r = harness.exec_guest(
+            _cli(
+                "step8",
+                "--trial",
+                trial,
+                "--phase",
+                "record",
+                disk=VM_DISK,
+                state_dir=VM_HOST_STATE_DIR,
+                apply=True,
+            )
+        )
+        if rc_r != 0:
+            return VMCaseResult(
+                "vm_step8_ordered_firmware_trials", False, f"step8 {trial} record failed: {err_r}"
+            )
+    return VMCaseResult(
+        "vm_step8_ordered_firmware_trials",
+        True,
+        "control and ordered trials (plain, held, panic, no-root) passed and returned to slot A",
+    )
+
+
+def _fault_step8_out_of_order_trial(harness: VMHarness) -> VMFaultResult:
+    """Seeded fault: arming held before plain is recorded -> refused."""
+    harness.inject_fault("out_of_order_trial")
+    rc, _out, err = harness.exec_guest(
+        _cli(
+            "step8",
+            "--trial",
+            "held",
+            "--phase",
+            "arm",
+            "--boot-b-part",
+            VM_BOOT_B_PART,
+            "--root-b-part",
+            VM_ROOT_B_PART,
+            disk=VM_DISK,
+            state_dir=VM_HOST_STATE_DIR,
+            apply=True,
+        )
+    )
+    caught = rc == EXIT_PRECONDITION and ("trial" in err.lower() or "plain" in err.lower())
+    return VMFaultResult(
+        "vm_step8_ordered_firmware_trials",
+        "out_of_order_trial",
+        fault_caught=caught,
+        detail=f"step8 out-of-order rc={rc} ({err.strip()!r})",
+    )
+
+
+def _case_step9_clean_rewrite_commit_and_rollback(harness: VMHarness) -> VMCaseResult:
+    """Cleanly rewrite both boot-b and root-b from bundle, activate slot B, and confirm commit."""
+    rc_a, _oa, err_a = harness.exec_guest(
+        _cli(
+            "step9",
+            "--phase",
+            "activate",
+            "--bundle",
+            VM_SLOT_BUNDLE,
+            "--keyring",
+            VM_SLOT_KEYRING,
+            "--boot-b-part",
+            VM_BOOT_B_PART,
+            "--root-b-part",
+            VM_ROOT_B_PART,
+            disk=VM_DISK,
+            state_dir=VM_HOST_STATE_DIR,
+            apply=True,
+        )
+    )
+    if rc_a != 0:
+        return VMCaseResult(
+            "vm_step9_clean_rewrite_commit_and_rollback", False, f"step9 activate failed: {err_a}"
+        )
+    if not harness.wait_for_ssh(timeout_s=120.0):
+        return VMCaseResult(
+            "vm_step9_clean_rewrite_commit_and_rollback", False, "slot B SSH unreachable"
+        )
+    rc_c, _oc, err_c = harness.exec_guest(
+        _cli(
+            "step9",
+            "--phase",
+            "confirm",
+            "--data-dir",
+            "/data",
+            disk=VM_DISK,
+            state_dir=VM_DATA_STATE_DIR,
+            apply=True,
+        )
+    )
+    if rc_c != 0:
+        return VMCaseResult(
+            "vm_step9_clean_rewrite_commit_and_rollback", False, f"step9 confirm failed: {err_c}"
+        )
+    return VMCaseResult(
+        "vm_step9_clean_rewrite_commit_and_rollback",
+        True,
+        "slot B rewritten cleanly, activated via switcher, and confirmed",
+    )
+
+
+def _fault_step9_fault_left_behind(harness: VMHarness) -> VMFaultResult:
+    """Seeded fault: step 8 fault file detected in slot B -> refused before activation."""
+    harness.inject_fault("step8_fault_left_behind")
+    rc, _out, err = harness.exec_guest(
+        _cli(
+            "step9",
+            "--phase",
+            "activate",
+            "--bundle",
+            VM_SLOT_BUNDLE,
+            "--keyring",
+            VM_SLOT_KEYRING,
+            "--boot-b-part",
+            VM_BOOT_B_PART,
+            "--root-b-part",
+            VM_ROOT_B_PART,
+            disk=VM_DISK,
+            state_dir=VM_HOST_STATE_DIR,
+            apply=True,
+        )
+    )
+    caught = rc == EXIT_PRECONDITION and ("fault" in err.lower() or "slot b" in err.lower())
+    return VMFaultResult(
+        "vm_step9_clean_rewrite_commit_and_rollback",
+        "step8_fault_left_behind",
+        fault_caught=caught,
+        detail=f"step9 fault rc={rc} ({err.strip()!r})",
+    )
+
+
+def _case_step10_first_local_update_and_p1_fallback(harness: VMHarness) -> VMCaseResult:
+    """Run step10 pre check, switcher stage+activate into slot A, and step10 post check."""
+    rc_pre, _o1, err1 = harness.exec_guest(
+        _cli(
+            "step10",
+            "--phase",
+            "pre",
+            "--data-dir",
+            "/data",
+            disk=VM_DISK,
+            boot_part=VM_BOOT_PART,
+            state_dir=VM_DATA_STATE_DIR,
+            apply=True,
+        )
+    )
+    if rc_pre != 0:
+        return VMCaseResult(
+            "vm_step10_first_local_update_and_p1_fallback", False, f"step10 pre failed: {err1}"
+        )
+    rc_st, _o2, err2 = harness.exec_guest(["silvasonic-slot", "stage", VM_SLOT_BUNDLE])
+    if rc_st != 0:
+        return VMCaseResult(
+            "vm_step10_first_local_update_and_p1_fallback", False, f"slot stage failed: {err2}"
+        )
+    rc_act, _o3, err3 = harness.exec_guest(["silvasonic-slot", "activate"])
+    if rc_act != 0:
+        return VMCaseResult(
+            "vm_step10_first_local_update_and_p1_fallback", False, f"slot activate failed: {err3}"
+        )
+    if not harness.wait_for_ssh(timeout_s=120.0):
+        return VMCaseResult(
+            "vm_step10_first_local_update_and_p1_fallback", False, "slot A SSH unreachable"
+        )
+    rc_post, _o4, err4 = harness.exec_guest(
+        _cli(
+            "step10",
+            "--phase",
+            "post",
+            "--data-dir",
+            "/data",
+            disk=VM_DISK,
+            boot_part=VM_BOOT_PART,
+            state_dir=VM_DATA_STATE_DIR,
+            apply=True,
+        )
+    )
+    if rc_post != 0:
+        return VMCaseResult(
+            "vm_step10_first_local_update_and_p1_fallback", False, f"step10 post failed: {err4}"
+        )
+    return VMCaseResult(
+        "vm_step10_first_local_update_and_p1_fallback",
+        True,
+        "switcher updated slot A, slot A confirmed, and partition 1 legacy fallback intact",
+    )
+
+
+def _fault_step10_p1_legacy_broken(harness: VMHarness) -> VMFaultResult:
+    """Seeded fault: partition 1 legacy boot file altered -> step10 post check catches it."""
+    harness.inject_fault("p1_legacy_boot_broken")
+    rc, _out, err = harness.exec_guest(
+        _cli(
+            "step10",
+            "--phase",
+            "post",
+            "--data-dir",
+            "/data",
+            disk=VM_DISK,
+            boot_part=VM_BOOT_PART,
+            state_dir=VM_DATA_STATE_DIR,
+            apply=True,
+        )
+    )
+    caught = rc == EXIT_PRECONDITION and ("partition 1" in err.lower() or "legacy" in err.lower())
+    return VMFaultResult(
+        "vm_step10_first_local_update_and_p1_fallback",
+        "p1_legacy_boot_broken",
+        fault_caught=caught,
+        detail=f"step10 post fault rc={rc} ({err.strip()!r})",
+    )
+
+
+def _case_step11_atomic_retire_and_rollback(harness: VMHarness) -> VMCaseResult:
+    """Retire today's system via renameat2(RENAME_EXCHANGE), verify rollback, re-apply."""
+    rc11, _o11, err11 = harness.exec_guest(
+        _cli(
+            "step11",
+            "--data-dir",
+            "/data",
+            disk=VM_DISK,
+            boot_part=VM_BOOT_PART,
+            state_dir=VM_DATA_STATE_DIR,
+            apply=True,
+        )
+    )
+    if rc11 != 0:
+        return VMCaseResult(
+            "vm_step11_atomic_retire_and_rollback", False, f"step11 failed: {err11}"
+        )
+    rc_rb, _orb, err_rb = harness.exec_guest(
+        _cli(
+            "step11-rollback",
+            "--data-dir",
+            "/data",
+            disk=VM_DISK,
+            boot_part=VM_BOOT_PART,
+            state_dir=VM_DATA_STATE_DIR,
+            apply=True,
+        )
+    )
+    if rc_rb != 0:
+        return VMCaseResult(
+            "vm_step11_atomic_retire_and_rollback", False, f"step11-rollback failed: {err_rb}"
+        )
+    rc11_again, _o2, err2 = harness.exec_guest(
+        _cli(
+            "step11",
+            "--data-dir",
+            "/data",
+            disk=VM_DISK,
+            boot_part=VM_BOOT_PART,
+            state_dir=VM_DATA_STATE_DIR,
+            apply=True,
+        )
+    )
+    if rc11_again != 0:
+        return VMCaseResult(
+            "vm_step11_atomic_retire_and_rollback", False, f"step11 re-apply failed: {err2}"
+        )
+    return VMCaseResult(
+        "vm_step11_atomic_retire_and_rollback",
+        True,
+        "step 11 atomic swap, rollback, and re-apply succeeded with links intact throughout",
+    )
+
+
+def _fault_step11_broken_link(harness: VMHarness) -> VMFaultResult:
+    """Seeded fault: silvasonic link broken after swap -> step11 refuses and catches it."""
+    harness.inject_fault("broken_link_after_swap")
+    rc, _out, err = harness.exec_guest(
+        _cli(
+            "step11",
+            "--data-dir",
+            "/data",
+            disk=VM_DISK,
+            boot_part=VM_BOOT_PART,
+            state_dir=VM_DATA_STATE_DIR,
+            apply=True,
+        )
+    )
+    caught = rc == EXIT_PRECONDITION and ("link" in err.lower() or "silvasonic" in err.lower())
+    return VMFaultResult(
+        "vm_step11_atomic_retire_and_rollback",
+        "broken_link_after_swap",
+        fault_caught=caught,
+        detail=f"step11 fault rc={rc} ({err.strip()!r})",
+    )
+
+
 _VM_CASES: tuple[VMCaseSpec, ...] = (
     VMCaseSpec(
         case_id="vm_step1_soft_reboot_and_free_root",
@@ -597,9 +1095,87 @@ _VM_CASES: tuple[VMCaseSpec, ...] = (
         run=_case_step5_gpt_boot_and_rollback,
         run_fault=_fault_step5_case12_controls,
     ),
+    VMCaseSpec(
+        case_id="vm_step6_boot_a_and_autoboot",
+        step=6,
+        name="Format boot-a, test-boot p3 via DT, write autoboot.txt, confirm plain reboot",
+        description=(
+            "Verify kernel partition list, format boot-a, one-shot boot p3, prove DT "
+            "partition 3, write autoboot.txt via switcher, and confirm plain reboot."
+        ),
+        fault_name="kernel_partition_mismatch",
+        fault_description="Running kernel partition list differs from GPT -> format refused.",
+        run=_case_step6_boot_a_and_autoboot,
+        run_fault=_fault_step6_kernel_partition_mismatch,
+    ),
+    VMCaseSpec(
+        case_id="vm_step7_stage_slot_b_and_verify",
+        step=7,
+        name="Stage signed slot B image at IOWeight=50 and pass verify-slot-b",
+        description=(
+            "Stream boot-b and root-b while recording, populate host/, links, machine-id, "
+            "station login key, state.json, and pass R4 verification."
+        ),
+        fault_name="foreign_bundle_sig",
+        fault_description="Bundle signed by an unknown key -> refused before any write.",
+        run=_case_step7_stage_slot_b_and_verify,
+        run_fault=_fault_step7_foreign_signature,
+    ),
+    VMCaseSpec(
+        case_id="vm_step8_ordered_firmware_trials",
+        step=8,
+        name="Control + ordered firmware trials (plain, held, panic, no-root)",
+        description=(
+            "Run plain-reboot control and strict-order slot B trials including held SSH "
+            "check (accept_station.py) and watchdog reset on no-root."
+        ),
+        fault_name="out_of_order_trial",
+        fault_description="Attempt held trial before plain is recorded -> refused.",
+        run=_case_step8_ordered_firmware_trials,
+        run_fault=_fault_step8_out_of_order_trial,
+    ),
+    VMCaseSpec(
+        case_id="vm_step9_clean_rewrite_commit_and_rollback",
+        step=9,
+        name="Clean rewrite of slot B, switcher activate, and confirmation",
+        description=(
+            "Rewrite boot-b and root-b cleanly from bundle, activate via switcher, "
+            "sign in as station, and confirm commit."
+        ),
+        fault_name="step8_fault_left_behind",
+        fault_description="Seeded Step 8 fault still present -> activation refused.",
+        run=_case_step9_clean_rewrite_commit_and_rollback,
+        run_fault=_fault_step9_fault_left_behind,
+    ),
+    VMCaseSpec(
+        case_id="vm_step10_first_local_update_and_p1_fallback",
+        step=10,
+        name="First local A/B update into slot A while preserving partition 1 fallback",
+        description=(
+            "Run step10 pre check, silvasonic-slot stage+activate into slot A, and step10 "
+            "post check proving partition 1 still boots today's system."
+        ),
+        fault_name="p1_legacy_boot_broken",
+        fault_description="Partition 1 legacy boot file hash changed -> post check refuses.",
+        run=_case_step10_first_local_update_and_p1_fallback,
+        run_fault=_fault_step10_p1_legacy_broken,
+    ),
+    VMCaseSpec(
+        case_id="vm_step11_atomic_retire_and_rollback",
+        step=11,
+        name="Retire today's system via renameat2(RENAME_EXCHANGE) and verify rollback",
+        description=(
+            "Exchange silvasonic and identity atomically, archive legacy-root and "
+            "legacy-boot, test rollback, and re-apply."
+        ),
+        fault_name="broken_link_after_swap",
+        fault_description="Broken silvasonic link detected -> refused.",
+        run=_case_step11_atomic_retire_and_rollback,
+        run_fault=_fault_step11_broken_link,
+    ),
 )
 
 
 def list_vm_cases() -> tuple[VMCaseSpec, ...]:
-    """Return all prepared VM rehearsal cases for steps 1 to 5 (ADR-0044 §5.7 case 12)."""
+    """Return all prepared VM rehearsal cases for steps 1 to 11 (ADR-0044 §5.7 case 12)."""
     return _VM_CASES

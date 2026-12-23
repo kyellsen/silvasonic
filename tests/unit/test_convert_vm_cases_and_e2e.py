@@ -45,6 +45,18 @@ class _FakeVMHarness:
             return 3, "", "ERROR: refusing to write: dead-man timer is still active"
         if "step5-rollback" in joined and self.fault == "sector0_withheld":
             return 3, "", "ERROR: saved sector 0 file is missing"
+        if "step6" in joined and "format" in joined and self.fault == "kernel_partition_mismatch":
+            return 3, "", "ERROR: kernel partition list does not match GPT"
+        if "step7" in joined and self.fault == "foreign_bundle_sig":
+            return 3, "", "ERROR: bundle signature verification failed"
+        if "step8" in joined and "held" in joined and self.fault == "out_of_order_trial":
+            return 3, "", "ERROR: previous trial plain is not recorded"
+        if "step9" in joined and "activate" in joined and self.fault == "step8_fault_left_behind":
+            return 3, "", "ERROR: step 8 fault still present in slot B"
+        if "step10" in joined and "post" in joined and self.fault == "p1_legacy_boot_broken":
+            return 3, "", "ERROR: partition 1 legacy boot file hash mismatch"
+        if "step11" in joined and self.fault == "broken_link_after_swap":
+            return 3, "", "ERROR: silvasonic link did not resolve"
         if "findmnt" in joined and self.fault == "root_busy":
             return 0, "/ /dev/vda2 ext4 rw", ""
         if "findmnt" in joined:
