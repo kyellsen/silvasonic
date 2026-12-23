@@ -51,6 +51,7 @@ pytestmark = pytest.mark.vm
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _STATION_DB = "/var/lib/silvasonic/database/silvasonic.db"
+_MIGRATION_JOURNAL = "/var/lib/silvasonic/database/migration-journal.json"
 _VM_HOOK_PATH = "/run/vm-hooks:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 
@@ -179,7 +180,7 @@ def _wait_for_migration_intent_in_flight(
     installer: subprocess.Popen[str],
     target_version: int,
     base_version: int,
-    journal_path: str = "/var/lib/silvasonic/database/migration-journal.json",
+    journal_path: str = _MIGRATION_JOURNAL,
     timeout: float = _INSTALL_TIMEOUT_S,
 ) -> None:
     """Wait until ``migration-journal.json`` shows an open ``intent`` while DB is still at base."""
@@ -476,7 +477,7 @@ def test_case_c2_power_cut_during_migration(
             installer=proc,
             target_version=target_version,
             base_version=base_version,
-            journal_path="/var/lib/silvasonic/database/migration-journal.json",
+            journal_path=_MIGRATION_JOURNAL,
         )
         promoted_before = power_cut_vm.list_recorded_segments(
             workspace_name=workspace_name, stream="raw"
@@ -545,12 +546,15 @@ def test_case_c3_power_cut_between_migration_and_switch(
         f"/var/lib/silvasonic/database/silvasonic.db.pre-migration-20260101T00000{idx}Z"
         for idx in (1, 2, 3)
     )
+    # The installer's first runuser call after the migration's journal exists is the check of the
+    # new schema version, before the switch. An earlier journal would stop it too soon.
+    power_cut_vm.exec(["test", "!", "-e", _MIGRATION_JOURNAL], check=True)
     _install_vm_kill_hook(
         power_cut_vm,
         binary_name="runuser",
         real_binary="/usr/sbin/runuser",
         config={
-            "BOX_HOOK_TRIGGER_FILE": "/opt/silvasonic/last-migration.json",
+            "BOX_HOOK_TRIGGER_FILE": _MIGRATION_JOURNAL,
             "BOX_HOOK_REFILL": old_backups,
             "BOX_HOOK_READY_FILE": "/run/vm-kill-ready",
         },
