@@ -5,6 +5,7 @@ from __future__ import annotations
 import signal
 import subprocess
 import time
+import uuid
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -130,12 +131,31 @@ def run_step3_prepare(
             hook=hook,
         )
 
-    # Enforce 2 GiB tail limit from block bitmaps before entering the memory system (R7)
-    tail_check = thinning.assert_tail_within_limit(
-        root_part_path,
-        new_block_count=layout.new_fs_blocks,
-        max_tail_bytes=max_tail_bytes,
-    )
+    # On dry-run preview (apply=False), thinning has not run yet — report current tail size
+    # without aborting so the operator can read the full plan (R2 L2). On --apply, strictly
+    # enforce the 2 GiB tail gate from block bitmaps before entering the memory system (R7).
+    if apply:
+        tail_check = thinning.assert_tail_within_limit(
+            root_part_path,
+            new_block_count=layout.new_fs_blocks,
+            max_tail_bytes=max_tail_bytes,
+        )
+    else:
+        tail_info = ext4.inspect_ext4(root_part_path, new_block_count=layout.new_fs_blocks)
+        used_tail_bytes = tail_info.used_blocks_behind_target * tail_info.block_size
+        exceeds = used_tail_bytes > max_tail_bytes
+        tail_check = {
+            "used_tail_blocks": tail_info.used_blocks_behind_target,
+            "used_tail_bytes": used_tail_bytes,
+            "max_tail_bytes": max_tail_bytes,
+            "exceeds_limit": exceeds,
+        }
+        if exceeds:
+            print(
+                f"Note (dry-run preview): current pre-thinning tail is {used_tail_bytes} bytes "
+                f"(above {max_tail_bytes} bytes limit); thinning will run on --apply and the "
+                "2 GiB gate is enforced after thinning before entering /run/nextroot."
+            )
 
     if apply:
         state["step3_pending"] = {
@@ -475,6 +495,7 @@ def run_step3_rollback(
     *,
     root_part_path: Path,
     state_dir: Path,
+    disk_path: Path | None = None,
     apply: bool = False,
     resize2fs_bin: str = "resize2fs",
     dumpe2fs_bin: str = "dumpe2fs",
@@ -487,6 +508,43 @@ def run_step3_rollback(
         raise PreconditionError(
             "cannot grow ext4 back over partition 3..6 while GPT is active; roll back step 5 first"
         )
+
+    # Always inspect the LIVE disk partition table & fingerprint (never trust state alone, M3/M4)
+    fp = state.get("disk_fingerprint")
+    sector_size = int(fp.get("sector_size", 512)) if isinstance(fp, dict) else 512
+    rec_disk_str = fp.get("disk_path") if isinstance(fp, dict) else None
+    effective_disk = (
+        disk_path
+        if disk_path is not None
+        else (Path(rec_disk_str) if isinstance(rec_disk_str, str) and rec_disk_str else None)
+    )
+    if effective_disk is None or not effective_disk.exists():
+        raise PreconditionError(
+            "--disk is required for step3-rollback to verify the live partition table"
+        )
+    live_table = gpt.parse_disk_table(effective_disk, sector_size=sector_size)
+    if live_table.table_type != "mbr":
+        raise PreconditionError(
+            f"cannot grow ext4 back while live disk holds {live_table.table_type} "
+            "(step 5 may have written GPT before saving state); roll back step 5 first"
+        )
+    raw_ids = state.get("gpt_identifiers")
+    if isinstance(raw_ids, dict) and raw_ids.get("disk_guid"):
+        expected_guid = uuid.UUID(str(raw_ids["disk_guid"]))
+        if gpt.has_gpt_header_with_guid(effective_disk, expected_guid, sector_size=sector_size):
+            raise PreconditionError(
+                "cannot grow ext4 back while a GPT header from step 5 still exists on disk; "
+                "finish step5-rollback first"
+            )
+    live_ext4 = ext4.inspect_ext4(root_part_path, dumpe2fs_bin=dumpe2fs_bin)
+    live_fp = fingerprint_from_table(
+        effective_disk,
+        live_table,
+        root_fs_uuid=live_ext4.uuid,
+        root_block_size=live_ext4.block_size,
+        root_block_count=None,  # grow-back changes block count
+    )
+    verify_disk_fingerprint(state, live_fp)
 
     plan = [
         f"Step 3 rollback (grow-back) plan for {root_part_path}:",

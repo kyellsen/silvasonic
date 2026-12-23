@@ -23,6 +23,7 @@ if str(_SELF_DIR) not in sys.path:
 from _convert import (  # noqa: E402
     common,
     copies,
+    ext4,
     gpt,
     memroot,
     step0,
@@ -196,7 +197,14 @@ def _cmd_step1(args: argparse.Namespace) -> int:
 def _cmd_step2(args: argparse.Namespace) -> int:
     """Run or preview Step 2 (migrate station user/group to 450)."""
     common.ensure_root(args.allow_non_root)
-    res = step2.run_step2(root=args.root, state_dir=args.state_dir, apply=args.apply)
+    if args.disk is None:
+        raise common.PreconditionError("--disk is required for step2")
+    res = step2.run_step2(
+        root=args.root,
+        state_dir=args.state_dir,
+        disk_path=Path(args.disk),
+        apply=args.apply,
+    )
     if args.json:
         print(json.dumps(res, indent=2, sort_keys=True))
     return common.EXIT_OK
@@ -205,7 +213,14 @@ def _cmd_step2(args: argparse.Namespace) -> int:
 def _cmd_step2_rollback(args: argparse.Namespace) -> int:
     """Run or preview Step 2 rollback (migrate 450 back to original UID/GID)."""
     common.ensure_root(args.allow_non_root)
-    res = step2.run_step2_rollback(root=args.root, state_dir=args.state_dir, apply=args.apply)
+    if args.disk is None:
+        raise common.PreconditionError("--disk is required for step2-rollback")
+    res = step2.run_step2_rollback(
+        root=args.root,
+        state_dir=args.state_dir,
+        disk_path=Path(args.disk),
+        apply=args.apply,
+    )
     if args.json:
         print(json.dumps(res, indent=2, sort_keys=True))
     return common.EXIT_OK
@@ -222,6 +237,16 @@ def _cmd_step3(args: argparse.Namespace) -> int:
         common.require_copies_verified(state)
         common.require_step_proven(state, 2)
         layout = gpt.TargetLayout.from_dict(state["target_layout"])
+        live_table = gpt.parse_disk_table(Path(args.disk), sector_size=layout.sector_size)
+        live_ext4 = ext4.inspect_ext4(Path(args.root_part))
+        live_fp = common.fingerprint_from_table(
+            Path(args.disk),
+            live_table,
+            root_fs_uuid=live_ext4.uuid,
+            root_block_size=live_ext4.block_size,
+            root_block_count=live_ext4.block_count,
+        )
+        common.verify_disk_fingerprint(state, live_fp)
         res = thinning.run_thinning(
             root_part_path=Path(args.root_part),
             recordings_dir=common.under_root(args.root, "var/lib/silvasonic/recorder"),
@@ -273,10 +298,13 @@ def _cmd_step3(args: argparse.Namespace) -> int:
 def _cmd_step3_rollback(args: argparse.Namespace) -> int:
     """Run or preview Step 3 optional grow-back."""
     common.ensure_root(args.allow_non_root)
-    if args.root_part is None:
-        raise common.PreconditionError("--root-part is required for step3-rollback")
+    if args.disk is None or args.root_part is None:
+        raise common.PreconditionError("--disk and --root-part are required for step3-rollback")
     res = step3.run_step3_rollback(
-        root_part_path=Path(args.root_part), state_dir=args.state_dir, apply=args.apply
+        disk_path=Path(args.disk),
+        root_part_path=Path(args.root_part),
+        state_dir=args.state_dir,
+        apply=args.apply,
     )
     if args.json:
         print(json.dumps(res, indent=2, sort_keys=True))
@@ -310,6 +338,7 @@ def _cmd_step4_rollback(args: argparse.Namespace) -> int:
         root=args.root,
         disk_path=Path(args.disk),
         boot_part_path=Path(args.boot_part),
+        root_part_path=Path(args.root_part) if args.root_part is not None else None,
         state_dir=args.state_dir,
         apply=args.apply,
     )

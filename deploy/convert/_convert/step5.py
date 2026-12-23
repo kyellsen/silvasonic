@@ -126,19 +126,7 @@ def _has_lingering_own_gpt_header(
     disk_path: Path, expected_guid: uuid.UUID, *, sector_size: int
 ) -> bool:
     """Return True iff LBA 1 or last LBA still holds a valid GPT header with *expected_guid*."""
-    disk_size = get_disk_size_bytes(disk_path)
-    total_sectors = disk_size // sector_size
-    with disk_path.open("rb") as fh:
-        for hdr_lba in (1, total_sectors - 1):
-            fh.seek(hdr_lba * sector_size)
-            raw = fh.read(sector_size)
-            try:
-                parsed = gpt._parse_gpt_header(raw, expected_my_lba=hdr_lba)
-            except gpt.TableParseError:
-                continue
-            if parsed[4] == expected_guid:
-                return True
-    return False
+    return gpt.has_gpt_header_with_guid(disk_path, expected_guid, sector_size=sector_size)
 
 
 def run_step5(

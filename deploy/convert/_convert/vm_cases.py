@@ -256,7 +256,9 @@ def _fault_step1_deadman_timer_removed(harness: VMHarness) -> VMFaultResult:
 
 def _case_step2_uid450_live_services(harness: VMHarness) -> VMCaseResult:
     """Migrate UID/GID to 450 on live guest and verify network-helper stays root:root."""
-    rc, _out, err = harness.exec_guest(_cli("step2", state_dir=VM_HOST_STATE_DIR, apply=True))
+    rc, _out, err = harness.exec_guest(
+        _cli("step2", disk=VM_DISK, state_dir=VM_HOST_STATE_DIR, apply=True)
+    )
     if rc != 0:
         return VMCaseResult("vm_step2_uid450_live_services", False, f"step2 failed: {err}")
     rc_st, out_st, _ = harness.exec_guest(

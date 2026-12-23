@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -246,6 +247,8 @@ def run_step4_rollback(
     disk_path: Path,
     boot_part_path: Path,
     state_dir: Path,
+    root_part_path: Path | None = None,
+    dumpe2fs_bin: str = "dumpe2fs",
     apply: bool = False,
     hook: KillHook | None = None,
 ) -> dict[str, Any]:
@@ -262,6 +265,36 @@ def run_step4_rollback(
         raise PreconditionError(
             "cannot restore MBR PARTUUID boot entries while GPT is active; roll back step 5 first"
         )
+
+    # Always inspect the LIVE disk partition table & fingerprint (never trust state alone, M3/M4)
+    fp = state.get("disk_fingerprint")
+    sector_size = int(fp.get("sector_size", 512)) if isinstance(fp, dict) else 512
+    live_table = gpt.parse_disk_table(disk_path, sector_size=sector_size)
+    if live_table.table_type != "mbr":
+        raise PreconditionError(
+            f"cannot restore MBR PARTUUID boot entries while live disk holds "
+            f"{live_table.table_type} (step 5 may have written GPT before saving state); "
+            "roll back step 5 first"
+        )
+    raw_ids = state.get("gpt_identifiers")
+    if isinstance(raw_ids, dict) and raw_ids.get("disk_guid"):
+        expected_guid = uuid.UUID(str(raw_ids["disk_guid"]))
+        if gpt.has_gpt_header_with_guid(disk_path, expected_guid, sector_size=sector_size):
+            raise PreconditionError(
+                "cannot restore MBR PARTUUID boot entries while a GPT header from step 5 "
+                "still exists on disk; finish step5-rollback first"
+            )
+    live_boot_uuid = fat.read_fat32_volume_uuid(boot_part_path)
+    live_root_uuid: str | None = None
+    if root_part_path is not None:
+        live_root_uuid = ext4.inspect_ext4(root_part_path, dumpe2fs_bin=dumpe2fs_bin).uuid
+    live_fp = fingerprint_from_table(
+        disk_path,
+        live_table,
+        boot_fs_uuid=live_boot_uuid,
+        root_fs_uuid=live_root_uuid,
+    )
+    verify_disk_fingerprint(state, live_fp)
 
     backups = state.get("step4_backups")
     if not isinstance(backups, dict) or "boot/firmware/cmdline.txt" not in backups:

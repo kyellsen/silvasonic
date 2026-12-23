@@ -12,6 +12,7 @@ import subprocess
 from pathlib import Path
 from typing import Any, Protocol
 
+from _convert import gpt
 from _convert.common import (
     TARGET_STATION_GID,
     TARGET_STATION_UID,
@@ -21,10 +22,12 @@ from _convert.common import (
     StateStore,
     atomic_write_bytes,
     emit_kill_point,
+    fingerprint_from_table,
     require_copies_verified,
     require_step_proven,
     under_root,
     utc_now_iso,
+    verify_disk_fingerprint,
 )
 
 #: Linux POSIX ACL xattr constants (``linux/posix_acl_xattr.h``).
@@ -465,6 +468,7 @@ def _migrate_uid_gid(
     *,
     root: Path,
     state_dir: Path,
+    disk_path: Path | None,
     src_uid: int,
     src_gid: int,
     dst_uid: int,
@@ -486,6 +490,20 @@ def _migrate_uid_gid(
     if not rollback:
         require_copies_verified(state)
         require_step_proven(state, 1)
+
+    # Verify live disk fingerprint against step 0 (R1 / R2 M4)
+    fp = state.get("disk_fingerprint")
+    rec_disk_str = fp.get("disk_path") if isinstance(fp, dict) else None
+    effective_disk: Path | None = disk_path
+    if effective_disk is None and isinstance(rec_disk_str, str) and rec_disk_str:
+        cand_disk = Path(rec_disk_str)
+        if cand_disk.exists():
+            effective_disk = cand_disk
+    if effective_disk is not None:
+        sector_size = int(fp.get("sector_size", 512)) if isinstance(fp, dict) else 512
+        live_table = gpt.parse_disk_table(effective_disk, sector_size=sector_size)
+        live_fp = fingerprint_from_table(effective_disk, live_table)
+        verify_disk_fingerprint(state, live_fp)
 
     # Support resuming an interrupted migration cleanly using persisted (src, dst) pair
     in_prog = state.get("step2_migration")
@@ -646,6 +664,7 @@ def run_step2(
     *,
     root: Path,
     state_dir: Path,
+    disk_path: Path | None = None,
     data_root_rel: str = "var/lib/silvasonic",
     systemctl_bin: str = "systemctl",
     fs_ops: FsOps | None = None,
@@ -661,6 +680,7 @@ def run_step2(
     return _migrate_uid_gid(
         root=root,
         state_dir=state_dir,
+        disk_path=disk_path,
         src_uid=int(su["uid"]),
         src_gid=int(su["gid"]),
         dst_uid=TARGET_STATION_UID,
@@ -680,6 +700,7 @@ def run_step2_rollback(
     *,
     root: Path,
     state_dir: Path,
+    disk_path: Path | None = None,
     data_root_rel: str = "var/lib/silvasonic",
     systemctl_bin: str = "systemctl",
     fs_ops: FsOps | None = None,
@@ -695,6 +716,7 @@ def run_step2_rollback(
     return _migrate_uid_gid(
         root=root,
         state_dir=state_dir,
+        disk_path=disk_path,
         src_uid=TARGET_STATION_UID,
         src_gid=TARGET_STATION_GID,
         dst_uid=int(su["uid"]),

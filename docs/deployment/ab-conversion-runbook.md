@@ -46,7 +46,7 @@ sudo python3 deploy/convert/convert.py \
 
 **What must be seen before moving on:**
 
-- Exit code `0` (no hard blockers). If Step 0 exits with code `4` (`HARD BLOCKERS FOUND`), stop immediately and resolve the named blocker (`uid_450_taken`, `ext4_unshrinkable_feature`, `memory_too_small`, `unrewritable_mbr_reference`, or `wifi_interface_name_change`).
+- Exit code `0` (no hard blockers). If Step 0 exits with code `4` (`HARD BLOCKERS FOUND`), stop immediately and resolve the named blocker (`uid_450_taken`, `ext4_unshrinkable_feature`, `memory_too_small`, `unrewritable_mbr_reference`, `wifi_interface_name_change`, or `unsupported_logical_sector_size` for non-512-byte 4Kn disks).
 - Note `fsck_ro_elapsed_s` in `/var/lib/silvasonic-convert/step0_report.json`. Multiply the VM rehearsal's Step 3 shrink time by `(station fsck_ro_elapsed_s / vm fsck_ro_elapsed_s)` to set your **3x silence threshold** before Step 3 (ADR-0044 §5.6).
 - Review `crontabs`, `changed_package_files`, `services` (`rpi-connect`, `silvasonic-network-helper`), and `kernel_watchdog` in the report.
 
@@ -167,8 +167,8 @@ sudo python3 deploy/convert/convert.py \
 ### 1. Preview and apply Step 2
 
 ```bash
-sudo python3 deploy/convert/convert.py step2
-sudo python3 deploy/convert/convert.py --apply step2
+sudo python3 deploy/convert/convert.py --disk <disk> step2
+sudo python3 deploy/convert/convert.py --disk <disk> --apply step2
 ```
 
 **What must be seen before moving on:**
@@ -181,8 +181,8 @@ sudo python3 deploy/convert/convert.py --apply step2
 ### Way back from Step 2
 
 ```bash
-sudo python3 deploy/convert/convert.py step2-rollback
-sudo python3 deploy/convert/convert.py --apply step2-rollback
+sudo python3 deploy/convert/convert.py --disk <disk> step2-rollback
+sudo python3 deploy/convert/convert.py --disk <disk> --apply step2-rollback
 ```
 
 ---
@@ -206,7 +206,7 @@ sudo python3 deploy/convert/convert.py \
   --keep <path-to-5-december-recordings>
 ```
 
-Check that the remaining tail to move is **at or below 2 GiB** (the tool refuses to proceed above 2 GiB). Then apply to thin through the Janitor, build `/run/nextroot`, and soft-reboot:
+Preview the thinning and memory-system plan first (before thinning runs, the preview reports the current tail size even if it is above 2 GiB). Then run with `--apply` to thin through the Janitor, verify the post-thinning remaining tail is **at or below 2 GiB** (the tool refuses to proceed above 2 GiB), build `/run/nextroot`, and soft-reboot:
 
 ```bash
 sudo python3 deploy/convert/convert.py \
@@ -254,8 +254,8 @@ sudo python3 deploy/convert/convert.py \
 ### Optional way back from Step 3 (before Step 5)
 
 ```bash
-sudo python3 deploy/convert/convert.py --root-part <root-part> step3-rollback
-sudo python3 deploy/convert/convert.py --root-part <root-part> --apply step3-rollback
+sudo python3 deploy/convert/convert.py --disk <disk> --root-part <root-part> step3-rollback
+sudo python3 deploy/convert/convert.py --disk <disk> --root-part <root-part> --apply step3-rollback
 ```
 
 ---

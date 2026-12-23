@@ -138,7 +138,7 @@ class TestPreparedVmCasesR13:
             # Must parse cleanly without SystemExit(2)!
             ns = parser.parse_args(cmd[1:])
             assert ns.state_dir is not None
-            if ns.command in ("step0", "step3", "step4", "step5", "step5-rollback"):
+            if ns.command in ("step0", "step2", "step3", "step4", "step5", "step5-rollback"):
                 assert ns.disk is not None, f"missing --disk in {cmd}"
             if ns.command in ("step0", "step4"):
                 assert ns.boot_part is not None, f"missing --boot-part in {cmd}"

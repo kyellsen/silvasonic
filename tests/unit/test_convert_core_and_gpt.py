@@ -466,11 +466,11 @@ class TestStep5GptAtomicOrderAndCase12Controls:
         assert no_sec0_img.read_bytes() == gpt_bytes
 
         # Verify real rollback writes sector 0 BEFORE clearing primary and backup GPT
-        assert rb_points.index("step5_rollback.after_restore_sector0") < rb_points.index(
-            "step5_rollback.before_clear_primary_gpt"
+        assert rb_points.index("step5_rollback.after_restore_mbr") < rb_points.index(
+            "step5_rollback.before_clear_primary_header"
         )
-        assert rb_points.index("step5_rollback.after_clear_primary_gpt") < rb_points.index(
-            "step5_rollback.before_clear_backup_gpt"
+        assert rb_points.index("step5_rollback.after_clear_primary_entries") < rb_points.index(
+            "step5_rollback.before_clear_backup_header"
         )
 
         # Case 12 control B: executing the rollback steps in the WRONG order (clearing GPT

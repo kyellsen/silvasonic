@@ -295,6 +295,7 @@ def fingerprint_from_table(
     """Build a comparable disk fingerprint dict from a parsed DiskTable and optional FS metadata."""
     disk_size = get_disk_size_bytes(disk_path)
     fp: dict[str, Any] = {
+        "disk_path": str(disk_path),
         "disk_size_bytes": disk_size,
         "sector_size": table.sector_size,
         "table_type": table.table_type,
