@@ -1,0 +1,811 @@
+"""Unit tests for slot boot interface, autoboot.txt, guard table, and systemd units.
+
+Covers ADR-0044 §5.2, §5.4, §5.5 and brief requirements R4, R5, R7.
+"""
+
+from __future__ import annotations
+
+import itertools
+import os
+import shutil
+import struct
+import subprocess
+import sys
+from collections import defaultdict
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+SLOT_ROOT = ROOT / "deploy" / "slot"
+SLOT_LIB = SLOT_ROOT / "usr" / "local" / "lib"
+SLOT_UNITS_DIR = SLOT_ROOT / "etc" / "systemd" / "system"
+NATIVE_SYSTEMD_DIR = ROOT / "deploy" / "native" / "systemd"
+STAGE2_SYSTEMD_DIR = ROOT / "deploy" / "native" / "stage2" / "systemd"
+
+if str(SLOT_LIB) not in sys.path:
+    sys.path.insert(0, str(SLOT_LIB))
+
+
+def _load_slot_pkg() -> Any:
+    import silvasonic_slot
+
+    return silvasonic_slot
+
+
+def _parse_unit_text(text: str) -> dict[str, dict[str, list[str]]]:
+    sections: dict[str, dict[str, list[str]]] = {}
+    current: dict[str, list[str]] | None = None
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith(("#", ";")):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            sec_name = line[1:-1].strip()
+            current = sections.setdefault(sec_name, {})
+            continue
+        if current is None or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        current.setdefault(key.strip(), []).append(value.strip())
+    return sections
+
+
+def _tokens(parsed: dict[str, dict[str, list[str]]], section: str, key: str) -> list[str]:
+    out: list[str] = []
+    for val in parsed.get(section, {}).get(key, ()):
+        out.extend(val.split())
+    return out
+
+
+def _assert_no_switcher_unit_before_recorder(unit_dirs: tuple[Path, ...]) -> None:
+    """Prove no switcher unit is ordered before or required by a Recorder (ADR-0056 rule 3)."""
+    unit_files: list[tuple[str, Path]] = []
+    for directory in unit_dirs:
+        if not directory.is_dir():
+            continue
+        for entry in sorted(directory.iterdir()):
+            if entry.is_file() and entry.suffix in (".service", ".timer", ".target", ".slice"):
+                unit_files.append((entry.name, entry))
+            elif entry.is_dir() and entry.name.endswith(".d"):
+                base_name = entry.name[:-2]
+                for conf in sorted(entry.glob("*.conf")):
+                    unit_files.append((base_name, conf))
+
+    # Build graph of "X starts after or depends on Y" (edge X -> Y).
+    depends_or_after: dict[str, set[str]] = defaultdict(set)
+    forward_keys = (
+        "After",
+        "Requires",
+        "Requisite",
+        "Wants",
+        "BindsTo",
+        "PartOf",
+        "Upholds",
+        "OnFailure",
+    )
+    for name, path in unit_files:
+        parsed = _parse_unit_text(path.read_text(encoding="utf-8"))
+        for key in forward_keys:
+            for target in _tokens(parsed, "Unit", key):
+                depends_or_after[name].add(target)
+        for target in _tokens(parsed, "Service", "Slice"):
+            depends_or_after[name].add(target)
+        for target in _tokens(parsed, "Unit", "Before"):
+            depends_or_after[target].add(name)
+        for key in ("RequiredBy", "WantedBy", "UpheldBy"):
+            for target in _tokens(parsed, "Install", key):
+                depends_or_after[target].add(name)
+
+    def _reachable(start: str) -> set[str]:
+        seen: set[str] = set()
+        stack = [start]
+        while stack:
+            cur = stack.pop()
+            for nxt in depends_or_after.get(cur, ()):
+                if nxt not in seen:
+                    seen.add(nxt)
+                    stack.append(nxt)
+        return seen
+
+    switcher_units = {
+        "silvasonic-slot-guard.service",
+        "silvasonic-slot-confirm.service",
+        "silvasonic-slot-deadline.timer",
+        "silvasonic-slot-deadline.service",
+        "silvasonic-slot-outer-deadline.timer",
+        "silvasonic-slot-outer-deadline.service",
+    }
+    loaded_names = {name for name, _ in unit_files}
+    missing = sorted(switcher_units - loaded_names)
+    assert not missing, f"Switcher units missing from proof inputs: {missing}"
+
+    for rec_root in ("silvasonic-recorder@.service", "silvasonic-capture.slice"):
+        chain = _reachable(rec_root)
+        overlap = sorted(chain & switcher_units)
+        assert not overlap, f"{rec_root} depends on or is ordered after switcher units: {overlap}"
+
+
+def _make_fat32_image_with_autoboot(tmp_path: Path, content: bytes) -> Path:
+    """Create a real 33 MiB FAT32 image with ``mkfs.vfat`` and write ``autoboot.txt``."""
+    img = tmp_path / "bootsel.fat32.img"
+    # FAT32 requires >= 65525 clusters (~33 MiB at 512 B sectors).
+    with img.open("wb") as fh:
+        fh.truncate(33 * 1024 * 1024)
+    subprocess.run(
+        ["mkfs.vfat", "-F", "32", "-n", "BOOTSEL", str(img)],
+        check=True,
+        capture_output=True,
+    )
+    src = tmp_path / "autoboot.txt.init"
+    src.write_bytes(content)
+    subprocess.run(
+        ["mcopy", "-i", str(img), str(src), "::/autoboot.txt"],
+        check=True,
+        capture_output=True,
+    )
+    return img
+
+
+def _diff_sectors(before: bytes, after: bytes, *, sector_size: int = 512) -> list[int]:
+    assert len(before) == len(after)
+    assert len(before) % sector_size == 0
+    changed: list[int] = []
+    for idx in range(0, len(before), sector_size):
+        if before[idx : idx + sector_size] != after[idx : idx + sector_size]:
+            changed.append(idx // sector_size)
+    return changed
+
+
+@pytest.mark.unit
+class TestAutobootInPlace:
+    """R4: autoboot.txt equal lengths, in-place write, and single-sector FAT32 proof."""
+
+    def test_both_contents_have_equal_length_and_parse_roundtrip(self) -> None:
+        pkg = _load_slot_pkg()
+        content_a = pkg.autoboot.autoboot_content_for_slot("a")
+        content_b = pkg.autoboot.autoboot_content_for_slot("b")
+        assert len(content_a) == len(content_b)
+        assert len(content_a) <= 512
+        assert content_a == (
+            b"[all]\ntryboot_a_b=1\nboot_partition=3\n[tryboot]\nboot_partition=4\n"
+        )
+        assert content_b == (
+            b"[all]\ntryboot_a_b=1\nboot_partition=4\n[tryboot]\nboot_partition=3\n"
+        )
+        assert pkg.autoboot.parse_autoboot_bytes(content_a) == "a"
+        assert pkg.autoboot.parse_autoboot_bytes(content_b) == "b"
+        assert pkg.autoboot.parse_autoboot_bytes(b"") is None
+        assert pkg.autoboot.parse_autoboot_bytes(b"garbage") is None
+        assert pkg.autoboot.parse_autoboot_bytes(content_a + b"\n") is None
+
+    def test_in_place_file_write_preserves_inode_size_and_creates_no_temp_file(
+        self, tmp_path: Path
+    ) -> None:
+        pkg = _load_slot_pkg()
+        target = tmp_path / "autoboot.txt"
+        target.write_bytes(pkg.autoboot.autoboot_content_for_slot("a"))
+        before_st = os.lstat(target)
+
+        pkg.autoboot.write_autoboot_in_place(target, "b")
+
+        after_st = os.lstat(target)
+        assert after_st.st_ino == before_st.st_ino
+        assert after_st.st_size == before_st.st_size
+        assert target.read_bytes() == pkg.autoboot.autoboot_content_for_slot("b")
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["autoboot.txt"]
+
+    def test_commit_changes_exactly_one_sector_on_real_mkfs_vfat_image(
+        self, tmp_path: Path
+    ) -> None:
+        pkg = _load_slot_pkg()
+        content_a = pkg.autoboot.autoboot_content_for_slot("a")
+        content_b = pkg.autoboot.autoboot_content_for_slot("b")
+        img = _make_fat32_image_with_autoboot(tmp_path, content_a)
+
+        before_bytes = img.read_bytes()
+        pkg.autoboot.write_autoboot_fat_image_in_place(img, "b")
+        after_bytes = img.read_bytes()
+
+        changed_sectors = _diff_sectors(before_bytes, after_bytes)
+        assert len(changed_sectors) == 1, (
+            f"Expected exactly 1 changed 512-byte sector, got {len(changed_sectors)}: "
+            f"{changed_sectors}"
+        )
+
+        # Read back with mcopy and validate filesystem integrity with fsck.vfat.
+        read_back = subprocess.run(
+            ["mcopy", "-i", str(img), "::/autoboot.txt", "-"],
+            check=True,
+            capture_output=True,
+        ).stdout
+        assert read_back == content_b
+
+        fsck = subprocess.run(
+            ["fsck.vfat", "-n", str(img)],
+            capture_output=True,
+            check=False,
+        )
+        assert fsck.returncode == 0, fsck.stdout.decode("utf-8", "replace")
+
+        # Round-trip back to slot a changes the exact same single sector.
+        before_rt = after_bytes
+        pkg.autoboot.write_autoboot_fat_image_in_place(img, "a")
+        after_rt = img.read_bytes()
+        assert _diff_sectors(before_rt, after_rt) == changed_sectors
+        assert after_rt == before_bytes
+
+    def test_seeded_fault_non_in_place_fat_write_changes_more_than_one_sector(
+        self, tmp_path: Path
+    ) -> None:
+        """Negative control: replacing via mcopy -o mutates directory/FAT beyond 1 sector."""
+        pkg = _load_slot_pkg()
+        img = _make_fat32_image_with_autoboot(tmp_path, pkg.autoboot.autoboot_content_for_slot("a"))
+        before_bytes = img.read_bytes()
+
+        # Simulate a non-in-place delete + create (what atomic temp+rename does on FAT).
+        new_file = tmp_path / "autoboot.new"
+        new_file.write_bytes(pkg.autoboot.autoboot_content_for_slot("b"))
+        subprocess.run(["mdel", "-i", str(img), "::/autoboot.txt"], check=True, capture_output=True)
+        subprocess.run(
+            ["mcopy", "-i", str(img), str(new_file), "::/autoboot.txt"],
+            check=True,
+            capture_output=True,
+        )
+        after_bytes = img.read_bytes()
+
+        changed_sectors = _diff_sectors(before_bytes, after_bytes)
+        assert len(changed_sectors) > 1
+
+
+@pytest.mark.unit
+class TestBootBackend:
+    """R7 & R4: big-endian DT binary parsing, Pi5 firmware backend, and FakeBootBackend."""
+
+    @pytest.mark.parametrize(
+        ("partition_num", "tryboot_num", "expected_slot", "expected_trial"),
+        [
+            (3, 0, "a", False),
+            (3, 1, "a", True),
+            (4, 0, "b", False),
+            (4, 1, "b", True),
+        ],
+    )
+    def test_device_tree_reads_big_endian_binary_u32(
+        self,
+        tmp_path: Path,
+        partition_num: int,
+        tryboot_num: int,
+        expected_slot: str,
+        expected_trial: bool,
+    ) -> None:
+        pkg = _load_slot_pkg()
+        dt_boot = tmp_path / "chosen" / "bootloader"
+        dt_boot.mkdir(parents=True)
+        (dt_boot / "partition").write_bytes(struct.pack(">I", partition_num))
+        (dt_boot / "tryboot").write_bytes(struct.pack(">I", tryboot_num))
+
+        info = pkg.boot.read_device_tree_booted(tmp_path)
+        assert info.slot == expected_slot
+        assert info.partition == partition_num
+        assert info.is_trial is expected_trial
+
+    @pytest.mark.parametrize(
+        ("part_bytes", "try_bytes"),
+        [
+            (struct.pack("<I", 3), struct.pack(">I", 0)),  # little-endian rejected
+            (b"3\n", struct.pack(">I", 0)),  # ASCII rejected
+            (b"\x00\x03", struct.pack(">I", 0)),  # 2-byte truncated rejected
+            (struct.pack(">I", 1), struct.pack(">I", 0)),  # partition 1 not a slot
+            (struct.pack(">I", 3), struct.pack(">I", 2)),  # invalid tryboot value
+            (struct.pack(">I", 3), b"1\n"),  # ASCII tryboot rejected
+        ],
+    )
+    def test_device_tree_rejects_malformed_or_non_big_endian_values(
+        self, tmp_path: Path, part_bytes: bytes, try_bytes: bytes
+    ) -> None:
+        pkg = _load_slot_pkg()
+        dt_boot = tmp_path / "chosen" / "bootloader"
+        dt_boot.mkdir(parents=True)
+        (dt_boot / "partition").write_bytes(part_bytes)
+        (dt_boot / "tryboot").write_bytes(try_bytes)
+
+        with pytest.raises(pkg.boot.BootBackendError):
+            pkg.boot.read_device_tree_booted(tmp_path)
+
+    def test_fake_boot_backend_never_commits_non_trial_or_wrong_slot(self, tmp_path: Path) -> None:
+        """R4: nothing ever lets [all] name a slot that has not booted as a trial and passed."""
+        pkg = _load_slot_pkg()
+        bootsel = tmp_path / "bootsel"
+        bootsel.mkdir()
+        (bootsel / "autoboot.txt").write_bytes(pkg.autoboot.autoboot_content_for_slot("a"))
+
+        backend = pkg.boot.FakeBootBackend(
+            bootsel_dir=bootsel,
+            booted_slot="a",
+            is_trial=False,
+        )
+        assert backend.default_slot() == "a"
+
+        # Refuses commit when not in a trial boot.
+        with pytest.raises(pkg.boot.BootBackendError):
+            backend.commit("b")
+        assert backend.default_slot() == "a"
+
+        # Arm trial for b -> still does NOT modify autoboot.txt [all].
+        backend.arm("b")
+        assert backend.default_slot() == "a"
+
+        # Simulate firmware boot -> enters slot b as trial and clears flag.
+        backend.simulate_boot()
+        booted = backend.booted_slot()
+        assert booted.slot == "b"
+        assert booted.partition == 4
+        assert booted.is_trial is True
+
+        # Refuses commit to wrong slot ("a") while booted in trial "b".
+        with pytest.raises(pkg.boot.BootBackendError):
+            backend.commit("a")
+        assert backend.default_slot() == "a"
+
+        # Commit to booted trial slot "b" succeeds in place.
+        backend.commit("b")
+        assert backend.default_slot() == "b"
+
+        # Subsequent plain boot stays on committed slot "b" with is_trial=False.
+        backend.simulate_boot()
+        assert backend.booted_slot().slot == "b"
+        assert backend.booted_slot().is_trial is False
+
+    def test_pi5_backend_arm_invokes_reboot_0_tryboot_and_never_touches_autoboot(
+        self, tmp_path: Path
+    ) -> None:
+        pkg = _load_slot_pkg()
+        dt_root = tmp_path / "dt"
+        dt_boot = dt_root / "chosen" / "bootloader"
+        dt_boot.mkdir(parents=True)
+        (dt_boot / "partition").write_bytes(struct.pack(">I", 3))
+        (dt_boot / "tryboot").write_bytes(struct.pack(">I", 0))
+
+        bootsel_mount = tmp_path / "mnt-bootsel"
+        bootsel_mount.mkdir()
+        autoboot_file = bootsel_mount / "autoboot.txt"
+        autoboot_file.write_bytes(pkg.autoboot.autoboot_content_for_slot("a"))
+
+        calls: list[list[str]] = []
+
+        def fake_runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+            calls.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        backend = pkg.boot.Pi5FirmwareBootBackend(
+            device_tree_root=dt_root,
+            bootsel_device=Path("/dev/disk/by-partlabel/bootsel"),
+            mountpoint=bootsel_mount,
+            runner=fake_runner,
+            manage_mounts=False,
+        )
+        assert backend.booted_slot().slot == "a"
+        assert backend.default_slot() == "a"
+
+        backend.arm("b")
+        assert calls == [["reboot", "0 tryboot"]]
+        assert autoboot_file.read_bytes() == pkg.autoboot.autoboot_content_for_slot("a")
+
+
+@pytest.mark.unit
+class TestGuardDecisionTable:
+    """R5: pure guard decision function, every row tested, at-most-once reboot proof."""
+
+    def test_key_guard_scenarios(self) -> None:
+        pkg = _load_slot_pkg()
+        gi = pkg.guard.GuardInput
+        decide = pkg.guard.decide_guard
+
+        # 1. Steady confirmed boot.
+        d = decide(
+            gi(
+                booted_slot="a",
+                is_trial=False,
+                data_mounted=True,
+                autoboot_state="valid_a",
+                state_confirmed_slot="a",
+                pending_trial_status="none",
+                pending_trial_target=None,
+            )
+        )
+        assert d.action == "steady"
+        assert d.reboot is False
+        assert d.repair_autoboot is None
+
+        # 2. Valid autoboot.txt names booted slot while state names other slot (no pending trial).
+        d = decide(
+            gi(
+                booted_slot="b",
+                is_trial=False,
+                data_mounted=True,
+                autoboot_state="valid_b",
+                state_confirmed_slot="a",
+                pending_trial_status="none",
+                pending_trial_target=None,
+            )
+        )
+        assert d.action == "state_followed_autoboot"
+        assert d.new_confirmed_slot == "b"
+        assert d.reboot is False
+        assert d.repair_autoboot is None
+
+        # 3. Valid autoboot.txt names booted slot after power cut between step 9 and step 10.
+        d = decide(
+            gi(
+                booted_slot="b",
+                is_trial=False,
+                data_mounted=True,
+                autoboot_state="valid_b",
+                state_confirmed_slot="a",
+                pending_trial_status="started",
+                pending_trial_target="b",
+            )
+        )
+        assert d.action == "commit_completed_by_guard"
+        assert d.new_confirmed_slot == "b"
+        assert d.prune_set_aside is True
+        assert d.reboot is False
+
+        # 4. Valid autoboot.txt whose [all] names the slot that did NOT boot (outside trial).
+        d = decide(
+            gi(
+                booted_slot="b",
+                is_trial=False,
+                data_mounted=True,
+                autoboot_state="valid_a",
+                state_confirmed_slot="a",
+                pending_trial_status="none",
+                pending_trial_target=None,
+            )
+        )
+        assert d.action == "autoboot_mismatch_no_change"
+        assert d.new_confirmed_slot is None
+        assert d.repair_autoboot is None
+        assert d.reboot is False
+        assert d.update_state is False
+
+        # 5. Missing/garbage autoboot.txt on partition-walk boot into wrong slot -> repair & reboot.
+        for bad_state in ("missing", "garbage"):
+            d = decide(
+                gi(
+                    booted_slot="b",
+                    is_trial=False,
+                    data_mounted=True,
+                    autoboot_state=bad_state,
+                    state_confirmed_slot="a",
+                    pending_trial_status="none",
+                    pending_trial_target=None,
+                    repair_possible=True,
+                )
+            )
+            assert d.repair_autoboot == "a"
+            assert d.reboot is True
+
+        # 6. Missing/garbage autoboot.txt when booted slot IS confirmed -> repair, NO reboot.
+        for bad_state in ("missing", "garbage"):
+            d = decide(
+                gi(
+                    booted_slot="a",
+                    is_trial=False,
+                    data_mounted=True,
+                    autoboot_state=bad_state,
+                    state_confirmed_slot="a",
+                    pending_trial_status="none",
+                    pending_trial_target=None,
+                    repair_possible=True,
+                )
+            )
+            assert d.repair_autoboot == "a"
+            assert d.reboot is False
+
+        # 7. Unrepairable autoboot.txt -> changes nothing, NO reboot.
+        d = decide(
+            gi(
+                booted_slot="b",
+                is_trial=False,
+                data_mounted=True,
+                autoboot_state="garbage",
+                state_confirmed_slot="a",
+                pending_trial_status="none",
+                pending_trial_target=None,
+                repair_possible=False,
+            )
+        )
+        assert d.repair_autoboot is None
+        assert d.reboot is False
+        assert d.update_state is False
+
+        # 8. Armed trial that never started (power cut before tryboot flag set).
+        d = decide(
+            gi(
+                booted_slot="a",
+                is_trial=False,
+                data_mounted=True,
+                autoboot_state="valid_a",
+                state_confirmed_slot="a",
+                pending_trial_status="armed",
+                pending_trial_target="b",
+            )
+        )
+        assert d.action == "trial_never_started"
+        assert d.clear_pending_trial is True
+        assert d.reboot is False
+
+        # 9. Started trial that fell back to confirmed slot.
+        d = decide(
+            gi(
+                booted_slot="a",
+                is_trial=False,
+                data_mounted=True,
+                autoboot_state="valid_a",
+                state_confirmed_slot="a",
+                pending_trial_status="started",
+                pending_trial_target="b",
+            )
+        )
+        assert d.action == "trial_fallback"
+        assert d.clear_pending_trial is True
+        assert d.reboot is False
+
+        # 10. Data not mounted -> no writes, no repair, no reboot.
+        for is_trial in (False, True):
+            d = decide(
+                gi(
+                    booted_slot="b",
+                    is_trial=is_trial,
+                    data_mounted=False,
+                    autoboot_state="missing",
+                    state_confirmed_slot=None,
+                    pending_trial_status="none",
+                    pending_trial_target=None,
+                )
+            )
+            assert d.update_state is False
+            assert d.repair_autoboot is None
+            assert d.reboot is False
+
+        # 11. Trial boot with topology conflict -> records refusal reason, no reboot.
+        d = decide(
+            gi(
+                booted_slot="b",
+                is_trial=True,
+                data_mounted=True,
+                autoboot_state="valid_a",
+                state_confirmed_slot="a",
+                pending_trial_status="armed",
+                pending_trial_target="b",
+                topology_ok=False,
+            )
+        )
+        assert d.confirm_refused_reason == "topology_conflict"
+        assert d.reboot is False
+
+    def _prove_at_most_one_reboot(self, decide_fn: Any) -> int:
+        """Exhaustively check every combination in the guard table reboots at most once."""
+        pkg = _load_slot_pkg()
+        gi = pkg.guard.GuardInput
+        rows_checked = 0
+        for (
+            booted_slot,
+            is_trial,
+            data_mounted,
+            autoboot_state,
+            state_confirmed_slot,
+            pending_status,
+            pending_target,
+            repair_possible,
+            topology_ok,
+        ) in itertools.product(
+            ("a", "b"),
+            (False, True),
+            (False, True),
+            ("valid_a", "valid_b", "missing", "garbage"),
+            ("a", "b", None),
+            ("none", "armed", "started"),
+            ("a", "b", None),
+            (True, False),
+            (True, False),
+        ):
+            # Enforce coherent data_mounted / pending_trial combinations.
+            if not data_mounted and (state_confirmed_slot is not None or pending_status != "none"):
+                continue
+            if (pending_status == "none") != (pending_target is None):
+                continue
+
+            rows_checked += 1
+            inp = gi(
+                booted_slot=booted_slot,
+                is_trial=is_trial,
+                data_mounted=data_mounted,
+                autoboot_state=autoboot_state,
+                state_confirmed_slot=state_confirmed_slot,
+                pending_trial_status=pending_status,
+                pending_trial_target=pending_target,
+                repair_possible=repair_possible,
+                topology_ok=topology_ok,
+            )
+            first = decide_fn(inp)
+
+            if not first.reboot:
+                continue
+
+            # Reboot may ONLY happen after repairing missing/garbage autoboot.txt to confirmed slot.
+            assert first.repair_autoboot in ("a", "b")
+            next_autoboot = f"valid_{first.repair_autoboot}"
+            next_confirmed = (
+                first.new_confirmed_slot
+                if first.new_confirmed_slot is not None
+                else state_confirmed_slot
+            )
+            next_pending_status = "none" if first.clear_pending_trial else pending_status
+            next_pending_target = None if first.clear_pending_trial else pending_target
+
+            # On the next plain boot (regardless of which slot the firmware actually boots!),
+            # the guard MUST NOT reboot a second time.
+            for next_booted in ("a", "b"):
+                second = decide_fn(
+                    gi(
+                        booted_slot=next_booted,
+                        is_trial=False,
+                        data_mounted=data_mounted,
+                        autoboot_state=next_autoboot,
+                        state_confirmed_slot=next_confirmed,
+                        pending_trial_status=next_pending_status,
+                        pending_trial_target=next_pending_target,
+                        repair_possible=repair_possible,
+                        topology_ok=topology_ok,
+                    )
+                )
+                assert second.reboot is False, (
+                    f"Guard rebooted twice! first_in={inp} first_out={first} "
+                    f"next_booted={next_booted} second_out={second}"
+                )
+        return rows_checked
+
+    def test_exhaustive_proof_guard_reboots_at_most_once(self) -> None:
+        pkg = _load_slot_pkg()
+        checked = self._prove_at_most_one_reboot(pkg.guard.decide_guard)
+        assert checked >= 500
+
+    def test_seeded_fault_guard_reboot_on_valid_mismatch_is_caught_by_proof(self) -> None:
+        """Negative control: a guard that reboots on valid autoboot mismatch fails the proof."""
+        pkg = _load_slot_pkg()
+        real_decide = pkg.guard.decide_guard
+
+        def buggy_decide(inp: Any) -> Any:
+            dec = real_decide(inp)
+            if dec.action == "autoboot_mismatch_no_change":
+                return pkg.guard.GuardDecision(
+                    action=dec.action,
+                    update_state=False,
+                    new_confirmed_slot=None,
+                    clear_pending_trial=False,
+                    mark_trial_started=False,
+                    prune_set_aside=False,
+                    repair_autoboot=None,
+                    reboot=True,
+                    confirm_refused_reason=None,
+                    reason=dec.reason,
+                )
+            return dec
+
+        with pytest.raises(AssertionError):
+            self._prove_at_most_one_reboot(buggy_decide)
+
+
+@pytest.mark.unit
+class TestSlotUnitsAndRecorderIsolation:
+    """R5: unit files, outer DefaultDependencies=no, activate refusal, Recorder isolation."""
+
+    def test_deploy_slot_units_pass_validation_and_outer_pair_contract(self) -> None:
+        pkg = _load_slot_pkg()
+        issues = pkg.units.validate_slot_root_units(SLOT_ROOT)
+        assert issues == []
+
+        # Verify outer timer & service explicitly disable DefaultDependencies and force reboot.
+        outer_timer = _parse_unit_text(
+            (SLOT_UNITS_DIR / "silvasonic-slot-outer-deadline.timer").read_text(encoding="utf-8")
+        )
+        outer_svc = _parse_unit_text(
+            (SLOT_UNITS_DIR / "silvasonic-slot-outer-deadline.service").read_text(encoding="utf-8")
+        )
+        assert outer_timer["Unit"]["DefaultDependencies"][-1] == "no"
+        assert outer_svc["Unit"]["DefaultDependencies"][-1] == "no"
+        assert "3600" in outer_timer["Timer"]["OnBootSec"][-1]
+        assert "--mode force" in outer_svc["Service"]["ExecStart"][-1]
+
+        # Verify confirm has FailureAction=reboot and no RequiresMountsFor=.
+        confirm_svc = _parse_unit_text(
+            (SLOT_UNITS_DIR / "silvasonic-slot-confirm.service").read_text(encoding="utf-8")
+        )
+        assert confirm_svc["Unit"]["FailureAction"][-1] == "reboot"
+        assert "RequiresMountsFor" not in confirm_svc["Unit"]
+
+        # Verify guard runs after local-fs.target, before recover, without RequiresMountsFor=.
+        guard_svc = _parse_unit_text(
+            (SLOT_UNITS_DIR / "silvasonic-slot-guard.service").read_text(encoding="utf-8")
+        )
+        assert "local-fs.target" in _tokens(guard_svc, "Unit", "After")
+        assert "silvasonic-database-recover.service" in _tokens(guard_svc, "Unit", "Before")
+        assert "RequiresMountsFor" not in guard_svc["Unit"]
+
+    @pytest.mark.parametrize(
+        "missing_unit",
+        [
+            "silvasonic-slot-guard.service",
+            "silvasonic-slot-confirm.service",
+            "silvasonic-slot-deadline.timer",
+            "silvasonic-slot-deadline.service",
+            "silvasonic-slot-outer-deadline.timer",
+            "silvasonic-slot-outer-deadline.service",
+        ],
+    )
+    def test_validate_slot_root_refuses_each_missing_unit(
+        self, tmp_path: Path, missing_unit: str
+    ) -> None:
+        pkg = _load_slot_pkg()
+        fake_root = tmp_path / "slot-root"
+        shutil.copytree(SLOT_ROOT, fake_root, symlinks=True)
+        (fake_root / "etc" / "systemd" / "system" / missing_unit).unlink()
+
+        issues = pkg.units.validate_slot_root_units(fake_root)
+        assert any(missing_unit in issue for issue in issues)
+
+    @pytest.mark.parametrize(
+        "outer_unit",
+        [
+            "silvasonic-slot-outer-deadline.timer",
+            "silvasonic-slot-outer-deadline.service",
+        ],
+    )
+    def test_validate_slot_root_refuses_outer_unit_with_default_dependencies(
+        self, tmp_path: Path, outer_unit: str
+    ) -> None:
+        pkg = _load_slot_pkg()
+        fake_root = tmp_path / "slot-root"
+        shutil.copytree(SLOT_ROOT, fake_root, symlinks=True)
+        unit_file = fake_root / "etc" / "systemd" / "system" / outer_unit
+        unit_file.write_text(
+            unit_file.read_text(encoding="utf-8").replace("DefaultDependencies=no\n", ""),
+            encoding="utf-8",
+        )
+
+        issues = pkg.units.validate_slot_root_units(fake_root)
+        assert any("DefaultDependencies=no" in issue and outer_unit in issue for issue in issues)
+
+    def test_no_slot_unit_is_ordered_before_recorder(self) -> None:
+        """R5: prove no switcher unit is ordered before silvasonic-recorder@*."""
+        _assert_no_switcher_unit_before_recorder(
+            (NATIVE_SYSTEMD_DIR, STAGE2_SYSTEMD_DIR, SLOT_UNITS_DIR)
+        )
+
+    @pytest.mark.parametrize(
+        "seeded_before",
+        ["silvasonic-recorder@.service", "local-fs.target"],
+    )
+    def test_seeded_fault_switcher_before_recorder_is_caught(
+        self, tmp_path: Path, seeded_before: str
+    ) -> None:
+        """Negative control: ordering guard before Recorder or local-fs.target fails proof."""
+        slot_copy = tmp_path / "slot_units"
+        shutil.copytree(SLOT_UNITS_DIR, slot_copy, symlinks=True)
+        guard = slot_copy / "silvasonic-slot-guard.service"
+        guard.write_text(
+            guard.read_text(encoding="utf-8").replace(
+                "[Unit]\n",
+                f"[Unit]\nBefore={seeded_before}\n",
+                1,
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(AssertionError):
+            _assert_no_switcher_unit_before_recorder(
+                (NATIVE_SYSTEMD_DIR, STAGE2_SYSTEMD_DIR, slot_copy)
+            )
