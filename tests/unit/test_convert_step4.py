@@ -302,6 +302,28 @@ class TestStep4InPlaceFatAndAtomicFstab:
             tok = _extract_root_token(line)
             assert tok in valid_roots, f"at rollback kill point {pt}: invalid cmdline {line!r}"
 
+    def test_cloud_init_is_switched_off_and_the_way_back_leaves_it_as_found(
+        self, tmp_path: Path
+    ) -> None:
+        """Without its seed it would set the station up again: new host keys, the seed's network."""
+        common, gpt, _fat, step4 = _import_modules()
+        for found in (False, True):
+            r, d, f, s = _setup_step4_env(tmp_path / f"found-{found}", common, gpt)
+            marker = r / "etc/cloud/cloud-init.disabled"
+            marker.parent.mkdir(parents=True)
+            if found:
+                marker.write_text("", encoding="utf-8")
+            args = {"root": r, "disk_path": d, "boot_part_path": f, "state_dir": s, "apply": True}
+            step4.run_step4(**args)
+            step4.run_step4(**args)  # a second run must not forget who made the file
+            assert marker.is_file()
+            step4.run_step4_rollback(**args)
+            assert marker.exists() is found
+
+        r, d, f, s = _setup_step4_env(tmp_path / "absent", common, gpt)
+        step4.run_step4(root=r, disk_path=d, boot_part_path=f, state_dir=s, apply=True)
+        assert not (r / "etc/cloud").exists()
+
     def test_m3_step4_refuses_mounted_boot_checks_live_uuids_and_resumes_after_kill(
         self, tmp_path: Path
     ) -> None:

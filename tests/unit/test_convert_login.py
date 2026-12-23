@@ -106,23 +106,20 @@ class TestSessions:
         assert not login.has_session(100, proc_root=tmp_path)
         assert not login.has_session(450, proc_root=tmp_path)
 
-    def test_sessions_are_ended_and_one_that_stays_stops_the_step(self, tmp_path: Path) -> None:
-        login = _module("_convert.login")
+    def test_sessions_that_come_back_are_ended_until_none_is_left(self, tmp_path: Path) -> None:
+        step2 = _module("_convert.step2")
         common = _module("_convert.common")
         systemctl = _script(tmp_path / "systemctl", f'echo "$@" >> {tmp_path}/calls')
-        answers = iter([True, True, False])
-        login.end_sessions(
-            1000, systemctl_bin=systemctl, notice_s=0, session_probe=lambda _uid: next(answers)
+        # Signed in, signed in again right after the cut, then nobody.
+        answers = iter([["a"], ["b"], ["b"], []])
+        step2._end_processes(
+            1000, systemctl_bin=systemctl, pause_s=0, probe=lambda _uid: next(answers)
         )
         calls = (tmp_path / "calls").read_text(encoding="utf-8").splitlines()
         assert calls == ["stop user-1000.slice user@1000.service"] * 2
-        with pytest.raises(common.PreconditionError, match="did not end"):
-            login.end_sessions(
-                1000,
-                systemctl_bin=systemctl,
-                notice_s=0,
-                session_probe=lambda _uid: True,
-                attempts=1,
+        with pytest.raises(common.PreconditionError, match=r"UID 1000: pid=7\(x\)"):
+            step2._end_processes(
+                1000, systemctl_bin=systemctl, attempts=2, pause_s=0, probe=lambda _u: ["pid=7(x)"]
             )
 
 

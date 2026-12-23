@@ -273,6 +273,8 @@ sudo python3 deploy/convert/convert.py --disk <disk> --root-part <root-part> --a
 
 The tool refuses this step when today's system booted without an initramfs: the kernel alone finds a root by `PARTUUID=`, never by `UUID=`.
 
+It also switches `cloud-init` off (`/etc/cloud/cloud-init.disabled`). Its seed lies on the boot partition; where it no longer finds it, it treats the station as a new machine and gives it new SSH host keys. The way back removes the file again, unless it was there before.
+
 ### 1. Unmount `/boot/firmware`, preview, and apply Step 4
 
 Because Step 4 writes `cmdline.txt` in place on the FAT32 boot partition (data sector first, directory entry second, leaving `root=` intact even on a power cut between the two writes), unmount `/boot/firmware` first so the kernel FAT cache does not conflict with raw sector writes:

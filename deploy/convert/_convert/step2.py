@@ -10,7 +10,8 @@ import stat
 import struct
 import subprocess
 import sys
-from collections.abc import Sequence
+import time
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -267,28 +268,43 @@ def needs_detaching(state_dir: Path, *, rollback: bool) -> bool:
     return isinstance(uid, int) and login.has_session(uid)
 
 
-def _check_no_running_station_processes(uid: int) -> None:
-    """Refuse if any process is still running under *uid* (A-31)."""
-    proc_root = Path("/proc")
-    if not proc_root.is_dir():
-        return
+def _running_processes(uid: int, *, proc_root: Path = Path("/proc")) -> list[str]:
+    """Return the processes that run under *uid*."""
     running: list[str] = []
-    for entry in proc_root.iterdir():
-        if not entry.name.isdigit():
-            continue
+    for entry in proc_root.glob("[0-9]*"):
         try:
-            st = entry.stat()
+            if entry.stat().st_uid != uid:
+                continue
+            comm = (entry / "comm").read_text(encoding="utf-8", errors="replace").strip()
         except OSError:
             continue
-        if st.st_uid == uid:
-            comm = ""
-            with contextlib.suppress(OSError):
-                comm = (entry / "comm").read_text(encoding="utf-8", errors="replace").strip()
-            running.append(f"pid={entry.name}({comm})")
-    if running:
-        raise PreconditionError(
-            f"processes still running under UID {uid}: {', '.join(running[:10])}"
-        )
+        running.append(f"pid={entry.name}({comm})")
+    return running
+
+
+def _end_processes(
+    uid: int,
+    *,
+    systemctl_bin: str,
+    attempts: int = 40,
+    pause_s: float = 0.25,
+    probe: Callable[[int], list[str]] = _running_processes,
+) -> None:
+    """Return at a moment at which nothing runs under *uid* (A-31).
+
+    Whoever is cut off signs in again at once, and has the old number until ``/etc/passwd`` names
+    the new one. So sessions are ended until none is left, and the caller changes the file then.
+    """
+    running: list[str] = []
+    for _ in range(attempts):
+        running = probe(uid)
+        if not running:
+            return
+        login.end_sessions(uid, systemctl_bin=systemctl_bin)
+        if not probe(uid):
+            return
+        time.sleep(pause_s)
+    raise PreconditionError(f"processes still running under UID {uid}: {', '.join(running[:10])}")
 
 
 def _running_station_services(systemctl_bin: str) -> list[str]:
@@ -691,7 +707,7 @@ def _migrate_uid_gid(
             # Before anything changes: the operator may sign in with this very account.
             home = _account_home(root, station_user)
             login.keep_open(root=root, user=station_user, home=home, systemctl_bin=systemctl_bin)
-            login.end_sessions(src_uid, systemctl_bin=systemctl_bin)
+            login.announce_end(src_uid)
         services = _running_station_services(systemctl_bin)
         # A run that was killed left the Recorders stopped: their names are in its record.
         earlier = in_prog.get("recorder_units") if isinstance(in_prog, dict) else None
@@ -721,7 +737,7 @@ def _migrate_uid_gid(
         _stop_station_units(systemctl_bin, services)
         units_stopped = True
         if check_processes:
-            _check_no_running_station_processes(src_uid)
+            _end_processes(src_uid, systemctl_bin=systemctl_bin)
 
         passwd_path = under_root(root, "/etc/passwd")
         group_path = under_root(root, "/etc/group")
@@ -763,6 +779,10 @@ def _migrate_uid_gid(
                 store=store,
             ):
                 migrated_count += 1
+
+        if check_processes and login.has_session(src_uid):
+            # Somebody signed in between the last look and the new number: their shell keeps the old.
+            login.end_sessions(src_uid, systemctl_bin=systemctl_bin)
 
         # Verify network-helper/ remained root:root
         if network_helper_dir.exists():
