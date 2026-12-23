@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import contextlib
+import errno
+import fcntl
 import json
 import os
 import shlex
@@ -10,7 +12,10 @@ import shutil
 import stat
 import struct
 import subprocess
+import sys
+import time
 from collections import deque
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -27,6 +32,13 @@ from _convert.common import (
 
 #: Default memory system root path entered via ``systemctl soft-reboot``.
 DEFAULT_NEXTROOT = Path("/run/nextroot")
+
+#: Upper bound of the memory system's own tmpfs; it takes what is written into it (about 170 MiB).
+NEXTROOT_TMPFS_SIZE = "1G"
+
+#: How long systemd may be silent before the hardware watchdog resets the board. The dead-man
+#: timer runs in the memory system: this is the net for the case in which that never starts.
+MEMROOT_WATCHDOG_S = 60
 
 #: Staged state path in memory root (under /etc so /run across soft-reboot never shadows it).
 MEMROOT_STATE_DIR_REL = "etc/silvasonic-convert"
@@ -218,6 +230,68 @@ _CONFIG_AND_DATA_FILES: tuple[str, ...] = (
     "lib/firmware/regulatory.db.p7s",
     "usr/lib/firmware/regulatory.db",
     "usr/lib/firmware/regulatory.db.p7s",
+)
+
+#: Debian packages the memory system is made of. Each is taken whole, with everything it depends
+#: on, from today's root: a list of single files always misses the one a program opens at run time
+#: (a generator, a plugin, a helper), and which one differs between machines.
+MEMROOT_PACKAGES: tuple[str, ...] = (
+    "systemd",
+    "systemd-sysv",
+    "udev",
+    "libpam-systemd",
+    "dbus",
+    "openssh-server",
+    "network-manager",
+    "wpasupplicant",
+    "wireless-regdb",
+    "iw",
+    "rfkill",
+    "iproute2",
+    "e2fsprogs",
+    "fdisk",
+    "util-linux",
+    "mount",
+    "kmod",
+    "procps",
+    # Debian names no package as a dependency that every system has ("essential").
+    "base-files",
+    "base-passwd",
+    "bash",
+    "bsdutils",
+    "coreutils",
+    "dash",
+    "debianutils",
+    "diffutils",
+    "findutils",
+    "grep",
+    "gzip",
+    "hostname",
+    "init-system-helpers",
+    "libc-bin",
+    "login",
+    "login.defs",
+    "ncurses-base",
+    "ncurses-bin",
+    "passwd",
+    "sed",
+    "sudo",
+    "python3",
+    "ca-certificates",
+)
+
+#: What of a package is left out: nothing of it is read by a program of the memory system.
+_PACKAGE_EXCLUDED_PREFIXES: tuple[str, ...] = (
+    "boot/",
+    "usr/include/",
+    "usr/share/doc/",
+    "usr/share/doc-base/",
+    "usr/share/info/",
+    "usr/share/lintian/",
+    "usr/share/locale/",
+    "usr/share/man/",
+    "var/cache/",
+    "var/lib/apt/",
 )
 
 _UNIT_DEP_KEYS: frozenset[str] = frozenset({"Requires", "Wants", "BindsTo", "Also"})
@@ -442,6 +516,8 @@ def _resolve_library_in_root(
         )
         candidate_dirs.append(expanded.lstrip("/"))
     candidate_dirs.extend(search_dirs)
+    # A private library next to the one that needs it: the program that loads both has the path.
+    candidate_dirs.append(origin_rel_dir)
 
     for rel_dir in candidate_dirs:
         cand = root / rel_dir / soname
@@ -662,6 +738,137 @@ def _copy_systemd_unit_graph(root: Path, nextroot: Path) -> tuple[list[Path], li
     return copied_units, derived_execs
 
 
+def _read_dpkg_status(root: Path) -> tuple[dict[str, list[list[str]]], dict[str, list[str]]]:
+    """Read ``(dependencies, providers)`` of every installed package from *root*'s dpkg database.
+
+    ``dependencies[name]`` lists the ``Depends`` and ``Pre-Depends`` of *name*, each as its
+    alternatives; ``providers[virtual]`` lists the installed packages that provide *virtual*.
+    """
+    depends: dict[str, list[list[str]]] = {}
+    providers: dict[str, list[str]] = {}
+    status = under_root(root, "/var/lib/dpkg/status")
+    if not status.is_file():
+        return depends, providers
+
+    def _names(value: str) -> list[list[str]]:
+        groups = []
+        for group in value.split(","):
+            alts = [alt.split("(")[0].split(":")[0].strip() for alt in group.split("|")]
+            if any(alts):
+                groups.append([alt for alt in alts if alt])
+        return groups
+
+    for stanza in status.read_text(encoding="utf-8", errors="replace").split("\n\n"):
+        fields: dict[str, str] = {}
+        for line in stanza.splitlines():
+            if line[:1].isspace() or ":" not in line:
+                continue
+            key, value = line.split(":", 1)
+            fields[key] = value.strip()
+        name = fields.get("Package")
+        if name is None or not fields.get("Status", "").endswith(" installed"):
+            continue
+        depends.setdefault(name, []).extend(
+            _names(fields.get("Pre-Depends", "")) + _names(fields.get("Depends", ""))
+        )
+        for group in _names(fields.get("Provides", "")):
+            providers.setdefault(group[0], []).append(name)
+    return depends, providers
+
+
+def package_files(
+    root: Path, seeds: Sequence[str] = MEMROOT_PACKAGES
+) -> tuple[list[str], list[Path]]:
+    """Return the installed packages *seeds* need, with themselves, and every file they own.
+
+    A root without a dpkg database gives nothing.
+    """
+    depends, providers = _read_dpkg_status(root)
+    wanted: set[str] = set()
+    queue: deque[str] = deque(name for name in seeds if name in depends)
+    while queue:
+        name = queue.popleft()
+        if name in wanted:
+            continue
+        wanted.add(name)
+        for alternatives in depends[name]:
+            for alt in alternatives:
+                queue.extend([alt] if alt in depends else providers.get(alt, []))
+
+    info = under_root(root, "/var/lib/dpkg/info")
+    files: list[Path] = []
+    for name in sorted(wanted):
+        for listing in [info / f"{name}.list", *sorted(info.glob(f"{name}:*.list"))]:
+            if not listing.is_file():
+                continue
+            for line in listing.read_text(encoding="utf-8", errors="replace").splitlines():
+                rel = line.strip().lstrip("/")
+                if not rel or rel == "." or rel.startswith(_PACKAGE_EXCLUDED_PREFIXES):
+                    continue
+                src = root / rel
+                if src.is_symlink() or src.is_file():
+                    files.append(src)
+    return sorted(wanted), files
+
+
+def _prepare_nextroot(nextroot: Path, *, own_mount: bool, mount_bin: str, umount_bin: str) -> None:
+    """Give *nextroot* an empty directory, on a file system of its own where *own_mount* is set.
+
+    Debian mounts ``/run`` with ``noexec`` and a tenth of the memory. systemd finds no usable
+    init below it, and stops there for good: the dead-man timer lives in the system it did not
+    start. A tmpfs of its own has neither limit.
+    """
+    if os.path.ismount(nextroot):
+        subprocess.run([umount_bin, str(nextroot)], capture_output=True, text=True, check=False)
+        if os.path.ismount(nextroot):
+            raise PreconditionError(f"cannot unmount the earlier memory system at {nextroot}")
+    if nextroot.exists():
+        shutil.rmtree(nextroot)
+    nextroot.mkdir(parents=True)
+    if own_mount:
+        options = f"mode=0755,size={NEXTROOT_TMPFS_SIZE}"
+        proc = subprocess.run(
+            [mount_bin, "-t", "tmpfs", "-o", options, "silvasonic-nextroot", str(nextroot)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise PreconditionError(f"cannot mount {nextroot}: {proc.stderr.strip()}")
+
+
+def arm_runtime_watchdog(*, busctl_bin: str = "busctl") -> bool:
+    """Let today's systemd feed the hardware watchdog, so that a system that stops is reset."""
+    if busctl_bin == "busctl" and os.geteuid() != 0:
+        return False
+    proc = subprocess.run(
+        [
+            busctl_bin,
+            "set-property",
+            "org.freedesktop.systemd1",
+            "/org/freedesktop/systemd1",
+            "org.freedesktop.systemd1.Manager",
+            "RuntimeWatchdogUSec",
+            "t",
+            str(MEMROOT_WATCHDOG_S * 1_000_000),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return proc.returncode == 0 and Path("/dev/watchdog").exists()
+
+
+def assert_programs_can_run(nextroot: Path) -> None:
+    """Refuse a memory system on a file system from which nothing can be started."""
+    if os.statvfs(nextroot).f_flag & os.ST_NOEXEC:
+        raise PreconditionError(
+            f"{nextroot} is mounted noexec: systemd would find no usable init there and stop"
+        )
+    if not os.access(nextroot / "sbin/init", os.X_OK):
+        raise PreconditionError(f"{nextroot}/sbin/init is missing or cannot be executed")
+
+
 def _render_deadman_units(systemctl_rel: str) -> tuple[str, str]:
     """Render the 20-minute dead-man timer and service units (R4, ADR-0044 §5.6).
 
@@ -695,12 +902,13 @@ def _render_deadman_units(systemctl_rel: str) -> tuple[str, str]:
     return timer_text, service_text
 
 
-def verify_memroot_closure(nextroot: Path) -> int:
+def verify_memroot_closure(nextroot: Path, *, root: Path | None = None) -> int:
     """Verify ELF closure AND systemd unit/target/ExecStart completeness inside *nextroot* (H4).
 
     Returns the number of verified ELF files. Raises ``PreconditionError`` if
     any ``PT_INTERP``, ``DT_NEEDED``, core target, dead-man unit, or copied
-    unit's ``ExecStart=`` binary cannot be resolved inside *nextroot*.
+    unit's ``ExecStart=`` binary cannot be resolved inside *nextroot*. A program that
+    today's *root* does not have either is no gap: its unit does not run there today.
     """
     search_dirs = tuple(dict.fromkeys([*_parse_ld_so_conf(nextroot), *_DEFAULT_LIB_DIRS]))
     missing: list[str] = []
@@ -759,6 +967,8 @@ def verify_memroot_closure(nextroot: Path) -> int:
             for exe in execs:
                 target = under_root(nextroot, exe)
                 if not target.exists() and not target.is_symlink():
+                    if root is not None and not os.path.lexists(under_root(root, exe)):
+                        continue
                     rel_u = ufile.relative_to(nextroot).as_posix()
                     missing.append(f"{rel_u}: missing ExecStart binary {exe}")
 
@@ -791,6 +1001,8 @@ def build_memroot(
     mode: str = "dry_run",
     apply: bool = False,
     hook: KillHook | None = None,
+    mount_bin: str = "mount",
+    umount_bin: str = "umount",
 ) -> dict[str, Any]:
     """Assemble the memory system below *nextroot* from today's files under *root*.
 
@@ -838,11 +1050,21 @@ def build_memroot(
         return {"status": "dry_run", "plan": plan}
 
     emit_kill_point(hook, "memroot.before_prepare_dirs")
-    if nextroot.exists():
-        shutil.rmtree(nextroot)
+    _prepare_nextroot(
+        nextroot,
+        own_mount=os.geteuid() == 0 and root == Path("/"),
+        mount_bin=mount_bin,
+        umount_bin=umount_bin,
+    )
     for d in ("proc", "sys", "dev", "run", "tmp", "var/log", "etc/systemd/system"):
         (nextroot / d).mkdir(parents=True, exist_ok=True)
     os.chmod(nextroot / "tmp", 0o1777)
+    # A root with a merged /usr stays one: two separate trees are what systemd no longer starts on.
+    for name in ("bin", "sbin", "lib", "lib64"):
+        if (root / name).is_symlink():
+            link = os.readlink(root / name)
+            (nextroot / name).parent.joinpath(link.lstrip("/")).mkdir(parents=True, exist_ok=True)
+            os.symlink(link, nextroot / name)
 
     search_dirs = tuple(dict.fromkeys([*_parse_ld_so_conf(root), *_DEFAULT_LIB_DIRS]))
 
@@ -905,6 +1127,11 @@ def build_memroot(
                             src_f = cur / fname
                             if src_f.is_file() and not src_f.is_symlink():
                                 _enqueue_from_root(src_f)
+
+    # 4b. Every file of the packages the memory system is made of
+    packages, owned_files = package_files(root)
+    for owned in owned_files:
+        _enqueue_from_root(owned)
 
     # 5. Copy PAM / NSS / sudo / NetworkManager plugins
     for rel_dir in _DEFAULT_LIB_DIRS:
@@ -1029,6 +1256,13 @@ def build_memroot(
         hook=hook,
         hook_prefix="memroot.deadman_service",
     )
+    atomic_write_bytes(
+        nextroot / "etc/systemd/system.conf.d/90-silvasonic-convert.conf",
+        f"[Manager]\nRuntimeWatchdogSec={MEMROOT_WATCHDOG_S}s\n".encode(),
+        mode=0o644,
+        hook=hook,
+        hook_prefix="memroot.watchdog",
+    )
     wants_dir = unit_dir / "sysinit.target.wants"
     wants_dir.mkdir(parents=True, exist_ok=True)
     wants_link = wants_dir / DEADMAN_TIMER_UNIT
@@ -1037,7 +1271,7 @@ def build_memroot(
     os.symlink(f"../{DEADMAN_TIMER_UNIT}", wants_link)
 
     # 10. Verify ELF dependency closure AND systemd unit/ExecStart completeness
-    verified_elfs = verify_memroot_closure(nextroot)
+    verified_elfs = verify_memroot_closure(nextroot, root=root)
     total_bytes = _dir_size_bytes(nextroot)
 
     marker = {
@@ -1046,6 +1280,7 @@ def build_memroot(
         "mode": mode,
         "total_bytes": total_bytes,
         "verified_elf_count": verified_elfs,
+        "packages": packages,
         "deadman_timeout_minutes": DEADMAN_TIMEOUT_MINUTES,
     }
     atomic_write_bytes(
@@ -1058,8 +1293,8 @@ def build_memroot(
 
     print(
         f"Built memory system at {nextroot}: {total_bytes / (1024 * 1024):.1f} MiB, "
-        f"{verified_elfs} ELF binaries/libraries verified, dead-man timer enabled "
-        f"({DEADMAN_TIMEOUT_MINUTES} min)."
+        f"{len(packages)} packages, {verified_elfs} ELF binaries/libraries verified, "
+        f"dead-man timer enabled ({DEADMAN_TIMEOUT_MINUTES} min)."
     )
     return {
         "status": "built",
@@ -1071,14 +1306,23 @@ def build_memroot(
 
 def enter_soft_reboot(
     *,
+    nextroot: Path = DEFAULT_NEXTROOT,
     systemctl_bin: str = "systemctl",
     swapoff_bin: str = "swapoff",
+    busctl_bin: str = "busctl",
     apply: bool = False,
 ) -> dict[str, Any]:
     """Disable swap (releasing loop-mounted swap files, A-25) and run ``systemctl soft-reboot``."""
     print("Will disable swap (swapoff -a) and enter memory system via `systemctl soft-reboot`.")
     if not apply:
         return {"status": "dry_run"}
+    assert_programs_can_run(nextroot)
+    if not arm_runtime_watchdog(busctl_bin=busctl_bin):
+        print(
+            "WARNING: no hardware watchdog: if the memory system does not start, "
+            "only cycling the power brings the station back.",
+            file=sys.stderr,
+        )
     with contextlib.suppress(OSError):
         subprocess.run([swapoff_bin, "-a"], capture_output=True, text=True, check=False)
     proc = subprocess.run(
@@ -1132,3 +1376,74 @@ def is_device_mounted(device_path: Path, *, proc_mounts: Path = Path("/proc/moun
         if parts and parts[0] in targets:
             return True
     return False
+
+
+#: ``ioctl`` that takes the backing file from a loop device (``linux/loop.h``).
+LOOP_CLR_FD = 0x4C01
+
+
+def _detach_loop_device(device: Path) -> None:
+    fd = os.open(device, os.O_RDONLY | os.O_CLOEXEC)
+    try:
+        fcntl.ioctl(fd, LOOP_CLR_FD, 0)
+    finally:
+        os.close(fd)
+
+
+def _sysfs_text(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+
+
+def release_root_partition(
+    root_part_path: Path,
+    *,
+    memroot_root: Path = Path("/"),
+    wait_s: float = 10.0,
+    detach_loop: Callable[[Path], None] = _detach_loop_device,
+) -> list[str]:
+    """Free the station's root partition for this program alone, or refuse.
+
+    ``/proc/mounts`` names the mounts of this system only. The file system of the system that
+    was left stays in use while a swap file on it backs a loop device, and that one a zram
+    device: ``swapoff`` ends neither. e2fsck then refuses the partition. Every loop device in
+    the memory system comes from the system that was left, since it makes none itself.
+    """
+    blocks = memroot_root / "sys" / "block"
+    released: list[str] = []
+    in_use = _sysfs_text(memroot_root / "proc" / "swaps")
+    for zram in sorted(blocks.glob("zram*")):
+        backing = _sysfs_text(zram / "backing_dev")
+        if backing in ("", "none") or f"/dev/{zram.name} " in in_use:
+            continue
+        with contextlib.suppress(OSError):
+            (zram / "reset").write_text("1", encoding="utf-8")
+            released.append(f"{zram.name} (backed by {backing})")
+    for loop in sorted(blocks.glob("loop*")):
+        backing = _sysfs_text(loop / "loop" / "backing_file")
+        if not backing:
+            continue
+        with contextlib.suppress(OSError):
+            detach_loop(memroot_root / "dev" / loop.name)
+            released.append(f"{loop.name} (backed by {backing})")
+
+    deadline = time.monotonic() + wait_s
+    while True:
+        try:
+            # On a block device O_EXCL fails while the kernel or a program has claimed it.
+            os.close(os.open(root_part_path, os.O_RDONLY | os.O_EXCL | os.O_CLOEXEC))
+            break
+        except OSError as exc:
+            if exc.errno != errno.EBUSY:
+                raise PreconditionError(f"cannot open {root_part_path}: {exc}") from exc
+            if time.monotonic() >= deadline:
+                raise PreconditionError(
+                    f"{root_part_path} is still in use by the system that was left "
+                    f"(released: {', '.join(released) or 'nothing'}); nothing was written"
+                ) from exc
+            time.sleep(0.5)
+    for item in released:
+        print(f"Released {item}")
+    return released

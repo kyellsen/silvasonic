@@ -67,6 +67,20 @@ def _rewrite_mbr_text_file(content: str, *, mbr_hex: str, boot_uuid: str, root_u
     return updated
 
 
+def require_initramfs_boot(root: Path) -> None:
+    """Refuse unless this very boot went through an initramfs.
+
+    The kernel by itself finds a root by ``PARTUUID=`` and never by ``UUID=``: a file system's
+    identifier is looked up by the initramfs. Without one the station would not boot again.
+    """
+    evidence = ("/run/initramfs", "/proc/device-tree/chosen/linux,initrd-start")
+    if not any(under_root(root, path).exists() for path in evidence):
+        raise PreconditionError(
+            "today's system booted without an initramfs (neither "
+            f"{' nor '.join(evidence)} exists): it could not find root=UUID=... at the next boot"
+        )
+
+
 def run_step4(
     *,
     root: Path,
@@ -90,6 +104,8 @@ def run_step4(
             f"refusing to write raw FAT32 sectors: {boot_part_path} is currently mounted "
             "(unmount /boot/firmware first)"
         )
+
+    require_initramfs_boot(root)
 
     fp = state["disk_fingerprint"]
     mbr_hex = fp.get("mbr_disk_id")

@@ -9,6 +9,8 @@ import json
 import os
 import secrets
 import stat
+import sys
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -375,3 +377,14 @@ def verify_disk_fingerprint(state: dict[str, Any], live: dict[str, Any]) -> None
     if diffs:
         joined = "; ".join(diffs)
         raise FingerprintMismatchError(f"disk fingerprint mismatch: {joined}")
+
+
+#: How long the last lines stay readable before a session that reboots by itself does so.
+REBOOT_NOTICE_S = 10.0
+
+
+def notice_before_reboot() -> None:
+    """Let the output reach the operator: the reboot ends the SSH session that carries it."""
+    print(f"Rebooting into today's system in {REBOOT_NOTICE_S:.0f} s.", flush=True)
+    sys.stderr.flush()
+    time.sleep(REBOOT_NOTICE_S)

@@ -478,19 +478,28 @@ class TestStep3TimerOrderRealShrinkAndSigkill:
         observed_reports: list[dict[str, Any]] = []
         for idx, frac in enumerate(fractions):
             img = tmp_path / f"sigkill_{idx}.ext4"
-            img.write_bytes(master_bytes)
-            assert ext4.run_e2fsck(img, read_only=False, force=True, preen=True).ok_before_shrink
+            # The baseline is one measurement on a machine that does other work: a run that
+            # was faster is over before the signal. Halve the delay until the signal hits.
+            delay_s = max(0.004, baseline_s * frac)
+            for _attempt in range(8):
+                img.write_bytes(master_bytes)
+                assert ext4.run_e2fsck(
+                    img, read_only=False, force=True, preen=True
+                ).ok_before_shrink
 
-            proc = subprocess.Popen(
-                ["resize2fs", str(img), str(target_blocks)],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-            )
-            time.sleep(max(0.004, baseline_s * frac))
-            if proc.poll() is None:
-                os.kill(proc.pid, signal.SIGKILL)
-            stdout, stderr = proc.communicate(timeout=15)
+                proc = subprocess.Popen(
+                    ["resize2fs", str(img), str(target_blocks)],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                time.sleep(delay_s)
+                if proc.poll() is None:
+                    os.kill(proc.pid, signal.SIGKILL)
+                stdout, stderr = proc.communicate(timeout=15)
+                if proc.returncode == -signal.SIGKILL:
+                    break
+                delay_s /= 2
             outcome, sig = ext4.decode_resize2fs_exit(proc.returncode)
 
             # Inspect the resulting image read-only with e2fsck -n -f and report findings openly
@@ -501,7 +510,7 @@ class TestStep3TimerOrderRealShrinkAndSigkill:
                 after_blocks = f"unreadable:{exc}"
             report = {
                 "fraction": frac,
-                "delay_s": round(baseline_s * frac, 4),
+                "delay_s": round(delay_s, 4),
                 "resize2fs_rc": proc.returncode,
                 "resize2fs_outcome": outcome.value,
                 "signal": sig,

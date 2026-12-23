@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import hmac
 import json
@@ -16,7 +17,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from _convert import ext4, gpt, memroot, thinning
+from _convert import common, ext4, gpt, memroot, thinning
 from _convert.common import (
     DEFAULT_MAX_TAIL_MOVE_BYTES,
     ConvertError,
@@ -255,6 +256,7 @@ def run_step3_prepare(
 
     if trigger_soft_reboot:
         memroot.enter_soft_reboot(
+            nextroot=nextroot,
             systemctl_bin=systemctl_bin,
             swapoff_bin=swapoff_bin,
             apply=True,
@@ -372,6 +374,9 @@ def run_step3_execute(
         raise PreconditionError(
             "operator confirmation inside memory system required (pass --confirm-memroot)"
         )
+
+    # While the dead-man timer still runs: a refusal here leaves it in charge.
+    memroot.release_root_partition(root_part_path, memroot_root=memroot_root)
 
     prev_sighup = signal.getsignal(signal.SIGHUP)
     prev_sigint = signal.getsignal(signal.SIGINT)
@@ -518,6 +523,8 @@ def run_step3_execute(
         signal.signal(signal.SIGINT, prev_sigint)
         # Once the dead-man timer is stopped, ALWAYS reboot whatever happens (R4)
         if timer_stopped and trigger_reboot and not simulated_kill:
+            with contextlib.suppress(OSError):  # the operator's session may be gone
+                common.notice_before_reboot()
             _force_or_plain_reboot(systemctl_bin)
 
 

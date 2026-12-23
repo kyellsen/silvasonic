@@ -101,6 +101,8 @@ Confirm with `sudo python3 deploy/convert/convert.py --disk <disk> status` that 
 - **Expected duration:** 3 to 5 minutes (20 minutes maximum, enforced automatically by the dead-man timer).
 - **The way back:** Nothing to undo. A plain reboot (or the 20-minute dead-man timer if SSH/Wi-Fi does not come up) returns directly to today's system.
 
+The memory system is made of whole Debian packages, taken from today's system by its own package database, on a tmpfs of its own (about 170 MiB). Two nets catch a session that goes wrong: the dead-man timer inside it, and the hardware watchdog, which resets the board after 60 seconds when the memory system does not start at all.
+
 ### 1. Build `/run/nextroot` and enter it via `systemctl soft-reboot`
 
 Preview first:
@@ -130,7 +132,7 @@ sudo python3 /opt/silvasonic-convert/convert.py \
   step1 --phase verify
 ```
 
-Then run with `--apply` and note the printed **proof token** before the station reboots:
+Then run with `--apply` and note the printed **proof token**; the station reboots 10 seconds after it. Before the check the tool releases what still holds the old root: a swap file on it backs a loop device, and that one a zram device, which `swapoff` leaves in place. When the partition stays in use the tool says so and writes nothing, and step 3 must not be started:
 
 ```bash
 sudo python3 /opt/silvasonic-convert/convert.py \
@@ -176,7 +178,7 @@ sudo python3 deploy/convert/convert.py --disk <disk> --apply step2
 - `status` shows `Step 2 (step2): proven`.
 - `id silvasonic` reports `uid=450(silvasonic) gid=450(silvasonic)`.
 - `stat -c '%u:%g %a' /var/lib/silvasonic/network-helper` reports `0:0 700` (stayed root-owned).
-- Station services and Recorders are active and writing new segments.
+- Station services and the Recorders that ran before are active and writing new segments. The tool starts the Recorders by name, since udev starts them only when a microphone appears; a `WARNING: not recording after the restart` names one that did not come up.
 
 ### Way back from Step 2
 
@@ -206,7 +208,7 @@ sudo python3 deploy/convert/convert.py \
   --keep <path-to-5-december-recordings>
 ```
 
-Preview the thinning and memory-system plan first (before thinning runs, the preview reports the current tail size even if it is above 2 GiB). Then run with `--apply` to thin through the Janitor, verify the post-thinning remaining tail is **at or below 2 GiB** (the tool refuses to proceed above 2 GiB), build `/run/nextroot`, and soft-reboot:
+Preview the thinning and memory-system plan first (before thinning runs, the preview reports the current tail size even if it is above 2 GiB). Then run with `--apply` to thin through the Janitor, verify the post-thinning remaining tail is **at or below 2 GiB** (the tool refuses to proceed above 2 GiB), build `/run/nextroot`, and soft-reboot. Only recordings are removed: other files behind the new end are listed by name and size in the plan when the tail is above the limit:
 
 ```bash
 sudo python3 deploy/convert/convert.py \
@@ -265,6 +267,8 @@ sudo python3 deploy/convert/convert.py --disk <disk> --root-part <root-part> --a
 - **What stops recording:** One plain reboot (about 20 seconds).
 - **Expected duration:** Under 1 minute including the reboot.
 - **The way back:** Run `step4-rollback --apply` to write the saved `cmdline.txt`, `/etc/fstab`, and any other Step 0 files back in safe order.
+
+The tool refuses this step when today's system booted without an initramfs: the kernel alone finds a root by `PARTUUID=`, never by `UUID=`.
 
 ### 1. Unmount `/boot/firmware`, preview, and apply Step 4
 

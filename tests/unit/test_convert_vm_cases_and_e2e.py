@@ -490,6 +490,7 @@ class TestEndToEndSteps0To5Chain:
         assert s3["status"] == "proven"
 
         # Step 4 (in-place FAT32 cmdline.txt + atomic fstab)
+        (root / "run/initramfs").mkdir(parents=True, exist_ok=True)
         s4 = step4.run_step4(
             root=root,
             disk_path=disk_img,

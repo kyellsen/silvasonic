@@ -85,6 +85,7 @@ def _setup_step4_env(
     root = base / "root"
     (root / "etc" / "initramfs-tools" / "conf.d").mkdir(parents=True)
     (root / "boot" / "firmware").mkdir(parents=True)
+    (root / "run" / "initramfs").mkdir(parents=True)
     (root / "boot" / "firmware" / "cmdline.txt").write_text(cmdline_text, encoding="utf-8")
     (root / "etc" / "fstab").write_text(
         f"PARTUUID={OLD_MBR_HEX}-01 /boot/firmware vfat defaults 0 2\n"

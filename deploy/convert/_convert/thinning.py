@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import pwd
+import stat
 import subprocess
 from collections.abc import Sequence
 from pathlib import Path
@@ -63,6 +64,49 @@ def assert_tail_within_limit(
         "used_tail_bytes": tail_bytes,
         "max_tail_bytes": max_tail_bytes,
     }
+
+
+def other_files_behind_end(
+    root: Path, *, recordings_dir: Path, new_end_bytes: int, limit: int = 10
+) -> list[tuple[int, Path]]:
+    """Return the largest files behind the new end that are no recordings, with their sizes.
+
+    The Janitor removes recordings and nothing else. When something else holds the tail, the
+    operator has to know its name.
+    """
+    device = root.stat().st_dev
+    found: list[tuple[int, Path]] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        cur = Path(dirpath)
+        dirnames[:] = [
+            name
+            for name in dirnames
+            if cur / name != recordings_dir and _on_device(cur / name, device)
+        ]
+        for name in filenames:
+            path = cur / name
+            try:
+                st = path.lstat()
+                if not stat.S_ISREG(st.st_mode) or st.st_blocks == 0:
+                    continue
+                extents = ext4.file_extents_fiemap(path)
+            except OSError:
+                continue
+            behind = sum(
+                min(length, phys + length - new_end_bytes)
+                for phys, length in extents
+                if phys + length > new_end_bytes
+            )
+            if behind:
+                found.append((behind, path))
+    return sorted(found, key=lambda hit: (-hit[0], hit[1]))[:limit]
+
+
+def _on_device(path: Path, device: int) -> bool:
+    try:
+        return path.lstat().st_dev == device
+    except OSError:
+        return False
 
 
 def resolve_and_validate_keep_paths(
@@ -219,6 +263,13 @@ def run_thinning(
         f"  - Kept paths excluded (--keep): {len(keep_paths)}",
         f"  - Removal delegated exclusively to Janitor ({janitor_python})",
     ]
+    if image_recordings_prefix is None and root is not None and before_bytes > max_tail_bytes:
+        others = other_files_behind_end(
+            root, recordings_dir=recordings_dir, new_end_bytes=new_end_bytes
+        )
+        if others:
+            plan.append("  - Largest other files behind cutoff (moved, never removed):")
+            plan += [f"      {size} bytes  {path}" for size, path in others]
     for line in plan:
         print(line)
 

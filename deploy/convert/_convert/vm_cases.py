@@ -16,6 +16,7 @@ calls ``list_vm_cases()`` once merged; this module has zero dependency on
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Protocol
@@ -130,11 +131,9 @@ def _extract_proof_token(stdout: str) -> str | None:
                 return payload["proof_token"]
         except json.JSONDecodeError:
             pass
-        for line in text.splitlines():
-            if "Proof token:" in line:
-                tok = line.split("Proof token:", 1)[1].strip()
-                if tok:
-                    return tok
+        found = re.search(r"proof token[^:]*:\s*([0-9a-f]{64})\b", text)
+        if found is not None:
+            return found.group(1)
     return None
 
 

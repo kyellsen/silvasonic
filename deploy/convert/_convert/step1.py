@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from _convert import ext4, gpt, memroot
+from _convert import common, ext4, gpt, memroot
 from _convert.common import (
     ConvertError,
     KillHook,
@@ -105,6 +105,7 @@ def run_step1_prepare(
 
     if trigger_soft_reboot:
         memroot.enter_soft_reboot(
+            nextroot=nextroot,
             systemctl_bin=systemctl_bin,
             swapoff_bin=swapoff_bin,
             apply=True,
@@ -165,6 +166,7 @@ def run_step1_verify(
     plan = [
         f"Step 1 dry-run verification plan on {root_part_path}:",
         "  - Dead-man timer remains ACTIVE (never stopped in step 1)",
+        "  - Free the partition from the old system's swap devices, as step 3 will",
         "  - Run strictly read-only check: e2fsck -f -n (disk never opened for writing)",
         "  - Print proof token for post-reboot confirmation and reboot to today's system",
     ]
@@ -173,6 +175,9 @@ def run_step1_verify(
 
     if not apply:
         return {"status": "dry_run", "plan": plan, "deadman_timer_active": timer_active}
+
+    # Step 3 needs the partition for itself. Whether it gets it is what this rehearsal shows.
+    memroot.release_root_partition(root_part_path, memroot_root=memroot_root)
 
     t0 = time.monotonic()
     fsck_res = ext4.run_e2fsck(
@@ -208,6 +213,7 @@ def run_step1_verify(
     print(f"Step 1 proof token (record on host after reboot): {proof_token}")
 
     if trigger_reboot:
+        common.notice_before_reboot()
         proc = subprocess.run(
             [systemctl_bin, "reboot"], capture_output=True, text=True, check=False
         )

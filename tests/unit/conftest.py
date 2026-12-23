@@ -104,3 +104,11 @@ def _private_runtime_dir(_runtime_dir: Path, monkeypatch: pytest.MonkeyPatch) ->
     the export is undone after each test.
     """
     monkeypatch.setenv("SILVASONIC_RUNTIME_PATH", str(_runtime_dir))
+
+
+@pytest.fixture(autouse=True)
+def _no_pause_before_conversion_reboots(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The conversion tool leaves its last lines on the screen for a while; a test does not wait."""
+    common = sys.modules.get("_convert.common")
+    if common is not None:
+        monkeypatch.setattr(common, "REBOOT_NOTICE_S", 0.0)
