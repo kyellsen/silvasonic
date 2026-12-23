@@ -5082,7 +5082,8 @@
 <li><strong>The way back:</strong> None needed before Step 5 — the partition table is untouched and today's system boots cleanly on the smaller filesystem. If you wish to grow ext4 back to fill partition 2 before Step 5, run <code>step3-rollback --apply</code>.</li>
 </ul>
 <blockquote>
-<p><strong>Critical risk note:</strong> A power cut <em>during</em> <code>resize2fs</code> is the one window where filesystem damage can require a workstation repair or reflash from your verified copies. Keep the tail below 2 GiB so this window stays a few minutes.</p>
+<p><strong>Critical risk note:</strong> A power cut <em>during</em> <code>resize2fs</code> is the one window where the filesystem can be damaged. In the rehearsal, a cut before the last few percent of the writes left the old filesystem intact, and a cut within them left one that does not mount until it is repaired. The initramfs of today's system runs <code>e2fsck -y</code> on the root at every boot, and the same command repaired the rehearsal's damaged filesystem completely. Give the station the time of a full check (three times Step 0's <code>fsck_ro_elapsed_s</code>) before you touch it. Only if that fails is a repair at a workstation or a reflash from your verified copies needed. Keep the tail below 2 GiB so this window stays short.</p>
+<p><strong>After such a cut</strong>, sign in to today's system and start Step 3 again with <code>--phase prepare</code>, also where the filesystem already has its new size: without a proof token the step is not done.</p>
 </blockquote>
 <h3 id="1-thin-the-tail-and-enter-the-memory-system">1. Thin the tail and enter the memory system<a class="headerlink" href="#1-thin-the-tail-and-enter-the-memory-system" title="Permanent link">&para;</a></h3>
 <p>Always pass <code>--keep</code> for the recordings of 5 December (repeatable for multiple paths):</p>
