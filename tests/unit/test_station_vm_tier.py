@@ -444,3 +444,24 @@ class TestVmSuiteWiring:
             f"expected >=3 recorder checks in Case 2, got "
             f"{c2_body.count('wait_for_recorder_segment_after_boot')}"
         )
+
+    def test_l4_run_vm_slots_enforces_ten_minute_wall_clock_budget(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """L4 (R9): run_vm_slots fails when total wall time exceeds the 600s KVM budget."""
+        ticks = iter([100.0, 701.0])
+        monkeypatch.setattr(test_runner.time, "monotonic", lambda: next(ticks))
+        monkeypatch.setattr(test_runner, "_pytest", lambda _label, _cmd: 0)
+        monkeypatch.delenv("SILVASONIC_VM_SLOT_MAX_TOTAL_S", raising=False)
+        assert test_runner.run_vm_slots() != 0
+
+        # Under 600s passes cleanly.
+        ticks_ok = iter([100.0, 400.0])
+        monkeypatch.setattr(test_runner.time, "monotonic", lambda: next(ticks_ok))
+        assert test_runner.run_vm_slots() == 0
+
+        # Setting SILVASONIC_VM_SLOT_MAX_TOTAL_S=0 disables the cap (e.g. non-KVM TCG).
+        ticks_slow = iter([100.0, 2000.0])
+        monkeypatch.setattr(test_runner.time, "monotonic", lambda: next(ticks_slow))
+        monkeypatch.setenv("SILVASONIC_VM_SLOT_MAX_TOTAL_S", "0")
+        assert test_runner.run_vm_slots() == 0
