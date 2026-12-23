@@ -476,7 +476,13 @@ def _retag_member_bytes(
             raise BoxError(
                 f"bin/silvasonic-recorder does not contain embedded release id {old_release_id!r}"
             )
-        return data.replace(old_b, new_b), True
+        retagged = data.replace(old_b, new_b)
+        if old_b[-8:] in retagged:
+            raise BoxError(
+                f"release id {old_release_id!r} is compiled into instructions of "
+                "bin/silvasonic-recorder: the retagged binary would report two releases"
+            )
+        return retagged, True
 
     if name == "release.env":
         return f"SILVASONIC_RELEASE_VERSION={new_release_id}\n".encode(), True

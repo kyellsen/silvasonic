@@ -65,7 +65,7 @@ from silvasonic.test_utils.station_box import (
     web_build_is_fresh,
 )
 from silvasonic.test_utils.station_box.box import ASSETS_DIR, image_exists_for_arch
-from silvasonic.test_utils.station_box.bundle import acquire_lock_bounded
+from silvasonic.test_utils.station_box.bundle import _retag_member_bytes, acquire_lock_bounded
 
 _REPO_ROOT = Path(__file__).resolve().parents[4]
 _STAGE2_WORKFLOW = _REPO_ROOT / ".github" / "workflows" / "stage2-bundle.yml"
@@ -869,6 +869,17 @@ class TestBundleRepacking:
         src = _make_synthetic_stage2_bundle(tmp_path / "src", include_release_id_in_binary=False)
         with pytest.raises(BoxError, match="silvasonic-recorder"):
             repack_bundle(src, tmp_path / "out", new_commit="b" * 40)
+
+    def test_retag_refuses_a_release_id_compiled_into_instructions(self) -> None:
+        """A compiler may load a short string as two overlapping 8-byte constants."""
+        data = b"rodata 0.9.5+11111111 text \x48\xb90.9.5+11\x48\xb811111111"
+        with pytest.raises(BoxError, match="compiled into"):
+            _retag_member_bytes(
+                "bin/silvasonic-recorder",
+                data,
+                old_release_id="0.9.5+11111111",
+                new_release_id="0.9.5+aaaaaaaa",
+            )
 
     def test_standin_models_cache_and_repack(self, tmp_path: Path) -> None:
         src = _make_synthetic_stage2_bundle(tmp_path / "src")

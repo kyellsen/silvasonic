@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import os
 import shlex
+import subprocess
 import time
 from collections.abc import Mapping
 from pathlib import Path
@@ -160,9 +161,17 @@ def _assert_segments_survived(
         )
 
 
+def _assert_still_running(installer: subprocess.Popen[str]) -> None:
+    """Fail at once, with its output, when the background installer has already ended."""
+    if installer.poll() is not None:
+        out, err = installer.communicate()
+        raise VmError(f"installer ended early (exit {installer.returncode}):\n{out}\n{err}")
+
+
 def _wait_for_migration_intent_in_flight(
     vm: StationVm,
     *,
+    installer: subprocess.Popen[str],
     target_version: int,
     base_version: int,
     journal_path: str = "/var/lib/silvasonic/database/migration-journal.json",
@@ -206,6 +215,7 @@ def _wait_for_migration_intent_in_flight(
             )
         if out:
             last_state = out
+        _assert_still_running(installer)
         time.sleep(0.05)
     raise VmError(
         f"migration-journal.json never showed in-flight intent for schema {target_version} "
@@ -458,6 +468,7 @@ def test_case_c2_power_cut_during_migration(
         # M2: Prove migration-journal.json carries an open 'intent' while DB is still at base.
         _wait_for_migration_intent_in_flight(
             power_cut_vm,
+            installer=proc,
             target_version=target_version,
             base_version=base_version,
             journal_path="/var/lib/silvasonic/database/migration-journal.json",
@@ -561,6 +572,7 @@ def test_case_c3_power_cut_between_migration_and_switch(
             if chk.returncode == 0:
                 ready = True
                 break
+            _assert_still_running(proc)
             time.sleep(0.2)
         assert ready, "kill hook never reached post-migration pre-switch boundary"
         promoted_before = power_cut_vm.list_recorded_segments(

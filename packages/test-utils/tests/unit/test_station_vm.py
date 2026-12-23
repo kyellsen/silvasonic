@@ -1391,9 +1391,27 @@ class TestReview2Findings:
         with pytest.raises(VmError, match="already committed"):
             vm_suite._wait_for_migration_intent_in_flight(
                 _FakeVm([], exec_stdout="COMMITTED:8\n"),
+                installer=subprocess.Popen(["true"]),
                 target_version=8,
                 base_version=7,
                 timeout=1.0,
+            )
+
+        # An installer that ended before its migration is reported with its output, at once.
+        ended = subprocess.Popen(
+            ["sh", "-c", "echo refused; exit 3"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        ended.wait(5.0)
+        with pytest.raises(VmError, match=r"(?s)exit 3.*refused"):
+            vm_suite._wait_for_migration_intent_in_flight(
+                _FakeVm([], exec_stdout="WAIT:no-journal\n"),
+                installer=ended,
+                target_version=8,
+                base_version=7,
+                timeout=5.0,
             )
 
 
