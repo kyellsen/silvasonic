@@ -522,14 +522,53 @@ class TestStep2UidMigrationAndRollback:
         assert arm_idx is not None and arm_idx < stop_idx < start_idx
         assert cancel_idx is not None and start_idx < cancel_idx
 
+    def test_step2_brings_the_runtime_directory_along(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``/run`` is a file system of its own; its lock files kept the Recorder from starting."""
+        common, step2 = _import_modules()
+        root, state_dir, ops, systemctl = _setup_step2_fixture(tmp_path, common)
+        monkeypatch.setattr(step2, "_SKIP_TOP_DIRS", step2._SKIP_TOP_DIRS | {"run"})
+        lock = root / "run/silvasonic/mic-1/.instance.lock"
+        socket_dir = root / "run/silvasonic-network-helper"
+        lock.parent.mkdir(parents=True)
+        lock.touch()
+        socket_dir.mkdir()
+        station = [lock.parent.parent, lock.parent, lock]
+        for path in station:
+            ops.seed(path, 996, 995, 0o755)
+        ops.seed(socket_dir, 0, 995, 0o750)
+
+        def run(function: Any) -> None:
+            function(
+                root=root,
+                state_dir=state_dir,
+                systemctl_bin=str(systemctl),
+                fs_ops=ops,
+                check_processes=False,
+                apply=True,
+            )
+
+        def owners(path: Path) -> tuple[int, int]:
+            st = ops.lstat(path)
+            return (st.st_uid, st.st_gid)
+
+        run(step2.run_step2)
+        assert {owners(path) for path in station} == {(450, 450)}
+        assert owners(socket_dir) == (0, 450)
+        run(step2.run_step2_rollback)
+        assert {owners(path) for path in station} == {(996, 995)}
+        assert owners(socket_dir) == (0, 995)
+
     def test_step2_waits_for_every_service_and_starts_the_recorders_again(
-        self, tmp_path: Path
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """The target pulls its services down, but ``systemctl stop`` does not wait for them.
 
         And it does not know the Recorders: without their names recording rests until a reboot.
         """
         common, step2 = _import_modules()
+        monkeypatch.setattr(step2, "_RECORDER_SETTLE_S", 0)
         root, state_dir, ops, _ = _setup_step2_fixture(tmp_path, common)
         recorder = "silvasonic-recorder@mic-1.service"
         log = tmp_path / "calls"
