@@ -153,6 +153,11 @@ deploy-dev *args:
 release-local *args:
     @{{ BOOTSTRAP_PYTHON }} scripts/build_release.py --output-dir .tmp/releases "$@"
 
+# 💿 Build a local A/B slot image (boot.img, root.img, manifest) for the Station VM (amd64)
+[positional-arguments]
+image-vm *args:
+    @{{ BOOTSTRAP_PYTHON }} scripts/build_image.py --arch amd64 --output-dir .tmp/images/vm "$@"
+
 # ==============================================================================
 # TESTING
 # ==============================================================================

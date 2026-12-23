@@ -1,0 +1,2 @@
+# Operator login account privilege rule (ADR-0044 §5.3).
+station ALL=(ALL) NOPASSWD:ALL

@@ -1,0 +1,18 @@
+# Set transient station hostname from /data/host/hostname before networking starts
+# (ADR-0044 §5.3). Never writes into read-only /etc.
+
+[Unit]
+Description=Apply Silvasonic persisted hostname from data partition
+DefaultDependencies=no
+After=local-fs.target
+Before=network-pre.target systemd-hostnamed.service NetworkManager.service ssh.service
+RequiresMountsFor=/data
+ConditionPathExists=/data/host/hostname
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/silvasonic-set-hostname /data/host/hostname
+
+[Install]
+WantedBy=sysinit.target
