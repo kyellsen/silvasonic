@@ -14,7 +14,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Protocol
 
-from _convert import gpt
+from _convert import gpt, login
 from _convert.common import (
     TARGET_STATION_GID,
     TARGET_STATION_UID,
@@ -247,6 +247,24 @@ def _rewrite_group_file(
 
 
 STATION_TARGET = "silvasonic.target"
+
+
+def _account_home(root: Path, name: str) -> str:
+    """Return the home directory of account *name*, or an empty string."""
+    for line in under_root(root, "/etc/passwd").read_text(encoding="utf-8").splitlines():
+        parts = line.split(":")
+        if len(parts) >= 6 and parts[0] == name:
+            return parts[5]
+    return ""
+
+
+def needs_detaching(state_dir: Path, *, rollback: bool) -> bool:
+    """Whether the account whose number changes has a session, perhaps the caller's own."""
+    if rollback:
+        return login.has_session(TARGET_STATION_UID)
+    user = StateStore(state_dir).load().get("station_user")
+    uid = user.get("uid") if isinstance(user, dict) else None
+    return isinstance(uid, int) and login.has_session(uid)
 
 
 def _check_no_running_station_processes(uid: int) -> None:
@@ -634,6 +652,7 @@ def _migrate_uid_gid(
             "(owner & group separately)",
             f"  - Preserve ACLs, set-id bits, and times; keep {network_helper_dir} root:root",
             "  - Restart station units when finished (and on any error)",
+            f"  - Sessions of {station_user!r} end first; it can sign in again during the step",
         ]
         for line in plan:
             print(line)
@@ -655,7 +674,7 @@ def _migrate_uid_gid(
         "  - Restart station units when finished (and on any error)",
     ]
     for line in plan:
-        print(line)
+        print(line, flush=True)
 
     # Ignore SIGHUP and SIGINT so SSH drop / Ctrl-C never aborts mid-migration (R3 L4)
     prev_sighup = signal.getsignal(signal.SIGHUP)
@@ -668,6 +687,11 @@ def _migrate_uid_gid(
     simulated_kill = False
     recorders: list[str] = []
     try:
+        if check_processes:
+            # Before anything changes: the operator may sign in with this very account.
+            home = _account_home(root, station_user)
+            login.keep_open(root=root, user=station_user, home=home, systemctl_bin=systemctl_bin)
+            login.end_sessions(src_uid, systemctl_bin=systemctl_bin)
         services = _running_station_services(systemctl_bin)
         # A run that was killed left the Recorders stopped: their names are in its record.
         earlier = in_prog.get("recorder_units") if isinstance(in_prog, dict) else None
@@ -768,6 +792,8 @@ def _migrate_uid_gid(
             "entries_migrated": migrated_count,
         }
         store.save(state, hook=hook)
+        if check_processes:
+            login.close(root=root, systemctl_bin=systemctl_bin)
         return {
             "status": status_val,
             "entries_migrated": migrated_count,
