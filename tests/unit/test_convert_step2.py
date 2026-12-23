@@ -454,3 +454,70 @@ class TestStep2UidMigrationAndRollback:
         key = "var/lib/silvasonic/recorder/special_acl.bin"
         assert ops.owners[key] == (450, 450)
         assert ops.modes[key] & (stat.S_ISUID | stat.S_ISGID) == (stat.S_ISUID | stat.S_ISGID)
+
+    def test_r3_l4_step2_arms_pid1_restart_guard_before_stopping_units(
+        self, tmp_path: Path
+    ) -> None:
+        """Review 3 L4: arm a PID 1 restart guard via systemd-run before stopping units."""
+        import json
+
+        common, step2 = _import_modules()
+        root, state_dir, ops, _ = _setup_step2_fixture(tmp_path, common)
+
+        order_log = tmp_path / "step2_guard.jsonl"
+        log_py = tmp_path / "log.py"
+        log_py.write_text(
+            "import json, sys\n"
+            f"with open({str(order_log)!r}, 'a', encoding='utf-8') as fh:\n"
+            "    fh.write(json.dumps(sys.argv[1:]) + '\\n')\n",
+            encoding="utf-8",
+        )
+        fake_bin = tmp_path / "bin"
+        fake_bin.mkdir()
+        sc = fake_bin / "systemctl"
+        sc.write_text(
+            f'#!/bin/sh\n{sys.executable} {log_py} systemctl "$@"\nexit 0\n',
+            encoding="utf-8",
+        )
+        sc.chmod(0o755)
+        sr = fake_bin / "systemd-run"
+        sr.write_text(
+            f'#!/bin/sh\n{sys.executable} {log_py} systemd-run "$@"\nexit 0\n',
+            encoding="utf-8",
+        )
+        sr.chmod(0o755)
+
+        res = step2.run_step2(
+            root=root,
+            state_dir=state_dir,
+            systemctl_bin=str(sc),
+            systemd_run_bin=str(sr),
+            fs_ops=ops,
+            check_processes=False,
+            apply=True,
+        )
+        assert res["status"] == "proven"
+
+        calls = [json.loads(ln) for ln in order_log.read_text(encoding="utf-8").splitlines()]
+        arm_idx = next(
+            (
+                i
+                for i, c in enumerate(calls)
+                if c[0] == "systemd-run" and "silvasonic.target" in " ".join(c)
+            ),
+            None,
+        )
+        stop_idx = next(i for i, c in enumerate(calls) if c[:2] == ["systemctl", "stop"])
+        start_idx = next(
+            i for i, c in enumerate(calls) if c[:3] == ["systemctl", "start", "silvasonic.target"]
+        )
+        cancel_idx = next(
+            (
+                i
+                for i, c in enumerate(calls)
+                if c[:2] == ["systemctl", "stop"] and "step2-guard" in " ".join(c)
+            ),
+            None,
+        )
+        assert arm_idx is not None and arm_idx < stop_idx < start_idx
+        assert cancel_idx is not None and start_idx < cancel_idx

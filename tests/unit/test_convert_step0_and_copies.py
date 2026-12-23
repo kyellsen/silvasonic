@@ -918,3 +918,46 @@ class TestCopiesAndVerifyCopies:
             )
             is True
         )
+
+    def test_r3_l3_copies_compares_source_and_dest_sha256_and_refuses_mismatch(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Review 3 L3: copies must compare source SHA-256 with destination and fail on drift."""
+        import shutil
+
+        _, common, _, step0, copies = _import_modules()
+        env = _build_fabricated_station(tmp_path)
+        state_dir = tmp_path / "state"
+        step0.run_step0(
+            root=env["root"],
+            disk_path=env["disk"],
+            root_part_path=env["ext4"],
+            state_dir=state_dir,
+            apply=True,
+            boot_slot_bytes=4 * 1024 * 1024,
+            root_slot_bytes=16 * 1024 * 1024,
+            safety_margin_bytes=256 * 1024,
+            boot_fs_uuid="ABCD-1234",
+        )
+
+        real_copy2 = shutil.copy2
+
+        def _corrupting_copy2(src: Any, dst: Any, *args: Any, **kwargs: Any) -> Any:
+            res = real_copy2(src, dst, *args, **kwargs)
+            p = Path(dst)
+            if p.name == "fstab":
+                data = bytearray(p.read_bytes())
+                data[0] ^= 0xFF
+                p.write_bytes(bytes(data))
+            return res
+
+        monkeypatch.setattr(shutil, "copy2", _corrupting_copy2)
+        with pytest.raises(common.ConvertError, match="SHA-256 mismatch"):
+            copies.run_copies(
+                root=env["root"],
+                disk_path=env["disk"],
+                state_dir=state_dir,
+                dest_dir=tmp_path / "corrupt_copies",
+                fetch_from_here=True,
+                apply=True,
+            )
