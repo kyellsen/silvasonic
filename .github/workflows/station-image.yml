@@ -44,6 +44,12 @@ jobs:
           ref: ${{ inputs.ref }}
           persist-credentials: false
 
+      - name: Record built commit SHA
+        id: meta
+        run: |
+          set -euo pipefail
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
       - name: Ensure host tools (gpgv, podman or docker) and arm64 archive keyring
         run: |
           set -euo pipefail
@@ -54,6 +60,11 @@ jobs:
             docker --version
           else
             echo "Neither podman nor docker is available on this runner" >&2
+            exit 1
+          fi
+          if [ ! -f deploy/image/keyrings/debian-archive-keyring.gpg ] \
+            && [ ! -f /usr/share/keyrings/debian-archive-keyring.gpg ]; then
+            echo "Missing Debian archive keyring; commit deploy/image/keyrings/debian-archive-keyring.gpg (see deploy/image/keyrings/README.md)" >&2
             exit 1
           fi
           if [ ! -f deploy/image/keyrings/raspberrypi-archive-keyring.gpg ]; then
@@ -106,7 +117,7 @@ jobs:
       - name: Upload arm64 slot image artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: silvasonic-image-${{ github.sha }}-arm64
+          name: silvasonic-image-${{ steps.meta.outputs.sha }}-arm64
           path: |
             .tmp/images/arm64/boot.img
             .tmp/images/arm64/root.img
@@ -118,7 +129,7 @@ jobs:
         if: ${{ inputs.update_lock }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: silvasonic-packages-lock-${{ github.sha }}-arm64
+          name: silvasonic-packages-lock-${{ steps.meta.outputs.sha }}-arm64
           path: deploy/image/packages.lock
           retention-days: 30
           if-no-files-found: error

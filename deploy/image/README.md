@@ -13,13 +13,13 @@
 
 ### Why a Rootless Container (AS-IS)
 
-The builder requires **no root on the host**. It builds a reusable local builder image (`localhost/silvasonic-image-builder:trixie`) from `deploy/image/Containerfile.builder` (pinned to `docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0`, installing `debian-archive-keyring`, `dosfstools`, `e2fsprogs`, `gpgv`, `mtools`, `python3`, `systemd`, and `zstd`). On the host, it downloads and verifies all `.deb` packages strictly from the two allowed archives (logging host and byte size for every download, verifying `InRelease` signatures with `gpgv`, refusing cross-host or non-HTTPS redirects, and checking every package against `deploy/image/packages.lock`). It then runs root assembly, fixed `systemd-sysusers`, `install.py --root`, `systemd-fstab-generator`, `mke2fs -d`, and `mkfs.vfat`/`mcopy` inside that rootless container (`podman` preferred, `docker` supported on Ubuntu CI runners) with `--network=none` and `--user=0:0`.
+The builder requires **no root on the host** and contacts **only** the two archives named in ADR-0044 §5.3 (`deb.debian.org`, plus `archive.raspberrypi.com` for `arm64`) — no `docker.io` base image is pulled and no unlogged `apt-get` runs inside a container build. On the host, `ArchiveFetcher` fetches fresh signed `InRelease` metadata (checking `gpgv` signatures and `Valid-Until`), resolves both the builder container's Debian 13 tools (`BUILDER_PACKAGES`) and the target slot root's packages into `deploy/image/packages.lock`, logs `download: host=<host> size=<bytes> url=<url>` for every download, and caches every verified `.deb` under `--cache-dir`. It then unpacks the locked builder `.deb` files into a local tarball, imports `localhost/silvasonic-image-builder:trixie` via `podman import` (or `docker import`, zero network), and runs root assembly, fixed `systemd-sysusers`, `install.py --root`, `chroot` `systemd-fstab-generator`, `mke2fs -d`, and `mkfs.vfat`/`mcopy` inside that rootless container with `--network=none` and `--user=0:0`.
 
-A rootless container was chosen over a bare host `unshare` namespace because:
+A rootless container imported from locked Debian 13 `.deb` files was chosen over a bare host `unshare` namespace because:
 
-1. Workstations running Fedora/Aurora do not ship Debian's `dpkg`, `apt-get`, or `mmdebstrap`, whereas the pinned Debian 13 container provides exact target tooling on both Fedora workstations and `ubuntu-24.04-arm` runners.
+1. Workstations running Fedora/Aurora do not ship Debian's `dpkg` or `mmdebstrap`, whereas the imported Debian 13 builder container provides exact target tooling on both Fedora workstations and `ubuntu-24.04-arm` runners without pulling from a third host.
 2. Container UID/GID namespace mapping lets `mke2fs -t ext4 -d` write exact numeric UIDs/GIDs (`0`, `450`, `451`, `452`, `453`, `1000`) directly into `root.img` without host root or loop mounts.
-3. Passing `--network=none` to the container guarantees that no build step inside the root can bypass the host fetcher's two-archive allow-list and signature checks.
+3. Passing `--network=none` to the container (and using `import` rather than `build`) guarantees that every downloaded byte passes through `ArchiveFetcher`'s two-archive allow-list, redirect guard, GPG check, and size log.
 
 ## Architecture Differences (AS-IS)
 
@@ -54,7 +54,9 @@ Any path not listed as persistent in `deploy/image/persistence.tsv` is volatile.
 
 ## Building the VM Image Locally (AS-IS)
 
-Prerequisites: a Stage 2 `amd64` release bundle (`just release-local --stage 2 --build-venv` or an existing `.tar.zst`) and rootless `podman` (or `docker`).
+> **Prerequisite (ADR-0044 §5.8 P6b):** The Stage 2 release bundle passed to `--bundle` must include package **P6b** (workers' memory class at boot). Before P6b lands, `install.py --root` refuses to install into a root that has no `/proc/meminfo`.
+
+Prerequisites: a P6b-capable Stage 2 `amd64` release bundle (`just release-local --stage 2 --build-venv` or an existing `.tar.zst`), Debian's archive keyring (`deploy/image/keyrings/debian-archive-keyring.gpg` or `/usr/share/keyrings/debian-archive-keyring.gpg`), and rootless `podman` (or `docker`).
 
 1. First build (populates `deploy/image/packages.lock` for `amd64` and fills `.tmp/image-cache`):
 
@@ -74,11 +76,13 @@ Outputs are written to `.tmp/images/vm/` (`boot.img`, `root.img`, `image-manifes
 
 ## Building the Raspberry Pi 5 (`arm64`) Image (AS-IS)
 
-Because `install.py --root` runs target binaries inside the root, `arm64` images are built natively on `ubuntu-24.04-arm` via the manual workflow `.github/workflows/station-image.yml`:
+> **Prerequisites:** Both archive keyrings (`deploy/image/keyrings/debian-archive-keyring.gpg` and `deploy/image/keyrings/raspberrypi-archive-keyring.gpg`) committed in the repo, and a P6b-capable `arm64` Stage 2 bundle from `stage2-bundle.yml`.
+
+Because `install.py --root` runs target binaries inside the root, `arm64` images are built natively on `ubuntu-24.04-arm` via the manual workflow `.github/workflows/station-image.yml` (artifact names carry the checked-out commit SHA from `git rev-parse HEAD`):
 
 ```bash
 gh workflow run station-image.yml -f ref=main -f bundle_run_id=<stage2-bundle-run-id>
-gh run download <image-run-id> -n silvasonic-image-<sha>-arm64 -D .tmp/images/arm64
+gh run download <image-run-id> -n silvasonic-image-<built-commit-sha>-arm64 -D .tmp/images/arm64
 ```
 
 ## Booting and Verifying in the Station VM (TO-BE — AB3)

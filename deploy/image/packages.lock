@@ -28,10 +28,12 @@
   },
   "architectures": {
     "amd64": {
+      "builder_packages": [],
       "requested": [],
       "packages": []
     },
     "arm64": {
+      "builder_packages": [],
       "requested": [],
       "packages": []
     }
