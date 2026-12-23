@@ -602,3 +602,43 @@ class TestStep1DryRunReadOnlyAndTimerUntouched:
         (nextroot / "usr/bin/dbus-custom-helper").unlink()
         with pytest.raises(Exception, match="ExecStart"):
             memroot.verify_memroot_closure(nextroot)
+
+    def test_r11_memroot_build_interruptible_at_every_kill_point(self, tmp_path: Path) -> None:
+        """R11: Kill-hook sweep across every write point of memroot.build_memroot."""
+        common, _, _, memroot, _, _ = _import_modules()
+        root = _make_minimal_root_for_memroot(tmp_path)
+        points: list[str] = []
+        memroot.build_memroot(
+            root=root,
+            nextroot=tmp_path / "nr_all",
+            convert_src_dir=CONVERT_DIR,
+            mode="dry_run",
+            apply=True,
+            hook=points.append,
+        )
+        assert len(points) >= 6
+        for idx, pt in enumerate(points):
+            nr = tmp_path / f"nr_k_{idx}"
+
+            def _kill(name: str, target: str = pt) -> None:
+                if name == target:
+                    raise common.SimulatedKillError(name)
+
+            with pytest.raises(common.SimulatedKillError):
+                memroot.build_memroot(
+                    root=root,
+                    nextroot=nr,
+                    convert_src_dir=CONVERT_DIR,
+                    mode="dry_run",
+                    apply=True,
+                    hook=_kill,
+                )
+            # Clean re-run overwrites partial nextroot and passes full closure check
+            res = memroot.build_memroot(
+                root=root,
+                nextroot=nr,
+                convert_src_dir=CONVERT_DIR,
+                mode="dry_run",
+                apply=True,
+            )
+            assert res["status"] == "built"

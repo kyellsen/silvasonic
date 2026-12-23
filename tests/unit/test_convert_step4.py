@@ -39,13 +39,15 @@ def _import_modules() -> tuple[Any, Any, Any, Any]:
     return common, gpt, fat, step4
 
 
-def _make_real_fat32_image(base: Path, cmdline_text: str = STATION_CMDLINE) -> Path:
+def _make_real_fat32_image(
+    base: Path, cmdline_text: str = STATION_CMDLINE, volume_id: str = "ABCD1234"
+) -> Path:
     """Create a real 64 MiB FAT32 image with cmdline.txt and config.txt via mkfs.vfat + mcopy."""
     fat_img = base / "boot.vfat"
     with fat_img.open("wb") as fh:
         fh.truncate(64 * 1024 * 1024)
     subprocess.run(
-        ["mkfs.vfat", "-F", "32", "-n", "bootfs", str(fat_img)],
+        ["mkfs.vfat", "-F", "32", "-i", volume_id, "-n", "bootfs", str(fat_img)],
         check=True,
         capture_output=True,
     )
@@ -297,3 +299,65 @@ class TestStep4InPlaceFatAndAtomicFstab:
             line = _mcopy_read(fk, "::cmdline.txt")
             tok = _extract_root_token(line)
             assert tok in valid_roots, f"at rollback kill point {pt}: invalid cmdline {line!r}"
+
+    def test_m3_step4_refuses_mounted_boot_checks_live_uuids_and_resumes_after_kill(
+        self, tmp_path: Path
+    ) -> None:
+        """M3: Step 4 refuses mounted boot, reads live FAT/ext4 UUIDs, and resumes after kill."""
+        common, gpt, _fat, step4 = _import_modules()
+
+        # 1. Refuses when boot partition is mounted
+        r1, d1, f1, s1 = _setup_step4_env(tmp_path / "mounted", common, gpt)
+        (r1 / "proc").mkdir(parents=True, exist_ok=True)
+        (r1 / "proc/mounts").write_text(f"{f1} /boot/firmware vfat rw 0 0\n", encoding="utf-8")
+        with pytest.raises(common.PreconditionError, match="mounted"):
+            step4.run_step4(root=r1, disk_path=d1, boot_part_path=f1, state_dir=s1, apply=True)
+
+        # 2. Reads LIVE FAT32 volume UUID and rejects mismatch against recorded boot_fs_uuid
+        r2, d2, _f2, s2 = _setup_step4_env(tmp_path / "wrong_boot_uuid", common, gpt)
+        wrong_fat = _make_real_fat32_image(tmp_path / "wrong_fat_dir", volume_id="99998888")
+        with pytest.raises(common.FingerprintMismatchError, match="boot_fs_uuid"):
+            step4.run_step4(
+                root=r2, disk_path=d2, boot_part_path=wrong_fat, state_dir=s2, apply=False
+            )
+
+        # 3. Reads LIVE ext4 UUID when root_part_path is provided and rejects mismatch
+        r3, d3, f3, s3 = _setup_step4_env(tmp_path / "wrong_root_uuid", common, gpt)
+        wrong_ext4 = tmp_path / "wrong_root.ext4"
+        with wrong_ext4.open("wb") as fh:
+            fh.truncate(32 * 1024 * 1024)
+        subprocess.run(
+            ["mkfs.ext4", "-q", "-F", "-b", "4096", str(wrong_ext4)],
+            check=True,
+        )
+        with pytest.raises(common.FingerprintMismatchError, match="root_fs_uuid"):
+            step4.run_step4(
+                root=r3,
+                disk_path=d3,
+                boot_part_path=f3,
+                root_part_path=wrong_ext4,
+                state_dir=s3,
+                apply=False,
+            )
+
+        # 4. Resumes cleanly after kill between cmdline.txt data sector / dir entry and fstab
+        for kill_pt in ("step4.cmdline.after_data_sector", "step4.cmdline.after_dir_entry"):
+            rk, dk, fk, sk = _setup_step4_env(tmp_path / f"resume_{kill_pt}", common, gpt)
+
+            def _kill(p: str, target: str = kill_pt) -> None:
+                if p == target:
+                    raise common.SimulatedKillError(p)
+
+            with pytest.raises(common.SimulatedKillError):
+                step4.run_step4(
+                    root=rk, disk_path=dk, boot_part_path=fk, state_dir=sk, apply=True, hook=_kill
+                )
+
+            # Re-run step4 --apply MUST succeed cleanly (idempotent resume)!
+            res = step4.run_step4(
+                root=rk, disk_path=dk, boot_part_path=fk, state_dir=sk, apply=True
+            )
+            assert res["status"] == "proven"
+            assert _extract_root_token(_mcopy_read(fk, "::cmdline.txt")) == f"root=UUID={ROOT_UUID}"
+            fstab = (rk / "etc/fstab").read_text(encoding="utf-8")
+            assert f"UUID={BOOT_UUID}" in fstab and f"UUID={ROOT_UUID}" in fstab
