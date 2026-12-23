@@ -29,6 +29,7 @@ PACKAGES=(
   libasound2t64
   libflac14
   libsoxr0
+  network-manager
   openssh-server
   parted
   procps
@@ -71,6 +72,9 @@ chmod 2755 /var/log/journal
 systemctl disable --now caddy-api.service >/dev/null 2>&1 || true
 systemctl mask apt-daily.timer apt-daily-upgrade.timer dpkg-db-backup.timer >/dev/null 2>&1 || true
 systemctl disable systemd-networkd-wait-online.service >/dev/null 2>&1 || true
+# Keep NetworkManager off in the base image so existing systemd-networkd cases stay unchanged;
+# the legacy-station builder (ADR-0044 §5.6) enables it explicitly.
+systemctl disable NetworkManager.service NetworkManager-wait-online.service >/dev/null 2>&1 || true
 
 # Allow root key-only SSH over the QEMU loopback forward.
 mkdir -p /etc/ssh/sshd_config.d
