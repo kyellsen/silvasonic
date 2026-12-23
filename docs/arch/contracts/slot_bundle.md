@@ -16,7 +16,7 @@ A slot bundle is a single uncompressed POSIX tar archive containing exactly four
 3. `boot.img.zst` — Zstandard-compressed FAT32 boot partition image (`boot.img`).
 4. `root.img.zst` — Zstandard-compressed read-only ext4 root partition image (`root.img`).
 
-Putting `manifest.json` and `manifest.json.cms` uncompressed at the start of the archive lets `silvasonic-slot` verify the CMS signature and every Step 1 precondition before decompressing or writing any image bytes to disk.
+Putting `manifest.json` and `manifest.json.cms` uncompressed at the start of the archive lets `silvasonic-slot` verify the CMS signature and manifest/host preconditions before reading the compressed images, and verify both decompressed image hashes in full before writing any byte to the inactive partitions.
 
 ## 2. Document Structure & Field Semantics (AS-IS)
 
@@ -41,3 +41,8 @@ Enforced by the Pydantic model and runtime readers:
 ## 3. Compatibility (B-2, AS-IS)
 
 Within major version `1`, readers ignore unknown fields at the top level and inside nested objects (`boot`, `root`, `models[*]`), default an absent `contract_version` to `1`, and refuse only `contract_version > 1`.
+
+## 4. Runtime Handoff & Trial Limits (AS-IS)
+
+*   **Legacy slot marker (`kind: "legacy"` in `data/update/state.json`):** Written by the in-place conversion tool (ADR-0044 package AB4b) on the slot holding the pre-A/B legacy installation. `silvasonic-slot rollback` relies on `kind == "legacy"` to refuse command-line rollback to that slot, because the legacy system does not ship `silvasonic-slot-confirm.service` and cannot confirm a trial; returning to a legacy slot goes through the conversion tool instead.
+*   **Check 2 deadline timer (ADR-0044 §5.5):** `silvasonic-slot-deadline.timer` counts 600 s from `timers.target` (after `local-fs.target`), while `silvasonic-slot-confirm.service` counts 600 s from its own start after `silvasonic-slot-guard.service`. The timer is the harder of the two limits and ends an unconfirmed trial by plain reboot if `/run/silvasonic-slot/confirmed` has not been written in time.
