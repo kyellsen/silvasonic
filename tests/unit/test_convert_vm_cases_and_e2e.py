@@ -28,7 +28,7 @@ def _import_vm_cases() -> Any:
 
 
 class _FakeVMHarness:
-    """In-memory stand-in for AB3's station_vm rig to verify R13 case callables and fault detection."""
+    """In-memory stand-in for AB3's station_vm rig to verify R13 cases and fault detection."""
 
     def __init__(self, *, fault: str | None = None) -> None:
         self.fault = fault
@@ -63,11 +63,7 @@ class _FakeVMHarness:
 
     def wait_for_reboot_to_host(self, *, timeout_s: float = 120.0) -> bool:
         self.events.append("wait_for_reboot_to_host")
-        if self.fault == "timer_removed":
-            return False
-        if self.fault == "wrong_rollback_order":
-            return False
-        return True
+        return self.fault not in ("timer_removed", "wrong_rollback_order")
 
     def read_disk_region(self, offset: int, length: int) -> bytes:
         self.events.append(f"read_disk:{offset}:{length}")
@@ -209,7 +205,9 @@ class TestEndToEndSteps0To5Chain:
         )
         (root / "etc/silvasonic/credentials/encryption-key").write_text("KEY\n", encoding="utf-8")
         (root / "etc/ssh/ssh_host_ed25519_key.pub").write_text("ssh-ed25519 AA\n", encoding="utf-8")
-        (root / "home/operator/.ssh/authorized_keys").write_text("ssh-ed25519 BB\n", encoding="utf-8")
+        (root / "home/operator/.ssh/authorized_keys").write_text(
+            "ssh-ed25519 BB\n", encoding="utf-8"
+        )
         kept = root / "var/lib/silvasonic/recorder/mic1/data/raw/2026-12-05T00-00-00Z_10s.flac"
         kept.write_bytes(b"fLaC" + b"\x00" * 512)
 
@@ -226,7 +224,13 @@ class TestEndToEndSteps0To5Chain:
             fh.truncate(64 * 1024 * 1024)
         subprocess.run(["mkfs.vfat", "-F", "32", str(boot_img)], check=True, capture_output=True)
         subprocess.run(
-            ["mcopy", "-i", str(boot_img), str(root / "boot/firmware/cmdline.txt"), "::cmdline.txt"],
+            [
+                "mcopy",
+                "-i",
+                str(boot_img),
+                str(root / "boot/firmware/cmdline.txt"),
+                "::cmdline.txt",
+            ],
             check=True,
         )
 
