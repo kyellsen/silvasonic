@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 import builtins
+import contextlib
 import hashlib
 import importlib.util
 import io
@@ -2041,49 +2042,85 @@ class TestNativeInstaller:
             tmp_path, version="0.13.1", commit="5555555555555555555555555555555555555555"
         )
 
-        # Hang `systemctl restart` to simulate an SSH drop / kill mid-rolling-restart.
+        # Hang `systemctl restart` for Recorder units in a separate bin dir to simulate
+        # an SSH drop / kill mid-rolling-restart without mutating `bin_dir/systemctl` in
+        # place. `_run_tool` spawns `systemctl` with `start_new_session=True`, so
+        # `os.killpg(proc.pid, ...)` does not reach a child still starting up; keeping
+        # `bin_dir/systemctl` untouched and waiting on a PID file prevents a raced child
+        # from executing the real `systemctl restart` after `proc` is killed and avoids
+        # leaving a sleeping orphan behind.
         real = bin_dir / "systemctl"
-        real_copy = bin_dir / "systemctl.real"
-        real.rename(real_copy)
-        real.write_text(
+        hang_bin_dir = tmp_path / "hang-bin"
+        hang_bin_dir.mkdir()
+        restart_pid_file = tmp_path / "hang-restart.pid"
+        hang_systemctl = hang_bin_dir / "systemctl"
+        hang_systemctl.write_text(
             f"#!{sys.executable}\n"
             "import os, sys, time\n"
-            "if len(sys.argv) > 1 and sys.argv[1] == 'restart':\n"
+            "from pathlib import Path\n"
+            "if (\n"
+            "    len(sys.argv) > 2\n"
+            "    and sys.argv[1] == 'restart'\n"
+            "    and sys.argv[2].startswith('silvasonic-recorder@')\n"
+            "):\n"
+            f"    pid_path = Path({str(restart_pid_file)!r})\n"
+            "    tmp_path = pid_path.with_suffix('.tmp')\n"
+            "    tmp_path.write_text(str(os.getpid()), encoding='utf-8')\n"
+            "    os.replace(tmp_path, pid_path)\n"
             "    time.sleep(60)\n"
-            f"os.execv({str(real_copy)!r}, [{str(real_copy)!r}, *sys.argv[1:]])\n",
+            "    sys.exit(1)\n"
+            f"os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])\n",
             encoding="utf-8",
         )
-        real.chmod(0o755)
-        env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"}
-        proc = subprocess.Popen(
-            [
-                sys.executable,
-                str(_INSTALL_SCRIPT),
-                "--root",
-                str(root),
-                "install",
-                "--check-timeout",
-                "3",
-                str(v2_tb),
-            ],
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            start_new_session=True,
-        )
-        deadline = time.monotonic() + 20
-        while time.monotonic() < deadline:
-            cur_link = root / "opt" / "silvasonic" / "current"
-            if cur_link.is_symlink() and cur_link.resolve().name == v2_id:
-                break
-            time.sleep(0.05)
-        time.sleep(0.5)
-        os.killpg(proc.pid, _signal.SIGKILL)
-        proc.wait()
+        hang_systemctl.chmod(0o755)
+        env = {
+            **os.environ,
+            "PATH": (
+                f"{hang_bin_dir}{os.pathsep}{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"
+            ),
+        }
+        proc_out = tmp_path / "interrupted-install.out"
+        with proc_out.open("wb") as out_fh:
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    str(_INSTALL_SCRIPT),
+                    "--root",
+                    str(root),
+                    "install",
+                    "--check-timeout",
+                    "3",
+                    str(v2_tb),
+                ],
+                env=env,
+                stdout=out_fh,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+        try:
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline:
+                cur_link = root / "opt" / "silvasonic" / "current"
+                if (
+                    cur_link.is_symlink()
+                    and cur_link.resolve().name == v2_id
+                    and restart_pid_file.is_file()
+                ):
+                    break
+                time.sleep(0.05)
+            assert restart_pid_file.is_file(), (
+                "interrupted install never reached systemctl restart; "
+                f"rc={proc.poll()} output={proc_out.read_text(encoding='utf-8', errors='replace')}"
+            )
+        finally:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, _signal.SIGKILL)
+            proc.wait()
+            if restart_pid_file.is_file():
+                with contextlib.suppress(ProcessLookupError, ValueError):
+                    os.kill(int(restart_pid_file.read_text(encoding="utf-8")), _signal.SIGKILL)
 
-        # Restore normal systemctl and re-run the same install: must restart both v1 units!
-        real.unlink()
-        real_copy.rename(real)
+        # Re-run the same install against the normal systemctl: must restart both v1 units!
         code_rerun, out_rerun = _run_installer(
             bin_dir, ["--root", str(root), "install", "--check-timeout", "3", str(v2_tb)]
         )
