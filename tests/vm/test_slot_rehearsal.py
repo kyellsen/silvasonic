@@ -437,6 +437,25 @@ def test_case_02_persistence_across_slot_switch(
     vm.wait_for_recorder_segment_after_boot(timeout=120.0)
 
     journal_marker = "AB3B_CASE2_SLOT_A_JOURNAL_MARKER"
+    # L3: verify slot A's own /etc/machine-id matches /data/host/machine-id right after prep.
+    initial_mids = json.loads(
+        vm.exec(
+            [
+                "python3",
+                "-I",
+                "-B",
+                "-c",
+                (
+                    "import json; from pathlib import Path; "
+                    "print(json.dumps({'etc': Path('/etc/machine-id').read_text().strip(), "
+                    "'data': Path('/data/host/machine-id').read_text().strip()}))"
+                ),
+            ],
+            check=True,
+        ).stdout.strip()
+    )
+    assert initial_mids["etc"] == initial_mids["data"] == slot_rehearsal.machine_id, initial_mids
+
     # Snapshot prep defaults before giving every persistent row a non-default value in slot A (M2).
     default_served_keys = scan_vm_ssh_host_keys(vm.vm.ssh_port)
     default_iw_out = vm.exec(["/usr/sbin/iw", "reg", "get"], check=False).stdout
@@ -743,6 +762,41 @@ def test_case_07_signature_and_tamper_refusal(
     diff_hash_ctrl = diff_disk_sectors(before_bad, disk_hash_ctrl)
     hash_ctrl_parts = set(diff_hash_ctrl.sectors_by_partition().keys())
     assert "boot-b" in hash_ctrl_parts, hash_ctrl_parts
+
+    # Control 7c (L1): skip missing-signature check on unsigned.slot -> writes boot-b & root-b!
+    disk_uns_ctrl = create_case_disk(before_bad, tmp_path / "c7-uns-ctrl.raw", writable_raw=True)
+    vm_uns = open_rehearsal_vm(disk_uns_ctrl, case_name="case07-ctrl-unsigned")
+    vm_uns.start(boot_timeout=180.0, wait_systemd=True)
+    vm_uns.wait_for_recorder_segment_after_boot(timeout=120.0)
+    skip_sig_py = (
+        "import hashlib, json, sys, tarfile; sys.path.insert(0, '/usr/local/libexec')\n"
+        "from pathlib import Path\n"
+        "import silvasonic_slot.bundle as bundle_mod\n"
+        "import silvasonic_slot.switcher as sw_mod\n"
+        "from silvasonic_slot.boot import Pi5FirmwareBootBackend\n"
+        "from silvasonic_slot.confirm import build_default_confirmation_environment\n"
+        "def _read_unsigned(bundle_path, **_kwargs):\n"
+        "    with tarfile.open(bundle_path, 'r:') as tf:\n"
+        "        raw = tf.extractfile('manifest.json').read()\n"
+        "    sha = hashlib.sha256(bundle_path.read_bytes()).hexdigest()\n"
+        "    return bundle_mod._validate_manifest_doc(\n"
+        "        json.loads(raw.decode('utf-8')), bundle_name=bundle_path.name, bundle_sha256=sha\n"
+        "    )\n"
+        "sw_mod.verify_and_read_bundle = _read_unsigned\n"
+        f"dt_str = '/proc/device-tree' if {slot_rehearsal.arch!r} == 'arm64' "
+        "else '/run/silvasonic-dt'\n"
+        "backend = Pi5FirmwareBootBackend(device_tree_root=Path(dt_str))\n"
+        f"cfg = sw_mod.SwitcherConfig(platform={slot_rehearsal.platform!r})\n"
+        "sw = sw_mod.SlotSwitcher(boot_backend=backend, config=cfg, "
+        "confirm_env=build_default_confirmation_environment())\n"
+        "sw.install(Path('/data/update/bundles/unsigned.slot'))\n"
+    )
+    vm_uns.exec(["python3", "-I", "-B", "-c", skip_sig_py], timeout=600.0, check=True)
+    vm_uns.shutdown(timeout=60.0)
+
+    diff_uns_ctrl = diff_disk_sectors(before_bad, disk_uns_ctrl)
+    uns_ctrl_parts = set(diff_uns_ctrl.sectors_by_partition().keys())
+    assert {"boot-b", "root-b"}.issubset(uns_ctrl_parts), uns_ctrl_parts
 
 
 # ── Case 8 (R7, R9, R11, R12) ────────────────────────────────────────────────

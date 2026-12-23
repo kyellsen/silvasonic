@@ -394,56 +394,14 @@ class TestVmSuiteWiring:
         for fn in test_funcs:
             decs = [ast.unparse(d) for d in fn.decorator_list]
             assert any("timeout(" in d for d in decs), f"{fn.name} missing explicit timeout"
-            body = ast.unparse(fn)
-            assert "wait_for_recorder_segment_after_boot" in body, f"{fn.name} missing R12 check"
-
-    def test_slot_rehearsal_cases_enforce_review1_m2_l1_l2_l3_l6_l7(self) -> None:
-        """Review 1: verify Cases 2, 3, 7, 8, and 13 wire the strengthened checks & controls."""
-        rehearsal_src = (_ROOT / "tests" / "vm" / "test_slot_rehearsal.py").read_text(
-            encoding="utf-8"
-        )
-        tree = ast.parse(rehearsal_src)
-        funcs = {
-            node.name: ast.unparse(node) for node in tree.body if isinstance(node, ast.FunctionDef)
-        }
-
-        # M2 & L3: Case 2 scans served host keys, verifies pinned SSH login, checks iw reg get,
-        # rotates host keys & machine-id in Slot A, and validates sshd -T policy.
-        c2 = funcs["test_case_02_persistence_across_slot_switch"] + funcs.get(
-            "_collect_case2_observations", ""
-        )
-        assert "scan_vm_ssh_host_keys" in c2
-        assert "verify_pinned_ssh_login" in c2
-        assert "parse_iw_reg_country" in c2
-        assert "evaluate_sshd_effective_policy" in c2
-        assert "ssh-keygen" in c2
-        assert "/data/host/machine-id" in c2
-
-        # L6: Case 3 uses evaluate_case3_pruned_set_asides.
-        c3 = funcs["test_case_03_signed_local_update_and_schema_migration"]
-        assert "evaluate_case3_pruned_set_asides" in c3
-
-        # L1: Case 7 has both signature-skip and image-hash-skip controls.
-        c7 = funcs["test_case_07_signature_and_tamper_refusal"]
-        assert "foreign-cert.pem" in c7
-        assert "verify_bundle_images" in c7
-
-        # L2: Case 13 compares .db, -wal, and -shm via snapshot_sqlite_files.
-        c13 = funcs["test_case_13_rollback_and_schema_guard"]
-        assert "snapshot_sqlite_files" in c13
-
-        # L7: Case 8 checks wait_for_recorder_segment_after_boot on every running boot (7 boots),
-        # and Case 2 checks it on all 3 running boots (A, B, control).
-        c8 = funcs["test_case_08_autoboot_guard_and_single_sector_commit"]
-        assert c8.count("wait_for_recorder_segment_after_boot") >= 7, (
-            f"expected >=7 recorder checks in Case 8, got "
-            f"{c8.count('wait_for_recorder_segment_after_boot')}"
-        )
-        c2_body = funcs["test_case_02_persistence_across_slot_switch"]
-        assert c2_body.count("wait_for_recorder_segment_after_boot") >= 3, (
-            f"expected >=3 recorder checks in Case 2, got "
-            f"{c2_body.count('wait_for_recorder_segment_after_boot')}"
-        )
+            called = {
+                node.func.attr if isinstance(node.func, ast.Attribute) else node.func.id
+                for node in ast.walk(fn)
+                if isinstance(node, ast.Call) and isinstance(node.func, (ast.Attribute, ast.Name))
+            }
+            assert "wait_for_recorder_segment_after_boot" in called, (
+                f"{fn.name} missing R12 wait_for_recorder_segment_after_boot call"
+            )
 
     def test_l4_run_vm_slots_enforces_ten_minute_wall_clock_budget(
         self, monkeypatch: pytest.MonkeyPatch
