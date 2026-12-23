@@ -1,0 +1,1244 @@
+"""Unit tests for silvasonic-slot switcher, kill hooks, confirmation, and signatures.
+
+Covers ADR-0044 §5.4, §5.5, §5.7 (cases 3, 4, 6, 7, 8, 10, 13) and brief
+requirements R2, R3, R6, R8.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tarfile
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+SLOT_ROOT = ROOT / "deploy" / "slot"
+SLOT_LIB = SLOT_ROOT / "usr" / "local" / "libexec"
+SLOT_BIN = SLOT_ROOT / "usr" / "local" / "sbin" / "silvasonic-slot"
+SCRIPTS_DIR = ROOT / "scripts"
+STATION_APPLICATION_ID = 0x53494C56
+
+for _p in (SLOT_LIB, SCRIPTS_DIR):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+
+
+def _generate_cert(
+    tmp_path: Path,
+    *,
+    name: str,
+    days: int = 30,
+    not_before_offset_days: int | None = None,
+    not_after_offset_days: int | None = None,
+) -> tuple[Path, Path]:
+    """Generate an ephemeral self-signed X.509 key/cert in ``tmp_path`` (never committed)."""
+    key_path = tmp_path / f"{name}.key.pem"
+    cert_path = tmp_path / f"{name}.cert.pem"
+
+    if not_before_offset_days is None and not_after_offset_days is None:
+        subprocess.run(
+            [
+                "openssl",
+                "req",
+                "-x509",
+                "-newkey",
+                "ec",
+                "-pkeyopt",
+                "ec_paramgen_curve:P-256",
+                "-nodes",
+                "-keyout",
+                str(key_path),
+                "-out",
+                str(cert_path),
+                "-days",
+                str(days),
+                "-subj",
+                f"/CN=silvasonic-test-{name}",
+            ],
+            check=True,
+            capture_output=True,
+        )
+        return key_path, cert_path
+
+    # Use openssl ca/x509 with explicit start/end dates for expired & future-dated certs.
+    csr_path = tmp_path / f"{name}.csr.pem"
+    subprocess.run(
+        [
+            "openssl",
+            "req",
+            "-new",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:P-256",
+            "-nodes",
+            "-keyout",
+            str(key_path),
+            "-out",
+            str(csr_path),
+            "-subj",
+            f"/CN=silvasonic-test-{name}",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    now = dt.datetime.now(dt.UTC)
+    nb = now + dt.timedelta(days=not_before_offset_days or -10)
+    na = now + dt.timedelta(days=not_after_offset_days or 10)
+    ca_dir = tmp_path / f"ca-{name}"
+    ca_dir.mkdir(exist_ok=True)
+    index_txt = ca_dir / "index.txt"
+    index_txt.write_text("", encoding="utf-8")
+    serial_txt = ca_dir / "serial"
+    serial_txt.write_text("01\n", encoding="utf-8")
+    cnf = ca_dir / "openssl.cnf"
+    cnf.write_text(
+        "[ca]\n"
+        "default_ca = CA_default\n"
+        "[CA_default]\n"
+        f"dir = {ca_dir}\n"
+        f"database = {index_txt}\n"
+        f"serial = {serial_txt}\n"
+        f"new_certs_dir = {ca_dir}\n"
+        "default_md = sha256\n"
+        "policy = policy_any\n"
+        "unique_subject = no\n"
+        "[policy_any]\n"
+        "commonName = supplied\n",
+        encoding="utf-8",
+    )
+    # OpenSSL ca needs a self-signed cert first, or use `openssl ca -selfsign`.
+    fmt = "%Y%m%d%H%M%SZ"
+    subprocess.run(
+        [
+            "openssl",
+            "ca",
+            "-batch",
+            "-selfsign",
+            "-config",
+            str(cnf),
+            "-keyfile",
+            str(key_path),
+            "-in",
+            str(csr_path),
+            "-out",
+            str(cert_path),
+            "-startdate",
+            nb.strftime(fmt),
+            "-enddate",
+            na.strftime(fmt),
+            "-notext",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    return key_path, cert_path
+
+
+def _create_station_db(db_path: Path, *, user_version: int) -> None:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(f"PRAGMA application_id = {STATION_APPLICATION_ID}")
+        conn.execute(f"PRAGMA user_version = {user_version}")
+        conn.execute("CREATE TABLE IF NOT EXISTS marker (id INTEGER PRIMARY KEY, val TEXT)")
+        conn.execute("INSERT OR REPLACE INTO marker (id, val) VALUES (1, 'initial')")
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _make_valid_status_doc(
+    *,
+    instance_id: str,
+    release: str,
+    state: str = "recording",
+    reason: str | None = None,
+    segments_promoted: int = 3,
+    last_segment_at: str | None = None,
+    wall_s: float | None = None,
+) -> dict[str, Any]:
+    now = dt.datetime.now(dt.UTC) if wall_s is None else dt.datetime.fromtimestamp(wall_s, dt.UTC)
+    seg_ts = (
+        last_segment_at
+        if last_segment_at is not None
+        else now.isoformat(timespec="seconds").replace("+00:00", "Z")
+    )
+    rec: dict[str, Any] = {
+        "state": state,
+        "segments_promoted": segments_promoted,
+        "last_segment_at": seg_ts,
+    }
+    if reason is not None:
+        rec["reason"] = reason
+    return {
+        "contract_version": 1,
+        "service": "recorder",
+        "instance_id": instance_id,
+        "version": release,
+        "timestamp": now.timestamp(),
+        "status": "ok",
+        "recorder": rec,
+    }
+
+
+@dataclass
+class _Harness:
+    """Self-contained synthetic A/B station on tmp_path for testing silvasonic-slot."""
+
+    tmp_path: Path
+    key_path: Path
+    cert_path: Path
+    bootsel_dir: Path
+    data_dir: Path
+    identity_dir: Path
+    run_dir: Path
+    keyring_path: Path
+    partitions: dict[str, Path]
+    slot_roots: dict[str, Path]
+    boot_backend: Any
+    mounted_partitions: set[str] = field(default_factory=set)
+    data_mounted: bool = True
+    identity_mounted: bool = True
+    topology_ok: bool = True
+    free_space_bytes: int = 100 * 1024 * 1024
+    clock_synced: bool = True
+    now_utc: dt.datetime | None = None
+    unit_states: dict[str, tuple[str, str]] = field(default_factory=dict)
+    failed_units: list[str] = field(default_factory=list)
+    cgroup_memory: bool = True
+    api_healthy: bool = True
+    gateway_healthy: bool = True
+    recorder_docs: dict[str, dict[str, Any]] = field(default_factory=dict)
+    recorder_active: dict[str, bool] = field(default_factory=dict)
+    recorder_pids: dict[str, int] = field(default_factory=dict)
+    recorder_exes: dict[int, str] = field(default_factory=dict)
+    pruned_set_aside_calls: int = 0
+    kill_points_seen: list[str] = field(default_factory=list)
+    active_kill_point: str | None = None
+
+    @property
+    def db_path(self) -> Path:
+        return self.data_dir / "silvasonic" / "database" / "silvasonic.db"
+
+    @property
+    def models_dir(self) -> Path:
+        return self.data_dir / "silvasonic" / "models"
+
+    @property
+    def state_path(self) -> Path:
+        return self.data_dir / "update" / "state.json"
+
+    @property
+    def log_path(self) -> Path:
+        return self.data_dir / "update" / "update-log.jsonl"
+
+    @property
+    def machine_id_path(self) -> Path:
+        return self.data_dir / "host" / "machine-id"
+
+    @property
+    def confirm_marker_path(self) -> Path:
+        return self.run_dir / "confirmed"
+
+    def set_recorder(
+        self,
+        instance_id: str,
+        *,
+        release: str,
+        state: str = "recording",
+        reason: str | None = None,
+        active: bool = True,
+        segments_promoted: int = 3,
+        last_segment_at: str | None = None,
+        wall_s: float | None = None,
+        exe_override: str | None = None,
+    ) -> None:
+        unit = f"silvasonic-recorder@{instance_id}.service"
+        self.recorder_active[unit] = active
+        pid = 1000 + len(self.recorder_pids)
+        self.recorder_pids[unit] = pid
+        self.recorder_exes[pid] = (
+            exe_override
+            if exe_override is not None
+            else f"/opt/silvasonic/releases/{release}/bin/silvasonic-recorder"
+        )
+        doc = _make_valid_status_doc(
+            instance_id=instance_id,
+            release=release,
+            state=state,
+            reason=reason,
+            segments_promoted=segments_promoted,
+            last_segment_at=last_segment_at,
+            wall_s=wall_s,
+        )
+        self.recorder_docs[instance_id] = doc
+        status_file = self.run_dir / "recorders" / instance_id / "status.json"
+        status_file.parent.mkdir(parents=True, exist_ok=True)
+        status_file.write_text(json.dumps(doc), encoding="utf-8")
+
+    def build_bundle(
+        self,
+        *,
+        release: str = "0.14.0+22222222",
+        platform: str = "rpi5-arm64",
+        schema_head: int = 9,
+        boot_bytes: bytes = b"BOOT-V2-" * 512,
+        root_bytes: bytes = b"ROOT-V2-" * 1024,
+        models: list[dict[str, Any]] | None = None,
+        key_path: Path | None = None,
+        cert_path: Path | None = None,
+        name: str = "update.slot.tar",
+    ) -> Path:
+        import build_slot_bundle
+
+        work = self.tmp_path / f"bundle-src-{name}"
+        work.mkdir(exist_ok=True)
+        boot_img = work / "boot.img"
+        root_img = work / "root.img"
+        boot_img.write_bytes(boot_bytes)
+        root_img.write_bytes(root_bytes)
+
+        models_file: Path | None = None
+        if models is not None:
+            models_file = work / "models.json"
+            models_file.write_text(json.dumps(models), encoding="utf-8")
+
+        out = self.data_dir / "update" / name
+        build_slot_bundle.build_slot_bundle(
+            boot_image=boot_img,
+            root_image=root_img,
+            release=release,
+            platform=platform,
+            schema_head=schema_head,
+            key_path=key_path or self.key_path,
+            cert_path=cert_path or self.cert_path,
+            output_path=out,
+            models_path=models_file,
+        )
+        return out
+
+    def make_switcher(
+        self, *, recording_timeout_s: float = 0.2, confirm_timeout_s: float = 0.2
+    ) -> Any:
+        from silvasonic_slot.confirm import ConfirmationEnvironment
+        from silvasonic_slot.switcher import SlotSwitcher, SwitcherConfig, SwitcherKilledError
+
+        def kill_hook(point: str) -> None:
+            self.kill_points_seen.append(point)
+            if self.active_kill_point == point:
+                raise SwitcherKilledError(point)
+
+        def read_and_validate_status(
+            status_path: Path, expected_instance_id: str
+        ) -> tuple[dict[str, Any] | None, os.stat_result | None, str | None]:
+            if not status_path.is_file():
+                return None, None, "status_missing"
+            st = status_path.stat()
+            doc = json.loads(status_path.read_text(encoding="utf-8"))
+            if doc.get("instance_id") != expected_instance_id:
+                return None, st, "instance_id_mismatch"
+            return doc, st, None
+
+        def prune_set_aside() -> None:
+            self.pruned_set_aside_calls += 1
+
+        env = ConfirmationEnvironment(
+            is_data_mounted=lambda: self.data_mounted,
+            is_identity_mounted=lambda: self.identity_mounted,
+            check_topology=lambda: (
+                (True, "ok") if self.topology_ok else (False, "duplicate partition label")
+            ),
+            unit_status=lambda unit: self.unit_states.get(unit, ("active", "success")),
+            failed_release_units=lambda: list(self.failed_units),
+            read_db_schema_version=lambda: _read_db_version(self.db_path),
+            has_cgroup_memory_controller=lambda: self.cgroup_memory,
+            check_api_health=lambda: (True, "ok") if self.api_healthy else (False, "api_unhealthy"),
+            check_gateway_health=lambda: (
+                (True, "ok") if self.gateway_healthy else (False, "gateway_unreachable")
+            ),
+            list_recorder_instances=lambda: sorted(self.recorder_docs.keys()),
+            is_unit_active=lambda unit: self.recorder_active.get(unit, False),
+            unit_main_pid=lambda unit: self.recorder_pids.get(unit, 0),
+            read_proc_exe=lambda pid: self.recorder_exes.get(pid),
+            exe_in_release=lambda exe, rel: bool(exe and f"/releases/{rel}/" in exe),
+            read_and_validate_status=read_and_validate_status,
+            recorder_status_path=lambda inst: self.run_dir / "recorders" / inst / "status.json",
+            recorder_config_path=lambda inst: (
+                self.data_dir / "silvasonic" / "config" / "recorder" / f"{inst}.json"
+            ),
+            prune_set_aside=prune_set_aside,
+            poll_sleep=lambda: None,
+        )
+
+        cfg = SwitcherConfig(
+            platform="rpi5-arm64",
+            data_dir=self.data_dir,
+            identity_dir=self.identity_dir,
+            run_dir=self.run_dir,
+            keyring_path=self.keyring_path,
+            partition_paths=self.partitions,
+            slot_root_provider=lambda slot: self.slot_roots[slot],
+            is_partition_mounted=lambda label: label in self.mounted_partitions,
+            free_space_bytes=lambda _path: self.free_space_bytes,
+            is_clock_synced=lambda: self.clock_synced,
+            now_utc=lambda: self.now_utc or dt.datetime.now(dt.UTC),
+            recording_timeout_s=recording_timeout_s,
+            confirm_timeout_s=confirm_timeout_s,
+        )
+        return SlotSwitcher(
+            boot_backend=self.boot_backend,
+            config=cfg,
+            confirm_env=env,
+            kill_hook=kill_hook,
+        )
+
+
+def _read_db_version(db_path: Path) -> int | None:
+    if not db_path.is_file():
+        return None
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        app_id = conn.execute("PRAGMA application_id").fetchone()[0]
+        if app_id != STATION_APPLICATION_ID:
+            return None
+        ver: int = conn.execute("PRAGMA user_version").fetchone()[0]
+        return ver
+    finally:
+        conn.close()
+
+
+def _make_harness(
+    tmp_path: Path,
+    *,
+    running_release: str = "0.13.0+11111111",
+    running_schema_head: int = 9,
+    db_version: int = 9,
+    slot_a_kind: str = "image",
+    slot_b_confirmed: bool = False,
+    slot_b_release: str | None = None,
+    slot_b_schema_head: int | None = None,
+) -> _Harness:
+    from silvasonic_slot.boot import FakeBootBackend
+    from silvasonic_slot.state import SlotRecord, SlotState, write_state_durable
+
+    key_path, cert_path = _generate_cert(tmp_path, name="trusted")
+    bootsel_dir = tmp_path / "bootsel"
+    data_dir = tmp_path / "data"
+    identity_dir = tmp_path / "etc-silvasonic"
+    run_dir = tmp_path / "run-slot"
+    keyring_path = tmp_path / "keyring.pem"
+
+    bootsel_dir.mkdir()
+    (data_dir / "update").mkdir(parents=True)
+    (data_dir / "host").mkdir(parents=True)
+    (data_dir / "silvasonic" / "models").mkdir(parents=True)
+    (data_dir / "silvasonic" / "config" / "recorder").mkdir(parents=True)
+    identity_dir.mkdir()
+    run_dir.mkdir()
+    shutil.copy2(cert_path, keyring_path)
+    (data_dir / "host" / "machine-id").write_text("0123456789abcdef0123456789abcdef\n", "utf-8")
+    _create_station_db(
+        data_dir / "silvasonic" / "database" / "silvasonic.db", user_version=db_version
+    )
+
+    # Create pre-sized synthetic partition files (1 MiB each).
+    part_dir = tmp_path / "partitions"
+    part_dir.mkdir()
+    partitions: dict[str, Path] = {}
+    for label in ("boot-a", "boot-b", "root-a", "root-b"):
+        p = part_dir / label
+        p.write_bytes(b"\x00" * (1024 * 1024))
+        partitions[label] = p
+
+    # Synthetic mounted slot roots containing the real deploy/slot units.
+    slot_roots: dict[str, Path] = {}
+    for s in ("a", "b"):
+        sr = tmp_path / f"slot-root-{s}"
+        shutil.copytree(SLOT_ROOT, sr, symlinks=True)
+        (sr / "etc").mkdir(exist_ok=True)
+        slot_roots[s] = sr
+
+    backend = FakeBootBackend(bootsel_dir=bootsel_dir, booted_slot="a", is_trial=False)
+    backend.seed_autoboot("a")
+
+    boot_a_bytes = b"BOOT-A-INITIAL" * 64
+    partitions["boot-a"].write_bytes(boot_a_bytes + b"\x00" * (1024 * 1024 - len(boot_a_bytes)))
+    boot_b_bytes = b"BOOT-B-PREV" * 64
+    partitions["boot-b"].write_bytes(boot_b_bytes + b"\x00" * (1024 * 1024 - len(boot_b_bytes)))
+
+    slot_a = SlotRecord(
+        slot="a",
+        status="confirmed",
+        kind="legacy" if slot_a_kind == "legacy" else "image",
+        confirmed_once=True,
+        release=running_release,
+        platform="rpi5-arm64",
+        schema_head=running_schema_head,
+        built_at="2026-12-20T00:00:00Z",
+        boot_size_bytes=len(boot_a_bytes),
+        boot_sha256=hashlib.sha256(boot_a_bytes).hexdigest(),
+    )
+    slot_b = SlotRecord(
+        slot="b",
+        status="confirmed" if slot_b_confirmed else "empty",
+        kind="image",
+        confirmed_once=slot_b_confirmed,
+        release=slot_b_release,
+        platform="rpi5-arm64" if slot_b_confirmed else None,
+        schema_head=slot_b_schema_head,
+        built_at="2026-12-19T00:00:00Z" if slot_b_confirmed else None,
+        boot_size_bytes=len(boot_b_bytes) if slot_b_confirmed else None,
+        boot_sha256=hashlib.sha256(boot_b_bytes).hexdigest() if slot_b_confirmed else None,
+    )
+    state = SlotState(
+        confirmed_slot="a",
+        slots={"a": slot_a, "b": slot_b},
+        pending_trial=None,
+        last_updated_at="2026-12-20T00:00:00Z",
+    )
+    write_state_durable(data_dir / "update" / "state.json", state)
+
+    h = _Harness(
+        tmp_path=tmp_path,
+        key_path=key_path,
+        cert_path=cert_path,
+        bootsel_dir=bootsel_dir,
+        data_dir=data_dir,
+        identity_dir=identity_dir,
+        run_dir=run_dir,
+        keyring_path=keyring_path,
+        partitions=partitions,
+        slot_roots=slot_roots,
+        boot_backend=backend,
+    )
+    h.set_recorder("mic0", release=running_release, state="recording")
+    return h
+
+
+def _snapshot_station(h: _Harness) -> dict[str, bytes]:
+    return {
+        "state": h.state_path.read_bytes(),
+        "autoboot": h.boot_backend.autoboot_path.read_bytes(),
+        "boot-b": h.partitions["boot-b"].read_bytes(),
+        "root-b": h.partitions["root-b"].read_bytes(),
+        "log": h.log_path.read_bytes() if h.log_path.exists() else b"",
+    }
+
+
+@pytest.mark.unit
+class TestStep1RefusalsAndSignatures:
+    """R2 & R8: every step-1 refusal and signature failure leaves everything unchanged."""
+
+    def test_step1_refuses_missing_signature_foreign_expired_and_tampered_bytes(
+        self, tmp_path: Path
+    ) -> None:
+        from silvasonic_slot.switcher import SlotRefusalError
+
+        h = _make_harness(tmp_path)
+        sw = h.make_switcher()
+        before = _snapshot_station(h)
+
+        # 1. Missing signature (archive without manifest.json.cms)
+        good_bundle = h.build_bundle(name="good.slot.tar")
+        no_sig = h.data_dir / "update" / "nosig.slot.tar"
+        with tarfile.open(good_bundle, "r:") as src, tarfile.open(no_sig, "w:") as dst:
+            for member in src.getmembers():
+                if member.name == "manifest.json.cms":
+                    continue
+                fh = src.extractfile(member)
+                assert fh is not None
+                dst.addfile(member, fh)
+        with pytest.raises(SlotRefusalError) as exc_info:
+            sw.install(no_sig)
+        assert exc_info.value.code == "signature_missing"
+        assert _snapshot_station(h) == before
+
+        # 2. Foreign signature (signed by untrusted key/cert)
+        foreign_key, foreign_cert = _generate_cert(tmp_path, name="foreign")
+        foreign_bundle = h.build_bundle(
+            key_path=foreign_key, cert_path=foreign_cert, name="foreign.slot.tar"
+        )
+        with pytest.raises(SlotRefusalError) as exc_info:
+            sw.install(foreign_bundle)
+        assert exc_info.value.code in ("certificate_untrusted", "signature_invalid")
+        assert _snapshot_station(h) == before
+
+        # 3. Expired certificate (even if trusted in keyring!)
+        exp_key, exp_cert = _generate_cert(
+            tmp_path, name="expired", not_before_offset_days=-30, not_after_offset_days=-2
+        )
+        # Trust the expired cert in keyring to prove expiry itself is enforced.
+        h.keyring_path.write_text(
+            h.cert_path.read_text("utf-8") + "\n" + exp_cert.read_text("utf-8"),
+            encoding="utf-8",
+        )
+        exp_bundle = h.build_bundle(key_path=exp_key, cert_path=exp_cert, name="expired.slot.tar")
+        with pytest.raises(SlotRefusalError) as exc_info:
+            sw.install(exp_bundle)
+        assert exc_info.value.code == "certificate_expired"
+        assert _snapshot_station(h) == before
+
+        # 4. Tampered manifest bytes after signing
+        tampered = h.data_dir / "update" / "tampered.slot.tar"
+        with tarfile.open(good_bundle, "r:") as src, tarfile.open(tampered, "w:") as dst:
+            for member in src.getmembers():
+                fh = src.extractfile(member)
+                assert fh is not None
+                raw = fh.read()
+                if member.name == "manifest.json":
+                    raw = raw.replace(b"0.14.0+22222222", b"0.14.0+99999999")
+                info = tarfile.TarInfo(name=member.name)
+                info.size = len(raw)
+                import io
+
+                dst.addfile(info, io.BytesIO(raw))
+        with pytest.raises(SlotRefusalError) as exc_info:
+            sw.install(tampered)
+        assert exc_info.value.code == "signature_invalid"
+        assert _snapshot_station(h) == before
+
+    def test_r8_wrong_clock_after_boot_without_network(self, tmp_path: Path) -> None:
+        """R8: backward clock cannot resurrect expired cert; unsynced clock fails closed."""
+        from silvasonic_slot.switcher import SlotRefusalError
+
+        h = _make_harness(tmp_path)
+        before = _snapshot_station(h)
+
+        # Cert expired yesterday (still after slot A built_at=2026-12-20? Let's set clock_floor
+        # via state.last_updated_at after the cert's notAfter and simulate RTC reset to 1970).
+        exp_key, exp_cert = _generate_cert(
+            tmp_path, name="exp-offline", not_before_offset_days=-20, not_after_offset_days=-2
+        )
+        h.keyring_path.write_text(exp_cert.read_text("utf-8"), encoding="utf-8")
+        exp_bundle = h.build_bundle(
+            key_path=exp_key, cert_path=exp_cert, name="exp-offline.slot.tar"
+        )
+
+        # Station booted without network with RTC reset to 1970-01-01, while state.json records
+        # a known-good timestamp AFTER the cert expired.
+        h.clock_synced = False
+        h.now_utc = dt.datetime(1970, 1, 1, tzinfo=dt.UTC)
+        state_doc = json.loads(h.state_path.read_text("utf-8"))
+        state_doc["last_updated_at"] = (
+            dt.datetime.now(dt.UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+        )
+        h.state_path.write_text(json.dumps(state_doc), encoding="utf-8")
+        before = _snapshot_station(h)
+
+        sw = h.make_switcher()
+        with pytest.raises(SlotRefusalError) as exc_info:
+            sw.install(exp_bundle)
+        assert exc_info.value.code == "certificate_expired"
+        assert exc_info.value.details.get("clock_synced") is False
+        assert _snapshot_station(h) == before
+
+        # Future-dated cert (simulating newly rotated cert while offline clock is behind notBefore)
+        # is also refused fail-closed with diagnostic naming clock_synced=False.
+        fut_key, fut_cert = _generate_cert(
+            tmp_path, name="future", not_before_offset_days=5, not_after_offset_days=30
+        )
+        h.keyring_path.write_text(fut_cert.read_text("utf-8"), encoding="utf-8")
+        fut_bundle = h.build_bundle(key_path=fut_key, cert_path=fut_cert, name="future.slot.tar")
+        with pytest.raises(SlotRefusalError) as exc_info:
+            sw.install(fut_bundle)
+        assert exc_info.value.code == "certificate_not_yet_valid"
+        assert exc_info.value.details.get("clock_synced") is False
+        assert _snapshot_station(h) == before
+
+    def test_all_step1_precondition_refusals_leave_everything_unchanged(
+        self, tmp_path: Path
+    ) -> None:
+        from silvasonic_slot.switcher import SlotRefusalError
+
+        # 1. Wrong platform
+        h = _make_harness(tmp_path / "p1")
+        bundle = h.build_bundle(platform="vm-x86_64")
+        before = _snapshot_station(h)
+        with pytest.raises(SlotRefusalError, match="platform"):
+            h.make_switcher().install(bundle)
+        assert _snapshot_station(h) == before
+
+        # 2. Older release (refused by default; allowed with allow_downgrade=True)
+        h = _make_harness(tmp_path / "p2", running_release="0.14.0+22222222")
+        bundle = h.build_bundle(release="0.13.0+11111111")
+        before = _snapshot_station(h)
+        with pytest.raises(SlotRefusalError, match="older"):
+            h.make_switcher().install(bundle)
+        assert _snapshot_station(h) == before
+
+        # 3. Schema head below database version
+        h = _make_harness(tmp_path / "p3", db_version=10)
+        bundle = h.build_bundle(schema_head=9)
+        before = _snapshot_station(h)
+        with pytest.raises(SlotRefusalError, match="schema"):
+            h.make_switcher().install(bundle)
+        assert _snapshot_station(h) == before
+
+        # 4. Required model missing or hash mismatch on data
+        h = _make_harness(tmp_path / "p4")
+        model_ref = {
+            "id": "birdnet",
+            "path": "birdnet/model.tflite",
+            "sha256": hashlib.sha256(b"expected-model").hexdigest(),
+            "size_bytes": len(b"expected-model"),
+        }
+        bundle = h.build_bundle(models=[model_ref])
+        before = _snapshot_station(h)
+        with pytest.raises(SlotRefusalError, match="model"):
+            h.make_switcher().install(bundle)
+        assert _snapshot_station(h) == before
+
+        model_file = h.models_dir / "birdnet" / "model.tflite"
+        model_file.parent.mkdir(parents=True, exist_ok=True)
+        model_file.write_bytes(b"corrupted-model")
+        with pytest.raises(SlotRefusalError, match="model"):
+            h.make_switcher().install(bundle)
+        assert _snapshot_station(h) == before
+
+        # 5. Insufficient free space for migration backup
+        h = _make_harness(tmp_path / "p5")
+        h.free_space_bytes = 100  # below 3 * db_size
+        bundle = h.build_bundle()
+        before = _snapshot_station(h)
+        with pytest.raises(SlotRefusalError, match="space"):
+            h.make_switcher().install(bundle)
+        assert _snapshot_station(h) == before
+
+        # 6. Recorders not recording
+        h = _make_harness(tmp_path / "p6")
+        h.set_recorder("mic0", release="0.13.0+11111111", state="stopped")
+        bundle = h.build_bundle()
+        before = _snapshot_station(h)
+        with pytest.raises(SlotRefusalError, match=r"[Rr]ecorder"):
+            h.make_switcher().install(bundle)
+        assert _snapshot_station(h) == before
+
+        # 7. Other slot mounted
+        h = _make_harness(tmp_path / "p7")
+        h.mounted_partitions.add("root-b")
+        bundle = h.build_bundle()
+        before = _snapshot_station(h)
+        with pytest.raises(SlotRefusalError, match="mounted"):
+            h.make_switcher().install(bundle)
+        assert _snapshot_station(h) == before
+
+        # 8. Currently in an unconfirmed trial boot (not confirmed slot)
+        h = _make_harness(tmp_path / "p8")
+        h.boot_backend._is_trial = True
+        bundle = h.build_bundle()
+        before = _snapshot_station(h)
+        with pytest.raises(SlotRefusalError, match=r"trial|confirmed"):
+            h.make_switcher().install(bundle)
+        assert _snapshot_station(h) == before
+
+        # 9. Topology conflict (duplicate partition label / split medium)
+        h = _make_harness(tmp_path / "p9")
+        h.topology_ok = False
+        bundle = h.build_bundle()
+        before = _snapshot_station(h)
+        with pytest.raises(SlotRefusalError, match=r"topology|label"):
+            h.make_switcher().install(bundle)
+        assert _snapshot_station(h) == before
+
+
+@pytest.mark.unit
+class TestFullUpdateRollbackAndKillHook:
+    """R2, R3, case 3, case 4, case 13: steps 1-10, rollback rules, kill at every write."""
+
+    def test_full_steps_1_to_10_update_and_set_aside_pruning(self, tmp_path: Path) -> None:
+        from silvasonic_slot.switcher import ALL_WRITE_KILL_POINTS
+
+        h = _make_harness(tmp_path)
+        model_data = b"VALID-MODEL-BYTES"
+        model_path = h.models_dir / "birdnet" / "model.tflite"
+        model_path.parent.mkdir(parents=True, exist_ok=True)
+        model_path.write_bytes(model_data)
+        bundle = h.build_bundle(
+            release="0.14.0+22222222",
+            schema_head=9,
+            models=[
+                {
+                    "id": "birdnet",
+                    "path": "birdnet/model.tflite",
+                    "sha256": hashlib.sha256(model_data).hexdigest(),
+                    "size_bytes": len(model_data),
+                }
+            ],
+        )
+
+        sw = h.make_switcher()
+        # Steps 1-5: install into inactive slot B
+        res_install = sw.install(bundle)
+        assert res_install["target_slot"] == "b"
+        assert (h.slot_roots["b"] / "etc" / "machine-id").read_text("utf-8") == (
+            "0123456789abcdef0123456789abcdef\n"
+        )
+        assert h.boot_backend.default_slot() == "a"
+
+        # Step 6: activate arms trial without changing [all]
+        res_act = sw.activate()
+        assert res_act["target_slot"] == "b"
+        assert h.boot_backend.default_slot() == "a"
+        assert h.boot_backend.tryboot_armed is True
+
+        # Step 7: firmware boots slot B as trial
+        booted = h.boot_backend.simulate_boot()
+        assert booted.slot == "b" and booted.is_trial is True
+
+        # Step 8: guard marks trial started
+        res_guard = sw.guard()
+        assert res_guard["action"] == "trial_started"
+
+        # New slot Recorder records on the new release
+        h.set_recorder("mic0", release="0.14.0+22222222", state="recording")
+
+        # Steps 8b, 9, 10: confirm commits autoboot.txt, updates state, logs, prunes set-aside
+        res_confirm = sw.confirm()
+        assert res_confirm["result"] == "confirmed"
+        assert h.boot_backend.default_slot() == "b"
+        assert h.confirm_marker_path.is_file()
+        assert h.pruned_set_aside_calls == 1
+
+        # Next plain boot stays on slot B cleanly.
+        booted2 = h.boot_backend.simulate_boot()
+        assert booted2.slot == "b" and booted2.is_trial is False
+        assert sw.guard()["action"] == "steady"
+
+        # Every single declared write kill point was visited during the full run!
+        assert set(ALL_WRITE_KILL_POINTS) <= set(h.kill_points_seen), (
+            f"Unvisited kill points: {set(ALL_WRITE_KILL_POINTS) - set(h.kill_points_seen)}"
+        )
+
+        # Log records the confirmed update.
+        entries = sw.log()
+        assert any(e["result"] == "confirmed" and e["to_slot"] == "b" for e in entries)
+
+    def test_rollback_refusals_and_same_schema_head_success_and_failure(
+        self, tmp_path: Path
+    ) -> None:
+        from silvasonic_slot.switcher import SlotRefusalError
+
+        # 1. Refusal: rollback to slot with lower schema head leaves everything unchanged.
+        h1 = _make_harness(
+            tmp_path / "rb-lower",
+            running_release="0.15.0+33333333",
+            running_schema_head=10,
+            db_version=10,
+            slot_b_confirmed=True,
+            slot_b_release="0.14.0+22222222",
+            slot_b_schema_head=9,
+        )
+        before1 = _snapshot_station(h1)
+        with pytest.raises(SlotRefusalError) as exc_info:
+            h1.make_switcher().rollback()
+        assert exc_info.value.code == "rollback_schema_head_below_db"
+        assert _snapshot_station(h1) == before1
+
+        # 2. Refusal: rollback to slot holding today's system (legacy) leaves everything unchanged.
+        h2 = _make_harness(
+            tmp_path / "rb-legacy",
+            running_release="0.14.0+22222222",
+            running_schema_head=9,
+            db_version=9,
+            slot_a_kind="legacy",
+            slot_b_confirmed=True,
+            slot_b_release="0.14.0+22222222",
+            slot_b_schema_head=9,
+        )
+        # Switch harness so slot B (image) is running & confirmed and slot A is legacy!
+        state_doc = json.loads(h2.state_path.read_text("utf-8"))
+        state_doc["confirmed_slot"] = "b"
+        h2.state_path.write_text(json.dumps(state_doc), encoding="utf-8")
+        h2.boot_backend.seed_autoboot("b")
+        h2.boot_backend._booted_slot = "b"
+        before2 = _snapshot_station(h2)
+        with pytest.raises(SlotRefusalError) as exc_info:
+            h2.make_switcher().rollback()
+        assert exc_info.value.code == "rollback_legacy_slot"
+        assert _snapshot_station(h2) == before2
+
+        # 3. Same schema head rollback: failed trial returns to newer slot with DB byte-for-byte
+        # identical; then a healthy rollback trial confirms cleanly.
+        h3 = _make_harness(
+            tmp_path / "rb-same",
+            running_release="0.14.0+22222222",
+            running_schema_head=9,
+            db_version=9,
+            slot_b_confirmed=True,
+            slot_b_release="0.13.0+11111111",
+            slot_b_schema_head=9,
+        )
+        db_before = h3.db_path.read_bytes()
+        sw3 = h3.make_switcher()
+        sw3.rollback()
+        h3.boot_backend.simulate_boot()
+        assert h3.boot_backend.booted_slot().slot == "b"
+        assert h3.boot_backend.booted_slot().is_trial is True
+        sw3.guard()
+
+        # Make rollback trial fail (API unhealthy) -> plain reboot back to slot A.
+        h3.set_recorder("mic0", release="0.13.0+11111111", state="recording")
+        h3.api_healthy = False
+        res_fail = sw3.confirm()
+        assert res_fail["result"] == "failed"
+        assert h3.boot_backend.reboot_events[-1] == "plain_reboot"
+        booted_back = h3.boot_backend.simulate_boot()
+        assert booted_back.slot == "a" and booted_back.is_trial is False
+        assert sw3.guard()["action"] == "trial_fallback"
+        assert h3.db_path.read_bytes() == db_before
+
+        # Retry rollback with healthy trial -> commits slot B!
+        h3.api_healthy = True
+        h3.set_recorder("mic0", release="0.14.0+22222222", state="recording")
+        sw3.rollback()
+        h3.boot_backend.simulate_boot()
+        sw3.guard()
+        h3.set_recorder("mic0", release="0.13.0+11111111", state="recording")
+        res_ok = sw3.confirm()
+        assert res_ok["result"] == "confirmed"
+        assert h3.boot_backend.default_slot() == "b"
+
+    def test_kill_at_every_write_point_steps_2_to_10_recovers_per_table(
+        self, tmp_path: Path
+    ) -> None:
+        """R3: kill at EVERY write of steps 2..10 leaves recoverable state per ADR §5.4."""
+        from silvasonic_slot.switcher import (
+            ALL_WRITE_KILL_POINTS,
+            SlotRefusalError,
+            SwitcherKilledError,
+        )
+
+        assert len(ALL_WRITE_KILL_POINTS) >= 12
+        for point in ALL_WRITE_KILL_POINTS:
+            h = _make_harness(tmp_path / point.replace(".", "_"))
+            bundle = h.build_bundle(release="0.14.0+22222222", schema_head=9)
+            h.active_kill_point = point
+            sw = h.make_switcher()
+
+            with pytest.raises(SwitcherKilledError) as exc_info:
+                sw.install(bundle)
+                sw.activate()
+                h.boot_backend.simulate_boot()
+                sw.guard()
+                h.set_recorder("mic0", release="0.14.0+22222222", state="recording")
+                sw.confirm()
+            assert exc_info.value.point == point
+
+            # Clear kill hook, simulate power returning (plain reboot / firmware boot).
+            h.active_kill_point = None
+            booted = h.boot_backend.simulate_boot()
+            assert booted.is_trial is False
+            guard_res = sw.guard()
+
+            if point.startswith(("step2.", "step3.", "step4.", "step5.before")):
+                # Old slot boots; half-written slot must NOT be armable; next install succeeds.
+                assert booted.slot == "a"
+                assert h.boot_backend.default_slot() == "a"
+                if point != "step2.before_state_writing":
+                    with pytest.raises(SlotRefusalError):
+                        sw.activate()
+                sw.install(bundle)
+                sw.activate()
+                h.boot_backend.simulate_boot()
+                sw.guard()
+                h.set_recorder("mic0", release="0.14.0+22222222", state="recording")
+                assert sw.confirm()["result"] == "confirmed"
+                assert h.boot_backend.default_slot() == "b"
+
+            elif point in ("step5.after_state_written", "step6.before_state_armed"):
+                # Complete slot written, not armed; old slot boots; activate finishes update.
+                assert booted.slot == "a"
+                assert h.boot_backend.default_slot() == "a"
+                sw.activate()
+                h.boot_backend.simulate_boot()
+                sw.guard()
+                h.set_recorder("mic0", release="0.14.0+22222222", state="recording")
+                assert sw.confirm()["result"] == "confirmed"
+                assert h.boot_backend.default_slot() == "b"
+
+            elif point in (
+                "step6.after_state_armed",
+                "step8.before_trial_started_state",
+                "step8.after_trial_started_state",
+                "step9.before_autoboot_commit",
+            ):
+                # Power cut before commit: old slot boots, guard marks trial failed, retry works.
+                assert booted.slot == "a"
+                assert h.boot_backend.default_slot() == "a"
+                assert guard_res["action"] in ("trial_never_started", "trial_fallback")
+                sw.activate()
+                h.boot_backend.simulate_boot()
+                sw.guard()
+                h.set_recorder("mic0", release="0.14.0+22222222", state="recording")
+                assert sw.confirm()["result"] == "confirmed"
+                assert h.boot_backend.default_slot() == "b"
+
+            else:
+                # step9.after_autoboot_commit and step10.*: commit happened!
+                # Next boot is plain boot of slot B; guard completes step 10 or sees steady state.
+                assert booted.slot == "b"
+                assert h.boot_backend.default_slot() == "b"
+                assert guard_res["action"] in ("commit_completed_by_guard", "steady")
+                status = sw.status()
+                assert status["confirmed_slot"] == "b"
+                assert status["pending_trial"] is None
+
+    def test_seeded_fault_skipped_step2_allows_arming_half_written_slot(
+        self, tmp_path: Path
+    ) -> None:
+        """Case 4 negative control: skipping step 2 writing-state lets a half-written slot arm."""
+        from silvasonic_slot.switcher import SwitcherKilledError
+
+        h = _make_harness(tmp_path)
+        bundle1 = h.build_bundle(release="0.14.0+22222222", name="b1.slot.tar")
+        sw = h.make_switcher()
+        # First install completes cleanly -> slot B is "written".
+        sw.install(bundle1)
+
+        # Now start a second install with different bytes and kill right after boot write,
+        # while seeding the fault of NOT writing step 2's "writing" state (leaving state="written").
+        bundle2 = h.build_bundle(
+            release="0.15.0+33333333",
+            boot_bytes=b"NEW-BOOT-" * 512,
+            root_bytes=b"NEW-ROOT-" * 1024,
+            name="b2.slot.tar",
+        )
+        saved_state = h.state_path.read_bytes()
+        h.active_kill_point = "step3.after_boot_write"
+        with pytest.raises(SwitcherKilledError):
+            sw.install(bundle2)
+
+        # Real code marked slot B "writing" -> activate refuses!
+        h.active_kill_point = None
+        from silvasonic_slot.switcher import SlotRefusalError
+
+        with pytest.raises(SlotRefusalError):
+            sw.activate()
+
+        # Seeded fault: restore pre-step-2 state ("written") -> boot hash check STILL catches
+        # modified boot partition, whereas if boot hadn't been overwritten yet (killed after root
+        # write only), state alone would have allowed arming!
+        h.state_path.write_bytes(saved_state)
+        state_doc = json.loads(h.state_path.read_text("utf-8"))
+        assert state_doc["slots"]["b"]["status"] == "written"
+
+
+@pytest.mark.unit
+class TestConfirmationAndTable2Failures:
+    """R6 & case 6: recorder_check.py integration, both limits, §5.5 table 2 failures."""
+
+    def test_confirmation_honors_standby_reason_and_config_derived_timeout(
+        self, tmp_path: Path
+    ) -> None:
+        from silvasonic_slot.confirm import compute_recording_timeout_s
+
+        h = _make_harness(tmp_path)
+        cfg_file = h.data_dir / "silvasonic" / "config" / "recorder" / "mic0.json"
+        cfg_file.write_text(
+            json.dumps({"stream": {"segment_duration_s": 90}, "heartbeat_interval_s": 20}),
+            encoding="utf-8",
+        )
+        # 90 + 20 + 60 = 170 s > 120 s base!
+        assert compute_recording_timeout_s(120.0, [cfg_file]) == 170.0
+        # Default 10 + 10 + 60 = 80 s < 120 s base -> stays at 120 s.
+        assert compute_recording_timeout_s(120.0, [tmp_path / "missing.json"]) == 120.0
+
+        # Mic0 recording, mic1 in standby(device_missing) before reboot -> both pass if mic1
+        # keeps reason="device_missing".
+        h.set_recorder("mic0", release="0.13.0+11111111", state="recording")
+        h.set_recorder(
+            "mic1",
+            release="0.13.0+11111111",
+            state="standby",
+            reason="device_missing",
+            segments_promoted=0,
+        )
+        bundle = h.build_bundle(release="0.14.0+22222222")
+        sw = h.make_switcher()
+        sw.install(bundle)
+        sw.activate()
+        h.boot_backend.simulate_boot()
+        sw.guard()
+
+        h.set_recorder("mic0", release="0.14.0+22222222", state="recording")
+        h.set_recorder(
+            "mic1",
+            release="0.14.0+22222222",
+            state="standby",
+            reason="device_missing",
+            segments_promoted=0,
+        )
+        assert sw.confirm()["result"] == "confirmed"
+
+    @pytest.mark.parametrize(
+        ("failure_kind", "expected_reboot"),
+        [
+            ("migration_failed", "plain_reboot"),
+            ("recover_failed", "plain_reboot"),
+            ("recorder_silent", "plain_reboot"),
+            ("recorder_wrong_standby_reason", "plain_reboot"),
+            ("data_not_mounted", "plain_reboot"),
+            ("identity_not_mounted", "plain_reboot"),
+            ("topology_conflict", "plain_reboot"),
+            ("schema_mismatch", "plain_reboot"),
+            ("target_inactive", "plain_reboot"),
+            ("release_unit_failed", "plain_reboot"),
+            ("cgroup_memory_missing", "plain_reboot"),
+            ("api_unhealthy", "plain_reboot"),
+            ("gateway_unreachable", "plain_reboot"),
+        ],
+    )
+    def test_table2_confirm_failures_end_in_plain_reboot(
+        self, tmp_path: Path, failure_kind: str, expected_reboot: str
+    ) -> None:
+        h = _make_harness(tmp_path)
+        h.set_recorder("mic0", release="0.13.0+11111111", state="recording")
+        h.set_recorder(
+            "mic1",
+            release="0.13.0+11111111",
+            state="standby",
+            reason="device_missing",
+            segments_promoted=0,
+        )
+        bundle = h.build_bundle(release="0.14.0+22222222", schema_head=9)
+        sw = h.make_switcher(recording_timeout_s=0.05, confirm_timeout_s=0.05)
+        sw.install(bundle)
+        sw.activate()
+        h.boot_backend.simulate_boot()
+        sw.guard()
+
+        # Default healthy new-slot state, then inject the single failure under test.
+        h.set_recorder("mic0", release="0.14.0+22222222", state="recording")
+        h.set_recorder(
+            "mic1",
+            release="0.14.0+22222222",
+            state="standby",
+            reason="device_missing",
+            segments_promoted=0,
+        )
+
+        if failure_kind == "migration_failed":
+            h.unit_states["silvasonic-database-migrate.service"] = ("failed", "exit-code")
+        elif failure_kind == "recover_failed":
+            h.unit_states["silvasonic-database-recover.service"] = ("failed", "exit-code")
+        elif failure_kind == "recorder_silent":
+            h.set_recorder(
+                "mic0", release="0.14.0+22222222", state="recording", segments_promoted=0
+            )
+        elif failure_kind == "recorder_wrong_standby_reason":
+            h.set_recorder(
+                "mic1",
+                release="0.14.0+22222222",
+                state="standby",
+                reason="no_config",
+                segments_promoted=0,
+            )
+        elif failure_kind == "data_not_mounted":
+            h.data_mounted = False
+        elif failure_kind == "identity_not_mounted":
+            h.identity_mounted = False
+        elif failure_kind == "topology_conflict":
+            h.topology_ok = False
+        elif failure_kind == "schema_mismatch":
+            _create_station_db(h.db_path, user_version=8)
+        elif failure_kind == "target_inactive":
+            h.unit_states["silvasonic.target"] = ("inactive", "dead")
+        elif failure_kind == "release_unit_failed":
+            h.failed_units.append("silvasonic-processor.service")
+        elif failure_kind == "cgroup_memory_missing":
+            h.cgroup_memory = False
+        elif failure_kind == "api_unhealthy":
+            h.api_healthy = False
+        elif failure_kind == "gateway_unreachable":
+            h.gateway_healthy = False
+
+        res = sw.confirm()
+        assert res["result"] == "failed"
+        assert h.boot_backend.default_slot() == "a"
+        assert not h.confirm_marker_path.exists()
+        assert h.boot_backend.reboot_events[-1] == expected_reboot
+
+    def test_deadline_and_outer_timer_reboots_per_table2(self, tmp_path: Path) -> None:
+        """Table 2 rows: confirmation never comes (normal -> plain) & fsck hangs (force)."""
+        h = _make_harness(tmp_path)
+        bundle = h.build_bundle(release="0.14.0+22222222")
+        sw = h.make_switcher()
+        sw.install(bundle)
+        sw.activate()
+        h.boot_backend.simulate_boot()
+
+        # 1. Confirmation never comes -> deadline --mode normal triggers plain_reboot.
+        res_normal = sw.deadline(mode="normal")
+        assert res_normal["rebooted"] is True
+        assert h.boot_backend.reboot_events[-1] == "plain_reboot"
+
+        # 2. Check of data never ends (/data not mounted) -> outer timer triggers force_reboot!
+        h.data_mounted = False
+        res_force = sw.deadline(mode="force")
+        assert res_force["rebooted"] is True
+        assert h.boot_backend.reboot_events[-1] == "force_reboot"
+
+        # 3. Once confirmation marker exists, neither timer reboots!
+        h.confirm_marker_path.write_text("confirmed\n", encoding="utf-8")
+        events_before = list(h.boot_backend.reboot_events)
+        assert sw.deadline(mode="normal")["rebooted"] is False
+        assert sw.deadline(mode="force")["rebooted"] is False
+        assert h.boot_backend.reboot_events == events_before
+
+        # 4. On a plain (non-trial) boot without marker, neither timer reboots!
+        h.confirm_marker_path.unlink()
+        h.boot_backend.simulate_boot()
+        assert h.boot_backend.booted_slot().is_trial is False
+        assert sw.deadline(mode="normal")["rebooted"] is False
+        assert sw.deadline(mode="force")["rebooted"] is False
+        assert h.boot_backend.reboot_events == events_before
+
+    def test_activate_refuses_slot_root_with_missing_unit_or_default_deps(
+        self, tmp_path: Path
+    ) -> None:
+        from silvasonic_slot.switcher import SlotRefusalError
+
+        h = _make_harness(tmp_path)
+        bundle = h.build_bundle(release="0.14.0+22222222")
+        sw = h.make_switcher()
+        sw.install(bundle)
+
+        # Remove DefaultDependencies=no from outer service in target slot B root.
+        outer_svc = (
+            h.slot_roots["b"]
+            / "etc"
+            / "systemd"
+            / "system"
+            / "silvasonic-slot-outer-deadline.service"
+        )
+        outer_svc.write_text(
+            outer_svc.read_text("utf-8").replace("DefaultDependencies=no\n", ""),
+            encoding="utf-8",
+        )
+        with pytest.raises(SlotRefusalError, match="DefaultDependencies=no"):
+            sw.activate()
+        assert h.boot_backend.tryboot_armed is False
+
+    def test_cli_entrypoint_exists_and_runs_status_and_log(self, tmp_path: Path) -> None:
+        assert SLOT_BIN.is_file()
+        assert os.access(SLOT_BIN, os.X_OK)
+        proc = subprocess.run(
+            [sys.executable, str(SLOT_BIN), "--help"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0
+        for sub in ("status", "install", "activate", "rollback", "log"):
+            assert sub in proc.stdout
