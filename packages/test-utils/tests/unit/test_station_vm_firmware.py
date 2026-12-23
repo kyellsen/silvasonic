@@ -20,7 +20,6 @@ from __future__ import annotations
 import struct
 import subprocess
 import sys
-import tempfile
 import uuid
 import zlib
 from pathlib import Path
@@ -43,6 +42,7 @@ from silvasonic.test_utils.station_vm.firmware import (
     BootloaderError,
     FirmwareStateMachine,
     build_dt_initramfs_overlay,
+    make_short_socket_dir,
     parse_autoboot_txt,
     parse_config_txt,
     patch_fdt_bootloader_chosen,
@@ -115,9 +115,7 @@ def _make_gpt_disk(
         fh.write(hdr(backup_lba, 1, backup_arr))
 
 
-def _format_fat(
-    disk: Path, *, first_lba: int, sector_count: int, files: dict[str, bytes]
-) -> None:
+def _format_fat(disk: Path, *, first_lba: int, sector_count: int, files: dict[str, bytes]) -> None:
     part = disk.with_suffix(f".p{first_lba}.fat")
     with part.open("wb") as fh:
         fh.truncate(sector_count * _SECTOR)
@@ -152,10 +150,31 @@ def _build_ab_gpt_disk(
         disk,
         total_sectors=32768,
         partitions=[
-            (1, _BASIC_DATA, "00000000-0000-0000-0000-000000000001", 2048, 2048 + p_sec - 1, "bootsel"),
+            (
+                1,
+                _BASIC_DATA,
+                "00000000-0000-0000-0000-000000000001",
+                2048,
+                2048 + p_sec - 1,
+                "bootsel",
+            ),
             (2, _LINUX_FS, "00000000-0000-0000-0000-000000000002", 6144, 8191, "data"),
-            (3, _BASIC_DATA, "00000000-0000-0000-0000-000000000003", 8192, 8192 + p_sec - 1, "boot-a"),
-            (4, _BASIC_DATA, "00000000-0000-0000-0000-000000000004", 12288, 12288 + p_sec - 1, "boot-b"),
+            (
+                3,
+                _BASIC_DATA,
+                "00000000-0000-0000-0000-000000000003",
+                8192,
+                8192 + p_sec - 1,
+                "boot-a",
+            ),
+            (
+                4,
+                _BASIC_DATA,
+                "00000000-0000-0000-0000-000000000004",
+                12288,
+                12288 + p_sec - 1,
+                "boot-b",
+            ),
             (5, _LINUX_FS, "00000000-0000-0000-0000-000000000005", 16384, 20479, "root-a"),
             (6, _LINUX_FS, "00000000-0000-0000-0000-000000000006", 20480, 24575, "root-b"),
         ],
@@ -174,17 +193,19 @@ def _build_ab_gpt_disk(
         "config.txt": default_cfg,
         "vmlinuz": b"KERNEL_A_B_SHARED_BYTES",
         "initrd.img": b"INITRD_A_B_SHARED_BYTES",
-        "cmdline-a.txt": b"root=PARTLABEL=root-a ro panic=10 watchdog.open_timeout=120 silvasonic.slot=a\n",
-        "cmdline-b.txt": b"root=PARTLABEL=root-b ro panic=10 watchdog.open_timeout=120 silvasonic.slot=b\n",
+        "cmdline-a.txt": (
+            b"root=PARTLABEL=root-a ro panic=10 watchdog.open_timeout=120 silvasonic.slot=a\n"
+        ),
+        "cmdline-b.txt": (
+            b"root=PARTLABEL=root-b ro panic=10 watchdog.open_timeout=120 silvasonic.slot=b\n"
+        ),
     }
     _format_fat(
         disk,
         first_lba=2048,
         sector_count=p_sec,
         files=(
-            {"autoboot.txt": render_autoboot_txt(3, 4)}
-            if bootsel_files is None
-            else bootsel_files
+            {"autoboot.txt": render_autoboot_txt(3, 4)} if bootsel_files is None else bootsel_files
         ),
     )
     _format_fat(
@@ -363,19 +384,20 @@ class TestResolveBootPlanOnFabricatedImages:
     def test_unreadable_corrupt_autoboot_fat_chain_falls_back_to_partition_walk(
         self, tmp_path: Path
     ) -> None:
+        # Multi-cluster autoboot.txt whose FAT cluster chain is corrupted into a self-loop.
         disk = _build_ab_gpt_disk(
             tmp_path / "corrupt_autoboot.raw",
-            bootsel_files={"autoboot.txt": b"[all]\nboot_partition=4\n" + b"# " * 200},
+            bootsel_files={"autoboot.txt": b"[all]\nboot_partition=4\n" + b"# " * 2048},
         )
-        # Corrupt bootsel's FAT table into self-loops so reading autoboot.txt raises FatError.
         with disk.open("r+b") as fh:
             part_off = 2048 * _SECTOR
             fh.seek(part_off)
             bpb = fh.read(512)
             bps = struct.unpack_from("<H", bpb, 11)[0]
             rsvd = struct.unpack_from("<H", bpb, 14)[0]
+            # Corrupt FAT12 entries for clusters 2..9 to self-loops (cluster N -> N).
             fh.seek(part_off + rsvd * bps + 3)
-            fh.write(b"\x02\x00\x00" * 10)
+            fh.write(b"\x02\x30\x00\x04\x50\x00\x06\x70\x00")
         plan = resolve_boot_plan(disk, tryboot=False)
         assert plan.partition_index == 3
         assert plan.selection_source == "partition_walk"
@@ -427,7 +449,7 @@ class TestResolveBootPlanOnFabricatedImages:
                 "cmdline.txt": b"root=PARTLABEL=root-a\n",
             },
         )
-        with pytest.raises(BootloaderError, match="missing.img"):
+        with pytest.raises(BootloaderError, match=r"missing\.img"):
             resolve_boot_plan(missing_initrd, tryboot=False)
 
         # Binary garbage cmdline file rejected.
@@ -503,7 +525,7 @@ class TestTrybootStateMachineAndGuestChannel:
 
         # Live Unix-socket round-trip between host BootctlServer and guest FirmwareBootClient.
         assert BOOTCTL_PORT_NAME == "org.silvasonic.bootctl"
-        with tempfile.TemporaryDirectory(dir=tmp_path, prefix="bc-") as td:
+        with make_short_socket_dir(prefix="bc-") as td:
             sock_path = Path(td) / "bootctl.sock"
             assert len(str(sock_path)) <= 107
             server = BootctlServer(sock_path)
@@ -563,8 +585,8 @@ class TestDeviceTreeEncodingOverlayAndFdtPatcher:
         client = FirmwareBootClient(bootloader_dir=dt_dir)
         state = client.read_booted_state()
         assert state == BootedState(partition=4, tryboot=True)
-        assert PI_BOOTLOADER_DT_DIR == Path("/proc/device-tree/chosen/bootloader")
-        assert VM_BOOTLOADER_DT_DIR == Path("/run/silvasonic-dt/chosen/bootloader")
+        assert str(PI_BOOTLOADER_DT_DIR) == "/proc/device-tree/chosen/bootloader"
+        assert str(VM_BOOTLOADER_DT_DIR) == "/run/silvasonic-dt/chosen/bootloader"
 
     def test_non_dt_initramfs_overlay_builds_valid_newc_cpio_and_posix_scripts(self) -> None:
         cpio = build_dt_initramfs_overlay(partition=4, tryboot=True)
