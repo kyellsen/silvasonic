@@ -302,6 +302,11 @@ class TestRootlessDataImageAndDiskAssembly:
             "gid": 0,
             "mode": 0o600,
         }
+        assert _stat_ext4_inode(data_img, "/host/ssh/authorized_keys/root") == {
+            "uid": 0,
+            "gid": 0,
+            "mode": 0o644,
+        }
         assert _stat_ext4_inode(data_img, "/host/machine-id") == {
             "uid": 0,
             "gid": 0,
@@ -764,3 +769,196 @@ class TestNegativeBundlesAndEvaluators:
             )
             assert changed_key != base_key, f"editing {path.name} did not change rehearsal key"
             path.write_text(original, encoding="utf-8")
+
+    def test_m2_l3_case2_host_keys_wifi_regdom_machine_id_and_sshd_policy(self) -> None:
+        """M2 & L3: served host keys, iw reg get domain, non-default machine-id, 50-silvasonic."""
+        from silvasonic.test_utils.station_vm.slot_rehearsal import (
+            evaluate_sshd_effective_policy,
+            parse_iw_reg_country,
+            render_vm_sshd_dropin,
+        )
+
+        # L3: 10-vm.conf must NOT shadow AuthorizedKeysFile or HostKey from 50-silvasonic.conf.
+        vm_ssh_conf = render_vm_sshd_dropin()
+        assert "AuthorizedKeysFile" not in vm_ssh_conf
+        assert "HostKey" not in vm_ssh_conf
+
+        # L3: effective sshd -T check catches missing image HostKey or AuthorizedKeysFile.
+        good_sshd_t = (
+            "hostkey /data/host/ssh/ssh_host_ed25519_key\n"
+            "hostkey /data/host/ssh/ssh_host_ecdsa_key\n"
+            "hostkey /data/host/ssh/ssh_host_rsa_key\n"
+            "authorizedkeysfile /data/host/ssh/authorized_keys/%u\n"
+        )
+        assert evaluate_sshd_effective_policy(good_sshd_t) == []
+        bad_sshd_t = (
+            "hostkey /etc/ssh/ssh_host_ed25519_key\nauthorizedkeysfile .ssh/authorized_keys\n"
+        )
+        sshd_findings = evaluate_sshd_effective_policy(bad_sshd_t)
+        assert any("HostKey" in f for f in sshd_findings)
+        assert any("AuthorizedKeysFile" in f for f in sshd_findings)
+
+        # M2: iw reg get parser extracts global regulatory domain.
+        assert parse_iw_reg_country("global\ncountry DE: DFS-ETSI\n\t(2400 - 2483 @ 40)\n") == "DE"
+        assert parse_iw_reg_country("global\ncountry 00: DFS-UNSET\n") == "00"
+        assert parse_iw_reg_country("no regdom here\n") is None
+
+        non_default_mid = "fedcba9876543210fedcba9876543210"
+        default_keys = {"ssh-ed25519": "ssh-ed25519 AAAADEFAULT"}
+        slot_a_keys = {"ssh-ed25519": "ssh-ed25519 AAAACASE2NEW"}
+        obs_a: dict[str, Any] = {
+            "station_id": "11111111-2222-3333-4444-555555555555",
+            "data_root_marker": "data-ok",
+            "update_marker": "upd-ok",
+            "wifi_profile": "case2-wifi.nmconnection",
+            "nm_state_marker": "nm-ok",
+            "rfkill_marker": "rf-ok",
+            "wifi_country": "DE",
+            "wifi_country_default": "00",
+            "wifi_country_effective": "DE",
+            "ssh_default_host_keys": default_keys,
+            "ssh_served_host_keys": slot_a_keys,
+            "home_marker": "home-ok",
+            "hostname": "silvasonic-case2",
+            "timezone_file": "Europe/Berlin",
+            "default_machine_id": DEFAULT_MACHINE_ID,
+            "machine_id": non_default_mid,
+            "boot_id": "boot-id-slot-a",
+            "timesync_marker": "ts-ok",
+            "caddy_marker": "caddy-ok",
+            "identity_marker": "id-ok",
+        }
+        obs_b: dict[str, Any] = {
+            **obs_a,
+            "wifi_country_unit_ok": True,
+            "ssh_pinned_login_ok": True,
+            "station_ssh_login_ok": True,
+            "station_sudo_ok": True,
+            "journal_boot_ids": ["boot-id-slot-a", "boot-id-slot-b"],
+            "journal_marker_found": True,
+            "swap_has_file_in_slot": False,
+        }
+        assert evaluate_case2_persistence(obs_a, obs_b, persistence_path=_PERSISTENCE_TSV) == []
+
+        # M2: Slot B serves freshly generated /etc/ssh keys -> MUST fail even if /data matches.
+        b_wrong_key = {**obs_b, "ssh_served_host_keys": {"ssh-ed25519": "ssh-ed25519 AAAAFRESH"}}
+        assert any(
+            "host key" in m.lower()
+            for m in evaluate_case2_persistence(
+                obs_a, b_wrong_key, persistence_path=_PERSISTENCE_TSV
+            )
+        )
+
+        # M2: Slot A reused default prep host keys without changing them -> MUST fail.
+        a_default_key = {**obs_a, "ssh_served_host_keys": default_keys}
+        b_default_key = {**obs_b, "ssh_served_host_keys": default_keys}
+        assert any(
+            "default" in m.lower()
+            for m in evaluate_case2_persistence(
+                a_default_key, b_default_key, persistence_path=_PERSISTENCE_TSV
+            )
+        )
+
+        # M2: pinned SSH login failed in Slot B -> MUST fail.
+        b_unpinned = {**obs_b, "ssh_pinned_login_ok": False}
+        assert any(
+            "pinned" in m.lower()
+            for m in evaluate_case2_persistence(
+                obs_a, b_unpinned, persistence_path=_PERSISTENCE_TSV
+            )
+        )
+
+        # M2: iw reg get in Slot B still shows 00 while /data/host/wifi-country has DE -> MUST fail.
+        b_wrong_reg = {**obs_b, "wifi_country_effective": "00"}
+        assert any(
+            "regulatory domain" in m.lower()
+            for m in evaluate_case2_persistence(
+                obs_a, b_wrong_reg, persistence_path=_PERSISTENCE_TSV
+            )
+        )
+
+        # M2: machine-id was not changed from default -> MUST fail.
+        a_def_mid = {**obs_a, "machine_id": DEFAULT_MACHINE_ID}
+        b_def_mid = {**obs_b, "machine_id": DEFAULT_MACHINE_ID}
+        assert any(
+            "machine-id" in m.lower() and "default" in m.lower()
+            for m in evaluate_case2_persistence(
+                a_def_mid, b_def_mid, persistence_path=_PERSISTENCE_TSV
+            )
+        )
+
+    def test_l2_sqlite_snapshot_catches_wal_only_mutation(self, tmp_path: Path) -> None:
+        """L2: snapshot_sqlite_files captures .db, -wal, and -shm so WAL-only writes fail."""
+        from silvasonic.test_utils.station_vm.slot_rehearsal import snapshot_sqlite_files
+
+        compact = SlotDiskLayout(bootsel_mib=4, data_mib=16, boot_mib=4, root_mib=12)
+        _priv, pub = ensure_ssh_keypair(tmp_path / "ssh")
+        boot_a = _make_small_boot_fat(tmp_path / "boot-a.img", kernel_bytes=b"K")
+        root_a = _make_small_root_ext4(tmp_path / "root-a.img")
+        data_img = build_data_partition_image(
+            tmp_path / "data.img",
+            size_mib=compact.data_mib,
+            persistence_path=_PERSISTENCE_TSV,
+            ssh_login_pub=pub,
+            host_keys_dir=tmp_path / "host-keys",
+            slot_a_meta=_meta_for(boot_a, root_a, release="0.9.5+11111111", schema_head=9),
+        )
+        disk = assemble_ab_slot_disk(
+            tmp_path / "disk.raw",
+            boot_a_img=boot_a,
+            root_a_img=root_a,
+            data_img=data_img,
+            layout=compact,
+        )
+        inject_root_files(
+            disk,
+            "data",
+            files={"/silvasonic/database/silvasonic.db": b"MAIN_DB_BYTES"},
+        )
+        snap_before = snapshot_sqlite_files(disk)
+        assert snap_before["silvasonic.db"] == b"MAIN_DB_BYTES"
+        assert snap_before["silvasonic.db-wal"] is None
+        assert snap_before["silvasonic.db-shm"] is None
+
+        # A WAL-only write leaves silvasonic.db identical but MUST change the snapshot.
+        inject_root_files(
+            disk,
+            "data",
+            files={"/silvasonic/database/silvasonic.db-wal": b"WAL_DELTA_BYTES"},
+        )
+        snap_after = snapshot_sqlite_files(disk)
+        assert snap_after["silvasonic.db"] == snap_before["silvasonic.db"]
+        assert snap_after != snap_before
+        assert snap_after["silvasonic.db-wal"] == b"WAL_DELTA_BYTES"
+
+    def test_l6_case3_pruning_evaluator_rejects_seeded_survivor(self) -> None:
+        """L6: Case 3 pruning must fail if the newest seeded set-aside survives."""
+        from silvasonic.test_utils.station_vm.slot_rehearsal import (
+            evaluate_case3_pruned_set_asides,
+        )
+
+        seeded = ("20260101T000001Z", "20260101T000002Z", "20260101T000003Z")
+        # Zero survivors or one strictly newer migration survivor -> pass.
+        assert evaluate_case3_pruned_set_asides([], seeded_timestamps=seeded) == []
+        assert (
+            evaluate_case3_pruned_set_asides(
+                ["/var/lib/silvasonic/database/silvasonic.db.rollback-20261223T120000Z"],
+                seeded_timestamps=seeded,
+            )
+            == []
+        )
+        # Seeded 000003Z surviving alone MUST fail!
+        bad_seeded = evaluate_case3_pruned_set_asides(
+            ["/var/lib/silvasonic/database/silvasonic.db.rollback-20260101T000003Z"],
+            seeded_timestamps=seeded,
+        )
+        assert any("20260101T000003Z" in m for m in bad_seeded), bad_seeded
+        # Two newer files surviving MUST fail!
+        bad_count = evaluate_case3_pruned_set_asides(
+            [
+                "/var/lib/silvasonic/database/silvasonic.db.rollback-20261223T120000Z",
+                "/var/lib/silvasonic/database/silvasonic.db.rollback-20261223T120001Z",
+            ],
+            seeded_timestamps=seeded,
+        )
+        assert any("at most 1" in m for m in bad_count), bad_count
