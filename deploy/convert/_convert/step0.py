@@ -443,7 +443,7 @@ def _read_changed_package_files(root: Path) -> list[str]:
         proc = subprocess.run(
             ["dpkg", "--verify"], capture_output=True, text=True, check=False, timeout=30
         )
-    except OSError, subprocess.SubprocessError:
+    except (OSError, subprocess.SubprocessError):
         return []
     return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
 
