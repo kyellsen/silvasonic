@@ -20,7 +20,7 @@ _SELF_DIR = Path(__file__).resolve().parent
 if str(_SELF_DIR) not in sys.path:
     sys.path.insert(0, str(_SELF_DIR))
 
-from _convert import common, copies, gpt, step0, step5  # noqa: E402
+from _convert import common, copies, gpt, memroot, step0, step1, step5  # noqa: E402
 
 
 def _cmd_step0(args: argparse.Namespace) -> int:
@@ -131,6 +131,36 @@ def _cmd_status(args: argparse.Namespace) -> int:
                 print("Disk fingerprint: MATCH")
             else:
                 print(f"Disk fingerprint: MISMATCH ({out['fingerprint_diff']})")
+    return common.EXIT_OK
+
+
+def _cmd_step1(args: argparse.Namespace) -> int:
+    """Run or preview Step 1 (memory-system dry run: prepare or verify)."""
+    common.ensure_root(args.allow_non_root)
+    if args.disk is None or args.root_part is None:
+        raise common.PreconditionError("--disk and --root-part are required for step1")
+    if args.phase == "prepare":
+        res = step1.run_step1_prepare(
+            root=args.root,
+            disk_path=Path(args.disk),
+            root_part_path=Path(args.root_part),
+            state_dir=args.state_dir,
+            convert_src_dir=_SELF_DIR,
+            nextroot=args.nextroot,
+            apply=args.apply,
+            trigger_soft_reboot=not args.no_reboot,
+        )
+    else:
+        res = step1.run_step1_verify(
+            disk_path=Path(args.disk),
+            root_part_path=Path(args.root_part),
+            state_dir=args.state_dir,
+            memroot_root=args.root,
+            apply=args.apply,
+            trigger_reboot=not args.no_reboot,
+        )
+    if args.json:
+        print(json.dumps(res, indent=2, sort_keys=True))
     return common.EXIT_OK
 
 
@@ -256,6 +286,28 @@ def build_parser() -> argparse.ArgumentParser:
         help="Verification receipt printed by off-host verify-copies to unlock step 1.",
     )
     p_verify.set_defaults(func=_cmd_verify_copies)
+
+    p_step1 = sub.add_parser(
+        "step1", help="Step 1: dry run of the memory system (read-only, timer untouched)."
+    )
+    p_step1.add_argument(
+        "--phase",
+        choices=("prepare", "verify"),
+        default="prepare",
+        help="prepare: build /run/nextroot & soft-reboot; verify: run read-only check in memroot.",
+    )
+    p_step1.add_argument(
+        "--nextroot",
+        type=Path,
+        default=memroot.DEFAULT_NEXTROOT,
+        help=f"Target memory root directory (default: {memroot.DEFAULT_NEXTROOT}).",
+    )
+    p_step1.add_argument(
+        "--no-reboot",
+        action="store_true",
+        help="Do not invoke systemctl soft-reboot / reboot automatically.",
+    )
+    p_step1.set_defaults(func=_cmd_step1)
 
     p_step5 = sub.add_parser("step5", help="Step 5: write the 6-partition GPT in atomic order.")
     p_step5.set_defaults(func=_cmd_step5)

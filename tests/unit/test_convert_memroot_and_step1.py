@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import importlib
 import json
 import os
@@ -42,7 +41,7 @@ def _make_fake_bin(path: Path, body: str) -> Path:
 
 
 def _make_minimal_root_for_memroot(base: Path) -> Path:
-    """Build a fabricated station root with real host ELF binaries so ELF closure is really tested."""
+    """Build a fabricated station root with real host ELF binaries to exercise ELF closure."""
     root = base / "root"
     for d in (
         "usr/bin",
@@ -119,7 +118,9 @@ def _make_minimal_root_for_memroot(base: Path) -> Path:
     (root / "usr/lib/firmware/regulatory.db.p7s").write_bytes(b"REGDB_SIG")
     (root / "etc/ssh/sshd_config").write_text("PermitRootLogin no\n", encoding="utf-8")
     (root / "etc/ssh/ssh_host_ed25519_key").write_text("HOST_PRIV\n", encoding="utf-8")
-    (root / "etc/ssh/ssh_host_ed25519_key.pub").write_text("ssh-ed25519 AAAA test\n", encoding="utf-8")
+    (root / "etc/ssh/ssh_host_ed25519_key.pub").write_text(
+        "ssh-ed25519 AAAA test\n", encoding="utf-8"
+    )
     (root / "home/operator/.ssh/authorized_keys").write_text(
         "ssh-ed25519 AAAABBBB op\n", encoding="utf-8"
     )
@@ -171,12 +172,11 @@ class TestMemrootBuilderAndDeadmanTimer:
         assert (nextroot / "opt/silvasonic-convert/convert.py").is_file()
         assert (nextroot / "etc/silvasonic-memroot").is_file()
 
-        # Dead-man timer & service: DefaultDependencies=no, OnActiveSec=20min, forced reboot, enabled
+        # Dead-man timer & service: DefaultDependencies=no, OnActiveSec=20min, forced reboot
         timer_unit = nextroot / "etc/systemd/system/silvasonic-convert-deadman.timer"
         svc_unit = nextroot / "etc/systemd/system/silvasonic-convert-deadman.service"
         wants_link = (
-            nextroot
-            / "etc/systemd/system/sysinit.target.wants/silvasonic-convert-deadman.timer"
+            nextroot / "etc/systemd/system/sysinit.target.wants/silvasonic-convert-deadman.timer"
         )
         assert timer_unit.is_file()
         assert svc_unit.is_file()
@@ -190,13 +190,13 @@ class TestMemrootBuilderAndDeadmanTimer:
         assert "DefaultDependencies=no" in svc_txt
         assert "reboot --force" in svc_txt
 
-        # Seeded fault: deleting one derived shared library makes closure verification FAIL!
-        lib_to_break = next(
-            p
-            for p in nextroot.rglob("libc.so.*")
-            if p.is_file() or p.is_symlink()
-        )
-        lib_to_break.unlink()
+        # Seeded fault: deleting a derived shared library makes closure verification FAIL!
+        removed_any = False
+        for p in list(nextroot.rglob("libc.so.*")):
+            if p.is_file() or p.is_symlink():
+                p.unlink()
+                removed_any = True
+        assert removed_any
         with pytest.raises(Exception, match="missing"):
             memroot.verify_memroot_closure(nextroot)
 
@@ -204,9 +204,7 @@ class TestMemrootBuilderAndDeadmanTimer:
 class TestStep1DryRunReadOnlyAndTimerUntouched:
     """R5: Step 1 never stops the dead-man timer and every disk program gets read-only flags."""
 
-    def test_step1_never_stops_timer_and_every_disk_tool_is_read_only(
-        self, tmp_path: Path
-    ) -> None:
+    def test_step1_never_stops_timer_and_every_disk_tool_is_read_only(self, tmp_path: Path) -> None:
         common, _, _, _, step1, gpt = _import_modules()
 
         # Build a real ext4 image and MBR disk image
@@ -274,11 +272,11 @@ class TestStep1DryRunReadOnlyAndTimerUntouched:
         # Fake memroot marker + fake systemctl & wrapper e2fsck/dumpe2fs that log every call!
         memroot_dir = tmp_path / "active_memroot"
         (memroot_dir / "etc").mkdir(parents=True)
-        (memroot_dir / "etc/silvasonic-memroot").write_text('{"mode":"dry_run"}\n', encoding="utf-8")
-        (memroot_dir / "proc").mkdir(parents=True)
-        (memroot_dir / "proc/mounts").write_text(
-            "tmpfs / tmpfs rw 0 0\n", encoding="utf-8"
+        (memroot_dir / "etc/silvasonic-memroot").write_text(
+            '{"mode":"dry_run"}\n', encoding="utf-8"
         )
+        (memroot_dir / "proc").mkdir(parents=True)
+        (memroot_dir / "proc/mounts").write_text("tmpfs / tmpfs rw 0 0\n", encoding="utf-8")
 
         log_file = tmp_path / "cmd_log.jsonl"
         fake_bin = tmp_path / "fake_bin"
@@ -286,30 +284,29 @@ class TestStep1DryRunReadOnlyAndTimerUntouched:
         real_dumpe2fs = shutil.which("dumpe2fs")
         assert real_e2fsck and real_dumpe2fs
 
+        log_helper = tmp_path / "log_cmd.py"
+        log_helper.write_text(
+            "import json, sys\n"
+            f"with open({str(log_file)!r}, 'a', encoding='utf-8') as fh:\n"
+            "    fh.write(json.dumps(sys.argv[1:]) + '\\n')\n",
+            encoding="utf-8",
+        )
         _make_fake_bin(
             fake_bin / "systemctl",
-            f"""
-python3 -c 'import json, sys; open({str(log_file)!r}, "a").write(json.dumps(["systemctl"] + sys.argv[1:]) + "\\n")' "$@"
-if [ "$1" = "is-active" ]; then
-  echo "active"
-  exit 0
-fi
-exit 0
-""",
+            f'{sys.executable} {log_helper} systemctl "$@"\n'
+            'if [ "$1" = "is-active" ]; then\n'
+            '  echo "active"\n'
+            "  exit 0\n"
+            "fi\n"
+            "exit 0\n",
         )
         _make_fake_bin(
             fake_bin / "e2fsck",
-            f"""
-python3 -c 'import json, sys; open({str(log_file)!r}, "a").write(json.dumps(["e2fsck"] + sys.argv[1:]) + "\\n")' "$@"
-exec {real_e2fsck} "$@"
-""",
+            f'{sys.executable} {log_helper} e2fsck "$@"\nexec {real_e2fsck} "$@"\n',
         )
         _make_fake_bin(
             fake_bin / "dumpe2fs",
-            f"""
-python3 -c 'import json, sys; open({str(log_file)!r}, "a").write(json.dumps(["dumpe2fs"] + sys.argv[1:]) + "\\n")' "$@"
-exec {real_dumpe2fs} "$@"
-""",
+            f'{sys.executable} {log_helper} dumpe2fs "$@"\nexec {real_dumpe2fs} "$@"\n',
         )
 
         # Make disk & ext4 files read-only at OS level too so any open(O_RDWR) would raise EACCES!
@@ -342,11 +339,9 @@ exec {real_dumpe2fs} "$@"
         # Dead-man timer MUST NEVER be stopped in step 1!
         for call in calls:
             if call[0] == "systemctl":
-                assert not (
-                    len(call) >= 3
-                    and call[1] == "stop"
-                    and "deadman" in call[2]
-                ), f"step 1 must never stop dead-man timer: {call}"
+                assert not (len(call) >= 3 and call[1] == "stop" and "deadman" in call[2]), (
+                    f"step 1 must never stop dead-man timer: {call}"
+                )
 
         # Every e2fsck call on the disk MUST carry the read-only flag ``-n``!
         e2fsck_calls = [c for c in calls if c[0] == "e2fsck"]

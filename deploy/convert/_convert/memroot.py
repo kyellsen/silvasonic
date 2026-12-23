@@ -1,0 +1,808 @@
+"""Memory system (/run/nextroot) builder with derived ELF closure and dead-man timer (R4)."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import shutil
+import struct
+import subprocess
+from collections import deque
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from _convert.common import (
+    ConvertError,
+    KillHook,
+    PreconditionError,
+    atomic_write_bytes,
+    emit_kill_point,
+    under_root,
+    utc_now_iso,
+)
+
+#: Default memory system root path entered via ``systemctl soft-reboot``.
+DEFAULT_NEXTROOT = Path("/run/nextroot")
+
+#: Unit names for the 20-minute dead-man timer (ADR-0044 §5.6, R4).
+DEADMAN_TIMER_UNIT = "silvasonic-convert-deadman.timer"
+DEADMAN_SERVICE_UNIT = "silvasonic-convert-deadman.service"
+DEADMAN_TIMEOUT_MINUTES = 20
+
+#: Marker file inside the memory system so steps know they run inside /run/nextroot.
+MEMROOT_MARKER_REL = "etc/silvasonic-memroot"
+
+#: ELF constants.
+_ELF_MAGIC = b"\x7fELF"
+_PT_LOAD = 1
+_PT_DYNAMIC = 2
+_PT_INTERP = 3
+_DT_NULL = 0
+_DT_NEEDED = 1
+_DT_STRTAB = 5
+_DT_STRSZ = 10
+_DT_RPATH = 15
+_DT_RUNPATH = 29
+
+#: Programs required inside /run/nextroot (searched in standard bin/sbin/systemd dirs).
+REQUIRED_PROGRAMS: tuple[str, ...] = (
+    "systemd",
+    "systemctl",
+    "NetworkManager",
+    "sshd",
+    "e2fsck",
+    "resize2fs",
+    "dumpe2fs",
+    "python3",
+    "sh",
+)
+
+#: Optional helper programs copied when present on the host root.
+OPTIONAL_PROGRAMS: tuple[str, ...] = (
+    "systemd-journald",
+    "systemd-udevd",
+    "systemd-tmpfiles",
+    "systemd-sysctl",
+    "nmcli",
+    "wpa_supplicant",
+    "dbus-daemon",
+    "dbus-broker",
+    "dbus-broker-launch",
+    "fsck.ext4",
+    "debugfs",
+    "tune2fs",
+    "blkid",
+    "sfdisk",
+    "findmnt",
+    "mount",
+    "umount",
+    "swapoff",
+    "losetup",
+    "ip",
+    "iw",
+    "rfkill",
+    "modprobe",
+    "sync",
+    "kill",
+    "ps",
+    "sleep",
+    "setsid",
+)
+
+#: Standard directories searched for programs under ``--root``.
+_PROGRAM_SEARCH_DIRS: tuple[str, ...] = (
+    "usr/lib/systemd",
+    "lib/systemd",
+    "usr/sbin",
+    "usr/bin",
+    "sbin",
+    "bin",
+    "usr/libexec",
+)
+
+#: Standard directories searched for shared libraries under ``--root``.
+_DEFAULT_LIB_DIRS: tuple[str, ...] = (
+    "lib",
+    "lib64",
+    "usr/lib",
+    "usr/lib64",
+    "lib/aarch64-linux-gnu",
+    "usr/lib/aarch64-linux-gnu",
+    "lib/x86_64-linux-gnu",
+    "usr/lib/x86_64-linux-gnu",
+    "usr/lib/systemd",
+    "lib/systemd",
+    "usr/lib64/systemd",
+)
+
+#: Data/config directories copied from today's root into /run/nextroot.
+_CONFIG_AND_DATA_DIRS: tuple[str, ...] = (
+    "etc/NetworkManager",
+    "etc/ssh",
+    "etc/pam.d",
+    "etc/security",
+    "etc/ssl/certs",
+    "var/lib/NetworkManager",
+    "var/lib/systemd/rfkill",
+    "lib/firmware/brcm",
+    "lib/firmware/cypress",
+    "usr/lib/firmware/brcm",
+    "usr/lib/firmware/cypress",
+)
+
+#: Individual config/data files copied from today's root when present.
+_CONFIG_AND_DATA_FILES: tuple[str, ...] = (
+    "etc/os-release",
+    "etc/passwd",
+    "etc/group",
+    "etc/shadow",
+    "etc/gshadow",
+    "etc/nsswitch.conf",
+    "etc/hosts",
+    "etc/hostname",
+    "etc/machine-id",
+    "etc/e2fsck.conf",
+    "etc/mke2fs.conf",
+    "etc/ld.so.conf",
+    "lib/firmware/regulatory.db",
+    "lib/firmware/regulatory.db.p7s",
+    "usr/lib/firmware/regulatory.db",
+    "usr/lib/firmware/regulatory.db.p7s",
+)
+
+
+@dataclass(frozen=True)
+class ElfDependencies:
+    """Dynamic linker and shared libraries extracted from an ELF binary or .so."""
+
+    is_elf: bool
+    interp: str | None
+    needed: tuple[str, ...]
+    rpaths: tuple[str, ...]
+
+
+def parse_elf_dependencies(path: Path) -> ElfDependencies:
+    """Parse ``PT_INTERP``, ``DT_NEEDED``, and ``DT_RPATH``/``DT_RUNPATH`` in pure Python."""
+    try:
+        with path.open("rb") as fh:
+            ident = fh.read(16)
+            if len(ident) < 16 or ident[:4] != _ELF_MAGIC:
+                return ElfDependencies(False, None, (), ())
+
+            elf_class = ident[4]  # 1 = 32-bit, 2 = 64-bit
+            elf_data = ident[5]  # 1 = LE, 2 = BE
+            if elf_class not in (1, 2) or elf_data not in (1, 2):
+                return ElfDependencies(False, None, (), ())
+
+            endian = "<" if elf_data == 1 else ">"
+            fh.seek(0)
+            if elf_class == 2:
+                ehdr = fh.read(64)
+                if len(ehdr) < 64:
+                    return ElfDependencies(False, None, (), ())
+                (
+                    _e_type,
+                    _e_mach,
+                    _e_ver,
+                    _e_entry,
+                    e_phoff,
+                    _e_shoff,
+                    _e_flags,
+                    _e_ehsize,
+                    e_phentsize,
+                    e_phnum,
+                ) = struct.unpack_from(f"{endian}HHIQQQIHHH", ehdr, 16)
+            else:
+                ehdr = fh.read(52)
+                if len(ehdr) < 52:
+                    return ElfDependencies(False, None, (), ())
+                (
+                    _e_type,
+                    _e_mach,
+                    _e_ver,
+                    _e_entry,
+                    e_phoff,
+                    _e_shoff,
+                    _e_flags,
+                    _e_ehsize,
+                    e_phentsize,
+                    e_phnum,
+                ) = struct.unpack_from(f"{endian}HHIIIIIHHH", ehdr, 16)
+
+            if e_phoff == 0 or e_phnum == 0 or e_phentsize == 0:
+                return ElfDependencies(True, None, (), ())
+
+            loads: list[tuple[int, int, int]] = []  # (vaddr, offset, filesz)
+            interp: str | None = None
+            dyn_off: int | None = None
+            dyn_sz = 0
+
+            for idx in range(e_phnum):
+                fh.seek(e_phoff + idx * e_phentsize)
+                ph = fh.read(e_phentsize)
+                if len(ph) < (56 if elf_class == 2 else 32):
+                    continue
+                if elf_class == 2:
+                    p_type, _p_flags, p_offset, p_vaddr, _p_paddr, p_filesz, _p_memsz, _p_align = (
+                        struct.unpack_from(f"{endian}IIQQQQQQ", ph, 0)
+                    )
+                else:
+                    p_type, p_offset, p_vaddr, _p_paddr, p_filesz, _p_memsz, _p_flags, _p_align = (
+                        struct.unpack_from(f"{endian}IIIIIIII", ph, 0)
+                    )
+                if p_type == _PT_LOAD and p_filesz > 0:
+                    loads.append((p_vaddr, p_offset, p_filesz))
+                elif p_type == _PT_INTERP and p_filesz > 0:
+                    fh.seek(p_offset)
+                    raw_interp = fh.read(p_filesz).split(b"\x00", 1)[0]
+                    interp = raw_interp.decode("utf-8", errors="replace")
+                elif p_type == _PT_DYNAMIC and p_filesz > 0:
+                    dyn_off = p_offset
+                    dyn_sz = p_filesz
+
+            if dyn_off is None or dyn_sz == 0:
+                return ElfDependencies(True, interp, (), ())
+
+            fh.seek(dyn_off)
+            dyn_raw = fh.read(dyn_sz)
+            ent_fmt = f"{endian}qQ" if elf_class == 2 else f"{endian}iI"
+            ent_sz = struct.calcsize(ent_fmt)
+
+            strtab_vaddr: int | None = None
+            strsz: int | None = None
+            needed_offsets: list[int] = []
+            rpath_offsets: list[int] = []
+
+            for pos in range(0, len(dyn_raw) - ent_sz + 1, ent_sz):
+                d_tag, d_val = struct.unpack_from(ent_fmt, dyn_raw, pos)
+                if d_tag == _DT_NULL:
+                    break
+                if d_tag == _DT_NEEDED:
+                    needed_offsets.append(d_val)
+                elif d_tag == _DT_STRTAB:
+                    strtab_vaddr = d_val
+                elif d_tag == _DT_STRSZ:
+                    strsz = d_val
+                elif d_tag in (_DT_RPATH, _DT_RUNPATH):
+                    rpath_offsets.append(d_val)
+
+            if strtab_vaddr is None:
+                return ElfDependencies(True, interp, (), ())
+
+            # Translate DT_STRTAB virtual address to file offset via PT_LOAD segments
+            strtab_off: int | None = None
+            for vaddr, foff, fsz in loads:
+                if vaddr <= strtab_vaddr < vaddr + fsz:
+                    strtab_off = foff + (strtab_vaddr - vaddr)
+                    break
+            if strtab_off is None:
+                strtab_off = strtab_vaddr
+
+            fh.seek(strtab_off)
+            read_len = strsz if (strsz is not None and strsz > 0) else 65536
+            strtab = fh.read(read_len)
+
+            def _cstr(off: int) -> str:
+                if off < 0 or off >= len(strtab):
+                    return ""
+                end = strtab.find(b"\x00", off)
+                chunk = strtab[off:] if end == -1 else strtab[off:end]
+                return chunk.decode("utf-8", errors="replace")
+
+            needed = tuple(s for s in (_cstr(o) for o in needed_offsets) if s)
+            rpaths_list: list[str] = []
+            for o in rpath_offsets:
+                raw_rp = _cstr(o)
+                for part in raw_rp.split(":"):
+                    if part:
+                        rpaths_list.append(part)
+            return ElfDependencies(True, interp, needed, tuple(rpaths_list))
+    except OSError:
+        return ElfDependencies(False, None, (), ())
+
+
+def _parse_ld_so_conf(root: Path) -> list[str]:
+    """Read library search directories from ``/etc/ld.so.conf`` and included globs under *root*."""
+    dirs: list[str] = []
+    seen_files: set[Path] = set()
+
+    def _visit(cfg_path: Path) -> None:
+        if cfg_path in seen_files or not cfg_path.is_file():
+            return
+        seen_files.add(cfg_path)
+        for raw_line in cfg_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw_line.split("#", 1)[0].strip()
+            if not line:
+                continue
+            if line.startswith("include "):
+                pattern = line[len("include ") :].strip()
+                if pattern.startswith("/"):
+                    base = root
+                    rel_pat = pattern.lstrip("/")
+                else:
+                    base = cfg_path.parent
+                    rel_pat = pattern
+                for match in sorted(base.glob(rel_pat)):
+                    _visit(match)
+            else:
+                dirs.append(line.lstrip("/"))
+
+    _visit(under_root(root, "/etc/ld.so.conf"))
+    return dirs
+
+
+def _resolve_library_in_root(
+    root: Path,
+    soname: str,
+    *,
+    origin_rel_dir: str,
+    rpaths: tuple[str, ...],
+    search_dirs: tuple[str, ...],
+) -> Path | None:
+    """Resolve *soname* strictly inside *root* using rpaths and standard library directories."""
+    if "/" in soname:
+        cand = under_root(root, soname)
+        return cand if (cand.exists() or cand.is_symlink()) else None
+
+    candidate_dirs: list[str] = []
+    for rp in rpaths:
+        expanded = rp.replace("$ORIGIN", "/" + origin_rel_dir).replace(
+            "${ORIGIN}", "/" + origin_rel_dir
+        )
+        candidate_dirs.append(expanded.lstrip("/"))
+    candidate_dirs.extend(search_dirs)
+
+    for rel_dir in candidate_dirs:
+        cand = root / rel_dir / soname
+        if cand.exists() or cand.is_symlink():
+            return cand
+    return None
+
+
+def _copy_entry_with_symlink_chain(src: Path, root: Path, nextroot: Path) -> list[Path]:
+    """Copy *src* (and any symlink targets strictly inside *root*) into *nextroot*.
+
+    Returns all real regular files copied inside *nextroot*.
+    """
+    copied_real: list[Path] = []
+    cur = src
+    seen: set[Path] = set()
+    root_resolved = root.resolve()
+
+    while True:
+        if cur in seen:
+            break
+        seen.add(cur)
+        try:
+            rel = cur.relative_to(root)
+        except ValueError:
+            # Handle resolved root prefix mismatch
+            rel = cur.resolve().relative_to(root_resolved)
+        dst = nextroot / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+
+        if cur.is_symlink():
+            link_target = os.readlink(cur)
+            if not dst.exists() and not dst.is_symlink():
+                os.symlink(link_target, dst)
+            if os.path.isabs(link_target):
+                cur = root / link_target.lstrip("/")
+            else:
+                cur = (cur.parent / link_target).resolve()
+                # Re-anchor inside root if relative symlink resolved inside root
+                if not cur.is_relative_to(root_resolved):
+                    break
+            continue
+
+        if cur.is_file():
+            if not dst.exists():
+                shutil.copy2(cur, dst)
+            copied_real.append(dst)
+        break
+    return copied_real
+
+
+def _find_program_in_root(root: Path, name: str) -> Path | None:
+    """Locate program *name* inside standard executable directories of *root*."""
+    for rel_dir in _PROGRAM_SEARCH_DIRS:
+        cand = root / rel_dir / name
+        if cand.exists() or cand.is_symlink():
+            return cand
+    return None
+
+
+def _render_deadman_units(systemctl_rel: str) -> tuple[str, str]:
+    """Render the 20-minute dead-man timer and service units (R4, ADR-0044 §5.6).
+
+    Uses ``OnActiveSec=20min`` rather than ``OnBootSec=`` because kernel uptime
+    persists across ``systemctl soft-reboot``. Both units carry
+    ``DefaultDependencies=no`` so they never wait on mounts or networking.
+    """
+    exec_path = "/" + systemctl_rel.lstrip("/")
+    timer_text = (
+        "[Unit]\n"
+        "Description=Silvasonic conversion dead-man reboot timer\n"
+        "DefaultDependencies=no\n"
+        "\n"
+        "[Timer]\n"
+        f"OnActiveSec={DEADMAN_TIMEOUT_MINUTES}min\n"
+        "AccuracySec=1s\n"
+        f"Unit={DEADMAN_SERVICE_UNIT}\n"
+        "\n"
+        "[Install]\n"
+        "WantedBy=sysinit.target\n"
+    )
+    service_text = (
+        "[Unit]\n"
+        "Description=Silvasonic conversion dead-man forced reboot\n"
+        "DefaultDependencies=no\n"
+        "\n"
+        "[Service]\n"
+        "Type=oneshot\n"
+        f"ExecStart={exec_path} reboot --force\n"
+    )
+    return timer_text, service_text
+
+
+def verify_memroot_closure(nextroot: Path) -> int:
+    """Verify that every ELF binary and .so under *nextroot* has all dependencies inside *nextroot*.
+
+    Returns the number of verified ELF files. Raises ``PreconditionError`` if
+    any ``PT_INTERP`` or ``DT_NEEDED`` cannot be resolved inside *nextroot*.
+    """
+    search_dirs = tuple(dict.fromkeys([*_parse_ld_so_conf(nextroot), *_DEFAULT_LIB_DIRS]))
+    missing: list[str] = []
+    elf_count = 0
+
+    for dirpath, dirnames, filenames in os.walk(nextroot):
+        dirnames.sort()
+        filenames.sort()
+        cur = Path(dirpath)
+        for name in filenames:
+            p = cur / name
+            if p.is_symlink() or not p.is_file():
+                continue
+            deps = parse_elf_dependencies(p)
+            if not deps.is_elf:
+                continue
+            elf_count += 1
+            rel = p.relative_to(nextroot).as_posix()
+            origin_rel_dir = p.parent.relative_to(nextroot).as_posix()
+            if deps.interp is not None:
+                interp_path = under_root(nextroot, deps.interp)
+                if not interp_path.exists():
+                    missing.append(f"{rel}: missing PT_INTERP {deps.interp}")
+            for soname in deps.needed:
+                resolved = _resolve_library_in_root(
+                    nextroot,
+                    soname,
+                    origin_rel_dir=origin_rel_dir,
+                    rpaths=deps.rpaths,
+                    search_dirs=search_dirs,
+                )
+                if resolved is None or not resolved.exists():
+                    missing.append(f"{rel}: missing DT_NEEDED {soname}")
+
+    if missing:
+        sample = "; ".join(missing[:10])
+        raise PreconditionError(
+            f"memory system closure incomplete ({len(missing)} missing dependencies): {sample}"
+        )
+    return elf_count
+
+
+def _dir_size_bytes(path: Path) -> int:
+    """Return total byte size of all regular files below *path*."""
+    total = 0
+    for dirpath, _dirnames, filenames in os.walk(path):
+        cur = Path(dirpath)
+        for name in filenames:
+            p = cur / name
+            if not p.is_symlink() and p.is_file():
+                total += p.lstat().st_size
+    return total
+
+
+def build_memroot(
+    *,
+    root: Path,
+    nextroot: Path = DEFAULT_NEXTROOT,
+    convert_src_dir: Path,
+    state_dir: Path | None = None,
+    mode: str = "dry_run",
+    apply: bool = False,
+    hook: KillHook | None = None,
+) -> dict[str, Any]:
+    """Assemble the memory system below *nextroot* from today's files under *root*.
+
+    Derives and verifies the full ELF shared-library closure automatically,
+    copies NetworkManager profile + Wi-Fi firmware + regulatory db + SSH host
+    keys + operator authorized_keys + e2fsprogs + Python + this tool, and
+    installs & enables the 20-minute dead-man timer with
+    ``DefaultDependencies=no``.
+    """
+    found_required: dict[str, Path] = {}
+    missing_programs: list[str] = []
+    for prog in REQUIRED_PROGRAMS:
+        located = _find_program_in_root(root, prog)
+        if located is None:
+            missing_programs.append(prog)
+        else:
+            found_required[prog] = located
+
+    if missing_programs:
+        raise PreconditionError(
+            f"required program(s) missing under {root}: {', '.join(missing_programs)}"
+        )
+
+    found_optional: list[Path] = []
+    for prog in OPTIONAL_PROGRAMS:
+        located = _find_program_in_root(root, prog)
+        if located is not None:
+            found_optional.append(located)
+
+    plan = [
+        f"Memory system build plan into {nextroot} (mode={mode}):",
+        f"  - Required programs: {', '.join(sorted(found_required))}",
+        f"  - Optional helpers found: {len(found_optional)}",
+        "  - Derive and verify full ELF PT_INTERP and DT_NEEDED shared-library closure",
+        "  - Copy NetworkManager profile, Wi-Fi firmware, regulatory.db, SSH host/operator keys",
+        f"  - Copy conversion tool from {convert_src_dir} to /opt/silvasonic-convert",
+        f"  - Install and enable {DEADMAN_TIMER_UNIT} (DefaultDependencies=no, "
+        f"OnActiveSec={DEADMAN_TIMEOUT_MINUTES}min)",
+    ]
+    for line in plan:
+        print(line)
+
+    if not apply:
+        return {"status": "dry_run", "plan": plan}
+
+    emit_kill_point(hook, "memroot.before_prepare_dirs")
+    if nextroot.exists():
+        shutil.rmtree(nextroot)
+    for d in ("proc", "sys", "dev", "run", "tmp", "var/log", "etc/systemd/system"):
+        (nextroot / d).mkdir(parents=True, exist_ok=True)
+    os.chmod(nextroot / "tmp", 0o1777)
+
+    search_dirs = tuple(dict.fromkeys([*_parse_ld_so_conf(root), *_DEFAULT_LIB_DIRS]))
+
+    # Copy seed executables and compute transitive ELF dependency closure
+    queue: deque[Path] = deque()
+    processed_elfs: set[Path] = set()
+
+    def _enqueue_from_root(src_in_root: Path) -> None:
+        copied = _copy_entry_with_symlink_chain(src_in_root, root, nextroot)
+        for dst_file in copied:
+            if dst_file not in processed_elfs:
+                queue.append(dst_file)
+
+    for p in found_required.values():
+        _enqueue_from_root(p)
+    for p in found_optional:
+        _enqueue_from_root(p)
+
+    # Copy Python standard library tree when present under root
+    for py_lib_parent in ("usr/lib", "usr/lib64"):
+        base = root / py_lib_parent
+        if base.is_dir():
+            for pydir in sorted(base.glob("python3.*")):
+                if pydir.is_dir() and not pydir.is_symlink():
+                    for dirpath, dirnames, filenames in os.walk(pydir):
+                        dirnames[:] = [
+                            d for d in sorted(dirnames) if d not in ("__pycache__", "test", "tests")
+                        ]
+                        cur = Path(dirpath)
+                        for fname in sorted(filenames):
+                            src_f = cur / fname
+                            if src_f.is_file() and not src_f.is_symlink():
+                                _enqueue_from_root(src_f)
+
+    # Copy PAM / NSS / NetworkManager plugins so SSH login & NM work in memroot
+    for rel_dir in _DEFAULT_LIB_DIRS:
+        base = root / rel_dir
+        if not base.is_dir():
+            continue
+        for pat in ("libnss_files.so*", "libnss_dns.so*", "security/pam_*.so"):
+            for match in sorted(base.glob(pat)):
+                _enqueue_from_root(match)
+
+    emit_kill_point(hook, "memroot.before_elf_closure")
+    while queue:
+        dst_elf = queue.popleft()
+        if dst_elf in processed_elfs:
+            continue
+        processed_elfs.add(dst_elf)
+        deps = parse_elf_dependencies(dst_elf)
+        if not deps.is_elf:
+            continue
+        origin_rel_dir = dst_elf.parent.relative_to(nextroot).as_posix()
+        if deps.interp is not None:
+            interp_src = under_root(root, deps.interp)
+            if not interp_src.exists() and not interp_src.is_symlink():
+                raise PreconditionError(
+                    f"ELF interpreter {deps.interp} required by {dst_elf} not found under {root}"
+                )
+            _enqueue_from_root(interp_src)
+        for soname in deps.needed:
+            lib_src = _resolve_library_in_root(
+                root,
+                soname,
+                origin_rel_dir=origin_rel_dir,
+                rpaths=deps.rpaths,
+                search_dirs=search_dirs,
+            )
+            if lib_src is None:
+                raise PreconditionError(
+                    f"shared library {soname} required by {dst_elf} not found under {root}"
+                )
+            _enqueue_from_root(lib_src)
+
+    # Copy configuration, Wi-Fi profile, firmware, regulatory db, SSH host keys & operator keys
+    emit_kill_point(hook, "memroot.before_config_copy")
+    for rel_dir in _CONFIG_AND_DATA_DIRS:
+        src_dir = under_root(root, rel_dir)
+        if not src_dir.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(src_dir):
+            dirnames.sort()
+            filenames.sort()
+            cur = Path(dirpath)
+            for name in filenames:
+                src_f = cur / name
+                if src_f.is_file() and not src_f.is_symlink():
+                    _copy_entry_with_symlink_chain(src_f, root, nextroot)
+
+    for rel_file in _CONFIG_AND_DATA_FILES:
+        src_f = under_root(root, rel_file)
+        if src_f.is_file() or src_f.is_symlink():
+            _copy_entry_with_symlink_chain(src_f, root, nextroot)
+
+    # Operator SSH authorized_keys
+    home_dir = under_root(root, "/home")
+    if home_dir.is_dir():
+        for auth in sorted(home_dir.glob("*/.ssh/authorized_keys")):
+            if auth.is_file() and not auth.is_symlink():
+                _copy_entry_with_symlink_chain(auth, root, nextroot)
+    root_auth = under_root(root, "/root/.ssh/authorized_keys")
+    if root_auth.is_file() and not root_auth.is_symlink():
+        _copy_entry_with_symlink_chain(root_auth, root, nextroot)
+
+    # Copy this conversion tool into /opt/silvasonic-convert
+    emit_kill_point(hook, "memroot.before_tool_copy")
+    tool_dst = nextroot / "opt" / "silvasonic-convert"
+    shutil.copytree(
+        convert_src_dir,
+        tool_dst,
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+    )
+
+    # Stage a copy of state.json into memroot if state_dir provided
+    if state_dir is not None and (state_dir / "state.json").is_file():
+        dst_state = nextroot / "run" / "silvasonic-convert" / "state.json"
+        dst_state.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(state_dir / "state.json", dst_state)
+
+    # Install and enable dead-man timer + service
+    emit_kill_point(hook, "memroot.before_deadman_units")
+    systemctl_rel = found_required["systemctl"].relative_to(root).as_posix()
+    timer_text, svc_text = _render_deadman_units(systemctl_rel)
+    unit_dir = nextroot / "etc" / "systemd" / "system"
+    atomic_write_bytes(
+        unit_dir / DEADMAN_TIMER_UNIT,
+        timer_text.encode("utf-8"),
+        mode=0o644,
+        hook=hook,
+        hook_prefix="memroot.deadman_timer",
+    )
+    atomic_write_bytes(
+        unit_dir / DEADMAN_SERVICE_UNIT,
+        svc_text.encode("utf-8"),
+        mode=0o644,
+        hook=hook,
+        hook_prefix="memroot.deadman_service",
+    )
+    wants_dir = unit_dir / "sysinit.target.wants"
+    wants_dir.mkdir(parents=True, exist_ok=True)
+    wants_link = wants_dir / DEADMAN_TIMER_UNIT
+    if wants_link.is_symlink() or wants_link.exists():
+        wants_link.unlink()
+    os.symlink(f"../{DEADMAN_TIMER_UNIT}", wants_link)
+
+    # Verify ELF dependency closure across the finished memory root
+    verified_elfs = verify_memroot_closure(nextroot)
+    total_bytes = _dir_size_bytes(nextroot)
+
+    marker = {
+        "schema_version": 1,
+        "built_at": utc_now_iso(),
+        "mode": mode,
+        "total_bytes": total_bytes,
+        "verified_elf_count": verified_elfs,
+        "deadman_timeout_minutes": DEADMAN_TIMEOUT_MINUTES,
+    }
+    atomic_write_bytes(
+        nextroot / MEMROOT_MARKER_REL,
+        (json.dumps(marker, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+        mode=0o644,
+        hook=hook,
+        hook_prefix="memroot.marker",
+    )
+
+    print(
+        f"Built memory system at {nextroot}: {total_bytes / (1024 * 1024):.1f} MiB, "
+        f"{verified_elfs} ELF binaries/libraries verified, dead-man timer enabled "
+        f"({DEADMAN_TIMEOUT_MINUTES} min)."
+    )
+    return {
+        "status": "built",
+        "nextroot": str(nextroot),
+        "total_bytes": total_bytes,
+        "verified_elf_count": verified_elfs,
+    }
+
+
+def enter_soft_reboot(
+    *,
+    systemctl_bin: str = "systemctl",
+    swapoff_bin: str = "swapoff",
+    apply: bool = False,
+) -> dict[str, Any]:
+    """Disable swap (releasing loop-mounted swap files, A-25) and run ``systemctl soft-reboot``."""
+    print("Will disable swap (swapoff -a) and enter memory system via `systemctl soft-reboot`.")
+    if not apply:
+        return {"status": "dry_run"}
+    with contextlib.suppress(OSError):
+        subprocess.run([swapoff_bin, "-a"], capture_output=True, text=True, check=False)
+    proc = subprocess.run(
+        [systemctl_bin, "soft-reboot"], capture_output=True, text=True, check=False
+    )
+    if proc.returncode != 0:
+        raise ConvertError(
+            f"systemctl soft-reboot failed (rc={proc.returncode}): {proc.stderr.strip()}"
+        )
+    return {"status": "soft_reboot_triggered"}
+
+
+def is_deadman_timer_active(*, systemctl_bin: str = "systemctl") -> bool:
+    """Return True iff the dead-man timer is currently active."""
+    proc = subprocess.run(
+        [systemctl_bin, "is-active", DEADMAN_TIMER_UNIT],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return proc.returncode == 0 and proc.stdout.strip() == "active"
+
+
+def stop_deadman_timer(*, systemctl_bin: str = "systemctl") -> None:
+    """Stop the dead-man timer and verify it is no longer active before any disk write (R4)."""
+    proc = subprocess.run(
+        [systemctl_bin, "stop", DEADMAN_TIMER_UNIT],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise PreconditionError(
+            f"failed to stop {DEADMAN_TIMER_UNIT} (rc={proc.returncode}): {proc.stderr.strip()}"
+        )
+    if is_deadman_timer_active(systemctl_bin=systemctl_bin):
+        raise PreconditionError(
+            f"refusing to write: {DEADMAN_TIMER_UNIT} is still active after stop"
+        )
+
+
+def is_device_mounted(device_path: Path, *, proc_mounts: Path = Path("/proc/mounts")) -> bool:
+    """Return True if *device_path* (or its resolved target) appears in ``/proc/mounts``."""
+    if not proc_mounts.is_file():
+        return False
+    targets = {str(device_path)}
+    with contextlib.suppress(OSError):
+        targets.add(str(device_path.resolve()))
+    for line in proc_mounts.read_text(encoding="utf-8", errors="replace").splitlines():
+        parts = line.split()
+        if parts and parts[0] in targets:
+            return True
+    return False
