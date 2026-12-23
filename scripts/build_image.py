@@ -29,8 +29,10 @@ import argparse
 import csv
 import dataclasses
 import datetime as dt
+import email.utils
 import gzip
 import hashlib
+import io
 import json
 import lzma
 import os
@@ -39,6 +41,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import urllib.parse
 import urllib.request
@@ -56,26 +59,23 @@ DEFAULT_SLOT_KEYRING = DEPLOY_IMAGE_DIR / "keyring" / "slot-keyring.pem"
 DEFAULT_DEBIAN_KEYRING = DEPLOY_IMAGE_DIR / "keyrings" / "debian-archive-keyring.gpg"
 DEFAULT_RPI_KEYRING = DEPLOY_IMAGE_DIR / "keyrings" / "raspberrypi-archive-keyring.gpg"
 CONTAINER_DEBIAN_KEYRING = Path("/usr/share/keyrings/debian-archive-keyring.gpg")
-BUILDER_CONTAINERFILE = DEPLOY_IMAGE_DIR / "Containerfile.builder"
 
-#: Exact Debian 13 slim digest shared with ``stage2-bundle.yml`` and ``Containerfile.box``.
-BUILDER_BASE_IMAGE = (
-    "docker.io/library/debian:trixie-slim"
-    "@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0"
-)
-
-#: Local builder container tag built from ``deploy/image/Containerfile.builder`` (H2).
+#: Local builder container tag imported from locked Debian 13 ``.deb`` files (M1).
+#: Zero ``docker.io`` pull and zero ``apt-get`` outside ``ArchiveFetcher``.
 BUILDER_IMAGE_TAG = "localhost/silvasonic-image-builder:trixie"
 
-#: Debian 13 packages installed into ``deploy/image/Containerfile.builder`` (H2).
+#: Debian 13 packages resolved from ``deb.debian.org`` and locked to import the builder image (M1).
 BUILDER_PACKAGES: tuple[str, ...] = (
-    "debian-archive-keyring",
+    "bash",
+    "coreutils",
+    "dash",
     "dosfstools",
+    "dpkg",
     "e2fsprogs",
-    "gpgv",
     "mtools",
     "python3",
     "systemd",
+    "tar",
     "zstd",
 )
 
@@ -91,6 +91,30 @@ BUILDER_REQUIRED_TOOLS: tuple[str, ...] = (
     "mke2fs",
     "mkfs.vfat",
     "mcopy",
+)
+
+#: Static Debian ``base-passwd`` fallback entries when bootstrapping synthetic test roots (L1).
+_DEBIAN_STATIC_PASSWD = (
+    "root:x:0:0:root:/root:/bin/bash\n"
+    "daemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin\n"
+    "bin:x:2:2:bin:/bin:/usr/sbin/nologin\n"
+    "sys:x:3:3:sys:/dev:/usr/sbin/nologin\n"
+    "nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\n"
+)
+_DEBIAN_STATIC_GROUP = (
+    "root:x:0:\n"
+    "daemon:x:1:\n"
+    "bin:x:2:\n"
+    "sys:x:3:\n"
+    "adm:x:4:\n"
+    "tty:x:5:\n"
+    "disk:x:6:\n"
+    "dialout:x:20:\n"
+    "sudo:x:27:\n"
+    "audio:x:29:\n"
+    "plugdev:x:46:\n"
+    "users:x:100:\n"
+    "nogroup:x:65534:\n"
 )
 
 #: Partition and A-3 size limits (ADR-0044 §5.2, §5.10 A-3).
@@ -957,11 +981,20 @@ class LockedPackage:
 
 
 @dataclasses.dataclass(frozen=True)
+class DepAtom:
+    """One alternative inside a Debian ``Depends`` / ``Pre-Depends`` clause (L6)."""
+
+    name: str
+    op: str | None = None
+    version: str | None = None
+
+
+@dataclasses.dataclass(frozen=True)
 class PackageIndexEntry:
     """One stanza parsed from a verified APT ``Packages`` index."""
 
     package: LockedPackage
-    depends: tuple[tuple[str, ...], ...]
+    depends: tuple[tuple[DepAtom, ...], ...]
     provides: tuple[str, ...]
     essential: bool
     priority: str
@@ -1074,15 +1107,21 @@ def enforce_or_update_lock(
     arch: str,
     requested: Sequence[str],
     resolved: Sequence[LockedPackage],
+    builder_resolved: Sequence[LockedPackage] | None = None,
     update_lock: bool = False,
 ) -> None:
     """Enforce ``packages.lock`` for ``arch``, or rewrite it when ``update_lock=True`` (R2)."""
     _require_profile(arch)
     lock_data = load_package_lock(lock_path)
     archs = lock_data.setdefault("architectures", {})
-    arch_entry = archs.get(arch, {"requested": [], "packages": []})
+    arch_entry = archs.get(arch, {"requested": [], "packages": [], "builder_packages": []})
     locked_pkgs = tuple(LockedPackage.from_dict(p) for p in arch_entry.get("packages", []))
     sorted_resolved = tuple(sorted(resolved, key=lambda p: (p.name, p.arch)))
+    sorted_builder = (
+        tuple(sorted(builder_resolved, key=lambda p: (p.name, p.arch)))
+        if builder_resolved is not None
+        else None
+    )
 
     if update_lock:
         lock_data["schema_version"] = 1
@@ -1096,17 +1135,31 @@ def enforce_or_update_lock(
             }
             for name, spec in sorted(ALLOWED_ARCHIVES.items())
         }
-        archs[arch] = {
+        updated_arch: dict[str, Any] = {
             "requested": sorted(set(requested)),
             "packages": [p.to_dict() for p in sorted_resolved],
+            "builder_packages": (
+                [p.to_dict() for p in sorted_builder]
+                if sorted_builder is not None
+                else list(arch_entry.get("builder_packages", []))
+            ),
         }
+        archs[arch] = updated_arch
         save_package_lock(lock_path, lock_data)
         return
 
     diff = diff_package_lock(locked_pkgs, sorted_resolved)
+    builder_diff = (
+        diff_package_lock(
+            tuple(LockedPackage.from_dict(p) for p in arch_entry.get("builder_packages", [])),
+            sorted_builder,
+        )
+        if sorted_builder is not None
+        else LockDiff(added=(), removed=(), changed=())
+    )
     locked_requested = sorted(set(arch_entry.get("requested", [])))
     wanted_requested = sorted(set(requested))
-    if not diff.is_empty or locked_requested != wanted_requested:
+    if not diff.is_empty or not builder_diff.is_empty or locked_requested != wanted_requested:
         parts = [f"Package set for {arch} differs from {lock_path} (pass --update-lock to update):"]
         if locked_requested != wanted_requested:
             parts.append(
@@ -1115,6 +1168,9 @@ def enforce_or_update_lock(
             )
         if not diff.is_empty:
             parts.append(format_lock_diff(diff))
+        if not builder_diff.is_empty:
+            parts.append("builder packages:")
+            parts.append(format_lock_diff(builder_diff))
         raise ImageBuildError("\n".join(parts))
 
 
@@ -1189,16 +1245,149 @@ def parse_inrelease_sha256(plaintext: str) -> dict[str, tuple[str, int]]:
     return entries
 
 
-def _parse_dep_field(raw: str) -> list[tuple[str, ...]]:
-    """Parse Debian ``Depends`` / ``Pre-Depends`` into alternative name tuples."""
-    groups: list[tuple[str, ...]] = []
+def check_inrelease_valid_until(
+    plaintext: str,
+    *,
+    now: dt.datetime | None = None,
+    allow_expired: bool = False,
+) -> dt.datetime | None:
+    """Verify the ``Valid-Until`` header of a signed ``InRelease`` plaintext (M2)."""
+    valid_until_raw: str | None = None
+    for line in plaintext.splitlines():
+        if line.startswith("Valid-Until:"):
+            valid_until_raw = line.split(":", 1)[1].strip()
+            break
+    if not valid_until_raw:
+        return None
+    try:
+        valid_until = email.utils.parsedate_to_datetime(valid_until_raw)
+    except (TypeError, ValueError) as exc:
+        raise ImageBuildError(
+            f"Malformed InRelease Valid-Until header {valid_until_raw!r}"
+        ) from exc
+    if valid_until.tzinfo is None:
+        valid_until = valid_until.replace(tzinfo=dt.UTC)
+    current = now if now is not None else dt.datetime.now(dt.UTC)
+    if valid_until < current and not allow_expired:
+        raise ImageBuildError(
+            f"InRelease Valid-Until expired at {valid_until.isoformat()} "
+            f"(current time {current.isoformat()})"
+        )
+    return valid_until
+
+
+def _deb_char_order(ch: str) -> int:
+    """Debian Policy §5.6.12 non-digit character sort key."""
+    if ch == "~":
+        return -1
+    if ch.isalpha():
+        return ord(ch)
+    return ord(ch) + 256
+
+
+def _compare_deb_part(a: str, b: str) -> int:
+    """Compare Debian upstream_version or debian_revision strings (Debian Policy §5.6.12)."""
+    i = 0
+    j = 0
+    na = len(a)
+    nb = len(b)
+    while i < na or j < nb:
+        # Compare non-digit prefixes character by character.
+        while (i < na and not a[i].isdigit()) or (j < nb and not b[j].isdigit()):
+            ca = _deb_char_order(a[i]) if (i < na and not a[i].isdigit()) else 0
+            cb = _deb_char_order(b[j]) if (j < nb and not b[j].isdigit()) else 0
+            if ca != cb:
+                return -1 if ca < cb else 1
+            if i < na and not a[i].isdigit():
+                i += 1
+            if j < nb and not b[j].isdigit():
+                j += 1
+        # Compare numeric runs by integer value.
+        i0 = i
+        while i < na and a[i].isdigit():
+            i += 1
+        j0 = j
+        while j < nb and b[j].isdigit():
+            j += 1
+        va = int(a[i0:i]) if i > i0 else 0
+        vb = int(b[j0:j]) if j > j0 else 0
+        if va != vb:
+            return -1 if va < vb else 1
+    return 0
+
+
+def compare_debian_versions(v1: str, v2: str) -> int:
+    """Compare two Debian package versions per Debian Policy §5.6.12 (L6).
+
+    Returns ``-1`` if ``v1 < v2``, ``0`` if equal, ``1`` if ``v1 > v2``.
+    """
+
+    def _split(ver: str) -> tuple[int, str, str]:
+        epoch = 0
+        rest = ver.strip()
+        if ":" in rest:
+            ep_str, rest = rest.split(":", 1)
+            epoch = int(ep_str)
+        if "-" in rest:
+            upstream, revision = rest.rsplit("-", 1)
+        else:
+            upstream, revision = rest, ""
+        return epoch, upstream, revision
+
+    e1, u1, r1 = _split(v1)
+    e2, u2, r2 = _split(v2)
+    if e1 != e2:
+        return -1 if e1 < e2 else 1
+    cmp_u = _compare_deb_part(u1, u2)
+    if cmp_u != 0:
+        return cmp_u
+    return _compare_deb_part(r1, r2)
+
+
+def _version_satisfies(installed: str, op: str | None, required: str | None) -> bool:
+    """Return ``True`` when ``installed`` satisfies ``(op, required)``."""
+    if op is None or required is None:
+        return True
+    cmp = compare_debian_versions(installed, required)
+    if op == "=":
+        return cmp == 0
+    if op == ">=":
+        return cmp >= 0
+    if op == ">>":
+        return cmp > 0
+    if op == "<=":
+        return cmp <= 0
+    if op == "<<":
+        return cmp < 0
+    return True
+
+
+_DEP_ATOM_RE = re.compile(
+    r"^(?P<name>[a-z0-9][a-z0-9+.-]+)(?::[a-z0-9-]+)?\s*"
+    r"(?:\(\s*(?P<op>>>|>=|<=|<<|=)\s*(?P<ver>[^)\s]+)\s*\))?$"
+)
+
+
+def _parse_dep_field(raw: str) -> list[tuple[DepAtom, ...]]:
+    """Parse Debian ``Depends`` / ``Pre-Depends`` into alternative :class:`DepAtom` tuples."""
+    groups: list[tuple[DepAtom, ...]] = []
     for clause in raw.split(","):
-        alts: list[str] = []
+        alts: list[DepAtom] = []
         for alt in clause.split("|"):
-            token = alt.strip().split(":", 1)[0].split("(", 1)[0].strip()
-            match = _DEP_NAME_RE.match(token)
+            cleaned = alt.strip()
+            match = _DEP_ATOM_RE.match(cleaned)
             if match:
-                alts.append(match.group(0))
+                alts.append(
+                    DepAtom(
+                        name=match.group("name"),
+                        op=match.group("op"),
+                        version=match.group("ver"),
+                    )
+                )
+            else:
+                name_match = _DEP_NAME_RE.match(cleaned.split(":", 1)[0].split("(", 1)[0].strip())
+                if name_match:
+                    alts.append(DepAtom(name=name_match.group(0)))
         if alts:
             groups.append(tuple(alts))
     return groups
@@ -1237,7 +1426,7 @@ def parse_packages_index(text: str, *, archive: str) -> list[PackageIndexEntry]:
         sha256 = stanza.get("SHA256")
         if not (name and version and arch and filename and size_raw and sha256):
             continue
-        deps: list[tuple[str, ...]] = []
+        deps: list[tuple[DepAtom, ...]] = []
         for field in ("Pre-Depends", "Depends"):
             if field in stanza:
                 deps.extend(_parse_dep_field(stanza[field]))
@@ -1272,15 +1461,20 @@ def resolve_packages_from_indices(
     requested: Sequence[str],
     *,
     include_essential: bool = True,
+    allow_forbidden: bool = False,
 ) -> tuple[LockedPackage, ...]:
-    """Compute a deterministic dependency closure from parsed ``Packages`` indices."""
+    """Compute a deterministic dependency closure picking highest Debian versions (L6)."""
     by_name: dict[str, PackageIndexEntry] = {}
-    providers: dict[str, list[str]] = {}
+    providers: dict[str, set[str]] = {}
     for entry in index_entries:
-        # Later suites (updates, security, raspberrypi) override earlier versions for same name.
-        by_name[entry.package.name] = entry
+        existing = by_name.get(entry.package.name)
+        if (
+            existing is None
+            or compare_debian_versions(entry.package.version, existing.package.version) > 0
+        ):
+            by_name[entry.package.name] = entry
         for virtual in entry.provides:
-            providers.setdefault(virtual, []).append(entry.package.name)
+            providers.setdefault(virtual, set()).add(entry.package.name)
 
     selected: dict[str, PackageIndexEntry] = {}
     queue: list[str] = []
@@ -1300,25 +1494,50 @@ def resolve_packages_from_indices(
             chosen = by_name[sorted(providers[name])[0]]
         else:
             raise ImageBuildError(f"Requested or required package not found in indices: {name!r}")
-        if chosen.package.name in FORBIDDEN_PACKAGES:
+        if not allow_forbidden and chosen.package.name in FORBIDDEN_PACKAGES:
             raise ImageBuildError(
                 f"Dependency resolution pulled forbidden package {chosen.package.name!r}"
             )
         selected[chosen.package.name] = chosen
         for alt_group in chosen.depends:
-            if any(alt in selected for alt in alt_group):
+            satisfied = False
+            for alt in alt_group:
+                if alt.name in selected and _version_satisfies(
+                    selected[alt.name].package.version, alt.op, alt.version
+                ):
+                    satisfied = True
+                    break
+            if satisfied:
                 continue
+
             picked: str | None = None
             for alt in alt_group:
-                if alt in by_name and alt not in FORBIDDEN_PACKAGES:
-                    picked = alt
+                cand = by_name.get(alt.name)
+                if (
+                    cand is not None
+                    and (allow_forbidden or alt.name not in FORBIDDEN_PACKAGES)
+                    and _version_satisfies(cand.package.version, alt.op, alt.version)
+                ):
+                    picked = alt.name
                     break
-                if alt in providers:
-                    cands = [c for c in sorted(providers[alt]) if c not in FORBIDDEN_PACKAGES]
-                    if cands:
+                if alt.name in providers:
+                    cands = [
+                        c
+                        for c in sorted(providers[alt.name])
+                        if allow_forbidden or c not in FORBIDDEN_PACKAGES
+                    ]
+                    if cands and alt.op is None:
                         picked = cands[0]
                         break
-            if picked is not None and picked not in selected:
+            if picked is None:
+                desc = " | ".join(
+                    f"{a.name} ({a.op} {a.version})" if a.op else a.name for a in alt_group
+                )
+                raise ImageBuildError(
+                    f"Unsatisfied dependency for {chosen.package.name} "
+                    f"({chosen.package.version}): {desc}"
+                )
+            if picked not in selected:
                 queue.append(picked)
 
     return tuple(
@@ -1380,7 +1599,10 @@ class ArchiveFetcher:
         """Return ``(bytes, from_cache)`` for ``url``, enforcing host allow-list and SHA-256."""
         host = validate_archive_url(url)
         cached = self.cache_dir / cache_rel
-        if cached.is_file():
+        # Unhashed mutable metadata (e.g. InRelease) is served from cache ONLY in --offline mode;
+        # online mode always re-fetches it so --update-lock and drift checks never freeze on stale
+        # indices (M2). Content-addressed files (expected_sha256 != None) reuse verified cache.
+        if cached.is_file() and (self.offline or expected_sha256 is not None):
             data = cached.read_bytes()
             if (
                 expected_sha256 is None
@@ -1429,6 +1651,7 @@ class ArchiveFetcher:
         self.fetch_bytes(url, cache_rel=cache_rel)
         inrelease_path = self.cache_dir / cache_rel
         verified = verify_inrelease_signature(inrelease_path, keyring_path, gpgv_bin=self._gpgv_bin)
+        check_inrelease_valid_until(verified, allow_expired=self.offline)
         return verified, parse_inrelease_sha256(verified)
 
     def fetch_verified_packages_index(
@@ -1491,11 +1714,14 @@ def resolve_packages_from_archives(
     arch: str,
     requested: Sequence[str],
     keyrings: dict[str, Path],
+    archives: Sequence[str] | None = None,
+    allow_forbidden: bool = False,
 ) -> tuple[LockedPackage, ...]:
     """Fetch signed archive indices for ``arch`` and resolve ``requested`` packages."""
     profile = _require_profile(arch)
+    target_archives = archives if archives is not None else profile.archives
     all_entries: list[PackageIndexEntry] = []
-    for archive_name in profile.archives:
+    for archive_name in target_archives:
         spec = ALLOWED_ARCHIVES[archive_name]
         keyring = keyrings.get(archive_name)
         if keyring is None or not keyring.is_file():
@@ -1510,7 +1736,7 @@ def resolve_packages_from_archives(
                     archive_name, suite, component, profile.deb_arch, sha_map
                 )
                 all_entries.extend(entries)
-    return resolve_packages_from_indices(all_entries, requested)
+    return resolve_packages_from_indices(all_entries, requested, allow_forbidden=allow_forbidden)
 
 
 # ---------------------------------------------------------------------------
@@ -1792,37 +2018,66 @@ def check_fstab_with_generator(
     *,
     generator_path: Path | None = None,
     work_dir: Path | None = None,
+    chroot_root: Path | None = None,
+    runner: Callable[..., Any] = subprocess.run,
     log: Callable[[str], None] = print,
 ) -> FstabGeneratorResult:
-    """Run ``systemd-fstab-generator`` on ``fstab_path`` and verify R8 invariants."""
+    """Run ``systemd-fstab-generator`` on ``fstab_path`` and verify R8/L5 invariants."""
     fstab_text = fstab_path.read_text(encoding="utf-8")
     static_violations = _check_static_data_fstab_line(fstab_text)
 
-    gen = _find_fstab_generator(generator_path)
-    if gen is None:
-        reason = (
-            f"systemd-fstab-generator not found at {generator_path}"
-            if generator_path is not None
-            else "systemd-fstab-generator not found on host"
-        )
-        log(f"fstab-generator: skipped ({reason})")
-        return FstabGeneratorResult(
-            generator_available=False,
-            generator_path=None,
-            skipped_reason=reason,
-            checked_binds=(),
-            data_mount_checked=False,
-            data_skipped_readonly_sys=False,
-            violations=tuple(static_violations),
-        )
-
-    tmp_ctx: tempfile.TemporaryDirectory[str] | None = None
-    if work_dir is None:
-        tmp_ctx = tempfile.TemporaryDirectory(dir=fstab_path.parent)
-        base_dir = Path(tmp_ctx.name)
+    if chroot_root is not None:
+        in_root_gen: str | None = None
+        for cand in _SYSTEMD_GENERATOR_CANDIDATES:
+            cand_in_root = chroot_root / str(cand).lstrip("/")
+            if cand_in_root.is_file() and os.access(cand_in_root, os.X_OK):
+                in_root_gen = str(cand)
+                break
+        if in_root_gen is None:
+            reason = f"systemd-fstab-generator not found inside root {chroot_root}"
+            log(f"fstab-generator: skipped ({reason})")
+            return FstabGeneratorResult(
+                generator_available=False,
+                generator_path=None,
+                skipped_reason=reason,
+                checked_binds=(),
+                data_mount_checked=False,
+                data_skipped_readonly_sys=False,
+                violations=tuple(static_violations),
+            )
+        gen = chroot_root / in_root_gen.lstrip("/")
+        chroot_work_rel = "/run/silvasonic-fstab-gen"
+        base_dir = chroot_root / chroot_work_rel.lstrip("/")
+        if base_dir.exists():
+            shutil.rmtree(base_dir)
+        tmp_ctx: tempfile.TemporaryDirectory[str] | None = None
     else:
-        work_dir.mkdir(parents=True, exist_ok=True)
-        base_dir = work_dir
+        gen = _find_fstab_generator(generator_path)
+        if gen is None:
+            reason = (
+                f"systemd-fstab-generator not found at {generator_path}"
+                if generator_path is not None
+                else "systemd-fstab-generator not found on host"
+            )
+            log(f"fstab-generator: skipped ({reason})")
+            return FstabGeneratorResult(
+                generator_available=False,
+                generator_path=None,
+                skipped_reason=reason,
+                checked_binds=(),
+                data_mount_checked=False,
+                data_skipped_readonly_sys=False,
+                violations=tuple(static_violations),
+            )
+        in_root_gen = None
+        chroot_work_rel = ""
+        tmp_ctx = None
+        if work_dir is None:
+            tmp_ctx = tempfile.TemporaryDirectory(dir=fstab_path.parent)
+            base_dir = Path(tmp_ctx.name)
+        else:
+            work_dir.mkdir(parents=True, exist_ok=True)
+            base_dir = work_dir
 
     try:
         normal = base_dir / "normal"
@@ -1831,9 +2086,22 @@ def check_fstab_with_generator(
         for d in (normal, early, late):
             d.mkdir(parents=True, exist_ok=True)
 
-        env = {**os.environ, "SYSTEMD_FSTAB": str(fstab_path)}
-        proc = subprocess.run(
-            [str(gen), str(normal), str(early), str(late)],
+        if chroot_root is not None and in_root_gen is not None:
+            env = {**os.environ, "SYSTEMD_FSTAB": "/etc/fstab"}
+            cmd = [
+                "chroot",
+                str(chroot_root),
+                in_root_gen,
+                f"{chroot_work_rel}/normal",
+                f"{chroot_work_rel}/early",
+                f"{chroot_work_rel}/late",
+            ]
+        else:
+            env = {**os.environ, "SYSTEMD_FSTAB": str(fstab_path)}
+            cmd = [str(gen), str(normal), str(early), str(late)]
+
+        proc = runner(
+            cmd,
             env=env,
             capture_output=True,
             text=True,
@@ -1854,7 +2122,7 @@ def check_fstab_with_generator(
                 continue
             unit_name = f"{_systemd_escape_path(entry.target_path)}.mount"
             unit_file = normal / unit_name
-            if not unit_file.is_file():
+            if not unit_file.is_file() and chroot_root is None:
                 # On ostree/Fedora Atomic hosts (e.g. /home -> /var/home), the host
                 # generator canonicalizes symlinked mountpoints against host /.
                 real_target = os.path.realpath(entry.target_path)
@@ -1911,6 +2179,8 @@ def check_fstab_with_generator(
             violations=tuple(violations),
         )
     finally:
+        if chroot_root is not None and base_dir.exists():
+            shutil.rmtree(base_dir)
         if tmp_ctx is not None:
             tmp_ctx.cleanup()
 
@@ -1971,6 +2241,7 @@ def check_root_static(
     check_fstab_generator: bool = True,
     generator_path: Path | None = None,
     work_dir: Path | None = None,
+    chroot_fstab_generator: bool = False,
     log: Callable[[str], None] = print,
 ) -> list[str]:
     """Run all static root checks without booting (ADR-0044 §5.3, §5.7 Case 1, R6, R8)."""
@@ -2118,6 +2389,7 @@ def check_root_static(
                 pers,
                 generator_path=generator_path,
                 work_dir=work_dir,
+                chroot_root=root if chroot_fstab_generator else None,
                 log=log,
             )
             findings.extend(gen_res.violations)
@@ -2328,59 +2600,140 @@ def verify_builder_tools(tools: Sequence[str] = BUILDER_REQUIRED_TOOLS) -> None:
     if missing:
         raise ImageBuildError(
             "Builder container is missing required tools: "
-            f"{', '.join(missing)} (rebuild {BUILDER_IMAGE_TAG} from {BUILDER_CONTAINERFILE})"
+            f"{', '.join(missing)} (re-import {BUILDER_IMAGE_TAG} from locked Debian 13 .deb files)"
         )
+
+
+def _extract_deb_data_tar_bytes(deb_path: Path) -> tuple[str, bytes]:
+    """Read a POSIX ``ar`` ``.deb`` archive and return ``(member_name, data_tar_bytes)``."""
+    raw = deb_path.read_bytes()
+    if not raw.startswith(b"!<arch>\n"):
+        raise ImageBuildError(f"Not a valid .deb (ar) archive: {deb_path}")
+    pos = 8
+    while pos + 60 <= len(raw):
+        header = raw[pos : pos + 60]
+        pos += 60
+        if header[58:60] != b"`\n":
+            raise ImageBuildError(f"Corrupt ar header in {deb_path} at offset {pos - 60}")
+        name = header[0:16].decode("ascii", errors="replace").strip().rstrip("/")
+        size = int(header[48:58].decode("ascii").strip())
+        payload = raw[pos : pos + size]
+        pos += size + (size % 2)
+        if name.startswith("data.tar"):
+            return name, payload
+    raise ImageBuildError(f"No data.tar.* member found in {deb_path}")
+
+
+def _open_deb_data_tar(name: str, payload: bytes) -> tarfile.TarFile:
+    """Open a ``data.tar.{xz,gz,zst,}`` payload as a readable ``TarFile``."""
+    if name.endswith(".xz"):
+        raw_tar = lzma.decompress(payload)
+        return tarfile.open(fileobj=io.BytesIO(raw_tar), mode="r:")
+    if name.endswith(".gz"):
+        raw_tar = gzip.decompress(payload)
+        return tarfile.open(fileobj=io.BytesIO(raw_tar), mode="r:")
+    if name.endswith(".zst"):
+        if shutil.which("zstd") is None:
+            raise ImageBuildError("zstd is required to unpack data.tar.zst builder .deb files")
+        proc = subprocess.run(["zstd", "-dc"], input=payload, capture_output=True, check=True)
+        return tarfile.open(fileobj=io.BytesIO(proc.stdout), mode="r:")
+    return tarfile.open(fileobj=io.BytesIO(payload), mode="r:")
+
+
+def build_builder_tar_from_debs(
+    deb_paths: Sequence[Path],
+    output_tar: Path,
+    *,
+    arch: str,
+) -> Path:
+    """Assemble a rootfs tarball from locked Debian 13 ``.deb`` files for ``podman import`` (M1)."""
+    _require_profile(arch)
+    output_tar.parent.mkdir(parents=True, exist_ok=True)
+    seen_paths: set[str] = set()
+
+    def _add_symlink(out_tf: tarfile.TarFile, name: str, linkname: str) -> None:
+        if name in seen_paths:
+            return
+        seen_paths.add(name)
+        info = tarfile.TarInfo(name=name)
+        info.type = tarfile.SYMTYPE
+        info.linkname = linkname
+        info.mode = 0o777
+        out_tf.addfile(info)
+
+    def _add_file(out_tf: tarfile.TarFile, name: str, content: bytes, mode: int = 0o644) -> None:
+        if name in seen_paths:
+            return
+        seen_paths.add(name)
+        info = tarfile.TarInfo(name=name)
+        info.size = len(content)
+        info.mode = mode
+        out_tf.addfile(info, io.BytesIO(content))
+
+    with tarfile.open(output_tar, mode="w:") as out_tf:
+        for usr_sub in ("bin", "sbin", "lib"):
+            _add_symlink(out_tf, usr_sub, f"usr/{usr_sub}")
+        if arch == "amd64":
+            _add_symlink(out_tf, "lib64", "usr/lib64")
+        _add_symlink(out_tf, "usr/bin/sh", "dash")
+        _add_file(out_tf, "etc/passwd", _DEBIAN_STATIC_PASSWD.encode("utf-8"))
+        _add_file(out_tf, "etc/group", _DEBIAN_STATIC_GROUP.encode("utf-8"))
+
+        for deb in deb_paths:
+            member_name, payload = _extract_deb_data_tar_bytes(deb)
+            with _open_deb_data_tar(member_name, payload) as src_tf:
+                for member in src_tf.getmembers():
+                    clean = member.name.lstrip("./")
+                    if not clean or clean in {"bin", "sbin", "lib", "lib64"}:
+                        continue
+                    if clean in seen_paths and member.isdir():
+                        continue
+                    seen_paths.add(clean)
+                    copy_info = tarfile.TarInfo(name=clean)
+                    copy_info.type = member.type
+                    copy_info.mode = member.mode
+                    copy_info.size = member.size if member.isfile() else 0
+                    copy_info.linkname = member.linkname
+                    copy_info.uid = 0
+                    copy_info.gid = 0
+                    if member.isfile():
+                        fh = src_tf.extractfile(member)
+                        out_tf.addfile(copy_info, fh)
+                    else:
+                        out_tf.addfile(copy_info)
+    return output_tar
 
 
 def ensure_builder_image(
     runtime: str,
-    repo_root: Path = PROJECT_ROOT,
     *,
-    offline: bool = False,
+    builder_deb_paths: Sequence[Path],
+    arch: str,
+    work_dir: Path,
+    image_tag: str = BUILDER_IMAGE_TAG,
+    runner: Callable[..., Any] = subprocess.run,
 ) -> str:
-    """Ensure ``BUILDER_IMAGE_TAG`` exists locally, building from ``Containerfile.builder``."""
-    check = subprocess.run(
-        [runtime, "image", "exists", BUILDER_IMAGE_TAG],
+    """Import ``BUILDER_IMAGE_TAG`` locally from locked Debian 13 ``.deb`` files (M1)."""
+    check = runner(
+        [runtime, "image", "exists", image_tag],
         capture_output=True,
         check=False,
     )
     if check.returncode == 0:
-        return BUILDER_IMAGE_TAG
-    if offline:
+        return image_tag
+    if not builder_deb_paths:
         raise ImageBuildError(
-            f"Builder image {BUILDER_IMAGE_TAG} not present locally in --offline mode; "
-            f"build once online from {repo_root / 'deploy' / 'image' / 'Containerfile.builder'}"
+            f"Builder image {image_tag} not present locally "
+            "and no locked builder .deb files provided"
         )
-    cf_path = repo_root / "deploy" / "image" / "Containerfile.builder"
-    if not cf_path.is_file():
-        raise ImageBuildError(f"Missing builder Containerfile: {cf_path}")
-    subprocess.run(
-        [runtime, "build", "-t", BUILDER_IMAGE_TAG, "-f", str(cf_path), str(cf_path.parent)],
-        check=True,
-    )
-    return BUILDER_IMAGE_TAG
-
-
-def extract_keyring_from_builder(
-    runtime: str,
-    image_tag: str,
-    container_path: Path,
-    dest_path: Path,
-) -> Path:
-    """Extract a public GPG keyring file from the pinned builder container (M3)."""
-    proc = subprocess.run(
-        [runtime, "run", "--rm", "--network=none", image_tag, "cat", str(container_path)],
-        capture_output=True,
-        check=False,
-    )
-    if proc.returncode != 0 or not proc.stdout:
-        detail = proc.stderr.decode("utf-8", errors="replace").strip()
-        raise ImageBuildError(f"Failed to extract {container_path} from {image_tag}: {detail}")
-    dest_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest_path.with_suffix(dest_path.suffix + ".part")
-    tmp.write_bytes(proc.stdout)
-    tmp.replace(dest_path)
-    return dest_path
+    work_dir.mkdir(parents=True, exist_ok=True)
+    tar_path = build_builder_tar_from_debs(builder_deb_paths, work_dir / "builder.tar", arch=arch)
+    try:
+        runner([runtime, "import", str(tar_path), image_tag], check=True)
+    finally:
+        if tar_path.exists():
+            tar_path.unlink()
+    return image_tag
 
 
 def resolve_archive_keyrings(
@@ -2389,9 +2742,8 @@ def resolve_archive_keyrings(
     debian_keyring: Path,
     rpi_keyring: Path,
     cache_dir: Path,
-    runtime: str | None = None,
 ) -> dict[str, Path]:
-    """Locate archive GPG keyrings, extracting Debian's from the builder container if needed."""
+    """Locate archive GPG keyrings from repo, host, or local cache (M1, M3)."""
     _require_profile(arch)
     debian_kr = debian_keyring
     if not debian_kr.is_file():
@@ -2401,10 +2753,6 @@ def resolve_archive_keyrings(
             cached_kr = cache_dir / "keyrings" / "debian-archive-keyring.gpg"
             if cached_kr.is_file():
                 debian_kr = cached_kr
-            elif runtime is not None:
-                debian_kr = extract_keyring_from_builder(
-                    runtime, BUILDER_IMAGE_TAG, CONTAINER_DEBIAN_KEYRING, cached_kr
-                )
     return {
         "debian": debian_kr,
         "raspberrypi": rpi_keyring,
@@ -2482,7 +2830,7 @@ def bootstrap_root_from_debs(
     repo_root: Path = PROJECT_ROOT,
     runner: Callable[..., Any] = subprocess.run,
 ) -> None:
-    """Bootstrap an empty Debian 13 root from locked ``.deb`` files offline (H2)."""
+    """Bootstrap an empty Debian 13 root from locked ``.deb`` files offline (H2, L1)."""
     # 1. Debian 13 usrmerge symlinks so /bin/sh and /lib resolve consistently before unpack.
     for usr_sub in ("bin", "sbin", "lib"):
         (root / "usr" / usr_sub).mkdir(parents=True, exist_ok=True)
@@ -2490,7 +2838,15 @@ def bootstrap_root_from_debs(
         if not link.exists() and not link.is_symlink():
             link.symlink_to(f"usr/{usr_sub}")
 
-    # 2. Apply fixed UIDs/GIDs via systemd-sysusers BEFORE any package install (A-24, H2c).
+    # 2. Stage A: extract .deb payloads first via dpkg-deb -x so /bin/sh, libc, and
+    #    base-passwd's master files exist before sysusers or dpkg preinst scripts run (H2d, L1).
+    for deb in deb_paths:
+        runner(["dpkg-deb", "-x", str(deb), str(root)], check=True)
+
+    # 3. Seed Debian static passwd/group (adm:4, sudo:27, audio:29, etc.) from base-passwd's
+    #    master files when present (falling back to the static Debian table), THEN run
+    #    systemd-sysusers BEFORE dpkg --unpack so fixed UIDs/GIDs win and m-lines join static
+    #    groups instead of allocating dynamic 999/998/997 GIDs (A-24, H2c, L1).
     (root / "etc" / "sysusers.d").mkdir(parents=True, exist_ok=True)
     shutil.copy2(
         repo_root
@@ -2506,14 +2862,15 @@ def bootstrap_root_from_debs(
         repo_root / "deploy" / "native" / "sysusers" / "silvasonic.conf",
         root / "etc" / "sysusers.d" / "silvasonic.conf",
     )
-    (root / "etc" / "passwd").write_text("root:x:0:0:root:/root:/bin/bash\n", encoding="utf-8")
-    (root / "etc" / "group").write_text("root:x:0:\n", encoding="utf-8")
+    passwd_master = root / "usr" / "share" / "base-passwd" / "passwd.master"
+    group_master = root / "usr" / "share" / "base-passwd" / "group.master"
+    if passwd_master.is_file() and group_master.is_file():
+        shutil.copy2(passwd_master, root / "etc" / "passwd")
+        shutil.copy2(group_master, root / "etc" / "group")
+    else:
+        (root / "etc" / "passwd").write_text(_DEBIAN_STATIC_PASSWD, encoding="utf-8")
+        (root / "etc" / "group").write_text(_DEBIAN_STATIC_GROUP, encoding="utf-8")
     runner(["systemd-sysusers", f"--root={root}"], check=True)
-
-    # 3. Stage A: extract .deb payloads first via dpkg-deb -x so /bin/sh and libc exist
-    #    before dpkg --unpack invokes any package preinst script inside the root (H2d).
-    for deb in deb_paths:
-        runner(["dpkg-deb", "-x", str(deb), str(root)], check=True)
 
     # 4. Initialize dpkg admindir and prevent maintainer scripts from starting daemons.
     (root / "var" / "lib" / "dpkg" / "updates").mkdir(parents=True, exist_ok=True)
@@ -2689,17 +3046,14 @@ def _assemble_in_container(args: argparse.Namespace) -> int:
         create_enablement_links(root)
         cleanup_root_after_install(root, entries)
 
-        # 6. Run static checks on the finished root (including the root's own fstab generator).
-        root_gen = (
-            root / "usr" / "lib" / "systemd" / "system-generators" / "systemd-fstab-generator"
-        )
+        # 6. Run static checks on the finished root (running the root's own fstab generator
+        #    via `chroot <root>` against the locked root's own libraries, L5).
         findings = check_root_static(
             root,
             arch=arch,
             entries=entries,
             check_fstab_generator=True,
-            generator_path=root_gen if root_gen.is_file() else None,
-            work_dir=work / "fstab-gen",
+            chroot_fstab_generator=True,
         )
         if findings:
             raise ImageBuildError(
@@ -2834,14 +3188,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise ImageBuildError(f"Release bundle not found: {args.bundle}")
 
         requested = load_package_list(DEFAULT_PACKAGES_FILE, args.arch)
-        runtime = detect_container_runtime(args.container_runtime)
-        ensure_builder_image(runtime, PROJECT_ROOT, offline=args.offline)
         fetcher = ArchiveFetcher(args.cache_dir, offline=args.offline)
 
         if args.offline:
             lock_data = load_package_lock(DEFAULT_LOCK_FILE)
             arch_lock = lock_data.get("architectures", {}).get(args.arch, {})
             resolved = tuple(LockedPackage.from_dict(p) for p in arch_lock.get("packages", []))
+            builder_resolved = tuple(
+                LockedPackage.from_dict(p) for p in arch_lock.get("builder_packages", [])
+            )
             if not resolved:
                 raise ImageBuildError(
                     f"No locked packages for {args.arch} in {DEFAULT_LOCK_FILE} in --offline mode"
@@ -2852,7 +3207,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                 debian_keyring=args.debian_keyring,
                 rpi_keyring=args.rpi_keyring,
                 cache_dir=args.cache_dir,
-                runtime=runtime,
             )
             resolved = resolve_packages_from_archives(
                 fetcher,
@@ -2860,20 +3214,37 @@ def main(argv: Sequence[str] | None = None) -> int:
                 requested=requested,
                 keyrings=keyrings,
             )
+            builder_resolved = resolve_packages_from_archives(
+                fetcher,
+                arch=args.arch,
+                requested=BUILDER_PACKAGES,
+                keyrings=keyrings,
+                archives=("debian",),
+                allow_forbidden=True,
+            )
 
         enforce_or_update_lock(
             DEFAULT_LOCK_FILE,
             arch=args.arch,
             requested=requested,
             resolved=resolved,
+            builder_resolved=builder_resolved,
             update_lock=args.update_lock,
         )
 
-        # Fetch all locked .deb files on the host (strictly two archives, SHA-256 verified, cached).
+        # Fetch all locked target and builder .deb files strictly via ArchiveFetcher (M1, R2).
         for pkg in resolved:
             fetcher.fetch_package_deb(pkg)
+        builder_deb_paths = [fetcher.fetch_package_deb(pkg) for pkg in builder_resolved]
 
         args.output_dir.mkdir(parents=True, exist_ok=True)
+        runtime = detect_container_runtime(args.container_runtime)
+        ensure_builder_image(
+            runtime,
+            builder_deb_paths=builder_deb_paths,
+            arch=args.arch,
+            work_dir=args.cache_dir / "builder-import",
+        )
         cmd = build_container_command(
             runtime=runtime,
             repo_root=PROJECT_ROOT,

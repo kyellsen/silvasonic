@@ -366,7 +366,7 @@ class TestR1ImageAssembly:
     def test_builder_image_is_imported_from_locked_debs_without_docker_io_or_apt_get(
         self, tmp_path: Path
     ) -> None:
-        """M1: builder container comes from locked deb.debian.org .debs via `import`, not docker.io."""
+        """M1: builder container imports locked deb.debian.org .debs, never docker.io or apt-get."""
         assert not (_DEPLOY_IMAGE / "Containerfile.builder").exists(), (
             "Containerfile.builder must not pull from docker.io or run unlogged apt-get"
         )
@@ -798,7 +798,7 @@ class TestR2PackagesLockAndArchives:
         # Valid-Until check rejects expired InRelease in online mode, allows in offline mode.
         now = dt.datetime(2026, 12, 23, 0, 0, tzinfo=dt.UTC)
         expired_release = "Suite: trixie\nValid-Until: Mon, 01 Jan 2024 00:00:00 UTC\n"
-        with pytest.raises(build_image.ImageBuildError, match="expired|Valid-Until"):
+        with pytest.raises(build_image.ImageBuildError, match=r"expired|Valid-Until"):
             build_image.check_inrelease_valid_until(expired_release, now=now, allow_expired=False)
         build_image.check_inrelease_valid_until(expired_release, now=now, allow_expired=True)
 
@@ -1837,7 +1837,7 @@ class TestR9RecipeDocsAndWorkflow:
             for step in upload_steps
         ), "workflow must upload updated deploy/image/packages.lock when update_lock is true"
 
-        # L4: artifact names MUST use the checked-out commit SHA (git rev-parse HEAD), not github.sha.
+        # L4: artifact names MUST use checked-out commit SHA (git rev-parse HEAD), not github.sha.
         assert "git rev-parse HEAD" in commands
         for step in upload_steps:
             art_name = str(step.get("with", {}).get("name", ""))
