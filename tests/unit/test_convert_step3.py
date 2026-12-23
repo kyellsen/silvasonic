@@ -1198,3 +1198,75 @@ class TestStep3TimerOrderRealShrinkAndSigkill:
                 )
             chk = ext4.run_e2fsck(i_k, read_only=True, force=True)
             assert chk.returncode in (0, 1)
+
+
+@pytest.mark.unit
+class TestProofKeptOnTheDisk:
+    """A connection that drops during the shrink must not cost a second session."""
+
+    TOKEN = "ab" * 32
+
+    def test_the_token_is_written_into_the_state_directory_of_the_shrunk_system(
+        self, tmp_path: Path
+    ) -> None:
+        _, _, _, _, step3, _ = _import_modules()
+        disk_root = tmp_path / "todays-root"
+        state_dir = disk_root / "var/lib/silvasonic-convert"
+        state_dir.mkdir(parents=True)
+        # A stand-in for mount: the mount point becomes the station's root.
+        _make_fake_bin(tmp_path / "mount", f'rmdir "$4" && ln -s {disk_root} "$4"')
+        _make_fake_bin(tmp_path / "umount", f'echo "$1" > {tmp_path}/unmounted')
+
+        def keep(mount: str) -> bool:
+            return bool(
+                step3._keep_proof_on_disk(
+                    Path("/dev/x2"),
+                    tmp_path / "memroot",
+                    self.TOKEN,
+                    mount_bin=mount,
+                    umount_bin=str(tmp_path / "umount"),
+                )
+            )
+
+        assert keep(str(tmp_path / "mount"))
+        kept = state_dir / step3.STEP3_PROOF_FILE
+        assert kept.read_text(encoding="utf-8").strip() == self.TOKEN
+        assert kept.stat().st_mode & 0o777 == 0o600
+        assert (tmp_path / "unmounted").is_file()
+        # Whatever fails here must not fail the shrink that is already done.
+        assert not keep("/bin/false")
+
+    def test_confirm_takes_the_kept_token_and_still_checks_it(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        common, _, _, _, step3, _ = _import_modules()
+        state = common.new_initial_state(
+            disk_fingerprint={"disk_size_bytes": 1000, "sector_size": 512, "table_type": "mbr"},
+            target_layout={},
+            station_user={"name": "silvasonic", "uid": 450, "gid": 450},
+        )
+        state["copies"]["verified"] = True
+        for step in ("0", "1", "2"):
+            state["steps"][step] = {"status": "proven"}
+        state["step3_pending"] = {"nonce": "n"}
+        common.StateStore(tmp_path).save(state)
+        (tmp_path / step3.STEP3_PROOF_FILE).write_text(self.TOKEN + "\n", encoding="utf-8")
+        seen: list[str] = []
+
+        def verify(token: str, *_args: Any) -> float:
+            seen.append(token)
+            raise common.PreconditionError("checked")
+
+        monkeypatch.setattr(step3, "verify_step3_proof_token", verify)
+        monkeypatch.setattr(
+            step3.gpt.TargetLayout, "from_dict", lambda _d: type("L", (), {"new_fs_blocks": 1})()
+        )
+        for given, expected in ((None, self.TOKEN), ("cd" * 32, "cd" * 32)):
+            with pytest.raises(common.PreconditionError, match="checked"):
+                step3.run_step3_confirm(
+                    disk_path=tmp_path,
+                    root_part_path=tmp_path,
+                    state_dir=tmp_path,
+                    proof_token=given,
+                )
+            assert seen[-1] == expected

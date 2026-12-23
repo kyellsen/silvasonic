@@ -294,8 +294,6 @@ def _cmd_step3(args: argparse.Namespace) -> int:
             trigger_soft_reboot=not args.no_reboot,
         )
     elif args.phase == "confirm":
-        if not args.proof:
-            raise common.PreconditionError("--proof is required for step3 --phase confirm")
         res = step3.run_step3_confirm(
             disk_path=Path(args.disk),
             root_part_path=Path(args.root_part),
@@ -594,7 +592,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--proof",
         type=str,
         default=None,
-        help="Proof token printed by a clean step3 --phase execute for post-reboot confirmation.",
+        help="Proof token of a clean step3 --phase execute; default: the one left on the disk.",
     )
     p_step3.add_argument(
         "--no-reboot",

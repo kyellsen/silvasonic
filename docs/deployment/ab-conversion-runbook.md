@@ -28,7 +28,15 @@ Every command is provided by `deploy/convert/convert.py` (Python standard librar
 
 ### 1. Preview and run Step 0
 
-First update the station on the tarball path to the target release (including ADR-0056 P3 and P6b). Then inspect the station read-only:
+First update the station on the tarball path to the target release (including ADR-0056 P3 and P6b). That release must hold the Janitor's `remove-paths` command, because Step 3 thins through it; check it with `/opt/silvasonic/current/venv/bin/python -m silvasonic.processor.janitor remove-paths --help`.
+
+The conversion tool is no part of a release. Copy it from a checkout of the repository at the tag of that release, and run every command below from the directory you copied it into:
+
+```bash
+rsync -a --mkpath deploy/convert/ <station>:silvasonic/deploy/convert/
+```
+
+Then inspect the station read-only:
 
 ```bash
 sudo python3 deploy/convert/convert.py \
@@ -243,7 +251,7 @@ sudo python3 /opt/silvasonic-convert/convert.py \
 
 ### 3. Confirm Step 3 on the host after reboot
 
-Because `/run/nextroot` lives in RAM, verify the shrunk block count and the clean **proof token** printed by `step3 --phase execute` to record Step 3 (and its measured duration) in `/var/lib/silvasonic-convert/state.json` once today's system is back online. If `step3 --phase execute` did not print a proof token (because `resize2fs` or the post-shrink `e2fsck` failed), do **not** proceed — inspect the failure first:
+Because `/run/nextroot` lives in RAM, verify the shrunk block count and the clean **proof token** printed by `step3 --phase execute` to record Step 3 (and its measured duration) in `/var/lib/silvasonic-convert/state.json` once today's system is back online. If `step3 --phase execute` did not print a proof token (because `resize2fs` or the post-shrink `e2fsck` failed), do **not** proceed — inspect the failure first. The memory system also leaves the token on the disk (`/var/lib/silvasonic-convert/step3.proof`); where it did, `--proof` may be left out, for example after a lost connection:
 
 ```bash
 sudo python3 deploy/convert/convert.py \

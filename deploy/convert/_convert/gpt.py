@@ -661,8 +661,9 @@ def rollback_gpt_in_order(
     1. Restore saved sector 0 (LBA 0) + fsync — the single deciding sector.
     2. Clear Primary GPT header (LBA 1) + fsync.
     3. Clear Primary GPT partition entry array (LBA 2..2+ent_sectors-1) + fsync.
-    4. Clear Backup GPT header (``total_sectors - 1``) + fsync.
-    5. Clear Backup GPT partition entry array + fsync.
+    4. Clear Backup GPT partition entry array + fsync.
+    5. Clear Backup GPT header (``total_sectors - 1``) + fsync — the last trace of this
+       conversion's GPT: once it is gone nothing is left to clear, only the state to record.
     """
     if len(saved_sector0) != sector_size:
         raise PreconditionError(
@@ -698,13 +699,13 @@ def rollback_gpt_in_order(
         _pwrite_sync(fd, 2 * sector_size, zero_entries)
         emit_kill_point(hook, "step5_rollback.after_clear_primary_entries")
 
-        emit_kill_point(hook, "step5_rollback.before_clear_backup_header")
-        _pwrite_sync(fd, backup_header_lba * sector_size, zero_sector)
-        emit_kill_point(hook, "step5_rollback.after_clear_backup_header")
-
         emit_kill_point(hook, "step5_rollback.before_clear_backup_entries")
         _pwrite_sync(fd, backup_entries_lba * sector_size, zero_entries)
         emit_kill_point(hook, "step5_rollback.after_clear_backup_entries")
+
+        emit_kill_point(hook, "step5_rollback.before_clear_backup_header")
+        _pwrite_sync(fd, backup_header_lba * sector_size, zero_sector)
+        emit_kill_point(hook, "step5_rollback.after_clear_backup_header")
     finally:
         os.close(fd)
 

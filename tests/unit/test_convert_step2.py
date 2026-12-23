@@ -522,6 +522,36 @@ class TestStep2UidMigrationAndRollback:
         assert arm_idx is not None and arm_idx < stop_idx < start_idx
         assert cancel_idx is not None and start_idx < cancel_idx
 
+    def test_a_late_sign_in_ends_before_the_walk(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """What its shell writes last has the old number and has to be walked too."""
+        common, step2 = _import_modules()
+        root, state_dir, ops, systemctl = _setup_step2_fixture(tmp_path, common)
+        order: list[str] = []
+        walk = step2._walk_candidates
+
+        def note_walk(*args: Any, **kwargs: Any) -> Any:
+            order.append("walk")
+            return walk(*args, **kwargs)
+
+        monkeypatch.setattr(step2, "_walk_candidates", note_walk)
+        monkeypatch.setattr(step2, "_end_processes", lambda *_a, **_k: order.append("ended"))
+        monkeypatch.setattr(step2.login, "keep_open", lambda **_k: True)
+        monkeypatch.setattr(step2.login, "close", lambda **_k: None)
+        monkeypatch.setattr(step2.login, "announce_end", lambda _uid: None)
+        monkeypatch.setattr(step2.login, "has_session", lambda _uid: True)
+        monkeypatch.setattr(step2.login, "end_sessions", lambda *_a, **_k: order.append("late"))
+        step2.run_step2(
+            root=root,
+            state_dir=state_dir,
+            systemctl_bin=str(systemctl),
+            fs_ops=ops,
+            check_processes=True,
+            apply=True,
+        )
+        assert order[:3] == ["ended", "late", "walk"]
+
     def test_step2_brings_the_runtime_directory_along(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

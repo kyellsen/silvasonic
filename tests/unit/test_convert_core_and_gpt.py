@@ -452,6 +452,13 @@ class TestStep5GptAtomicOrderAndCase12Controls:
             assert (t_sf["label"] == "dos" and t_own.table_type == "mbr") or (
                 t_sf["label"] == "gpt" and t_own.table_type == "gpt"
             )
+            # And the way back is open: run again, it ends where the uninterrupted one does.
+            if json.loads((k_state / "state.json").read_text())["steps"]["5"]["status"] == "proven":
+                step5.run_step5_rollback(disk_path=k_img, state_dir=k_state, apply=True)
+            left = json.loads((k_state / "state.json").read_text())
+            assert left["steps"]["5"]["status"] == "rolled_back", kill_point
+            assert left["disk_fingerprint"]["table_type"] == "mbr"
+            assert k_img.read_bytes() == pristine_bytes, kill_point
 
         # Case 12 control A: saved sector 0 withheld -> rollback refuses before touching disk
         no_sec0_img = tmp_path / "no_sec0.img"
@@ -470,6 +477,10 @@ class TestStep5GptAtomicOrderAndCase12Controls:
             "step5_rollback.before_clear_primary_header"
         )
         assert rb_points.index("step5_rollback.after_clear_primary_entries") < rb_points.index(
+            "step5_rollback.before_clear_backup_entries"
+        )
+        # The backup header is the last trace: without it the tool knows that all is cleared.
+        assert rb_points.index("step5_rollback.after_clear_backup_entries") < rb_points.index(
             "step5_rollback.before_clear_backup_header"
         )
 
