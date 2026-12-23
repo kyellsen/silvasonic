@@ -298,7 +298,18 @@ def _cmd_step5(args: argparse.Namespace) -> int:
     common.ensure_root(args.allow_non_root)
     if args.disk is None:
         raise common.PreconditionError("--disk is required for step5")
-    res = step5.run_step5(disk_path=Path(args.disk), state_dir=args.state_dir, apply=args.apply)
+    if args.apply and args.root_part is None:
+        raise common.PreconditionError(
+            "--root-part is required for step5 --apply so live ext4 size is verified"
+        )
+    proc_cmdline = common.under_root(args.root, "/proc/cmdline")
+    res = step5.run_step5(
+        disk_path=Path(args.disk),
+        root_part_path=Path(args.root_part) if args.root_part is not None else None,
+        proc_cmdline_path=proc_cmdline if proc_cmdline.is_file() else None,
+        state_dir=args.state_dir,
+        apply=args.apply,
+    )
     if args.json:
         print(json.dumps(res, indent=2, sort_keys=True))
     return common.EXIT_OK
@@ -310,7 +321,10 @@ def _cmd_step5_rollback(args: argparse.Namespace) -> int:
     if args.disk is None:
         raise common.PreconditionError("--disk is required for step5-rollback")
     res = step5.run_step5_rollback(
-        disk_path=Path(args.disk), state_dir=args.state_dir, apply=args.apply
+        disk_path=Path(args.disk),
+        root_part_path=Path(args.root_part) if args.root_part is not None else None,
+        state_dir=args.state_dir,
+        apply=args.apply,
     )
     if args.json:
         print(json.dumps(res, indent=2, sort_keys=True))

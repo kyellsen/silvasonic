@@ -578,9 +578,17 @@ class TestCliGatingAndFingerprintDrift:
             state["steps"][str(s)] = {"status": "proven"}
         store.save(state)
 
+        fake_root = tmp_path / "root"
+        (fake_root / "proc").mkdir(parents=True)
+        (fake_root / "proc/cmdline").write_text(
+            "console=tty1 root=UUID=11111111-2222-3333-4444-555555555555 rootwait\n",
+            encoding="utf-8",
+        )
         rc_plan = convert.main(
             [
                 "--allow-non-root",
+                "--root",
+                str(fake_root),
                 "--state-dir",
                 str(state_dir),
                 "--disk",
