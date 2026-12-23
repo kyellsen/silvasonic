@@ -15,8 +15,11 @@ Covers ROADMAP Stage 2b (3), ADR-0056 §6.1 (tier "VM" and "slot"), and §6.3:
   a schema migration, and between migration and switch.
 - R3(d): Recorder time from kernel start to recording over ten boots, saved to
   JSON as the baseline ADR-0056 P3 compares with.
-- R4: ADR-0056 §6.3 A/B slot rig (root A boots, root B boots and confirms,
-  unconfirmed root B falls back to A on shared data partition).
+- The old GRUB attempt-counter slot rig case was retired in AB3b (ADR-0044 §5.7):
+  ``tests/vm/test_slot_rehearsal.py::test_case_03_signed_local_update_and_schema_migration``
+  and ``test_case_02_persistence_across_slot_switch`` prove A/B slot switching,
+  shared data persistence, confirmation, and unconfirmed fallback on the real
+  read-only image and switcher.
 """
 
 from __future__ import annotations
@@ -698,64 +701,3 @@ def test_case_d_recorder_boot_to_recording_ten_boot_baseline(
     )
     save_baseline(baseline, out_path)
     assert out_path.is_file()
-
-
-def test_slot_rig_root_a_root_b_and_unconfirmed_fallback(slot_vm: StationVm) -> None:
-    """R4 (ADR-0056 §6.3): prove root A boots, root B boots/confirms, unconfirmed B falls back."""
-    # 1. Initial boot lands on Root A with shared data partition mounted.
-    assert slot_vm.read_active_slot() == "A"
-    cmdline_a = slot_vm.exec(["cat", "/proc/cmdline"], check=True).stdout
-    assert "silvasonic.slot=A" in cmdline_a
-    assert "SILVA_ROOT_A" in cmdline_a
-    slot_vm.exec(["mountpoint", "-q", "/mnt/silvasonic-data"], check=True)
-    slot_vm.exec(["mountpoint", "-q", "/var/lib/silvasonic"], check=True)
-    slot_vm.exec(["mountpoint", "-q", "/etc/silvasonic"], check=True)
-
-    # Write a marker on the shared data partition from slot A.
-    slot_vm.write_file("/var/lib/silvasonic/slot-rig-marker.txt", "shared-from-A\n")
-
-    # 2. Try slot B -> boots B, sees the shared data marker, confirm makes B default.
-    slot_vm.slot_try("B", attempts=2)
-    slot_vm.reboot(boot_timeout=240.0)
-    assert slot_vm.read_active_slot() == "B"
-    cmdline_b = slot_vm.exec(["cat", "/proc/cmdline"], check=True).stdout
-    assert "silvasonic.slot=B" in cmdline_b
-    assert (
-        slot_vm.exec(["cat", "/var/lib/silvasonic/slot-rig-marker.txt"], check=True).stdout.strip()
-        == "shared-from-A"
-    )
-    confirmed_b = slot_vm.slot_confirm()
-    assert confirmed_b["slot_default"] == "B"
-    assert confirmed_b["slot_try"] == ""
-
-    slot_vm.reboot(boot_timeout=240.0)
-    assert slot_vm.read_active_slot() == "B"
-
-    # 3. Return default to A, then try B with 2 attempts and NEVER confirm -> falls back to A.
-    slot_vm.slot_try("A", attempts=1)
-    slot_vm.reboot(boot_timeout=240.0)
-    assert slot_vm.read_active_slot() == "A"
-    slot_vm.slot_confirm()
-
-    slot_vm.slot_try("B", attempts=2)
-    # Boot 1 of B (unconfirmed, attempts_left 2 -> 1).
-    slot_vm.reboot(boot_timeout=240.0)
-    assert slot_vm.read_active_slot() == "B"
-    assert slot_vm.slot_status()["slot_attempts_left"] == 1
-
-    # Boot 2 of B (unconfirmed, attempts_left 1 -> 0).
-    slot_vm.reboot(boot_timeout=240.0)
-    assert slot_vm.read_active_slot() == "B"
-    assert slot_vm.slot_status()["slot_attempts_left"] == 0
-
-    # Boot 3: attempts exhausted -> GRUB automatically falls back to A.
-    slot_vm.reboot(boot_timeout=240.0)
-    assert slot_vm.read_active_slot() == "A"
-    final_status = slot_vm.slot_status()
-    assert final_status["slot_default"] == "A"
-    assert final_status["slot_try"] == ""
-    assert final_status["slot_attempts_left"] == 0
-    assert (
-        slot_vm.exec(["cat", "/var/lib/silvasonic/slot-rig-marker.txt"], check=True).stdout.strip()
-        == "shared-from-A"
-    )

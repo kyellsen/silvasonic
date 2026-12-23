@@ -310,3 +310,49 @@ class TestVmSuiteWiring:
             / "vm_provision_base.sh"
         ).read_text(encoding="utf-8")
         assert "comm -13" in sh_text, "expected dpkg-query before/after diff via comm -13"
+
+    def test_slot_rehearsal_suite_recipes_docs_and_retired_grub_case(self) -> None:
+        """AB3b R9/R10: recipes, offline vm-slots runner, docs, and retired GRUB case."""
+        assert "vm-slots" in test_runner.SUITES
+        cmd = test_runner.cmd_vm_slots()
+        assert "--offline" in cmd and "--no-sync" in cmd
+        assert "tests/vm/test_slot_rehearsal.py" in cmd
+
+        justfile = (_ROOT / "justfile").read_text(encoding="utf-8")
+        assert "build-vm-slots" in justfile
+        assert "test-vm-slots:" in justfile
+        assert "scripts/test.py vm-slots" in justfile
+
+        doc = _TESTING_DOC.read_text(encoding="utf-8")
+        assert "just build-vm-slots" in doc
+        assert "just test-vm-slots" in doc
+        assert "vm-usb-mic.service" in doc
+        assert "test_case_03_signed_local_update_and_schema_migration" in doc
+
+        # Old GRUB case retired from test_station_vm.py.
+        station_vm_src = (_ROOT / "tests" / "vm" / "test_station_vm.py").read_text(encoding="utf-8")
+        assert "def test_slot_rig_root_a_root_b_and_unconfirmed_fallback" not in station_vm_src
+
+        # Every case in test_slot_rehearsal.py defines an explicit timeout and waits for R12.
+        rehearsal_src = (_ROOT / "tests" / "vm" / "test_slot_rehearsal.py").read_text(
+            encoding="utf-8"
+        )
+        tree = ast.parse(rehearsal_src)
+        test_funcs = [
+            node
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name.startswith("test_case_")
+        ]
+        assert {fn.name for fn in test_funcs} == {
+            "test_case_01_readonly_boot_and_controls",
+            "test_case_02_persistence_across_slot_switch",
+            "test_case_03_signed_local_update_and_schema_migration",
+            "test_case_07_signature_and_tamper_refusal",
+            "test_case_08_autoboot_guard_and_single_sector_commit",
+            "test_case_13_rollback_and_schema_guard",
+        }
+        for fn in test_funcs:
+            decs = [ast.unparse(d) for d in fn.decorator_list]
+            assert any("timeout(" in d for d in decs), f"{fn.name} missing explicit timeout"
+            body = ast.unparse(fn)
+            assert "wait_for_recorder_segment_after_boot" in body, f"{fn.name} missing R12 check"

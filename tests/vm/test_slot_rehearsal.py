@@ -1,0 +1,962 @@
+"""Real-image A/B slot rehearsal on the Pi 5 firmware stand-in rig (ADR-0044 §5.7, AB3b).
+
+Exercises the built read-only slot image (`scripts/build_image.py`) and the real
+slot switcher (`deploy/slot/`) on a 6-partition ADR-0044 §5.2 GPT disk with the
+virtual USB microphone (`vm-usb-mic.service`, never named `silvasonic-*`) and
+real Recorder:
+
+- Case 1: Read-only boot, no failed units, no ``Read-only file system`` lines,
+  cgroup memory controller + ``accept_station.py`` resource check, fixed
+  account numbers, enablement links, absent installer records, empty underlying
+  ``/etc/silvasonic`` and ``/var/lib/silvasonic`` — all read inside the booted
+  guest — plus all four controls.
+- Case 2: Every non-``image``/non-``absent`` row of ``deploy/image/persistence.tsv``
+  survives a slot switch (A -> B), failing on any unknown row, plus the
+  missing-bind control.
+- Case 3: Signed local update across a higher schema head (steps 1 to 10),
+  database migrated, older set-aside databases pruned, plus the no-commit
+  control returning to the old slot.
+- Case 7: Unsigned, foreign-signed, and tampered bundles refused with zero
+  sectors changed outside ``data`` (``diff_disk_sectors``), plus the skipped
+  check control.
+- Case 8: ``autoboot.txt`` both contents, exact single-sector block diff of one
+  commit, missing/garbage repair, partition-walk boot into the wrong slot
+  repaired and rebooted once, valid file mismatch where state follows without
+  reboot, plus the guard-removed control.
+- Case 13: Rollback to same schema head (confirmed, and made to fail leaving
+  the database byte-for-byte identical), refusal on lower schema head and on
+  legacy slot A, plus the refusal-removed control showing a marked row vanishes
+  from the live database.
+
+Prepare once with ``just build-vm-slots``; run offline with ``just test-vm-slots``
+(parallel up to 4 guests at 2 GiB RAM each).
+"""
+
+from __future__ import annotations
+
+import json
+import shlex
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import pytest
+from silvasonic.test_utils.station_vm import (
+    CASE1_REQUIRED_ENABLED_UNITS,
+    FIXED_GIDS,
+    FIXED_UIDS,
+    PreparedSlotRehearsal,
+    SlotRehearsalVm,
+    create_case_disk,
+    diff_disk_sectors,
+    evaluate_case1_guest_report,
+    evaluate_case2_persistence,
+    inject_root_files,
+    mutate_boot_cmdline,
+    mutate_root_fstab_remove_bind,
+    read_ext4_file,
+    read_fat_file,
+    render_autoboot_txt,
+    validate_persistence_table_coverage,
+    write_bootsel_autoboot,
+)
+
+pytestmark = pytest.mark.vm
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_PERSISTENCE_TSV = _REPO_ROOT / "deploy" / "image" / "persistence.tsv"
+_STATION_DB = "/var/lib/silvasonic/database/silvasonic.db"
+
+
+# ── Guest inspection helpers ──────────────────────────────────────────────────
+
+
+def _collect_case1_guest_report(vm: SlotRehearsalVm) -> dict[str, Any]:
+    """Read accounts, links, empty underlying mountpoints, cgroups, and health IN the guest."""
+    fixed_uids = dict(FIXED_UIDS)
+    fixed_gids = dict(FIXED_GIDS)
+    req_links = dict(CASE1_REQUIRED_ENABLED_UNITS)
+    probe = (
+        "import grp, json, os, pwd, subprocess\n"
+        "from pathlib import Path\n"
+        "opts = subprocess.run(['findmnt', '-n', '-o', 'OPTIONS', '/'], "
+        "capture_output=True, text=True, check=True).stdout.strip()\n"
+        "failed_out = subprocess.run("
+        "['systemctl', '--failed', '--no-legend', '--plain'], "
+        "capture_output=True, text=True, check=False).stdout\n"
+        "failed_units = [ln.split()[0] for ln in failed_out.splitlines() if ln.strip()]\n"
+        "ro_j = subprocess.run("
+        "['journalctl', '-b', '--no-pager', '-o', 'cat', '-g', 'Read-only file system'], "
+        "capture_output=True, text=True, check=False).stdout\n"
+        "ro_lines = [ln for ln in ro_j.splitlines() if 'Read-only file system' in ln]\n"
+        "ctrl_path = Path('/sys/fs/cgroup/cgroup.controllers')\n"
+        "controllers = ctrl_path.read_text(encoding='utf-8').strip() "
+        "if ctrl_path.is_file() else ''\n"
+        "accept_ok = False\n"
+        "accept_detail = 'missing'\n"
+        "accept_py = Path('/opt/silvasonic/current/deploy/native/accept_station.py')\n"
+        "if accept_py.is_file():\n"
+        "    ar = subprocess.run("
+        "['python3', '-I', str(accept_py), '--json', '--skip-recorder', '--window', '5'], "
+        "capture_output=True, text=True, check=False)\n"
+        "    try:\n"
+        "        adoc = json.loads(ar.stdout)\n"
+        "        res_checks = [c for c in adoc.get('checks', []) if c.get('name') == 'resources']\n"
+        "        if res_checks:\n"
+        "            accept_ok = bool(res_checks[0].get('ok'))\n"
+        "            accept_detail = str(res_checks[0].get('detail', ''))\n"
+        "        else:\n"
+        "            accept_detail = 'no resources check found'\n"
+        "    except Exception as exc:\n"
+        "        accept_detail = f'parse error: {exc}; rc={ar.returncode}'\n"
+        "accounts = {}\n"
+        f"for name in {sorted(fixed_uids)!r}:\n"
+        "    try:\n"
+        "        pw = pwd.getpwnam(name)\n"
+        "        accounts[name] = {'uid': pw.pw_uid, 'gid': pw.pw_gid}\n"
+        "    except KeyError:\n"
+        "        accounts[name] = None\n"
+        "groups = {}\n"
+        f"for name in {sorted(fixed_gids)!r}:\n"
+        "    try:\n"
+        "        groups[name] = grp.getgrnam(name).gr_gid\n"
+        "    except KeyError:\n"
+        "        groups[name] = None\n"
+        "view = Path('/run/case1-root-view')\n"
+        "view.mkdir(parents=True, exist_ok=True)\n"
+        "subprocess.run(['mount', '--bind', '-o', 'ro', '/', str(view)], check=True)\n"
+        "try:\n"
+        "    inst_records = [\n"
+        "        p for p in ('/var/lib/silvasonic-install', '/opt/silvasonic/previous')\n"
+        "        if (view / p.lstrip('/')).exists() or (view / p.lstrip('/')).is_symlink()\n"
+        "    ]\n"
+        "    underlying = {}\n"
+        "    for mp in ('/etc/silvasonic', '/var/lib/silvasonic'):\n"
+        "        d = view / mp.lstrip('/')\n"
+        "        underlying[mp] = (\n"
+        "            sorted(p.name for p in d.iterdir()) if d.is_dir() else ['<missing>']\n"
+        "        )\n"
+        "finally:\n"
+        "    subprocess.run(['umount', str(view)], check=False)\n"
+        "enabled = {}\n"
+        f"for unit, wants in {req_links!r}.items():\n"
+        "    lp = Path('/etc/systemd/system') / wants / unit\n"
+        "    ok_link = False\n"
+        "    if lp.is_symlink():\n"
+        "        raw_t = os.readlink(lp)\n"
+        "        if raw_t != '/dev/null':\n"
+        "            resolved = lp.resolve()\n"
+        "            ok_link = resolved.is_file()\n"
+        "    enabled[unit] = ok_link\n"
+        "print(json.dumps({\n"
+        "    'root_mount_options': opts,\n"
+        "    'failed_units': failed_units,\n"
+        "    'readonly_fs_journal_lines': ro_lines,\n"
+        "    'cgroup_controllers': controllers,\n"
+        "    'accept_resources_ok': accept_ok,\n"
+        "    'accept_resources_detail': accept_detail,\n"
+        "    'accounts': accounts,\n"
+        "    'groups': groups,\n"
+        "    'installer_records_exist': inst_records,\n"
+        "    'underlying_mountpoints': underlying,\n"
+        "    'enabled_links': enabled,\n"
+        "}))\n"
+    )
+    res = vm.exec(["python3", "-I", "-B", "-c", probe], timeout=60.0, check=True)
+    doc: dict[str, Any] = json.loads(res.stdout.strip())
+    return doc
+
+
+def _read_db_info(vm: SlotRehearsalVm, db_path: str = _STATION_DB) -> dict[str, Any]:
+    py = (
+        "import json, sqlite3\n"
+        f"con = sqlite3.connect('file:{db_path}?mode=ro', uri=True)\n"
+        "try:\n"
+        "    integrity = con.execute('PRAGMA integrity_check').fetchone()[0]\n"
+        "    ver = con.execute('PRAGMA user_version').fetchone()[0]\n"
+        "    row = con.execute(\"SELECT value FROM settings WHERE section='station'\").fetchone()\n"
+        "    sid = json.loads(row[0]).get('id') if row else None\n"
+        "    m = con.execute(\n"
+        "        \"SELECT value FROM settings WHERE section='ab3b_rollback_marker'\"\n"
+        "    ).fetchone()\n"
+        "    print(json.dumps({'integrity': integrity, 'user_version': ver, "
+        "'station_id': sid, 'rollback_marker': m[0] if m else None}))\n"
+        "finally:\n"
+        "    con.close()\n"
+    )
+    res = vm.exec(
+        ["runuser", "-u", "silvasonic", "--", "python3", "-I", "-B", "-c", py],
+        check=True,
+    )
+    parsed: dict[str, Any] = json.loads(res.stdout.strip())
+    return parsed
+
+
+def _install_and_activate_bundle(
+    vm: SlotRehearsalVm,
+    bundle_path: Path,
+    *,
+    remote_name: str = "update.slot",
+) -> None:
+    remote = f"/data/update/bundles/{remote_name}"
+    vm.exec(["mkdir", "-p", "/data/update/bundles"], check=True)
+    vm.vm.copy_in(bundle_path, remote)
+    vm.slot_cmd("install", remote, timeout=600.0, check=True)
+    vm.slot_cmd("activate", timeout=180.0, check=True)
+    rec = vm.wait_for_exit(timeout=120.0)
+    assert rec.exit_kind == "guest_reset", rec
+
+
+def _collect_case2_observations(
+    vm: SlotRehearsalVm,
+    *,
+    journal_marker: str,
+    check_station_ssh: bool = True,
+) -> dict[str, Any]:
+    """Read every persistence.tsv item inside the currently booted slot."""
+    py = (
+        "import hashlib, json, sqlite3, subprocess\n"
+        "from pathlib import Path\n"
+        "def _read(p):\n"
+        "    fp = Path(p)\n"
+        "    return fp.read_text(encoding='utf-8').strip() if fp.is_file() else None\n"
+        "sid = None\n"
+        f"db = Path({_STATION_DB!r})\n"
+        "if db.is_file():\n"
+        "    con = sqlite3.connect(f'file:{db}?mode=ro', uri=True)\n"
+        "    try:\n"
+        "        row = con.execute(\n"
+        "            \"SELECT value FROM settings WHERE section='station'\"\n"
+        "        ).fetchone()\n"
+        "        sid = json.loads(row[0]).get('id') if row else None\n"
+        "    finally:\n"
+        "        con.close()\n"
+        "host_keys = {}\n"
+        "for algo in ('ed25519', 'ecdsa', 'rsa'):\n"
+        "    kp = Path(f'/data/host/ssh/ssh_host_{algo}_key.pub')\n"
+        "    if kp.is_file():\n"
+        "        host_keys[algo] = hashlib.sha256(kp.read_bytes()).hexdigest()\n"
+        "wc_res = subprocess.run("
+        "['systemctl', 'show', 'silvasonic-wifi-country.service', '--property=Result'], "
+        "capture_output=True, text=True, check=False).stdout.strip()\n"
+        "boots_raw = subprocess.run(['journalctl', '--list-boots', '--no-pager'], "
+        "capture_output=True, text=True, check=False).stdout\n"
+        "boot_ids = [ln.split()[1] for ln in boots_raw.splitlines() if len(ln.split()) >= 2]\n"
+        f"jm_out = subprocess.run(['journalctl', '--no-pager', '-g', {journal_marker!r}], "
+        "capture_output=True, text=True, check=False).stdout\n"
+        "swaps_p = Path('/proc/swaps')\n"
+        "swaps = swaps_p.read_text(encoding='utf-8') if swaps_p.is_file() else ''\n"
+        "swap_file_in_slot = any("
+        "ln.split()[1] == 'file' for ln in swaps.splitlines()[1:] if len(ln.split()) >= 2)\n"
+        "host_cmd = subprocess.run(['hostname'], capture_output=True, text=True, check=True)\n"
+        "wifi_p = '/etc/NetworkManager/system-connections/case2-wifi.nmconnection'\n"
+        "print(json.dumps({\n"
+        "    'station_id': sid,\n"
+        "    'data_root_marker': _read('/var/lib/silvasonic/case2-data-marker'),\n"
+        "    'update_marker': _read('/data/update/case2-update-marker'),\n"
+        "    'wifi_profile': _read(wifi_p),\n"
+        "    'nm_state_marker': _read('/var/lib/NetworkManager/case2-nm-marker'),\n"
+        "    'rfkill_marker': _read('/var/lib/systemd/rfkill/case2-rfkill-marker'),\n"
+        "    'wifi_country': _read('/data/host/wifi-country'),\n"
+        "    'wifi_country_unit_ok': wc_res == 'Result=success',\n"
+        "    'ssh_host_keys': host_keys,\n"
+        "    'home_marker': _read('/home/station/case2-home-marker'),\n"
+        "    'hostname': host_cmd.stdout.strip(),\n"
+        "    'timezone_file': _read('/data/host/timezone'),\n"
+        "    'machine_id': _read('/etc/machine-id'),\n"
+        "    'boot_id': _read('/proc/sys/kernel/random/boot_id'),\n"
+        "    'journal_boot_ids': boot_ids,\n"
+        f"    'journal_marker_found': {journal_marker!r} in jm_out,\n"
+        "    'timesync_marker': _read('/var/lib/systemd/timesync/case2-timesync-marker'),\n"
+        "    'caddy_marker': _read('/var/lib/caddy/case2-caddy-marker'),\n"
+        "    'identity_marker': _read('/etc/silvasonic/case2-identity-marker'),\n"
+        "    'swap_has_file_in_slot': swap_file_in_slot,\n"
+        "}))\n"
+    )
+    res = vm.exec(["python3", "-I", "-B", "-c", py], check=True)
+    obs: dict[str, Any] = json.loads(res.stdout.strip())
+    if check_station_ssh:
+        login_res = vm.exec_as_user("station", ["id", "-un"], check=False)
+        sudo_res = vm.exec_as_user("station", ["sudo", "-n", "id", "-u"], check=False)
+        obs["station_ssh_login_ok"] = (
+            login_res.returncode == 0 and login_res.stdout.strip() == "station"
+        )
+        obs["station_sudo_ok"] = sudo_res.returncode == 0 and sudo_res.stdout.strip() == "0"
+    return obs
+
+
+# ── Case 1 (R3, R9, R12) ─────────────────────────────────────────────────────
+
+
+@pytest.mark.timeout(360)
+def test_case_01_readonly_boot_and_controls(
+    slot_rehearsal: PreparedSlotRehearsal,
+    open_rehearsal_vm: Callable[..., SlotRehearsalVm],
+    tmp_path: Path,
+) -> None:
+    """Case 1 (R3): read-only boot verified inside the guest + all four controls."""
+    # Positive proof on an instant QCOW2 overlay.
+    disk_ok = create_case_disk(slot_rehearsal.base_disk, tmp_path / "c1-ok.qcow2")
+    vm = open_rehearsal_vm(disk_ok, case_name="case01-positive")
+    plan = vm.start(boot_timeout=180.0, wait_systemd=True)
+    assert (plan.partition_index, plan.tryboot) == (3, False)
+
+    report = _collect_case1_guest_report(vm)
+    assert evaluate_case1_guest_report(report) == [], json.dumps(report, indent=2)
+    vm.wait_for_recorder_segment_after_boot(timeout=120.0)
+    vm.shutdown(timeout=60.0)
+
+    # Control 1a: a unit that writes into /etc -> Read-only file system + failed unit.
+    disk_ro = create_case_disk(
+        slot_rehearsal.base_disk, tmp_path / "c1-ctrl-ro.raw", writable_raw=True
+    )
+    inject_root_files(
+        disk_ro,
+        "root-a",
+        files={
+            "/etc/systemd/system/vm-ctrl-ro-write.service": (
+                b"[Unit]\nDescription=Control writing into ro /etc\n"
+                b"[Service]\nType=oneshot\nExecStart=/bin/sh -c 'echo x > /etc/ro-probe'\n"
+            ),
+        },
+        symlinks=[
+            (
+                "/etc/systemd/system/multi-user.target.wants/vm-ctrl-ro-write.service",
+                "/etc/systemd/system/vm-ctrl-ro-write.service",
+            ),
+        ],
+    )
+    vm_ro = open_rehearsal_vm(disk_ro, case_name="case01-ctrl-ro-write")
+    vm_ro.start(boot_timeout=180.0, wait_systemd=False)
+    vm_ro.exec(["systemctl", "is-system-running", "--wait"], timeout=120.0, check=False)
+    f_ro = evaluate_case1_guest_report(_collect_case1_guest_report(vm_ro))
+    assert any("Read-only file system" in m for m in f_ro), f_ro
+    assert any("vm-ctrl-ro-write.service" in m for m in f_ro), f_ro
+    vm_ro.close()
+
+    # Control 1b: build clean-up skipped -> installer record + secret under /etc/silvasonic.
+    disk_clean = create_case_disk(
+        slot_rehearsal.base_disk, tmp_path / "c1-ctrl-cleanup.raw", writable_raw=True
+    )
+    inject_root_files(
+        disk_clean,
+        "root-a",
+        files={
+            "/var/lib/silvasonic-install/managed-host-files.json": b"{}\n",
+            "/etc/silvasonic/leaked-secret": b"must-not-exist\n",
+        },
+    )
+    vm_clean = open_rehearsal_vm(disk_clean, case_name="case01-ctrl-cleanup")
+    vm_clean.start(boot_timeout=180.0, wait_systemd=True)
+    f_clean = evaluate_case1_guest_report(_collect_case1_guest_report(vm_clean))
+    assert any("installer records" in m for m in f_clean), f_clean
+    assert any("/etc/silvasonic" in m for m in f_clean), f_clean
+    vm_clean.close()
+
+    # Control 1c: cgroup_disable=memory on cmdline -> memory controller + resource check fail.
+    disk_cg = create_case_disk(
+        slot_rehearsal.base_disk, tmp_path / "c1-ctrl-cgroup.raw", writable_raw=True
+    )
+    mutate_boot_cmdline(
+        disk_cg, "boot-a", "cmdline-a.txt", append_tokens=("cgroup_disable=memory",)
+    )
+    vm_cg = open_rehearsal_vm(disk_cg, case_name="case01-ctrl-cgroup")
+    vm_cg.start(boot_timeout=180.0, wait_systemd=False)
+    vm_cg.exec(["systemctl", "is-system-running", "--wait"], timeout=120.0, check=False)
+    f_cg = evaluate_case1_guest_report(_collect_case1_guest_report(vm_cg))
+    assert any("memory controller" in m for m in f_cg), f_cg
+    assert any("accept_station.py resource check" in m for m in f_cg), f_cg
+    vm_cg.close()
+
+    # Control 1d: a unit that exits with an error -> failed unit caught.
+    disk_fail = create_case_disk(
+        slot_rehearsal.base_disk, tmp_path / "c1-ctrl-unit-fail.raw", writable_raw=True
+    )
+    inject_root_files(
+        disk_fail,
+        "root-a",
+        files={
+            "/etc/systemd/system/vm-ctrl-exit-fail.service": (
+                b"[Unit]\nDescription=Control exiting non-zero\n"
+                b"[Service]\nType=oneshot\nExecStart=/bin/false\n"
+            ),
+        },
+        symlinks=[
+            (
+                "/etc/systemd/system/multi-user.target.wants/vm-ctrl-exit-fail.service",
+                "/etc/systemd/system/vm-ctrl-exit-fail.service",
+            ),
+        ],
+    )
+    vm_fail = open_rehearsal_vm(disk_fail, case_name="case01-ctrl-unit-fail")
+    vm_fail.start(boot_timeout=180.0, wait_systemd=False)
+    vm_fail.exec(["systemctl", "is-system-running", "--wait"], timeout=120.0, check=False)
+    f_fail = evaluate_case1_guest_report(_collect_case1_guest_report(vm_fail))
+    assert any("vm-ctrl-exit-fail.service" in m for m in f_fail), f_fail
+    vm_fail.close()
+
+
+# ── Case 2 (R4, R9, R12) ─────────────────────────────────────────────────────
+
+
+@pytest.mark.timeout(480)
+def test_case_02_persistence_across_slot_switch(
+    slot_rehearsal: PreparedSlotRehearsal,
+    open_rehearsal_vm: Callable[..., SlotRehearsalVm],
+    tmp_path: Path,
+) -> None:
+    """Case 2 (R4): every non-image/non-absent persistence.tsv row survives A -> B + control."""
+    validate_persistence_table_coverage(_PERSISTENCE_TSV)
+
+    disk = create_case_disk(slot_rehearsal.base_disk, tmp_path / "c2.raw", writable_raw=True)
+    vm = open_rehearsal_vm(disk, case_name="case02-persistence")
+    plan_a = vm.start(boot_timeout=180.0, wait_systemd=True)
+    assert (plan_a.partition_index, plan_a.tryboot) == (3, False)
+    vm.wait_for_recorder_segment_after_boot(timeout=120.0)
+
+    journal_marker = "AB3B_CASE2_SLOT_A_JOURNAL_MARKER"
+    # Seed distinct non-default values in slot A for every row of persistence.tsv.
+    seed_script = (
+        "set -eu\n"
+        "printf 'data-a\\n' > /var/lib/silvasonic/case2-data-marker\n"
+        "printf 'update-a\\n' > /data/update/case2-update-marker\n"
+        "cat > /etc/NetworkManager/system-connections/case2-wifi.nmconnection <<'EOF'\n"
+        "[connection]\nid=case2-wifi\ntype=wifi\n[wifi]\nssid=Case2TestSSID\n"
+        "[wifi-security]\nkey-mgmt=wpa-psk\npsk=case2-secret-passphrase\nEOF\n"
+        "chmod 0600 /etc/NetworkManager/system-connections/case2-wifi.nmconnection\n"
+        "printf 'nm-state-a\\n' > /var/lib/NetworkManager/case2-nm-marker\n"
+        "printf 'rfkill-a\\n' > /var/lib/systemd/rfkill/case2-rfkill-marker\n"
+        "printf 'DE\\n' > /data/host/wifi-country\n"
+        "printf 'home-a\\n' > /home/station/case2-home-marker\n"
+        "chown 1000:1000 /home/station/case2-home-marker\n"
+        "printf 'silvasonic-case2\\n' > /data/host/hostname\n"
+        "printf 'Europe/Berlin\\n' > /data/host/timezone\n"
+        "printf 'timesync-a\\n' > /var/lib/systemd/timesync/case2-timesync-marker\n"
+        "printf 'caddy-a\\n' > /var/lib/caddy/case2-caddy-marker\n"
+        "printf 'identity-a\\n' > /etc/silvasonic/case2-identity-marker\n"
+        f"logger -t case2 {shlex.quote(journal_marker)}\n"
+        "journalctl --flush --sync\n"
+        "sync\n"
+    )
+    vm.exec(["sh", "-c", seed_script], check=True)
+    obs_a = _collect_case2_observations(vm, journal_marker=journal_marker)
+    obs_a["hostname"] = "silvasonic-case2"
+
+    # Switch slots via the real switcher (A -> B).
+    _install_and_activate_bundle(vm, slot_rehearsal.bundle_b_same)
+    plan_trial = vm.start(boot_timeout=180.0, wait_systemd=True)
+    assert (plan_trial.partition_index, plan_trial.tryboot) == (4, True)
+    st_b = vm.wait_for_trial_confirmation(timeout=180.0)
+    assert st_b["confirmed_slot"] == "b"
+
+    # Plain reboot so slot B runs a clean normal boot from [all].
+    vm.exec(["systemctl", "reboot"], check=False)
+    vm.wait_for_exit(timeout=90.0)
+    plan_b = vm.start(boot_timeout=180.0, wait_systemd=True)
+    assert (plan_b.partition_index, plan_b.tryboot) == (4, False)
+
+    obs_b = _collect_case2_observations(vm, journal_marker=journal_marker)
+    assert evaluate_case2_persistence(obs_a, obs_b, persistence_path=_PERSISTENCE_TSV) == [], (
+        json.dumps({"a": obs_a, "b": obs_b}, indent=2)
+    )
+    vm.wait_for_recorder_segment_after_boot(timeout=120.0)
+
+    # Control: take one bind line (/var/lib/caddy) out of slot B's /etc/fstab -> fails!
+    vm.shutdown(timeout=60.0)
+    mutate_root_fstab_remove_bind(disk, "root-b", "/var/lib/caddy")
+    plan_ctrl = vm.start(boot_timeout=180.0, wait_systemd=False)
+    assert plan_ctrl.partition_index == 4
+    vm.exec(["systemctl", "is-system-running", "--wait"], timeout=120.0, check=False)
+    obs_ctrl = _collect_case2_observations(
+        vm, journal_marker=journal_marker, check_station_ssh=False
+    )
+    obs_ctrl["station_ssh_login_ok"] = True
+    obs_ctrl["station_sudo_ok"] = True
+    ctrl_findings = evaluate_case2_persistence(obs_a, obs_ctrl, persistence_path=_PERSISTENCE_TSV)
+    assert any("/var/lib/caddy" in m for m in ctrl_findings), ctrl_findings
+
+
+# ── Case 3 (R5, R9, R12) ─────────────────────────────────────────────────────
+
+
+@pytest.mark.timeout(480)
+def test_case_03_signed_local_update_and_schema_migration(
+    slot_rehearsal: PreparedSlotRehearsal,
+    open_rehearsal_vm: Callable[..., SlotRehearsalVm],
+    tmp_path: Path,
+) -> None:
+    """Case 3 (R5): signed update across higher schema head (steps 1-10) + no-commit control."""
+    disk = create_case_disk(slot_rehearsal.base_disk, tmp_path / "c3.qcow2")
+    vm = open_rehearsal_vm(disk, case_name="case03-update")
+    plan_a = vm.start(boot_timeout=180.0, wait_systemd=True)
+    assert (plan_a.partition_index, plan_a.tryboot) == (3, False)
+    vm.wait_for_recorder_segment_after_boot(timeout=120.0)
+
+    db_before = _read_db_info(vm)
+    assert db_before["user_version"] == slot_rehearsal.image_a.schema_head
+
+    # Seed three older set-aside databases owned by silvasonic so step 10 prunes the older ones.
+    vm.exec(
+        [
+            "sh",
+            "-eu",
+            "-c",
+            "for ts in 20260101T000001Z 20260101T000002Z 20260101T000003Z; do "
+            "cp /var/lib/silvasonic/database/silvasonic.db "
+            "/var/lib/silvasonic/database/silvasonic.db.rollback-$ts; "
+            "chown 450:450 /var/lib/silvasonic/database/silvasonic.db.rollback-$ts; done",
+        ],
+        check=True,
+    )
+
+    _install_and_activate_bundle(vm, slot_rehearsal.bundle_b_schema)
+
+    # Trial boot on slot B (steps 7-10).
+    plan_trial = vm.start(boot_timeout=180.0, wait_systemd=True)
+    assert (plan_trial.partition_index, plan_trial.tryboot) == (4, True)
+    st_confirmed = vm.wait_for_trial_confirmation(timeout=180.0)
+    assert st_confirmed["confirmed_slot"] == "b"
+    assert st_confirmed["autoboot_default_slot"] == "b"
+    assert st_confirmed["pending_trial"] is None
+
+    db_after = _read_db_info(vm)
+    assert db_after["integrity"] == "ok"
+    assert db_after["user_version"] == slot_rehearsal.image_b_schema.schema_head
+    assert db_after["user_version"] > db_before["user_version"]
+
+    # Older set-aside databases pruned (at most the single newest kept per ADR-0056 §2.3).
+    remaining_sa = vm.exec(
+        [
+            "sh",
+            "-c",
+            "ls -1 /var/lib/silvasonic/database/silvasonic.db.rollback-* 2>/dev/null "
+            "| grep -vE '-(wal|shm)$' || true",
+        ],
+        check=True,
+    ).stdout.split()
+    assert len(remaining_sa) <= 1, remaining_sa
+    assert all("20260101T000001Z" not in p and "20260101T000002Z" not in p for p in remaining_sa)
+
+    vm.wait_for_recorder_segment_after_boot(timeout=120.0)
+
+    # Plain reboot stays permanently on slot B.
+    vm.exec(["systemctl", "reboot"], check=False)
+    vm.wait_for_exit(timeout=90.0)
+    plan_plain = vm.start(boot_timeout=180.0, wait_systemd=True)
+    assert (plan_plain.partition_index, plan_plain.tryboot) == (4, False)
+    vm.wait_for_recorder_segment_after_boot(timeout=120.0)
+    vm.shutdown(timeout=60.0)
+
+    # Control: without the commit, the next boot is the old slot (A) with DB restored.
+    disk_ctrl = create_case_disk(
+        slot_rehearsal.base_disk, tmp_path / "c3-ctrl-nocommit.raw", writable_raw=True
+    )
+    vm_ctrl = open_rehearsal_vm(disk_ctrl, case_name="case03-ctrl-nocommit")
+    vm_ctrl.start(boot_timeout=180.0, wait_systemd=True)
+    vm_ctrl.wait_for_recorder_segment_after_boot(timeout=120.0)
+    vm_ctrl.exec(["mkdir", "-p", "/data/update/bundles"], check=True)
+    vm_ctrl.vm.copy_in(slot_rehearsal.bundle_b_schema, "/data/update/bundles/update.slot")
+    vm_ctrl.slot_cmd("install", "/data/update/bundles/update.slot", timeout=600.0, check=True)
+    vm_ctrl.shutdown(timeout=60.0)
+
+    # Replace confirm ExecStart with /bin/true so trial B never commits autoboot.txt.
+    inject_root_files(
+        disk_ctrl,
+        "root-b",
+        files={
+            "/etc/systemd/system/silvasonic-slot-confirm.service.d/99-skip-commit.conf": (
+                b"[Service]\nExecStart=\nExecStart=/bin/true\n"
+            )
+        },
+    )
+    vm_ctrl.start(boot_timeout=180.0, wait_systemd=True)
+    vm_ctrl.wait_for_recorder_segment_after_boot(timeout=120.0)
+    vm_ctrl.slot_cmd("activate", timeout=180.0, check=True)
+    vm_ctrl.wait_for_exit(timeout=120.0)
+
+    # Trial B boots, migrates, does NOT commit; plain reboot MUST land back on slot A.
+    plan_b_nc = vm_ctrl.start(boot_timeout=180.0, wait_systemd=True)
+    assert (plan_b_nc.partition_index, plan_b_nc.tryboot) == (4, True)
+    assert vm_ctrl.slot_status()["autoboot_default_slot"] == "a"
+    vm_ctrl.exec(["systemctl", "reboot"], check=False)
+    vm_ctrl.wait_for_exit(timeout=90.0)
+
+    plan_back_a = vm_ctrl.start(boot_timeout=180.0, wait_systemd=True)
+    assert (plan_back_a.partition_index, plan_back_a.tryboot) == (3, False)
+    assert _read_db_info(vm_ctrl)["user_version"] == slot_rehearsal.image_a.schema_head
+    vm_ctrl.wait_for_recorder_segment_after_boot(timeout=120.0)
+
+
+# ── Case 7 (R6, R9, R12) ─────────────────────────────────────────────────────
+
+
+@pytest.mark.timeout(360)
+def test_case_07_signature_and_tamper_refusal(
+    slot_rehearsal: PreparedSlotRehearsal,
+    open_rehearsal_vm: Callable[..., SlotRehearsalVm],
+    tmp_path: Path,
+) -> None:
+    """Case 7 (R6): unsigned, foreign, and tampered bundles refused; zero sectors outside data."""
+    disk = create_case_disk(slot_rehearsal.base_disk, tmp_path / "c7.raw", writable_raw=True)
+    vm = open_rehearsal_vm(disk, case_name="case07-verify")
+    vm.start(boot_timeout=180.0, wait_systemd=True)
+    vm.wait_for_recorder_segment_after_boot(timeout=120.0)
+
+    # Stage bad bundles + foreign cert onto /data, then cleanly snapshot the whole disk.
+    vm.exec(["mkdir", "-p", "/data/update/bundles"], check=True)
+    vm.vm.copy_in(slot_rehearsal.bundle_unsigned, "/data/update/bundles/unsigned.slot")
+    vm.vm.copy_in(slot_rehearsal.bundle_foreign, "/data/update/bundles/foreign.slot")
+    vm.vm.copy_in(slot_rehearsal.bundle_tampered, "/data/update/bundles/tampered.slot")
+    vm.vm.copy_in(slot_rehearsal.foreign_cert, "/data/update/bundles/foreign-cert.pem")
+    vm.exec(["sync"], check=True)
+    vm.shutdown(timeout=60.0)
+
+    before_bad = create_case_disk(disk, tmp_path / "c7-before.raw", writable_raw=True)
+
+    # Boot and reject all three bad bundles.
+    vm.start(boot_timeout=180.0, wait_systemd=True)
+    vm.wait_for_recorder_segment_after_boot(timeout=120.0)
+
+    r_uns = vm.slot_cmd("install", "/data/update/bundles/unsigned.slot", json_output=True)
+    assert r_uns.returncode == 4, (r_uns.stdout, r_uns.stderr)
+    assert "signature_missing" in r_uns.stderr
+
+    r_for = vm.slot_cmd("install", "/data/update/bundles/foreign.slot", json_output=True)
+    assert r_for.returncode == 4, (r_for.stdout, r_for.stderr)
+    assert any(tok in r_for.stderr for tok in ("certificate_untrusted", "signature_invalid"))
+
+    r_tmp = vm.slot_cmd("install", "/data/update/bundles/tampered.slot", json_output=True)
+    assert r_tmp.returncode == 4, (r_tmp.stdout, r_tmp.stderr)
+    assert "image_hash_mismatch" in r_tmp.stderr
+
+    vm.shutdown(timeout=60.0)
+
+    # Sector-by-sector disk comparison: identical everywhere outside `data`.
+    diff_refused = diff_disk_sectors(before_bad, disk)
+    changed_parts = set(diff_refused.sectors_by_partition().keys())
+    assert changed_parts <= {"data"}, f"unexpected disk writes outside data: {changed_parts}"
+
+    # Control: skip the slot's trusted keyring check by supplying the foreign cert -> writes slots!
+    vm.start(boot_timeout=180.0, wait_systemd=True)
+    vm.wait_for_recorder_segment_after_boot(timeout=120.0)
+    r_ctrl = vm.slot_cmd(
+        "--keyring",
+        "/data/update/bundles/foreign-cert.pem",
+        "install",
+        "/data/update/bundles/foreign.slot",
+        timeout=600.0,
+    )
+    assert r_ctrl.returncode == 0, (r_ctrl.stdout, r_ctrl.stderr)
+    vm.shutdown(timeout=60.0)
+
+    diff_ctrl = diff_disk_sectors(before_bad, disk)
+    ctrl_parts = set(diff_ctrl.sectors_by_partition().keys())
+    assert {"boot-b", "root-b"}.issubset(ctrl_parts), ctrl_parts
+
+
+# ── Case 8 (R7, R9, R11, R12) ────────────────────────────────────────────────
+
+
+@pytest.mark.timeout(480)
+def test_case_08_autoboot_guard_and_single_sector_commit(
+    slot_rehearsal: PreparedSlotRehearsal,
+    open_rehearsal_vm: Callable[..., SlotRehearsalVm],
+    tmp_path: Path,
+) -> None:
+    """Case 8 (R7): autoboot.txt contents, 1-sector commit diff, repair, walk, follow + control."""
+    disk = create_case_disk(slot_rehearsal.base_disk, tmp_path / "c8.raw", writable_raw=True)
+    vm = open_rehearsal_vm(disk, case_name="case08-autoboot")
+
+    # 1. Both contents + exact 1-sector block-level diff of one commit.
+    assert read_fat_file(disk, "bootsel", "autoboot.txt") == render_autoboot_txt(3, 4)
+    plan_a = vm.start(boot_timeout=180.0, wait_systemd=True)
+    assert (plan_a.partition_index, plan_a.tryboot) == (3, False)
+    vm.wait_for_recorder_segment_after_boot(timeout=120.0)
+
+    _install_and_activate_bundle(vm, slot_rehearsal.bundle_b_same)
+    before_commit = create_case_disk(disk, tmp_path / "c8-before-commit.raw", writable_raw=True)
+
+    plan_trial = vm.start(boot_timeout=180.0, wait_systemd=True)
+    assert (plan_trial.partition_index, plan_trial.tryboot) == (4, True)
+    st_b = vm.wait_for_trial_confirmation(timeout=180.0)
+    assert st_b["confirmed_slot"] == "b"
+    vm.wait_for_recorder_segment_after_boot(timeout=120.0)
+    vm.shutdown(timeout=60.0)
+
+    assert read_fat_file(disk, "bootsel", "autoboot.txt") == render_autoboot_txt(4, 3)
+    commit_diff = diff_disk_sectors(before_commit, disk)
+    grouped = commit_diff.sectors_by_partition()
+    assert set(grouped.keys()) <= {"bootsel", "data"}, grouped
+    assert len(grouped["bootsel"]) == 1, f"expected exactly 1 sector on bootsel: {grouped}"
+
+    # 2. Missing autoboot.txt (walk lands on confirmed slot B -> guard repairs without reboot).
+    write_bootsel_autoboot(disk, None)
+    vm.vm.state_machine.walk_preferred_partition = 4
+    plan_miss = vm.start(boot_timeout=180.0, wait_systemd=True)
+    assert (plan_miss.partition_index, plan_miss.selection_source) == (4, "partition_walk")
+    assert vm.slot_status()["autoboot_state"] == "valid_b"
+    vm.shutdown(timeout=60.0)
+    assert read_fat_file(disk, "bootsel", "autoboot.txt") == render_autoboot_txt(4, 3)
+
+    # 3. Garbage autoboot.txt -> guard repairs back to confirmed slot B.
+    write_bootsel_autoboot(disk, b"X" * 64)
+    vm.vm.state_machine.walk_preferred_partition = 4
+    plan_garb = vm.start(boot_timeout=180.0, wait_systemd=True)
+    assert (plan_garb.partition_index, plan_garb.selection_source) == (4, "partition_walk")
+    assert vm.slot_status()["autoboot_state"] == "valid_b"
+    vm.shutdown(timeout=60.0)
+    assert read_fat_file(disk, "bootsel", "autoboot.txt") == render_autoboot_txt(4, 3)
+
+    # 4. Walk landing on the OTHER slot (A while B is confirmed) -> guard repairs & reboots once.
+    write_bootsel_autoboot(disk, b"CORRUPT!" * 8)
+    vm.vm.state_machine.walk_preferred_partition = 3
+    plan_wrong = vm.start(boot_timeout=180.0, wait_ssh=False, wait_systemd=False)
+    assert (plan_wrong.partition_index, plan_wrong.selection_source) == (3, "partition_walk")
+    rec_repair = vm.wait_for_exit(timeout=180.0)
+    assert rec_repair.exit_kind == "guest_reset", rec_repair
+
+    # Even with walk_preferred_partition still 3, valid repaired autoboot.txt boots slot B!
+    plan_recovered = vm.start(boot_timeout=180.0, wait_systemd=True)
+    assert (plan_recovered.partition_index, plan_recovered.selection_source) == (4, "autoboot")
+    assert vm.slot_status()["confirmed_slot"] == "b"
+    vm.wait_for_recorder_segment_after_boot(timeout=120.0)
+    vm.shutdown(timeout=60.0)
+
+    # 5. Valid autoboot.txt naming slot A while state names slot B -> state follows, NO reboot.
+    write_bootsel_autoboot(disk, render_autoboot_txt(3, 4))
+    plan_follow = vm.start(boot_timeout=180.0, wait_systemd=True)
+    assert (plan_follow.partition_index, plan_follow.selection_source) == (3, "autoboot")
+    st_follow = vm.slot_status()
+    assert st_follow["confirmed_slot"] == "a"
+    assert vm.vm.is_running is True
+    log_tail = vm.exec(["tail", "-n", "5", "/data/update/update-log.jsonl"], check=True).stdout
+    assert "state_followed_autoboot" in log_tail, log_tail
+    vm.wait_for_recorder_segment_after_boot(timeout=120.0)
+    vm.shutdown(timeout=60.0)
+
+    # Control: guard taken out on slot B -> corrupted autoboot + walk to B stays on B unrepaired!
+    inject_root_files(
+        disk,
+        "root-b",
+        symlinks=[("/etc/systemd/system/silvasonic-slot-guard.service", "/dev/null")],
+    )
+    write_bootsel_autoboot(disk, b"CORRUPT!" * 8)
+    vm.vm.state_machine.walk_preferred_partition = 4
+    plan_ctrl = vm.start(boot_timeout=180.0, wait_systemd=True)
+    assert (plan_ctrl.partition_index, plan_ctrl.selection_source) == (4, "partition_walk")
+    time.sleep(5.0)
+    assert vm.vm.is_running is True
+    st_ctrl = vm.slot_status()
+    assert st_ctrl["booted_slot"] == "b"
+    assert st_ctrl["confirmed_slot"] == "a"
+    assert st_ctrl["autoboot_state"] == "garbage"
+
+
+# ── Case 13 (R8, R9, R12) ────────────────────────────────────────────────────
+
+
+@pytest.mark.timeout(540)
+def test_case_13_rollback_and_schema_guard(
+    slot_rehearsal: PreparedSlotRehearsal,
+    open_rehearsal_vm: Callable[..., SlotRehearsalVm],
+    tmp_path: Path,
+) -> None:
+    """Case 13 (R8): same-schema rollback (pass & byte-identical fail), refusals, and control."""
+    # Part 1: same schema head — confirmed rollback, then failing rollback with byte-identical DB.
+    disk1 = create_case_disk(slot_rehearsal.base_disk, tmp_path / "c13-same.raw", writable_raw=True)
+    vm1 = open_rehearsal_vm(disk1, case_name="case13-same-schema")
+    vm1.start(boot_timeout=180.0, wait_systemd=True)
+    vm1.wait_for_recorder_segment_after_boot(timeout=120.0)
+
+    # Update A -> B (same schema head) and confirm.
+    _install_and_activate_bundle(vm1, slot_rehearsal.bundle_b_same)
+    assert vm1.start(boot_timeout=180.0, wait_systemd=True).partition_index == 4
+    assert vm1.wait_for_trial_confirmation(timeout=180.0)["confirmed_slot"] == "b"
+    vm1.wait_for_recorder_segment_after_boot(timeout=120.0)
+
+    # Sentence 1a: rollback B -> A (same schema head) -> confirmed on A.
+    vm1.slot_cmd("rollback", timeout=180.0, check=True)
+    assert vm1.wait_for_exit(timeout=120.0).exit_kind == "guest_reset"
+    plan_rb_a = vm1.start(boot_timeout=180.0, wait_systemd=True)
+    assert (plan_rb_a.partition_index, plan_rb_a.tryboot) == (3, True)
+    assert vm1.wait_for_trial_confirmation(timeout=180.0)["confirmed_slot"] == "a"
+    vm1.wait_for_recorder_segment_after_boot(timeout=120.0)
+
+    # Return to confirmed slot B (rollback A -> B) so we can test failing rollback B -> A.
+    vm1.slot_cmd("rollback", timeout=180.0, check=True)
+    assert vm1.wait_for_exit(timeout=120.0).exit_kind == "guest_reset"
+    assert vm1.start(boot_timeout=180.0, wait_systemd=True).partition_index == 4
+    assert vm1.wait_for_trial_confirmation(timeout=180.0)["confirmed_slot"] == "b"
+    vm1.wait_for_recorder_segment_after_boot(timeout=120.0)
+    vm1.shutdown(timeout=60.0)
+
+    # Sentence 1b: fault slot A's migrate unit so no DB client writes and confirm immediately fails.
+    inject_root_files(
+        disk1,
+        "root-a",
+        files={
+            "/etc/systemd/system/silvasonic-database-migrate.service.d/99-fail.conf": (
+                b"[Service]\nExecStart=\nExecStart=/bin/false\n"
+            )
+        },
+    )
+    vm1.start(boot_timeout=180.0, wait_systemd=True)
+    vm1.wait_for_recorder_segment_after_boot(timeout=120.0)
+    vm1.slot_cmd("rollback", timeout=180.0, check=True)
+    assert vm1.wait_for_exit(timeout=120.0).exit_kind == "guest_reset"
+
+    # Snapshot DB bytes on disk right before the failing rollback trial boots.
+    db_before_trial = read_ext4_file(disk1, "data", "/silvasonic/database/silvasonic.db")
+
+    plan_fail_a = vm1.start(boot_timeout=180.0, wait_ssh=False, wait_systemd=False)
+    assert (plan_fail_a.partition_index, plan_fail_a.tryboot) == (3, True)
+    rec_fb = vm1.wait_for_exit(timeout=180.0)
+    assert rec_fb.exit_kind == "guest_reset", rec_fb
+
+    # Database on disk must be byte-for-byte identical after the failed same-schema rollback trial.
+    db_after_trial = read_ext4_file(disk1, "data", "/silvasonic/database/silvasonic.db")
+    assert db_after_trial == db_before_trial
+
+    # Newer slot B boots again cleanly and records.
+    plan_back_b = vm1.start(boot_timeout=180.0, wait_systemd=True)
+    assert (plan_back_b.partition_index, plan_back_b.tryboot) == (4, False)
+    assert vm1.slot_status()["confirmed_slot"] == "b"
+    vm1.wait_for_recorder_segment_after_boot(timeout=120.0)
+    vm1.shutdown(timeout=60.0)
+
+    # Part 2: higher schema head on slot B -> refusal on lower schema head & legacy A + control.
+    disk2 = create_case_disk(
+        slot_rehearsal.base_disk, tmp_path / "c13-schema.raw", writable_raw=True
+    )
+    vm2 = open_rehearsal_vm(disk2, case_name="case13-schema-refusal")
+    vm2.start(boot_timeout=180.0, wait_systemd=True)
+    vm2.wait_for_recorder_segment_after_boot(timeout=120.0)
+
+    _install_and_activate_bundle(vm2, slot_rehearsal.bundle_b_schema)
+    assert vm2.start(boot_timeout=180.0, wait_systemd=True).partition_index == 4
+    assert vm2.wait_for_trial_confirmation(timeout=180.0)["confirmed_slot"] == "b"
+    vm2.wait_for_recorder_segment_after_boot(timeout=120.0)
+
+    # Sentence 2a: rollback to lower schema head refused, state & autoboot unchanged.
+    state_before = vm2.exec(["cat", "/data/update/state.json"], check=True).stdout
+    r_low = vm2.slot_cmd("rollback", json_output=True)
+    assert r_low.returncode == 3, (r_low.stdout, r_low.stderr)
+    assert "rollback_schema_head_below_db" in r_low.stderr
+    assert vm2.exec(["cat", "/data/update/state.json"], check=True).stdout == state_before
+    assert vm2.slot_status()["autoboot_default_slot"] == "b"
+
+    # Sentence 2b: rollback to legacy slot A refused, state & autoboot unchanged.
+    vm2.exec(
+        [
+            "python3",
+            "-I",
+            "-B",
+            "-c",
+            (
+                "import json; from pathlib import Path\n"
+                "p = Path('/data/update/state.json')\n"
+                "d = json.loads(p.read_text()); d['slots']['a']['kind'] = 'legacy'\n"
+                "p.write_text(json.dumps(d, indent=2) + '\\n')\n"
+            ),
+        ],
+        check=True,
+    )
+    state_legacy = vm2.exec(["cat", "/data/update/state.json"], check=True).stdout
+    r_leg = vm2.slot_cmd("rollback", json_output=True)
+    assert r_leg.returncode == 3, (r_leg.stdout, r_leg.stderr)
+    assert "rollback_legacy_slot" in r_leg.stderr
+    assert vm2.exec(["cat", "/data/update/state.json"], check=True).stdout == state_legacy
+    # Restore slot A kind='image' for the control.
+    vm2.exec(
+        [
+            "python3",
+            "-I",
+            "-B",
+            "-c",
+            (
+                "import sys; from pathlib import Path; "
+                "Path('/data/update/state.json').write_text(sys.stdin.read(), encoding='utf-8')"
+            ),
+        ],
+        input_text=state_before,
+        check=True,
+    )
+
+    # Control: refusal taken out, marked row written before rollback, fault in slot A acceptance ->
+    # slot A's recover unit restores the pre-migration backup, slot A fails, slot B boots and
+    # migrates the restored backup forward -> the marked row is GONE from the live database!
+    vm2.exec(
+        [
+            "runuser",
+            "-u",
+            "silvasonic",
+            "--",
+            "python3",
+            "-I",
+            "-B",
+            "-c",
+            (
+                "import sqlite3\n"
+                f"con = sqlite3.connect({_STATION_DB!r})\n"
+                'con.execute("INSERT OR REPLACE INTO settings (section, value) '
+                "VALUES ('ab3b_rollback_marker', '{\\\"marker\\\":true}')\")\n"
+                "con.commit()\n"
+                "con.execute('PRAGMA wal_checkpoint(TRUNCATE)')\n"
+                "con.close()\n"
+            ),
+        ],
+        check=True,
+    )
+    assert _read_db_info(vm2)["rollback_marker"] is not None
+    vm2.shutdown(timeout=60.0)
+
+    # Fault slot A's API (after silvasonic-database-recover.service has already restored the DB).
+    inject_root_files(
+        disk2,
+        "root-a",
+        files={
+            "/etc/systemd/system/silvasonic-api.service.d/99-fail.conf": (
+                b"[Service]\nExecStart=\nExecStart=/bin/false\n"
+            )
+        },
+    )
+    vm2.start(boot_timeout=180.0, wait_systemd=True)
+    vm2.wait_for_recorder_segment_after_boot(timeout=120.0)
+
+    # Bypass only the schema-head refusal by invoking _arm_trial directly inside slot B.
+    bypass_py = (
+        "import sys; sys.path.insert(0, '/usr/local/libexec')\n"
+        "from pathlib import Path\n"
+        "from silvasonic_slot.boot import Pi5FirmwareBootBackend\n"
+        "from silvasonic_slot.confirm import build_default_confirmation_environment\n"
+        "from silvasonic_slot.state import read_state\n"
+        "from silvasonic_slot.switcher import SlotSwitcher, SwitcherConfig\n"
+        f"dt_str = '/proc/device-tree' if {slot_rehearsal.arch!r} == 'arm64' "
+        "else '/run/silvasonic-dt'\n"
+        "dt = Path(dt_str)\n"
+        "backend = Pi5FirmwareBootBackend(device_tree_root=dt)\n"
+        f"cfg = SwitcherConfig(platform={slot_rehearsal.platform!r})\n"
+        "sw = SlotSwitcher(boot_backend=backend, config=cfg, "
+        "confirm_env=build_default_confirmation_environment())\n"
+        "st = read_state(cfg.state_path)\n"
+        "assert st is not None\n"
+        "sw._arm_trial(running_slot='b', target_slot='a', state=st, trial_kind='rollback')\n"
+    )
+    vm2.exec(["python3", "-I", "-B", "-c", bypass_py], timeout=60.0, check=False)
+    assert vm2.wait_for_exit(timeout=120.0).exit_kind == "guest_reset"
+
+    # Trial A boots, restores pre-migration DB, fails API health, and reboots back to B.
+    plan_ctrl_a = vm2.start(boot_timeout=180.0, wait_ssh=False, wait_systemd=False)
+    assert (plan_ctrl_a.partition_index, plan_ctrl_a.tryboot) == (3, True)
+    assert vm2.wait_for_exit(timeout=240.0).exit_kind == "guest_reset"
+
+    # Slot B boots, migrates the restored pre-migration DB forward -> marked row is GONE!
+    plan_ctrl_b = vm2.start(boot_timeout=180.0, wait_systemd=True)
+    assert (plan_ctrl_b.partition_index, plan_ctrl_b.tryboot) == (4, False)
+    db_after_ctrl = _read_db_info(vm2)
+    assert db_after_ctrl["user_version"] == slot_rehearsal.image_b_schema.schema_head
+    assert db_after_ctrl["rollback_marker"] is None, (
+        f"control expected marked row to vanish without refusal, got {db_after_ctrl}"
+    )
+    vm2.wait_for_recorder_segment_after_boot(timeout=120.0)

@@ -15,6 +15,7 @@ Usage:
     python3 scripts/test.py e2e           # Playwright browser tests
     python3 scripts/test.py box           # station-in-a-box (Debian 13 + systemd)
     python3 scripts/test.py vm            # station VM (Debian 13 under QEMU)
+    python3 scripts/test.py vm-slots      # real-image A/B slot rehearsal (parallel, KVM)
     python3 scripts/test.py all           # all non-HW tests (unit+rust+int+system+smoke+e2e)
 """
 
@@ -346,6 +347,55 @@ def cmd_vm() -> list[str]:
     ]
     if VM_WORKERS > 1:
         cmd.extend(["-n", str(VM_WORKERS)])
+    return cmd
+
+
+def _vm_slot_workers() -> int:
+    """Compute parallel workers for slot rehearsal (2 GiB/guest, at most 4 guests, R9)."""
+    raw = os.environ.get("SILVASONIC_VM_SLOT_WORKERS", "").strip()
+    if raw:
+        try:
+            return max(1, min(4, int(raw)))
+        except ValueError:
+            return 1
+    avail_kib = 4 * 1024 * 1024
+    try:
+        vals: dict[str, int] = {}
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                vals[parts[0].rstrip(":")] = int(parts[1])
+        avail_kib = vals.get("MemAvailable") or vals.get("MemTotal") or avail_kib
+    except OSError:
+        pass
+    usable_mib = max(0, (avail_kib // 1024) - 2048)
+    return max(1, min(4, usable_mib // 2048))
+
+
+def cmd_vm_slots() -> list[str]:
+    """Build pytest command for real-image A/B slot rehearsal (offline, parallel <= 4)."""
+    workers = _vm_slot_workers()
+    cmd = [
+        "uv",
+        "run",
+        "--offline",
+        "--no-sync",
+        "pytest",
+        "tests/vm/test_slot_rehearsal.py",
+        "-m",
+        "vm",
+        "-p",
+        "no:cov",
+        "--override-ini",
+        'addopts="--import-mode=importlib"',
+        "--override-ini",
+        "timeout=600",
+        "--durations=10",
+        "--tb=short",
+        "-v",
+    ]
+    if workers > 1:
+        cmd.extend(["-n", str(workers)])
     return cmd
 
 
@@ -734,6 +784,11 @@ def run_vm() -> int:
     return _pytest("VM", cmd_vm())
 
 
+def run_vm_slots() -> int:
+    """Run real-image A/B slot rehearsal offline against images from ``just build-vm-slots``."""
+    return _pytest("VM-Slots", cmd_vm_slots())
+
+
 def run_rust() -> int:
     """Run Rust workspace tests (``cargo test``). Returns exit code."""
     print_header("Running tests: Rust")
@@ -822,6 +877,7 @@ SUITES: dict[str, Callable[[], int]] = {
     "e2e": run_e2e,
     "box": run_box,
     "vm": run_vm,
+    "vm-slots": run_vm_slots,
     "test": run_test,
     "all": run_all,
     "cov-all": run_cov_all,
@@ -856,7 +912,7 @@ def main() -> None:
     # Box and VM tests run inside isolated Debian 13 guests and must not trigger
     # scripts/setup.py implicitly (D5: avoids printing generated .env credentials
     # or creating ~/workspaces inside a fresh clone).
-    if suite not in ("box", "vm"):
+    if suite not in ("box", "vm", "vm-slots"):
         ensure_initialized()
     configure_podman_env()
     configure_blas_env()

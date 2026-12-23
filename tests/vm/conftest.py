@@ -3,17 +3,20 @@
 from __future__ import annotations
 
 import shutil
-from collections.abc import Generator, Iterator
+from collections.abc import Callable, Generator, Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
 from silvasonic.test_utils.station_box.bundle import BoxError, host_arch
 from silvasonic.test_utils.station_vm import (
+    PreparedSlotRehearsal,
     PreparedVmArtifacts,
+    SlotRehearsalVm,
     StationVm,
     VmBundleSet,
     VmError,
+    find_prepared_slot_rehearsal,
     find_prepared_vm_artifacts,
     find_vm_bundles,
     qemu_binary_for_arch,
@@ -130,18 +133,60 @@ def power_cut_vm(
     )
 
 
+@pytest.fixture(scope="session")
+def slot_rehearsal() -> PreparedSlotRehearsal:
+    """Locate pre-built A/B slot rehearsal images, bundles, and base disk without building (R1)."""
+    arch = host_arch()
+    ok, detail = _host_vm_tools_available(arch)
+    if not ok:
+        pytest.fail(f"slot rehearsal requires QEMU and OpenSSH client: {detail}")
+    try:
+        return find_prepared_slot_rehearsal(REPO_ROOT, arch=arch)
+    except VmError as exc:
+        pytest.fail(str(exc))
+
+
 @pytest.fixture
-def slot_vm(
-    vm_artifacts: PreparedVmArtifacts,
+def open_rehearsal_vm(
+    slot_rehearsal: PreparedSlotRehearsal,
     tmp_path: Path,
     request: pytest.FixtureRequest,
-) -> Iterator[StationVm]:
-    """Boot one fresh isolated ADR-0056 §6.3 A/B slot rig VM overlay per test."""
-    yield from _run_vm_fixture(
-        vm_artifacts.slot_image,
-        work_dir=tmp_path / "slot-vm",
-        ssh_key=vm_artifacts.ssh_private_key,
-        arch=vm_artifacts.arch,
-        request=request,
-        disk_cache="writeback",
-    )
+) -> Iterator[Callable[..., SlotRehearsalVm]]:
+    """Factory creating ``SlotRehearsalVm`` instances that leave guest journals on failure (R9)."""
+    opened: list[SlotRehearsalVm] = []
+
+    def _factory(
+        disk_path: Path,
+        *,
+        case_name: str,
+        disk_cache: str = "unsafe",
+        watchdog_enabled: bool = True,
+        walk_preferred_partition: int | None = None,
+    ) -> SlotRehearsalVm:
+        idx = len(opened) + 1
+        vm = SlotRehearsalVm(
+            disk_path,
+            work_dir=tmp_path / f"vm-{idx:02d}-{case_name}",
+            ssh_key=slot_rehearsal.ssh_private_key,
+            arch=slot_rehearsal.arch,
+            platform=slot_rehearsal.platform,
+            case_name=case_name,
+            disk_cache=disk_cache,
+            watchdog_enabled=watchdog_enabled,
+            walk_preferred_partition=walk_preferred_partition,
+        )
+        opened.append(vm)
+        return vm
+
+    try:
+        yield _factory
+    finally:
+        rep_call = getattr(request.node, "_vm_rep_call", None)
+        rep_setup = getattr(request.node, "_vm_rep_setup", None)
+        failed = (rep_call is not None and rep_call.failed) or (
+            rep_setup is not None and rep_setup.failed
+        )
+        for vm in reversed(opened):
+            if failed:
+                print(vm.capture_guest_journal())
+            vm.close()
