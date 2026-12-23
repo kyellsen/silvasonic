@@ -2000,3 +2000,47 @@ class TestR9RecipeDocsAndWorkflow:
                 f"artifact {art_name!r} uses github.sha instead of checked-out commit SHA"
             )
             assert "steps." in art_name and ".outputs.sha" in art_name, art_name
+
+    def test_r2_check_root_static_verifies_slot_switcher_program_units_and_links(
+        self, tmp_path: Path
+    ) -> None:
+        """AB3b R2: check_root_static catches missing/non-exec slot program, units, or links."""
+        clean = _make_clean_fabricated_root(tmp_path / "clean", arch="amd64")
+        assert build_image.check_root_static(clean, arch="amd64", check_fstab_generator=False) == []
+
+        # 1. Missing silvasonic-slot executable.
+        no_bin = _make_clean_fabricated_root(tmp_path / "no-bin", arch="amd64")
+        (no_bin / "usr" / "local" / "sbin" / "silvasonic-slot").unlink()
+        findings = build_image.check_root_static(no_bin, arch="amd64", check_fstab_generator=False)
+        assert any("silvasonic-slot" in f for f in findings), findings
+
+        # 2. Non-executable silvasonic-slot binary.
+        no_exec = _make_clean_fabricated_root(tmp_path / "no-exec", arch="amd64")
+        (no_exec / "usr" / "local" / "sbin" / "silvasonic-slot").chmod(0o644)
+        findings = build_image.check_root_static(no_exec, arch="amd64", check_fstab_generator=False)
+        assert any("silvasonic-slot" in f and "executable" in f for f in findings), findings
+
+        # 3. Missing slot switcher library module.
+        no_lib = _make_clean_fabricated_root(tmp_path / "no-lib", arch="amd64")
+        (no_lib / "usr" / "local" / "libexec" / "silvasonic_slot" / "cli.py").unlink()
+        findings = build_image.check_root_static(no_lib, arch="amd64", check_fstab_generator=False)
+        assert any("silvasonic_slot" in f for f in findings), findings
+
+        # 4. Missing one of the six slot units (e.g. outer-deadline.service).
+        no_unit = _make_clean_fabricated_root(tmp_path / "no-unit", arch="amd64")
+        (no_unit / "etc" / "systemd" / "system" / "silvasonic-slot-outer-deadline.service").unlink()
+        findings = build_image.check_root_static(no_unit, arch="amd64", check_fstab_generator=False)
+        assert any("silvasonic-slot-outer-deadline.service" in f for f in findings), findings
+
+        # 5. Missing enablement symlink for silvasonic-slot-guard.service.
+        no_link = _make_clean_fabricated_root(tmp_path / "no-link", arch="amd64")
+        (
+            no_link
+            / "etc"
+            / "systemd"
+            / "system"
+            / "multi-user.target.wants"
+            / "silvasonic-slot-guard.service"
+        ).unlink()
+        findings = build_image.check_root_static(no_link, arch="amd64", check_fstab_generator=False)
+        assert any("silvasonic-slot-guard.service" in f for f in findings), findings
