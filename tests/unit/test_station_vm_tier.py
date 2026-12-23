@@ -241,7 +241,7 @@ class TestVmSuiteWiring:
             node.name: ast.unparse(node) for node in tree.body if isinstance(node, ast.FunctionDef)
         }
         c2 = funcs["test_case_c2_power_cut_during_migration"]
-        assert "migration-journal.json" in c2, "c2 must observe migration-journal intent before cut"
+        assert "_MIGRATION_JOURNAL" in c2, "c2 must observe migration-journal intent before cut"
         assert "intent" in c2
         assert "_vm_slow_schema_probe" in c2, "c2 must prove uncommitted migration did not commit"
 
