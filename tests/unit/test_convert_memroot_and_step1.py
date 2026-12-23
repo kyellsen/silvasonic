@@ -353,3 +353,252 @@ class TestStep1DryRunReadOnlyAndTimerUntouched:
         # Plain reboot was requested at the end of step 1
         assert ["systemctl", "reboot"] in calls
         assert common.StateStore(state_dir).load()["steps"]["1"]["status"] == "proven"
+
+    def test_h3_memroot_state_not_under_run_and_step1_and_step3_proofs_survive_reboot(
+        self, tmp_path: Path
+    ) -> None:
+        """H3: Staged state is under /etc/silvasonic-convert (not /run) and survives reboot."""
+        common, _, _, memroot, step1, gpt = _import_modules()
+        ext4_mod = importlib.import_module("_convert.ext4")
+        step3 = importlib.import_module("_convert.step3")
+
+        root = _make_minimal_root_for_memroot(tmp_path)
+        ext4_img = tmp_path / "root_part.ext4"
+        with ext4_img.open("wb") as fh:
+            fh.truncate(48 * 1024 * 1024)
+        subprocess.run(["mkfs.ext4", "-q", "-F", "-b", "4096", str(ext4_img)], check=True)
+
+        disk_img = tmp_path / "disk.img"
+        total_sectors = 200_000
+        with disk_img.open("wb") as fh:
+            fh.truncate(total_sectors * 512)
+        mbr = bytearray(512)
+        mbr[440:444] = struct.pack("<I", 0xDEADBEEF)
+        mbr[446:462] = struct.pack(
+            "<B3sB3sII", 0x00, b"\x00\x00\x00", 0x0C, b"\x00\x00\x00", 2048, 20_480
+        )
+        mbr[462:478] = struct.pack(
+            "<B3sB3sII",
+            0x00,
+            b"\x00\x00\x00",
+            0x83,
+            b"\x00\x00\x00",
+            22_528,
+            total_sectors - 22_528,
+        )
+        mbr[510:512] = b"\x55\xaa"
+        with disk_img.open("r+b") as fh:
+            fh.seek(0)
+            fh.write(mbr)
+
+        table = gpt.parse_disk_table(disk_img)
+        info = ext4_mod.inspect_ext4(ext4_img)
+        layout = gpt.compute_target_layout(
+            disk_size_bytes=disk_img.stat().st_size,
+            sector_size=512,
+            p1_start=table.partitions[0].start_lba,
+            p1_size=table.partitions[0].size_sectors,
+            p2_start=table.partitions[1].start_lba,
+            fs_block_size=4096,
+            boot_slot_bytes=4 * 1024 * 1024,
+            root_slot_bytes=16 * 1024 * 1024,
+            safety_margin_bytes=256 * 1024,
+        )
+        layout_d = layout.to_dict()
+        layout_d["new_fs_blocks"] = 8192
+
+        host_state = tmp_path / "host_state"
+        state = common.new_initial_state(
+            disk_fingerprint=common.fingerprint_from_table(
+                disk_img,
+                table,
+                boot_fs_uuid="ABCD-1234",
+                root_fs_uuid=info.uuid,
+                root_block_size=info.block_size,
+                root_block_count=info.block_count,
+            ),
+            target_layout=layout_d,
+        )
+        state["steps"]["0"] = {"status": "proven"}
+        state["copies"]["verified"] = True
+        common.StateStore(host_state).save(state)
+
+        # Step 1 prepare builds nextroot and stages state under /etc/silvasonic-convert (NOT /run)
+        nextroot1 = tmp_path / "nextroot1"
+        step1.run_step1_prepare(
+            root=root,
+            disk_path=disk_img,
+            root_part_path=ext4_img,
+            state_dir=host_state,
+            convert_src_dir=CONVERT_DIR,
+            nextroot=nextroot1,
+            apply=True,
+            trigger_soft_reboot=False,
+        )
+        assert (nextroot1 / "etc/silvasonic-convert/state.json").is_file()
+        assert not (nextroot1 / "run/silvasonic-convert/state.json").exists()
+
+        # Run step 1 verify inside memroot using ONLY memroot's staged state
+        (nextroot1 / "proc/mounts").write_text("tmpfs / tmpfs rw 0 0\n", encoding="utf-8")
+        timer_st = tmp_path / "timer_st"
+        timer_st.write_text("active", encoding="utf-8")
+        fake_sc = _make_fake_bin(
+            tmp_path / "sc",
+            f'if [ "$1" = "stop" ]; then echo inactive > {timer_st}; exit 0; fi\n'
+            f'if [ "$1" = "is-active" ]; then cat {timer_st}; '
+            f'[ "$(cat {timer_st})" = "active" ] && exit 0 || exit 3; fi\n'
+            "exit 0\n",
+        )
+        v1 = step1.run_step1_verify(
+            disk_path=disk_img,
+            root_part_path=ext4_img,
+            state_dir=nextroot1 / "etc/silvasonic-convert",
+            memroot_root=nextroot1,
+            systemctl_bin=str(fake_sc),
+            apply=True,
+            trigger_reboot=False,
+        )
+        proof_token = v1["proof_token"]
+        assert len(proof_token) == 64
+
+        # Simulate kernel reboot wiping RAM completely!
+        shutil.rmtree(nextroot1)
+
+        # Back on host: wrong proof refuses; real proof marks Step 1 proven on disk!
+        with pytest.raises(common.PreconditionError, match="proof"):
+            step1.run_step1_confirm(state_dir=host_state, proof_token="0" * 64, apply=True)
+        step1.run_step1_confirm(state_dir=host_state, proof_token=proof_token, apply=True)
+        assert common.StateStore(host_state).load()["steps"]["1"]["status"] == "proven"
+
+        # Now mark step 2 proven and test Step 3 across reboot!
+        st2 = common.StateStore(host_state).load()
+        st2["steps"]["2"] = {"status": "proven"}
+        common.StateStore(host_state).save(st2)
+
+        nextroot3 = tmp_path / "nextroot3"
+        step3.run_step3_prepare(
+            root=root,
+            disk_path=disk_img,
+            root_part_path=ext4_img,
+            state_dir=host_state,
+            convert_src_dir=CONVERT_DIR,
+            nextroot=nextroot3,
+            max_tail_bytes=64 * 1024 * 1024,
+            skip_thinning=True,
+            apply=True,
+            trigger_soft_reboot=False,
+        )
+        assert (nextroot3 / "etc/silvasonic-convert/state.json").is_file()
+        (nextroot3 / "proc/mounts").write_text("tmpfs / tmpfs rw 0 0\n", encoding="utf-8")
+        timer_st.write_text("active", encoding="utf-8")
+        step3.run_step3_execute(
+            disk_path=disk_img,
+            root_part_path=ext4_img,
+            state_dir=nextroot3 / "etc/silvasonic-convert",
+            memroot_root=nextroot3,
+            confirm_memroot=True,
+            apply=True,
+            max_tail_bytes=64 * 1024 * 1024,
+            systemctl_bin=str(fake_sc),
+            trigger_reboot=False,
+        )
+        # Wipe RAM (reboot) — host state still has old block_count until confirm runs!
+        shutil.rmtree(nextroot3)
+
+        c3 = step3.run_step3_confirm(
+            disk_path=disk_img,
+            root_part_path=ext4_img,
+            state_dir=host_state,
+            apply=True,
+        )
+        assert c3["status"] == "proven"
+        st3 = common.StateStore(host_state).load()
+        assert st3["steps"]["3"]["status"] == "proven"
+        assert st3["disk_fingerprint"]["root_block_count"] == 8192
+
+    def test_h4_memroot_copies_unit_graph_derived_execs_sshd_session_shell_and_sudo(
+        self, tmp_path: Path
+    ) -> None:
+        """H4: Memory root derives systemd unit graph, ExecStart binaries, sshd-session, shell, sudo."""
+        _, _, _, memroot, _, _ = _import_modules()
+        root = _make_minimal_root_for_memroot(tmp_path)
+
+        # Add realistic Debian 13 systemd unit tree, sshd-session, bash login shell, sudo + sudoers
+        sys_units = root / "usr/lib/systemd/system"
+        sys_units.mkdir(parents=True, exist_ok=True)
+        (sys_units / "default.target").write_text(
+            "[Unit]\nRequires=multi-user.target\nAfter=multi-user.target\n", encoding="utf-8"
+        )
+        (sys_units / "sysinit.target").write_text("[Unit]\nDescription=Sysinit\n", encoding="utf-8")
+        (sys_units / "basic.target").write_text(
+            "[Unit]\nRequires=sysinit.target\nAfter=sysinit.target\n", encoding="utf-8"
+        )
+        (sys_units / "multi-user.target").write_text(
+            "[Unit]\nRequires=basic.target\nAfter=basic.target\n", encoding="utf-8"
+        )
+        (sys_units / "network.target").write_text("[Unit]\nDescription=Network\n", encoding="utf-8")
+        (sys_units / "dbus.service").write_text(
+            "[Unit]\nDescription=D-Bus\n[Service]\nExecStart=/usr/bin/dbus-custom-helper --run\n",
+            encoding="utf-8",
+        )
+        (sys_units / "NetworkManager.service").write_text(
+            "[Unit]\nRequires=dbus.service\nAfter=dbus.service\n"
+            "[Service]\nExecStart=/usr/sbin/NetworkManager --no-daemon\n",
+            encoding="utf-8",
+        )
+        (sys_units / "ssh.service").write_text(
+            "[Unit]\nAfter=network.target\n[Service]\nExecStart=/usr/sbin/sshd -D\n",
+            encoding="utf-8",
+        )
+        # Custom binary referenced ONLY via ExecStart= in dbus.service (must be derived!)
+        _make_fake_bin(root / "usr/bin/dbus-custom-helper", "exit 0\n")
+        _make_fake_bin(root / "usr/lib/openssh/sshd-session", "exit 0\n")
+        _make_fake_bin(root / "usr/bin/bash", "exit 0\n")
+        _make_fake_bin(root / "usr/bin/sudo", "exit 0\n")
+        (root / "etc/sudoers").write_text("root ALL=(ALL:ALL) ALL\n", encoding="utf-8")
+        (root / "etc/sudoers.d").mkdir(parents=True, exist_ok=True)
+        (root / "etc/sudoers.d/operator").write_text(
+            "operator ALL=(ALL) NOPASSWD: ALL\n", encoding="utf-8"
+        )
+        (root / "etc/passwd").write_text(
+            "root:x:0:0:root:/root:/usr/bin/bash\n"
+            "operator:x:1000:1000::/home/operator:/usr/bin/bash\n",
+            encoding="utf-8",
+        )
+
+        nextroot = tmp_path / "nextroot_h4"
+        memroot.build_memroot(
+            root=root,
+            nextroot=nextroot,
+            convert_src_dir=CONVERT_DIR,
+            mode="dry_run",
+            apply=True,
+        )
+
+        # Units, targets, wants links, derived ExecStart binary, sshd-session, bash, sudo present!
+        for rel in (
+            "usr/lib/systemd/system/default.target",
+            "usr/lib/systemd/system/sysinit.target",
+            "usr/lib/systemd/system/basic.target",
+            "usr/lib/systemd/system/multi-user.target",
+            "usr/lib/systemd/system/NetworkManager.service",
+            "usr/lib/systemd/system/dbus.service",
+            "usr/lib/systemd/system/ssh.service",
+            "usr/bin/dbus-custom-helper",
+            "usr/lib/openssh/sshd-session",
+            "usr/bin/bash",
+            "usr/bin/sudo",
+            "etc/sudoers",
+            "etc/sudoers.d/operator",
+        ):
+            assert (nextroot / rel).is_file(), f"missing in memory system: {rel}"
+
+        wants = nextroot / "etc/systemd/system/multi-user.target.wants"
+        assert (wants / "NetworkManager.service").is_symlink()
+        assert (wants / "ssh.service").is_symlink()
+        assert (wants / "dbus.service").is_symlink()
+
+        # Closure verifier checks unit ExecStart binaries too: deleting derived binary MUST fail!
+        (nextroot / "usr/bin/dbus-custom-helper").unlink()
+        with pytest.raises(Exception, match="ExecStart"):
+            memroot.verify_memroot_closure(nextroot)
