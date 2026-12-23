@@ -39,7 +39,7 @@ from ._system_helpers import PODMAN_CLI_TIMEOUT_S, PODMAN_REMOVE_TIMEOUT_S
 log = structlog.get_logger()
 
 # ---------------------------------------------------------------------------
-# Podman socket discovery (same pattern as test_crash_recovery.py)
+# Podman socket discovery
 # ---------------------------------------------------------------------------
 
 _DEFAULT_ROOTLESS_SOCKET = f"/run/user/{os.getuid()}/podman/podman.sock"

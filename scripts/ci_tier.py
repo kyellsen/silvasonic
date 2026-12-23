@@ -87,6 +87,7 @@ class PlanDecision:
     need_images: bool
     need_recorder: bool
     need_e2e: bool
+    need_web_build: bool
     reason: str
 
     def github_outputs(self) -> dict[str, str]:
@@ -106,6 +107,7 @@ class PlanDecision:
             "need_images": flag(self.need_images),
             "need_recorder": flag(self.need_recorder),
             "need_e2e": flag(self.need_e2e),
+            "need_web_build": flag(self.need_web_build),
         }
 
 
@@ -285,6 +287,7 @@ def plan_ci(
     need_images = run_full and tiers.needs_images(selected)
     need_recorder = run_full and tiers.needs_recorder(selected)
     need_e2e = run_full and ("e2e" in selected)
+    need_web_build = run_full and tiers.needs_web_build(selected)
 
     reason_parts = [event_note, resolved.reason]
     if status_note:
@@ -306,6 +309,7 @@ def plan_ci(
         need_images=need_images,
         need_recorder=need_recorder,
         need_e2e=need_e2e,
+        need_web_build=need_web_build,
         reason=reason,
     )
 

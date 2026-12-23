@@ -60,6 +60,9 @@ FULL_IMAGE_TIERS: frozenset[str] = frozenset({"images", "system"})
 #: Tiers whose stages require the native Rust Recorder binary.
 RECORDER_NEEDING_TIERS: frozenset[str] = frozenset({"system", "smoke"})
 
+#: Tiers that serve the built Station app (``web/build``) through native Caddy.
+WEB_BUILD_NEEDING_TIERS: frozenset[str] = frozenset({"smoke", "e2e"})
+
 #: Tiers executed by the GitHub ``Full Pipeline (ci)`` rest job.
 FULL_JOB_TIERS: frozenset[str] = frozenset({"integration", "images", "system", "smoke", "e2e"})
 
@@ -410,6 +413,11 @@ def needs_full_images(selected: frozenset[str], *, all_selected: bool = False) -
 def needs_recorder(selected: frozenset[str]) -> bool:
     """Return whether any selected tier requires the native Recorder binary."""
     return bool(selected & RECORDER_NEEDING_TIERS)
+
+
+def needs_web_build(selected: frozenset[str]) -> bool:
+    """Return whether any selected tier serves ``web/build`` through native Caddy."""
+    return bool(selected & WEB_BUILD_NEEDING_TIERS)
 
 
 def stage_required(stage_name: str, selected: frozenset[str], *, all_selected: bool) -> bool:

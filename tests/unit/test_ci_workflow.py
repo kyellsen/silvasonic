@@ -204,6 +204,7 @@ class TestCiWorkflowTiers:
             "need_images",
             "need_recorder",
             "need_e2e",
+            "need_web_build",
         ):
             assert key in outputs, f"missing plan output: {key}"
 
@@ -222,6 +223,11 @@ class TestCiWorkflowTiers:
         assert all_lines.index("pip install podman-compose") < all_lines.index("just ci-push")
         assert not any(_HEAVY_CMD_RE.search(line) for line in all_lines)
         assert any("mkdocs build --strict" in line for line in all_lines)
+
+    def test_web_build_steps_follow_need_web_build(self) -> None:
+        steps = {s.get("name"): s for s in _load_ci()["jobs"]["ci"]["steps"]}
+        for name in ("Setup pnpm", "Setup Node", "Install and build the Station app"):
+            assert steps[name]["if"] == "needs.plan.outputs.need_web_build == 'true'", name
 
     def test_required_jobs_keep_names_and_use_job_level_skips_with_fail_closed_ci(self) -> None:
         jobs = _load_ci()["jobs"]
