@@ -469,6 +469,8 @@ def make_slot_write_runner(
     """
     if not use_systemd_run:
         return None
+    if os.geteuid() != 0:
+        return None
     if shutil.which("systemd-run") is None:
         return None
     if find_slot_bin(slot_bin) is None:
