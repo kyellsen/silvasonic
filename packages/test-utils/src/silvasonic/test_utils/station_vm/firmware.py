@@ -529,6 +529,16 @@ def resolve_boot_plan(
 
         fat_by_index = {entry.index: (entry, fs) for entry, fs in fat_partitions}
 
+        # Read autoboot.txt from partition 1 only (Pi 5 firmware rule, R11).
+        part1 = fat_by_index.get(1)
+        autoboot_cfg: AutobootConfig | None = None
+        if part1 is not None and part1[1].file_exists("autoboot.txt"):
+            try:
+                ab_raw = part1[1].read_file("autoboot.txt")
+                autoboot_cfg = parse_autoboot_txt(ab_raw, tryboot=tryboot)
+            except FatError, BootloaderError:
+                autoboot_cfg = None
+
         # Case 1: explicit one-shot partition override (e.g. `reboot 3`, ADR-0044 A-28).
         if explicit_partition is not None:
             chosen = fat_by_index.get(explicit_partition)
@@ -550,7 +560,7 @@ def resolve_boot_plan(
                     fat_partitions,
                     tryboot=tryboot,
                     disk_path=disk_path,
-                    tryboot_a_b=False,
+                    tryboot_a_b=bool(autoboot_cfg.tryboot_a_b) if autoboot_cfg else False,
                     walk_preferred_partition=walk_preferred_partition,
                 )
             return _halt_boot_plan(
@@ -561,15 +571,7 @@ def resolve_boot_plan(
                 reason=reason,
             )
 
-        # Case 2: read autoboot.txt from partition 1 only (Pi 5 firmware rule, R11).
-        part1 = fat_by_index.get(1)
-        autoboot_cfg: AutobootConfig | None = None
-        if part1 is not None and part1[1].file_exists("autoboot.txt"):
-            try:
-                ab_raw = part1[1].read_file("autoboot.txt")
-                autoboot_cfg = parse_autoboot_txt(ab_raw, tryboot=tryboot)
-            except FatError, BootloaderError:
-                autoboot_cfg = None
+        # Case 2: autoboot.txt from partition 1 (already parsed above).
 
         if autoboot_cfg is not None and autoboot_cfg.boot_partition >= 1:
             chosen = fat_by_index.get(autoboot_cfg.boot_partition)
