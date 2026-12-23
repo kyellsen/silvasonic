@@ -17,6 +17,7 @@ from _convert.common import (
     TARGET_STATION_UID,
     KillHook,
     PreconditionError,
+    SimulatedKillError,
     StateStore,
     atomic_write_bytes,
     emit_kill_point,
@@ -353,7 +354,10 @@ def _migrate_single_entry(
     rel_label: str,
 ) -> bool:
     """Migrate owner, group, and POSIX ACLs of one entry while preserving set-id bits and times."""
-    st = ops.lstat(path)
+    try:
+        st = ops.lstat(path)
+    except FileNotFoundError:
+        return False
     is_symlink = stat.S_ISLNK(st.st_mode)
     orig_mode = stat.S_IMODE(st.st_mode)
     orig_times = (st.st_atime_ns, st.st_mtime_ns)
@@ -439,19 +443,19 @@ def _migrate_uid_gid(
     network_helper_dir = under_root(root, f"{data_root_rel}/network-helper")
     excluded_dirs = (network_helper_dir, state_dir)
 
-    candidates = _walk_candidates(root, excluded_dirs=excluded_dirs)
     direction = "rollback" if rollback else "forward"
-    plan = [
-        f"Step 2 ({direction}) UID/GID migration plan under {root}:",
-        f"  - Account {station_user!r}: UID {src_uid} -> {dst_uid}, GID {src_gid} -> {dst_gid}",
-        f"  - Stop station units, scan {len(candidates)} entries (owner & group separately)",
-        f"  - Preserve ACLs, set-id bits, and times; keep {network_helper_dir} root:root",
-        "  - Restart station units when finished",
-    ]
-    for line in plan:
-        print(line)
-
     if not apply:
+        preview_candidates = _walk_candidates(root, excluded_dirs=excluded_dirs)
+        plan = [
+            f"Step 2 ({direction}) UID/GID migration plan under {root}:",
+            f"  - Account {station_user!r}: UID {src_uid} -> {dst_uid}, GID {src_gid} -> {dst_gid}",
+            f"  - Stop station units, then walk ~{len(preview_candidates)} entries "
+            "(owner & group separately)",
+            f"  - Preserve ACLs, set-id bits, and times; keep {network_helper_dir} root:root",
+            "  - Restart station units when finished (and on any error)",
+        ]
+        for line in plan:
+            print(line)
         return {
             "status": "dry_run",
             "plan": plan,
@@ -459,12 +463,25 @@ def _migrate_uid_gid(
             "src_gid": src_gid,
             "dst_uid": dst_uid,
             "dst_gid": dst_gid,
-            "scanned_entries": len(candidates),
+            "scanned_entries": len(preview_candidates),
         }
+
+    plan = [
+        f"Step 2 ({direction}) UID/GID migration plan under {root}:",
+        f"  - Account {station_user!r}: UID {src_uid} -> {dst_uid}, GID {src_gid} -> {dst_gid}",
+        "  - Stop station units first, then scan filesystem entries (owner & group separately)",
+        f"  - Preserve ACLs, set-id bits, and times; keep {network_helper_dir} root:root",
+        "  - Restart station units when finished (and on any error)",
+    ]
+    for line in plan:
+        print(line)
 
     # Ignore SIGHUP so dropping the operator's SSH connection never aborts mid-migration
     prev_sighup = signal.getsignal(signal.SIGHUP)
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    units_stopped = False
+    units_restarted = False
+    simulated_kill = False
     try:
         # Persist migration intent FIRST so a kill at any point can be resumed cleanly
         state["step2_migration"] = {
@@ -479,6 +496,7 @@ def _migrate_uid_gid(
         store.save(state, hook=hook)
 
         _stop_station_units(systemctl_bin)
+        units_stopped = True
         if check_processes:
             _check_no_running_station_processes(src_uid)
 
@@ -501,6 +519,8 @@ def _migrate_uid_gid(
             hook=hook,
         )
 
+        # Walk AFTER station units are stopped so no in-flight Recorder files are missed (H5)
+        candidates = _walk_candidates(root, excluded_dirs=excluded_dirs)
         migrated_count = 0
         for entry in candidates:
             rel_label = os.path.relpath(entry, root).replace(os.sep, "/")
@@ -526,6 +546,7 @@ def _migrate_uid_gid(
                 )
 
         _start_station_units(systemctl_bin)
+        units_restarted = True
 
         state["step2_migration"]["in_progress"] = False
         state["step2_migration"]["completed_at"] = utc_now_iso()
@@ -548,7 +569,12 @@ def _migrate_uid_gid(
             "dst_uid": dst_uid,
             "dst_gid": dst_gid,
         }
+    except SimulatedKillError:
+        simulated_kill = True
+        raise
     finally:
+        if units_stopped and not units_restarted and not simulated_kill:
+            _start_station_units(systemctl_bin)
         signal.signal(signal.SIGHUP, prev_sighup)
 
 
