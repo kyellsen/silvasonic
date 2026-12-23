@@ -271,11 +271,11 @@ def build_slot_write_systemd_run_cmd(
         str(slot_bin),
         "stream-image",
         "--bundle",
-        str(bundle_path),
+        os.path.abspath(bundle_path),
         "--member",
         member_name,
         "--target",
-        str(target_path),
+        os.path.abspath(target_path),
         "--size",
         str(expected_size),
         "--sha256",
@@ -592,6 +592,10 @@ class SlotSwitcher:
 
     def install(self, bundle_path: Path, *, allow_downgrade: bool = False) -> dict[str, Any]:
         """Execute steps 1 to 5 of ADR-0044 §5.4: check, mark writing, stream, machine-id, mark."""
+        # Absolutize without following a trailing symlink so Step 1 still rejects symlink bundles
+        # while transient systemd-run units (cwd="/") always receive an absolute path (F2).
+        bundle_path = Path(os.path.abspath(bundle_path))
+
         # --- STEP 1: All checks before ANY write ---
         running_slot, state = self._require_confirmed_running_slot()
         target_slot = other_slot(running_slot)
@@ -824,16 +828,20 @@ class SlotSwitcher:
                 details={"issues": unit_issues},
             )
 
-        # Step 6: hash the target boot partition once more before arming!
-        if target_rec.boot_size_bytes is not None and target_rec.boot_sha256 is not None:
-            boot_dev = self._part_path(boot_label)
-            actual_sha = hash_partition_prefix(boot_dev, target_rec.boot_size_bytes)
-            if actual_sha != target_rec.boot_sha256:
-                raise SlotRefusalError(
-                    "boot_partition_hash_mismatch",
-                    f"target boot partition {boot_label} hash changed before arming "
-                    f"(got {actual_sha}, expected {target_rec.boot_sha256})",
-                )
+        # Step 6: hash the target boot partition once more before arming (fail-closed, F8)!
+        if target_rec.boot_size_bytes is None or target_rec.boot_sha256 is None:
+            raise SlotRefusalError(
+                "boot_hash_missing",
+                f"refusing to arm slot {target_slot!r}: no recorded boot partition hash to verify",
+            )
+        boot_dev = self._part_path(boot_label)
+        actual_sha = hash_partition_prefix(boot_dev, target_rec.boot_size_bytes)
+        if actual_sha != target_rec.boot_sha256:
+            raise SlotRefusalError(
+                "boot_partition_hash_mismatch",
+                f"target boot partition {boot_label} hash changed before arming "
+                f"(got {actual_sha}, expected {target_rec.boot_sha256})",
+            )
 
         # Notice if this update raises schema_head (ADR-0044 §5.4, F14c: say it BEFORE arming).
         notices: list[str] = []

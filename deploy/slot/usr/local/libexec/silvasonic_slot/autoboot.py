@@ -271,16 +271,23 @@ def inspect_autoboot_fat_image(image_path: Path) -> AutobootState:
 
 
 def write_autoboot_fat_image_in_place(image_path: Path, slot: SlotId) -> int:
-    """Overwrite ``AUTOBOOT.TXT`` inside a FAT image in place, touching exactly one sector.
+    """Overwrite ``AUTOBOOT.TXT`` inside a FAT image/device in place, touching one sector.
 
+    Follows udev symlinks (such as ``/dev/disk/by-partlabel/bootsel``) and verifies
+    the opened descriptor refers to a regular file or block device (F1).
     Returns the byte offset of the updated 64-byte payload inside ``image_path``.
     """
     payload = autoboot_content_for_slot(slot)
     try:
-        fd = os.open(image_path, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
+        fd = os.open(image_path, os.O_RDWR | os.O_CLOEXEC)
     except OSError as exc:
         raise AutobootError(f"cannot open FAT image {image_path}: {exc}") from exc
     try:
+        st = os.fstat(fd)
+        if not (stat.S_ISREG(st.st_mode) or stat.S_ISBLK(st.st_mode)):
+            raise AutobootError(
+                f"FAT target {image_path} is neither a regular file nor block device"
+            )
         offset = _locate_fat_autoboot_offset(fd)
         current = os.pread(fd, AUTOBOOT_BYTE_LEN, offset)
         if parse_autoboot_bytes(current) is None:

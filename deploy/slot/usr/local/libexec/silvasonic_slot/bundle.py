@@ -568,15 +568,21 @@ def _iter_decompressed_zstd_chunks(
     if stdlib_zstd is not None:
         decompressor = stdlib_zstd.ZstdDecompressor()
         while chunk := src_fh.read(_CHUNK_BYTES):
-            plain: bytes = decompressor.decompress(chunk)
-            if plain:
-                if total + len(plain) > expected_size:
-                    raise BundleVerificationError(
-                        "image_size_mismatch",
-                        f"{member_name} decompressed beyond expected {expected_size} bytes",
-                    )
-                total += len(plain)
-                yield plain
+            # Bound every decompress() call to _CHUNK_BYTES so sparse/zero images never
+            # allocate gigabytes in one call (Review 3 F7).
+            plain: bytes = decompressor.decompress(chunk, max_length=_CHUNK_BYTES)
+            while True:
+                if plain:
+                    if total + len(plain) > expected_size:
+                        raise BundleVerificationError(
+                            "image_size_mismatch",
+                            f"{member_name} decompressed beyond expected {expected_size} bytes",
+                        )
+                    total += len(plain)
+                    yield plain
+                if decompressor.needs_input or decompressor.eof:
+                    break
+                plain = decompressor.decompress(b"", max_length=_CHUNK_BYTES)
         if total != expected_size:
             raise BundleVerificationError(
                 "image_size_mismatch",

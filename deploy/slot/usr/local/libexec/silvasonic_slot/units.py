@@ -29,6 +29,14 @@ OUTER_PAIR_UNITS: tuple[str, ...] = (
     "silvasonic-slot-outer-deadline.service",
 )
 
+#: Starting units that MUST be enabled via a ``*.wants/`` symlink inside the slot root (F10b).
+REQUIRED_ENABLED_UNITS: dict[str, tuple[str, ...]] = {
+    "silvasonic-slot-guard.service": ("multi-user.target.wants",),
+    "silvasonic-slot-confirm.service": ("multi-user.target.wants",),
+    "silvasonic-slot-deadline.timer": ("timers.target.wants", "multi-user.target.wants"),
+    "silvasonic-slot-outer-deadline.timer": ("sysinit.target.wants",),
+}
+
 _UNIT_SEARCH_DIRS: tuple[str, ...] = (
     "etc/systemd/system",
     "usr/lib/systemd/system",
@@ -147,5 +155,25 @@ def validate_slot_root_units(slot_root: Path) -> list[str]:
                         "confirm unit with FailureAction=reboot must gate on trial boot via "
                         "ExecCondition= checking chosen/bootloader/tryboot"
                     )
+
+    for unit_name, wants_dirs in REQUIRED_ENABLED_UNITS.items():
+        enabled = False
+        for rel_base in _UNIT_SEARCH_DIRS:
+            for wants_dir in wants_dirs:
+                link_path = slot_root / rel_base / wants_dir / unit_name
+                if link_path.is_symlink():
+                    if os.readlink(link_path) != "/dev/null" and link_path.is_file():
+                        enabled = True
+                        break
+                elif link_path.is_file():
+                    enabled = True
+                    break
+            if enabled:
+                break
+        if not enabled:
+            issues.append(
+                f"unit {unit_name} is not enabled (missing wants symlink in "
+                f"{' or '.join(wants_dirs)})"
+            )
 
     return issues
