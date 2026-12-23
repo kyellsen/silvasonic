@@ -285,7 +285,6 @@ class TestThinningViaJanitorAnd2GiBGate:
             check=True,
         )
         # Pick a target block count below where the big files were allocated
-        info = ext4.inspect_ext4(img)
         low_cutoff = 1600
         tail_in_img = ext4.find_tail_files_in_image(img, low_cutoff, prefix="/recorder")
         assert len(tail_in_img) >= 2
@@ -440,7 +439,7 @@ class TestStep3TimerOrderRealShrinkAndSigkill:
     def test_real_sigkill_of_resize2fs_at_several_moments_reports_fsck_findings(
         self, tmp_path: Path
     ) -> None:
-        """R11: Real SIGKILL of resize2fs at several moments; e2fsck findings reported, not hidden."""
+        """R11: Real SIGKILL of resize2fs at several moments; e2fsck findings reported openly."""
         _, ext4, _, _, _, _ = _import_modules()
         # Create a 96 MiB ext4 image with 40 MiB of data so resize2fs actually relocates blocks
         files = {f"blob_{i:02d}.bin": os.urandom(1024 * 1024) for i in range(40)}
@@ -481,9 +480,7 @@ class TestStep3TimerOrderRealShrinkAndSigkill:
             observed_reports.append(report)
             # Either SIGKILL caught it mid-flight or it finished; either way findings are decoded
             assert report["resize2fs_outcome"] in ("killed_by_signal", "ok")
-            assert report["post_kill_e2fsck"]["outcome"] in {
-                o.value for o in ext4.E2fsckOutcome
-            }
+            assert report["post_kill_e2fsck"]["outcome"] in {o.value for o in ext4.E2fsckOutcome}
 
         # At least one moment MUST have actually killed resize2fs with SIGKILL!
         assert any(r["signal"] == "SIGKILL" for r in observed_reports), (

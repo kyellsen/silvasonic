@@ -20,7 +20,18 @@ _SELF_DIR = Path(__file__).resolve().parent
 if str(_SELF_DIR) not in sys.path:
     sys.path.insert(0, str(_SELF_DIR))
 
-from _convert import common, copies, gpt, memroot, step0, step1, step2, step5  # noqa: E402
+from _convert import (  # noqa: E402
+    common,
+    copies,
+    gpt,
+    memroot,
+    step0,
+    step1,
+    step2,
+    step3,
+    step5,
+    thinning,
+)
 
 
 def _cmd_step0(args: argparse.Namespace) -> int:
@@ -182,6 +193,71 @@ def _cmd_step2_rollback(args: argparse.Namespace) -> int:
     return common.EXIT_OK
 
 
+def _cmd_step3(args: argparse.Namespace) -> int:
+    """Run or preview Step 3 (thin, prepare memroot, or execute shrink in memroot)."""
+    common.ensure_root(args.allow_non_root)
+    if args.disk is None or args.root_part is None:
+        raise common.PreconditionError("--disk and --root-part are required for step3")
+    if args.phase == "thin":
+        store = common.StateStore(args.state_dir)
+        state = store.load()
+        common.require_copies_verified(state)
+        common.require_step_proven(state, 2)
+        layout = gpt.TargetLayout.from_dict(state["target_layout"])
+        res = thinning.run_thinning(
+            root_part_path=Path(args.root_part),
+            recordings_dir=common.under_root(args.root, "var/lib/silvasonic/recorder"),
+            db_path=common.under_root(args.root, "var/lib/silvasonic/database/silvasonic.db"),
+            new_block_count=layout.new_fs_blocks,
+            keep_paths=args.keep,
+            janitor_python=args.janitor_python,
+            max_tail_bytes=args.max_tail_bytes,
+            apply=args.apply,
+        )
+    elif args.phase == "prepare":
+        res = step3.run_step3_prepare(
+            root=args.root,
+            disk_path=Path(args.disk),
+            root_part_path=Path(args.root_part),
+            state_dir=args.state_dir,
+            convert_src_dir=_SELF_DIR,
+            nextroot=args.nextroot,
+            keep_paths=args.keep,
+            janitor_python=args.janitor_python,
+            max_tail_bytes=args.max_tail_bytes,
+            skip_thinning=args.skip_thinning,
+            apply=args.apply,
+            trigger_soft_reboot=not args.no_reboot,
+        )
+    else:
+        res = step3.run_step3_execute(
+            disk_path=Path(args.disk),
+            root_part_path=Path(args.root_part),
+            state_dir=args.state_dir,
+            memroot_root=args.root,
+            confirm_memroot=args.confirm_memroot,
+            apply=args.apply,
+            max_tail_bytes=args.max_tail_bytes,
+            trigger_reboot=not args.no_reboot,
+        )
+    if args.json:
+        print(json.dumps(res, indent=2, sort_keys=True))
+    return common.EXIT_OK
+
+
+def _cmd_step3_rollback(args: argparse.Namespace) -> int:
+    """Run or preview Step 3 optional grow-back."""
+    common.ensure_root(args.allow_non_root)
+    if args.root_part is None:
+        raise common.PreconditionError("--root-part is required for step3-rollback")
+    res = step3.run_step3_rollback(
+        root_part_path=Path(args.root_part), state_dir=args.state_dir, apply=args.apply
+    )
+    if args.json:
+        print(json.dumps(res, indent=2, sort_keys=True))
+    return common.EXIT_OK
+
+
 def _cmd_step5(args: argparse.Namespace) -> int:
     """Run or preview Step 5 (write GPT in ADR-0044 §5.6 order)."""
     common.ensure_root(args.allow_non_root)
@@ -334,6 +410,62 @@ def build_parser() -> argparse.ArgumentParser:
         "step2-rollback", help="Step 2 way back: restore original UID and GID."
     )
     p_step2_rb.set_defaults(func=_cmd_step2_rollback)
+
+    p_step3 = sub.add_parser(
+        "step3", help="Step 3: thin tail via Janitor, enter memroot, and shrink ext4."
+    )
+    p_step3.add_argument(
+        "--phase",
+        choices=("thin", "prepare", "execute"),
+        default="prepare",
+        help="thin: thin tail only; prepare: thin+memroot+soft-reboot; execute: shrink in memroot.",
+    )
+    p_step3.add_argument(
+        "--keep",
+        type=Path,
+        action="append",
+        default=[],
+        help="Repeatable path (file or directory) never removed during thinning.",
+    )
+    p_step3.add_argument(
+        "--nextroot",
+        type=Path,
+        default=memroot.DEFAULT_NEXTROOT,
+        help=f"Target memory root directory (default: {memroot.DEFAULT_NEXTROOT}).",
+    )
+    p_step3.add_argument(
+        "--janitor-python",
+        type=str,
+        default=thinning.DEFAULT_JANITOR_PYTHON,
+        help="Python executable for invoking silvasonic.processor.janitor.",
+    )
+    p_step3.add_argument(
+        "--max-tail-bytes",
+        type=int,
+        default=common.DEFAULT_MAX_TAIL_MOVE_BYTES,
+        help="Maximum remaining tail bytes allowed to move (default: 2 GiB).",
+    )
+    p_step3.add_argument(
+        "--skip-thinning",
+        action="store_true",
+        help="Skip thinning in prepare phase (still enforces the 2 GiB tail gate).",
+    )
+    p_step3.add_argument(
+        "--confirm-memroot",
+        action="store_true",
+        help="Confirm execution from inside the memory system before stopping dead-man timer.",
+    )
+    p_step3.add_argument(
+        "--no-reboot",
+        action="store_true",
+        help="Do not invoke systemctl soft-reboot / reboot automatically.",
+    )
+    p_step3.set_defaults(func=_cmd_step3)
+
+    p_step3_rb = sub.add_parser(
+        "step3-rollback", help="Step 3 optional way back: grow ext4 back to fill partition 2."
+    )
+    p_step3_rb.set_defaults(func=_cmd_step3_rollback)
 
     p_step5 = sub.add_parser("step5", help="Step 5: write the 6-partition GPT in atomic order.")
     p_step5.set_defaults(func=_cmd_step5)

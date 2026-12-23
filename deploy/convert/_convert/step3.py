@@ -1,0 +1,378 @@
+"""Step 3: Tail thinning, memory-system entry, dead-man stop, and ext4 shrink (R4, R7, R8, R11)."""
+
+from __future__ import annotations
+
+import signal
+import subprocess
+import time
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+from _convert import ext4, gpt, memroot, thinning
+from _convert.common import (
+    DEFAULT_MAX_TAIL_MOVE_BYTES,
+    ConvertError,
+    KillHook,
+    PreconditionError,
+    SimulatedKillError,
+    StateStore,
+    emit_kill_point,
+    fingerprint_from_table,
+    require_copies_verified,
+    require_step_proven,
+    under_root,
+    utc_now_iso,
+    verify_disk_fingerprint,
+)
+
+
+def _force_or_plain_reboot(systemctl_bin: str) -> None:
+    """Reboot the station, falling back to ``systemctl reboot --force`` if needed."""
+    proc = subprocess.run([systemctl_bin, "reboot"], capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        subprocess.run(
+            [systemctl_bin, "reboot", "--force"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+
+def run_step3_prepare(
+    *,
+    root: Path,
+    disk_path: Path,
+    root_part_path: Path,
+    state_dir: Path,
+    convert_src_dir: Path,
+    nextroot: Path = memroot.DEFAULT_NEXTROOT,
+    keep_paths: Sequence[Path] = (),
+    data_root_rel: str = "var/lib/silvasonic",
+    janitor_python: str = thinning.DEFAULT_JANITOR_PYTHON,
+    max_tail_bytes: int = DEFAULT_MAX_TAIL_MOVE_BYTES,
+    systemctl_bin: str = "systemctl",
+    swapoff_bin: str = "swapoff",
+    skip_thinning: bool = False,
+    apply: bool = False,
+    trigger_soft_reboot: bool = True,
+    hook: KillHook | None = None,
+) -> dict[str, Any]:
+    """Host phase of Step 3: thin via Janitor, enforce 2 GiB gate, build memroot, soft-reboot."""
+    store = StateStore(state_dir)
+    state = store.load()
+    require_copies_verified(state)
+    require_step_proven(state, 2)
+
+    layout = gpt.TargetLayout.from_dict(state["target_layout"])
+    table = gpt.parse_disk_table(disk_path, sector_size=layout.sector_size)
+    ext4_info = ext4.inspect_ext4(root_part_path)
+    live_fp = fingerprint_from_table(
+        disk_path,
+        table,
+        root_fs_uuid=ext4_info.uuid,
+        root_block_size=ext4_info.block_size,
+        root_block_count=ext4_info.block_count,
+    )
+    verify_disk_fingerprint(state, live_fp)
+
+    thin_res: dict[str, Any] | None = None
+    if not skip_thinning:
+        recordings_dir = under_root(root, f"{data_root_rel}/recorder")
+        db_path = under_root(root, f"{data_root_rel}/database/silvasonic.db")
+        thin_res = thinning.run_thinning(
+            root_part_path=root_part_path,
+            recordings_dir=recordings_dir,
+            db_path=db_path,
+            new_block_count=layout.new_fs_blocks,
+            keep_paths=keep_paths,
+            janitor_python=janitor_python,
+            max_tail_bytes=max_tail_bytes,
+            apply=apply,
+            hook=hook,
+        )
+
+    # Enforce 2 GiB tail limit from block bitmaps before entering the memory system (R7)
+    tail_check = thinning.assert_tail_within_limit(
+        root_part_path,
+        new_block_count=layout.new_fs_blocks,
+        max_tail_bytes=max_tail_bytes,
+    )
+
+    build_res = memroot.build_memroot(
+        root=root,
+        nextroot=nextroot,
+        convert_src_dir=convert_src_dir,
+        state_dir=state_dir,
+        mode="shrink",
+        apply=apply,
+        hook=hook,
+    )
+    if not apply:
+        return {
+            "status": "dry_run",
+            "thinning": thin_res,
+            "tail_check": tail_check,
+            "memroot": build_res,
+        }
+
+    if trigger_soft_reboot:
+        memroot.enter_soft_reboot(
+            systemctl_bin=systemctl_bin,
+            swapoff_bin=swapoff_bin,
+            apply=True,
+        )
+    return {
+        "status": "memroot_ready",
+        "thinning": thin_res,
+        "tail_check": tail_check,
+        "memroot": build_res,
+    }
+
+
+def run_step3_execute(
+    *,
+    disk_path: Path,
+    root_part_path: Path,
+    state_dir: Path,
+    memroot_root: Path = Path("/"),
+    confirm_memroot: bool = False,
+    apply: bool = False,
+    max_tail_bytes: int = DEFAULT_MAX_TAIL_MOVE_BYTES,
+    systemctl_bin: str = "systemctl",
+    e2fsck_bin: str = "e2fsck",
+    resize2fs_bin: str = "resize2fs",
+    dumpe2fs_bin: str = "dumpe2fs",
+    trigger_reboot: bool = True,
+    hook: KillHook | None = None,
+) -> dict[str, Any]:
+    """Inside-memory-system phase of Step 3: stop dead-man timer last before first write, shrink.
+
+    Execution order (R4, R8):
+    1. Verify memroot marker, operator confirmation (``--confirm-memroot``), unmounted partition,
+       disk fingerprint, and remaining tail <= ``max_tail_bytes`` (2 GiB).
+    2. Detach from SIGHUP; wrap in ``finally`` so the station ALWAYS reboots after the
+       dead-man timer is stopped (unless terminated by a simulated kill hook).
+    3. Stop ``silvasonic-convert-deadman.timer`` and verify it is inactive (refuse to write
+       if still active!).
+    4. Run ``e2fsck -f -p``; anything other than clean (0) or corrected (1) aborts WITHOUT shrink.
+    5. Run ``resize2fs <part> <new_fs_blocks>``; on failure run read-only ``e2fsck -f -n`` and
+       report every finding openly without hiding it.
+    6. Run ``e2fsck -f -p`` after shrink, verify final block count, record proven state, reboot.
+    """
+    store = StateStore(state_dir)
+    state = store.load()
+    require_copies_verified(state)
+    require_step_proven(state, 2)
+
+    marker_path = memroot_root / memroot.MEMROOT_MARKER_REL
+    if not marker_path.is_file():
+        raise PreconditionError(
+            f"step 3 execute must run inside the memory system ({marker_path} missing)"
+        )
+
+    proc_mounts = memroot_root / "proc" / "mounts"
+    if memroot.is_device_mounted(root_part_path, proc_mounts=proc_mounts):
+        raise PreconditionError(
+            f"refusing to shrink: {root_part_path} is mounted (root must be free, A-25)"
+        )
+
+    layout = gpt.TargetLayout.from_dict(state["target_layout"])
+    table = gpt.parse_disk_table(disk_path, sector_size=layout.sector_size)
+    before_info = ext4.inspect_ext4(
+        root_part_path, new_block_count=layout.new_fs_blocks, dumpe2fs_bin=dumpe2fs_bin
+    )
+    live_fp = fingerprint_from_table(
+        disk_path,
+        table,
+        root_fs_uuid=before_info.uuid,
+        root_block_size=before_info.block_size,
+        root_block_count=before_info.block_count,
+    )
+    verify_disk_fingerprint(state, live_fp)
+
+    # Verify target block count is strictly below partition 2 end as step 5 will write it (R8)
+    p2_bytes = layout.partitions[1].size_sectors * layout.sector_size
+    if layout.new_fs_blocks * before_info.block_size >= p2_bytes:
+        raise PreconditionError(
+            f"new_fs_blocks ({layout.new_fs_blocks} * {before_info.block_size} B) is not "
+            f"strictly below partition 2 size ({p2_bytes} B)"
+        )
+
+    # Enforce 2 GiB tail gate from block bitmaps (R7)
+    tail_info = thinning.assert_tail_within_limit(
+        root_part_path,
+        new_block_count=layout.new_fs_blocks,
+        max_tail_bytes=max_tail_bytes,
+        dumpe2fs_bin=dumpe2fs_bin,
+    )
+
+    plan = [
+        f"Step 3 ext4 shrink plan on {root_part_path}:",
+        f"  - Current blocks: {before_info.block_count} (block_size={before_info.block_size} B)",
+        f"  - Target blocks:  {layout.new_fs_blocks} "
+        f"({layout.new_fs_blocks * before_info.block_size} B < p2 {p2_bytes} B)",
+        f"  - Tail to move:   {tail_info['used_tail_bytes']} bytes "
+        f"(limit {tail_info['max_tail_bytes']} bytes)",
+        f"  - Last act before first write: stop {memroot.DEADMAN_TIMER_UNIT} & verify inactive",
+        "  - Run: e2fsck -f -p -> resize2fs -> e2fsck -f -p -> reboot",
+    ]
+    for line in plan:
+        print(line)
+
+    if not apply:
+        return {"status": "dry_run", "plan": plan, "tail_check": tail_info}
+
+    if not confirm_memroot:
+        raise PreconditionError(
+            "operator confirmation inside memory system required (pass --confirm-memroot)"
+        )
+
+    prev_sighup = signal.getsignal(signal.SIGHUP)
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    timer_stopped = False
+    simulated_kill = False
+    t_start = time.monotonic()
+
+    try:
+        # LAST ACT BEFORE FIRST WRITE: stop the dead-man timer and verify it is inactive (R4)
+        emit_kill_point(hook, "step3.before_stop_deadman_timer")
+        memroot.stop_deadman_timer(systemctl_bin=systemctl_bin)
+        timer_stopped = True
+        emit_kill_point(hook, "step3.after_stop_deadman_timer")
+
+        # 1. Pre-shrink e2fsck -f -p
+        emit_kill_point(hook, "step3.before_pre_e2fsck")
+        pre_fsck = ext4.run_e2fsck(
+            root_part_path,
+            read_only=False,
+            force=True,
+            preen=True,
+            e2fsck_bin=e2fsck_bin,
+        )
+        emit_kill_point(hook, "step3.after_pre_e2fsck")
+        if not pre_fsck.ok_before_shrink:
+            raise ConvertError(
+                f"pre-shrink e2fsck aborted without shrinking: rc={pre_fsck.returncode} "
+                f"outcome={pre_fsck.outcome.value} flags={list(pre_fsck.flags)} "
+                f"stderr={pre_fsck.stderr.strip()!r}"
+            )
+
+        # 2. Shrink via resize2fs to computed block count
+        emit_kill_point(hook, "step3.before_resize2fs")
+        r2fs = ext4.run_resize2fs(
+            root_part_path,
+            new_blocks=layout.new_fs_blocks,
+            resize2fs_bin=resize2fs_bin,
+        )
+        emit_kill_point(hook, "step3.after_resize2fs")
+        if r2fs.returncode != 0:
+            # Inspect and report openly what the filesystem check finds; never hide it (R11)
+            diag = ext4.run_e2fsck(
+                root_part_path, read_only=True, force=True, e2fsck_bin=e2fsck_bin
+            )
+            raise ConvertError(
+                f"resize2fs failed: rc={r2fs.returncode} outcome={r2fs.outcome.value} "
+                f"signal={r2fs.signal_name}; post-failure e2fsck -n found "
+                f"rc={diag.returncode} outcome={diag.outcome.value} flags={list(diag.flags)} "
+                f"stderr={r2fs.stderr.strip()!r}"
+            )
+
+        # 3. Post-shrink e2fsck -f -p
+        emit_kill_point(hook, "step3.before_post_e2fsck")
+        post_fsck = ext4.run_e2fsck(
+            root_part_path,
+            read_only=False,
+            force=True,
+            preen=True,
+            e2fsck_bin=e2fsck_bin,
+        )
+        emit_kill_point(hook, "step3.after_post_e2fsck")
+        if not post_fsck.ok_before_shrink:
+            raise ConvertError(
+                f"post-shrink e2fsck reported problems: rc={post_fsck.returncode} "
+                f"outcome={post_fsck.outcome.value} flags={list(post_fsck.flags)} "
+                f"stderr={post_fsck.stderr.strip()!r}"
+            )
+
+        after_info = ext4.inspect_ext4(root_part_path, dumpe2fs_bin=dumpe2fs_bin)
+        if after_info.block_count != layout.new_fs_blocks:
+            raise ConvertError(
+                f"post-shrink block count mismatch: expected {layout.new_fs_blocks}, "
+                f"found {after_info.block_count}"
+            )
+
+        elapsed_s = round(time.monotonic() - t_start, 3)
+        state["disk_fingerprint"]["root_block_count"] = after_info.block_count
+        state["steps"]["3"] = {
+            "status": "proven",
+            "completed_at": utc_now_iso(),
+            "elapsed_s": elapsed_s,
+            "blocks_before": before_info.block_count,
+            "blocks_after": after_info.block_count,
+            "pre_e2fsck": ext4.summarize_e2fsck_result(pre_fsck),
+            "post_e2fsck": ext4.summarize_e2fsck_result(post_fsck),
+        }
+        store.save(state, hook=hook)
+        return {
+            "status": "proven",
+            "elapsed_s": elapsed_s,
+            "blocks_before": before_info.block_count,
+            "blocks_after": after_info.block_count,
+            "pre_e2fsck": ext4.summarize_e2fsck_result(pre_fsck),
+            "post_e2fsck": ext4.summarize_e2fsck_result(post_fsck),
+        }
+    except SimulatedKillError:
+        simulated_kill = True
+        raise
+    finally:
+        signal.signal(signal.SIGHUP, prev_sighup)
+        # Once the dead-man timer is stopped, ALWAYS reboot whatever happens (R4)
+        if timer_stopped and trigger_reboot and not simulated_kill:
+            _force_or_plain_reboot(systemctl_bin)
+
+
+def run_step3_rollback(
+    *,
+    root_part_path: Path,
+    state_dir: Path,
+    apply: bool = False,
+    resize2fs_bin: str = "resize2fs",
+    dumpe2fs_bin: str = "dumpe2fs",
+    hook: KillHook | None = None,
+) -> dict[str, Any]:
+    """Optional way back for Step 3: grow ext4 back to fill partition 2 (ADR-0044 §5.6)."""
+    store = StateStore(state_dir)
+    state = store.load()
+    if state.get("steps", {}).get("5", {}).get("status") == "proven":
+        raise PreconditionError(
+            "cannot grow ext4 back over partition 3..6 while GPT is active; roll back step 5 first"
+        )
+
+    plan = [
+        f"Step 3 rollback (grow-back) plan for {root_part_path}:",
+        "  - Run online/offline resize2fs without size argument to grow back to partition size",
+    ]
+    for line in plan:
+        print(line)
+    if not apply:
+        return {"status": "dry_run", "plan": plan}
+
+    emit_kill_point(hook, "step3_rollback.before_resize2fs")
+    res = ext4.run_resize2fs(root_part_path, new_blocks=None, resize2fs_bin=resize2fs_bin)
+    emit_kill_point(hook, "step3_rollback.after_resize2fs")
+    if res.returncode != 0:
+        raise ConvertError(
+            f"resize2fs grow-back failed: rc={res.returncode} outcome={res.outcome.value} "
+            f"stderr={res.stderr.strip()!r}"
+        )
+
+    info = ext4.inspect_ext4(root_part_path, dumpe2fs_bin=dumpe2fs_bin)
+    state["disk_fingerprint"]["root_block_count"] = info.block_count
+    state["steps"]["3"] = {
+        "status": "rolled_back",
+        "rolled_back_at": utc_now_iso(),
+        "blocks_after": info.block_count,
+    }
+    store.save(state, hook=hook)
+    return {"status": "rolled_back", "blocks_after": info.block_count}
