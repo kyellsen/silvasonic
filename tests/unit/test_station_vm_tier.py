@@ -296,6 +296,44 @@ class TestVmSuiteWiring:
         assert "--offline" in cmd, f"cmd_vm missing --offline: {cmd}"
         assert "--no-sync" in cmd, f"cmd_vm missing --no-sync: {cmd}"
 
+    def test_cmd_vm_excludes_slot_rehearsal_suite(self) -> None:
+        """M1: `just test-vm` must not collect tests/vm/test_slot_rehearsal.py."""
+        cmd = test_runner.cmd_vm()
+        assert "--ignore=tests/vm/test_slot_rehearsal.py" in cmd, (
+            f"cmd_vm must exclude test_slot_rehearsal.py so station-vm.yml stays green: {cmd}"
+        )
+        pytest_args = cmd[cmd.index("pytest") + 1 :]
+        # Drop -n <workers> so --collect-only runs cleanly without spawning xdist workers.
+        filtered: list[str] = []
+        skip_next = False
+        for arg in pytest_args:
+            if skip_next:
+                skip_next = False
+                continue
+            if arg == "-n":
+                skip_next = True
+                continue
+            filtered.append(arg)
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                *filtered,
+                "-p",
+                "no:cacheprovider",
+                "--collect-only",
+                "-q",
+            ],
+            cwd=_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert "test_slot_rehearsal.py" not in proc.stdout, proc.stdout
+        assert "test_station_vm.py::" in proc.stdout, proc.stdout
+
     def test_vm_provision_base_diffs_installed_packages_for_transitive_deps(self) -> None:
         """L3: vm_provision_base.sh must report transitive apt installs by diffing dpkg-query."""
         sh_text = (
