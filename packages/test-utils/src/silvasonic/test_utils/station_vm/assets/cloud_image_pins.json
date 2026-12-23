@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "note": "Debian 13 (Trixie) generic cloud images (NOT genericcloud, which disables CONFIG_SOUND and USB gadget modules). Pinned from official cloud.debian.org SHA512SUMS on 2026-12-22.",
+  "note": "Debian 13 (Trixie) generic cloud images (NOT genericcloud, which disables CONFIG_SOUND). Pinned from official cloud.debian.org SHA512SUMS on 2026-12-22.",
   "images": {
     "amd64": {
       "release": "20261217-2695",

@@ -206,7 +206,7 @@ class TestVmSuiteWiring:
         assert "just build-vm" in doc
         assert "just test-vm" in doc
         assert "station-vm.yml" in doc
-        assert "dummy_hcd" in doc
+        assert "vhci_hcd" in doc
         assert "cache=none" in doc
         assert "docs/development/research/" in doc
         assert "ADR-0056 §6.3" in doc

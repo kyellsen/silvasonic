@@ -1,8 +1,8 @@
 name: Station VM
 
 # Proves the real Stage 2 native release bundle on a Debian 13 (Trixie) QEMU VM
-# with a virtual USB UAC2 microphone (dummy_hcd + configfs usb_f_uac2), product
-# udev/Controller Recorder activation, hot-plug via UDC unbind/bind, real QEMU
+# with a virtual USB microphone (a user-space USB device on vhci_hcd), product
+# udev/Controller Recorder activation, unplug and re-plug, real QEMU
 # SIGKILL power cuts (cache=none: mid-segment, mid-migration, post-migration),
 # ten-boot Recorder startup baseline for ADR-0056 P3, and the ADR-0056 §6.3 A/B
 # slot rig (ROADMAP Stage 2b (3), ADR-0056 §6.1 & §6.3).

@@ -54,10 +54,11 @@ from silvasonic.test_utils.station_vm.audio import (
     DEFAULT_SIGNAL_AMPLITUDE,
     DEFAULT_SIGNAL_FREQ_HZ,
     DEFAULT_USB_MIC,
+    REQUIRED_USB_MIC_MODULES,
+    USB_MIC_UNIT,
     UsbMicSpec,
-    check_usb_gadget_modules,
-    render_signal_feeder_service_unit,
-    render_uac2_gadget_service_unit,
+    check_usb_mic_modules,
+    render_usb_mic_service_unit,
 )
 from silvasonic.test_utils.station_vm.baseline import BootSample
 from silvasonic.test_utils.station_vm.errors import VM_ASSETS_DIR, VmError
@@ -770,21 +771,13 @@ class StationVm:
             time.sleep(0.5)
         raise VmError(f"unit {unit} did not reach state={state!r} within {timeout}s ({last_state})")
 
-    # ── Virtual USB UAC2 microphone helpers (R2, R3a, R3b) ───────────────────
+    # ── Virtual USB microphone helpers (R2, R3a, R3b) ────────────────────────
 
-    def detect_usb_gadget_modules(self) -> tuple[str, ...]:
-        """Verify the VM kernel ships ``dummy_hcd``, ``libcomposite``, and ``snd_usb_audio``."""
-        res = self.exec(
-            [
-                "sh",
-                "-eu",
-                "-c",
-                "for m in dummy_hcd libcomposite usb_f_uac2 snd_usb_audio; do "
-                "modinfo $m >/dev/null 2>&1 && echo $m; done",
-            ],
-            check=True,
-        )
-        return check_usb_gadget_modules(res.stdout.splitlines())
+    def detect_usb_mic_modules(self) -> tuple[str, ...]:
+        """Verify the VM kernel ships ``vhci_hcd`` and ``snd_usb_audio``."""
+        script = 'for m in "$@"; do if modinfo "$m" >/dev/null 2>&1; then echo "$m"; fi; done'
+        res = self.exec(["sh", "-eu", "-c", script, "_", *REQUIRED_USB_MIC_MODULES], check=True)
+        return check_usb_mic_modules(res.stdout.splitlines())
 
     def configure_virtual_usb_mic(
         self,
@@ -793,51 +786,31 @@ class StationVm:
         signal_freq_hz: float = DEFAULT_SIGNAL_FREQ_HZ,
         amplitude: float = DEFAULT_SIGNAL_AMPLITUDE,
     ) -> UsbMicSpec:
-        """Attach the virtual USB UAC2 microphone and start the gadget signal feeder.
+        """Attach the virtual USB microphone, which carries a known sine tone.
 
         Writes NO hand-written Recorder config and NO test-only udev rule: the
         product's own ``90-silvasonic-recorder.rules``, ``silvasonic-recorder
         udev-identify``, and Controller enroll the USB microphone and write its
         Recorder config automatically.
         """
-        self.detect_usb_gadget_modules()
-
+        self.detect_usb_mic_modules()
         self.write_file(
-            "/etc/systemd/system/silvasonic-vm-usbgadget.service",
-            render_uac2_gadget_service_unit(spec),
-            mode=0o644,
-        )
-        self.write_file(
-            "/etc/systemd/system/silvasonic-vm-signal.service",
-            render_signal_feeder_service_unit(
-                spec, signal_freq_hz=signal_freq_hz, amplitude=amplitude
-            ),
+            f"/etc/systemd/system/{USB_MIC_UNIT}",
+            render_usb_mic_service_unit(spec, signal_freq_hz=signal_freq_hz, amplitude=amplitude),
             mode=0o644,
         )
         self.exec(["systemctl", "daemon-reload"], check=True)
-        self.exec(["systemctl", "enable", "--now", "silvasonic-vm-usbgadget.service"], check=True)
-        self.exec(["systemctl", "enable", "--now", "silvasonic-vm-signal.service"], check=True)
+        self.exec(["systemctl", "enable", "--now", USB_MIC_UNIT], check=True)
         self.exec(["udevadm", "settle", "--timeout=15"], check=True)
         return spec
 
-    def _write_sysfs_attr(self, attr_path: str, value: str) -> None:
-        """Write ``value`` directly into a sysfs/configfs attribute without temp files (H2)."""
-        self.exec(
-            ["sh", "-eu", "-c", 'printf "%s\\n" "$1" > "$2"', "_", value, attr_path],
-            check=True,
-        )
+    def unplug_virtual_usb_mic(self) -> None:
+        """Hot-unplug the virtual USB microphone: the device ends with its process (R3b)."""
+        self.exec(["systemctl", "stop", USB_MIC_UNIT], check=True)
 
-    def unplug_virtual_usb_mic(self, spec: UsbMicSpec = DEFAULT_USB_MIC) -> None:
-        """Hot-unplug the virtual USB microphone by unbinding its configfs UDC in place (R3b)."""
-        self._write_sysfs_attr(spec.udc_attr_path, "")
-
-    def plug_virtual_usb_mic(self, spec: UsbMicSpec = DEFAULT_USB_MIC) -> None:
-        """Hot-plug the virtual USB microphone back onto its dummy UDC (R3b)."""
-        self.exec(
-            ["/usr/local/lib/silvasonic-vm/vm_uac2_gadget.sh", "plug"],
-            env={"SILVASONIC_VM_GADGET_NAME": spec.gadget_name},
-            check=True,
-        )
+    def plug_virtual_usb_mic(self) -> None:
+        """Plug the virtual USB microphone back in (R3b)."""
+        self.exec(["systemctl", "start", USB_MIC_UNIT], check=True)
 
     def wait_for_controller_recorder_config(
         self,
@@ -1204,8 +1177,7 @@ def ensure_vm_base_image(
                 vm.exec(["install", "-d", "-m", "0755", "/usr/local/lib/silvasonic-vm"], check=True)
                 for asset_name in (
                     "vm_provision_base.sh",
-                    "vm_uac2_gadget.sh",
-                    "vm_signal_feeder.py",
+                    "vm_usb_mic.py",
                     "vm_audio_verify.py",
                     "vm_boot_measure.py",
                     "vm_slotctl.py",

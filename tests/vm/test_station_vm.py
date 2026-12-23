@@ -1,17 +1,16 @@
 """Station VM tests: Debian 13 under QEMU with virtual USB mic and A/B slot rig.
 
 Covers ROADMAP Stage 2b (3), ADR-0056 §6.1 (tier "VM" and "slot"), and §6.3:
-- R2: Virtual USB UAC2 microphone (``dummy_hcd`` + configfs ``usb_f_uac2``,
-  mono, 16-bit S16_LE, 384 kHz, matching ``config/profiles/ultramic_384_evo.yml``)
+- R2: Virtual USB microphone (a user-space USB device on ``vhci_hcd``, mono,
+  16-bit S16_LE, 384 kHz, matching ``config/profiles/ultramic_384_evo.yml``)
   started through the product's own ``90-silvasonic-recorder.rules``,
   ``silvasonic-recorder udev-identify``, and Controller enrollment, while a known
-  4000 Hz sine tone is fed into the gadget playback side and decoded from real
-  FLAC segments.
+  4000 Hz sine tone it carries is decoded from real FLAC segments.
 - R3(a): Install from Stage 2 bundle onto blank Debian 13 image, Recorder
   started by udev and configured by the Controller, FLAC segments written with
   verified signal.
-- R3(b): Virtual USB microphone hot-unplugged and re-plugged via configfs UDC
-  while recording.
+- R3(b): Virtual USB microphone hot-unplugged and re-plugged while
+  recording.
 - R3(c): Power cuts (QEMU ``SIGKILL`` with ``cache=none``) mid-segment, during
   a schema migration, and between migration and switch.
 - R3(d): Recorder time from kernel start to recording over ten boots, saved to
@@ -60,7 +59,7 @@ def _bootstrap_station_vm(
     *,
     with_usb_mic: bool = True,
 ) -> tuple[str, str, UsbMicSpec | None, str]:
-    """Install Release A onto a blank VM and optionally attach the virtual USB UAC2 mic."""
+    """Install Release A onto a blank VM and optionally attach the virtual USB mic."""
     vm.prepare_empty_station_root()
     tar_a = vm.stage_tarball(bundles.box_bundles.release_a.tarball_path)
     cache = vm.stage_models_cache(bundles.box_bundles.models_cache)
@@ -321,7 +320,7 @@ def test_case_a_fresh_install_udev_recorder_and_known_signal(
 def test_case_b_sound_card_hot_unplug_and_replug_while_recording(
     station_vm: StationVm, vm_bundles: VmBundleSet
 ) -> None:
-    """R3(b): unplug virtual USB mic via configfs UDC -> standby -> re-plug -> recording again."""
+    """R3(b): unplug virtual USB mic -> standby -> re-plug -> recording again."""
     _, _, mic, workspace_name = _bootstrap_station_vm(station_vm, vm_bundles, with_usb_mic=True)
     assert mic is not None
 
@@ -336,7 +335,7 @@ def test_case_b_sound_card_hot_unplug_and_replug_while_recording(
     assert pid_before > 0
 
     # Hot-unplug while actively recording: Recorder must drop to standby (device_missing).
-    station_vm.unplug_virtual_usb_mic(mic)
+    station_vm.unplug_virtual_usb_mic()
     station_vm.wait_for_recorder_state(
         instance_id=mic.instance_id,
         expected_state="standby",
@@ -345,7 +344,7 @@ def test_case_b_sound_card_hot_unplug_and_replug_while_recording(
     )
 
     # Re-plug the virtual USB mic: udev & Controller restore recording and new segments appear.
-    station_vm.plug_virtual_usb_mic(mic)
+    station_vm.plug_virtual_usb_mic()
     station_vm.wait_for_controller_recorder_config(mic, timeout=60.0)
     station_vm.wait_for_recorder_state(
         instance_id=mic.instance_id, expected_state="recording", timeout=60.0

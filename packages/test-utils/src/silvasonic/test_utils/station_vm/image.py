@@ -2,7 +2,7 @@
 
 The station VM uses Debian 13 (Trixie) ``generic`` cloud images — NOT
 ``genericcloud``, whose ``-cloud`` kernel disables ``CONFIG_SOUND`` and USB
-gadget modules (``dummy_hcd``, ``usb_f_uac2``, ``snd_usb_audio``).
+microphone modules (``vhci_hcd``, ``snd_usb_audio``).
 
 Downloads happen strictly in the build command (``just build-vm`` /
 ``python -m silvasonic.test_utils.station_vm build``) and every downloaded URL
@@ -44,8 +44,7 @@ _CHUNK_BYTES = 1024 * 1024
 #: Files hashed into the prepared base VM disk image content key.
 _BASE_IMAGE_ASSET_FILES: tuple[str, ...] = (
     "vm_provision_base.sh",
-    "vm_uac2_gadget.sh",
-    "vm_signal_feeder.py",
+    "vm_usb_mic.py",
     "vm_audio_verify.py",
     "vm_boot_measure.py",
     "vm_slotctl.py",

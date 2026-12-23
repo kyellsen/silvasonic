@@ -84,15 +84,15 @@ systemctl enable ssh.service >/dev/null 2>&1 || true
 # Prevent cloud-init from re-running network/package tasks on offline test boots.
 touch /etc/cloud/cloud-init.disabled
 
-# Record which virtual USB UAC2 microphone kernel modules this kernel ships.
+# Record which kernel modules for the virtual USB microphone this kernel ships.
 KVER="$(uname -r)"
 FOUND_MODULES=()
-for mod in dummy_hcd libcomposite usb_f_uac2 snd_usb_audio; do
+for mod in vhci_hcd snd_usb_audio; do
   if modinfo "$mod" >/dev/null 2>&1; then
     FOUND_MODULES+=("$mod")
   fi
 done
 printf '%s\n' "${FOUND_MODULES[*]}" > /usr/local/lib/silvasonic-vm/kernel-sound-modules.txt
-echo "VM_KERNEL: ${KVER} usb_gadget_modules=[${FOUND_MODULES[*]}]"
+echo "VM_KERNEL: ${KVER} usb_mic_modules=[${FOUND_MODULES[*]}]"
 
 sync

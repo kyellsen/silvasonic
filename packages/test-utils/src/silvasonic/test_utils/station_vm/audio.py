@@ -1,8 +1,8 @@
-"""Virtual USB UAC2 microphone specification, systemd units, and tone check (R2).
+"""Virtual USB microphone specification, its systemd unit, and the tone check (R2).
 
-Uses Debian 13's ``dummy_hcd`` + configfs ``usb_f_uac2`` gadget to present a
-real USB Audio Class 2 microphone (mono, 16-bit S16_LE, 384 kHz) carrying the
-USB Vendor ID, Product ID, and serial number of a known product profile
+``assets/vm_usb_mic.py`` presents a real USB Audio Class microphone (mono,
+16-bit S16_LE, 384 kHz) through the kernel's ``vhci_hcd``, carrying the USB
+Vendor ID, Product ID, and serial number of a known product profile
 (``ultramic_384_evo``). The product's own udev rule
 (``90-silvasonic-recorder.rules``), ``silvasonic-recorder udev-identify``, and
 Controller ``DeviceScanner`` / ``ProfileMatcher`` enroll the microphone, write
@@ -19,17 +19,16 @@ from typing import Any
 
 from silvasonic.test_utils.station_vm.errors import VmError
 
-#: Identifier recorded in the ten-boot baseline JSON for the virtual USB UAC2 mic.
-VIRTUAL_USB_SOUND_DRIVER: str = "dummy_hcd+uac2"
+#: Identifier recorded in the ten-boot baseline JSON for the virtual USB microphone.
+VIRTUAL_USB_SOUND_DRIVER: str = "vhci_hcd+uac1"
 
 #: Kernel modules required in the Debian 13 generic kernel for the virtual USB mic.
-REQUIRED_USB_GADGET_MODULES: tuple[str, ...] = (
-    "dummy_hcd",
-    "libcomposite",
-    "snd_usb_audio",
-)
+REQUIRED_USB_MIC_MODULES: tuple[str, ...] = ("vhci_hcd", "snd_usb_audio")
 
-#: Default known sine frequency (Hz) fed into the UAC2 gadget playback side.
+#: Systemd unit of the virtual microphone; the device exists while it runs.
+USB_MIC_UNIT: str = "silvasonic-vm-mic.service"
+
+#: Default known sine frequency (Hz) of the virtual microphone.
 #: 4000 Hz sits cleanly above ultramic_384_evo's 1000 Hz highpass and divides
 #: both 384 kHz (96 samples/cycle) and 48 kHz (12 samples/cycle) cleanly.
 DEFAULT_SIGNAL_FREQ_HZ: float = 4000.0
@@ -53,7 +52,7 @@ _PROBE_FREQS_HZ: tuple[float, ...] = (
 
 @dataclasses.dataclass(frozen=True)
 class UsbMicSpec:
-    """Identity and audio geometry of the VM's virtual USB UAC2 microphone."""
+    """Identity and audio geometry of the VM's virtual USB microphone."""
 
     profile_slug: str = "ultramic_384_evo"
     usb_vendor_id: str = "0869"
@@ -64,7 +63,6 @@ class UsbMicSpec:
     sample_rate_hz: int = 384000
     channels: int = 1
     sample_size_bytes: int = 2
-    gadget_name: str = "silvasonic-vm-mic"
 
     @property
     def instance_id(self) -> str:
@@ -87,80 +85,43 @@ class UsbMicSpec:
         """Controller-managed Recorder config path inside the guest."""
         return f"/var/lib/silvasonic/config/recorder/{self.instance_id}.json"
 
-    @property
-    def udc_attr_path(self) -> str:
-        """Configfs UDC attribute written in place to unplug or re-plug the USB gadget."""
-        return f"/sys/kernel/config/usb_gadget/{self.gadget_name}/UDC"
-
-    @property
-    def channel_mask(self) -> int:
-        """Bitmask for ``usb_f_uac2`` ``p_chmask`` (``1`` = mono)."""
-        return (1 << self.channels) - 1
-
 
 #: Default virtual USB microphone matching ``config/profiles/ultramic_384_evo.yml``.
 DEFAULT_USB_MIC: UsbMicSpec = UsbMicSpec()
 
 
-def check_usb_gadget_modules(available_modules: Iterable[str]) -> tuple[str, ...]:
-    """Verify the Debian 13 generic kernel ships every required USB UAC2 gadget module."""
+def check_usb_mic_modules(available_modules: Iterable[str]) -> tuple[str, ...]:
+    """Verify the Debian 13 generic kernel ships every module the virtual mic needs."""
     normalized = {m.strip().replace("-", "_") for m in available_modules if m.strip()}
-    missing = [mod for mod in REQUIRED_USB_GADGET_MODULES if mod not in normalized]
+    missing = [mod for mod in REQUIRED_USB_MIC_MODULES if mod not in normalized]
     if missing:
         raise VmError(
             "VM kernel is missing required virtual USB microphone modules: "
             f"{', '.join(missing)}. Ensure the Debian 13 'generic' cloud image "
             "(not 'genericcloud') is used."
         )
-    return REQUIRED_USB_GADGET_MODULES
+    return REQUIRED_USB_MIC_MODULES
 
 
-def render_uac2_gadget_service_unit(spec: UsbMicSpec = DEFAULT_USB_MIC) -> str:
-    """Render the test-only systemd unit that attaches the virtual USB UAC2 mic at boot."""
-    return (
-        "[Unit]\n"
-        "Description=Silvasonic VM Virtual USB UAC2 Microphone (test-only)\n"
-        "Before=sound.target silvasonic-controller.service\n"
-        "After=systemd-udevd.service\n"
-        "\n"
-        "[Service]\n"
-        "Type=oneshot\n"
-        "RemainAfterExit=yes\n"
-        f"Environment=SILVASONIC_VM_GADGET_NAME={spec.gadget_name}\n"
-        f"Environment=SILVASONIC_VM_USB_VID={spec.usb_vendor_id}\n"
-        f"Environment=SILVASONIC_VM_USB_PID={spec.usb_product_id}\n"
-        f"Environment=SILVASONIC_VM_USB_SERIAL={spec.usb_serial}\n"
-        f'Environment="SILVASONIC_VM_USB_MANUFACTURER={spec.manufacturer}"\n'
-        f'Environment="SILVASONIC_VM_USB_PRODUCT={spec.product}"\n'
-        f"Environment=SILVASONIC_VM_SAMPLE_RATE={spec.sample_rate_hz}\n"
-        f"Environment=SILVASONIC_VM_CHMASK={spec.channel_mask}\n"
-        f"Environment=SILVASONIC_VM_SSIZE={spec.sample_size_bytes}\n"
-        "ExecStart=/usr/local/lib/silvasonic-vm/vm_uac2_gadget.sh up\n"
-        "\n"
-        "[Install]\n"
-        "WantedBy=multi-user.target\n"
-    )
-
-
-def render_signal_feeder_service_unit(
+def render_usb_mic_service_unit(
     spec: UsbMicSpec = DEFAULT_USB_MIC,
     *,
     signal_freq_hz: float = DEFAULT_SIGNAL_FREQ_HZ,
     amplitude: float = DEFAULT_SIGNAL_AMPLITUDE,
 ) -> str:
-    """Render the test-only systemd unit feeding a known sine tone into the UAC2 gadget."""
+    """Render the test-only systemd unit that is the virtual USB microphone."""
     return (
         "[Unit]\n"
-        "Description=Silvasonic VM Virtual USB Mic Signal Feeder (test-only)\n"
-        "After=silvasonic-vm-usbgadget.service sound.target\n"
+        "Description=Silvasonic VM Virtual USB Microphone (test-only)\n"
+        "After=systemd-udevd.service\n"
         "\n"
         "[Service]\n"
-        "Type=simple\n"
-        "ExecStart=/usr/bin/python3 -I -B /usr/local/lib/silvasonic-vm/vm_signal_feeder.py"
-        f" --device auto --sample-rate {spec.sample_rate_hz}"
-        f" --freq-hz {signal_freq_hz} --amplitude {amplitude}\n"
-        "Restart=always\n"
-        "RestartSec=1\n"
+        "Type=exec\n"
+        "ExecStart=/usr/bin/python3 -I -B /usr/local/lib/silvasonic-vm/vm_usb_mic.py"
+        f" --vendor-id {spec.usb_vendor_id} --product-id {spec.usb_product_id}"
+        f' --manufacturer "{spec.manufacturer}" --product "{spec.product}"'
+        f" --serial {spec.usb_serial} --sample-rate {spec.sample_rate_hz}"
+        f" --freq-hz {signal_freq_hz:.0f} --amplitude {amplitude}\n"
         "\n"
         "[Install]\n"
         "WantedBy=multi-user.target\n"

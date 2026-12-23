@@ -22,19 +22,26 @@ Covers every pure, KVM/network/QEMU-free part of R1, R2, R3, and R4:
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import importlib.util
 import io
 import json
 import math
 import os
 import py_compile
 import re
+import shlex
 import shutil
+import socket
 import stat
 import struct
 import subprocess
 import sys
 import tarfile
+import threading
+import time
+from collections.abc import Generator
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -44,6 +51,7 @@ from silvasonic.test_utils.station_vm import (
     DEFAULT_SIGNAL_FREQ_HZ,
     DEFAULT_USB_MIC,
     GRUBENV_SIZE_BYTES,
+    USB_MIC_UNIT,
     VIRTUAL_USB_SOUND_DRIVER,
     VM_ASSETS_DIR,
     BootBaseline,
@@ -59,7 +67,7 @@ from silvasonic.test_utils.station_vm import (
     build_qemu_cmd,
     build_slot_disk_layout,
     build_ssh_cmd,
-    check_usb_gadget_modules,
+    check_usb_mic_modules,
     compare_against_baseline,
     compute_slot_image_key,
     compute_vm_base_image_key,
@@ -79,8 +87,7 @@ from silvasonic.test_utils.station_vm import (
     render_cloud_init_meta_data,
     render_cloud_init_user_data,
     render_grub_cfg,
-    render_signal_feeder_service_unit,
-    render_uac2_gadget_service_unit,
+    render_usb_mic_service_unit,
     save_baseline,
     serialize_grubenv,
     simulate_grub_boot,
@@ -467,34 +474,40 @@ class TestQemuCommandAndOfflineRunIsolation:
 
 @pytest.mark.unit
 class TestVirtualSoundCardAndSignalVerification:
-    """R2: virtual USB UAC2 microphone module checks, systemd units, and tone proof."""
+    """R2: virtual USB microphone module checks, systemd unit, and tone proof."""
 
-    def test_check_usb_gadget_modules_accepts_full_set_and_refuses_missing(self) -> None:
-        mods = check_usb_gadget_modules(["dummy-hcd", "libcomposite", "snd-usb-audio"])
-        assert mods == ("dummy_hcd", "libcomposite", "snd_usb_audio")
+    def test_check_usb_mic_modules_accepts_full_set_and_refuses_missing(self) -> None:
+        assert check_usb_mic_modules(["vhci-hcd", "snd-usb-audio"]) == ("vhci_hcd", "snd_usb_audio")
 
-        with pytest.raises(VmError, match="dummy_hcd"):
-            check_usb_gadget_modules(["libcomposite", "snd_usb_audio"])
+        with pytest.raises(VmError, match="vhci_hcd"):
+            check_usb_mic_modules(["snd_usb_audio"])
 
-    def test_uac2_gadget_and_feeder_systemd_units_match_default_usb_mic(self) -> None:
+    def test_usb_mic_unit_starts_the_guest_script_with_the_default_mic(self) -> None:
         spec = DEFAULT_USB_MIC
         assert isinstance(spec, UsbMicSpec)
         assert spec.instance_id == "0869-0389-VM000001"
         assert spec.workspace_name == "ultramic-384-evo-0001"
         assert spec.recorder_unit == "silvasonic-recorder@0869-0389-VM000001.service"
 
-        gadget_unit = render_uac2_gadget_service_unit(spec)
-        assert "vm_uac2_gadget.sh up" in gadget_unit
-        assert "SILVASONIC_VM_USB_VID=0869" in gadget_unit
-        assert "SILVASONIC_VM_USB_PID=0389" in gadget_unit
-        assert "SILVASONIC_VM_USB_SERIAL=VM000001" in gadget_unit
-        assert "SILVASONIC_VM_SAMPLE_RATE=384000" in gadget_unit
-
-        feeder_unit = render_signal_feeder_service_unit(spec)
-        assert "vm_signal_feeder.py" in feeder_unit
-        assert "--device auto" in feeder_unit
-        assert "--sample-rate 384000" in feeder_unit
-        assert f"--freq-hz {DEFAULT_SIGNAL_FREQ_HZ}" in feeder_unit
+        unit = render_usb_mic_service_unit(spec)
+        exec_start = next(
+            line.removeprefix("ExecStart=")
+            for line in unit.splitlines()
+            if line.startswith("ExecStart=")
+        )
+        argv = shlex.split(exec_start)
+        script = argv.index("/usr/local/lib/silvasonic-vm/vm_usb_mic.py")
+        options = dict(zip(argv[script + 1 :: 2], argv[script + 2 :: 2], strict=True))
+        assert options == {
+            "--vendor-id": "0869",
+            "--product-id": "0389",
+            "--manufacturer": "Dodotronic",
+            "--product": "UltraMic 384K",
+            "--serial": "VM000001",
+            "--sample-rate": "384000",
+            "--freq-hz": "4000",
+            "--amplitude": "0.1",
+        }
 
     def test_signal_verifier_accepts_known_sine_and_rejects_silence_and_wrong_freq(self) -> None:
         sr = 384000
@@ -1250,43 +1263,6 @@ class TestReview2Findings:
             source = py_file.read_text(encoding="utf-8")
             ast.parse(source, filename=str(py_file), feature_version=(3, 13))
 
-    def test_sysfs_unbind_and_bind_write_attribute_in_place_without_tmp_file(
-        self, tmp_path: Path
-    ) -> None:
-        """H2: sysfs unbind/bind must write in place (kernfs forbids creating .tmp files)."""
-        backing = tmp_path / "base.qcow2"
-        backing.write_bytes(b"")
-        key = tmp_path / "id_ed25519"
-        key.write_text("dummy", encoding="utf-8")
-        fw = tmp_path / "OVMF_CODE.fd"
-        fw.write_bytes(b"")
-
-        executed: list[list[str]] = []
-
-        def fake_exec(cmd: list[str], **_kwargs: Any) -> Any:
-            executed.append(list(cmd))
-            return None
-
-        with (
-            patch(
-                "silvasonic.test_utils.station_vm.vm.find_uefi_firmware",
-                return_value=fw,
-            ),
-            patch(
-                "silvasonic.test_utils.station_vm.vm._create_qcow2_overlay",
-                return_value=tmp_path / "disk.qcow2",
-            ),
-        ):
-            vm = StationVm(backing, work_dir=tmp_path / "work", ssh_key=key, arch="amd64")
-
-        with patch.object(vm, "exec", side_effect=fake_exec):
-            vm.unplug_virtual_usb_mic(DEFAULT_USB_MIC)
-
-        assert len(executed) == 1
-        unplug_cmd = " ".join(executed[0])
-        assert ".tmp" not in unplug_cmd, f"sysfs unbind must not create a .tmp file: {unplug_cmd}"
-        assert DEFAULT_USB_MIC.udc_attr_path in unplug_cmd
-
     def test_slot_image_key_changes_when_grub_cfg_or_grubenv_changes(self) -> None:
         """M1: editing render_grub_cfg() or initial grubenv must invalidate the slot image key."""
         k1 = compute_slot_image_key(base_key="0123456789abcdef", arch="amd64")
@@ -1428,7 +1404,7 @@ class TestReview3Findings:
     def test_virtual_usb_mic_matches_product_profile_and_survives_controller_sync(
         self, tmp_path: Path
     ) -> None:
-        """H1: virtual USB UAC2 mic is discovered by real DeviceScanner and kept by Controller."""
+        """H1: virtual USB mic is discovered by real DeviceScanner and kept by Controller."""
         import yaml
         from silvasonic.controller.device_scanner import DeviceScanner
         from silvasonic.controller.profile_matcher import ProfileMatcher
@@ -1453,12 +1429,11 @@ class TestReview3Findings:
         assert spec.channels == profile_cfg["audio"]["channels"] == 1
         assert spec.sample_size_bytes == 2
 
-        # Build a realistic sysfs + /proc/asound/cards layout matching dummy_hcd + UAC2 gadget:
-        # card0 is the gadget playback card (UAC2_Gadget, ignored by DeviceScanner);
-        # card1 is the host USB-Audio capture card attached via dummy_hcd.
+        # The sysfs and /proc/asound/cards layout the VM shows for the mic on vhci_hcd,
+        # beside a card that is no USB microphone and that DeviceScanner ignores.
         usb_subsys = tmp_path / "sys" / "bus" / "usb"
         usb_subsys.mkdir(parents=True)
-        usb_dev = tmp_path / "sys" / "devices" / "platform" / "dummy_hcd.0" / "usb1" / "1-1"
+        usb_dev = tmp_path / "sys" / "devices" / "platform" / "vhci_hcd.0" / "usb1" / "1-1"
         usb_dev.mkdir(parents=True)
         (usb_dev / "subsystem").symlink_to(usb_subsys)
         (usb_dev / "uevent").write_text("DEVTYPE=usb_device\n", encoding="utf-8")
@@ -1474,7 +1449,7 @@ class TestReview3Findings:
 
         cards_file = tmp_path / "cards"
         cards_file.write_text(
-            " 0 [UAC2Gadget     ]: UAC2_Gadget - UAC2_Gadget\n"
+            " 0 [Loopback       ]: Loopback - Loopback\n"
             f" 1 [UltraMic384K   ]: USB-Audio - {spec.product}\n",
             encoding="utf-8",
         )
@@ -1556,38 +1531,10 @@ class TestReview3Findings:
         assert "SILVASONIC_VM_ALLOW_DUMMY_SILENCE" not in vm_tests_text
         assert "SoundDriver" not in vm_tests_text
 
-    def test_uac2_gadget_script_and_hotplug_write_udc_in_place(self, tmp_path: Path) -> None:
-        """H1: UAC2 configfs script parses cleanly and unplug/plug write UDC without .tmp files."""
-        from silvasonic.test_utils.station_vm import audio as vm_audio
-
-        script = VM_ASSETS_DIR / "vm_uac2_gadget.sh"
-        assert script.is_file(), "missing guest asset vm_uac2_gadget.sh"
-        proc = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True)
-        assert proc.returncode == 0, proc.stderr
-        text = script.read_text(encoding="utf-8")
-        for token in (
-            "dummy_hcd",
-            "libcomposite",
-            "snd_usb_audio",
-            "uac2.usb0",
-            "p_chmask",
-            "p_srate",
-            "p_ssize",
-            "c_chmask",
-            "idVendor",
-            "idProduct",
-            "serialnumber",
-            "/UDC",
-        ):
-            assert token in text, f"vm_uac2_gadget.sh missing {token!r}"
-
-        backing = tmp_path / "base.qcow2"
-        backing.write_bytes(b"")
-        key = tmp_path / "id_ed25519"
-        key.write_text("dummy", encoding="utf-8")
+    def test_unplug_and_plug_stop_and_start_the_microphone(self, tmp_path: Path) -> None:
+        """H1: the USB device exists while its unit runs, so the unit is the plug."""
         fw = tmp_path / "OVMF_CODE.fd"
         fw.write_bytes(b"")
-
         executed: list[list[str]] = []
 
         def fake_exec(cmd: list[str], **_kwargs: Any) -> Any:
@@ -1595,27 +1542,27 @@ class TestReview3Findings:
             return subprocess.CompletedProcess(cmd, 0, "", "")
 
         with (
-            patch(
-                "silvasonic.test_utils.station_vm.vm.find_uefi_firmware",
-                return_value=fw,
-            ),
+            patch("silvasonic.test_utils.station_vm.vm.find_uefi_firmware", return_value=fw),
             patch(
                 "silvasonic.test_utils.station_vm.vm._create_qcow2_overlay",
                 return_value=tmp_path / "disk.qcow2",
             ),
         ):
-            vm = StationVm(backing, work_dir=tmp_path / "work", ssh_key=key, arch="amd64")
+            vm = StationVm(
+                tmp_path / "base.qcow2",
+                work_dir=tmp_path / "work",
+                ssh_key=tmp_path / "id_ed25519",
+                arch="amd64",
+            )
 
         with patch.object(vm, "exec", side_effect=fake_exec):
-            vm.unplug_virtual_usb_mic(vm_audio.DEFAULT_USB_MIC)
-            vm.plug_virtual_usb_mic(vm_audio.DEFAULT_USB_MIC)
+            vm.unplug_virtual_usb_mic()
+            vm.plug_virtual_usb_mic()
 
-        assert len(executed) >= 2
-        unplug_cmd = " ".join(executed[0])
-        assert ".tmp" not in unplug_cmd
-        assert vm_audio.DEFAULT_USB_MIC.udc_attr_path in unplug_cmd
-        plug_cmd = " ".join(executed[1])
-        assert "vm_uac2_gadget.sh" in plug_cmd and "plug" in plug_cmd
+        assert executed == [
+            ["systemctl", "stop", USB_MIC_UNIT],
+            ["systemctl", "start", USB_MIC_UNIT],
+        ]
 
     def test_vm_audio_verify_verifies_384khz_flac_automatically(self, tmp_path: Path) -> None:
         """H1: vm_audio_verify.py reads sample rate from FLAC and verifies 384 kHz 4000 Hz tone."""
@@ -1759,3 +1706,130 @@ class TestProvisionMirror:
     def test_anything_but_a_plain_url_is_refused(self, mirror: str) -> None:
         with pytest.raises(VmError, match="SILVASONIC_VM_APT_MIRROR"):
             provision_base_command({"SILVASONIC_VM_APT_MIRROR": mirror})
+
+
+def _load_usb_mic() -> Any:
+    spec = importlib.util.spec_from_file_location("vm_usb_mic", VM_ASSETS_DIR / "vm_usb_mic.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class _Kernel:
+    """The kernel's end of the USB/IP connection to ``vm_usb_mic.serve``."""
+
+    def __init__(self) -> None:
+        self.module = _load_usb_mic()
+        self.sock, device_side = socket.socketpair()
+        self.sock.settimeout(5.0)
+        mic = self.module.Microphone(
+            vendor=0x0869, product=0x0389, strings=("Dodotronic", "Mic", "VM1"), rate=384000
+        )
+        tone = self.module.Tone(rate=384000, freq_hz=4000, amplitude=0.1)
+        self._seqnum = 0
+
+        def run() -> None:
+            with device_side, contextlib.suppress(ConnectionError):
+                self.module.serve(device_side, mic, tone)
+
+        self._thread = threading.Thread(target=run, daemon=True)
+        self._thread.start()
+
+    def close(self) -> None:
+        self.sock.close()
+        self._thread.join(5.0)
+        assert not self._thread.is_alive(), "the microphone outlived its USB port"
+
+    def _read(self, size: int) -> bytes:
+        data = b""
+        while len(data) < size:
+            chunk = self.sock.recv(size - len(data))
+            assert chunk, "the microphone closed the connection"
+            data += chunk
+        return data
+
+    def submit(
+        self, *, endpoint: int, length: int, setup: bytes = bytes(8), packets: int = 0
+    ) -> int:
+        self._seqnum += 1
+        head = struct.pack(">5I", 1, self._seqnum, 1, 1, endpoint)
+        head += struct.pack(">5i", 0, length, 0, packets, 0) + setup
+        size = length // packets if packets else 0
+        table = b"".join(struct.pack(">4i", i * size, size, 0, 0) for i in range(packets))
+        self.sock.sendall(head + table)
+        return self._seqnum
+
+    def unlink(self, victim: int) -> int:
+        self._seqnum += 1
+        self.sock.sendall(struct.pack(">6I24x", 2, self._seqnum, 1, 0, 0, victim))
+        return self._seqnum
+
+    def reply(self) -> tuple[int, int, int, bytes]:
+        """Return command, sequence number, status and data of the next reply."""
+        command, seqnum, _, _, _, status, actual, _, packets, _ = struct.unpack(
+            ">5I5i8x", self._read(48)
+        )
+        data = self._read(actual) if command == 3 else b""
+        self._read(16 * packets if command == 3 else 0)
+        return command, seqnum, status, data
+
+    def control(
+        self, request_type: int, request: int, value: int, length: int
+    ) -> tuple[int, bytes]:
+        setup = struct.pack("<BBHHH", request_type, request, value, 0, length)
+        self.submit(endpoint=0, length=length, setup=setup)
+        _, _, status, data = self.reply()
+        return status, data
+
+
+@pytest.fixture
+def usb_kernel() -> Generator[_Kernel]:
+    kernel = _Kernel()
+    yield kernel
+    kernel.close()
+
+
+@pytest.mark.unit
+class TestVirtualUsbMicrophone:
+    """The guest's USB microphone, driven over its USB/IP connection as the kernel does."""
+
+    def test_descriptors_name_the_mic_and_an_unknown_request_stalls(
+        self, usb_kernel: _Kernel
+    ) -> None:
+        status, device = usb_kernel.control(0x80, 6, 0x0100, 64)
+        assert status == 0
+        assert struct.unpack_from("<HH", device, 8) == (0x0869, 0x0389)
+
+        _, config = usb_kernel.control(0x80, 6, 0x0200, 4096)
+        assert struct.unpack_from("<H", config, 2)[0] == len(config)
+        walked = 0
+        while walked < len(config):
+            assert config[walked] >= 2
+            walked += config[walked]
+        assert walked == len(config)
+
+        assert usb_kernel.control(0x80, 6, 0x0303, 255)[1][2:].decode("utf-16-le") == "VM1"
+        assert usb_kernel.control(0x80, 6, 0x0600, 10) == (-32, b"")
+
+    def test_audio_is_an_unbroken_tone_in_real_time(self, usb_kernel: _Kernel) -> None:
+        begin = time.monotonic()
+        for _ in range(20):
+            usb_kernel.submit(endpoint=1, length=8 * 768, packets=8)
+        pcm = b"".join(usb_kernel.reply()[3] for _ in range(20))
+        elapsed = time.monotonic() - begin
+
+        samples = struct.unpack(f"<{len(pcm) // 2}h", pcm)
+        assert len(samples) == 160 * 384
+        assert max(samples) == round(0.1 * 32767)
+        assert samples[96:] == samples[:-96]
+        assert elapsed >= 0.15, "160 ms of audio came faster than real time"
+
+    def test_unlink_answers_whether_the_request_was_still_waiting(
+        self, usb_kernel: _Kernel
+    ) -> None:
+        waiting = usb_kernel.submit(endpoint=1, length=768 * 400, packets=400)
+        unlink = usb_kernel.unlink(waiting)
+        assert usb_kernel.reply()[:3] == (4, unlink, -104)
+        again = usb_kernel.unlink(waiting)
+        assert usb_kernel.reply()[:3] == (4, again, 0)
