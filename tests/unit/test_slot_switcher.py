@@ -658,24 +658,27 @@ class TestStep1RefusalsAndSignatures:
         h = _make_harness(tmp_path / "p1")
         bundle = h.build_bundle(platform="vm-x86_64")
         before = _snapshot_station(h)
-        with pytest.raises(SlotRefusalError, match="platform"):
+        with pytest.raises(SlotRefusalError, match="platform") as exc:
             h.make_switcher().install(bundle)
+        assert exc.value.code == "platform_mismatch"
         assert _snapshot_station(h) == before
 
         # 2. Older release (refused by default; allowed with allow_downgrade=True)
         h = _make_harness(tmp_path / "p2", running_release="0.14.0+22222222")
         bundle = h.build_bundle(release="0.13.0+11111111")
         before = _snapshot_station(h)
-        with pytest.raises(SlotRefusalError, match="older"):
+        with pytest.raises(SlotRefusalError, match="older") as exc:
             h.make_switcher().install(bundle)
+        assert exc.value.code == "bundle_older_than_running"
         assert _snapshot_station(h) == before
 
         # 3. Schema head below database version
         h = _make_harness(tmp_path / "p3", db_version=10)
         bundle = h.build_bundle(schema_head=9)
         before = _snapshot_station(h)
-        with pytest.raises(SlotRefusalError, match="schema"):
+        with pytest.raises(SlotRefusalError, match="schema") as exc:
             h.make_switcher().install(bundle)
+        assert exc.value.code == "schema_head_below_db"
         assert _snapshot_station(h) == before
 
         # 4. Required model missing or hash mismatch on data
@@ -688,15 +691,17 @@ class TestStep1RefusalsAndSignatures:
         }
         bundle = h.build_bundle(models=[model_ref])
         before = _snapshot_station(h)
-        with pytest.raises(SlotRefusalError, match="model"):
+        with pytest.raises(SlotRefusalError, match="model") as exc:
             h.make_switcher().install(bundle)
+        assert exc.value.code == "model_missing"
         assert _snapshot_station(h) == before
 
         model_file = h.models_dir / "birdnet" / "model.tflite"
         model_file.parent.mkdir(parents=True, exist_ok=True)
         model_file.write_bytes(b"corrupted-model")
-        with pytest.raises(SlotRefusalError, match="model"):
+        with pytest.raises(SlotRefusalError, match="model") as exc:
             h.make_switcher().install(bundle)
+        assert exc.value.code == "model_hash_mismatch"
         assert _snapshot_station(h) == before
 
         # 5. Insufficient free space for migration backup
@@ -704,8 +709,9 @@ class TestStep1RefusalsAndSignatures:
         h.free_space_bytes = 100  # below 3 * db_size
         bundle = h.build_bundle()
         before = _snapshot_station(h)
-        with pytest.raises(SlotRefusalError, match="space"):
+        with pytest.raises(SlotRefusalError, match="space") as exc:
             h.make_switcher().install(bundle)
+        assert exc.value.code == "insufficient_space"
         assert _snapshot_station(h) == before
 
         # 6. Recorders not recording
@@ -713,8 +719,9 @@ class TestStep1RefusalsAndSignatures:
         h.set_recorder("mic0", release="0.13.0+11111111", state="stopped")
         bundle = h.build_bundle()
         before = _snapshot_station(h)
-        with pytest.raises(SlotRefusalError, match=r"[Rr]ecorder"):
+        with pytest.raises(SlotRefusalError, match=r"[Rr]ecorder") as exc:
             h.make_switcher().install(bundle)
+        assert exc.value.code == "recorders_not_recording"
         assert _snapshot_station(h) == before
 
         # 7. Other slot mounted
@@ -722,8 +729,9 @@ class TestStep1RefusalsAndSignatures:
         h.mounted_partitions.add("root-b")
         bundle = h.build_bundle()
         before = _snapshot_station(h)
-        with pytest.raises(SlotRefusalError, match="mounted"):
+        with pytest.raises(SlotRefusalError, match="mounted") as exc:
             h.make_switcher().install(bundle)
+        assert exc.value.code == "other_slot_mounted"
         assert _snapshot_station(h) == before
 
         # 8. Currently in an unconfirmed trial boot (not confirmed slot)
@@ -731,8 +739,9 @@ class TestStep1RefusalsAndSignatures:
         h.boot_backend._is_trial = True
         bundle = h.build_bundle()
         before = _snapshot_station(h)
-        with pytest.raises(SlotRefusalError, match=r"trial|confirmed"):
+        with pytest.raises(SlotRefusalError, match=r"trial|confirmed") as exc:
             h.make_switcher().install(bundle)
+        assert exc.value.code == "in_unconfirmed_trial"
         assert _snapshot_station(h) == before
 
         # 9. Topology conflict (duplicate partition label / split medium)
@@ -740,8 +749,81 @@ class TestStep1RefusalsAndSignatures:
         h.topology_ok = False
         bundle = h.build_bundle()
         before = _snapshot_station(h)
-        with pytest.raises(SlotRefusalError, match=r"topology|label"):
+        with pytest.raises(SlotRefusalError, match=r"topology|label") as exc:
             h.make_switcher().install(bundle)
+        assert exc.value.code == "topology_conflict"
+        assert _snapshot_station(h) == before
+
+        # 10. Booted slot does not match confirmed slot in state.json (Review 3 F3)
+        h = _make_harness(tmp_path / "p10")
+        h.boot_backend._booted_slot = "b"
+        bundle = h.build_bundle()
+        before = _snapshot_station(h)
+        with pytest.raises(SlotRefusalError) as exc:
+            h.make_switcher().install(bundle)
+        assert exc.value.code == "not_confirmed_slot"
+        assert _snapshot_station(h) == before
+
+        # 11. autoboot.txt [all] names the other slot (Review 3 F3)
+        h = _make_harness(tmp_path / "p11")
+        h.boot_backend.seed_autoboot("b")
+        bundle = h.build_bundle()
+        before = _snapshot_station(h)
+        with pytest.raises(SlotRefusalError) as exc:
+            h.make_switcher().install(bundle)
+        assert exc.value.code == "autoboot_mismatch"
+        assert _snapshot_station(h) == before
+
+        # 12. state.json missing (Review 3 F3)
+        h = _make_harness(tmp_path / "p12")
+        bundle = h.build_bundle()
+        h.state_path.unlink()
+        ab_before = h.boot_backend.autoboot_path.read_bytes()
+        bb_before = h.partitions["boot-b"].read_bytes()
+        with pytest.raises(SlotRefusalError) as exc:
+            h.make_switcher().install(bundle)
+        assert exc.value.code == "state_missing"
+        assert not h.state_path.exists()
+        assert h.boot_backend.autoboot_path.read_bytes() == ab_before
+        assert h.partitions["boot-b"].read_bytes() == bb_before
+
+        # 13. /data not mounted during install (Review 3 F3)
+        h = _make_harness(tmp_path / "p13")
+        bundle = h.build_bundle()
+        h.data_mounted = False
+        before = _snapshot_station(h)
+        with pytest.raises(SlotRefusalError) as exc:
+            h.make_switcher().install(bundle)
+        assert exc.value.code == "data_not_mounted"
+        assert _snapshot_station(h) == before
+
+        # 14. Inactive partition missing (Review 3 F3)
+        h = _make_harness(tmp_path / "p14")
+        bundle = h.build_bundle()
+        h.partitions["boot-b"].unlink()
+        with pytest.raises(SlotRefusalError) as exc:
+            h.make_switcher().install(bundle)
+        assert exc.value.code == "partition_missing"
+        assert not h.log_path.exists()
+
+        # 15. Inactive partition smaller than image size (Review 3 F3)
+        h = _make_harness(tmp_path / "p15")
+        bundle = h.build_bundle()
+        h.partitions["boot-b"].write_bytes(b"\x00" * 16)
+        before = _snapshot_station(h)
+        with pytest.raises(SlotRefusalError) as exc:
+            h.make_switcher().install(bundle)
+        assert exc.value.code == "partition_too_small"
+        assert _snapshot_station(h) == before
+
+        # 16. host/machine-id missing (Review 3 F3)
+        h = _make_harness(tmp_path / "p16")
+        bundle = h.build_bundle()
+        h.machine_id_path.unlink()
+        before = _snapshot_station(h)
+        with pytest.raises(SlotRefusalError) as exc:
+            h.make_switcher().install(bundle)
+        assert exc.value.code == "machine_id_missing"
         assert _snapshot_station(h) == before
 
 
@@ -1237,6 +1319,10 @@ class TestConfirmationAndTable2Failures:
         assert h.boot_backend.tryboot_armed is False
 
     def test_cli_entrypoint_exists_and_runs_status_and_log(self, tmp_path: Path) -> None:
+        import struct
+
+        from silvasonic_slot.autoboot import autoboot_content_for_slot
+
         assert SLOT_BIN.is_file()
         assert os.access(SLOT_BIN, os.X_OK)
         proc = subprocess.run(
@@ -1248,6 +1334,50 @@ class TestConfirmationAndTable2Failures:
         assert proc.returncode == 0
         for sub in ("status", "install", "activate", "rollback", "log"):
             assert sub in proc.stdout
+
+        h = _make_harness(tmp_path / "cli-smoke")
+        dt_root = tmp_path / "cli-smoke-dt"
+        dt_boot = dt_root / "chosen" / "bootloader"
+        dt_boot.mkdir(parents=True)
+        (dt_boot / "partition").write_bytes(struct.pack(">I", 3))
+        (dt_boot / "tryboot").write_bytes(struct.pack(">I", 0))
+        fat_img = tmp_path / "cli-smoke-bootsel.img"
+        with fat_img.open("wb") as fh:
+            fh.truncate(33 * 1024 * 1024)
+        subprocess.run(
+            ["mkfs.vfat", "-F", "32", "-n", "BOOTSEL", str(fat_img)],
+            check=True,
+            capture_output=True,
+        )
+        ab_src = tmp_path / "ab-smoke.txt"
+        ab_src.write_bytes(autoboot_content_for_slot("a"))
+        subprocess.run(
+            ["mcopy", "-i", str(fat_img), str(ab_src), "::/autoboot.txt"],
+            check=True,
+            capture_output=True,
+        )
+        env = dict(os.environ)
+        env["SILVASONIC_SLOT_DT_ROOT"] = str(dt_root)
+        env["SILVASONIC_SLOT_BOOTSEL_DEV"] = str(fat_img)
+        env["SILVASONIC_SLOT_DATA_DIR"] = str(h.data_dir)
+        p_status = subprocess.run(
+            [sys.executable, str(SLOT_BIN), "--json", "status"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert p_status.returncode == 0, p_status.stderr
+        assert json.loads(p_status.stdout)["booted_slot"] == "a"
+        p_log = subprocess.run(
+            [sys.executable, str(SLOT_BIN), "--json", "log"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert p_log.returncode == 0, p_log.stderr
+        assert json.loads(p_log.stdout) == []
 
     def test_deploy_slot_uses_standard_library_only(self) -> None:
         """R2 / F1: every Python file under deploy/slot/ parses on Python 3.11+ and is stdlib."""
@@ -1528,8 +1658,9 @@ class TestConfirmationAndTable2Failures:
 
         # Without release metadata, install MUST refuse fail-closed (never skip step-1 checks).
         sw = h.make_switcher()
-        with pytest.raises(SlotRefusalError):
+        with pytest.raises(SlotRefusalError) as exc_f7:
             sw.install(older)
+        assert exc_f7.value.code == "running_release_unknown"
         assert _snapshot_station(h) == before
 
         # When running release metadata exists, guard populates release/built_at on state birth.
@@ -1831,6 +1962,160 @@ class TestConfirmationAndTable2Failures:
         assert exc_info.value.code == "boot_hash_missing"
         assert h.boot_backend.tryboot_armed is False
         assert _snapshot_station(h) == before
+
+    def test_r3_f4_step6_boot_hash_mismatch_rollback_confirmed_once_and_activate_empty(
+        self, tmp_path: Path
+    ) -> None:
+        """Review 3 F4: step 6 boot re-hash, rollback confirmed_once, activate empty/confirmed."""
+        from silvasonic_slot.switcher import SlotRefusalError
+
+        # (a) Corrupt boot-b between install and activate -> refused before arming.
+        h1 = _make_harness(tmp_path / "r3-f4a")
+        bundle = h1.build_bundle(release="0.14.0+22222222")
+        sw1 = h1.make_switcher()
+        sw1.install(bundle)
+        raw_boot = bytearray(h1.partitions["boot-b"].read_bytes())
+        raw_boot[0] ^= 0xFF
+        h1.partitions["boot-b"].write_bytes(bytes(raw_boot))
+        before1 = _snapshot_station(h1)
+        with pytest.raises(SlotRefusalError) as exc1:
+            sw1.activate()
+        assert exc1.value.code == "boot_partition_hash_mismatch"
+        assert h1.boot_backend.tryboot_armed is False
+        assert _snapshot_station(h1) == before1
+
+        # (b) Rollback refused for empty, writing, and written (never confirmed) slots.
+        for bad_status in ("empty", "writing", "written"):
+            h2 = _make_harness(tmp_path / f"r3-f4b-{bad_status}")
+            st_doc = json.loads(h2.state_path.read_text("utf-8"))
+            st_doc["slots"]["b"]["status"] = bad_status
+            st_doc["slots"]["b"]["confirmed_once"] = False
+            h2.state_path.write_text(json.dumps(st_doc), encoding="utf-8")
+            before2 = _snapshot_station(h2)
+            with pytest.raises(SlotRefusalError) as exc2:
+                h2.make_switcher().rollback()
+            assert exc2.value.code == "rollback_target_unconfirmed"
+            assert h2.boot_backend.tryboot_armed is False
+            assert _snapshot_station(h2) == before2
+
+        # (c) activate refused for empty and confirmed slots.
+        for non_written in ("empty", "confirmed"):
+            h3 = _make_harness(
+                tmp_path / f"r3-f4c-{non_written}",
+                slot_b_confirmed=(non_written == "confirmed"),
+                slot_b_release="0.13.0+11111111" if non_written == "confirmed" else None,
+                slot_b_schema_head=9 if non_written == "confirmed" else None,
+            )
+            before3 = _snapshot_station(h3)
+            with pytest.raises(SlotRefusalError) as exc3:
+                h3.make_switcher().activate()
+            assert exc3.value.code == "slot_not_written"
+            assert h3.boot_backend.tryboot_armed is False
+            assert _snapshot_station(h3) == before3
+
+    def test_r3_f5_guard_and_confirm_report_mismatch_fallbacks_and_failures_in_log(
+        self, tmp_path: Path
+    ) -> None:
+        """Review 3 F5: guard mismatch/fallback/never-started and confirm failure are logged."""
+        # 1. Valid autoboot.txt naming the other slot outside a trial: unchanged + reported in log.
+        h1 = _make_harness(tmp_path / "r3-f5-mm")
+        h1.boot_backend.seed_autoboot("a")
+        h1.boot_backend._booted_slot = "b"
+        h1.boot_backend._is_trial = False
+        state_before = h1.state_path.read_bytes()
+        ab_before = h1.boot_backend.autoboot_path.read_bytes()
+        sw1 = h1.make_switcher()
+        g1 = sw1.guard()
+        assert g1["action"] == "autoboot_mismatch_no_change"
+        assert g1["reboot"] is False
+        assert h1.state_path.read_bytes() == state_before
+        assert h1.boot_backend.autoboot_path.read_bytes() == ab_before
+        assert any(e["result"] == "autoboot_mismatch_no_change" for e in sw1.log())
+
+        # 2. Armed trial that never started -> guard logs trial_never_started.
+        h2 = _make_harness(tmp_path / "r3-f5-ns")
+        bundle = h2.build_bundle(release="0.14.0+22222222")
+        sw2 = h2.make_switcher()
+        sw2.install(bundle)
+        sw2.activate()
+        h2.boot_backend.tryboot_armed = False  # power cut before firmware set flag
+        h2.boot_backend.simulate_boot()
+        g2 = sw2.guard()
+        assert g2["action"] == "trial_never_started"
+        assert any(e["result"] == "trial_never_started" for e in sw2.log())
+
+        # 3. Failed confirm logs confirm_failed, then fallback guard logs trial_fallback.
+        sw2.activate()
+        h2.boot_backend.simulate_boot()
+        sw2.guard()
+        h2.set_recorder("mic0", release="0.14.0+22222222", state="recording")
+        h2.api_healthy = False
+        c_res = sw2.confirm()
+        assert c_res["result"] == "failed"
+        assert any(
+            e["result"] == "confirm_failed" and "api_unhealthy" in e["reason"] for e in sw2.log()
+        )
+        h2.boot_backend.simulate_boot()
+        g3 = sw2.guard()
+        assert g3["action"] == "trial_fallback"
+        assert any(e["result"] == "trial_fallback" for e in sw2.log())
+
+    def test_r3_f6_kill_between_step10_log_append_and_state_write_never_duplicates_log(
+        self, tmp_path: Path
+    ) -> None:
+        """Review 3 F6: kill between step 10 log append and state update leaves 1 confirmed log."""
+        from silvasonic_slot.switcher import ALL_WRITE_KILL_POINTS, SwitcherKilledError
+
+        assert "step10.after_log_append_before_state" in ALL_WRITE_KILL_POINTS
+        h = _make_harness(tmp_path / "r3-f6")
+        bundle = h.build_bundle(release="0.14.0+22222222")
+        h.active_kill_point = "step10.after_log_append_before_state"
+        sw = h.make_switcher()
+
+        with pytest.raises(SwitcherKilledError) as exc_info:
+            sw.install(bundle)
+            sw.activate()
+            h.boot_backend.simulate_boot()
+            sw.guard()
+            h.set_recorder("mic0", release="0.14.0+22222222", state="recording")
+            sw.confirm()
+        assert exc_info.value.point == "step10.after_log_append_before_state"
+
+        h.active_kill_point = None
+        booted = h.boot_backend.simulate_boot()
+        assert booted.slot == "b" and booted.is_trial is False
+        sw.guard()
+        confirmed_logs = [e for e in sw.log() if e["result"] == "confirmed" and e["to_slot"] == "b"]
+        assert len(confirmed_logs) == 1, f"expected 1 confirmed log, got {confirmed_logs}"
+        assert h.pruned_set_aside_calls >= 1
+
+    def test_r3_f9_install_logs_installed_and_step3_failure_outcomes(self, tmp_path: Path) -> None:
+        """Review 3 F9: install appends outcome to update-log.jsonl on success and step-3 fail."""
+        from silvasonic_slot.switcher import SlotRefusalError
+
+        h = _make_harness(tmp_path / "r3-f9")
+        bundle = h.build_bundle(release="0.14.0+22222222")
+        sw = h.make_switcher()
+        sw.install(bundle)
+        installed_entries = [
+            e
+            for e in sw.log()
+            if e["result"] == "installed"
+            and e["to_slot"] == "b"
+            and e["to_release"] == "0.14.0+22222222"
+        ]
+        assert len(installed_entries) == 1
+
+        # Step 3 failure (transient runner fails) appends install_failed to update-log.jsonl.
+        h2 = _make_harness(tmp_path / "r3-f9-fail")
+        bundle2 = h2.build_bundle(release="0.14.0+22222222")
+        sw2 = h2.make_switcher()
+        sw2._cfg.systemd_io_runner = lambda cmd: subprocess.CompletedProcess(
+            cmd, 1, "", "simulated I/O write error"
+        )
+        with pytest.raises(SlotRefusalError):
+            sw2.install(bundle2)
+        assert any(e["result"] == "install_failed" and e["to_slot"] == "b" for e in sw2.log())
 
     def test_allow_downgrade_and_schema_head_raise_notice(self, tmp_path: Path) -> None:
         h = _make_harness(tmp_path / "dg", running_release="0.14.0+22222222", db_version=9)
