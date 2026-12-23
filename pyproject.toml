@@ -113,7 +113,7 @@ target-version = "py314"
 # them with `python3`, CI on ubuntu-latest and the station run them there. That
 # is 3.12 on ubuntu-24.04: keep ruff from writing newer syntax (e.g. 3.14's
 # `except A, B:`) into them. What must parse newer code runs under `uv run`.
-per-file-target-version = { "scripts/**" = "py312" }
+per-file-target-version = { "scripts/**" = "py312", "packages/test-utils/src/silvasonic/test_utils/station_vm/assets/**" = "py313", "packages/test-utils/src/silvasonic/test_utils/station_box/assets/**" = "py313" }
 exclude = [
     ".git",
     ".ruff_cache",
@@ -219,6 +219,7 @@ markers = [
     "e2e: browser tests via playwright running against recorded specs or native API/Caddy.",
     "smoke: quick health checks on native station services and the built fleet server image.",
     "box: station-in-a-box system tests (Debian 13 + systemd under rootless Podman).",
+    "vm: station VM tests (Debian 13 under QEMU with virtual sound card and A/B slot rig).",
 ]
 filterwarnings = [
     # testcontainers uses deprecated @wait_container_is_ready internally

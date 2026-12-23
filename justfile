@@ -209,6 +209,14 @@ test-e2e:
 test-box:
     @{{ BOOTSTRAP_PYTHON }} scripts/test.py box
 
+# 🖥️ Build the Debian 13 station VM base/slot images and Stage 2 bundle once per content
+build-vm *args:
+    @uv run python -m silvasonic.test_utils.station_vm build {{args}}
+
+# 🖥️ Run the station VM tests offline against images built by `just build-vm`
+test-vm:
+    @{{ BOOTSTRAP_PYTHON }} scripts/test.py vm
+
 # ==============================================================================
 # MAINTENANCE & DOCS
 # ==============================================================================

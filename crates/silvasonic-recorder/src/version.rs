@@ -9,8 +9,12 @@ unsafe extern "C" {
 }
 
 /// Compiled-in version string reported identically by `--version` and `status.json`.
+///
+/// `black_box` keeps it in one place of the binary: the compiler otherwise loads so short a
+/// string as constants inside instructions, and a test bundle retagged for a second release
+/// would report the first one.
 pub fn effective_version() -> &'static str {
-    env!("SILVASONIC_EFFECTIVE_VERSION")
+    std::hint::black_box(env!("SILVASONIC_EFFECTIVE_VERSION"))
 }
 
 /// Runtime versions of dynamically linked native audio libraries (libasound, libFLAC, libsoxr).

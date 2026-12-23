@@ -166,8 +166,27 @@ def resolve_prebuilt_bundle(env: Mapping[str, str] | None = None) -> Path | None
     return path.resolve()
 
 
-def _hash_tree(digest: Any, root: Path, rel_root: Path) -> None:
-    """Update ``digest`` deterministically with every regular file under ``rel_root``."""
+def _git_ignored_paths(repo_root: Path) -> frozenset[Path]:
+    """Return the files and directories Git ignores; empty outside a repository.
+
+    A build writes generated files beside its sources (``web/src/lib/paraglide``).
+    They follow from the inputs and are absent in a fresh clone.
+    """
+    proc = subprocess.run(
+        ["git", "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        timeout=60.0,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return frozenset()
+    return frozenset(repo_root / rel for rel in proc.stdout.split("\0") if rel)
+
+
+def _hash_tree(digest: Any, root: Path, rel_root: Path, ignored: frozenset[Path]) -> None:
+    """Update ``digest`` deterministically with every regular file Git does not ignore."""
     if not rel_root.exists():
         return
     if rel_root.is_file():
@@ -180,13 +199,15 @@ def _hash_tree(digest: Any, root: Path, rel_root: Path) -> None:
         return
 
     for dirpath, dirnames, filenames in os.walk(rel_root, followlinks=False):
-        dirnames[:] = sorted(d for d in dirnames if d not in _IGNORED_DIR_NAMES)
         dp = Path(dirpath)
+        dirnames[:] = sorted(
+            d for d in dirnames if d not in _IGNORED_DIR_NAMES and dp / d not in ignored
+        )
         for fname in sorted(filenames):
             if fname.endswith((".pyc", ".pyo")) or fname == ".DS_Store":
                 continue
             fpath = dp / fname
-            if not fpath.is_file() or fpath.is_symlink():
+            if fpath in ignored or not fpath.is_file() or fpath.is_symlink():
                 continue
             rel = fpath.relative_to(root).as_posix()
             digest.update(f"F:{rel}\0".encode())
@@ -236,8 +257,9 @@ def compute_bundle_content_key(
         "scripts/build_venv.py",
         "scripts/model_assets.py",
     )
+    ignored = _git_ignored_paths(repo_root)
     for rel in single_files:
-        _hash_tree(digest, repo_root, repo_root / rel)
+        _hash_tree(digest, repo_root, repo_root / rel, ignored)
 
     input_dirs = (
         "crates",
@@ -248,7 +270,7 @@ def compute_bundle_content_key(
         *_STATION_PACKAGE_DIRS,
     )
     for rel_dir in input_dirs:
-        _hash_tree(digest, repo_root, repo_root / rel_dir)
+        _hash_tree(digest, repo_root, repo_root / rel_dir, ignored)
 
     return digest.hexdigest()[:16]
 
@@ -454,7 +476,13 @@ def _retag_member_bytes(
             raise BoxError(
                 f"bin/silvasonic-recorder does not contain embedded release id {old_release_id!r}"
             )
-        return data.replace(old_b, new_b), True
+        retagged = data.replace(old_b, new_b)
+        if old_b[-8:] in retagged:
+            raise BoxError(
+                f"release id {old_release_id!r} is compiled into instructions of "
+                "bin/silvasonic-recorder: the retagged binary would report two releases"
+            )
+        return retagged, True
 
     if name == "release.env":
         return f"SILVASONIC_RELEASE_VERSION={new_release_id}\n".encode(), True
