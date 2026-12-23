@@ -521,3 +521,42 @@ class TestStep2UidMigrationAndRollback:
         )
         assert arm_idx is not None and arm_idx < stop_idx < start_idx
         assert cancel_idx is not None and start_idx < cancel_idx
+
+    def test_step2_waits_for_every_service_and_starts_the_recorders_again(
+        self, tmp_path: Path
+    ) -> None:
+        """The target pulls its services down, but ``systemctl stop`` does not wait for them.
+
+        And it does not know the Recorders: without their names recording rests until a reboot.
+        """
+        common, step2 = _import_modules()
+        root, state_dir, ops, _ = _setup_step2_fixture(tmp_path, common)
+        recorder = "silvasonic-recorder@mic-1.service"
+        log = tmp_path / "calls"
+        sc = tmp_path / "fake-systemctl"
+        sc.write_text(
+            f'#!/bin/sh\necho "$*" >> {log}\n'
+            'if [ "$1" = list-units ]; then\n'
+            f'  echo "{recorder} loaded active running Recorder"\n'
+            '  echo "silvasonic-api.service loaded active running API"\n'
+            '  echo "silvasonic-convert-step2-guard.service loaded active running Guard"\n'
+            "fi\n",
+            encoding="utf-8",
+        )
+        sc.chmod(0o755)
+
+        step2.run_step2(
+            root=root,
+            state_dir=state_dir,
+            systemctl_bin=str(sc),
+            fs_ops=ops,
+            check_processes=False,
+            apply=True,
+        )
+
+        calls = [line.split() for line in log.read_text(encoding="utf-8").splitlines()]
+        stop = next(c for c in calls if c[0] == "stop")
+        assert {"silvasonic.target", "silvasonic-api.service", recorder} <= set(stop)
+        assert not any("convert" in name for name in stop)
+        assert ["start", recorder] in calls
+        assert calls.index(stop) < calls.index(["start", recorder])

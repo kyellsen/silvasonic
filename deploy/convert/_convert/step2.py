@@ -9,6 +9,8 @@ import signal
 import stat
 import struct
 import subprocess
+import sys
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -244,6 +246,9 @@ def _rewrite_group_file(
     return changed
 
 
+STATION_TARGET = "silvasonic.target"
+
+
 def _check_no_running_station_processes(uid: int) -> None:
     """Refuse if any process is still running under *uid* (A-31)."""
     proc_root = Path("/proc")
@@ -268,8 +273,42 @@ def _check_no_running_station_processes(uid: int) -> None:
         )
 
 
-def _stop_station_units(systemctl_bin: str) -> None:
-    """Stop station target and recorder instances before changing ownership."""
+def _running_station_services(systemctl_bin: str) -> list[str]:
+    """Return the station's running services, without the units of this conversion."""
+    proc = subprocess.run(
+        [
+            systemctl_bin,
+            "list-units",
+            "--plain",
+            "--no-legend",
+            "--no-pager",
+            "--state=running,activating,reloading",
+            "silvasonic-*.service",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    names = [line.split()[0] for line in proc.stdout.splitlines() if line.strip()]
+    return sorted(
+        name
+        for name in names
+        if name.startswith("silvasonic-")
+        and name.endswith(".service")
+        and not name.startswith("silvasonic-convert")
+    )
+
+
+def _recorder_units(services: Sequence[str]) -> list[str]:
+    return [name for name in services if name.startswith("silvasonic-recorder@")]
+
+
+def _stop_station_units(systemctl_bin: str, services: Sequence[str] = ()) -> None:
+    """Stop the station and wait for it: every service is named.
+
+    ``systemctl stop`` waits for the units it is given and for no other. With the target alone
+    it returns while the services the target takes along are still writing.
+    """
     subprocess.run(
         [
             systemctl_bin,
@@ -277,6 +316,7 @@ def _stop_station_units(systemctl_bin: str) -> None:
             "silvasonic.target",
             "silvasonic-recorder@*.service",
             "silvasonic-network-helper.service",
+            *(name for name in services if name != "silvasonic-network-helper.service"),
         ],
         capture_output=True,
         text=True,
@@ -284,14 +324,30 @@ def _stop_station_units(systemctl_bin: str) -> None:
     )
 
 
-def _start_station_units(systemctl_bin: str) -> None:
-    """Restart station target after ownership migration completes."""
-    subprocess.run(
-        [systemctl_bin, "start", "silvasonic.target"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+def _start_station_units(systemctl_bin: str, recorders: Sequence[str] = ()) -> None:
+    """Start the station again, with the Recorders that ran before.
+
+    The target does not know the Recorders: udev starts them when a microphone appears, and
+    none appears here. Without their names recording would rest until the next boot.
+    """
+    # A Recorder first, and on its own: nothing the target does may keep it from recording.
+    for args in ([systemctl_bin, "start", *recorders], [systemctl_bin, "start", STATION_TARGET]):
+        if len(args) > 2:
+            subprocess.run(args, capture_output=True, text=True, check=False)
+    silent = [
+        name
+        for name in recorders
+        if subprocess.run(
+            [systemctl_bin, "is-active", "--quiet", name], capture_output=True, check=False
+        ).returncode
+        != 0
+    ]
+    if silent:
+        print(
+            f"WARNING: not recording after the restart: {', '.join(silent)}. "
+            "Look at its journal, then reboot the station.",
+            file=sys.stderr,
+        )
 
 
 def _walk_candidates(
@@ -474,6 +530,7 @@ def _arm_step2_restart_guard(
     systemd_run_bin: str,
     systemctl_bin: str,
     root: Path,
+    recorders: Sequence[str] = (),
     timeout_minutes: int = DEFAULT_STEP2_GUARD_MINUTES,
 ) -> bool:
     """Arm an independent PID 1 timer to restart ``silvasonic.target`` if step 2 dies (R3 L4)."""
@@ -489,6 +546,7 @@ def _arm_step2_restart_guard(
         systemctl_bin,
         "start",
         "silvasonic.target",
+        *recorders,
     ]
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
@@ -608,7 +666,15 @@ def _migrate_uid_gid(
     units_stopped = False
     units_restarted = False
     simulated_kill = False
+    recorders: list[str] = []
     try:
+        services = _running_station_services(systemctl_bin)
+        # A run that was killed left the Recorders stopped: their names are in its record.
+        earlier = in_prog.get("recorder_units") if isinstance(in_prog, dict) else None
+        if isinstance(earlier, list) and in_prog.get("in_progress") is True:
+            recorders = sorted({*recorders, *(str(name) for name in earlier)})
+        recorders = sorted({*recorders, *_recorder_units(services)})
+
         # Persist migration intent FIRST so a kill at any point can be resumed cleanly
         state["step2_migration"] = {
             "in_progress": True,
@@ -618,6 +684,7 @@ def _migrate_uid_gid(
             "dst_uid": dst_uid,
             "dst_gid": dst_gid,
             "started_at": utc_now_iso(),
+            "recorder_units": recorders,
         }
         store.save(state, hook=hook)
 
@@ -625,8 +692,9 @@ def _migrate_uid_gid(
             systemd_run_bin=systemd_run_bin,
             systemctl_bin=systemctl_bin,
             root=root,
+            recorders=recorders,
         )
-        _stop_station_units(systemctl_bin)
+        _stop_station_units(systemctl_bin, services)
         units_stopped = True
         if check_processes:
             _check_no_running_station_processes(src_uid)
@@ -681,7 +749,7 @@ def _migrate_uid_gid(
                     f"({nh_st.st_uid}:{nh_st.st_gid})"
                 )
 
-        _start_station_units(systemctl_bin)
+        _start_station_units(systemctl_bin, recorders)
         units_restarted = True
         if guard_armed:
             _cancel_step2_restart_guard(systemctl_bin)
@@ -713,7 +781,7 @@ def _migrate_uid_gid(
         raise
     finally:
         if units_stopped and not units_restarted and not simulated_kill:
-            _start_station_units(systemctl_bin)
+            _start_station_units(systemctl_bin, recorders)
             if guard_armed:
                 _cancel_step2_restart_guard(systemctl_bin)
         signal.signal(signal.SIGHUP, prev_sighup)
