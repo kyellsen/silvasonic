@@ -57,6 +57,7 @@ from silvasonic.test_utils.station_vm.firmware import (
     BootPlan,
     FirmwareStateMachine,
     GuestExitKind,
+    OnInvalidBootPartition,
     build_dt_initramfs_overlay,
     make_short_socket_dir,
     patch_fdt_bootloader_chosen,
@@ -440,7 +441,7 @@ class FirmwareStationVm:
         cpus: int = 2,
         watchdog_enabled: bool = True,
         watchdog_open_timeout_s: float | None = None,
-        watchdog_probe_interval_s: float = 1.0,
+        on_invalid_partition: OnInvalidBootPartition = "halt",
         state_machine: FirmwareStateMachine | None = None,
     ) -> None:
         """Create a firmware-booted VM handle (not yet started)."""
@@ -461,10 +462,14 @@ class FirmwareStationVm:
         self.cpus = cpus
         self.watchdog_enabled = watchdog_enabled
         self.watchdog_open_timeout_s = watchdog_open_timeout_s
-        self.watchdog_probe_interval_s = watchdog_probe_interval_s
         self.use_kvm = detect_kvm(target_arch=self.arch)
         self.accel = "kvm" if self.use_kvm else "tcg"
-        self.state_machine = state_machine or FirmwareStateMachine()
+        self.state_machine = (
+            state_machine
+            if state_machine is not None
+            else FirmwareStateMachine(on_invalid_partition=on_invalid_partition)
+        )
+        self.on_invalid_partition: OnInvalidBootPartition = self.state_machine.on_invalid_partition
 
         self.serial_log = self.work_dir / "serial.log"
         self.qemu_stderr_log = self.work_dir / "qemu-stderr.log"
@@ -498,6 +503,11 @@ class FirmwareStationVm:
         """Return the active host ``bootctl.sock`` path while running."""
         return self._bootctl_server.socket_path if self._bootctl_server is not None else None
 
+    @property
+    def watchdog_armed(self) -> bool:
+        """Return True iff the guest has reported opening ``/dev/watchdog`` over bootctl."""
+        return self._bootctl_server is not None and self._bootctl_server.watchdog_armed.is_set()
+
     def __enter__(self) -> FirmwareStationVm:
         """Boot the VM on context entry."""
         self.start()
@@ -529,7 +539,18 @@ class FirmwareStationVm:
         if self.arch == "arm64":
             if plan.initramfs_bytes is not None:
                 initrd_path = boot_dir / "initrd"
-                initrd_path.write_bytes(plan.initramfs_bytes)
+                if self.watchdog_enabled:
+                    overlay = build_dt_initramfs_overlay(
+                        partition=plan.partition_index,
+                        tryboot=plan.tryboot,
+                        include_dt_files=False,
+                        watch_watchdog=True,
+                    )
+                    initrd_path.write_bytes(overlay + plan.initramfs_bytes)
+                    if "rdinit=" not in cmdline:
+                        cmdline = f"{cmdline} rdinit=/.silvasonic-dt/init"
+                else:
+                    initrd_path.write_bytes(plan.initramfs_bytes)
             base_dtb = _dump_arm64_virt_dtb(
                 qemu_bin=qemu_bin,
                 use_kvm=self.use_kvm,
@@ -543,14 +564,18 @@ class FirmwareStationVm:
             dtb_path = boot_dir / "virt-patched.dtb"
             dtb_path.write_bytes(patched)
         else:
-            # amd64 has no device tree: prepend 4-byte-aligned newc CPIO overlay with R3 files.
+            # amd64 has no device tree: prepend 4-byte-aligned newc CPIO overlay with R3 files
+            # (and, when watchdog is enabled, the M1 no-SSH watchdog-armed virtio-serial reporter).
             if plan.initramfs_bytes is None:
                 raise BootloaderError(
                     f"amd64 DT stand-in requires an initramfs to expose {plan.partition_index}/"
                     f"tryboot={plan.tryboot}, but partition {plan.partition_index} has none"
                 )
             overlay = build_dt_initramfs_overlay(
-                partition=plan.partition_index, tryboot=plan.tryboot
+                partition=plan.partition_index,
+                tryboot=plan.tryboot,
+                include_dt_files=True,
+                watch_watchdog=self.watchdog_enabled,
             )
             initrd_path = boot_dir / "initrd"
             initrd_path.write_bytes(overlay + plan.initramfs_bytes)
@@ -558,24 +583,6 @@ class FirmwareStationVm:
                 cmdline = f"{cmdline} rdinit=/.silvasonic-dt/init"
 
         return kernel_path, initrd_path, cmdline, dtb_path
-
-    def _probe_guest_watchdog_active(self) -> bool:
-        """Return True iff the guest kernel reports an active ``/dev/watchdog*`` via sysfs."""
-        if self.ssh_port <= 0 or not self.ssh_key.is_file():
-            return False
-        argv = build_ssh_cmd(
-            port=self.ssh_port,
-            key_path=self.ssh_key,
-            remote_cmd=["sh", "-c", "cat /sys/class/watchdog/watchdog*/state 2>/dev/null"],
-            connect_timeout=2,
-        )
-        try:
-            proc = subprocess.run(argv, capture_output=True, text=True, timeout=3.0, check=False)
-        except OSError, subprocess.TimeoutExpired:
-            return False
-        return proc.returncode == 0 and any(
-            line.strip() == "active" for line in proc.stdout.splitlines()
-        )
 
     def _start_open_timeout_watchdog(self, plan: BootPlan) -> None:
         if not self.watchdog_enabled:
@@ -587,21 +594,12 @@ class FirmwareStationVm:
         self._open_timeout_cancel.clear()
         self._open_timeout_fired = False
         bootctl = self._bootctl_server
-        probe_interval = max(0.02, self.watchdog_probe_interval_s)
 
         def _watch() -> None:
             deadline = time.monotonic() + limit
-            next_probe = time.monotonic() + min(probe_interval, limit / 2.0)
             while not self._open_timeout_cancel.is_set():
                 if bootctl is not None and bootctl.watchdog_armed.is_set():
                     return
-                now = time.monotonic()
-                if now >= next_probe:
-                    if self._probe_guest_watchdog_active():
-                        if bootctl is not None:
-                            bootctl.watchdog_armed.set()
-                        return
-                    next_probe = time.monotonic() + probe_interval
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     proc = self._proc
@@ -659,6 +657,9 @@ class FirmwareStationVm:
         self._current_plan = plan
         self._killed_by_host = False
         self._open_timeout_fired = False
+
+        if plan.outcome == "halt":
+            return plan
 
         emulator = shutil.which(qemu_binary_for_arch(self.arch))
         if emulator is None:

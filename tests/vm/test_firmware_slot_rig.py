@@ -204,6 +204,72 @@ def test_firmware_slot_rig_two_trivial_slots(
         assert (plan_after_hang.partition_index, plan_after_hang.tryboot) == (3, False)
         assert vm.exec(["cat", "/etc/silvasonic-slot"], check=True).stdout.strip() == "a"
 
+        # 5b. Review 3 M1: slot B with ssh.service masked STILL disarms open_timeout via the
+        #     initramfs watchdog-watch unit (no SSH needed) and stays up past the limit.
+        vm.exec(
+            [
+                "sh",
+                "-eu",
+                "-c",
+                (
+                    "mkdir -p /mnt/root-b && mount PARTLABEL=root-b /mnt/root-b && "
+                    "ln -sf /dev/null /mnt/root-b/etc/systemd/system/ssh.service && "
+                    "sync && umount /mnt/root-b"
+                ),
+            ],
+            check=True,
+        )
+        plan_nossh = vm.tryboot(arg="0 tryboot", boot_timeout=120.0, wait_ssh=False)
+        assert (plan_nossh.partition_index, plan_nossh.tryboot) == (4, True)
+        with pytest.raises(VmError, match="did not exit"):
+            vm.wait_for_exit(timeout=open_timeout_s + 4.0)
+        assert vm.is_running is True
+        assert vm.watchdog_armed is True
+        assert vm.exec(["true"], timeout=3.0, check=False).returncode != 0
+        vm.power_cut()
+
+        # Return to slot A, unmask SSH on root-b, and disable root-b's watchdog config so the
+        # M1 control proves a guest with no watchdog user IS killed at watchdog_open_timeout_s.
+        plan_a_restore = vm.start(boot_timeout=120.0, wait_systemd=True)
+        assert (plan_a_restore.partition_index, plan_a_restore.tryboot) == (3, False)
+        vm.exec(
+            [
+                "sh",
+                "-eu",
+                "-c",
+                (
+                    "mkdir -p /mnt/root-b && mount PARTLABEL=root-b /mnt/root-b && "
+                    "rm -f /mnt/root-b/etc/systemd/system/ssh.service && "
+                    "mv /mnt/root-b/etc/systemd/system.conf.d/10-watchdog.conf "
+                    "/mnt/root-b/etc/systemd/system.conf.d/10-watchdog.conf.disabled && "
+                    "sync && umount /mnt/root-b"
+                ),
+            ],
+            check=True,
+        )
+        plan_nowd_user = vm.tryboot(arg="0 tryboot", boot_timeout=120.0, wait_ssh=False)
+        assert (plan_nowd_user.partition_index, plan_nowd_user.tryboot) == (4, True)
+        open_to_exit = vm.wait_for_exit(timeout=open_timeout_s + 15.0)
+        assert open_to_exit.exit_kind == "watchdog_open_timeout", open_to_exit
+
+        # Back in slot A after watchdog_open_timeout fallback; restore root-b watchdog config.
+        plan_a_after_open_to = vm.start(boot_timeout=120.0, wait_systemd=True)
+        assert (plan_a_after_open_to.partition_index, plan_a_after_open_to.tryboot) == (3, False)
+        vm.exec(
+            [
+                "sh",
+                "-eu",
+                "-c",
+                (
+                    "mkdir -p /mnt/root-b && mount PARTLABEL=root-b /mnt/root-b && "
+                    "mv /mnt/root-b/etc/systemd/system.conf.d/10-watchdog.conf.disabled "
+                    "/mnt/root-b/etc/systemd/system.conf.d/10-watchdog.conf && "
+                    "sync && umount /mnt/root-b"
+                ),
+            ],
+            check=True,
+        )
+
         # 6. Commit of B by overwriting the two lines of autoboot.txt in place.
         vm.shutdown(timeout=60.0)
         before_commit = tmp_path / "before-commit.raw"
@@ -355,9 +421,34 @@ def test_legacy_station_guest_boots_through_firmware_standin(
         ).stdout.strip()
         assert guest_ed25519_pub == legacy.ssh_host_public_keys["ed25519"]
 
-        # Verify filesystem fill reflects ~70 % overall and non-zero tail fill.
+        # Verify filesystem fill reflects ~70 % overall and non-zero true-tail fill (M2).
         assert legacy.fill_report.get("fill_fraction_actual", 0.0) >= 0.60
         assert legacy.fill_report.get("tail_fill_fraction_actual", 0.0) >= 0.50
+        tail_size_bytes = spec.tail_size_mib * 1024 * 1024
+        verify_tail_py = (
+            "import json, sys\n"
+            "from pathlib import Path\n"
+            "sys.path.insert(0, '/usr/local/lib/silvasonic-vm')\n"
+            "import vm_extent_fill\n"
+            "fill_dir = Path('/var/lib/silvasonic/vm-fill')\n"
+            "part_size = vm_extent_fill.get_block_device_size_bytes(fill_dir)\n"
+            f"tail_size = {tail_size_bytes}\n"
+            "tail_start = part_size - tail_size\n"
+            "tail_bytes = 0\n"
+            "for p in sorted(fill_dir.glob('chunk-*.bin')):\n"
+            "    _b, t = vm_extent_fill.classify_extents_body_tail(\n"
+            "        vm_extent_fill.read_fiemap_extents(p), tail_start_bytes=tail_start\n"
+            "    )\n"
+            "    tail_bytes += t\n"
+            "print(json.dumps({'part_size': part_size, 'tail_bytes': tail_bytes}))\n"
+        )
+        tail_check = parse_json_stdout(
+            vm.exec(["python3", "-I", "-B", "-c", verify_tail_py], check=True).stdout,
+            context="verify true-tail fiemap",
+        )
+        assert tail_check["part_size"] == legacy.fill_report["partition_size_bytes"]
+        assert tail_check["part_size"] > legacy.fill_report["fs_total_bytes"]
+        assert tail_check["tail_bytes"] / tail_size_bytes >= 0.50, tail_check
 
         # R6: Power cut on a named printed line after syncing the marker file (guest blocks
         # after printing so SIGKILL lands before any further guest work).

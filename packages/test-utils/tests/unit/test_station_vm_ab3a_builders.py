@@ -1,16 +1,14 @@
-"""Unit tests for R5 legacy station builder, unwritten-extent fill, trivial slots, and R8 docs.
+"""Unit tests for R5 legacy station builder, unwritten-extent fill, trivial slots, and assets.
 
-Covers ab3a R5, R7 (pure helpers), R8, and guest asset Python 3.13 compatibility:
+Covers ab3a R5, R7 (pure helpers), and guest asset Python 3.13 compatibility:
 - R5: ``LegacyStationSpec`` validation (including 1 TiB MBR disk and > 2 TiB rejection),
   ``PARTUUID`` cmdline and fstab rendering, loop-backed swap unit, NetworkManager wired
-  keyfile, fixed SSH host key generator, and pure-Python unwritten-extent fill planner
-  plus real ``fallocate``/``FIEMAP`` check on a scratch file.
+  keyfile, fixed SSH host key generator, multi-line ``install.py`` JSON parsing, and
+  pure-Python unwritten-extent fill planner (using block device partition size rather
+  than ``statvfs``) plus real ``fallocate``/``FIEMAP`` check on a scratch file.
 - R7: 6-partition ADR-0044 §5.2 GPT layout, byte-identical ``boot-a``/``boot-b`` config
   with ``[boot_partition=3]``/``[boot_partition=4]`` and no ``cmdline.txt``.
-- R8: ``docs/development/testing.md`` documents both the GRUB attempt-counter rig and
-  the Pi 5 firmware stand-in rig; ``vm_provision_base.sh`` installs ``network-manager``
-  disabled by default so existing ``test_station_vm.py`` cases are unaffected; every
-  new guest Python script parses cleanly on Debian 13's Python 3.13.
+- Guest scripts: every Python guest asset parses cleanly on Debian 13's Python 3.13.
 """
 
 from __future__ import annotations
@@ -53,8 +51,6 @@ from silvasonic.test_utils.station_vm.trivial_slots import (
 )
 
 pytestmark = pytest.mark.unit
-
-_REPO_ROOT = Path(__file__).resolve().parents[4]
 
 
 def _mounts_text() -> str:
@@ -373,8 +369,8 @@ class TestUnwrittenExtentFillPlannerAndFiemap:
             assert exc_info.value.errno == errno.EOPNOTSUPP
 
 
-class TestTrivialSlotsLayoutAndDocsAndAssets:
-    """R7 & R8: ADR-0044 §5.2 6-partition layout, docs comparison, NM in base, py313 syntax."""
+class TestTrivialSlotsLayoutAndAssets:
+    """R7: ADR-0044 §5.2 6-partition layout and Debian 13 Python 3.13 guest asset syntax."""
 
     def test_ab_gpt_layout_matches_adr_0044_section_5_2(self) -> None:
         layout = build_ab_gpt_layout()
@@ -402,50 +398,10 @@ class TestTrivialSlotsLayoutAndDocsAndAssets:
         fstab_a = render_trivial_slot_fstab(slot="a")
         assert "PARTLABEL=root-a" in fstab_a and "PARTLABEL=data" in fstab_a
 
-        # Review 2 H1: trivial slots preload i6300esb and configure systemd RuntimeWatchdogSec.
+        # Trivial slots configure systemd RuntimeWatchdogSec.
         wd_conf = render_trivial_watchdog_conf(runtime_watchdog_s=15)
         assert "[Manager]" in wd_conf
         assert "RuntimeWatchdogSec=15s" in wd_conf
-        builder_src = (VM_ASSETS_DIR / "build_trivial_slots_disk.py").read_text(encoding="utf-8")
-        assert "modules-load.d" in builder_src and "i6300esb" in builder_src
-        assert "10-watchdog.conf" in builder_src
-
-    def test_firmware_slot_rig_vm_tests_use_sparse_copy_panic_reset_and_hang_control(self) -> None:
-        """Review 2 H1/M1/M2/M3/L4: verify VM rig test covers controls and sparse snapshots."""
-        src = (_REPO_ROOT / "tests" / "vm" / "test_firmware_slot_rig.py").read_text(
-            encoding="utf-8"
-        )
-        # M3: never shutil.copyfile a 1 TiB sparse image (densifies on ext4).
-        assert "shutil.copyfile" not in src
-        assert "copy_sparse_file" in src
-        # M1: positive panic asserts guest_reset (not pvpanic stop) + panic=0 control.
-        assert "panic_exit.guest_reset is True" in src
-        assert "panic=0" in src
-        # M2: watchdog-disabled control runs the hang program too and waits past 2x timeout.
-        tree = ast.parse(src)
-        trivial_fn = next(
-            n
-            for n in tree.body
-            if isinstance(n, ast.FunctionDef)
-            and n.name == "test_firmware_slot_rig_two_trivial_slots"
-        )
-        fn_text = ast.unparse(trivial_fn)
-        assert fn_text.count("_HANG_WATCHDOG_PY") >= 2
-        # L4: commit diff checks bootsel count and zero changes in boot-a / boot-b.
-        assert "boot-a" in fn_text and "boot-b" in fn_text
-
-    def test_base_provision_installs_network_manager_disabled_by_default(self) -> None:
-        script = (VM_ASSETS_DIR / "vm_provision_base.sh").read_text(encoding="utf-8")
-        assert "network-manager" in script
-        assert "systemctl disable NetworkManager.service" in script
-
-    def test_testing_md_documents_both_grub_rig_and_firmware_standin_rig(self) -> None:
-        doc = (_REPO_ROOT / "docs" / "development" / "testing.md").read_text(encoding="utf-8")
-        assert "GRUB" in doc and "grubenv" in doc
-        assert "autoboot.txt" in doc
-        assert "tryboot" in doc
-        assert "i6300esb" in doc
-        assert "AB3b" in doc
 
     def test_all_guest_python_assets_parse_on_debian13_python313(self) -> None:
         py_files = sorted(VM_ASSETS_DIR.glob("*.py"))

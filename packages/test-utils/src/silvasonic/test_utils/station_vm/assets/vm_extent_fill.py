@@ -22,6 +22,8 @@ from pathlib import Path
 
 #: Linux ``FS_IOC_FIEMAP`` ioctl number (``_IOWR('f', 11, struct fiemap)``).
 FS_IOC_FIEMAP: int = 0xC020660B
+#: Linux ``BLKGETSIZE64`` ioctl number (``_IOR(0x12, 114, size_t)``).
+BLKGETSIZE64: int = 0x80081272
 #: ``FIEMAP_FLAG_SYNC`` — sync file metadata before reading extent map.
 FIEMAP_FLAG_SYNC: int = 0x00000001
 #: ``FIEMAP_EXTENT_LAST`` — marks the final extent of a file.
@@ -184,6 +186,63 @@ def select_chunks_for_fill(
     return keep, drop
 
 
+def get_block_device_size_bytes(path: Path) -> int:
+    """Return the exact byte size of the block device (partition) backing ``path`` (M2).
+
+    Reads ``/sys/dev/block/<major>:<minor>/size`` (512-byte sectors) first,
+    which needs no elevated privileges, and falls back to ``BLKGETSIZE64`` on
+    the matching device node from ``/dev/block/`` or ``/proc/self/mounts``.
+    """
+    st = os.stat(path)
+    dev = st.st_dev
+    major = os.major(dev)
+    minor = os.minor(dev)
+    sysfs_size = Path(f"/sys/dev/block/{major}:{minor}/size")
+    if sysfs_size.is_file():
+        sectors = int(sysfs_size.read_text(encoding="ascii").strip())
+        if sectors > 0:
+            return sectors * 512
+
+    candidates: list[Path] = [Path(f"/dev/block/{major}:{minor}")]
+    try:
+        mounts = Path("/proc/self/mounts").read_text(encoding="utf-8")
+    except OSError:
+        mounts = ""
+    for line in mounts.splitlines():
+        parts = line.split()
+        if not parts:
+            continue
+        src = parts[0]
+        if not src.startswith("/dev/"):
+            continue
+        try:
+            if os.stat(src).st_rdev == dev:
+                candidates.append(Path(src))
+        except OSError:
+            continue
+
+    for dev_path in candidates:
+        try:
+            fd = os.open(dev_path, os.O_RDONLY)
+        except OSError:
+            continue
+        try:
+            buf = bytearray(8)
+            fcntl.ioctl(fd, BLKGETSIZE64, buf, True)
+            size_bytes = struct.unpack("=Q", buf)[0]
+            if size_bytes > 0:
+                return int(size_bytes)
+        except OSError:
+            continue
+        finally:
+            os.close(fd)
+
+    raise RuntimeError(
+        f"cannot determine block device size for {path} (dev {major}:{minor}); "
+        "neither /sys/dev/block nor BLKGETSIZE64 succeeded"
+    )
+
+
 def fill_filesystem_unwritten(
     target_dir: Path,
     *,
@@ -201,7 +260,10 @@ def fill_filesystem_unwritten(
     fs_total = st0.f_blocks * st0.f_frsize
     fs_free0 = st0.f_bfree * st0.f_frsize
     fs_used0 = fs_total - fs_free0
-    tail_start = max(0, fs_total - tail_size_bytes)
+    partition_size = get_block_device_size_bytes(target_dir)
+    # FIEMAP fe_physical is an offset on the block device (partition), so the tail boundary must
+    # come from the partition size, not statvfs f_blocks (which omits ext4 metadata overhead).
+    tail_start = max(0, partition_size - tail_size_bytes)
 
     target_total = int(fs_total * fill_fraction)
     target_tail = int(tail_size_bytes * tail_fill_fraction)
@@ -209,6 +271,8 @@ def fill_filesystem_unwritten(
 
     if target_tail <= 0 and target_body <= 0:
         return {
+            "partition_size_bytes": partition_size,
+            "tail_start_bytes": tail_start,
             "fs_total_bytes": fs_total,
             "fs_used_bytes": fs_used0,
             "fill_fraction_actual": fs_used0 / fs_total if fs_total else 0.0,
@@ -218,17 +282,14 @@ def fill_filesystem_unwritten(
             "kept_chunks": 0,
         }
 
-    # Phase 1: allocate coarse chunks (~90 % of free space) + fine chunks (~7 %) so ext4's
-    # mballoc populates block groups all the way into the tail region.
-    reserve_free = max(256 * 1024 * 1024, int(fs_total * 0.02))
+    # Phase 1: allocate coarse chunks (~90 % of free space) + fine chunks (~10 %) leaving only a
+    # small fixed 256 MiB margin so ext4's mballoc reaches all the way into the final tail blocks.
+    reserve_free = min(256 * 1024 * 1024, fs_free0 // 10)
     allocatable = max(0, fs_free0 - reserve_free)
-    coarse_budget = int(allocatable * 0.88)
+    coarse_budget = int(allocatable * 0.90)
     fine_budget = max(0, allocatable - coarse_budget)
 
     coarse_size = max(16 * 1024 * 1024, coarse_budget // 180)
-    fine_size = max(
-        4 * 1024 * 1024, min(tail_size_bytes // 16, fine_budget // 32 or 4 * 1024 * 1024)
-    )
 
     created: list[Path] = []
     idx = 0
@@ -245,7 +306,12 @@ def fill_filesystem_unwritten(
         remaining -= coarse_size
 
     remaining_fine = fine_budget + remaining
-    while remaining_fine >= fine_size and idx < 400:
+    fine_size = max(
+        4 * 1024 * 1024,
+        remaining_fine // 200,
+        min(tail_size_bytes // 16, max(4 * 1024 * 1024, remaining_fine // 32)),
+    )
+    while remaining_fine >= fine_size and idx < 600:
         p = target_dir / f"chunk-{idx:04d}.bin"
         try:
             fallocate_unwritten(p, fine_size)
@@ -276,6 +342,8 @@ def fill_filesystem_unwritten(
     fs_used1 = (st1.f_blocks - st1.f_bfree) * st1.f_frsize
     tail_used = sum(c.tail_bytes for c in keep)
     return {
+        "partition_size_bytes": partition_size,
+        "tail_start_bytes": tail_start,
         "fs_total_bytes": fs_total,
         "fs_used_bytes": fs_used1,
         "fill_fraction_actual": round(fs_used1 / fs_total, 4) if fs_total else 0.0,

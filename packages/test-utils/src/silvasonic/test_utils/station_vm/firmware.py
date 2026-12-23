@@ -86,6 +86,11 @@ GuestExitKind = Literal[
     "unexpected_exit",
 ]
 
+#: Policy when ``autoboot.txt`` or an explicit reboot arg names a missing/unbootable partition.
+#: Pi 5 firmware behaviour in this corner case is not established; ``halt`` (default) models the
+#: harsher station outcome while ``walk`` models falling back to the ascending partition walk.
+OnInvalidBootPartition = Literal["halt", "walk"]
+
 _SECTION_RE = re.compile(r"^\[([^\]]+)\]$")
 _BOOT_PARTITION_FILTER_RE = re.compile(r"^boot_partition=(\d+)$")
 _CMDLINE_OPEN_TIMEOUT_RE = re.compile(r"(?:^|\s)watchdog\.open_timeout=(\d+)(?:\s|$)")
@@ -125,7 +130,7 @@ class ConfigTxt:
 
 @dataclasses.dataclass(frozen=True)
 class BootPlan:
-    """Complete boot inputs resolved from the disk image before one QEMU start."""
+    """Complete boot inputs (or ``halt`` outcome) resolved from disk before one QEMU start."""
 
     partition_index: int
     partition_label: str | None
@@ -140,6 +145,8 @@ class BootPlan:
     kernel_watchdog_timeout_s: int | None
     watchdog_open_timeout_s: int | None
     panic_timeout_s: int | None
+    outcome: Literal["boot", "halt"] = "boot"
+    halt_reason: str | None = None
 
 
 def render_autoboot_txt(default_partition: int, trial_partition: int) -> bytes:
@@ -171,7 +178,12 @@ def _decode_strict_text(raw: bytes, *, context: str) -> str:
 
 
 def parse_autoboot_txt(raw: bytes, *, tryboot: bool) -> AutobootConfig:
-    """Parse ``autoboot.txt`` (capped at 512 bytes) under Pi 5 conditional filter rules."""
+    """Parse ``autoboot.txt`` (capped at 512 bytes) under Pi 5 conditional filter rules.
+
+    Lines without ``=`` inside an active section are skipped, mirroring
+    ``config.txt``. That tolerance is an unverified assumption about the Pi 5
+    firmware; no test case may rely on it.
+    """
     window = raw[:AUTOBOOT_MAX_BYTES]
     text = _decode_strict_text(window, context="autoboot.txt")
 
@@ -199,7 +211,9 @@ def parse_autoboot_txt(raw: bytes, *, tryboot: bool) -> AutobootConfig:
         if not active:
             continue
         if "=" not in line:
-            raise BootloaderError(f"invalid line in autoboot.txt: {line!r}")
+            # Unverified assumption about Pi 5 firmware (by analogy with config.txt):
+            # skip lines without `=`. No test case may rest on this behaviour.
+            continue
         key, val = (part.strip() for part in line.split("=", 1))
         key_l = key.lower()
         if key_l == "boot_partition":
@@ -402,13 +416,75 @@ def _load_boot_plan_from_partition(
     )
 
 
+def _halt_boot_plan(
+    *,
+    partition_index: int,
+    partition_label: str | None,
+    tryboot: bool,
+    selection_source: Literal["autoboot", "partition_walk", "explicit_partition"],
+    reason: str,
+) -> BootPlan:
+    return BootPlan(
+        partition_index=partition_index,
+        partition_label=partition_label,
+        tryboot=tryboot,
+        selection_source=selection_source,
+        kernel_name="",
+        kernel_bytes=b"",
+        initramfs_name=None,
+        initramfs_bytes=None,
+        cmdline_name="",
+        cmdline="",
+        kernel_watchdog_timeout_s=None,
+        watchdog_open_timeout_s=None,
+        panic_timeout_s=None,
+        outcome="halt",
+        halt_reason=reason,
+    )
+
+
+def _walk_bootable_partitions(
+    fat_partitions: list[tuple[PartitionEntry, FatFilesystem]],
+    *,
+    tryboot: bool,
+    disk_path: Path,
+) -> BootPlan:
+    reasons: list[str] = []
+    for entry, fs in fat_partitions:
+        if not _partition_has_bootable_kernel(fs, boot_partition=entry.index, tryboot=tryboot):
+            continue
+        try:
+            return _load_boot_plan_from_partition(
+                fs,
+                entry,
+                tryboot=tryboot,
+                tryboot_a_b=True,
+                selection_source="partition_walk",
+            )
+        except BootloaderError as exc:
+            reasons.append(f"p{entry.index}: {exc}")
+    detail = f" ({'; '.join(reasons)})" if reasons else ""
+    return _halt_boot_plan(
+        partition_index=0,
+        partition_label=None,
+        tryboot=tryboot,
+        selection_source="partition_walk",
+        reason=f"partition walk found no bootable FAT partition in {disk_path}{detail}",
+    )
+
+
 def resolve_boot_plan(
     disk_path: Path,
     *,
     tryboot: bool = False,
     explicit_partition: int | None = None,
+    on_invalid_partition: OnInvalidBootPartition = "halt",
 ) -> BootPlan:
-    """Read ``disk_path`` directly and resolve the exact kernel, initramfs, and cmdline (R1)."""
+    """Read ``disk_path`` directly and resolve the boot plan or a ``halt`` outcome (R1, L2)."""
+    if on_invalid_partition not in ("halt", "walk"):
+        raise ValueError(
+            f"unsupported on_invalid_partition={on_invalid_partition!r}; expected 'halt' or 'walk'"
+        )
     with open_disk_image(disk_path) as reader:
         table = read_partition_table(reader)
         fat_partitions: list[tuple[PartitionEntry, FatFilesystem]] = []
@@ -422,23 +498,44 @@ def resolve_boot_plan(
             fat_partitions.append((entry, fs))
 
         if not fat_partitions:
-            raise BootloaderError(f"no readable FAT partition found in {disk_path}")
+            return _halt_boot_plan(
+                partition_index=explicit_partition or 0,
+                partition_label=None,
+                tryboot=tryboot,
+                selection_source=(
+                    "explicit_partition" if explicit_partition is not None else "partition_walk"
+                ),
+                reason=f"no readable FAT partition found in {disk_path}",
+            )
 
         fat_by_index = {entry.index: (entry, fs) for entry, fs in fat_partitions}
 
         # Case 1: explicit one-shot partition override (e.g. `reboot 3`, ADR-0044 A-28).
         if explicit_partition is not None:
             chosen = fat_by_index.get(explicit_partition)
-            if chosen is None:
-                raise BootloaderError(
-                    f"explicit boot partition {explicit_partition} not found or not FAT"
+            if chosen is not None:
+                try:
+                    return _load_boot_plan_from_partition(
+                        chosen[1],
+                        chosen[0],
+                        tryboot=tryboot,
+                        tryboot_a_b=True,
+                        selection_source="explicit_partition",
+                    )
+                except BootloaderError as exc:
+                    reason = str(exc)
+            else:
+                reason = f"explicit boot partition {explicit_partition} not found or not FAT"
+            if on_invalid_partition == "walk":
+                return _walk_bootable_partitions(
+                    fat_partitions, tryboot=tryboot, disk_path=disk_path
                 )
-            return _load_boot_plan_from_partition(
-                chosen[1],
-                chosen[0],
+            return _halt_boot_plan(
+                partition_index=explicit_partition,
+                partition_label=chosen[0].label if chosen is not None else None,
                 tryboot=tryboot,
-                tryboot_a_b=True,
                 selection_source="explicit_partition",
+                reason=reason,
             )
 
         # Case 2: try reading autoboot.txt from the first readable FAT partition.
@@ -453,33 +550,36 @@ def resolve_boot_plan(
 
         if autoboot_cfg is not None and autoboot_cfg.boot_partition >= 1:
             chosen = fat_by_index.get(autoboot_cfg.boot_partition)
-            if chosen is None:
-                raise BootloaderError(
+            if chosen is not None:
+                try:
+                    return _load_boot_plan_from_partition(
+                        chosen[1],
+                        chosen[0],
+                        tryboot=tryboot,
+                        tryboot_a_b=autoboot_cfg.tryboot_a_b,
+                        selection_source="autoboot",
+                    )
+                except BootloaderError as exc:
+                    reason = str(exc)
+            else:
+                reason = (
                     f"autoboot.txt selects partition {autoboot_cfg.boot_partition}, "
                     "which does not exist or is not a readable FAT partition"
                 )
-            return _load_boot_plan_from_partition(
-                chosen[1],
-                chosen[0],
+            if on_invalid_partition == "walk":
+                return _walk_bootable_partitions(
+                    fat_partitions, tryboot=tryboot, disk_path=disk_path
+                )
+            return _halt_boot_plan(
+                partition_index=autoboot_cfg.boot_partition,
+                partition_label=chosen[0].label if chosen is not None else None,
                 tryboot=tryboot,
-                tryboot_a_b=autoboot_cfg.tryboot_a_b,
                 selection_source="autoboot",
+                reason=reason,
             )
 
         # Case 3: missing, unreadable, garbage, truncated, or boot_partition=0 -> partition walk.
-        for entry, fs in fat_partitions:
-            if _partition_has_bootable_kernel(fs, boot_partition=entry.index, tryboot=tryboot):
-                return _load_boot_plan_from_partition(
-                    fs,
-                    entry,
-                    tryboot=tryboot,
-                    tryboot_a_b=True,
-                    selection_source="partition_walk",
-                )
-
-        raise BootloaderError(
-            f"partition walk found no FAT partition with a bootable kernel: {disk_path}"
-        )
+        return _walk_bootable_partitions(fat_partitions, tryboot=tryboot, disk_path=disk_path)
 
 
 # ── R2: Trial state machine & host-side bootctl Unix socket server ────────────
@@ -488,8 +588,14 @@ def resolve_boot_plan(
 class FirmwareStateMachine:
     """Volatile one-shot ``tryboot`` state machine matching Pi 5 PM_RSTS rules (R2)."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, on_invalid_partition: OnInvalidBootPartition = "halt") -> None:
         """Start in plain ``[all]`` boot state."""
+        if on_invalid_partition not in ("halt", "walk"):
+            raise ValueError(
+                f"unsupported on_invalid_partition={on_invalid_partition!r}; "
+                "expected 'halt' or 'walk'"
+            )
+        self.on_invalid_partition: OnInvalidBootPartition = on_invalid_partition
         self._next_tryboot: bool = False
         self._next_partition: int | None = None
 
@@ -503,7 +609,12 @@ class FirmwareStateMachine:
         """Explicit partition override for the next planned boot, if any."""
         return self._next_partition
 
-    def plan_next_boot(self, disk_path: Path) -> BootPlan:
+    def plan_next_boot(
+        self,
+        disk_path: Path,
+        *,
+        on_invalid_partition: OnInvalidBootPartition | None = None,
+    ) -> BootPlan:
         """Consume the volatile trial flag (clearing it before launch) and resolve ``BootPlan``."""
         tryboot = self._next_tryboot
         explicit_partition = self._next_partition
@@ -514,6 +625,9 @@ class FirmwareStateMachine:
             disk_path,
             tryboot=tryboot,
             explicit_partition=explicit_partition,
+            on_invalid_partition=(
+                self.on_invalid_partition if on_invalid_partition is None else on_invalid_partition
+            ),
         )
 
     def record_guest_exit(
@@ -601,7 +715,7 @@ class BootctlServer:
         self._thread = threading.Thread(target=self._serve_loop, daemon=True)
         self._thread.start()
 
-    def _handle_line(self, raw_line: bytes) -> bytes:
+    def _handle_line(self, raw_line: bytes) -> bytes | None:
         text = raw_line.decode("utf-8", errors="replace").strip()
         if not text:
             return b'{"ok":false,"error":"empty command"}\n'
@@ -625,6 +739,8 @@ class BootctlServer:
             return b'{"ok":true}\n'
         if cmd == "watchdog_armed":
             self.watchdog_armed.set()
+            if msg.get("no_reply"):
+                return None
             return b'{"ok":true}\n'
         return json.dumps({"ok": False, "error": f"unknown cmd: {cmd!r}"}).encode("utf-8") + b"\n"
 
@@ -663,8 +779,9 @@ class BootctlServer:
                             line = bytes(buf[:idx])
                             del buf[: idx + 1]
                             reply = self._handle_line(line)
-                            with contextlib.suppress(OSError):
-                                fd_sock.sendall(reply)
+                            if reply is not None:
+                                with contextlib.suppress(OSError):
+                                    fd_sock.sendall(reply)
         finally:
             for conn in list(clients):
                 with contextlib.suppress(OSError):
@@ -713,26 +830,68 @@ def _newc_entry(name: str, mode: int, data: bytes, *, ino: int) -> bytes:
     return head_plus_name + pad_name + data + pad_data
 
 
-def build_dt_initramfs_overlay(*, partition: int, tryboot: bool) -> bytes:
-    """Build a 4-byte-aligned uncompressed ``newc`` CPIO archive with R3 firmware files.
+def build_dt_initramfs_overlay(
+    *,
+    partition: int,
+    tryboot: bool,
+    include_dt_files: bool = True,
+    watch_watchdog: bool = True,
+) -> bytes:
+    """Build a 4-byte-aligned uncompressed ``newc`` CPIO archive for R3 DT files and M1 watcher.
 
-    Prepended before the guest initramfs on non-device-tree architectures
-    (``amd64``) and activated with ``rdinit=/.silvasonic-dt/init`` so that
-    ``/run/silvasonic-dt/chosen/bootloader/{partition,tryboot}`` exist with
-    exact big-endian 4-byte values before PID 1 starts — even with a read-only
-    root and before ``data`` mounts.
+    Prepended before the guest initramfs and activated with
+    ``rdinit=/.silvasonic-dt/init`` so that:
+    - When ``include_dt_files`` is True (``amd64``),
+      ``/run/silvasonic-dt/chosen/bootloader/{partition,tryboot}`` exist with
+      exact big-endian 4-byte values before PID 1 starts.
+    - When ``watch_watchdog`` is True, a transient systemd unit under
+      ``/run/systemd/system/`` (wanted by ``sysinit.target``,
+      ``DefaultDependencies=no``) watches ``/sys/class/watchdog/*/state`` for
+      ``active`` and writes a no-reply ``watchdog_armed`` message to the
+      virtio-serial port without needing SSH, network, or ``data``. Because
+      Debian mounts ``/run`` with ``noexec``, the unit invokes ``/bin/sh`` with
+      the script path as its argument.
     """
     part_bytes = encode_dt_u32(partition)
     try_bytes = encode_dt_u32(1 if tryboot else 0)
     target_dir = str(VM_BOOTLOADER_DT_DIR)
 
-    hook_script = (
-        "#!/bin/sh\n"
-        f"mkdir -p {target_dir}\n"
-        f"cat /.silvasonic-dt/partition > {target_dir}/partition\n"
-        f"cat /.silvasonic-dt/tryboot > {target_dir}/tryboot\n"
-        f"chmod 0444 {target_dir}/partition {target_dir}/tryboot 2>/dev/null || true\n"
-    ).encode("ascii")
+    hook_lines = ["#!/bin/sh"]
+    if include_dt_files:
+        hook_lines.extend(
+            [
+                f"mkdir -p {target_dir}",
+                f"cat /.silvasonic-dt/partition > {target_dir}/partition",
+                f"cat /.silvasonic-dt/tryboot > {target_dir}/tryboot",
+                (f"chmod 0444 {target_dir}/partition {target_dir}/tryboot 2>/dev/null || true"),
+            ]
+        )
+    if watch_watchdog:
+        hook_lines.extend(
+            [
+                "mkdir -p /run/silvasonic-dt /run/systemd/system/sysinit.target.wants",
+                "cat /.silvasonic-dt/watchdog-watch.sh > /run/silvasonic-dt/watchdog-watch.sh",
+                "chmod 0644 /run/silvasonic-dt/watchdog-watch.sh 2>/dev/null || true",
+                (
+                    "cat /.silvasonic-dt/watchdog-watch.service > "
+                    "/run/systemd/system/silvasonic-vm-watchdog-watch.service"
+                ),
+                (
+                    "chmod 0644 /run/systemd/system/silvasonic-vm-watchdog-watch.service "
+                    "2>/dev/null || true"
+                ),
+                (
+                    "rm -f /run/systemd/system/sysinit.target.wants/"
+                    "silvasonic-vm-watchdog-watch.service"
+                ),
+                (
+                    "ln -s ../silvasonic-vm-watchdog-watch.service "
+                    "/run/systemd/system/sysinit.target.wants/"
+                    "silvasonic-vm-watchdog-watch.service"
+                ),
+            ]
+        )
+    hook_script = ("\n".join(hook_lines) + "\n").encode("ascii")
 
     init_script = (
         "#!/bin/sh\n"
@@ -744,14 +903,86 @@ def build_dt_initramfs_overlay(*, partition: int, tryboot: bool) -> bytes:
         'exec /init "$@"\n'
     ).encode("ascii")
 
-    parts = [
-        _newc_entry(".silvasonic-dt", 0o040755, b"", ino=1),
-        _newc_entry(".silvasonic-dt/partition", 0o100444, part_bytes, ino=2),
-        _newc_entry(".silvasonic-dt/tryboot", 0o100444, try_bytes, ino=3),
-        _newc_entry(".silvasonic-dt/hook", 0o100755, hook_script, ino=4),
-        _newc_entry(".silvasonic-dt/init", 0o100755, init_script, ino=5),
-        _newc_entry("TRAILER!!!", 0o100644, b"", ino=0),
-    ]
+    watchdog_watch_sh = (
+        "#!/bin/sh\n"
+        "set -u\n"
+        'payload=\'{"cmd":"watchdog_armed","no_reply":true}\'\n'
+        "while :; do\n"
+        "  armed=0\n"
+        "  for st in /sys/class/watchdog/watchdog*/state; do\n"
+        '    [ -r "$st" ] || continue\n'
+        '    if [ "$(cat "$st" 2>/dev/null)" = "active" ]; then\n'
+        "      armed=1\n"
+        "      break\n"
+        "    fi\n"
+        "  done\n"
+        '  if [ "$armed" = "1" ]; then\n'
+        '    port=""\n'
+        f"    if [ -c {BOOTCTL_DEVICE_PATH} ]; then\n"
+        f"      port={BOOTCTL_DEVICE_PATH}\n"
+        "    else\n"
+        "      for nf in /sys/class/virtio-ports/vport*/name; do\n"
+        '        [ -r "$nf" ] || continue\n'
+        f'        if [ "$(cat "$nf" 2>/dev/null)" = "{BOOTCTL_PORT_NAME}" ]; then\n'
+        '          d="${nf%/name}"\n'
+        '          cand="/dev/${d##*/}"\n'
+        '          if [ -c "$cand" ]; then\n'
+        '            port="$cand"\n'
+        "            break\n"
+        "          fi\n"
+        "        fi\n"
+        "      done\n"
+        "    fi\n"
+        '    if [ -n "$port" ]; then\n'
+        '      if printf \'%s\\n\' "$payload" > "$port" 2>/dev/null; then\n'
+        "        exit 0\n"
+        "      fi\n"
+        "    fi\n"
+        "  fi\n"
+        "  sleep 0.2 2>/dev/null || sleep 1\n"
+        "done\n"
+    ).encode("ascii")
+
+    watchdog_watch_service = (
+        "[Unit]\n"
+        "Description=Silvasonic VM watchdog-armed virtio-serial reporter\n"
+        "DefaultDependencies=no\n"
+        "Conflicts=shutdown.target\n"
+        "Before=shutdown.target\n"
+        "\n"
+        "[Service]\n"
+        "Type=simple\n"
+        "ExecStart=/bin/sh /run/silvasonic-dt/watchdog-watch.sh\n"
+        "Restart=no\n"
+        "TimeoutStopSec=1s\n"
+        "KillMode=process\n"
+        "\n"
+        "[Install]\n"
+        "WantedBy=sysinit.target\n"
+    ).encode("ascii")
+
+    parts = [_newc_entry(".silvasonic-dt", 0o040755, b"", ino=1)]
+    ino = 2
+    if include_dt_files:
+        parts.append(_newc_entry(".silvasonic-dt/partition", 0o100444, part_bytes, ino=ino))
+        ino += 1
+        parts.append(_newc_entry(".silvasonic-dt/tryboot", 0o100444, try_bytes, ino=ino))
+        ino += 1
+    if watch_watchdog:
+        parts.append(
+            _newc_entry(".silvasonic-dt/watchdog-watch.sh", 0o100644, watchdog_watch_sh, ino=ino)
+        )
+        ino += 1
+        parts.append(
+            _newc_entry(
+                ".silvasonic-dt/watchdog-watch.service", 0o100644, watchdog_watch_service, ino=ino
+            )
+        )
+        ino += 1
+    parts.append(_newc_entry(".silvasonic-dt/hook", 0o100755, hook_script, ino=ino))
+    ino += 1
+    parts.append(_newc_entry(".silvasonic-dt/init", 0o100755, init_script, ino=ino))
+    parts.append(_newc_entry("TRAILER!!!", 0o100644, b"", ino=0))
     blob = b"".join(parts)
     # Pad archive end to 4-byte boundary so Linux unpack_to_rootfs reads the next archive cleanly.
     return blob + b"\x00" * ((4 - (len(blob) % 4)) % 4)
@@ -913,6 +1144,7 @@ __all__ = [
     "FirmwareBootClient",
     "FirmwareStateMachine",
     "GuestExitKind",
+    "OnInvalidBootPartition",
     "build_dt_initramfs_overlay",
     "decode_dt_u32",
     "encode_dt_u32",
