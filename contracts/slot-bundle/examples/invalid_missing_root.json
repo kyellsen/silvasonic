@@ -1,0 +1,12 @@
+{
+  "contract_version": 1,
+  "release": "0.14.0+a1b2c3d4",
+  "platform": "rpi5-arm64",
+  "built_at": "2026-12-23T01:00:00Z",
+  "schema_head": 9,
+  "boot": {
+    "size_bytes": 67108864,
+    "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "models": []
+}

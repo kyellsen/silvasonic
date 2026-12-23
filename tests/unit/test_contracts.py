@@ -98,6 +98,7 @@ CONTRACT_VERSION_FIELDS: dict[str, str] = {
     "release-manifest": "contract_version",
     "fleet-report": "protocol_version",
     "migration-journal": "contract_version",
+    "slot-bundle": "contract_version",
 }
 
 #: Only subschemas allowed to set ``additionalProperties: false`` (B-2 closed union).
@@ -1959,3 +1960,163 @@ class TestMigrationJournalContract:
 
         with pytest.raises(ValidationError):
             MigrationJournal.model_validate(payload)
+
+
+@pytest.mark.unit
+class TestSlotBundleContract:
+    """slot-bundle v1.0.0 contract (ADR-0044 §5.4, AB2 R1)."""
+
+    def test_slot_bundle_is_registered_and_documented(self) -> None:
+        names = {spec.name for spec in export_contracts.CONTRACTS}
+        assert "slot-bundle" in names
+
+        schema = _load_json(CONTRACTS_DIR / "slot-bundle" / "schema.json")
+        assert schema["x-contract-version"] == "1.0.0"
+        assert schema["$id"].endswith("/slot-bundle/v1.schema.json")
+
+        contracts_readme = (CONTRACTS_DIR / "README.md").read_text(encoding="utf-8")
+        bundle_row = next(line for line in contracts_readme.splitlines() if "`slot-bundle`" in line)
+        assert "`1.0.0`" in bundle_row
+
+        prose_spec = (ROOT / "docs" / "arch" / "contracts" / "slot_bundle.md").read_text(
+            encoding="utf-8"
+        )
+        assert "**Version:** `1.0.0`" in prose_spec
+
+        contracts_index = (ROOT / "docs" / "arch" / "contracts" / "index.md").read_text(
+            encoding="utf-8"
+        )
+        assert "`slot-bundle`" in contracts_index
+
+        mkdocs_text = (ROOT / "mkdocs.yml").read_text(encoding="utf-8")
+        assert "arch/contracts/slot_bundle.md" in mkdocs_text
+
+    def test_schema_models_exported_and_validate_manifest(self) -> None:
+        from silvasonic.core import schemas
+        from silvasonic.core.schemas.slot_bundle import (
+            SLOT_BUNDLE_CONTRACT_VERSION,
+            SlotBundleManifest,
+            SlotBundleModelRef,
+            SlotImageSpec,
+        )
+
+        assert SLOT_BUNDLE_CONTRACT_VERSION == 1
+        assert schemas.SlotBundleManifest is SlotBundleManifest
+        assert schemas.SlotBundleModelRef is SlotBundleModelRef
+        assert schemas.SlotImageSpec is SlotImageSpec
+
+        payload = {
+            "release": "0.14.0+a1b2c3d4",
+            "platform": "rpi5-arm64",
+            "built_at": "2026-12-23T01:00:00Z",
+            "schema_head": 9,
+            "boot": {
+                "size_bytes": 67108864,
+                "sha256": "a" * 64,
+            },
+            "root": {
+                "size_bytes": 2147483648,
+                "sha256": "b" * 64,
+            },
+            "models": [
+                {
+                    "id": "birdnet-v2.4",
+                    "path": "birdnet/v2.4/model.tflite",
+                    "sha256": "c" * 64,
+                    "size_bytes": 12345678,
+                }
+            ],
+        }
+        parsed = SlotBundleManifest.model_validate(payload)
+        assert parsed.contract_version == 1
+        assert parsed.release == "0.14.0+a1b2c3d4"
+        assert parsed.platform == "rpi5-arm64"
+        assert parsed.schema_head == 9
+        assert parsed.boot.size_bytes == 67108864
+        assert parsed.root.size_bytes == 2147483648
+        assert len(parsed.models) == 1
+
+    @pytest.mark.parametrize(
+        ("models", "match"),
+        [
+            (
+                [
+                    {"id": "dup", "path": "a/model.bin", "sha256": "a" * 64},
+                    {"id": "dup", "path": "b/model.bin", "sha256": "b" * 64},
+                ],
+                "duplicate model id",
+            ),
+            (
+                [
+                    {"id": "m1", "path": "same/model.bin", "sha256": "a" * 64},
+                    {"id": "m2", "path": "same/model.bin", "sha256": "b" * 64},
+                ],
+                "duplicate model path",
+            ),
+        ],
+    )
+    def test_rejects_duplicate_model_ids_or_paths(
+        self, models: list[dict[str, Any]], match: str
+    ) -> None:
+        from silvasonic.core.schemas.slot_bundle import SlotBundleManifest
+
+        payload = {
+            "contract_version": 1,
+            "release": "0.14.0+a1b2c3d4",
+            "platform": "rpi5-arm64",
+            "built_at": "2026-12-23T01:00:00Z",
+            "schema_head": 9,
+            "boot": {"size_bytes": 1024, "sha256": "a" * 64},
+            "root": {"size_bytes": 2048, "sha256": "b" * 64},
+            "models": models,
+        }
+        with pytest.raises(ValidationError, match=match):
+            SlotBundleManifest.model_validate(payload)
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            {
+                "contract_version": "1",
+                "release": "0.14.0+a1b2c3d4",
+                "platform": "rpi5-arm64",
+                "built_at": "2026-12-23T01:00:00Z",
+                "schema_head": 9,
+                "boot": {"size_bytes": 1024, "sha256": "a" * 64},
+                "root": {"size_bytes": 2048, "sha256": "b" * 64},
+            },
+            {
+                "contract_version": 1,
+                "release": "0.14.0+a1b2c3d4",
+                "platform": "rpi5-arm64",
+                "built_at": 1700000000,
+                "schema_head": 9,
+                "boot": {"size_bytes": 1024, "sha256": "a" * 64},
+                "root": {"size_bytes": 2048, "sha256": "b" * 64},
+            },
+            {
+                "contract_version": 1,
+                "release": "0.14.0+a1b2c3d4",
+                "platform": "rpi5-arm64",
+                "built_at": "2026-12-23T01:00:00Z",
+                "schema_head": "9",
+                "boot": {"size_bytes": 1024, "sha256": "a" * 64},
+                "root": {"size_bytes": 2048, "sha256": "b" * 64},
+            },
+            {
+                "contract_version": 1,
+                "release": "0.14.0+a1b2c3d4",
+                "platform": "rpi5-arm64",
+                "built_at": "2026-12-23T01:00:00Z",
+                "schema_head": 9,
+                "boot": {"size_bytes": True, "sha256": "a" * 64},
+                "root": {"size_bytes": 2048, "sha256": "b" * 64},
+            },
+        ],
+        ids=["contract_version_str", "built_at_unix_int", "schema_head_str", "boot_size_bool"],
+    )
+    def test_rejects_coerced_wrong_json_types(self, payload: dict[str, Any]) -> None:
+        from silvasonic.core.schemas.slot_bundle import SlotBundleManifest
+
+        with pytest.raises(ValidationError):
+            SlotBundleManifest.model_validate(payload)

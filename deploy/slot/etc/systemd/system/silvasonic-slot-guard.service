@@ -1,0 +1,32 @@
+# Silvasonic A/B slot boot guard (ADR-0044 §5.4, §5.5).
+#
+# Runs once at every boot after local-fs.target (when /data has mounted or its
+# mount has failed/timed out) and before silvasonic-database-recover.service and
+# silvasonic-slot-confirm.service. Never requires /data and is never ordered
+# before a Recorder (ADR-0056 rule 3).
+
+[Unit]
+Description=Silvasonic A/B Slot Boot Guard
+Documentation=https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0044-rollout-and-updates.md
+After=local-fs.target
+Before=silvasonic-database-recover.service silvasonic-slot-confirm.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/local/sbin/silvasonic-slot guard
+
+# Resource Limits & QoS (ADR-0020)
+MemoryHigh=128M
+MemoryMax=192M
+CPUQuota=50%
+IOWeight=100
+OOMScoreAdjust=300
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=silvasonic-slot-guard
+
+[Install]
+WantedBy=multi-user.target
