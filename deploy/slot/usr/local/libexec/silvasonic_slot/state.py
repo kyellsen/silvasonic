@@ -120,6 +120,7 @@ class PendingTrial:
     boot_wall_s: float = 0.0
     recorders: dict[str, dict[str, Any]] = field(default_factory=dict)
     confirm_refused_reason: str | None = None
+    trial_id: str = ""
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> PendingTrial | None:
@@ -138,6 +139,9 @@ class PendingTrial:
         )
         raw_wall = data.get("boot_wall_s", 0.0)
         boot_wall_s = float(raw_wall) if isinstance(raw_wall, (int, float)) else 0.0
+        raw_armed = str(data.get("armed_at", ""))
+        raw_tid = data.get("trial_id")
+        trial_id = raw_tid if isinstance(raw_tid, str) and raw_tid else raw_armed
         return cls(
             kind=kind,
             from_slot=from_slot,
@@ -155,7 +159,7 @@ class PendingTrial:
                 data.get("bundle_sha256") if isinstance(data.get("bundle_sha256"), str) else None
             ),
             status=status,
-            armed_at=str(data.get("armed_at", "")),
+            armed_at=raw_armed,
             started_at=(
                 data.get("started_at") if isinstance(data.get("started_at"), str) else None
             ),
@@ -166,6 +170,7 @@ class PendingTrial:
                 if isinstance(data.get("confirm_refused_reason"), str)
                 else None
             ),
+            trial_id=trial_id,
         )
 
 
@@ -355,6 +360,7 @@ def append_audit_log(
     bundle_sha256: str | None,
     result: str,
     reason: str,
+    trial_id: str | None = None,
 ) -> dict[str, Any]:
     """Append one JSONL audit entry to ``data/update/update-log.jsonl`` durably."""
     log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -369,6 +375,8 @@ def append_audit_log(
         "result": result,
         "reason": reason,
     }
+    if trial_id:
+        entry["trial_id"] = trial_id
     line = (json.dumps(entry, ensure_ascii=False) + "\n").encode("utf-8")
     fd = os.open(
         log_path,

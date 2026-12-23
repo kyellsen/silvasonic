@@ -211,7 +211,7 @@ def _verify_cms_signature(
     sig_bytes: bytes,
     *,
     keyring_path: Path,
-    work_parent: Path,
+    work_parent: Path | None,
     now_utc: dt.datetime,
     clock_floor_utc: dt.datetime | None,
     clock_synced: bool,
@@ -228,10 +228,14 @@ def _verify_cms_signature(
 
     effective_time = now_utc
     floor_applied = False
-    if clock_floor_utc is not None and clock_floor_utc > effective_time:
+    # F3: apply the monotonic floor only when the clock is unsynchronized (or sync state unknown).
+    if not clock_synced and clock_floor_utc is not None and clock_floor_utc > effective_time:
         effective_time = clock_floor_utc
         floor_applied = True
     attime = int(effective_time.timestamp())
+
+    if work_parent is not None:
+        work_parent.mkdir(parents=True, exist_ok=True)
 
     with tempfile.TemporaryDirectory(dir=work_parent, prefix=".slot-verify-") as tmp:
         tmp_dir = Path(tmp)
@@ -411,6 +415,7 @@ def verify_and_read_bundle(
     now_utc: dt.datetime | None = None,
     clock_floor_utc: dt.datetime | None = None,
     clock_synced: bool = True,
+    work_dir: Path | None = None,
 ) -> ParsedBundleManifest:
     """Inspect a slot bundle archive, verify its CMS signature, and parse its manifest."""
     try:
@@ -494,7 +499,7 @@ def verify_and_read_bundle(
         manifest_bytes,
         sig_bytes,
         keyring_path=keyring_path,
-        work_parent=bundle_path.parent,
+        work_parent=work_dir,
         now_utc=effective_now,
         clock_floor_utc=clock_floor_utc,
         clock_synced=clock_synced,

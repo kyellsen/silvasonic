@@ -95,6 +95,17 @@ ALL_WRITE_KILL_POINTS: tuple[str, ...] = (
     "step10.after_prune_set_aside",
 )
 
+#: Ordered registry of guard recovery and finalization write kill-hook points (Review 4 F9).
+GUARD_WRITE_KILL_POINTS: tuple[str, ...] = (
+    "guard.after_recovery_log_before_state",
+    "guard.after_recovery_state",
+    "guard.commit.before_state_confirmed",
+    "guard.commit.after_state_confirmed",
+    "guard.finalize.after_log_append_before_state",
+    "guard.finalize.after_log_append",
+    "guard.finalize.after_prune_set_aside",
+)
+
 
 class SlotRefusalError(RuntimeError):
     """Structured precondition or policy refusal raised BEFORE any write."""
@@ -133,6 +144,7 @@ class SwitcherConfig:
     systemd_io_runner: CommandRunner | None = None
     slot_bin_path: Path = Path("/usr/local/sbin/silvasonic-slot")
     running_slot_metadata: Callable[[], tuple[str | None, str | None]] | None = None
+    running_slot_schema_head: Callable[[], int | None] | None = None
     notice_sink: Callable[[str], None] | None = None
     recording_timeout_s: float = DEFAULT_RECORDING_TIMEOUT_S
     confirm_timeout_s: float = DEFAULT_CONFIRM_TIMEOUT_S
@@ -193,15 +205,56 @@ def _default_free_space_bytes(path: Path) -> int:
 
 
 def _default_is_clock_synced() -> bool:
-    proc = subprocess.run(
-        ["timedatectl", "show", "-p", "NTPSynchronized", "--value"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            ["timedatectl", "show", "-p", "NTPSynchronized", "--value"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return False
     if proc.returncode == 0:
         return proc.stdout.strip().lower() == "yes"
     return False
+
+
+def _default_running_slot_schema_head() -> int | None:
+    """Resolve the running slot's expected SQLite schema head from its own release (F4)."""
+    current = Path("/opt/silvasonic/current")
+    manifest_path = current / "manifest.json"
+    if manifest_path.is_file():
+        with contextlib.suppress(OSError, UnicodeDecodeError, json.JSONDecodeError):
+            doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(doc, dict):
+                for key in ("schema_head", "min_schema_version"):
+                    val = doc.get(key)
+                    if isinstance(val, int) and not isinstance(val, bool) and val >= 1:
+                        return val
+    venv_py = current / "venv" / "bin" / "python"
+    if venv_py.is_file():
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            proc = subprocess.run(
+                [
+                    str(venv_py),
+                    "-I",
+                    "-B",
+                    "-c",
+                    (
+                        "from silvasonic.core.database.schema import migrations; "
+                        "print(max((m.version for m in migrations()), default=0))"
+                    ),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=15.0,
+            )
+            if proc.returncode == 0:
+                raw = proc.stdout.strip()
+                if raw.isdigit() and int(raw) >= 1:
+                    return int(raw)
+    return None
 
 
 def _default_running_slot_metadata() -> tuple[str | None, str | None]:
@@ -361,6 +414,11 @@ class SlotSwitcher:
             return self._cfg.running_slot_metadata()
         return _default_running_slot_metadata()
 
+    def _running_schema_head(self) -> int | None:
+        if self._cfg.running_slot_schema_head is not None:
+            return self._cfg.running_slot_schema_head()
+        return _default_running_slot_schema_head()
+
     def _emit_notice(self, message: str) -> None:
         if self._cfg.notice_sink is not None:
             self._cfg.notice_sink(message)
@@ -476,16 +534,49 @@ class SlotSwitcher:
             )
         return snapshot
 
-    def _capture_recorders_for_trial(self) -> dict[str, dict[str, Any]]:
-        """Snapshot current Recorder states (recording or standby+reason) before reboot."""
+    def _capture_recorders_for_trial(
+        self, expected_release: str | None
+    ) -> dict[str, dict[str, Any]]:
+        """Snapshot recording / standby-with-reason Recorders at activation time (Review 4 F8).
+
+        Stopped Recorders are omitted so the trial does not demand them. If at least
+        one microphone unit is switched on (active) and zero Recorders are recording,
+        refuses with ``recorders_not_recording`` just as ``install`` does.
+        """
         rc = load_recorder_check()
         snapshot: dict[str, dict[str, Any]] = {}
+        switched_on_count = 0
+        recording_count = 0
         for inst in self._env.list_recorder_instances():
+            unit = f"silvasonic-recorder@{inst}.service"
+            if not self._env.is_unit_active(unit):
+                continue
+            switched_on_count += 1
             doc, _st, _err = self._env.read_and_validate_status(
                 self._env.recorder_status_path(inst), inst
             )
             pre = rc.capture_pre_switch_state(doc)
-            snapshot[inst] = {"state": pre.state, "reason": pre.reason}
+            if pre.state == "recording" and doc is not None:
+                if expected_release is not None:
+                    pid = self._env.unit_main_pid(unit)
+                    exe = self._env.read_proc_exe(pid)
+                    if not self._env.exe_in_release(exe, expected_release):
+                        continue
+                    ok, _reason, _obs = rc.evaluate_recorder_status(
+                        doc, expected_release=expected_release, switch_wall_s=None, before=None
+                    )
+                    if not ok:
+                        continue
+                recording_count += 1
+                snapshot[inst] = {"state": "recording", "reason": None}
+            elif pre.state == "standby" and pre.reason:
+                snapshot[inst] = {"state": "standby", "reason": pre.reason}
+        if switched_on_count > 0 and recording_count < 1:
+            raise SlotRefusalError(
+                "recorders_not_recording",
+                "zero Recorders are currently recording while a microphone is switched on; "
+                "refusing activation",
+            )
         return snapshot
 
     def _check_models_on_data(self, models: tuple[Any, ...]) -> None:
@@ -605,11 +696,19 @@ class SlotSwitcher:
                 return True
         return False
 
+    def _has_recovery_log_entry(self, *, result: str, trial_id: str) -> bool:
+        """Return True iff ``update-log.jsonl`` already logged this guard recovery (F9)."""
+        for entry in read_audit_log(self._cfg.log_path):
+            if entry.get("result") == result and entry.get("trial_id") == trial_id:
+                return True
+        return False
+
     def _finalize_step10(self, state: SlotState, *, now_iso: str, by_guard: bool) -> None:
-        """Complete Step 10 log append (idempotently) and set-aside pruning durably (F6)."""
+        """Complete Step 10 log append (idempotently) and set-aside pruning durably (F6/F9)."""
         fin = state.pending_finalize
         if fin is None:
             return
+        prefix = "guard.finalize" if by_guard else "step10"
         ts = fin.timestamp or now_iso
         if not fin.log_written:
             if not self._has_confirmed_log_entry(
@@ -632,21 +731,34 @@ class SlotSwitcher:
                     result="confirmed",
                     reason=reason,
                 )
-            if not by_guard:
-                self._hit_kill_hook("step10.after_log_append_before_state")
+            self._hit_kill_hook(f"{prefix}.after_log_append_before_state")
             fin.log_written = True
             state.last_updated_at = now_iso
             write_state_durable(self._cfg.state_path, state)
-            if not by_guard:
-                self._hit_kill_hook("step10.after_log_append")
+            self._hit_kill_hook(f"{prefix}.after_log_append")
         if not fin.pruned:
-            self._env.prune_set_aside()
+            try:
+                self._env.prune_set_aside()
+            except Exception as exc:
+                # Review 4 F6: a failed prune is logged and does NOT abort confirmation.
+                with contextlib.suppress(OSError):
+                    append_audit_log(
+                        self._cfg.log_path,
+                        timestamp=utc_now_iso(self._now_utc()),
+                        from_slot=fin.from_slot,
+                        to_slot=fin.to_slot,
+                        from_release=fin.from_release,
+                        to_release=fin.to_release,
+                        bundle_name=fin.bundle_name,
+                        bundle_sha256=fin.bundle_sha256,
+                        result="prune_set_aside_failed",
+                        reason=str(exc),
+                    )
             fin.pruned = True
         state.pending_finalize = None
         state.last_updated_at = now_iso
         write_state_durable(self._cfg.state_path, state)
-        if not by_guard:
-            self._hit_kill_hook("step10.after_prune_set_aside")
+        self._hit_kill_hook(f"{prefix}.after_prune_set_aside")
 
     def install(self, bundle_path: Path, *, allow_downgrade: bool = False) -> dict[str, Any]:
         """Execute steps 1 to 5 of ADR-0044 §5.4: check, mark writing, stream, machine-id, mark."""
@@ -676,6 +788,7 @@ class SlotSwitcher:
                 now_utc=self._now_utc(),
                 clock_floor_utc=clock_floor,
                 clock_synced=self._is_clock_synced(),
+                work_dir=self._cfg.run_dir,
             )
         except BundleVerificationError as exc:
             raise SlotRefusalError(exc.code, str(exc), details=exc.details) from exc
@@ -940,7 +1053,9 @@ class SlotSwitcher:
                 "once confirmed, command-line rollback to the previous slot is refused until AB6"
             )
 
-        recorders = self._capture_recorders_for_trial()
+        meta_release, _meta_built_at = self._running_metadata()
+        running_release = running_rec.release or meta_release
+        recorders = self._capture_recorders_for_trial(running_release)
         now = self._now_utc()
         state.pending_trial = PendingTrial(
             kind=trial_kind,
@@ -955,6 +1070,7 @@ class SlotSwitcher:
             started_at=None,
             boot_wall_s=now.timestamp(),
             recorders=recorders,
+            trial_id=secrets.token_hex(8),
         )
         state.last_updated_at = utc_now_iso(now)
         write_state_durable(
@@ -1087,6 +1203,7 @@ class SlotSwitcher:
         now = self._now_utc()
         now_iso = utc_now_iso(now)
         meta_release, meta_built_at = self._running_metadata()
+        meta_schema_head = self._running_schema_head()
 
         if decision.update_state and data_mounted:
             if state is None:
@@ -1115,6 +1232,8 @@ class SlotSwitcher:
                     slots_init[booted.slot].release = meta_release
                 if meta_built_at is not None:
                     slots_init[booted.slot].built_at = meta_built_at
+                if meta_schema_head is not None:
+                    slots_init[booted.slot].schema_head = meta_schema_head
                 state = SlotState(
                     confirmed_slot=inferred_confirmed,
                     slots=slots_init,
@@ -1126,6 +1245,8 @@ class SlotSwitcher:
                     state.slots[booted.slot].release = meta_release
                 if state.slots[booted.slot].built_at is None and meta_built_at is not None:
                     state.slots[booted.slot].built_at = meta_built_at
+                if state.slots[booted.slot].schema_head is None and meta_schema_head is not None:
+                    state.slots[booted.slot].schema_head = meta_schema_head
             old_pending = state.pending_trial
 
             if decision.mark_trial_started:
@@ -1148,6 +1269,7 @@ class SlotSwitcher:
                         boot_wall_s=now.timestamp(),
                         recorders={},
                         confirm_refused_reason=decision.confirm_refused_reason,
+                        trial_id=secrets.token_hex(8),
                     )
                 state.last_updated_at = now_iso
                 write_state_durable(
@@ -1173,9 +1295,14 @@ class SlotSwitcher:
                 )
                 log_bundle_name = old_pending.bundle_name if old_pending is not None else None
                 log_bundle_sha = old_pending.bundle_sha256 if old_pending is not None else None
+                log_trial_id = (
+                    (old_pending.trial_id or old_pending.armed_at)
+                    if old_pending is not None
+                    else None
+                )
 
                 if decision.action == "commit_completed_by_guard":
-                    # Track via pending_finalize so even a kill mid-guard completes log+prune (F6).
+                    # Use pending_finalize so a kill mid-guard still completes log+prune (F6/F9).
                     state.confirmed_slot = booted.slot
                     rec = state.slots[booted.slot]
                     rec.status = "confirmed"
@@ -1193,27 +1320,39 @@ class SlotSwitcher:
                         pruned=False,
                     )
                     state.last_updated_at = now_iso
-                    write_state_durable(self._cfg.state_path, state)
+                    write_state_durable(
+                        self._cfg.state_path,
+                        state,
+                        kill_hook=self._kill_hook,
+                        before_point="guard.commit.before_state_confirmed",
+                        after_point="guard.commit.after_state_confirmed",
+                    )
                     self._finalize_step10(state, now_iso=now_iso, by_guard=True)
                 else:
-                    # Append audit log BEFORE clearing pending_trial so a kill never loses it (F6).
+                    # Append recovery audit log idempotently by trial_id BEFORE clearing state (F9).
                     if decision.action in (
                         "trial_never_started",
                         "trial_fallback",
                         "state_followed_autoboot",
                     ):
-                        append_audit_log(
-                            self._cfg.log_path,
-                            timestamp=now_iso,
-                            from_slot=log_from_slot,
-                            to_slot=log_to_slot,
-                            from_release=log_from_release,
-                            to_release=log_to_release,
-                            bundle_name=log_bundle_name,
-                            bundle_sha256=log_bundle_sha,
-                            result=decision.action,
-                            reason=decision.reason,
+                        already_logged = log_trial_id is not None and self._has_recovery_log_entry(
+                            result=decision.action, trial_id=log_trial_id
                         )
+                        if not already_logged:
+                            append_audit_log(
+                                self._cfg.log_path,
+                                timestamp=now_iso,
+                                from_slot=log_from_slot,
+                                to_slot=log_to_slot,
+                                from_release=log_from_release,
+                                to_release=log_to_release,
+                                bundle_name=log_bundle_name,
+                                bundle_sha256=log_bundle_sha,
+                                result=decision.action,
+                                reason=decision.reason,
+                                trial_id=log_trial_id,
+                            )
+                        self._hit_kill_hook("guard.after_recovery_log_before_state")
                     if decision.new_confirmed_slot is not None:
                         state.confirmed_slot = decision.new_confirmed_slot
                         rec = state.slots[decision.new_confirmed_slot]
@@ -1222,7 +1361,12 @@ class SlotSwitcher:
                     if decision.clear_pending_trial:
                         state.pending_trial = None
                     state.last_updated_at = now_iso
-                    write_state_durable(self._cfg.state_path, state)
+                    write_state_durable(
+                        self._cfg.state_path,
+                        state,
+                        kill_hook=self._kill_hook,
+                        after_point="guard.after_recovery_state",
+                    )
 
         if (
             decision.prune_set_aside
@@ -1302,7 +1446,9 @@ class SlotSwitcher:
             or (slot_rec.release if slot_rec is not None and slot_rec.release else None)
             or ""
         )
-        expected_schema = slot_rec.schema_head if slot_rec is not None else None
+        expected_schema = (
+            slot_rec.schema_head if slot_rec is not None else None
+        ) or self._running_schema_head()
         boot_wall_s = pending.boot_wall_s if pending is not None else time.time() - 5.0
         pre_recorders = pending.recorders if pending is not None else {}
         refused_reason = pending.confirm_refused_reason if pending is not None else None

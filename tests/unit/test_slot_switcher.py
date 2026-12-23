@@ -28,7 +28,7 @@ SLOT_ROOT = ROOT / "deploy" / "slot"
 SLOT_LIB = SLOT_ROOT / "usr" / "local" / "libexec"
 SLOT_BIN = SLOT_ROOT / "usr" / "local" / "sbin" / "silvasonic-slot"
 SCRIPTS_DIR = ROOT / "scripts"
-STATION_APPLICATION_ID = 0x53494C56
+STATION_APPLICATION_ID = 0x5356534E
 
 for _p in (SLOT_LIB, SCRIPTS_DIR):
     if str(_p) not in sys.path:
@@ -1054,6 +1054,7 @@ class TestFullUpdateRollbackAndKillHook:
                 assert booted.slot == "a"
                 assert h.boot_backend.default_slot() == "a"
                 assert guard_res["action"] in ("trial_never_started", "trial_fallback")
+                h.set_recorder("mic0", release="0.13.0+11111111", state="recording")
                 sw.activate()
                 h.boot_backend.simulate_boot()
                 sw.guard()
@@ -1734,6 +1735,7 @@ class TestConfirmationAndTable2Failures:
             seen_timeouts.append(float(kwargs["timeout_s"]))
             return real_verify(**kwargs)
 
+        monkeypatch.setattr(confirm_mod.time, "monotonic", lambda: 1000.0)
         monkeypatch.setattr(rc, "verify_recorder_after_switch", spy_verify)
         sw = h.make_switcher(recording_timeout_s=0.05, confirm_timeout_s=0.2)
         confirm_mod.run_confirmation(
@@ -2468,17 +2470,15 @@ class TestConfirmationAndTable2Failures:
             sw.guard()
             # Trial fails and falls back to slot A.
             h.boot_backend.simulate_boot()
-            h.kill_at = point
-            sw_kill = h.make_switcher()
+            h.active_kill_point = point
             with pytest.raises(SwitcherKilledError) as exc:
-                sw_kill.guard()
+                sw.guard()
             assert exc.value.point == point
 
             # Next boot recovers cleanly without duplicating trial_fallback in update-log.jsonl.
-            h.kill_at = None
-            sw_rec = h.make_switcher()
-            sw_rec.guard()
-            fb_logs = [e for e in sw_rec.log() if e["result"] == "trial_fallback"]
+            h.active_kill_point = None
+            sw.guard()
+            fb_logs = [e for e in sw.log() if e["result"] == "trial_fallback"]
             assert len(fb_logs) == 1, f"{point}: expected 1 trial_fallback log, got {fb_logs}"
             st = json.loads(h.state_path.read_text("utf-8"))
             assert st["pending_trial"] is None
@@ -2499,27 +2499,24 @@ class TestConfirmationAndTable2Failures:
             sw.guard()
             h.set_recorder("mic0", release="0.14.0+22222222")
             # Kill right after autoboot commit (Step 9) so guard must complete the commit.
-            h.kill_at = "step9.after_autoboot_commit"
+            h.active_kill_point = "step9.after_autoboot_commit"
             with pytest.raises(SwitcherKilledError):
-                h.make_switcher().confirm()
+                sw.confirm()
 
             # Next boot runs guard, which is killed at `point`.
             h.boot_backend.simulate_boot()
-            h.kill_at = point
+            h.active_kill_point = point
             with pytest.raises(SwitcherKilledError) as exc:
-                h.make_switcher().guard()
+                sw.guard()
             assert exc.value.point == point
 
             # Subsequent boot finishes recovery cleanly: confirmed once, pruned >= 1, no pending.
-            h.kill_at = None
-            sw_done = h.make_switcher()
-            sw_done.guard()
+            h.active_kill_point = None
+            sw.guard()
             st = json.loads(h.state_path.read_text("utf-8"))
             assert st["confirmed_slot"] == "b"
             assert st["pending_finalize"] is None
-            conf_logs = [
-                e for e in sw_done.log() if e["result"] == "confirmed" and e["to_slot"] == "b"
-            ]
+            conf_logs = [e for e in sw.log() if e["result"] == "confirmed" and e["to_slot"] == "b"]
             assert len(conf_logs) == 1, f"{point}: expected 1 confirmed log, got {conf_logs}"
             assert h.pruned_set_aside_calls >= 1
 

@@ -13,6 +13,7 @@ Before=shutdown.target
 
 [Service]
 Type=oneshot
+Environment=PYTHONDONTWRITEBYTECODE=1
 ExecStart=/usr/local/sbin/silvasonic-slot deadline --mode force
 
 # Resource Limits & QoS (ADR-0020)

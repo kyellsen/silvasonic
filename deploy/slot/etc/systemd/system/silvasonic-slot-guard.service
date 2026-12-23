@@ -14,6 +14,7 @@ Before=silvasonic-database-recover.service silvasonic-slot-confirm.service
 [Service]
 Type=oneshot
 RemainAfterExit=yes
+Environment=PYTHONDONTWRITEBYTECODE=1
 ExecStart=/usr/local/sbin/silvasonic-slot guard
 
 # Resource Limits & QoS (ADR-0020)

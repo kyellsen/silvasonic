@@ -18,10 +18,14 @@ Enforces the two time limits starting after ``local-fs.target``:
 
 from __future__ import annotations
 
+import grp
 import importlib.util
 import json
 import os
+import pwd
+import secrets
 import sqlite3
+import stat
 import subprocess
 import time
 import urllib.error
@@ -40,8 +44,43 @@ RECORDING_CONFIG_MARGIN_S = 60.0
 #: Base Check 2 station health timeout (seconds, ADR-0044 §5.5).
 DEFAULT_CONFIRM_TIMEOUT_S = 600.0
 
-#: Station SQLite ``PRAGMA application_id`` (``"SILV"``).
-STATION_APPLICATION_ID = 0x53494C56
+#: Station SQLite ``PRAGMA application_id`` (``"SVSN"``, matches ``core.database.schema``).
+STATION_APPLICATION_ID = 0x5356534E
+
+#: Hardening and QoS directives mirrored from ``silvasonic-database-migrate.service`` (F6).
+_TRANSIENT_MIGRATE_PROPERTY_KEYS: tuple[str, ...] = (
+    "MemoryHigh",
+    "MemoryMax",
+    "CPUQuota",
+    "IOWeight",
+    "OOMScoreAdjust",
+    "Nice",
+    "NoNewPrivileges",
+    "PrivateTmp",
+    "ProtectSystem",
+    "ProtectHome",
+    "ProtectKernelTunables",
+    "ProtectKernelModules",
+    "ProtectKernelLogs",
+    "ProtectControlGroups",
+    "ProtectClock",
+    "LockPersonality",
+    "RestrictSUIDSGID",
+    "RestrictRealtime",
+    "RestrictNamespaces",
+    "CapabilityBoundingSet",
+    "AmbientCapabilities",
+    "DevicePolicy",
+    "MemoryDenyWriteExecute",
+    "PrivateNetwork",
+    "IPAddressDeny",
+    "RestrictAddressFamilies",
+    "InaccessiblePaths",
+)
+
+#: Default timeout (seconds) for transient set-aside database pruning.
+_DB_PRUNE_TIMEOUT_S = 60.0
+_DB_PRUNE_TIMEOUT_START_S = 65
 
 _RECORDER_CHECK_CACHE: Any | None = None
 
@@ -205,13 +244,161 @@ def read_station_db_schema_version(db_path: Path) -> int | None:
         raise DatabaseReadError(f"cannot read station database at {db_path}: {exc}") from exc
 
 
+def _parse_service_directives(unit_text: str) -> dict[str, list[str]]:
+    directives: dict[str, list[str]] = {}
+    in_service = False
+    for raw in unit_text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith(("#", ";")):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            in_service = line == "[Service]"
+            continue
+        if in_service and "=" in line:
+            k, v = line.split("=", 1)
+            directives.setdefault(k.strip(), []).append(v.strip())
+    return directives
+
+
+def _resolve_db_owner(db_path: Path) -> tuple[str, str]:
+    """Resolve the non-root ``(user, group)`` owning ``db_path`` (F6, matches ``install.py``)."""
+    try:
+        st = os.lstat(db_path)
+    except OSError as exc:
+        raise RuntimeError(f"cannot stat database file {db_path}: {exc}") from exc
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise RuntimeError(f"refusing symlink or non-regular database file: {db_path}")
+    if st.st_uid == 0:
+        raise RuntimeError(
+            f"database file {db_path} is owned by root (uid 0); refusing to prune as root"
+        )
+    try:
+        user_name = pwd.getpwuid(st.st_uid).pw_name
+    except KeyError:
+        user_name = "silvasonic"
+    if user_name == "root":
+        raise RuntimeError(f"database file {db_path} resolves to user 'root'; refusing")
+    try:
+        group_name = grp.getgrgid(st.st_gid).gr_name
+    except KeyError:
+        group_name = "silvasonic"
+    return user_name, group_name
+
+
+def build_set_aside_prune_cmd(
+    *,
+    release_dir: Path,
+    data_root: Path,
+    db_path: Path,
+    timeout_start_s: int = _DB_PRUNE_TIMEOUT_START_S,
+) -> list[str]:
+    """Build a ``systemd-run`` command to prune set-aside DBs as DB owner with ``-I -B`` (F6)."""
+    venv_python = release_dir / "venv" / "bin" / "python"
+    if not venv_python.is_file():
+        raise RuntimeError(f"release venv python missing at {venv_python}")
+    user_name, group_name = _resolve_db_owner(db_path)
+
+    unit_file = (
+        release_dir
+        / "deploy"
+        / "native"
+        / "stage2"
+        / "systemd"
+        / "silvasonic-database-migrate.service"
+    )
+    directives: dict[str, list[str]] = {}
+    if unit_file.is_file() and not unit_file.is_symlink():
+        directives = _parse_service_directives(unit_file.read_text(encoding="utf-8"))
+
+    prop_args: list[str] = [
+        "-p",
+        f"User={user_name}",
+        "-p",
+        f"Group={group_name}",
+    ]
+    db_dir_str = str(db_path.parent)
+    protect_home_override = (
+        "read-only" if db_dir_str.startswith(("/home/", "/var/home/", "/root/")) else "yes"
+    )
+    for key in _TRANSIENT_MIGRATE_PROPERTY_KEYS:
+        if key == "ProtectHome":
+            val = (
+                protect_home_override
+                if protect_home_override != "yes"
+                else directives.get("ProtectHome", ["yes"])[-1]
+            )
+            prop_args.extend(["-p", f"ProtectHome={val}"])
+        elif key in directives:
+            for val in directives[key]:
+                prop_args.extend(["-p", f"{key}={val}"])
+    if "NoNewPrivileges" not in directives:
+        prop_args.extend(["-p", "NoNewPrivileges=yes"])
+    if "PrivateTmp" not in directives:
+        prop_args.extend(["-p", "PrivateTmp=yes"])
+    if "ProtectSystem" not in directives:
+        prop_args.extend(["-p", "ProtectSystem=strict"])
+    if "PrivateNetwork" not in directives:
+        prop_args.extend(["-p", "PrivateNetwork=yes"])
+    if "IOWeight" not in directives:
+        prop_args.extend(["-p", "IOWeight=50"])
+    if "OOMScoreAdjust" not in directives:
+        prop_args.extend(["-p", "OOMScoreAdjust=300"])
+
+    prop_args.extend(
+        [
+            "-p",
+            f"ReadWritePaths={db_path.parent}",
+            "-p",
+            "SyslogIdentifier=silvasonic-database-migrate",
+            "-p",
+            f"TimeoutStartSec={max(int(timeout_start_s), 1)}s",
+        ]
+    )
+
+    env_args = [
+        "-E",
+        "PYTHONUNBUFFERED=1",
+        "-E",
+        "PYTHONDONTWRITEBYTECODE=1",
+        "-E",
+        f"SILVASONIC_DATA_ROOT={data_root}",
+        "-E",
+        "SILVASONIC_DEVELOPMENT_MODE=false",
+    ]
+
+    unit_name = f"silvasonic-database-prune-set-aside-{os.getpid()}-{secrets.token_hex(3)}.service"
+    return [
+        "systemd-run",
+        "--wait",
+        "--pipe",
+        "--collect",
+        "--quiet",
+        "--service-type=oneshot",
+        f"--unit={unit_name}",
+        "--description=Silvasonic Set-Aside Database Pruning",
+        *prop_args,
+        *env_args,
+        "--",
+        str(venv_python),
+        "-I",
+        "-B",
+        "-m",
+        "silvasonic.core.database.migrate",
+        "--prune-set-aside",
+        "--database",
+        str(db_path),
+    ]
+
+
 def build_default_confirmation_environment(
     *,
     data_dir: Path = Path("/data"),
     identity_dir: Path = Path("/etc/silvasonic"),
     runtime_dir: Path = Path("/run/silvasonic"),
+    release_dir: Path = Path("/opt/silvasonic/current"),
     api_health_url: str = "http://127.0.0.1:8000/api/v1/health",
     gateway_url: str = "http://127.0.0.1:80/",
+    prune_runner: Callable[[list[str]], subprocess.CompletedProcess[str]] | None = None,
 ) -> ConfirmationEnvironment:
     """Create a real-Linux :class:`ConfirmationEnvironment` for Raspberry Pi 5 stations."""
     data_root = data_dir / "silvasonic"
@@ -357,20 +544,32 @@ def build_default_confirmation_environment(
         return doc, st, None
 
     def _prune_set_aside() -> None:
-        venv_py = Path("/opt/silvasonic/current/venv/bin/python")
-        if venv_py.is_file() and db_path.is_file():
-            subprocess.run(
-                [
-                    str(venv_py),
-                    "-m",
-                    "silvasonic.core.database.migrate",
-                    "--prune-set-aside",
-                    "--database",
-                    str(db_path),
-                ],
-                capture_output=True,
-                check=False,
-            )
+        venv_py = release_dir / "venv" / "bin" / "python"
+        if not db_path.is_file():
+            return
+        if not venv_py.is_file():
+            raise RuntimeError(f"release venv python missing at {venv_py}")
+        cmd = build_set_aside_prune_cmd(
+            release_dir=release_dir,
+            data_root=data_root,
+            db_path=db_path,
+        )
+        try:
+            if prune_runner is not None:
+                proc = prune_runner(cmd)
+            else:
+                proc = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=_DB_PRUNE_TIMEOUT_S,
+                )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise RuntimeError(f"set-aside prune execution error: {exc}") from exc
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "").strip() or f"exit {proc.returncode}"
+            raise RuntimeError(f"set-aside prune failed (rc={proc.returncode}): {detail}")
 
     return ConfirmationEnvironment(
         is_data_mounted=lambda: _is_mount(data_dir),
@@ -432,10 +631,21 @@ def run_confirmation(
             ok=False, reason=f"partition topology invalid: {topo_reason}", failed_check="topology"
         )
 
-    # Check 1: Recording again within 120 s (or Recorder wait + 60 s) via recorder_check.py (F14a).
+    # Check 1: Recording again within 120 s (or Recorder wait + 60 s), counted from
+    # start_monotonic as ONE shared limit across all Recorders (ADR §5.5, F14a, Review 4 F1).
     rc = load_recorder_check()
     instances = sorted(pre_switch_recorders.keys()) or env.list_recorder_instances()
-    for inst in instances:
+    ordered_instances = sorted(
+        (
+            (
+                compute_recording_timeout_s(recording_timeout_s, [env.recorder_config_path(inst)]),
+                inst,
+            )
+            for inst in instances
+        ),
+        key=lambda item: (item[0], item[1]),
+    )
+    for eff_timeout, inst in ordered_instances:
         before_raw = pre_switch_recorders.get(inst)
         before_state = (
             rc.PreSwitchRecorderState(
@@ -445,8 +655,7 @@ def run_confirmation(
             if isinstance(before_raw, dict)
             else None
         )
-        cfg_path = env.recorder_config_path(inst)
-        eff_timeout = compute_recording_timeout_s(recording_timeout_s, [cfg_path])
+        remaining_s = max(0.0, start_monotonic + eff_timeout - time.monotonic())
         ok, rec_reason, _rec_ts, _obs = rc.verify_recorder_after_switch(
             unit=f"silvasonic-recorder@{inst}.service",
             instance_id=inst,
@@ -454,7 +663,7 @@ def run_confirmation(
             expected_release=expected_release,
             before_mtime_ns=0,
             switch_wall_s=boot_wall_s,
-            timeout_s=eff_timeout,
+            timeout_s=remaining_s,
             is_unit_active=env.is_unit_active,
             unit_main_pid=env.unit_main_pid,
             read_proc_exe=env.read_proc_exe,
@@ -531,7 +740,16 @@ def run_confirmation(
                 return ConfirmationOutcome(
                     ok=False, reason=str(exc), failed_check="database_unreadable"
                 )
-            if expected_schema_head is not None and db_ver != expected_schema_head:
+            if expected_schema_head is None:
+                return ConfirmationOutcome(
+                    ok=False,
+                    reason=(
+                        "expected schema_head for trial slot is unknown; "
+                        "refusing to commit without schema check"
+                    ),
+                    failed_check="schema_version",
+                )
+            if db_ver != expected_schema_head:
                 last_reason = (
                     f"database schema version {db_ver!r} != image head {expected_schema_head}"
                 )
