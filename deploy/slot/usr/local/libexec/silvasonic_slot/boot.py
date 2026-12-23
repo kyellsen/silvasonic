@@ -26,9 +26,11 @@ from .autoboot import (
     AutobootState,
     SlotId,
     autoboot_content_for_slot,
+    inspect_autoboot_fat_image,
     inspect_autoboot_file,
     other_slot,
     repair_autoboot_file,
+    write_autoboot_fat_image_in_place,
     write_autoboot_in_place,
 )
 
@@ -190,9 +192,14 @@ class Pi5FirmwareBootBackend(BootBackend):
             self._runner(["umount", str(self._mountpoint)])
 
     def inspect_autoboot(self) -> AutobootState:
-        """Mount ``bootsel`` read-only, inspect ``autoboot.txt``, and unmount."""
-        with self._mount_bootsel(writable=False) as mnt:
-            return inspect_autoboot_file(mnt / "autoboot.txt")
+        """Read ``autoboot.txt`` from ``bootsel`` (directly from FAT when unmounted, else RO)."""
+        if not self._manage_mounts:
+            return inspect_autoboot_file(self._mountpoint / "autoboot.txt")
+        try:
+            return inspect_autoboot_fat_image(self._bootsel_device)
+        except AutobootError:
+            with self._mount_bootsel(writable=False) as mnt:
+                return inspect_autoboot_file(mnt / "autoboot.txt")
 
     def default_slot(self) -> SlotId | None:
         """Return the slot currently named by ``[all]`` in ``autoboot.txt``."""
@@ -221,7 +228,13 @@ class Pi5FirmwareBootBackend(BootBackend):
             raise BootBackendError(f"reboot '0 tryboot' failed: {proc.stderr.strip()}")
 
     def commit(self, slot: SlotId) -> None:
-        """Overwrite ``autoboot.txt`` in place after verifying current boot is a trial of slot."""
+        """Overwrite ``autoboot.txt`` in place after verifying current boot is a trial of slot.
+
+        When ``manage_mounts=True`` (real unmounted ``bootsel`` FAT32 partition or image),
+        writes the 64-byte data sector directly in place via
+        :func:`write_autoboot_fat_image_in_place` so exactly one 512-byte sector changes
+        without mounting VFAT writable or touching directory timestamps (F9, ADR-0044 §5.4).
+        """
         booted = self.booted_slot()
         if not booted.is_trial or booted.slot != slot:
             raise BootBackendError(
@@ -229,8 +242,10 @@ class Pi5FirmwareBootBackend(BootBackend):
                 f"slot={booted.slot!r} is_trial={booted.is_trial}"
             )
         try:
-            with self._mount_bootsel(writable=True) as mnt:
-                write_autoboot_in_place(mnt / "autoboot.txt", slot)
+            if not self._manage_mounts:
+                write_autoboot_in_place(self._mountpoint / "autoboot.txt", slot)
+            else:
+                write_autoboot_fat_image_in_place(self._bootsel_device, slot)
         except AutobootError as exc:
             raise BootBackendError(str(exc)) from exc
 

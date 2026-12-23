@@ -244,6 +244,32 @@ def _locate_fat_autoboot_offset(fd: int) -> int:
     return data_offset
 
 
+def inspect_autoboot_fat_image(image_path: Path) -> AutobootState:
+    """Read ``AUTOBOOT.TXT`` directly from an unmounted FAT image/device without mounting."""
+    try:
+        fd = os.open(image_path, os.O_RDONLY | os.O_CLOEXEC)
+    except OSError as exc:
+        raise AutobootError(f"cannot open FAT image {image_path}: {exc}") from exc
+    try:
+        try:
+            offset = _locate_fat_autoboot_offset(fd)
+        except AutobootError as exc:
+            if "not found in FAT root directory" in str(exc):
+                return "missing"
+            if "size is" in str(exc):
+                return "garbage"
+            raise
+        raw = os.pread(fd, AUTOBOOT_BYTE_LEN, offset)
+    finally:
+        os.close(fd)
+    parsed = parse_autoboot_bytes(raw)
+    if parsed == "a":
+        return "valid_a"
+    if parsed == "b":
+        return "valid_b"
+    return "garbage"
+
+
 def write_autoboot_fat_image_in_place(image_path: Path, slot: SlotId) -> int:
     """Overwrite ``AUTOBOOT.TXT`` inside a FAT image in place, touching exactly one sector.
 

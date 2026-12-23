@@ -138,4 +138,14 @@ def validate_slot_root_units(slot_root: Path) -> list[str]:
                     "outer deadline service must invoke forced reboot (--mode force / --force)"
                 )
 
+        if unit_name == "silvasonic-slot-confirm.service":
+            failure_actions = [v.lower() for v in unit_sec.get("FailureAction", ())]
+            if any("reboot" in act for act in failure_actions):
+                exec_conds = svc_sec.get("ExecCondition", [])
+                if not any("chosen/bootloader/tryboot" in cmd for cmd in exec_conds):
+                    issues.append(
+                        "confirm unit with FailureAction=reboot must gate on trial boot via "
+                        "ExecCondition= checking chosen/bootloader/tryboot"
+                    )
+
     return issues

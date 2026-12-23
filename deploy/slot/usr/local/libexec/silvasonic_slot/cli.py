@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
+import subprocess
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -17,6 +19,7 @@ from .boot import (
     BootBackendError,
     Pi5FirmwareBootBackend,
 )
+from .bundle import BundleVerificationError, stream_decompress_member_to_device
 from .confirm import (
     DEFAULT_CONFIRM_TIMEOUT_S,
     DEFAULT_RECORDING_TIMEOUT_S,
@@ -115,7 +118,21 @@ def _build_parser() -> argparse.ArgumentParser:
         required=True,
         help="normal (plain reboot) or force (systemctl reboot --force).",
     )
+
+    p_stream = sub.add_parser(
+        "stream-image",
+        help="Internal: stream one compressed bundle image into a partition (run under IOWeight).",
+    )
+    p_stream.add_argument("--bundle", type=Path, required=True)
+    p_stream.add_argument("--member", required=True)
+    p_stream.add_argument("--target", type=Path, required=True)
+    p_stream.add_argument("--size", type=int, required=True)
+    p_stream.add_argument("--sha256", required=True)
     return parser
+
+
+def _default_systemd_runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(cmd, capture_output=True, text=True, check=False)
 
 
 def _build_default_switcher(args: argparse.Namespace) -> SlotSwitcher:
@@ -130,10 +147,14 @@ def _build_default_switcher(args: argparse.Namespace) -> SlotSwitcher:
             os.environ.get("SILVASONIC_SLOT_BOOTSEL_MNT", str(DEFAULT_BOOTSEL_MOUNTPOINT))
         ),
     )
+    use_systemd_run = shutil.which("systemd-run") is not None and (
+        os.environ.get("SILVASONIC_SLOT_NO_SYSTEMD_RUN", "") != "1"
+    )
     cfg = SwitcherConfig(
         platform=args.platform,
         data_dir=args.data_dir,
         keyring_path=args.keyring,
+        systemd_io_runner=_default_systemd_runner if use_systemd_run else None,
         recording_timeout_s=_env_float(
             "SILVASONIC_SLOT_RECORDING_TIMEOUT_S", DEFAULT_RECORDING_TIMEOUT_S
         ),
@@ -163,6 +184,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
     try:
+        if args.command == "stream-image":
+            stream_decompress_member_to_device(
+                args.bundle,
+                args.member,
+                args.target,
+                expected_size=args.size,
+                expected_sha256=args.sha256,
+            )
+            return EXIT_OK
         switcher = _build_default_switcher(args)
         result: Any
         if args.command == "status":
@@ -196,6 +226,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             print(f"refused ({exc.code}): {exc}", file=sys.stderr)
         return EXIT_VERIFY_FAILED if exc.code in _VERIFY_CODES else EXIT_REFUSED
+    except BundleVerificationError as exc:
+        err_payload = {"error": exc.code, "message": str(exc), "details": exc.details}
+        if args.json:
+            print(json.dumps(err_payload, indent=2, ensure_ascii=False), file=sys.stderr)
+        else:
+            print(f"verify error ({exc.code}): {exc}", file=sys.stderr)
+        return EXIT_VERIFY_FAILED
     except BootBackendError as exc:
         if args.json:
             print(json.dumps({"error": "boot_backend", "message": str(exc)}), file=sys.stderr)

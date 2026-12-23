@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import datetime as dt
 import os
+import secrets
 import shutil
 import stat
 import subprocess
@@ -25,6 +26,7 @@ from .boot import (
     SLOT_ROOT_PARTLABEL,
     BootBackend,
     BootBackendError,
+    CommandRunner,
 )
 from .bundle import (
     BundleVerificationError,
@@ -59,6 +61,9 @@ from .units import validate_slot_root_units
 
 #: Free-space factor matching ``silvasonic.core.database.migrate.SPACE_FACTOR`` (ADR-0039 §3).
 MIGRATION_SPACE_FACTOR = 3
+
+#: Analysis workers' cgroup IOWeight (1/20 of capture's IOWeight=1000, ADR-0056 §2.8, F6).
+WORKER_IO_WEIGHT = 50
 
 #: Complete ordered registry of every write kill-hook point across steps 2 to 10 (R3).
 ALL_WRITE_KILL_POINTS: tuple[str, ...] = (
@@ -119,6 +124,8 @@ class SwitcherConfig:
     free_space_bytes: Callable[[Path], int] | None = None
     is_clock_synced: Callable[[], bool] | None = None
     now_utc: Callable[[], dt.datetime] | None = None
+    systemd_io_runner: CommandRunner | None = None
+    slot_bin_path: Path = Path("/usr/local/sbin/silvasonic-slot")
     recording_timeout_s: float = DEFAULT_RECORDING_TIMEOUT_S
     confirm_timeout_s: float = DEFAULT_CONFIRM_TIMEOUT_S
 
@@ -195,6 +202,48 @@ def _partition_size_bytes(path: Path) -> int:
         return os.lseek(fd, 0, os.SEEK_END)
     finally:
         os.close(fd)
+
+
+def build_slot_write_systemd_run_cmd(
+    *,
+    slot_bin: Path,
+    bundle_path: Path,
+    member_name: str,
+    target_path: Path,
+    expected_size: int,
+    expected_sha256: str,
+) -> list[str]:
+    """Build a transient ``systemd-run`` command executing Step 3 at workers' ``IOWeight=50``."""
+    unit_name = f"silvasonic-slot-write-{os.getpid()}-{secrets.token_hex(3)}.service"
+    return [
+        "systemd-run",
+        "--wait",
+        "--pipe",
+        "--collect",
+        "--quiet",
+        "--service-type=oneshot",
+        f"--unit={unit_name}",
+        f"--description=Silvasonic A/B slot image write ({member_name})",
+        "-p",
+        f"IOWeight={WORKER_IO_WEIGHT}",
+        "-p",
+        "CPUQuota=50%",
+        "-p",
+        "OOMScoreAdjust=300",
+        "--",
+        str(slot_bin),
+        "stream-image",
+        "--bundle",
+        str(bundle_path),
+        "--member",
+        member_name,
+        "--target",
+        str(target_path),
+        "--size",
+        str(expected_size),
+        "--sha256",
+        expected_sha256,
+    ]
 
 
 class SlotSwitcher:
@@ -448,6 +497,41 @@ class SlotSwitcher:
         """Read entries from ``data/update/update-log.jsonl``."""
         return read_audit_log(self._cfg.log_path, limit=limit)
 
+    def _write_slot_image(
+        self,
+        *,
+        bundle_path: Path,
+        member_name: str,
+        target_path: Path,
+        expected_size: int,
+        expected_sha256: str,
+    ) -> None:
+        if self._cfg.systemd_io_runner is not None:
+            cmd = build_slot_write_systemd_run_cmd(
+                slot_bin=self._cfg.slot_bin_path,
+                bundle_path=bundle_path,
+                member_name=member_name,
+                target_path=target_path,
+                expected_size=expected_size,
+                expected_sha256=expected_sha256,
+            )
+            proc = self._cfg.systemd_io_runner(cmd)
+            if proc.returncode != 0:
+                detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+                raise BundleVerificationError(
+                    "image_write_failed",
+                    f"transient IOWeight={WORKER_IO_WEIGHT} write failed for {member_name}: "
+                    f"{detail}",
+                )
+            return
+        stream_decompress_member_to_device(
+            bundle_path,
+            member_name,
+            target_path,
+            expected_size=expected_size,
+            expected_sha256=expected_sha256,
+        )
+
     def install(self, bundle_path: Path, *, allow_downgrade: bool = False) -> dict[str, Any]:
         """Execute steps 1 to 5 of ADR-0044 §5.4: check, mark writing, stream, machine-id, mark."""
         # --- STEP 1: All checks before ANY write ---
@@ -562,26 +646,24 @@ class SlotSwitcher:
             after_point="step2.after_state_writing",
         )
 
-        # --- STEP 3: Stream both images, sync, read back & verify SHA-256 ---
+        # --- STEP 3: Stream both images at workers' IOWeight, sync, read back & verify SHA-256 ---
         try:
-            stream_decompress_member_to_device(
-                bundle_path,
-                "boot.img.zst",
-                boot_dev,
+            self._write_slot_image(
+                bundle_path=bundle_path,
+                member_name="boot.img.zst",
+                target_path=boot_dev,
                 expected_size=manifest.boot_size_bytes,
                 expected_sha256=manifest.boot_sha256,
             )
             self._hit_kill_hook("step3.after_boot_write")
-            # Explicit read-back verification point (already checked in stream helper, re-verify
-            # boundary cleanly for kill-hook observability).
             if hash_partition_prefix(boot_dev, manifest.boot_size_bytes) != manifest.boot_sha256:
                 raise BundleVerificationError("image_hash_mismatch", "boot partition verify failed")
             self._hit_kill_hook("step3.after_boot_verify")
 
-            stream_decompress_member_to_device(
-                bundle_path,
-                "root.img.zst",
-                root_dev,
+            self._write_slot_image(
+                bundle_path=bundle_path,
+                member_name="root.img.zst",
+                target_path=root_dev,
                 expected_size=manifest.root_size_bytes,
                 expected_sha256=manifest.root_sha256,
             )
@@ -850,12 +932,30 @@ class SlotSwitcher:
 
         if decision.update_state and data_mounted:
             if state is None:
+                if booted.is_trial:
+                    # F10 / R4: NEVER name an unpassed trial slot as confirmed_slot.
+                    file_default: SlotId | None = (
+                        "a" if ab_state == "valid_a" else ("b" if ab_state == "valid_b" else None)
+                    )
+                    inferred_confirmed: SlotId = (
+                        file_default
+                        if file_default is not None and file_default != booted.slot
+                        else other_slot(booted.slot)
+                    )
+                else:
+                    inferred_confirmed = decision.new_confirmed_slot or booted.slot
+                slots_init: dict[SlotId, SlotRecord] = {
+                    "a": SlotRecord(slot="a"),
+                    "b": SlotRecord(slot="b"),
+                }
+                slots_init[inferred_confirmed].status = "confirmed"
+                slots_init[inferred_confirmed].confirmed_once = True
+                if booted.is_trial:
+                    slots_init[booted.slot].status = "written"
+                    slots_init[booted.slot].confirmed_once = False
                 state = SlotState(
-                    confirmed_slot=decision.new_confirmed_slot or booted.slot,
-                    slots={
-                        "a": SlotRecord(slot="a"),
-                        "b": SlotRecord(slot="b"),
-                    },
+                    confirmed_slot=inferred_confirmed,
+                    slots=slots_init,
                     pending_trial=None,
                     last_updated_at=now_iso,
                 )

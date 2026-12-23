@@ -19,6 +19,10 @@ FailureAction=reboot
 Type=oneshot
 RemainAfterExit=yes
 TimeoutStartSec=630s
+# Gate FailureAction=reboot strictly to trial boots (chosen/bootloader/tryboot == 1):
+# on a plain boot (or unreadable/missing device tree) ExecCondition exits 1, so systemd
+# skips the unit cleanly without failing and never enters a reboot loop (F5).
+ExecCondition=/usr/bin/sh -c 'test "$(od -An -tx1 -N4 /proc/device-tree/chosen/bootloader/tryboot 2>/dev/null | tr -d " \n")" = "00000001"'
 Environment=SILVASONIC_SLOT_RECORDING_TIMEOUT_S=120
 Environment=SILVASONIC_SLOT_CONFIRM_TIMEOUT_S=600
 ExecStart=/usr/local/sbin/silvasonic-slot confirm
