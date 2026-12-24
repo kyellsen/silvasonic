@@ -189,9 +189,14 @@ def _clean_slot_b_trial_artifacts(
 
 
 def _install_trial_probe(
-    slot_b_root: Path, *, trial_id: str, created_dirs: list[str] | None = None
+    slot_b_root: Path,
+    *,
+    trial_id: str,
+    created_dirs: list[str] | None = None,
+    hook: KillHook | None = None,
 ) -> None:
     """Install a small trial-only oneshot in *slot_b_root* recording DT partition and cmdline."""
+    emit_kill_point(hook, "step8.probe.before_install")
     script_path = slot_b_root / _PROBE_SCRIPT_REL
     _mkdir_tracked(slot_b_root, script_path.parent, created_dirs)
     script_body = (
@@ -214,7 +219,9 @@ def _install_trial_probe(
         "tmp.write_text(json.dumps(payload, indent=2) + '\\n', encoding='utf-8')\n"
         "os.replace(tmp, out)\n"
     )
+    emit_kill_point(hook, "step8.probe.before_script")
     atomic_write_bytes(script_path, script_body.encode("utf-8"), mode=0o755)
+    emit_kill_point(hook, "step8.probe.after_script")
 
     unit_path = slot_b_root / _PROBE_UNIT_REL
     _mkdir_tracked(slot_b_root, unit_path.parent, created_dirs)
@@ -232,12 +239,17 @@ def _install_trial_probe(
         "[Install]\n"
         "WantedBy=multi-user.target\n"
     )
+    emit_kill_point(hook, "step8.probe.before_unit")
     atomic_write_bytes(unit_path, unit_body.encode("utf-8"), mode=0o644)
+    emit_kill_point(hook, "step8.probe.after_unit")
     wants = slot_b_root / _PROBE_WANTS_REL
     _mkdir_tracked(slot_b_root, wants.parent, created_dirs)
+    emit_kill_point(hook, "step8.probe.before_link")
     if wants.is_symlink() or wants.exists():
         wants.unlink()
     os.symlink(f"/{_PROBE_UNIT_REL}", wants)
+    fsync_directory(wants.parent)
+    emit_kill_point(hook, "step8.probe.after_link")
 
 
 def _install_confirm_hold(
@@ -255,12 +267,14 @@ def _install_confirm_hold(
     _mkdir_tracked(slot_b_root, dropin.parent, created_dirs)
     emit_kill_point(hook, f"{hook_prefix}.before_hold_marker")
     atomic_write_bytes(marker, f"{reason}\n".encode(), mode=0o644)
+    emit_kill_point(hook, f"{hook_prefix}.after_hold_marker")
+    emit_kill_point(hook, f"{hook_prefix}.before_hold_dropin")
     atomic_write_bytes(
         dropin,
         (f"# {reason}\n[Unit]\nConditionPathExists=!/{_HOLD_MARKER_REL}\n").encode(),
         mode=0o644,
     )
-    emit_kill_point(hook, f"{hook_prefix}.after_hold_marker")
+    emit_kill_point(hook, f"{hook_prefix}.after_hold_dropin")
 
 
 def _inject_fault_into_slot_b(
@@ -294,7 +308,7 @@ def _inject_fault_into_slot_b(
         meta["boot_b_restored"] = True
 
     if trial == "plain":
-        _install_trial_probe(slot_b_root, trial_id=trial_id, created_dirs=created_dirs)
+        _install_trial_probe(slot_b_root, trial_id=trial_id, created_dirs=created_dirs, hook=hook)
         dropin_path = slot_b_root / _RECORDER_FAULT_DROPIN_REL
         _mkdir_tracked(slot_b_root, dropin_path.parent, created_dirs)
         emit_kill_point(hook, "step8.plain.before_mask_recorder")
@@ -313,7 +327,7 @@ def _inject_fault_into_slot_b(
         )
 
     elif trial == "held":
-        _install_trial_probe(slot_b_root, trial_id=trial_id, created_dirs=created_dirs)
+        _install_trial_probe(slot_b_root, trial_id=trial_id, created_dirs=created_dirs, hook=hook)
         _install_confirm_hold(
             slot_b_root,
             reason="Step 8 held trial: withhold confirmation so deadline timer ends trial.",
@@ -324,7 +338,7 @@ def _inject_fault_into_slot_b(
         meta["fault"] = f"confirmation withheld via /{_HOLD_MARKER_REL}"
 
     elif trial == "panic":
-        _install_trial_probe(slot_b_root, trial_id=trial_id, created_dirs=created_dirs)
+        _install_trial_probe(slot_b_root, trial_id=trial_id, created_dirs=created_dirs, hook=hook)
         # M2: Also install the confirmation hold marker during panic so if the panic unit
         # fails to fire, slot B can NEVER commit [all] boot_partition=4 during Step 8.
         _install_confirm_hold(
@@ -766,7 +780,13 @@ def run_step8_arm(
             boot_b_part_path, slot_state.slots["b"].boot_size_bytes
         )
     slot_state.last_updated_at = state_mod.utc_now_iso()
-    state_mod.write_state_durable(root / "update" / "state.json", slot_state)
+    state_mod.write_state_durable(
+        root / "update" / "state.json",
+        slot_state,
+        kill_hook=hook,
+        before_point="step8.before_slot_state",
+        after_point="step8.after_slot_state",
+    )
 
     # Remove any stale probe / acceptance verdict from an earlier trial before arming (M2, L4).
     (root / "update" / "last-trial-probe.json").unlink(missing_ok=True)
@@ -1258,6 +1278,28 @@ def run_step8_record(
             "last_trial": trial,
             "last_status": trial_status,
         }
+    # M2: once back on today's legacy slot A (p3, tryboot=False), clear leftover pending_trial
+    # in data/update/state.json (legacy slot A runs no guard to clear it on return).
+    if (
+        booted_part == 3
+        and not is_trial
+        and slot_st is not None
+        and slot_st.confirmed_slot == "a"
+        and slot_st.slots["a"].kind == "legacy"
+        and slot_st.pending_trial is not None
+    ):
+        slot_st.pending_trial = None
+        if slot_st.slots["b"].status == "trying":
+            slot_st.slots["b"].status = "written"
+        slot_st.last_updated_at = state_mod.utc_now_iso()
+        state_mod.write_state_durable(
+            root / "update" / "state.json",
+            slot_st,
+            kill_hook=hook,
+            before_point="step8.record.before_clear_trial",
+            after_point="step8.record.after_clear_trial",
+        )
+
     store.save(state, hook=hook)
 
     if trial_status == "failed":

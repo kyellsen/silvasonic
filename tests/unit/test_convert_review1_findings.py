@@ -695,15 +695,9 @@ class TestLowFindingsL3L5L8:
         ):
             pass
 
-    def test_l3_step7_extra_kill_hooks_and_step6_format_testboot_step8_arm_kill_sweeps(
-        self, tmp_path: Path
-    ) -> None:
-        common = _import_convert("_convert.common")
-        step6 = _import_convert("_convert.step6")
+    def test_l3_step7_emits_the_extra_kill_hooks(self, tmp_path: Path) -> None:
         step7 = _import_convert("_convert.step7")
-        step8 = _import_convert("_convert.step8")
 
-        # 1. Step 7 emits kill hooks for host tree copy, ssh keys, timezone, and staged tool
         fx7 = _make_station_and_slot_b_fixture(tmp_path / "l3_step7")
         fx7["fs_ops"].chown(fx7["root"] / "var/lib/silvasonic", 450, 450)
         pts7: list[str] = []
@@ -727,7 +721,10 @@ class TestLowFindingsL3L5L8:
         assert any("timezone" in p for p in pts7), f"missing timezone kill hook in {pts7}"
         assert any("stage_tool" in p for p in pts7), f"missing stage_tool kill hook in {pts7}"
 
-        # 2. Step 6 format & test-boot kill sweeps converge
+    def test_l3_step6_format_and_test_boot_kill_sweeps_converge(self, tmp_path: Path) -> None:
+        common = _import_convert("_convert.common")
+        step6 = _import_convert("_convert.step6")
+
         def _new_s6(tag: str) -> tuple[Path, Path, Path, Path, Path, Path, Path, Path]:
             d, bp1, ba, p1d, sb, sd = _make_gpt_disk_and_state(tmp_path / tag)
             rt = tmp_path / f"{tag}_root"
@@ -822,7 +819,10 @@ class TestLowFindingsL3L5L8:
             )
             assert r_tb["status"] == "test_boot_armed"
 
-        # 3. Step 8 arm kill sweep converges
+    def test_l3_step8_arm_kill_sweep_converges(self, tmp_path: Path) -> None:
+        common = _import_convert("_convert.common")
+        step8 = _import_convert("_convert.step8")
+
         fx8_rec = _make_step7_proven_env(tmp_path / "l3_s8_rec")
         arm_pts: list[str] = []
         step8.run_step8_arm(

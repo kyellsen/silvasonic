@@ -406,6 +406,13 @@ sudo python3 deploy/convert/convert.py \
 
 ### 2. Boot partition 3 once by number (no `autoboot.txt` yet)
 
+`test-boot` refuses a table whose `data` partition has the Linux type, because the firmware numbers only partitions of type basic data (ADR-0044 §5.2). Only a disk that an earlier version of Step 5 wrote has it. Correct it first; four sectors of the table change, no file system, and recording goes on:
+
+```bash
+sudo python3 deploy/convert/convert.py --disk <disk> step5-data-type
+sudo python3 deploy/convert/convert.py --disk <disk> --apply step5-data-type
+```
+
 ```bash
 sudo python3 deploy/convert/convert.py \
   --disk <disk> --boot-part <boot-part> \
