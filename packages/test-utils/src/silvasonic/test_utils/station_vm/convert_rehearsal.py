@@ -222,6 +222,9 @@ def assert_recorder_finished_flac(
     expected_gid: int = 450,
     data_root: str = "/var/lib/silvasonic",
     max_age_s: int = 30,
+    wait_timeout_s: float = 0.0,
+    poll_interval_s: float = 2.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
     """Verify Recorder is active and finished a non-empty ``.flac`` (never ``.part.flac``, LF2)."""
     cmd = [
@@ -234,20 +237,27 @@ def assert_recorder_finished_flac(
             f"-newermt '-{int(max_age_s)} seconds' -printf 'FLAC %U:%G %s %f\\n' | sort | tail -n 5"
         ),
     ]
-    res = vm.exec(cmd, check=False, timeout=45.0)
-    if res.returncode != 0:
-        raise AssertionError(f"recorder verification command failed: {res.stderr.strip()!r}")
-
-    flac_lines = [
-        line.strip()
-        for line in res.stdout.splitlines()
-        if line.startswith("FLAC ") and not line.strip().endswith(".part.flac")
-    ]
-    if not flac_lines:
-        raise AssertionError(
-            f"no finished .flac file (excluding *.part.flac) found within last {max_age_s}s "
-            f"under {data_root}/recorder (output={res.stdout!r})"
-        )
+    deadline = time.monotonic() + max(0.0, wait_timeout_s)
+    last_stdout = ""
+    while True:
+        res = vm.exec(cmd, check=False, timeout=45.0)
+        if res.returncode != 0:
+            raise AssertionError(f"recorder verification command failed: {res.stderr.strip()!r}")
+        last_stdout = str(res.stdout)
+        flac_lines = [
+            line.strip()
+            for line in last_stdout.splitlines()
+            if line.startswith("FLAC ") and not line.strip().endswith(".part.flac")
+        ]
+        if flac_lines:
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise AssertionError(
+                f"no finished .flac file (excluding *.part.flac) found within last {max_age_s}s "
+                f"under {data_root}/recorder (output={last_stdout!r})"
+            )
+        sleep_fn(min(poll_interval_s, remaining))
     latest = flac_lines[-1].split()
     owner = latest[1]
     size_bytes = int(latest[2])
@@ -413,7 +423,9 @@ def rehearse_step6(ctx: RehearsalContext) -> RehearsalStepResult:
         check=True,
         timeout=60.0,
     )
-    flac = assert_recorder_finished_flac(ctx.vm, expected_uid=450, expected_gid=450)
+    flac = assert_recorder_finished_flac(
+        ctx.vm, expected_uid=450, expected_gid=450, wait_timeout_s=30.0
+    )
     ctx.vm.shutdown()
     diff = diff_disk_sectors(before_snap, ctx.disk_path)
     ctx.vm.start(boot_timeout=240.0, wait_systemd=True)
@@ -479,7 +491,9 @@ def rehearse_step7(ctx: RehearsalContext) -> RehearsalStepResult:
         check=True,
         timeout=120.0,
     )
-    flac = assert_recorder_finished_flac(ctx.vm, expected_uid=450, expected_gid=450)
+    flac = assert_recorder_finished_flac(
+        ctx.vm, expected_uid=450, expected_gid=450, wait_timeout_s=30.0
+    )
     return RehearsalStepResult(
         7,
         "step7",
@@ -622,7 +636,9 @@ def rehearse_step8(ctx: RehearsalContext) -> RehearsalStepResult:
             check=True,
             timeout=180.0,
         )
-    flac = assert_recorder_finished_flac(ctx.vm, expected_uid=450, expected_gid=450)
+    flac = assert_recorder_finished_flac(
+        ctx.vm, expected_uid=450, expected_gid=450, wait_timeout_s=30.0
+    )
     return RehearsalStepResult(
         8,
         "step8",
@@ -706,7 +722,11 @@ def rehearse_step9(ctx: RehearsalContext) -> RehearsalStepResult:
             9, "step9", False, f"step9 confirm as station failed: {conf.stderr}"
         )
     flac = assert_recorder_finished_flac(
-        ctx.vm, expected_uid=450, expected_gid=450, data_root="/data/silvasonic"
+        ctx.vm,
+        expected_uid=450,
+        expected_gid=450,
+        data_root="/data/silvasonic",
+        wait_timeout_s=30.0,
     )
 
     exec_as_operator(
@@ -899,7 +919,11 @@ def rehearse_step10(ctx: RehearsalContext) -> RehearsalStepResult:
     if post.returncode != 0:
         return RehearsalStepResult(10, "step10", False, f"step10 post failed: {post.stderr}")
     flac = assert_recorder_finished_flac(
-        ctx.vm, expected_uid=450, expected_gid=450, data_root="/data/silvasonic"
+        ctx.vm,
+        expected_uid=450,
+        expected_gid=450,
+        data_root="/data/silvasonic",
+        wait_timeout_s=30.0,
     )
     return RehearsalStepResult(
         10,
@@ -938,7 +962,7 @@ def fault_step10(ctx: RehearsalContext) -> RehearsalStepResult:
 
 
 def _pick_real_recording_to_keep(ctx: RehearsalContext) -> tuple[str, str]:
-    """Select one finished ``.flac`` under ``/data/silvasonic/recorder`` -> ``(rel, sha256)``."""
+    """Select one live finished ``.flac`` under ``/data/silvasonic/recorder`` -> ``(rel, sha)``."""
     if ctx.keep_paths:
         rel = ctx.keep_paths[0]
         res = ctx.vm.exec(
@@ -948,22 +972,42 @@ def _pick_real_recording_to_keep(ctx: RehearsalContext) -> tuple[str, str]:
         )
         return rel, res.stdout.strip().split()[0]
 
-    pick = ctx.vm.exec(
-        [
-            "sh",
-            "-c",
-            (
-                "cd /data/silvasonic/recorder && "
-                "f=$(find . -type f -name '*.flac' ! -name '*.part.flac' -size +0c "
-                "| sort | head -n 1) && "
-                'test -n "$f" && rel=${f#./} && '
-                "sum=$(sha256sum \"$rel\" | awk '{print $1}') && "
-                'printf \'%s %s\\n\' "$rel" "$sum"'
-            ),
-        ],
-        check=True,
-        timeout=30.0,
+    # Prefer a finished .flac that also has a live (deleted_at IS NULL) row in recordings (LF14),
+    # opening SQLite read-only so WAL/SHM ownership stays untouched.
+    pick_py = (
+        "import hashlib, sqlite3\n"
+        "from pathlib import Path\n"
+        "rec_root = Path('/data/silvasonic/recorder')\n"
+        "db_uri = 'file:/data/silvasonic/database/silvasonic.db?mode=ro'\n"
+        "chosen = None\n"
+        "try:\n"
+        "    conn = sqlite3.connect(db_uri, uri=True)\n"
+        "    rows = conn.execute(\n"
+        '        "SELECT raw_path FROM recordings WHERE deleted_at IS NULL "\n'
+        "        \"AND raw_path LIKE '%.flac' AND raw_path NOT LIKE '%.part.flac' \"\n"
+        '        "ORDER BY started_at ASC LIMIT 50"\n'
+        "    ).fetchall()\n"
+        "    conn.close()\n"
+        "    for (raw_path,) in rows:\n"
+        "        cand = rec_root / raw_path\n"
+        "        if cand.is_file() and cand.stat().st_size > 0:\n"
+        "            chosen = (raw_path, cand)\n"
+        "            break\n"
+        "except Exception:\n"
+        "    chosen = None\n"
+        "if chosen is None:\n"
+        "    for cand in sorted(rec_root.rglob('*.flac')):\n"
+        "        if cand.name.endswith('.part.flac') or not cand.is_file():\n"
+        "            continue\n"
+        "        if cand.stat().st_size > 0:\n"
+        "            chosen = (cand.relative_to(rec_root).as_posix(), cand)\n"
+        "            break\n"
+        "if chosen is None:\n"
+        "    raise SystemExit('no finished .flac found under /data/silvasonic/recorder')\n"
+        "rel, p = chosen\n"
+        "print(f'{rel} {hashlib.sha256(p.read_bytes()).hexdigest()}')\n"
     )
+    pick = ctx.vm.exec(["python3", "-I", "-B", "-c", pick_py], check=True, timeout=30.0)
     rel, sha = pick.stdout.strip().split()
     return rel, sha
 
@@ -974,10 +1018,11 @@ def _query_recording_row_state(
     """Query ``(deleted_at, deletion_reason)`` for *rel_path* from the live station SQLite DB."""
     py = (
         "import json, sqlite3, sys\n"
-        "conn = sqlite3.connect('/data/silvasonic/database/silvasonic.db')\n"
+        "conn = sqlite3.connect('file:/data/silvasonic/database/silvasonic.db?mode=ro', uri=True)\n"
         "row = conn.execute("
         "'SELECT deleted_at, deletion_reason FROM recordings WHERE raw_path = ?', "
         "(sys.argv[1],)).fetchone()\n"
+        "conn.close()\n"
         "print(json.dumps(list(row) if row else None))\n"
     )
     res = ctx.vm.exec(["python3", "-I", "-B", "-c", py, rel_path], check=True, timeout=30.0)
@@ -1089,7 +1134,11 @@ def rehearse_step11(ctx: RehearsalContext) -> RehearsalStepResult:
         )
 
     flac = assert_recorder_finished_flac(
-        ctx.vm, expected_uid=450, expected_gid=450, data_root="/data/silvasonic"
+        ctx.vm,
+        expected_uid=450,
+        expected_gid=450,
+        data_root="/data/silvasonic",
+        wait_timeout_s=30.0,
     )
     return RehearsalStepResult(
         11,
@@ -1241,7 +1290,11 @@ def rehearse_step12(ctx: RehearsalContext) -> RehearsalStepResult:
             )
 
     flac = assert_recorder_finished_flac(
-        ctx.vm, expected_uid=450, expected_gid=450, data_root="/data/silvasonic"
+        ctx.vm,
+        expected_uid=450,
+        expected_gid=450,
+        data_root="/data/silvasonic",
+        wait_timeout_s=30.0,
     )
     return RehearsalStepResult(
         12,

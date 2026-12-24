@@ -183,6 +183,81 @@ class TestLiveFindingLF5RecordingWait:
         assert res2["trial_status"] == "passed"
         assert res2["elapsed_s"] == pytest.approx(20.0)
 
+    def test_lf5_live_recorder_check_reads_segments_promoted_0_0_1_via_evaluate_recorder_status(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """LF5: Drive real _check_recording_back_live -> evaluate_recorder_status on 0, 0, 1."""
+        step8 = _import_convert("_convert.step8")
+        slot_bridge = _import_convert("_convert.slot_bridge")
+        confirm_mod = slot_bridge.load_slot_module("confirm")
+
+        fx = _make_step7_proven_env(tmp_path / "lf5_live_rc")
+        step8.run_step8_arm(
+            trial="control",
+            root=fx["root"],
+            disk_path=fx["disk_img"],
+            boot_b_part_path=fx["boot_b_dev"],
+            root_b_part_path=fx["root_b_dev"],
+            state_dir=fx["state_dir"],
+            bootsel_mount_dir=fx["bootsel_dir"],
+            boot_b_mount_dir=fx["boot_b_dir"],
+            slot_b_root_dir=fx["slot_b_root"],
+            dt_root=fx["dt_root"],
+            reboot_fn=lambda _a: None,
+            now_wall_s=1000.0,
+            apply=True,
+        )
+
+        station_rel, _ = slot_bridge.read_release_info(fx["root"])
+        reads = [0]
+
+        def _read_status(_path: Path, _inst: str) -> tuple[dict[str, Any], None, None]:
+            reads[0] += 1
+            segs = 1 if reads[0] >= 3 else 0
+            doc: dict[str, Any] = {
+                "version": station_rel or "",
+                "timestamp": 1035.0,
+                "recorder": {
+                    "state": "recording",
+                    "segments_promoted": segs,
+                    "last_segment_at": "1970-01-01T00:17:15Z",
+                },
+            }
+            return doc, None, None
+
+        fake_env = type(
+            "_Env",
+            (),
+            {
+                "list_recorder_instances": staticmethod(lambda: ["usb0"]),
+                "is_unit_active": staticmethod(lambda _u: True),
+                "recorder_status_path": staticmethod(lambda _i: fx["root"] / "status.json"),
+                "read_and_validate_status": staticmethod(_read_status),
+            },
+        )()
+        monkeypatch.setattr(
+            confirm_mod, "build_default_confirmation_environment", lambda **_kw: fake_env
+        )
+
+        clock = [1025.0]
+        res = step8.run_step8_record(
+            trial="control",
+            root=fx["root"],
+            disk_path=fx["disk_img"],
+            state_dir=fx["state_dir"],
+            bootsel_mount_dir=fx["bootsel_dir"],
+            dt_root=fx["dt_root"],
+            boot_back_wall_s=1025.0,
+            recording_wait_timeout_s=120.0,
+            recording_poll_interval_s=5.0,
+            sleep_fn=lambda s: clock.__setitem__(0, clock[0] + s),
+            monotonic_fn=lambda: clock[0],
+            apply=True,
+        )
+        assert reads[0] == 3
+        assert res["trial_status"] == "passed"
+        assert res["elapsed_s"] == pytest.approx(25.0)
+
 
 class TestLiveFindingLF7SlotBImageUntouched:
     """LF7: Trials never delete/overwrite any image file or pre-existing image directory."""
@@ -384,6 +459,39 @@ class TestLiveFindingsLF11AndLF12StateAndSelfContainedTool:
         )
         assert rb11["status"] == "rolled_back"
         assert (real_state_dir / "state.json").is_file()
+
+        # Re-apply Step 11 and execute Step 12 --apply -> silvasonic-convert STILL untouched!
+        res11_again = step11.run_step11(
+            disk_path=fx["disk_img"],
+            data_dir=fx["data_dir"],
+            state_dir=real_state_dir,
+            bootsel_mount_dir=fx["bootsel_dir"],
+            keep_paths=[fx["keep_dir"]],
+            apply=True,
+        )
+        assert res11_again["status"] == "proven"
+        prev12_2 = step12.run_step12(
+            disk_path=fx["disk_img"],
+            data_dir=fx["data_dir"],
+            state_dir=real_state_dir,
+            bootsel_mount_dir=fx["bootsel_dir"],
+            dt_root=fx["dt_root"],
+            now_utc=ready_time,
+            apply=False,
+        )
+        res12 = step12.run_step12(
+            disk_path=fx["disk_img"],
+            data_dir=fx["data_dir"],
+            state_dir=real_state_dir,
+            bootsel_mount_dir=fx["bootsel_dir"],
+            dt_root=fx["dt_root"],
+            confirm_delete=prev12_2["required_confirmation"],
+            now_utc=ready_time,
+            apply=True,
+        )
+        assert res12["status"] == "proven"
+        assert (real_state_dir / "state.json").is_file()
+        assert (real_state_dir / "convert.py").is_file()
 
     def test_lf12_step7_stages_complete_self_contained_tool_beside_state(
         self, tmp_path: Path
@@ -797,7 +905,8 @@ class TestLiveFindingsRigLF1LF2LF3LF4LF6LF10LF13LF14:
                 if "systemctl reboot" in joined:
                     self.reboots += 1
                     return type("_R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
-                if "cd /data/silvasonic/recorder" in joined:
+                if "SELECT raw_path FROM recordings" in joined:
+                    assert "mode=ro" in joined
                     return type(
                         "_R",
                         (),
@@ -812,6 +921,7 @@ class TestLiveFindingsRigLF1LF2LF3LF4LF6LF10LF13LF14:
                         "_R", (), {"returncode": 0, "stdout": ("a" * 64) + "  f\n", "stderr": ""}
                     )()
                 if "SELECT deleted_at, deletion_reason" in joined:
+                    assert "mode=ro" in joined
                     val = [1734000000000000, "retention"] if self.row_deleted else [None, None]
                     return type(
                         "_R", (), {"returncode": 0, "stdout": json.dumps(val) + "\n", "stderr": ""}

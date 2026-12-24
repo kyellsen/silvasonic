@@ -103,7 +103,7 @@ def test_convert_steps_6_to_11_with_virtual_usb_mic_and_station_login(
         assert_operator_session_and_sudo(
             vm, user="silvasonic", expected_uid=450, ssh_key=vm_artifacts.ssh_private_key
         )
-        assert_recorder_finished_flac(vm, expected_uid=450, expected_gid=450)
+        assert_recorder_finished_flac(vm, expected_uid=450, expected_gid=450, wait_timeout_s=30.0)
 
         ctx = RehearsalContext(
             vm=vm,
