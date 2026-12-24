@@ -390,6 +390,74 @@ class TestLifecycleAlarms:
         assert len(messages) == 1
         assert messages[0].urgent is True
 
+    async def test_bench_alert_still_present_in_field_is_pushed_when_reporting(
+        self,
+        client: httpx.AsyncClient,
+        clock: FakeClock,
+        watch: Watch,
+        outbox: Outbox,
+        example: dict[str, Any],
+    ) -> None:
+        """Review 3 finding 1 (Scenario A): persistent bench condition pushes once reporting."""
+        station_id, secret = await _prepare_with_token(client, "Bench Persists")
+        bench_alert = _critical_storage_alert(station_id, iso(clock()))
+        bench = build_report(
+            example,
+            clock(),
+            station_id=station_id,
+            name="Bench Persists",
+            alerts=[bench_alert],
+        )
+        assert (await client.post(REPORTS, json=bench, headers=bearer(secret))).status_code == 204
+        await watch.run_once()
+        assert outbox.take() == []
+
+        clock.advance(minutes=10)
+        assert (
+            await client.patch(f"{STATIONS}/{station_id}", json={"lifecycle": "delivered"})
+        ).status_code == 200
+        clock.advance(hours=2)
+
+        # First field report moves station to reporting while the condition is still present.
+        field = build_report(
+            example,
+            clock(),
+            station_id=station_id,
+            name="Bench Persists",
+            alerts=[bench_alert],
+        )
+        assert (await client.post(REPORTS, json=field, headers=bearer(secret))).status_code == 204
+        await watch.run_once()
+
+        station_doc = (await client.get(f"{STATIONS}/{station_id}")).json()
+        assert station_doc["lifecycle"] == "reporting"
+        assert station_doc["alerts"]["critical_count"] == 1
+
+        sent = outbox.take()
+        assert len(sent) == 1
+        assert sent[0].urgent is True
+        assert "storage.critical" in sent[0].title
+
+        # When the condition clears in the field, the resolve notification leaves normally.
+        clock.advance(minutes=1)
+        healthy = build_report(
+            example, clock(), station_id=station_id, name="Bench Persists", alerts=[]
+        )
+        assert (await client.post(REPORTS, json=healthy, headers=bearer(secret))).status_code == 204
+        await watch.run_once()
+        clock.advance(minutes=10)
+        healthy_after = build_report(
+            example, clock(), station_id=station_id, name="Bench Persists", alerts=[]
+        )
+        assert (
+            await client.post(REPORTS, json=healthy_after, headers=bearer(secret))
+        ).status_code == 204
+        await watch.run_once()
+
+        resolved_msgs = outbox.take()
+        assert len(resolved_msgs) == 1
+        assert resolved_msgs[0].urgent is False
+
 
 @pytest.mark.integration
 class TestStationDuplicate:
@@ -742,3 +810,48 @@ class TestStationDuplicate:
         assert msg.urgent is False
         assert last_flip.strftime("%Y-%m-%d %H:%M UTC") in msg.body
         assert first_flip.strftime("%Y-%m-%d %H:%M UTC") not in msg.body
+
+    async def test_bench_duplicate_still_flipping_in_field_is_pushed_when_reporting(
+        self,
+        client: httpx.AsyncClient,
+        clock: FakeClock,
+        watch: Watch,
+        outbox: Outbox,
+        example: dict[str, Any],
+    ) -> None:
+        """Review 3 finding 1 (Scenario B): bench duplicate flipping in field pushes."""
+        station_id, secret = await _prepare_with_token(client, "Bench Clones")
+
+        # Two boards flip on the bench -> alert raised with push suppressed.
+        for serial in ("BENCH-A", "BENCH-B", "BENCH-A"):
+            clock.advance(minutes=1)
+            report = _with_serial(
+                build_report(example, clock(), station_id=station_id, name="Bench Clones"), serial
+            )
+            assert (
+                await client.post(REPORTS, json=report, headers=bearer(secret))
+            ).status_code == 204
+        await watch.run_once()
+        assert outbox.take() == []
+
+        # Deliver after the 5-minute quiet period, then both boards report in the field.
+        clock.advance(minutes=6)
+        assert (
+            await client.patch(f"{STATIONS}/{station_id}", json={"lifecycle": "delivered"})
+        ).status_code == 200
+
+        clock.advance(minutes=2)
+        for serial in ("BENCH-A", "BENCH-B"):
+            clock.advance(minutes=1)
+            report = _with_serial(
+                build_report(example, clock(), station_id=station_id, name="Bench Clones"), serial
+            )
+            assert (
+                await client.post(REPORTS, json=report, headers=bearer(secret))
+            ).status_code == 204
+        await watch.run_once()
+
+        sent = outbox.take()
+        assert len(sent) == 1
+        assert sent[0].urgent is True
+        assert "station.duplicate" in sent[0].title
