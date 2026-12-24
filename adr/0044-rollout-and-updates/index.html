@@ -6261,7 +6261,7 @@
 </tr>
 <tr>
 <td>13</td>
-<td>A rollback to a slot with the same schema head: confirmed; and made to fail: the newer slot boots again and its database is byte for byte what it was. A rollback to a slot with a lower schema head, and one to today's system as slot A: refused, nothing changed</td>
+<td>A rollback to a slot with the same schema head: confirmed; and made to fail: the newer slot boots again on the database it had, with a row marked before the rollback still in it and nothing restored or set aside (the services of the slot on trial write to that database as usual). A rollback to a slot with a lower schema head, and one to today's system as slot A: refused, nothing changed</td>
 <td>yes</td>
 <td>—</td>
 <td>the refusal taken out, with a marked row written before the rollback and a fault in the older slot's acceptance: the row is gone from the live database</td>
