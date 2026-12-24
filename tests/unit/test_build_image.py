@@ -571,6 +571,26 @@ class TestR1ImageAssembly:
         assert policy_seen_during_dpkg and all(policy_seen_during_dpkg)
         assert not (root / "usr" / "sbin" / "policy-rc.d").exists()
 
+    def test_bootstrap_tells_maintainer_scripts_that_they_run_in_a_chroot(
+        self, tmp_path: Path
+    ) -> None:
+        """raspi-firmware skips its mount check only in a chroot, unseen without /proc."""
+        root = tmp_path / "root"
+        root.mkdir()
+        deb = tmp_path / "raspi-firmware_1_all.deb"
+        deb.write_bytes(b"a")
+        answers: list[int] = []
+
+        def fake_runner(cmd: list[str], **kwargs: Any) -> None:
+            if cmd[0] == "chroot" and "--configure" in cmd:
+                first_dir = kwargs["env"]["PATH"].split(":")[0]
+                shim = root / first_dir.lstrip("/") / "ischroot"
+                answers.append(subprocess.run([str(shim)], check=False).returncode)
+
+        build_image.bootstrap_root_from_debs(root, [deb], repo_root=_ROOT, runner=fake_runner)
+        assert answers == [0]
+        assert not list(root.rglob("ischroot"))
+
     def test_bootstrap_seeds_debian_static_groups_before_sysusers_runs(
         self, tmp_path: Path
     ) -> None:
