@@ -103,7 +103,8 @@ class TestAb3cStaticContracts:
         src = _FAULTS_TEST.read_text(encoding="utf-8")
         lists = (
             _extract_dict_or_tuple_literal(src, "CASE4_STEP2_POINTS"),
-            _extract_dict_or_tuple_literal(src, "CASE4_STEP3_POINTS"),
+            _extract_dict_or_tuple_literal(src, "CASE4_STEP3_BOOT_POINTS"),
+            _extract_dict_or_tuple_literal(src, "CASE4_STEP3_ROOT_POINTS"),
             _extract_dict_or_tuple_literal(src, "CASE4_STEP4_AND_EARLY_STEP5_POINTS"),
             _extract_dict_or_tuple_literal(src, "CASE4_LATE_STEP5_POINTS"),
             _extract_dict_or_tuple_literal(src, "CASE4_STEPS_6_7_POINTS"),

@@ -407,30 +407,42 @@ class TestReview2Findings:
 
         plan_ok = BootPlan(
             partition_index=4,
+            partition_label="boot-b",
             tryboot=True,
+            selection_source="autoboot",
+            kernel_name="vmlinuz",
+            kernel_bytes=b"",
+            initramfs_name="initrd.img",
+            initramfs_bytes=b"",
+            cmdline_name="cmdline-b.txt",
             cmdline="ro root=PARTLABEL=root-b",
-            kernel_path="/boot/vmlinuz",
-            initrd_path="/boot/initrd.img",
             kernel_watchdog_timeout_s=15,
             watchdog_open_timeout_s=None,
-            dt_partition=4,
-            dt_tryboot=1,
-            autoboot_source="tryboot",
+            panic_timeout_s=None,
         )
         ex_ok = GuestExitRecord(
             exit_kind="watchdog_open_timeout",
             returncode=-9,
-            elapsed_s=18.5,
             qmp_events=(),
+            boot_plan=plan_ok,
+            elapsed_s=18.5,
         )
         assert evaluate_case6_kernel_hang_exit(plan_ok, ex_ok) == []
 
         # Instant exit (2 s) or overly long exit (55 s) must fail!
         ex_fast = GuestExitRecord(
-            exit_kind="watchdog_open_timeout", returncode=-9, elapsed_s=2.0, qmp_events=()
+            exit_kind="watchdog_open_timeout",
+            returncode=-9,
+            qmp_events=(),
+            boot_plan=plan_ok,
+            elapsed_s=2.0,
         )
         ex_slow = GuestExitRecord(
-            exit_kind="watchdog_open_timeout", returncode=-9, elapsed_s=55.0, qmp_events=()
+            exit_kind="watchdog_open_timeout",
+            returncode=-9,
+            qmp_events=(),
+            boot_plan=plan_ok,
+            elapsed_s=55.0,
         )
         assert evaluate_case6_kernel_hang_exit(plan_ok, ex_fast)
         assert evaluate_case6_kernel_hang_exit(plan_ok, ex_slow)

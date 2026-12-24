@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
+import os
 import shutil
 from collections.abc import Callable, Generator, Iterator
 from pathlib import Path
@@ -207,6 +209,47 @@ _SHARED_CHECKPOINT_SET_ASIDES: tuple[str, ...] = (
 )
 
 
+def _file_fingerprint(path: Path) -> dict[str, Any]:
+    """Fast content fingerprint for large raw images and bundles (M1)."""
+    st = path.stat()
+    h = hashlib.sha256()
+    chunk = 65536
+    with path.open("rb") as fh:
+        h.update(fh.read(chunk))
+        if st.st_size > chunk:
+            fh.seek(max(0, st.st_size - chunk))
+            h.update(fh.read(chunk))
+    return {"size": st.st_size, "mtime_ns": st.st_mtime_ns, "edge_sha256": h.hexdigest()}
+
+
+def _checkpoint_content_key(
+    *,
+    slot_rehearsal: PreparedSlotRehearsal,
+    bundle_path: Path,
+    install_slot_b: bool,
+    seed_set_asides: bool,
+    continuity_tag: str | None,
+    hook_bytes: bytes,
+) -> str:
+    """Compute content key so stale checkpoints are never reused across rebuilt images (M1)."""
+    payload = {
+        "arch": slot_rehearsal.arch,
+        "platform": slot_rehearsal.platform,
+        "machine_id": slot_rehearsal.machine_id,
+        "hostname": slot_rehearsal.hostname,
+        "image_a_root_sha256": slot_rehearsal.image_a.root_sha256,
+        "image_b_same_root_sha256": slot_rehearsal.image_b_same.root_sha256,
+        "image_b_schema_root_sha256": slot_rehearsal.image_b_schema.root_sha256,
+        "base_disk": _file_fingerprint(slot_rehearsal.base_disk),
+        "bundle": _file_fingerprint(bundle_path),
+        "install_slot_b": install_slot_b,
+        "seed_set_asides": seed_set_asides,
+        "continuity_tag": continuity_tag,
+        "hook_sha256": hashlib.sha256(hook_bytes).hexdigest(),
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+
 def _ensure_shared_slot_checkpoint(
     *,
     slot_rehearsal: PreparedSlotRehearsal,
@@ -217,21 +260,43 @@ def _ensure_shared_slot_checkpoint(
     seed_set_asides: bool,
     continuity_tag: str | None,
 ) -> Path:
-    """Build one read-only raw checkpoint disk once per pytest session across xdist workers (H1)."""
-    root = tmp_path_factory.getbasetemp().parent / "slot-faults-checkpoints"
+    """Build one read-only raw checkpoint disk once per pytest session across xdist workers (H1/M1).
+
+    Under pytest-xdist (``PYTEST_XDIST_WORKER`` set), ``getbasetemp()`` is
+    ``<run-basetemp>/popen-gwN``, so ``getbasetemp().parent`` is shared across sibling workers of
+    this run only. Without xdist, ``getbasetemp().parent`` is the persistent ``pytest-of-<user>``
+    directory, so checkpoints stay inside ``getbasetemp()`` itself and never leak across runs.
+    """
+    basetemp = tmp_path_factory.getbasetemp()
+    root_parent = basetemp.parent if os.environ.get("PYTEST_XDIST_WORKER") else basetemp
+    root = root_parent / "slot-faults-checkpoints"
     root.mkdir(parents=True, exist_ok=True)
     disk_path = root / f"{name}.raw"
     ready_marker = root / f"{name}.ready"
     lock_path = root / f"{name}.lock"
 
+    hook_bytes = render_slot_kill_hook_script().encode()
+    content_key = _checkpoint_content_key(
+        slot_rehearsal=slot_rehearsal,
+        bundle_path=bundle_path,
+        install_slot_b=install_slot_b,
+        seed_set_asides=seed_set_asides,
+        continuity_tag=continuity_tag,
+        hook_bytes=hook_bytes,
+    )
+
     with lock_path.open("w", encoding="utf-8") as lock_fh:
         fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
         if ready_marker.is_file() and disk_path.is_file():
-            return disk_path
+            try:
+                marker_doc = json.loads(ready_marker.read_text(encoding="utf-8"))
+            except OSError, json.JSONDecodeError:
+                marker_doc = {}
+            if isinstance(marker_doc, dict) and marker_doc.get("content_key") == content_key:
+                return disk_path
 
         work_disk = root / f".{name}.building.raw"
         create_case_disk(slot_rehearsal.base_disk, work_disk, writable_raw=True)
-        hook_bytes = render_slot_kill_hook_script().encode()
         inject_root_files(
             work_disk,
             "root-a",
@@ -299,15 +364,12 @@ def _ensure_shared_slot_checkpoint(
         finally:
             vm.close()
 
-        if install_slot_b:
-            inject_root_files(
-                work_disk,
-                "root-b",
-                files={_SHARED_CHECKPOINT_KILL_HOOK_PATH: hook_bytes},
-                modes={_SHARED_CHECKPOINT_KILL_HOOK_PATH: 0o755},
-            )
+        # Keep root-b untouched so its raw SHA-256 continues to match state.json's root_sha256 (L1).
         work_disk.replace(disk_path)
-        ready_marker.write_text(json.dumps({"disk": str(disk_path)}) + "\n", encoding="utf-8")
+        ready_marker.write_text(
+            json.dumps({"disk": str(disk_path), "content_key": content_key}) + "\n",
+            encoding="utf-8",
+        )
         return disk_path
 
 

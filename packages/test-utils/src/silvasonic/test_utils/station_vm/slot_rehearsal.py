@@ -2569,6 +2569,43 @@ def parse_adr_0044_section_5_5_fallback_table(adr_path: Path) -> tuple[str, ...]
     return tuple(rows)
 
 
+def evaluate_case6_kernel_hang_exit(
+    plan: BootPlan,
+    exit_rec: GuestExitRecord,
+    *,
+    min_s: float = 10.0,
+    max_s: float = 45.0,
+) -> list[str]:
+    """Verify Case 6 row 1 ('The kernel hangs') ended near ``kernel_watchdog_timeout`` (L6).
+
+    In QEMU, the Pi 5 firmware pre-kernel watchdog is modelled by the rig's host stand-in
+    timer at ``kernel_watchdog_timeout`` (``firmware_vm.resolve_open_timeout_s``).
+    """
+    findings: list[str] = []
+    if plan.partition_index != 4 or not plan.tryboot:
+        findings.append(
+            f"expected trial boot on partition 4, got partition={plan.partition_index} "
+            f"tryboot={plan.tryboot}"
+        )
+    if plan.watchdog_open_timeout_s is not None:
+        findings.append(
+            f"expected watchdog.open_timeout removed for row 1, got {plan.watchdog_open_timeout_s}"
+        )
+    if plan.kernel_watchdog_timeout_s is None or plan.kernel_watchdog_timeout_s <= 0:
+        findings.append(
+            f"expected positive kernel_watchdog_timeout in config.txt, got "
+            f"{plan.kernel_watchdog_timeout_s}"
+        )
+    if exit_rec.exit_kind != "watchdog_open_timeout":
+        findings.append(f"expected exit_kind='watchdog_open_timeout', got {exit_rec.exit_kind!r}")
+    if not (min_s <= exit_rec.elapsed_s <= max_s):
+        findings.append(
+            f"kernel-hang exit elapsed {exit_rec.elapsed_s:.1f}s outside [{min_s:.1f}s, "
+            f"{max_s:.1f}s] around kernel_watchdog_timeout={plan.kernel_watchdog_timeout_s}s"
+        )
+    return findings
+
+
 def evaluate_case6_timer_controls(
     *,
     baseline_elapsed_s: float,
@@ -2769,6 +2806,29 @@ def evaluate_case10_late_mount_order(
                 f"{data_mount_ready_s:.3f}s"
             )
     return findings
+
+
+def extract_case10_late_mount_order_from_journal(
+    journal_json_lines: str,
+    *,
+    data_mount_ready_s: float,
+    required_units: Sequence[str],
+    tolerance_s: float = 0.05,
+) -> list[str]:
+    """Verify Case 10 late-mount unit order strictly from journald monotonic timestamps (L8).
+
+    Never falls back to ``systemctl show``: any required unit absent from the journal fails.
+    """
+    unit_times = {
+        unit: parse_journal_unit_first_monotonic_s(journal_json_lines, unit)
+        for unit in required_units
+    }
+    return evaluate_case10_late_mount_order(
+        data_mount_ready_s=data_mount_ready_s,
+        unit_start_times_s=unit_times,
+        required_units=required_units,
+        tolerance_s=tolerance_s,
+    )
 
 
 @dataclasses.dataclass(frozen=True)
