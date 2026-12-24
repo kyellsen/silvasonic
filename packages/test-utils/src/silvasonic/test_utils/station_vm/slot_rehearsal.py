@@ -202,7 +202,8 @@ class SlotDiskLayout:
         """Return ``(index, label, size_mib, gpt_type_guid)`` in §5.2 partition order."""
         return (
             (1, "bootsel", self.bootsel_mib, GPT_TYPE_BASIC_DATA),
-            (2, "data", self.data_mib, GPT_TYPE_LINUX_FS),
+            # Basic data, so that the firmware counts it and boot-a stays its partition 3.
+            (2, "data", self.data_mib, GPT_TYPE_BASIC_DATA),
             (3, "boot-a", self.boot_mib, GPT_TYPE_BASIC_DATA),
             (4, "boot-b", self.boot_mib, GPT_TYPE_BASIC_DATA),
             (5, "root-a", self.root_mib, GPT_TYPE_LINUX_FS),

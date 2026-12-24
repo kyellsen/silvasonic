@@ -20,6 +20,7 @@ from _convert.common import (
     StateStore,
     atomic_write_bytes,
     emit_kill_point,
+    merge_and_enforce_recorded_keeps,
     require_step_proven,
     sha256_file,
     under_root,
@@ -303,6 +304,15 @@ def run_copies(
             "choose an external path or pass --fetch-from-here if you will fetch it off-host"
         )
 
+    recorder_dir = under_root(root, f"{data_root_rel}/recorder")
+    resolved_keeps, used_recorded_keeps = merge_and_enforce_recorded_keeps(
+        state,
+        keep_paths,
+        root_dir=root,
+        recorder_dir=recorder_dir,
+    )
+    total_keep_items = len(resolved_keeps.recording_entries) + len(resolved_keeps.external_dirs)
+
     plan = [
         f"Copies plan into {dest_dir}:",
         "  - SQLite database via online sqlite3.Connection.backup()",
@@ -312,7 +322,8 @@ def run_copies(
         "  - SSH host keys (/etc/ssh/ssh_host_*) and operator authorized_keys",
         "  - First 1 MiB of disk (including sector 0) and partition table text",
         "  - All boot files (/boot/firmware/**) and /etc/fstab",
-        f"  - Kept paths: {len(keep_paths)} path(s)",
+        f"  - Kept paths: {total_keep_items} path(s)"
+        + (" (from step 0 state)" if used_recorded_keeps else ""),
     ]
     for line in plan:
         print(line)
@@ -489,9 +500,8 @@ def run_copies(
                 entries=entries,
             )
 
-    # 9. Kept recordings / operator-named paths (e.g. 5 December recordings)
-    for idx, kp in enumerate(keep_paths):
-        resolved_kp = kp if kp.is_absolute() else (root / kp)
+    # 9. Kept recordings / external kept directories (LF17, LF18, LF19a)
+    for idx, resolved_kp in enumerate(resolved_keeps.all_resolved_paths):
         if resolved_kp.is_dir():
             _copy_tree_files(
                 resolved_kp,
@@ -511,7 +521,10 @@ def run_copies(
                 entries=entries,
             )
         else:
-            raise PreconditionError(f"--keep path does not exist: {kp}")
+            raise PreconditionError(f"--keep path does not exist: {resolved_kp}")
+
+    if resolved_keeps.recording_entries or resolved_keeps.external_dirs:
+        state["kept_spec"] = resolved_keeps.to_state_spec()
 
     entries.sort(key=lambda e: str(e["path"]))
     manifest = {

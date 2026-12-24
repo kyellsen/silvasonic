@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import re
 import uuid
@@ -18,6 +19,7 @@ from _convert.common import (
     fingerprint_from_table,
     get_disk_size_bytes,
     require_copies_verified,
+    require_no_later_step_active_or_proven,
     require_step_proven,
     utc_now_iso,
     verify_disk_fingerprint,
@@ -262,6 +264,55 @@ def run_step5(
     }
 
 
+def run_step5_data_type(*, disk_path: Path, state_dir: Path, apply: bool = False) -> dict[str, Any]:
+    """Give ``data`` the type "basic data" on a disk that step 5 left with the Linux type.
+
+    Needed once, for a station converted up to step 5 before the counting of the firmware
+    was known (:func:`gpt.firmware_partition_number`). Changes one type and nothing else;
+    a second run after a stop at any point completes it.
+    """
+    store = StateStore(state_dir)
+    state = store.load()
+    require_copies_verified(state)
+    require_step_proven(state, 5)
+    require_no_later_step_active_or_proven(state, 6, action="change the type of data")
+    old = gpt.TargetLayout.from_dict(state["target_layout"])
+    parts = list(old.partitions)
+    parts[1] = dataclasses.replace(parts[1], type_guid=gpt.GUID_BASIC_DATA)
+    new = dataclasses.replace(old, partitions=tuple(parts))
+    identifiers = gpt.GptIdentifiers.from_dict(state["gpt_identifiers"])
+
+    table = gpt.parse_disk_table(disk_path, sector_size=old.sector_size)
+    verify_disk_fingerprint(state, fingerprint_from_table(disk_path, table))
+    done = _matches_planned_gpt(table, new, identifiers)
+    if not done and not _matches_planned_gpt(table, old, identifiers):
+        raise PreconditionError(
+            "the live GPT is neither the one step 5 wrote nor the corrected one"
+        )
+
+    print(f"Step 5 correction for {disk_path}: type of partition 2 (data)")
+    print(
+        f"  {table.partitions[1].type_guid} -> {gpt.GUID_BASIC_DATA}" + (" (done)" if done else "")
+    )
+    print("  Every number, start, size, label and unique GUID stays; no file system is touched")
+    if not apply:
+        return {"status": "dry_run", "changed": not done}
+    if not done:
+        gpt.rewrite_gpt_types(disk_path, new, identifiers)
+    after = gpt.parse_disk_table(disk_path, sector_size=new.sector_size)
+    if not _matches_planned_gpt(after, new, identifiers):
+        raise PreconditionError("post-write GPT verification failed")
+    state["target_layout"] = new.to_dict()
+    store.save(state)
+    return {
+        "status": "corrected",
+        "changed": not done,
+        "firmware_numbers": {
+            p.label: gpt.firmware_partition_number(after, p.number) for p in after.partitions
+        },
+    }
+
+
 def run_step5_rollback(
     *,
     disk_path: Path,
@@ -273,6 +324,7 @@ def run_step5_rollback(
     """Restore saved sector 0 first and clear both GPT copies, strictly gated on this disk (H2)."""
     store = StateStore(state_dir)
     state = store.load()
+    require_no_later_step_active_or_proven(state, 5, action="roll back step 5")
     layout = gpt.TargetLayout.from_dict(state["target_layout"])
     saved_sec0 = _load_verified_saved_sector0(state, layout.sector_size)
 

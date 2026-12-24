@@ -23,11 +23,11 @@ from typing import Any, Protocol
 
 from _convert.common import EXIT_PRECONDITION
 
-#: Default guest device and state paths for AB3's ``station_vm`` rig.
+#: Default guest device and state paths for AB3's ``station_vm`` rig (steps 1 to 5).
 VM_DISK = "/dev/vda"
 VM_BOOT_PART = "/dev/vda1"
 VM_ROOT_PART = "/dev/vda2"
-VM_HOST_STATE_DIR = "/var/lib/silvasonic-convert"
+VM_HOST_STATE_DIR = "/silvasonic-convert"
 VM_MEMROOT_STATE_DIR = "/etc/silvasonic-convert"
 
 
@@ -601,5 +601,5 @@ _VM_CASES: tuple[VMCaseSpec, ...] = (
 
 
 def list_vm_cases() -> tuple[VMCaseSpec, ...]:
-    """Return all prepared VM rehearsal cases for steps 1 to 5 (ADR-0044 §5.7 case 12)."""
+    """Return prepared VM rehearsal cases for steps 1 to 5 (steps 6..12: convert_rehearsal)."""
     return _VM_CASES
