@@ -12,7 +12,7 @@ Every command is provided by `deploy/convert/convert.py` (Python standard librar
 ### Safety Rules Before You Begin
 
 1. **Preview before every write.** Every command prints its exact plan first and makes **no changes** until you pass `--apply`. Always run the preview first and read its output.
-2. **State file and disk fingerprint.** Conversion state is stored outside the converted directories in `/var/lib/silvasonic-convert/state.json` on today's system (and accessed at `/data/var/lib/silvasonic-convert` once booted into an A/B image slot; pass `--state-dir /data/var/lib/silvasonic-convert` when running from slot B or slot A). Each step refuses to run if the previous step is not `proven`, if off-station copies have not been verified, or if the disk size, partition table, or filesystem identifiers differ from what Step 0 recorded.
+2. **State file and disk fingerprint.** Conversion state is stored at the root of partition 2 in `/silvasonic-convert/state.json` on today's system (and accessed at `/data/silvasonic-convert` once booted into an A/B image slot; pass `--state-dir /data/silvasonic-convert` when running from slot B or slot A). Step 11 never moves `/data/silvasonic-convert` and Step 12 never touches it. Each step refuses to run if the previous step is not `proven`, if off-station copies have not been verified, or if the disk size, partition table, or filesystem identifiers differ from what Step 0 recorded.
 3. **You may pause after any step.** Every step from 0 to 12 ends with a confirmed system running and recording. You can stop after any step for an hour, a day, or a month.
 4. **Device placeholders.** Replace `<disk>`, `<boot-part>`, `<root-part>`, `<boot-a-part>`, `<boot-b-part>`, and `<root-b-part>` with the station's NVMe block devices (for example `/dev/nvme0n1`, `/dev/nvme0n1p1`, `/dev/nvme0n1p2`, `/dev/nvme0n1p3`, `/dev/nvme0n1p4`, `/dev/nvme0n1p6`).
 5. **Operator window for Step 3 to Step 6 and Step 9.** Steps 3, 4, 5, 6, and 9 change the filesystem, boot command line, partition table, or `autoboot.txt`. Run them only when a person could reach the station with a USB cable and workstation within a day if a rare power cut or firmware issue occurs (ADR-0044 §5.9, question 1).
@@ -30,12 +30,12 @@ Every command is provided by `deploy/convert/convert.py` (Python standard librar
 
 First update the station on the tarball path to the target release (including ADR-0056 P3 and P6b). That release must hold the Janitor's `remove-paths` command, because Step 3 thins through it; check it with `/opt/silvasonic/current/venv/bin/python -m silvasonic.processor.janitor remove-paths --help`.
 
-The conversion tool is no part of a release. Copy `deploy/convert/`, `deploy/slot/`, and `deploy/image/persistence.tsv` from a checkout of the repository at the tag of that release, and run every command below from the directory you copied them into:
+The conversion tool is no part of a release. Copy `deploy/convert/`, `deploy/slot/`, and `deploy/image/persistence.tsv` (alongside `deploy/convert/`) from a checkout of the repository at the tag of that release, and run Steps 0 to 7 from the directory you copied them into (Step 7 then stages a self-contained copy of the tool and its slot library into `/silvasonic-convert/` so Steps 8 to 12 need no checkout):
 
 ```bash
 rsync -a --mkpath deploy/convert/ <station>:silvasonic/deploy/convert/
 rsync -a --mkpath deploy/slot/ <station>:silvasonic/deploy/slot/
-rsync -a --mkpath deploy/image/persistence.tsv <station>:silvasonic/deploy/image/persistence.tsv
+rsync -a --mkpath deploy/image/persistence.tsv <station>:silvasonic/deploy/convert/persistence.tsv
 ```
 
 Then inspect the station read-only:
@@ -46,7 +46,7 @@ sudo python3 deploy/convert/convert.py \
   step0
 ```
 
-Read the printed plan, then write the Step 0 report and state under `/var/lib/silvasonic-convert/`:
+Read the printed plan, then write the Step 0 report and state under `/silvasonic-convert/`:
 
 ```bash
 sudo python3 deploy/convert/convert.py \
@@ -57,7 +57,7 @@ sudo python3 deploy/convert/convert.py \
 **What must be seen before moving on:**
 
 - Exit code `0` (no hard blockers). If Step 0 exits with code `4` (`HARD BLOCKERS FOUND`), stop immediately and resolve the named blocker (`uid_450_taken`, `ext4_unshrinkable_feature`, `memory_too_small`, `unrewritable_mbr_reference`, `wifi_interface_name_change`, or `unsupported_logical_sector_size` for non-512-byte 4Kn disks).
-- Note `fsck_ro_elapsed_s` in `/var/lib/silvasonic-convert/step0_report.json`. Multiply the VM rehearsal's Step 3 shrink time by `(station fsck_ro_elapsed_s / vm fsck_ro_elapsed_s)` to set your **3x silence threshold** before Step 3 (ADR-0044 §5.6).
+- Note `fsck_ro_elapsed_s` in `/silvasonic-convert/step0_report.json`. Multiply the VM rehearsal's Step 3 shrink time by `(station fsck_ro_elapsed_s / vm fsck_ro_elapsed_s)` to set your **3x silence threshold** before Step 3 (ADR-0044 §5.6).
 - Review `crontabs`, `changed_package_files`, `services` (`rpi-connect`, `silvasonic-network-helper`), and `kernel_watchdog` in the report.
 
 ### 2. Take copies and verify them on another machine
@@ -153,7 +153,7 @@ sudo python3 /opt/silvasonic-convert/convert.py \
 
 ### 3. Confirm Step 1 on the host after reboot
 
-Because `/run/nextroot` lives in RAM, persist the proof into `/var/lib/silvasonic-convert/state.json` once today's system is back online:
+Because `/run/nextroot` lives in RAM, persist the proof into `/silvasonic-convert/state.json` once today's system is back online:
 
 ```bash
 sudo python3 deploy/convert/convert.py \
@@ -255,7 +255,7 @@ sudo python3 /opt/silvasonic-convert/convert.py \
 
 ### 3. Confirm Step 3 on the host after reboot
 
-Because `/run/nextroot` lives in RAM, verify the shrunk block count and the clean **proof token** printed by `step3 --phase execute` to record Step 3 (and its measured duration) in `/var/lib/silvasonic-convert/state.json` once today's system is back online. If `step3 --phase execute` did not print a proof token (because `resize2fs` or the post-shrink `e2fsck` failed), do **not** proceed — inspect the failure first. The memory system also leaves the token on the disk (`/var/lib/silvasonic-convert/step3.proof`); where it did, `--proof` may be left out, for example after a lost connection:
+Because `/run/nextroot` lives in RAM, verify the shrunk block count and the clean **proof token** printed by `step3 --phase execute` to record Step 3 (and its measured duration) in `/silvasonic-convert/state.json` once today's system is back online. If `step3 --phase execute` did not print a proof token (because `resize2fs` or the post-shrink `e2fsck` failed), do **not** proceed — inspect the failure first. The memory system also leaves the token on the disk (`/silvasonic-convert/step3.proof`); where it did, `--proof` may be left out, for example after a lost connection:
 
 ```bash
 sudo python3 deploy/convert/convert.py \
@@ -266,7 +266,7 @@ sudo python3 deploy/convert/convert.py \
 **What must be seen before moving on:**
 
 - The station reboots back into today's system within your 3x scaled silence threshold and resumes recording.
-- `dumpe2fs -h <root-part>` shows `Block count` equal to `target_layout.new_fs_blocks` in `/var/lib/silvasonic-convert/state.json` (strictly smaller than partition 2's future GPT size).
+- `dumpe2fs -h <root-part>` shows `Block count` equal to `target_layout.new_fs_blocks` in `/silvasonic-convert/state.json` (strictly smaller than partition 2's future GPT size).
 - `step3 --phase confirm` succeeds and `status` shows `Step 3 (step3): proven` and `Disk fingerprint: MATCH`.
 
 ### Optional way back from Step 3 (before Step 5)
@@ -490,6 +490,7 @@ sudo python3 deploy/convert/convert.py \
 - Both `boot-b` and `root-b` streamed and verified by read-back SHA-256; `machine-id` written into both `host/machine-id` and slot B's `/etc/machine-id`.
 - `update/state.json` written with `slot A` as `kind: legacy` and `slot B` carrying full metadata (`release`, `platform`, `schema_head`, `boot_size`, `boot_sha256`, `root_size`, `root_sha256`, `bundle_name`, `bundle_sha256`).
 - `verify-slot-b` reports zero findings (equal release, equal schema head, UID/GID 450 match, every unit credential present, models' SHA-256 hashes match, SSH host keys `0600 root:root`, login key for `station`, and switcher's 6 units intact).
+- A complete self-contained copy of `convert.py` (with `_convert/`, `slot/`, and `persistence.tsv`) is staged at `/silvasonic-convert/convert.py` (accessed as `/data/silvasonic-convert/convert.py` from any A/B image slot where no checkout exists).
 - Review the printed list of old-home files and any unreferenced `/etc/silvasonic` filenames.
 - `status` shows `Step 7 (step7): proven`.
 
@@ -508,69 +509,71 @@ sudo python3 deploy/convert/convert.py --disk <disk> --apply step7-rollback
 - **Expected duration:** 20 to 30 minutes across the control reboot and all four ordered trials (`plain`, `held`, `panic`, `no-root`).
 - **The way back:** Every trial uses one-shot `tryboot` (`reboot '0 tryboot'`). A power cycle or plain reboot always returns directly to slot A (today's system). No trial commits slot B.
 
-Trials MUST run in strict order: **`plain` -> `held` -> `panic` -> `no-root`**, plus the **`control`** plain reboot proving that a plain reboot never enters a trial. If any trial ends differently than expected, the tool records it as `failed` and refuses to start the next trial until you investigate.
+Trials MUST run in strict order: **`plain` -> `held` -> `panic` -> `no-root`**, plus the **`control`** plain reboot proving that a plain reboot never enters a trial. If any trial ends differently than expected, the tool records it as `failed` and refuses to start the next trial until you investigate. After each reboot, `--phase record` waits up to 120 s for the first finished recording segment (without adding that wait to the reported return time).
+
+From Step 8 onwards, invoke the staged tool at `/silvasonic-convert/convert.py` (on today's system) or `/data/silvasonic-convert/convert.py` (inside slot B or slot A).
 
 ### 0. Control: plain reboot stays on Slot A
 
 ```bash
-sudo python3 deploy/convert/convert.py --disk <disk> --apply \
+sudo python3 /silvasonic-convert/convert.py --disk <disk> --apply \
   step8 --trial control --phase arm --boot-b-part <boot-b-part> --root-b-part <root-b-part>
 # After station returns to today's system:
-sudo python3 deploy/convert/convert.py --disk <disk> --apply \
+sudo python3 /silvasonic-convert/convert.py --disk <disk> --apply \
   step8 --trial control --phase record
 ```
 
-### 1. Trial `plain` (recorder masked -> confirmation fails -> returns to Slot A)
+### 1. Trial `plain` (recorder disabled by drop-in -> confirmation fails -> returns to Slot A)
 
 ```bash
-sudo python3 deploy/convert/convert.py --disk <disk> \
+sudo python3 /silvasonic-convert/convert.py --disk <disk> \
   step8 --trial plain --phase arm --boot-b-part <boot-b-part> --root-b-part <root-b-part>
-sudo python3 deploy/convert/convert.py --disk <disk> --apply \
+sudo python3 /silvasonic-convert/convert.py --disk <disk> --apply \
   step8 --trial plain --phase arm --boot-b-part <boot-b-part> --root-b-part <root-b-part>
 # After station returns to today's system:
-sudo python3 deploy/convert/convert.py --disk <disk> --apply \
+sudo python3 /silvasonic-convert/convert.py --disk <disk> --apply \
   step8 --trial plain --phase record
 ```
 
 ### 2. Trial `held` (confirmation held -> sign in as `station`, run `accept_station.py`, let deadline return to Slot A)
 
 ```bash
-sudo python3 deploy/convert/convert.py --disk <disk> --apply \
+sudo python3 /silvasonic-convert/convert.py --disk <disk> --apply \
   step8 --trial held --phase arm --boot-b-part <boot-b-part> --root-b-part <root-b-part>
 ```
 
 While the station is booted in slot B during the held window, sign in as **`station`** (note the account name change from Step 7), verify SSH, Wi-Fi/Tailscale, recording, and run the acceptance check:
 
 ```bash
-sudo python3 /data/var/lib/silvasonic-convert/convert.py \
-  --state-dir /data/var/lib/silvasonic-convert --apply \
+sudo python3 /data/silvasonic-convert/convert.py \
+  --state-dir /data/silvasonic-convert --apply \
   step8 --trial held --phase check --data-dir /data
 ```
 
 Wait for the confirmation deadline to reboot back to slot A, then record on today's system:
 
 ```bash
-sudo python3 deploy/convert/convert.py --disk <disk> --apply \
+sudo python3 /silvasonic-convert/convert.py --disk <disk> --apply \
   step8 --trial held --phase record
 ```
 
 ### 3. Trial `panic` (kernel panic in Slot B -> `panic=10` resets to Slot A)
 
 ```bash
-sudo python3 deploy/convert/convert.py --disk <disk> --apply \
+sudo python3 /silvasonic-convert/convert.py --disk <disk> --apply \
   step8 --trial panic --phase arm --boot-b-part <boot-b-part> --root-b-part <root-b-part>
 # After station returns to today's system:
-sudo python3 deploy/convert/convert.py --disk <disk> --apply \
+sudo python3 /silvasonic-convert/convert.py --disk <disk> --apply \
   step8 --trial panic --phase record
 ```
 
 ### 4. Trial `no-root` (missing root without `panic=` -> hardware watchdog resets to Slot A)
 
 ```bash
-sudo python3 deploy/convert/convert.py --disk <disk> --apply \
+sudo python3 /silvasonic-convert/convert.py --disk <disk> --apply \
   step8 --trial no-root --phase arm --boot-b-part <boot-b-part> --root-b-part <root-b-part>
 # After hardware watchdog resets station back to today's system (takes ~watchdog.open_timeout):
-sudo python3 deploy/convert/convert.py --disk <disk> --apply \
+sudo python3 /silvasonic-convert/convert.py --disk <disk> --apply \
   step8 --trial no-root --phase record
 ```
 
@@ -591,14 +594,14 @@ sudo python3 deploy/convert/convert.py --disk <disk> --apply \
 
 ### 1. Rewrite both `boot-b` and `root-b` cleanly from the signed bundle and arm Slot B
 
-Rewriting BOTH partitions from the signed bundle guarantees that no trial unit, mask, hold drop-in, or modified `cmdline-b.txt` from Step 8 survives. The tool writes `machine-id`, updates `update/state.json` with full `SlotRecord` metadata, re-runs `verify-slot-b`, and activates slot B via `SlotSwitcher.activate()`.
+Rewriting BOTH partitions from the signed bundle guarantees that no trial unit, drop-in, or modified `cmdline-b.txt` from Step 8 survives. The tool writes `machine-id`, updates `update/state.json` with full `SlotRecord` metadata, re-runs `verify-slot-b`, and activates slot B via `SlotSwitcher.activate()`.
 
 ```bash
-sudo python3 deploy/convert/convert.py \
+sudo python3 /silvasonic-convert/convert.py \
   --disk <disk> \
   step9 --phase activate --bundle <bundle-file> --keyring <signing-keyring.pem> \
   --boot-b-part <boot-b-part> --root-b-part <root-b-part>
-sudo python3 deploy/convert/convert.py \
+sudo python3 /silvasonic-convert/convert.py \
   --disk <disk> --apply \
   step9 --phase activate --bundle <bundle-file> --keyring <signing-keyring.pem> \
   --boot-b-part <boot-b-part> --root-b-part <root-b-part>
@@ -609,8 +612,8 @@ sudo python3 deploy/convert/convert.py \
 Wait for `silvasonic-slot-confirm.service` to pass acceptance and commit `autoboot.txt` in place to partition 4. Sign in as **`station`** and record Step 9:
 
 ```bash
-sudo python3 deploy/convert/convert.py \
-  --state-dir /data/var/lib/silvasonic-convert \
+sudo python3 /data/silvasonic-convert/convert.py \
+  --state-dir /data/silvasonic-convert \
   --disk <disk> --apply \
   step9 --phase confirm --data-dir /data
 ```
@@ -624,12 +627,12 @@ sudo python3 deploy/convert/convert.py \
 ### Way back from Step 9 (one command)
 
 ```bash
-sudo python3 deploy/convert/convert.py \
-  --state-dir /data/var/lib/silvasonic-convert \
+sudo python3 /data/silvasonic-convert/convert.py \
+  --state-dir /data/silvasonic-convert \
   --disk <disk> --boot-part <boot-part> \
   step9-rollback --data-dir /data
-sudo python3 deploy/convert/convert.py \
-  --state-dir /data/var/lib/silvasonic-convert \
+sudo python3 /data/silvasonic-convert/convert.py \
+  --state-dir /data/silvasonic-convert \
   --disk <disk> --boot-part <boot-part> --apply \
   step9-rollback --data-dir /data
 ```
@@ -638,7 +641,7 @@ sudo python3 deploy/convert/convert.py \
 
 ## Step 10 — First Local Update into Slot A
 
-- **What stops recording:** One A/B update reboot into slot A (about 30 to 60 seconds). Staging via `silvasonic-slot` happens while slot B keeps recording.
+- **What stops recording:** One A/B update reboot into slot A (about 30 to 60 seconds). Installing via `silvasonic-slot` happens while slot B keeps recording.
 - **Expected duration:** 5 to 10 minutes.
 - **The way back:** Today's system is **still intact** on partition 1 and partition 2 even after slot A's boot partition (partition 3) is overwritten by the A/B update. Run `step10-rollback --apply` to delete `autoboot.txt` on partition 1 so the firmware boots partition 1 directly (today's system).
 
@@ -647,28 +650,28 @@ sudo python3 deploy/convert/convert.py \
 Verify that partition 1 still holds today's intact boot files (`cmdline.txt` with `root=UUID=...`, `config.txt`, kernel, and Step 6 file hashes) and that today's root tree is intact on `/data`:
 
 ```bash
-sudo python3 deploy/convert/convert.py \
-  --state-dir /data/var/lib/silvasonic-convert \
+sudo python3 /data/silvasonic-convert/convert.py \
+  --state-dir /data/silvasonic-convert \
   --disk <disk> --boot-part <boot-part> --apply \
   step10 --phase pre --data-dir /data
 ```
 
 ### 2. Run the switcher's own update into Slot A
 
-Use the switcher installed in the image (`silvasonic-slot`) to stage and activate the release bundle into slot A:
+Use the switcher installed in the image (`silvasonic-slot`) to install and activate the release bundle into slot A (pass global options such as `--keyring` or `--platform` before the subcommand when overriding defaults):
 
 ```bash
-sudo silvasonic-slot stage <bundle-file>
+sudo silvasonic-slot install <bundle-file>
 sudo silvasonic-slot activate
 ```
 
 ### 3. Post-update conversion check (on Slot A)
 
-After slot A boots, confirms, and commits `autoboot.txt` to partition 3, sign in as **`station`** and run the post-update check proving slot A is confirmed as an `image` slot AND partition 1 still boots today's system if `autoboot.txt` is deleted:
+After slot A boots, confirms, and commits `autoboot.txt` to partition 3 (check `sudo silvasonic-slot status` shows `confirmed_slot: a`), sign in as **`station`** and run the post-update check proving slot A is confirmed as an `image` slot AND partition 1 still boots today's system if `autoboot.txt` is deleted:
 
 ```bash
-sudo python3 deploy/convert/convert.py \
-  --state-dir /data/var/lib/silvasonic-convert \
+sudo python3 /data/silvasonic-convert/convert.py \
+  --state-dir /data/silvasonic-convert \
   --disk <disk> --boot-part <boot-part> --apply \
   step10 --phase post --data-dir /data
 ```
@@ -683,12 +686,12 @@ sudo python3 deploy/convert/convert.py \
 ### Way back from Step 10 (return to today's system)
 
 ```bash
-sudo python3 deploy/convert/convert.py \
-  --state-dir /data/var/lib/silvasonic-convert \
+sudo python3 /data/silvasonic-convert/convert.py \
+  --state-dir /data/silvasonic-convert \
   --disk <disk> --boot-part <boot-part> \
   step10-rollback --data-dir /data
-sudo python3 deploy/convert/convert.py \
-  --state-dir /data/var/lib/silvasonic-convert \
+sudo python3 /data/silvasonic-convert/convert.py \
+  --state-dir /data/silvasonic-convert \
   --disk <disk> --boot-part <boot-part> --apply \
   step10-rollback --data-dir /data
 sudo systemctl reboot
@@ -707,12 +710,12 @@ sudo systemctl reboot
 ### 1. Preview and apply Step 11
 
 ```bash
-sudo python3 deploy/convert/convert.py \
-  --state-dir /data/var/lib/silvasonic-convert \
+sudo python3 /data/silvasonic-convert/convert.py \
+  --state-dir /data/silvasonic-convert \
   --disk <disk> --boot-part <boot-part> \
   step11 --data-dir /data --keep <path-to-5-december-recordings>
-sudo python3 deploy/convert/convert.py \
-  --state-dir /data/var/lib/silvasonic-convert \
+sudo python3 /data/silvasonic-convert/convert.py \
+  --state-dir /data/silvasonic-convert \
   --disk <disk> --boot-part <boot-part> --apply \
   step11 --data-dir /data --keep <path-to-5-december-recordings>
 ```
@@ -720,6 +723,7 @@ sudo python3 deploy/convert/convert.py \
 **What must be seen before moving on:**
 
 - `/data/silvasonic` and `/data/identity` are now real directories (not symlinks).
+- `/data/silvasonic-convert` stays in place untouched (not moved into `legacy-root/`).
 - Old OS directories (`bin`, `etc`, `usr`, `var`, `opt`, `home`, ...) and any unreferenced `/etc/silvasonic` files sit under `/data/legacy-root/`.
 - Partition 1 top level holds only `autoboot.txt` and `legacy-boot/`.
 - Kept recordings sit under `/data/kept/`.
@@ -728,12 +732,12 @@ sudo python3 deploy/convert/convert.py \
 ### Way back from Step 11
 
 ```bash
-sudo python3 deploy/convert/convert.py \
-  --state-dir /data/var/lib/silvasonic-convert \
+sudo python3 /data/silvasonic-convert/convert.py \
+  --state-dir /data/silvasonic-convert \
   --disk <disk> --boot-part <boot-part> \
   step11-rollback --data-dir /data
-sudo python3 deploy/convert/convert.py \
-  --state-dir /data/var/lib/silvasonic-convert \
+sudo python3 /data/silvasonic-convert/convert.py \
+  --state-dir /data/silvasonic-convert \
   --disk <disk> --boot-part <boot-part> --apply \
   step11-rollback --data-dir /data
 ```
@@ -744,13 +748,13 @@ sudo python3 deploy/convert/convert.py \
 
 - **What stops recording:** **Nothing.**
 - **Expected duration:** Under 1 minute.
-- **The way back:** **None on the SSD** once confirmed; only your verified off-station copies from Step 0 remain. That is why Step 12 refuses until at least **7 days** have elapsed since Step 11, refuses while the running slot is not confirmed, and requires an exact confirmation string naming both directories and their byte sizes. `/data/kept/` is **never** touched.
+- **The way back:** **None on the SSD** once confirmed; only your verified off-station copies from Step 0 remain. That is why Step 12 refuses until at least **7 days** have elapsed since Step 11, refuses while the running slot is not confirmed, and requires an exact confirmation string naming both directories and their byte sizes. `/data/kept/` and `/data/silvasonic-convert/` are **never** touched.
 
 ### 1. Preview Step 12 to read the exact confirmation string
 
 ```bash
-sudo python3 deploy/convert/convert.py \
-  --state-dir /data/var/lib/silvasonic-convert \
+sudo python3 /data/silvasonic-convert/convert.py \
+  --state-dir /data/silvasonic-convert \
   --disk <disk> --boot-part <boot-part> \
   step12 --data-dir /data
 ```
@@ -760,8 +764,8 @@ sudo python3 deploy/convert/convert.py \
 Copy the exact `DELETE ...` string printed by the preview (naming both `legacy-root` and `legacy-boot` and their exact byte sizes):
 
 ```bash
-sudo python3 deploy/convert/convert.py \
-  --state-dir /data/var/lib/silvasonic-convert \
+sudo python3 /data/silvasonic-convert/convert.py \
+  --state-dir /data/silvasonic-convert \
   --disk <disk> --boot-part <boot-part> --apply \
   step12 --data-dir /data \
   --confirm-delete "DELETE /data/legacy-root (<bytes> bytes) AND <bootsel>/legacy-boot (<bytes> bytes)"

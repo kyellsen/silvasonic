@@ -130,7 +130,7 @@ def _clean_slot_b_trial_artifacts(
     *,
     created_dirs: Sequence[str] | None = None,
 ) -> None:
-    """Remove all Step 8 fault/probe artifacts from *slot_b_root* without touching image files (LF7)."""
+    """Remove Step 8 fault/probe artifacts from *slot_b_root* without touching image files (LF7)."""
     for rel in (
         _RECORDER_FAULT_DROPIN_REL,
         _HOLD_DROPIN_REL,
@@ -228,10 +228,10 @@ def _inject_fault_into_slot_b(
         atomic_write_bytes(
             dropin_path,
             (
-                "# Step 8 plain trial: prevent Recorder from starting without modifying image unit.\n"
-                "[Unit]\n"
-                "ConditionPathExists=/nonexistent/step8-plain\n"
-            ).encode("utf-8"),
+                b"# Step 8 plain trial: disable Recorder without modifying image unit.\n"
+                b"[Unit]\n"
+                b"ConditionPathExists=/nonexistent/step8-plain\n"
+            ),
             mode=0o644,
         )
         emit_kill_point(hook, "step8.plain.after_mask_recorder")
@@ -816,9 +816,8 @@ def run_step8_record(
 
     booted_part, is_trial = slot_bridge.read_raw_dt_boot_info(dt_root)
     # Preserve original system return time across re-records after transient recording waits (LF5)
-    if (
-        armed_rec.get("transient_recording_wait") is True
-        and isinstance(armed_rec.get("first_back_wall_s"), (int, float))
+    if armed_rec.get("transient_recording_wait") is True and isinstance(
+        armed_rec.get("first_back_wall_s"), (int, float)
     ):
         back_wall = float(armed_rec["first_back_wall_s"])
     else:
@@ -985,9 +984,7 @@ def run_step8_record(
         }
 
     only_recording_failed = (
-        not rec_ok
-        and len(failures) == 1
-        and failures[0].startswith("recording is not back")
+        not rec_ok and len(failures) == 1 and failures[0].startswith("recording is not back")
     )
     trials_map[trial] = {
         **armed_rec,

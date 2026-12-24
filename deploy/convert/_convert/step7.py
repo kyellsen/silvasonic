@@ -971,7 +971,7 @@ def _stage_conversion_tool_beside_state(
     slot_lib_dir: Path | None,
     persistence_path: Path,
 ) -> None:
-    """Copy a self-contained ``convert.py`` + ``_convert/`` + ``slot/`` + ``persistence.tsv`` into *state_dir* (LF12).
+    """Copy self-contained ``convert.py``, ``_convert/``, ``slot/``, ``persistence.tsv`` (LF12).
 
     In an A/B image slot there is no git checkout; staging the conversion tool beside
     ``state.json`` at ``/silvasonic-convert`` (seen as ``/data/silvasonic-convert`` from a

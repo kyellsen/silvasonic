@@ -877,10 +877,10 @@ def _case_step10_first_local_update_and_p1_fallback(harness: VMHarness) -> VMCas
         return VMCaseResult(
             "vm_step10_first_local_update_and_p1_fallback", False, f"step10 pre failed: {err1}"
         )
-    rc_st, _o2, err2 = harness.exec_guest(["silvasonic-slot", "stage", VM_SLOT_BUNDLE])
+    rc_st, _o2, err2 = harness.exec_guest(["silvasonic-slot", "install", VM_SLOT_BUNDLE])
     if rc_st != 0:
         return VMCaseResult(
-            "vm_step10_first_local_update_and_p1_fallback", False, f"slot stage failed: {err2}"
+            "vm_step10_first_local_update_and_p1_fallback", False, f"slot install failed: {err2}"
         )
     rc_act, _o3, err3 = harness.exec_guest(["silvasonic-slot", "activate"])
     if rc_act != 0:
