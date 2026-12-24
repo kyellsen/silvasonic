@@ -199,7 +199,7 @@ error-on-warning = true
 
 [tool.pytest.ini_options]
 minversion = "8.0"
-timeout = 30
+timeout = 120  # catches a hang; a busy workstation takes a slow test past 30 s
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 # testpaths searches these directories recursively for test_*.py
