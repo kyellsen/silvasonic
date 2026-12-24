@@ -1,6 +1,6 @@
 # ADR-0057: Provisioning New Stations — from a Blank Medium to a Station in the Fleet
 
-> **Status:** Proposed • **Date:** 2026-12-24 • five questions open (§5)
+> **Status:** Accepted • **Date:** 2026-12-24 • questions 1, 3, 4 and 5 of §5 decided as recommended; question 2 stays with the owner
 > **Amends:** [ADR-0044](0044-rollout-and-updates.md) §5.1 (flashing a fresh medium no longer waits), [ADR-0047](0047-fleet-stage-1-status-reports.md) §2.3 (a token for a station that has not reported), [ADR-0056](0056-station-state-layout-for-ab-updates.md) §6.1 (what a fresh station needs beyond P4)
 > **Related:** [ADR-0033](0033-unified-naming-and-global-identifiers.md), [ADR-0048](0048-network-setup-wifi.md), [ADR-0049](0049-reference-hardware-media-and-platforms.md), [ADR-0050](0050-fleet-platform-identity-and-tenancy.md)
 
@@ -75,12 +75,14 @@ Times are estimates (N-1, N-2) until the hardware test of §2.10 has measured th
 | Module | Holds | Taken from |
 | --- | --- | --- |
 | `table.py` | Labels, type identifiers, slot sizes, alignment. `compute_layout(disk_bytes, sector_size)`. Encoding and parsing of a GPT. Writing it with sector 0 last | `gpt.py:21-45`, `:205-304`, `:422-496`, `:499-646` |
-| `filesystems.py` | The arguments of `mkfs.vfat` and `mke2fs` for `bootsel` and `data`, and their labels | `build_image.py:2690`, `:2724-2739` |
+| `filesystems.py` | The arguments of `mkfs.vfat` and `mke2fs` for `bootsel` (label `BOOTSEL`) and `data` (label `data`, §2.4) | `slot_rehearsal.py:1151-1156`; the reproducible options from `build_image.py:2690`, `:2724-2739`, whose labels `BOOT` and `root` belong to the slot images |
 | `persistence.py` | The parser of `persistence.tsv`. `stage_data_tree(rows, accounts)`: every directory with owner, group and mode | `build_image.py:629-688`; `integ/ab:…/slot_bridge.py:129-187` |
 
 `deploy/image/persistence.tsv` stays where it is. It is the list, and the image build reads it there (`build_image.py:58`). The two contents of `autoboot.txt` stay in the switcher (`silvasonic_slot/autoboot.py:28-31`), and the writer imports them.
 
-**One difference to the converter is decided here.** The converter keeps partition 1 where it finds it (`gpt.py:219-220`). A fresh medium has nothing to keep: `bootsel` starts at 1 MiB. Number, label, size and order are those of [ADR-0044 §5.2](0044-rollout-and-updates.md).
+**One difference to the converter is decided here.** The converter keeps partition 1 where it finds it (`gpt.py:219-220`). A fresh medium has nothing to keep: `bootsel` starts at 1 MiB. Number, label, type, size and order are those of [ADR-0044 §5.2](0044-rollout-and-updates.md).
+
+**`data` has the type basic data,** although it holds ext4. The first station showed on 2026-12-24 that the firmware of the Pi 5 numbers only partitions of that type and passes over the others: with the Linux type on `data`, its partition 3 was `boot-b`. `table.py` defines the type, and a test of ND1 counts the partitions as the firmware does.
 
 **The order, so that the running conversion is not disturbed:**
 
@@ -101,7 +103,7 @@ Times are estimates (N-1, N-2) until the hardware test of §2.10 has measured th
 | `batch.update_channel` | batch | `stable` or `beta` (§2.8) | `stable` |
 | `name` | station | 1 to 100 characters, as the server allows (`docs/api/fleet-openapi.yaml:542`); unique in file, ledger and server | required |
 | `host` | station | a host name by `build_image.py:431`, at most 63 characters; unique | `silvasonic-` and the name as lower-case ASCII with hyphens |
-| `latitude`, `longitude`, `timezone`, `language` | station or defaults | ranges of the Station API; a zone the workstation's zone database knows | none, none, none (`config/defaults.yml:32-36`); `en`, the one language a station takes today (`docs/api/openapi.yaml:2233`). The station's settings have no language yet (`packages/core/src/silvasonic/core/schemas/settings.py:57-68`), so the seed carries one only from the release that adds it |
+| `latitude`, `longitude`, `timezone`, `language` | station or defaults | ranges of the Station API; a zone the workstation's zone database knows | none, none, none (`config/defaults.yml:32-36`); `en`, the one language a station takes today (`docs/api/openapi.yaml:2233`). The station's settings have no language yet (`packages/core/src/silvasonic/core/schemas/settings.py:57-73`), so the seed carries one only from the release that adds it |
 | `microphone_profile`, `microphones_expected` | station or defaults | a profile slug of the bundle's release; 0 to the release's `max_microphones` (`config/defaults.yml:43`) | none; 1 |
 | `wifi`, `wifi_country` | station or defaults | a secret reference; two letters (`build_image.py:432`) | none: Ethernet only; country required with `wifi` |
 | `gateway_login` | station or defaults | a secret reference to a user name and a password hash | required: there is no default login |
@@ -129,7 +131,7 @@ Times are estimates (N-1, N-2) until the hardware test of §2.10 has measured th
 
 **Owners are set in the file system, not in the tree.** An operator cannot give a file to another account, and `mke2fs -d` copies the numbers it finds. The plan therefore lists every entry of `data` with its numeric owner, group and mode. The numbers are those of the bundle's image, read from its `/etc/passwd` and `/etc/group` as the converter resolves them (`integ/ab:…/step7.py:166-182`). After `mke2fs -d` the child sets them with `debugfs -w`, and reads every one back.
 
-**No mount and no partition device.** Every file system is made, changed and checked at a byte offset on the whole disk, which is what lets the table be written last: `mkfs.vfat --offset=<sectors>`, which counts sectors of 512 bytes, `mcopy -i <disk>@@<bytes>`, `mke2fs -d -E offset=<bytes>`, and `e2fsck` and `debugfs` with the device named `<disk>?offset=<bytes>`. Each was run for this text on a sparse file (§7); the bench's versions are N-3.
+**No mount and no partition device.** Every file system is made, changed and checked at a byte offset on the whole disk, which is what lets the table be written last: `mkfs.vfat --offset=<sectors>`, which counts sectors of 512 bytes, `mcopy -i <disk>@@<bytes>`, `mke2fs -d -E offset=<bytes>`, and `e2fsck` and `debugfs` with the device named `<disk>?offset=<bytes>`. While no table exists, a file system knows no end: `mkfs.vfat` and `mke2fs` always get the partition's block count after the device, or `data` runs over the slots behind it. The hashes of the four slot partitions are read again after `data` is made. Each was run for this text on a sparse file (§7); the bench's versions are N-3.
 
 **Which disk.** The writer notes the disks that exist, then waits. A target is a disk that appeared after that (`scripts/flash_station.py:226-237` has the rule) or one named with `--device`. It writes only if every line holds:
 
@@ -338,6 +340,8 @@ The times of §2.1 are replaced by what this test measures.
 
 ## 5. Questions for the Owner
 
+**Decided 2026-12-24:** 1, 3, 4 and 5 as recommended. Question 2 is asked again before the first device goes to somebody else or out of reach of SSH; until then no device does.
+
 1. **Both slots and a trial at the bench.**
     * *Options:* (a) as §2.6: about five minutes and one more reboot per device. (b) One plain boot, and the first trial happens with the first update in the field.
     * *Recommended: (a).* *Cost:* about two minutes more per write and three more at the bench. Under (b) a bootloader that cannot run a trial shows at the first update, on a device that is already away.
@@ -368,7 +372,7 @@ The times of §2.1 are replaced by what this test measures.
 | ND6 | **Seed and slot in the station's document** | `services/controller/**` (the seeder), `services/api/**`, `docs/api/openapi.yaml`, `packages/core/src/silvasonic/core/schemas/`, `deploy/slot/**` (the status file) | The API's device-tree root can be set, as the switcher's default can (`silvasonic_slot/boot.py:59`); today it is a constant (`routes/station.py:79`), and the rig's injected tree does not reach it. A seeded name, location and zone on a new database and on a recreated one; a later change in the app survives a restart; `software.slot` on an image station, `null` elsewhere; `accepted` is `false` on slot A while the mark exists and `true` at once when slot B is committed | unit, integration, box | default | P4, ND5 |
 | ND7 | **The Console** | `web/**` | The list by lifecycle; a prepared station with its bench report | unit, e2e | default | ND4, ND6 |
 | ND8 | **The VM cases** | `tests/vm/**`, `packages/test-utils/**` (with a board serial per guest in the injected device tree, `station_vm/firmware.py:882`, `:1049`) | N1 to N11, each with its fault | VM | default | ND3 to ND6 |
-| ND9 | **Fold the duplicates** (§2.2, step 3; §2.11) | `deploy/convert/**`, `scripts/build_image.py`, `packages/test-utils/**`, `scripts/flash_station.py` | The converter's cases and the image build unchanged | unit, VM | default | the first station converted |
+| ND9 | **Fold the duplicates** (§2.2, step 3; §2.11) | `deploy/convert/**`, `scripts/build_image.py`, `packages/test-utils/**`, `scripts/flash_station.py` | The converter's cases and the image build unchanged | unit, VM | default | ND1, ND3, the first station converted |
 
 **The shortest chain to one new device, provisioned and seen in the Console: ND1, ND2, ND3.** Its token is created without a station, as the contract allows today, and the station appears in the Console with its first report, under the name its release reports. Its `state.json` is one the switcher of today reads, and it carries no mark: it runs no bench acceptance and no trial. ND4 to ND6 then complete D5 and D6.
 
