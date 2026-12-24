@@ -66,6 +66,7 @@ from silvasonic.test_utils.station_vm.disk_io import (
     GPT_TYPE_BASIC_DATA,
     GPT_TYPE_LINUX_FS,
     copy_sparse_file,
+    detect_disk_format,
     read_ext4_file,
     read_fat_file,
     read_partition_table,
@@ -1201,6 +1202,7 @@ def create_case_disk(
     if writable_raw:
         return _copy_sparse_or_reflink(base_disk, dest_path)
     qemu_img = _require_tool("qemu-img")
+    backing_fmt = detect_disk_format(base_disk)
     _run_tool(
         [
             qemu_img,
@@ -1209,7 +1211,7 @@ def create_case_disk(
             "-f",
             "qcow2",
             "-F",
-            "raw",
+            backing_fmt,
             "-b",
             str(base_disk.resolve()),
             str(dest_path),

@@ -744,23 +744,23 @@ def test_case_07_signature_and_tamper_refusal(
     tmp_path: Path,
 ) -> None:
     """Case 7 (R6): unsigned, foreign, and tampered bundles refused; zero sectors outside data."""
-    disk = create_case_disk(slot_rehearsal.base_disk, tmp_path / "c7.raw", writable_raw=True)
+    # Stage bad bundles + foreign cert onto an instant QCOW2 overlay, then snapshot cleanly (L3).
+    before_bad = create_case_disk(slot_rehearsal.base_disk, tmp_path / "c7-staged.qcow2")
+    vm_stage = open_rehearsal_vm(before_bad, case_name="case07-stage")
+    vm_stage.start(boot_timeout=180.0, wait_systemd=True)
+    vm_stage.wait_for_recorder_segment_after_boot(timeout=120.0)
+
+    vm_stage.exec(["mkdir", "-p", "/data/update/bundles"], check=True)
+    vm_stage.vm.copy_in(slot_rehearsal.bundle_unsigned, "/data/update/bundles/unsigned.slot")
+    vm_stage.vm.copy_in(slot_rehearsal.bundle_foreign, "/data/update/bundles/foreign.slot")
+    vm_stage.vm.copy_in(slot_rehearsal.bundle_tampered, "/data/update/bundles/tampered.slot")
+    vm_stage.vm.copy_in(slot_rehearsal.foreign_cert, "/data/update/bundles/foreign-cert.pem")
+    vm_stage.exec(["sync"], check=True)
+    vm_stage.shutdown(timeout=60.0)
+
+    # Boot a nested QCOW2 overlay and reject all three bad bundles.
+    disk = create_case_disk(before_bad, tmp_path / "c7-refusal.qcow2")
     vm = open_rehearsal_vm(disk, case_name="case07-verify")
-    vm.start(boot_timeout=180.0, wait_systemd=True)
-    vm.wait_for_recorder_segment_after_boot(timeout=120.0)
-
-    # Stage bad bundles + foreign cert onto /data, then cleanly snapshot the whole disk.
-    vm.exec(["mkdir", "-p", "/data/update/bundles"], check=True)
-    vm.vm.copy_in(slot_rehearsal.bundle_unsigned, "/data/update/bundles/unsigned.slot")
-    vm.vm.copy_in(slot_rehearsal.bundle_foreign, "/data/update/bundles/foreign.slot")
-    vm.vm.copy_in(slot_rehearsal.bundle_tampered, "/data/update/bundles/tampered.slot")
-    vm.vm.copy_in(slot_rehearsal.foreign_cert, "/data/update/bundles/foreign-cert.pem")
-    vm.exec(["sync"], check=True)
-    vm.shutdown(timeout=60.0)
-
-    before_bad = create_case_disk(disk, tmp_path / "c7-before.raw", writable_raw=True)
-
-    # Boot and reject all three bad bundles.
     vm.start(boot_timeout=180.0, wait_systemd=True)
     vm.wait_for_recorder_segment_after_boot(timeout=120.0)
 
@@ -801,7 +801,7 @@ def test_case_07_signature_and_tamper_refusal(
     assert {"boot-b", "root-b"}.issubset(ctrl_parts), ctrl_parts
 
     # Control 7b (L1): skip pre-write image-hash check on tampered.slot -> writes boot-b!
-    disk_hash_ctrl = create_case_disk(before_bad, tmp_path / "c7-hash-ctrl.raw", writable_raw=True)
+    disk_hash_ctrl = create_case_disk(before_bad, tmp_path / "c7-hash-ctrl.qcow2")
     vm_hash = open_rehearsal_vm(disk_hash_ctrl, case_name="case07-ctrl-hash")
     vm_hash.start(boot_timeout=180.0, wait_systemd=True)
     vm_hash.wait_for_recorder_segment_after_boot(timeout=120.0)
@@ -831,7 +831,7 @@ def test_case_07_signature_and_tamper_refusal(
     assert "boot-b" in hash_ctrl_parts, hash_ctrl_parts
 
     # Control 7c (L1): skip missing-signature check on unsigned.slot -> writes boot-b & root-b!
-    disk_uns_ctrl = create_case_disk(before_bad, tmp_path / "c7-uns-ctrl.raw", writable_raw=True)
+    disk_uns_ctrl = create_case_disk(before_bad, tmp_path / "c7-uns-ctrl.qcow2")
     vm_uns = open_rehearsal_vm(disk_uns_ctrl, case_name="case07-ctrl-unsigned")
     vm_uns.start(boot_timeout=180.0, wait_systemd=True)
     vm_uns.wait_for_recorder_segment_after_boot(timeout=120.0)
