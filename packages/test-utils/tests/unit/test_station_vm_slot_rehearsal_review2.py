@@ -290,25 +290,36 @@ class TestReview2Findings:
             f"checkpoint mutated root-b after install, breaking root_sha256: {injected_partitions}"
         )
 
-        # Case 4a control must assert match is True BEFORE step2-control and False AFTER!
+        # Case 4a control checks clean post-Step-4 slot B (boot_match & fsck_ok True before cut)
+        # and compares post-cut root-b SHA-256 against pre-cut SHA-256 (Step 4 writes machine-id
+        # r/w into root-b so post-Step-4 root-b intentionally differs from manifest.root_sha256).
         src = _FAULTS_TEST.read_text(encoding="utf-8")
         fn = _get_func_node(src, "test_case_04a_power_cut_step2_and_control")
-        match_checks: list[bool] = []
+        checked_true_keys: set[str] = set()
+        has_sha_ne = False
         for node in ast.walk(fn):
             if (
                 isinstance(node, ast.Compare)
                 and len(node.ops) == 1
                 and isinstance(node.ops[0], ast.Is)
                 and isinstance(node.comparators[0], ast.Constant)
-                and isinstance(node.comparators[0].value, bool)
+                and node.comparators[0].value is True
                 and isinstance(node.left, ast.Subscript)
                 and isinstance(node.left.slice, ast.Constant)
-                and node.left.slice.value == "match"
+                and isinstance(node.left.slice.value, str)
             ):
-                match_checks.append(node.comparators[0].value)
-        assert True in match_checks and False in match_checks, (
-            f"control must assert match is True before cut and False after: {match_checks}"
-        )
+                checked_true_keys.add(node.left.slice.value)
+            if (
+                isinstance(node, ast.Compare)
+                and len(node.ops) == 1
+                and isinstance(node.ops[0], ast.NotEq)
+                and isinstance(node.left, ast.Subscript)
+                and isinstance(node.left.slice, ast.Constant)
+                and node.left.slice.value == "sha256"
+            ):
+                has_sha_ne = True
+        assert {"boot_match", "fsck_ok"} <= checked_true_keys, checked_true_keys
+        assert has_sha_ne, "control must assert post-cut root-b sha256 != pre-cut sha256"
 
     def test_l2_every_running_station_ending_calls_wait_for_recorder_segment_after_boot(
         self,

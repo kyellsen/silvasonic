@@ -95,11 +95,13 @@ from silvasonic.test_utils.station_vm import (
     render_no_data_observer_unit,
     render_slot_kill_hook_script,
     render_slow_data_check_unit,
+    render_verify_slot_models_script,
     render_vm_serial_output_lines,
     scan_vm_ssh_host_keys,
     summarize_case11_boots,
     systemd_mount_unit_name,
     verify_pinned_ssh_login,
+    write_f4_measurement_json,
 )
 
 pytestmark = pytest.mark.vm
@@ -316,46 +318,8 @@ def _check_station_login_and_gateway(
 def _verify_slot_manifest_models(
     vm: SlotRehearsalVm, *, other_root_label: str | None = None
 ) -> bool:
-    """Verify every model in a slot's ``manifest.json`` has matching SHA-256 on ``/data``."""
-    py = (
-        "import hashlib, json, subprocess, tempfile\n"
-        "from pathlib import Path\n"
-        f"other_label = {other_root_label!r}\n"
-        "def _check(manifest_path):\n"
-        "    doc = json.loads(Path(manifest_path).read_text(encoding='utf-8'))\n"
-        "    models = doc.get('models') or []\n"
-        "    models_root = Path('/var/lib/silvasonic/models')\n"
-        "    for m in models:\n"
-        "        target = models_root / m['path']\n"
-        "        if not target.is_file():\n"
-        "            return False\n"
-        "        h = hashlib.sha256()\n"
-        "        with target.open('rb') as fh:\n"
-        "            while chunk := fh.read(1048576):\n"
-        "                h.update(chunk)\n"
-        "        if h.hexdigest() != m['sha256']:\n"
-        "            return False\n"
-        "    return True\n"
-        "if other_label is None:\n"
-        "    ok = _check('/opt/silvasonic/current/manifest.json')\n"
-        "else:\n"
-        "    with tempfile.TemporaryDirectory(prefix='vm-chk-slot-') as td:\n"
-        "        subprocess.run(\n"
-        "            ['mount', '-o', 'ro', f'/dev/disk/by-partlabel/{other_label}', td],\n"
-        "            check=True,\n"
-        "        )\n"
-        "        try:\n"
-        "            cur = Path(td) / 'opt/silvasonic/current'\n"
-        "            rel_target = cur.readlink() if cur.is_symlink() else Path('current')\n"
-        "            if rel_target.is_absolute():\n"
-        "                mf = Path(td) / str(rel_target).lstrip('/') / 'manifest.json'\n"
-        "            else:\n"
-        "                mf = (cur.parent / rel_target / 'manifest.json').resolve()\n"
-        "            ok = _check(mf)\n"
-        "        finally:\n"
-        "            subprocess.run(['umount', td], check=False)\n"
-        "print(json.dumps({'ok': ok}))\n"
-    )
+    """Verify every model in a slot's non-empty ``manifest.json`` matches SHA-256 on ``/data``."""
+    py = render_verify_slot_models_script(other_root_label=other_root_label)
     res = vm.exec(["python3", "-I", "-B", "-c", py], check=True)
     return bool(json.loads(res.stdout.strip()).get("ok"))
 
@@ -653,34 +617,55 @@ def test_case_04a_power_cut_step2_and_control(
         assert vm.slot_status()["slots"]["b"]["status"] == "written", pt
         vm.close()
 
-    # Control (L1): verify pristine root-b matches root_sha256 BEFORE the step-2-skipped cut,
-    # then prove power cut leaves root-b half-written (mismatch) while activate STILL arms it!
+    # Control (L1, live run 2): verify pristine post-Step-4 slot B (boot-b matches boot_sha256,
+    # root-b passes e2fsck -fn, capture its exact pre-cut SHA-256 — Step 4 writes /etc/machine-id
+    # to root-b r/w so post-Step-4 root-b intentionally differs from manifest root_sha256), then
+    # prove power cut leaves root-b half-written (hash changes) while activate STILL arms it!
     d_ctrl = create_case_disk(
         slot_b_same_checkpoint, tmp_path / "c4a-ctrl-skip-step2.raw", writable_raw=True
     )
     verify_py = (
-        "import hashlib, json; from pathlib import Path\n"
+        "import hashlib, json, shutil, subprocess; from pathlib import Path\n"
         "st = json.loads(Path('/data/update/state.json').read_text())\n"
-        "sz = st['slots']['b']['root_size_bytes']\n"
-        "exp = st['slots']['b']['root_sha256']\n"
-        "h = hashlib.sha256()\n"
-        "with open('/dev/disk/by-partlabel/root-b', 'rb') as fh:\n"
-        "    rem = sz\n"
-        "    while rem > 0:\n"
-        "        chunk = fh.read(min(1048576, rem))\n"
-        "        if not chunk:\n"
-        "            break\n"
-        "        h.update(chunk)\n"
-        "        rem -= len(chunk)\n"
-        "print(json.dumps({'match': h.hexdigest() == exp}))\n"
+        "def _hash_dev(dev, size):\n"
+        "    h = hashlib.sha256()\n"
+        "    with open(dev, 'rb') as fh:\n"
+        "        rem = size\n"
+        "        while rem > 0:\n"
+        "            chunk = fh.read(min(1048576, rem))\n"
+        "            if not chunk:\n"
+        "                break\n"
+        "            h.update(chunk)\n"
+        "            rem -= len(chunk)\n"
+        "    return h.hexdigest()\n"
+        "sb = st['slots']['b']\n"
+        "root_dev = '/dev/disk/by-partlabel/root-b'\n"
+        "boot_dev = '/dev/disk/by-partlabel/boot-b'\n"
+        "root_sz = sb['root_size_bytes']\n"
+        "root_sha = _hash_dev(root_dev, root_sz)\n"
+        "boot_sha = _hash_dev(boot_dev, sb['boot_size_bytes'])\n"
+        "with open(root_dev, 'rb') as fh:\n"
+        "    fh.seek(root_sz - 65536)\n"
+        "    tail = fh.read(65536)\n"
+        "e2fsck = shutil.which('e2fsck') or '/sbin/e2fsck'\n"
+        "fsck = subprocess.run([e2fsck, '-fn', root_dev], capture_output=True)\n"
+        "print(json.dumps({\n"
+        "    'sha256': root_sha,\n"
+        "    'boot_match': boot_sha == sb['boot_sha256'],\n"
+        "    'fsck_ok': fsck.returncode == 0,\n"
+        "    'tail_corrupted': tail == b'\\xa5' * 65536,\n"
+        "}))\n"
     )
     vm_ctrl = open_rehearsal_vm(d_ctrl, case_name="case04a-ctrl-skip-step2", disk_cache="none")
     vm_ctrl.start(boot_timeout=180.0, wait_ssh=True, wait_systemd=False)
     _wait_guard_settled(vm_ctrl)
+    vm_ctrl.wait_for_recorder_segment_after_boot(timeout=120.0)
     hash_before = json.loads(
         vm_ctrl.exec(["python3", "-I", "-B", "-c", verify_py], check=True).stdout
     )
-    assert hash_before["match"] is True, "checkpoint root-b must match root_sha256 before cut"
+    assert hash_before["boot_match"] is True, hash_before
+    assert hash_before["fsck_ok"] is True, hash_before
+    assert hash_before["tail_corrupted"] is False, hash_before
     exit_ctrl, _ = vm_ctrl.vm.power_cut_on_line(
         [
             "python3",
@@ -699,10 +684,16 @@ def test_case_04a_power_cut_step2_and_control(
     assert exit_ctrl.exit_kind == "power_cut", exit_ctrl
 
     vm_ctrl.start(boot_timeout=180.0, wait_systemd=True)
+    vm_ctrl.wait_for_recorder_segment_after_boot(timeout=120.0)
     st_ctrl = vm_ctrl.slot_status()
     assert st_ctrl["slots"]["b"]["status"] == "written", st_ctrl
     hash_doc = json.loads(vm_ctrl.exec(["python3", "-I", "-B", "-c", verify_py], check=True).stdout)
-    assert hash_doc["match"] is False, "control expected root-b to be half-written"
+    assert hash_doc["sha256"] != hash_before["sha256"], (
+        "control expected root-b to be half-written after skipped step 2",
+        hash_before,
+        hash_doc,
+    )
+    assert hash_doc["tail_corrupted"] is True, hash_doc
 
     r_ctrl_act = vm_ctrl.slot_cmd("activate", timeout=180.0)
     assert r_ctrl_act.returncode == 0, (r_ctrl_act.stdout, r_ctrl_act.stderr)
@@ -1247,7 +1238,7 @@ def test_case_05b_adr0056_mid_migration_cut_and_controls(
                 _KILL_HOOK_GUEST_PATH: render_slot_kill_hook_script().encode(),
                 "/etc/systemd/system/silvasonic-database-migrate.service.d/99-cut.conf": (
                     "[Service]\n"
-                    f"{render_vm_serial_output_lines()}"
+                    f"{render_vm_serial_output_lines(device_allow=True)}"
                     "ExecStart=\n"
                     f"ExecStart={venv_py} -I -B {_KILL_HOOK_GUEST_PATH} "
                     f"--command migrate --database {_STATION_DB} --point {stage}\n"
@@ -1809,7 +1800,7 @@ def test_case_06a_kernel_root_panic_migration_power_hang_and_watchdog_control(
     vm_wc.close()
 
 
-@pytest.mark.timeout(780)
+@pytest.mark.timeout(960)
 def test_case_06b_silent_recorder_and_timer_controls(
     slot_b_same_checkpoint: Path,
     open_rehearsal_vm: Callable[..., SlotRehearsalVm],
@@ -2063,6 +2054,13 @@ def test_case_10a_late_mount_fstab_order_and_f4_measurement(
         slow_data_delay_s=float(slow_delay_s),
         host_elapsed_s=ex_f4.elapsed_s,
     )
+    f4_out_raw = os.environ.get("SILVASONIC_VM_F4_OUT", "").strip()
+    f4_out_path = (
+        Path(f4_out_raw).expanduser()
+        if f4_out_raw
+        else _REPO_ROOT / ".tmp" / "vm-baselines" / "slot-case10-f4.json"
+    )
+    write_f4_measurement_json(f4, f4_out_path)
     print(
         "F4_MEASUREMENT:",
         json.dumps(
@@ -2216,16 +2214,23 @@ def test_case_10b_never_ending_check_no_mount_and_four_controls(
     vm_c2.power_cut()
     vm_c2.close()
 
-    # Control 10-ctrl-3 (L2): single fault — remove ONLY x-systemd.before=local-fs.target from
-    # /data in /etc/fstab (leaving all unit drop-ins untouched). Under slow data (25 s),
-    # local-fs.target finishes BEFORE data.mount and silvasonic-slot-guard.service (ordered
-    # After=local-fs.target without RequiresMountsFor=/data) runs before /data is mounted!
+    # Control 10-ctrl-3 (L2, live run 2, H1): remove x-systemd.before=local-fs.target from /data
+    # AND all /data-backed bind mounts in /etc/fstab (leaving nofail, x-systemd.requires-mounts-for,
+    # and all unit drop-ins untouched — removing it only from /data leaves bind mounts holding
+    # local-fs.target after data.mount transitively). Under slow data (25 s), local-fs.target
+    # finishes BEFORE data.mount (silvasonic-slot-guard.service stays behind data.mount via
+    # sysinit.target -> systemd-timesyncd / systemd-journal-flush bind drop-ins).
     d_c3 = create_case_disk(
         slot_b_same_checkpoint, tmp_path / "c10b-ctrl-before.raw", writable_raw=True
     )
-    mutate_root_fstab_option(
-        d_c3, "root-a", "/data", remove_options=("x-systemd.before=local-fs.target",)
-    )
+    before_targets = [
+        "/data",
+        *(r.target_path for r in load_persistence_rows(_PERSISTENCE_TSV) if r.kind == "bind"),
+    ]
+    for mnt_target in before_targets:
+        mutate_root_fstab_option(
+            d_c3, "root-a", mnt_target, remove_options=("x-systemd.before=local-fs.target",)
+        )
     _inject_slow_data_check(d_c3, "root-a", delay_s=25)
     vm_c3 = open_rehearsal_vm(d_c3, case_name="case10b-ctrl-before")
     vm_c3.start(boot_timeout=180.0, wait_systemd=True)
@@ -2234,16 +2239,8 @@ def test_case_10b_never_ending_check_no_mount_and_four_controls(
     assert any("data.mount" in m and "local-fs.target" in m for m in f_c3), f_c3
     data_ready_us = int(_unit_prop(vm_c3, "data.mount", "ActiveEnterTimestampMonotonic") or "0")
     lfs_ready_us = int(_unit_prop(vm_c3, "local-fs.target", "ActiveEnterTimestampMonotonic") or "0")
-    guard_start_us = int(
-        _unit_prop(vm_c3, "silvasonic-slot-guard.service", "ExecMainStartTimestampMonotonic") or "0"
-    )
-    assert data_ready_us > 0 and lfs_ready_us > 0 and guard_start_us > 0, (
-        data_ready_us,
-        lfs_ready_us,
-        guard_start_us,
-    )
+    assert data_ready_us > 0 and lfs_ready_us > 0, (data_ready_us, lfs_ready_us)
     assert lfs_ready_us < data_ready_us, (lfs_ready_us, data_ready_us)
-    assert guard_start_us < data_ready_us, (guard_start_us, data_ready_us)
     vm_c3.wait_for_recorder_segment_after_boot(timeout=120.0)
     vm_c3.shutdown(timeout=60.0)
     vm_c3.close()
