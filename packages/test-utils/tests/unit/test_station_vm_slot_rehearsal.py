@@ -1078,3 +1078,86 @@ class TestNegativeBundlesAndEvaluators:
         )
         amd64_pkgs = {p["name"] for p in lock["architectures"]["amd64"]["packages"]}
         assert "flac" not in amd64_pkgs
+
+    def test_lv1_debugfs_mkdir_skips_existing_dirs_and_keeps_e2fsck_clean(
+        self, tmp_path: Path
+    ) -> None:
+        """LV1: prepare_vm_slot_image and inject_root_files skip existing dirs (e2fsck clean)."""
+        stage = tmp_path / "root-stage"
+        for rel in (
+            "etc/ssh/sshd_config.d",
+            "etc/systemd/system/multi-user.target.wants",
+            "usr/local/sbin",
+            "usr/local/lib/silvasonic-vm",
+            "var/lib/dbus",
+        ):
+            (stage / rel).mkdir(parents=True, exist_ok=True)
+        (stage / "etc" / "machine-id").write_bytes(b"")
+        (stage / "etc" / "fstab").write_text("PARTLABEL=root-a / ext4 ro 0 1\n", encoding="utf-8")
+        (stage / "var" / "lib" / "dbus" / "machine-id").write_text("old\n", encoding="utf-8")
+
+        raw_root = tmp_path / "raw-root.img"
+        subprocess.run(
+            [
+                "mke2fs",
+                "-q",
+                "-F",
+                "-t",
+                "ext4",
+                "-E",
+                "root_owner=0:0",
+                "-d",
+                str(stage),
+                str(raw_root),
+                "12M",
+            ],
+            check=True,
+        )
+
+        # 1. prepare_vm_slot_image runs e2fsck -fn internally; must pass with 0 unconnected inodes.
+        vm_root = prepare_vm_slot_image(
+            raw_root,
+            tmp_path / "vm-root.img",
+            arch="amd64",
+            platform="vm-amd64",
+            machine_id=DEFAULT_MACHINE_ID,
+        )
+        fsck1 = subprocess.run(
+            ["e2fsck", "-fn", str(vm_root)], capture_output=True, text=True, check=False
+        )
+        assert fsck1.returncode == 0, fsck1.stdout + fsck1.stderr
+
+        # 2. inject_root_files into an assembled disk's existing dir must also leave e2fsck clean.
+        compact = SlotDiskLayout(bootsel_mib=4, data_mib=16, boot_mib=4, root_mib=12)
+        _priv, pub = ensure_ssh_keypair(tmp_path / "ssh")
+        boot_a = _make_small_boot_fat(tmp_path / "boot-a.img", kernel_bytes=b"K")
+        data_img = build_data_partition_image(
+            tmp_path / "data.img",
+            size_mib=compact.data_mib,
+            persistence_path=_PERSISTENCE_TSV,
+            ssh_login_pub=pub,
+            host_keys_dir=tmp_path / "host-keys",
+            slot_a_meta=_meta_for(boot_a, vm_root, release="0.9.5+11111111", schema_head=9),
+        )
+        disk = assemble_ab_slot_disk(
+            tmp_path / "disk.raw",
+            boot_a_img=boot_a,
+            root_a_img=vm_root,
+            data_img=data_img,
+            layout=compact,
+        )
+        inject_root_files(
+            disk,
+            "root-a",
+            files={"/etc/systemd/system/multi-user.target.wants/extra.conf": b"ok\n"},
+        )
+        # Extract root-a partition and verify e2fsck -fn == 0.
+        part = read_partition_table(disk).find_partition("root-a")
+        extracted = tmp_path / "root-a-after-inject.img"
+        with disk.open("rb") as src, extracted.open("wb") as dst:
+            src.seek(part.start_bytes)
+            dst.write(src.read(part.size_bytes))
+        fsck2 = subprocess.run(
+            ["e2fsck", "-fn", str(extracted)], capture_output=True, text=True, check=False
+        )
+        assert fsck2.returncode == 0, fsck2.stdout + fsck2.stderr
