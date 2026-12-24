@@ -277,6 +277,25 @@ class TestR1ImageAssembly:
         assert installed.is_file()
         assert installed.stat().st_mode & 0o111
 
+    def test_overlay_trees_skips_top_level_readme_md(self, tmp_path: Path) -> None:
+        fake_repo = tmp_path / "repo"
+        (fake_repo / "deploy" / "slot" / "usr" / "local" / "sbin").mkdir(parents=True)
+        (fake_repo / "deploy" / "slot" / "README.md").write_text("# Slot docs\n", encoding="utf-8")
+        slot_tool = fake_repo / "deploy" / "slot" / "usr" / "local" / "sbin" / "silvasonic-slot"
+        slot_tool.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+        slot_tool.chmod(0o755)
+
+        root = tmp_path / "root"
+        root.mkdir()
+        copied = build_image.apply_overlay_trees(
+            root,
+            fake_repo,
+            trees=(Path("deploy/slot"),),
+        )
+        assert "usr/local/sbin/silvasonic-slot" in copied
+        assert "README.md" not in copied
+        assert not (root / "README.md").exists()
+
     def test_cleanup_removes_installer_records_previous_secrets_and_empties_mounts(
         self, tmp_path: Path
     ) -> None:
