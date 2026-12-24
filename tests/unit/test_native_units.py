@@ -431,23 +431,26 @@ class TestStage2UnitSetAndDirectives:
         assert expected_wants <= wants, f"silvasonic.target Wants= missing {expected_wants - wants}"
 
     def test_optional_root_network_helper_is_not_unconditionally_started_by_target(self) -> None:
-        """L1: root network-helper must remain opt-in (disable-able via systemctl disable)."""
+        """ADR-0056 §2.2, §2.6 (P4): network-helper joins Wants=, gated by marker, drops [Install]."""
         target = _parse_unit(_STAGE2_SYSTEMD_DIR / "silvasonic.target")
         helper = _parse_unit(_STAGE2_SYSTEMD_DIR / "silvasonic-network-helper.service")
         wants = set(_tokens(target, "Unit", "Wants"))
-        helper_conditions = [k for k in helper["Unit"] if k.startswith("Condition")]
 
-        assert "silvasonic.target" in _tokens(helper, "Install", "WantedBy"), (
-            "silvasonic-network-helper.service must declare WantedBy=silvasonic.target for opt-in"
+        assert "silvasonic-network-helper.service" in wants, (
+            "ADR-0056 P4: silvasonic.target Wants= must include silvasonic-network-helper.service"
+        )
+        assert helper["Unit"].get("ConditionPathExists") == [
+            "/etc/silvasonic/network-helper.enabled"
+        ], (
+            "ADR-0056 P4: silvasonic-network-helper.service must gate on "
+            "ConditionPathExists=/etc/silvasonic/network-helper.enabled"
         )
         assert "silvasonic.target" in _tokens(helper, "Unit", "PartOf"), (
             "silvasonic-network-helper.service must declare PartOf=silvasonic.target"
         )
-        if "silvasonic-network-helper.service" in wants:
-            assert helper_conditions, (
-                "L1: static Wants=silvasonic-network-helper.service without a Condition*= "
-                "makes systemctl disable ineffective for the opt-in root Wi-Fi daemon"
-            )
+        assert not helper.get("Install"), (
+            "ADR-0056 P4: silvasonic-network-helper.service must drop [Install] once marker-gated"
+        )
 
     @pytest.mark.parametrize("unit_name", sorted(_STAGE2_PYTHON_SERVICES))
     def test_stage2_python_unit_common_env_and_release_env(self, unit_name: str) -> None:

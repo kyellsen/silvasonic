@@ -414,6 +414,14 @@ class _FakeStage2Station:
             self.fleet_token_path.write_text("sft_test_fleet_token_value\n", encoding="utf-8")
             self.fleet_token_path.chmod(0o600)
 
+        self.network_helper_marker_path = self.etc_dir / "network-helper.enabled"
+        if network_helper_enabled:
+            self.network_helper_marker_path.write_text(
+                "# Enabled by silvasonic install.py set-network-helper\n",
+                encoding="utf-8",
+            )
+            self.network_helper_marker_path.chmod(0o644)
+
         # /opt/silvasonic/releases/<release_id> + current symlink + managed-host-files.json
         self.release_dir = self.root / "opt" / "silvasonic" / "releases" / release_id
         (self.release_dir / "bin").mkdir(parents=True, exist_ok=True)
@@ -3048,6 +3056,136 @@ class TestAdr0056P2AcceptStation:
             _assert_only_check_failed(res_bad, "host_files")
         finally:
             st_bad.close()
+
+
+@pytest.mark.unit
+class TestAdr0056P4NetworkHelperMarkerAndEtcAllowlist:
+    """ADR-0056 P4 (R3, R4, R5): accept_station reads network-helper marker & checks /etc layout."""
+
+    def test_p4_marker_absent_passes_when_inactive_and_fails_when_active(
+        self, tmp_path: Path
+    ) -> None:
+        """Without network-helper.enabled marker: inactive passes, unexpected active fails units."""
+        st = _FakeStage2Station(
+            tmp_path / "off", include_recorder=False, network_helper_enabled=False
+        )
+        try:
+            # Ensure target wants includes silvasonic-network-helper.service (P4 unit layout).
+            for target_file in (
+                st.release_dir
+                / "deploy"
+                / "native"
+                / "stage2"
+                / "systemd"
+                / "silvasonic.target",
+                st.root / "etc" / "systemd" / "system" / "silvasonic.target",
+            ):
+                txt = target_file.read_text(encoding="utf-8")
+                if "silvasonic-network-helper.service" not in txt:
+                    target_file.write_text(
+                        txt.replace(
+                            "silvasonic-fleet-agent.service",
+                            "silvasonic-fleet-agent.service silvasonic-network-helper.service",
+                        ),
+                        encoding="utf-8",
+                    )
+            # Even if systemctl is-enabled still says enabled, marker absence governs on P4.
+            st.systemctl_state["units"]["silvasonic-network-helper.service"]["enabled"] = True
+            st.save_systemctl_state()
+
+            res_ok = st.run_cli(st.default_argv(extra=["--skip-recorder"]))
+            assert res_ok.returncode == 0, res_ok.stdout
+            nh = res_ok.check("units")["network_helper"]
+            assert nh["enabled"] is False
+            assert nh["marker_present"] is False
+
+            # Unexpectedly active without marker fails units (just like fleet-agent without fleet.env).
+            st.systemctl_state["units"]["silvasonic-network-helper.service"]["active"] = True
+            st.systemctl_state["units"]["silvasonic-network-helper.service"]["ActiveState"] = (
+                "active"
+            )
+            st.save_systemctl_state()
+            res_bad = st.run_cli(st.default_argv(extra=["--skip-recorder"]))
+            _assert_only_check_failed(res_bad, "units")
+        finally:
+            st.close()
+
+    def test_p4_marker_present_checks_active_even_when_unit_is_static(
+        self, tmp_path: Path
+    ) -> None:
+        """With network-helper.enabled marker: active passes (even static), inactive fails units."""
+        st = _FakeStage2Station(
+            tmp_path / "on", include_recorder=False, network_helper_enabled=True
+        )
+        try:
+            for target_file in (
+                st.release_dir
+                / "deploy"
+                / "native"
+                / "stage2"
+                / "systemd"
+                / "silvasonic.target",
+                st.root / "etc" / "systemd" / "system" / "silvasonic.target",
+            ):
+                txt = target_file.read_text(encoding="utf-8")
+                if "silvasonic-network-helper.service" not in txt:
+                    target_file.write_text(
+                        txt.replace(
+                            "silvasonic-fleet-agent.service",
+                            "silvasonic-fleet-agent.service silvasonic-network-helper.service",
+                        ),
+                        encoding="utf-8",
+                    )
+            # P4 unit has no [Install], so systemctl is-enabled reports static (enabled=False).
+            st.systemctl_state["units"]["silvasonic-network-helper.service"]["enabled"] = False
+            st.save_systemctl_state()
+
+            res_ok = st.run_cli(st.default_argv(extra=["--skip-recorder"]))
+            assert res_ok.returncode == 0, res_ok.stdout
+            nh = res_ok.check("units")["network_helper"]
+            assert nh["enabled"] is True
+            assert nh["checked"] is True
+            assert nh["marker_present"] is True
+
+            # Inactive while marker is present must fail units.
+            st.systemctl_state["units"]["silvasonic-network-helper.service"]["active"] = False
+            st.systemctl_state["units"]["silvasonic-network-helper.service"]["ActiveState"] = (
+                "inactive"
+            )
+            st.save_systemctl_state()
+            res_bad = st.run_cli(st.default_argv(extra=["--skip-recorder"]))
+            _assert_only_check_failed(res_bad, "units")
+        finally:
+            st.close()
+
+    def test_p4_etc_silvasonic_allows_identity_and_operator_only_and_checks_station_id(
+        self, tmp_path: Path
+    ) -> None:
+        """ADR-0056 §2.1 rule 2 / R3: /etc/silvasonic rejects stray files and validates station-id."""
+        st = _FakeStage2Station(tmp_path / "etc", include_recorder=False)
+        try:
+            # Valid station-id (0644) passes cleanly.
+            sid = st.etc_dir / "station-id"
+            sid.write_text("01941234-abcd-7ef0-8000-112233445566\n", encoding="utf-8")
+            sid.chmod(0o644)
+            res_ok = st.run_cli(st.default_argv(extra=["--skip-recorder"]))
+            assert res_ok.returncode == 0, res_ok.stdout
+            assert res_ok.check("host_files")["station_id"]["ok"] is True
+
+            # Stray file under /etc/silvasonic fails host_files only.
+            stray = st.etc_dir / "stray-state.json"
+            stray.write_text("{}\n", encoding="utf-8")
+            res_stray = st.run_cli(st.default_argv(extra=["--skip-recorder"]))
+            _assert_only_check_failed(res_stray, "host_files")
+            assert "stray-state.json" in res_stray.check("host_files")["etc_layout"]["extra_entries"]
+            stray.unlink()
+
+            # Invalid UUID in station-id fails host_files only.
+            sid.write_text("not-a-uuid\n", encoding="utf-8")
+            res_bad_id = st.run_cli(st.default_argv(extra=["--skip-recorder"]))
+            _assert_only_check_failed(res_bad_id, "host_files")
+        finally:
+            st.close()
 
 
 @pytest.mark.unit
