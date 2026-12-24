@@ -1,0 +1,934 @@
+"""Unit tests for ADR-0056 P4: identity commands, offline mounted trees, and helper move.
+
+Covers brief requirements:
+- R1: ``init-identity``, ``set-gateway-login``, ``set-fleet``, ``set-network-helper``;
+  secrets from stdin/prompt only (never CLI arguments), never leaked to output/logs.
+- R2: Fresh station identity + persisted ``station-id`` adopted from existing DB.
+- R3: ``/etc/silvasonic`` holds identity and operator settings only; every write is
+  atomic with owner and mode set on the file descriptor before rename.
+- R4: One-time move of ``silvasonic-network-helper.service`` enablement link to the
+  marker only after post-switch verification passes, and rollback putting the link back.
+- R8: Every R1 command works on an offline mounted tree (``--root`` or
+  ``--identity-dir <data>/identity``) with no ``systemctl`` and no workstation account
+  lookup (fixed numeric UID/GID from ``deploy/native/sysusers/silvasonic.conf``),
+  and the writing functions are importable without the CLI.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import grp
+import importlib.util
+import json
+import os
+import pwd
+import sqlite3
+import subprocess
+import sys
+import uuid
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+_ROOT = Path(__file__).resolve().parents[2]
+_NATIVE_DIR = _ROOT / "deploy" / "native"
+_INSTALL_SCRIPT = _NATIVE_DIR / "install.py"
+_SYSUSERS_CONF = _NATIVE_DIR / "sysusers" / "silvasonic.conf"
+
+
+def _load_install() -> Any:
+    spec = importlib.util.spec_from_file_location("silvasonic_install_p4_test", _INSTALL_SCRIPT)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _load_stage2_helpers() -> Any:
+    path = _ROOT / "tests" / "unit" / "test_stage2_installer.py"
+    spec = importlib.util.spec_from_file_location("silvasonic_stage2_helpers_p4", path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _verify_bcrypt_with_libcrypt(password: str, bcrypt_hash: str) -> bool:
+    for libname in ("libcrypt.so.2", "libcrypt.so.1"):
+        try:
+            lib = ctypes.CDLL(libname)
+        except OSError:
+            continue
+        lib.crypt.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
+        lib.crypt.restype = ctypes.c_char_p
+        out = lib.crypt(password.encode("utf-8"), bcrypt_hash.encode("ascii"))
+        return bool(out and out.decode("ascii") == bcrypt_hash)
+    raise AssertionError("libcrypt not available for bcrypt verification")
+
+
+def _run_cli(
+    argv: list[str],
+    *,
+    stdin_text: str | None = None,
+    env: dict[str, str] | None = None,
+) -> tuple[int, dict[str, Any], str, str]:
+    run_env = dict(os.environ if env is None else env)
+    run_env["PYTHONDONTWRITEBYTECODE"] = "1"
+    proc = subprocess.run(
+        [sys.executable, "-I", str(_INSTALL_SCRIPT), *argv],
+        input=stdin_text,
+        capture_output=True,
+        text=True,
+        env=run_env,
+        check=False,
+    )
+    doc = json.loads(proc.stdout) if proc.stdout.strip() else {}
+    return proc.returncode, doc, proc.stdout, proc.stderr
+
+
+def _seed_station_db(db_path: Path, station_id: str) -> None:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(str(db_path))
+    try:
+        con.execute("CREATE TABLE settings (section TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        con.execute(
+            "INSERT INTO settings (section, value) VALUES ('station', ?)",
+            (json.dumps({"id": station_id, "name": "Test Station"}),),
+        )
+        con.commit()
+    finally:
+        con.close()
+
+
+# ---------------------------------------------------------------------------
+# R1: Identity commands & secret handling
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+class TestR1IdentityCommands:
+    """R1: init-identity, set-gateway-login, set-fleet, set-network-helper."""
+
+    def test_init_identity_generates_uuidv7_and_encryption_key_and_is_idempotent(
+        self, tmp_path: Path
+    ) -> None:
+        root = tmp_path / "root"
+        root.mkdir()
+
+        rc1, doc1, _, _ = _run_cli(["--root", str(root), "init-identity"])
+        assert rc1 == 0, doc1
+        assert doc1["ok"] is True
+        assert doc1["command"] == "init-identity"
+        assert doc1["changed"] is True
+        assert doc1["station_id_created"] is True
+        assert doc1["station_id_source"] == "generated"
+        assert doc1["encryption_key_created"] is True
+
+        parsed = uuid.UUID(doc1["station_id"])
+        assert parsed.version == 7
+
+        sid_path = root / "etc" / "silvasonic" / "station-id"
+        enc_path = root / "etc" / "silvasonic" / "credentials" / "encryption-key"
+        cred_dir = root / "etc" / "silvasonic" / "credentials"
+        assert sid_path.read_text(encoding="utf-8") == f"{doc1['station_id']}\n"
+        assert (sid_path.stat().st_mode & 0o777) == 0o644
+        assert (cred_dir.stat().st_mode & 0o777) == 0o700
+        assert (enc_path.stat().st_mode & 0o777) == 0o600
+        orig_key = enc_path.read_bytes()
+        assert len(orig_key) == 44
+
+        # Second invocation is idempotent and preserves both files byte-for-byte.
+        rc2, doc2, _, _ = _run_cli(["--root", str(root), "init-identity"])
+        assert rc2 == 0, doc2
+        assert doc2["changed"] is False
+        assert doc2["station_id"] == doc1["station_id"]
+        assert doc2["station_id_created"] is False
+        assert doc2["station_id_source"] == "existing"
+        assert doc2["encryption_key_created"] is False
+        assert enc_path.read_bytes() == orig_key
+
+    def test_init_identity_adopts_station_id_from_existing_database(self, tmp_path: Path) -> None:
+        root = tmp_path / "root"
+        root.mkdir()
+        db_id = "01941234-abcd-7ef0-8000-112233445566"
+        _seed_station_db(root / "var" / "lib" / "silvasonic" / "database" / "silvasonic.db", db_id)
+
+        # Conflicting --station-id against existing DB is refused without writing station-id.
+        rc_bad, doc_bad, _, _ = _run_cli(
+            [
+                "--root",
+                str(root),
+                "init-identity",
+                "--station-id",
+                "01941234-abcd-7ef0-8000-999999999999",
+            ]
+        )
+        assert rc_bad == 3, doc_bad
+        assert not (root / "etc" / "silvasonic" / "station-id").exists()
+
+        # Without conflicting argument, init-identity adopts the DB's station id.
+        rc, doc, _, _ = _run_cli(["--root", str(root), "init-identity"])
+        assert rc == 0, doc
+        assert doc["station_id"] == db_id
+        assert doc["station_id_source"] == "database"
+        assert (root / "etc" / "silvasonic" / "station-id").read_text(encoding="utf-8") == (
+            f"{db_id}\n"
+        )
+
+    def test_init_identity_accepts_explicit_station_id_and_refuses_changing_existing(
+        self, tmp_path: Path
+    ) -> None:
+        root = tmp_path / "root"
+        root.mkdir()
+        id_a = "01941234-abcd-7ef0-8000-aaaaaaaaaaaa"
+        id_b = "01941234-abcd-7ef0-8000-bbbbbbbbbbbb"
+
+        rc1, doc1, _, _ = _run_cli(["--root", str(root), "init-identity", "--station-id", id_a])
+        assert rc1 == 0, doc1
+        assert doc1["station_id"] == id_a
+        assert doc1["station_id_source"] == "argument"
+
+        # Same id succeeds idempotently.
+        rc_same, doc_same, _, _ = _run_cli(
+            ["--root", str(root), "init-identity", "--station-id", id_a]
+        )
+        assert rc_same == 0, doc_same
+        assert doc_same["changed"] is False
+
+        # Different id is refused (R8) and existing file stays unchanged.
+        rc_diff, doc_diff, _, _ = _run_cli(
+            ["--root", str(root), "init-identity", "--station-id", id_b]
+        )
+        assert rc_diff == 3, doc_diff
+        assert doc_diff["ok"] is False
+        assert (root / "etc" / "silvasonic" / "station-id").read_text(encoding="utf-8") == (
+            f"{id_a}\n"
+        )
+
+    def test_set_gateway_login_from_stdin_hashes_bcrypt_and_preserves_address(
+        self, tmp_path: Path
+    ) -> None:
+        root = tmp_path / "root"
+        root.mkdir()
+        secret_pw = "Correct-Horse-Battery-42!"
+
+        rc1, doc1, _, _ = _run_cli(
+            [
+                "--root",
+                str(root),
+                "set-gateway-login",
+                "--user",
+                "operator",
+                "--address",
+                ":8080",
+                "--password-stdin",
+            ],
+            stdin_text=f"{secret_pw}\n",
+        )
+        assert rc1 == 0, doc1
+        assert doc1["ok"] is True
+        assert doc1["gateway_user"] == "operator"
+        assert doc1["gateway_address"] == ":8080"
+
+        gw_path = root / "etc" / "silvasonic" / "gateway.env"
+        assert (gw_path.stat().st_mode & 0o777) == 0o600
+        lines = dict(
+            line.split("=", 1) for line in gw_path.read_text(encoding="utf-8").splitlines()
+        )
+        assert lines["SILVASONIC_GATEWAY_USER"] == "operator"
+        assert lines["SILVASONIC_GATEWAY_ADDRESS"] == ":8080"
+        pw_hash = lines["SILVASONIC_GATEWAY_PASSWORD_HASH"]
+        assert not pw_hash.startswith(("'", '"'))
+        assert pw_hash.startswith("$2b$")
+        assert _verify_bcrypt_with_libcrypt(secret_pw, pw_hash)
+
+        # Rotate password without --address -> preserves existing SILVASONIC_GATEWAY_ADDRESS.
+        new_pw = "Rotated-Secret-99!"
+        rc2, doc2, _, _ = _run_cli(
+            ["--root", str(root), "set-gateway-login", "--user", "operator", "--password-stdin"],
+            stdin_text=f"{new_pw}\n",
+        )
+        assert rc2 == 0, doc2
+        lines2 = dict(
+            line.split("=", 1) for line in gw_path.read_text(encoding="utf-8").splitlines()
+        )
+        assert lines2["SILVASONIC_GATEWAY_ADDRESS"] == ":8080"
+        assert _verify_bcrypt_with_libcrypt(new_pw, lines2["SILVASONIC_GATEWAY_PASSWORD_HASH"])
+
+        # Empty password or >72-byte password is refused (exit 3).
+        rc_empty, _, _, _ = _run_cli(
+            ["--root", str(root), "set-gateway-login", "--password-stdin"],
+            stdin_text="\n",
+        )
+        assert rc_empty == 3
+        rc_long, _, _, _ = _run_cli(
+            ["--root", str(root), "set-gateway-login", "--password-stdin"],
+            stdin_text=("x" * 73) + "\n",
+        )
+        assert rc_long == 3
+
+    def test_secret_cli_arguments_are_rejected(self, tmp_path: Path) -> None:
+        """R1: secrets come from stdin or a prompt, never from a CLI argument."""
+        root = tmp_path / "root"
+        root.mkdir()
+
+        for bad_argv in (
+            ["--root", str(root), "set-gateway-login", "--password", "nope"],
+            ["--root", str(root), "set-gateway-login", "--password-hash", "$2b$12$nope"],
+            [
+                "--root",
+                str(root),
+                "set-fleet",
+                "--url",
+                "https://fleet.example.invalid",
+                "--token",
+                "sft_nope",
+            ],
+        ):
+            rc, doc, _, _ = _run_cli(bad_argv)
+            assert rc == 2, (bad_argv, doc)
+            assert doc["ok"] is False
+
+    def test_set_fleet_writes_token_and_env_validates_and_disables(self, tmp_path: Path) -> None:
+        root = tmp_path / "root"
+        root.mkdir()
+        token = "sft_test_token_abcdef123456"
+
+        # Public http:// without --allow-http (and even with --allow-http) is refused.
+        rc_http, doc_http, _, _ = _run_cli(
+            [
+                "--root",
+                str(root),
+                "set-fleet",
+                "--url",
+                "http://fleet.example.invalid",
+                "--allow-http",
+                "--token-stdin",
+            ],
+            stdin_text=f"{token}\n",
+        )
+        assert rc_http == 3, doc_http
+
+        # Non-sft_ token is refused without echoing the secret.
+        bad_tok = "wrong_prefix_SECRET_98765"
+        rc_tok, doc_tok, out_tok, err_tok = _run_cli(
+            [
+                "--root",
+                str(root),
+                "set-fleet",
+                "--url",
+                "https://fleet.example.invalid",
+                "--token-stdin",
+            ],
+            stdin_text=f"{bad_tok}\n",
+        )
+        assert rc_tok == 3, doc_tok
+        assert bad_tok not in out_tok
+        assert bad_tok not in err_tok
+
+        # Valid https:// fleet config writes credentials/fleet-token (0600) and fleet.env (0640).
+        rc_ok, doc_ok, _, _ = _run_cli(
+            [
+                "--root",
+                str(root),
+                "set-fleet",
+                "--url",
+                "https://fleet.example.invalid/",
+                "--report-interval",
+                "120",
+                "--token-stdin",
+            ],
+            stdin_text=f"{token}\n",
+        )
+        assert rc_ok == 0, doc_ok
+        assert doc_ok["enabled"] is True
+        assert doc_ok["fleet_url"] == "https://fleet.example.invalid"
+
+        tok_path = root / "etc" / "silvasonic" / "credentials" / "fleet-token"
+        env_path = root / "etc" / "silvasonic" / "fleet.env"
+        assert (tok_path.stat().st_mode & 0o777) == 0o600
+        assert tok_path.read_text(encoding="utf-8") == f"{token}\n"
+        assert (env_path.stat().st_mode & 0o777) == 0o640
+        env_text = env_path.read_text(encoding="utf-8")
+        assert "SILVASONIC_FLEET_URL=https://fleet.example.invalid\n" in env_text
+        assert "SILVASONIC_FLEET_REPORT_INTERVAL_S=120\n" in env_text
+        assert token not in env_text
+
+        # --disable removes fleet.env and credentials/fleet-token.
+        rc_off, doc_off, _, _ = _run_cli(["--root", str(root), "set-fleet", "--disable"])
+        assert rc_off == 0, doc_off
+        assert doc_off["enabled"] is False
+        assert not env_path.exists()
+        assert not tok_path.exists()
+
+    def test_set_network_helper_on_and_off_toggles_marker(self, tmp_path: Path) -> None:
+        root = tmp_path / "root"
+        root.mkdir()
+        marker = root / "etc" / "silvasonic" / "network-helper.enabled"
+
+        rc_on, doc_on, _, _ = _run_cli(["--root", str(root), "set-network-helper", "on"])
+        assert rc_on == 0, doc_on
+        assert doc_on["changed"] is True
+        assert doc_on["enabled"] is True
+        assert marker.is_file()
+        assert (marker.stat().st_mode & 0o777) == 0o644
+
+        rc_on2, doc_on2, _, _ = _run_cli(["--root", str(root), "set-network-helper", "on"])
+        assert rc_on2 == 0, doc_on2
+        assert doc_on2["changed"] is False
+
+        rc_off, doc_off, _, _ = _run_cli(["--root", str(root), "set-network-helper", "off"])
+        assert rc_off == 0, doc_off
+        assert doc_off["changed"] is True
+        assert doc_off["enabled"] is False
+        assert not marker.exists()
+
+        rc_off2, doc_off2, _, _ = _run_cli(["--root", str(root), "set-network-helper", "off"])
+        assert rc_off2 == 0, doc_off2
+        assert doc_off2["changed"] is False
+
+    def test_secrets_never_appear_in_any_output_or_non_secret_file(self, tmp_path: Path) -> None:
+        """R1: search all stdout, stderr, JSON, and non-secret files for every secret."""
+        root = tmp_path / "root"
+        root.mkdir()
+        gw_secret = "UltraSecretGwPassword-789!"
+        fleet_secret = "sft_UltraSecretFleetToken987654321"
+
+        outputs: list[str] = []
+
+        rc1, _, out1, err1 = _run_cli(["--root", str(root), "init-identity"])
+        assert rc1 == 0
+        outputs.extend([out1, err1])
+
+        rc2, _, out2, err2 = _run_cli(
+            ["--root", str(root), "set-gateway-login", "--user", "admin", "--password-stdin"],
+            stdin_text=f"{gw_secret}\n",
+        )
+        assert rc2 == 0
+        outputs.extend([out2, err2])
+
+        rc3, _, out3, err3 = _run_cli(
+            [
+                "--root",
+                str(root),
+                "set-fleet",
+                "--url",
+                "http://127.0.0.1:9000",
+                "--allow-http",
+                "--token-stdin",
+            ],
+            stdin_text=f"{fleet_secret}\n",
+        )
+        assert rc3 == 0
+        outputs.extend([out3, err3])
+
+        # Also trigger an error path after secrets are on disk.
+        rc4, _, out4, err4 = _run_cli(
+            ["--root", str(root), "set-gateway-login", "--user", "bad user", "--password-stdin"],
+            stdin_text=f"{gw_secret}\n",
+        )
+        assert rc4 == 3
+        outputs.extend([out4, err4])
+
+        enc_key = (
+            root / "etc" / "silvasonic" / "credentials" / "encryption-key"
+        ).read_text(encoding="utf-8").strip()
+        gw_lines = dict(
+            line.split("=", 1)
+            for line in (root / "etc" / "silvasonic" / "gateway.env")
+            .read_text(encoding="utf-8")
+            .splitlines()
+        )
+        gw_hash = gw_lines["SILVASONIC_GATEWAY_PASSWORD_HASH"]
+
+        all_secrets = [gw_secret, gw_hash, enc_key, fleet_secret]
+        combined_output = "\n".join(outputs)
+        for secret in all_secrets:
+            assert len(secret) >= 8
+            assert secret not in combined_output
+
+        # Non-secret files under /etc/silvasonic must hold none of the secrets.
+        for non_secret in (
+            root / "etc" / "silvasonic" / "station-id",
+            root / "etc" / "silvasonic" / "fleet.env",
+        ):
+            text = non_secret.read_text(encoding="utf-8")
+            for secret in all_secrets:
+                assert secret not in text
+
+
+# ---------------------------------------------------------------------------
+# R3: Atomic writes with owner and mode set before rename
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+class TestR3AtomicIdentityWrites:
+    """R3: every write under /etc/silvasonic sets owner and mode before os.replace."""
+
+    def test_every_identity_write_sets_owner_and_mode_before_rename(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        inst = _load_install()
+        identity_dir = tmp_path / "identity"
+        events: list[tuple[str, Any]] = []
+
+        real_open = os.open
+        real_fchmod = os.fchmod
+        real_replace = os.replace
+
+        def spy_open(path: Any, flags: int, mode: int = 0o777, *args: Any, **kwargs: Any) -> int:
+            fd = real_open(path, flags, mode, *args, **kwargs)
+            p_str = os.fspath(path)
+            if p_str.startswith(str(identity_dir)):
+                events.append(("open", fd, p_str, flags, mode))
+            return fd
+
+        def spy_fchmod(fd: int, mode: int) -> None:
+            events.append(("fchmod", fd, mode))
+            real_fchmod(fd, mode)
+
+        def spy_fchown(fd: int, uid: int, gid: int) -> None:
+            events.append(("fchown", fd, uid, gid))
+
+        def spy_chown(path: Any, uid: int, gid: int) -> None:
+            events.append(("chown", os.fspath(path), uid, gid))
+
+        def spy_replace(src: Any, dst: Any) -> None:
+            events.append(("replace", os.fspath(src), os.fspath(dst)))
+            real_replace(src, dst)
+
+        monkeypatch.setattr(os, "geteuid", lambda: 0)
+        monkeypatch.setattr(os, "open", spy_open)
+        monkeypatch.setattr(os, "fchmod", spy_fchmod)
+        monkeypatch.setattr(os, "fchown", spy_fchown)
+        monkeypatch.setattr(os, "chown", spy_chown)
+        monkeypatch.setattr(os, "replace", spy_replace)
+
+        inst.init_identity(identity_dir)
+        inst.set_gateway_login(identity_dir, password="AtomicPassword-1!", user="admin")
+        inst.set_fleet(
+            identity_dir,
+            url="https://fleet.example.invalid",
+            token="sft_atomic_fleet_token_12345",
+        )
+        inst.set_network_helper(identity_dir, enabled=True)
+
+        expected_targets: dict[str, tuple[int, int, int]] = {
+            str(identity_dir / "station-id"): (0o644, 0, 0),
+            str(identity_dir / "credentials" / "encryption-key"): (0o600, 0, 0),
+            str(identity_dir / "gateway.env"): (0o600, 0, 0),
+            str(identity_dir / "credentials" / "fleet-token"): (0o600, 0, 0),
+            str(identity_dir / "fleet.env"): (0o640, 0, 450),
+            str(identity_dir / "network-helper.enabled"): (0o644, 0, 0),
+        }
+
+        replaces = {
+            ev[2]: (idx, ev[1])
+            for idx, ev in enumerate(events)
+            if ev[0] == "replace" and ev[2] in expected_targets
+        }
+        assert set(replaces) == set(expected_targets)
+
+        for dst, (exp_mode, exp_uid, exp_gid) in expected_targets.items():
+            rep_idx, src = replaces[dst]
+            assert src != dst
+            open_ev = next(
+                (i, ev)
+                for i, ev in enumerate(events[:rep_idx])
+                if ev[0] == "open" and ev[2] == src
+            )
+            open_idx, (_, fd, _, flags, open_mode) = open_ev
+            assert flags & os.O_CREAT
+            assert flags & os.O_EXCL
+            assert flags & os.O_NOFOLLOW
+            assert open_mode == exp_mode
+
+            fchmod_evs = [
+                ev for ev in events[open_idx:rep_idx] if ev[0] == "fchmod" and ev[1] == fd
+            ]
+            fchown_evs = [
+                ev for ev in events[open_idx:rep_idx] if ev[0] == "fchown" and ev[1] == fd
+            ]
+            assert any(ev[2] == exp_mode for ev in fchmod_evs), (dst, fchmod_evs)
+            assert any((ev[2], ev[3]) == (exp_uid, exp_gid) for ev in fchown_evs), (
+                dst,
+                fchown_evs,
+            )
+
+        # No stray temp files left behind.
+        for p in identity_dir.rglob(".*"):
+            raise AssertionError(f"stray temporary file left behind: {p}")
+
+
+# ---------------------------------------------------------------------------
+# R8: Mounted offline tree (--root, --identity-dir, and direct Python import)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+class TestR8OfflineMountedTree:
+    """R8: every R1 command works offline without systemctl or workstation NSS lookup."""
+
+    @staticmethod
+    def _forbid_workstation_accounts_and_tools(monkeypatch: pytest.MonkeyPatch) -> None:
+        def _boom(*_args: Any, **_kwargs: Any) -> Any:
+            raise AssertionError("workstation account lookup is forbidden in offline mode (R8)")
+
+        def _no_tool(*_args: Any, **_kwargs: Any) -> Any:
+            raise AssertionError("external command / systemctl is forbidden in offline mode (R8)")
+
+        monkeypatch.setattr(pwd, "getpwuid", _boom)
+        monkeypatch.setattr(pwd, "getpwnam", _boom)
+        monkeypatch.setattr(grp, "getgrgid", _boom)
+        monkeypatch.setattr(grp, "getgrnam", _boom)
+        monkeypatch.setattr(subprocess, "run", _no_tool)
+        monkeypatch.setattr(subprocess, "Popen", _no_tool)
+
+    def test_r8_init_identity_on_mounted_data_partition_and_root(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        inst = _load_install()
+        self._forbid_workstation_accounts_and_tools(monkeypatch)
+        chowns: dict[str, tuple[int, int]] = {}
+        real_fchown = os.fchown
+
+        def _cap_fchown(fd: int, uid: int, gid: int) -> None:
+            _ = real_fchown
+            chowns[f"fd:{fd}"] = (uid, gid)
+
+        monkeypatch.setattr(os, "geteuid", lambda: 0)
+        monkeypatch.setattr(os, "fchown", _cap_fchown)
+        monkeypatch.setattr(os, "chown", lambda p, u, g: chowns.__setitem__(os.fspath(p), (u, g)))
+
+        # 1. Mounted data partition (<data>/identity) via direct importable writer.
+        data_identity = tmp_path / "mnt-data" / "identity"
+        explicit_id = "01941234-abcd-7ef0-8000-1234567890ab"
+        res = inst.init_identity(data_identity, station_id=explicit_id)
+        assert res["station_id"] == explicit_id
+        assert (data_identity / "station-id").read_text(encoding="utf-8") == f"{explicit_id}\n"
+        assert (data_identity / "credentials" / "encryption-key").is_file()
+        assert (data_identity / "credentials").stat().st_mode & 0o777 == 0o700
+        assert (data_identity / "credentials" / "encryption-key").stat().st_mode & 0o777 == 0o600
+        assert all(pair == (0, 0) for pair in chowns.values())
+
+        # 2. Mounted data partition via CLI --identity-dir with empty PATH.
+        data_identity_cli = tmp_path / "mnt-data-cli" / "identity"
+        rc, doc, _, _ = _run_cli(
+            ["init-identity", "--identity-dir", str(data_identity_cli), "--station-id", explicit_id],
+            env={"PATH": ""},
+        )
+        assert rc == 0, doc
+        assert doc["station_id"] == explicit_id
+        assert (data_identity_cli / "station-id").is_file()
+
+        # 3. Tarball station --root with empty PATH.
+        mounted_root = tmp_path / "mnt-root"
+        mounted_root.mkdir()
+        rc_r, doc_r, _, _ = _run_cli(
+            ["--root", str(mounted_root), "init-identity", "--station-id", explicit_id],
+            env={"PATH": ""},
+        )
+        assert rc_r == 0, doc_r
+        assert (mounted_root / "etc" / "silvasonic" / "station-id").is_file()
+
+        # 4. Explicit --root AND --identity-dir together is refused (exit 2).
+        rc_both, doc_both, _, _ = _run_cli(
+            [
+                "--root",
+                str(mounted_root),
+                "init-identity",
+                "--identity-dir",
+                str(data_identity_cli),
+            ],
+            env={"PATH": ""},
+        )
+        assert rc_both == 2, doc_both
+
+    def test_r8_set_gateway_login_on_mounted_data_partition_and_root(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        inst = _load_install()
+        self._forbid_workstation_accounts_and_tools(monkeypatch)
+        owners_seen: list[tuple[int, int]] = []
+        monkeypatch.setattr(os, "geteuid", lambda: 0)
+        monkeypatch.setattr(os, "fchown", lambda _fd, u, g: owners_seen.append((u, g)))
+        monkeypatch.setattr(os, "chown", lambda _p, u, g: owners_seen.append((u, g)))
+
+        data_identity = tmp_path / "mnt-data" / "identity"
+        res = inst.set_gateway_login(data_identity, password="MountedPassword-1!", user="station")
+        assert res["ok"] is True
+        gw = data_identity / "gateway.env"
+        assert (gw.stat().st_mode & 0o777) == 0o600
+        assert (0, 0) in owners_seen
+
+        # CLI --identity-dir with empty PATH.
+        data_identity_cli = tmp_path / "mnt-data-cli" / "identity"
+        rc, doc, _, _ = _run_cli(
+            [
+                "set-gateway-login",
+                "--identity-dir",
+                str(data_identity_cli),
+                "--user",
+                "admin",
+                "--password-stdin",
+            ],
+            stdin_text="CliMountedPw-2!\n",
+            env={"PATH": ""},
+        )
+        assert rc == 0, doc
+        assert (data_identity_cli / "gateway.env").is_file()
+
+    def test_r8_set_fleet_uses_fixed_sysusers_gid_450_without_nss_lookup(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        inst = _load_install()
+        self._forbid_workstation_accounts_and_tools(monkeypatch)
+        # Confirm fixed UID/GID 450 comes from deploy/native/sysusers/silvasonic.conf.
+        assert "u silvasonic 450 " in _SYSUSERS_CONF.read_text(encoding="utf-8")
+
+        fd_to_path: dict[int, str] = {}
+        file_owners: dict[str, tuple[int, int]] = {}
+        real_open = os.open
+        real_replace = os.replace
+
+        def _cap_open(path: Any, flags: int, mode: int = 0o777, *args: Any, **kwargs: Any) -> int:
+            fd = real_open(path, flags, mode, *args, **kwargs)
+            fd_to_path[fd] = os.fspath(path)
+            return fd
+
+        def _cap_fchown(fd: int, uid: int, gid: int) -> None:
+            if fd in fd_to_path:
+                file_owners[fd_to_path[fd]] = (uid, gid)
+
+        def _cap_replace(src: Any, dst: Any) -> None:
+            s, d = os.fspath(src), os.fspath(dst)
+            if s in file_owners:
+                file_owners[d] = file_owners.pop(s)
+            real_replace(src, dst)
+
+        monkeypatch.setattr(os, "geteuid", lambda: 0)
+        monkeypatch.setattr(os, "open", _cap_open)
+        monkeypatch.setattr(os, "fchown", _cap_fchown)
+        monkeypatch.setattr(os, "chown", lambda _p, _u, _g: None)
+        monkeypatch.setattr(os, "replace", _cap_replace)
+
+        data_identity = tmp_path / "mnt-data" / "identity"
+        res = inst.set_fleet(
+            data_identity,
+            url="https://fleet.example.invalid",
+            token="sft_offline_fleet_token_1234",
+        )
+        assert res["ok"] is True
+        assert file_owners[str(data_identity / "credentials" / "fleet-token")] == (0, 0)
+        assert file_owners[str(data_identity / "fleet.env")] == (0, 450)
+        assert (data_identity / "credentials" / "fleet-token").stat().st_mode & 0o777 == 0o600
+        assert (data_identity / "fleet.env").stat().st_mode & 0o777 == 0o640
+
+        # CLI --identity-dir with empty PATH.
+        data_identity_cli = tmp_path / "mnt-data-cli" / "identity"
+        rc, doc, _, _ = _run_cli(
+            [
+                "set-fleet",
+                "--identity-dir",
+                str(data_identity_cli),
+                "--url",
+                "https://fleet.example.invalid",
+                "--token-stdin",
+            ],
+            stdin_text="sft_cli_offline_token_1234\n",
+            env={"PATH": ""},
+        )
+        assert rc == 0, doc
+        assert (data_identity_cli / "fleet.env").is_file()
+        assert (data_identity_cli / "credentials" / "fleet-token").is_file()
+
+    def test_r8_set_network_helper_on_mounted_data_partition_and_root(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        inst = _load_install()
+        self._forbid_workstation_accounts_and_tools(monkeypatch)
+        owners_seen: list[tuple[int, int]] = []
+        monkeypatch.setattr(os, "geteuid", lambda: 0)
+        monkeypatch.setattr(os, "fchown", lambda _fd, u, g: owners_seen.append((u, g)))
+        monkeypatch.setattr(os, "chown", lambda _p, u, g: owners_seen.append((u, g)))
+
+        data_identity = tmp_path / "mnt-data" / "identity"
+        res_on = inst.set_network_helper(data_identity, enabled=True)
+        assert res_on["enabled"] is True
+        assert (data_identity / "network-helper.enabled").stat().st_mode & 0o777 == 0o644
+        assert (0, 0) in owners_seen
+
+        res_off = inst.set_network_helper(data_identity, enabled=False)
+        assert res_off["enabled"] is False
+        assert not (data_identity / "network-helper.enabled").exists()
+
+        # CLI --identity-dir with empty PATH.
+        rc, doc, _, _ = _run_cli(
+            ["set-network-helper", "on", "--identity-dir", str(data_identity)],
+            env={"PATH": ""},
+        )
+        assert rc == 0, doc
+        assert (data_identity / "network-helper.enabled").is_file()
+
+
+# ---------------------------------------------------------------------------
+# R4: One-time move of network helper enablement to marker + rollback
+# ---------------------------------------------------------------------------
+
+
+_PRE_P4_TARGET = (
+    "[Unit]\n"
+    "Description=Silvasonic Station Services\n"
+    "Wants=silvasonic-controller.service silvasonic-processor.service "
+    "silvasonic-api.service silvasonic-birdnet.service silvasonic-bats.service "
+    "silvasonic-fleet-agent.service\n\n"
+    "[Install]\n"
+    "WantedBy=multi-user.target\n"
+)
+
+_PRE_P4_HELPER = (
+    "[Unit]\n"
+    "Description=Silvasonic Network Helper Daemon\n"
+    "PartOf=silvasonic.target\n"
+    "RequiresMountsFor=/var/lib/silvasonic /etc/silvasonic\n\n"
+    "[Service]\n"
+    "Type=notify\n"
+    "User=root\n"
+    "Group=root\n"
+    "ExecStart=/opt/silvasonic/current/venv/bin/python -m silvasonic.network_helper\n\n"
+    "[Install]\n"
+    "WantedBy=silvasonic.target\n"
+)
+
+
+@pytest.mark.unit
+class TestR4NetworkHelperEnablementMove:
+    """R4: one-time move of helper link -> marker after verification, and rollback."""
+
+    def _build_pre_p4_and_p4_tarballs(
+        self, s2: Any, tmp_path: Path
+    ) -> tuple[Path, str, Path, str]:
+        pre_tb, pre_id = s2._build_stage2_tarball(
+            tmp_path / "tb-pre",
+            version="0.13.0",
+            commit="a" * 40,
+            extra_files={
+                "deploy/native/stage2/systemd/silvasonic.target": (
+                    _PRE_P4_TARGET.encode("utf-8"),
+                    False,
+                ),
+                "deploy/native/stage2/systemd/silvasonic-network-helper.service": (
+                    _PRE_P4_HELPER.encode("utf-8"),
+                    False,
+                ),
+            },
+        )
+        p4_tb, p4_id = s2._build_stage2_tarball(
+            tmp_path / "tb-p4",
+            version="0.14.0",
+            commit="b" * 40,
+        )
+        return pre_tb, pre_id, p4_tb, p4_id
+
+    def test_r4_move_happens_after_verification_and_rollback_restores_link(
+        self, tmp_path: Path
+    ) -> None:
+        s2 = _load_stage2_helpers()
+        root, _data_dir = s2._setup_station_root(tmp_path)
+        bin_dir, _log_file, _state_file = s2._install_fake_tools(tmp_path, root=root)
+        pre_tb, pre_id, p4_tb, p4_id = self._build_pre_p4_and_p4_tarballs(s2, tmp_path)
+
+        # 1. Install pre-P4 release and plant the legacy enablement symlink.
+        rc1, out1 = s2._run_installer(
+            bin_dir, ["--root", str(root), "install", "--skip-models", str(pre_tb)]
+        )
+        assert rc1 == 0, out1
+        assert out1["release_id"] == pre_id
+
+        wants_dir = root / "etc" / "systemd" / "system" / "silvasonic.target.wants"
+        wants_dir.mkdir(parents=True, exist_ok=True)
+        legacy_link = wants_dir / "silvasonic-network-helper.service"
+        legacy_link.symlink_to("/etc/systemd/system/silvasonic-network-helper.service")
+        marker = root / "etc" / "silvasonic" / "network-helper.enabled"
+        assert not marker.exists()
+
+        # 2. Upgrade to P4 release: marker is created, legacy link removed AFTER verification.
+        rc2, out2 = s2._run_installer(
+            bin_dir, ["--root", str(root), "install", "--skip-models", str(p4_tb)]
+        )
+        assert rc2 == 0, out2
+        assert out2["release_id"] == p4_id
+        assert marker.is_file()
+        assert (marker.stat().st_mode & 0o777) == 0o644
+        assert not legacy_link.exists() and not legacy_link.is_symlink()
+        assert out2.get("network_helper_link_migrated") is True
+        # Also verify station-id was created during P4 Stage 2 install.
+        assert (root / "etc" / "silvasonic" / "station-id").is_file()
+
+        # 3. Roll back to pre-P4 release: legacy enablement link is put back!
+        rc3, out3 = s2._run_installer(bin_dir, ["--root", str(root), "rollback"])
+        assert rc3 == 0, out3
+        assert out3["current"] == pre_id
+        assert legacy_link.is_symlink()
+        assert os.readlink(legacy_link) == "/etc/systemd/system/silvasonic-network-helper.service"
+        assert out3.get("network_helper_link_restored") is True
+
+        # 4. Second update back to P4 moves the link to the marker again cleanly.
+        rc4, out4 = s2._run_installer(
+            bin_dir, ["--root", str(root), "install", "--skip-models", str(p4_tb)]
+        )
+        assert rc4 == 0, out4
+        assert marker.is_file()
+        assert not legacy_link.exists() and not legacy_link.is_symlink()
+
+        # 5. If operator disables helper on P4 before rolling back, link is NOT put back.
+        rc_off, out_off = s2._run_installer(
+            bin_dir, ["--root", str(root), "set-network-helper", "off"]
+        )
+        assert rc_off == 0, out_off
+        assert not marker.exists()
+        rc5, out5 = s2._run_installer(bin_dir, ["--root", str(root), "rollback"])
+        assert rc5 == 0, out5
+        assert not legacy_link.exists() and not legacy_link.is_symlink()
+
+    def test_r4_failed_verification_rollback_keeps_legacy_link_in_place(
+        self, tmp_path: Path
+    ) -> None:
+        """If post-switch verification fails, rollback returns with legacy link intact."""
+        s2 = _load_stage2_helpers()
+        root, _data_dir = s2._setup_station_root(tmp_path)
+        bin_dir, _log_file, _state_file = s2._install_fake_tools(tmp_path, root=root)
+        pre_tb, pre_id, p4_tb, _p4_id = self._build_pre_p4_and_p4_tarballs(s2, tmp_path)
+
+        rc1, out1 = s2._run_installer(
+            bin_dir, ["--root", str(root), "install", "--skip-models", str(pre_tb)]
+        )
+        assert rc1 == 0, out1
+
+        wants_dir = root / "etc" / "systemd" / "system" / "silvasonic.target.wants"
+        wants_dir.mkdir(parents=True, exist_ok=True)
+        legacy_link = wants_dir / "silvasonic-network-helper.service"
+        legacy_link.symlink_to("/etc/systemd/system/silvasonic-network-helper.service")
+        marker = root / "etc" / "silvasonic" / "network-helper.enabled"
+
+        # Fail the first `restart silvasonic.target` (verification fails -> automatic rollback),
+        # while the subsequent rollback restart succeeds cleanly.
+        bin_dir2, _log2, _state2 = s2._install_fake_tools(
+            tmp_path / "fail-tools",
+            root=root,
+            fail_once_systemctl_cmd={"restart silvasonic.target": (1, "simulated verify failure")},
+        )
+
+        rc2, out2 = s2._run_installer(
+            bin_dir2, ["--root", str(root), "install", "--skip-models", str(p4_tb)]
+        )
+        assert rc2 != 0, out2
+        assert out2.get("rolled_back") is True
+        assert (root / "opt" / "silvasonic" / "current").readlink().name == pre_id
+        # Legacy enablement link was NEVER removed, and newly-created marker was rolled back.
+        assert legacy_link.is_symlink()
+        assert not marker.exists()
