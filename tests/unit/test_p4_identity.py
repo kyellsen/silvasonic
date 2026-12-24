@@ -936,3 +936,121 @@ class TestR4NetworkHelperEnablementMove:
         # Legacy enablement link was NEVER removed, and newly-created marker was rolled back.
         assert legacy_link.is_symlink()
         assert not marker.exists()
+
+
+@pytest.mark.unit
+class TestM1DatabaseAdoptionAndPreflight:
+    """Review-1 M1: WAL DB adoption, unreadable/corrupt DB refusal, and station-id preflight."""
+
+    def test_m1_init_identity_adopts_station_id_from_uncheckpointed_wal_database(
+        self, tmp_path: Path
+    ) -> None:
+        root = tmp_path / "root-wal"
+        db_dir = root / "var" / "lib" / "silvasonic" / "database"
+        db_dir.mkdir(parents=True)
+        db_path = db_dir / "silvasonic.db"
+        expected_id = "01945555-aaaa-7bbb-8ccc-1234567890ef"
+
+        # Create the schema, switch to WAL, disable autocheckpoint, and hold a reader so the
+        # inserted station row lives strictly in silvasonic.db-wal (not the main db file).
+        con = sqlite3.connect(db_path)
+        con.execute("PRAGMA journal_mode=WAL")
+        con.execute("PRAGMA wal_autocheckpoint=0")
+        con.execute("CREATE TABLE settings (section TEXT PRIMARY KEY, value TEXT)")
+        con.commit()
+        reader = sqlite3.connect(db_path)
+        reader.execute("BEGIN")
+        reader.execute("SELECT count(*) FROM settings").fetchall()
+        con.execute(
+            "INSERT INTO settings(section, value) VALUES (?, ?)",
+            ("station", json.dumps({"id": expected_id, "name": "WAL Station"})),
+        )
+        con.commit()
+        wal_path = db_dir / "silvasonic.db-wal"
+        assert wal_path.is_file() and wal_path.stat().st_size > 0
+        try:
+            rc, doc, _out, _err = _run_cli(["--root", str(root), "init-identity"])
+        finally:
+            reader.close()
+            con.close()
+
+        assert rc == 0, doc
+        assert doc["station_id_source"] == "database"
+        assert doc["station_id"] == expected_id
+        assert (root / "etc" / "silvasonic" / "station-id").read_text(
+            encoding="utf-8"
+        ).strip() == expected_id
+
+    def test_m1_init_identity_refuses_corrupt_or_unreadable_existing_database(
+        self, tmp_path: Path
+    ) -> None:
+        # Case A: existing file is not a valid SQLite database -> exit 3, no station-id written.
+        root_corrupt = tmp_path / "root-corrupt"
+        db_dir = root_corrupt / "var" / "lib" / "silvasonic" / "database"
+        db_dir.mkdir(parents=True)
+        (db_dir / "silvasonic.db").write_bytes(b"definitely not a sqlite database\n")
+
+        rc, doc, _out, _err = _run_cli(["--root", str(root_corrupt), "init-identity"])
+        assert rc == 3, doc
+        assert doc.get("ok") is False
+        assert not (root_corrupt / "etc" / "silvasonic" / "station-id").exists()
+
+        # Case B: valid SQLite DB with non-UUID station.id -> exit 3, no station-id written.
+        root_bad_uuid = tmp_path / "root-bad-uuid"
+        db_dir_b = root_bad_uuid / "var" / "lib" / "silvasonic" / "database"
+        db_dir_b.mkdir(parents=True)
+        con = sqlite3.connect(db_dir_b / "silvasonic.db")
+        con.execute("CREATE TABLE settings (section TEXT PRIMARY KEY, value TEXT)")
+        con.execute(
+            "INSERT INTO settings(section, value) VALUES (?, ?)",
+            ("station", json.dumps({"id": "not-a-valid-uuid"})),
+        )
+        con.commit()
+        con.close()
+
+        rc_b, doc_b, _out, _err = _run_cli(["--root", str(root_bad_uuid), "init-identity"])
+        assert rc_b == 3, doc_b
+        assert doc_b.get("ok") is False
+        assert not (root_bad_uuid / "etc" / "silvasonic" / "station-id").exists()
+
+        # Case C: valid SQLite DB with empty settings table (pre-seed) -> generates UUID cleanly.
+        root_empty = tmp_path / "root-empty-db"
+        db_dir_c = root_empty / "var" / "lib" / "silvasonic" / "database"
+        db_dir_c.mkdir(parents=True)
+        con_c = sqlite3.connect(db_dir_c / "silvasonic.db")
+        con_c.execute("CREATE TABLE settings (section TEXT PRIMARY KEY, value TEXT)")
+        con_c.commit()
+        con_c.close()
+
+        rc_c, doc_c, _out, _err = _run_cli(["--root", str(root_empty), "init-identity"])
+        assert rc_c == 0, doc_c
+        assert doc_c["station_id_source"] == "generated"
+        assert (root_empty / "etc" / "silvasonic" / "station-id").is_file()
+
+    def test_m1_install_preflights_corrupt_station_id_before_switch_or_migration(
+        self, tmp_path: Path
+    ) -> None:
+        s2 = _load_stage2_helpers()
+        root, _data_dir = s2._setup_station_root(tmp_path)
+        bin_dir, _log_file, _state_file = s2._install_fake_tools(tmp_path, root=root)
+        helper = TestR4NetworkHelperEnablementMove()
+        pre_tb, pre_id, p4_tb, p4_id = helper._build_pre_p4_and_p4_tarballs(s2, tmp_path)
+
+        rc1, out1 = s2._run_installer(
+            bin_dir, ["--root", str(root), "install", "--skip-models", str(pre_tb)]
+        )
+        assert rc1 == 0, out1
+
+        # Plant a corrupt /etc/silvasonic/station-id before attempting upgrade to P4.
+        sid_path = root / "etc" / "silvasonic" / "station-id"
+        sid_path.write_text("corrupt-not-a-uuid\n", encoding="utf-8")
+
+        rc2, out2 = s2._run_installer(
+            bin_dir, ["--root", str(root), "install", "--skip-models", str(p4_tb)]
+        )
+        assert rc2 == 3, out2
+        assert out2.get("ok") is False
+        # Must fail at preflight — no rollback, no new release unpacked, current unchanged.
+        assert "rolled_back" not in out2
+        assert (root / "opt" / "silvasonic" / "current").readlink().name == pre_id
+        assert not (root / "opt" / "silvasonic" / "releases" / p4_id).exists()
