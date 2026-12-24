@@ -35,6 +35,7 @@ import tomllib
 import types
 from collections.abc import Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
@@ -1822,6 +1823,77 @@ class TestNativeAcceptRecorder:
         )
         assert_accept_exit(res, 1)
         assert _check_map(res.json)["stability_and_memory"]["ok"] is False
+
+    @pytest.mark.parametrize(
+        ("offset_s", "row_offsets_s", "missing"),
+        [
+            (0.112, (0.112, 0.112, 0.0), 0),  # 07.95 s became 08.062 s: another second
+            (5400.0, (5400.0, 5400.0, 0.0), 0),  # a clock that was 90 min behind
+            (5400.0, (0.0, 0.0, 0.0), 0),  # not corrected yet
+            (0.112, (0.112, None, 0.0), 1),  # really missing: the neighbours do not hide it
+            (0.112, (0.112, 0.112, 3.0), 1),  # after the correction no offset counts
+        ],
+    )
+    def test_api_indexed_follows_the_clock_correction_of_a_run(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        offset_s: float,
+        row_offsets_s: tuple[float | None, ...],
+        missing: int,
+    ) -> None:
+        t0 = dt.datetime(2026, 12, 10, 14, 30, 7, 950_000, tzinfo=dt.UTC)
+        starts = [t0 + dt.timedelta(seconds=10 * n) for n in range(3)]
+        journal = tmp_path / "mic" / "journal"
+        journal.mkdir(parents=True)
+        lines = [
+            {
+                "run_id": "8a333061",
+                "sequence": n,
+                "started_at": start.isoformat(),
+                "frames_lost_before": 0,
+                "files": {
+                    "raw": {
+                        "name": f"{start:%Y-%m-%dT%H-%M-%SZ}_10s_8a333061_{n:08d}_unsynced.flac",
+                        "size_bytes": 1,
+                        "sha256": "0" * 64,
+                        "sample_rate_hz": 384000,
+                        "frames": 3840000,
+                    }
+                },
+            }
+            for n, start in enumerate(starts)
+        ]
+        lines[2]["clock_reanchor"] = {"run_id": "8a333061", "at_sequence": 2, "offset_s": offset_s}
+        (journal / "segments-2026-12-10.jsonl").write_text(
+            "".join(json.dumps(line) + "\n" for line in lines)
+        )
+        rows = [
+            (start + dt.timedelta(seconds=off)).replace(microsecond=0)
+            for start, off in zip(starts, row_offsets_s, strict=True)
+            if off is not None
+        ]
+        spec = importlib.util.spec_from_file_location(
+            "silvasonic_accept_sigkill_gap", _ACCEPT_SCRIPT
+        )
+        assert spec is not None and spec.loader is not None
+        accept_mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = accept_mod
+        spec.loader.exec_module(accept_mod)
+        monkeypatch.setattr(accept_mod, "_lookup_indexed_api", lambda *_: {"MIC": rows})
+        target = SimpleNamespace(
+            workspace_dir=tmp_path / "mic", workspace_name="mic", instance_id="MIC"
+        )
+        verdict = accept_mod._check_indexed(
+            tmp_path,
+            [target],
+            index_grace_s=60.0,
+            db_path=None,
+            api_url="http://127.0.0.1",
+            reference_now=starts[-1] + dt.timedelta(hours=1),
+        )
+        assert verdict["checked"] == 3, verdict
+        assert len(verdict["missing"]) == missing, verdict
 
     def test_api_indexed_enforces_microphone_identity_and_bypasses_proxy(
         self, tmp_path: Path

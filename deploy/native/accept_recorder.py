@@ -15,6 +15,7 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import bisect
 import contextlib
 import dataclasses
 import datetime as dt
@@ -1708,8 +1709,8 @@ def _lookup_indexed_api(
     api_url: str,
     instance_ids: set[str],
     started_times: list[dt.datetime],
-) -> set[tuple[str, str]]:
-    """Query ``/api/v1/microphones`` and ``/api/v1/recordings`` read-only per microphone."""
+) -> dict[str, list[dt.datetime]]:
+    """Return the start times that the Station API knows per microphone (read-only)."""
     base = api_url.rstrip("/")
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -1730,7 +1731,7 @@ def _lookup_indexed_api(
 
     earliest = min(started_times) - dt.timedelta(seconds=5)
     latest = max(started_times) + dt.timedelta(seconds=5)
-    found: set[tuple[str, str]] = set()
+    found: dict[str, list[dt.datetime]] = {inst: [] for inst in instance_ids}
     for inst in sorted(instance_ids):
         mic_uuid = hw_to_uuid[inst]
         cursor: str | None = None
@@ -1752,11 +1753,53 @@ def _lookup_indexed_api(
                     continue
                 ts = item.get("started_at")
                 if isinstance(ts, str):
-                    found.add((inst, _parse_iso_utc(ts).strftime("%Y-%m-%dT%H:%M:%SZ")))
+                    found[inst].append(_parse_iso_utc(ts))
             cursor = page.get("next_cursor")
             if not cursor:
                 break
     return found
+
+
+#: How far a row may start from its journal line: the API may cut to whole seconds.
+_INDEXED_TOLERANCE = dt.timedelta(seconds=1)
+
+
+def _reanchor_offsets(entries: list[dict[str, Any]]) -> dict[str, tuple[int, dt.timedelta]]:
+    """Return ``{run_id: (at_sequence, offset)}`` from the clock corrections in the journal."""
+    offsets: dict[str, tuple[int, dt.timedelta]] = {}
+    for entry in entries:
+        anchor = entry.get("clock_reanchor")
+        if not isinstance(anchor, dict):
+            continue
+        run_id, seq, offset = (anchor.get(k) for k in ("run_id", "at_sequence", "offset_s"))
+        if isinstance(run_id, str) and isinstance(seq, int) and isinstance(offset, int | float):
+            with contextlib.suppress(OverflowError, ValueError):
+                offsets[run_id] = (seq, dt.timedelta(seconds=offset))
+    return offsets
+
+
+def _has_start_near(known: list[dt.datetime], start: dt.datetime) -> bool:
+    """Whether the sorted ``known`` holds a time within the tolerance around ``start``."""
+    idx = bisect.bisect_left(known, start - _INDEXED_TOLERANCE)
+    return idx < len(known) and known[idx] <= start + _INDEXED_TOLERANCE
+
+
+def _possible_starts(
+    entry: dict[str, Any],
+    started: dt.datetime,
+    offsets: dict[str, tuple[int, dt.timedelta]],
+) -> list[dt.datetime]:
+    """Return the times a row of this journal line may carry.
+
+    The Processor moves the rows recorded before the clock was synchronised; the file and
+    the journal line keep the time as recorded.
+    """
+    starts = [started]
+    anchor = offsets.get(str(entry.get("run_id")))
+    if anchor is not None and int(entry.get("sequence", 0)) < anchor[0]:
+        with contextlib.suppress(OverflowError):
+            starts.append(started + anchor[1])
+    return starts
 
 
 def _check_indexed(
@@ -1775,9 +1818,10 @@ def _check_indexed(
     checked_count = 0
     missing_all: list[str] = []
 
-    expected_paths: list[tuple[str, str, dt.datetime]] = []
+    expected_paths: list[tuple[str, str, list[dt.datetime]]] = []
     for target in targets:
         entries, _ = _load_journal_entries(target.workspace_dir)
+        offsets = _reanchor_offsets(entries)
         for entry in entries:
             started_dt = _try_parse_iso_utc(entry.get("started_at"))
             raw_info = (entry.get("files") or {}).get("raw")
@@ -1786,20 +1830,22 @@ def _check_indexed(
             if started_dt <= cutoff:
                 raw_name = str(raw_info.get("name", ""))
                 rel = f"{target.workspace_name}/data/raw/{raw_name}"
-                expected_paths.append((target.instance_id, rel, started_dt))
+                expected_paths.append(
+                    (target.instance_id, rel, _possible_starts(entry, started_dt, offsets))
+                )
 
     checked_count = len(expected_paths)
     if expected_paths:
         try:
             if api_url:
-                indexed_pairs = _lookup_indexed_api(
+                rows = _lookup_indexed_api(
                     api_url,
                     {item[0] for item in expected_paths},
-                    [item[2] for item in expected_paths],
+                    [start for item in expected_paths for start in item[2]],
                 )
-                for inst, rel, started_dt in expected_paths:
-                    key = (inst, started_dt.strftime("%Y-%m-%dT%H:%M:%SZ"))
-                    if key not in indexed_pairs:
+                known = {inst: sorted(times) for inst, times in rows.items()}
+                for inst, rel, starts in expected_paths:
+                    if not any(_has_start_near(known[inst], start) for start in starts):
                         missing_all.append(rel)
                         issues.append(f"{inst}: missing recordings row for {rel}")
             else:
