@@ -595,6 +595,41 @@ class TestBootBackend:
         )
         assert backend_file.inspect_autoboot_uncached() == "valid_b"
 
+    def test_r13_l2_eio_during_uncached_fat_readback_raises_boot_backend_error(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """L2: EIO during uncached FAT read-back must raise AutobootError/BootBackendError."""
+        import errno
+
+        pkg = _load_slot_pkg()
+        fat_img = _make_fat32_image_with_autoboot(
+            tmp_path, pkg.autoboot.autoboot_content_for_slot("a")
+        )
+        dt_root = tmp_path / "dt"
+        dt_boot = dt_root / "chosen" / "bootloader"
+        dt_boot.mkdir(parents=True)
+        (dt_boot / "partition").write_bytes(struct.pack(">I", 3))
+        (dt_boot / "tryboot").write_bytes(struct.pack(">I", 0))
+
+        backend = pkg.boot.Pi5FirmwareBootBackend(
+            device_tree_root=dt_root,
+            bootsel_device=fat_img,
+            mountpoint=tmp_path / "unused-mnt",
+            manage_mounts=True,
+        )
+
+        def _raise_eio(*_args: object, **_kwargs: object) -> bytes:
+            raise OSError(errno.EIO, "Input/output error")
+
+        monkeypatch.setattr(pkg.autoboot, "_pread_direct", _raise_eio)
+        monkeypatch.setattr(pkg.autoboot.os, "pread", _raise_eio)
+
+        with pytest.raises(pkg.autoboot.AutobootError):
+            pkg.autoboot.inspect_autoboot_fat_image(fat_img, bypass_page_cache=True)
+
+        with pytest.raises(pkg.boot.BootBackendError):
+            backend.inspect_autoboot_uncached()
+
 
 @pytest.mark.unit
 class TestGuardDecisionTable:
