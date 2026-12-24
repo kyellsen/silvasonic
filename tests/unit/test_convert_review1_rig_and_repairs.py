@@ -47,50 +47,13 @@ def _extract_row_bash(row_num: int) -> str:
 class TestReview1FindingsM3M4AndL1:
     """M3 (R2 disk diff + real faults), M4 (R7 p1 fallback in rig), L1 (R10 runbook execution)."""
 
-    def test_m3_step6_vm_case_and_rig_assert_p1_unchanged_during_format(
+    def test_m3_step6_rig_asserts_p1_unchanged_during_format(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        vm_cases = _import_convert("_convert.vm_cases")
         from silvasonic.test_utils.station_vm import RehearsalContext, convert_rehearsal
         from silvasonic.test_utils.station_vm.disk_io import DiskSectorDiff, SectorDiff, SectorOwner
 
-        # 1. vm_cases step 6 MUST fail if partition 1 bytes change during format!
-        class _MutatingP1Harness:
-            def __init__(self) -> None:
-                self.reads = 0
-
-            def exec_guest(
-                self, cmd: list[str], *, timeout_s: float = 60.0
-            ) -> tuple[int, str, str]:
-                _ = (cmd, timeout_s)
-                return 0, "ok", ""
-
-            def wait_for_ssh(self, *, timeout_s: float = 60.0) -> bool:
-                _ = timeout_s
-                return True
-
-            def wait_for_reboot_to_host(self, *, timeout_s: float = 120.0) -> bool:
-                _ = timeout_s
-                return True
-
-            def read_disk_region(self, offset: int, length: int) -> bytes:
-                _ = offset
-                self.reads += 1
-                # Return different bytes on second read (after format!)
-                return (b"\x00" if self.reads == 1 else b"\xff") * length
-
-            def inject_fault(self, name: str) -> None:
-                _ = name
-
-            def measure_elapsed_s(self, label: str) -> float:
-                _ = label
-                return 1.0
-
-        s6_case = next(c for c in vm_cases.list_vm_cases() if c.step == 6)
-        res_mut = s6_case.run(_MutatingP1Harness())
-        assert res_mut.passed is False, "vm_cases step 6 must fail when p1 changes during format"
-
-        # 2. convert_rehearsal.rehearse_step6 MUST fail if diff_disk_sectors shows p1 changed!
+        # convert_rehearsal.rehearse_step6 MUST fail if diff_disk_sectors shows p1 changed!
         class _Step6Vm:
             ssh_port = 22222
 

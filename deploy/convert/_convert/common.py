@@ -666,7 +666,7 @@ def resolve_keep_paths(
 
             if not matched:
                 raise PreconditionError(
-                    f"--keep path does not exist or matches no file: {kp} "
+                    f"--keep path does not exist and does not match any file: {kp} "
                     f"(checked under {recorder_dir}"
                     + (f" and {kept_root}" if kept_root is not None else "")
                     + ")"
