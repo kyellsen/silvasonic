@@ -20,12 +20,15 @@ PACKAGES=(
   ca-certificates
   caddy
   dbus
+  dnsmasq-base
   dosfstools
   e2fsprogs
   flac
   "$GRUB_PKG"
   grub-common
+  hostapd
   iproute2
+  iw
   libasound2t64
   libflac14
   libsoxr0
@@ -38,6 +41,7 @@ PACKAGES=(
   tzdata
   udev
   util-linux
+  wpasupplicant
   zstd
 )
 

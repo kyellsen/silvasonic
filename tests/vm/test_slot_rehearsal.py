@@ -1196,3 +1196,184 @@ def test_case_13b_rollback_schema_guard_and_control(
         f"control expected marked row to vanish without refusal, got {db_after_ctrl}"
     )
     vm2.wait_for_recorder_segment_after_boot(timeout=120.0)
+
+
+@pytest.mark.timeout(480)
+def test_case_p4_shared_identity_and_delayed_etc_bind(
+    slot_rehearsal: PreparedSlotRehearsal,
+    open_rehearsal_vm: Callable[..., SlotRehearsalVm],
+    tmp_path: Path,
+) -> None:
+    """ADR-0056 P4 (VM, slot): shared /data/identity across slots + delayed /etc/silvasonic bind.
+
+    Proves:
+    1. Identity written via ``install.py`` into ``/data/identity`` (bound at
+       ``/etc/silvasonic``) lets Slot A and Slot B sign in with the same Gateway
+       login and report the exact same ``station-id``.
+    2. When the ``/etc/silvasonic`` bind mount is delayed by 5 s at boot, the
+       Recorder starts and records before ``/etc/silvasonic`` mounts (rule 3),
+       while Caddy, API, Controller, Processor, Fleet-Agent, and Network-Helper
+       wait for ``RequiresMountsFor=/etc/silvasonic`` and then come up with
+       their login, write switch, encryption key, fleet token, and marker.
+    """
+    disk = create_case_disk(slot_rehearsal.base_disk, tmp_path / "p4-slot.raw", writable_raw=True)
+    vm = open_rehearsal_vm(disk, case_name="case-p4-identity-bind")
+    plan_a = vm.start(boot_timeout=180.0, wait_systemd=True)
+    assert (plan_a.partition_index, plan_a.tryboot) == (3, False)
+    vm.wait_for_recorder_segment_after_boot(timeout=120.0)
+
+    gw_user = "slot-op"
+    gw_pw = "SlotSharedGatewayPass-42!"
+    fleet_tok = "sft_SlotSharedFleetToken12345678"
+
+    # Provision identity via install.py onto the shared /etc/silvasonic (/data/identity) bind.
+    vm.exec(
+        ["python3", "-I", "/opt/silvasonic/current/deploy/native/install.py", "init-identity"],
+        check=True,
+    )
+    vm.exec(
+        [
+            "python3",
+            "-I",
+            "/opt/silvasonic/current/deploy/native/install.py",
+            "set-gateway-login",
+            "--user",
+            gw_user,
+            "--password-stdin",
+        ],
+        input_text=f"{gw_pw}\n",
+        check=True,
+    )
+    vm.exec(
+        [
+            "python3",
+            "-I",
+            "/opt/silvasonic/current/deploy/native/install.py",
+            "set-fleet",
+            "--url",
+            "http://127.0.0.1:9999",
+            "--allow-http",
+            "--token-stdin",
+        ],
+        input_text=f"{fleet_tok}\n",
+        check=True,
+    )
+    vm.exec(
+        [
+            "python3",
+            "-I",
+            "/opt/silvasonic/current/deploy/native/install.py",
+            "set-network-helper",
+            "on",
+        ],
+        check=True,
+    )
+    vm.exec(
+        [
+            "sh",
+            "-eu",
+            "-c",
+            "printf 'SILVASONIC_API_WRITES_ENABLED=true\\n' > /etc/silvasonic/station.env && "
+            "chown root:silvasonic /etc/silvasonic/station.env && "
+            "chmod 0640 /etc/silvasonic/station.env",
+        ],
+        check=True,
+    )
+    station_id_a = vm.exec(["cat", "/etc/silvasonic/station-id"], check=True).stdout.strip()
+    assert station_id_a
+
+    def _probe_gateway_json(path: str) -> dict[str, Any]:
+        py = (
+            "import base64, json, sys, urllib.request\n"
+            "cfg = json.loads(sys.stdin.read())\n"
+            "req = urllib.request.Request('http://127.0.0.1:80' + cfg['path'])\n"
+            "raw = f\"{cfg['user']}:{cfg['password']}\".encode('utf-8')\n"
+            "req.add_header('Authorization', 'Basic ' + base64.b64encode(raw).decode('ascii'))\n"
+            "with urllib.request.urlopen(req, timeout=10) as resp:\n"
+            "    print(resp.read().decode('utf-8'))\n"
+        )
+        out = vm.exec(
+            ["python3", "-I", "-B", "-c", py],
+            input_text=json.dumps({"user": gw_user, "password": gw_pw, "path": path}),
+            check=True,
+        ).stdout.strip()
+        parsed: dict[str, Any] = json.loads(out)
+        return parsed
+
+    vm.exec(["systemctl", "restart", "silvasonic.target", "caddy.service"], check=True)
+    info_a = _probe_gateway_json("/api/v1/info")
+    assert info_a.get("writes_enabled") is True, info_a
+    station_a = _probe_gateway_json("/api/v1/station")
+    assert station_a.get("id") == station_id_a, station_a
+
+    # Install same-schema Slot B bundle; guest arms tryboot and resets into Slot B.
+    _install_and_activate_bundle(vm, slot_rehearsal.bundle_b_same)
+
+    # Inject a 5 s delay before /etc/silvasonic mounts on Slot B after root-b is written.
+    inject_root_files(
+        disk,
+        "root-b",
+        files={
+            "/etc/systemd/system/p4-delay-etc-silvasonic.service": (
+                b"[Unit]\n"
+                b"Description=P4 test delay before /etc/silvasonic bind mount\n"
+                b"DefaultDependencies=no\n"
+                b"Before=etc-silvasonic.mount\n"
+                b"After=data.mount\n\n"
+                b"[Service]\n"
+                b"Type=oneshot\n"
+                b"ExecStart=/bin/sleep 5\n"
+            ),
+            "/etc/systemd/system/etc-silvasonic.mount.d/99-order-delay.conf": (
+                b"[Unit]\n"
+                b"Requires=p4-delay-etc-silvasonic.service\n"
+                b"After=p4-delay-etc-silvasonic.service\n"
+            ),
+        },
+    )
+
+    plan_b = vm.start(boot_timeout=180.0, wait_systemd=True)
+    assert (plan_b.partition_index, plan_b.tryboot) == (4, True)
+    vm.wait_for_recorder_segment_after_boot(timeout=120.0)
+
+    # Same Gateway login and same station-id reported by the API on Slot B; every unit is active.
+    assert vm.exec(["cat", "/etc/silvasonic/station-id"], check=True).stdout.strip() == station_id_a
+    info_b = _probe_gateway_json("/api/v1/info")
+    assert info_b.get("writes_enabled") is True, info_b
+    station_b = _probe_gateway_json("/api/v1/station")
+    assert station_b.get("id") == station_id_a, station_b
+
+    for unit in (
+        "caddy.service",
+        "silvasonic-api.service",
+        "silvasonic-controller.service",
+        "silvasonic-processor.service",
+        "silvasonic-fleet-agent.service",
+        "silvasonic-network-helper.service",
+    ):
+        state = vm.exec(["systemctl", "is-active", unit], check=True).stdout.strip()
+        assert state == "active", f"{unit} not active after delayed /etc/silvasonic bind: {state}"
+
+    # Verify Recorder started BEFORE /etc/silvasonic finished mounting (ADR-0056 rule 3).
+    timing_py = (
+        "import json, subprocess\n"
+        "def ts(unit, prop):\n"
+        "    cmd = ['systemctl', 'show', unit, '-p', prop, '--value']\n"
+        "    out = subprocess.check_output(cmd, text=True).strip()\n"
+        "    return int(out) if out.isdigit() else 0\n"
+        "rec_cmd = [\n"
+        "    'systemctl', 'list-units', '--type=service', '--state=active',\n"
+        "    '--no-legend', '--plain', 'silvasonic-recorder@*.service',\n"
+        "]\n"
+        "rec_units = subprocess.check_output(rec_cmd, text=True).splitlines()\n"
+        "rec = rec_units[0].split()[0]\n"
+        "print(json.dumps({\n"
+        "    'recorder_start': ts(rec, 'ExecMainStartTimestampMonotonic'),\n"
+        "    'etc_mount_done': ts('etc-silvasonic.mount', 'ActiveEnterTimestampMonotonic'),\n"
+        "    'api_start': ts('silvasonic-api.service', 'ExecMainStartTimestampMonotonic'),\n"
+        "}))\n"
+    )
+    timings = json.loads(vm.exec(["python3", "-I", "-B", "-c", timing_py], check=True).stdout)
+    assert timings["etc_mount_done"] > 0 and timings["recorder_start"] > 0, timings
+    assert timings["api_start"] >= timings["etc_mount_done"], timings
+    assert timings["recorder_start"] <= timings["etc_mount_done"], timings

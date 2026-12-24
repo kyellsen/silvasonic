@@ -51,11 +51,12 @@ jobs:
           ref: ${{ inputs.ref }}
           persist-credentials: false
 
-      - name: Fetch legacy refs for rollback box cases (v0.9.5 and pre-P3)
+      - name: Fetch legacy refs for rollback box cases (v0.9.5, pre-P3, and pre-P4)
         run: |
           set -euo pipefail
           git fetch --depth=1 origin refs/tags/v0.9.5:refs/tags/v0.9.5
           git fetch --depth=1 origin 156a7291010b6090fb6b9cfc8bbd3ab18d0bafa1
+          git fetch --depth=1 origin a2bcc9dac792c11140a5e995f9f81ec62f3e7853
 
       - name: Resolve checked-out commit
         id: commit

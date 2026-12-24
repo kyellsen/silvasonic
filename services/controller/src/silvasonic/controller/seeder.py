@@ -10,6 +10,7 @@ All use INSERT ON CONFLICT DO NOTHING — existing user values are never overwri
 from __future__ import annotations
 
 import os
+import uuid
 from datetime import UTC, date, datetime
 from functools import cache
 from pathlib import Path
@@ -32,6 +33,12 @@ from silvasonic.core.schemas.settings import (
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger()
+
+#: Environment variable overriding the path to the station identifier file.
+STATION_ID_PATH_ENV = "SILVASONIC_STATION_ID_PATH"
+
+#: Default path holding the persistent station identifier (ADR-0056 §2.2, §2.6).
+DEFAULT_STATION_ID_PATH = Path("/etc/silvasonic/station-id")
 
 #: Module implemented by the Processor's upload worker, not a standalone worker unit.
 CLOUD_SYNC_MODULE = "cloud_sync"
@@ -85,6 +92,32 @@ def _get_defaults_yml() -> Path:
 
 def _get_profiles_dir() -> Path:
     return _get_config_dir() / "profiles"
+
+
+def _get_station_id_path() -> Path:
+    """Resolve station-id path: ``SILVASONIC_STATION_ID_PATH`` > ``/etc/silvasonic/station-id``."""
+    env_path = os.environ.get(STATION_ID_PATH_ENV, "").strip()
+    if env_path:
+        return Path(env_path)
+    return DEFAULT_STATION_ID_PATH
+
+
+def _read_station_id_file(path: Path) -> str | None:
+    """Read and validate a UUID from *path*, returning ``None`` when absent or invalid."""
+    if not path.exists():
+        return None
+    if path.is_symlink() or not path.is_file():
+        log.warning("seeder.config.invalid_station_id_file", path=str(path))
+        return None
+    try:
+        raw = path.read_text(encoding="utf-8").strip()
+        if not raw:
+            log.warning("seeder.config.invalid_station_id_file", path=str(path))
+            return None
+        return str(uuid.UUID(raw))
+    except OSError, UnicodeDecodeError, ValueError:
+        log.warning("seeder.config.invalid_station_id_file", path=str(path))
+        return None
 
 
 def _deep_update(base: dict[str, Any], override: dict[str, Any]) -> None:
@@ -162,15 +195,18 @@ class ConfigSeeder:
         self,
         defaults_path: Path | None = None,
         defaults: dict[str, Any] | None = None,
+        station_id_path: Path | None = None,
     ) -> None:
         """Initialize with path to defaults YAML file.
 
         Args:
             defaults_path: Path to defaults.yml (lazy-loaded when *defaults* is ``None``).
             defaults: Pre-loaded defaults dict.  Takes precedence over *defaults_path*.
+            station_id_path: Optional override path for the ``station-id`` identity file.
         """
         self._defaults_path = defaults_path
         self._defaults = defaults
+        self._station_id_path = station_id_path
 
     async def seed(self, session: AsyncSession) -> None:
         """Load ``defaults.yml`` and insert missing sections into ``settings``."""
@@ -212,12 +248,20 @@ class ConfigSeeder:
             existing = await session.get(SettingsSection, section)
             if existing is None:
                 if section == "station":
-                    value = {**value, "id": await _new_station_id(session)}
+                    file_id = _read_station_id_file(self._station_id_path or _get_station_id_path())
+                    station_id = file_id if file_id is not None else await _new_station_id(session)
+                    value = {**value, "id": station_id}
                 session.add(SettingsSection(section=section, value=value))
                 log.info("seeder.config.inserted", section=section)
             elif section == "station" and not existing.value.get("id"):
-                existing.value = {**existing.value, "id": await _new_station_id(session)}
-                log.info("seeder.config.station_id_generated")
+                file_id = _read_station_id_file(self._station_id_path or _get_station_id_path())
+                station_id = file_id if file_id is not None else await _new_station_id(session)
+                existing.value = {**existing.value, "id": station_id}
+                log.info(
+                    "seeder.config.station_id_loaded"
+                    if file_id is not None
+                    else "seeder.config.station_id_generated"
+                )
             else:
                 log.debug("seeder.config.skipped", section=section)
 
