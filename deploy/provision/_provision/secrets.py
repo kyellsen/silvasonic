@@ -11,16 +11,22 @@ import getpass
 import json
 import os
 import re
+import shlex
 import subprocess
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from _provision import load_abp4_install_module
+
+#: Environment variable configuring an operator secret-lookup command (ADR-0057 §2.3).
+SECRET_CMD_ENV_VAR: str = "SILVASONIC_PROVISION_SECRET_CMD"
+
 #: Allowed format for a secret reference name in a batch TOML file.
 SECRET_REF_RE: re.Pattern[str] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
 
-#: Bcrypt password hash format (``$2a$``, ``$2b$``, ``$2y$``) matching ``install.py``.
-BCRYPT_HASH_RE: re.Pattern[str] = re.compile(r"^\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}$")
+#: Bcrypt password hash format imported from ``deploy/native/install.py`` (abp4).
+BCRYPT_HASH_RE: re.Pattern[str] = load_abp4_install_module()._BCRYPT_HASH_RE
 
 #: Inline secret patterns scrubbed as defense-in-depth even if unregistered.
 BCRYPT_INLINE_RE: re.Pattern[str] = re.compile(r"\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}")
@@ -37,9 +43,6 @@ _SECRET_ENV_KEY_RE: re.Pattern[str] = re.compile(
     r"CREDENTIAL|API_KEY|AUTH_KEY|PASSWORD_HASH)",
     re.IGNORECASE,
 )
-
-#: Gateway username format matching ``deploy/native/install.py``.
-_GATEWAY_USER_RE: re.Pattern[str] = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 
 #: WPA-PSK raw 64-hex key pattern.
 _WPA_HEX_PSK_RE: re.Pattern[str] = re.compile(r"^[0-9a-fA-F]{64}$")
@@ -137,18 +140,40 @@ def validate_secret_ref(ref: str, *, field: str) -> str:
     return ref
 
 
+def _is_tool_secret_env_key(key: str) -> bool:
+    """Return True for Silvasonic secret env keys (never drop operator store vars like pass/vault)."""
+    return key.upper().startswith("SILVASONIC_") and bool(_SECRET_ENV_KEY_RE.search(key))
+
+
+def _value_contains_inline_secret(value: str) -> bool:
+    return bool(
+        _BCRYPT_INLINE_RE.search(value)
+        or _FLEET_TOKEN_INLINE_RE.search(value)
+        or _PEM_PRIVATE_KEY_RE.search(value)
+    )
+
+
 def sanitized_child_env(
     base_env: Mapping[str, str] | None = None,
     *,
     redactor: SecretRedactor | None = None,
 ) -> dict[str, str]:
-    """Build a child-process environment stripped of secret variables and values."""
+    """Build a child-process environment stripped of Silvasonic/tool secrets only (F9).
+
+    Preserves operator credential-store variables (e.g. ``PASSWORD_STORE_DIR``,
+    ``VAULT_TOKEN``, ``OP_SERVICE_ACCOUNT_TOKEN``) so configured secret helpers
+    work, while removing all ``SILVASONIC_*`` secret variables and any variable
+    whose value carries a registered or inline Silvasonic secret.
+    """
     source = os.environ if base_env is None else base_env
     clean: dict[str, str] = {}
     for key, value in source.items():
-        if _SECRET_ENV_KEY_RE.search(key):
+        if _is_tool_secret_env_key(key):
             continue
-        if redactor is not None and redactor.contains_secret(value):
+        has_secret = (redactor is not None and redactor.contains_secret(value)) or (
+            _value_contains_inline_secret(value)
+        )
+        if has_secret:
             if base_env is not None:
                 raise SecretLeakError(
                     f"refusing to pass secret value to child process in environment variable {key}"
@@ -204,12 +229,12 @@ def run_clean_subprocess(
 
 
 def _validate_gateway_user(user: str) -> str:
-    cleaned = user.strip()
-    if not cleaned or not _GATEWAY_USER_RE.fullmatch(cleaned):
-        raise SecretResolutionError(
-            "gateway_login user must match [A-Za-z0-9._-]{1,64} without whitespace"
-        )
-    return cleaned
+    """Validate Gateway username through imported ``deploy/native/install.py`` (abp4)."""
+    install_mod = load_abp4_install_module()
+    try:
+        return str(install_mod._validate_gateway_user(user))
+    except install_mod.InstallerError as exc:
+        raise SecretResolutionError(str(exc)) from exc
 
 
 def _validate_wifi_ssid(ssid: str) -> str:
@@ -236,6 +261,42 @@ def _validate_wifi_psk(psk: str) -> str:
     )
 
 
+def resolve_secret_command(
+    cli_command: str | Sequence[str] | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+    redactor: SecretRedactor | None = None,
+) -> tuple[str, ...] | None:
+    """Parse an operator-configured secret helper command from CLI or ``SILVASONIC_PROVISION_SECRET_CMD``."""
+    raw_source: str | Sequence[str] | None = cli_command
+    if raw_source is None:
+        source_env = os.environ if env is None else env
+        env_val = source_env.get(SECRET_CMD_ENV_VAR, "").strip()
+        raw_source = env_val if env_val else None
+    if raw_source is None:
+        return None
+    if isinstance(raw_source, str):
+        stripped = raw_source.strip()
+        if not stripped:
+            return None
+        try:
+            tokens = tuple(shlex.split(stripped))
+        except ValueError as exc:
+            raise SecretResolutionError(f"invalid {SECRET_CMD_ENV_VAR} command syntax: {exc}") from exc
+    else:
+        tokens = tuple(raw_source)
+    if not tokens:
+        return None
+    for idx, tok in enumerate(tokens):
+        if _value_contains_inline_secret(tok) or (
+            redactor is not None and redactor.contains_secret(tok)
+        ):
+            raise SecretLeakError(
+                f"refusing secret-like literal in secret command token {idx}"
+            )
+    return tokens
+
+
 class SecretResolver:
     """Resolve ``gateway_login`` and ``wifi`` secret references via command or prompt."""
 
@@ -253,6 +314,26 @@ class SecretResolver:
         self._prompt_text: Callable[[str], str] = prompt_text if prompt_text is not None else input
         self._prompt_secret: Callable[[str], str] = (
             prompt_secret if prompt_secret is not None else getpass.getpass
+        )
+
+    @classmethod
+    def from_environment(
+        cls,
+        *,
+        cli_command: str | Sequence[str] | None = None,
+        env: Mapping[str, str] | None = None,
+        redactor: SecretRedactor | None = None,
+        prompt_text: Callable[[str], str] | None = None,
+        prompt_secret: Callable[[str], str] | None = None,
+    ) -> SecretResolver:
+        """Construct a :class:`SecretResolver` from CLI override or ``SILVASONIC_PROVISION_SECRET_CMD``."""
+        active_redactor = redactor if redactor is not None else SecretRedactor()
+        cmd = resolve_secret_command(cli_command, env=env, redactor=active_redactor)
+        return cls(
+            command=cmd,
+            redactor=active_redactor,
+            prompt_text=prompt_text,
+            prompt_secret=prompt_secret,
         )
 
     def _run_helper(self, kind: str, ref: str) -> str:
