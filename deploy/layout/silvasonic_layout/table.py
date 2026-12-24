@@ -724,6 +724,11 @@ def parse_gpt(disk_path: Path, *, sector_size: int = SECTOR_SIZE) -> ParsedGpt:
                         f"GPT usable range [{first_usable}, {last_usable}] is invalid "
                         f"for disk of {total_sectors} sectors"
                     )
+                if not 2 <= entries_lba <= total_sectors - 1 - ent_sectors:
+                    raise TableParseError(
+                        f"GPT entries at sector {entries_lba} are not on a disk of "
+                        f"{total_sectors} sectors"
+                    )
                 fh.seek(entries_lba * sector_size)
                 raw_entries = fh.read(entries_len)
                 parts = _parse_gpt_entries(
@@ -781,6 +786,10 @@ def clear_table(
 
     Every write is bracketed by ``before_<step>`` and ``after_<step>`` hook
     calls. Touches zero bytes outside sector 0 and the primary/backup GPT areas.
+
+    The kernel keeps its list of the old partitions until it reads the table
+    again (``BLKRRPART``). The caller has that done before the next step:
+    ``mkfs.vfat`` refuses a disk for which partitions are still listed.
     """
     _validate_sector_size(sector_size)
     disk_size = _get_disk_size_bytes(disk_path)

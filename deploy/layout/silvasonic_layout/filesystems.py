@@ -76,6 +76,9 @@ def mkfs_vfat_args(
     When formatting FAT32 at a byte offset, derives ``-s <sectors_per_cluster>``
     from *size_bytes* unless *sectors_per_cluster* is given explicitly, so
     ``mkfs.vfat`` never sizes clusters from the enclosing whole-disk size.
+    ``--mbr=n`` keeps it from adding a partition entry of its own to the boot
+    sector, which it does on a whole fixed disk. It refuses a disk for which the
+    kernel still lists partitions, see ``table.clear_table``.
     """
     _validate_fat_label(label)
     if isinstance(fat_bits, bool) or fat_bits not in _VALID_FAT_BITS:
@@ -115,7 +118,7 @@ def mkfs_vfat_args(
         args.extend(["-s", str(effective_spc)])
 
     if offset_bytes is not None:
-        args.extend(["--offset", str(offset_bytes // sector_size)])
+        args.extend(["--offset", str(offset_bytes // sector_size), "--mbr=n"])
 
     args.append(str(target))
 

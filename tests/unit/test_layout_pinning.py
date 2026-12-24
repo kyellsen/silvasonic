@@ -96,14 +96,7 @@ class TestPinningDuplicatesUntilND9:
             assert old_p.start_lba == new_p.start_lba
             assert old_p.size_sectors == new_p.size_sectors
             assert old_p.last_lba == new_p.last_lba
-            if old_p.label == "data":
-                # Documented R2a delta until ND9 folds gpt.py:
-                # gpt.py still tags `data` with GUID_LINUX_FS; silvasonic_layout uses
-                # GUID_BASIC_DATA so Pi 5 firmware numbers partitions 1..4 identically.
-                assert old_p.type_guid == table.GUID_LINUX_FS
-                assert new_p.type_guid == table.GUID_BASIC_DATA
-            else:
-                assert old_p.type_guid == new_p.type_guid
+            assert old_p.type_guid == new_p.type_guid
 
         # Wire-format interoperability: GPT written by silvasonic_layout parses under gpt.py.
         disk = tmp_path / "interop.img"
@@ -184,13 +177,9 @@ class TestPinningDuplicatesUntilND9:
         assert rig_layout.data_mib * MIB < table.MIN_DATA_SIZE_BYTES
         assert rig_layout.total_mib == 1 + sum(sz for _n, _l, sz, _g in rig_parts) + 2
 
-        # Type GUIDs match, except the documented R2a delta on `data` until ND9 folds the rig.
+        # Type GUIDs match, `data` included: the Pi 5 firmware numbers basic data only.
         for (_num, lbl, _sz, guid_str), new_p in zip(rig_parts, fresh.partitions, strict=True):
-            if lbl == "data":
-                assert uuid.UUID(guid_str) == table.GUID_LINUX_FS
-                assert new_p.type_guid == table.GUID_BASIC_DATA
-            else:
-                assert uuid.UUID(guid_str) == new_p.type_guid
+            assert uuid.UUID(guid_str) == new_p.type_guid, lbl
 
         # Fixed accounts and active persistence rows match.
         assert dict(persistence.DEFAULT_ACCOUNTS.uids) == slot_rehearsal.FIXED_UIDS

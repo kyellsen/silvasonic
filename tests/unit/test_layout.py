@@ -598,6 +598,28 @@ class TestR3GptEncodeParseWrite:
         with pytest.raises(table.TableParseError, match="usable range"):
             table.parse_gpt(before_start_disk, sector_size=512)
 
+    @pytest.mark.parametrize("entries_lba", [0, 2**62])
+    def test_parse_gpt_falls_back_when_the_primary_names_entries_off_the_disk(
+        self, tmp_path: Path, entries_lba: int
+    ) -> None:
+        disk = tmp_path / "far-entries.img"
+        disk_bytes = 64 * 10**9
+        _make_blank_disk(disk, disk_bytes)
+        layout = table.compute_layout(disk_bytes, 512)
+        table.write_gpt(disk, layout, table.generate_gpt_identifiers())
+
+        # A header whose CRC is right and whose entry address is not on the disk.
+        with disk.open("r+b") as fh:
+            fh.seek(512)
+            header = bytearray(fh.read(92))
+            struct.pack_into("<Q", header, 72, entries_lba)
+            struct.pack_into("<I", header, 16, 0)
+            struct.pack_into("<I", header, 16, zlib.crc32(bytes(header)))
+            fh.seek(512)
+            fh.write(header)
+
+        assert table.parse_gpt(disk, sector_size=512).source == "backup"
+
     def test_parse_gpt_falls_back_to_backup_when_primary_is_corrupted(self, tmp_path: Path) -> None:
         disk = tmp_path / "backup-fallback.img"
         disk_bytes = 64 * 10**9
@@ -709,6 +731,7 @@ class TestFilesystems:
             "8",
             "--offset",
             "2048",
+            "--mbr=n",
             "/dev/sdz",
             str(512 * 1024),
         )
@@ -893,6 +916,17 @@ class TestR4PersistenceAndStageDataTree:
             assert decision.adr_item == row.adr_item
             assert decision.kind == row.kind
             assert decision.data_rel == row.data_rel
+        assert {(d.kind, d.action) for d in manifest.decisions} == {
+            ("absent", "ignored_non_data"),
+            ("bind", "mkdir"),
+            ("config_path", "mkdir"),
+            ("converted_unused", "skipped_unused"),
+            ("data_only", "mkdir"),
+            ("image", "ignored_non_data"),
+            ("oneshot", "file_parent"),
+            ("seeded", "file_parent"),
+            ("volatile", "ignored_non_data"),
+        }
 
         by_path = manifest.by_path()
         # Data root and key directories carry exact numeric owner, group, and mode.
