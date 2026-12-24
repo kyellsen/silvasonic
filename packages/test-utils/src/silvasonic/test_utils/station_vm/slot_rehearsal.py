@@ -1485,6 +1485,46 @@ def mutate_gpt_partition_label(
     )
 
 
+def mutate_root_remove_unit_directive(
+    disk_path: Path,
+    partition: int | str,
+    unit_paths: Sequence[str],
+    *,
+    key: str,
+) -> int:
+    """Strip only lines setting ``key=...`` from systemd unit/drop-in files on ext4 (L1).
+
+    Preserves every other directive (``ExecStart``, ``EnvironmentFile``, hardening)
+    verbatim and fails loudly if no matching line existed across ``unit_paths``.
+    """
+    prefix = f"{key.strip()}="
+    updated_files: dict[str, bytes] = {}
+    modes: dict[str, int] = {}
+    removed_count = 0
+    for guest_path in unit_paths:
+        raw_bytes = read_ext4_file_optional(disk_path, partition, guest_path)
+        if raw_bytes is None:
+            continue
+        text = raw_bytes.decode("utf-8")
+        kept: list[str] = []
+        file_removed = 0
+        for line in text.splitlines():
+            if line.strip().startswith(prefix):
+                file_removed += 1
+                continue
+            kept.append(line)
+        if file_removed > 0:
+            updated_files[guest_path] = ("\n".join(kept) + "\n").encode("utf-8")
+            modes[guest_path] = 0o644
+            removed_count += file_removed
+    if removed_count == 0:
+        raise VmError(
+            f"no {prefix!r} directive found in {list(unit_paths)!r} on partition {partition!r}"
+        )
+    inject_root_files(disk_path, partition, files=updated_files, modes=modes)
+    return removed_count
+
+
 def parse_accept_station_resources(stdout: str, *, returncode: int) -> tuple[bool, str]:
     """Parse ``accept_station.py`` JSON output for the ``resources`` check (LV3).
 
@@ -2086,8 +2126,7 @@ class Case4CutExpectation:
     retry_action: Literal["install", "activate", "verify_confirmed_idempotent"]
 
 
-def load_switcher_write_kill_points(repo_root: Path) -> tuple[str, ...]:
-    """Read ``ALL_WRITE_KILL_POINTS`` statically from ``deploy/slot/.../switcher.py``."""
+def _load_switcher_constant_tuple(repo_root: Path, constant_name: str) -> tuple[str, ...]:
     switcher_py = (
         repo_root
         / "deploy"
@@ -2104,21 +2143,29 @@ def load_switcher_write_kill_points(repo_root: Path) -> tuple[str, ...]:
     for node in tree.body:
         value = None
         if isinstance(node, ast.Assign):
-            if any(
-                isinstance(t, ast.Name) and t.id == "ALL_WRITE_KILL_POINTS" for t in node.targets
-            ):
+            if any(isinstance(t, ast.Name) and t.id == constant_name for t in node.targets):
                 value = node.value
         elif (
             isinstance(node, ast.AnnAssign)
             and isinstance(node.target, ast.Name)
-            and node.target.id == "ALL_WRITE_KILL_POINTS"
+            and node.target.id == constant_name
         ):
             value = node.value
         if value is not None:
             parsed = ast.literal_eval(value)
             if isinstance(parsed, (tuple, list)):
                 return tuple(str(x) for x in parsed)
-    raise VmError(f"ALL_WRITE_KILL_POINTS not found in {switcher_py}")
+    raise VmError(f"{constant_name} not found in {switcher_py}")
+
+
+def load_switcher_write_kill_points(repo_root: Path) -> tuple[str, ...]:
+    """Read ``ALL_WRITE_KILL_POINTS`` statically from ``deploy/slot/.../switcher.py``."""
+    return _load_switcher_constant_tuple(repo_root, "ALL_WRITE_KILL_POINTS")
+
+
+def load_switcher_guard_write_kill_points(repo_root: Path) -> tuple[str, ...]:
+    """Read ``GUARD_WRITE_KILL_POINTS`` statically from ``deploy/slot/.../switcher.py`` (M3)."""
+    return _load_switcher_constant_tuple(repo_root, "GUARD_WRITE_KILL_POINTS")
 
 
 def expected_case4_cut_outcome(point: str) -> Case4CutExpectation:
@@ -2152,6 +2199,8 @@ def expected_case4_cut_outcome(point: str) -> Case4CutExpectation:
         "step5.after_state_written",
         "step5.after_install_log_append_before_state",
         "step5.after_install_log_append",
+        "guard.install_log.after_append_before_state",
+        "guard.install_log.after_append",
     ):
         return Case4CutExpectation(
             point=point,
@@ -2167,6 +2216,8 @@ def expected_case4_cut_outcome(point: str) -> Case4CutExpectation:
         "step8.before_trial_started_state",
         "step8.after_trial_started_state",
         "step9.before_autoboot_commit",
+        "guard.after_recovery_log_before_state",
+        "guard.after_recovery_state",
     ):
         return Case4CutExpectation(
             point=point,
@@ -2182,6 +2233,11 @@ def expected_case4_cut_outcome(point: str) -> Case4CutExpectation:
         "step10.after_log_append_before_state",
         "step10.after_log_append",
         "step10.after_prune_set_aside",
+        "guard.commit.before_state_confirmed",
+        "guard.commit.after_state_confirmed",
+        "guard.finalize.after_log_append_before_state",
+        "guard.finalize.after_log_append",
+        "guard.finalize.after_prune_set_aside",
     ):
         return Case4CutExpectation(
             point=point,
@@ -2386,6 +2442,15 @@ def main(argv: list[str] | None = None) -> int:
         assert args.bundle is not None
         return _run_step2_skipped_control(args.bundle)
 
+    # L5: When no kill point is armed (e.g. retries), exec the unmodified product binary directly.
+    if target is None:
+        product_bin = "/usr/local/sbin/silvasonic-slot"
+        exec_argv = [product_bin, args.command]
+        if args.command == "install":
+            assert args.bundle is not None
+            exec_argv.append(str(args.bundle))
+        os.execv(product_bin, exec_argv)
+
     sw = _build_switcher(target)
     if args.command == "install":
         assert args.bundle is not None
@@ -2432,8 +2497,24 @@ def evaluate_case5_missing_backup_report(report: Mapping[str, Any]) -> list[str]
             f"{report.get('recover_exec_status')!r}"
         )
     journal_text = str(report.get("recover_journal", ""))
-    if "backup_invalid" not in journal_text and "backup" not in journal_text.lower():
-        findings.append("recover journal does not state the missing-backup refusal reason")
+    has_refusal_event = False
+    for raw_line in journal_text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        with contextlib.suppress(json.JSONDecodeError):
+            rec = json.loads(line)
+            if (
+                isinstance(rec, Mapping)
+                and rec.get("event") == "recover.backup_invalid"
+                and bool(str(rec.get("resolution", "")).strip())
+            ):
+                has_refusal_event = True
+                break
+    if not has_refusal_event:
+        findings.append(
+            "recover journal does not contain structured 'recover.backup_invalid' refusal reason"
+        )
     client_states = report.get("db_client_states", {})
     if not isinstance(client_states, Mapping):
         findings.append("db_client_states missing from report")
@@ -2486,6 +2567,53 @@ def parse_adr_0044_section_5_5_fallback_table(adr_path: Path) -> tuple[str, ...]
     if not rows:
         raise VmError("ADR-0044 §5.5 second table has zero data rows")
     return tuple(rows)
+
+
+def evaluate_case6_timer_controls(
+    *,
+    baseline_elapsed_s: float,
+    no_deadline_elapsed_s: float,
+    both_masked_survived_s: float,
+    scaled_deadline_s: float,
+    scaled_outer_s: float,
+    margin_s: float = 15.0,
+) -> list[str]:
+    """Verify Case 6 deadline-removed and both-timers-removed controls are non-vacuous (M1).
+
+    Requires ``scaled_outer_s > scaled_deadline_s + margin_s`` so:
+    1. Unmasked baseline resets near ``scaled_deadline_s`` (strictly before ``scaled_outer_s``).
+    2. Deadline-masked trial survives past ``scaled_deadline_s + margin_s`` and resets near
+       ``scaled_outer_s``.
+    3. Both-masked trial stays alive past ``scaled_outer_s + margin_s``.
+    """
+    findings: list[str] = []
+    if scaled_deadline_s <= 0 or scaled_outer_s <= scaled_deadline_s + margin_s:
+        findings.append(
+            f"vacuous timer scaling: scaled_outer_s={scaled_outer_s:.1f}s must exceed "
+            f"scaled_deadline_s={scaled_deadline_s:.1f}s + margin {margin_s:.1f}s"
+        )
+        return findings
+    if baseline_elapsed_s < scaled_deadline_s - 5.0:
+        findings.append(
+            f"unmasked baseline exited too early ({baseline_elapsed_s:.1f}s < "
+            f"{scaled_deadline_s - 5.0:.1f}s)"
+        )
+    if baseline_elapsed_s >= scaled_outer_s - margin_s:
+        findings.append(
+            f"unmasked baseline did not fire clearly before outer timer "
+            f"({baseline_elapsed_s:.1f}s >= {scaled_outer_s - margin_s:.1f}s)"
+        )
+    if no_deadline_elapsed_s < scaled_outer_s - 10.0:
+        findings.append(
+            f"deadline-masked trial exited at {no_deadline_elapsed_s:.1f}s before outer timer "
+            f"({scaled_outer_s:.1f}s); deadline timer may still be active"
+        )
+    if both_masked_survived_s < scaled_outer_s + margin_s:
+        findings.append(
+            f"both-masked trial only observed for {both_masked_survived_s:.1f}s, "
+            f"must exceed outer timer {scaled_outer_s:.1f}s + {margin_s:.1f}s"
+        )
+    return findings
 
 
 def render_slow_data_check_unit(delay_s: int) -> str:
@@ -2658,6 +2786,57 @@ class F4Measurement:
     def confirm_start_lag_s(self) -> float:
         """Seconds elapsed between ``local-fs.target`` and ``confirm.service`` start."""
         return round(self.confirm_start_s - self.local_fs_ready_s, 6)
+
+
+def parse_f4_measurement_from_journal(
+    journal_json_lines: str,
+    *,
+    slow_data_delay_s: float,
+    host_elapsed_s: float,
+) -> F4Measurement:
+    """Extract exact monotonic timestamps for Finding F4 from journald JSON without fallbacks (L4).
+
+    Raises :class:`VmError` if ``data.mount``, ``local-fs.target``, or
+    ``silvasonic-slot-confirm.service`` has no monotonic timestamp in the journal.
+    """
+    by_unit: dict[str, list[float]] = {
+        "data.mount": [],
+        "local-fs.target": [],
+        "silvasonic-slot-confirm.service": [],
+    }
+    for raw in journal_json_lines.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        try:
+            doc = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(doc, Mapping):
+            continue
+        unit = doc.get("_SYSTEMD_UNIT") or doc.get("UNIT")
+        if unit in by_unit:
+            mono = doc.get("__MONOTONIC_TIMESTAMP")
+            if mono is not None and str(mono).isdigit():
+                val = int(str(mono)) / 1_000_000.0
+                if val > 0:
+                    by_unit[str(unit)].append(val)
+
+    missing = [u for u, vals in by_unit.items() if not vals]
+    if missing:
+        raise VmError(
+            f"F4 journal missing monotonic timestamps for required units: {', '.join(missing)}"
+        )
+
+    confirm_vals = sorted(by_unit["silvasonic-slot-confirm.service"])
+    return F4Measurement(
+        slow_data_delay_s=float(slow_data_delay_s),
+        data_mount_ready_s=max(by_unit["data.mount"]),
+        local_fs_ready_s=min(by_unit["local-fs.target"]),
+        confirm_start_s=confirm_vals[0],
+        fallback_monotonic_s=confirm_vals[-1],
+        host_elapsed_s=float(host_elapsed_s),
+    )
 
 
 def evaluate_f4_slow_data_fallback(
@@ -3649,6 +3828,7 @@ __all__ = [
     "evaluate_case2_persistence",
     "evaluate_case3_pruned_set_asides",
     "evaluate_case5_missing_backup_report",
+    "evaluate_case6_timer_controls",
     "evaluate_case10_fstab_units",
     "evaluate_case10_late_mount_order",
     "evaluate_f4_slow_data_fallback",
@@ -3659,6 +3839,7 @@ __all__ = [
     "find_prepared_slot_rehearsal",
     "inject_root_files",
     "load_persistence_rows",
+    "load_switcher_guard_write_kill_points",
     "load_switcher_write_kill_points",
     "make_tampered_slot_bundle",
     "make_unsigned_slot_bundle",
@@ -3667,8 +3848,10 @@ __all__ = [
     "mutate_gpt_partition_label",
     "mutate_root_fstab_option",
     "mutate_root_fstab_remove_bind",
+    "mutate_root_remove_unit_directive",
     "parse_accept_station_resources",
     "parse_adr_0044_section_5_5_fallback_table",
+    "parse_f4_measurement_from_journal",
     "parse_iw_reg_country",
     "parse_journal_unit_first_monotonic_s",
     "parse_recorder_segment_journal",

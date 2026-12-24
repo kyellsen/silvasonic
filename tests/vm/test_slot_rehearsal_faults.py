@@ -1,31 +1,36 @@
 """Real-image A/B slot fault rehearsal on the Pi 5 firmware stand-in rig (ADR-0044 §5.7, AB3c).
 
 Dedicated stage ``vm-slots-faults`` (``just test-vm-slots-faults``; 30-minute
-target with up to four parallel guests at 2 GiB RAM each) exercising the real
-read-only slot image and slot switcher under power cuts, hangs, database
-recovery faults, late/missing ``data`` mounts, and ten-boot Recorder timing:
+target with up to four parallel guests at 2 GiB RAM each) reusing shared
+session-scoped checkpoint disks so install setup runs once per run:
 
-- Case 4 (R1): Power cut (``SIGKILL``, ``cache=none``) at every write of steps
-  2 to 10 of ADR-0044 §5.4 (every point in ``ALL_WRITE_KILL_POINTS`` plus step
-  7), via a trial-only guest kill hook that changes no product file, verifying
-  post-cut slot, Recorder proof, retry convergence, and the step-2-skipped
-  control allowing a half-written slot to be armed.
-- Case 5 (R2): ADR-0056 §6.3 on the slots — trial never reaches target,
+- Case 4 (R1, M3, H1): Power cut (``SIGKILL``, ``cache=none``) at every write
+  of steps 2 to 10 of ADR-0044 §5.4 (every point in ``ALL_WRITE_KILL_POINTS``,
+  step 7, and all nine ``GUARD_WRITE_KILL_POINTS``) split across five parallel
+  tests (``04a``-``04e``), via a trial-only guest hook that changes no product
+  file and ``exec``s ``/usr/local/sbin/silvasonic-slot`` verbatim on retries,
+  plus the step-2-skipped control allowing a half-written slot to be armed.
+- Case 5 (R2, L3): ADR-0056 §6.3 on the slots — trial never reaches target,
   acceptance fails after migration (backup restored, one set-aside DB), power
   cut in the migration (before and after SQL commit), missing backup (Recorder
-  records, 5 DB clients stay down, exit 14 with reason in log), plus both
-  controls (recover unit taken out; journal write taken out).
-- Case 6 (R3, R7): Every row of ADR-0044 §5.5's second table (pinned against
-  the ADR by a static unit test), including one single unscaled real 600 s
-  deadline proof, plus all three controls (watchdog lines removed, deadline
-  timer removed, both timers removed).
-- Case 10 + F4 (R4, R6): ``data`` mounts late (longer than scaled second
-  limit), never (scaled outer timer), and not at all (30 s device timeout),
-  ``systemctl show`` verification of ``fstab``-generated units, monotonic
-  journal ordering, Finding F4 slow-``data`` + silent-Recorder measurement, and
-  all four controls (``RequiresMountsFor=`` removed, ``nofail`` removed ->
-  emergency shell, ``x-systemd.before=`` removed -> SSH without keys, outer
-  timer and then outer service given ``DefaultDependencies=yes``).
+  records, 5 DB clients stay down, exit 14 with structured
+  ``recover.backup_invalid`` event in journal), plus both controls (recover
+  unit taken out; journal write taken out).
+- Case 6 (R3, R7, M1, M2): Every row of ADR-0044 §5.5's second table (pinned
+  against the ADR by a static unit test), including one single unscaled real
+  600 s deadline proof, plus all three non-vacuous controls (image watchdog
+  lines removed while keeping the VM hardware watchdog attached; scaled
+  ``D=30 s < O=90 s`` baseline, deadline-masked, and both-masked timer triad).
+- Case 10 + F4 (R4, R6, L1, L2, L4): ``data`` mounts late (longer than scaled
+  second limit), never (scaled outer timer), and not at all (30 s device
+  timeout, verifying Caddy and DB clients stay unstarted), ``systemctl show``
+  verification of ``fstab``-generated units, monotonic journal ordering,
+  Finding F4 slow-``data`` + silent-Recorder measurement strictly parsed from
+  journald without fallbacks, and all four single-fault controls (only
+  ``RequiresMountsFor=`` removed from Caddy drop-ins, ``nofail`` removed ->
+  emergency shell, only ``x-systemd.before=`` removed from ``/data`` ->
+  ``local-fs.target`` and guard start before ``data.mount``, outer timer and
+  then outer service given ``DefaultDependencies=yes``).
 - Case 11 (R5): Ten boots of a confirmed slot measuring kernel-start to
   Recorder first sample and last-to-first-sample reboot gap, printing all ten,
   median, and max, enforcing limits, walking ``systemctl list-dependencies
@@ -56,7 +61,6 @@ from silvasonic.test_utils.station_vm import (
     KILL_HOOK_ARM_FILE,
     KILL_HOOK_MARKER_PREFIX,
     Case11BootMeasurement,
-    F4Measurement,
     PreparedSlotRehearsal,
     SlotRehearsalVm,
     VmError,
@@ -64,6 +68,7 @@ from silvasonic.test_utils.station_vm import (
     create_case_disk,
     evaluate_case3_pruned_set_asides,
     evaluate_case5_missing_backup_report,
+    evaluate_case6_timer_controls,
     evaluate_case10_fstab_units,
     evaluate_case10_late_mount_order,
     evaluate_f4_slow_data_fallback,
@@ -75,10 +80,11 @@ from silvasonic.test_utils.station_vm import (
     mutate_boot_config_txt,
     mutate_gpt_partition_label,
     mutate_root_fstab_option,
+    mutate_root_remove_unit_directive,
+    parse_f4_measurement_from_journal,
     parse_journal_unit_first_monotonic_s,
     parse_recorder_segment_journal,
     render_no_data_observer_unit,
-    render_slot_kill_hook_script,
     render_slow_data_check_unit,
     summarize_case11_boots,
     systemd_mount_unit_name,
@@ -92,40 +98,73 @@ _STATION_DB = "/var/lib/silvasonic/database/silvasonic.db"
 _KILL_HOOK_GUEST_PATH = "/usr/local/lib/silvasonic-vm/vm_slot_kill_hook.py"
 _RECORDER_UNIT = DEFAULT_USB_MIC.recorder_unit
 
-#: Case 4 write kill points covered by steps 2-3 test (R1; verified statically against switcher.py).
-CASE4_STEPS_2_3_POINTS: tuple[str, ...] = (
+#: Case 4 write kill points covered by 04a (step 2; pinned statically against switcher.py).
+CASE4_STEP2_POINTS: tuple[str, ...] = (
     "step2.before_state_writing",
     "step2.after_state_writing",
+)
+
+#: Case 4 write kill points covered by 04b (step 3; pinned statically against switcher.py).
+CASE4_STEP3_POINTS: tuple[str, ...] = (
     "step3.after_boot_write",
     "step3.after_boot_verify",
     "step3.after_root_write",
     "step3.after_root_verify",
 )
 
-#: Case 4 write kill points covered by steps 4-5 test (R1; verified statically against switcher.py).
-CASE4_STEPS_4_5_POINTS: tuple[str, ...] = (
+#: Case 4 write kill points covered by 04c (step 4 + early step 5; pinned statically).
+CASE4_STEP4_AND_EARLY_STEP5_POINTS: tuple[str, ...] = (
     "step4.after_machine_id_write",
     "step4.after_root_unmount",
     "step5.before_state_written",
+)
+
+#: Case 4 write kill points covered by 04d (late step 5; pinned statically).
+CASE4_LATE_STEP5_POINTS: tuple[str, ...] = (
     "step5.after_state_written",
     "step5.after_install_log_append_before_state",
     "step5.after_install_log_append",
 )
 
-#: Case 4 write kill points covered by steps 6-10 test (R1; includes step 7 trial boot cut).
-CASE4_STEPS_6_TO_10_POINTS: tuple[str, ...] = (
+#: Case 4 write kill points covered by 04e (steps 6 and 7).
+CASE4_STEPS_6_7_POINTS: tuple[str, ...] = (
     "step6.before_state_armed",
     "step6.after_state_armed",
     "step7.trial_boot_before_guard",
+)
+
+#: Case 4 write kill points covered by 04f (steps 8 and 9).
+CASE4_STEPS_8_9_POINTS: tuple[str, ...] = (
     "step8.before_trial_started_state",
     "step8.after_trial_started_state",
     "step9.before_autoboot_commit",
     "step9.after_autoboot_commit",
+)
+
+#: Case 4 step 10 write kill points covered by 04g (post-commit cuts).
+CASE4_STEP10_POINTS: tuple[str, ...] = (
     "step10.before_state_confirmed",
     "step10.after_state_confirmed",
     "step10.after_log_append_before_state",
     "step10.after_log_append",
     "step10.after_prune_set_aside",
+)
+
+#: Case 4 guard commit/finalization write kill points covered by 04h (M3).
+CASE4_GUARD_COMMIT_POINTS: tuple[str, ...] = (
+    "guard.commit.before_state_confirmed",
+    "guard.commit.after_state_confirmed",
+    "guard.finalize.after_log_append_before_state",
+    "guard.finalize.after_log_append",
+    "guard.finalize.after_prune_set_aside",
+)
+
+#: Case 4 guard recovery & install-log write kill points covered by 04i (M3).
+CASE4_GUARD_RECOVERY_POINTS: tuple[str, ...] = (
+    "guard.after_recovery_log_before_state",
+    "guard.after_recovery_state",
+    "guard.install_log.after_append_before_state",
+    "guard.install_log.after_append",
 )
 
 #: Exact rows of ADR-0044 §5.5's second table mapped to their test function (R3 static check).
@@ -215,32 +254,6 @@ def _read_db_info(vm: SlotRehearsalVm, db_path: str = _STATION_DB) -> dict[str, 
     return parsed
 
 
-def _write_continuity_marker(vm: SlotRehearsalVm, tag: str = "case5") -> None:
-    vm.exec(
-        [
-            "runuser",
-            "-u",
-            "silvasonic",
-            "--",
-            "python3",
-            "-I",
-            "-B",
-            "-c",
-            (
-                "import json, sqlite3\n"
-                f"con = sqlite3.connect({_STATION_DB!r})\n"
-                'con.execute("INSERT OR REPLACE INTO settings (section, value) '
-                "VALUES ('ab3c_continuity_marker', ?)\", "
-                f"(json.dumps({{'tag': {tag!r}}}),))\n"
-                "con.commit()\n"
-                "con.execute('PRAGMA wal_checkpoint(TRUNCATE)')\n"
-                "con.close()\n"
-            ),
-        ],
-        check=True,
-    )
-
-
 def _list_set_aside_dbs(vm: SlotRehearsalVm) -> list[str]:
     out = vm.exec(
         [
@@ -252,21 +265,6 @@ def _list_set_aside_dbs(vm: SlotRehearsalVm) -> list[str]:
         check=True,
     ).stdout
     return sorted(line.strip() for line in out.splitlines() if line.strip())
-
-
-def _seed_older_set_asides(vm: SlotRehearsalVm) -> None:
-    vm.exec(
-        [
-            "sh",
-            "-eu",
-            "-c",
-            f"for ts in {' '.join(_SEEDED_SET_ASIDES)}; do "
-            "cp /var/lib/silvasonic/database/silvasonic.db "
-            "/var/lib/silvasonic/database/silvasonic.db.rollback-$ts; "
-            "chown 450:450 /var/lib/silvasonic/database/silvasonic.db.rollback-$ts; done",
-        ],
-        check=True,
-    )
 
 
 def _read_update_log(vm: SlotRehearsalVm) -> list[dict[str, Any]]:
@@ -291,65 +289,28 @@ def _db_client_states(vm: SlotRehearsalVm) -> dict[str, str]:
     return {unit: _unit_prop(vm, unit, "ActiveState") for unit in DB_CLIENT_UNITS}
 
 
-def _build_staged_checkpoint(
-    slot_rehearsal: PreparedSlotRehearsal,
-    open_rehearsal_vm: Callable[..., SlotRehearsalVm],
-    dest_path: Path,
+def _inject_kill_hook_dropins(
+    disk: Path,
+    partition: str,
     *,
-    bundle_path: Path,
-    install_slot_b: bool,
-    seed_set_asides: bool = False,
-    continuity_tag: str | None = None,
-    install_kill_hook_script: bool = False,
-    install_trial_dropins: bool = False,
-    case_name: str,
-) -> Path:
-    """Create a reusable raw checkpoint disk with bundle staged (and optionally slot B written)."""
-    disk = create_case_disk(slot_rehearsal.base_disk, dest_path, writable_raw=True)
-    if install_kill_hook_script:
-        hook_bytes = render_slot_kill_hook_script().encode("utf-8")
-        inject_root_files(
-            disk,
-            "root-a",
-            files={_KILL_HOOK_GUEST_PATH: hook_bytes},
-            modes={_KILL_HOOK_GUEST_PATH: 0o755},
-        )
-    vm = open_rehearsal_vm(disk, case_name=case_name, disk_cache="unsafe")
-    vm.start(boot_timeout=180.0, wait_systemd=True)
-    vm.wait_for_recorder_segment_after_boot(timeout=120.0)
-    if continuity_tag is not None:
-        _write_continuity_marker(vm, tag=continuity_tag)
-    if seed_set_asides:
-        _seed_older_set_asides(vm)
-    vm.exec(["mkdir", "-p", "/data/update/bundles"], check=True)
-    vm.vm.copy_in(bundle_path, "/data/update/bundles/update.slot")
-    if install_slot_b:
-        vm.slot_cmd("install", "/data/update/bundles/update.slot", timeout=600.0, check=True)
-    vm.exec(["sync"], check=True)
-    vm.shutdown(timeout=60.0)
-    vm.close()
-
-    if install_slot_b and (install_kill_hook_script or install_trial_dropins):
-        files: dict[str, bytes] = {}
-        modes: dict[str, int] = {}
-        if install_kill_hook_script:
-            files[_KILL_HOOK_GUEST_PATH] = render_slot_kill_hook_script().encode("utf-8")
-            modes[_KILL_HOOK_GUEST_PATH] = 0o755
-        if install_trial_dropins:
-            for unit, cmd in (
-                ("silvasonic-slot-guard.service", "guard"),
-                ("silvasonic-slot-confirm.service", "confirm"),
-            ):
-                files[f"/etc/systemd/system/{unit}.d/99-test-kill-hook.conf"] = (
-                    "[Service]\n"
-                    "StandardOutput=journal+console\n"
-                    "ExecStart=\n"
-                    f"ExecStart=/usr/bin/python3 -I -B {_KILL_HOOK_GUEST_PATH} "
-                    f"--command {cmd} --arm-file {KILL_HOOK_ARM_FILE}\n"
-                ).encode()
-                modes[f"/etc/systemd/system/{unit}.d/99-test-kill-hook.conf"] = 0o644
-        inject_root_files(disk, "root-b", files=files, modes=modes)
-    return disk
+    units: tuple[tuple[str, str], ...] = (
+        ("silvasonic-slot-guard.service", "guard"),
+        ("silvasonic-slot-confirm.service", "confirm"),
+    ),
+) -> None:
+    files: dict[str, bytes] = {}
+    modes: dict[str, int] = {}
+    for unit, cmd in units:
+        path = f"/etc/systemd/system/{unit}.d/99-test-kill-hook.conf"
+        files[path] = (
+            "[Service]\n"
+            "StandardOutput=journal+console\n"
+            "ExecStart=\n"
+            f"ExecStart=/usr/bin/python3 -I -B {_KILL_HOOK_GUEST_PATH} "
+            f"--command {cmd} --arm-file {KILL_HOOK_ARM_FILE}\n"
+        ).encode()
+        modes[path] = 0o644
+    inject_root_files(disk, partition, files=files, modes=modes)
 
 
 def _activate_and_wait_reset(vm: SlotRehearsalVm) -> None:
@@ -388,7 +349,7 @@ def _inject_slow_data_check(disk: Path, partition: str, *, delay_s: int) -> None
     inject_root_files(
         disk,
         partition,
-        files={unit_path: render_slow_data_check_unit(delay_s).encode("utf-8")},
+        files={unit_path: render_slow_data_check_unit(delay_s).encode()},
         modes={unit_path: 0o644},
         symlinks=[
             ("/etc/systemd/system/data.mount.requires/vm-slow-data-check.service", unit_path)
@@ -423,86 +384,183 @@ def _scale_deadline_and_confirm(disk: Path, partition: str, *, timeout_s: int) -
     )
 
 
-# ── Case 4 (R1, R8) ──────────────────────────────────────────────────────────
+def _wait_guard_settled(vm: SlotRehearsalVm, *, timeout: float = 60.0) -> None:
+    """Wait for ``silvasonic-slot-guard.service`` to finish before pre-cut commands."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        state = _unit_prop(vm, "silvasonic-slot-guard.service", "ActiveState")
+        if state in ("active", "inactive", "failed"):
+            return
+        time.sleep(0.5)
+    raise AssertionError("silvasonic-slot-guard.service did not settle in time")
 
 
-@pytest.mark.timeout(1200)
-def test_case_04a_power_cut_install_steps_2_3_and_control(
-    slot_rehearsal: PreparedSlotRehearsal,
+def _verify_post_commit_b_converged(vm: SlotRehearsalVm, *, pt: str) -> None:
+    """Assert post-commit cut converged cleanly on confirmed slot B with idempotent log & prune."""
+    st = vm.slot_status()
+    assert st["confirmed_slot"] == "b", (pt, st)
+    assert st["autoboot_default_slot"] == "b", (pt, st)
+    assert st["pending_trial"] is None, (pt, st)
+    assert st["slots"]["b"]["status"] == "confirmed", (pt, st)
+
+    confirmed_entries = [
+        e
+        for e in _read_update_log(vm)
+        if e.get("result") == "confirmed" and e.get("to_slot") == "b"
+    ]
+    assert len(confirmed_entries) == 1, (pt, confirmed_entries)
+    prune_findings = evaluate_case3_pruned_set_asides(
+        _list_set_aside_dbs(vm), seeded_timestamps=_SEEDED_SET_ASIDES
+    )
+    assert prune_findings == [], (pt, prune_findings)
+    r_conf = vm.slot_cmd("confirm", json_output=True, check=True)
+    assert json.loads(r_conf.stdout).get("result") == "not_a_trial", (pt, r_conf.stdout)
+
+
+def _cut_install_point_and_recover(
+    checkpoint: Path,
     open_rehearsal_vm: Callable[..., SlotRehearsalVm],
     tmp_path: Path,
-) -> None:
-    """Case 4 (R1, part 1): power cut at every write of steps 2-3 + step-2-skipped control."""
-    ckpt_a = _build_staged_checkpoint(
-        slot_rehearsal,
-        open_rehearsal_vm,
-        tmp_path / "c4a-ckpt-a.raw",
-        bundle_path=slot_rehearsal.bundle_b_same,
-        install_slot_b=False,
-        install_kill_hook_script=True,
-        case_name="case04a-ckpt-a",
+    *,
+    prefix: str,
+    pt: str,
+) -> SlotRehearsalVm:
+    """Cut power during ``install`` at ``pt``, reboot slot A, and verify post-cut state."""
+    exp = expected_case4_cut_outcome(pt)
+    tag = pt.replace(".", "-")
+    disk = create_case_disk(checkpoint, tmp_path / f"{prefix}-{tag}.raw", writable_raw=True)
+    vm = open_rehearsal_vm(disk, case_name=f"{prefix}-{tag}", disk_cache="none")
+    vm.start(boot_timeout=180.0, wait_ssh=True, wait_systemd=False)
+    _wait_guard_settled(vm)
+
+    exit_rec, matched = vm.vm.power_cut_on_line(
+        [
+            "python3",
+            "-I",
+            "-B",
+            _KILL_HOOK_GUEST_PATH,
+            "--command",
+            "install",
+            "--bundle",
+            "/data/update/bundles/update.slot",
+            "--point",
+            pt,
+        ],
+        pattern=rf"^{KILL_HOOK_MARKER_PREFIX} {re.escape(pt)}$",
+        env=vm.slot_env(),
+        timeout=300.0,
     )
+    assert exit_rec.exit_kind == "power_cut", (pt, exit_rec)
+    assert pt in matched
 
-    for pt in CASE4_STEPS_2_3_POINTS:
-        exp = expected_case4_cut_outcome(pt)
-        tag = pt.replace(".", "-")
-        disk = create_case_disk(ckpt_a, tmp_path / f"c4a-{tag}.raw", writable_raw=True)
-        vm = open_rehearsal_vm(disk, case_name=f"case04a-{tag}", disk_cache="none")
-        vm.start(boot_timeout=180.0, wait_systemd=True)
+    plan = vm.start(boot_timeout=180.0, wait_systemd=True)
+    assert (plan.partition_index, plan.tryboot) == (3, False), (pt, plan)
+    st = vm.slot_status()
+    assert st["confirmed_slot"] == exp.expected_confirmed_slot, (pt, st)
+    assert st["autoboot_default_slot"] == "a", (pt, st)
+    assert st["slots"]["b"]["status"] == exp.expected_slot_b_status, (pt, st)
 
-        exit_rec, matched = vm.vm.power_cut_on_line(
+    if exp.expected_slot_b_status == "writing":
+        r_act = vm.slot_cmd("activate", json_output=True)
+        assert r_act.returncode == 3, (pt, r_act.stdout, r_act.stderr)
+        assert "slot_not_written" in r_act.stderr, (pt, r_act.stderr)
+    else:
+        installed_entries = [
+            e
+            for e in _read_update_log(vm)
+            if e.get("result") == "installed" and e.get("to_slot") == "b"
+        ]
+        assert len(installed_entries) == 1, (pt, installed_entries)
+    return vm
+
+
+def _run_step6_to_9_cut(
+    base_disk: Path,
+    open_rehearsal_vm: Callable[..., SlotRehearsalVm],
+    tmp_path: Path,
+    *,
+    prefix: str,
+    pt: str,
+) -> tuple[SlotRehearsalVm, str]:
+    """Cut power at a step 6-9 point, reboot, and return ``(vm, retry_action)``."""
+    exp = expected_case4_cut_outcome(pt)
+    tag = pt.replace(".", "-")
+    disk = create_case_disk(base_disk, tmp_path / f"{prefix}-{tag}.raw", writable_raw=True)
+    vm = open_rehearsal_vm(disk, case_name=f"{prefix}-{tag}", disk_cache="none")
+    vm.start(boot_timeout=180.0, wait_ssh=True, wait_systemd=False)
+    _wait_guard_settled(vm)
+
+    if pt.startswith("step6."):
+        exit_rec, _ = vm.vm.power_cut_on_line(
             [
                 "python3",
                 "-I",
                 "-B",
                 _KILL_HOOK_GUEST_PATH,
                 "--command",
-                "install",
-                "--bundle",
-                "/data/update/bundles/update.slot",
+                "activate",
                 "--point",
                 pt,
             ],
             pattern=rf"^{KILL_HOOK_MARKER_PREFIX} {re.escape(pt)}$",
             env=vm.slot_env(),
-            timeout=300.0,
+            timeout=180.0,
         )
         assert exit_rec.exit_kind == "power_cut", (pt, exit_rec)
-        assert pt in matched
+    elif pt == CASE4_STEP7_POINT:
+        _activate_and_wait_reset(vm)
+        plan_t = vm.start(boot_timeout=180.0, wait_ssh=False, wait_systemd=False)
+        assert (plan_t.partition_index, plan_t.tryboot) == (4, True), plan_t
+        exit_rec, _ = vm.power_cut_on_serial_pattern(r"Linux version|systemd\[1\]", timeout=90.0)
+        assert exit_rec.exit_kind == "power_cut", (pt, exit_rec)
+    else:
+        vm.vm.write_file(KILL_HOOK_ARM_FILE, f"{pt}\n", mode=0o600)
+        vm.exec(["sync"], check=True)
+        _activate_and_wait_reset(vm)
+        plan_t = vm.start(boot_timeout=180.0, wait_ssh=False, wait_systemd=False)
+        assert (plan_t.partition_index, plan_t.tryboot) == (4, True), plan_t
+        exit_rec, _ = vm.power_cut_on_serial_pattern(
+            rf"{KILL_HOOK_MARKER_PREFIX} {re.escape(pt)}", timeout=240.0
+        )
+        assert exit_rec.exit_kind == "power_cut", (pt, exit_rec)
 
-        plan = vm.start(boot_timeout=180.0, wait_systemd=True)
-        assert (plan.partition_index, plan.tryboot) == (3, False), (pt, plan)
-        st = vm.slot_status()
-        assert st["confirmed_slot"] == exp.expected_confirmed_slot, (pt, st)
-        assert st["autoboot_default_slot"] == "a", (pt, st)
-        assert st["slots"]["b"]["status"] == exp.expected_slot_b_status, (pt, st)
+    expected_part = 4 if exp.expected_boot_slot == "b" else 3
+    plan_after = vm.start(boot_timeout=180.0, wait_systemd=True)
+    assert (plan_after.partition_index, plan_after.tryboot) == (expected_part, False), (
+        pt,
+        plan_after,
+    )
+    return vm, exp.retry_action
 
-        # Half-written or unwritten slot MUST be refused by activate.
-        r_act = vm.slot_cmd("activate", json_output=True)
-        assert r_act.returncode == 3, (pt, r_act.stdout, r_act.stderr)
-        assert "slot_not_written" in r_act.stderr, (pt, r_act.stderr)
 
+# ── Case 4 (R1, M3, H1, R8) ──────────────────────────────────────────────────
+
+
+@pytest.mark.timeout(720)
+def test_case_04a_power_cut_step2_and_control(
+    slot_a_staged_checkpoint: Path,
+    slot_b_same_checkpoint: Path,
+    open_rehearsal_vm: Callable[..., SlotRehearsalVm],
+    tmp_path: Path,
+) -> None:
+    """Case 4 (R1, H1, part 1/9): step 2 writes + step-2-skipped control (3 cuts)."""
+    for pt in CASE4_STEP2_POINTS:
+        vm = _cut_install_point_and_recover(
+            slot_a_staged_checkpoint, open_rehearsal_vm, tmp_path, prefix="c4a", pt=pt
+        )
         vm.wait_for_recorder_segment_after_boot(timeout=120.0)
-
-        # Second try of interrupted install succeeds cleanly.
         vm.slot_cmd("install", "/data/update/bundles/update.slot", timeout=600.0, check=True)
         assert vm.slot_status()["slots"]["b"]["status"] == "written", pt
-        vm.shutdown(timeout=60.0)
         vm.close()
 
     # Control: step 2 state write skipped while overwriting a previously written slot B ->
     # power cut leaves root-b half-written (hash mismatch) while activate STILL arms it!
-    ckpt_b = _build_staged_checkpoint(
-        slot_rehearsal,
-        open_rehearsal_vm,
-        tmp_path / "c4a-ckpt-b-ctrl.raw",
-        bundle_path=slot_rehearsal.bundle_b_same,
-        install_slot_b=True,
-        install_kill_hook_script=True,
-        case_name="case04a-ckpt-b-ctrl",
+    d_ctrl = create_case_disk(
+        slot_b_same_checkpoint, tmp_path / "c4a-ctrl-skip-step2.raw", writable_raw=True
     )
-    vm_ctrl = open_rehearsal_vm(ckpt_b, case_name="case04a-ctrl-skip-step2", disk_cache="none")
-    vm_ctrl.start(boot_timeout=180.0, wait_systemd=True)
+    vm_ctrl = open_rehearsal_vm(d_ctrl, case_name="case04a-ctrl-skip-step2", disk_cache="none")
+    vm_ctrl.start(boot_timeout=180.0, wait_ssh=True, wait_systemd=False)
+    _wait_guard_settled(vm_ctrl)
     exit_ctrl, _ = vm_ctrl.vm.power_cut_on_line(
         [
             "python3",
@@ -523,7 +581,6 @@ def test_case_04a_power_cut_install_steps_2_3_and_control(
     vm_ctrl.start(boot_timeout=180.0, wait_systemd=True)
     st_ctrl = vm_ctrl.slot_status()
     assert st_ctrl["slots"]["b"]["status"] == "written", st_ctrl
-    # Verify root-b genuinely no longer matches its recorded root_sha256.
     verify_py = (
         "import hashlib, json; from pathlib import Path\n"
         "st = json.loads(Path('/data/update/state.json').read_text())\n"
@@ -543,7 +600,6 @@ def test_case_04a_power_cut_install_steps_2_3_and_control(
     hash_doc = json.loads(vm_ctrl.exec(["python3", "-I", "-B", "-c", verify_py], check=True).stdout)
     assert hash_doc["match"] is False, "control expected root-b to be half-written"
 
-    # Without step 2's 'writing' marker, activate DOES arm the half-written slot!
     r_ctrl_act = vm_ctrl.slot_cmd("activate", timeout=180.0)
     assert r_ctrl_act.returncode == 0, (r_ctrl_act.stdout, r_ctrl_act.stderr)
     assert vm_ctrl.wait_for_exit(timeout=120.0).exit_kind == "guest_reset"
@@ -553,220 +609,351 @@ def test_case_04a_power_cut_install_steps_2_3_and_control(
     vm_ctrl.close()
 
 
-@pytest.mark.timeout(1200)
-def test_case_04b_power_cut_install_steps_4_5(
-    slot_rehearsal: PreparedSlotRehearsal,
+@pytest.mark.timeout(900)
+def test_case_04b_power_cut_step3_writes(
+    slot_a_staged_checkpoint: Path,
     open_rehearsal_vm: Callable[..., SlotRehearsalVm],
     tmp_path: Path,
 ) -> None:
-    """Case 4 (R1, part 2): power cut at every write of steps 4-5, recovery, and retry."""
-    ckpt_a = _build_staged_checkpoint(
-        slot_rehearsal,
-        open_rehearsal_vm,
-        tmp_path / "c4b-ckpt-a.raw",
-        bundle_path=slot_rehearsal.bundle_b_same,
-        install_slot_b=False,
-        install_kill_hook_script=True,
-        case_name="case04b-ckpt-a",
-    )
-
-    for pt in CASE4_STEPS_4_5_POINTS:
-        exp = expected_case4_cut_outcome(pt)
-        tag = pt.replace(".", "-")
-        disk = create_case_disk(ckpt_a, tmp_path / f"c4b-{tag}.raw", writable_raw=True)
-        vm = open_rehearsal_vm(disk, case_name=f"case04b-{tag}", disk_cache="none")
-        vm.start(boot_timeout=180.0, wait_systemd=True)
-
-        exit_rec, matched = vm.vm.power_cut_on_line(
-            [
-                "python3",
-                "-I",
-                "-B",
-                _KILL_HOOK_GUEST_PATH,
-                "--command",
-                "install",
-                "--bundle",
-                "/data/update/bundles/update.slot",
-                "--point",
-                pt,
-            ],
-            pattern=rf"^{KILL_HOOK_MARKER_PREFIX} {re.escape(pt)}$",
-            env=vm.slot_env(),
-            timeout=300.0,
+    """Case 4 (R1, H1, part 2/9): step 3 writes, recovery, and retry (4 cuts)."""
+    for pt in CASE4_STEP3_POINTS:
+        vm = _cut_install_point_and_recover(
+            slot_a_staged_checkpoint, open_rehearsal_vm, tmp_path, prefix="c4b", pt=pt
         )
-        assert exit_rec.exit_kind == "power_cut", (pt, exit_rec)
-        assert pt in matched
-
-        plan = vm.start(boot_timeout=180.0, wait_systemd=True)
-        assert (plan.partition_index, plan.tryboot) == (3, False), (pt, plan)
-        st = vm.slot_status()
-        assert st["confirmed_slot"] == "a", (pt, st)
-        assert st["slots"]["b"]["status"] == exp.expected_slot_b_status, (pt, st)
-
-        if exp.expected_slot_b_status == "writing":
-            r_act = vm.slot_cmd("activate", json_output=True)
-            assert r_act.returncode == 3 and "slot_not_written" in r_act.stderr, (pt, r_act.stderr)
-        else:
-            # Step 5 completed state='written'; guard finalized any pending 'installed' audit log.
-            installed_entries = [
-                e
-                for e in _read_update_log(vm)
-                if e.get("result") == "installed" and e.get("to_slot") == "b"
-            ]
-            assert len(installed_entries) == 1, (pt, installed_entries)
-
         vm.wait_for_recorder_segment_after_boot(timeout=120.0)
-
-        # Second try of interrupted install succeeds cleanly.
         vm.slot_cmd("install", "/data/update/bundles/update.slot", timeout=600.0, check=True)
         assert vm.slot_status()["slots"]["b"]["status"] == "written", pt
-        vm.shutdown(timeout=60.0)
         vm.close()
 
 
-@pytest.mark.timeout(1500)
-def test_case_04c_power_cut_steps_6_to_10(
-    slot_rehearsal: PreparedSlotRehearsal,
+@pytest.mark.timeout(840)
+def test_case_04c_power_cut_step4_and_step5_before_state(
+    slot_a_staged_checkpoint: Path,
     open_rehearsal_vm: Callable[..., SlotRehearsalVm],
     tmp_path: Path,
 ) -> None:
-    """Case 4 (R1, part 3): power cut at steps 6, 7, 8, 9, and 10, recovery, and retry."""
-    ckpt_b = _build_staged_checkpoint(
-        slot_rehearsal,
-        open_rehearsal_vm,
-        tmp_path / "c4c-ckpt-b.raw",
-        bundle_path=slot_rehearsal.bundle_b_same,
-        install_slot_b=True,
-        seed_set_asides=True,
-        install_kill_hook_script=True,
-        install_trial_dropins=True,
-        case_name="case04c-ckpt-b",
-    )
-
-    for pt in CASE4_STEPS_6_TO_10_POINTS:
-        exp = expected_case4_cut_outcome(pt)
-        tag = pt.replace(".", "-")
-        disk = create_case_disk(ckpt_b, tmp_path / f"c4c-{tag}.raw", writable_raw=True)
-        vm = open_rehearsal_vm(disk, case_name=f"case04c-{tag}", disk_cache="none")
-        vm.start(boot_timeout=180.0, wait_systemd=True)
-
-        if pt.startswith("step6."):
-            exit_rec, _ = vm.vm.power_cut_on_line(
-                [
-                    "python3",
-                    "-I",
-                    "-B",
-                    _KILL_HOOK_GUEST_PATH,
-                    "--command",
-                    "activate",
-                    "--point",
-                    pt,
-                ],
-                pattern=rf"^{KILL_HOOK_MARKER_PREFIX} {re.escape(pt)}$",
-                env=vm.slot_env(),
-                timeout=180.0,
-            )
-            assert exit_rec.exit_kind == "power_cut", (pt, exit_rec)
-        elif pt == CASE4_STEP7_POINT:
-            _activate_and_wait_reset(vm)
-            plan_t = vm.start(boot_timeout=180.0, wait_ssh=False, wait_systemd=False)
-            assert (plan_t.partition_index, plan_t.tryboot) == (4, True), plan_t
-            exit_rec, _ = vm.power_cut_on_serial_pattern(
-                r"Linux version|systemd\[1\]", timeout=90.0
-            )
-            assert exit_rec.exit_kind == "power_cut", (pt, exit_rec)
-        else:
-            # Steps 8-10: arm trial-only guard/confirm kill hook via /data/update/.vm-kill-point.
-            vm.vm.write_file(KILL_HOOK_ARM_FILE, f"{pt}\n", mode=0o600)
-            vm.exec(["sync"], check=True)
-            _activate_and_wait_reset(vm)
-            plan_t = vm.start(boot_timeout=180.0, wait_ssh=False, wait_systemd=False)
-            assert (plan_t.partition_index, plan_t.tryboot) == (4, True), plan_t
-            exit_rec, _ = vm.power_cut_on_serial_pattern(
-                rf"{KILL_HOOK_MARKER_PREFIX} {re.escape(pt)}", timeout=240.0
-            )
-            assert exit_rec.exit_kind == "power_cut", (pt, exit_rec)
-
-        # Boot after power cut and verify exact ADR-0044 §5.4 post-cut slot & state.
-        expected_part = 4 if exp.expected_boot_slot == "b" else 3
-        plan_after = vm.start(boot_timeout=180.0, wait_systemd=True)
-        assert (plan_after.partition_index, plan_after.tryboot) == (expected_part, False), (
-            pt,
-            plan_after,
+    """Case 4 (R1, H1, part 3/9): step 4 + step5.before_state_written (3 cuts)."""
+    for pt in CASE4_STEP4_AND_EARLY_STEP5_POINTS:
+        vm = _cut_install_point_and_recover(
+            slot_a_staged_checkpoint, open_rehearsal_vm, tmp_path, prefix="c4c", pt=pt
         )
-        st_after = vm.slot_status()
-        assert st_after["confirmed_slot"] == exp.expected_confirmed_slot, (pt, st_after)
-        assert st_after["autoboot_default_slot"] == exp.expected_confirmed_slot, (pt, st_after)
-        assert st_after["pending_trial"] is None, (pt, st_after)
-        assert st_after["slots"]["b"]["status"] == exp.expected_slot_b_status, (pt, st_after)
-
         vm.wait_for_recorder_segment_after_boot(timeout=120.0)
+        vm.slot_cmd("install", "/data/update/bundles/update.slot", timeout=600.0, check=True)
+        assert vm.slot_status()["slots"]["b"]["status"] == "written", pt
+        vm.close()
 
-        if exp.retry_action == "activate":
-            if pt == "step6.after_state_armed":
-                assert any(
-                    e.get("result") == "trial_never_started" for e in _read_update_log(vm)
-                ), pt
-            # Disarm kill hook and prove second try of activate converges to confirmed slot B.
+
+@pytest.mark.timeout(840)
+def test_case_04d_power_cut_step5_after_state(
+    slot_a_staged_checkpoint: Path,
+    open_rehearsal_vm: Callable[..., SlotRehearsalVm],
+    tmp_path: Path,
+) -> None:
+    """Case 4 (R1, H1, part 4/9): late step 5 writes + idempotent log check (3 cuts)."""
+    for pt in CASE4_LATE_STEP5_POINTS:
+        vm = _cut_install_point_and_recover(
+            slot_a_staged_checkpoint, open_rehearsal_vm, tmp_path, prefix="c4d", pt=pt
+        )
+        vm.wait_for_recorder_segment_after_boot(timeout=120.0)
+        vm.slot_cmd("install", "/data/update/bundles/update.slot", timeout=600.0, check=True)
+        assert vm.slot_status()["slots"]["b"]["status"] == "written", pt
+        vm.close()
+
+
+@pytest.mark.timeout(780)
+def test_case_04e_power_cut_steps_6_and_7(
+    slot_b_same_checkpoint: Path,
+    open_rehearsal_vm: Callable[..., SlotRehearsalVm],
+    tmp_path: Path,
+) -> None:
+    """Case 4 (R1, H1, part 5/9): steps 6 and 7 writes, recovery, and retry (3 cuts)."""
+    base_04e = create_case_disk(
+        slot_b_same_checkpoint, tmp_path / "c4e-base.raw", writable_raw=True
+    )
+    _inject_kill_hook_dropins(base_04e, "root-b")
+
+    for pt in CASE4_STEPS_6_7_POINTS:
+        vm, retry_action = _run_step6_to_9_cut(
+            base_04e, open_rehearsal_vm, tmp_path, prefix="c4e", pt=pt
+        )
+        assert retry_action == "activate", pt
+        st_after = vm.slot_status()
+        assert st_after["confirmed_slot"] == "a", (pt, st_after)
+        assert st_after["pending_trial"] is None, (pt, st_after)
+        if pt == "step6.after_state_armed":
+            assert any(e.get("result") == "trial_never_started" for e in _read_update_log(vm)), pt
+        vm.wait_for_recorder_segment_after_boot(timeout=120.0)
+        vm.exec(["rm", "-f", KILL_HOOK_ARM_FILE], check=True)
+        vm.exec(["sync"], check=True)
+        _activate_and_wait_reset(vm)
+        plan_retry = vm.start(boot_timeout=180.0, wait_systemd=True)
+        assert (plan_retry.partition_index, plan_retry.tryboot) == (4, True), (pt, plan_retry)
+        assert vm.wait_for_trial_confirmation(timeout=180.0)["confirmed_slot"] == "b", pt
+        vm.wait_for_recorder_segment_after_boot(timeout=120.0)
+        vm.close()
+
+
+@pytest.mark.timeout(840)
+def test_case_04f_power_cut_steps_8_and_9(
+    slot_b_same_checkpoint: Path,
+    open_rehearsal_vm: Callable[..., SlotRehearsalVm],
+    tmp_path: Path,
+) -> None:
+    """Case 4 (R1, H1, part 6/9): steps 8 and 9 writes, recovery, and retry (4 cuts)."""
+    base_04f = create_case_disk(
+        slot_b_same_checkpoint, tmp_path / "c4f-base.raw", writable_raw=True
+    )
+    _inject_kill_hook_dropins(base_04f, "root-b")
+
+    for pt in CASE4_STEPS_8_9_POINTS:
+        vm, retry_action = _run_step6_to_9_cut(
+            base_04f, open_rehearsal_vm, tmp_path, prefix="c4f", pt=pt
+        )
+        if retry_action == "activate":
+            st_after = vm.slot_status()
+            assert st_after["confirmed_slot"] == "a", (pt, st_after)
+            assert st_after["pending_trial"] is None, (pt, st_after)
+            vm.wait_for_recorder_segment_after_boot(timeout=120.0)
+            # Disarm arm file: kill hook now execs unmodified /usr/local/sbin/silvasonic-slot (L5).
             vm.exec(["rm", "-f", KILL_HOOK_ARM_FILE], check=True)
             vm.exec(["sync"], check=True)
             _activate_and_wait_reset(vm)
             plan_retry = vm.start(boot_timeout=180.0, wait_systemd=True)
             assert (plan_retry.partition_index, plan_retry.tryboot) == (4, True), (pt, plan_retry)
-            st_ok = vm.wait_for_trial_confirmation(timeout=180.0)
-            assert st_ok["confirmed_slot"] == "b", (pt, st_ok)
+            assert vm.wait_for_trial_confirmation(timeout=180.0)["confirmed_slot"] == "b", pt
             vm.wait_for_recorder_segment_after_boot(timeout=120.0)
         else:
-            # Post-commit cut (step 9 after commit / step 10): guard completed step 10 idempotently.
-            confirmed_entries = [
-                e
-                for e in _read_update_log(vm)
-                if e.get("result") == "confirmed" and e.get("to_slot") == "b"
-            ]
-            assert len(confirmed_entries) == 1, (pt, confirmed_entries)
-            prune_findings = evaluate_case3_pruned_set_asides(
-                _list_set_aside_dbs(vm), seeded_timestamps=_SEEDED_SET_ASIDES
-            )
-            assert prune_findings == [], (pt, prune_findings)
-            # Re-running confirm on an already-committed plain boot is a clean no-op.
-            r_conf = vm.slot_cmd("confirm", json_output=True, check=True)
-            assert json.loads(r_conf.stdout).get("result") == "not_a_trial", (pt, r_conf.stdout)
-            # Plain reboot stays confirmed on slot B and records.
-            vm.exec(["systemctl", "reboot"], check=False)
-            assert vm.wait_for_exit(timeout=90.0).exit_kind == "guest_reset"
-            plan_stay = vm.start(boot_timeout=180.0, wait_systemd=True)
-            assert (plan_stay.partition_index, plan_stay.tryboot) == (4, False), (pt, plan_stay)
+            _verify_post_commit_b_converged(vm, pt=pt)
             vm.wait_for_recorder_segment_after_boot(timeout=120.0)
-
-        vm.shutdown(timeout=60.0)
         vm.close()
 
 
-# ── Case 5 (R2, R8) ──────────────────────────────────────────────────────────
+@pytest.mark.timeout(840)
+def test_case_04g_power_cut_step10_writes(
+    slot_b_same_checkpoint: Path,
+    open_rehearsal_vm: Callable[..., SlotRehearsalVm],
+    tmp_path: Path,
+) -> None:
+    """Case 4 (R1, H1, part 7/9): step 10 post-commit writes and guard convergence (5 cuts)."""
+    base_04g = create_case_disk(
+        slot_b_same_checkpoint, tmp_path / "c4g-base.raw", writable_raw=True
+    )
+    _inject_kill_hook_dropins(base_04g, "root-b")
+
+    for pt in CASE4_STEP10_POINTS:
+        tag = pt.replace(".", "-")
+        disk = create_case_disk(base_04g, tmp_path / f"c4g-{tag}.raw", writable_raw=True)
+        inject_root_files(disk, "data", files={"/update/.vm-kill-point": f"{pt}\n".encode()})
+        vm = open_rehearsal_vm(disk, case_name=f"case04g-{tag}", disk_cache="none")
+        vm.start(boot_timeout=180.0, wait_ssh=True, wait_systemd=False)
+        _wait_guard_settled(vm)
+        _activate_and_wait_reset(vm)
+        plan_t = vm.start(boot_timeout=180.0, wait_ssh=False, wait_systemd=False)
+        assert (plan_t.partition_index, plan_t.tryboot) == (4, True), plan_t
+        exit_rec, _ = vm.power_cut_on_serial_pattern(
+            rf"{KILL_HOOK_MARKER_PREFIX} {re.escape(pt)}", timeout=240.0
+        )
+        assert exit_rec.exit_kind == "power_cut", (pt, exit_rec)
+
+        # Disarm arm file so recovery boot runs unmodified /usr/local/sbin/silvasonic-slot (L5).
+        inject_root_files(disk, "data", removals=["/update/.vm-kill-point"])
+        plan_after = vm.start(boot_timeout=180.0, wait_systemd=True)
+        assert (plan_after.partition_index, plan_after.tryboot) == (4, False), (pt, plan_after)
+        _verify_post_commit_b_converged(vm, pt=pt)
+        vm.wait_for_recorder_segment_after_boot(timeout=120.0)
+        vm.close()
 
 
-@pytest.mark.timeout(720)
+@pytest.mark.timeout(780)
+def test_case_04h_power_cut_guard_commit_writes(
+    slot_b_same_checkpoint: Path,
+    open_rehearsal_vm: Callable[..., SlotRehearsalVm],
+    tmp_path: Path,
+) -> None:
+    """Case 4 (R1, M3, H1, part 8/9): guard.commit.* and guard.finalize.* writes (5 cuts)."""
+    post_step9_ckpt = create_case_disk(
+        slot_b_same_checkpoint, tmp_path / "c4h-post-commit-pre-state.raw", writable_raw=True
+    )
+    _inject_kill_hook_dropins(post_step9_ckpt, "root-b")
+    inject_root_files(
+        post_step9_ckpt,
+        "data",
+        files={"/update/.vm-kill-point": b"step10.before_state_confirmed\n"},
+    )
+    vm_prep = open_rehearsal_vm(
+        post_step9_ckpt, case_name="case04h-prep-post-step9", disk_cache="none"
+    )
+    vm_prep.start(boot_timeout=180.0, wait_ssh=True, wait_systemd=False)
+    _wait_guard_settled(vm_prep)
+    _activate_and_wait_reset(vm_prep)
+    plan_prep = vm_prep.start(boot_timeout=180.0, wait_ssh=False, wait_systemd=False)
+    assert (plan_prep.partition_index, plan_prep.tryboot) == (4, True), plan_prep
+    ex_prep, _ = vm_prep.power_cut_on_serial_pattern(
+        rf"{KILL_HOOK_MARKER_PREFIX} step10\.before_state_confirmed", timeout=240.0
+    )
+    assert ex_prep.exit_kind == "power_cut", ex_prep
+    vm_prep.close()
+
+    for pt in CASE4_GUARD_COMMIT_POINTS:
+        tag = pt.replace(".", "-")
+        disk = create_case_disk(post_step9_ckpt, tmp_path / f"c4h-{tag}.raw", writable_raw=True)
+        inject_root_files(disk, "data", files={"/update/.vm-kill-point": f"{pt}\n".encode()})
+        vm = open_rehearsal_vm(disk, case_name=f"case04h-{tag}", disk_cache="none")
+        plan_cut = vm.start(boot_timeout=180.0, wait_ssh=False, wait_systemd=False)
+        assert (plan_cut.partition_index, plan_cut.tryboot) == (4, False), (pt, plan_cut)
+        exit_rec, _ = vm.power_cut_on_serial_pattern(
+            rf"{KILL_HOOK_MARKER_PREFIX} {re.escape(pt)}", timeout=180.0
+        )
+        assert exit_rec.exit_kind == "power_cut", (pt, exit_rec)
+
+        inject_root_files(disk, "data", removals=["/update/.vm-kill-point"])
+        plan_after = vm.start(boot_timeout=180.0, wait_systemd=True)
+        assert (plan_after.partition_index, plan_after.tryboot) == (4, False), (pt, plan_after)
+        _verify_post_commit_b_converged(vm, pt=pt)
+        vm.wait_for_recorder_segment_after_boot(timeout=120.0)
+        vm.close()
+
+
+@pytest.mark.timeout(780)
+def test_case_04i_power_cut_guard_recovery_and_install_log_writes(
+    slot_a_staged_checkpoint: Path,
+    slot_b_same_checkpoint: Path,
+    open_rehearsal_vm: Callable[..., SlotRehearsalVm],
+    tmp_path: Path,
+) -> None:
+    """Case 4 (R1, M3, H1, part 9/9): guard.after_recovery_* and guard.install_log.* (4 cuts)."""
+    # Build post-step6.after_state_armed checkpoint (pending_trial='armed', autoboot=[all] 3).
+    armed_ckpt = create_case_disk(
+        slot_b_same_checkpoint, tmp_path / "c4i-armed-ckpt.raw", writable_raw=True
+    )
+    _inject_kill_hook_dropins(
+        armed_ckpt, "root-a", units=(("silvasonic-slot-guard.service", "guard"),)
+    )
+    vm_arm = open_rehearsal_vm(armed_ckpt, case_name="case04i-make-armed", disk_cache="none")
+    vm_arm.start(boot_timeout=180.0, wait_ssh=True, wait_systemd=False)
+    _wait_guard_settled(vm_arm)
+    ex_arm, _ = vm_arm.vm.power_cut_on_line(
+        [
+            "python3",
+            "-I",
+            "-B",
+            _KILL_HOOK_GUEST_PATH,
+            "--command",
+            "activate",
+            "--point",
+            "step6.after_state_armed",
+        ],
+        pattern=rf"^{KILL_HOOK_MARKER_PREFIX} step6\.after_state_armed$",
+        env=vm_arm.slot_env(),
+        timeout=180.0,
+    )
+    assert ex_arm.exit_kind == "power_cut"
+    vm_arm.close()
+
+    for pt in ("guard.after_recovery_log_before_state", "guard.after_recovery_state"):
+        tag = pt.replace(".", "-")
+        disk = create_case_disk(armed_ckpt, tmp_path / f"c4i-{tag}.raw", writable_raw=True)
+        inject_root_files(disk, "data", files={"/update/.vm-kill-point": f"{pt}\n".encode()})
+        vm = open_rehearsal_vm(disk, case_name=f"case04i-{tag}", disk_cache="none")
+        plan_cut = vm.start(boot_timeout=180.0, wait_ssh=False, wait_systemd=False)
+        assert (plan_cut.partition_index, plan_cut.tryboot) == (3, False), (pt, plan_cut)
+        ex_g, _ = vm.power_cut_on_serial_pattern(
+            rf"{KILL_HOOK_MARKER_PREFIX} {re.escape(pt)}", timeout=180.0
+        )
+        assert ex_g.exit_kind == "power_cut", (pt, ex_g)
+
+        inject_root_files(disk, "data", removals=["/update/.vm-kill-point"])
+        plan_rec = vm.start(boot_timeout=180.0, wait_systemd=True)
+        assert (plan_rec.partition_index, plan_rec.tryboot) == (3, False), (pt, plan_rec)
+        st = vm.slot_status()
+        assert st["confirmed_slot"] == "a" and st["pending_trial"] is None, (pt, st)
+        rec_entries = [e for e in _read_update_log(vm) if e.get("result") == "trial_never_started"]
+        assert len(rec_entries) == 1, (pt, rec_entries)
+        vm.wait_for_recorder_segment_after_boot(timeout=120.0)
+        _activate_and_wait_reset(vm)
+        assert vm.start(boot_timeout=180.0, wait_systemd=True).partition_index == 4
+        assert vm.wait_for_trial_confirmation(timeout=180.0)["confirmed_slot"] == "b", pt
+        vm.wait_for_recorder_segment_after_boot(timeout=120.0)
+        vm.close()
+
+    # Build post-step5.after_state_written checkpoint (pending_install_log set on data).
+    inst_ckpt = create_case_disk(
+        slot_a_staged_checkpoint, tmp_path / "c4i-inst-ckpt.raw", writable_raw=True
+    )
+    _inject_kill_hook_dropins(
+        inst_ckpt, "root-a", units=(("silvasonic-slot-guard.service", "guard"),)
+    )
+    vm_inst = open_rehearsal_vm(inst_ckpt, case_name="case04i-make-instlog", disk_cache="none")
+    vm_inst.start(boot_timeout=180.0, wait_ssh=True, wait_systemd=False)
+    _wait_guard_settled(vm_inst)
+    ex_i, _ = vm_inst.vm.power_cut_on_line(
+        [
+            "python3",
+            "-I",
+            "-B",
+            _KILL_HOOK_GUEST_PATH,
+            "--command",
+            "install",
+            "--bundle",
+            "/data/update/bundles/update.slot",
+            "--point",
+            "step5.after_state_written",
+        ],
+        pattern=rf"^{KILL_HOOK_MARKER_PREFIX} step5\.after_state_written$",
+        env=vm_inst.slot_env(),
+        timeout=300.0,
+    )
+    assert ex_i.exit_kind == "power_cut"
+    vm_inst.close()
+
+    for pt in ("guard.install_log.after_append_before_state", "guard.install_log.after_append"):
+        tag = pt.replace(".", "-")
+        disk = create_case_disk(inst_ckpt, tmp_path / f"c4i-{tag}.raw", writable_raw=True)
+        inject_root_files(disk, "data", files={"/update/.vm-kill-point": f"{pt}\n".encode()})
+        vm = open_rehearsal_vm(disk, case_name=f"case04i-{tag}", disk_cache="none")
+        plan_cut = vm.start(boot_timeout=180.0, wait_ssh=False, wait_systemd=False)
+        assert (plan_cut.partition_index, plan_cut.tryboot) == (3, False), (pt, plan_cut)
+        ex_g, _ = vm.power_cut_on_serial_pattern(
+            rf"{KILL_HOOK_MARKER_PREFIX} {re.escape(pt)}", timeout=180.0
+        )
+        assert ex_g.exit_kind == "power_cut", (pt, ex_g)
+
+        inject_root_files(disk, "data", removals=["/update/.vm-kill-point"])
+        plan_rec = vm.start(boot_timeout=180.0, wait_systemd=True)
+        assert (plan_rec.partition_index, plan_rec.tryboot) == (3, False), (pt, plan_rec)
+        st = vm.slot_status()
+        assert st["confirmed_slot"] == "a" and st["slots"]["b"]["status"] == "written", (pt, st)
+        inst_entries = [
+            e
+            for e in _read_update_log(vm)
+            if e.get("result") == "installed" and e.get("to_slot") == "b"
+        ]
+        assert len(inst_entries) == 1, (pt, inst_entries)
+        vm.wait_for_recorder_segment_after_boot(timeout=120.0)
+        vm.slot_cmd("install", "/data/update/bundles/update.slot", timeout=600.0, check=True)
+        assert vm.slot_status()["slots"]["b"]["status"] == "written", pt
+        vm.close()
+
+
+# ── Case 5 (R2, L3, R8) ──────────────────────────────────────────────────────
+
+
+@pytest.mark.timeout(600)
 def test_case_05a_adr0056_target_and_failed_migration(
     slot_rehearsal: PreparedSlotRehearsal,
+    slot_b_schema_checkpoint: Path,
     open_rehearsal_vm: Callable[..., SlotRehearsalVm],
     tmp_path: Path,
 ) -> None:
     """Case 5 (R2, part 1): trial never reaches target; acceptance fails after migration."""
-    ckpt = _build_staged_checkpoint(
-        slot_rehearsal,
-        open_rehearsal_vm,
-        tmp_path / "c5a-ckpt.raw",
-        bundle_path=slot_rehearsal.bundle_b_schema,
-        install_slot_b=True,
-        continuity_tag="case5a",
-        case_name="case05a-ckpt",
-    )
     base_schema = slot_rehearsal.image_a.schema_head
     new_schema = slot_rehearsal.image_b_schema.schema_head
     assert new_schema > base_schema
 
     # 5a-1: Trial never reaches its target (migrate fails before running -> no migration ran).
-    disk_notgt = create_case_disk(ckpt, tmp_path / "c5a-never-target.raw", writable_raw=True)
+    disk_notgt = create_case_disk(
+        slot_b_schema_checkpoint, tmp_path / "c5a-never-target.raw", writable_raw=True
+    )
     inject_root_files(
         disk_notgt,
         "root-b",
@@ -801,7 +988,9 @@ def test_case_05a_adr0056_target_and_failed_migration(
     vm1.close()
 
     # 5a-2: Trial migrates to N+1, acceptance fails (API dead) -> backup restored + 1 set-aside.
-    disk_fail = create_case_disk(ckpt, tmp_path / "c5a-fail-after-mig.raw", writable_raw=True)
+    disk_fail = create_case_disk(
+        slot_b_schema_checkpoint, tmp_path / "c5a-fail-after-mig.raw", writable_raw=True
+    )
     inject_root_files(
         disk_fail,
         "root-b",
@@ -836,30 +1025,23 @@ def test_case_05a_adr0056_target_and_failed_migration(
     vm2.close()
 
 
-@pytest.mark.timeout(1080)
+@pytest.mark.timeout(840)
 def test_case_05b_adr0056_mid_migration_cut_missing_backup_and_controls(
     slot_rehearsal: PreparedSlotRehearsal,
+    slot_b_schema_checkpoint: Path,
     open_rehearsal_vm: Callable[..., SlotRehearsalVm],
     tmp_path: Path,
 ) -> None:
     """Case 5 (R2, part 2): mid-migration power cuts, missing backup, and both controls."""
-    ckpt = _build_staged_checkpoint(
-        slot_rehearsal,
-        open_rehearsal_vm,
-        tmp_path / "c5b-ckpt.raw",
-        bundle_path=slot_rehearsal.bundle_b_schema,
-        install_slot_b=True,
-        continuity_tag="case5b",
-        install_kill_hook_script=True,
-        case_name="case05b-ckpt",
-    )
     base_schema = slot_rehearsal.image_a.schema_head
     new_schema = slot_rehearsal.image_b_schema.schema_head
 
     # 5b-1: Power cut during migration (before commit at intent, and after commit before applied).
     for stage in ("journal.intent.after_write", "migrate.after_commit"):
         tag = stage.replace(".", "-")
-        disk_cut = create_case_disk(ckpt, tmp_path / f"c5b-cut-{tag}.raw", writable_raw=True)
+        disk_cut = create_case_disk(
+            slot_b_schema_checkpoint, tmp_path / f"c5b-cut-{tag}.raw", writable_raw=True
+        )
         venv_py = "/opt/silvasonic/current/venv/bin/python"
         inject_root_files(
             disk_cut,
@@ -903,7 +1085,9 @@ def test_case_05b_adr0056_mid_migration_cut_missing_backup_and_controls(
         vm_cut.close()
 
     # 5b-2: Missing backup -> recover exits 14 with reason, DB clients down, Recorder records.
-    disk_nobak = create_case_disk(ckpt, tmp_path / "c5b-missing-backup.raw", writable_raw=True)
+    disk_nobak = create_case_disk(
+        slot_b_schema_checkpoint, tmp_path / "c5b-missing-backup.raw", writable_raw=True
+    )
     rm_bak_cmd = "rm -f /var/lib/silvasonic/database/silvasonic.db.pre-migration-*"
     inject_root_files(
         disk_nobak,
@@ -955,7 +1139,9 @@ def test_case_05b_adr0056_mid_migration_cut_missing_backup_and_controls(
     vm_nb.close()
 
     # Control 5-ctrl-1: recover unit taken out -> DB stays at N+1, migrate exits 4, DB clients down!
-    disk_norec = create_case_disk(ckpt, tmp_path / "c5b-ctrl-no-recover.raw", writable_raw=True)
+    disk_norec = create_case_disk(
+        slot_b_schema_checkpoint, tmp_path / "c5b-ctrl-no-recover.raw", writable_raw=True
+    )
     inject_root_files(
         disk_norec,
         "root-a",
@@ -988,7 +1174,9 @@ def test_case_05b_adr0056_mid_migration_cut_missing_backup_and_controls(
     vm_nr.close()
 
     # Control 5-ctrl-2: journal write taken out (backup still on disk) -> recover refuses (exit 10)!
-    disk_nojrn = create_case_disk(ckpt, tmp_path / "c5b-ctrl-no-journal.raw", writable_raw=True)
+    disk_nojrn = create_case_disk(
+        slot_b_schema_checkpoint, tmp_path / "c5b-ctrl-no-journal.raw", writable_raw=True
+    )
     inject_root_files(
         disk_nojrn,
         "root-b",
@@ -1018,27 +1206,20 @@ def test_case_05b_adr0056_mid_migration_cut_missing_backup_and_controls(
     vm_nj.close()
 
 
-# ── Case 6 (R3, R7, R8) ──────────────────────────────────────────────────────
+# ── Case 6 (R3, R7, M1, M2, R8) ──────────────────────────────────────────────
 
 
-@pytest.mark.timeout(1200)
+@pytest.mark.timeout(900)
 def test_case_06a_kernel_root_panic_migration_power_hang_and_watchdog_control(
-    slot_rehearsal: PreparedSlotRehearsal,
+    slot_b_same_checkpoint: Path,
     open_rehearsal_vm: Callable[..., SlotRehearsalVm],
     tmp_path: Path,
 ) -> None:
-    """Case 6 (R3, part 1): rows 1, 2, 3, 4, 6, 7 of ADR-0044 §5.5 + watchdog-removed control."""
-    ckpt = _build_staged_checkpoint(
-        slot_rehearsal,
-        open_rehearsal_vm,
-        tmp_path / "c6a-ckpt.raw",
-        bundle_path=slot_rehearsal.bundle_b_same,
-        install_slot_b=True,
-        case_name="case06a-ckpt",
-    )
-
+    """Case 6 (R3, part 1): rows 1, 2, 3, 4, 6, 7 of ADR-0044 §5.5 + watchdog-lines control."""
     # Row 1: The kernel hangs -> kernel_watchdog_timeout (15 s) resets -> slot A.
-    d_khang = create_case_disk(ckpt, tmp_path / "c6a-kernel-hang.raw", writable_raw=True)
+    d_khang = create_case_disk(
+        slot_b_same_checkpoint, tmp_path / "c6a-kernel-hang.raw", writable_raw=True
+    )
     hang_sh = "/usr/local/lib/silvasonic-vm/vm-hang.sh"
     inject_root_files(
         d_khang,
@@ -1049,7 +1230,6 @@ def test_case_06a_kernel_root_panic_migration_power_hang_and_watchdog_control(
     vm1 = open_rehearsal_vm(d_khang, case_name="case06a-kernel-hang")
     vm1.start(boot_timeout=180.0, wait_systemd=True)
     _activate_and_wait_reset(vm1)
-    # Inject after activate so boot-b hash check during step 6 passes on the real image.
     mutate_boot_cmdline(
         d_khang,
         "boot-b",
@@ -1067,7 +1247,9 @@ def test_case_06a_kernel_root_panic_migration_power_hang_and_watchdog_control(
     vm1.close()
 
     # Row 2: The root never appears (no panic=) -> watchdog.open_timeout (120+15 s) -> slot A.
-    d_noroot = create_case_disk(ckpt, tmp_path / "c6a-no-root.raw", writable_raw=True)
+    d_noroot = create_case_disk(
+        slot_b_same_checkpoint, tmp_path / "c6a-no-root.raw", writable_raw=True
+    )
     vm2 = open_rehearsal_vm(d_noroot, case_name="case06a-no-root")
     vm2.start(boot_timeout=180.0, wait_systemd=True)
     _activate_and_wait_reset(vm2)
@@ -1089,12 +1271,10 @@ def test_case_06a_kernel_root_panic_migration_power_hang_and_watchdog_control(
     vm2.close()
 
     # Row 3: The kernel panics -> panic=10 reboots via guest_reset -> slot A.
-    d_panic = create_case_disk(ckpt, tmp_path / "c6a-panic.raw", writable_raw=True)
-    inject_root_files(
-        d_panic,
-        "root-b",
-        files={_HOLD_CONFIRM_PATH: _HOLD_CONFIRM_DROPIN},
+    d_panic = create_case_disk(
+        slot_b_same_checkpoint, tmp_path / "c6a-panic.raw", writable_raw=True
     )
+    inject_root_files(d_panic, "root-b", files={_HOLD_CONFIRM_PATH: _HOLD_CONFIRM_DROPIN})
     vm3 = open_rehearsal_vm(d_panic, case_name="case06a-panic")
     vm3.start(boot_timeout=180.0, wait_systemd=True)
     _activate_and_wait_reset(vm3)
@@ -1119,7 +1299,9 @@ def test_case_06a_kernel_root_panic_migration_power_hang_and_watchdog_control(
     vm3.close()
 
     # Row 4: The migration fails -> check 2 ends trial immediately -> slot A.
-    d_mig = create_case_disk(ckpt, tmp_path / "c6a-mig-fail.raw", writable_raw=True)
+    d_mig = create_case_disk(
+        slot_b_same_checkpoint, tmp_path / "c6a-mig-fail.raw", writable_raw=True
+    )
     inject_root_files(
         d_mig,
         "root-b",
@@ -1141,12 +1323,10 @@ def test_case_06a_kernel_root_panic_migration_power_hang_and_watchdog_control(
     vm4.close()
 
     # Row 6: The power is cut -> firmware clears tryboot flag -> slot A.
-    d_pwr = create_case_disk(ckpt, tmp_path / "c6a-power-cut.raw", writable_raw=True)
-    inject_root_files(
-        d_pwr,
-        "root-b",
-        files={_HOLD_CONFIRM_PATH: _HOLD_CONFIRM_DROPIN},
+    d_pwr = create_case_disk(
+        slot_b_same_checkpoint, tmp_path / "c6a-power-cut.raw", writable_raw=True
     )
+    inject_root_files(d_pwr, "root-b", files={_HOLD_CONFIRM_PATH: _HOLD_CONFIRM_DROPIN})
     vm6 = open_rehearsal_vm(d_pwr, case_name="case06a-power-cut", disk_cache="none")
     vm6.start(boot_timeout=180.0, wait_systemd=True)
     _activate_and_wait_reset(vm6)
@@ -1159,12 +1339,10 @@ def test_case_06a_kernel_root_panic_migration_power_hang_and_watchdog_control(
     vm6.close()
 
     # Row 7: User space hangs -> systemd RuntimeWatchdogSec=60s resets via i6300esb -> slot A.
-    d_uhang = create_case_disk(ckpt, tmp_path / "c6a-userspace-hang.raw", writable_raw=True)
-    inject_root_files(
-        d_uhang,
-        "root-b",
-        files={_HOLD_CONFIRM_PATH: _HOLD_CONFIRM_DROPIN},
+    d_uhang = create_case_disk(
+        slot_b_same_checkpoint, tmp_path / "c6a-userspace-hang.raw", writable_raw=True
     )
+    inject_root_files(d_uhang, "root-b", files={_HOLD_CONFIRM_PATH: _HOLD_CONFIRM_DROPIN})
     vm7 = open_rehearsal_vm(d_uhang, case_name="case06a-userspace-hang")
     vm7.start(boot_timeout=180.0, wait_systemd=True)
     _activate_and_wait_reset(vm7)
@@ -1183,15 +1361,18 @@ def test_case_06a_kernel_root_panic_migration_power_hang_and_watchdog_control(
     vm7.shutdown(timeout=60.0)
     vm7.close()
 
-    # Control: watchdog's lines taken out -> hung user space stays up past 75 s until host kills it!
-    d_wctrl = create_case_disk(ckpt, tmp_path / "c6a-ctrl-no-watchdog.raw", writable_raw=True)
+    # Control (M2): keep rig hardware watchdog attached (watchdog_enabled=True) and remove ONLY
+    # the image's watchdog lines -> /dev/watchdog stays inactive and hung guest stays up past 75 s!
+    d_wctrl = create_case_disk(
+        slot_b_same_checkpoint, tmp_path / "c6a-ctrl-no-watchdog.raw", writable_raw=True
+    )
     inject_root_files(
         d_wctrl,
         "root-b",
         files={_HOLD_CONFIRM_PATH: _HOLD_CONFIRM_DROPIN},
         removals=["/etc/systemd/system.conf.d/50-silvasonic-watchdog.conf"],
     )
-    vm_wc = open_rehearsal_vm(d_wctrl, case_name="case06a-ctrl-no-wd", watchdog_enabled=False)
+    vm_wc = open_rehearsal_vm(d_wctrl, case_name="case06a-ctrl-no-wd", watchdog_enabled=True)
     vm_wc.start(boot_timeout=180.0, wait_systemd=True)
     _activate_and_wait_reset(vm_wc)
     mutate_boot_config_txt(d_wctrl, "boot-b", remove_keys=("kernel_watchdog_timeout",))
@@ -1200,6 +1381,10 @@ def test_case_06a_kernel_root_panic_migration_power_hang_and_watchdog_control(
     )
     p_wc = vm_wc.start(boot_timeout=180.0, wait_systemd=False)
     assert (p_wc.partition_index, p_wc.tryboot) == (4, True)
+    assert p_wc.kernel_watchdog_timeout_s is None and p_wc.watchdog_open_timeout_s is None, p_wc
+    assert (
+        "inactive" in vm_wc.exec(["cat", "/sys/class/watchdog/watchdog0/state"], check=True).stdout
+    )
     vm_wc.exec(["sh", "-c", "(sleep 0.2; kill -ABRT 1) &"], check=False)
     with pytest.raises(VmError, match="did not exit"):
         vm_wc.wait_for_exit(timeout=75.0)
@@ -1211,29 +1396,18 @@ def test_case_06a_kernel_root_panic_migration_power_hang_and_watchdog_control(
     vm_wc.close()
 
 
-@pytest.mark.timeout(900)
+@pytest.mark.timeout(780)
 def test_case_06b_silent_recorder_and_timer_controls(
-    slot_rehearsal: PreparedSlotRehearsal,
+    slot_b_same_checkpoint: Path,
     open_rehearsal_vm: Callable[..., SlotRehearsalVm],
     tmp_path: Path,
 ) -> None:
-    """Case 6 (R3, part 2): row 5 (silent Recorder, 120 s) + deadline & both-timers controls."""
-    ckpt = _build_staged_checkpoint(
-        slot_rehearsal,
-        open_rehearsal_vm,
-        tmp_path / "c6b-ckpt.raw",
-        bundle_path=slot_rehearsal.bundle_b_same,
-        install_slot_b=True,
-        case_name="case06b-ckpt",
-    )
-
+    """Case 6 (R3, M1, part 2): row 5 (silent Recorder, 120 s) + D<O timer controls."""
     # Row 5: A Recorder is silent -> Check 1 ends trial at 120 s -> slot A.
-    d_sil = create_case_disk(ckpt, tmp_path / "c6b-silent-rec.raw", writable_raw=True)
-    inject_root_files(
-        d_sil,
-        "root-b",
-        files={_SILENT_REC_PATH: _SILENT_RECORDER_DROPIN},
+    d_sil = create_case_disk(
+        slot_b_same_checkpoint, tmp_path / "c6b-silent-rec.raw", writable_raw=True
     )
+    inject_root_files(d_sil, "root-b", files={_SILENT_REC_PATH: _SILENT_RECORDER_DROPIN})
     vm1 = open_rehearsal_vm(d_sil, case_name="case06b-silent-rec")
     vm1.start(boot_timeout=180.0, wait_systemd=True)
     _activate_and_wait_reset(vm1)
@@ -1248,48 +1422,79 @@ def test_case_06b_silent_recorder_and_timer_controls(
     vm1.shutdown(timeout=60.0)
     vm1.close()
 
-    # Control: deadline timer taken out -> activate refuses; when injected post-arm, trial stays
-    # up past scaled deadline until the outer timer (scaled to 55 s) ends it!
-    d_nodl = create_case_disk(ckpt, tmp_path / "c6b-ctrl-no-deadline.raw", writable_raw=True)
+    # M1 non-vacuous timer control triad: D = 30 s (deadline timer) < O = 90 s (outer timer).
+    scaled_d = 30
+    scaled_o = 90
+
+    # First prove activate refuses a slot with deadline timer masked.
+    d_ref = create_case_disk(
+        slot_b_same_checkpoint, tmp_path / "c6b-ctrl-refuse-nodl.raw", writable_raw=True
+    )
     inject_root_files(
-        d_nodl,
+        d_ref,
         "root-b",
         symlinks=[("/etc/systemd/system/silvasonic-slot-deadline.timer", "/dev/null")],
     )
-    vm_ref = open_rehearsal_vm(d_nodl, case_name="case06b-ctrl-refuse-nodl")
+    vm_ref = open_rehearsal_vm(d_ref, case_name="case06b-ctrl-refuse-nodl")
     vm_ref.start(boot_timeout=180.0, wait_systemd=True)
     r_ref = vm_ref.slot_cmd("activate", json_output=True)
     assert r_ref.returncode == 3 and "target_units_invalid" in r_ref.stderr, r_ref.stderr
     vm_ref.shutdown(timeout=60.0)
     vm_ref.close()
 
-    d_nodl2 = create_case_disk(ckpt, tmp_path / "c6b-ctrl-no-deadline-live.raw", writable_raw=True)
-    vm2 = open_rehearsal_vm(d_nodl2, case_name="case06b-ctrl-no-deadline-live")
+    # Triad 1 (baseline): both unmasked (D=30 s, O=90 s) -> resets near D (deadline_timeout).
+    d_base = create_case_disk(
+        slot_b_same_checkpoint, tmp_path / "c6b-timer-base.raw", writable_raw=True
+    )
+    vm_b = open_rehearsal_vm(d_base, case_name="case06b-timer-base")
+    vm_b.start(boot_timeout=180.0, wait_systemd=True)
+    _activate_and_wait_reset(vm_b)
+    inject_root_files(d_base, "root-b", files={_HOLD_CONFIRM_PATH: _HOLD_CONFIRM_DROPIN})
+    _scale_deadline_and_confirm(d_base, "root-b", timeout_s=scaled_d)
+    _scale_outer_timer(d_base, "root-b", on_boot_s=scaled_o)
+    assert vm_b.start(boot_timeout=180.0, wait_ssh=False, wait_systemd=False).partition_index == 4
+    ex_base = vm_b.wait_for_exit(timeout=120.0)
+    assert ex_base.exit_kind == "guest_reset", ex_base
+    assert vm_b.start(boot_timeout=180.0, wait_systemd=True).partition_index == 3
+    assert any(e.get("result") == "deadline_timeout" for e in _read_update_log(vm_b))
+    vm_b.shutdown(timeout=60.0)
+    vm_b.close()
+
+    # Triad 2 (deadline timer taken out): deadline masked, outer=90 s -> survives past D, ends at O!
+    d_nodl = create_case_disk(
+        slot_b_same_checkpoint, tmp_path / "c6b-ctrl-no-deadline.raw", writable_raw=True
+    )
+    vm2 = open_rehearsal_vm(d_nodl, case_name="case06b-ctrl-no-deadline")
     vm2.start(boot_timeout=180.0, wait_systemd=True)
     _activate_and_wait_reset(vm2)
     inject_root_files(
-        d_nodl2,
+        d_nodl,
         "root-b",
         files={_HOLD_CONFIRM_PATH: _HOLD_CONFIRM_DROPIN},
         symlinks=[("/etc/systemd/system/silvasonic-slot-deadline.timer", "/dev/null")],
     )
-    _scale_outer_timer(d_nodl2, "root-b", on_boot_s=55)
+    _scale_outer_timer(d_nodl, "root-b", on_boot_s=scaled_o)
     p2 = vm2.start(boot_timeout=180.0, wait_systemd=False)
     assert (p2.partition_index, p2.tryboot) == (4, True)
     assert _unit_prop(vm2, "silvasonic-slot-deadline.timer", "LoadState") == "masked"
-    ex2 = vm2.wait_for_exit(timeout=120.0)
-    assert ex2.exit_kind == "guest_reset", ex2
-    assert 45.0 <= ex2.elapsed_s <= 105.0, ex2
+    ex_nodl = vm2.wait_for_exit(timeout=150.0)
+    assert ex_nodl.exit_kind == "guest_reset", ex_nodl
     assert vm2.start(boot_timeout=180.0, wait_systemd=True).partition_index == 3
+    assert not any(e.get("result") == "deadline_timeout" for e in _read_update_log(vm2))
     vm2.wait_for_recorder_segment_after_boot(timeout=120.0)
     vm2.shutdown(timeout=60.0)
     vm2.close()
 
-    # Control: both timers taken out -> trial stays up unconfirmed until host kills it!
-    d_notim = create_case_disk(ckpt, tmp_path / "c6b-ctrl-no-timers.raw", writable_raw=True)
+    # Triad 3 (both timers taken out): both masked (D=30, O=90) -> stays up past O+25 s!
+    both_wait_s = scaled_o + 25.0
+    d_notim = create_case_disk(
+        slot_b_same_checkpoint, tmp_path / "c6b-ctrl-no-timers.raw", writable_raw=True
+    )
     vm3 = open_rehearsal_vm(d_notim, case_name="case06b-ctrl-no-timers")
     vm3.start(boot_timeout=180.0, wait_systemd=True)
     _activate_and_wait_reset(vm3)
+    _scale_deadline_and_confirm(d_notim, "root-b", timeout_s=scaled_d)
+    _scale_outer_timer(d_notim, "root-b", on_boot_s=scaled_o)
     inject_root_files(
         d_notim,
         "root-b",
@@ -1301,8 +1506,10 @@ def test_case_06b_silent_recorder_and_timer_controls(
     )
     p3 = vm3.start(boot_timeout=180.0, wait_systemd=False)
     assert (p3.partition_index, p3.tryboot) == (4, True)
+    t_both_start = time.monotonic()
     with pytest.raises(VmError, match="did not exit"):
-        vm3.wait_for_exit(timeout=65.0)
+        vm3.wait_for_exit(timeout=both_wait_s)
+    both_survived_s = time.monotonic() - t_both_start
     assert vm3.vm.is_running is True
     st3 = vm3.slot_status()
     assert st3["is_trial"] is True and st3["autoboot_default_slot"] == "a", st3
@@ -1312,30 +1519,31 @@ def test_case_06b_silent_recorder_and_timer_controls(
     vm3.shutdown(timeout=60.0)
     vm3.close()
 
+    timer_findings = evaluate_case6_timer_controls(
+        baseline_elapsed_s=ex_base.elapsed_s,
+        no_deadline_elapsed_s=ex_nodl.elapsed_s,
+        both_masked_survived_s=both_survived_s,
+        scaled_deadline_s=float(scaled_d),
+        scaled_outer_s=float(scaled_o),
+    )
+    assert timer_findings == [], timer_findings
 
-@pytest.mark.timeout(1080)
+
+@pytest.mark.timeout(1200)
 def test_case_06c_real_600s_deadline_timer(
-    slot_rehearsal: PreparedSlotRehearsal,
+    slot_b_same_checkpoint: Path,
     open_rehearsal_vm: Callable[..., SlotRehearsalVm],
     tmp_path: Path,
 ) -> None:
-    """Case 6 (R3, R7): the single unscaled real 600 s deadline timer proof."""
-    disk = _build_staged_checkpoint(
-        slot_rehearsal,
-        open_rehearsal_vm,
-        tmp_path / "c6c-real-600s.raw",
-        bundle_path=slot_rehearsal.bundle_b_same,
-        install_slot_b=True,
-        case_name="case06c-ckpt",
+    """Case 6 (R3, R7, H1): the single unscaled real 600 s deadline timer proof."""
+    disk = create_case_disk(
+        slot_b_same_checkpoint, tmp_path / "c6c-real-600s.raw", writable_raw=True
     )
     # Hold confirm indefinitely while leaving silvasonic-slot-deadline.timer UNTOUCHED at 600 s!
-    inject_root_files(
-        disk,
-        "root-b",
-        files={_HOLD_CONFIRM_PATH: _HOLD_CONFIRM_DROPIN},
-    )
+    inject_root_files(disk, "root-b", files={_HOLD_CONFIRM_PATH: _HOLD_CONFIRM_DROPIN})
     vm = open_rehearsal_vm(disk, case_name="case06c-real-600s")
-    vm.start(boot_timeout=180.0, wait_systemd=True)
+    vm.start(boot_timeout=180.0, wait_ssh=True, wait_systemd=False)
+    _wait_guard_settled(vm)
     _activate_and_wait_reset(vm)
 
     plan_t = vm.start(boot_timeout=180.0, wait_ssh=False, wait_systemd=False)
@@ -1348,31 +1556,21 @@ def test_case_06c_real_600s_deadline_timer(
     assert (plan_a.partition_index, plan_a.tryboot) == (3, False)
     assert any(e.get("result") == "deadline_timeout" for e in _read_update_log(vm))
     vm.wait_for_recorder_segment_after_boot(timeout=120.0)
-    vm.shutdown(timeout=60.0)
     vm.close()
 
 
-# ── Case 10 + R6 F4 (R4, R6, R8) ─────────────────────────────────────────────
+# ── Case 10 + R6 F4 (R4, R6, L1, L2, L4, R8) ────────────────────────────────
 
 
-@pytest.mark.timeout(1080)
+@pytest.mark.timeout(720)
 def test_case_10a_late_mount_fstab_order_and_f4_measurement(
-    slot_rehearsal: PreparedSlotRehearsal,
+    slot_b_same_checkpoint: Path,
     open_rehearsal_vm: Callable[..., SlotRehearsalVm],
     tmp_path: Path,
 ) -> None:
     """Case 10 (R4, part 1) + R6 F4: fstab unit graph, late data > 2nd limit, F4 measurement."""
-    ckpt = _build_staged_checkpoint(
-        slot_rehearsal,
-        open_rehearsal_vm,
-        tmp_path / "c10a-ckpt.raw",
-        bundle_path=slot_rehearsal.bundle_b_same,
-        install_slot_b=True,
-        case_name="case10a-ckpt",
-    )
-
     # 10a-1 & 10a-2: fstab-generated units via systemctl show + late data check (65 s > 45 s limit).
-    d_late = create_case_disk(ckpt, tmp_path / "c10a-late.raw", writable_raw=True)
+    d_late = create_case_disk(slot_b_same_checkpoint, tmp_path / "c10a-late.raw", writable_raw=True)
     _inject_slow_data_check(d_late, "root-b", delay_s=65)
     _scale_deadline_and_confirm(d_late, "root-b", timeout_s=45)
 
@@ -1428,15 +1626,11 @@ def test_case_10a_late_mount_fstab_order_and_f4_measurement(
     vm.shutdown(timeout=60.0)
     vm.close()
 
-    # 10a-3 (R6, Finding F4): slow data (60 s) + silent Recorder under REAL 120 s / 600 s limits.
+    # 10a-3 (R6, L4, Finding F4): slow data (60 s) + silent Recorder under REAL 120 s / 600 s.
     slow_delay_s = 60
-    d_f4 = create_case_disk(ckpt, tmp_path / "c10a-f4.raw", writable_raw=True)
+    d_f4 = create_case_disk(slot_b_same_checkpoint, tmp_path / "c10a-f4.raw", writable_raw=True)
     _inject_slow_data_check(d_f4, "root-b", delay_s=slow_delay_s)
-    inject_root_files(
-        d_f4,
-        "root-b",
-        files={_SILENT_REC_PATH: _SILENT_RECORDER_DROPIN},
-    )
+    inject_root_files(d_f4, "root-b", files={_SILENT_REC_PATH: _SILENT_RECORDER_DROPIN})
     vm_f4 = open_rehearsal_vm(d_f4, case_name="case10a-f4")
     vm_f4.start(boot_timeout=180.0, wait_systemd=True)
     _activate_and_wait_reset(vm_f4)
@@ -1450,30 +1644,9 @@ def test_case_10a_late_mount_fstab_order_and_f4_measurement(
     prev_journal = vm_f4.exec(
         ["journalctl", "-b", "-1", "-o", "json", "--no-pager"], check=True
     ).stdout
-
-    def _mono_for(unit: str, *, last: bool = False) -> float:
-        vals: list[float] = []
-        for raw in prev_journal.splitlines():
-            if not raw.strip():
-                continue
-            doc = json.loads(raw)
-            if (doc.get("_SYSTEMD_UNIT") or doc.get("UNIT")) == unit:
-                m = doc.get("__MONOTONIC_TIMESTAMP")
-                if m is not None and str(m).isdigit():
-                    vals.append(int(str(m)) / 1_000_000.0)
-        return (vals[-1] if last else vals[0]) if vals else 0.0
-
-    t_data = _mono_for("data.mount", last=True) or float(slow_delay_s)
-    t_lfs = _mono_for("local-fs.target", last=False) or t_data
-    t_conf_start = _mono_for("silvasonic-slot-confirm.service", last=False) or t_lfs
-    t_fb = _mono_for("silvasonic-slot-confirm.service", last=True) or ex_f4.elapsed_s
-
-    f4 = F4Measurement(
+    f4 = parse_f4_measurement_from_journal(
+        prev_journal,
         slow_data_delay_s=float(slow_delay_s),
-        data_mount_ready_s=t_data,
-        local_fs_ready_s=t_lfs,
-        confirm_start_s=t_conf_start,
-        fallback_monotonic_s=t_fb,
         host_elapsed_s=ex_f4.elapsed_s,
     )
     print(
@@ -1496,24 +1669,17 @@ def test_case_10a_late_mount_fstab_order_and_f4_measurement(
     vm_f4.close()
 
 
-@pytest.mark.timeout(1200)
+@pytest.mark.timeout(900)
 def test_case_10b_never_ending_check_no_mount_and_four_controls(
-    slot_rehearsal: PreparedSlotRehearsal,
+    slot_b_same_checkpoint: Path,
     open_rehearsal_vm: Callable[..., SlotRehearsalVm],
     tmp_path: Path,
 ) -> None:
-    """Case 10 (R4, part 2) & Case 6 rows 9-10: never-ending check, no data, and 4 controls."""
-    ckpt = _build_staged_checkpoint(
-        slot_rehearsal,
-        open_rehearsal_vm,
-        tmp_path / "c10b-ckpt.raw",
-        bundle_path=slot_rehearsal.bundle_b_same,
-        install_slot_b=True,
-        case_name="case10b-ckpt",
-    )
-
+    """Case 10 (R4, L1, L2) & Case 6 rows 9-10: never-ending check, no data, and 4 controls."""
     # 10b-1 (Case 6 row 9): check of data never ends -> scaled outer timer (45 s) ends trial -> A.
-    d_never = create_case_disk(ckpt, tmp_path / "c10b-never.raw", writable_raw=True)
+    d_never = create_case_disk(
+        slot_b_same_checkpoint, tmp_path / "c10b-never.raw", writable_raw=True
+    )
     _inject_slow_data_check(d_never, "root-b", delay_s=3600)
     _scale_outer_timer(d_never, "root-b", on_boot_s=45)
     vm1 = open_rehearsal_vm(d_never, case_name="case10b-never")
@@ -1529,14 +1695,16 @@ def test_case_10b_never_ending_check_no_mount_and_four_controls(
     vm1.shutdown(timeout=60.0)
     vm1.close()
 
-    # 10b-2 (Case 6 row 10): data does not mount (plain boot goes on + nothing recorded/written;
-    # trial ends in old slot after 30 s device timeout).
-    d_nodata = create_case_disk(ckpt, tmp_path / "c10b-no-data.raw", writable_raw=True)
+    # 10b-2 (Case 6 row 10): data does not mount -> boot goes on, Caddy & API stay unstarted (L1),
+    # nothing recorded or written elsewhere; trial ends in old slot after 30 s device timeout.
+    d_nodata = create_case_disk(
+        slot_b_same_checkpoint, tmp_path / "c10b-no-data.raw", writable_raw=True
+    )
     obs_unit = "/etc/systemd/system/vm-no-data-observer.service"
     inject_root_files(
         d_nodata,
         "root-a",
-        files={obs_unit: render_no_data_observer_unit().encode("utf-8")},
+        files={obs_unit: render_no_data_observer_unit().encode()},
         symlinks=[
             ("/etc/systemd/system/multi-user.target.wants/vm-no-data-observer.service", obs_unit)
         ],
@@ -1550,6 +1718,8 @@ def test_case_10b_never_ending_check_no_mount_and_four_controls(
     assert obs_doc["emergency_state"] != "active", obs_doc
     assert obs_doc["multi_user_state"] == "active", obs_doc
     assert obs_doc["recorder_active"] is False, obs_doc
+    assert int(obs_doc["caddy"].get("ExecMainStartTimestampMonotonic", "0") or "0") == 0, obs_doc
+    assert int(obs_doc["api"].get("ExecMainStartTimestampMonotonic", "0") or "0") == 0, obs_doc
     for mp in ("/data", "/var/lib/silvasonic", "/etc/silvasonic"):
         assert obs_doc["dir_contents"][mp] == [], obs_doc
     vm2.power_cut()
@@ -1570,18 +1740,27 @@ def test_case_10b_never_ending_check_no_mount_and_four_controls(
     vm2.shutdown(timeout=60.0)
     vm2.close()
 
-    # Control 10-ctrl-1: RequiresMountsFor= taken out of caddy.service -> starts even without /data!
-    d_c1 = create_case_disk(ckpt, tmp_path / "c10b-ctrl-reqmounts.raw", writable_raw=True)
+    # Control 10-ctrl-1 (L1): strip ONLY RequiresMountsFor= from caddy drop-ins (keeping ExecStart,
+    # EnvironmentFile, and hardening verbatim) -> caddy attempts to start without /data while API
+    # stays unstarted!
+    d_c1 = create_case_disk(
+        slot_b_same_checkpoint, tmp_path / "c10b-ctrl-reqmounts.raw", writable_raw=True
+    )
+    mutate_root_remove_unit_directive(
+        d_c1,
+        "root-a",
+        (
+            "/etc/systemd/system/caddy.service.d/10-silvasonic-mounts.conf",
+            "/etc/systemd/system/caddy.service.d/silvasonic.conf",
+        ),
+        key="RequiresMountsFor",
+    )
     inject_root_files(
         d_c1,
         "root-a",
-        files={obs_unit: render_no_data_observer_unit().encode("utf-8")},
+        files={obs_unit: render_no_data_observer_unit().encode()},
         symlinks=[
             ("/etc/systemd/system/multi-user.target.wants/vm-no-data-observer.service", obs_unit)
-        ],
-        removals=[
-            "/etc/systemd/system/caddy.service.d/10-silvasonic-mounts.conf",
-            "/etc/systemd/system/caddy.service.d/silvasonic.conf",
         ],
     )
     mutate_gpt_partition_label(d_c1, 2, "data-missing")
@@ -1595,7 +1774,9 @@ def test_case_10b_never_ending_check_no_mount_and_four_controls(
     vm_c1.close()
 
     # Control 10-ctrl-2: nofail taken out of /var/lib/caddy bind -> boot ends in emergency shell!
-    d_c2 = create_case_disk(ckpt, tmp_path / "c10b-ctrl-nofail.raw", writable_raw=True)
+    d_c2 = create_case_disk(
+        slot_b_same_checkpoint, tmp_path / "c10b-ctrl-nofail.raw", writable_raw=True
+    )
     mutate_root_fstab_option(d_c2, "root-a", "/var/lib/caddy", remove_options=("nofail",))
     mutate_gpt_partition_label(d_c2, 2, "data-missing")
     vm_c2 = open_rehearsal_vm(d_c2, case_name="case10b-ctrl-nofail")
@@ -1607,58 +1788,35 @@ def test_case_10b_never_ending_check_no_mount_and_four_controls(
     vm_c2.power_cut()
     vm_c2.close()
 
-    # Control 10-ctrl-3: x-systemd.before= taken out -> fstab ordering fails & ssh starts early!
-    d_c3 = create_case_disk(ckpt, tmp_path / "c10b-ctrl-before.raw", writable_raw=True)
+    # Control 10-ctrl-3 (L2): single fault — remove ONLY x-systemd.before=local-fs.target from
+    # /data in /etc/fstab (leaving all unit drop-ins untouched). Under slow data (25 s),
+    # local-fs.target finishes BEFORE data.mount and silvasonic-slot-guard.service (ordered
+    # After=local-fs.target without RequiresMountsFor=/data) runs before /data is mounted!
+    d_c3 = create_case_disk(
+        slot_b_same_checkpoint, tmp_path / "c10b-ctrl-before.raw", writable_raw=True
+    )
     mutate_root_fstab_option(
         d_c3, "root-a", "/data", remove_options=("x-systemd.before=local-fs.target",)
     )
-    ctrl3_py = (
-        "import json, subprocess; "
-        "sh = lambda u, p: subprocess.run(['systemctl', 'show', u, f'--property={p}', '--value'], "
-        "capture_output=True, text=True).stdout.strip(); "
-        "j = subprocess.run(['journalctl', '-b', '-u', 'ssh.service', '--no-pager', '-o', 'cat'], "
-        "capture_output=True, text=True).stdout; "
-        "print('CASE10_CTRL3_SSH_REPORT ' + json.dumps({"
-        "'data_before': sh('data.mount', 'Before'), "
-        "'data_ready_us': int(sh('data.mount', 'ActiveEnterTimestampMonotonic') or '0'), "
-        "'ssh_start_us': int(sh('ssh.service', 'ExecMainStartTimestampMonotonic') or '0'), "
-        "'ssh_state': sh('ssh.service', 'ActiveState'), "
-        "'ssh_journal': j[-2000:]}))"
-    )
-    ctrl3_unit = "/etc/systemd/system/vm-ctrl3-observer.service"
-    inject_root_files(
-        d_c3,
-        "root-a",
-        files={
-            ctrl3_unit: (
-                "[Unit]\n"
-                "Description=Test-only observer for Case 10 control 3\n"
-                "After=data.mount multi-user.target\n\n"
-                "[Service]\n"
-                "Type=oneshot\n"
-                "StandardOutput=journal+console\n"
-                f'ExecStart=/usr/bin/python3 -I -B -c "{ctrl3_py}"\n\n'
-                "[Install]\n"
-                "WantedBy=multi-user.target\n"
-            ).encode()
-        },
-        symlinks=[
-            ("/etc/systemd/system/multi-user.target.wants/vm-ctrl3-observer.service", ctrl3_unit)
-        ],
-        removals=["/etc/systemd/system/ssh.service.d/10-silvasonic-mounts.conf"],
-    )
     _inject_slow_data_check(d_c3, "root-a", delay_s=25)
     vm_c3 = open_rehearsal_vm(d_c3, case_name="case10b-ctrl-before")
-    vm_c3.start(boot_timeout=180.0, wait_ssh=False, wait_systemd=False)
-    c3_line = vm_c3.wait_for_serial_pattern(r"CASE10_CTRL3_SSH_REPORT ", timeout=120.0)
-    c3_doc = json.loads(c3_line.split("CASE10_CTRL3_SSH_REPORT ", 1)[1])
-    assert "local-fs.target" not in c3_doc["data_before"].split(), c3_doc
-    assert (
-        c3_doc["ssh_start_us"] < c3_doc["data_ready_us"]
-        or "Could not load host key" in c3_doc["ssh_journal"]
-        or c3_doc["ssh_state"] == "failed"
-    ), c3_doc
-    vm_c3.power_cut()
+    vm_c3.start(boot_timeout=180.0, wait_systemd=True)
+    lfs_c3, mnt_c3 = _collect_fstab_unit_props(vm_c3)
+    f_c3 = evaluate_case10_fstab_units(lfs_c3, mnt_c3, persistence_path=_PERSISTENCE_TSV)
+    assert any("data.mount" in m and "local-fs.target" in m for m in f_c3), f_c3
+    data_ready_us = int(_unit_prop(vm_c3, "data.mount", "ActiveEnterTimestampMonotonic") or "0")
+    lfs_ready_us = int(_unit_prop(vm_c3, "local-fs.target", "ActiveEnterTimestampMonotonic") or "0")
+    guard_start_us = int(
+        _unit_prop(vm_c3, "silvasonic-slot-guard.service", "ExecMainStartTimestampMonotonic") or "0"
+    )
+    assert data_ready_us > 0 and lfs_ready_us > 0 and guard_start_us > 0, (
+        data_ready_us,
+        lfs_ready_us,
+        guard_start_us,
+    )
+    assert lfs_ready_us < data_ready_us, (lfs_ready_us, data_ready_us)
+    assert guard_start_us < data_ready_us, (guard_start_us, data_ready_us)
+    vm_c3.shutdown(timeout=60.0)
     vm_c3.close()
 
     # Control 10-ctrl-4: outer timer given DefaultDependencies=yes, then ONLY its service -> hangs!
@@ -1666,7 +1824,9 @@ def test_case_10b_never_ending_check_no_mount_and_four_controls(
         ("silvasonic-slot-outer-deadline.timer", "outer-timer-dd"),
         ("silvasonic-slot-outer-deadline.service", "outer-svc-dd"),
     ):
-        d_c4_ref = create_case_disk(ckpt, tmp_path / f"c10b-{tag}-ref.raw", writable_raw=True)
+        d_c4_ref = create_case_disk(
+            slot_b_same_checkpoint, tmp_path / f"c10b-{tag}-ref.raw", writable_raw=True
+        )
         inject_root_files(
             d_c4_ref,
             "root-b",
@@ -1683,7 +1843,9 @@ def test_case_10b_never_ending_check_no_mount_and_four_controls(
         vm_r4.shutdown(timeout=60.0)
         vm_r4.close()
 
-        d_c4 = create_case_disk(ckpt, tmp_path / f"c10b-{tag}-live.raw", writable_raw=True)
+        d_c4 = create_case_disk(
+            slot_b_same_checkpoint, tmp_path / f"c10b-{tag}-live.raw", writable_raw=True
+        )
         vm_c4 = open_rehearsal_vm(d_c4, case_name=f"case10b-{tag}-live")
         vm_c4.start(boot_timeout=180.0, wait_systemd=True)
         _activate_and_wait_reset(vm_c4)
@@ -1750,7 +1912,7 @@ def _read_recorder_journal_and_boot_clock(vm: SlotRehearsalVm) -> dict[str, Any]
     return parsed
 
 
-@pytest.mark.timeout(900)
+@pytest.mark.timeout(720)
 def test_case_11_ten_boots_recorder_gap_chain_and_control(
     slot_rehearsal: PreparedSlotRehearsal,
     open_rehearsal_vm: Callable[..., SlotRehearsalVm],
@@ -1838,7 +2000,6 @@ def test_case_11_ten_boots_recorder_gap_chain_and_control(
         max_reboot_gap_s=max_gap_s,
     )
 
-    # Print all ten measurements, median, and maximum (R5).
     for s in samples:
         print(
             f"CASE11_BOOT {s.boot_index:02d}: boot_id={s.boot_id} "

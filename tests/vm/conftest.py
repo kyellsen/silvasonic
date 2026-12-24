@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import fcntl
+import json
 import shutil
 from collections.abc import Callable, Generator, Iterator
 from pathlib import Path
@@ -16,10 +18,13 @@ from silvasonic.test_utils.station_vm import (
     StationVm,
     VmBundleSet,
     VmError,
+    create_case_disk,
     find_prepared_slot_rehearsal,
     find_prepared_vm_artifacts,
     find_vm_bundles,
+    inject_root_files,
     qemu_binary_for_arch,
+    render_slot_kill_hook_script,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -192,3 +197,166 @@ def open_rehearsal_vm(
             if failed:
                 print(vm.capture_guest_journal())
             vm.close()
+
+
+_SHARED_CHECKPOINT_KILL_HOOK_PATH = "/usr/local/lib/silvasonic-vm/vm_slot_kill_hook.py"
+_SHARED_CHECKPOINT_SET_ASIDES: tuple[str, ...] = (
+    "20260101T000001Z",
+    "20260101T000002Z",
+    "20260101T000003Z",
+)
+
+
+def _ensure_shared_slot_checkpoint(
+    *,
+    slot_rehearsal: PreparedSlotRehearsal,
+    tmp_path_factory: pytest.TempPathFactory,
+    name: str,
+    bundle_path: Path,
+    install_slot_b: bool,
+    seed_set_asides: bool,
+    continuity_tag: str | None,
+) -> Path:
+    """Build one read-only raw checkpoint disk once per pytest session across xdist workers (H1)."""
+    root = tmp_path_factory.getbasetemp().parent / "slot-faults-checkpoints"
+    root.mkdir(parents=True, exist_ok=True)
+    disk_path = root / f"{name}.raw"
+    ready_marker = root / f"{name}.ready"
+    lock_path = root / f"{name}.lock"
+
+    with lock_path.open("w", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        if ready_marker.is_file() and disk_path.is_file():
+            return disk_path
+
+        work_disk = root / f".{name}.building.raw"
+        create_case_disk(slot_rehearsal.base_disk, work_disk, writable_raw=True)
+        hook_bytes = render_slot_kill_hook_script().encode()
+        inject_root_files(
+            work_disk,
+            "root-a",
+            files={_SHARED_CHECKPOINT_KILL_HOOK_PATH: hook_bytes},
+            modes={_SHARED_CHECKPOINT_KILL_HOOK_PATH: 0o755},
+        )
+        vm = SlotRehearsalVm(
+            work_disk,
+            work_dir=root / f"vm-build-{name}",
+            ssh_key=slot_rehearsal.ssh_private_key,
+            arch=slot_rehearsal.arch,
+            platform=slot_rehearsal.platform,
+            case_name=f"ckpt-{name}",
+            disk_cache="unsafe",
+        )
+        try:
+            vm.start(boot_timeout=180.0, wait_systemd=True)
+            vm.wait_for_recorder_segment_after_boot(timeout=120.0)
+            if continuity_tag is not None:
+                vm.exec(
+                    [
+                        "runuser",
+                        "-u",
+                        "silvasonic",
+                        "--",
+                        "python3",
+                        "-I",
+                        "-B",
+                        "-c",
+                        (
+                            "import json, sqlite3\n"
+                            "con = sqlite3.connect('/var/lib/silvasonic/database/silvasonic.db')\n"
+                            'con.execute("INSERT OR REPLACE INTO settings (section, value) '
+                            "VALUES ('ab3c_continuity_marker', ?)\", "
+                            f"(json.dumps({{'tag': {continuity_tag!r}}}),))\n"
+                            "con.commit()\n"
+                            "con.execute('PRAGMA wal_checkpoint(TRUNCATE)')\n"
+                            "con.close()\n"
+                        ),
+                    ],
+                    check=True,
+                )
+            if seed_set_asides:
+                vm.exec(
+                    [
+                        "sh",
+                        "-eu",
+                        "-c",
+                        f"for ts in {' '.join(_SHARED_CHECKPOINT_SET_ASIDES)}; do "
+                        "cp /var/lib/silvasonic/database/silvasonic.db "
+                        "/var/lib/silvasonic/database/silvasonic.db.rollback-$ts; "
+                        "chown 450:450 /var/lib/silvasonic/database/silvasonic.db.rollback-$ts; "
+                        "done",
+                    ],
+                    check=True,
+                )
+            vm.exec(["mkdir", "-p", "/data/update/bundles"], check=True)
+            vm.vm.copy_in(bundle_path, "/data/update/bundles/update.slot")
+            if install_slot_b:
+                vm.slot_cmd(
+                    "install", "/data/update/bundles/update.slot", timeout=600.0, check=True
+                )
+            vm.exec(["sync"], check=True)
+            vm.shutdown(timeout=60.0)
+        finally:
+            vm.close()
+
+        if install_slot_b:
+            inject_root_files(
+                work_disk,
+                "root-b",
+                files={_SHARED_CHECKPOINT_KILL_HOOK_PATH: hook_bytes},
+                modes={_SHARED_CHECKPOINT_KILL_HOOK_PATH: 0o755},
+            )
+        work_disk.replace(disk_path)
+        ready_marker.write_text(json.dumps({"disk": str(disk_path)}) + "\n", encoding="utf-8")
+        return disk_path
+
+
+@pytest.fixture(scope="session")
+def slot_a_staged_checkpoint(
+    slot_rehearsal: PreparedSlotRehearsal,
+    tmp_path_factory: pytest.TempPathFactory,
+) -> Path:
+    """Shared raw disk with ``bundle_b_same`` staged on ``/data`` and kill-hook script in A."""
+    return _ensure_shared_slot_checkpoint(
+        slot_rehearsal=slot_rehearsal,
+        tmp_path_factory=tmp_path_factory,
+        name="slot-a-staged",
+        bundle_path=slot_rehearsal.bundle_b_same,
+        install_slot_b=False,
+        seed_set_asides=False,
+        continuity_tag=None,
+    )
+
+
+@pytest.fixture(scope="session")
+def slot_b_same_checkpoint(
+    slot_rehearsal: PreparedSlotRehearsal,
+    tmp_path_factory: pytest.TempPathFactory,
+) -> Path:
+    """Shared raw disk with ``bundle_b_same`` installed in slot B and older set-asides seeded."""
+    return _ensure_shared_slot_checkpoint(
+        slot_rehearsal=slot_rehearsal,
+        tmp_path_factory=tmp_path_factory,
+        name="slot-b-same",
+        bundle_path=slot_rehearsal.bundle_b_same,
+        install_slot_b=True,
+        seed_set_asides=True,
+        continuity_tag=None,
+    )
+
+
+@pytest.fixture(scope="session")
+def slot_b_schema_checkpoint(
+    slot_rehearsal: PreparedSlotRehearsal,
+    tmp_path_factory: pytest.TempPathFactory,
+) -> Path:
+    """Shared raw disk with ``bundle_b_schema`` installed in slot B and continuity marker seeded."""
+    return _ensure_shared_slot_checkpoint(
+        slot_rehearsal=slot_rehearsal,
+        tmp_path_factory=tmp_path_factory,
+        name="slot-b-schema",
+        bundle_path=slot_rehearsal.bundle_b_schema,
+        install_slot_b=True,
+        seed_set_asides=False,
+        continuity_tag="case5",
+    )

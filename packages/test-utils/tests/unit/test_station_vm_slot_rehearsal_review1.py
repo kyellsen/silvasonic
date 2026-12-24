@@ -155,11 +155,14 @@ def _extract_literal(source: str, name: str) -> object:
 
 def _get_func_src(source: str, func_name: str) -> str:
     tree = ast.parse(source)
+    lines = source.splitlines()
     for node in tree.body:
         if isinstance(node, ast.FunctionDef) and node.name == func_name:
-            seg = ast.get_source_segment(source, node)
-            assert seg is not None
-            return seg
+            start = (
+                min(d.lineno for d in node.decorator_list) if node.decorator_list else node.lineno
+            )
+            assert node.end_lineno is not None
+            return "\n".join(lines[start - 1 : node.end_lineno])
     raise AssertionError(f"{func_name} not found in {_FAULTS_TEST}")
 
 

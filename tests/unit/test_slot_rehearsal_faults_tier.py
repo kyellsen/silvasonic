@@ -24,6 +24,7 @@ from pathlib import Path
 
 import pytest
 from silvasonic.test_utils.station_vm import (
+    load_switcher_guard_write_kill_points,
     load_switcher_write_kill_points,
     parse_adr_0044_section_5_5_fallback_table,
 )
@@ -96,19 +97,31 @@ class TestAb3cStaticContracts:
             )
 
     def test_r1_case4_covers_all_switcher_write_kill_points(self) -> None:
-        """R1: Case 4 covers every write kill point of steps 2-10 in switcher.py."""
+        """R1/M3: Case 4 covers every ALL_WRITE_KILL_POINTS and GUARD_WRITE_KILL_POINTS entry."""
         switcher_points = load_switcher_write_kill_points(_ROOT)
+        guard_points = load_switcher_guard_write_kill_points(_ROOT)
         src = _FAULTS_TEST.read_text(encoding="utf-8")
-        raw_early = _extract_dict_or_tuple_literal(src, "CASE4_STEPS_2_3_POINTS")
-        raw_late = _extract_dict_or_tuple_literal(src, "CASE4_STEPS_4_5_POINTS")
-        raw_trial = _extract_dict_or_tuple_literal(src, "CASE4_STEPS_6_TO_10_POINTS")
-        assert isinstance(raw_early, (tuple, list))
-        assert isinstance(raw_late, (tuple, list))
-        assert isinstance(raw_trial, (tuple, list))
+        lists = (
+            _extract_dict_or_tuple_literal(src, "CASE4_STEP2_POINTS"),
+            _extract_dict_or_tuple_literal(src, "CASE4_STEP3_POINTS"),
+            _extract_dict_or_tuple_literal(src, "CASE4_STEP4_AND_EARLY_STEP5_POINTS"),
+            _extract_dict_or_tuple_literal(src, "CASE4_LATE_STEP5_POINTS"),
+            _extract_dict_or_tuple_literal(src, "CASE4_STEPS_6_7_POINTS"),
+            _extract_dict_or_tuple_literal(src, "CASE4_STEPS_8_9_POINTS"),
+            _extract_dict_or_tuple_literal(src, "CASE4_STEP10_POINTS"),
+            _extract_dict_or_tuple_literal(src, "CASE4_GUARD_COMMIT_POINTS"),
+            _extract_dict_or_tuple_literal(src, "CASE4_GUARD_RECOVERY_POINTS"),
+        )
+        covered: list[str] = []
+        for raw_list in lists:
+            assert isinstance(raw_list, (tuple, list))
+            assert len(raw_list) <= 5, f"H1: Case 4 group too large ({len(raw_list)} > 5)"
+            covered.extend(str(p) for p in raw_list)
 
-        covered = [str(p) for p in (*raw_early, *raw_late, *raw_trial)]
-        missing = [p for p in switcher_points if p not in covered]
-        assert missing == [], f"Case 4 omits switcher write kill points: {missing}"
+        missing_sw = [p for p in switcher_points if p not in covered]
+        assert missing_sw == [], f"Case 4 omits switcher write kill points: {missing_sw}"
+        missing_gd = [p for p in guard_points if p not in covered]
+        assert missing_gd == [], f"Case 4 omits guard write kill points: {missing_gd}"
         assert "step7.trial_boot_before_guard" in covered
 
     def test_r7_r8_vm_slots_faults_stage_recipe_timeouts_and_recording_proof(
