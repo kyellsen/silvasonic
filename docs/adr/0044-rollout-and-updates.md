@@ -153,6 +153,8 @@ An A/B bootloader reverts only the OS/code slot, **not** the SQLite database on 
 | Flashing a fresh medium with the six partitions (`scripts/flash_station.py`) | waits | The first station is converted where it stands (§5.6) and the VM's disk is made by its rig. A station is flashed fresh once P4 has given it its identity. |
 | ADR-0056 P4, P5, the links of P6, P7 | wait | §5.8 says under which condition each may. |
 
+*Amended 2026-12-24 ([ADR-0057](0057-provisioning-new-stations.md)):* flashing a fresh medium no longer waits. ADR-0057 designs it as a writer on the workstation that takes the signed slot bundle of §5.4 as its only input, writes the table of §5.2 complete and both slots, and makes `data` with the station's identity before the first boot; `scripts/flash_station.py` as it is goes when the first station is converted. Two things of this section change with it: on a fresh medium `bootsel` starts at 1 MiB, where the conversion keeps partition 1 in its place, and the table, the file system parameters and the tree of `data` get one home in the code that converter, writer and rig import. A new device boots plainly at first, passes the acceptance of §5.5 and then runs one real trial into its second slot.
+
 ### 5.2 The partition table
 
 A GPT (A-1) with six partitions, the same on an NVMe SSD and on an SD card, in the order of their numbers on every medium. Every partition is found by its label and never by a device name, so `nvme0n1pN` and `mmcblk0pN` read alike.
