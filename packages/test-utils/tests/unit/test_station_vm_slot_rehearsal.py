@@ -212,9 +212,17 @@ class TestLayoutAccountsAndSigning:
     def test_ephemeral_signing_cert_generated_at_runtime_and_never_committed(
         self, tmp_path: Path
     ) -> None:
-        # No test certificate may ever be committed under deploy/image/keyring/.
+        # The one committed certificate is the stations' trust anchor (ADR-0044 §5, decision on the
+        # first signing key); a test certificate beside it or in its place is never committed.
         committed_pems = list((_REPO_ROOT / "deploy" / "image" / "keyring").glob("*.pem"))
-        assert committed_pems == [], f"unexpected committed cert(s): {committed_pems}"
+        assert [p.name for p in committed_pems] == ["slot-keyring.pem"]
+        subject = subprocess.run(
+            ["openssl", "x509", "-in", str(committed_pems[0]), "-noout", "-subject"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        assert "Silvasonic slot signing" in subject
 
         pair1 = ensure_ephemeral_signing_cert(tmp_path / "keys")
         assert pair1.key_path.is_file()

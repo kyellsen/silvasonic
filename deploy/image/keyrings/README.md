@@ -1,6 +1,6 @@
 # APT Archive Signing Keyrings (ADR-0044 §5.3)
 
-**Status:** AS-IS for Debian (the keyring is committed); TO-BE for the Raspberry Pi archive.
+**Status:** AS-IS (both keyrings are committed).
 
 `scripts/build_image.py` verifies the cryptographic signature (`InRelease`) and
 `Valid-Until` expiry of every APT archive with `gpgv` before trusting any
@@ -13,10 +13,8 @@
      `debian:trixie-slim` image the release build uses; a test names the three keys of Debian 13.
 2. **Raspberry Pi archive (`archive.raspberrypi.com`, `arm64` only):**
    - Uses `deploy/image/keyrings/raspberrypi-archive-keyring.gpg` (or `--rpi-keyring`).
-   - Before the first `arm64` lock update, export and verify the official
-     `raspberrypi-archive-keyring.gpg` from Raspberry Pi OS (or a Raspberry Pi 5
-     station's `/usr/share/keyrings/raspberrypi-archive-keyring.gpg`) and commit it
-     at `deploy/image/keyrings/raspberrypi-archive-keyring.gpg`.
+   - It holds the one key of `https://archive.raspberrypi.com/debian/raspberrypi.gpg.key`,
+     fingerprint `CF8A 1AF5 02A2 AA2D 763B AE7E 82B1 2992 7FA3 303E`; a test names it.
 
 If the required keyring for the target architecture is missing, the build
 refuses to download unsigned metadata.
