@@ -1700,7 +1700,7 @@ class TestReview1DefectRegressions:
         assert fb["result"] != "already_completed"
         assert h.provisioned_path.is_file(), f"first_boot deleted mark for state={mark_state!r}"
 
-        # install and rollback must remain refused while the mark exists.
+        # install, rollback, and activate must all refuse while the mark exists on slot B.
         bundle = h.build_bundle()
         with pytest.raises(SlotRefusalError) as exc_inst:
             sw.install(bundle)
@@ -1708,6 +1708,18 @@ class TestReview1DefectRegressions:
         with pytest.raises(SlotRefusalError) as exc_rb:
             sw.rollback()
         assert exc_rb.value.code == "provisioning_incomplete"
+        with pytest.raises(SlotRefusalError) as exc_act:
+            sw.activate()
+        assert exc_act.value.code == "slot_not_written"
+
+        # L4: status must NOT recommend `activate` when inactive slot is not `written`,
+        # and must instead name the ADR-0057 §2.6 remedy (write the medium again).
+        p_status = _run_cli_status(h, as_json=False)
+        assert p_status.returncode == 0, p_status.stderr
+        fb_lines = [ln for ln in p_status.stdout.splitlines() if ln.startswith("first_boot:")]
+        assert len(fb_lines) == 1, p_status.stdout
+        assert "activate" not in fb_lines[0], fb_lines[0]
+        assert "write the medium again" in fb_lines[0], fb_lines[0]
 
     def test_m3_io_error_while_arming_records_failure_in_mark_and_log(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1930,3 +1942,194 @@ class TestReview1DefectRegressions:
             disk, "root-a", "/etc/systemd/system/silvasonic-recorder@.service"
         )
         assert restored == unit_content
+
+
+@pytest.mark.unit
+class TestReviewRun1LowFindings:
+    """Tests for review_run1.md findings L1, L3, L4, L5, and L6 (per chief_1.md)."""
+
+    def test_l1_activate_io_error_records_failure_and_next_boot_does_not_arm(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """L1: OSError inside activate() leaves mark failed, logs once, next boot arms nothing."""
+        import errno
+
+        from silvasonic_slot import switcher as switcher_mod
+
+        h = _make_provisioned_harness(tmp_path / "l1-activate-enospc")
+        h.api_healthy = False
+        sw = h.make_switcher()
+
+        assert sw.first_boot()["result"] == "failed"
+        logs_after_first = len([e for e in sw.log() if e["result"] == "first_boot_failed"])
+        assert logs_after_first == 1
+        h.api_healthy = True
+
+        # Simulate ENOSPC when step 6 writes state.json inside _arm_trial().
+        real_write_state = switcher_mod.write_state_durable
+
+        def _fail_enospc(*args: Any, **kwargs: Any) -> None:
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        monkeypatch.setattr(switcher_mod, "write_state_durable", _fail_enospc)
+        with pytest.raises(OSError, match="No space left on device"):
+            sw.activate()
+
+        mark = json.loads(h.provisioned_path.read_text(encoding="utf-8"))
+        assert mark["state"] == "failed"
+        assert mark["failed_check"] == "arm_io_error"
+        fail_logs = [e for e in sw.log() if e["result"] == "first_boot_failed"]
+        assert len(fail_logs) == logs_after_first + 1
+        assert "arm_io_error" in fail_logs[-1]["reason"]
+
+        # Restore writes and simulate next plain boot: first-boot MUST NOT arm by itself.
+        monkeypatch.setattr(switcher_mod, "write_state_durable", real_write_state)
+        booted_a = h.boot_backend.simulate_boot()
+        assert booted_a.slot == "a" and booted_a.is_trial is False
+        assert sw.guard()["action"] == "steady"
+        assert sw.first_boot()["result"] == "already_stopped"
+        assert h.boot_backend.tryboot_armed is False
+
+    def test_l3_multiline_reason_flattened_to_one_line_in_mark_and_status(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """L3: multi-line tool output is flattened to one line in mark and `status`."""
+        from silvasonic_slot.switcher import SlotRefusalError
+
+        h = _make_provisioned_harness(tmp_path / "l3-multiline")
+        sw = h.make_switcher()
+
+        multiline_msg = (
+            "failed to mount root-b (ro): mount: /run/silvasonic-slot/mnt-root-b: wrong fs type.\n"
+            "       dmesg(1) may have more information after failed mount system call.\r\n"
+        )
+
+        def _fail_mount(*_args: Any, **_kwargs: Any) -> Any:
+            raise SlotRefusalError("slot_mount_failed", multiline_msg)
+
+        monkeypatch.setattr(sw, "_mount_slot_root", _fail_mount)
+        res = sw.first_boot()
+        assert res["result"] == "failed"
+
+        # Stored mark must contain a single-line failure_reason with no CR or LF.
+        mark_doc = json.loads(h.provisioned_path.read_text(encoding="utf-8"))
+        assert "\n" not in mark_doc["failure_reason"]
+        assert "\r" not in mark_doc["failure_reason"]
+        assert "wrong fs type." in mark_doc["failure_reason"]
+        assert "dmesg(1)" in mark_doc["failure_reason"]
+
+        # Plain `silvasonic-slot status` must emit the entire first_boot entry on ONE line.
+        p_plain = _run_cli_status(h, as_json=False)
+        assert p_plain.returncode == 0, p_plain.stderr
+        lines = p_plain.stdout.splitlines()
+        fb_lines = [ln for ln in lines if ln.startswith("first_boot:")]
+        assert len(fb_lines) == 1, p_plain.stdout
+        assert "dmesg(1)" in fb_lines[0]
+        assert "activate" in fb_lines[0]
+        assert len(lines) == 9, f"expected 8 slot lines + 1 first_boot line, got {lines!r}"
+
+        # Even if an existing mark on disk already contains embedded newlines, status stays 1 line.
+        mark_doc["failure_reason"] = "line one\nline two\r\nline three"
+        h.provisioned_path.write_text(json.dumps(mark_doc), encoding="utf-8")
+        p_existing = _run_cli_status(h, as_json=False)
+        assert p_existing.returncode == 0, p_existing.stderr
+        existing_lines = p_existing.stdout.splitlines()
+        assert len(existing_lines) == 9, existing_lines
+        fb_existing = next(ln for ln in existing_lines if ln.startswith("first_boot:"))
+        assert "line one line two line three" in fb_existing
+        assert "activate" in fb_existing
+
+    def test_l4_unreadable_mark_status_names_write_medium_again_not_activate(
+        self, tmp_path: Path
+    ) -> None:
+        """L4: an unreadable mark refuses activate and status recommends writing the medium."""
+        from silvasonic_slot.switcher import SlotRefusalError
+
+        h = _make_provisioned_harness(tmp_path / "l4-corrupt-mark")
+        h.provisioned_path.write_text("{corrupt\njson", encoding="utf-8")
+        sw = h.make_switcher()
+
+        with pytest.raises(SlotRefusalError) as exc:
+            sw.activate()
+        assert exc.value.code == "provisioned_mark_invalid"
+
+        p_plain = _run_cli_status(h, as_json=False)
+        assert p_plain.returncode == 0, p_plain.stderr
+        lines = p_plain.stdout.splitlines()
+        assert len(lines) == 9, lines
+        fb_line = next(ln for ln in lines if ln.startswith("first_boot:"))
+        assert "invalid" in fb_line
+        assert "activate" not in fb_line
+        assert "write the medium again" in fb_line
+
+    def test_l5_synced_clock_checks_recorder_status_age_while_unsynced_unchanged(
+        self, tmp_path: Path
+    ) -> None:
+        """L5: synced clock rejects stale Recorder status/segments on first-boot and activate."""
+        from silvasonic_slot.switcher import SlotRefusalError
+
+        now = dt.datetime(2026, 12, 24, 15, 0, 0, tzinfo=dt.UTC)
+        two_hours_ago = (now - dt.timedelta(hours=2)).timestamp()
+
+        # 1. Synced clock + stale status.json (both mtime and timestamp/last_segment_at 2 h old).
+        h_stale = _make_provisioned_harness(tmp_path / "l5-synced-stale", with_recorder=False)
+        h_stale.clock_synced = True
+        h_stale.now_utc = now
+        h_stale.set_recorder("mic0", wall_s=two_hours_ago, segments_promoted=3)
+        status_file = h_stale.run_dir / "recorders" / "mic0" / "status.json"
+        os.utime(status_file, (two_hours_ago, two_hours_ago))
+
+        sw_stale = h_stale.make_switcher()
+        res_fb = sw_stale.first_boot()
+        assert res_fb["result"] == "failed"
+        assert res_fb["failed_check"] == "check1_recorder"
+        assert "status_stale" in res_fb["reason"]
+        assert h_stale.boot_backend.tryboot_armed is False
+
+        # activate() with synced clock and stale status (even fresh mtime, 2 h old segment) fails!
+        h_stale.set_recorder("mic0", wall_s=two_hours_ago, segments_promoted=3)
+        with pytest.raises(SlotRefusalError) as exc_act:
+            sw_stale.activate()
+        assert exc_act.value.code == "first_boot_acceptance_failed"
+        assert "check1_recorder" in str(exc_act.value)
+        assert h_stale.boot_backend.tryboot_armed is False
+
+        # 2. Unsynchronized clock: old timestamp still passes (unchanged without synced clock).
+        h_unsync = _make_provisioned_harness(tmp_path / "l5-unsynced-ok", with_recorder=False)
+        h_unsync.clock_synced = False
+        h_unsync.now_utc = now
+        h_unsync.set_recorder("mic0", wall_s=two_hours_ago, segments_promoted=3)
+        os.utime(
+            h_unsync.run_dir / "recorders" / "mic0" / "status.json",
+            (two_hours_ago, two_hours_ago),
+        )
+        res_unsync = h_unsync.make_switcher().first_boot()
+        assert res_unsync["result"] == "trial_armed"
+
+    def test_l6_synced_clock_stepped_backwards_with_mark_still_rejects_old_segment(
+        self, tmp_path: Path
+    ) -> None:
+        """L6: with mark present and synced clock stepped backwards, old segment is rejected."""
+        h = _make_provisioned_harness(tmp_path / "l6-synced-backwards", with_recorder=False)
+        h.clock_synced = True
+        arm_time = dt.datetime(2026, 12, 24, 12, 0, 30, tzinfo=dt.UTC)
+        h.now_utc = arm_time
+        h.set_recorder("mic0", wall_s=arm_time.timestamp(), segments_promoted=1)
+        sw = h.make_switcher()
+
+        assert sw.first_boot()["result"] == "trial_armed"
+        assert h.provisioned_path.is_file()
+
+        booted_b = h.boot_backend.simulate_boot()
+        assert booted_b.slot == "b" and booted_b.is_trial is True
+        assert sw.guard()["action"] == "trial_started"
+
+        # Synchronized clock is behind arm_time (now_utc < boot_wall_s) with an old segment:
+        # must NOT clamp boot_wall_s to 0.0 when clock_synced is True!
+        earlier = arm_time - dt.timedelta(hours=1)
+        h.now_utc = earlier
+        h.set_recorder("mic0", wall_s=earlier.timestamp(), segments_promoted=1)
+        conf = sw.confirm()
+        assert conf["result"] == "failed"
+        assert conf["failed_check"] == "check1_recorder"
+        assert "recorder_segment_older_than_switch" in conf["reason"]

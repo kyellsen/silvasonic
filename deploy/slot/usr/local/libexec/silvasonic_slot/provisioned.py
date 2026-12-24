@@ -58,6 +58,14 @@ class ProvisionedMarkError(RuntimeError):
     """Raised when ``update/provisioned.json`` exists but cannot be parsed or validated."""
 
 
+def sanitize_single_line(text: str | None) -> str | None:
+    """Collapse line breaks and excess whitespace into a single clean line."""
+    if text is None:
+        return None
+    cleaned = " ".join(text.split())
+    return cleaned or None
+
+
 @dataclass
 class ProvisionedMark:
     """Versioned first-boot acceptance mark stored at ``data/update/provisioned.json``."""
@@ -74,6 +82,11 @@ class ProvisionedMark:
     failed_at: str | None = None
     updated_at: str = ""
 
+    def __post_init__(self) -> None:
+        """Keep diagnostic fields single-line regardless of caller or tool output (L3)."""
+        self.failed_check = sanitize_single_line(self.failed_check)
+        self.failure_reason = sanitize_single_line(self.failure_reason)
+
     def to_dict(self) -> dict[str, Any]:
         """Serialize to a deterministic JSON-compatible dictionary."""
         return {
@@ -84,8 +97,8 @@ class ProvisionedMark:
             "slot_a_passed_at": self.slot_a_passed_at,
             "trial_armed_at": self.trial_armed_at,
             "trial_id": self.trial_id,
-            "failed_check": self.failed_check,
-            "failure_reason": self.failure_reason,
+            "failed_check": sanitize_single_line(self.failed_check),
+            "failure_reason": sanitize_single_line(self.failure_reason),
             "failed_at": self.failed_at,
             "updated_at": self.updated_at,
         }
@@ -245,29 +258,50 @@ def remove_provisioned_mark_durable(
         kill_hook(after_point)
 
 
-def format_first_boot_status_line(mark: ProvisionedMark | None, *, error: str | None = None) -> str:
-    """Format one human-readable status line describing first-boot provisioning state."""
+def format_first_boot_status_line(
+    mark: ProvisionedMark | None,
+    *,
+    error: str | None = None,
+    can_activate: bool = True,
+    in_trial: bool = False,
+) -> str:
+    """Format one single-line status summary describing first-boot provisioning state."""
     if error is not None or mark is None:
-        return f"invalid ({error or 'unreadable mark'})"
+        clean_err = sanitize_single_line(error) or "unreadable mark"
+        return f"invalid ({clean_err}); write the medium again"
+    remedy = (
+        "run 'silvasonic-slot activate' to complete" if can_activate else "write the medium again"
+    )
     if mark.state == "pending":
+        if can_activate:
+            return (
+                f"pending (awaiting first-boot acceptance, "
+                f"microphones_expected={mark.microphones_expected})"
+            )
         return (
-            f"pending (awaiting first-boot acceptance, "
-            f"microphones_expected={mark.microphones_expected})"
+            f"pending (microphones_expected={mark.microphones_expected}, "
+            "inactive slot not written); write the medium again"
         )
     if mark.state == "slot_a_passed":
-        return "slot_a_passed (slot a passed; run 'silvasonic-slot activate' to try slot b)"
+        if can_activate:
+            return "slot_a_passed (slot a passed; run 'silvasonic-slot activate' to try slot b)"
+        return "slot_a_passed (inactive slot not written); write the medium again"
     if mark.state == "trial_armed":
-        return "trial_armed (slot b trial armed)"
+        if in_trial or can_activate:
+            return "trial_armed (slot b trial armed)"
+        return "trial_armed (inactive slot not written); write the medium again"
     if mark.state == "failed":
         detail = _format_failure_detail(mark.failed_check, mark.failure_reason)
-        return f"failed ({detail}); run 'silvasonic-slot activate' to complete"
+        return f"failed ({detail}); {remedy}"
     detail = _format_failure_detail(mark.failed_check, mark.failure_reason)
-    return f"trial_unconfirmed ({detail}); run 'silvasonic-slot activate' to complete"
+    return f"trial_unconfirmed ({detail}); {remedy}"
 
 
 def _format_failure_detail(failed_check: str | None, failure_reason: str | None) -> str:
-    if failed_check and failure_reason:
-        if failure_reason.startswith(f"{failed_check}:"):
-            return failure_reason
-        return f"{failed_check}: {failure_reason}"
-    return failure_reason or failed_check or "not accepted"
+    clean_check = sanitize_single_line(failed_check)
+    clean_reason = sanitize_single_line(failure_reason)
+    if clean_check and clean_reason:
+        if clean_reason.startswith(f"{clean_check}:"):
+            return clean_reason
+        return f"{clean_check}: {clean_reason}"
+    return clean_reason or clean_check or "not accepted"
