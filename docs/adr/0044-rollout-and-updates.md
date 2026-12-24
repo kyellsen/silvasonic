@@ -325,7 +325,7 @@ Above the four stands the deadline, for a system in which everything is alive an
 | The root never appears | `panic=10` when the initramfs gives up; if it does not, the end of `watchdog.open_timeout` | 120 s and the watchdog's own timeout | the same |
 | The kernel panics | `panic=10` and the reboot it causes [F] | 10 s | the same |
 | The migration fails | the failed migration unit, through check 2 | the time it took to fail | boots the old slot; the Recorder recorded during the trial. The recover unit does nothing if the migration did not commit, and restores if it did ([ADR-0056 §2.4](0056-station-state-layout-for-ab-updates.md)) |
-| A Recorder is silent | check 1 | 120 s | boots the old slot and records there: about three minutes without recording with both boots (A-13) |
+| A Recorder is silent | check 1 | 120 s | boots the old slot and records there: about three minutes without recording with both boots (A-13). Measured in the VM on 2026-12-24 with `data` 60 s late: the reboot 185 s after the kernel's start |
 | The power is cut | the firmware: the flag is gone [F] | — | boots the old slot when power returns; in the middle of a migration the journal decides (ADR-0056 §2.3, §2.4) |
 | User space hangs | the runtime watchdog | 1 min | boots the old slot |
 | The confirmation never comes | the deadline timer | 600 s | boots the old slot |
