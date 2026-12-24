@@ -455,7 +455,7 @@ def cmd_vm_slots_faults() -> list[str]:
         "timeout=1500",
         "--durations=10",
         "--tb=short",
-        "-rP",
+        "-rfEP",
         "-v",
     ]
     if workers > 1:

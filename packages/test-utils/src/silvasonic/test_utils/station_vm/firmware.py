@@ -47,9 +47,11 @@ from silvasonic.test_utils.station_vm.assets.vm_boot_channel import (
     parse_reboot_arg,
 )
 from silvasonic.test_utils.station_vm.disk_io import (
+    GPT_TYPE_BASIC_DATA,
     FatError,
     FatFilesystem,
     PartitionEntry,
+    PartitionTable,
     open_disk_image,
     read_partition_table,
 )
@@ -491,6 +493,20 @@ def _walk_bootable_partitions(
     )
 
 
+def _as_the_firmware_counts(table: PartitionTable) -> list[PartitionEntry]:
+    """Return the partitions the Pi 5 firmware sees, under the numbers it gives them.
+
+    On a GPT it numbers the partitions of type "basic data" alone, from 1, in the order of
+    the table; every other type is passed over without a number. Observed in the firmware's
+    log on a Raspberry Pi 5 (bootloader of 2026-12-02).
+    """
+    ordered = sorted(table.partitions, key=lambda p: p.index)
+    if all(p.type_guid is None for p in ordered):
+        return ordered
+    seen = [p for p in ordered if (p.type_guid or "").lower() == GPT_TYPE_BASIC_DATA]
+    return [dataclasses.replace(p, index=n) for n, p in enumerate(seen, start=1)]
+
+
 def resolve_boot_plan(
     disk_path: Path,
     *,
@@ -507,7 +523,7 @@ def resolve_boot_plan(
     with open_disk_image(disk_path) as reader:
         table = read_partition_table(reader)
         fat_partitions: list[tuple[PartitionEntry, FatFilesystem]] = []
-        for entry in sorted(table.partitions, key=lambda p: p.index):
+        for entry in _as_the_firmware_counts(table):
             try:
                 fs = FatFilesystem(
                     reader, offset_bytes=entry.start_bytes, size_bytes=entry.size_bytes

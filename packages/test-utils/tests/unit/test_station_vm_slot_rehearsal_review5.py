@@ -210,9 +210,9 @@ class TestPostB54e721cReviewFindings:
         assert "write_f4_measurement_json" in src_10a
         assert "SILVASONIC_VM_F4_OUT" in src_10a
 
-        # Verify cmd_vm_slots_faults() carries -rP and actually surfaces stdout under -n 2!
+        # Verify cmd_vm_slots_faults() carries -rfEP and actually surfaces stdout under -n 2!
         cmd = test_runner.cmd_vm_slots_faults()
-        assert "-rP" in cmd, f"cmd_vm_slots_faults must include -rP to show passing prints: {cmd}"
+        assert "-rfEP" in cmd, f"-rfEP missing, passing prints would be lost: {cmd}"
 
         dummy = tmp_path / "test_dummy_m2.py"
         dummy.write_text(
@@ -240,7 +240,7 @@ class TestPostB54e721cReviewFindings:
                 "no:cacheprovider",
                 "--basetemp",
                 str(tmp_path / "bt"),
-                "-rP",
+                "-rfEP",
                 "-v",
             ],
             capture_output=True,

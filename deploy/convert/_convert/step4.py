@@ -15,6 +15,7 @@ from _convert.common import (
     atomic_write_bytes,
     fingerprint_from_table,
     require_copies_verified,
+    require_no_later_step_active_or_proven,
     require_step_proven,
     under_root,
     utc_now_iso,
@@ -294,15 +295,12 @@ def run_step4_rollback(
     """Restore saved cmdline.txt (in place, dir entry first when shrinking) and atomic fstab."""
     store = StateStore(state_dir)
     state = store.load()
+    require_no_later_step_active_or_proven(state, 4, action="roll back step 4")
     proc_mounts = under_root(root, "/proc/mounts")
     if memroot.is_device_mounted(boot_part_path, proc_mounts=proc_mounts):
         raise PreconditionError(
             f"refusing to write raw FAT32 sectors: {boot_part_path} is currently mounted "
             "(unmount /boot/firmware first)"
-        )
-    if state.get("steps", {}).get("5", {}).get("status") == "proven":
-        raise PreconditionError(
-            "cannot restore MBR PARTUUID boot entries while GPT is active; roll back step 5 first"
         )
 
     # Always inspect the LIVE disk partition table & fingerprint (never trust state alone, M3/M4)

@@ -284,7 +284,8 @@ def compute_target_layout(
 
     partitions = (
         TargetPartitionSpec(1, "bootsel", GUID_BASIC_DATA, p1_start, p1_size),
-        TargetPartitionSpec(2, "data", GUID_LINUX_FS, p2_start, p2_size),
+        # Typed as basic data although it holds ext4: see firmware_partition_number().
+        TargetPartitionSpec(2, "data", GUID_BASIC_DATA, p2_start, p2_size),
         TargetPartitionSpec(3, "boot-a", GUID_BASIC_DATA, p3_start, boot_sectors),
         TargetPartitionSpec(4, "boot-b", GUID_BASIC_DATA, p4_start, boot_sectors),
         TargetPartitionSpec(5, "root-a", GUID_LINUX_FS, p5_start, root_sectors),
@@ -576,6 +577,52 @@ def _pwrite_sync(fd: int, offset: int, data: bytes) -> None:
     while written < len(view):
         written += os.pwrite(fd, view[written:], offset + written)
     os.fsync(fd)
+
+
+def firmware_partition_number(table: DiskTable, number: int) -> int | None:
+    """Return the number under which the Pi 5 firmware knows GPT partition *number*.
+
+    The firmware counts only partitions of type "basic data" (seen in its own log on a
+    station: with a Linux type on partition 2 its partition 3 was ``boot-b``). ``reboot N``
+    and ``boot_partition=N`` mean ``boot-a`` and ``boot-b`` by 3 and 4 only while no
+    partition before them has another type.
+    """
+    counted = [
+        p.number
+        for p in sorted(table.partitions, key=lambda p: p.number)
+        if p.type_guid == GUID_BASIC_DATA
+    ]
+    return counted.index(number) + 1 if number in counted else None
+
+
+def rewrite_gpt_types(disk_path: Path, layout: TargetLayout, identifiers: GptIdentifiers) -> None:
+    """Write *layout* over a GPT that differs from it in partition types alone.
+
+    The backup copy goes first. Header and entries of the primary copy lie side by side
+    (LBA 1 onwards) and go in one write, so that no state between them reaches the disk.
+    """
+    sector_size = layout.sector_size
+    backup_header_lba = layout.total_sectors - 1
+    backup_entries_lba = backup_header_lba - layout.entry_array_sectors
+    entries_raw = _encode_gpt_entries(layout, identifiers)
+    crc = zlib.crc32(entries_raw[:GPT_ENTRIES_BYTES]) & 0xFFFFFFFF
+    backup_hdr = _encode_gpt_header(
+        layout,
+        identifiers,
+        crc,
+        my_lba=backup_header_lba,
+        alt_lba=1,
+        entries_lba=backup_entries_lba,
+    )
+    primary_hdr = _encode_gpt_header(
+        layout, identifiers, crc, my_lba=1, alt_lba=backup_header_lba, entries_lba=2
+    )
+    fd = os.open(str(disk_path), os.O_RDWR)
+    try:
+        _pwrite_sync(fd, backup_entries_lba * sector_size, entries_raw + backup_hdr)
+        _pwrite_sync(fd, sector_size, primary_hdr + entries_raw)
+    finally:
+        os.close(fd)
 
 
 def write_gpt_in_order(

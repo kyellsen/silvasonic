@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Silvasonic running-station A/B conversion tool (ADR-0044 §5.6, steps 0 to 5).
+"""Silvasonic running-station A/B conversion tool (ADR-0044 §5.6, steps 0 to 12).
 
 Standard library only; runs on Debian 13's system Python as root.
 Every mutating command prints what it will do first and writes only with ``--apply``.
-Laid out with a modular step registry so AB4b adds steps 6 to 12 cleanly.
 """
 
 from __future__ import annotations
@@ -27,12 +26,20 @@ from _convert import (  # noqa: E402
     gpt,
     login,
     memroot,
+    slot_bridge,
     step0,
     step1,
     step2,
     step3,
     step4,
     step5,
+    step6,
+    step7,
+    step8,
+    step9,
+    step10,
+    step11,
+    step12,
     thinning,
 )
 
@@ -50,6 +57,7 @@ def _cmd_step0(args: argparse.Namespace) -> int:
         root_part_path=Path(args.root_part),
         boot_part_path=Path(args.boot_part) if args.boot_part is not None else None,
         state_dir=args.state_dir,
+        keep_paths=args.keep,
         apply=args.apply,
         min_memory_mib=args.min_memory_mib,
     )
@@ -267,12 +275,22 @@ def _cmd_step3(args: argparse.Namespace) -> int:
             root_block_count=live_ext4.block_count,
         )
         step3.verify_disk_for_shrink(state, live_fp, layout.new_fs_blocks)
+        recordings_dir = common.under_root(args.root, "var/lib/silvasonic/recorder")
+        effective_keeps, used_recorded_keeps = common.merge_and_enforce_recorded_keeps(
+            state,
+            args.keep,
+            root_dir=args.root,
+            recorder_dir=recordings_dir,
+        )
+        if used_recorded_keeps:
+            total_k = len(effective_keeps.recording_entries) + len(effective_keeps.external_dirs)
+            print(f"Using {total_k} recorded --keep entry/entries from step 0 state.")
         res = thinning.run_thinning(
             root_part_path=Path(args.root_part),
-            recordings_dir=common.under_root(args.root, "var/lib/silvasonic/recorder"),
+            recordings_dir=recordings_dir,
             db_path=common.under_root(args.root, "var/lib/silvasonic/database/silvasonic.db"),
             new_block_count=layout.new_fs_blocks,
-            keep_paths=args.keep,
+            keep_paths=effective_keeps.all_resolved_paths,
             root=args.root,
             janitor_python=args.janitor_python,
             max_tail_bytes=args.max_tail_bytes,
@@ -391,6 +409,18 @@ def _cmd_step5(args: argparse.Namespace) -> int:
     return common.EXIT_OK
 
 
+def _cmd_step5_data_type(args: argparse.Namespace) -> int:
+    """Run or preview the correction of the type of ``data`` after step 5."""
+    common.ensure_root(args.allow_non_root)
+    if args.disk is None:
+        raise common.PreconditionError("--disk is required for step5-data-type")
+    res = step5.run_step5_data_type(
+        disk_path=Path(args.disk), state_dir=args.state_dir, apply=args.apply
+    )
+    print(json.dumps(res, indent=2, sort_keys=True))
+    return common.EXIT_OK
+
+
 def _cmd_step5_rollback(args: argparse.Namespace) -> int:
     """Run or preview Step 5 rollback (restore sector 0 first, clear GPT copies)."""
     common.ensure_root(args.allow_non_root)
@@ -400,6 +430,448 @@ def _cmd_step5_rollback(args: argparse.Namespace) -> int:
         disk_path=Path(args.disk),
         root_part_path=Path(args.root_part) if args.root_part is not None else None,
         state_dir=args.state_dir,
+        apply=args.apply,
+    )
+    if args.json:
+        print(json.dumps(res, indent=2, sort_keys=True))
+    return common.EXIT_OK
+
+
+def _cmd_step6(args: argparse.Namespace) -> int:
+    """Run or preview Step 6 (format boot-a, test-boot p3, write autoboot.txt, confirm)."""
+    common.ensure_root(args.allow_non_root)
+    if args.disk is None:
+        raise common.PreconditionError("--disk is required for step6")
+    disk = Path(args.disk)
+    boot_p1 = (
+        Path(args.boot_part)
+        if args.boot_part is not None
+        else slot_bridge.resolve_partition_device(disk, 1)
+    )
+    boot_a = (
+        Path(args.boot_a_part)
+        if args.boot_a_part is not None
+        else slot_bridge.resolve_partition_device(disk, 3)
+    )
+
+    if args.phase == "format":
+        res = step6.run_step6_format(
+            disk_path=disk,
+            boot_part_path=boot_p1,
+            boot_a_part_path=boot_a,
+            state_dir=args.state_dir,
+            root=args.root,
+            apply=args.apply,
+        )
+    elif args.phase == "test-boot":
+        res = step6.run_step6_test_boot(
+            disk_path=disk,
+            state_dir=args.state_dir,
+            boot_part_path=boot_p1,
+            trigger_reboot=not args.no_reboot,
+            apply=args.apply,
+        )
+    elif args.phase == "autoboot":
+        res = step6.run_step6_autoboot(
+            disk_path=disk,
+            state_dir=args.state_dir,
+            boot_part_path=boot_p1,
+            apply=args.apply,
+        )
+    else:
+        res = step6.run_step6_confirm(
+            disk_path=disk,
+            state_dir=args.state_dir,
+            boot_part_path=boot_p1,
+            apply=args.apply,
+        )
+    if args.json:
+        print(json.dumps(res, indent=2, sort_keys=True))
+    return common.EXIT_OK
+
+
+def _cmd_step6_rollback(args: argparse.Namespace) -> int:
+    """Run or preview Step 6 rollback (remove autoboot.txt from partition 1)."""
+    common.ensure_root(args.allow_non_root)
+    if args.disk is None:
+        raise common.PreconditionError("--disk is required for step6-rollback")
+    disk = Path(args.disk)
+    boot_p1 = (
+        Path(args.boot_part)
+        if args.boot_part is not None
+        else slot_bridge.resolve_partition_device(disk, 1)
+    )
+    res = step6.run_step6_rollback(
+        disk_path=disk,
+        state_dir=args.state_dir,
+        data_dir=args.data_dir or args.root,
+        boot_part_path=boot_p1,
+        apply=args.apply,
+    )
+    if args.json:
+        print(json.dumps(res, indent=2, sort_keys=True))
+    return common.EXIT_OK
+
+
+def _cmd_step7(args: argparse.Namespace) -> int:
+    """Run or preview Step 7 (stage slot B, host/ from persistence.tsv, models, state, R4)."""
+    common.ensure_root(args.allow_non_root)
+    if args.disk is None:
+        raise common.PreconditionError("--disk is required for step7")
+    disk = Path(args.disk)
+    boot_b = (
+        Path(args.boot_b_part)
+        if args.boot_b_part is not None
+        else slot_bridge.resolve_partition_device(disk, 4)
+    )
+    root_b = (
+        Path(args.root_b_part)
+        if args.root_b_part is not None
+        else slot_bridge.resolve_partition_device(disk, 6)
+    )
+    res = step7.run_step7(
+        root=args.root,
+        disk_path=disk,
+        boot_b_part_path=boot_b,
+        root_b_part_path=root_b,
+        bundle_path=args.bundle,
+        keyring_path=args.keyring,
+        state_dir=args.state_dir,
+        platform=args.platform,
+        persistence_path=args.persistence_tsv,
+        models_source_dir=args.models_dir,
+        allow_unweighted_io=args.allow_unweighted_io,
+        apply=args.apply,
+    )
+    if args.json:
+        print(json.dumps(res, indent=2, sort_keys=True))
+    return common.EXIT_OK
+
+
+def _cmd_step7_rollback(args: argparse.Namespace) -> int:
+    """Run or preview Step 7 rollback (remove links, host/, update/)."""
+    common.ensure_root(args.allow_non_root)
+    if args.disk is None:
+        raise common.PreconditionError("--disk is required for step7-rollback")
+    res = step7.run_step7_rollback(
+        root=args.root,
+        disk_path=Path(args.disk),
+        state_dir=args.state_dir,
+        apply=args.apply,
+    )
+    if args.json:
+        print(json.dumps(res, indent=2, sort_keys=True))
+    return common.EXIT_OK
+
+
+def _cmd_verify_slot_b(args: argparse.Namespace) -> int:
+    """Run R4 pre-activation verification on slot B."""
+    common.ensure_root(args.allow_non_root)
+    if args.disk is None and args.slot_b_root is None:
+        raise common.PreconditionError("--disk or --slot-b-root is required for verify-slot-b")
+    store = common.StateStore(args.state_dir)
+    if not store.exists():
+        raise common.PreconditionError(
+            "conversion state has no recorded step 7 model list (state.json missing); "
+            "run `step7 --apply` before `verify-slot-b`"
+        )
+    step7_rec = store.load().get("step7")
+    if not isinstance(step7_rec, dict) or not isinstance(step7_rec.get("models"), list):
+        raise common.PreconditionError(
+            "conversion state has no recorded step 7 model list (step 7 did not finish); "
+            "refusing to report verify-slot-b OK without verifying models"
+        )
+    models = step7_rec["models"]
+    if args.slot_b_root is not None:
+        findings = step7.verify_slot_b_ready(
+            root=args.root,
+            slot_b_root=args.slot_b_root,
+            models=models,
+            data_dir=args.data_dir or args.root,
+        )
+    else:
+        disk = Path(args.disk)
+        root_b = (
+            Path(args.root_b_part)
+            if args.root_b_part is not None
+            else slot_bridge.resolve_partition_device(disk, 6)
+        )
+        with slot_bridge.mount_partition(
+            root_b, fstype="ext4", mountpoint=step7.DEFAULT_ROOT_B_MOUNT, writable=False
+        ) as mnt:
+            findings = step7.verify_slot_b_ready(
+                root=args.root,
+                slot_b_root=mnt,
+                models=models,
+                data_dir=args.data_dir or args.root,
+            )
+    payload = {"ok": len(findings) == 0, "findings": [f.to_dict() for f in findings]}
+    if args.json:
+        print(json.dumps(payload, indent=2, sort_keys=True))
+    else:
+        if not findings:
+            print("Slot B pre-activation verification: OK")
+        for f in findings:
+            print(f"FINDING: {f.message}")
+    if findings:
+        raise common.PreconditionError(
+            f"slot B verification failed with {len(findings)} finding(s)"
+        )
+    return common.EXIT_OK
+
+
+def _cmd_step8(args: argparse.Namespace) -> int:
+    """Run or preview Step 8 firmware trials (control, plain, held, panic, no-root)."""
+    common.ensure_root(args.allow_non_root)
+    if args.phase == "check":
+        if args.trial != "held":
+            raise common.PreconditionError("--phase check is only valid with --trial held")
+        res = step8.run_step8_held_check(
+            data_dir=args.data_dir,
+            accept_script=args.accept_script,
+            apply=args.apply,
+        )
+    else:
+        if args.disk is None:
+            raise common.PreconditionError("--disk is required for step8")
+        disk = Path(args.disk)
+        boot_p1 = (
+            Path(args.boot_part)
+            if args.boot_part is not None
+            else slot_bridge.resolve_partition_device(disk, 1)
+        )
+        boot_b = (
+            Path(args.boot_b_part)
+            if args.boot_b_part is not None
+            else slot_bridge.resolve_partition_device(disk, 4)
+        )
+        root_b = (
+            Path(args.root_b_part)
+            if args.root_b_part is not None
+            else slot_bridge.resolve_partition_device(disk, 6)
+        )
+        if args.phase == "arm":
+            res = step8.run_step8_arm(
+                trial=args.trial,
+                root=args.root,
+                disk_path=disk,
+                boot_part_path=boot_p1,
+                boot_b_part_path=boot_b,
+                root_b_part_path=root_b,
+                state_dir=args.state_dir,
+                trigger_reboot=not args.no_reboot,
+                apply=args.apply,
+            )
+        else:
+            res = step8.run_step8_record(
+                trial=args.trial,
+                root=args.root,
+                disk_path=disk,
+                boot_part_path=boot_p1,
+                state_dir=args.state_dir,
+                apply=args.apply,
+            )
+    if args.json:
+        print(json.dumps(res, indent=2, sort_keys=True))
+    return common.EXIT_OK
+
+
+def _cmd_step9(args: argparse.Namespace) -> int:
+    """Run or preview Step 9 (clean rewrite + activate, or confirm on slot B)."""
+    common.ensure_root(args.allow_non_root)
+    if args.disk is None:
+        raise common.PreconditionError("--disk is required for step9")
+    disk = Path(args.disk)
+    boot_p1 = (
+        Path(args.boot_part)
+        if args.boot_part is not None
+        else slot_bridge.resolve_partition_device(disk, 1)
+    )
+    if args.phase == "activate":
+        if args.bundle is None or args.keyring is None:
+            raise common.PreconditionError(
+                "--bundle and --keyring are required for step9 --phase activate"
+            )
+        boot_b = (
+            Path(args.boot_b_part)
+            if args.boot_b_part is not None
+            else slot_bridge.resolve_partition_device(disk, 4)
+        )
+        root_b = (
+            Path(args.root_b_part)
+            if args.root_b_part is not None
+            else slot_bridge.resolve_partition_device(disk, 6)
+        )
+        res = step9.run_step9_activate(
+            root=args.root,
+            disk_path=disk,
+            boot_part_path=boot_p1,
+            boot_b_part_path=boot_b,
+            root_b_part_path=root_b,
+            bundle_path=args.bundle,
+            keyring_path=args.keyring,
+            state_dir=args.state_dir,
+            platform=args.platform,
+            allow_unweighted_io=args.allow_unweighted_io,
+            trigger_reboot=not args.no_reboot,
+            apply=args.apply,
+        )
+    else:
+        res = step9.run_step9_confirm(
+            disk_path=disk,
+            data_dir=args.data_dir,
+            boot_part_path=boot_p1,
+            state_dir=args.state_dir,
+            apply=args.apply,
+        )
+    if args.json:
+        print(json.dumps(res, indent=2, sort_keys=True))
+    return common.EXIT_OK
+
+
+def _cmd_step9_rollback(args: argparse.Namespace) -> int:
+    """Run or preview Step 9 one-command way back (autoboot.txt back to slot A)."""
+    common.ensure_root(args.allow_non_root)
+    if args.disk is None:
+        raise common.PreconditionError("--disk is required for step9-rollback")
+    disk = Path(args.disk)
+    boot_p1 = (
+        Path(args.boot_part)
+        if args.boot_part is not None
+        else slot_bridge.resolve_partition_device(disk, 1)
+    )
+    res = step9.run_step9_rollback(
+        disk_path=disk,
+        data_dir=args.data_dir,
+        boot_part_path=boot_p1,
+        state_dir=args.state_dir,
+        trigger_reboot=not args.no_reboot,
+        apply=args.apply,
+    )
+    if args.json:
+        print(json.dumps(res, indent=2, sort_keys=True))
+    return common.EXIT_OK
+
+
+def _cmd_step10(args: argparse.Namespace) -> int:
+    """Run or preview Step 10 pre/post conversion checks around switcher update into slot A."""
+    common.ensure_root(args.allow_non_root)
+    if args.disk is None:
+        raise common.PreconditionError("--disk is required for step10")
+    disk = Path(args.disk)
+    boot_p1 = (
+        Path(args.boot_part)
+        if args.boot_part is not None
+        else slot_bridge.resolve_partition_device(disk, 1)
+    )
+    if args.phase == "pre":
+        res = step10.run_step10_pre(
+            disk_path=disk,
+            data_dir=args.data_dir,
+            boot_part_path=boot_p1,
+            state_dir=args.state_dir,
+            apply=args.apply,
+        )
+    else:
+        res = step10.run_step10_post(
+            disk_path=disk,
+            data_dir=args.data_dir,
+            boot_part_path=boot_p1,
+            state_dir=args.state_dir,
+            apply=args.apply,
+        )
+    if args.json:
+        print(json.dumps(res, indent=2, sort_keys=True))
+    return common.EXIT_OK
+
+
+def _cmd_step10_rollback(args: argparse.Namespace) -> int:
+    """Run or preview Step 10 way back to today's system (delete autoboot.txt)."""
+    common.ensure_root(args.allow_non_root)
+    if args.disk is None:
+        raise common.PreconditionError("--disk is required for step10-rollback")
+    disk = Path(args.disk)
+    boot_p1 = (
+        Path(args.boot_part)
+        if args.boot_part is not None
+        else slot_bridge.resolve_partition_device(disk, 1)
+    )
+    res = step10.run_step10_rollback(
+        disk_path=disk,
+        data_dir=args.data_dir,
+        boot_part_path=boot_p1,
+        state_dir=args.state_dir,
+        apply=args.apply,
+    )
+    if args.json:
+        print(json.dumps(res, indent=2, sort_keys=True))
+    return common.EXIT_OK
+
+
+def _cmd_step11(args: argparse.Namespace) -> int:
+    """Run or preview Step 11 (retire today's system by atomic renames only)."""
+    common.ensure_root(args.allow_non_root)
+    if args.disk is None:
+        raise common.PreconditionError("--disk is required for step11")
+    disk = Path(args.disk)
+    boot_p1 = (
+        Path(args.boot_part)
+        if args.boot_part is not None
+        else slot_bridge.resolve_partition_device(disk, 1)
+    )
+    res = step11.run_step11(
+        disk_path=disk,
+        data_dir=args.data_dir,
+        boot_part_path=boot_p1,
+        state_dir=args.state_dir,
+        keep_paths=args.keep,
+        apply=args.apply,
+    )
+    if args.json:
+        print(json.dumps(res, indent=2, sort_keys=True))
+    return common.EXIT_OK
+
+
+def _cmd_step11_rollback(args: argparse.Namespace) -> int:
+    """Run or preview Step 11 rollback (restore legacy tree and re-exchange links)."""
+    common.ensure_root(args.allow_non_root)
+    if args.disk is None:
+        raise common.PreconditionError("--disk is required for step11-rollback")
+    disk = Path(args.disk)
+    boot_p1 = (
+        Path(args.boot_part)
+        if args.boot_part is not None
+        else slot_bridge.resolve_partition_device(disk, 1)
+    )
+    res = step11.run_step11_rollback(
+        disk_path=disk,
+        data_dir=args.data_dir,
+        boot_part_path=boot_p1,
+        state_dir=args.state_dir,
+        apply=args.apply,
+    )
+    if args.json:
+        print(json.dumps(res, indent=2, sort_keys=True))
+    return common.EXIT_OK
+
+
+def _cmd_step12(args: argparse.Namespace) -> int:
+    """Run or preview Step 12 (owner-confirmed removal of legacy-root/ and legacy-boot/)."""
+    common.ensure_root(args.allow_non_root)
+    if args.disk is None:
+        raise common.PreconditionError("--disk is required for step12")
+    disk = Path(args.disk)
+    boot_p1 = (
+        Path(args.boot_part)
+        if args.boot_part is not None
+        else slot_bridge.resolve_partition_device(disk, 1)
+    )
+    res = step12.run_step12(
+        disk_path=disk,
+        data_dir=args.data_dir,
+        boot_part_path=boot_p1,
+        state_dir=args.state_dir,
+        confirm_delete=args.confirm_delete,
         apply=args.apply,
     )
     if args.json:
@@ -470,6 +942,13 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=step0.DEFAULT_MIN_MEMORY_MIB,
         help=f"Minimum RAM in MiB for memory system (default: {step0.DEFAULT_MIN_MEMORY_MIB}).",
+    )
+    p_step0.add_argument(
+        "--keep",
+        type=Path,
+        action="append",
+        default=[],
+        help="Repeatable recording path or external top-level directory to keep.",
     )
     p_step0.set_defaults(func=_cmd_step0)
 
@@ -619,10 +1098,199 @@ def build_parser() -> argparse.ArgumentParser:
     p_step5 = sub.add_parser("step5", help="Step 5: write the 6-partition GPT in atomic order.")
     p_step5.set_defaults(func=_cmd_step5)
 
+    p_step5_type = sub.add_parser(
+        "step5-data-type",
+        help="Correct the type of data on a disk that an earlier version of step 5 wrote.",
+    )
+    p_step5_type.set_defaults(func=_cmd_step5_data_type)
+
     p_step5_rb = sub.add_parser(
         "step5-rollback", help="Step 5 way back: restore saved MBR first, then clear GPT."
     )
     p_step5_rb.set_defaults(func=_cmd_step5_rollback)
+
+    p_step6 = sub.add_parser(
+        "step6",
+        help="Step 6: today's system becomes slot A (format, test-boot, autoboot, confirm).",
+    )
+    p_step6.add_argument(
+        "--phase",
+        choices=("format", "test-boot", "autoboot", "confirm"),
+        required=True,
+        help="format | test-boot | autoboot | confirm",
+    )
+    p_step6.add_argument("--boot-a-part", type=Path, default=None, help="Partition 3 (boot-a).")
+    p_step6.add_argument("--no-reboot", action="store_true", help="Do not invoke reboot.")
+    p_step6.set_defaults(func=_cmd_step6)
+
+    p_step6_rb = sub.add_parser(
+        "step6-rollback", help="Step 6 way back: delete autoboot.txt from partition 1."
+    )
+    p_step6_rb.add_argument(
+        "--data-dir",
+        type=Path,
+        default=None,
+        help="Data root to check for Step 11 symlinks (default: --root).",
+    )
+    p_step6_rb.set_defaults(func=_cmd_step6_rollback)
+
+    p_step7 = sub.add_parser(
+        "step7", help="Step 7: stage slot B image, host/, links, models, state.json, and verify."
+    )
+    p_step7.add_argument("--bundle", type=Path, required=True, help="Signed slot bundle file.")
+    p_step7.add_argument("--keyring", type=Path, required=True, help="PEM signing keyring file.")
+    p_step7.add_argument(
+        "--platform", default="rpi5-arm64", help="Target platform (default: rpi5-arm64)."
+    )
+    p_step7.add_argument("--boot-b-part", type=Path, default=None, help="Partition 4 (boot-b).")
+    p_step7.add_argument("--root-b-part", type=Path, default=None, help="Partition 6 (root-b).")
+    p_step7.add_argument(
+        "--persistence-tsv", type=Path, default=None, help="Path to persistence.tsv."
+    )
+    p_step7.add_argument(
+        "--models-dir", type=Path, default=None, help="Optional source directory for models."
+    )
+    p_step7.add_argument(
+        "--allow-unweighted-io",
+        action="store_true",
+        help="Allow unweighted slot writes when IOWeight=50 systemd-run runner is unavailable.",
+    )
+    p_step7.set_defaults(func=_cmd_step7)
+
+    p_step7_rb = sub.add_parser(
+        "step7-rollback", help="Step 7 way back: remove symlinks, host/, and update/."
+    )
+    p_step7_rb.set_defaults(func=_cmd_step7_rollback)
+
+    p_verify_b = sub.add_parser(
+        "verify-slot-b", help="Run R4 pre-activation verification on slot B."
+    )
+    p_verify_b.add_argument("--root-b-part", type=Path, default=None, help="Partition 6 (root-b).")
+    p_verify_b.add_argument(
+        "--slot-b-root", type=Path, default=None, help="Mounted slot B root dir."
+    )
+    p_verify_b.add_argument(
+        "--data-dir", type=Path, default=None, help="Data root (default: --root)."
+    )
+    p_verify_b.set_defaults(func=_cmd_verify_slot_b)
+
+    p_step8 = sub.add_parser(
+        "step8", help="Step 8: firmware trials on slot B (control, plain, held, panic, no-root)."
+    )
+    p_step8.add_argument(
+        "--trial",
+        choices=("control", "plain", "held", "panic", "no-root"),
+        required=True,
+        help="Trial name (order: plain -> held -> panic -> no-root, plus control).",
+    )
+    p_step8.add_argument(
+        "--phase",
+        choices=("arm", "check", "record"),
+        required=True,
+        help=(
+            "arm (on today's system) | check (inside held trial) | record (back on today's system)."
+        ),
+    )
+    p_step8.add_argument("--boot-b-part", type=Path, default=None, help="Partition 4 (boot-b).")
+    p_step8.add_argument("--root-b-part", type=Path, default=None, help="Partition 6 (root-b).")
+    p_step8.add_argument(
+        "--data-dir", type=Path, default=Path("/data"), help="Data mount in held trial."
+    )
+    p_step8.add_argument(
+        "--accept-script",
+        type=Path,
+        default=step8.DEFAULT_ACCEPT_SCRIPT,
+        help="Path to accept_station.py for held --phase check.",
+    )
+    p_step8.add_argument("--no-reboot", action="store_true", help="Do not invoke reboot.")
+    p_step8.set_defaults(func=_cmd_step8)
+
+    p_step9 = sub.add_parser(
+        "step9", help="Step 9: clean rewrite of slot B from bundle, activate, and confirm."
+    )
+    p_step9.add_argument(
+        "--phase",
+        choices=("activate", "confirm"),
+        default="activate",
+        help="activate (rewrite+arm on today's system) | confirm (after slot B commits).",
+    )
+    p_step9.add_argument("--bundle", type=Path, default=None, help="Signed slot bundle file.")
+    p_step9.add_argument("--keyring", type=Path, default=None, help="PEM signing keyring file.")
+    p_step9.add_argument(
+        "--platform", default="rpi5-arm64", help="Target platform (default: rpi5-arm64)."
+    )
+    p_step9.add_argument("--boot-b-part", type=Path, default=None, help="Partition 4 (boot-b).")
+    p_step9.add_argument("--root-b-part", type=Path, default=None, help="Partition 6 (root-b).")
+    p_step9.add_argument("--data-dir", type=Path, default=Path("/data"), help="Data mount point.")
+    p_step9.add_argument(
+        "--allow-unweighted-io",
+        action="store_true",
+        help="Allow unweighted slot writes when IOWeight=50 systemd-run runner is unavailable.",
+    )
+    p_step9.add_argument("--no-reboot", action="store_true", help="Do not invoke reboot.")
+    p_step9.set_defaults(func=_cmd_step9)
+
+    p_step9_rb = sub.add_parser(
+        "step9-rollback", help="Step 9 one-command way back: autoboot.txt back to slot A."
+    )
+    p_step9_rb.add_argument(
+        "--data-dir", type=Path, default=Path("/data"), help="Data mount point."
+    )
+    p_step9_rb.add_argument("--no-reboot", action="store_true", help="Do not invoke reboot.")
+    p_step9_rb.set_defaults(func=_cmd_step9_rollback)
+
+    p_step10 = sub.add_parser(
+        "step10", help="Step 10: pre/post conversion checks around switcher update into slot A."
+    )
+    p_step10.add_argument(
+        "--phase",
+        choices=("pre", "post"),
+        required=True,
+        help="pre (on slot B) | post (on slot A).",
+    )
+    p_step10.add_argument("--data-dir", type=Path, default=Path("/data"), help="Data mount point.")
+    p_step10.set_defaults(func=_cmd_step10)
+
+    p_step10_rb = sub.add_parser(
+        "step10-rollback", help="Step 10 way back to today's system: delete autoboot.txt."
+    )
+    p_step10_rb.add_argument(
+        "--data-dir", type=Path, default=Path("/data"), help="Data mount point."
+    )
+    p_step10_rb.set_defaults(func=_cmd_step10_rollback)
+
+    p_step11 = sub.add_parser(
+        "step11", help="Step 11: retire today's system by atomic renameat2(RENAME_EXCHANGE)."
+    )
+    p_step11.add_argument("--data-dir", type=Path, default=Path("/data"), help="Data mount point.")
+    p_step11.add_argument(
+        "--keep",
+        type=Path,
+        action="append",
+        default=[],
+        help="Repeatable recording file/directory to move into kept/.",
+    )
+    p_step11.set_defaults(func=_cmd_step11)
+
+    p_step11_rb = sub.add_parser(
+        "step11-rollback", help="Step 11 way back: move everything back and re-exchange links."
+    )
+    p_step11_rb.add_argument(
+        "--data-dir", type=Path, default=Path("/data"), help="Data mount point."
+    )
+    p_step11_rb.set_defaults(func=_cmd_step11_rollback)
+
+    p_step12 = sub.add_parser(
+        "step12", help="Step 12: owner-confirmed removal of legacy-root/ and legacy-boot/."
+    )
+    p_step12.add_argument("--data-dir", type=Path, default=Path("/data"), help="Data mount point.")
+    p_step12.add_argument(
+        "--confirm-delete",
+        type=str,
+        default=None,
+        help="Exact confirmation string naming both directories and their byte sizes.",
+    )
+    p_step12.set_defaults(func=_cmd_step12)
 
     return parser
 
@@ -636,6 +1304,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     except common.ConvertError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return exc.exit_code
+    except Exception as exc:
+        if type(exc).__name__ in (
+            "SlotRefusalError",
+            "AutobootError",
+            "BootBackendError",
+            "BundleVerificationError",
+            "StateError",
+        ):
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return common.EXIT_PRECONDITION
+        raise
 
 
 if __name__ == "__main__":

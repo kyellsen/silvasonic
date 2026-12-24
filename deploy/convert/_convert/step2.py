@@ -27,6 +27,7 @@ from _convert.common import (
     emit_kill_point,
     fingerprint_from_table,
     require_copies_verified,
+    require_no_later_step_active_or_proven,
     require_step_proven,
     under_root,
     utc_now_iso,
@@ -634,7 +635,9 @@ def _migrate_uid_gid(
     store = StateStore(state_dir)
     state = store.load()
 
-    if not rollback:
+    if rollback:
+        require_no_later_step_active_or_proven(state, 2, action="roll back step 2")
+    else:
         require_copies_verified(state)
         require_step_proven(state, 1)
 
