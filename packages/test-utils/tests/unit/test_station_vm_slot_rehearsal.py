@@ -1161,3 +1161,36 @@ class TestNegativeBundlesAndEvaluators:
             ["e2fsck", "-fn", str(extracted)], capture_output=True, text=True, check=False
         )
         assert fsck2.returncode == 0, fsck2.stdout + fsck2.stderr
+
+    def test_r3_m1_expired_or_near_expiry_signing_cert_is_regenerated_and_busts_cache_key(
+        self, tmp_path: Path
+    ) -> None:
+        """Review 3 M1: expired or <7d-left cert is regenerated and changes the rehearsal key."""
+        from silvasonic.test_utils.station_vm.slot_rehearsal import compute_slot_rehearsal_key
+
+        key_dir = tmp_path / "keys"
+        # Seed a 1-day cert (valid now, but <7 days remaining; also catches 0-day / expired certs).
+        short_pair = ensure_ephemeral_signing_cert(key_dir, days=1)
+        old_key = compute_slot_rehearsal_key(
+            tmp_path, arch="amd64", bundle_key="b" * 16, cert_sha256=short_pair.cert_sha256
+        )
+
+        # Default call (days=30, min_remaining_days=7) must NOT reuse the expiring cert.
+        renewed = ensure_ephemeral_signing_cert(key_dir)
+        assert renewed.cert_sha256 != short_pair.cert_sha256
+        chk = subprocess.run(
+            ["openssl", "x509", "-in", str(renewed.cert_path), "-noout", "-checkend", "604800"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert chk.returncode == 0, chk.stdout + chk.stderr
+
+        new_key = compute_slot_rehearsal_key(
+            tmp_path, arch="amd64", bundle_key="b" * 16, cert_sha256=renewed.cert_sha256
+        )
+        assert new_key != old_key
+
+        # Immediate second call reuses the healthy 30-day cert.
+        reused = ensure_ephemeral_signing_cert(key_dir)
+        assert reused.cert_sha256 == renewed.cert_sha256
