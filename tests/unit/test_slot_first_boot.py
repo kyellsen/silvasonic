@@ -757,6 +757,7 @@ class TestR2FirstBootUnitAndCheck1:
 
         # Runs silvasonic-slot first-boot with the two existing timeout env vars + ADR-0020 QoS.
         assert any("silvasonic-slot first-boot" in cmd for cmd in svc_sec.get("ExecStart", []))
+        assert svc_sec.get("TimeoutStartSec", ["infinity"])[-1] == "infinity"
         envs = svc_sec.get("Environment", [])
         assert any("SILVASONIC_SLOT_RECORDING_TIMEOUT_S=120" in e for e in envs)
         assert any("SILVASONIC_SLOT_CONFIRM_TIMEOUT_S=600" in e for e in envs)
@@ -1076,11 +1077,19 @@ class TestR3FirstBootLifecycleAndPowerCuts:
         assert rb["target_slot"] == "a"
 
     def test_first_boot_kill_registry_covers_every_row_in_table(self) -> None:
-        from silvasonic_slot.switcher import FIRST_BOOT_WRITE_KILL_POINTS
+        from silvasonic_slot.switcher import (
+            FIRST_BOOT_WRITE_KILL_POINTS,
+            GUARD_WRITE_KILL_POINTS,
+        )
 
         tested_points = {row[0] for row in _POWER_CUT_ROWS}
-        missing = [pt for pt in FIRST_BOOT_WRITE_KILL_POINTS if pt not in tested_points]
-        assert not missing, f"FIRST_BOOT_WRITE_KILL_POINTS missing from test table: {missing}"
+        # guard.install_log.* is unreachable while install is refused under a provisioned mark.
+        reachable_guard_points = tuple(
+            pt for pt in GUARD_WRITE_KILL_POINTS if not pt.startswith("guard.install_log.")
+        )
+        expected_points = (*FIRST_BOOT_WRITE_KILL_POINTS, *reachable_guard_points)
+        missing = [pt for pt in expected_points if pt not in tested_points]
+        assert not missing, f"reachable write kill points missing from test table: {missing}"
 
     @pytest.mark.parametrize(
         ("kill_point", "phase", "expected"),
@@ -1618,3 +1627,297 @@ class TestR5NotEnoughMicsNoNetworkNoClock:
         c3 = sw3.confirm()
         assert c3["result"] == "failed"
         assert c3["failed_check"] == "check1_recorder"
+
+    def test_m1_without_mark_unsynced_backwards_clock_keeps_base_behavior(
+        self, tmp_path: Path
+    ) -> None:
+        """M1: without provisioned.json, an unsynced backwards clock still fails Check 1."""
+        h = _make_provisioned_harness(
+            tmp_path / "no-mark-backwards-clock",
+            microphones_expected=None,
+            with_recorder=False,
+        )
+        assert not h.provisioned_path.exists()
+        h.clock_synced = False
+        arm_time = dt.datetime(2026, 12, 24, 12, 0, 30, tzinfo=dt.UTC)
+        h.now_utc = arm_time
+        h.set_recorder("mic0", wall_s=arm_time.timestamp(), segments_promoted=1)
+        sw = h.make_switcher()
+
+        assert sw.activate()["target_slot"] == "b"
+        booted_b = h.boot_backend.simulate_boot()
+        assert booted_b.slot == "b" and booted_b.is_trial is True
+        assert sw.guard()["action"] == "trial_started"
+
+        # Clock returns one hour earlier on an ordinary (no-mark) update: must fail Check 1.
+        earlier = arm_time - dt.timedelta(hours=1)
+        h.now_utc = earlier
+        h.set_recorder("mic0", wall_s=earlier.timestamp(), segments_promoted=1)
+        conf = sw.confirm()
+        assert conf["result"] == "failed"
+        assert conf["failed_check"] == "check1_recorder"
+        assert "recorder_segment_older_than_switch" in conf["reason"]
+
+
+@pytest.mark.unit
+class TestReview1DefectRegressions:
+    """Regression tests for review_1 findings M2, M3, M4, and L1."""
+
+    @pytest.mark.parametrize(
+        "mark_state",
+        ["pending", "slot_a_passed", "trial_armed", "failed", "trial_unconfirmed"],
+    )
+    def test_m2_guard_and_first_boot_never_delete_mark_on_manual_autoboot_switch(
+        self, tmp_path: Path, mark_state: str
+    ) -> None:
+        """M2: manual autoboot.txt switch to slot B (state_followed_autoboot) must keep mark."""
+        from silvasonic_slot.switcher import SlotRefusalError
+
+        h = _make_provisioned_harness(
+            tmp_path / f"m2-manual-{mark_state}",
+            mark_state=mark_state,
+        )
+        h.boot_backend.seed_autoboot("b")
+        booted = h.boot_backend.simulate_boot()
+        assert booted.slot == "b" and booted.is_trial is False
+
+        sw = h.make_switcher()
+        g = sw.guard()
+        assert g["action"] == "state_followed_autoboot"
+        assert h.provisioned_path.is_file(), f"guard deleted mark for state={mark_state!r}"
+
+        # Running first-boot afterwards must ALSO not delete the mark without a real commit.
+        fb = sw.first_boot()
+        assert fb["result"] != "already_completed"
+        assert h.provisioned_path.is_file(), f"first_boot deleted mark for state={mark_state!r}"
+
+        # install and rollback must remain refused while the mark exists.
+        bundle = h.build_bundle()
+        with pytest.raises(SlotRefusalError) as exc_inst:
+            sw.install(bundle)
+        assert exc_inst.value.code == "provisioning_incomplete"
+        with pytest.raises(SlotRefusalError) as exc_rb:
+            sw.rollback()
+        assert exc_rb.value.code == "provisioning_incomplete"
+
+    def test_m3_io_error_while_arming_records_failure_in_mark_and_log(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """M3: missing boot-b or EIO while arming records failed mark + audit log, no loop."""
+        import errno
+
+        from silvasonic_slot import switcher as switcher_mod
+
+        # Subcase 1: boot-b partition file missing when arming.
+        h1 = _make_provisioned_harness(tmp_path / "m3-missing-boot-b")
+        h1.partitions["boot-b"].unlink()
+        sw1 = h1.make_switcher()
+
+        assert sw1.guard()["action"] == "steady"
+        res1 = sw1.first_boot()
+        assert res1["result"] == "failed"
+        assert res1["failed_check"] == "boot_partition_read_error"
+        assert h1.boot_backend.tryboot_armed is False
+        assert h1.boot_backend.reboot_events == []
+        mark1 = json.loads(h1.provisioned_path.read_text(encoding="utf-8"))
+        assert mark1["state"] == "failed"
+        assert mark1["failed_check"] == "boot_partition_read_error"
+        fail_logs1 = [e for e in sw1.log() if e["result"] == "first_boot_failed"]
+        assert len(fail_logs1) == 1
+        assert "boot_partition_read_error" in fail_logs1[0]["reason"]
+        # Next plain boot must NOT repeat acceptance or arm by itself.
+        assert sw1.first_boot()["result"] == "already_stopped"
+
+        # Subcase 2: EIO while reading boot-b during hash_partition_prefix.
+        h2 = _make_provisioned_harness(tmp_path / "m3-eio-boot-b")
+
+        def _raise_eio(_path: Path, _size: int) -> str:
+            raise OSError(errno.EIO, "simulated media read error")
+
+        monkeypatch.setattr(switcher_mod, "hash_partition_prefix", _raise_eio)
+        sw2 = h2.make_switcher()
+        res2 = sw2.first_boot()
+        assert res2["result"] == "failed"
+        assert res2["failed_check"] == "boot_partition_read_error"
+        mark2 = json.loads(h2.provisioned_path.read_text(encoding="utf-8"))
+        assert mark2["state"] == "failed"
+        assert mark2["failed_check"] == "boot_partition_read_error"
+        assert any(
+            e["result"] == "first_boot_failed" and "boot_partition_read_error" in e["reason"]
+            for e in sw2.log()
+        )
+
+    def test_m4_refused_activate_preserves_failure_and_next_boot_does_not_auto_arm(
+        self, tmp_path: Path
+    ) -> None:
+        """M4: refused activate records failure so the next plain boot never arms by itself."""
+        from silvasonic_slot.switcher import SlotRefusalError
+
+        h = _make_provisioned_harness(tmp_path / "m4-refused-activate")
+        h.api_healthy = False
+        sw = h.make_switcher()
+
+        # First boot fails on API health.
+        assert sw.first_boot()["result"] == "failed"
+        h.api_healthy = True
+
+        # Corrupt boot-b so _arm_trial refuses after slot-A acceptance passes inside activate().
+        good_boot_b = h.partitions["boot-b"].read_bytes()
+        bad_boot_b = bytearray(good_boot_b)
+        bad_boot_b[0] ^= 0xFF
+        h.partitions["boot-b"].write_bytes(bytes(bad_boot_b))
+
+        with pytest.raises(SlotRefusalError) as exc:
+            sw.activate()
+        assert exc.value.code == "boot_partition_hash_mismatch"
+        assert h.boot_backend.tryboot_armed is False
+
+        # Mark must record failed with the refusal code (NOT slot_a_passed!) and log it.
+        mark = json.loads(h.provisioned_path.read_text(encoding="utf-8"))
+        assert mark["state"] == "failed"
+        assert mark["failed_check"] == "boot_partition_hash_mismatch"
+        assert any(
+            e["result"] == "first_boot_failed" and "boot_partition_hash_mismatch" in e["reason"]
+            for e in sw.log()
+        )
+        p_status = _run_cli_status(h, as_json=False)
+        assert "failed" in p_status.stdout and "boot_partition_hash_mismatch" in p_status.stdout
+
+        # Repair boot-b and simulate next plain boot: first-boot MUST NOT arm by itself!
+        h.partitions["boot-b"].write_bytes(good_boot_b)
+        booted_a = h.boot_backend.simulate_boot()
+        assert booted_a.slot == "a" and booted_a.is_trial is False
+        assert sw.guard()["action"] == "steady"
+        fb = sw.first_boot()
+        assert fb["result"] == "already_stopped"
+        assert h.boot_backend.tryboot_armed is False
+
+    def test_l1_cli_first_boot_exit_codes_and_real_binary_wiring(self, tmp_path: Path) -> None:
+        """L1: cli.main(['first-boot']) exits 1 on failure, 0 when stopped/no-mark; real binary."""
+        import argparse
+        import contextlib
+        import io
+        from unittest import mock
+
+        from silvasonic_slot import cli
+        from silvasonic_slot.switcher import SlotSwitcher
+
+        def _run_cli_first_boot(harness: _ProvisionedHarness) -> tuple[int, str]:
+            def _builder(args: argparse.Namespace) -> SlotSwitcher:
+                _ = args
+                sw: SlotSwitcher = harness.make_switcher()
+                return sw
+
+            buf = io.StringIO()
+            with (
+                mock.patch.object(cli, "_build_default_switcher", side_effect=_builder),
+                contextlib.redirect_stdout(buf),
+            ):
+                rc = cli.main(["--json", "first-boot"])
+            return rc, buf.getvalue()
+
+        # 1. Failing acceptance -> EXIT_ERROR (1) so systemd marks the unit failed.
+        h_fail = _make_provisioned_harness(tmp_path / "l1-fail")
+        h_fail.api_healthy = False
+        rc_fail, out_fail = _run_cli_first_boot(h_fail)
+        assert rc_fail == cli.EXIT_ERROR
+        assert json.loads(out_fail)["result"] == "failed"
+
+        # 2. Already stopped (failed mark on subsequent boot) -> EXIT_OK (0).
+        rc_stopped, out_stopped = _run_cli_first_boot(h_fail)
+        assert rc_stopped == cli.EXIT_OK
+        assert json.loads(out_stopped)["result"] == "already_stopped"
+
+        # 3. No mark -> EXIT_OK (0).
+        h_none = _make_provisioned_harness(tmp_path / "l1-none", microphones_expected=None)
+        rc_none, out_none = _run_cli_first_boot(h_none)
+        assert rc_none == cli.EXIT_OK
+        assert json.loads(out_none)["result"] == "no_provisioned_mark"
+
+        # 4. Real silvasonic-slot binary wiring on a trial device tree -> EXIT_OK, not_a_plain_boot.
+        dt_root = tmp_path / "l1-dt"
+        dt_boot = dt_root / "chosen" / "bootloader"
+        dt_boot.mkdir(parents=True)
+        (dt_boot / "partition").write_bytes(struct.pack(">I", 4))
+        (dt_boot / "tryboot").write_bytes(struct.pack(">I", 1))
+        env = dict(os.environ)
+        env["SILVASONIC_SLOT_DT_ROOT"] = str(dt_root)
+        proc = subprocess.run(
+            [sys.executable, str(SLOT_BIN), "--json", "first-boot"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert json.loads(proc.stdout) == {"result": "not_a_plain_boot", "slot": "b"}
+
+    def test_m5_vm_n9_mask_and_unmask_restores_recorder_unit_file(self, tmp_path: Path) -> None:
+        """M5: masking and unmasking silvasonic-recorder@.service preserves the real unit file."""
+        import importlib.util
+
+        from silvasonic.test_utils.station_vm import read_ext4_file_optional
+
+        vm_mod_path = ROOT / "tests" / "vm" / "test_slot_first_boot.py"
+        spec = importlib.util.spec_from_file_location("_vm_test_slot_first_boot", vm_mod_path)
+        assert spec is not None and spec.loader is not None
+        vm_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(vm_mod)
+
+        # Build a tiny sparse GPT disk image with one 4 MiB ext4 `root-a` partition.
+        stage = tmp_path / "root-a-stage"
+        unit_rel = Path("etc/systemd/system/silvasonic-recorder@.service")
+        unit_content = b"[Unit]\nDescription=Test Recorder\n[Service]\nExecStart=/bin/true\n"
+        (stage / unit_rel).parent.mkdir(parents=True)
+        (stage / unit_rel).write_bytes(unit_content)
+
+        part_img = tmp_path / "root-a.ext4"
+        with part_img.open("wb") as fh:
+            fh.truncate(4 * 1024 * 1024)
+        subprocess.run(
+            ["mke2fs", "-q", "-t", "ext4", "-d", str(stage), str(part_img)],
+            check=True,
+            capture_output=True,
+        )
+
+        disk = tmp_path / "m5-disk.raw"
+        with disk.open("wb") as fh:
+            fh.truncate(8 * 1024 * 1024)
+        sfdisk_script = (
+            "label: gpt\n"
+            "unit: sectors\n"
+            "start=2048, size=8192, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name=root-a\n"
+        )
+        subprocess.run(
+            ["sfdisk", "--quiet", str(disk)],
+            input=sfdisk_script.encode("ascii"),
+            check=True,
+            capture_output=True,
+        )
+        with disk.open("r+b") as dst, part_img.open("rb") as src:
+            dst.seek(2048 * 512)
+            dst.write(src.read())
+
+        saved = vm_mod.mask_recorder_unit_on_disk(disk, "root-a")
+        assert saved == unit_content
+        # Masked symlink points to /dev/null (no longer readable as a regular unit file).
+        stat_masked = subprocess.run(
+            [
+                "debugfs",
+                "-R",
+                "stat /etc/systemd/system/silvasonic-recorder@.service",
+                f"{disk}?offset={2048 * 512}",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        assert "Type: symlink" in stat_masked
+        assert "/dev/null" in stat_masked
+
+        # Unmasking restores the exact original unit file bytes as a regular file!
+        vm_mod.unmask_recorder_unit_on_disk(disk, "root-a", saved)
+        restored = read_ext4_file_optional(
+            disk, "root-a", "/etc/systemd/system/silvasonic-recorder@.service"
+        )
+        assert restored == unit_content
