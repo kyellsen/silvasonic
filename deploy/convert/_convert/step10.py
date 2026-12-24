@@ -152,6 +152,7 @@ def run_step10_pre(
     boot_a_part_path: Path | None = None,
     root_a_part_path: Path | None = None,
     bootsel_mount_dir: Path | None = None,
+    proc_mounts: Path | None = None,
     dt_root: Path | None = None,
     slot_lib_dir: Path | None = None,
     apply: bool = False,
@@ -186,11 +187,12 @@ def run_step10_pre(
         )
 
     # Check slot A partitions are unmounted and safe to overwrite
+    mounts_file = proc_mounts if proc_mounts is not None else Path("/proc/mounts")
     for label, part in (
         ("boot-a", boot_a_part_path or slot_bridge.resolve_partition_device(disk_path, 3)),
         ("root-a", root_a_part_path or slot_bridge.resolve_partition_device(disk_path, 5)),
     ):
-        if memroot.is_device_mounted(part):
+        if memroot.is_device_mounted(part, proc_mounts=mounts_file):
             raise PreconditionError(
                 f"refusing step 10 pre-check: {label} ({part}) is currently mounted"
             )
@@ -378,10 +380,25 @@ def run_step10_rollback(
         if after_other != before_other:
             raise PreconditionError("unexpected change to legacy boot files on partition 1")
 
+    now_rb = utc_now_iso()
     state["steps"]["10"] = {
         "status": "rolled_back",
-        "rolled_back_at": utc_now_iso(),
+        "rolled_back_at": now_rb,
     }
+    # M1b: deleting autoboot.txt returns the station to partition 1 (today's system) and
+    # leaves slot B and image slot A inactive. Invalidate Steps 6, 8, and 9 so unwinding
+    # via step7-rollback -> step5-rollback has no dead end (Step 7 stays proven until
+    # step7-rollback removes symlinks, host/, and update/).
+    for superseded in ("6", "8", "9"):
+        entry = state.get("steps", {}).get(superseded)
+        if isinstance(entry, dict) and entry.get("status") in ("proven", "in_progress"):
+            state["steps"][superseded] = {
+                "status": "invalidated",
+                "invalidated_by_rollback_of": 10,
+                "invalidated_at": now_rb,
+            }
+    if isinstance(state.get("step6"), dict):
+        state["step6"]["phase"] = "rolled_back"
     invalidate_steps_after(state, 10)
     store.save(state, hook=hook)
     return {"status": "rolled_back", "autoboot_removed": removed}

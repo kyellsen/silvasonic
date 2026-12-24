@@ -547,9 +547,9 @@ def _map_slot_path_to_data(data_root: Path, slot_path: str) -> Path:
 
 def _collect_unit_credential_requirements(
     slot_b_root: Path, data_root: Path
-) -> list[tuple[str, str]]:
-    """Return ``[(unit_name, slot_path)]`` for credentials and required env files of slot B."""
-    reqs: list[tuple[str, str]] = []
+) -> list[tuple[str, str, bool]]:
+    """Return ``[(unit_name, slot_path, is_secret)]`` for credentials and required env files."""
+    reqs: list[tuple[str, str, bool]] = []
     seen: set[tuple[str, str]] = set()
     for base_rel in ("etc/systemd/system", "usr/lib/systemd/system"):
         base = slot_b_root / base_rel
@@ -562,8 +562,7 @@ def _collect_unit_credential_requirements(
                 continue
             text = p.read_text(encoding="utf-8", errors="replace")
             conditions: list[str] = []
-            creds: list[str] = []
-            env_files: list[str] = []
+            entries: list[tuple[str, bool]] = []
             for raw in text.splitlines():
                 line = raw.strip()
                 if not line or line.startswith(("#", ";")) or "=" not in line:
@@ -573,12 +572,14 @@ def _collect_unit_credential_requirements(
                     conditions.append(v)
                 elif k in ("LoadCredential", "LoadCredentialEncrypted") and ":" in v:
                     _cred_name, cred_path = v.split(":", 1)
-                    creds.append(cred_path.strip())
+                    entries.append((cred_path.strip(), True))
                 elif k == "EnvironmentFile" and v and not v.startswith("-"):
-                    env_files.append(v)
+                    # Non-secret EnvironmentFiles such as fleet.env are written 0640 root:station
+                    # by migrate_station.py; gateway.env holds Caddy login hash and stays 0600 (M2).
+                    entries.append((v, v.endswith("/gateway.env")))
                 elif k == "EnvironmentFile" and v.endswith("/gateway.env"):
                     # Caddy gateway.env is required on every Stage 2 station (accept_station.py)
-                    env_files.append(v.lstrip("-"))
+                    entries.append((v.lstrip("-"), True))
 
             # Skip units gated off by ConditionPathExists that is not satisfied on this station
             gated_off = False
@@ -593,11 +594,11 @@ def _collect_unit_credential_requirements(
                 continue
 
             unit_label = p.parent.name if p.name.endswith(".conf") else p.name
-            for target in (*creds, *env_files):
+            for target, is_secret in entries:
                 key = (unit_label, target)
                 if key not in seen:
                     seen.add(key)
-                    reqs.append(key)
+                    reqs.append((unit_label, target, is_secret))
     return reqs
 
 
@@ -746,15 +747,18 @@ def verify_slot_b_ready(
         )
 
     # 4. Every credential loaded by slot B's units exists at its new place under data/
-    for unit_name, slot_path in _collect_unit_credential_requirements(slot_b_root, data_root):
+    for unit_name, slot_path, is_secret in _collect_unit_credential_requirements(
+        slot_b_root, data_root
+    ):
         phys = _map_slot_path_to_data(data_root, slot_path)
+        expected_mode_str = "0600" if is_secret else "0640"
         if not phys.is_file():
             findings.append(
                 VerificationFinding(
                     code="credential_missing",
                     missing=f"credential/env {slot_path} loaded by {unit_name} missing at {phys}",
                     action=(
-                        f"Create or restore {slot_path} (mode 0600, owned by root:root) "
+                        f"Create or restore {slot_path} (mode {expected_mode_str}) "
                         "under /etc/silvasonic before activating slot B."
                     ),
                 )
@@ -770,7 +774,8 @@ def verify_slot_b_ready(
                 )
             )
         mode = stat.S_IMODE(st.st_mode)
-        if mode & 0o077:
+        forbidden_mask = 0o077 if is_secret else 0o027
+        if mode & forbidden_mask:
             findings.append(
                 VerificationFinding(
                     code="credential_mode",
@@ -778,7 +783,7 @@ def verify_slot_b_ready(
                         f"credential/env {slot_path} has overly permissive mode {oct(mode)} "
                         f"(loaded by {unit_name})"
                     ),
-                    action=f"Run `chmod 0600 {phys}` so group/other cannot read credentials.",
+                    action=f"Run `chmod {expected_mode_str} {phys}` to restrict permissions.",
                 )
             )
 
@@ -1106,6 +1111,21 @@ def run_step7(
     bundle_mod = slot_bridge.load_slot_module("bundle", slot_lib_dir=slot_lib_dir)
     state_mod = slot_bridge.load_slot_module("state", slot_lib_dir=slot_lib_dir)
     switcher_mod = slot_bridge.load_slot_module("switcher", slot_lib_dir=slot_lib_dir)
+
+    # L12: also refuse when data/update/state.json already marks slot B / an image slot active
+    # (catches running step 7 from slot B even when no device tree is readable on the host).
+    slot_st_pre = state_mod.read_state(root / "update" / "state.json")
+    if slot_st_pre is not None and (
+        slot_st_pre.confirmed_slot == "b"
+        or slot_st_pre.slots["a"].kind == "image"
+        or slot_st_pre.pending_trial is not None
+    ):
+        raise PreconditionError(
+            f"refusing step 7: slot state shows slot B or an image slot is active "
+            f"(confirmed_slot={slot_st_pre.confirmed_slot!r}, "
+            f"slot_a.kind={slot_st_pre.slots['a'].kind!r}, "
+            f"pending_trial={slot_st_pre.pending_trial is not None}); roll back first"
+        )
 
     try:
         manifest = bundle_mod.verify_and_read_bundle(
@@ -1619,13 +1639,18 @@ def run_step7_rollback(
     table = gpt.parse_disk_table(disk_path, sector_size=sector_size)
     verify_disk_fingerprint(state, fingerprint_from_table(disk_path, table))
 
-    # L7: inspect switcher state & live DT — never delete links/host/update under a committed slot!
+    # L7 & M1b: inspect switcher state & live DT — never delete links/host/update under a
+    # committed/running image slot! After step10-rollback has already deleted autoboot.txt
+    # (returning the station to partition 1), allow step7-rollback when booted on partition 1.
+    step10_rolled_back = state.get("steps", {}).get("10", {}).get("status") == "rolled_back"
     state_mod = slot_bridge.load_slot_module("state", slot_lib_dir=slot_lib_dir)
     slot_st = state_mod.read_state(root / "update" / "state.json")
     if slot_st is not None and (
-        slot_st.confirmed_slot == "b"
-        or slot_st.slots["a"].kind == "image"
-        or slot_st.pending_trial is not None
+        slot_st.pending_trial is not None
+        or (
+            not step10_rolled_back
+            and (slot_st.confirmed_slot == "b" or slot_st.slots["a"].kind == "image")
+        )
     ):
         raise PreconditionError(
             f"refusing step7-rollback: slot state shows slot B or an image slot is active "
@@ -1638,6 +1663,11 @@ def run_step7_rollback(
     )
     if dt_available:
         booted_part, is_trial = slot_bridge.read_raw_dt_boot_info(dt_root)
+        if step10_rolled_back and (booted_part != 1 or is_trial):
+            raise PreconditionError(
+                f"refusing step7-rollback after step10-rollback while booted on partition "
+                f"{booted_part} (tryboot={is_trial}); reboot into partition 1 first"
+            )
         if booted_part == 4 or is_trial:
             raise PreconditionError(
                 f"refusing step7-rollback while running in slot B / trial "

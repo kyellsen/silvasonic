@@ -160,10 +160,12 @@ class TestReview6MediumFindings:
         fleet_tok.write_text("sft_test_token_123456\n", encoding="utf-8")
         fleet_tok.chmod(0o600)
 
+        common = _import_convert("_convert.common")
+        models = common.StateStore(fx["state_dir"]).load()["step7"]["models"]
         findings = step7.verify_slot_b_ready(
             root=fx["root"],
             slot_b_root=fx["slot_b_root"],
-            models=fx["models"],
+            models=models,
             data_dir=fx["root"],
             owner_fn=fx["fs_ops"].get_owner,
         )
@@ -174,7 +176,7 @@ class TestReview6MediumFindings:
         f_world = step7.verify_slot_b_ready(
             root=fx["root"],
             slot_b_root=fx["slot_b_root"],
-            models=fx["models"],
+            models=models,
             data_dir=fx["root"],
             owner_fn=fx["fs_ops"].get_owner,
         )
@@ -186,7 +188,7 @@ class TestReview6MediumFindings:
         f_secret = step7.verify_slot_b_ready(
             root=fx["root"],
             slot_b_root=fx["slot_b_root"],
-            models=fx["models"],
+            models=models,
             data_dir=fx["root"],
             owner_fn=fx["fs_ops"].get_owner,
         )
@@ -268,6 +270,11 @@ class TestReview6MediumFindings:
             # Adjust to Step 9 proven (slot B confirmed, autoboot=valid_b, DT=p4)
             st = common.StateStore(fx["state_dir"]).load()
             st["steps"].pop("10", None)
+            st["step6"] = {
+                "boot_files": {
+                    "config.txt": common.sha256_file(fx["bootsel_dir"] / "config.txt"),
+                }
+            }
             common.StateStore(fx["state_dir"]).save(st)
             autoboot_mod.repair_autoboot_file(fx["bootsel_dir"] / "autoboot.txt", "b")
             sst = state_mod.read_state(fx["data_dir"] / "update/state.json")
@@ -367,6 +374,13 @@ class TestReview6MediumFindings:
 
         # 3. step10 --phase post refusals (wrong partition, unconfirmed slot A, wrong autoboot, p1)
         fx_post = _make_step10_proven_layout(tmp_path / "m4_post")
+        st_post = common.StateStore(fx_post["state_dir"]).load()
+        st_post["step6"] = {
+            "boot_files": {
+                "config.txt": common.sha256_file(fx_post["bootsel_dir"] / "config.txt"),
+            }
+        }
+        common.StateStore(fx_post["state_dir"]).save(st_post)
         _write_dt(fx_post["dt_root"], partition=4, tryboot=0)
         with pytest.raises(common.PreconditionError, match="partition 3"):
             step10.run_step10_post(
@@ -442,7 +456,8 @@ class TestReview6LowFindings:
                 apply=True,
                 hook=_kill_at(common, "step11.before_db_soft_delete"),
             )
-        conn = sqlite3.connect(str(db_path))
+        live_db_path = fx["data_dir"] / "silvasonic/database/silvasonic.db"
+        conn = sqlite3.connect(str(live_db_path))
         conn.execute(
             "UPDATE recordings SET deleted_at = 1000, deletion_reason = 'retention' WHERE id='id-1'"
         )
@@ -662,3 +677,85 @@ class TestReview6LowFindings:
                 apply=True,
             )
         assert fx["boot_b_dev"].read_bytes() == boot_before
+
+    def test_l9_additional_r4_finding_codes_are_detected(self, tmp_path: Path) -> None:
+        """L9: Seed previously untested R4 finding codes and verify each reports missing+action."""
+        common = _import_convert("_convert.common")
+        step7 = _import_convert("_convert.step7")
+
+        def _ready_fx(tag: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+            fx = _make_station_and_slot_b_fixture(tmp_path / tag)
+            fx["fs_ops"].chown(fx["root"] / "var/lib/silvasonic", 450, 450)
+            step7.run_step7(
+                root=fx["root"],
+                disk_path=fx["disk_img"],
+                boot_b_part_path=fx["boot_b_dev"],
+                root_b_part_path=fx["root_b_dev"],
+                bundle_path=fx["bundle_path"],
+                keyring_path=fx["cert_path"],
+                state_dir=fx["state_dir"],
+                persistence_path=PERSISTENCE_TSV,
+                slot_b_root_dir=fx["slot_b_root"],
+                chown_fn=fx["fs_ops"].chown,
+                owner_fn=fx["fs_ops"].get_owner,
+                allow_unweighted_io=True,
+                apply=True,
+            )
+            models = common.StateStore(fx["state_dir"]).load()["step7"]["models"]
+            return fx, models
+
+        # 1. station_uid_mismatch
+        fx_uid, m_uid = _ready_fx("r4_uid")
+        (fx_uid["root"] / "etc/passwd").write_text(
+            "root:x:0:0:root:/root:/bin/bash\n"
+            "silvasonic:x:999:999:Silvasonic:/home/silvasonic:/bin/bash\n",
+            encoding="utf-8",
+        )
+        codes_uid = {
+            f.code
+            for f in step7.verify_slot_b_ready(
+                root=fx_uid["root"],
+                slot_b_root=fx_uid["slot_b_root"],
+                models=m_uid,
+                data_dir=fx_uid["root"],
+                owner_fn=fx_uid["fs_ops"].get_owner,
+            )
+        }
+        assert "station_uid_mismatch" in codes_uid
+
+        # 2. ssh_host_key_missing + ssh_login_key_missing
+        fx_ssh, m_ssh = _ready_fx("r4_ssh")
+        for keyf in (fx_ssh["root"] / "host/ssh").glob("ssh_host_*"):
+            keyf.unlink()
+        (fx_ssh["root"] / "host/ssh/authorized_keys/station").unlink()
+        codes_ssh = {
+            f.code
+            for f in step7.verify_slot_b_ready(
+                root=fx_ssh["root"],
+                slot_b_root=fx_ssh["slot_b_root"],
+                models=m_ssh,
+                data_dir=fx_ssh["root"],
+                owner_fn=fx_ssh["fs_ops"].get_owner,
+            )
+        }
+        assert "ssh_host_key_missing" in codes_ssh
+        assert "ssh_login_key_missing" in codes_ssh
+
+        # 3. machine_id_mismatch + station_home_owner
+        fx_mid, m_mid = _ready_fx("r4_mid")
+        mid_file = fx_mid["slot_b_root"] / "etc/machine-id"
+        mid_file.chmod(0o644)
+        mid_file.write_text("0" * 32 + "\n", encoding="utf-8")
+        fx_mid["fs_ops"].chown(fx_mid["root"] / "host/home/station", 0, 0)
+        codes_mid = {
+            f.code
+            for f in step7.verify_slot_b_ready(
+                root=fx_mid["root"],
+                slot_b_root=fx_mid["slot_b_root"],
+                models=m_mid,
+                data_dir=fx_mid["root"],
+                owner_fn=fx_mid["fs_ops"].get_owner,
+            )
+        }
+        assert "machine_id_mismatch" in codes_mid
+        assert "station_home_owner" in codes_mid

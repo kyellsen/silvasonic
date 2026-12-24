@@ -447,12 +447,8 @@ class TestReview3LowFindings:
         monkeypatch.setenv("SILVASONIC_VM_SLOT_KEYRING", str(fake_keyring))
         monkeypatch.delenv("SILVASONIC_VM_POST_STEP5_DISK", raising=False)
 
-        def _forbid_legacy_build(*_args: Any, **_kwargs: Any) -> Any:
-            raise AssertionError("must not silently build an unconverted MBR disk without Step 5")
-
-        monkeypatch.setattr(
-            vm_mod, "build_legacy_station_disk", _forbid_legacy_build, raising=False
-        )
+        # VM test must NOT import or silently build an unconverted MBR disk without Step 5 (L9).
+        assert not hasattr(vm_mod, "build_legacy_station_disk")
 
         fake_artifacts = type(
             "_Art",

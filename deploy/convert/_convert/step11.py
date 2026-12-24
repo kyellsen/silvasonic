@@ -11,12 +11,13 @@ Kept recordings decision (R8):
   Janitor and Step 12 never touch them. Because ``recordings.raw_path`` is resolved
   strictly below ``/var/lib/silvasonic/recorder/``, moving a file out of the
   Recorder workspace without updating the database would leave a live row pointing
-  at a missing file. Step 11 therefore soft-deletes the moved rows exactly the way
-  the Janitor treats a removed file (``deleted_at = <utc_epoch_us>``,
-  ``deletion_reason = 'retention'``), preserving historical rows while guaranteeing
-  every live row (``deleted_at IS NULL``) points at a file that exists.
+  at a missing file. Step 11 therefore soft-deletes the moved rows
+  (``deleted_at = <utc_epoch_us>``, ``deletion_reason = 'retention'``) while
+  leaving clip files and detections rows intact for rollback, guaranteeing every
+  live row (``deleted_at IS NULL``) points at a file that exists.
   ``step11-rollback`` moves the files back by rename and clears ``deleted_at`` /
-  ``deletion_reason`` on those exact recorded rows.
+  ``deletion_reason`` on both the recorded IDs and any moved paths marked
+  ``retention`` or ``missing``.
 """
 
 from __future__ import annotations
@@ -38,6 +39,7 @@ from typing import Any
 from _convert import gpt, slot_bridge
 from _convert.common import (
     AB_AND_TOOL_TOP_LEVEL_ENTRIES,
+    DEBIAN_TOP_LEVEL_ENTRIES,
     ConvertError,
     KillHook,
     PreconditionError,
@@ -192,12 +194,12 @@ def _run_db_recording_update(
         "                f'WHERE id IN ({iph})',\n"
         "                ids,\n"
         "            )\n"
-        "        elif req['rel_paths']:\n"
+        "        if req['rel_paths']:\n"
         "            rels = req['rel_paths']\n"
         "            ph = ','.join('?' for _ in rels)\n"
         "            conn.execute(\n"
         '                f"UPDATE recordings SET deleted_at = NULL, deletion_reason = NULL "\n'
-        "                f\"WHERE deletion_reason = 'retention' \"\n"
+        "                f\"WHERE deletion_reason IN ('retention', 'missing') \"\n"
         "                f'AND (raw_path IN ({ph}) OR processed_path IN ({ph}))',\n"
         "                [*rels, *rels],\n"
         "            )\n"
@@ -259,19 +261,17 @@ def _run_db_recording_update(
                 f"WHERE id IN ({iph})",
                 ids,
             )
-            conn.commit()
-            return ids
         if rel_paths:
             rels = list(rel_paths)
             ph = ",".join("?" for _ in rels)
             conn.execute(
                 f"UPDATE recordings SET deleted_at = NULL, deletion_reason = NULL "
-                f"WHERE deletion_reason = 'retention' "
+                f"WHERE deletion_reason IN ('retention', 'missing') "
                 f"AND (raw_path IN ({ph}) OR processed_path IN ({ph}))",
                 [*rels, *rels],
             )
-            conn.commit()
-        return []
+        conn.commit()
+        return ids
     finally:
         conn.close()
 
@@ -397,12 +397,19 @@ def _verify_autoboot_and_confirmed_slot(
 
 
 def _exempt_top_entries(data_dir: Path, state_dir: Path) -> set[str]:
-    """Return top-level names under *data_dir* that Step 11 must never move (LF11, L4)."""
+    """Return top-level names under *data_dir* that Step 11 must never move (LF11, L4, L13)."""
     exempt = set(_AB_DATA_TOP_ENTRIES)
     data_res = data_dir.resolve()
     state_res = state_dir.resolve()
     if state_res != data_res and state_res.is_relative_to(data_res):
-        exempt.add(state_res.relative_to(data_res).parts[0])
+        top = state_res.relative_to(data_res).parts[0]
+        if top in DEBIAN_TOP_LEVEL_ENTRIES:
+            raise PreconditionError(
+                f"refusing step 11: --state-dir ({state_dir}) lies inside legacy Debian "
+                f"directory '/{top}'; move conversion state to /silvasonic-convert "
+                "(or /data/silvasonic-convert) first"
+            )
+        exempt.add(top)
     return exempt
 
 
@@ -425,6 +432,7 @@ def run_step11(
     require_copies_verified(state)
     require_step_proven(state, 10)
     require_no_later_step_proven(state, 11)
+    require_step12_not_started(state, action="run step 11")
     _verify_gpt(disk_path, state)
     _verify_autoboot_and_confirmed_slot(
         data_dir=data_dir,

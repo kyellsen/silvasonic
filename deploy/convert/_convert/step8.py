@@ -123,6 +123,28 @@ def _check_trial_order(state: dict[str, Any], trial: str) -> None:
             )
 
 
+def _planned_trial_dirs(trial: str, slot_b_root: Path) -> list[str]:
+    """Return directories below *slot_b_root* that *trial* will newly create (L5)."""
+    rels: list[str] = []
+    if trial in ("plain", "held", "panic"):
+        rels.extend((_PROBE_SCRIPT_REL, _PROBE_UNIT_REL, _PROBE_WANTS_REL))
+    if trial == "plain":
+        rels.append(_RECORDER_FAULT_DROPIN_REL)
+    elif trial == "held":
+        rels.extend((_HOLD_MARKER_REL, _HOLD_DROPIN_REL))
+    elif trial == "panic":
+        rels.extend((_HOLD_MARKER_REL, _HOLD_DROPIN_REL, _PANIC_UNIT_REL, _PANIC_WANTS_REL))
+    missing: list[str] = []
+    for rel in rels:
+        cur = (slot_b_root / rel).parent
+        while not cur.exists() and cur != slot_b_root and slot_b_root in cur.parents:
+            rel_d = cur.relative_to(slot_b_root).as_posix()
+            if rel_d not in missing:
+                missing.append(rel_d)
+            cur = cur.parent
+    return sorted(missing, key=lambda s: s.count("/"))
+
+
 def _mkdir_tracked(slot_b_root: Path, dir_path: Path, created_dirs: list[str] | None) -> None:
     """Create *dir_path* and record any newly created directories relative to *slot_b_root*."""
     missing: list[Path] = []
@@ -686,6 +708,15 @@ def run_step8_arm(
 
     prev_created_dirs = list(step8_state.get("created_dirs") or [])
     with _open_root_b() as rb_dir, _open_boot_b() as bb_dir:
+        # L5: persist directories that this trial will create BEFORE mutating slot_b_root so
+        # a kill mid-injection never loses created_dirs from state.json.
+        planned_new_dirs = _planned_trial_dirs(trial, rb_dir)
+        merged_dirs = sorted(set(prev_created_dirs) | set(planned_new_dirs))
+        if merged_dirs != sorted(set(prev_created_dirs)):
+            step8_state["created_dirs"] = merged_dirs
+            state["step8"] = step8_state
+            store.save(state, hook=hook)
+
         # L1: Save the pristine cmdline-b.txt durably BEFORE editing boot-b so a kill at
         # step8.no_root.after_cmdline never loses the original command line on resume!
         if trial == "no-root" and orig_boot_b_cmdline is None:
@@ -745,7 +776,10 @@ def run_step8_arm(
     # Record current audit log length so record() only accepts entries written AFTER arming (M2).
     armed_audit_count = len(state_mod.read_audit_log(root / "update" / "update-log.jsonl"))
 
-    # Record armed trial metadata in conversion state BEFORE rebooting
+    # Record armed trial metadata in conversion state BEFORE rebooting (save prior snapshot
+    # so a switcher refusal restores state cleanly instead of leaving a stale 'armed' trial, L7).
+    prev_step8_snapshot = json.loads(json.dumps(state.get("step8") or {}))
+    prev_step8_step_snapshot = json.loads(json.dumps(state.get("steps", {}).get("8")))
     trials_map[trial] = {
         "status": "armed",
         "trial_id": trial_id,
@@ -773,7 +807,18 @@ def run_step8_arm(
         trigger_reboot=trigger_reboot,
         platform=platform,
     )
-    switcher.activate()
+    try:
+        switcher.activate()
+    except Exception as exc:
+        if type(exc).__name__ in ("SlotRefusalError", "AutobootError", "BootBackendError"):
+            state["step8"] = prev_step8_snapshot
+            if prev_step8_step_snapshot is None:
+                state["steps"].pop("8", None)
+            else:
+                state["steps"]["8"] = prev_step8_step_snapshot
+            store.save(state)
+            raise PreconditionError(f"switcher refused activation: {exc}") from exc
+        raise
 
     return {
         "status": "armed",

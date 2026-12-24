@@ -1286,6 +1286,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     except common.ConvertError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return exc.exit_code
+    except Exception as exc:
+        if type(exc).__name__ in (
+            "SlotRefusalError",
+            "AutobootError",
+            "BootBackendError",
+            "BundleVerificationError",
+            "StateError",
+        ):
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return common.EXIT_PRECONDITION
+        raise
 
 
 if __name__ == "__main__":
