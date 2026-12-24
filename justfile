@@ -230,6 +230,10 @@ build-vm-slots *args:
 test-vm-slots:
     @{{ BOOTSTRAP_PYTHON }} scripts/test.py vm-slots
 
+# 💥 Run the A/B slot fault rehearsal (cases 4, 5, 6, 10, 11; 30-min target, up to 4 guests)
+test-vm-slots-faults:
+    @{{ BOOTSTRAP_PYTHON }} scripts/test.py vm-slots-faults
+
 # ==============================================================================
 # MAINTENANCE & DOCS
 # ==============================================================================

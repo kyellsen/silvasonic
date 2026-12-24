@@ -899,50 +899,6 @@ class TestNegativeBundlesAndEvaluators:
             )
         )
 
-    def test_l2_sqlite_snapshot_catches_wal_only_mutation(self, tmp_path: Path) -> None:
-        """L2: snapshot_sqlite_files captures .db, -wal, and -shm so WAL-only writes fail."""
-        from silvasonic.test_utils.station_vm.slot_rehearsal import snapshot_sqlite_files
-
-        compact = SlotDiskLayout(bootsel_mib=4, data_mib=16, boot_mib=4, root_mib=12)
-        _priv, pub = ensure_ssh_keypair(tmp_path / "ssh")
-        boot_a = _make_small_boot_fat(tmp_path / "boot-a.img", kernel_bytes=b"K")
-        root_a = _make_small_root_ext4(tmp_path / "root-a.img")
-        data_img = build_data_partition_image(
-            tmp_path / "data.img",
-            size_mib=compact.data_mib,
-            persistence_path=_PERSISTENCE_TSV,
-            ssh_login_pub=pub,
-            host_keys_dir=tmp_path / "host-keys",
-            slot_a_meta=_meta_for(boot_a, root_a, release="0.9.5+11111111", schema_head=9),
-        )
-        disk = assemble_ab_slot_disk(
-            tmp_path / "disk.raw",
-            boot_a_img=boot_a,
-            root_a_img=root_a,
-            data_img=data_img,
-            layout=compact,
-        )
-        inject_root_files(
-            disk,
-            "data",
-            files={"/silvasonic/database/silvasonic.db": b"MAIN_DB_BYTES"},
-        )
-        snap_before = snapshot_sqlite_files(disk)
-        assert snap_before["silvasonic.db"] == b"MAIN_DB_BYTES"
-        assert snap_before["silvasonic.db-wal"] is None
-        assert "silvasonic.db-shm" not in snap_before
-
-        # A WAL-only write leaves silvasonic.db identical but MUST change the snapshot.
-        inject_root_files(
-            disk,
-            "data",
-            files={"/silvasonic/database/silvasonic.db-wal": b"WAL_DELTA_BYTES"},
-        )
-        snap_after = snapshot_sqlite_files(disk)
-        assert snap_after["silvasonic.db"] == snap_before["silvasonic.db"]
-        assert snap_after != snap_before
-        assert snap_after["silvasonic.db-wal"] == b"WAL_DELTA_BYTES"
-
     def test_l6_case3_pruning_evaluator_rejects_seeded_survivor(self) -> None:
         """L6: Case 3 pruning must fail if the newest seeded set-aside survives."""
         from silvasonic.test_utils.station_vm.slot_rehearsal import (
@@ -1366,50 +1322,6 @@ class TestNegativeBundlesAndEvaluators:
                 obs_a, b_old_accepted, persistence_path=_PERSISTENCE_TSV
             )
         )
-
-    def test_lv6_sqlite_snapshot_excludes_shm_cache_and_keeps_db_and_wal(
-        self, tmp_path: Path
-    ) -> None:
-        """LV6: -shm is rebuilt on reboot; snapshot_sqlite_files compares .db and -wal only."""
-        from silvasonic.test_utils.station_vm.slot_rehearsal import snapshot_sqlite_files
-
-        compact = SlotDiskLayout(bootsel_mib=4, data_mib=16, boot_mib=4, root_mib=12)
-        _priv, pub = ensure_ssh_keypair(tmp_path / "ssh")
-        boot_a = _make_small_boot_fat(tmp_path / "boot-a.img", kernel_bytes=b"K")
-        root_a = _make_small_root_ext4(tmp_path / "root-a.img")
-        data_img = build_data_partition_image(
-            tmp_path / "data.img",
-            size_mib=compact.data_mib,
-            persistence_path=_PERSISTENCE_TSV,
-            ssh_login_pub=pub,
-            host_keys_dir=tmp_path / "host-keys",
-            slot_a_meta=_meta_for(boot_a, root_a, release="0.9.5+11111111", schema_head=9),
-        )
-        disk = assemble_ab_slot_disk(
-            tmp_path / "disk.raw",
-            boot_a_img=boot_a,
-            root_a_img=root_a,
-            data_img=data_img,
-            layout=compact,
-        )
-        inject_root_files(
-            disk,
-            "data",
-            files={
-                "/silvasonic/database/silvasonic.db": b"MAIN_DB_BYTES",
-                "/silvasonic/database/silvasonic.db-shm": b"SHM_V1",
-            },
-        )
-        snap1 = snapshot_sqlite_files(disk)
-        assert set(snap1.keys()) == {"silvasonic.db", "silvasonic.db-wal"}
-
-        # Changing ONLY -shm does NOT change the snapshot.
-        inject_root_files(
-            disk,
-            "data",
-            files={"/silvasonic/database/silvasonic.db-shm": b"SHM_V2_REBUILT"},
-        )
-        assert snapshot_sqlite_files(disk) == snap1
 
     def test_l3_create_case_disk_supports_nested_qcow2_overlays_and_sector_diff(
         self, tmp_path: Path

@@ -287,7 +287,7 @@ No unit reads `update.env` today. It is an operator setting and survives every s
 | N6 | The writer killed at each of its steps. The disk has no table before step 6. The second run completes, and the server holds exactly one token of the station | the GPT written first: a half-written disk boots |
 | N7 | The server is down at the write. The station records without an agent. `enrol` makes it report | `fleet.env` written without a token: the agent fails at every start |
 | N8 | A replacement medium: the same identifier, the old disk's reports answered `401`, one history | the old token not revoked |
-| N9 | A first boot whose Recorder is masked: the first-boot unit fails, the guest does not reboot within both limits and a minute more, the mark says not accepted, and the Console shows it | the unit given `FailureAction=reboot`: the guest reboots in a loop |
+| N9 | A first boot whose Recorder is masked: the first-boot unit fails, the guest does not reboot within both limits and a minute more, the mark says not accepted, and the Console shows it | the unit given `FailureAction=reboot`: the guest reboots. It does so once, because the mark then holds the failure and the next boot tries nothing |
 | N10 | The `data` tree of a written disk and of a converted disk are equal in paths, owners and modes | one row handled in one tool only |
 | N11 | A batch of ten is reported from the bench, switched off, delivered, and switched on again: no alarm before `reporting`, an alarm for one left off | the lifecycle ignored: ten alarms |
 
