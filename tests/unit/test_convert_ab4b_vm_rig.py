@@ -38,8 +38,8 @@ class _Ab4bFakeVMHarness:
         self.commands.append(list(cmd))
         joined = " ".join(cmd)
 
-        if "step6" in joined and "format" in joined and self.fault == "kernel_partition_mismatch":
-            return 3, "", "ERROR: kernel partition table does not match GPT"
+        if "step6" in joined and "autoboot" in joined and self.fault is not None:
+            return 3, "", "ERROR: expected partition 3 in device tree after test-boot"
         if "step7" in joined and self.fault == "foreign_bundle_sig":
             return 3, "", "ERROR: bundle signature verification failed"
         if "verify-slot-b" in joined and self.fault == "missing_credential":
@@ -48,25 +48,24 @@ class _Ab4bFakeVMHarness:
             "step8" in joined
             and "--trial" in joined
             and "held" in joined
-            and self.fault == "out_of_order_trial"
+            and self.fault is not None
         ):
-            return 3, "", "ERROR: previous trial plain is not recorded as passed"
-        if (
-            "step9" in joined
-            and "--phase" in joined
-            and "activate" in joined
-            and self.fault == "step8_fault_left_behind"
-        ):
-            return 3, "", "ERROR: seeded step 8 fault file still exists in slot B"
-        if (
-            "step10" in joined
-            and "--phase" in joined
-            and "post" in joined
-            and self.fault == "p1_legacy_boot_broken"
-        ):
-            return 3, "", "ERROR: partition 1 legacy boot file hash mismatch"
-        if "step11" in joined and self.fault == "broken_link_after_swap":
-            return 3, "", "ERROR: silvasonic link did not resolve to data root"
+            return (
+                3,
+                "",
+                "ERROR: cannot run trial 'held': prerequisite trial 'plain' has status 'not run'",
+            )
+        if "step9" in joined and "--phase" in joined and "confirm" in joined and self.fault:
+            return 3, "", "ERROR: step 9 confirm expects slot B (partition 4), found partition 3"
+        if "step10" in joined and "--phase" in joined and "post" in joined and self.fault:
+            return (
+                3,
+                "",
+                "ERROR: step 10 post-check expects confirmed image slot A (partition 3), "
+                "found partition 4",
+            )
+        if "step11" in joined and "--keep" in joined and "does-not-exist" in joined:
+            return 3, "", "ERROR: --keep path does not match any file under /data/silvasonic"
         if "silvasonic-slot" in joined and "status" in joined:
             return (
                 0,
@@ -120,7 +119,7 @@ class TestVmCasesSteps6To11R12:
             res = spec.run(healthy)
             assert res.passed is True, f"{spec.case_id} failed on healthy harness: {res}"
 
-            faulty = _Ab4bFakeVMHarness()
+            faulty = _Ab4bFakeVMHarness(fault=spec.fault_name)
             fres = spec.run_fault(faulty)
             assert fres.fault_caught is True, (
                 f"{spec.case_id} did not catch its seeded fault {spec.fault_name}: {fres}"
@@ -377,6 +376,7 @@ class TestStep9AndStep10KillSweepsR17:
         autoboot_mod.write_autoboot_in_place(base_fx["bootsel_dir"] / "autoboot.txt", "b")
         step9.run_step9_rollback(
             disk_path=base_fx["disk_img"],
+            data_dir=base_fx["root"],
             state_dir=base_fx["state_dir"],
             bootsel_mount_dir=base_fx["bootsel_dir"],
             reboot_fn=lambda _arg: None,
@@ -389,6 +389,7 @@ class TestStep9AndStep10KillSweepsR17:
             with pytest.raises(common.SimulatedKillError):
                 step9.run_step9_rollback(
                     disk_path=base_fx["disk_img"],
+                    data_dir=base_fx["root"],
                     state_dir=base_fx["state_dir"],
                     bootsel_mount_dir=base_fx["bootsel_dir"],
                     reboot_fn=lambda _arg: None,
@@ -397,6 +398,7 @@ class TestStep9AndStep10KillSweepsR17:
                 )
             res_rb9 = step9.run_step9_rollback(
                 disk_path=base_fx["disk_img"],
+                data_dir=base_fx["root"],
                 state_dir=base_fx["state_dir"],
                 bootsel_mount_dir=base_fx["bootsel_dir"],
                 reboot_fn=lambda _arg: None,

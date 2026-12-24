@@ -376,8 +376,9 @@ def _wait_reboot_and_start(vm: FirmwareStationVm, *, timeout_s: float = 240.0) -
 
 
 def rehearse_step6(ctx: RehearsalContext) -> RehearsalStepResult:
-    """R2, R12, R15: Format boot-a, one-shot boot p3, prove DT, write autoboot.txt, confirm."""
+    """R2, R12, R15: Format boot-a (asserting p1 untouched), test-boot p3, autoboot, confirm."""
     before_snap = ctx.work_dir / "before_step6.raw"
+    after_fmt_snap = ctx.work_dir / "after_step6_format.raw"
     ctx.vm.shutdown()
     copy_sparse_file(ctx.disk_path, before_snap)
     ctx.vm.start(boot_timeout=240.0, wait_systemd=True)
@@ -395,6 +396,26 @@ def rehearse_step6(ctx: RehearsalContext) -> RehearsalStepResult:
         check=True,
         timeout=180.0,
     )
+    # R2 / M3: compare disk before and after format — ZERO sectors in p1 or p4..p6 may change!
+    ctx.vm.shutdown()
+    copy_sparse_file(ctx.disk_path, after_fmt_snap)
+    fmt_diff = diff_disk_sectors(before_snap, after_fmt_snap)
+    forbidden_fmt = [
+        s
+        for s in fmt_diff.sectors
+        if s.before_owner.partition_index in (1, 4, 5, 6)
+        or s.after_owner.partition_index in (1, 4, 5, 6)
+    ]
+    if forbidden_fmt:
+        return RehearsalStepResult(
+            6,
+            "step6",
+            False,
+            f"step6 format unexpectedly modified {len(forbidden_fmt)} sector(s) in p1/p4..p6 "
+            f"(first LBA={forbidden_fmt[0].lba})",
+        )
+    ctx.vm.start(boot_timeout=240.0, wait_systemd=True)
+
     ctx.vm.exec(
         _convert_cmd("--apply", "step6", "--phase", "test-boot", include_boot=True),
         check=False,
@@ -428,13 +449,29 @@ def rehearse_step6(ctx: RehearsalContext) -> RehearsalStepResult:
     )
     ctx.vm.shutdown()
     diff = diff_disk_sectors(before_snap, ctx.disk_path)
+    forbidden_final = [
+        s
+        for s in diff.sectors
+        if s.before_owner.partition_index in (4, 5, 6) or s.after_owner.partition_index in (4, 5, 6)
+    ]
+    if forbidden_final:
+        return RehearsalStepResult(
+            6,
+            "step6",
+            False,
+            f"step6 modified {len(forbidden_final)} sector(s) in unused slots p4..p6",
+        )
     ctx.vm.start(boot_timeout=240.0, wait_systemd=True)
     return RehearsalStepResult(
         6,
         "step6",
         True,
-        "boot-a formatted, p3 proven via DT, autoboot.txt confirmed, recorder active",
-        metrics={"flac": flac, "changed_sectors": diff.total_changed_sectors},
+        "boot-a formatted (0 p1 sectors changed), p3 proven via DT, autoboot.txt confirmed",
+        metrics={
+            "flac": flac,
+            "format_changed_sectors": fmt_diff.total_changed_sectors,
+            "changed_sectors": diff.total_changed_sectors,
+        },
     )
 
 
@@ -789,37 +826,27 @@ def rehearse_step9(ctx: RehearsalContext) -> RehearsalStepResult:
 
 
 def fault_step9(ctx: RehearsalContext) -> RehearsalStepResult:
-    """Seeded fault for Step 9: missing signed bundle refuses with bundle-missing error (LF4)."""
+    """Seeded fault for Step 9: confirming slot B while booted on slot A (p3) must refuse (M3)."""
     res = ctx.vm.exec(
         _convert_cmd(
             "--apply",
             "step9",
             "--phase",
-            "activate",
-            "--bundle",
-            "/var/tmp/nonexistent-bundle.tar",
-            "--keyring",
-            ctx.guest_keyring_path,
-            "--boot-b-part",
-            GUEST_BOOT_B_PART,
-            "--root-b-part",
-            GUEST_ROOT_B_PART,
+            "confirm",
+            "--data-dir",
+            "/data",
             tool_path=f"{GUEST_HOST_STATE_DIR}/convert.py",
         ),
         check=False,
         timeout=60.0,
     )
     msg = _combined_err(res)
-    caught = (
-        res.returncode != 0
-        and "persistence.tsv" not in msg
-        and ("nonexistent-bundle" in msg or "bundle" in msg or "no such file" in msg)
-    )
+    caught = res.returncode == 3 and "partition 4" in msg
     return RehearsalStepResult(
         9,
-        "step9_fault_missing_bundle",
+        "step9_fault_confirm_on_wrong_slot",
         caught,
-        f"step9 missing bundle rc={res.returncode} err={res.stderr.strip()!r}",
+        f"step9 confirm on slot A rc={res.returncode} err={res.stderr.strip()!r}",
     )
 
 
@@ -918,6 +945,73 @@ def rehearse_step10(ctx: RehearsalContext) -> RehearsalStepResult:
     )
     if post.returncode != 0:
         return RehearsalStepResult(10, "step10", False, f"step10 post failed: {post.stderr}")
+
+    # R7 / M4: prove the way back to today's system (delete autoboot.txt -> p1 boots & records!),
+    # then restore autoboot.txt -> slot A (p3) and re-confirm step10 post before Step 11.
+    rb10 = exec_as_operator(
+        ctx.vm,
+        user="station",
+        ssh_key=ctx.ssh_key,
+        command=(
+            f"sudo python3 -I -B {GUEST_DATA_STATE_DIR}/convert.py "
+            f"--state-dir {GUEST_DATA_STATE_DIR} --disk {GUEST_DISK} --boot-part {GUEST_BOOT_PART} "
+            "--apply step10-rollback --data-dir /data"
+        ),
+        timeout=120.0,
+    )
+    if rb10.returncode != 0:
+        return RehearsalStepResult(
+            10, "step10", False, f"step10-rollback failed (R7/M4): {rb10.stderr}"
+        )
+    ctx.vm.exec(["systemctl", "reboot"], check=False, timeout=30.0)
+    plan_p1 = _wait_reboot_and_start(ctx.vm)
+    if (plan_p1.partition_index, plan_p1.tryboot) != (1, False):
+        return RehearsalStepResult(
+            10, "step10", False, f"step10-rollback expected partition 1 (legacy), got {plan_p1}"
+        )
+    assert_operator_session_and_sudo(
+        ctx.vm, user="silvasonic", expected_uid=450, ssh_key=ctx.ssh_key
+    )
+    legacy_flac = assert_recorder_finished_flac(
+        ctx.vm, expected_uid=450, expected_gid=450, wait_timeout_s=30.0
+    )
+
+    # Restore autoboot.txt -> slot A (partition 3) and reboot back into confirmed image slot A.
+    ctx.vm.exec(
+        [
+            "sh",
+            "-c",
+            "printf '[all]\\ntryboot_a_b=1\\nboot_partition=3\\n"
+            "[tryboot]\\nboot_partition=4\\n' > /boot/firmware/autoboot.txt && sync",
+        ],
+        check=True,
+        timeout=30.0,
+    )
+    ctx.vm.exec(["systemctl", "reboot"], check=False, timeout=30.0)
+    plan_a_back = _wait_reboot_and_start(ctx.vm)
+    if (plan_a_back.partition_index, plan_a_back.tryboot) != (3, False):
+        return RehearsalStepResult(
+            10,
+            "step10",
+            False,
+            f"restoring autoboot.txt expected slot A (3, False), got {plan_a_back}",
+        )
+    assert_operator_session_and_sudo(ctx.vm, user="station", expected_uid=1000, ssh_key=ctx.ssh_key)
+    post2 = exec_as_operator(
+        ctx.vm,
+        user="station",
+        ssh_key=ctx.ssh_key,
+        command=(
+            f"sudo python3 -I -B {GUEST_DATA_STATE_DIR}/convert.py "
+            f"--state-dir {GUEST_DATA_STATE_DIR} --disk {GUEST_DISK} --boot-part {GUEST_BOOT_PART} "
+            "--apply step10 --phase post --data-dir /data"
+        ),
+        timeout=120.0,
+    )
+    if post2.returncode != 0:
+        return RehearsalStepResult(
+            10, "step10", False, f"step10 post after p1 fallback proof failed: {post2.stderr}"
+        )
     flac = assert_recorder_finished_flac(
         ctx.vm,
         expected_uid=450,
@@ -929,35 +1023,31 @@ def rehearse_step10(ctx: RehearsalContext) -> RehearsalStepResult:
         10,
         "step10",
         True,
-        "real switcher updated slot A, post check verified partition 1 legacy fallback intact",
-        metrics={"flac": flac},
+        "real switcher updated slot A, p1 legacy fallback booted & recorded, returned to slot A",
+        metrics={"flac": flac, "legacy_flac": legacy_flac},
     )
 
 
 def fault_step10(ctx: RehearsalContext) -> RehearsalStepResult:
-    """Seeded fault for Step 10: step10 post without state refuses with state/step error (LF4)."""
+    """Seeded fault for Step 10: step10 post while still on slot B (p4) must refuse (M3)."""
     res = exec_as_operator(
         ctx.vm,
         user="station",
         ssh_key=ctx.ssh_key,
         command=(
             f"sudo python3 -I -B {GUEST_DATA_STATE_DIR}/convert.py "
-            f"--state-dir /var/tmp/empty-state --disk {GUEST_DISK} --boot-part {GUEST_BOOT_PART} "
+            f"--state-dir {GUEST_DATA_STATE_DIR} --disk {GUEST_DISK} --boot-part {GUEST_BOOT_PART} "
             "--apply step10 --phase post --data-dir /data"
         ),
         timeout=60.0,
     )
     msg = _combined_err(res)
-    caught = (
-        res.returncode == 3
-        and "persistence.tsv" not in msg
-        and ("state" in msg or "step 9" in msg or "step 0" in msg or "proven" in msg)
-    )
+    caught = res.returncode == 3 and "partition 3" in msg
     return RehearsalStepResult(
         10,
-        "step10_fault_missing_state",
+        "step10_fault_post_before_slot_a",
         caught,
-        f"step10 post without state rc={res.returncode} err={res.stderr.strip()!r}",
+        f"step10 post on slot B rc={res.returncode} err={res.stderr.strip()!r}",
     )
 
 
@@ -1150,29 +1240,25 @@ def rehearse_step11(ctx: RehearsalContext) -> RehearsalStepResult:
 
 
 def fault_step11(ctx: RehearsalContext) -> RehearsalStepResult:
-    """Seeded fault for Step 11: step11 without state refuses with state/step error (LF4)."""
+    """Seeded fault for Step 11: mistyped --keep path must refuse before any rename (M3/M5)."""
     res = exec_as_operator(
         ctx.vm,
         user="station",
         ssh_key=ctx.ssh_key,
         command=(
             f"sudo python3 -I -B {GUEST_DATA_STATE_DIR}/convert.py "
-            f"--state-dir /var/tmp/empty-state --disk {GUEST_DISK} --boot-part {GUEST_BOOT_PART} "
-            "--apply step11 --data-dir /data"
+            f"--state-dir {GUEST_DATA_STATE_DIR} --disk {GUEST_DISK} --boot-part {GUEST_BOOT_PART} "
+            "--apply step11 --data-dir /data --keep does-not-exist/mistyped.flac"
         ),
         timeout=60.0,
     )
     msg = _combined_err(res)
-    caught = (
-        res.returncode == 3
-        and "persistence.tsv" not in msg
-        and ("state" in msg or "step 10" in msg or "step 0" in msg or "proven" in msg)
-    )
+    caught = res.returncode == 3 and "does not match" in msg
     return RehearsalStepResult(
         11,
-        "step11_fault_precondition",
+        "step11_fault_unknown_keep_path",
         caught,
-        f"step11 without step10 rc={res.returncode} err={res.stderr.strip()!r}",
+        f"step11 mistyped --keep rc={res.returncode} err={res.stderr.strip()!r}",
     )
 
 

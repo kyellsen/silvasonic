@@ -855,9 +855,9 @@ class TestLiveFindingsRigLF1LF2LF3LF4LF6LF10LF13LF14:
             6: "ERROR: expected partition 3 in device tree",
             7: "ERROR: certificate_untrusted: signature verification failed",
             8: "ERROR: prerequisite trial 'plain' has status 'not run'",
-            9: "ERROR: bundle /var/tmp/nonexistent-bundle.tar not found",
-            10: "ERROR: step 9 is not proven in state.json",
-            11: "ERROR: step 10 is not proven in state.json",
+            9: "ERROR: step 9 confirm expects partition 4 (slot B), found partition 3",
+            10: "ERROR: step 10 post-check expects confirmed image slot A (partition 3)",
+            11: "ERROR: --keep path does-not-exist/mistyped.flac does not match any file",
             12: "ERROR: step 11 is younger than 7 days",
         }
 

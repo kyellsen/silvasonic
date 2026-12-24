@@ -127,8 +127,12 @@ class TestReview1FindingsM3M4AndL1:
             sectors=(
                 SectorDiff(
                     lba=2050,
-                    before_owner=SectorOwner(kind="partition", partition_index=1, label="p1"),
-                    after_owner=SectorOwner(kind="partition", partition_index=1, label="p1"),
+                    before_owner=SectorOwner(
+                        kind="partition", partition_index=1, partition_lba=2, label="p1"
+                    ),
+                    after_owner=SectorOwner(
+                        kind="partition", partition_index=1, partition_lba=2, label="p1"
+                    ),
                 ),
             ),
         )

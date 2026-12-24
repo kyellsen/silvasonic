@@ -520,24 +520,46 @@ def _fault_step5_case12_controls(harness: VMHarness) -> VMFaultResult:
 def _case_step6_boot_a_and_autoboot(harness: VMHarness) -> VMCaseResult:
     """Format boot-a, one-shot test-boot p3, verify DT, write autoboot.txt, confirm plain reboot."""
     p1_before = harness.read_disk_region(2048 * 512, 4096)
-    for phase_args in (
-        ("step6", "--phase", "format", "--boot-a-part", VM_BOOT_A_PART),
-        ("step6", "--phase", "test-boot"),
-    ):
-        rc, _out, err = harness.exec_guest(
-            _cli(
-                phase_args[0],
-                *phase_args[1:],
-                disk=VM_DISK,
-                boot_part=VM_BOOT_PART,
-                state_dir=VM_HOST_STATE_DIR,
-                apply=True,
-            )
+    rc_fmt, _of, err_fmt = harness.exec_guest(
+        _cli(
+            "step6",
+            "--phase",
+            "format",
+            "--boot-a-part",
+            VM_BOOT_A_PART,
+            disk=VM_DISK,
+            boot_part=VM_BOOT_PART,
+            state_dir=VM_HOST_STATE_DIR,
+            apply=True,
         )
-        if rc != 0:
-            return VMCaseResult(
-                "vm_step6_boot_a_and_autoboot", False, f"{phase_args} failed: {err}"
-            )
+    )
+    if rc_fmt != 0:
+        return VMCaseResult(
+            "vm_step6_boot_a_and_autoboot", False, f"step6 format failed: {err_fmt}"
+        )
+    # R2 / M3: assert partition 1 was completely untouched during format!
+    p1_after_format = harness.read_disk_region(2048 * 512, 4096)
+    if p1_after_format != p1_before:
+        return VMCaseResult(
+            "vm_step6_boot_a_and_autoboot",
+            False,
+            "partition 1 bytes changed unexpectedly during step6 format (R2)",
+        )
+    rc_tb, _otb, err_tb = harness.exec_guest(
+        _cli(
+            "step6",
+            "--phase",
+            "test-boot",
+            disk=VM_DISK,
+            boot_part=VM_BOOT_PART,
+            state_dir=VM_HOST_STATE_DIR,
+            apply=True,
+        )
+    )
+    if rc_tb != 0:
+        return VMCaseResult(
+            "vm_step6_boot_a_and_autoboot", False, f"step6 test-boot failed: {err_tb}"
+        )
     if not harness.wait_for_reboot_to_host(timeout_s=120.0):
         return VMCaseResult("vm_step6_boot_a_and_autoboot", False, "test-boot of p3 did not return")
     rc_ab, _o_ab, err_ab = harness.exec_guest(
@@ -574,36 +596,33 @@ def _case_step6_boot_a_and_autoboot(harness: VMHarness) -> VMCaseResult:
         return VMCaseResult(
             "vm_step6_boot_a_and_autoboot", False, f"step6 confirm failed: {err_cf}"
         )
-    _ = p1_before
     return VMCaseResult(
         "vm_step6_boot_a_and_autoboot",
         True,
-        "boot-a formatted, p3 proven via DT, autoboot.txt written and confirmed on plain reboot",
+        "boot-a formatted (p1 untouched), p3 proven via DT, autoboot.txt confirmed on plain reboot",
     )
 
 
 def _fault_step6_kernel_partition_mismatch(harness: VMHarness) -> VMFaultResult:
-    """Seeded fault: running kernel does not match GPT partition 3 -> format refused."""
-    harness.inject_fault("kernel_partition_mismatch")
+    """Seeded fault: calling step6 autoboot before p3 proof -> refused with partition 3 error."""
     rc, _out, err = harness.exec_guest(
         _cli(
             "step6",
             "--phase",
-            "format",
-            "--boot-a-part",
-            VM_BOOT_A_PART,
+            "autoboot",
             disk=VM_DISK,
             boot_part=VM_BOOT_PART,
             state_dir=VM_HOST_STATE_DIR,
             apply=True,
         )
     )
-    caught = rc == EXIT_PRECONDITION and ("kernel" in err.lower() or "partition" in err.lower())
+    low = err.lower()
+    caught = rc == EXIT_PRECONDITION and ("partition 3" in low or "test-boot" in low)
     return VMFaultResult(
         "vm_step6_boot_a_and_autoboot",
-        "kernel_partition_mismatch",
+        "autoboot_before_p3_proof",
         fault_caught=caught,
-        detail=f"step6 format rc={rc} ({err.strip()!r})",
+        detail=f"step6 autoboot rc={rc} ({err.strip()!r})",
     )
 
 
@@ -768,7 +787,10 @@ def _fault_step8_out_of_order_trial(harness: VMHarness) -> VMFaultResult:
             apply=True,
         )
     )
-    caught = rc == EXIT_PRECONDITION and ("trial" in err.lower() or "plain" in err.lower())
+    low = err.lower()
+    caught = (
+        rc == EXIT_PRECONDITION and "plain" in low and ("prerequisite" in low or "order" in low)
+    )
     return VMFaultResult(
         "vm_step8_ordered_firmware_trials",
         "out_of_order_trial",
@@ -829,32 +851,25 @@ def _case_step9_clean_rewrite_commit_and_rollback(harness: VMHarness) -> VMCaseR
 
 
 def _fault_step9_fault_left_behind(harness: VMHarness) -> VMFaultResult:
-    """Seeded fault: step 8 fault file detected in slot B -> refused before activation."""
-    harness.inject_fault("step8_fault_left_behind")
+    """Seeded fault: confirming step 9 while still booted on slot A (p3) -> refused (M3)."""
     rc, _out, err = harness.exec_guest(
         _cli(
             "step9",
             "--phase",
-            "activate",
-            "--bundle",
-            VM_SLOT_BUNDLE,
-            "--keyring",
-            VM_SLOT_KEYRING,
-            "--boot-b-part",
-            VM_BOOT_B_PART,
-            "--root-b-part",
-            VM_ROOT_B_PART,
+            "confirm",
+            "--data-dir",
+            "/data",
             disk=VM_DISK,
             state_dir=VM_HOST_STATE_DIR,
             apply=True,
         )
     )
-    caught = rc == EXIT_PRECONDITION and ("fault" in err.lower() or "slot b" in err.lower())
+    caught = rc == EXIT_PRECONDITION and "partition 4" in err.lower()
     return VMFaultResult(
         "vm_step9_clean_rewrite_commit_and_rollback",
-        "step8_fault_left_behind",
+        "confirm_on_wrong_slot",
         fault_caught=caught,
-        detail=f"step9 fault rc={rc} ({err.strip()!r})",
+        detail=f"step9 confirm on p3 rc={rc} ({err.strip()!r})",
     )
 
 
@@ -916,8 +931,7 @@ def _case_step10_first_local_update_and_p1_fallback(harness: VMHarness) -> VMCas
 
 
 def _fault_step10_p1_legacy_broken(harness: VMHarness) -> VMFaultResult:
-    """Seeded fault: partition 1 legacy boot file altered -> step10 post check catches it."""
-    harness.inject_fault("p1_legacy_boot_broken")
+    """Seeded fault: step10 post check run while still on slot B (p4) -> refused (M3)."""
     rc, _out, err = harness.exec_guest(
         _cli(
             "step10",
@@ -931,10 +945,10 @@ def _fault_step10_p1_legacy_broken(harness: VMHarness) -> VMFaultResult:
             apply=True,
         )
     )
-    caught = rc == EXIT_PRECONDITION and ("partition 1" in err.lower() or "legacy" in err.lower())
+    caught = rc == EXIT_PRECONDITION and "partition 3" in err.lower()
     return VMFaultResult(
         "vm_step10_first_local_update_and_p1_fallback",
-        "p1_legacy_boot_broken",
+        "post_before_slot_a_confirmed",
         fault_caught=caught,
         detail=f"step10 post fault rc={rc} ({err.strip()!r})",
     )
@@ -995,25 +1009,26 @@ def _case_step11_atomic_retire_and_rollback(harness: VMHarness) -> VMCaseResult:
 
 
 def _fault_step11_broken_link(harness: VMHarness) -> VMFaultResult:
-    """Seeded fault: silvasonic link broken after swap -> step11 refuses and catches it."""
-    harness.inject_fault("broken_link_after_swap")
+    """Seeded fault: mistyped --keep path -> step11 refuses before renaming anything (M3/M5)."""
     rc, _out, err = harness.exec_guest(
         _cli(
             "step11",
             "--data-dir",
             "/data",
+            "--keep",
+            "does-not-exist/mistyped.flac",
             disk=VM_DISK,
             boot_part=VM_BOOT_PART,
             state_dir=VM_DATA_STATE_DIR,
             apply=True,
         )
     )
-    caught = rc == EXIT_PRECONDITION and ("link" in err.lower() or "silvasonic" in err.lower())
+    caught = rc == EXIT_PRECONDITION and "does not match" in err.lower()
     return VMFaultResult(
         "vm_step11_atomic_retire_and_rollback",
-        "broken_link_after_swap",
+        "unknown_keep_path",
         fault_caught=caught,
-        detail=f"step11 fault rc={rc} ({err.strip()!r})",
+        detail=f"step11 unknown --keep rc={rc} ({err.strip()!r})",
     )
 
 
