@@ -1,0 +1,6288 @@
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+        <meta name="description" content="Bioacoustic Monitoring System Documentation">
+      
+      
+        <meta name="author" content="Silvasonic Team">
+      
+      
+        <link rel="canonical" href="https://docs.silvasonic.de/adr/0057-provisioning-new-stations/">
+      
+      
+        <link rel="prev" href="../0056-station-state-layout-for-ab-updates/">
+      
+      
+        <link rel="next" href="../../development/milestones/milestone_0_1_0/">
+      
+      
+        
+      
+      
+      <link rel="icon" href="../../assets/images/favicon.png">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.2">
+    
+    
+      
+        <title>ADR-0057: Provisioning New Stations - Silvasonic</title>
+      
+    
+    
+      <link rel="stylesheet" href="../../assets/stylesheets/main.57a0d79d.min.css">
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Roboto:300,300i,400,400i,700,700i%7CRoboto+Mono:400,400i,700,700i&display=fallback">
+        <style>:root{--md-text-font:"Roboto";--md-code-font:"Roboto Mono"}</style>
+      
+    
+    
+    <script>__md_scope=new URL("../..",location),__md_hash=e=>[...e].reduce(((e,_)=>(e<<5)-e+_.charCodeAt(0)),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    
+      
+
+    
+    
+  </head>
+  
+  
+    <body dir="ltr">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer"></label>
+    <div data-md-component="skip">
+      
+        
+        <a href="#adr-0057-provisioning-new-stations-from-a-blank-medium-to-a-station-in-the-fleet" class="md-skip">
+          Skip to content
+        </a>
+      
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+    
+      
+
+  
+
+<header class="md-header md-header--shadow" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href="../.." title="Silvasonic" class="md-header__button md-logo" aria-label="Silvasonic" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            Silvasonic
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              ADR-0057: Provisioning New Stations
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+    
+      <script>var palette=__md_get("__palette");if(palette&&palette.color){if("(prefers-color-scheme)"===palette.color.media){var media=matchMedia("(prefers-color-scheme: light)"),input=document.querySelector(media.matches?"[data-md-color-media='(prefers-color-scheme: light)']":"[data-md-color-media='(prefers-color-scheme: dark)']");palette.color.media=input.getAttribute("data-md-color-media"),palette.color.scheme=input.getAttribute("data-md-color-scheme"),palette.color.primary=input.getAttribute("data-md-color-primary"),palette.color.accent=input.getAttribute("data-md-color-accent")}for(var[key,value]of Object.entries(palette.color))document.body.setAttribute("data-md-color-"+key,value)}</script>
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog">
+  <label class="md-search__overlay" for="__search"></label>
+  <div class="md-search__inner" role="search">
+    <form class="md-search__form" name="search">
+      <input type="text" class="md-search__input" name="query" aria-label="Search" placeholder="Search" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" data-md-component="search-query" required>
+      <label class="md-search__icon md-icon" for="__search">
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+      </label>
+      <nav class="md-search__options" aria-label="Search">
+        
+        <button type="reset" class="md-search__icon md-icon" title="Clear" aria-label="Clear" tabindex="-1">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+        </button>
+      </nav>
+      
+    </form>
+    <div class="md-search__output">
+      <div class="md-search__scrollwrap" tabindex="0" data-md-scrollfix>
+        <div class="md-search-result" data-md-component="search-result">
+          <div class="md-search-result__meta">
+            Initializing search
+          </div>
+          <ol class="md-search-result__list" role="presentation"></ol>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+      
+    
+    
+      <div class="md-header__source">
+        <a href="https://github.com/kyellsen/silvasonic" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    GitHub
+  </div>
+</a>
+      </div>
+    
+  </nav>
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+          
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+
+<nav class="md-nav md-nav--primary" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href="../.." title="Silvasonic" class="md-nav__button md-logo" aria-label="Silvasonic" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    Silvasonic
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/kyellsen/silvasonic" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    GitHub
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../.." class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Home
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../AGENTS/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Agents
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../VISION/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Vision
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../ROADMAP/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Roadmap
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../STRUCTURE/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Documentation Structure
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_6" >
+        
+          
+          <label class="md-nav__link" for="__nav_6" id="__nav_6_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Architecture
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_6_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_6">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Architecture
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/filesystem_governance/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Filesystem Governance
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/messaging_patterns/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Messaging Patterns & Protocols
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/port_allocation/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Port Allocation
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/microphone_profiles/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Microphone Profiles
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/lite_station/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Lite Station (Pi Zero 2 W)
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/lifecycle-configuration/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Lifecycle & Configuration
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../api/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Station API
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    
+    
+    
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_6_8" >
+        
+          
+          <label class="md-nav__link" for="__nav_6_8" id="__nav_6_8_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Data Contracts
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_6_8_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_6_8">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Data Contracts
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/contracts/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Overview
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/contracts/recorder_config/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Recorder Config
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/contracts/service_status/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Service Status
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/contracts/segment_journal/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Segment Journal
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/contracts/release_manifest/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Release Manifest
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/contracts/fleet_report/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Fleet Report
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/contracts/migration_journal/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Migration Journal
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/contracts/slot_bundle/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Slot Bundle
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_7" >
+        
+          
+          <label class="md-nav__link" for="__nav_7" id="__nav_7_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Services
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_7_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_7">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Services
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/controller/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Controller Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/database/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Database Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/recorder/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Recorder Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/redis/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Redis Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/processor/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Processor Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/gateway/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Gateway Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/api/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    API Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/web_interface/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Web-Interface Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/frontend_design_system/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    UI/UX Design System
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/frontend_features/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Web-Interface Feature Specs
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/web_interface_shell/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Web-Interface Shell
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/icecast/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Icecast Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/birdnet/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    BirdNET Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/weather/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Weather Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/bats/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Bats Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/tailscale/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Tailscale Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/fleet_agent/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Fleet-Agent Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/fleet/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Fleet Server
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_8" >
+        
+          
+          <label class="md-nav__link" for="__nav_8" id="__nav_8_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Deployment
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_8_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_8">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Deployment
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../deployment/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Overview
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../deployment/fleet_server/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Fleet Server
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+    
+  
+  
+  
+    
+    
+    
+    
+    
+    <li class="md-nav__item md-nav__item--active md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_9" checked>
+        
+          
+          <label class="md-nav__link" for="__nav_9" id="__nav_9_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADRs
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_9_label" aria-expanded="true">
+          <label class="md-nav__title" for="__nav_9">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    ADRs
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0001-use-uv/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0001: Use uv
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0002-use-pyproject-toml/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0002: Use pyproject.toml
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0003-frontend-architecture/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0003: Frontend Architecture
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0004-use-podman/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0004: Use Podman
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0005-two-worlds-separation/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0005: Two-Worlds Separation
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0006-bind-mounts-over-volumes/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0006: Bind Mounts over Volumes
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0007-rootless-os-compliance/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0007: Rootless OS Compliance
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0008-domain-driven-isolation/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0008: Domain-Driven Isolation
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0009-zero-trust-data-sharing/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0009: Zero-Trust Data Sharing
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0010-naming-conventions/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0010: Naming Conventions
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0011-audio-recording-strategy/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0011: Audio Recording Strategy
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0012-use-pydantic/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0012: Use Pydantic
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0013-tier2-container-management/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0013: Tier 2 Container Management
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0014-dual-deployment-strategy/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0014: Dual Deployment Strategy
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0015-nvme-only-storage/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0015: NVMe-Only Storage Policy
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0016-hybrid-yaml-db-profiles/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0016: Hybrid YAML/DB Profiles
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0017-service-state-management/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0017: Service State Management
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0018-worker-pull-orchestration/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0018: Worker Pull Orchestration
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0019-unified-service-infrastructure/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0019: Unified Service Infrastructure
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0020-resource-limits-qos/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0020: Resource Limits & QoS
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0021-frontend-design-system/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0021: Frontend Design System
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0022-live-log-streaming/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0022: Live Log Streaming
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0023-configuration-management/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0023: Configuration Management
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0024-ffmpeg-audio-engine/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0024: FFmpeg Audio Engine
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0025-recordings-standard-table/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0025: Recordings Standard Table
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0026-timescaledb-edge-analytics/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0026: TimescaleDB Edge Analytics
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0027-birdnet-inference-engine/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0027: BirdNET Inference Engine
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0028-logging-cadence-and-stats/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0028: Logging Cadence & Stats
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0029-system-worker-orchestration/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0029: System Worker Orchestration
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0030-database-resilience/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0030: Database Runtime Resilience
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0031-runtime-tuning-snapshot-refresh/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0031: Runtime Tuning Snapshot Refresh
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0032-api-first-station-contract/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0032: API-First Station Contract
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0033-unified-naming-and-global-identifiers/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0033: Unified Naming and Global Identifiers
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0034-authentication-and-authorization/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0034: Authentication and Authorization
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0035-https-and-certificates/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0035: HTTPS and Certificates
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0036-svelte-spa-frontend/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0036: Svelte SPA Frontend
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0037-sqlite-station-database/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0037: SQLite Station Database
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0038-connection-classes-and-upload-path/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0038: Connection Classes and Upload Path
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0039-schema-migrations/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0039: Schema Migrations
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0040-storage-classes/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0040: Storage
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0041-service-status-and-logs-without-redis/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0041: Status and Logs without Redis
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0042-native-units-rust-first/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0042: Native systemd Units & Rust-First
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0043-python-3-14/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0043: Python 3.14
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0044-rollout-and-updates/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0044: Rollout, A/B OS Images and Pull Updates
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0045-rust-signal-kernels/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0045: Rust Signal Kernels
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0046-permissive-analysis-models/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0046: Permissive Analysis Models
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0047-fleet-stage-1-status-reports/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0047: Fleet Stage 1 Status Reports
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0048-network-setup-wifi/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0048: Network Setup of a Station — Wi-Fi
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0049-reference-hardware-media-and-platforms/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0049: Reference Hardware, Storage Media and Platforms
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0050-fleet-platform-identity-and-tenancy/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0050: Fleet Platform Identity, Tenancy and Remote Access
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0051-rust-recorder-and-flac-first-storage/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0051: Native Rust Recorder & FLAC-First Storage
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0053-environmental-data-model-and-sources/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0053: Environmental Data Model and Sources
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0055-agent-native-access-mcp/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0055: Agent-Native Access (MCP)
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0056-station-state-layout-for-ab-updates/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0056: Station State Layout for A/B Updates
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0057: Provisioning New Stations
+  
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="./" class="md-nav__link md-nav__link--active">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0057: Provisioning New Stations
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+      
+        
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1-context-problem" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1. Context &amp; Problem
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#2-decision" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2. Decision
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="2. Decision">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#21-the-flow" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.1 The flow
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#22-one-definition-of-the-table-and-of-data-d2" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.2 One definition of the table and of data (D2)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#23-the-model-batch-file-secrets-ledger-d4" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.3 The model: batch file, secrets, ledger (D4)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#24-the-writer-d1-d3" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.4 The writer (D1, D3)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#25-what-is-generic-and-what-is-the-devices" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.5 What is generic and what is the device's
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#26-the-first-boot-d6" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.6 The first boot (D6)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#27-the-fleet-side-d5" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.7 The fleet side (D5)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#28-the-interface-to-updating-a-hundred-stations" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.8 The interface to updating a hundred stations
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#29-security" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.9 Security
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#210-proof" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.10 Proof
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#211-retired" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.11 Retired
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#3-options-considered" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        3. Options Considered
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#4-consequences" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4. Consequences
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#5-questions-for-the-owner" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        5. Questions for the Owner
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#6-the-packages" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        6. The Packages
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#7-assumptions-and-what-was-not-verified" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        7. Assumptions, and What Was Not Verified
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_10" >
+        
+          
+          <label class="md-nav__link" for="__nav_10" id="__nav_10_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Development
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_10_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_10">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Development
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_1_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.1.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_2_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.2.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_3_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.3.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_4_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.4.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_5_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.5.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_6_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.6.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_7_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.7.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_7_1/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.7.1
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_8_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.8.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_8_1/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.8.1
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_9_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.9.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_9_1/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.9.1
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_9_2/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.9.2
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_9_3/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.9.3
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_9_4/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.9.4
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_9_5/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.9.5
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_9_6/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.9.6
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_10_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.10.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_11_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.11.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_12_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.12.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_13_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.13.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_14_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.14.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_15_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.15.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_16_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.16.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_17_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.17.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_1_0_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v1.0.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_1_2_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v1.2.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_fleet_stage_1/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone Fleet Stage 1
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/_template/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone Template
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/commit/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Commit Message Guidelines
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/service_blueprint/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Service Blueprint
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/testing/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Testing Guide
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/release_checklist/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Release Checklist
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/research/prior_art_2026_11/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Prior-Art Survey 2026-11
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/research/bsg_bat_check_2026_12/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    BSG-BAT Model Check 2026-12
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/research/container_exit_inventory/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Container Exit Inventory 2026-12
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_11" >
+        
+          
+          <label class="md-nav__link" for="__nav_11" id="__nav_11_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    User Stories
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_11_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_11">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    User Stories
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user_stories/controller/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Controller
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user_stories/recorder/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Recorder
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user_stories/birdnet/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    BirdNET
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user_stories/bats/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Bats
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user_stories/processor/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Processor
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user_stories/gateway/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Gateway
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user_stories/icecast/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Icecast
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user_stories/cloud_sync/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Cloud Sync
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user_stories/web_interface/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Web-Interface
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user_stories/dashboard/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Dashboard
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user_stories/api/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    API
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../hardware/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Hardware
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../glossary/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Glossary
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1-context-problem" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1. Context &amp; Problem
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#2-decision" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2. Decision
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="2. Decision">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#21-the-flow" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.1 The flow
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#22-one-definition-of-the-table-and-of-data-d2" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.2 One definition of the table and of data (D2)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#23-the-model-batch-file-secrets-ledger-d4" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.3 The model: batch file, secrets, ledger (D4)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#24-the-writer-d1-d3" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.4 The writer (D1, D3)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#25-what-is-generic-and-what-is-the-devices" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.5 What is generic and what is the device's
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#26-the-first-boot-d6" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.6 The first boot (D6)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#27-the-fleet-side-d5" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.7 The fleet side (D5)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#28-the-interface-to-updating-a-hundred-stations" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.8 The interface to updating a hundred stations
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#29-security" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.9 Security
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#210-proof" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.10 Proof
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#211-retired" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.11 Retired
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#3-options-considered" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        3. Options Considered
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#4-consequences" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4. Consequences
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#5-questions-for-the-owner" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        5. Questions for the Owner
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#6-the-packages" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        6. The Packages
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#7-assumptions-and-what-was-not-verified" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        7. Assumptions, and What Was Not Verified
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+              <article class="md-content__inner md-typeset">
+                
+                  
+
+
+  
+  
+
+
+<h1 id="adr-0057-provisioning-new-stations-from-a-blank-medium-to-a-station-in-the-fleet">ADR-0057: Provisioning New Stations — from a Blank Medium to a Station in the Fleet<a class="headerlink" href="#adr-0057-provisioning-new-stations-from-a-blank-medium-to-a-station-in-the-fleet" title="Permanent link">&para;</a></h1>
+<blockquote>
+<p><strong>Status:</strong> Accepted • <strong>Date:</strong> 2026-12-24 • questions 1, 3, 4 and 5 of §5 decided as recommended; question 2 stays with the owner
+<strong>Amends:</strong> <a href="../0044-rollout-and-updates/">ADR-0044</a> §5.1 (flashing a fresh medium no longer waits), <a href="../0047-fleet-stage-1-status-reports/">ADR-0047</a> §2.3 (a token for a station that has not reported), <a href="../0056-station-state-layout-for-ab-updates/">ADR-0056</a> §6.1 (what a fresh station needs beyond P4)
+<strong>Related:</strong> <a href="../0033-unified-naming-and-global-identifiers/">ADR-0033</a>, <a href="../0048-network-setup-wifi/">ADR-0048</a>, <a href="../0049-reference-hardware-media-and-platforms/">ADR-0049</a>, <a href="../0050-fleet-platform-identity-and-tenancy/">ADR-0050</a></p>
+</blockquote>
+<p>This is a design. It changes no code, no test and no unit file. Line numbers are those of commit <code>a2bcc9da</code>. A path with the prefix <code>integ/ab:</code> is a file of that branch, read from a copy. <strong>N-n</strong> is an assumption, and §7 names the check that settles it.</p>
+<p><strong>Where this text departs from its direction.</strong> Three points, each from the code:</p>
+<ol>
+<li><strong>The first power-on cannot be a trial of the firmware.</strong> The trial flag is set by a reboot out of a running system (<a href="../0044-rollout-and-updates/">ADR-0044 §5.4</a>, step 6). A new device therefore boots plainly, is judged by the same acceptance, and then runs one real trial into the second slot (§2.6).</li>
+<li><strong>The first chain of packages needs no change of the fleet contract.</strong> A token without a station already serves a station the server does not know (<code>services/fleet/src/silvasonic/fleet/tokens.py:48-50</code>). The change of §2.7 binds the token before the first boot and gives the Console a state before the first report. It is the fourth package, not the first (§6).</li>
+<li><strong>The slot bundle is the only input, and it is not the whole medium.</strong> It holds two images smaller than their partitions and nothing of <code>data</code> (<code>scripts/build_image.py:2683-2685</code>, <code>:2706</code>). The writer makes <code>bootsel</code> and <code>data</code> itself, from one definition (§2.2).</li>
+</ol>
+<h2 id="1-context-problem">1. Context &amp; Problem<a class="headerlink" href="#1-context-problem" title="Permanent link">&para;</a></h2>
+<p><strong>The owner's request (2026-12-24), paraphrased.</strong> A new device runs on A/B slots from its first day. It is quick to install. The way holds for up to a hundred devices. A device reaches the fleet server without a visit. All of it is one system, with no second mechanism beside the one that updates and converts stations.</p>
+<p><strong>AS-IS (2026-12-24).</strong></p>
+<table>
+<thead>
+<tr>
+<th>Part</th>
+<th>State</th>
+<th>Read at</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Slot bundle and switcher</td>
+<td>Built. One tar file: manifest, CMS signature, <code>boot.img.zst</code>, <code>root.img.zst</code>. Verified with <code>openssl cms</code> against a keyring.</td>
+<td><code>scripts/build_slot_bundle.py:1-15</code>; <code>deploy/slot/usr/local/libexec/silvasonic_slot/bundle.py:411</code>, <code>:666</code></td>
+</tr>
+<tr>
+<td>Image build</td>
+<td>Built. It also seeds a <code>data</code> tree for the VM.</td>
+<td><code>scripts/build_image.py:629-688</code></td>
+</tr>
+<tr>
+<td>Conversion of the first station</td>
+<td>Steps 0 to 5 are on <code>main</code>, steps 6 to 12 on <code>integ/ab</code>. Frozen until that station is converted.</td>
+<td><code>deploy/convert/_convert/gpt.py</code>; <code>integ/ab:deploy/convert/_convert/step7.py</code></td>
+</tr>
+<tr>
+<td>Flashing a fresh medium</td>
+<td>Writes the stock Raspberry Pi OS with a cloud-init seed, over <code>rpiboot</code>. No six partitions.</td>
+<td><code>scripts/flash_station.py:1-28</code>, <code>:44</code>, <code>:111</code></td>
+</tr>
+<tr>
+<td>Identity of a fresh station</td>
+<td>The commands of ADR-0056 P4 are being built. <code>install.py</code> still says that <code>set-gateway-login</code> arrives with P4.</td>
+<td><code>deploy/native/install.py:1029-1036</code></td>
+</tr>
+<tr>
+<td>Station identifier</td>
+<td>Generated by the seeder into the database. No file is read.</td>
+<td><code>services/controller/src/silvasonic/controller/seeder.py:111-118</code>, <code>:212-220</code></td>
+</tr>
+<tr>
+<td>Fleet token</td>
+<td>Created on the server by command or request. With <code>station_id</code> it needs a station the server knows, else <code>404</code>.</td>
+<td><code>services/fleet/src/silvasonic/fleet/tokens.py:55-56</code>; <code>docs/api/fleet-openapi.yaml:545</code></td>
+</tr>
+<tr>
+<td>A station before its first report</td>
+<td>Does not exist on the server. Its row requires a report.</td>
+<td><code>services/fleet/src/silvasonic/fleet/migrations/0001_baseline.sql:22-31</code>; <code>docs/api/fleet-openapi.yaml:213</code></td>
+</tr>
+</tbody>
+</table>
+<p><strong>The table is defined four times, and <code>data</code> three times.</strong></p>
+<table>
+<thead>
+<tr>
+<th>What</th>
+<th>Homes today</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Labels, sizes, order of the six partitions</td>
+<td><code>deploy/convert/_convert/gpt.py:27-32</code>, <code>:285-292</code>; <code>scripts/build_image.py:124-125</code>; <code>packages/test-utils/src/silvasonic/test_utils/station_vm/slot_rehearsal.py:193-215</code>; <code>packages/test-utils/src/silvasonic/test_utils/station_vm/trivial_slots.py:37-39</code></td>
+</tr>
+<tr>
+<td>FAT and ext4 parameters</td>
+<td><code>scripts/build_image.py:2690</code>, <code>:2724-2739</code>; <code>slot_rehearsal.py:1151-1156</code>; <code>integ/ab:deploy/convert/_convert/step6.py:321</code></td>
+</tr>
+<tr>
+<td>Rows that persist</td>
+<td><code>deploy/image/persistence.tsv:20-49</code>, and an identical copy at <code>integ/ab:deploy/convert/persistence.tsv</code> (compared for this text: no difference)</td>
+</tr>
+<tr>
+<td>The tree of <code>data</code> from those rows</td>
+<td><code>scripts/build_image.py:629-688</code>; <code>integ/ab:deploy/convert/_convert/step7.py:75-94</code>, <code>:1313-1470</code>; a third list in <code>slot_rehearsal.py:153-177</code></td>
+</tr>
+</tbody>
+</table>
+<p><strong>The problem.</strong> A second device today means the stock system, a playbook and the cut-over tool, or a hand-made copy of the first station. Neither gives A/B from the first day, and a copy gives two stations one identity. A hundred devices need a way in which the operator's hands are the only cost that grows.</p>
+<h2 id="2-decision">2. Decision<a class="headerlink" href="#2-decision" title="Permanent link">&para;</a></h2>
+<p><strong>TO-BE. We chose:</strong> one writer on the workstation turns one signed slot bundle and one batch file into complete media. Each medium has its final table, both slots, and a <code>data</code> partition with identity, models and network. The fleet server knows each station before it boots. The first boot proves the device at the bench in about five minutes.</p>
+<h3 id="21-the-flow">2.1 The flow<a class="headerlink" href="#21-the-flow" title="Permanent link">&para;</a></h3>
+<p>Times are estimates (N-1, N-2) until the hardware test of §2.10 has measured them.</p>
+<table>
+<thead>
+<tr>
+<th>#</th>
+<th>Step</th>
+<th>The operator's hands</th>
+<th>The machine</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>0</td>
+<td><strong>Once per batch:</strong> <code>provision check &lt;batch&gt;</code></td>
+<td>one command</td>
+<td>Validates the batch file. Verifies the bundle. Unpacks both images into a cache. Reads the release's own manifest from the verified root image and fetches the models it names (§2.5). Asks the server whether the names are free. About 3 min</td>
+</tr>
+<tr>
+<td>1</td>
+<td>Card into the reader</td>
+<td>5 s</td>
+<td>—</td>
+</tr>
+<tr>
+<td>2</td>
+<td><code>provision write &lt;batch&gt;</code>: the next station that is not written. <code>--station &lt;name&gt;</code> writes a named one, <code>--count 4</code> several</td>
+<td>one command, one key to confirm the disk</td>
+<td>Registers the station, takes its token (1 s). Writes and reads back (§2.4). About 5 min on a card</td>
+</tr>
+<tr>
+<td>3</td>
+<td>Card out, label on, card into the Pi, microphone and power</td>
+<td>40 s</td>
+<td>The tool prints the label: name, host name, short identifier</td>
+</tr>
+<tr>
+<td>4</td>
+<td><strong>First boot</strong> (§2.6)</td>
+<td>none</td>
+<td>Recording after about 30 s. First report within 2 min. Both slots confirmed after about 5 min</td>
+</tr>
+<tr>
+<td>5</td>
+<td><code>provision status &lt;batch&gt;</code></td>
+<td>one command</td>
+<td>Lists the batch against the server: written, seen, records, version, slot</td>
+</tr>
+<tr>
+<td>6</td>
+<td>Power off, pack. <code>provision deliver &lt;batch&gt;</code> when the devices leave</td>
+<td>one command</td>
+<td>The stations become <code>delivered</code> (§2.7)</td>
+</tr>
+</tbody>
+</table>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>One reader</th>
+<th>Four readers</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>One device</td>
+<td>about 11 min, 1 min of it hands</td>
+<td>the same</td>
+</tr>
+<tr>
+<td>20 devices</td>
+<td>about 1 h 50</td>
+<td>about 35 min</td>
+</tr>
+<tr>
+<td>100 devices</td>
+<td>about 8 h 30</td>
+<td>about 2 h 30</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li><strong>What dominates.</strong> With one reader: writing and reading back two slots, about 13 GiB of I/O per card (N-1). With four readers: the operator's hands, about 1 min per device.</li>
+<li><strong>What runs in parallel.</strong> The writes, one process per medium. The first boots, each on its own board. Step 0 runs once.</li>
+<li><strong>An NVMe SSD</strong> takes the same path. Behind <code>rpiboot</code> the board's USB port limits it to about 8 min (N-2). In a USB enclosure, before it is mounted on its HAT, it takes about 2 min.</li>
+</ul>
+<h3 id="22-one-definition-of-the-table-and-of-data-d2">2.2 One definition of the table and of <code>data</code> (D2)<a class="headerlink" href="#22-one-definition-of-the-table-and-of-data-d2" title="Permanent link">&para;</a></h3>
+<p><strong>A new tree, <code>deploy/layout/silvasonic_layout/</code>,</strong> standard library only, holds what is defined several times today:</p>
+<table>
+<thead>
+<tr>
+<th>Module</th>
+<th>Holds</th>
+<th>Taken from</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>table.py</code></td>
+<td>Labels, type identifiers, slot sizes, alignment. <code>compute_layout(disk_bytes, sector_size)</code>. Encoding and parsing of a GPT. Writing it with sector 0 last</td>
+<td><code>gpt.py:21-45</code>, <code>:205-304</code>, <code>:422-496</code>, <code>:499-646</code></td>
+</tr>
+<tr>
+<td><code>filesystems.py</code></td>
+<td>The arguments of <code>mkfs.vfat</code> and <code>mke2fs</code> for <code>bootsel</code> (label <code>BOOTSEL</code>) and <code>data</code> (label <code>data</code>, §2.4)</td>
+<td><code>slot_rehearsal.py:1151-1156</code>; the reproducible options from <code>build_image.py:2690</code>, <code>:2724-2739</code>, whose labels <code>BOOT</code> and <code>root</code> belong to the slot images</td>
+</tr>
+<tr>
+<td><code>persistence.py</code></td>
+<td>The parser of <code>persistence.tsv</code>. <code>stage_data_tree(rows, accounts)</code>: every directory with owner, group and mode</td>
+<td><code>build_image.py:629-688</code>; <code>integ/ab:…/slot_bridge.py:129-187</code></td>
+</tr>
+</tbody>
+</table>
+<p><code>deploy/image/persistence.tsv</code> stays where it is. It is the list, and the image build reads it there (<code>build_image.py:58</code>). The two contents of <code>autoboot.txt</code> stay in the switcher (<code>silvasonic_slot/autoboot.py:28-31</code>), and the writer imports them.</p>
+<p><strong>One difference to the converter is decided here.</strong> The converter keeps partition 1 where it finds it (<code>gpt.py:219-220</code>). A fresh medium has nothing to keep: <code>bootsel</code> starts at 1 MiB. Number, label, type, size and order are those of <a href="../0044-rollout-and-updates/">ADR-0044 §5.2</a>.</p>
+<p><strong><code>data</code> has the type basic data,</strong> although it holds ext4. The first station showed on 2026-12-24 that the firmware of the Pi 5 numbers only partitions of that type and passes over the others: with the Linux type on <code>data</code>, its partition 3 was <code>boot-b</code>. <code>table.py</code> defines the type, and a test of ND1 counts the partitions as the firmware does.</p>
+<p><strong>The order, so that the running conversion is not disturbed:</strong></p>
+<ol>
+<li><strong>ND1 copies.</strong> The new tree is written beside the old code. No file under <code>deploy/convert/**</code>, <code>scripts/build_image.py</code> or the rig changes. A unit test pins every duplicate to the new definition while it exists: the layout of <code>gpt.py</code> for the first station's geometry, the two sizes of <code>build_image.py</code>, the rig's <code>SlotDiskLayout</code>, and the staged tree of <code>seed_data_partition</code>.</li>
+<li><strong>The writer and the new VM cases import the new tree</strong> and nothing else.</li>
+<li><strong>ND9 folds, after step 11 of the conversion.</strong> <code>gpt.py</code> imports the table and keeps its own two orders of writing an MBR disk. <code>build_image.py</code>, <code>step7.py</code> and the rig import sizes, parser and tree. The copy of <code>persistence.tsv</code> under <code>deploy/convert/</code> goes. The pinning test goes with the last duplicate.</li>
+</ol>
+<h3 id="23-the-model-batch-file-secrets-ledger-d4">2.3 The model: batch file, secrets, ledger (D4)<a class="headerlink" href="#23-the-model-batch-file-secrets-ledger-d4" title="Permanent link">&para;</a></h3>
+<p><strong>One batch file,</strong> TOML, kept by the operator outside the repository. TOML because the writer is standard library only and Python reads it without a package.</p>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Where</th>
+<th>Validation</th>
+<th>Default</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>batch.id</code></td>
+<td>batch</td>
+<td><code>[a-z0-9-]{1,40}</code>; the key of the ledger</td>
+<td>required</td>
+</tr>
+<tr>
+<td><code>batch.bundle</code>, <code>batch.bundle_sha256</code></td>
+<td>batch</td>
+<td>a file; platform <code>rpi5-arm64</code>; the hash if given</td>
+<td>required</td>
+</tr>
+<tr>
+<td><code>batch.fleet_url</code></td>
+<td>batch</td>
+<td><code>https://</code>; written as <code>SILVASONIC_FLEET_URL</code></td>
+<td>none: no fleet</td>
+</tr>
+<tr>
+<td><code>batch.group</code></td>
+<td>batch</td>
+<td><code>[a-z0-9-]{1,40}</code> (§2.7, §2.8)</td>
+<td><code>default</code></td>
+</tr>
+<tr>
+<td><code>batch.update_channel</code></td>
+<td>batch</td>
+<td><code>stable</code> or <code>beta</code> (§2.8)</td>
+<td><code>stable</code></td>
+</tr>
+<tr>
+<td><code>name</code></td>
+<td>station</td>
+<td>1 to 100 characters, as the server allows (<code>docs/api/fleet-openapi.yaml:542</code>); unique in file, ledger and server</td>
+<td>required</td>
+</tr>
+<tr>
+<td><code>host</code></td>
+<td>station</td>
+<td>a host name by <code>build_image.py:431</code>, at most 63 characters; unique</td>
+<td><code>silvasonic-</code> and the name as lower-case ASCII with hyphens</td>
+</tr>
+<tr>
+<td><code>latitude</code>, <code>longitude</code>, <code>timezone</code>, <code>language</code></td>
+<td>station or defaults</td>
+<td>ranges of the Station API; a zone the workstation's zone database knows</td>
+<td>none, none, none (<code>config/defaults.yml:32-36</code>); <code>en</code>, the one language a station takes today (<code>docs/api/openapi.yaml:2233</code>). The station's settings have no language yet (<code>packages/core/src/silvasonic/core/schemas/settings.py:57-73</code>), so the seed carries one only from the release that adds it</td>
+</tr>
+<tr>
+<td><code>microphone_profile</code>, <code>microphones_expected</code></td>
+<td>station or defaults</td>
+<td>a profile slug of the bundle's release; 0 to the release's <code>max_microphones</code> (<code>config/defaults.yml:43</code>)</td>
+<td>none; 1</td>
+</tr>
+<tr>
+<td><code>wifi</code>, <code>wifi_country</code></td>
+<td>station or defaults</td>
+<td>a secret reference; two letters (<code>build_image.py:432</code>)</td>
+<td>none: Ethernet only; country required with <code>wifi</code></td>
+</tr>
+<tr>
+<td><code>gateway_login</code></td>
+<td>station or defaults</td>
+<td>a secret reference to a user name and a password hash</td>
+<td>required: there is no default login</td>
+</tr>
+<tr>
+<td><code>ssh_keys</code></td>
+<td>station or defaults</td>
+<td>files with public keys</td>
+<td><code>[]</code>: nobody signs in</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li><strong>Unknown keys are refused.</strong> So is a key that holds a secret: the file names secrets, it never carries them.</li>
+<li><strong>Secrets are resolved at run time.</strong> A reference such as <code>wifi = "site-a"</code> is answered by a command the operator configures, or by a prompt. The writer has no secrets file. The Wi-Fi key, the Gateway password hash (<code>deploy/native/migrate_station.py:207</code>) and each minted token exist in memory and on the medium only.</li>
+<li><strong>Access to the fleet server</strong> is membership of the tailnet (<a href="../0047-fleet-stage-1-status-reports/">ADR-0047 §2.3</a>). The address of the administration listener is in the operator's own settings, not in the batch file.</li>
+<li><strong>Names.</strong> A station has three: its identifier, a UUIDv7 made by the writer (ADR-0033); its <code>name</code>, a label a person chose; its <code>host</code>. The label on the device shows name, host and the last six digits of the identifier.</li>
+</ul>
+<p><strong>The ledger</strong> is <code>&lt;batch&gt;.ledger.jsonl</code> beside the batch file, append-only, one line per event: <code>started</code>, <code>written</code>, <code>enrolled</code>, <code>delivered</code>, <code>replaced</code>, <code>retired</code>. A line holds the station's identifier, name and host, the bundle's release and hash, the medium (model, size, serial as the workstation sees it, GPT identifier), the token's identifier and prefix, the fingerprints of the SSH host keys, and the time. <strong>Never in the batch file or the ledger:</strong> a token, a Wi-Fi key, a password or its hash, a private key, an encryption key.</p>
+<p><strong>Never a clone.</strong></p>
+<ul>
+<li><em>Prevented:</em> the writer has no mode that reads a station's medium as a source. Identity is made per write. A name the ledger lists as <code>written</code> is refused unless the command is <code>replace</code>. The server refuses a second registration of an identifier (§2.7).</li>
+<li><em>Noticed:</em> a report carries the board's serial number (<code>docs/api/openapi.yaml:2211</code>; <code>services/api/src/silvasonic/api/routes/station.py:99</code>). The server keeps the serial of the last report, the one before it, and the time of the change. A report that brings back the serial before the last within 15 minutes of that change is a flip, and the server notes its time (§2.7). <code>station.duplicate</code>, critical, naming both serials, is raised by a flip and resolved when 15 minutes and the hold time of <a href="../0047-fleet-stage-1-status-reports/">ADR-0047 §2.6</a> have passed without another. A report without a serial changes nothing. A serial that changes once and stays is a replaced board and is shown, not sent.</li>
+</ul>
+<h3 id="24-the-writer-d1-d3">2.4 The writer (D1, D3)<a class="headerlink" href="#24-the-writer-d1-d3" title="Permanent link">&para;</a></h3>
+<p><strong>Place and language.</strong> <code>deploy/provision/provision.py</code> with <code>deploy/provision/_provision/</code>, built like the converter. Python 3.12, standard library only. It imports <code>silvasonic_layout</code> and the switcher's <code>bundle</code>, <code>autoboot</code> and <code>state</code> modules. Programs it calls: <code>openssl</code> and <code>zstd</code> as the switcher does (<code>bundle.py:5</code>), <code>mkfs.vfat</code>, <code>mcopy</code>, <code>mke2fs</code>, <code>e2fsck</code>, <code>debugfs</code>, <code>ssh-keygen</code>, <code>lsblk</code>, and <code>rpiboot</code> for an NVMe.</p>
+<p><strong>One artifact.</strong> The bundle is verified by <code>verify_and_read_bundle</code> and <code>verify_bundle_images</code> (<code>bundle.py:411</code>, <code>:666</code>) against the keyring the image carries (<code>deploy/image/keyring/slot-keyring.pem</code>), before a station is registered and before a byte is written. The writer refuses a bundle whose signing certificate ends within 180 days (§2.9).</p>
+<p><strong>Privileges.</strong> The tool runs as the operator. Only the step that opens the disk runs as root, as one child process started with <code>sudo</code>. It takes a plan and the staged tree and opens the device exclusively. Plan and tree, with their secrets, lie in a directory of mode <code>0700</code> in memory and are removed when the child ends.</p>
+<p><strong>Owners are set in the file system, not in the tree.</strong> An operator cannot give a file to another account, and <code>mke2fs -d</code> copies the numbers it finds. The plan therefore lists every entry of <code>data</code> with its numeric owner, group and mode. The numbers are those of the bundle's image, read from its <code>/etc/passwd</code> and <code>/etc/group</code> as the converter resolves them (<code>integ/ab:…/step7.py:166-182</code>). After <code>mke2fs -d</code> the child sets them with <code>debugfs -w</code>, and reads every one back.</p>
+<p><strong>No mount and no partition device.</strong> Every file system is made, changed and checked at a byte offset on the whole disk, which is what lets the table be written last: <code>mkfs.vfat --offset=&lt;sectors&gt;</code>, which counts sectors of 512 bytes, <code>mcopy -i &lt;disk&gt;@@&lt;bytes&gt;</code>, <code>mke2fs -d -E offset=&lt;bytes&gt;</code>, and <code>e2fsck</code> and <code>debugfs</code> with the device named <code>&lt;disk&gt;?offset=&lt;bytes&gt;</code>. While no table exists, a file system knows no end: <code>mkfs.vfat</code> and <code>mke2fs</code> always get the partition's block count after the device, or <code>data</code> runs over the slots behind it. The hashes of the four slot partitions are read again after <code>data</code> is made. Each was run for this text on a sparse file (§7); the bench's versions are N-3.</p>
+<p><strong>Which disk.</strong> The writer notes the disks that exist, then waits. A target is a disk that appeared after that (<code>scripts/flash_station.py:226-237</code> has the rule) or one named with <code>--device</code>. It writes only if every line holds:</p>
+<table>
+<thead>
+<tr>
+<th>Refused</th>
+<th>How it is recognised</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>A system disk</td>
+<td>A partition is mounted, is swap, or is held by an encrypted or logical volume</td>
+</tr>
+<tr>
+<td>A fixed disk</td>
+<td>Transport is not USB or MMC, and the disk is not removable. <code>--device</code> with the serial typed in overrides this line only</td>
+</tr>
+<tr>
+<td>Mounted</td>
+<td>Any mount of the disk. Mounts the desktop made of the target itself are unmounted, as today (<code>flash_station.py:304</code>)</td>
+</tr>
+<tr>
+<td>Too small</td>
+<td><code>data</code> would hold less than 16 GiB. A 32 GB card would leave 4.3 GiB</td>
+</tr>
+<tr>
+<td>A station with recordings</td>
+<td>The disk has the six labels and its <code>data</code> holds a recording or a <code>station-id</code>, read with <code>debugfs</code> without mounting. <code>replace</code> accepts it only when the identifier is that of the named station; <code>--wipe</code> with the serial typed in accepts any</td>
+</tr>
+<tr>
+<td>A wrong bundle</td>
+<td>Signature, platform, hash, certificate; a model of the manifest missing in the cache</td>
+</tr>
+<tr>
+<td>A name already used</td>
+<td>The ledger lists it as <code>written</code>, or the server knows it</td>
+</tr>
+</tbody>
+</table>
+<p><strong>The order of writes</strong> makes an interrupted medium blank, not half a station:</p>
+<ol>
+<li>Ledger: <code>started</code>. Sector 0 and both places of the GPT are cleared.</li>
+<li><code>bootsel</code>: a FAT32 with <code>autoboot.txt</code> naming partition 3.</li>
+<li><code>boot-a</code>, <code>root-a</code>, <code>boot-b</code>, <code>root-b</code>: the same two images, each hashed from the device with the page cache dropped (<code>bundle.py:172</code>).</li>
+<li><code>machine-id</code> into both roots: <code>debugfs -w</code> removes the image's empty file (<code>build_image.py:2427-2429</code>), writes the new one into each ext4 at its offset, sets its mode, and reads it back. <code>debugfs</code> reports a write that failed with exit status 0, so only the read-back counts. The switcher mounts the slot for the same write (<code>silvasonic_slot/switcher.py:1073-1096</code>); the workstation does not mount.</li>
+<li><code>data</code>: an ext4 made from the staged tree (<code>mke2fs -d</code>). Owners, groups and modes are set from the plan. <code>e2fsck -fn</code> checks it. Owner, group and mode of every entry and the content of the identity files are read back with <code>debugfs</code> and compared with the plan.</li>
+<li>The GPT, its backup first and sector 0 last (<code>gpt.py:581-646</code>), then parsed again.</li>
+<li>Ledger: <code>written</code>.</li>
+</ol>
+<p>A kill before step 6 leaves a disk without a table. No firmware boots it, and the next run treats it as blank. The run is repeated with the same station: its identifier comes from the ledger, the token of the interrupted run is revoked by its identifier, and a new one is minted.</p>
+<p><strong>Several media at once.</strong> One process per medium. The next station is taken under a lock on the ledger. Each process holds its device exclusively.</p>
+<p><strong>Sizes.</strong> Computed for this text with <code>compute_target_layout</code> (<code>gpt.py:205</code>) on nominal sizes. The slots, the backup table and the alignment take 25.0 GiB, <code>bootsel</code> 0.5 GiB. The formula is that of <a href="../0049-reference-hardware-media-and-platforms/">ADR-0049 §2.2</a> with its audio figures. <code>system</code> is 4 GiB here: database, models, journal and one staged bundle, since the operating system left <code>data</code> (N-4). <code>data</code> has no root reserve and one inode per 64 KiB (N-5).</p>
+<table>
+<thead>
+<tr>
+<th>Medium</th>
+<th>Medium, GiB</th>
+<th><code>data</code>, GiB</th>
+<th>Writable, GiB</th>
+<th>One 48 kHz mono</th>
+<th>48 kHz stereo or two mono</th>
+<th>One ultrasonic</th>
+<th>Ultrasonic and stereo</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>64 GB card</td>
+<td>59.6</td>
+<td>34.1</td>
+<td>33.5</td>
+<td>2.5 / 3.4</td>
+<td>1.3 / 1.7</td>
+<td>0.3 / 0.4</td>
+<td>0.2 / 0.3</td>
+</tr>
+<tr>
+<td>128 GB card</td>
+<td>119.2</td>
+<td>93.7</td>
+<td>92.8</td>
+<td>7.9 / 10.3</td>
+<td>3.9 / 5.1</td>
+<td>0.9 / 1.1</td>
+<td>0.7 / 0.9</td>
+</tr>
+<tr>
+<td>256 GB card</td>
+<td>238.4</td>
+<td>212.9</td>
+<td>211.0</td>
+<td>18.6 / 24.1</td>
+<td>9.3 / 12.0</td>
+<td>2.1 / 2.7</td>
+<td>1.7 / 2.2</td>
+</tr>
+<tr>
+<td>1 TB SSD</td>
+<td>931.3</td>
+<td>905.8</td>
+<td>901.1</td>
+<td>81.1 / 104.4</td>
+<td>40.5 / 52.2</td>
+<td>9.0 / 11.6</td>
+<td>7.4 / 9.5</td>
+</tr>
+</tbody>
+</table>
+<p>Days of audio at 70 % (Housekeeping) and at 90 % (Panic). <strong>The minimum is 64 GB</strong>, for one audible microphone and a bench. The reference stays the 256 GB card. A real medium is up to 3 % smaller than its nominal size, and the writer prints the real figures before it writes. These four sizes are the tested ones (§2.10).</p>
+<h3 id="25-what-is-generic-and-what-is-the-devices">2.5 What is generic and what is the device's<a class="headerlink" href="#25-what-is-generic-and-what-is-the-devices" title="Permanent link">&para;</a></h3>
+<p>"Writer" means: made on the workstation, at the write, before the first boot. "Batch" means: from the batch file and its secrets. For a <strong>replacement medium</strong> the station is the same one: <code>provision replace &lt;name&gt;</code> takes the identifier from the ledger.</p>
+<table>
+<thead>
+<tr>
+<th>Item</th>
+<th>Class</th>
+<th>Who makes it, when</th>
+<th>Replacement medium</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>The table, <code>bootsel</code> with <code>autoboot.txt</code></td>
+<td>generic</td>
+<td>writer</td>
+<td>made again</td>
+</tr>
+<tr>
+<td><code>boot-a</code>, <code>boot-b</code>, <code>root-a</code>, <code>root-b</code></td>
+<td>generic</td>
+<td>the bundle's two images, twice</td>
+<td>the current bundle</td>
+</tr>
+<tr>
+<td><code>update/</code> with <code>state.json</code> and <code>provisioned.json</code></td>
+<td>generic</td>
+<td>writer. <code>state.json</code> in the schema the switcher reads today: <code>confirmed_slot</code> is <code>a</code>, the slot <code>autoboot.txt</code> names; slot A <code>confirmed</code>, slot B <code>written</code>, each with the bundle's release and hashes (<code>silvasonic_slot/state.py:267-301</code>). <code>provisioned.json</code> is the mark of §2.6</td>
+<td>made again</td>
+</tr>
+<tr>
+<td><code>silvasonic/</code>, the data root, and <code>silvasonic/models/</code></td>
+<td>generic</td>
+<td>writer, owner 450 (<code>persistence.tsv:20</code>). The other directories below it are made at every boot by the release's <code>tmpfiles.d</code> file, <code>network-helper/</code> as root's with mode <code>0700</code> (<a href="../0056-station-state-layout-for-ab-updates/">ADR-0056 §2.6</a>)</td>
+<td>empty: recordings were on the dead medium</td>
+</tr>
+<tr>
+<td>Models</td>
+<td>generic</td>
+<td>writer, from the cache. The bundle's manifest pins identifier, path and hash and names no source (<code>contracts/slot-bundle/schema.json</code>). The sources are in the release's manifest inside the verified root image, <code>/opt/silvasonic/current/manifest.json</code> (<code>packages/core/src/silvasonic/core/schemas/release.py:235-238</code>), which <code>check</code> reads with <code>debugfs</code>. It refuses a bundle whose two lists differ in identifier, path or hash, fetches by the release's list and verifies each file (<code>scripts/model_assets.py:441</code>, <code>:722</code>, <code>:516</code>). No pin and no address comes from the checkout</td>
+<td>made again</td>
+</tr>
+<tr>
+<td>Database</td>
+<td>the device's</td>
+<td><strong>first boot</strong>: the first connection builds the schema (<a href="../0056-station-state-layout-for-ab-updates/">ADR-0056 §2.4</a>)</td>
+<td>new; detections and reviews are lost</td>
+</tr>
+<tr>
+<td><code>identity/station-id</code></td>
+<td>the device's</td>
+<td>writer: a UUIDv7. The seeder takes it when it creates the row (ADR-0056 P4)</td>
+<td>the same value</td>
+</tr>
+<tr>
+<td><code>identity/station-seed.yml</code>: name, location, time zone, language, microphone profile</td>
+<td>the device's</td>
+<td>writer, from the batch. The seeder applies it when it inserts a missing section and never afterwards (§6, ND6)</td>
+<td>from the batch again; what was changed in the app since is lost</td>
+</tr>
+<tr>
+<td><code>identity/credentials/encryption-key</code></td>
+<td>the device's</td>
+<td>writer: 32 random bytes in the installer's format (<code>deploy/native/install.py:3598</code>)</td>
+<td>new: it protected a database that is gone</td>
+</tr>
+<tr>
+<td><code>identity/credentials/fleet-token</code>, <code>identity/fleet.env</code></td>
+<td>the device's</td>
+<td>writer, from the server (§2.7). Read by the agent (<code>silvasonic-fleet-agent.service:11</code>, <code>:36</code>, <code>:40</code>)</td>
+<td>a new token; the old one revoked</td>
+</tr>
+<tr>
+<td><code>identity/gateway.env</code></td>
+<td>the device's</td>
+<td>writer, from the batch: user and password hash</td>
+<td>from the batch again</td>
+</tr>
+<tr>
+<td><code>identity/update.env</code></td>
+<td>the device's</td>
+<td>writer (§2.8)</td>
+<td>from the batch again</td>
+</tr>
+<tr>
+<td><code>identity/station.env</code>, <code>identity/network-helper.enabled</code></td>
+<td>the device's</td>
+<td>writer, only if the batch sets an operator key or the helper</td>
+<td>from the batch again</td>
+</tr>
+<tr>
+<td><code>host/machine-id</code>, and the file in each root</td>
+<td>the device's</td>
+<td>writer: 32 random hex digits (<code>persistence.tsv:34</code>)</td>
+<td>new</td>
+</tr>
+<tr>
+<td><code>host/ssh</code>: three host key pairs</td>
+<td>the device's</td>
+<td>writer, with <code>ssh-keygen</code>; the public fingerprints go to the ledger, so the first connection is pinned</td>
+<td>new; the tool prints the lines to replace</td>
+</tr>
+<tr>
+<td><code>host/ssh/authorized_keys/station</code></td>
+<td>the device's</td>
+<td>writer, from <code>ssh_keys</code>; empty means no login</td>
+<td>from the batch again</td>
+</tr>
+<tr>
+<td><code>host/home/station</code></td>
+<td>generic</td>
+<td>writer: empty, owner 1000 (<code>build_image.py:655-660</code>)</td>
+<td>empty</td>
+</tr>
+<tr>
+<td><code>host/hostname</code></td>
+<td>the device's</td>
+<td>writer (<code>persistence.tsv:32</code>)</td>
+<td>the same</td>
+</tr>
+<tr>
+<td><code>host/NetworkManager/system-connections</code></td>
+<td>the device's</td>
+<td>writer: one profile, mode <code>0600</code>, if <code>wifi</code> is set</td>
+<td>from the batch again</td>
+</tr>
+<tr>
+<td><code>host/wifi-country</code></td>
+<td>the device's</td>
+<td>writer (<a href="../0048-network-setup-wifi/">ADR-0048 §2.6</a>: installation sets the country)</td>
+<td>from the batch again</td>
+</tr>
+<tr>
+<td><code>host/NetworkManager/state</code>, <code>host/rfkill</code>, <code>host/journal</code>, <code>host/caddy</code></td>
+<td>generic</td>
+<td>writer makes the empty directory; the <strong>first boot</strong> fills it</td>
+<td>empty</td>
+</tr>
+<tr>
+<td><code>host/timesync</code></td>
+<td>generic</td>
+<td>writer makes it and stamps the saved clock with the bench's time, so the first boot does not start at the image's build time (N-6)</td>
+<td>the same</td>
+</tr>
+<tr>
+<td><code>host/timezone</code></td>
+<td>—</td>
+<td>not written: no unit reads it (<code>persistence.tsv:33</code>)</td>
+<td>—</td>
+</tr>
+<tr>
+<td>Rows of kind <code>image</code>, <code>absent</code>, <code>volatile</code> (<code>persistence.tsv:22</code>, <code>:26</code>, <code>:29</code>, <code>:39-49</code>)</td>
+<td>generic</td>
+<td>the image, or nothing</td>
+<td>—</td>
+</tr>
+</tbody>
+</table>
+<p><strong>On the first boot nothing is resized, formatted or generated as identity.</strong> What the first boot makes is what only a running station can: the database, the Recorder's configuration, NetworkManager's state, the journal, Caddy's state.</p>
+<h3 id="26-the-first-boot-d6">2.6 The first boot (D6)<a class="headerlink" href="#26-the-first-boot-d6" title="Permanent link">&para;</a></h3>
+<p><strong>A plain boot, the same acceptance, then one real trial.</strong></p>
+<ol>
+<li><strong>The mark is a file of its own,</strong> <code>update/provisioned.json</code>: the number of microphones the bench expects, and what the bench has shown so far. <code>state.json</code> stays in today's schema. A reader takes a state without a confirmed slot as no state at all (<code>silvasonic_slot/state.py:299-301</code>), and the guard then writes a new one in which slot B is empty. In <code>state.json</code>, <code>confirmed_slot</code> therefore names the slot the firmware boots; whether the device is accepted is the mark's to say. An image without ND5 never reads the mark and behaves as today, which is the station of the shortest chain (§6). While the mark exists, <code>install</code> and <code>rollback</code> are refused.</li>
+<li><strong>A unit of its own, <code>silvasonic-slot-first-boot.service</code>,</strong> runs the local acceptance of <a href="../0044-rollout-and-updates/">ADR-0044 §5.5</a> with its two limits (<code>silvasonic_slot/confirm.py:39-45</code>, <code>:599</code>). It runs on a plain boot with the mark and on no other, and it has no <code>FailureAction=</code>. The confirming unit's file is not changed. It reboots on every failure and is therefore gated to trial boots (<code>deploy/slot/etc/systemd/system/silvasonic-slot-confirm.service:16</code>, <code>:25</code>), and the switcher refuses to arm a slot whose unit lacks that gate (<code>silvasonic_slot/units.py:223-231</code>). The first check has no "before": it asks that as many Recorders record as the mark expects.</li>
+<li><strong>Passed:</strong> the mark records that slot A passed. The unit then arms slot B, which holds the same image, and reboots into a trial. This is the update path, unchanged: trial, acceptance, commit. After it both slots are confirmed, by this board's firmware, on this medium. Whoever completes the commit of slot B removes the mark: the confirming command at its step 10, or the guard when it completes a commit that a power cut interrupted (<code>silvasonic_slot/switcher.py:1492-1497</code>). The trial is armed once. If it ends unconfirmed, the station stays on slot A, the mark records it, and nothing is armed again by itself (ADR-0044 §5.4, step 6): the operator runs <code>silvasonic-slot activate</code> over SSH or writes the medium again.</li>
+<li>
+<p><strong>Failed:</strong> the unit fails and nothing reboots, because there is no older slot to return to. The mark stays, the log names the check, and the station keeps recording if it can. The Console shows it as not accepted.</p>
+</li>
+<li>
+<p><strong>What it proves, and when.</strong> That the board's bootloader follows <code>autoboot.txt</code> and runs a trial. That the device records. That it reaches the fleet server. All within about five minutes of power, before it leaves the bench.</p>
+</li>
+<li><strong>What the operator sees.</strong> The Console lists the station as <code>prepared</code>, then: seen for the first time, records 1 of 1, version, slot <code>b</code>, accepted. For that the station's own document gains <code>software.slot</code>, an optional field of the Station API: the booted slot, and <code>accepted</code>. <code>accepted</code> is <code>false</code> while the mark exists or the boot is a trial, whatever <code>state.json</code> says of the slot, and <code>true</code> otherwise. The API reads both from a status file under <code>/run</code> (§6, ND6), because the switcher's own state is root's (<code>persistence.tsv:21</code>). The guard writes the file at every boot, the first-boot unit when it ends, and the confirming command at its commit, so the Console changes without a further boot.</li>
+<li><strong>Both slots are filled at the bench (D3).</strong> One slot would be enough to boot. Two are written because the trial into the second is the proof, and because a station with one slot has no way back from its first update.</li>
+<li><strong>A bootloader older than 2025-03-10 is caught by the bench, not by a check.</strong> It does not select the command line by partition (<a href="../0044-rollout-and-updates/">ADR-0044 §5.2</a>), and the image has no command line outside the two partition sections (<code>deploy/image/boot/config.txt:9-21</code>). Such a board never reaches a running system, so nothing on it can report its date. It shows as a station that is written and not seen: <code>provision status</code> lists it after ten minutes and names the bootloader first. The remedy is the bootloader's update at the bench (N-7).</li>
+</ol>
+<h3 id="27-the-fleet-side-d5">2.7 The fleet side (D5)<a class="headerlink" href="#27-the-fleet-side-d5" title="Permanent link">&para;</a></h3>
+<p><strong>Stage 1 of ADR-0047 stays:</strong> one server, two listeners, no accounts. All of the following is on the administration listener, which only the tailnet reaches, with the role the token operations have (<code>docs/api/fleet-openapi.yaml:340</code>) and the header every changing request needs there (<code>services/fleet/src/silvasonic/fleet/csrf.py:67-68</code>). No new public path, no claim code.</p>
+<table>
+<thead>
+<tr>
+<th>Change</th>
+<th>Contract</th>
+<th>Why</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>A station can be expected.</strong> <code>PUT /stations/{station_id}</code> with <code>name</code> and <code>group</code></td>
+<td>new operation. <code>201</code> for a new station, <code>200</code> for the same content again, <code>409</code> for an identifier that has reported or carries another name, and <code>409</code> for a name another station was registered with or last reported</td>
+<td>The token rule then holds as built: <code>POST /station-tokens</code> with <code>station_id</code> finds a station the server knows (<code>tokens.py:55-56</code>). Its <code>404</code> does not change</td>
+</tr>
+<tr>
+<td><strong>A station has a lifecycle:</strong> <code>prepared</code>, <code>delivered</code>, <code>reporting</code>, <code>retired</code></td>
+<td><code>FleetStation.lifecycle</code>, <code>group</code>, <code>prepared_at</code>, <code>registered_name</code>, optional. Until the first report <code>first_report_at</code>, <code>last_report_at</code> and <code>report</code> are <code>null</code>, <code>name</code> is the registered one, and <code>state</code> is <code>pending</code>, a new value of the open enum (<code>docs/api/fleet-openapi.yaml:423-427</code>; <code>packages/core/src/silvasonic/core/schemas/fleet.py:117-118</code>). <code>PATCH /stations/{station_id}</code> sets <code>delivered</code> or <code>retired</code></td>
+<td>The states before a first report. A station made by a report, as today (<code>reports.py:209-213</code>), starts as <code>reporting</code></td>
+</tr>
+<tr>
+<td><strong>The list by default is unchanged.</strong> <code>GET /stations</code> returns stations that have reported; <code>?lifecycle=</code> asks for the others</td>
+<td>a new parameter</td>
+<td>A reader of today's contract never meets a station without a report (<code>docs/api/fleet-openapi.yaml:213</code>)</td>
+</tr>
+<tr>
+<td><strong><code>station.duplicate</code></strong> (§2.3)</td>
+<td>a third code of the server's own, raised and resolved by the module that judges (<code>services/fleet/src/silvasonic/fleet/alerting.py</code>). The intake of a report writes the station's row only, as today (<code>reports.py:209-228</code>; <code>tests/unit/test_gate_table_writers.py:56-57</code>)</td>
+<td>Two devices with one identity</td>
+</tr>
+</tbody>
+</table>
+<table>
+<thead>
+<tr>
+<th>Lifecycle</th>
+<th>Enters by</th>
+<th>Reports</th>
+<th>Silence</th>
+<th>Critical conditions</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>prepared</code></td>
+<td>the writer's registration</td>
+<td>taken and shown: this is the bench</td>
+<td>no alarm</td>
+<td>shown, not sent</td>
+</tr>
+<tr>
+<td><code>delivered</code></td>
+<td><code>provision deliver</code>, or the Console. Refused for a station that reported within the last five minutes: it is still switched on</td>
+<td>taken; the first one makes it <code>reporting</code></td>
+<td>no alarm: the device is on its way</td>
+<td>shown, not sent</td>
+</tr>
+<tr>
+<td><code>reporting</code></td>
+<td>the first report after <code>delivered</code></td>
+<td>as <a href="../0047-fleet-stage-1-status-reports/">ADR-0047</a></td>
+<td>alarm after 15 min</td>
+<td>sent</td>
+</tr>
+<tr>
+<td><code>retired</code></td>
+<td><code>provision retire</code>, or the Console. It is final: <code>PUT</code> and <code>POST /station-tokens</code> for the identifier answer <code>409</code>, and its name stays taken until <code>DELETE /stations/{station_id}</code> forgets the station</td>
+<td>refused: its tokens are revoked</td>
+<td>none</td>
+<td>none</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li><strong>Why a lifecycle.</strong> A hundred devices report from the bench and are then switched off. Without it each of them raises <code>station.silent</code> a quarter of an hour later.</li>
+<li><strong>The database.</strong> The <code>stations</code> table gets eight columns: <code>lifecycle</code>, <code>group_name</code>, <code>prepared_at</code>, <code>registered_name</code>, and for §2.3 <code>board_serial</code>, <code>previous_board_serial</code>, <code>board_serial_changed_at</code> and <code>duplicate_seen_at</code>, the time of the last flip. Its report columns lose <code>NOT NULL</code> (<code>migrations/0001_baseline.sql:26-35</code>), for which SQLite rebuilds the table. The token's reference to a station stays (<code>models.py:51-53</code>).</li>
+<li><strong>Two names.</strong> A report names its station, and the server takes that name as today (<code>reports.py:214</code>). The registered name is kept beside it. A station that still reports the default name (<code>config/defaults.yml:28</code>), as every station does before ND6, is found by the name on its label.</li>
+<li><strong>A token that is never used.</strong> It stays with its <code>prepared</code> station. The Console lists prepared stations with their age. Nothing expires by itself: <code>retire</code> or <code>DELETE /stations/{station_id}</code> revokes it, as today.</li>
+<li><strong>The server cannot be reached at the bench.</strong> The writer makes the medium without <code>fleet.env</code> and token, and the ledger says <code>token: pending</code>. The agent's unit is then skipped (<code>silvasonic-fleet-agent.service:11</code>), and the station records. <code>provision enrol &lt;name&gt;</code> later takes the medium into the reader once more. It reads <code>identity/station-id</code> from the medium and refuses another station's. It registers, takes the token, and writes the two files with <code>debugfs -w</code> at the offset of <code>data</code>, with owner and mode set and read back (§2.4).</li>
+<li><strong>Replacing a medium.</strong> <code>provision replace &lt;name&gt;</code>: a second token for the known station (<code>docs/api/fleet-openapi.yaml:338</code>), then the first is revoked. The dead medium's token answers <code>401</code> from then on. History, alerts and daily counts continue under one identifier.</li>
+<li><strong>Groups</strong> are one label per station, no table. A hundred devices need it for two things: to filter the Console and to name a wave of an update (§2.8).</li>
+<li><strong>What needs ADR-0050 first:</strong> accounts and roles for who may provision; organisations; a station set up by somebody outside the tailnet, which is where a claim code belongs; an operator's key on a third party's station (§2.9).</li>
+</ul>
+<h3 id="28-the-interface-to-updating-a-hundred-stations">2.8 The interface to updating a hundred stations<a class="headerlink" href="#28-the-interface-to-updating-a-hundred-stations" title="Permanent link">&para;</a></h3>
+<p>Updating is not designed here. What a medium carries from its first day, so that no device is touched for it:</p>
+<table>
+<thead>
+<tr>
+<th>Carried</th>
+<th>Where</th>
+<th>Read by</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>The update address, default the update domain of <a href="../0044-rollout-and-updates/">ADR-0044 §2.4</a></td>
+<td><code>identity/update.env</code>, <code>SILVASONIC_UPDATE_URL</code></td>
+<td>the pull client, when it exists</td>
+</tr>
+<tr>
+<td>The channel</td>
+<td><code>SILVASONIC_UPDATE_CHANNEL</code></td>
+<td>the same</td>
+</tr>
+<tr>
+<td>The station's group</td>
+<td><code>SILVASONIC_UPDATE_GROUP</code>; the same label as on the server</td>
+<td>the same, for a wave</td>
+</tr>
+<tr>
+<td>The mode</td>
+<td><code>SILVASONIC_UPDATE_MODE=manual</code> until an image brings the client</td>
+<td>the same</td>
+</tr>
+<tr>
+<td>The keyring</td>
+<td>a file of the slot, with room for several certificates (<code>bundle.py:259-260</code>)</td>
+<td>the switcher</td>
+</tr>
+</tbody>
+</table>
+<p>No unit reads <code>update.env</code> today. It is an operator setting and survives every slot switch (<a href="../0056-station-state-layout-for-ab-updates/">ADR-0056 §2.1</a>).</p>
+<p><strong>The order of the packages that follow,</strong> by ADR-0044 §2.4: (1) the offline root CA and a keyring that holds it, delivered in a bundle signed with today's key; (2) the update server: signed manifests per channel and platform; (3) the pull client: a timer that fetches, verifies and hands the file to <code>silvasonic-slot install</code>; (4) the modes, the reboot window and the rule against downgrades; (5) waves by <code>rollout_percent</code> and group; (6) the rollout in the Console; RAUC is decided again with (2).</p>
+<p><strong>One limit, stated plainly.</strong> A device delivered before (3) has no client. It takes its first update by <code>silvasonic-slot install</code> over SSH, which is a command and not a visit, and that update brings the client. A device nobody can reach over SSH must not be delivered before (3). §5, question 2.</p>
+<h3 id="29-security">2.9 Security<a class="headerlink" href="#29-security" title="Permanent link">&para;</a></h3>
+<table>
+<thead>
+<tr>
+<th>Topic</th>
+<th>Decision</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>A lost card</strong></td>
+<td>It holds: the Wi-Fi key in clear text; the station's token, which can report as this station and read nothing (<a href="../0047-fleet-stage-1-status-reports/">ADR-0047 §2.3</a>); the Gateway's password hash; the encryption key beside the database it protects, so a stored archive credential counts as exposed; the SSH host keys; the recordings. The owner revokes the token (<code>provision retire</code> or <code>replace</code>), and changes the Wi-Fi key and the archive credential where they count as exposed. <code>data</code> is not encrypted: a station boots unattended, and ADR-0044 §3 leaves physical tampering outside the threat model</td>
+</tr>
+<tr>
+<td><strong>The bench machine</strong></td>
+<td>It sees every secret of a batch for the length of a write, and it is in the tailnet, which today means it administers the fleet (<a href="../0047-fleet-stage-1-status-reports/">ADR-0047 §4</a>). The staged tree lives in memory. No output, log or ledger line holds a secret, and a test searches for them</td>
+</tr>
+<tr>
+<td><strong>Tokens in transit</strong></td>
+<td>The secret is in one response of the administration listener, over the tailnet's HTTPS (<code>docs/deployment/fleet_server.md:56</code>). From there it goes to the medium and nowhere else</td>
+</tr>
+<tr>
+<td><strong>Default credentials</strong></td>
+<td>None. A batch without <code>gateway_login</code> is refused. No password is derived from a name or a serial</td>
+</tr>
+<tr>
+<td><strong>SSH as delivered</strong></td>
+<td>Keys only, no root login, one account (<code>deploy/image/rootfs/etc/ssh/sshd_config.d/50-silvasonic.conf:6-10</code>), with <code>sudo</code> as <a href="../0044-rollout-and-updates/">ADR-0044 §5.3</a> states. With <code>ssh_keys = []</code> nobody signs in. That is the setting for a station of a third party (<a href="../0050-fleet-platform-identity-and-tenancy/">ADR-0050 §2.3</a>)</td>
+</tr>
+<tr>
+<td><strong>The signing certificate</strong></td>
+<td>Today's ends on 2028-12-23 (read from <code>deploy/image/keyring/slot-keyring.pem</code>). The switcher checks a signature at the station's current time (<code>bundle.py:235</code>, <code>:265-266</code>). A station that still trusts only this certificate after that day accepts no bundle, old or new, and has to be written again by hand. A device that lives ten years therefore needs the root CA in its keyring before it leaves reach, or an update that brings it before that day. §5, question 2</td>
+</tr>
+</tbody>
+</table>
+<h3 id="210-proof">2.10 Proof<a class="headerlink" href="#210-proof" title="Permanent link">&para;</a></h3>
+<p><strong>The VM.</strong> The rig is the one of <a href="../0044-rollout-and-updates/">ADR-0044 §5.7</a>: a stand-in for the firmware outside the guest (<code>station_vm/firmware.py:494</code>, <code>station_vm/firmware_vm.py:427</code>). A fleet server runs beside it as a process. The medium is a sparse file, and the writer's child opens it as it opens a disk.</p>
+<table>
+<thead>
+<tr>
+<th>#</th>
+<th>Case</th>
+<th>Seen to fail by</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>N1</td>
+<td>A blank disk of each of the four sizes is written. The table equals <code>compute_layout</code>. It boots, passes the first acceptance, runs the trial into slot B, records, and reports. The server shows <code>prepared</code>, the first report, version and slot</td>
+<td>the mark not written: no acceptance runs and slot B is never tried</td>
+</tr>
+<tr>
+<td>N2</td>
+<td>The station takes its first update from a local file into the other slot</td>
+<td>as case 3 of ADR-0044 §5.7</td>
+</tr>
+<tr>
+<td>N3</td>
+<td>Two stations of one batch side by side: two identifiers, tokens, machine identifiers, host keys and host names</td>
+<td>the identity made once per batch: the server refuses the second registration</td>
+</tr>
+<tr>
+<td>N4</td>
+<td>A copy of N1's disk boots beside it. The rig gives each guest a board serial of its own in the device tree it injects. <code>station.duplicate</code> opens, and resolves after the copy is switched off</td>
+<td>the rule taken out: no <code>station.duplicate</code></td>
+</tr>
+<tr>
+<td>N5</td>
+<td>Each refusal of §2.4, with nothing written: the image of the disk before and after is equal</td>
+<td>each check skipped in turn</td>
+</tr>
+<tr>
+<td>N6</td>
+<td>The writer killed at each of its steps. The disk has no table before step 6. The second run completes, and the server holds exactly one token of the station</td>
+<td>the GPT written first: a half-written disk boots</td>
+</tr>
+<tr>
+<td>N7</td>
+<td>The server is down at the write. The station records without an agent. <code>enrol</code> makes it report</td>
+<td><code>fleet.env</code> written without a token: the agent fails at every start</td>
+</tr>
+<tr>
+<td>N8</td>
+<td>A replacement medium: the same identifier, the old disk's reports answered <code>401</code>, one history</td>
+<td>the old token not revoked</td>
+</tr>
+<tr>
+<td>N9</td>
+<td>A first boot whose Recorder is masked: the first-boot unit fails, the guest does not reboot within both limits and a minute more, the mark says not accepted, and the Console shows it</td>
+<td>the unit given <code>FailureAction=reboot</code>: the guest reboots in a loop</td>
+</tr>
+<tr>
+<td>N10</td>
+<td>The <code>data</code> tree of a written disk and of a converted disk are equal in paths, owners and modes</td>
+<td>one row handled in one tool only</td>
+</tr>
+<tr>
+<td>N11</td>
+<td>A batch of ten is reported from the bench, switched off, delivered, and switched on again: no alarm before <code>reporting</code>, an alarm for one left off</td>
+<td>the lifecycle ignored: ten alarms</td>
+</tr>
+</tbody>
+</table>
+<p><strong>The one test on hardware, with the owner.</strong> Parts: one Raspberry Pi 5 with its power supply, one 256 GB and one 64 GB card, a card reader, one microphone, a network cable or the bench's Wi-Fi. About 35 minutes:</p>
+<ol>
+<li>Card into the reader, one command, card into the Pi: 6 min.</li>
+<li>Watch the Console until the station is accepted on slot <code>b</code>: 5 min.</li>
+<li>Write the second card and pull the Pi's power during its trial: it comes back on slot <code>a</code>, the Console shows it as not accepted, and <code>silvasonic-slot activate</code> over SSH completes it: 10 min.</li>
+<li>One update from a file: 10 min.</li>
+<li>Optional, 20 min more: an NVMe SSD on its HAT, over <code>rpiboot</code> with a USB cable.</li>
+</ol>
+<p>The times of §2.1 are replaced by what this test measures.</p>
+<h3 id="211-retired">2.11 Retired<a class="headerlink" href="#211-retired" title="Permanent link">&para;</a></h3>
+<table>
+<thead>
+<tr>
+<th>What</th>
+<th>When it goes</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>scripts/flash_station.py</code> as it is</td>
+<td>Its knowledge of <code>rpiboot</code> moves into the writer (<code>flash_station.py:292-301</code>, <code>:396-416</code>). The script stays until the first station is converted: the conversion's last resort flashes the stock system with it (<a href="../0044-rollout-and-updates/">ADR-0044 §5.6</a>). It goes with ND9</td>
+</tr>
+<tr>
+<td>The prototype playbook for a new device (<code>deploy/prototype/</code>)</td>
+<td>No new device is set up with it from the day the hardware test of §2.10 has passed. Its files go with the removal of the container parts (ROADMAP)</td>
+</tr>
+<tr>
+<td>The tarball path for a new Raspberry Pi 5</td>
+<td>The same day. The tarball stays for a general Linux host (<a href="../0044-rollout-and-updates/">ADR-0044 §2.1</a>) and as the input of the image build</td>
+</tr>
+<tr>
+<td>A token created by hand and put into a file (<a href="../0047-fleet-stage-1-status-reports/">ADR-0047 §2.3</a>)</td>
+<td>For a new Raspberry Pi 5 with ND4. It stays for a tarball station</td>
+</tr>
+</tbody>
+</table>
+<h2 id="3-options-considered">3. Options Considered<a class="headerlink" href="#3-options-considered" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>A ready-made image with a first-boot wizard:</strong> Rejected. Every device then needs a person with a browser at its first boot, a hundred times. The wizard is an endpoint that anybody in reach can use before the owner does. The file system would be grown, and identity generated, on the device.</li>
+<li><strong>Raspberry Pi Imager with cloud-init:</strong> Rejected. It writes one image with one partition scheme and cannot fill two slots and a <code>data</code> partition. cloud-init is not in the image (<a href="../0044-rollout-and-updates/">ADR-0044 §5.3</a>), and the stock path is what this ADR retires.</li>
+<li><strong>Network boot:</strong> Rejected. It needs a boot server in each device's network, and the bootloader's order has no network entry (ADR-0044 §5, AS-IS). It still needs a writer, running on the device.</li>
+<li><strong>Mender, balena, or RAUC with hawkBit as a platform:</strong> Rejected. Each brings its own server, its own device identity and its own enrolment, a second mechanism beside the switcher and the fleet server. RAUC as the installer is decided again with the update server (ADR-0044 §5.4).</li>
+<li><strong>A claim code:</strong> Rejected for this stage. It needs a public endpoint that anybody can call and a person per device. It is the flow for strangers, and its place is after ADR-0050.</li>
+<li><strong>A separate medium image with its own build:</strong> Rejected (D1). A second artifact is a second thing to sign, to test and to keep in step with the bundle.</li>
+<li><strong>One master card, copied, with identity made at the first boot:</strong> Rejected. It is the clone this ADR forbids. Identity made on the device is not known to the server before the boot.</li>
+<li><strong>A token minted at the bench, its hash sent to the server later:</strong> Rejected. It would make the bench a second issuer and need an operation that takes a hash. It is the option to take if benches without the server become common.</li>
+<li><strong>One slot filled, the second copied by the station:</strong> Rejected. The copy would run beside the first recordings, and the proof of §2.6 would wait for it.</li>
+</ul>
+<h2 id="4-consequences">4. Consequences<a class="headerlink" href="#4-consequences" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>Positive:</strong><ul>
+<li>A new device costs one command and about a minute of hands, and is on A/B from its first boot.</li>
+<li>The table and the tree of <code>data</code> have one home. Converter, writer and rig cannot drift apart.</li>
+<li>A station is known to the server, by name, before it boots. Its token never passes through a person's hands.</li>
+<li>The trial path is proven on every device before it leaves the bench.</li>
+<li>A dead card is replaced by one command, and the station keeps its history.</li>
+</ul>
+</li>
+<li><strong>Negative:</strong><ul>
+<li>The writer is root code on a workstation that opens disks. Its refusals are the only guard against a wrong disk.</li>
+<li>The fleet server gains a lifecycle, and a station exists there without a report.</li>
+<li>The bench machine sees every secret of a batch.</li>
+<li>A device has to be benched for about five minutes, with a microphone.</li>
+<li>Until ND9 the table has one more home than today, held equal by a test.</li>
+</ul>
+</li>
+<li><strong>Documents that change with the packages, not with this ADR:</strong> <code>docs/api/fleet-openapi.yaml</code>, <code>docs/api/openapi.yaml</code>, <code>docs/deployment/fleet_server.md</code> §3, a new <code>docs/deployment/provisioning.md</code>, <code>deploy/image/README.md</code>, <a href="../../hardware/">hardware</a> and ADR-0049 §2.2 with the figures of §2.4, ROADMAP.</li>
+</ul>
+<h2 id="5-questions-for-the-owner">5. Questions for the Owner<a class="headerlink" href="#5-questions-for-the-owner" title="Permanent link">&para;</a></h2>
+<p><strong>Decided 2026-12-24:</strong> 1, 3, 4 and 5 as recommended. Question 2 is asked again before the first device goes to somebody else or out of reach of SSH; until then no device does.</p>
+<ol>
+<li><strong>Both slots and a trial at the bench.</strong><ul>
+<li><em>Options:</em> (a) as §2.6: about five minutes and one more reboot per device. (b) One plain boot, and the first trial happens with the first update in the field.</li>
+<li><em>Recommended: (a).</em> <em>Cost:</em> about two minutes more per write and three more at the bench. Under (b) a bootloader that cannot run a trial shows at the first update, on a device that is already away.</li>
+</ul>
+</li>
+<li><strong>The root CA, and devices beyond reach.</strong><ul>
+<li><em>Options:</em> (a) the offline root CA of ADR-0044 §2.4 is made, and the pull client is in the image, before a device goes where SSH does not reach it; January's devices stay within reach. (b) Devices go out with today's certificate and without a client.</li>
+<li><em>Recommended: (a).</em> <em>Cost:</em> two packages before the first device for a third party. Under (b) such a device needs a visit for its first update, and after 2028-12-23 for every update.</li>
+</ul>
+</li>
+<li><strong>A microphone at the bench.</strong><ul>
+<li><em>Options:</em> (a) every device is benched with a microphone, its own or the bench's. (b) A device may be delivered with <code>microphones_expected = 0</code>.</li>
+<li><em>Recommended: (a).</em> <em>Cost:</em> one microphone at the bench. Under (b) nothing has shown that the device records.</li>
+</ul>
+</li>
+<li><strong>The Gateway login.</strong><ul>
+<li><em>Options:</em> (a) one login per batch: its hash is made once with Caddy's own command. (b) One per station, which needs a program on the workstation that makes such a hash.</li>
+<li><em>Recommended: (a), until the station's own sign-in (ADR-0034) replaces it.</em> <em>Cost:</em> one password opens every station of a batch from its network. A lost card holds its hash only.</li>
+</ul>
+</li>
+<li><strong>Who marks a station as delivered.</strong><ul>
+<li><em>Options:</em> (a) the operator, by command, for a batch. (b) The server, when a <code>prepared</code> station has been silent for a day.</li>
+<li><em>Recommended: (a).</em> <em>Cost:</em> one command per batch. Under (b) a device left on the bench overnight counts as delivered and raises alarms.</li>
+</ul>
+</li>
+</ol>
+<h2 id="6-the-packages">6. The Packages<a class="headerlink" href="#6-the-packages" title="Permanent link">&para;</a></h2>
+<p><strong>TO-BE.</strong> Each is about 1,500 changed lines at most. The profile is the one AGENTS.md §9 gives. ADR-0056 P4, which is being built, comes before ND2: the seeder has to read <code>station-id</code>.</p>
+<table>
+<thead>
+<tr>
+<th>#</th>
+<th>Package</th>
+<th>Files</th>
+<th>Proves</th>
+<th>Tier</th>
+<th>Profile</th>
+<th>Depends on</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>ND1</td>
+<td><strong>One definition</strong> (§2.2, step 1)</td>
+<td><code>deploy/layout/**</code>, its unit tests</td>
+<td>The layout of every size of §2.4; equality with each duplicate; the staged tree against <code>persistence.tsv</code>, row by row</td>
+<td>unit</td>
+<td>default</td>
+<td>—</td>
+</tr>
+<tr>
+<td>ND2</td>
+<td><strong>Batch, ledger, staging</strong></td>
+<td><code>deploy/provision/**</code> (the model, the secret references, the ledger, identity, the staged tree, <code>check</code>)</td>
+<td>Every validation of §2.3; no secret in any output or ledger line; two stations never share a value of §2.5's column "the device's"; with an empty cache, <code>check</code> fetches the models by the manifest inside the bundle's root image, and refuses a bundle whose two lists differ</td>
+<td>unit</td>
+<td>default</td>
+<td>ND1, P4</td>
+</tr>
+<tr>
+<td>ND3</td>
+<td><strong>The device side</strong></td>
+<td><code>deploy/provision/**</code> (finding the disk, the refusals, the order of writes, owners, reading back, <code>write</code>, <code>rpiboot</code>; one token without a station from the administration listener, with its header)</td>
+<td>N5 and N6 on sparse files, without a mount and without root; owner, group and mode of every entry of <code>data</code> read back; <code>bootsel</code> begins at sector 2048; an image with an empty <code>/etc/machine-id</code> reads back the written one; the writer's <code>state.json</code> is read by today's <code>read_state</code>, and slot B's record is unchanged after a guard run; a written file boots in the rig</td>
+<td>unit, VM</td>
+<td>default</td>
+<td>ND2</td>
+</tr>
+<tr>
+<td>ND4</td>
+<td><strong>The fleet side</strong> (§2.7)</td>
+<td><code>services/fleet/**</code>, <code>docs/api/fleet-openapi.yaml</code>, <code>packages/core/src/silvasonic/core/schemas/fleet.py</code>, a migration; <code>deploy/provision/**</code> (<code>write</code> registers the station and takes a token bound to it; <code>status</code>, <code>deliver</code>, <code>enrol</code>, <code>replace</code>, <code>retire</code>)</td>
+<td>N3, N4, N7, N8, N11; a registered station answers <code>GET</code> by identifier and by lifecycle in the contract's schema; a second station with a registered name is refused; a retired station is refused a registration and a token; a flip of two serials raises <code>station.duplicate</code> and it resolves when one serial is left; a reader of today's contract sees no change</td>
+<td>unit, integration</td>
+<td><code>deep</code>: it decides which token speaks for which station</td>
+<td>ND3 for the tool's part</td>
+</tr>
+<tr>
+<td>ND5</td>
+<td><strong>The first boot</strong> (§2.6)</td>
+<td><code>deploy/slot/**</code> (the first-boot unit; the mark, its removal by the confirming command and by the guard; the refusals while it exists; a rule in <code>validate_slot_root_units</code> for the unit where a root has it: no <code>FailureAction=</code>, no order before a Recorder. The unit does not join the required ones (<code>silvasonic_slot/units.py:17-24</code>), so a slot built before ND5 can still be armed)</td>
+<td>N1 and N9; a kill between the commit and its step 10 during the bench's trial: the next boot removes the mark; a station without the mark behaves as today; the confirming unit's file and its gate are unchanged</td>
+<td>unit, VM</td>
+<td>default</td>
+<td>—</td>
+</tr>
+<tr>
+<td>ND6</td>
+<td><strong>Seed and slot in the station's document</strong></td>
+<td><code>services/controller/**</code> (the seeder), <code>services/api/**</code>, <code>docs/api/openapi.yaml</code>, <code>packages/core/src/silvasonic/core/schemas/</code>, <code>deploy/slot/**</code> (the status file)</td>
+<td>The API's device-tree root can be set, as the switcher's default can (<code>silvasonic_slot/boot.py:59</code>); today it is a constant (<code>routes/station.py:79</code>), and the rig's injected tree does not reach it. A seeded name, location and zone on a new database and on a recreated one; a later change in the app survives a restart; <code>software.slot</code> on an image station, <code>null</code> elsewhere; <code>accepted</code> is <code>false</code> on slot A while the mark exists and <code>true</code> at once when slot B is committed</td>
+<td>unit, integration, box</td>
+<td>default</td>
+<td>P4, ND5</td>
+</tr>
+<tr>
+<td>ND7</td>
+<td><strong>The Console</strong></td>
+<td><code>web/**</code></td>
+<td>The list by lifecycle; a prepared station with its bench report</td>
+<td>unit, e2e</td>
+<td>default</td>
+<td>ND4, ND6</td>
+</tr>
+<tr>
+<td>ND8</td>
+<td><strong>The VM cases</strong></td>
+<td><code>tests/vm/**</code>, <code>packages/test-utils/**</code> (with a board serial per guest in the injected device tree, <code>station_vm/firmware.py:882</code>, <code>:1049</code>)</td>
+<td>N1 to N11, each with its fault</td>
+<td>VM</td>
+<td>default</td>
+<td>ND3 to ND6</td>
+</tr>
+<tr>
+<td>ND9</td>
+<td><strong>Fold the duplicates</strong> (§2.2, step 3; §2.11)</td>
+<td><code>deploy/convert/**</code>, <code>scripts/build_image.py</code>, <code>packages/test-utils/**</code>, <code>scripts/flash_station.py</code></td>
+<td>The converter's cases and the image build unchanged</td>
+<td>unit, VM</td>
+<td>default</td>
+<td>ND1, ND3, the first station converted</td>
+</tr>
+</tbody>
+</table>
+<p><strong>The shortest chain to one new device, provisioned and seen in the Console: ND1, ND2, ND3.</strong> Its token is created without a station, as the contract allows today, and the station appears in the Console with its first report, under the name its release reports. Its <code>state.json</code> is one the switcher of today reads, and it carries no mark: it runs no bench acceptance and no trial. ND4 to ND6 then complete D5 and D6.</p>
+<p><strong>Side by side.</strong> ND4 (<code>services/fleet</code>), ND5 (<code>deploy/slot</code>) and the chain ND1 to ND3 share no file, except that ND4's commands follow ND3 in <code>deploy/provision/**</code>. ND6 follows ND5 in <code>deploy/slot/**</code>. ND7 and ND8 come last.</p>
+<h2 id="7-assumptions-and-what-was-not-verified">7. Assumptions, and What Was Not Verified<a class="headerlink" href="#7-assumptions-and-what-was-not-verified" title="Permanent link">&para;</a></h2>
+<p>Executed for this text: <code>compute_target_layout</code> on the four nominal sizes and on 32 GB; <code>openssl x509</code> on the committed certificate; and, on a sparse file with e2fsprogs 1.47.4, dosfstools 4.2 and mtools, each call of §2.4 at an offset: <code>mkfs.vfat --offset</code>, <code>mcopy</code> with <code>@@</code>, <code>mke2fs -d -E offset=</code>, <code>e2fsck -fn</code> and <code>debugfs</code> (read, write, owner, group, mode) with <code>?offset=</code>, with a clean check afterwards. Nothing was run on hardware.</p>
+<table>
+<thead>
+<tr>
+<th>#</th>
+<th>Assumption</th>
+<th>The check that settles it</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>N-1</td>
+<td>A card writes about 50 MB/s and reads about 90 MB/s. <code>root.img</code> is about 3 GiB; its limit is 6 GiB (<code>build_image.py:126</code>)</td>
+<td>the hardware test of §2.10</td>
+</tr>
+<tr>
+<td>N-2</td>
+<td>A board in USB disk mode offers its SSD at USB 2.0 speed, about 30 MB/s</td>
+<td>the hardware test, step 5</td>
+</tr>
+<tr>
+<td>N-3</td>
+<td>The bench's e2fsprogs, dosfstools and mtools take a byte offset as the versions tried here do. Where one does not, the child attaches a loop device at the partition's offset and size, which needs no table either. The table is never written early</td>
+<td><code>provision check</code> tries each tool on a file; the first proofs of ND3</td>
+</tr>
+<tr>
+<td>N-4</td>
+<td>Database, models, journal and one staged bundle stay below 4 GiB on <code>data</code>. The first station holds 128 MiB and 757 MiB of the first two (<a href="../0044-rollout-and-updates/">ADR-0044 §5</a>, AS-IS)</td>
+<td>the hardware test reads the size after a day</td>
+</tr>
+<tr>
+<td>N-5</td>
+<td>One inode per 64 KiB is enough for 10 s segments in FLAC, and <code>mke2fs</code> with these options makes a 900 GiB file system within the write's time</td>
+<td>ND1 computes the inodes per day; ND3 times it</td>
+</tr>
+<tr>
+<td>N-6</td>
+<td>The time-sync daemon takes the modification time of its saved-clock file as the earliest time</td>
+<td>N1: the first boot's clock before it has a network</td>
+</tr>
+<tr>
+<td>N-7</td>
+<td>A new board's bootloader is from 2025-03-10 or later. That an older one does not start the image is read from <code>config.txt</code>, not tried</td>
+<td>the hardware test; a board that is written and never seen gets its bootloader updated at the bench over <code>rpiboot</code></td>
+</tr>
+<tr>
+<td>N-8</td>
+<td>The keyring can hold a root CA beside today's certificate, and a bundle signed by an intermediate verifies with the switcher as it is</td>
+<td>the first package of §2.8</td>
+</tr>
+<tr>
+<td>N-9</td>
+<td>A workstation reports the transport of a card reader and of a board in USB disk mode as <code>scripts/flash_station.py:201-211</code> reads it. Removability is not read there today, and the writer adds it</td>
+<td>the hardware test</td>
+</tr>
+<tr>
+<td>N-10</td>
+<td>A real medium is at most 3 % smaller than its nominal size</td>
+<td>the writer prints the real size</td>
+</tr>
+<tr>
+<td>N-11</td>
+<td>How a microphone gets a given profile when automatic enrolment is on (<code>config/defaults.yml:41</code>)</td>
+<td>read when ND6 is briefed; until then the batch's profile is an expectation the bench check compares</td>
+</tr>
+</tbody>
+</table>
+<p><strong>Not read:</strong> the prices of media; the documentation of <code>rpiboot</code>, Raspberry Pi Imager, Mender, balena and hawkBit beyond what ADR-0044 cites; <code>install.py</code> and <code>migrate_station.py</code> beyond the cited lines; the Console's code; the package <code>abp4</code> itself, of which only the brief was read.</p>
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+  
+    Made with
+    <a href="https://squidfunk.github.io/mkdocs-material/" target="_blank" rel="noopener">
+      Material for MkDocs
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      <script id="__config" type="application/json">{"annotate": null, "base": "../..", "features": [], "search": "../../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
+    
+    
+      <script src="../../assets/javascripts/bundle.a5f9d56c.min.js"></script>
+      
+    
+  </body>
+</html>

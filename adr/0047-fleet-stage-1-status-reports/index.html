@@ -3325,6 +3325,34 @@
 
               
             
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0057-provisioning-new-stations/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0057: Provisioning New Stations
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
           </ul>
         </nav>
       
@@ -5115,7 +5143,8 @@
 <li><strong>People</strong> read the Console from the tailnet only (Kyell, 2026-12-06). The listener for reading and administration gets no public address; membership of the tailnet is its only gate, since it has no login of its own. A login at a reverse proxy in front of a public name, the temporary arrangement the station's own Gateway uses today, remains the way for a server that people outside the tailnet must reach. When ADR-0034 is implemented its sessions replace both.</li>
 <li><strong>Two listeners, so that a proxy's mistake exposes nothing.</strong> The server answers stations on a public listener that serves <code>POST /reports</code>, <code>GET /info</code> and <code>GET /health</code> and nothing else; every other path is <code>404</code> there. Reading the fleet, deleting a station and the station tokens are served on a second listener, bound to loopback unless configured otherwise. With the proxy's login, the proxy forwards to it after the login; with access from the tailnet only, it binds to the machine's tailnet address. A proxy that forwards everything to the public port reaches reports, info and health, and nothing that reads or changes the fleet.
     &gt; <strong>Amended 2026-12-06:</strong> access from the tailnet only takes either of two ways. The second listener binds to the machine's tailnet address, or it stays on loopback and <code>tailscale serve</code> passes the tailnet to it over HTTPS. The second is the one <a href="../../deployment/fleet_server/"><code>docs/deployment/fleet_server.md</code></a> recommends, because the listener then needs no address of its own and the Console gets a certificate.
-    &gt; <strong>Amended 2026-12-11:</strong> on the stage-1 VM (<code>fleet.silvasonic.de</code>), Caddy proxies only the public listener's station/health paths and carries no <code>basic_auth</code> block for the admin listener; the Console and token management stay on loopback behind <code>tailscale serve</code> over the tailnet only (<a href="../../deployment/fleet_server/#2-what-the-server-has-to-provide">Fleet Server Deployment §2</a>).</li>
+    &gt; <strong>Amended 2026-12-11:</strong> on the stage-1 VM (<code>fleet.silvasonic.de</code>), Caddy proxies only the public listener's station/health paths and carries no <code>basic_auth</code> block for the admin listener; the Console and token management stay on loopback behind <code>tailscale serve</code> over the tailnet only (<a href="../../deployment/fleet_server/#2-what-the-server-has-to-provide">Fleet Server Deployment §2</a>).
+    &gt; <strong>Amended 2026-12-24 (<a href="../0057-provisioning-new-stations/">ADR-0057</a>):</strong> a new Raspberry Pi 5 station gets its token at the bench, before its first boot. The tool that writes its medium registers the station on the administration listener, by its identifier and name, and asks for a token of that station; the rule above is unchanged, because the station is then one the server knows. Such a station is <code>prepared</code>, then <code>delivered</code>, and <code>reporting</code> from its first report after that; silence is an alarm only for a <code>reporting</code> station. Two devices that report as one station raise <code>station.duplicate</code>. No public path is added and no claim code. A token created by hand and put into a file stays the way of a tarball station.</li>
 </ul>
 <h3 id="24-who-reports-a-fleet-agent-service-on-the-station">2.4 Who reports: a <code>fleet-agent</code> service on the station<a class="headerlink" href="#24-who-reports-a-fleet-agent-service-on-the-station" title="Permanent link">&para;</a></h3>
 <p>A new Tier 1 service, optional, started only on a station that has a fleet server (compose profile <code>fleet</code>). It is a client of the Station API like any other: it reads <code>http://api:8000/api/v1</code> and posts to the fleet server. Specified in <a href="../../services/fleet_agent/"><code>docs/services/fleet_agent.md</code></a>.</p>

@@ -18,7 +18,7 @@
         <link rel="prev" href="../0055-agent-native-access-mcp/">
       
       
-        <link rel="next" href="../../development/milestones/milestone_0_1_0/">
+        <link rel="next" href="../0057-provisioning-new-stations/">
       
       
         
@@ -3402,6 +3402,34 @@
 
               
             
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0057-provisioning-new-stations/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0057: Provisioning New Stations
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
           </ul>
         </nav>
       
@@ -6011,6 +6039,7 @@
 </tbody>
 </table>
 <p>P1 and P2 close the defect that exists today and come first. P3 and P4 come before the second station is provisioned. P7 is last because a path collision needs an upstream model to be re-released under its old name.</p>
+<p><em>Amended 2026-12-24 (<a href="../0057-provisioning-new-stations/">ADR-0057</a>):</em> P4's commands set the identity of a station that runs. A new Raspberry Pi 5 station gets the same files before its first boot: the tool of ADR-0057 writes them into the identity directory of the <code>data</code> partition, in the formats P4 defines, and does not call the installer. Two things are added to what P4 gives a fresh station: <code>station-seed.yml</code> in the identity directory, from which the seeder takes name, location, time zone and language when it inserts a missing section, and <code>update.env</code>, which no unit reads yet. P4's change of the seeder, which takes the identifier from <code>station-id</code>, comes before that tool.</p>
 <h3 id="62-the-bar-for-building-and-the-rollout-to-the-test-station">6.2 The bar for building, and the rollout to the test station<a class="headerlink" href="#62-the-bar-for-building-and-the-rollout-to-the-test-station" title="Permanent link">&para;</a></h3>
 <p><strong>Every proof must be able to fail.</strong> With each proof of its row a package hands over the defect that proof was seen to catch: the test red against the code before the change, or against a seeded fault (the fault hook of P1, a kill at a named step, a line taken out). A proof nobody saw fail does not count.</p>
 <p><strong>The order of tiers.</strong> Unit and integration tests in the package's own gate, then the box, then the VM, then the test station. A package reaches the test station when every proof of its row has run green. The one exception are the slot proofs, which concern image stations only and gate the slot switch (§6.3). Nothing is owed any more when a package is rolled out: the station in a box has to exist before P1 reaches the station, the station VM before P3 does (ROADMAP, Stage 2b). A package may be built and merged before its tier exists; it waits for the station there.</p>

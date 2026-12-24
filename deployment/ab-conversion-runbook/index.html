@@ -25,7 +25,7 @@
     
     
       
-        <title>Station A/B Conversion Runbook (Steps 0 to 5) - Silvasonic</title>
+        <title>Station A/B Conversion Runbook (Steps 0 to 12) - Silvasonic</title>
       
     
     
@@ -66,7 +66,7 @@
     <div data-md-component="skip">
       
         
-        <a href="#station-ab-conversion-runbook-steps-0-to-5" class="md-skip">
+        <a href="#station-ab-conversion-runbook-steps-0-to-12" class="md-skip">
           Skip to content
         </a>
       
@@ -102,7 +102,7 @@
         <div class="md-header__topic" data-md-component="header-topic">
           <span class="md-ellipsis">
             
-              Station A/B Conversion Runbook (Steps 0 to 5)
+              Station A/B Conversion Runbook (Steps 0 to 12)
             
           </span>
         </div>
@@ -3106,6 +3106,34 @@
 
               
             
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../adr/0057-provisioning-new-stations/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0057: Provisioning New Stations
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
           </ul>
         </nav>
       
@@ -4913,13 +4941,396 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#steps-6-to-12-to-be-package-ab4b" class="md-nav__link">
+  <a href="#steps-6-to-12-as-is" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Steps 6 to 12 (TO-BE — Package AB4b)
+        Steps 6 to 12 (AS-IS)
       
     </span>
   </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#step-6-todays-system-becomes-slot-a" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Step 6 — Today's System Becomes Slot A
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Step 6 — Today&#39;s System Becomes Slot A">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#1-format-partition-3-boot-a-and-copy-todays-boot-files" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1. Format partition 3 (boot-a) and copy today's boot files
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#2-boot-partition-3-once-by-number-no-autoboottxt-yet" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2. Boot partition 3 once by number (no autoboot.txt yet)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#3-verify-partition-3-in-the-device-tree-and-write-autoboottxt" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        3. Verify partition 3 in the device tree and write autoboot.txt
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#4-confirm-after-a-plain-reboot" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4. Confirm after a plain reboot
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#way-back-from-step-6" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Way back from Step 6
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#step-7-stage-the-ab-image-into-slot-b-and-verify-readiness" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Step 7 — Stage the A/B Image into Slot B and Verify Readiness
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Step 7 — Stage the A/B Image into Slot B and Verify Readiness">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#1-preview-and-stage-slot-b" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1. Preview and stage Slot B
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#2-re-run-pre-activation-readiness-check-optional-standalone-check" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2. Re-run pre-activation readiness check (optional standalone check)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#way-back-from-step-7" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Way back from Step 7
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#step-8-firmware-trials-on-slot-b-strict-order" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Step 8 — Firmware Trials on Slot B (Strict Order)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Step 8 — Firmware Trials on Slot B (Strict Order)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#0-control-plain-reboot-stays-on-slot-a" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        0. Control: plain reboot stays on Slot A
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#1-trial-plain-recorder-disabled-by-drop-in-confirmation-fails-returns-to-slot-a" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1. Trial plain (recorder disabled by drop-in -&gt; confirmation fails -&gt; returns to Slot A)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#2-trial-held-confirmation-held-sign-in-as-station-run-accept_stationpy-let-deadline-return-to-slot-a" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2. Trial held (confirmation held -&gt; sign in as station, run accept_station.py, let deadline return to Slot A)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#3-trial-panic-kernel-panic-in-slot-b-panic10-resets-to-slot-a" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        3. Trial panic (kernel panic in Slot B -&gt; panic=10 resets to Slot A)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#4-trial-no-root-missing-root-without-panic-hardware-watchdog-resets-to-slot-a" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4. Trial no-root (missing root without panic= -&gt; hardware watchdog resets to Slot A)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#step-9-clean-rewrite-of-slot-b-activate-and-commit" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Step 9 — Clean Rewrite of Slot B, Activate, and Commit
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Step 9 — Clean Rewrite of Slot B, Activate, and Commit">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#1-rewrite-both-boot-b-and-root-b-cleanly-from-the-signed-bundle-and-arm-slot-b" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1. Rewrite both boot-b and root-b cleanly from the signed bundle and arm Slot B
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#2-sign-in-as-station-on-slot-b-and-confirm-commit" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2. Sign in as station on Slot B and confirm commit
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#way-back-from-step-9-one-command" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Way back from Step 9 (one command)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#step-10-first-local-update-into-slot-a" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Step 10 — First Local Update into Slot A
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Step 10 — First Local Update into Slot A">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#1-pre-update-conversion-check-on-slot-b" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1. Pre-update conversion check (on Slot B)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#2-run-the-switchers-own-update-into-slot-a" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2. Run the switcher's own update into Slot A
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#3-post-update-conversion-check-on-slot-a" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        3. Post-update conversion check (on Slot A)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#way-back-from-step-10-return-to-todays-system" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Way back from Step 10 (return to today's system)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#step-11-retire-todays-system-atomic-renameat2" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Step 11 — Retire Today's System (Atomic renameat2)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Step 11 — Retire Today&#39;s System (Atomic renameat2)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#1-preview-and-apply-step-11" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1. Preview and apply Step 11
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#way-back-from-step-11" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Way back from Step 11
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#step-12-remove-legacy-directories-after-7-day-soak" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Step 12 — Remove Legacy Directories (After 7-Day Soak)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Step 12 — Remove Legacy Directories (After 7-Day Soak)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#1-preview-step-12-to-read-the-exact-confirmation-string" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1. Preview Step 12 to read the exact confirmation string
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#2-apply-step-12-with-the-exact-printed-confirmation-string" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2. Apply Step 12 with the exact printed confirmation string
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
   
 </li>
       
@@ -4931,6 +5342,84 @@
       
     </span>
   </a>
+  
+    <nav class="md-nav" aria-label="Repairs at a Workstation (ADR-0044 §5.6)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#exact-workstation-repair-commands" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Exact Workstation Repair Commands
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Exact Workstation Repair Commands">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#row-1-step-3-repair-damaged-ext4-partition-2" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Row 1 — Step 3: Repair damaged ext4 partition 2
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#row-2-step-4-restore-saved-cmdlinetxt-on-partition-1" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Row 2 — Step 4: Restore saved cmdline.txt on partition 1
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#row-3-step-5-revert-6-partition-gpt-back-to-saved-mbr" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Row 3 — Step 5: Revert 6-partition GPT back to saved MBR
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#row-4-step-6-delete-autoboottxt-on-partition-1-boot-todays-system-directly" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Row 4 — Step 6: Delete autoboot.txt on partition 1 (boot today's system directly)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#row-5-after-step-9-point-autoboottxt-at-the-other-slot-3-for-slot-a-4-for-slot-b" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Row 5 — After Step 9: Point autoboot.txt at the other slot (3 for slot A, 4 for slot B)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+        
+      </ul>
+    </nav>
   
 </li>
       
@@ -4954,22 +5443,23 @@
   
 
 
-<h1 id="station-ab-conversion-runbook-steps-0-to-5">Station A/B Conversion Runbook (Steps 0 to 5)<a class="headerlink" href="#station-ab-conversion-runbook-steps-0-to-5" title="Permanent link">&para;</a></h1>
+<h1 id="station-ab-conversion-runbook-steps-0-to-12">Station A/B Conversion Runbook (Steps 0 to 12)<a class="headerlink" href="#station-ab-conversion-runbook-steps-0-to-12" title="Permanent link">&para;</a></h1>
 <blockquote>
-<p><strong>Status:</strong> Partial (Steps 0 to 5 implemented in package AB4a; Steps 6 to 12 follow in package AB4b)
+<p><strong>Status:</strong> Implemented (AS-IS — Steps 0 to 5 in AB4a; Steps 6 to 12 in AB4b)
 <strong>Specification:</strong> <a href="../../adr/0044-rollout-and-updates/#5-amendment-2026-12-22-the-first-station-on-ab-slots">ADR-0044 §5</a></p>
 </blockquote>
 <h2 id="overview-as-is">Overview (AS-IS)<a class="headerlink" href="#overview-as-is" title="Permanent link">&para;</a></h2>
-<p>This runbook guides a single operator who has never run the conversion before through <strong>Steps 0 to 5</strong> of converting a running Raspberry Pi 5 station on an NVMe SSD from its single-root MBR layout to the six-partition GPT layout of ADR-0044 §5.2 — on its own SSD, without inserting an SD card and without standing at the device.</p>
-<p>Every command is provided by <code>deploy/convert/convert.py</code> (Python standard library only, run as <code>root</code> on Debian 13's system Python).</p>
+<p>This runbook guides a single operator who has never run the conversion before through <strong>Steps 0 to 12</strong> of converting a running Raspberry Pi 5 station on an NVMe SSD from its single-root MBR layout to the six-partition GPT A/B slot layout of ADR-0044 §5.2 — on its own SSD, without inserting an SD card and without standing at the device.</p>
+<p>Every command is provided by <code>deploy/convert/convert.py</code> (Python standard library only, run as <code>root</code> on Debian 13's system Python), reusing the switcher modules in <code>deploy/slot/</code>.</p>
 <h3 id="safety-rules-before-you-begin">Safety Rules Before You Begin<a class="headerlink" href="#safety-rules-before-you-begin" title="Permanent link">&para;</a></h3>
 <ol>
 <li><strong>Preview before every write.</strong> Every command prints its exact plan first and makes <strong>no changes</strong> until you pass <code>--apply</code>. Always run the preview first and read its output.</li>
-<li><strong>State file and disk fingerprint.</strong> Conversion state is stored outside the converted directories in <code>/var/lib/silvasonic-convert/state.json</code>. Each step refuses to run if the previous step is not <code>proven</code>, if off-station copies have not been verified, or if the disk size, partition table, or filesystem identifiers differ from what Step 0 recorded.</li>
-<li><strong>You may pause after any step.</strong> Every step from 0 to 5 ends with today's system running and recording. You can stop after any step for an hour, a day, or a month.</li>
-<li><strong>Device placeholders.</strong> Replace <code>&lt;disk&gt;</code>, <code>&lt;boot-part&gt;</code>, and <code>&lt;root-part&gt;</code> with the station's NVMe block devices (for example <code>/dev/nvme0n1</code>, <code>/dev/nvme0n1p1</code>, <code>/dev/nvme0n1p2</code>).</li>
-<li><strong>Operator window for Step 3 to Step 5.</strong> Steps 3, 4, and 5 modify the filesystem, boot command line, or partition table. Run them only when a person could reach the station with a USB cable and workstation within a day if a rare power cut or firmware issue occurs (ADR-0044 §5.9, question 1).</li>
-<li><strong>Keep the recordings of 5 December.</strong> Whenever a command accepts <code>--keep</code> (repeatable), pass the path(s) to the recordings of 5 December so they are included in the off-station copies and never removed during Step 3 thinning.</li>
+<li><strong>State file and disk fingerprint.</strong> Conversion state is stored at the root of partition 2 in <code>/silvasonic-convert/state.json</code> on today's system (and accessed at <code>/data/silvasonic-convert</code> once booted into an A/B image slot; pass <code>--state-dir /data/silvasonic-convert</code> when running from slot B or slot A). Step 11 never moves <code>/data/silvasonic-convert</code> and Step 12 never touches it. Each step refuses to run if the previous step is not <code>proven</code>, if off-station copies have not been verified, or if the disk size, partition table, or filesystem identifiers differ from what Step 0 recorded.</li>
+<li><strong>You may pause after any step.</strong> Every step from 0 to 12 ends with a confirmed system running and recording. You can stop after any step for an hour, a day, or a month.</li>
+<li><strong>Device placeholders.</strong> Replace <code>&lt;disk&gt;</code>, <code>&lt;boot-part&gt;</code>, <code>&lt;root-part&gt;</code>, <code>&lt;boot-a-part&gt;</code>, <code>&lt;boot-b-part&gt;</code>, and <code>&lt;root-b-part&gt;</code> with the station's NVMe block devices (for example <code>/dev/nvme0n1</code>, <code>/dev/nvme0n1p1</code>, <code>/dev/nvme0n1p2</code>, <code>/dev/nvme0n1p3</code>, <code>/dev/nvme0n1p4</code>, <code>/dev/nvme0n1p6</code>).</li>
+<li><strong>Operator window for Step 3 to Step 6, Step 8 (<code>no-root</code>), and Step 9.</strong> Steps 3, 4, 5, 6, Step 8's final <code>no-root</code> watchdog trial, and Step 9 change the filesystem, boot command line, partition table, or <code>autoboot.txt</code>, or test hardware watchdog recovery. Run them only when a person could reach the station with a USB cable and workstation (or cycle power if the watchdog fails in <code>no-root</code>) within a day (ADR-0044 §5.6, §5.7, §5.9).</li>
+<li><strong>Keep the recordings of 5 December (and any external archive directory).</strong> Pass <code>--keep</code> (repeatable) in Step 0 (<code>step0</code> / <code>copies</code>) — either recording paths inside the recorder directory or an absolute top-level directory on the root filesystem outside the recorder directory (for example <code>/old-disk-20261205</code>). Step 0 records them in <code>state.json</code>; Steps 3 and 11 reuse that recorded list automatically when <code>--keep</code> is omitted, and refuse if an explicit <code>--keep</code> leaves out any recorded entry. Step 11 moves kept recording pairs (both <code>raw_path</code> and <code>processed_path</code>) and kept external directories into <code>/data/kept/</code>, which Step 12 never touches.</li>
+<li><strong>Leftover temporary mounts after a hard kill.</strong> If <code>convert.py</code> is killed by <code>SIGKILL</code> or a dropped SSH session while mounting <code>boot-a</code>, <code>boot-b</code>, <code>root-b</code>, or <code>bootsel</code>, the next run refuses with <code>currently mounted</code>. Unmount the leftover temporary mountpoint (<code>sudo umount /run/silvasonic-convert/mnt-*</code>) and re-run the command.</li>
 </ol>
 <hr />
 <h2 id="step-0-prepare-read-only-inventory-and-off-station-copies">Step 0 — Prepare, Read-Only Inventory, and Off-Station Copies<a class="headerlink" href="#step-0-prepare-read-only-inventory-and-off-station-copies" title="Permanent link">&para;</a></h2>
@@ -4980,23 +5470,26 @@
 </ul>
 <h3 id="1-preview-and-run-step-0">1. Preview and run Step 0<a class="headerlink" href="#1-preview-and-run-step-0" title="Permanent link">&para;</a></h3>
 <p>First update the station on the tarball path to the target release (including ADR-0056 P3 and P6b). That release must hold the Janitor's <code>remove-paths</code> command, because Step 3 thins through it; check it with <code>/opt/silvasonic/current/venv/bin/python -m silvasonic.processor.janitor remove-paths --help</code>.</p>
-<p>The conversion tool is no part of a release. Copy it from a checkout of the repository at the tag of that release, and run every command below from the directory you copied it into:</p>
+<p>The conversion tool is no part of a release. Copy <code>deploy/convert/</code>, <code>deploy/slot/</code>, and <code>deploy/image/persistence.tsv</code> (alongside <code>deploy/convert/</code>) from a checkout of the repository at the tag of that release, and run Steps 0 to 7 from the directory you copied them into (Step 7 then stages a self-contained copy of the tool and its slot library into <code>/silvasonic-convert/</code> so Steps 8 to 12 need no checkout):</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>rsync<span class="w"> </span>-a<span class="w"> </span>--mkpath<span class="w"> </span>deploy/convert/<span class="w"> </span>&lt;station&gt;:silvasonic/deploy/convert/
+<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>rsync<span class="w"> </span>-a<span class="w"> </span>--mkpath<span class="w"> </span>deploy/slot/<span class="w"> </span>&lt;station&gt;:silvasonic/deploy/slot/
+<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>rsync<span class="w"> </span>-a<span class="w"> </span>--mkpath<span class="w"> </span>deploy/image/persistence.tsv<span class="w"> </span>&lt;station&gt;:silvasonic/deploy/convert/persistence.tsv
 </code></pre></div>
-<p>Then inspect the station read-only:</p>
+<p>Then inspect the station read-only (passing repeatable <code>--keep</code> for any recordings of 5 December or external top-level archive directories such as <code>/old-disk-20261205</code>):</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a>sudo<span class="w"> </span>python3<span class="w"> </span>deploy/convert/convert.py<span class="w"> </span><span class="se">\</span>
 <a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a><span class="w">  </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span>--boot-part<span class="w"> </span>&lt;boot-part&gt;<span class="w"> </span>--root-part<span class="w"> </span>&lt;root-part&gt;<span class="w"> </span><span class="se">\</span>
-<a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a><span class="w">  </span>step0
+<a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a><span class="w">  </span>step0<span class="w"> </span>--keep<span class="w"> </span>&lt;path-to-5-december-recordings&gt;
 </code></pre></div>
-<p>Read the printed plan, then write the Step 0 report and state under <code>/var/lib/silvasonic-convert/</code>:</p>
+<p>Read the printed plan, then write the Step 0 report and state under <code>/silvasonic-convert/</code>:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a>sudo<span class="w"> </span>python3<span class="w"> </span>deploy/convert/convert.py<span class="w"> </span><span class="se">\</span>
 <a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a><span class="w">  </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span>--boot-part<span class="w"> </span>&lt;boot-part&gt;<span class="w"> </span>--root-part<span class="w"> </span>&lt;root-part&gt;<span class="w"> </span><span class="se">\</span>
-<a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a><span class="w">  </span>--apply<span class="w"> </span>step0
+<a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a><span class="w">  </span>--apply<span class="w"> </span>step0<span class="w"> </span>--keep<span class="w"> </span>&lt;path-to-5-december-recordings&gt;
 </code></pre></div>
 <p><strong>What must be seen before moving on:</strong></p>
 <ul>
 <li>Exit code <code>0</code> (no hard blockers). If Step 0 exits with code <code>4</code> (<code>HARD BLOCKERS FOUND</code>), stop immediately and resolve the named blocker (<code>uid_450_taken</code>, <code>ext4_unshrinkable_feature</code>, <code>memory_too_small</code>, <code>unrewritable_mbr_reference</code>, <code>wifi_interface_name_change</code>, or <code>unsupported_logical_sector_size</code> for non-512-byte 4Kn disks).</li>
-<li>Note <code>fsck_ro_elapsed_s</code> in <code>/var/lib/silvasonic-convert/step0_report.json</code>. Multiply the VM rehearsal's Step 3 shrink time by <code>(station fsck_ro_elapsed_s / vm fsck_ro_elapsed_s)</code> to set your <strong>3x silence threshold</strong> before Step 3 (ADR-0044 §5.6).</li>
+<li>Review any printed non-Debian top-level entries on the root filesystem (<code>unknown_top_level_entries</code> in <code>step0_report.json</code>): Step 11 will refuse to proceed unless each one is either named with <code>--keep /&lt;name&gt;</code> or removed beforehand.</li>
+<li>Note <code>fsck_ro_elapsed_s</code> in <code>/silvasonic-convert/step0_report.json</code>. Multiply the VM rehearsal's Step 3 shrink time by <code>(station fsck_ro_elapsed_s / vm fsck_ro_elapsed_s)</code> to set your <strong>3x silence threshold</strong> before Step 3 (ADR-0044 §5.6).</li>
 <li>Review <code>crontabs</code>, <code>changed_package_files</code>, <code>services</code> (<code>rpi-connect</code>, <code>silvasonic-network-helper</code>), and <code>kernel_watchdog</code> in the report.</li>
 </ul>
 <h3 id="2-take-copies-and-verify-them-on-another-machine">2. Take copies and verify them on another machine<a class="headerlink" href="#2-take-copies-and-verify-them-on-another-machine" title="Permanent link">&para;</a></h3>
@@ -5061,7 +5554,7 @@
 <a id="__codelineno-10-4" name="__codelineno-10-4" href="#__codelineno-10-4"></a><span class="w">  </span>--apply<span class="w"> </span>step1<span class="w"> </span>--phase<span class="w"> </span>verify
 </code></pre></div>
 <h3 id="3-confirm-step-1-on-the-host-after-reboot">3. Confirm Step 1 on the host after reboot<a class="headerlink" href="#3-confirm-step-1-on-the-host-after-reboot" title="Permanent link">&para;</a></h3>
-<p>Because <code>/run/nextroot</code> lives in RAM, persist the proof into <code>/var/lib/silvasonic-convert/state.json</code> once today's system is back online:</p>
+<p>Because <code>/run/nextroot</code> lives in RAM, persist the proof into <code>/silvasonic-convert/state.json</code> once today's system is back online:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-11-1" name="__codelineno-11-1" href="#__codelineno-11-1"></a>sudo<span class="w"> </span>python3<span class="w"> </span>deploy/convert/convert.py<span class="w"> </span><span class="se">\</span>
 <a id="__codelineno-11-2" name="__codelineno-11-2" href="#__codelineno-11-2"></a><span class="w">  </span>--apply<span class="w"> </span>step1<span class="w"> </span>--phase<span class="w"> </span>confirm<span class="w"> </span>--proof<span class="w"> </span>&lt;proof-token&gt;
 </code></pre></div>
@@ -5140,7 +5633,7 @@
 <a id="__codelineno-17-4" name="__codelineno-17-4" href="#__codelineno-17-4"></a><span class="w">  </span>--apply<span class="w"> </span>step3<span class="w"> </span>--phase<span class="w"> </span>execute<span class="w"> </span>--confirm-memroot
 </code></pre></div>
 <h3 id="3-confirm-step-3-on-the-host-after-reboot">3. Confirm Step 3 on the host after reboot<a class="headerlink" href="#3-confirm-step-3-on-the-host-after-reboot" title="Permanent link">&para;</a></h3>
-<p>Because <code>/run/nextroot</code> lives in RAM, verify the shrunk block count and the clean <strong>proof token</strong> printed by <code>step3 --phase execute</code> to record Step 3 (and its measured duration) in <code>/var/lib/silvasonic-convert/state.json</code> once today's system is back online. If <code>step3 --phase execute</code> did not print a proof token (because <code>resize2fs</code> or the post-shrink <code>e2fsck</code> failed), do <strong>not</strong> proceed — inspect the failure first. The memory system also leaves the token on the disk (<code>/var/lib/silvasonic-convert/step3.proof</code>); where it did, <code>--proof</code> may be left out, for example after a lost connection:</p>
+<p>Because <code>/run/nextroot</code> lives in RAM, verify the shrunk block count and the clean <strong>proof token</strong> printed by <code>step3 --phase execute</code> to record Step 3 (and its measured duration) in <code>/silvasonic-convert/state.json</code> once today's system is back online. If <code>step3 --phase execute</code> did not print a proof token (because <code>resize2fs</code> or the post-shrink <code>e2fsck</code> failed), do <strong>not</strong> proceed — inspect the failure first. The memory system also leaves the token on the disk (<code>/silvasonic-convert/step3.proof</code>); where it did, <code>--proof</code> may be left out, for example after a lost connection:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-18-1" name="__codelineno-18-1" href="#__codelineno-18-1"></a>sudo<span class="w"> </span>python3<span class="w"> </span>deploy/convert/convert.py<span class="w"> </span><span class="se">\</span>
 <a id="__codelineno-18-2" name="__codelineno-18-2" href="#__codelineno-18-2"></a><span class="w">  </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span>--root-part<span class="w"> </span>&lt;root-part&gt;<span class="w"> </span><span class="se">\</span>
 <a id="__codelineno-18-3" name="__codelineno-18-3" href="#__codelineno-18-3"></a><span class="w">  </span>--apply<span class="w"> </span>step3<span class="w"> </span>--phase<span class="w"> </span>confirm<span class="w"> </span>--proof<span class="w"> </span>&lt;proof-token&gt;
@@ -5148,7 +5641,7 @@
 <p><strong>What must be seen before moving on:</strong></p>
 <ul>
 <li>The station reboots back into today's system within your 3x scaled silence threshold and resumes recording.</li>
-<li><code>dumpe2fs -h &lt;root-part&gt;</code> shows <code>Block count</code> equal to <code>target_layout.new_fs_blocks</code> in <code>/var/lib/silvasonic-convert/state.json</code> (strictly smaller than partition 2's future GPT size).</li>
+<li><code>dumpe2fs -h &lt;root-part&gt;</code> shows <code>Block count</code> equal to <code>target_layout.new_fs_blocks</code> in <code>/silvasonic-convert/state.json</code> (strictly smaller than partition 2's future GPT size).</li>
 <li><code>step3 --phase confirm</code> succeeds and <code>status</code> shows <code>Step 3 (step3): proven</code> and <code>Disk fingerprint: MATCH</code>.</li>
 </ul>
 <h3 id="optional-way-back-from-step-3-before-step-5">Optional way back from Step 3 (before Step 5)<a class="headerlink" href="#optional-way-back-from-step-3-before-step-5" title="Permanent link">&para;</a></h3>
@@ -5228,14 +5721,327 @@
 <a id="__codelineno-26-3" name="__codelineno-26-3" href="#__codelineno-26-3"></a>sudo<span class="w"> </span>systemctl<span class="w"> </span>reboot
 </code></pre></div>
 <hr />
-<h2 id="steps-6-to-12-to-be-package-ab4b">Steps 6 to 12 (TO-BE — Package AB4b)<a class="headerlink" href="#steps-6-to-12-to-be-package-ab4b" title="Permanent link">&para;</a></h2>
-<p>Steps 6 to 12 (formatting <code>boot-a</code> as slot A, staging the A/B image into slot B, firmware trials, committing slot B, first local update, and retiring today's system) are added to the same tool and runbook by package <strong>AB4b</strong> (ADR-0044 §5.8).</p>
+<h2 id="steps-6-to-12-as-is">Steps 6 to 12 (AS-IS)<a class="headerlink" href="#steps-6-to-12-as-is" title="Permanent link">&para;</a></h2>
+<p>From Step 6 onwards, today's system becomes slot A (booting from partition 3 via <code>autoboot.txt</code>), slot B is staged and tested with controlled faults before committing, the switcher performs the first local A/B update into slot A, and finally today's old OS files are retired and removed after a 7-day soak.</p>
+<hr />
+<h2 id="step-6-todays-system-becomes-slot-a">Step 6 — Today's System Becomes Slot A<a class="headerlink" href="#step-6-todays-system-becomes-slot-a" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>What stops recording:</strong> Two plain reboots (about 20 seconds each: once for the one-shot <code>test-boot</code> of partition 3, and once after writing <code>autoboot.txt</code>). Formatting and copying <code>boot-a</code> happen while recording continues.</li>
+<li><strong>Expected duration:</strong> 2 to 4 minutes including both reboots.</li>
+<li><strong>The way back:</strong> Run <code>step6-rollback --apply</code>, which deletes <code>autoboot.txt</code> from partition 1 so the firmware boots partition 1 directly again. Nothing else on partition 1 is ever modified in Step 6.</li>
+</ul>
+<h3 id="1-format-partition-3-boot-a-and-copy-todays-boot-files">1. Format partition 3 (<code>boot-a</code>) and copy today's boot files<a class="headerlink" href="#1-format-partition-3-boot-a-and-copy-todays-boot-files" title="Permanent link">&para;</a></h3>
+<p>Before formatting, the tool compares the running kernel's partition list (<code>/sys/block/&lt;disk&gt;/</code>) against the GPT on disk and refuses if partition 3 is missing or at a different offset/size. It formats <code>boot-a</code> as FAT32 with a volume UUID distinct from partition 1 and verifies every copied file byte-for-byte (SHA-256).</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-27-1" name="__codelineno-27-1" href="#__codelineno-27-1"></a>sudo<span class="w"> </span>python3<span class="w"> </span>deploy/convert/convert.py<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-27-2" name="__codelineno-27-2" href="#__codelineno-27-2"></a><span class="w">  </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span>--boot-part<span class="w"> </span>&lt;boot-part&gt;<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-27-3" name="__codelineno-27-3" href="#__codelineno-27-3"></a><span class="w">  </span>step6<span class="w"> </span>--phase<span class="w"> </span>format<span class="w"> </span>--boot-a-part<span class="w"> </span>&lt;boot-a-part&gt;
+<a id="__codelineno-27-4" name="__codelineno-27-4" href="#__codelineno-27-4"></a>sudo<span class="w"> </span>python3<span class="w"> </span>deploy/convert/convert.py<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-27-5" name="__codelineno-27-5" href="#__codelineno-27-5"></a><span class="w">  </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span>--boot-part<span class="w"> </span>&lt;boot-part&gt;<span class="w"> </span>--apply<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-27-6" name="__codelineno-27-6" href="#__codelineno-27-6"></a><span class="w">  </span>step6<span class="w"> </span>--phase<span class="w"> </span>format<span class="w"> </span>--boot-a-part<span class="w"> </span>&lt;boot-a-part&gt;
+</code></pre></div>
+<h3 id="2-boot-partition-3-once-by-number-no-autoboottxt-yet">2. Boot partition 3 once by number (no <code>autoboot.txt</code> yet)<a class="headerlink" href="#2-boot-partition-3-once-by-number-no-autoboottxt-yet" title="Permanent link">&para;</a></h3>
+<p><code>test-boot</code> refuses a table whose <code>data</code> partition has the Linux type, because the firmware numbers only partitions of type basic data (ADR-0044 §5.2). Only a disk that an earlier version of Step 5 wrote has it. Correct it first; four sectors of the table change, no file system, and recording goes on:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-28-1" name="__codelineno-28-1" href="#__codelineno-28-1"></a>sudo<span class="w"> </span>python3<span class="w"> </span>deploy/convert/convert.py<span class="w"> </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span>step5-data-type
+<a id="__codelineno-28-2" name="__codelineno-28-2" href="#__codelineno-28-2"></a>sudo<span class="w"> </span>python3<span class="w"> </span>deploy/convert/convert.py<span class="w"> </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span>--apply<span class="w"> </span>step5-data-type
+</code></pre></div>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-29-1" name="__codelineno-29-1" href="#__codelineno-29-1"></a>sudo<span class="w"> </span>python3<span class="w"> </span>deploy/convert/convert.py<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-29-2" name="__codelineno-29-2" href="#__codelineno-29-2"></a><span class="w">  </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span>--boot-part<span class="w"> </span>&lt;boot-part&gt;<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-29-3" name="__codelineno-29-3" href="#__codelineno-29-3"></a><span class="w">  </span>step6<span class="w"> </span>--phase<span class="w"> </span>test-boot
+<a id="__codelineno-29-4" name="__codelineno-29-4" href="#__codelineno-29-4"></a>sudo<span class="w"> </span>python3<span class="w"> </span>deploy/convert/convert.py<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-29-5" name="__codelineno-29-5" href="#__codelineno-29-5"></a><span class="w">  </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span>--boot-part<span class="w"> </span>&lt;boot-part&gt;<span class="w"> </span>--apply<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-29-6" name="__codelineno-29-6" href="#__codelineno-29-6"></a><span class="w">  </span>step6<span class="w"> </span>--phase<span class="w"> </span>test-boot
+</code></pre></div>
+<h3 id="3-verify-partition-3-in-the-device-tree-and-write-autoboottxt">3. Verify partition 3 in the device tree and write <code>autoboot.txt</code><a class="headerlink" href="#3-verify-partition-3-in-the-device-tree-and-write-autoboottxt" title="Permanent link">&para;</a></h3>
+<p>Once the station is back online, run <code>--phase autoboot</code>. The tool reads <code>/proc/device-tree/chosen/bootloader/partition</code> (or <code>/run/silvasonic-dt/...</code> in the VM) and refuses to write <code>autoboot.txt</code> unless the firmware proves it booted partition 3. It writes <code>autoboot.txt</code> on partition 1 through the switcher's own writer (<code>silvasonic_slot.autoboot</code>), leaving every other file on partition 1 untouched.</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-30-1" name="__codelineno-30-1" href="#__codelineno-30-1"></a>sudo<span class="w"> </span>python3<span class="w"> </span>deploy/convert/convert.py<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-30-2" name="__codelineno-30-2" href="#__codelineno-30-2"></a><span class="w">  </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span>--boot-part<span class="w"> </span>&lt;boot-part&gt;<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-30-3" name="__codelineno-30-3" href="#__codelineno-30-3"></a><span class="w">  </span>step6<span class="w"> </span>--phase<span class="w"> </span>autoboot
+<a id="__codelineno-30-4" name="__codelineno-30-4" href="#__codelineno-30-4"></a>sudo<span class="w"> </span>python3<span class="w"> </span>deploy/convert/convert.py<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-30-5" name="__codelineno-30-5" href="#__codelineno-30-5"></a><span class="w">  </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span>--boot-part<span class="w"> </span>&lt;boot-part&gt;<span class="w"> </span>--apply<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-30-6" name="__codelineno-30-6" href="#__codelineno-30-6"></a><span class="w">  </span>step6<span class="w"> </span>--phase<span class="w"> </span>autoboot
+<a id="__codelineno-30-7" name="__codelineno-30-7" href="#__codelineno-30-7"></a>sudo<span class="w"> </span>systemctl<span class="w"> </span>reboot
+</code></pre></div>
+<h3 id="4-confirm-after-a-plain-reboot">4. Confirm after a plain reboot<a class="headerlink" href="#4-confirm-after-a-plain-reboot" title="Permanent link">&para;</a></h3>
+<p>After the plain reboot completes, confirm Step 6:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-31-1" name="__codelineno-31-1" href="#__codelineno-31-1"></a>sudo<span class="w"> </span>python3<span class="w"> </span>deploy/convert/convert.py<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-31-2" name="__codelineno-31-2" href="#__codelineno-31-2"></a><span class="w">  </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span>--boot-part<span class="w"> </span>&lt;boot-part&gt;<span class="w"> </span>--apply<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-31-3" name="__codelineno-31-3" href="#__codelineno-31-3"></a><span class="w">  </span>step6<span class="w"> </span>--phase<span class="w"> </span>confirm
+</code></pre></div>
+<p><strong>What must be seen before moving on:</strong></p>
+<ul>
+<li><code>step6 --phase format</code> reports every boot file copied with matching SHA-256 and a distinct volume UUID on <code>boot-a</code>.</li>
+<li><code>step6 --phase autoboot</code> confirms device-tree boot partition <code>3</code> (<code>tryboot=0</code>) and writes the 64-byte <code>autoboot.txt</code> pointing <code>[all]</code> at <code>boot_partition=3</code> and <code>[tryboot]</code> at <code>boot_partition=4</code>.</li>
+<li>After the plain reboot, <code>step6 --phase confirm</code> verifies device-tree partition <code>3</code> again, recording resumes, and <code>status</code> shows <code>Step 6 (step6): proven</code>.</li>
+</ul>
+<h3 id="way-back-from-step-6">Way back from Step 6<a class="headerlink" href="#way-back-from-step-6" title="Permanent link">&para;</a></h3>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-32-1" name="__codelineno-32-1" href="#__codelineno-32-1"></a>sudo<span class="w"> </span>python3<span class="w"> </span>deploy/convert/convert.py<span class="w"> </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span>--boot-part<span class="w"> </span>&lt;boot-part&gt;<span class="w"> </span>step6-rollback
+<a id="__codelineno-32-2" name="__codelineno-32-2" href="#__codelineno-32-2"></a>sudo<span class="w"> </span>python3<span class="w"> </span>deploy/convert/convert.py<span class="w"> </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span>--boot-part<span class="w"> </span>&lt;boot-part&gt;<span class="w"> </span>--apply<span class="w"> </span>step6-rollback
+<a id="__codelineno-32-3" name="__codelineno-32-3" href="#__codelineno-32-3"></a>sudo<span class="w"> </span>systemctl<span class="w"> </span>reboot
+</code></pre></div>
+<hr />
+<h2 id="step-7-stage-the-ab-image-into-slot-b-and-verify-readiness">Step 7 — Stage the A/B Image into Slot B and Verify Readiness<a class="headerlink" href="#step-7-stage-the-ab-image-into-slot-b-and-verify-readiness" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>What stops recording:</strong> <strong>Nothing.</strong> Recording continues throughout Step 7; both slot images are streamed at low I/O weight (<code>IOWeight=50</code>, ADR-0044 §5.4).</li>
+<li><strong>Expected duration:</strong> 3 to 8 minutes depending on bundle size and NVMe write speed.</li>
+<li><strong>The way back:</strong> Run <code>step7-rollback --apply</code>, which removes the Step 7 symlinks (<code>silvasonic</code>, <code>identity</code>), <code>host/</code>, and <code>update/</code>. Slot B is never booted until Step 8.</li>
+</ul>
+<blockquote>
+<p><strong>Sign-in account change (R14):</strong> Today's login account is <code>silvasonic</code> (UID 450 after Step 2). On the A/B image, <code>silvasonic</code> has no login shell and the operator signs in as <strong><code>station</code></strong> (UID 1000). Step 7 copies the authorized SSH keys into <code>host/ssh/authorized_keys/station</code> and creates an empty <code>host/home/station</code> owned by <code>1000:1000</code>. Nothing else from the old home directory is copied automatically; the preview and report list every other file in the old home by name and size only so you can decide what to carry over. Any file under <code>/etc/silvasonic</code> not covered by <code>deploy/image/persistence.tsv</code> is likewise listed by name only (never by content).</p>
+</blockquote>
+<h3 id="1-preview-and-stage-slot-b">1. Preview and stage Slot B<a class="headerlink" href="#1-preview-and-stage-slot-b" title="Permanent link">&para;</a></h3>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-33-1" name="__codelineno-33-1" href="#__codelineno-33-1"></a>sudo<span class="w"> </span>python3<span class="w"> </span>deploy/convert/convert.py<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-33-2" name="__codelineno-33-2" href="#__codelineno-33-2"></a><span class="w">  </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-33-3" name="__codelineno-33-3" href="#__codelineno-33-3"></a><span class="w">  </span>step7<span class="w"> </span>--bundle<span class="w"> </span>&lt;bundle-file&gt;<span class="w"> </span>--keyring<span class="w"> </span>&lt;signing-keyring.pem&gt;<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-33-4" name="__codelineno-33-4" href="#__codelineno-33-4"></a><span class="w">  </span>--boot-b-part<span class="w"> </span>&lt;boot-b-part&gt;<span class="w"> </span>--root-b-part<span class="w"> </span>&lt;root-b-part&gt;
+<a id="__codelineno-33-5" name="__codelineno-33-5" href="#__codelineno-33-5"></a>sudo<span class="w"> </span>python3<span class="w"> </span>deploy/convert/convert.py<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-33-6" name="__codelineno-33-6" href="#__codelineno-33-6"></a><span class="w">  </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span>--apply<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-33-7" name="__codelineno-33-7" href="#__codelineno-33-7"></a><span class="w">  </span>step7<span class="w"> </span>--bundle<span class="w"> </span>&lt;bundle-file&gt;<span class="w"> </span>--keyring<span class="w"> </span>&lt;signing-keyring.pem&gt;<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-33-8" name="__codelineno-33-8" href="#__codelineno-33-8"></a><span class="w">  </span>--boot-b-part<span class="w"> </span>&lt;boot-b-part&gt;<span class="w"> </span>--root-b-part<span class="w"> </span>&lt;root-b-part&gt;
+</code></pre></div>
+<h3 id="2-re-run-pre-activation-readiness-check-optional-standalone-check">2. Re-run pre-activation readiness check (optional standalone check)<a class="headerlink" href="#2-re-run-pre-activation-readiness-check-optional-standalone-check" title="Permanent link">&para;</a></h3>
+<p>Step 7 runs pre-activation verification automatically before marking itself <code>proven</code>, and you can re-run it at any time:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-34-1" name="__codelineno-34-1" href="#__codelineno-34-1"></a>sudo<span class="w"> </span>python3<span class="w"> </span>deploy/convert/convert.py<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-34-2" name="__codelineno-34-2" href="#__codelineno-34-2"></a><span class="w">  </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-34-3" name="__codelineno-34-3" href="#__codelineno-34-3"></a><span class="w">  </span>verify-slot-b<span class="w"> </span>--root-b-part<span class="w"> </span>&lt;root-b-part&gt;
+</code></pre></div>
+<p><strong>What must be seen before moving on:</strong></p>
+<ul>
+<li>Bundle signature verified against the pinned keyring via <code>silvasonic_slot.bundle</code>.</li>
+<li>Both <code>boot-b</code> and <code>root-b</code> streamed and verified by read-back SHA-256; <code>machine-id</code> written into both <code>host/machine-id</code> and slot B's <code>/etc/machine-id</code>.</li>
+<li><code>update/state.json</code> written with <code>slot A</code> as <code>kind: legacy</code> and <code>slot B</code> carrying full metadata (<code>release</code>, <code>platform</code>, <code>schema_head</code>, <code>boot_size</code>, <code>boot_sha256</code>, <code>root_size</code>, <code>root_sha256</code>, <code>bundle_name</code>, <code>bundle_sha256</code>).</li>
+<li><code>verify-slot-b</code> reports zero findings (equal release, equal schema head, UID/GID 450 match, every unit credential present, models' SHA-256 hashes match, SSH host keys <code>0600 root:root</code>, login key for <code>station</code>, and switcher's 6 units intact).</li>
+<li>A complete self-contained copy of <code>convert.py</code> (with <code>_convert/</code>, <code>slot/</code>, and <code>persistence.tsv</code>) is staged at <code>/silvasonic-convert/convert.py</code> (accessed as <code>/data/silvasonic-convert/convert.py</code> from any A/B image slot where no checkout exists).</li>
+<li>Review the printed list of old-home files and any unreferenced <code>/etc/silvasonic</code> filenames.</li>
+<li><code>status</code> shows <code>Step 7 (step7): proven</code>.</li>
+</ul>
+<h3 id="way-back-from-step-7">Way back from Step 7<a class="headerlink" href="#way-back-from-step-7" title="Permanent link">&para;</a></h3>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-35-1" name="__codelineno-35-1" href="#__codelineno-35-1"></a>sudo<span class="w"> </span>python3<span class="w"> </span>deploy/convert/convert.py<span class="w"> </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span>step7-rollback
+<a id="__codelineno-35-2" name="__codelineno-35-2" href="#__codelineno-35-2"></a>sudo<span class="w"> </span>python3<span class="w"> </span>deploy/convert/convert.py<span class="w"> </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span>--apply<span class="w"> </span>step7-rollback
+</code></pre></div>
+<hr />
+<h2 id="step-8-firmware-trials-on-slot-b-strict-order">Step 8 — Firmware Trials on Slot B (Strict Order)<a class="headerlink" href="#step-8-firmware-trials-on-slot-b-strict-order" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>What stops recording:</strong> Recording stops during each short trial reboot (30 seconds to 10 minutes depending on the trial) and resumes automatically when the station returns to today's system (slot A).</li>
+<li><strong>Expected duration:</strong> 20 to 30 minutes across the control reboot and all four ordered trials (<code>plain</code>, <code>held</code>, <code>panic</code>, <code>no-root</code>).</li>
+<li><strong>The way back:</strong> Every trial uses one-shot <code>tryboot</code> (<code>reboot '0 tryboot'</code>). For <code>plain</code>, <code>held</code>, and <code>panic</code>, a plain reboot or power cycle returns directly to slot A (today's system); run <code>no-root</code> last inside the operator's window so a person can cycle power if the hardware watchdog fails to reset (ADR-0044 §5.7). No trial commits slot B (both <code>held</code> and <code>panic</code> carry the confirmation hold marker).</li>
+</ul>
+<p>Trials MUST run in strict order: <strong><code>plain</code> -&gt; <code>held</code> -&gt; <code>panic</code> -&gt; <code>no-root</code></strong>, plus the <strong><code>control</code></strong> plain reboot proving that a plain reboot never enters a trial. If any trial ends differently than expected, the tool records it as <code>failed</code> and refuses to start the next trial until you investigate. After each reboot, <code>--phase record</code> waits up to 120 s for the first finished recording segment (without adding that wait to the reported return time).</p>
+<p>From Step 8 onwards, invoke the staged tool at <code>/silvasonic-convert/convert.py</code> (on today's system) or <code>/data/silvasonic-convert/convert.py</code> (inside slot B or slot A).</p>
+<h3 id="0-control-plain-reboot-stays-on-slot-a">0. Control: plain reboot stays on Slot A<a class="headerlink" href="#0-control-plain-reboot-stays-on-slot-a" title="Permanent link">&para;</a></h3>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-36-1" name="__codelineno-36-1" href="#__codelineno-36-1"></a>sudo<span class="w"> </span>python3<span class="w"> </span>/silvasonic-convert/convert.py<span class="w"> </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-36-2" name="__codelineno-36-2" href="#__codelineno-36-2"></a><span class="w">  </span>step8<span class="w"> </span>--trial<span class="w"> </span>control<span class="w"> </span>--phase<span class="w"> </span>arm<span class="w"> </span>--boot-b-part<span class="w"> </span>&lt;boot-b-part&gt;<span class="w"> </span>--root-b-part<span class="w"> </span>&lt;root-b-part&gt;
+<a id="__codelineno-36-3" name="__codelineno-36-3" href="#__codelineno-36-3"></a>sudo<span class="w"> </span>python3<span class="w"> </span>/silvasonic-convert/convert.py<span class="w"> </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span>--apply<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-36-4" name="__codelineno-36-4" href="#__codelineno-36-4"></a><span class="w">  </span>step8<span class="w"> </span>--trial<span class="w"> </span>control<span class="w"> </span>--phase<span class="w"> </span>arm<span class="w"> </span>--boot-b-part<span class="w"> </span>&lt;boot-b-part&gt;<span class="w"> </span>--root-b-part<span class="w"> </span>&lt;root-b-part&gt;
+<a id="__codelineno-36-5" name="__codelineno-36-5" href="#__codelineno-36-5"></a><span class="c1"># After station returns to today's system:</span>
+<a id="__codelineno-36-6" name="__codelineno-36-6" href="#__codelineno-36-6"></a>sudo<span class="w"> </span>python3<span class="w"> </span>/silvasonic-convert/convert.py<span class="w"> </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span>--apply<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-36-7" name="__codelineno-36-7" href="#__codelineno-36-7"></a><span class="w">  </span>step8<span class="w"> </span>--trial<span class="w"> </span>control<span class="w"> </span>--phase<span class="w"> </span>record
+</code></pre></div>
+<h3 id="1-trial-plain-recorder-disabled-by-drop-in-confirmation-fails-returns-to-slot-a">1. Trial <code>plain</code> (recorder disabled by drop-in -&gt; confirmation fails -&gt; returns to Slot A)<a class="headerlink" href="#1-trial-plain-recorder-disabled-by-drop-in-confirmation-fails-returns-to-slot-a" title="Permanent link">&para;</a></h3>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-37-1" name="__codelineno-37-1" href="#__codelineno-37-1"></a>sudo<span class="w"> </span>python3<span class="w"> </span>/silvasonic-convert/convert.py<span class="w"> </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-37-2" name="__codelineno-37-2" href="#__codelineno-37-2"></a><span class="w">  </span>step8<span class="w"> </span>--trial<span class="w"> </span>plain<span class="w"> </span>--phase<span class="w"> </span>arm<span class="w"> </span>--boot-b-part<span class="w"> </span>&lt;boot-b-part&gt;<span class="w"> </span>--root-b-part<span class="w"> </span>&lt;root-b-part&gt;
+<a id="__codelineno-37-3" name="__codelineno-37-3" href="#__codelineno-37-3"></a>sudo<span class="w"> </span>python3<span class="w"> </span>/silvasonic-convert/convert.py<span class="w"> </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span>--apply<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-37-4" name="__codelineno-37-4" href="#__codelineno-37-4"></a><span class="w">  </span>step8<span class="w"> </span>--trial<span class="w"> </span>plain<span class="w"> </span>--phase<span class="w"> </span>arm<span class="w"> </span>--boot-b-part<span class="w"> </span>&lt;boot-b-part&gt;<span class="w"> </span>--root-b-part<span class="w"> </span>&lt;root-b-part&gt;
+<a id="__codelineno-37-5" name="__codelineno-37-5" href="#__codelineno-37-5"></a><span class="c1"># After station returns to today's system:</span>
+<a id="__codelineno-37-6" name="__codelineno-37-6" href="#__codelineno-37-6"></a>sudo<span class="w"> </span>python3<span class="w"> </span>/silvasonic-convert/convert.py<span class="w"> </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span>--apply<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-37-7" name="__codelineno-37-7" href="#__codelineno-37-7"></a><span class="w">  </span>step8<span class="w"> </span>--trial<span class="w"> </span>plain<span class="w"> </span>--phase<span class="w"> </span>record
+</code></pre></div>
+<h3 id="2-trial-held-confirmation-held-sign-in-as-station-run-accept_stationpy-let-deadline-return-to-slot-a">2. Trial <code>held</code> (confirmation held -&gt; sign in as <code>station</code>, run <code>accept_station.py</code>, let deadline return to Slot A)<a class="headerlink" href="#2-trial-held-confirmation-held-sign-in-as-station-run-accept_stationpy-let-deadline-return-to-slot-a" title="Permanent link">&para;</a></h3>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-38-1" name="__codelineno-38-1" href="#__codelineno-38-1"></a>sudo<span class="w"> </span>python3<span class="w"> </span>/silvasonic-convert/convert.py<span class="w"> </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-38-2" name="__codelineno-38-2" href="#__codelineno-38-2"></a><span class="w">  </span>step8<span class="w"> </span>--trial<span class="w"> </span>held<span class="w"> </span>--phase<span class="w"> </span>arm<span class="w"> </span>--boot-b-part<span class="w"> </span>&lt;boot-b-part&gt;<span class="w"> </span>--root-b-part<span class="w"> </span>&lt;root-b-part&gt;
+<a id="__codelineno-38-3" name="__codelineno-38-3" href="#__codelineno-38-3"></a>sudo<span class="w"> </span>python3<span class="w"> </span>/silvasonic-convert/convert.py<span class="w"> </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span>--apply<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-38-4" name="__codelineno-38-4" href="#__codelineno-38-4"></a><span class="w">  </span>step8<span class="w"> </span>--trial<span class="w"> </span>held<span class="w"> </span>--phase<span class="w"> </span>arm<span class="w"> </span>--boot-b-part<span class="w"> </span>&lt;boot-b-part&gt;<span class="w"> </span>--root-b-part<span class="w"> </span>&lt;root-b-part&gt;
+</code></pre></div>
+<p>While the station is booted in slot B during the held window, sign in as <strong><code>station</code></strong> (note the account name change from Step 7), verify SSH and Wi-Fi, recording, and run the acceptance check:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-39-1" name="__codelineno-39-1" href="#__codelineno-39-1"></a>sudo<span class="w"> </span>python3<span class="w"> </span>/data/silvasonic-convert/convert.py<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-39-2" name="__codelineno-39-2" href="#__codelineno-39-2"></a><span class="w">  </span>--state-dir<span class="w"> </span>/data/silvasonic-convert<span class="w"> </span>--apply<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-39-3" name="__codelineno-39-3" href="#__codelineno-39-3"></a><span class="w">  </span>step8<span class="w"> </span>--trial<span class="w"> </span>held<span class="w"> </span>--phase<span class="w"> </span>check<span class="w"> </span>--data-dir<span class="w"> </span>/data
+</code></pre></div>
+<p>Wait for the confirmation deadline to reboot back to slot A, then record on today's system:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-40-1" name="__codelineno-40-1" href="#__codelineno-40-1"></a>sudo<span class="w"> </span>python3<span class="w"> </span>/silvasonic-convert/convert.py<span class="w"> </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span>--apply<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-40-2" name="__codelineno-40-2" href="#__codelineno-40-2"></a><span class="w">  </span>step8<span class="w"> </span>--trial<span class="w"> </span>held<span class="w"> </span>--phase<span class="w"> </span>record
+</code></pre></div>
+<h3 id="3-trial-panic-kernel-panic-in-slot-b-panic10-resets-to-slot-a">3. Trial <code>panic</code> (kernel panic in Slot B -&gt; <code>panic=10</code> resets to Slot A)<a class="headerlink" href="#3-trial-panic-kernel-panic-in-slot-b-panic10-resets-to-slot-a" title="Permanent link">&para;</a></h3>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-41-1" name="__codelineno-41-1" href="#__codelineno-41-1"></a>sudo<span class="w"> </span>python3<span class="w"> </span>/silvasonic-convert/convert.py<span class="w"> </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-41-2" name="__codelineno-41-2" href="#__codelineno-41-2"></a><span class="w">  </span>step8<span class="w"> </span>--trial<span class="w"> </span>panic<span class="w"> </span>--phase<span class="w"> </span>arm<span class="w"> </span>--boot-b-part<span class="w"> </span>&lt;boot-b-part&gt;<span class="w"> </span>--root-b-part<span class="w"> </span>&lt;root-b-part&gt;
+<a id="__codelineno-41-3" name="__codelineno-41-3" href="#__codelineno-41-3"></a>sudo<span class="w"> </span>python3<span class="w"> </span>/silvasonic-convert/convert.py<span class="w"> </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span>--apply<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-41-4" name="__codelineno-41-4" href="#__codelineno-41-4"></a><span class="w">  </span>step8<span class="w"> </span>--trial<span class="w"> </span>panic<span class="w"> </span>--phase<span class="w"> </span>arm<span class="w"> </span>--boot-b-part<span class="w"> </span>&lt;boot-b-part&gt;<span class="w"> </span>--root-b-part<span class="w"> </span>&lt;root-b-part&gt;
+<a id="__codelineno-41-5" name="__codelineno-41-5" href="#__codelineno-41-5"></a><span class="c1"># After station returns to today's system:</span>
+<a id="__codelineno-41-6" name="__codelineno-41-6" href="#__codelineno-41-6"></a>sudo<span class="w"> </span>python3<span class="w"> </span>/silvasonic-convert/convert.py<span class="w"> </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span>--apply<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-41-7" name="__codelineno-41-7" href="#__codelineno-41-7"></a><span class="w">  </span>step8<span class="w"> </span>--trial<span class="w"> </span>panic<span class="w"> </span>--phase<span class="w"> </span>record
+</code></pre></div>
+<h3 id="4-trial-no-root-missing-root-without-panic-hardware-watchdog-resets-to-slot-a">4. Trial <code>no-root</code> (missing root without <code>panic=</code> -&gt; hardware watchdog resets to Slot A)<a class="headerlink" href="#4-trial-no-root-missing-root-without-panic-hardware-watchdog-resets-to-slot-a" title="Permanent link">&para;</a></h3>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-42-1" name="__codelineno-42-1" href="#__codelineno-42-1"></a>sudo<span class="w"> </span>python3<span class="w"> </span>/silvasonic-convert/convert.py<span class="w"> </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-42-2" name="__codelineno-42-2" href="#__codelineno-42-2"></a><span class="w">  </span>step8<span class="w"> </span>--trial<span class="w"> </span>no-root<span class="w"> </span>--phase<span class="w"> </span>arm<span class="w"> </span>--boot-b-part<span class="w"> </span>&lt;boot-b-part&gt;<span class="w"> </span>--root-b-part<span class="w"> </span>&lt;root-b-part&gt;
+<a id="__codelineno-42-3" name="__codelineno-42-3" href="#__codelineno-42-3"></a>sudo<span class="w"> </span>python3<span class="w"> </span>/silvasonic-convert/convert.py<span class="w"> </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span>--apply<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-42-4" name="__codelineno-42-4" href="#__codelineno-42-4"></a><span class="w">  </span>step8<span class="w"> </span>--trial<span class="w"> </span>no-root<span class="w"> </span>--phase<span class="w"> </span>arm<span class="w"> </span>--boot-b-part<span class="w"> </span>&lt;boot-b-part&gt;<span class="w"> </span>--root-b-part<span class="w"> </span>&lt;root-b-part&gt;
+<a id="__codelineno-42-5" name="__codelineno-42-5" href="#__codelineno-42-5"></a><span class="c1"># After hardware watchdog resets station back to today's system (takes ~watchdog.open_timeout):</span>
+<a id="__codelineno-42-6" name="__codelineno-42-6" href="#__codelineno-42-6"></a>sudo<span class="w"> </span>python3<span class="w"> </span>/silvasonic-convert/convert.py<span class="w"> </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span>--apply<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-42-7" name="__codelineno-42-7" href="#__codelineno-42-7"></a><span class="w">  </span>step8<span class="w"> </span>--trial<span class="w"> </span>no-root<span class="w"> </span>--phase<span class="w"> </span>record
+</code></pre></div>
+<p><strong>What must be seen before moving on:</strong></p>
+<ul>
+<li><code>control</code> stayed on partition 3 (<code>tryboot=0</code>).</li>
+<li><code>plain</code>, <code>held</code>, <code>panic</code>, and <code>no-root</code> each recorded <code>trial_status: passed</code>, with partition 3 back, expected return reason/elapsed time (<code>no-root</code> elapsed time from arming within <code>[0.75 * open_timeout, open_timeout + 60 s + 2 * control_boot]</code>, and <code>panic</code> well below the 600 s deadline with no confirm/deadline audit entry), and recording active again.</li>
+<li>Inside <code>held</code>, SSH sign-in as <code>station</code> succeeded and <code>accept_station.py</code> passed.</li>
+<li><code>status</code> shows <code>Step 8 (step8): proven</code>.</li>
+</ul>
+<hr />
+<h2 id="step-9-clean-rewrite-of-slot-b-activate-and-commit">Step 9 — Clean Rewrite of Slot B, Activate, and Commit<a class="headerlink" href="#step-9-clean-rewrite-of-slot-b-activate-and-commit" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>What stops recording:</strong> One trial reboot into slot B (about 30 to 60 seconds). The clean rewrite of both <code>boot-b</code> and <code>root-b</code> happens while today's system keeps recording at <code>IOWeight=50</code>.</li>
+<li><strong>Expected duration:</strong> 4 to 9 minutes (rewrite + verify + reboot + confirmation).</li>
+<li><strong>The way back:</strong> One command (<code>step9-rollback --apply</code>), which overwrites <code>autoboot.txt</code> in place back to slot A (<code>boot_partition=3</code>) and reboots into today's system.</li>
+</ul>
+<h3 id="1-rewrite-both-boot-b-and-root-b-cleanly-from-the-signed-bundle-and-arm-slot-b">1. Rewrite both <code>boot-b</code> and <code>root-b</code> cleanly from the signed bundle and arm Slot B<a class="headerlink" href="#1-rewrite-both-boot-b-and-root-b-cleanly-from-the-signed-bundle-and-arm-slot-b" title="Permanent link">&para;</a></h3>
+<p>Rewriting BOTH partitions from the signed bundle guarantees that no trial unit, drop-in, or modified <code>cmdline-b.txt</code> from Step 8 survives. The tool writes <code>machine-id</code>, updates <code>update/state.json</code> with full <code>SlotRecord</code> metadata, re-runs <code>verify-slot-b</code>, and activates slot B via <code>SlotSwitcher.activate()</code>.</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-43-1" name="__codelineno-43-1" href="#__codelineno-43-1"></a>sudo<span class="w"> </span>python3<span class="w"> </span>/silvasonic-convert/convert.py<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-43-2" name="__codelineno-43-2" href="#__codelineno-43-2"></a><span class="w">  </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-43-3" name="__codelineno-43-3" href="#__codelineno-43-3"></a><span class="w">  </span>step9<span class="w"> </span>--phase<span class="w"> </span>activate<span class="w"> </span>--bundle<span class="w"> </span>&lt;bundle-file&gt;<span class="w"> </span>--keyring<span class="w"> </span>&lt;signing-keyring.pem&gt;<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-43-4" name="__codelineno-43-4" href="#__codelineno-43-4"></a><span class="w">  </span>--boot-b-part<span class="w"> </span>&lt;boot-b-part&gt;<span class="w"> </span>--root-b-part<span class="w"> </span>&lt;root-b-part&gt;
+<a id="__codelineno-43-5" name="__codelineno-43-5" href="#__codelineno-43-5"></a>sudo<span class="w"> </span>python3<span class="w"> </span>/silvasonic-convert/convert.py<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-43-6" name="__codelineno-43-6" href="#__codelineno-43-6"></a><span class="w">  </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span>--apply<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-43-7" name="__codelineno-43-7" href="#__codelineno-43-7"></a><span class="w">  </span>step9<span class="w"> </span>--phase<span class="w"> </span>activate<span class="w"> </span>--bundle<span class="w"> </span>&lt;bundle-file&gt;<span class="w"> </span>--keyring<span class="w"> </span>&lt;signing-keyring.pem&gt;<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-43-8" name="__codelineno-43-8" href="#__codelineno-43-8"></a><span class="w">  </span>--boot-b-part<span class="w"> </span>&lt;boot-b-part&gt;<span class="w"> </span>--root-b-part<span class="w"> </span>&lt;root-b-part&gt;
+</code></pre></div>
+<h3 id="2-sign-in-as-station-on-slot-b-and-confirm-commit">2. Sign in as <code>station</code> on Slot B and confirm commit<a class="headerlink" href="#2-sign-in-as-station-on-slot-b-and-confirm-commit" title="Permanent link">&para;</a></h3>
+<p>Wait for <code>silvasonic-slot-confirm.service</code> to pass acceptance and commit <code>autoboot.txt</code> in place to partition 4. Sign in as <strong><code>station</code></strong> and record Step 9:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-44-1" name="__codelineno-44-1" href="#__codelineno-44-1"></a>sudo<span class="w"> </span>python3<span class="w"> </span>/data/silvasonic-convert/convert.py<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-44-2" name="__codelineno-44-2" href="#__codelineno-44-2"></a><span class="w">  </span>--state-dir<span class="w"> </span>/data/silvasonic-convert<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-44-3" name="__codelineno-44-3" href="#__codelineno-44-3"></a><span class="w">  </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span>--apply<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-44-4" name="__codelineno-44-4" href="#__codelineno-44-4"></a><span class="w">  </span>step9<span class="w"> </span>--phase<span class="w"> </span>confirm<span class="w"> </span>--data-dir<span class="w"> </span>/data
+</code></pre></div>
+<p><strong>What must be seen before moving on:</strong></p>
+<ul>
+<li>Device tree reports partition <code>4</code> (<code>tryboot=0</code> after a plain reboot, or <code>silvasonic-slot status</code> shows <code>confirmed_slot: b</code>).</li>
+<li>SSH sign-in as <code>station</code>, <code>sudo</code>, and Recorders are working and writing FLAC files owned by <code>450:450</code>.</li>
+<li><code>sudo python3 /data/silvasonic-convert/convert.py --state-dir /data/silvasonic-convert status</code> shows <code>Step 9 (step9): proven</code>.</li>
+</ul>
+<h3 id="way-back-from-step-9-one-command">Way back from Step 9 (one command)<a class="headerlink" href="#way-back-from-step-9-one-command" title="Permanent link">&para;</a></h3>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-45-1" name="__codelineno-45-1" href="#__codelineno-45-1"></a>sudo<span class="w"> </span>python3<span class="w"> </span>/data/silvasonic-convert/convert.py<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-45-2" name="__codelineno-45-2" href="#__codelineno-45-2"></a><span class="w">  </span>--state-dir<span class="w"> </span>/data/silvasonic-convert<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-45-3" name="__codelineno-45-3" href="#__codelineno-45-3"></a><span class="w">  </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span>--boot-part<span class="w"> </span>&lt;boot-part&gt;<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-45-4" name="__codelineno-45-4" href="#__codelineno-45-4"></a><span class="w">  </span>step9-rollback<span class="w"> </span>--data-dir<span class="w"> </span>/data
+<a id="__codelineno-45-5" name="__codelineno-45-5" href="#__codelineno-45-5"></a>sudo<span class="w"> </span>python3<span class="w"> </span>/data/silvasonic-convert/convert.py<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-45-6" name="__codelineno-45-6" href="#__codelineno-45-6"></a><span class="w">  </span>--state-dir<span class="w"> </span>/data/silvasonic-convert<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-45-7" name="__codelineno-45-7" href="#__codelineno-45-7"></a><span class="w">  </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span>--boot-part<span class="w"> </span>&lt;boot-part&gt;<span class="w"> </span>--apply<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-45-8" name="__codelineno-45-8" href="#__codelineno-45-8"></a><span class="w">  </span>step9-rollback<span class="w"> </span>--data-dir<span class="w"> </span>/data
+</code></pre></div>
+<hr />
+<h2 id="step-10-first-local-update-into-slot-a">Step 10 — First Local Update into Slot A<a class="headerlink" href="#step-10-first-local-update-into-slot-a" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>What stops recording:</strong> One A/B update reboot into slot A (about 30 to 60 seconds). Installing via <code>silvasonic-slot</code> happens while slot B keeps recording.</li>
+<li><strong>Expected duration:</strong> 5 to 10 minutes.</li>
+<li><strong>The way back:</strong> To return from slot A to slot B (the confirmed A/B image), run <code>sudo silvasonic-slot rollback</code> (ADR-0044 §5.6 row 10). Today's legacy system is also <strong>still intact</strong> on partition 1 and partition 2 even after slot A's boot partition (partition 3) is overwritten by the A/B update: run <code>step10-rollback --apply</code> to delete <code>autoboot.txt</code> on partition 1 so the firmware boots partition 1 directly (today's system).</li>
+</ul>
+<h3 id="1-pre-update-conversion-check-on-slot-b">1. Pre-update conversion check (on Slot B)<a class="headerlink" href="#1-pre-update-conversion-check-on-slot-b" title="Permanent link">&para;</a></h3>
+<p>Verify that partition 1 still holds today's intact boot files (<code>cmdline.txt</code> with <code>root=UUID=...</code>, <code>config.txt</code>, kernel, and Step 6 file hashes) and that today's root tree is intact on <code>/data</code>:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-46-1" name="__codelineno-46-1" href="#__codelineno-46-1"></a>sudo<span class="w"> </span>python3<span class="w"> </span>/data/silvasonic-convert/convert.py<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-46-2" name="__codelineno-46-2" href="#__codelineno-46-2"></a><span class="w">  </span>--state-dir<span class="w"> </span>/data/silvasonic-convert<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-46-3" name="__codelineno-46-3" href="#__codelineno-46-3"></a><span class="w">  </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span>--boot-part<span class="w"> </span>&lt;boot-part&gt;<span class="w"> </span>--apply<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-46-4" name="__codelineno-46-4" href="#__codelineno-46-4"></a><span class="w">  </span>step10<span class="w"> </span>--phase<span class="w"> </span>pre<span class="w"> </span>--data-dir<span class="w"> </span>/data
+</code></pre></div>
+<h3 id="2-run-the-switchers-own-update-into-slot-a">2. Run the switcher's own update into Slot A<a class="headerlink" href="#2-run-the-switchers-own-update-into-slot-a" title="Permanent link">&para;</a></h3>
+<p>Use the switcher installed in the image (<code>silvasonic-slot</code>) to install and activate the release bundle into slot A. Place <code>&lt;bundle-file&gt;</code> under <code>/data/</code> (for example <code>/data/update/&lt;bundle-file&gt;</code>) because the legacy system's <code>/var/tmp</code> and old home directory are not mounted at those paths inside slot B. Pass global options such as <code>--keyring</code> or <code>--platform</code> before the subcommand when overriding defaults:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-47-1" name="__codelineno-47-1" href="#__codelineno-47-1"></a>sudo<span class="w"> </span>silvasonic-slot<span class="w"> </span>install<span class="w"> </span>/data/update/&lt;bundle-file&gt;
+<a id="__codelineno-47-2" name="__codelineno-47-2" href="#__codelineno-47-2"></a>sudo<span class="w"> </span>silvasonic-slot<span class="w"> </span>activate
+</code></pre></div>
+<h3 id="3-post-update-conversion-check-on-slot-a">3. Post-update conversion check (on Slot A)<a class="headerlink" href="#3-post-update-conversion-check-on-slot-a" title="Permanent link">&para;</a></h3>
+<p>After slot A boots, confirms, and commits <code>autoboot.txt</code> to partition 3 (check <code>sudo silvasonic-slot status</code> shows <code>confirmed_slot: a</code>), sign in as <strong><code>station</code></strong> and run the post-update check proving slot A is confirmed as an <code>image</code> slot AND partition 1 still boots today's system if <code>autoboot.txt</code> is deleted:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-48-1" name="__codelineno-48-1" href="#__codelineno-48-1"></a>sudo<span class="w"> </span>python3<span class="w"> </span>/data/silvasonic-convert/convert.py<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-48-2" name="__codelineno-48-2" href="#__codelineno-48-2"></a><span class="w">  </span>--state-dir<span class="w"> </span>/data/silvasonic-convert<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-48-3" name="__codelineno-48-3" href="#__codelineno-48-3"></a><span class="w">  </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span>--boot-part<span class="w"> </span>&lt;boot-part&gt;<span class="w"> </span>--apply<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-48-4" name="__codelineno-48-4" href="#__codelineno-48-4"></a><span class="w">  </span>step10<span class="w"> </span>--phase<span class="w"> </span>post<span class="w"> </span>--data-dir<span class="w"> </span>/data
+</code></pre></div>
+<p><strong>What must be seen before moving on:</strong></p>
+<ul>
+<li><code>silvasonic-slot status</code> shows <code>confirmed_slot: a</code>, both slots <code>a</code> and <code>b</code> are <code>kind: image</code>, and both have <code>confirmed_once: true</code>.</li>
+<li><code>step10 --phase post</code> confirms partition 1 still holds today's boot files unmodified (except <code>autoboot.txt</code>).</li>
+<li>Recorders are active and writing FLAC files owned by <code>450:450</code>.</li>
+<li><code>sudo python3 /data/silvasonic-convert/convert.py --state-dir /data/silvasonic-convert status</code> shows <code>Step 10 (step10): proven</code>.</li>
+</ul>
+<h3 id="way-back-from-step-10-return-to-todays-system">Way back from Step 10 (return to today's system)<a class="headerlink" href="#way-back-from-step-10-return-to-todays-system" title="Permanent link">&para;</a></h3>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-49-1" name="__codelineno-49-1" href="#__codelineno-49-1"></a>sudo<span class="w"> </span>python3<span class="w"> </span>/data/silvasonic-convert/convert.py<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-49-2" name="__codelineno-49-2" href="#__codelineno-49-2"></a><span class="w">  </span>--state-dir<span class="w"> </span>/data/silvasonic-convert<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-49-3" name="__codelineno-49-3" href="#__codelineno-49-3"></a><span class="w">  </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span>--boot-part<span class="w"> </span>&lt;boot-part&gt;<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-49-4" name="__codelineno-49-4" href="#__codelineno-49-4"></a><span class="w">  </span>step10-rollback<span class="w"> </span>--data-dir<span class="w"> </span>/data
+<a id="__codelineno-49-5" name="__codelineno-49-5" href="#__codelineno-49-5"></a>sudo<span class="w"> </span>python3<span class="w"> </span>/data/silvasonic-convert/convert.py<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-49-6" name="__codelineno-49-6" href="#__codelineno-49-6"></a><span class="w">  </span>--state-dir<span class="w"> </span>/data/silvasonic-convert<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-49-7" name="__codelineno-49-7" href="#__codelineno-49-7"></a><span class="w">  </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span>--boot-part<span class="w"> </span>&lt;boot-part&gt;<span class="w"> </span>--apply<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-49-8" name="__codelineno-49-8" href="#__codelineno-49-8"></a><span class="w">  </span>step10-rollback<span class="w"> </span>--data-dir<span class="w"> </span>/data
+<a id="__codelineno-49-9" name="__codelineno-49-9" href="#__codelineno-49-9"></a>sudo<span class="w"> </span>systemctl<span class="w"> </span>reboot
+</code></pre></div>
+<hr />
+<h2 id="step-11-retire-todays-system-atomic-renameat2">Step 11 — Retire Today's System (Atomic <code>renameat2</code>)<a class="headerlink" href="#step-11-retire-todays-system-atomic-renameat2" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>What stops recording:</strong> <strong>Nothing</strong> stops across the swap itself (<code>silvasonic</code> and <code>identity</code> are exchanged atomically via Linux <code>renameat2(RENAME_EXCHANGE)</code> with parent directory <code>fsync</code>s, so both paths resolve to the real data root and identity at every instant, even under a sudden power cut). Recording services keep running on the confirmed A/B image slot.</li>
+<li><strong>Expected duration:</strong> Under 1 minute (all operations are renames on the same filesystem).</li>
+<li><strong>The way back:</strong> Run <code>step11-rollback --apply</code>, which reverses the moves, restores any kept recordings back into <code>silvasonic/recorder/</code> with their database rows restored to live (<code>deleted_at = NULL</code>, <code>deletion_reason = NULL</code>), and atomically re-exchanges <code>silvasonic</code> and <code>identity</code> back into symlinks.</li>
+</ul>
+<blockquote>
+<p><strong>Kept recordings, external directories, and the SQLite database (R8, LF16–LF19):</strong> Recordings named with <code>--keep</code> are moved by rename from <code>silvasonic/recorder/</code> into <code>/data/kept/</code> — always moving BOTH <code>raw_path</code> and <code>processed_path</code> of every matched row — so the Janitor never touches them, and their live rows in <code>recordings</code> are soft-deleted (<code>deleted_at = &lt;utc-epoch-us&gt;</code>, <code>deletion_reason = 'retention'</code>). <code>--keep</code> also accepts an absolute top-level directory on the root filesystem outside the recorder directory (for example <code>/old-disk-20261205</code>), moved as a whole by one rename to <code>/data/kept/&lt;name&gt;/</code> without touching the database. Any top-level entry outside Debian's standard directory list and <code>--keep</code> is refused before anything moves. If <code>--keep</code> was recorded in Step 0, Step 11 reuses it automatically when omitted and refuses an explicit <code>--keep</code> that leaves out any recorded entry. Rolling back Step 11 moves recordings and external directories back and clears <code>deleted_at</code> and <code>deletion_reason</code>.</p>
+</blockquote>
+<h3 id="1-preview-and-apply-step-11">1. Preview and apply Step 11<a class="headerlink" href="#1-preview-and-apply-step-11" title="Permanent link">&para;</a></h3>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-50-1" name="__codelineno-50-1" href="#__codelineno-50-1"></a>sudo<span class="w"> </span>python3<span class="w"> </span>/data/silvasonic-convert/convert.py<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-50-2" name="__codelineno-50-2" href="#__codelineno-50-2"></a><span class="w">  </span>--state-dir<span class="w"> </span>/data/silvasonic-convert<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-50-3" name="__codelineno-50-3" href="#__codelineno-50-3"></a><span class="w">  </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span>--boot-part<span class="w"> </span>&lt;boot-part&gt;<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-50-4" name="__codelineno-50-4" href="#__codelineno-50-4"></a><span class="w">  </span>step11<span class="w"> </span>--data-dir<span class="w"> </span>/data<span class="w"> </span>--keep<span class="w"> </span>&lt;path-to-5-december-recordings&gt;
+<a id="__codelineno-50-5" name="__codelineno-50-5" href="#__codelineno-50-5"></a>sudo<span class="w"> </span>python3<span class="w"> </span>/data/silvasonic-convert/convert.py<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-50-6" name="__codelineno-50-6" href="#__codelineno-50-6"></a><span class="w">  </span>--state-dir<span class="w"> </span>/data/silvasonic-convert<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-50-7" name="__codelineno-50-7" href="#__codelineno-50-7"></a><span class="w">  </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span>--boot-part<span class="w"> </span>&lt;boot-part&gt;<span class="w"> </span>--apply<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-50-8" name="__codelineno-50-8" href="#__codelineno-50-8"></a><span class="w">  </span>step11<span class="w"> </span>--data-dir<span class="w"> </span>/data<span class="w"> </span>--keep<span class="w"> </span>&lt;path-to-5-december-recordings&gt;
+</code></pre></div>
+<p><strong>What must be seen before moving on:</strong></p>
+<ul>
+<li><code>/data/silvasonic</code> and <code>/data/identity</code> are now real directories (not symlinks).</li>
+<li><code>/data/silvasonic-convert</code> stays in place untouched (not moved into <code>legacy-root/</code>).</li>
+<li>Old OS directories (<code>bin</code>, <code>etc</code>, <code>usr</code>, <code>var</code>, <code>opt</code>, <code>home</code>, ...) and any unreferenced <code>/etc/silvasonic</code> files sit under <code>/data/legacy-root/</code>.</li>
+<li>Partition 1 top level holds only <code>autoboot.txt</code> and <code>legacy-boot/</code>.</li>
+<li>Kept recordings sit under <code>/data/kept/</code>.</li>
+<li><code>sudo python3 /data/silvasonic-convert/convert.py --state-dir /data/silvasonic-convert status</code> shows <code>Step 11 (step11): proven</code> and records <code>completed_at</code> (which starts the 7-day soak timer for Step 12).</li>
+</ul>
+<h3 id="way-back-from-step-11">Way back from Step 11<a class="headerlink" href="#way-back-from-step-11" title="Permanent link">&para;</a></h3>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-51-1" name="__codelineno-51-1" href="#__codelineno-51-1"></a>sudo<span class="w"> </span>python3<span class="w"> </span>/data/silvasonic-convert/convert.py<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-51-2" name="__codelineno-51-2" href="#__codelineno-51-2"></a><span class="w">  </span>--state-dir<span class="w"> </span>/data/silvasonic-convert<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-51-3" name="__codelineno-51-3" href="#__codelineno-51-3"></a><span class="w">  </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span>--boot-part<span class="w"> </span>&lt;boot-part&gt;<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-51-4" name="__codelineno-51-4" href="#__codelineno-51-4"></a><span class="w">  </span>step11-rollback<span class="w"> </span>--data-dir<span class="w"> </span>/data
+<a id="__codelineno-51-5" name="__codelineno-51-5" href="#__codelineno-51-5"></a>sudo<span class="w"> </span>python3<span class="w"> </span>/data/silvasonic-convert/convert.py<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-51-6" name="__codelineno-51-6" href="#__codelineno-51-6"></a><span class="w">  </span>--state-dir<span class="w"> </span>/data/silvasonic-convert<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-51-7" name="__codelineno-51-7" href="#__codelineno-51-7"></a><span class="w">  </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span>--boot-part<span class="w"> </span>&lt;boot-part&gt;<span class="w"> </span>--apply<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-51-8" name="__codelineno-51-8" href="#__codelineno-51-8"></a><span class="w">  </span>step11-rollback<span class="w"> </span>--data-dir<span class="w"> </span>/data
+</code></pre></div>
+<hr />
+<h2 id="step-12-remove-legacy-directories-after-7-day-soak">Step 12 — Remove Legacy Directories (After 7-Day Soak)<a class="headerlink" href="#step-12-remove-legacy-directories-after-7-day-soak" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>What stops recording:</strong> <strong>Nothing.</strong></li>
+<li><strong>Expected duration:</strong> Under 1 minute.</li>
+<li><strong>The way back:</strong> <strong>None on the SSD</strong> once confirmed; only your verified off-station copies from Step 0 remain. That is why Step 12 refuses until at least <strong>7 days</strong> have elapsed since Step 11, refuses while the running slot is not confirmed, and requires an exact confirmation string naming both directories and their byte sizes. <code>/data/kept/</code> and <code>/data/silvasonic-convert/</code> are <strong>never</strong> touched.</li>
+</ul>
+<h3 id="1-preview-step-12-to-read-the-exact-confirmation-string">1. Preview Step 12 to read the exact confirmation string<a class="headerlink" href="#1-preview-step-12-to-read-the-exact-confirmation-string" title="Permanent link">&para;</a></h3>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-52-1" name="__codelineno-52-1" href="#__codelineno-52-1"></a>sudo<span class="w"> </span>python3<span class="w"> </span>/data/silvasonic-convert/convert.py<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-52-2" name="__codelineno-52-2" href="#__codelineno-52-2"></a><span class="w">  </span>--state-dir<span class="w"> </span>/data/silvasonic-convert<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-52-3" name="__codelineno-52-3" href="#__codelineno-52-3"></a><span class="w">  </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span>--boot-part<span class="w"> </span>&lt;boot-part&gt;<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-52-4" name="__codelineno-52-4" href="#__codelineno-52-4"></a><span class="w">  </span>step12<span class="w"> </span>--data-dir<span class="w"> </span>/data
+</code></pre></div>
+<h3 id="2-apply-step-12-with-the-exact-printed-confirmation-string">2. Apply Step 12 with the exact printed confirmation string<a class="headerlink" href="#2-apply-step-12-with-the-exact-printed-confirmation-string" title="Permanent link">&para;</a></h3>
+<p>Copy the exact <code>DELETE ...</code> string printed by the preview (naming both <code>legacy-root</code> and <code>legacy-boot</code> and their exact byte sizes):</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-53-1" name="__codelineno-53-1" href="#__codelineno-53-1"></a>sudo<span class="w"> </span>python3<span class="w"> </span>/data/silvasonic-convert/convert.py<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-53-2" name="__codelineno-53-2" href="#__codelineno-53-2"></a><span class="w">  </span>--state-dir<span class="w"> </span>/data/silvasonic-convert<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-53-3" name="__codelineno-53-3" href="#__codelineno-53-3"></a><span class="w">  </span>--disk<span class="w"> </span>&lt;disk&gt;<span class="w"> </span>--boot-part<span class="w"> </span>&lt;boot-part&gt;<span class="w"> </span>--apply<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-53-4" name="__codelineno-53-4" href="#__codelineno-53-4"></a><span class="w">  </span>step12<span class="w"> </span>--data-dir<span class="w"> </span>/data<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-53-5" name="__codelineno-53-5" href="#__codelineno-53-5"></a><span class="w">  </span>--confirm-delete<span class="w"> </span><span class="s2">"DELETE /data/legacy-root (&lt;bytes&gt; bytes) AND &lt;bootsel&gt;/legacy-boot (&lt;bytes&gt; bytes)"</span>
+</code></pre></div>
+<p><strong>What must be seen before moving on:</strong></p>
+<ul>
+<li><code>/data/legacy-root</code> and <code>&lt;bootsel&gt;/legacy-boot</code> are removed.</li>
+<li><code>/data/kept</code> still holds the recordings of 5 December untouched.</li>
+<li><code>sudo python3 /data/silvasonic-convert/convert.py --state-dir /data/silvasonic-convert status</code> shows <code>Step 12 (step12): proven</code> (conversion complete).</li>
+</ul>
 <hr />
 <h2 id="repairs-at-a-workstation-adr-0044-56">Repairs at a Workstation (ADR-0044 §5.6)<a class="headerlink" href="#repairs-at-a-workstation-adr-0044-56" title="Permanent link">&para;</a></h2>
 <p>If the station fails to come back after a step (signaled by the fleet silence alarm or after exceeding the 3x silence window in Step 3):</p>
 <ol>
-<li><strong>First cycle power.</strong> Until Step 3 (and after any failed trial in Steps 8–10), power-cycling boots today's system directly.</li>
-<li><strong>If power-cycling does not recover the station</strong>, connect the board to a workstation over USB in mass-storage mode (<code>rpiboot</code>, see <code>scripts/flash_station.py</code>) so the NVMe SSD appears as a block device on the workstation, and apply the matching repair below before considering a full reflash:</li>
+<li><strong>First cycle power.</strong> Until Step 3 (and after any failed trial in Steps 8–9), power-cycling boots today's system directly; after a failed trial in Step 10, power-cycling returns to slot B (the confirmed A/B image slot).</li>
+<li><strong>If power-cycling does not recover the station</strong>, connect the board to a workstation over USB in mass-storage mode (<code>rpiboot</code>, see <code>scripts/flash_station.py</code>) so the NVMe SSD appears as a block device <code>&lt;usb-disk&gt;</code> (with partitions <code>&lt;usb-part1&gt;</code>, <code>&lt;usb-part2&gt;</code>, ...) on the workstation, confirm the device with <code>lsblk -o NAME,SIZE,MODEL,PARTLABEL &lt;usb-disk&gt;</code>, and apply the exact matching repair below before considering a full reflash:</li>
 </ol>
 <table>
 <thead>
@@ -5248,31 +6054,70 @@
 <tbody>
 <tr>
 <td><strong>Step 3:</strong> filesystem damaged by a power cut during <code>resize2fs</code></td>
-<td>Run <code>e2fsck -f</code> on partition 2 from the workstation; if it cannot be repaired cleanly, flash the stock system and restore your verified copies (recordings of 5 December are preserved in the copies; the ring buffer is lost)</td>
+<td>Run <code>sudo e2fsck -f -y &lt;usb-part2&gt;</code> from the workstation, then verify clean with <code>sudo e2fsck -f -n &lt;usb-part2&gt;</code>; if it cannot be repaired cleanly, flash the stock system and restore your verified copies (recordings of 5 December are preserved in the copies; the ring buffer is lost)</td>
 <td>Minutes of exposure after thinning below 2 GiB</td>
 </tr>
 <tr>
 <td><strong>Step 4:</strong> new <code>cmdline.txt</code> does not find the root</td>
-<td>Mount partition 1 on the workstation and write the saved <code>boot/cmdline.txt</code> from your verified copies back into place</td>
+<td>Mount partition 1 on the workstation and copy the saved <code>boot/cmdline.txt</code> from your verified copies back into place: <code>sudo mount &lt;usb-part1&gt; /mnt/boot &amp;&amp; sudo cp &lt;copies-dir&gt;/boot/cmdline.txt /mnt/boot/cmdline.txt &amp;&amp; sync &amp;&amp; sudo umount /mnt/boot</code></td>
 <td>Generated from <code>dumpe2fs</code> UUID, verified by readback, and exercised in the VM</td>
 </tr>
 <tr>
 <td><strong>Step 5:</strong> firmware does not boot a GPT from this SSD (A-1)</td>
-<td>Confirm the USB block device is the station's SSD and currently holds the GPT (<code>sfdisk -d &lt;usb-disk&gt;</code>). From your verified off-station copies, write the first 512 bytes of <code>disk/disk_first_1mib.bin</code> back to LBA 0 and sync (<code>dd if=disk/disk_first_1mib.bin of=&lt;usb-disk&gt; bs=512 count=1 conv=fsync</code>), <strong>then</strong> zero the primary GPT (LBA 1..33: <code>dd if=/dev/zero of=&lt;usb-disk&gt; bs=512 seek=1 count=33 conv=fsync</code>) and the backup GPT (last 33 sectors)</td>
+<td>Confirm the USB block device holds the 6-partition GPT (<code>sudo sfdisk -d &lt;usb-disk&gt;</code>). Restore MBR LBA 0 first, then zero the primary GPT (LBA 1..33) and the backup GPT (last 33 sectors) using the exact commands below</td>
 <td>Published Raspberry Pi 5 A/B setups use GPT on NVMe</td>
 </tr>
 <tr>
-<td><strong>Step 6 (AB4b):</strong> firmware does not follow <code>autoboot.txt</code> to partition 3</td>
-<td>Mount partition 1 on the workstation and delete <code>autoboot.txt</code></td>
+<td><strong>Step 6:</strong> firmware does not follow <code>autoboot.txt</code> to partition 3</td>
+<td>Mount partition 1 on the workstation and delete <code>autoboot.txt</code>: <code>sudo mount &lt;usb-part1&gt; /mnt/bootsel &amp;&amp; sudo rm -f /mnt/bootsel/autoboot.txt &amp;&amp; sync &amp;&amp; sudo umount /mnt/bootsel</code></td>
 <td>Partition 3 is booted once by number before <code>autoboot.txt</code> is written</td>
 </tr>
 <tr>
-<td><strong>After Step 9 (AB4b):</strong> a confirmed slot fails later</td>
-<td>Mount partition 1 on the workstation and point <code>[all]</code> in <code>autoboot.txt</code> at the other slot (<code>3</code> or <code>4</code>); the switcher's guard adopts it on next boot</td>
+<td><strong>After Step 9:</strong> a confirmed slot fails later</td>
+<td>Mount partition 1 on the workstation and overwrite <code>autoboot.txt</code> in place to point <code>[all]</code> at the other slot (<code>boot_partition=3</code> for slot A, or <code>boot_partition=4</code> for slot B); the switcher's guard adopts it on the next boot</td>
 <td>Local acceptance check before commit</td>
 </tr>
 </tbody>
 </table>
+<h3 id="exact-workstation-repair-commands">Exact Workstation Repair Commands<a class="headerlink" href="#exact-workstation-repair-commands" title="Permanent link">&para;</a></h3>
+<h4 id="row-1-step-3-repair-damaged-ext4-partition-2">Row 1 — Step 3: Repair damaged ext4 partition 2<a class="headerlink" href="#row-1-step-3-repair-damaged-ext4-partition-2" title="Permanent link">&para;</a></h4>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-54-1" name="__codelineno-54-1" href="#__codelineno-54-1"></a>sudo<span class="w"> </span>e2fsck<span class="w"> </span>-f<span class="w"> </span>-y<span class="w"> </span>&lt;usb-part2&gt;
+<a id="__codelineno-54-2" name="__codelineno-54-2" href="#__codelineno-54-2"></a>sudo<span class="w"> </span>e2fsck<span class="w"> </span>-f<span class="w"> </span>-n<span class="w"> </span>&lt;usb-part2&gt;
+</code></pre></div>
+<h4 id="row-2-step-4-restore-saved-cmdlinetxt-on-partition-1">Row 2 — Step 4: Restore saved <code>cmdline.txt</code> on partition 1<a class="headerlink" href="#row-2-step-4-restore-saved-cmdlinetxt-on-partition-1" title="Permanent link">&para;</a></h4>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-55-1" name="__codelineno-55-1" href="#__codelineno-55-1"></a>sudo<span class="w"> </span>mkdir<span class="w"> </span>-p<span class="w"> </span>/mnt/boot
+<a id="__codelineno-55-2" name="__codelineno-55-2" href="#__codelineno-55-2"></a>sudo<span class="w"> </span>mount<span class="w"> </span>&lt;usb-part1&gt;<span class="w"> </span>/mnt/boot
+<a id="__codelineno-55-3" name="__codelineno-55-3" href="#__codelineno-55-3"></a>sudo<span class="w"> </span>cp<span class="w"> </span>&lt;copies-dir&gt;/boot/cmdline.txt<span class="w"> </span>/mnt/boot/cmdline.txt
+<a id="__codelineno-55-4" name="__codelineno-55-4" href="#__codelineno-55-4"></a>sync
+<a id="__codelineno-55-5" name="__codelineno-55-5" href="#__codelineno-55-5"></a>sudo<span class="w"> </span>umount<span class="w"> </span>/mnt/boot
+</code></pre></div>
+<h4 id="row-3-step-5-revert-6-partition-gpt-back-to-saved-mbr">Row 3 — Step 5: Revert 6-partition GPT back to saved MBR<a class="headerlink" href="#row-3-step-5-revert-6-partition-gpt-back-to-saved-mbr" title="Permanent link">&para;</a></h4>
+<p>Write LBA 0 from <code>disk_first_1mib.bin</code> first and sync, <strong>then</strong> zero the primary GPT (sectors 1..33) and the backup GPT (last 33 sectors):</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-56-1" name="__codelineno-56-1" href="#__codelineno-56-1"></a>sudo<span class="w"> </span>sfdisk<span class="w"> </span>-d<span class="w"> </span>&lt;usb-disk&gt;
+<a id="__codelineno-56-2" name="__codelineno-56-2" href="#__codelineno-56-2"></a><span class="nv">TOTAL_SECTORS</span><span class="o">=</span><span class="k">$(</span>sudo<span class="w"> </span>blockdev<span class="w"> </span>--getsz<span class="w"> </span>&lt;usb-disk&gt;<span class="k">)</span>
+<a id="__codelineno-56-3" name="__codelineno-56-3" href="#__codelineno-56-3"></a><span class="nv">BACKUP_START</span><span class="o">=</span><span class="k">$((</span><span class="nv">TOTAL_SECTORS</span><span class="w"> </span><span class="o">-</span><span class="w"> </span><span class="m">33</span><span class="k">))</span>
+<a id="__codelineno-56-4" name="__codelineno-56-4" href="#__codelineno-56-4"></a>sudo<span class="w"> </span>dd<span class="w"> </span><span class="k">if</span><span class="o">=</span>&lt;copies-dir&gt;/disk/disk_first_1mib.bin<span class="w"> </span><span class="nv">of</span><span class="o">=</span>&lt;usb-disk&gt;<span class="w"> </span><span class="nv">bs</span><span class="o">=</span><span class="m">512</span><span class="w"> </span><span class="nv">count</span><span class="o">=</span><span class="m">1</span><span class="w"> </span><span class="nv">conv</span><span class="o">=</span>notrunc,fsync
+<a id="__codelineno-56-5" name="__codelineno-56-5" href="#__codelineno-56-5"></a>sudo<span class="w"> </span>dd<span class="w"> </span><span class="k">if</span><span class="o">=</span>/dev/zero<span class="w"> </span><span class="nv">of</span><span class="o">=</span>&lt;usb-disk&gt;<span class="w"> </span><span class="nv">bs</span><span class="o">=</span><span class="m">512</span><span class="w"> </span><span class="nv">seek</span><span class="o">=</span><span class="m">1</span><span class="w"> </span><span class="nv">count</span><span class="o">=</span><span class="m">33</span><span class="w"> </span><span class="nv">conv</span><span class="o">=</span>notrunc,fsync
+<a id="__codelineno-56-6" name="__codelineno-56-6" href="#__codelineno-56-6"></a>sudo<span class="w"> </span>dd<span class="w"> </span><span class="k">if</span><span class="o">=</span>/dev/zero<span class="w"> </span><span class="nv">of</span><span class="o">=</span>&lt;usb-disk&gt;<span class="w"> </span><span class="nv">bs</span><span class="o">=</span><span class="m">512</span><span class="w"> </span><span class="nv">seek</span><span class="o">=</span><span class="s2">"</span><span class="si">${</span><span class="nv">BACKUP_START</span><span class="si">}</span><span class="s2">"</span><span class="w"> </span><span class="nv">count</span><span class="o">=</span><span class="m">33</span><span class="w"> </span><span class="nv">conv</span><span class="o">=</span>notrunc,fsync
+<a id="__codelineno-56-7" name="__codelineno-56-7" href="#__codelineno-56-7"></a>sudo<span class="w"> </span>sfdisk<span class="w"> </span>-d<span class="w"> </span>&lt;usb-disk&gt;
+</code></pre></div>
+<h4 id="row-4-step-6-delete-autoboottxt-on-partition-1-boot-todays-system-directly">Row 4 — Step 6: Delete <code>autoboot.txt</code> on partition 1 (boot today's system directly)<a class="headerlink" href="#row-4-step-6-delete-autoboottxt-on-partition-1-boot-todays-system-directly" title="Permanent link">&para;</a></h4>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-57-1" name="__codelineno-57-1" href="#__codelineno-57-1"></a>sudo<span class="w"> </span>mkdir<span class="w"> </span>-p<span class="w"> </span>/mnt/bootsel
+<a id="__codelineno-57-2" name="__codelineno-57-2" href="#__codelineno-57-2"></a>sudo<span class="w"> </span>mount<span class="w"> </span>&lt;usb-part1&gt;<span class="w"> </span>/mnt/bootsel
+<a id="__codelineno-57-3" name="__codelineno-57-3" href="#__codelineno-57-3"></a>sudo<span class="w"> </span>rm<span class="w"> </span>-f<span class="w"> </span>/mnt/bootsel/autoboot.txt
+<a id="__codelineno-57-4" name="__codelineno-57-4" href="#__codelineno-57-4"></a>sync
+<a id="__codelineno-57-5" name="__codelineno-57-5" href="#__codelineno-57-5"></a>sudo<span class="w"> </span>umount<span class="w"> </span>/mnt/bootsel
+</code></pre></div>
+<h4 id="row-5-after-step-9-point-autoboottxt-at-the-other-slot-3-for-slot-a-4-for-slot-b">Row 5 — After Step 9: Point <code>autoboot.txt</code> at the other slot (<code>3</code> for slot A, <code>4</code> for slot B)<a class="headerlink" href="#row-5-after-step-9-point-autoboottxt-at-the-other-slot-3-for-slot-a-4-for-slot-b" title="Permanent link">&para;</a></h4>
+<p>To switch back to slot A (<code>boot_partition=3</code>, tryboot <code>4</code>):</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-58-1" name="__codelineno-58-1" href="#__codelineno-58-1"></a>sudo<span class="w"> </span>mkdir<span class="w"> </span>-p<span class="w"> </span>/mnt/bootsel
+<a id="__codelineno-58-2" name="__codelineno-58-2" href="#__codelineno-58-2"></a>sudo<span class="w"> </span>mount<span class="w"> </span>&lt;usb-part1&gt;<span class="w"> </span>/mnt/bootsel
+<a id="__codelineno-58-3" name="__codelineno-58-3" href="#__codelineno-58-3"></a><span class="nb">printf</span><span class="w"> </span><span class="s1">'[all]\ntryboot_a_b=1\nboot_partition=3\n[tryboot]\nboot_partition=4\n'</span><span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-58-4" name="__codelineno-58-4" href="#__codelineno-58-4"></a><span class="w">  </span><span class="p">|</span><span class="w"> </span>sudo<span class="w"> </span>dd<span class="w"> </span><span class="nv">of</span><span class="o">=</span>/mnt/bootsel/autoboot.txt<span class="w"> </span><span class="nv">bs</span><span class="o">=</span><span class="m">64</span><span class="w"> </span><span class="nv">count</span><span class="o">=</span><span class="m">1</span><span class="w"> </span><span class="nv">conv</span><span class="o">=</span>notrunc,fsync
+<a id="__codelineno-58-5" name="__codelineno-58-5" href="#__codelineno-58-5"></a>sync
+<a id="__codelineno-58-6" name="__codelineno-58-6" href="#__codelineno-58-6"></a>sudo<span class="w"> </span>umount<span class="w"> </span>/mnt/bootsel
+</code></pre></div>
+<p>(To point <code>[all]</code> at slot B instead, swap <code>3</code> and <code>4</code>: <code>boot_partition=4</code> under <code>[all]</code> and <code>boot_partition=3</code> under <code>[tryboot]</code>.)</p>
 
 
 
