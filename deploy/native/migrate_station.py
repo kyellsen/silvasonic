@@ -4793,6 +4793,12 @@ def _step_install_stage2_nostart(
         argv.extend(["--models-cache", str(models_cache)])
     _register_structural_argv([tarball, models_cache])
     _verify_stage2_key_before_installer(root, state, require_stage2_env=False)
+    if not (root / _STATION_ID_REL).exists():
+        written_id: list[str] = list(state.get("written_credential_files", []))
+        if _STATION_ID_REL not in written_id:
+            written_id.append(_STATION_ID_REL)
+            state["written_credential_files"] = written_id
+            _save_state(root, state)
     rc, _parsed, detail = _run_installer(root, argv, timeout=install_timeout)
     if rc != 0:
         raise MigrateError(
@@ -4908,6 +4914,12 @@ def _step_activate_stage2_services(
         argv.extend(["--models-cache", str(models_cache)])
     _register_structural_argv([tarball, models_cache])
     _verify_stage2_key_before_installer(root, state, require_stage2_env=False)
+    if not (root / _STATION_ID_REL).exists():
+        written_id2: list[str] = list(state.get("written_credential_files", []))
+        if _STATION_ID_REL not in written_id2:
+            written_id2.append(_STATION_ID_REL)
+            state["written_credential_files"] = written_id2
+            _save_state(root, state)
     rc, _parsed, detail = _run_installer(root, argv, timeout=install_timeout)
     if rc != 0:
         raise MigrateError(EXIT_ERROR, f"second install.py install failed (exit {rc}): {detail}")
@@ -4956,6 +4968,7 @@ def _step_activate_stage2_services(
 
 
 _NETWORK_HELPER_MARKER_REL = "etc/silvasonic/network-helper.enabled"
+_STATION_ID_REL = "etc/silvasonic/station-id"
 
 
 def _stage2_release_uses_network_helper_marker(root: Path) -> bool:
