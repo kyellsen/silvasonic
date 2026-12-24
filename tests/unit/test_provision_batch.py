@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import subprocess
 import sys
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -508,6 +508,41 @@ bogus_key = true
         )
         assert len(issues) >= 7
 
+    def test_line_numbers_stay_accurate_after_bracket_inside_string(self, tmp_path: Path) -> None:
+        """F6: '[' inside a quoted string must not corrupt subsequent line numbers."""
+        from _provision import batch
+
+        bundle = tmp_path / "b.tar"
+        bundle.write_bytes(b"x")
+        batch_file = _write_batch(
+            tmp_path / "brackets.toml",
+            f'[batch]\nid = "b1"\nbundle = "{bundle}"\n\n'
+            '[[stations]]\nname = "Ridge [north"\ngateway_login = "gw"\n\n'
+            '[[stations]]\nname = "Two"\ntimezone = "No/Zone"\ngateway_login = "gw"\nbogus = 1\n',
+        )
+        _, issues = batch.parse_and_validate_batch(batch_file)
+        assert any(i.field == "stations[1].timezone" and i.line == 11 for i in issues), issues
+        assert any(i.field == "stations[1].bogus" and i.line == 13 for i in issues), issues
+
+    def test_validation_issue_messages_never_echo_secrets_below_cli(self, tmp_path: Path) -> None:
+        """F13: module callers must never receive raw secrets echoed in ValidationIssue.message."""
+        from _provision import batch
+
+        bundle = tmp_path / "b.tar"
+        bundle.write_bytes(b"x")
+        tok = "sft_RAW_SECRET_IN_LANGUAGE_99887766"
+        batch_file = _write_batch(
+            tmp_path / "secret_echo.toml",
+            f'[batch]\nid = "b1"\nbundle = "{bundle}"\n\n'
+            f'[[stations]]\nname = "A"\ntimezone = "{TEST_BCRYPT_HASH}"\n'
+            f'language = "{tok}"\ngateway_login = "gw"\n',
+        )
+        _, issues = batch.parse_and_validate_batch(batch_file)
+        assert issues
+        for issue in issues:
+            assert TEST_BCRYPT_HASH not in issue.message
+            assert tok not in issue.message
+
 
 class TestCheckCliAndBundleModels:
     """End-to-end tests of ``provision.py check <batch>`` including bundle & models (ND2)."""
@@ -687,4 +722,156 @@ timezone = "No/SuchZone"
         assert "stations[0].timezone" in combined
         assert "stations[0].gateway_login" in combined
         assert ":2:" in combined
-        assert os.environ.get("SILVASONIC_PROVISION_SECRET_CMD") is None
+
+    def test_check_reports_format_and_release_aware_errors_together_in_one_run(
+        self, tmp_path: Path
+    ) -> None:
+        """F5 & M3: format errors must not hide release-aware profile/microphone errors."""
+        built = build_test_slot_bundle(tmp_path / "b")
+        cache_dir = tmp_path / "cache"
+        for rel_path, blob in built.model_blobs.items():
+            dst = cache_dir / "models" / rel_path
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(blob)
+
+        batch_file = _write_batch(
+            tmp_path / "combined.toml",
+            f'[batch]\nid = "b1"\nbundle = "{built.bundle_path}"\ngroup = "Bad_Group"\n\n'
+            '[[stations]]\nname = "One"\ngateway_login = "gw"\n'
+            'microphone_profile = "no_such_profile"\nmicrophones_expected = 9\n',
+        )
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(PROVISION_SCRIPT),
+                "check",
+                str(batch_file),
+                "--keyring",
+                str(built.keyring_path),
+                "--cache-dir",
+                str(cache_dir),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode != 0
+        combined = proc.stdout + proc.stderr
+        assert "batch.group" in combined
+        assert "stations[0].microphone_profile" in combined
+        assert "stations[0].microphones_expected" in combined
+
+    def test_check_refuses_mismatched_bundle_sha256(self, tmp_path: Path) -> None:
+        """F4 (M1): a syntactically valid but mismatched bundle_sha256 must be refused."""
+        from _provision import bundle_cache
+
+        built = build_test_slot_bundle(tmp_path / "sha_mismatch")
+        wrong_sha = "0" * 64
+        assert wrong_sha != built.bundle_sha256
+        with pytest.raises(bundle_cache.BundleCheckError, match="SHA-256 mismatch"):
+            bundle_cache.prepare_bundle_and_models(
+                built.bundle_path,
+                expected_sha256=wrong_sha,
+                keyring_path=built.keyring_path,
+                cache_dir=tmp_path / "cache",
+            )
+
+    def test_check_refuses_bundle_model_path_and_id_mismatches(self, tmp_path: Path) -> None:
+        """F4 (M14a, M14b): bundle and release model lists differing in path or id are refused."""
+        from _provision import bundle_cache
+
+        blob_a = b"model-a-bytes"
+        sha_a = hashlib.sha256(blob_a).hexdigest()
+        release_models = [
+            {
+                "id": "m-a",
+                "path": "birdnet/a.bin",
+                "source_url": "https://models.example.invalid/birdnet/a.bin",
+                "size_bytes": len(blob_a),
+                "sha256": sha_a,
+                "license": "MIT",
+            }
+        ]
+
+        # M14a: same id & hash, different path.
+        built_path = build_test_slot_bundle(
+            tmp_path / "diff_path",
+            bundle_models=[
+                {"id": "m-a", "path": "birdnet/other.bin", "size_bytes": len(blob_a), "sha256": sha_a}
+            ],
+            release_models=release_models,
+            model_blobs={"birdnet/a.bin": blob_a},
+        )
+        with pytest.raises(bundle_cache.BundleCheckError, match="path"):
+            bundle_cache.prepare_bundle_and_models(
+                built_path.bundle_path,
+                expected_sha256=built_path.bundle_sha256,
+                keyring_path=built_path.keyring_path,
+                cache_dir=tmp_path / "cache_path",
+            )
+
+        # M14b: different model identifier set.
+        built_id = build_test_slot_bundle(
+            tmp_path / "diff_id",
+            bundle_models=[
+                {"id": "m-other", "path": "birdnet/a.bin", "size_bytes": len(blob_a), "sha256": sha_a}
+            ],
+            release_models=release_models,
+            model_blobs={"birdnet/a.bin": blob_a},
+        )
+        with pytest.raises(bundle_cache.BundleCheckError, match="differ"):
+            bundle_cache.prepare_bundle_and_models(
+                built_id.bundle_path,
+                expected_sha256=built_id.bundle_sha256,
+                keyring_path=built_id.keyring_path,
+                cache_dir=tmp_path / "cache_id",
+            )
+
+    def test_check_cli_refuses_host_already_written_under_another_name(
+        self, tmp_path: Path
+    ) -> None:
+        """F4 (M11): a host already written in the ledger under another station name is refused."""
+        from _provision import ledger
+
+        built = build_test_slot_bundle(tmp_path / "host_dup")
+        cache_dir = tmp_path / "cache"
+        for rel_path, blob in built.model_blobs.items():
+            dst = cache_dir / "models" / rel_path
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(blob)
+
+        batch_file = _write_batch(
+            tmp_path / "host_dup.toml",
+            f'[batch]\nid = "b1"\nbundle = "{built.bundle_path}"\n\n'
+            '[[stations]]\nname = "New Name"\nhost = "silvasonic-shared"\ngateway_login = "gw"\n',
+        )
+        lp = ledger.ledger_path_for_batch(batch_file)
+        ledger.append_event(
+            lp,
+            ledger.LedgerEvent(
+                event="written",
+                batch_id="b1",
+                station_id=str(uuid.uuid4()),
+                name="Old Name",
+                host="silvasonic-shared",
+            ),
+        )
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(PROVISION_SCRIPT),
+                "check",
+                str(batch_file),
+                "--keyring",
+                str(built.keyring_path),
+                "--cache-dir",
+                str(cache_dir),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode != 0
+        combined = proc.stdout + proc.stderr
+        assert "stations[0].host" in combined
+        assert "already_written" in combined
