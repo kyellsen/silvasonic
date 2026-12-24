@@ -123,6 +123,37 @@ class TestLedgerAppendAndDurability:
 
         assert not lp.exists() or lp.read_text(encoding="utf-8") == ""
 
+    def test_ledger_accepts_real_fleet_token_prefixes_with_dash_and_underscore(
+        self, tmp_path: Path
+    ) -> None:
+        """F1: fleet server prefixes use urlsafe base64 alphabet including '-' and '_'."""
+        from silvasonic.fleet import tokens as fleet_tokens
+
+        from _provision import ledger
+
+        lp = tmp_path / "prefixes.ledger.jsonl"
+        for idx, prefix in enumerate(("sft_Ab3d", "sft_a-b3", "sft_a_b3", "sft_-_-_", "sft_9-0_")):
+            ev = _sample_event(
+                event="written",
+                name=f"Fixed-{idx}",
+                host=f"silvasonic-fixed-{idx}",
+                token_prefix=prefix,
+            )
+            ledger.append_event(lp, ev)
+
+        # Also check 200 real generated prefixes from services/fleet's token generator.
+        for idx in range(200):
+            prefix = fleet_tokens.prefix_of(fleet_tokens.new_secret())
+            ev = _sample_event(
+                event="written",
+                name=f"Gen-{idx}",
+                host=f"silvasonic-gen-{idx}",
+                token_prefix=prefix,
+            )
+            ledger.append_event(lp, ev)
+
+        assert len(ledger.read_ledger(lp)) == 205
+
 
 class TestLedgerTornLastLine:
     """A torn last line is recognized and reported, never silently dropped."""
@@ -346,7 +377,7 @@ print(json.dumps(claimed))
         )
         assert second is None
 
-        # Explicit retry / replace of the same station reuses its station_id.
+        # Explicit retry of an interrupted run reuses its station_id (same PID or dead PID).
         retried = ledger.claim_station_for_retry_or_replace(
             lp,
             batch_id="spring-2027",
@@ -354,7 +385,216 @@ print(json.dumps(claimed))
             host="silvasonic-meadow-north",
             bundle_release="0.14.0+12345678",
             bundle_sha256="a" * 64,
+            retry_interrupted=True,
         )
         assert retried.station_id == first.station_id
         assert retried.event == "started"
         assert len(ledger.read_ledger(lp)) == 2
+
+    def test_named_claim_enforces_exclusivity_replace_flag_and_host_ownership(
+        self, tmp_path: Path
+    ) -> None:
+        """F2: concurrent named claims have one winner; written requires replace=True; hosts unique."""
+        from _provision import ledger
+
+        lp = tmp_path / "named_race.ledger.jsonl"
+
+        # 1. Four concurrent OS processes racing on the same new station name: exactly 1 winner.
+        ready_dir = tmp_path / "ready_named"
+        ready_dir.mkdir()
+        go_file = tmp_path / "go_named"
+        worker_code = f"""
+import json, sys, time
+from pathlib import Path
+
+sys.path.insert(0, {str(PROVISION_DIR)!r})
+from _provision import ledger
+
+lp = Path({str(lp)!r})
+wid = sys.argv[1]
+Path({str(ready_dir)!r}, wid).write_text("ready")
+while not Path({str(go_file)!r}).exists():
+    time.sleep(0.005)
+try:
+    ev = ledger.claim_station_for_retry_or_replace(
+        lp,
+        batch_id="race-named",
+        name="Single Station",
+        host="silvasonic-single",
+        bundle_release="0.14.0+12345678",
+        bundle_sha256="c" * 64,
+    )
+    print(json.dumps({{"ok": True, "station_id": ev.station_id}}))
+except ledger.LedgerError as exc:
+    print(json.dumps({{"ok": False, "error": str(exc)}}))
+"""
+        procs = [
+            subprocess.Popen(
+                [sys.executable, "-c", worker_code, f"w{i}"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            for i in range(4)
+        ]
+        import time
+
+        deadline = time.monotonic() + 10.0
+        while len(list(ready_dir.iterdir())) < 4 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        go_file.write_text("go")
+
+        winners = []
+        for proc in procs:
+            out, err = proc.communicate(timeout=30.0)
+            assert proc.returncode == 0, err
+            res = json.loads(out)
+            if res["ok"]:
+                winners.append(res["station_id"])
+        assert len(winners) == 1
+        station_id = winners[0]
+        assert len(ledger.read_ledger(lp)) == 1
+
+        # 2. A station whose latest event is 'started' is refused without retry_interrupted=True.
+        with pytest.raises(ledger.LedgerError, match="started|in progress"):
+            ledger.claim_station_for_retry_or_replace(
+                lp,
+                batch_id="race-named",
+                name="Single Station",
+                host="silvasonic-single",
+                bundle_release="0.14.0+12345678",
+                bundle_sha256="c" * 64,
+            )
+
+        # 3. A live sibling process holding an active started claim blocks even retry_interrupted.
+        live_lp = tmp_path / "live_claim.ledger.jsonl"
+        live_started = tmp_path / "live_started"
+        live_stop = tmp_path / "live_stop"
+        holder_code = f"""
+import sys, time
+from pathlib import Path
+sys.path.insert(0, {str(PROVISION_DIR)!r})
+from _provision import ledger
+ev = ledger.claim_next_station(
+    Path({str(live_lp)!r}),
+    batch_id="live-b",
+    candidates=[("LiveOne", "silvasonic-liveone")],
+    bundle_release="0.14.0+12345678",
+    bundle_sha256="c" * 64,
+)
+assert ev is not None
+Path({str(live_started)!r}).write_text(ev.station_id)
+while not Path({str(live_stop)!r}).exists():
+    time.sleep(0.02)
+"""
+        holder = subprocess.Popen([sys.executable, "-c", holder_code])
+        try:
+            deadline = time.monotonic() + 10.0
+            while not live_started.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert live_started.exists()
+            with pytest.raises(ledger.LedgerError, match="active|live"):
+                ledger.claim_station_for_retry_or_replace(
+                    live_lp,
+                    batch_id="live-b",
+                    name="LiveOne",
+                    host="silvasonic-liveone",
+                    bundle_release="0.14.0+12345678",
+                    bundle_sha256="c" * 64,
+                    retry_interrupted=True,
+                )
+        finally:
+            live_stop.write_text("stop")
+            holder.wait(timeout=10.0)
+
+        # Once the holder process exits without writing 'written', explicit retry succeeds.
+        resumed = ledger.claim_station_for_retry_or_replace(
+            live_lp,
+            batch_id="live-b",
+            name="LiveOne",
+            host="silvasonic-liveone",
+            bundle_release="0.14.0+12345678",
+            bundle_sha256="c" * 64,
+            retry_interrupted=True,
+        )
+        assert resumed.station_id == live_started.read_text(encoding="utf-8").strip()
+
+        # 4. After 'written', claim without replace=True is refused; with replace=True, 1 of 4 wins.
+        ledger.append_event(
+            lp,
+            ledger.LedgerEvent(
+                event="written",
+                batch_id="race-named",
+                station_id=station_id,
+                name="Single Station",
+                host="silvasonic-single",
+            ),
+        )
+        with pytest.raises(ledger.LedgerError, match="replace"):
+            ledger.claim_station_for_retry_or_replace(
+                lp,
+                batch_id="race-named",
+                name="Single Station",
+                host="silvasonic-single",
+                bundle_release="0.14.0+12345678",
+                bundle_sha256="c" * 64,
+            )
+
+        # 5. Unknown station name using a host owned by another station is refused.
+        with pytest.raises(ledger.LedgerError, match="host"):
+            ledger.claim_station_for_retry_or_replace(
+                lp,
+                batch_id="race-named",
+                name="Other Station",
+                host="silvasonic-single",
+                bundle_release="0.14.0+12345678",
+                bundle_sha256="c" * 64,
+            )
+
+        # 6. Four processes racing with replace=True on the written station: exactly 1 winner.
+        ready_rep = tmp_path / "ready_rep"
+        ready_rep.mkdir()
+        go_rep = tmp_path / "go_rep"
+        rep_code = f"""
+import json, sys, time
+from pathlib import Path
+sys.path.insert(0, {str(PROVISION_DIR)!r})
+from _provision import ledger
+Path({str(ready_rep)!r}, sys.argv[1]).write_text("ready")
+while not Path({str(go_rep)!r}).exists():
+    time.sleep(0.005)
+try:
+    ev = ledger.claim_station_for_retry_or_replace(
+        Path({str(lp)!r}),
+        batch_id="race-named",
+        name="Single Station",
+        host="silvasonic-single",
+        bundle_release="0.14.0+12345678",
+        bundle_sha256="c" * 64,
+        replace=True,
+    )
+    print(json.dumps({{"ok": True, "station_id": ev.station_id}}))
+except ledger.LedgerError as exc:
+    print(json.dumps({{"ok": False, "error": str(exc)}}))
+"""
+        rep_procs = [
+            subprocess.Popen(
+                [sys.executable, "-c", rep_code, f"r{i}"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            for i in range(4)
+        ]
+        deadline = time.monotonic() + 10.0
+        while len(list(ready_rep.iterdir())) < 4 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        go_rep.write_text("go")
+        rep_winners = []
+        for proc in rep_procs:
+            out, err = proc.communicate(timeout=30.0)
+            assert proc.returncode == 0, err
+            res = json.loads(out)
+            if res["ok"]:
+                rep_winners.append(res["station_id"])
+        assert rep_winners == [station_id]
