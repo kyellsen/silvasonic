@@ -27,6 +27,7 @@ from silvasonic.test_utils.station_vm import (
     inject_root_files,
     qemu_binary_for_arch,
     render_slot_kill_hook_script,
+    standin_models_files,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -38,6 +39,49 @@ def _host_vm_tools_available(arch: str) -> tuple[bool, str]:
     if missing:
         return False, f"required QEMU/SSH host tools missing from PATH: {', '.join(missing)}"
     return True, emulator
+
+
+#: Longest-Processing-Time-First priority for ``test_slot_rehearsal_faults.py`` (R7).
+#: Schedules the slowest tests (600 s deadline, 12-min Case 6a, Case 6b, Case 10b) at t=0 across
+#: xdist workers so 06a and 06c never serialize on the same worker.
+_SLOT_FAULTS_LPT_ORDER: dict[str, int] = {
+    "test_case_06a_kernel_root_panic_migration_power_hang_and_watchdog_control": 0,
+    "test_case_06c_real_600s_deadline_timer": 1,
+    "test_case_06b_silent_recorder_and_timer_controls": 2,
+    "test_case_05c_adr0056_missing_backup_and_acceptance_controls": 3,
+    "test_case_10b_never_ending_check_no_mount_and_four_controls": 4,
+    "test_case_11_ten_boots_recorder_gap_chain_and_control": 5,
+    "test_case_10a_late_mount_fstab_order_and_f4_measurement": 6,
+    "test_case_05b_adr0056_mid_migration_cut_and_controls": 7,
+    "test_case_04f_power_cut_steps_8_and_9": 8,
+    "test_case_04g_power_cut_step10_writes": 9,
+    "test_case_04i_power_cut_guard_recovery_and_install_log_writes": 10,
+    "test_case_05a_adr0056_target_and_failed_migration": 11,
+    "test_case_04h_power_cut_guard_commit_writes": 12,
+    "test_case_04c_power_cut_step4_and_step5_before_state": 13,
+    "test_case_04d_power_cut_step5_after_state": 14,
+    "test_case_04e_power_cut_steps_6_and_7": 15,
+    "test_case_04a_power_cut_step2_and_control": 16,
+    "test_case_04b2_power_cut_step3_root_writes": 17,
+    "test_case_04b1_power_cut_step3_boot_writes": 18,
+}
+
+
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    """Order ``test_slot_rehearsal_faults.py`` items LPT-first for balanced 4-worker execution."""
+    fault_indices = [
+        idx
+        for idx, item in enumerate(items)
+        if Path(str(getattr(item, "path", ""))).name == "test_slot_rehearsal_faults.py"
+    ]
+    if len(fault_indices) < 2:
+        return
+    ordered_faults = sorted(
+        (items[idx] for idx in fault_indices),
+        key=lambda it: (_SLOT_FAULTS_LPT_ORDER.get(it.name, 999), it.name),
+    )
+    for slot_idx, item in zip(fault_indices, ordered_faults, strict=True):
+        items[slot_idx] = item
 
 
 @pytest.hookimpl(tryfirst=True, wrapper=True)
@@ -246,6 +290,7 @@ def _checkpoint_content_key(
         "seed_set_asides": seed_set_asides,
         "continuity_tag": continuity_tag,
         "hook_sha256": hashlib.sha256(hook_bytes).hexdigest(),
+        "standin_models_seeded": True,
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
@@ -353,6 +398,36 @@ def _ensure_shared_slot_checkpoint(
                     ],
                     check=True,
                 )
+            # Seed offline stand-in models declared by the release manifest when absent on /data
+            # (covers existing base disks built before build_data_partition_image seeded them).
+            standin_models = standin_models_files()
+            if standin_models:
+                seed_models_py = (
+                    "import hashlib, json, os\n"
+                    "from pathlib import Path\n"
+                    f"standin = {standin_models!r}\n"
+                    "mf = Path('/opt/silvasonic/current/manifest.json')\n"
+                    "if mf.is_file():\n"
+                    "    doc = json.loads(mf.read_text(encoding='utf-8'))\n"
+                    "    root = Path('/var/lib/silvasonic/models')\n"
+                    "    root.mkdir(parents=True, exist_ok=True)\n"
+                    "    os.chown(root, 450, 450)\n"
+                    "    for m in doc.get('models') or []:\n"
+                    "        rel = str(m.get('path') or '').lstrip('/')\n"
+                    "        exp = m.get('sha256')\n"
+                    "        raw = standin.get(rel)\n"
+                    "        if raw is not None and hashlib.sha256(raw).hexdigest() == exp:\n"
+                    "            dst = root / rel\n"
+                    "            cur = hashlib.sha256(dst.read_bytes()).hexdigest() "
+                    "if dst.is_file() else None\n"
+                    "            if cur != exp:\n"
+                    "                dst.parent.mkdir(parents=True, exist_ok=True)\n"
+                    "                dst.write_bytes(raw)\n"
+                    "                os.chown(dst.parent, 450, 450)\n"
+                    "                os.chown(dst, 450, 450)\n"
+                    "                os.chmod(dst, 0o644)\n"
+                )
+                vm.exec(["python3", "-I", "-B", "-c", seed_models_py], check=True)
             vm.exec(["mkdir", "-p", "/data/update/bundles"], check=True)
             vm.vm.copy_in(bundle_path, "/data/update/bundles/update.slot", durable=True)
             if install_slot_b:
@@ -364,7 +439,7 @@ def _ensure_shared_slot_checkpoint(
         finally:
             vm.close()
 
-        # Keep root-b untouched so its raw SHA-256 continues to match state.json's root_sha256 (L1).
+        # Keep root-b untouched after install Step 4 so its post-install hash stays stable.
         work_disk.replace(disk_path)
         ready_marker.write_text(
             json.dumps({"disk": str(disk_path), "content_key": content_key}) + "\n",

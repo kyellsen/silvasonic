@@ -693,6 +693,37 @@ def _build_initial_state_json(
     }
 
 
+def standin_models_files() -> dict[str, bytes]:
+    """Return ``{rel_path: bytes}`` for the offline stand-in models in ``station_box`` bundles.
+
+    Derived directly from
+    :func:`silvasonic.test_utils.station_box.bundle.create_standin_models_cache` so ``data.img``
+    and VM checkpoints stay in exact SHA-256 sync with the release manifests.
+    """
+    import zipfile
+
+    from silvasonic.test_utils.station_box.bundle import create_standin_models_cache
+
+    out: dict[str, bytes] = {}
+    with tempfile.TemporaryDirectory(prefix=".standin-models-") as td:
+        models, cache_dir = create_standin_models_cache(Path(td))
+        for entry in models:
+            rel = str(entry["path"]).lstrip("/")
+            direct = cache_dir / rel
+            if direct.is_file():
+                out[rel] = direct.read_bytes()
+                continue
+            archive_url = str(entry.get("archive_url") or "")
+            archive_member = str(entry.get("archive_member") or "")
+            if archive_url and archive_member:
+                archive_path = cache_dir / Path(archive_url).name
+                with zipfile.ZipFile(archive_path, "r") as zf:
+                    out[rel] = zf.read(archive_member)
+                continue
+            raise VmError(f"cannot extract stand-in model bytes for {entry!r}")
+    return out
+
+
 def build_data_partition_image(
     output_path: Path,
     *,
@@ -707,6 +738,7 @@ def build_data_partition_image(
     wifi_country: str | None = None,
     gateway_user: str = DEFAULT_GATEWAY_USER,
     gateway_password_hash: str = DEFAULT_GATEWAY_PASSWORD_HASH,
+    models_files: Mapping[str, bytes] | None = None,
 ) -> Path:
     """Create a seeded ext4 ``data`` partition image completely without root or Podman (R1)."""
     cleaned_mid = machine_id.strip().lower()
@@ -823,6 +855,22 @@ def build_data_partition_image(
             mode=0o600,
         )
         _mkdir("update/bundles", uid=0, gid=0, mode=0o700)
+
+        # Optional offline stand-in models under /data/silvasonic/models (live run 2: 05a/05b/05c).
+        if models_files:
+            silv_uid = FIXED_UIDS["silvasonic"]
+            silv_gid = FIXED_GIDS["silvasonic"]
+            model_dirs: set[str] = {"silvasonic/models"}
+            for rel, payload in sorted(models_files.items()):
+                clean_rel = rel.lstrip("/")
+                full_rel = f"silvasonic/models/{clean_rel}"
+                _write_file(full_rel, payload, uid=silv_uid, gid=silv_gid, mode=0o644)
+                cur_parent = Path(full_rel).parent
+                while cur_parent.as_posix().startswith("silvasonic/models"):
+                    model_dirs.add(cur_parent.as_posix())
+                    cur_parent = cur_parent.parent
+            for mdir in sorted(model_dirs):
+                _mkdir(mdir, uid=silv_uid, gid=silv_gid, mode=0o755)
 
         if output_path.exists():
             output_path.unlink()
@@ -2444,16 +2492,22 @@ def evaluate_case4_install_recovery_state(
     return findings
 
 
-def render_vm_serial_output_lines() -> str:
+def render_vm_serial_output_lines(*, device_allow: bool = False) -> str:
     """Return ``[Service]`` directives routing test-only stdout directly to ``/dev/ttyS0`` (LX3).
 
     The VM command line carries ``console=ttyS0,115200 console=tty0``, making ``/dev/console``
-    point to ``tty0``, and unprivileged units like ``silvasonic-database-migrate.service`` run
-    as ``User=silvasonic`` with ``DevicePolicy=closed``. ``StandardOutput=tty`` +
-    ``TTYPath=/dev/ttyS0`` + ``DeviceAllow=/dev/ttyS0 rw`` guarantees markers reach
+    point to ``tty0``. ``StandardOutput=tty`` + ``TTYPath=/dev/ttyS0`` guarantees markers reach
     ``serial.log`` without modifying the image's kernel command line.
+
+    Pass ``device_allow=True`` ONLY for units that already declare ``DevicePolicy=closed``
+    (such as ``silvasonic-database-migrate.service``). Under systemd's default
+    ``DevicePolicy=auto``, adding ``DeviceAllow=`` activates a device cgroup allowlist that
+    blocks block devices like ``/dev/vda1`` (``bootsel``) needed by ``guard`` and ``confirm``.
     """
-    return "StandardOutput=tty\nTTYPath=/dev/ttyS0\nDeviceAllow=/dev/ttyS0 rw\n"
+    lines = "StandardOutput=tty\nTTYPath=/dev/ttyS0\n"
+    if device_allow:
+        lines += "DeviceAllow=/dev/ttyS0 rw\n"
+    return lines
 
 
 def render_slot_kill_hook_script() -> str:
@@ -3777,6 +3831,7 @@ def prepare_slot_rehearsal(
         slot_a_meta=vm_a,
         machine_id=DEFAULT_MACHINE_ID,
         hostname=DEFAULT_VM_HOSTNAME,
+        models_files=standin_models_files(),
     )
     base_disk = assemble_ab_slot_disk(
         keyed_dir / "slot-base.raw",

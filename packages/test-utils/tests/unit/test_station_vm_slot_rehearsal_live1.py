@@ -226,8 +226,9 @@ class TestLive1AndReview3Findings:
         serial_lines = render_vm_serial_output_lines()
         assert "StandardOutput=tty" in serial_lines
         assert "TTYPath=/dev/ttyS0" in serial_lines
-        assert "DeviceAllow=/dev/ttyS0 rw" in serial_lines
+        assert "DeviceAllow=" not in serial_lines
         assert "journal+console" not in serial_lines
+        assert "DeviceAllow=/dev/ttyS0 rw" in render_vm_serial_output_lines(device_allow=True)
 
         no_data = render_no_data_observer_unit()
         assert "StandardOutput=tty" in no_data and "TTYPath=/dev/ttyS0" in no_data
