@@ -727,3 +727,43 @@ class TestStationBoxWorkflowAndDocs:
             tree_fn(missing_ref)
         assert not isinstance(exc_info.value, pytest.skip.Exception)
         assert f"git fetch --depth=1 origin {missing_ref}" in str(exc_info.value)
+
+    def test_p4_box_cases_cover_fresh_station_move_rollback_and_failed_verify(self) -> None:
+        """ADR-0056 P4 (R7): box suite covers fresh station, move/rollback/re-upgrade, fail-rb."""
+        box_test_path = _ROOT / "tests" / "box" / "test_station_box.py"
+        src = box_test_path.read_text(encoding="utf-8")
+        tree = ast.parse(src, filename=str(box_test_path))
+        funcs = {
+            node.name: ast.unparse(node)
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name.startswith("test_")
+        }
+
+        fresh = funcs.get("test_case_p4_fresh_station_from_bundle_alone")
+        assert fresh is not None, "missing P4 fresh station box case"
+        assert "prepare_empty_station_root" not in fresh
+        assert "init-identity" in fresh
+        assert "set-gateway-login" in fresh
+        assert "set-fleet" in fresh
+        assert "set-network-helper" in fresh
+        assert "writes_disabled" in fresh
+
+        move = funcs.get("test_case_p4_upgrade_across_move_rollback_and_second_update")
+        assert move is not None, "missing P4 upgrade-across-move / rollback / second-update case"
+        assert "SILVASONIC_ARCHIVE_BUDGET_BYTES" in move
+        assert "network-helper.enabled" in move
+        assert "rollback" in move
+
+        fail_rb = funcs.get("test_case_p4_failed_verification_rollback_keeps_helper_enabled")
+        assert fail_rb is not None, "missing P4 failed-verification rollback box case"
+        assert "silvasonic-network-helper.service" in fail_rb
+
+        readme = (_ROOT / "deploy" / "native" / "README.md").read_text(encoding="utf-8")
+        for token in (
+            "init-identity",
+            "set-gateway-login",
+            "set-fleet",
+            "set-network-helper",
+            "--identity-dir",
+        ):
+            assert token in readme, f"deploy/native/README.md missing {token!r}"

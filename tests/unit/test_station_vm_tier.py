@@ -391,6 +391,7 @@ class TestVmSuiteWiring:
             "test_case_08_autoboot_guard_and_single_sector_commit",
             "test_case_13a_rollback_same_schema",
             "test_case_13b_rollback_schema_guard_and_control",
+            "test_case_p4_shared_identity_and_delayed_etc_bind",
         }
         for fn in test_funcs:
             decs = [ast.unparse(d) for d in fn.decorator_list]
@@ -451,3 +452,32 @@ class TestVmSuiteWiring:
         assert test_runner._vm_slot_workers() <= 2
         assert test_runner.run_vm_slots() == 0
         assert captured[-1].get("memory_limit") == "8G", captured
+
+    def test_p4_vm_network_cases_cover_lan_wifi_and_ten_minute_outage(self) -> None:
+        """ADR-0056 P4 (R6): VM suite defines LAN, Wi-Fi, and 10-min outage recovery cases."""
+        src = (_ROOT / "tests" / "vm" / "test_station_vm.py").read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        funcs = {
+            node.name: ast.unparse(node)
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name.startswith("test_")
+        }
+        fn = funcs.get("test_case_p4_network_lan_wifi_and_ten_minute_outage_without_watchdog")
+        assert fn is not None, "missing P4 VM network proof test"
+        assert "mac80211_hwsim" in fn
+        assert "hostapd" in fn
+        assert "WIFI_OUTAGE_DURATION_S" in fn
+        assert "WIFI_RECOVERY_BOUND_S" in fn
+        assert "silvasonic-wifi-watchdog" in fn
+
+        slot_src = (_ROOT / "tests" / "vm" / "test_slot_rehearsal.py").read_text(encoding="utf-8")
+        slot_tree = ast.parse(slot_src)
+        slot_funcs = {
+            node.name: ast.unparse(node)
+            for node in slot_tree.body
+            if isinstance(node, ast.FunctionDef) and node.name.startswith("test_")
+        }
+        slot_p4 = slot_funcs.get("test_case_p4_shared_identity_and_delayed_etc_bind")
+        assert slot_p4 is not None, "missing P4 slot shared-identity & delayed-bind test"
+        assert "/etc/silvasonic" in slot_p4
+        assert "station-id" in slot_p4 or "station_id" in slot_p4
