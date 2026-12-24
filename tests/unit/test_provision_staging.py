@@ -416,6 +416,115 @@ class TestStagedTreeAndManifest:
             assert list((data / "host" / "NetworkManager" / "system-connections").iterdir()) == []
             assert (data / "host" / "ssh" / "authorized_keys" / "station").read_bytes() == b""
 
+    def test_fleet_url_without_token_omits_fleet_env_and_token(self, tmp_path: Path) -> None:
+        """F4 (M15 / case N7): fleet_url set without fleet_token must write neither fleet file."""
+        from _provision import secrets as prov_secrets
+        from _provision import staging
+
+        built, prepared = _build_prepared(tmp_path)
+        spec = _make_batch_spec(tmp_path, built, with_wifi=False, with_fleet=True)
+        assert spec.fleet_url == "https://fleet.example.invalid"
+        gw = prov_secrets.GatewayLoginSecret(user="admin", password_hash=TEST_BCRYPT_HASH)
+
+        with staging.stage_station(
+            spec,
+            spec.stations[0],
+            prepared=prepared,
+            gateway_login=gw,
+            wifi=None,
+            fleet_token=None,
+        ) as staged:
+            mm = staged.manifest.by_path()
+            assert not (staged.data_dir / "identity" / "fleet.env").exists()
+            assert not (staged.data_dir / "identity" / "credentials" / "fleet-token").exists()
+            assert "identity/fleet.env" not in mm
+            assert "identity/credentials/fleet-token" not in mm
+
+    def test_wifi_profile_escapes_glib_keyfile_special_chars(self, tmp_path: Path) -> None:
+        """F3: Wi-Fi SSID and PSK must use GLib KeyFile escaping so NetworkManager reads them intact."""
+        from _provision import secrets as prov_secrets
+        from _provision import staging
+
+        built, prepared = _build_prepared(tmp_path)
+        spec = _make_batch_spec(tmp_path, built, with_wifi=True, with_fleet=False)
+        gw = prov_secrets.GatewayLoginSecret(user="admin", password_hash=TEST_BCRYPT_HASH)
+        raw_ssid = " Lab;Net"
+        raw_psk = r"pa\ss\nword;1 "
+        wifi = prov_secrets.WifiSecret(
+            ssid=raw_ssid,
+            psk=prov_secrets._validate_wifi_psk(raw_psk),
+        )
+
+        with staging.stage_station(
+            spec,
+            spec.stations[0],
+            prepared=prepared,
+            gateway_login=gw,
+            wifi=wifi,
+        ) as staged:
+            nm_file = next(
+                (staged.data_dir / "host" / "NetworkManager" / "system-connections").iterdir()
+            )
+            text = nm_file.read_text(encoding="utf-8")
+            assert "ssid=\\sLab;Net\n" in text
+            assert "psk=pa\\\\ss\\\\nword;1 \n" in text
+
+            # When GLib (NetworkManager's keyfile parser) is present on the host, round-trip it.
+            glib_probe = subprocess.run(
+                [
+                    "/usr/bin/python3",
+                    "-c",
+                    (
+                        "import json, sys; from gi.repository import GLib; "
+                        "kf = GLib.KeyFile(); "
+                        "kf.load_from_file(sys.argv[1], GLib.KeyFileFlags.NONE); "
+                        "print(json.dumps({'ssid': kf.get_string('wifi', 'ssid'), "
+                        "'psk': kf.get_string('wifi-security', 'psk')}))"
+                    ),
+                    str(nm_file),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if glib_probe.returncode == 0:
+                parsed = json.loads(glib_probe.stdout)
+                assert parsed["ssid"] == raw_ssid
+                assert parsed["psk"] == raw_psk
+
+    def test_small_coordinates_near_zero_parse_as_yaml_floats(self, tmp_path: Path) -> None:
+        """F12: coordinates < 1e-4 must not render as YAML 1.1 scientific-notation strings."""
+        import yaml
+
+        from _provision import batch
+        from _provision import secrets as prov_secrets
+        from _provision import staging
+
+        built, prepared = _build_prepared(tmp_path)
+        bf = tmp_path / "equator.toml"
+        bf.write_text(
+            f'[batch]\nid = "eq"\nbundle = "{built.bundle_path}"\n\n'
+            '[[stations]]\nname = "Equator"\nlatitude = 0.00001\nlongitude = -0.000005\n'
+            'gateway_login = "gw"\n',
+            encoding="utf-8",
+        )
+        spec, issues = batch.parse_and_validate_batch(bf)
+        assert not issues and spec is not None
+        gw = prov_secrets.GatewayLoginSecret(user="admin", password_hash=TEST_BCRYPT_HASH)
+
+        with staging.stage_station(
+            spec,
+            spec.stations[0],
+            prepared=prepared,
+            gateway_login=gw,
+        ) as staged:
+            seed_text = (staged.data_dir / "identity" / "station-seed.yml").read_text("utf-8")
+            doc = yaml.safe_load(seed_text)
+            assert isinstance(doc["station"]["latitude"], float)
+            assert isinstance(doc["station"]["longitude"], float)
+            assert doc["station"]["latitude"] == pytest.approx(0.00001)
+            assert doc["station"]["longitude"] == pytest.approx(-0.000005)
+
     def test_refuses_disk_backed_staging_base_and_cleans_on_exception(self, tmp_path: Path) -> None:
         from _provision import secrets as prov_secrets
         from _provision import staging
@@ -455,7 +564,17 @@ class TestStagedTreeAndManifest:
         assert captured_root is not None
         assert not captured_root.exists()
 
-    @pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])
+    @pytest.mark.parametrize(
+        "sig",
+        [
+            signal.SIGTERM,
+            signal.SIGINT,
+            signal.SIGHUP,
+            signal.SIGQUIT,
+            signal.SIGUSR1,
+            signal.SIGALRM,
+        ],
+    )
     def test_staged_tree_removed_on_signal(self, tmp_path: Path, sig: signal.Signals) -> None:
         built, _ = _build_prepared(tmp_path)
         cache_dir = tmp_path / "cache_b"
@@ -501,6 +620,41 @@ with staging.stage_station(spec, spec.stations[0], prepared=prepared, gateway_lo
         proc.wait(timeout=10.0)
         assert proc.returncode != 0
         assert not staged_path.exists()
+
+    def test_stale_staging_dirs_of_dead_pids_swept_on_start(self, tmp_path: Path) -> None:
+        """F7: stale staging directories left by dead PIDs are swept; live PIDs stay untouched."""
+        from _provision import secrets as prov_secrets
+        from _provision import staging
+
+        built, prepared = _build_prepared(tmp_path)
+        spec = _make_batch_spec(tmp_path, built, with_wifi=False, with_fleet=False)
+        gw = prov_secrets.GatewayLoginSecret(user="admin", password_hash=TEST_BCRYPT_HASH)
+
+        # Obtain a guaranteed-dead PID from an exited subprocess.
+        short_proc = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead_pid = short_proc.pid
+        short_proc.wait(timeout=10.0)
+
+        stale_dir = Path("/dev/shm") / f"silvasonic-provision-{dead_pid}-stale-test"
+        live_dir = Path("/dev/shm") / f"silvasonic-provision-{os.getpid()}-live-test"
+        stale_dir.mkdir(mode=0o700, exist_ok=True)
+        (stale_dir / "leftover").write_text("stale", encoding="utf-8")
+        live_dir.mkdir(mode=0o700, exist_ok=True)
+        (live_dir / "keep").write_text("live", encoding="utf-8")
+        try:
+            with staging.stage_station(
+                spec,
+                spec.stations[0],
+                prepared=prepared,
+                gateway_login=gw,
+            ):
+                assert not stale_dir.exists()
+                assert live_dir.exists()
+        finally:
+            import shutil
+
+            shutil.rmtree(stale_dir, ignore_errors=True)
+            shutil.rmtree(live_dir, ignore_errors=True)
 
 
 class TestAbp4GuardsAndImports:
@@ -552,6 +706,37 @@ class TestAbp4GuardsAndImports:
             staging.verify_staged_identity_dir(
                 sym_root, sym_root / "data", sym_root / "data" / "identity"
             )
+
+    def test_l2_guard_runs_inside_stage_station_when_identity_dir_missing(
+        self, tmp_path: Path
+    ) -> None:
+        """F4 (M2): stage_station itself invokes the L2 guard before abp4 can create identity/."""
+        from _provision import secrets as prov_secrets
+        from _provision import staging
+
+        built, prepared = _build_prepared(tmp_path)
+        spec = _make_batch_spec(tmp_path, built, with_wifi=False, with_fleet=False)
+        gw = prov_secrets.GatewayLoginSecret(user="admin", password_hash=TEST_BCRYPT_HASH)
+
+        # Build a persistence.tsv lacking the 'identity' row so data/identity is absent at write time.
+        orig_tsv = (REPO_ROOT / "deploy" / "image" / "persistence.tsv").read_text(encoding="utf-8")
+        no_identity_lines = [
+            ln for ln in orig_tsv.splitlines() if "\tidentity\t" not in ln
+        ]
+        custom_tsv = tmp_path / "persistence_no_identity.tsv"
+        custom_tsv.write_text("\n".join(no_identity_lines) + "\n", encoding="utf-8")
+
+        with (
+            pytest.raises(staging.StagingError, match="staged identity dir"),
+            staging.stage_station(
+                spec,
+                spec.stations[0],
+                prepared=prepared,
+                gateway_login=gw,
+                persistence_tsv=custom_tsv,
+            ),
+        ):
+            pass
 
     def test_l1_guard_set_fleet_receives_every_value_explicitly(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
