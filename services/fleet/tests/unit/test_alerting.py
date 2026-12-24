@@ -24,18 +24,39 @@ from silvasonic.fleet.judgement import SilenceRule
 PERIOD = timedelta(minutes=15)
 SILENT = AlertCode.STATION_SILENT.value
 STALLED = AlertCode.RECORDING_STALLED.value
+DUPLICATE = AlertCode.STATION_DUPLICATE.value
 
 
-def _station(document: dict[str, Any], *, last_report_at: datetime) -> models.Station:
+def _station(
+    document: dict[str, Any] | None,
+    *,
+    last_report_at: datetime | None,
+    lifecycle: str = "reporting",
+    board_serial: str | None = None,
+    previous_board_serial: str | None = None,
+    board_serial_changed_at: datetime | None = None,
+    duplicate_seen_at: datetime | None = None,
+) -> models.Station:
+    station_id = (
+        uuid.UUID(document["station"]["id"])
+        if document is not None
+        else uuid.UUID("0193a000-0000-7000-8000-000000000001")
+    )
+    name = document["station"]["name"] if document is not None else "Bench One"
     return models.Station(
-        id=uuid.UUID(document["station"]["id"]),
-        name=document["station"]["name"],
+        id=station_id,
+        name=name,
         first_report_at=last_report_at,
         last_report_at=last_report_at,
-        last_sent_at=datetime.fromisoformat(document["sent_at"]),
-        clock_offset_s=0.0,
-        report_state="ok",
+        last_sent_at=datetime.fromisoformat(document["sent_at"]) if document is not None else None,
+        clock_offset_s=0.0 if document is not None else None,
+        report_state="ok" if document is not None else None,
         report=document,
+        lifecycle=lifecycle,
+        board_serial=board_serial,
+        previous_board_serial=previous_board_serial,
+        board_serial_changed_at=board_serial_changed_at,
+        duplicate_seen_at=duplicate_seen_at,
     )
 
 
@@ -58,6 +79,94 @@ def _verdict(
 
 @pytest.mark.unit
 class TestVerdict:
+    def test_the_verdict_is_the_same_without_a_stored_report(
+        self, example: dict[str, Any]
+    ) -> None:
+        arrived = datetime(2027, 1, 1, 6, 30, 2, tzinfo=UTC)
+        station = _station(None, last_report_at=None, lifecycle="prepared")
+        rule = SilenceRule.at(arrived + timedelta(hours=2), listening_since=arrived - timedelta(days=1), silent_after=PERIOD)
+        verdict = verdict_of(station, read_report(station), rule=rule, stalled_after=PERIOD, now=arrived + timedelta(hours=2))
+        assert verdict.conditions == []
+        assert verdict.unknown == frozenset()
+
+    @pytest.mark.parametrize("lifecycle", ["prepared", "delivered"])
+    def test_prepared_and_delivered_stations_are_never_judged_silent(
+        self, example: dict[str, Any], lifecycle: str
+    ) -> None:
+        arrived = datetime(2027, 1, 1, 6, 30, 2, tzinfo=UTC)
+        now = arrived + timedelta(hours=3)
+        station = _station(example, last_report_at=arrived, lifecycle=lifecycle)
+        rule = SilenceRule.at(now, listening_since=arrived - timedelta(days=1), silent_after=PERIOD)
+
+        verdict = verdict_of(station, read_report(station), rule=rule, stalled_after=PERIOD, now=now)
+
+        assert [c.code for c in verdict.conditions] == []
+        assert SILENT not in verdict.unknown
+
+    def test_retired_station_produces_no_conditions_and_no_unknowns(
+        self, example: dict[str, Any]
+    ) -> None:
+        arrived = datetime(2027, 1, 1, 6, 30, 2, tzinfo=UTC)
+        now = arrived + timedelta(hours=3)
+        _stall(example["microphones"][0], example["sent_at"], minutes=20)
+        station = _station(
+            example,
+            last_report_at=arrived,
+            lifecycle="retired",
+            board_serial="SN-A",
+            previous_board_serial="SN-B",
+            board_serial_changed_at=arrived,
+            duplicate_seen_at=arrived,
+        )
+        rule = SilenceRule.at(now, listening_since=arrived - timedelta(days=1), silent_after=PERIOD)
+
+        verdict = verdict_of(station, read_report(station), rule=rule, stalled_after=PERIOD, now=now)
+
+        assert verdict == Verdict()
+
+    def test_station_duplicate_condition_follows_15_minute_flip_window(
+        self, example: dict[str, Any]
+    ) -> None:
+        arrived = datetime(2027, 1, 1, 6, 30, 2, tzinfo=UTC)
+        station = _station(
+            example,
+            last_report_at=arrived,
+            lifecycle="reporting",
+            board_serial="10000000aaaa1111",
+            previous_board_serial="10000000bbbb2222",
+            board_serial_changed_at=arrived,
+            duplicate_seen_at=arrived,
+        )
+        rule = SilenceRule.at(
+            arrived + timedelta(minutes=14, seconds=59),
+            listening_since=arrived - timedelta(days=1),
+            silent_after=PERIOD,
+        )
+        active = verdict_of(
+            station,
+            read_report(station),
+            rule=rule,
+            stalled_after=PERIOD,
+            now=arrived + timedelta(minutes=14, seconds=59),
+        )
+        [cond] = [c for c in active.conditions if c.code is AlertCode.STATION_DUPLICATE]
+        assert cond.subject_id is None
+        assert cond.params["board_serial"] == "10000000aaaa1111"
+        assert cond.params["previous_board_serial"] == "10000000bbbb2222"
+
+        expired_at = arrived + timedelta(minutes=15)
+        expired_rule = SilenceRule.at(
+            expired_at, listening_since=arrived - timedelta(days=1), silent_after=PERIOD
+        )
+        after = verdict_of(
+            station,
+            read_report(station),
+            rule=expired_rule,
+            stalled_after=PERIOD,
+            now=expired_at,
+        )
+        assert [c for c in after.conditions if c.code is AlertCode.STATION_DUPLICATE] == []
+
     def test_a_station_that_just_reported_has_nothing_wrong(self, example: dict[str, Any]) -> None:
         verdict = _verdict(example)
         assert (verdict.conditions, verdict.unknown) == ([], frozenset())

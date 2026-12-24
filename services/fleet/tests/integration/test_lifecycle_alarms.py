@@ -1,0 +1,488 @@
+"""Lifecycle alarm gating (R4 / N11) and ``station.duplicate`` detection (R5)."""
+
+import copy
+import uuid
+from datetime import timedelta
+from typing import Any
+
+import httpx
+import pytest
+from silvasonic.fleet import models
+from silvasonic.fleet.watch import Watch
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from ._support import (
+    PREFIX,
+    Contract,
+    FakeClock,
+    Fleet,
+    Outbox,
+    bearer,
+    build_report,
+    iso,
+    new_station_id,
+)
+
+STATIONS = PREFIX + "/stations"
+REPORTS = PREFIX + "/reports"
+TOKENS = PREFIX + "/station-tokens"
+ALERTS = PREFIX + "/alerts"
+
+type Sessions = async_sessionmaker[AsyncSession]
+
+
+async def _prepare_with_token(
+    client: httpx.AsyncClient, name: str, *, group: str = "batch-a"
+) -> tuple[str, str]:
+    station_id = new_station_id()
+    reg = await client.put(f"{STATIONS}/{station_id}", json={"name": name, "group": group})
+    assert reg.status_code == 201, reg.text
+    tok = await client.post(TOKENS, json={"name": name, "station_id": station_id})
+    assert tok.status_code == 201, tok.text
+    return station_id, str(tok.json()["token"])
+
+
+def _with_serial(report: dict[str, Any], serial: str | None) -> dict[str, Any]:
+    copy_doc = copy.deepcopy(report)
+    copy_doc["station"]["hardware"]["serial_number"] = serial
+    return copy_doc
+
+
+def _critical_storage_alert(station_id: str, raised_at: str) -> dict[str, Any]:
+    return {
+        "id": str(uuid.uuid5(uuid.NAMESPACE_DNS, f"{station_id}/storage.critical")),
+        "code": "storage.critical",
+        "severity": "critical",
+        "state": "active",
+        "subject": None,
+        "params": {"used_percent": 94.0},
+        "raised_at": raised_at,
+        "acknowledged_at": None,
+        "acknowledged_by": None,
+        "resolved_at": None,
+    }
+
+
+@pytest.mark.integration
+class TestLifecycleAlarms:
+    """R4: no silence alarms before reporting; critical conditions shown and not sent."""
+
+    async def test_prepared_and_delivered_raise_no_silence_and_hold_critical_pushes(
+        self,
+        client: httpx.AsyncClient,
+        clock: FakeClock,
+        watch: Watch,
+        outbox: Outbox,
+        example: dict[str, Any],
+        contract: Contract,
+    ) -> None:
+        station_id, secret = await _prepare_with_token(client, "Bench Alpha")
+
+        # Bench report carries a critical station alert -> shown in GET /alerts, NOT sent.
+        report = build_report(
+            example,
+            clock(),
+            station_id=station_id,
+            name="Bench Alpha",
+            alerts=[_critical_storage_alert(station_id, iso(clock()))],
+        )
+        assert (await client.post(REPORTS, json=report, headers=bearer(secret))).status_code == 204
+        await watch.run_once()
+
+        alerts_res = await client.get(ALERTS, params={"station_id": station_id})
+        contract.assert_conforms(alerts_res)
+        items = alerts_res.json()["items"]
+        assert [(a["code"], a["state"]) for a in items] == [("storage.critical", "active")]
+        station_res = await client.get(f"{STATIONS}/{station_id}")
+        assert station_res.json()["alerts"] == {"critical_count": 1, "warning_count": 0}
+        assert outbox.take() == []
+
+        # Switch off for 30 minutes while still prepared -> NO station.silent, NO push.
+        clock.advance(minutes=30)
+        await watch.run_once()
+        assert (await client.get(f"{STATIONS}/{station_id}")).json()["state"] != "silent"
+        assert [
+            a["code"]
+            for a in (await client.get(ALERTS, params={"station_id": station_id})).json()["items"]
+        ] == ["storage.critical"]
+        assert outbox.take() == []
+
+        # Deliver the station and keep it off for 2 hours -> still NO station.silent, NO push.
+        assert (
+            await client.patch(f"{STATIONS}/{station_id}", json={"lifecycle": "delivered"})
+        ).status_code == 200
+        clock.advance(hours=2)
+        await watch.run_once()
+        assert outbox.take() == []
+
+        # First report in the field is healthy (no storage.critical): enters reporting,
+        # bench alert enters resolve hold and must NOT be pushed while absent or when resolved.
+        healthy = build_report(example, clock(), station_id=station_id, name="Bench Alpha", alerts=[])
+        assert (await client.post(REPORTS, json=healthy, headers=bearer(secret))).status_code == 204
+        await watch.run_once()
+        assert outbox.take() == []
+
+        clock.advance(minutes=10)
+        healthy2 = build_report(
+            example, clock(), station_id=station_id, name="Bench Alpha", alerts=[]
+        )
+        assert (
+            await client.post(REPORTS, json=healthy2, headers=bearer(secret))
+        ).status_code == 204
+        await watch.run_once()
+        assert outbox.take() == []
+        resolved = (await client.get(ALERTS, params={"station_id": station_id})).json()["items"]
+        assert [(a["code"], a["state"]) for a in resolved] == [("storage.critical", "resolved")]
+
+    async def test_ten_stations_prepared_off_delivered_reporting_and_one_left_off_n11(
+        self,
+        client: httpx.AsyncClient,
+        clock: FakeClock,
+        watch: Watch,
+        outbox: Outbox,
+        example: dict[str, Any],
+    ) -> None:
+        """Server half of N11 (ADR-0057 §2.10): 10 prepared stations raise nothing until reporting."""
+        stations = [await _prepare_with_token(client, f"Batch Station {i:02d}") for i in range(10)]
+
+        # 1. All 10 report at the bench.
+        for sid, secret in stations:
+            doc = build_report(example, clock(), station_id=sid)
+            assert (await client.post(REPORTS, json=doc, headers=bearer(secret))).status_code == 204
+        await watch.run_once()
+        assert outbox.take() == []
+
+        # 2. All 10 switched off for 30 minutes (> 15 min silence) while prepared -> 0 alarms.
+        clock.advance(minutes=30)
+        await watch.run_once()
+        assert (await client.get(ALERTS)).json()["items"] == []
+        assert outbox.take() == []
+
+        # 3. Mark all 10 delivered.
+        for sid, _ in stations:
+            res = await client.patch(f"{STATIONS}/{sid}", json={"lifecycle": "delivered"})
+            assert res.status_code == 200
+
+        # 4. In transit for 2 hours -> 0 alarms.
+        clock.advance(hours=2)
+        await watch.run_once()
+        assert (await client.get(ALERTS)).json()["items"] == []
+        assert outbox.take() == []
+
+        # 5. All 10 switched on in the field and report -> transition to reporting, 0 alarms.
+        for sid, secret in stations:
+            doc = build_report(example, clock(), station_id=sid)
+            assert (await client.post(REPORTS, json=doc, headers=bearer(secret))).status_code == 204
+        await watch.run_once()
+        assert (await client.get(ALERTS)).json()["items"] == []
+        assert outbox.take() == []
+
+        # 6. Station 0 is left off for 15 minutes while stations 1..9 keep reporting -> 1 alarm!
+        clock.advance(minutes=14)
+        for sid, secret in stations[1:]:
+            doc = build_report(example, clock(), station_id=sid)
+            assert (await client.post(REPORTS, json=doc, headers=bearer(secret))).status_code == 204
+        clock.advance(minutes=1)
+        await watch.run_once()
+
+        alerts = (await client.get(ALERTS)).json()["items"]
+        assert len(alerts) == 1
+        assert alerts[0]["station_id"] == stations[0][0]
+        assert alerts[0]["code"] == "station.silent"
+        messages = outbox.take()
+        assert len(messages) == 1
+        assert messages[0].urgent is True
+
+    async def test_retiring_a_reporting_station_resolves_active_alerts_without_sending(
+        self,
+        client: httpx.AsyncClient,
+        fleet: Fleet,
+        clock: FakeClock,
+        watch: Watch,
+        outbox: Outbox,
+    ) -> None:
+        station = await fleet.add("Retiring Field")
+        clock.advance(minutes=15)
+        await watch.run_once()
+        assert len(outbox.take()) == 1
+
+        assert (
+            await client.patch(f"{STATIONS}/{station.id}", json={"lifecycle": "retired"})
+        ).status_code == 200
+        await watch.run_once()
+
+        [alert] = (await client.get(ALERTS, params={"station_id": station.id})).json()["items"]
+        assert alert["state"] == "resolved"
+        assert alert["params"]["resolution"] == "retired"
+        assert outbox.take() == []
+
+
+@pytest.mark.integration
+class TestStationDuplicate:
+    """R5: ``station.duplicate`` judged from serial flips; single change shown and not sent."""
+
+    async def test_flip_of_two_serials_raises_and_resolves_after_window_plus_hold(
+        self,
+        client: httpx.AsyncClient,
+        fleet: Fleet,
+        sessions: Sessions,
+        clock: FakeClock,
+        watch: Watch,
+        outbox: Outbox,
+        example: dict[str, Any],
+        contract: Contract,
+    ) -> None:
+        serial_a = "10000000aaaa1111"
+        serial_b = "10000000bbbb2222"
+
+        # First report with serial A.
+        station = await fleet.add("Clone Watch")
+        clock.advance(minutes=1)
+        r_a1 = _with_serial(
+            build_report(example, clock(), station_id=station.id, name=station.name), serial_a
+        )
+        assert (
+            await client.post(REPORTS, json=r_a1, headers=bearer(station.secret))
+        ).status_code == 204
+        await watch.run_once()
+        assert outbox.take() == []
+
+        # Serial changes to B -> single change, NOT a flip yet.
+        clock.advance(minutes=1)
+        r_b = _with_serial(
+            build_report(example, clock(), station_id=station.id, name=station.name), serial_b
+        )
+        assert (
+            await client.post(REPORTS, json=r_b, headers=bearer(station.secret))
+        ).status_code == 204
+        await watch.run_once()
+        assert (await client.get(ALERTS)).json()["items"] == []
+        assert outbox.take() == []
+
+        # Serial A comes back within 15 minutes -> FLIP!
+        # Intake writes ONLY the station row (zero alert rows before watch.run_once()).
+        clock.advance(minutes=1)
+        flip_at = clock()
+        r_a2 = _with_serial(
+            build_report(example, clock(), station_id=station.id, name=station.name), serial_a
+        )
+        assert (
+            await client.post(REPORTS, json=r_a2, headers=bearer(station.secret))
+        ).status_code == 204
+        async with sessions() as session:
+            row = await session.get(models.Station, uuid.UUID(station.id))
+            assert row is not None
+            assert row.duplicate_seen_at == flip_at
+            pre_judge_alerts = (await session.execute(select(models.Alert))).scalars().all()
+        assert pre_judge_alerts == []
+
+        # Judging raises station.duplicate naming both serials and sends one urgent message.
+        await watch.run_once()
+        alerts_res = await client.get(ALERTS)
+        contract.assert_conforms(alerts_res)
+        [alert] = alerts_res.json()["items"]
+        assert alert["code"] == "station.duplicate"
+        assert alert["severity"] == "critical"
+        assert alert["state"] == "active"
+        assert alert["subject"] is None
+        assert {alert["params"]["board_serial"], alert["params"]["previous_board_serial"]} == {
+            serial_a,
+            serial_b,
+        }
+        [raised_msg] = outbox.take()
+        assert raised_msg.urgent is True
+        assert serial_a in raised_msg.body and serial_b in raised_msg.body
+
+        # Only board A keeps reporting. Still active at 15m + 9m59s (24m59s after flip).
+        clock.advance(minutes=14)
+        await client.post(
+            REPORTS,
+            json=_with_serial(
+                build_report(example, clock(), station_id=station.id, name=station.name), serial_a
+            ),
+            headers=bearer(station.secret),
+        )
+        await watch.run_once()
+        clock.advance(minutes=10, seconds=59)
+        await client.post(
+            REPORTS,
+            json=_with_serial(
+                build_report(example, clock(), station_id=station.id, name=station.name), serial_a
+            ),
+            headers=bearer(station.secret),
+        )
+        await watch.run_once()
+        [still_active] = (await client.get(ALERTS)).json()["items"]
+        assert still_active["state"] == "active"
+        assert outbox.take() == []
+
+        # At exactly 15m + 10m (25m00s) after flip -> resolves and sends resolution message!
+        clock.advance(seconds=1)
+        await watch.run_once()
+        [resolved] = (await client.get(ALERTS)).json()["items"]
+        assert resolved["state"] == "resolved"
+        assert resolved["params"]["resolution"] == "cleared"
+        [resolved_msg] = outbox.take()
+        assert resolved_msg.urgent is False
+
+    async def test_report_without_serial_changes_nothing(
+        self,
+        client: httpx.AsyncClient,
+        fleet: Fleet,
+        sessions: Sessions,
+        clock: FakeClock,
+        watch: Watch,
+        outbox: Outbox,
+        example: dict[str, Any],
+    ) -> None:
+        station = await fleet.add("No Serial")
+        clock.advance(minutes=1)
+        await client.post(
+            REPORTS,
+            json=_with_serial(
+                build_report(example, clock(), station_id=station.id, name=station.name), "SER-A"
+            ),
+            headers=bearer(station.secret),
+        )
+        clock.advance(minutes=1)
+        changed_at = clock()
+        await client.post(
+            REPORTS,
+            json=_with_serial(
+                build_report(example, clock(), station_id=station.id, name=station.name), "SER-B"
+            ),
+            headers=bearer(station.secret),
+        )
+
+        # Report with serial_number=None must leave all four serial columns untouched.
+        clock.advance(minutes=1)
+        await client.post(
+            REPORTS,
+            json=_with_serial(
+                build_report(example, clock(), station_id=station.id, name=station.name), None
+            ),
+            headers=bearer(station.secret),
+        )
+        async with sessions() as session:
+            row = await session.get(models.Station, uuid.UUID(station.id))
+            assert row is not None
+            assert (
+                row.board_serial,
+                row.previous_board_serial,
+                row.board_serial_changed_at,
+                row.duplicate_seen_at,
+            ) == ("SER-B", "SER-A", changed_at, None)
+
+        await watch.run_once()
+        assert (await client.get(ALERTS)).json()["items"] == []
+        assert outbox.take() == []
+
+        # Returning SER-A within 15 min of changed_at still flips!
+        clock.advance(minutes=1)
+        await client.post(
+            REPORTS,
+            json=_with_serial(
+                build_report(example, clock(), station_id=station.id, name=station.name), "SER-A"
+            ),
+            headers=bearer(station.secret),
+        )
+        await watch.run_once()
+        [alert] = (await client.get(ALERTS)).json()["items"]
+        assert alert["code"] == "station.duplicate"
+
+    async def test_single_serial_change_is_shown_and_not_sent(
+        self,
+        client: httpx.AsyncClient,
+        fleet: Fleet,
+        clock: FakeClock,
+        watch: Watch,
+        outbox: Outbox,
+        example: dict[str, Any],
+        contract: Contract,
+    ) -> None:
+        """A replaced board (serial changes once and stays) is shown on FleetStation, not sent."""
+        station = await fleet.add("Board Swap")
+        clock.advance(minutes=1)
+        await client.post(
+            REPORTS,
+            json=_with_serial(
+                build_report(example, clock(), station_id=station.id, name=station.name), "OLD-01"
+            ),
+            headers=bearer(station.secret),
+        )
+        clock.advance(minutes=1)
+        swap_at = clock()
+        await client.post(
+            REPORTS,
+            json=_with_serial(
+                build_report(example, clock(), station_id=station.id, name=station.name), "NEW-02"
+            ),
+            headers=bearer(station.secret),
+        )
+        clock.advance(minutes=1)
+        await client.post(
+            REPORTS,
+            json=_with_serial(
+                build_report(example, clock(), station_id=station.id, name=station.name), "NEW-02"
+            ),
+            headers=bearer(station.secret),
+        )
+        await watch.run_once()
+
+        res = await client.get(f"{STATIONS}/{station.id}")
+        assert res.status_code == 200
+        contract.assert_conforms(res)
+        body = res.json()
+        assert body["state"] == "ok"
+        assert body["previous_board_serial"] == "OLD-01"
+        assert body["board_serial_changed_at"] == iso(swap_at)
+        assert (await client.get(ALERTS)).json()["items"] == []
+        assert outbox.take() == []
+
+    async def test_change_back_after_15_minutes_is_not_a_flip(
+        self,
+        client: httpx.AsyncClient,
+        fleet: Fleet,
+        clock: FakeClock,
+        watch: Watch,
+        outbox: Outbox,
+        example: dict[str, Any],
+    ) -> None:
+        station = await fleet.add("Slow Swap")
+        clock.advance(minutes=1)
+        await client.post(
+            REPORTS,
+            json=_with_serial(
+                build_report(example, clock(), station_id=station.id, name=station.name), "SER-1"
+            ),
+            headers=bearer(station.secret),
+        )
+        clock.advance(minutes=1)
+        await client.post(
+            REPORTS,
+            json=_with_serial(
+                build_report(example, clock(), station_id=station.id, name=station.name), "SER-2"
+            ),
+            headers=bearer(station.secret),
+        )
+        # Keep SER-2 reporting so station doesn't go silent, then swap back after 16 minutes.
+        clock.advance(minutes=10)
+        await client.post(
+            REPORTS,
+            json=_with_serial(
+                build_report(example, clock(), station_id=station.id, name=station.name), "SER-2"
+            ),
+            headers=bearer(station.secret),
+        )
+        clock.advance(minutes=6)
+        await client.post(
+            REPORTS,
+            json=_with_serial(
+                build_report(example, clock(), station_id=station.id, name=station.name), "SER-1"
+            ),
+            headers=bearer(station.secret),
+        )
+        await watch.run_once()
+        assert (await client.get(ALERTS)).json()["items"] == []
+        assert outbox.take() == []
