@@ -241,9 +241,9 @@ paths:
         Registers a station in lifecycle `prepared` before its medium boots
         (ADR-0057 §2.7), so a bound token can be created with `POST /station-tokens`
         ahead of its first report. Answers `201` for a new station, `200` for
-        the same `name` and `group` on a `prepared` station that has not
-        reported yet, and `409` if the identifier has already reported, is
-        `retired`, carries another name or group, or if another station was
+        the same `name` and `group` on a `prepared` or `delivered` station that
+        has not reported yet, and `409` if the identifier has already reported,
+        is `retired`, carries another name or group, or if another station was
         registered with or last reported that name.
       x-maturity: core
       x-required-role: admin

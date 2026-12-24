@@ -334,9 +334,7 @@ class TestLifecycleAlarms:
             [alert] = (
                 (
                     await session.execute(
-                        select(models.Alert).where(
-                            models.Alert.station_id == uuid.UUID(station.id)
-                        )
+                        select(models.Alert).where(models.Alert.station_id == uuid.UUID(station.id))
                     )
                 )
                 .scalars()
@@ -352,7 +350,7 @@ class TestLifecycleAlarms:
         watch: Watch,
         outbox: Outbox,
     ) -> None:
-        """Review finding 6: ADR-0047 budget-held alert on a reporting station pushes during hold."""
+        """Review finding 6: budget-held alert on a reporting station still pushes during hold."""
         station = await fleet.add("Budget Field")
 
         # Exhaust default per-code push budget (4/hour) with 4 distinct resolved episodes:

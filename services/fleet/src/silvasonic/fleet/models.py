@@ -155,14 +155,17 @@ class Alert(Base):
             "alerts_pending_raise",
             "raised_at",
             "id",
-            sqlite_where=text("resolved_at IS NULL AND raise_notified_at IS NULL"),
+            sqlite_where=text(
+                "resolved_at IS NULL AND raise_notified_at IS NULL AND suppress_push = 0"
+            ),
         ),
         Index(
             "alerts_pending_resolve",
             "raised_at",
             "id",
             sqlite_where=text(
-                "resolved_at IS NOT NULL AND resolve_notified_at IS NULL AND push_held = 0"
+                "resolved_at IS NOT NULL AND resolve_notified_at IS NULL "
+                "AND push_held = 0 AND suppress_push = 0"
             ),
         ),
     )
@@ -191,5 +194,10 @@ class Alert(Base):
     absent_since: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
     #: Whether the raise push was held by a rate budget; never pushed if resolved while held.
     push_held: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("0"), nullable=False
+    )
+    #: Whether push notifications are permanently suppressed (e.g. raised outside ``reporting``,
+    #: or resolved on ``retired``), independent of the hourly rate budget.
+    suppress_push: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default=text("0"), nullable=False
     )

@@ -399,15 +399,15 @@ def resolution_of(
             duration_s = max(0, int((ended - alert.raised_at).total_seconds()))
         return {"resolution": RECORDING, "duration_s": duration_s}
     if alert.code == AlertCode.STATION_DUPLICATE.value:
+        params: dict[str, Any] = {"resolution": CLEARED}
         if station.duplicate_seen_at is not None:
             window_ended = station.duplicate_seen_at + DUPLICATE_FLIP_WINDOW
             ended = min(window_ended, now) if now is not None else window_ended
+            params["duplicate_seen_at"] = timestamp(station.duplicate_seen_at)
         else:
             ended = _ended_at(alert, station, now)
-        return {
-            "resolution": CLEARED,
-            "duration_s": max(0, int((ended - alert.raised_at).total_seconds())),
-        }
+        params["duration_s"] = max(0, int((ended - alert.raised_at).total_seconds()))
+        return params
     ended = _ended_at(alert, station, now)
     return {
         "resolution": CLEARED,
@@ -468,7 +468,7 @@ async def judge(
     for station in stations:
         raised_before = current.get(station.id, {})
         try:
-            ending, candidates, absent_updates, source_updates = _changes_of(
+            ending, candidates, absent_updates, source_updates, param_updates = _changes_of(
                 station,
                 raised_before,
                 now=now,
@@ -546,14 +546,16 @@ async def judge(
             station_rows_held.discard(station.id)
         for alert, source_id in source_updates:
             alert.source_alert_id = source_id
+        for alert, new_params in param_updates:
+            alert.params = new_params
         for alert, absent_at in absent_updates:
             alert.absent_since = absent_at
         station_lifecycle = station.lifecycle or Lifecycle.REPORTING.value
         for alert, params in ending:
             alert.resolved_at = now
             alert.absent_since = None
-            if station_lifecycle != Lifecycle.REPORTING.value and alert.raise_notified_at is None:
-                alert.push_held = True
+            if station_lifecycle != Lifecycle.REPORTING.value:
+                alert.suppress_push = True
             alert.params = {**alert.params, **params}
             resolved += 1
         if ending and starting:
@@ -578,7 +580,7 @@ async def judge(
                     source_alert_id=condition.source_alert_id,
                     params=condition.params,
                     raised_at=now,
-                    push_held=station_lifecycle != Lifecycle.REPORTING.value,
+                    suppress_push=station_lifecycle != Lifecycle.REPORTING.value,
                 )
             )
             raised += 1
@@ -599,8 +601,9 @@ def _changes_of(
     list[Condition],
     list[tuple[models.Alert, datetime | None]],
     list[tuple[models.Alert, uuid.UUID]],
+    list[tuple[models.Alert, dict[str, Any]]],
 ]:
-    """The alerts of one station that end, candidate conditions to raise, hold/source updates.
+    """The alerts of one station that end, candidate conditions to raise, hold/source/param updates.
 
     Nothing is changed here, so a station whose state cannot be judged
     leaves its alerts as they were.
@@ -612,6 +615,7 @@ def _changes_of(
     ending: list[tuple[models.Alert, dict[str, Any]]] = []
     absent_updates: list[tuple[models.Alert, datetime | None]] = []
     source_updates: list[tuple[models.Alert, uuid.UUID]] = []
+    param_updates: list[tuple[models.Alert, dict[str, Any]]] = []
     active_source_ids = {
         alert.source_alert_id
         for alert in raised_before.values()
@@ -630,6 +634,8 @@ def _changes_of(
             ):
                 source_updates.append((alert, matched.source_alert_id))
                 active_source_ids.add(matched.source_alert_id)
+            if alert.code == AlertCode.STATION_DUPLICATE.value and matched.params != alert.params:
+                param_updates.append((alert, {**alert.params, **matched.params}))
             continue
         if alert.code == AlertCode.RECORDING_STALLED.value:
             is_unknown = AlertCode.RECORDING_STALLED.value in verdict.unknown or (
@@ -700,4 +706,4 @@ def _changes_of(
         if condition.source_alert_id is not None:
             still_active_source_ids.add(condition.source_alert_id)
         candidates.append(condition)
-    return ending, candidates, absent_updates, source_updates
+    return ending, candidates, absent_updates, source_updates, param_updates

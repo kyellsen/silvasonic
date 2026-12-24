@@ -258,8 +258,8 @@ async def register_station(
 ) -> JSONResponse:
     """Register an expected station in lifecycle ``prepared`` before its first report.
 
-    Returns ``201`` for a new station, ``200`` for the same name and group on a
-    ``prepared`` station that has not reported yet, and ``409`` for any other
+    Returns ``201`` for a new station, ``200`` for the same name and group on an
+    unreported ``prepared`` or ``delivered`` station, and ``409`` for any other
     existing station or a name already registered or last reported by another.
     """
     rule = SilenceRule.at(now, listening_since=listening_since, silent_after=settings.silent_after)
@@ -278,7 +278,7 @@ async def register_station(
                 "This station identifier has already reported.",
             )
         if (
-            existing.lifecycle == Lifecycle.PREPARED.value
+            existing.lifecycle in (Lifecycle.PREPARED.value, Lifecycle.DELIVERED.value)
             and existing.registered_name == body.name
             and existing.group_name == body.group
         ):

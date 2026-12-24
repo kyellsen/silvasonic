@@ -75,3 +75,17 @@ CREATE INDEX stations_name ON stations (name COLLATE NOCASE, id);
 
 CREATE UNIQUE INDEX stations_registered_name ON stations (registered_name)
 WHERE registered_name IS NOT NULL;
+
+-- Alerts raised while a station is prepared or delivered (or resolved on
+-- retirement) never send push messages, independent of the hourly push budget
+-- (push_held).
+ALTER TABLE alerts ADD COLUMN suppress_push INTEGER NOT NULL DEFAULT 0
+    CONSTRAINT alerts_suppress_push_bool CHECK (suppress_push IN (0, 1));
+
+DROP INDEX alerts_pending_raise;
+CREATE INDEX alerts_pending_raise ON alerts (raised_at, id)
+WHERE resolved_at IS NULL AND raise_notified_at IS NULL AND suppress_push = 0;
+
+DROP INDEX alerts_pending_resolve;
+CREATE INDEX alerts_pending_resolve ON alerts (raised_at, id)
+WHERE resolved_at IS NOT NULL AND resolve_notified_at IS NULL AND push_held = 0 AND suppress_push = 0;
