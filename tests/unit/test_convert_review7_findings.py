@@ -150,6 +150,73 @@ class TestReview7MediumFindings:
         )
         conn.close()
 
+        # 3. End-to-end run_step11 forward, rerun, and run_step11_rollback with 2,000 files
+        #    through the root runuser branch (PATH stub for `runuser`).
+        fx_e2e = _make_step10_proven_layout(tmp_path / "m1_e2e")
+        rec_dir = fx_e2e["data_dir"] / "var/lib/silvasonic/recorder/mic1/data/raw/2026-12-06"
+        rec_dir.mkdir(parents=True, exist_ok=True)
+        n_e2e = 2000
+        e2e_rows: list[tuple[str, str, None, None, None]] = []
+        for i in range(n_e2e):
+            fname = f"2026-12-06T00-00-{i:04d}Z.flac"
+            (rec_dir / fname).write_bytes(b"F")
+            e2e_rows.append((f"e2e-{i:04d}", f"mic1/data/raw/2026-12-06/{fname}", None, None, None))
+        db_e2e = fx_e2e["data_dir"] / "var/lib/silvasonic/database/silvasonic.db"
+        conn = sqlite3.connect(str(db_e2e))
+        conn.execute("DELETE FROM recordings")
+        conn.executemany("INSERT INTO recordings VALUES (?, ?, ?, ?, ?)", e2e_rows)
+        conn.commit()
+        conn.close()
+
+        bin_dir = tmp_path / "m1_bin"
+        bin_dir.mkdir()
+        _make_stub_runuser(bin_dir / "runuser")
+        monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ.get('PATH', '')}")
+        monkeypatch.setattr(os, "geteuid", lambda: 0)
+        monkeypatch.setattr(step11, "_db_owner_name", lambda _p: "silvasonic")
+
+        keep_dir = Path("mic1/data/raw/2026-12-06")
+        r_fwd = step11.run_step11(
+            disk_path=fx_e2e["disk_img"],
+            state_dir=fx_e2e["state_dir"],
+            data_dir=fx_e2e["data_dir"],
+            bootsel_mount_dir=fx_e2e["bootsel_dir"],
+            dt_root=fx_e2e["dt_root"],
+            keep_paths=[keep_dir],
+            apply=True,
+        )
+        assert r_fwd["status"] == "proven"
+        assert len(r_fwd["moved_kept_recordings"]) == n_e2e
+        assert len(r_fwd["soft_deleted_recording_ids"]) == n_e2e
+
+        # Kill-free idempotent rerun
+        r_rerun = step11.run_step11(
+            disk_path=fx_e2e["disk_img"],
+            state_dir=fx_e2e["state_dir"],
+            data_dir=fx_e2e["data_dir"],
+            bootsel_mount_dir=fx_e2e["bootsel_dir"],
+            dt_root=fx_e2e["dt_root"],
+            keep_paths=[keep_dir],
+            apply=True,
+        )
+        assert r_rerun["status"] == "proven"
+
+        # Way back restores all 2,000 files and all 2,000 DB rows
+        r_rb = step11.run_step11_rollback(
+            disk_path=fx_e2e["disk_img"],
+            state_dir=fx_e2e["state_dir"],
+            data_dir=fx_e2e["data_dir"],
+            bootsel_mount_dir=fx_e2e["bootsel_dir"],
+            apply=True,
+        )
+        assert r_rb["status"] == "rolled_back"
+        conn = sqlite3.connect(str(db_e2e))
+        assert (
+            conn.execute("SELECT COUNT(*) FROM recordings WHERE deleted_at IS NULL").fetchone()[0]
+            == n_e2e
+        )
+        conn.close()
+
     def test_m2_after_real_switcher_armed_step8_trial_step7_and_step7_rollback_succeed(
         self, tmp_path: Path
     ) -> None:
@@ -243,6 +310,41 @@ class TestReview7MediumFindings:
         )
         assert rb7["status"] == "rolled_back"
         assert not (fx["root"] / "update").exists()
+
+        # (c) step8 record on return to legacy slot A clears pending_trial in data/update/state.json
+        fx_rec = _make_step7_proven_env(tmp_path / "m2_record")
+        step8.run_step8_arm(
+            trial="plain",
+            root=fx_rec["root"],
+            disk_path=fx_rec["disk_img"],
+            boot_b_part_path=fx_rec["boot_b_dev"],
+            root_b_part_path=fx_rec["root_b_dev"],
+            state_dir=fx_rec["state_dir"],
+            bootsel_mount_dir=fx_rec["bootsel_dir"],
+            boot_b_mount_dir=fx_rec["boot_b_dir"],
+            slot_b_root_dir=fx_rec["slot_b_root"],
+            dt_root=fx_rec["dt_root"],
+            active_recorders_fn=lambda: ["mic1"],
+            reboot_fn=lambda _a: None,
+            now_wall_s=2000.0,
+            apply=True,
+        )
+        assert state_mod.read_state(fx_rec["root"] / "update/state.json").pending_trial is not None
+        with pytest.raises(common.ConvertError):
+            step8.run_step8_record(
+                trial="plain",
+                root=fx_rec["root"],
+                disk_path=fx_rec["disk_img"],
+                state_dir=fx_rec["state_dir"],
+                bootsel_mount_dir=fx_rec["bootsel_dir"],
+                dt_root=fx_rec["dt_root"],
+                boot_back_wall_s=2090.0,
+                check_recording_fn=lambda: (True, "recording ok"),
+                apply=True,
+            )
+        sst_after_rec = state_mod.read_state(fx_rec["root"] / "update/state.json")
+        assert sst_after_rec is not None and sst_after_rec.pending_trial is None
+        assert sst_after_rec.slots["b"].status == "written"
 
 
 class TestReview7LowFindings:
@@ -397,3 +499,46 @@ class TestReview7LowFindings:
             apply=False,
         )
         assert res["status"] == "dry_run"
+
+    def test_l5_step8_emits_kill_hooks_between_probe_hold_and_slot_state_writes(
+        self, tmp_path: Path
+    ) -> None:
+        common = _import_convert("_convert.common")
+        step8 = _import_convert("_convert.step8")
+
+        fx = _make_step7_proven_env(tmp_path / "l5")
+        # Mark plain passed so we can arm 'held' (exercises probe, hold marker+dropin, slot state).
+        store = common.StateStore(fx["state_dir"])
+        st = store.load()
+        st["steps"]["8"] = {"status": "in_progress"}
+        st["step8"] = {"trials": {"plain": {"status": "passed"}}}
+        store.save(st)
+
+        seen: list[str] = []
+        step8.run_step8_arm(
+            trial="held",
+            root=fx["root"],
+            disk_path=fx["disk_img"],
+            boot_b_part_path=fx["boot_b_dev"],
+            root_b_part_path=fx["root_b_dev"],
+            state_dir=fx["state_dir"],
+            bootsel_mount_dir=fx["bootsel_dir"],
+            boot_b_mount_dir=fx["boot_b_dir"],
+            slot_b_root_dir=fx["slot_b_root"],
+            dt_root=fx["dt_root"],
+            active_recorders_fn=lambda: ["mic1"],
+            reboot_fn=lambda _a: None,
+            now_wall_s=4000.0,
+            apply=True,
+            hook=seen.append,
+        )
+        for expected_point in (
+            "step8.probe.after_script",
+            "step8.probe.after_unit",
+            "step8.probe.after_link",
+            "step8.held.after_hold_marker",
+            "step8.held.after_hold_dropin",
+            "step8.before_slot_state",
+            "step8.after_slot_state",
+        ):
+            assert expected_point in seen, f"missing L5 kill point {expected_point!r} in {seen}"

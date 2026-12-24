@@ -42,6 +42,7 @@ from _convert.common import (
     KillHook,
     PreconditionError,
     StateStore,
+    atomic_copy_file,
     atomic_write_bytes,
     emit_kill_point,
     fingerprint_from_table,
@@ -344,8 +345,8 @@ def _copy_dir_tree_with_owner(
                 if file_mode_override is not None
                 else stat.S_IMODE(src.lstat().st_mode)
             )
-            prefix = f"{hook_prefix}:{name}" if hook_prefix else None
-            atomic_write_bytes(dst, src.read_bytes(), mode=src_mode, hook=hook, hook_prefix=prefix)
+            prefix = f"{hook_prefix}:{name}" if hook_prefix else "atomic"
+            atomic_copy_file(src, dst, mode=src_mode, hook=hook, hook_prefix=prefix)
             chown_fn(dst, uid, gid)
             copied += 1
     return copied
@@ -1112,19 +1113,20 @@ def run_step7(
     state_mod = slot_bridge.load_slot_module("state", slot_lib_dir=slot_lib_dir)
     switcher_mod = slot_bridge.load_slot_module("switcher", slot_lib_dir=slot_lib_dir)
 
-    # L12: also refuse when data/update/state.json already marks slot B / an image slot active
-    # (catches running step 7 from slot B even when no device tree is readable on the host).
+    # L12 & M2: refuse when data/update/state.json already marks slot B or an image slot A
+    # committed (catches running step 7 from slot B even without DT). Do NOT block on a
+    # leftover pending_trial while confirmed_slot=='a' and slot_a.kind=='legacy': today's
+    # legacy system runs no slot guard, so every returned Step 8 trial leaves pending_trial
+    # set until rewritten by step 7 or removed by step7-rollback (DT gate above already
+    # refuses partition != 3 or tryboot=True).
     slot_st_pre = state_mod.read_state(root / "update" / "state.json")
     if slot_st_pre is not None and (
-        slot_st_pre.confirmed_slot == "b"
-        or slot_st_pre.slots["a"].kind == "image"
-        or slot_st_pre.pending_trial is not None
+        slot_st_pre.confirmed_slot == "b" or slot_st_pre.slots["a"].kind == "image"
     ):
         raise PreconditionError(
-            f"refusing step 7: slot state shows slot B or an image slot is active "
+            f"refusing step 7: slot state shows slot B or an image slot is committed "
             f"(confirmed_slot={slot_st_pre.confirmed_slot!r}, "
-            f"slot_a.kind={slot_st_pre.slots['a'].kind!r}, "
-            f"pending_trial={slot_st_pre.pending_trial is not None}); roll back first"
+            f"slot_a.kind={slot_st_pre.slots['a'].kind!r}); roll back first"
         )
 
     try:
@@ -1242,7 +1244,8 @@ def run_step7(
         "  - Write /etc/machine-id into slot B root and data/host/machine-id",
         "  - Create relative links on data: silvasonic -> var/lib/silvasonic, "
         "identity -> etc/silvasonic",
-        f"  - Populate host/ from {tsv_path.name} ({len(p_rows)} rows) using numeric UID/GID "
+        f"  - Populate host/ from {tsv_path.name} ({len(p_rows)} rows, direct copy at normal "
+        "I/O weight; only the two slot images above are IOWeight=50) using numeric UID/GID "
         "from slot B image",
         f"  - NOTICE (sign-in change): today's login account is {login_user!r}; on the A/B image "
         "you will sign in as 'station' (UID 1000). Keys are copied to "
@@ -1639,23 +1642,24 @@ def run_step7_rollback(
     table = gpt.parse_disk_table(disk_path, sector_size=sector_size)
     verify_disk_fingerprint(state, fingerprint_from_table(disk_path, table))
 
-    # L7 & M1b: inspect switcher state & live DT — never delete links/host/update under a
+    # L7, M1b & M2: inspect switcher state & live DT — never delete links/host/update under a
     # committed/running image slot! After step10-rollback has already deleted autoboot.txt
     # (returning the station to partition 1), allow step7-rollback when booted on partition 1.
+    # On today's legacy slot A (confirmed_slot=='a', kind=='legacy'), a leftover pending_trial
+    # from a returned Step 8 trial is expected (legacy slot A runs no guard); live DT below
+    # still refuses partition 4 or tryboot=True.
     step10_rolled_back = state.get("steps", {}).get("10", {}).get("status") == "rolled_back"
     state_mod = slot_bridge.load_slot_module("state", slot_lib_dir=slot_lib_dir)
     slot_st = state_mod.read_state(root / "update" / "state.json")
-    if slot_st is not None and (
-        slot_st.pending_trial is not None
-        or (
-            not step10_rolled_back
-            and (slot_st.confirmed_slot == "b" or slot_st.slots["a"].kind == "image")
-        )
+    if (
+        slot_st is not None
+        and not step10_rolled_back
+        and (slot_st.confirmed_slot == "b" or slot_st.slots["a"].kind == "image")
     ):
         raise PreconditionError(
-            f"refusing step7-rollback: slot state shows slot B or an image slot is active "
-            f"(confirmed_slot={slot_st.confirmed_slot!r}, slot_a.kind={slot_st.slots['a'].kind!r}, "
-            f"pending_trial={slot_st.pending_trial is not None}); roll back slot B first"
+            f"refusing step7-rollback: slot state shows slot B or an image slot is committed "
+            f"(confirmed_slot={slot_st.confirmed_slot!r}, "
+            f"slot_a.kind={slot_st.slots['a'].kind!r}); roll back slot B first"
         )
     dt_available = dt_root is not None or (
         Path("/proc/device-tree/chosen/bootloader/partition").is_file()

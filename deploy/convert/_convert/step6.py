@@ -303,18 +303,21 @@ def run_step6_format(
     is_blk = boot_a_res.exists() and stat.S_ISBLK(boot_a_res.stat().st_mode)
     if part_sys_dir.is_dir():
         p3 = table.partitions[2]
+        scale = table.sector_size // 512
+        exp_start_512 = p3.start_lba * scale
+        exp_size_512 = p3.size_sectors * scale
         part_num_raw = (part_sys_dir / "partition").read_text(encoding="utf-8").strip()
         start_raw = (part_sys_dir / "start").read_text(encoding="utf-8").strip()
         size_raw = (part_sys_dir / "size").read_text(encoding="utf-8").strip()
         if (
             int(part_num_raw) != 3
-            or int(start_raw) != p3.start_lba
-            or int(size_raw) != p3.size_sectors
+            or int(start_raw) != exp_start_512
+            or int(size_raw) != exp_size_512
         ):
             raise PreconditionError(
                 f"refusing to format {boot_a_part_path}: sysfs reports partition {part_num_raw} "
                 f"(start={start_raw}, size={size_raw}), expected partition 3 "
-                f"(boot-a, start={p3.start_lba}, size={p3.size_sectors})"
+                f"(boot-a, start={exp_start_512}, size={exp_size_512})"
             )
     elif is_blk and disk_sys_dir.is_dir():
         raise PreconditionError(

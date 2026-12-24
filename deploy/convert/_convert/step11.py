@@ -125,6 +125,10 @@ def _db_owner_name(db_path: Path) -> str | None:
         return str(uid)
 
 
+#: Maximum paths or IDs per SQLite ``IN (...)`` batch (staying far below 32,766 limit, M1).
+_SQL_CHUNK_SIZE = 400
+
+
 def _run_db_recording_update(
     *,
     db_path: Path,
@@ -133,7 +137,12 @@ def _run_db_recording_update(
     recording_ids: Sequence[str] = (),
     runuser_bin: str = "runuser",
 ) -> list[str]:
-    """Soft-delete or restore ``recordings`` rows in *db_path*, dropping to DB owner if root."""
+    """Soft-delete or restore ``recordings`` rows in *db_path*, dropping to DB owner if root.
+
+    Passes the JSON request on stdin (avoiding Linux's 128 KiB ``MAX_ARG_STRLEN`` limit) and
+    chunks every ``IN (...)`` query into ``_SQL_CHUNK_SIZE`` slices (avoiding SQLite's bind
+    parameter limit on large ``--keep`` directories, M1).
+    """
     if not db_path.is_file():
         return []
     if mode == "soft_delete" and not rel_paths:
@@ -149,11 +158,13 @@ def _run_db_recording_update(
             "rel_paths": list(rel_paths),
             "recording_ids": list(recording_ids),
             "now_us": now_us,
+            "chunk_size": _SQL_CHUNK_SIZE,
         }
     )
     helper_py = (
         "import json, sqlite3, sys\n"
-        "req = json.loads(sys.argv[1])\n"
+        "req = json.loads(sys.stdin.read())\n"
+        "chunk = max(1, int(req.get('chunk_size', 400)))\n"
         "conn = sqlite3.connect(req['db_path'])\n"
         "try:\n"
         "    tables = {r[0] for r in conn.execute("
@@ -163,45 +174,58 @@ def _run_db_recording_update(
         "        raise SystemExit(0)\n"
         "    if req['mode'] == 'soft_delete':\n"
         "        rels = req['rel_paths']\n"
-        "        ph = ','.join('?' for _ in rels)\n"
-        "        rows = conn.execute(\n"
-        "            f'SELECT id FROM recordings WHERE deleted_at IS NULL '\n"
-        "            f'AND (raw_path IN ({ph}) OR processed_path IN ({ph}))',\n"
-        "            [*rels, *rels],\n"
-        "        ).fetchall()\n"
-        "        ids = [str(r[0]) for r in rows]\n"
-        "        if ids:\n"
-        "            iph = ','.join('?' for _ in ids)\n"
+        "        live_ids = set()\n"
+        "        for i in range(0, len(rels), chunk):\n"
+        "            part = rels[i:i + chunk]\n"
+        "            ph = ','.join('?' for _ in part)\n"
+        "            rows = conn.execute(\n"
+        "                f'SELECT id FROM recordings WHERE deleted_at IS NULL '\n"
+        "                f'AND (raw_path IN ({ph}) OR processed_path IN ({ph}))',\n"
+        "                [*part, *part],\n"
+        "            ).fetchall()\n"
+        "            live_ids.update(str(r[0]) for r in rows)\n"
+        "        sorted_live = sorted(live_ids)\n"
+        "        for i in range(0, len(sorted_live), chunk):\n"
+        "            part_ids = sorted_live[i:i + chunk]\n"
+        "            iph = ','.join('?' for _ in part_ids)\n"
         "            conn.execute(\n"
         '                "UPDATE recordings SET deleted_at = ?, "\n'
         "                \"deletion_reason = 'retention' \"\n"
         "                f'WHERE id IN ({iph})',\n"
-        "                [req['now_us'], *ids],\n"
+        "                [req['now_us'], *part_ids],\n"
         "            )\n"
+        "        if sorted_live:\n"
         "            conn.commit()\n"
-        "        all_rows = conn.execute(\n"
-        "            f\"SELECT id FROM recordings WHERE deletion_reason = 'retention' \"\n"
-        "            f'AND (raw_path IN ({ph}) OR processed_path IN ({ph})) ORDER BY id',\n"
-        "            [*rels, *rels],\n"
-        "        ).fetchall()\n"
-        "        print(json.dumps([str(r[0]) for r in all_rows]))\n"
+        "        all_ids = set()\n"
+        "        for i in range(0, len(rels), chunk):\n"
+        "            part = rels[i:i + chunk]\n"
+        "            ph = ','.join('?' for _ in part)\n"
+        "            rows = conn.execute(\n"
+        "                f\"SELECT id FROM recordings WHERE deletion_reason = 'retention' \"\n"
+        "                f'AND (raw_path IN ({ph}) OR processed_path IN ({ph}))',\n"
+        "                [*part, *part],\n"
+        "            ).fetchall()\n"
+        "            all_ids.update(str(r[0]) for r in rows)\n"
+        "        print(json.dumps(sorted(all_ids)))\n"
         "    else:\n"
         "        ids = list(req['recording_ids'])\n"
-        "        if ids:\n"
-        "            iph = ','.join('?' for _ in ids)\n"
+        "        for i in range(0, len(ids), chunk):\n"
+        "            part_ids = ids[i:i + chunk]\n"
+        "            iph = ','.join('?' for _ in part_ids)\n"
         "            conn.execute(\n"
         "                f'UPDATE recordings SET deleted_at = NULL, deletion_reason = NULL '\n"
         "                f'WHERE id IN ({iph})',\n"
-        "                ids,\n"
+        "                part_ids,\n"
         "            )\n"
-        "        if req['rel_paths']:\n"
-        "            rels = req['rel_paths']\n"
-        "            ph = ','.join('?' for _ in rels)\n"
+        "        rels = req['rel_paths']\n"
+        "        for i in range(0, len(rels), chunk):\n"
+        "            part = rels[i:i + chunk]\n"
+        "            ph = ','.join('?' for _ in part)\n"
         "            conn.execute(\n"
         '                f"UPDATE recordings SET deleted_at = NULL, deletion_reason = NULL "\n'
         "                f\"WHERE deletion_reason IN ('retention', 'missing') \"\n"
         "                f'AND (raw_path IN ({ph}) OR processed_path IN ({ph}))',\n"
-        "                [*rels, *rels],\n"
+        "                [*part, *part],\n"
         "            )\n"
         "        conn.commit()\n"
         "        print(json.dumps(ids))\n"
@@ -211,8 +235,8 @@ def _run_db_recording_update(
 
     owner = _db_owner_name(db_path) if os.geteuid() == 0 else None
     if owner is not None:
-        cmd = [runuser_bin, "-u", owner, "--", sys.executable, "-I", "-B", "-c", helper_py, payload]
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        cmd = [runuser_bin, "-u", owner, "--", sys.executable, "-I", "-B", "-c", helper_py]
+        proc = subprocess.run(cmd, input=payload, capture_output=True, text=True, check=False)
         if proc.returncode != 0:
             raise ConvertError(
                 f"database update ({mode}) failed as {owner} (rc={proc.returncode}): "
@@ -231,45 +255,59 @@ def _run_db_recording_update(
             return []
         if mode == "soft_delete":
             rels = list(rel_paths)
-            ph = ",".join("?" for _ in rels)
-            rows = conn.execute(
-                f"SELECT id FROM recordings WHERE deleted_at IS NULL "
-                f"AND (raw_path IN ({ph}) OR processed_path IN ({ph}))",
-                [*rels, *rels],
-            ).fetchall()
-            ids = [str(r[0]) for r in rows]
-            if ids:
-                iph = ",".join("?" for _ in ids)
+            live_ids: set[str] = set()
+            for i in range(0, len(rels), _SQL_CHUNK_SIZE):
+                part = rels[i : i + _SQL_CHUNK_SIZE]
+                ph = ",".join("?" for _ in part)
+                rows = conn.execute(
+                    f"SELECT id FROM recordings WHERE deleted_at IS NULL "
+                    f"AND (raw_path IN ({ph}) OR processed_path IN ({ph}))",
+                    [*part, *part],
+                ).fetchall()
+                live_ids.update(str(r[0]) for r in rows)
+            sorted_live = sorted(live_ids)
+            for i in range(0, len(sorted_live), _SQL_CHUNK_SIZE):
+                part_ids = sorted_live[i : i + _SQL_CHUNK_SIZE]
+                iph = ",".join("?" for _ in part_ids)
                 conn.execute(
                     f"UPDATE recordings SET deleted_at = ?, deletion_reason = 'retention' "
                     f"WHERE id IN ({iph})",
-                    [now_us, *ids],
+                    [now_us, *part_ids],
                 )
+            if sorted_live:
                 conn.commit()
-            all_rows = conn.execute(
-                f"SELECT id FROM recordings WHERE deletion_reason = 'retention' "
-                f"AND (raw_path IN ({ph}) OR processed_path IN ({ph})) ORDER BY id",
-                [*rels, *rels],
-            ).fetchall()
-            return [str(r[0]) for r in all_rows]
+            all_ids: set[str] = set()
+            for i in range(0, len(rels), _SQL_CHUNK_SIZE):
+                part = rels[i : i + _SQL_CHUNK_SIZE]
+                ph = ",".join("?" for _ in part)
+                rows = conn.execute(
+                    f"SELECT id FROM recordings WHERE deletion_reason = 'retention' "
+                    f"AND (raw_path IN ({ph}) OR processed_path IN ({ph}))",
+                    [*part, *part],
+                ).fetchall()
+                all_ids.update(str(r[0]) for r in rows)
+            return sorted(all_ids)
 
         ids = list(recording_ids)
-        if ids:
-            iph = ",".join("?" for _ in ids)
+        for i in range(0, len(ids), _SQL_CHUNK_SIZE):
+            part_ids = ids[i : i + _SQL_CHUNK_SIZE]
+            iph = ",".join("?" for _ in part_ids)
             conn.execute(
                 f"UPDATE recordings SET deleted_at = NULL, deletion_reason = NULL "
                 f"WHERE id IN ({iph})",
-                ids,
+                part_ids,
             )
         if rel_paths:
             rels = list(rel_paths)
-            ph = ",".join("?" for _ in rels)
-            conn.execute(
-                f"UPDATE recordings SET deleted_at = NULL, deletion_reason = NULL "
-                f"WHERE deletion_reason IN ('retention', 'missing') "
-                f"AND (raw_path IN ({ph}) OR processed_path IN ({ph}))",
-                [*rels, *rels],
-            )
+            for i in range(0, len(rels), _SQL_CHUNK_SIZE):
+                part = rels[i : i + _SQL_CHUNK_SIZE]
+                ph = ",".join("?" for _ in part)
+                conn.execute(
+                    f"UPDATE recordings SET deleted_at = NULL, deletion_reason = NULL "
+                    f"WHERE deletion_reason IN ('retention', 'missing') "
+                    f"AND (raw_path IN ({ph}) OR processed_path IN ({ph}))",
+                    [*part, *part],
+                )
         conn.commit()
         return ids
     finally:
@@ -304,21 +342,23 @@ def _expand_kept_recording_pairs(
             }
             if "recordings" in tables:
                 rels = sorted(expanded)
-                ph = ",".join("?" for _ in rels)
-                rows = conn.execute(
-                    f"SELECT id, raw_path, processed_path FROM recordings "
-                    f"WHERE raw_path IN ({ph}) OR processed_path IN ({ph})",
-                    [*rels, *rels],
-                ).fetchall()
-                for rid, raw_p, proc_p in rows:
-                    matched_ids.add(str(rid))
-                    for partner in (raw_p, proc_p):
-                        if not isinstance(partner, str) or not partner.strip():
-                            continue
-                        rel = partner.strip()
-                        covered_rels.add(rel)
-                        if (recorder_root / rel).is_file() or (kept_root / rel).is_file():
-                            expanded.add(rel)
+                for i in range(0, len(rels), _SQL_CHUNK_SIZE):
+                    part = rels[i : i + _SQL_CHUNK_SIZE]
+                    ph = ",".join("?" for _ in part)
+                    rows = conn.execute(
+                        f"SELECT id, raw_path, processed_path FROM recordings "
+                        f"WHERE raw_path IN ({ph}) OR processed_path IN ({ph})",
+                        [*part, *part],
+                    ).fetchall()
+                    for rid, raw_p, proc_p in rows:
+                        matched_ids.add(str(rid))
+                        for partner in (raw_p, proc_p):
+                            if not isinstance(partner, str) or not partner.strip():
+                                continue
+                            rel = partner.strip()
+                            covered_rels.add(rel)
+                            if (recorder_root / rel).is_file() or (kept_root / rel).is_file():
+                                expanded.add(rel)
         finally:
             conn.close()
 
@@ -763,22 +803,8 @@ def run_step11(
             if ext_name not in moved_external_dirs:
                 moved_external_dirs.append(ext_name)
 
-    # 5b. Move kept recordings (both raw & processed pairs) into kept/ and soft-delete DB rows
-    recorder_dir_post = data_dir / "silvasonic" / "recorder"
-    for rel in kept_rels:
-        src = recorder_dir_post / rel
-        dst = kept_dir / rel
-        if src.is_file() and not src.is_symlink():
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            emit_kill_point(hook, f"step11.before_move_kept:{rel}")
-            os.rename(src, dst)
-            fsync_directory(src.parent)
-            fsync_directory(dst.parent)
-            _prune_empty_dirs(src.parent, stop_at=recorder_dir_post)
-            emit_kill_point(hook, f"step11.after_move_kept:{rel}")
-        if dst.is_file() and rel not in moved_kept:
-            moved_kept.append(rel)
-
+    # 5b. Soft-delete matching DB rows BEFORE moving files out of silvasonic/recorder/ so no
+    # live row (deleted_at IS NULL) ever points at a missing file even across a kill (L2).
     all_kept_for_db = sorted(set(moved_kept) | set(kept_rels))
     if all_kept_for_db:
         db_path = data_dir / "silvasonic" / "database" / "silvasonic.db"
@@ -786,10 +812,44 @@ def run_step11(
         new_ids = _run_db_recording_update(
             db_path=db_path, mode="soft_delete", rel_paths=all_kept_for_db
         )
+        soft_deleted_set = set(soft_deleted_ids)
         for rid in new_ids:
-            if rid not in soft_deleted_ids:
+            if rid not in soft_deleted_set:
+                soft_deleted_set.add(rid)
                 soft_deleted_ids.append(rid)
         emit_kill_point(hook, "step11.after_db_soft_delete")
+
+    # 5c. Move kept recordings (both raw & processed pairs) into kept/ by rename.
+    # Batch fsync per unique parent directory (in finally so kills still sync) and use set
+    # lookup so large --keep directories (thousands of segments) stay fast and low-I/O (M1).
+    recorder_dir_post = data_dir / "silvasonic" / "recorder"
+    moved_kept_set = set(moved_kept)
+    touched_src_dirs: set[Path] = set()
+    touched_dst_dirs: set[Path] = set()
+    try:
+        for rel in kept_rels:
+            src = recorder_dir_post / rel
+            dst = kept_dir / rel
+            if src.is_file() and not src.is_symlink():
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                emit_kill_point(hook, f"step11.before_move_kept:{rel}")
+                os.rename(src, dst)
+                touched_src_dirs.add(src.parent)
+                touched_dst_dirs.add(dst.parent)
+                emit_kill_point(hook, f"step11.after_move_kept:{rel}")
+            if dst.is_file() and rel not in moved_kept_set:
+                moved_kept_set.add(rel)
+                moved_kept.append(rel)
+    finally:
+        for d in sorted(touched_dst_dirs):
+            if d.is_dir():
+                fsync_directory(d)
+        for d in sorted(touched_src_dirs, reverse=True):
+            if d.is_dir():
+                fsync_directory(d)
+                _prune_empty_dirs(d, stop_at=recorder_dir_post)
+        if touched_src_dirs and recorder_dir_post.is_dir():
+            fsync_directory(recorder_dir_post)
 
     # 6. Partition 1 (bootsel): move everything except autoboot.txt into legacy-boot/
     with _open_bootsel(
@@ -861,6 +921,23 @@ def run_step11_rollback(
     require_step12_not_started(state, action="roll back step 11")
     _verify_gpt(disk_path, state)
 
+    # L3: refuse to roll back Step 11 if Step 11 has never started (neither in state nor on disk).
+    step11_st = str(state.get("steps", {}).get("11", {}).get("status") or "")
+    has_on_disk_step11_state = (
+        (data_dir / "legacy-root").exists()
+        or (data_dir / "kept").exists()
+        or (data_dir / "var" / "lib" / "silvasonic").is_symlink()
+        or (data_dir / "etc" / "silvasonic").is_symlink()
+    )
+    if (
+        step11_st not in ("in_progress", "rolling_back", "proven", "rolled_back")
+        and not has_on_disk_step11_state
+    ):
+        raise PreconditionError(
+            "cannot roll back step 11: step 11 has not been started yet "
+            f"(current status: {step11_st or 'not run'})"
+        )
+
     plan = [
         f"Step 11 rollback plan for {data_dir}:",
         "  1. Move legacy-boot/* back to partition 1 root and remove empty legacy-boot/",
@@ -895,6 +972,10 @@ def run_step11_rollback(
         if legacy_boot.is_dir():
             for entry in sorted(legacy_boot.iterdir(), key=lambda p: p.name):
                 dst = p1_dir / entry.name
+                if dst.exists() or dst.is_symlink():
+                    raise PreconditionError(
+                        f"collision restoring {entry} to {dst} on partition 1: destination exists"
+                    )
                 emit_kill_point(hook, f"step11_rb.before_restore_boot:{entry.name}")
                 os.rename(entry, dst)
                 fsync_directory(legacy_boot)
@@ -917,6 +998,10 @@ def run_step11_rollback(
             src_ext = kept_dir / ext_name
             dst_ext = data_dir / ext_name
             if src_ext.is_dir() and not src_ext.is_symlink():
+                if dst_ext.exists() or dst_ext.is_symlink():
+                    raise PreconditionError(
+                        f"collision restoring {src_ext} to {dst_ext}: destination exists"
+                    )
                 emit_kill_point(hook, f"step11_rb.before_restore_kept_ext:{ext_name}")
                 os.rename(src_ext, dst_ext)
                 fsync_directory(kept_dir)
@@ -927,23 +1012,39 @@ def run_step11_rollback(
     recorder_dir = (data_dir / "silvasonic").resolve() / "recorder"
     restored_kept_rels: list[str] = []
     if kept_dir.is_dir():
-        for dirpath, dirnames, filenames in os.walk(kept_dir, topdown=False):
-            dirnames.sort()
-            filenames.sort()
-            cur = Path(dirpath)
-            for name in filenames:
-                src = cur / name
-                rel = src.relative_to(kept_dir).as_posix()
-                dst = recorder_dir / rel
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                emit_kill_point(hook, f"step11_rb.before_restore_kept:{rel}")
-                os.rename(src, dst)
-                fsync_directory(src.parent)
-                fsync_directory(dst.parent)
-                emit_kill_point(hook, f"step11_rb.after_restore_kept:{rel}")
-                restored_kept_rels.append(rel)
-            with contextlib.suppress(OSError):
-                cur.rmdir()
+        rb_touched_dst: set[Path] = set()
+        rb_touched_src: set[Path] = set()
+        try:
+            for dirpath, dirnames, filenames in os.walk(kept_dir, topdown=False):
+                dirnames.sort()
+                filenames.sort()
+                cur = Path(dirpath)
+                for name in filenames:
+                    src = cur / name
+                    rel = src.relative_to(kept_dir).as_posix()
+                    dst = recorder_dir / rel
+                    if dst.exists() or dst.is_symlink():
+                        raise PreconditionError(
+                            f"collision restoring {src} to {dst}: destination exists"
+                        )
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    emit_kill_point(hook, f"step11_rb.before_restore_kept:{rel}")
+                    os.rename(src, dst)
+                    rb_touched_src.add(src.parent)
+                    rb_touched_dst.add(dst.parent)
+                    emit_kill_point(hook, f"step11_rb.after_restore_kept:{rel}")
+                    restored_kept_rels.append(rel)
+                if cur in rb_touched_src and cur.is_dir():
+                    fsync_directory(cur)
+                with contextlib.suppress(OSError):
+                    cur.rmdir()
+        finally:
+            for d in sorted(rb_touched_dst):
+                if d.is_dir():
+                    fsync_directory(d)
+            for d in sorted(rb_touched_src):
+                if d.is_dir():
+                    fsync_directory(d)
         fsync_directory(data_dir)
 
     all_restore_rels = sorted(
@@ -975,6 +1076,10 @@ def run_step11_rollback(
                 src = cur / name
                 rel = src.relative_to(excl_base).as_posix()
                 dst = ident_dir / rel
+                if dst.exists() or dst.is_symlink():
+                    raise PreconditionError(
+                        f"collision restoring {src} to {dst}: destination exists"
+                    )
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 emit_kill_point(hook, f"step11_rb.before_restore_excluded:{rel}")
                 os.rename(src, dst)
@@ -988,6 +1093,10 @@ def run_step11_rollback(
     if legacy_root.is_dir():
         for entry in sorted(legacy_root.iterdir(), key=lambda p: p.name):
             dst = data_dir / entry.name
+            if dst.exists() or dst.is_symlink():
+                raise PreconditionError(
+                    f"collision restoring {entry} to {dst}: destination already exists on data"
+                )
             emit_kill_point(hook, f"step11_rb.before_restore_old:{entry.name}")
             os.rename(entry, dst)
             fsync_directory(legacy_root)

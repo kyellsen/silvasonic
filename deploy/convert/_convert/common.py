@@ -155,6 +155,66 @@ def atomic_write_bytes(
     emit_kill_point(hook, f"{hook_prefix}.after_dir_sync")
 
 
+def atomic_copy_file(
+    src: Path,
+    dst: Path,
+    *,
+    mode: int | None = None,
+    uid: int | None = None,
+    gid: int | None = None,
+    chunk_size: int = 1024 * 1024,
+    hook: KillHook | None = None,
+    hook_prefix: str = "atomic",
+) -> None:
+    """Copy *src* to *dst* in *chunk_size* chunks via temp-file, fsync, replace, fsync-dir (L4)."""
+    parent = dst.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    _cleanup_stale_atomic_temps(dst)
+    effective_mode = mode
+    if effective_mode is None and dst.exists() and not dst.is_symlink():
+        effective_mode = stat.S_IMODE(dst.lstat().st_mode)
+
+    tmp_name = f".{dst.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}"
+    tmp_path = parent / tmp_name
+    emit_kill_point(hook, f"{hook_prefix}.before_write_tmp")
+    fd = os.open(
+        str(tmp_path),
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+        effective_mode if effective_mode is not None else 0o600,
+    )
+    try:
+        with src.open("rb") as in_fh:
+            while True:
+                buf = in_fh.read(chunk_size)
+                if not buf:
+                    break
+                view = memoryview(buf)
+                written = 0
+                while written < len(view):
+                    written += os.write(fd, view[written:])
+        os.fsync(fd)
+    except BaseException:
+        os.close(fd)
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise
+    else:
+        os.close(fd)
+
+    if effective_mode is not None:
+        os.chmod(tmp_path, effective_mode)
+    if uid is not None or gid is not None:
+        os.chown(tmp_path, -1 if uid is None else uid, -1 if gid is None else gid)
+
+    emit_kill_point(hook, f"{hook_prefix}.after_sync_tmp")
+    emit_kill_point(hook, f"{hook_prefix}.before_replace")
+    os.replace(tmp_path, dst)
+    emit_kill_point(hook, f"{hook_prefix}.after_replace")
+    _cleanup_stale_atomic_temps(dst)
+    fsync_directory(parent)
+    emit_kill_point(hook, f"{hook_prefix}.after_dir_sync")
+
+
 def sha256_file(path: Path, *, chunk_size: int = 1024 * 1024) -> str:
     """Compute the SHA-256 hex digest of *path* without loading it whole into RAM."""
     digest = hashlib.sha256()
