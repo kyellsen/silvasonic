@@ -3072,12 +3072,7 @@ class TestAdr0056P4NetworkHelperMarkerAndEtcAllowlist:
         try:
             # Ensure target wants includes silvasonic-network-helper.service (P4 unit layout).
             for target_file in (
-                st.release_dir
-                / "deploy"
-                / "native"
-                / "stage2"
-                / "systemd"
-                / "silvasonic.target",
+                st.release_dir / "deploy" / "native" / "stage2" / "systemd" / "silvasonic.target",
                 st.root / "etc" / "systemd" / "system" / "silvasonic.target",
             ):
                 txt = target_file.read_text(encoding="utf-8")
@@ -3099,7 +3094,7 @@ class TestAdr0056P4NetworkHelperMarkerAndEtcAllowlist:
             assert nh["enabled"] is False
             assert nh["marker_present"] is False
 
-            # Unexpectedly active without marker fails units (just like fleet-agent without fleet.env).
+            # Unexpectedly active without marker fails units (same as fleet-agent).
             st.systemctl_state["units"]["silvasonic-network-helper.service"]["active"] = True
             st.systemctl_state["units"]["silvasonic-network-helper.service"]["ActiveState"] = (
                 "active"
@@ -3110,21 +3105,14 @@ class TestAdr0056P4NetworkHelperMarkerAndEtcAllowlist:
         finally:
             st.close()
 
-    def test_p4_marker_present_checks_active_even_when_unit_is_static(
-        self, tmp_path: Path
-    ) -> None:
+    def test_p4_marker_present_checks_active_even_when_unit_is_static(self, tmp_path: Path) -> None:
         """With network-helper.enabled marker: active passes (even static), inactive fails units."""
         st = _FakeStage2Station(
             tmp_path / "on", include_recorder=False, network_helper_enabled=True
         )
         try:
             for target_file in (
-                st.release_dir
-                / "deploy"
-                / "native"
-                / "stage2"
-                / "systemd"
-                / "silvasonic.target",
+                st.release_dir / "deploy" / "native" / "stage2" / "systemd" / "silvasonic.target",
                 st.root / "etc" / "systemd" / "system" / "silvasonic.target",
             ):
                 txt = target_file.read_text(encoding="utf-8")
@@ -3161,7 +3149,7 @@ class TestAdr0056P4NetworkHelperMarkerAndEtcAllowlist:
     def test_p4_etc_silvasonic_allows_identity_and_operator_only_and_checks_station_id(
         self, tmp_path: Path
     ) -> None:
-        """ADR-0056 §2.1 rule 2 / R3: /etc/silvasonic rejects stray files and validates station-id."""
+        """ADR-0056 §2.1 rule 2 / R3: /etc/silvasonic rejects stray files & checks station-id."""
         st = _FakeStage2Station(tmp_path / "etc", include_recorder=False)
         try:
             # Valid station-id (0644) passes cleanly.
@@ -3177,7 +3165,8 @@ class TestAdr0056P4NetworkHelperMarkerAndEtcAllowlist:
             stray.write_text("{}\n", encoding="utf-8")
             res_stray = st.run_cli(st.default_argv(extra=["--skip-recorder"]))
             _assert_only_check_failed(res_stray, "host_files")
-            assert "stray-state.json" in res_stray.check("host_files")["etc_layout"]["extra_entries"]
+            extra_etc = res_stray.check("host_files")["etc_layout"]["extra_entries"]
+            assert "stray-state.json" in extra_etc
             stray.unlink()
 
             # Invalid UUID in station-id fails host_files only.

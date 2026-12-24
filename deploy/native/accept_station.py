@@ -42,6 +42,7 @@ import types
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -60,12 +61,27 @@ _RELEASES_REL = "opt/silvasonic/releases"
 _OPT_DIR_REL = "opt/silvasonic"
 _OPT_ALLOWED_ENTRIES: frozenset[str] = frozenset({"releases", "current", "previous"})
 _INSTALL_STATE_DIR_REL = "var/lib/silvasonic-install"
+_ETC_DIR_REL = "etc/silvasonic"
 _STATION_ENV_REL = "etc/silvasonic/station.env"
+_STATION_ID_REL = "etc/silvasonic/station-id"
 _GATEWAY_ENV_REL = "etc/silvasonic/gateway.env"
 _FLEET_ENV_REL = "etc/silvasonic/fleet.env"
+_NETWORK_HELPER_MARKER_REL = "etc/silvasonic/network-helper.enabled"
 _CREDENTIALS_DIR_REL = "etc/silvasonic/credentials"
 _ENCRYPTION_KEY_REL = f"{_CREDENTIALS_DIR_REL}/encryption-key"
 _FLEET_TOKEN_REL = f"{_CREDENTIALS_DIR_REL}/fleet-token"
+_ETC_ALLOWED_ENTRIES: frozenset[str] = frozenset(
+    {
+        "station.env",
+        "station-id",
+        "gateway.env",
+        "fleet.env",
+        "network-helper.enabled",
+        "credentials",
+        "stage2-migration",
+    }
+)
+_CREDENTIALS_ALLOWED_ENTRIES: frozenset[str] = frozenset({"encryption-key", "fleet-token"})
 _HOST_TARGET_REL = "etc/systemd/system/silvasonic.target"
 _HOST_TARGET_DROPIN_DIR_REL = "etc/systemd/system/silvasonic.target.d"
 _RELEASE_TARGET_REL = "deploy/native/stage2/systemd/silvasonic.target"
@@ -964,6 +980,7 @@ def _check_units(
     target_wants_error: str | None,
     fleet_enabled: bool,
     network_helper_enabled: bool,
+    network_helper_uses_marker: bool = False,
     active_recorders: list[str],
     recorders_list_error: str | None,
     before_nrestarts: dict[str, int | None],
@@ -1098,6 +1115,8 @@ def _check_units(
     for unit in target_wants:
         if unit == "silvasonic-fleet-agent.service" and not fleet_enabled:
             _inspect_long_running_unit(unit, expected_active=False, check_release_exe=False)
+        elif unit == "silvasonic-network-helper.service":
+            continue
         else:
             _inspect_long_running_unit(unit, expected_active=True, check_release_exe=True)
 
@@ -1192,12 +1211,36 @@ def _check_units(
         "caddy.service", expected_active=True, check_release_exe=False
     )
 
-    # 4. silvasonic-network-helper.service (only when enabled)
+    # 4. silvasonic-network-helper.service (marker-gated on P4+, else is-enabled)
     nh_unit = "silvasonic-network-helper.service"
-    nh_summary: dict[str, Any] = {"enabled": network_helper_enabled, "checked": False}
-    if network_helper_enabled:
-        nh_info = _inspect_long_running_unit(nh_unit, expected_active=True, check_release_exe=True)
-        nh_summary = {"enabled": True, "checked": True, **nh_info}
+    if network_helper_uses_marker:
+        if network_helper_enabled:
+            nh_info = _inspect_long_running_unit(
+                nh_unit, expected_active=True, check_release_exe=True
+            )
+            nh_summary: dict[str, Any] = {
+                "enabled": True,
+                "checked": True,
+                "marker_present": True,
+                **nh_info,
+            }
+        else:
+            nh_info = _inspect_long_running_unit(
+                nh_unit, expected_active=False, check_release_exe=False
+            )
+            nh_summary = {
+                "enabled": False,
+                "checked": False,
+                "marker_present": False,
+                **nh_info,
+            }
+    else:
+        nh_summary = {"enabled": network_helper_enabled, "checked": False}
+        if network_helper_enabled:
+            nh_info = _inspect_long_running_unit(
+                nh_unit, expected_active=True, check_release_exe=True
+            )
+            nh_summary = {"enabled": True, "checked": True, **nh_info}
 
     # 5. Active Recorder units
     recorder_extra_props = ["OOMScoreAdjust", "Nice", "CPUWeight", "IOWeight"]
@@ -1507,6 +1550,8 @@ def _check_resources(
     candidate_units: list[str] = []
     for unit in target_wants:
         if unit == "silvasonic-fleet-agent.service" and not fleet_enabled:
+            continue
+        if unit == "silvasonic-network-helper.service" and not network_helper_enabled:
             continue
         if unit not in candidate_units:
             candidate_units.append(unit)
@@ -1874,6 +1919,64 @@ def _check_host_files(
 
     issues.extend(creds_issues)
 
+    # 4b. /etc/silvasonic/station-id (optional on pre-P4, 0644 root:root UUID when present)
+    station_id_path = root / _STATION_ID_REL
+    sid_stat: os.stat_result | None = None
+    sid_issues: list[str] = []
+    sid_valid = False
+    if station_id_path.exists() or station_id_path.is_symlink():
+        sid_stat, sid_issues = _check_mode_and_owner(
+            station_id_path,
+            label="station-id",
+            expect_dir=False,
+            expected_mode=0o644,
+            expected_uid=expected_root_uid,
+            expected_gid=expected_root_gid,
+        )
+        if sid_stat is not None and stat.S_ISREG(sid_stat.st_mode):
+            try:
+                raw_sid = station_id_path.read_text(encoding="utf-8").strip()
+                if not raw_sid:
+                    sid_issues.append("station-id is empty")
+                else:
+                    uuid.UUID(raw_sid)
+                    sid_valid = True
+            except UnicodeDecodeError, ValueError:
+                sid_issues.append("station-id does not contain a valid UUID")
+            except OSError as exc:
+                sid_issues.append(f"cannot read station-id: {exc}")
+    issues.extend(sid_issues)
+
+    # 4c. /etc/silvasonic/ holds identity and operator settings only (ADR-0056 §2.1 rule 2 / R3)
+    etc_layout_issues: list[str] = []
+    etc_extra_entries: list[str] = []
+    etc_dir = root / _ETC_DIR_REL
+    if etc_dir.is_dir() and not etc_dir.is_symlink():
+        try:
+            etc_names = sorted(os.listdir(etc_dir))
+        except OSError as exc:
+            etc_layout_issues.append(f"cannot list {etc_dir}: {exc}")
+        else:
+            for entry_name in etc_names:
+                if entry_name not in _ETC_ALLOWED_ENTRIES:
+                    etc_extra_entries.append(entry_name)
+                    etc_layout_issues.append(
+                        f"/etc/silvasonic contains non-identity entry {entry_name!r}"
+                    )
+    if creds_dir.is_dir() and not creds_dir.is_symlink():
+        try:
+            cred_names = sorted(os.listdir(creds_dir))
+        except OSError as exc:
+            etc_layout_issues.append(f"cannot list {creds_dir}: {exc}")
+        else:
+            for cred_name in cred_names:
+                if cred_name not in _CREDENTIALS_ALLOWED_ENTRIES:
+                    etc_extra_entries.append(f"credentials/{cred_name}")
+                    etc_layout_issues.append(
+                        f"/etc/silvasonic/credentials contains unexpected entry {cred_name!r}"
+                    )
+    issues.extend(etc_layout_issues)
+
     # 5. /var/lib/silvasonic-install/ (0700 root:root) and /opt/silvasonic/ releases-only (R5/R8)
     install_state_dir = root / _INSTALL_STATE_DIR_REL
     install_state_issues: list[str] = []
@@ -1936,6 +2039,18 @@ def _check_host_files(
             "fleet_env_present": fleet_enabled,
             "fleet_token_ok": fleet_token_ok,
             "issues": creds_issues,
+        },
+        "station_id": {
+            "exists": sid_stat is not None,
+            "valid": sid_valid if sid_stat is not None else None,
+            "mode": f"{stat.S_IMODE(sid_stat.st_mode):04o}" if sid_stat is not None else None,
+            "ok": not sid_issues,
+            "issues": sid_issues,
+        },
+        "etc_layout": {
+            "extra_entries": etc_extra_entries,
+            "ok": not etc_layout_issues,
+            "issues": etc_layout_issues,
         },
         "install_state": {
             "exists": install_state_stat is not None,
@@ -2587,7 +2702,12 @@ def _run_checks(
     gateway_url = args.gateway_url if args.gateway_url is not None else gateway_spec.probe_url
 
     target_wants, target_wants_err = _discover_target_wants(root, release_dir)
-    network_helper_enabled, _ = _systemctl_is_enabled_state("silvasonic-network-helper.service")
+    network_helper_uses_marker = "silvasonic-network-helper.service" in target_wants
+    if network_helper_uses_marker:
+        marker_path = root / _NETWORK_HELPER_MARKER_REL
+        network_helper_enabled = marker_path.is_file() and not marker_path.is_symlink()
+    else:
+        network_helper_enabled, _ = _systemctl_is_enabled_state("silvasonic-network-helper.service")
     before_recorders, before_recorders_err = _systemctl_list_active_recorders()
 
     inst = _install_mod()
@@ -2600,6 +2720,7 @@ def _run_checks(
             u
             for u in target_wants
             if not (u == "silvasonic-fleet-agent.service" and not fleet_enabled)
+            and not (u == "silvasonic-network-helper.service" and not network_helper_enabled)
         ],
         *(["silvasonic-database-recover.service"] if has_recover_unit else []),
         "silvasonic-database-migrate.service",
@@ -2656,6 +2777,7 @@ def _run_checks(
         target_wants_error=target_wants_err,
         fleet_enabled=fleet_enabled,
         network_helper_enabled=network_helper_enabled,
+        network_helper_uses_marker=network_helper_uses_marker,
         active_recorders=all_recorders,
         recorders_list_error=recorders_err,
         before_nrestarts=before_nrestarts,

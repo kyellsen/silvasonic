@@ -10,6 +10,7 @@
 [Unit]
 Description=Silvasonic Network Helper Daemon (ADR-0048)
 Documentation=https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0048-network-setup-wifi.md
+ConditionPathExists=/etc/silvasonic/network-helper.enabled
 PartOf=silvasonic.target
 After=NetworkManager.service dbus.service systemd-tmpfiles-setup.service
 Wants=NetworkManager.service
@@ -71,6 +72,3 @@ ReadWritePaths=/var/lib/silvasonic/network-helper /run/silvasonic-network-helper
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=silvasonic-network-helper
-
-[Install]
-WantedBy=silvasonic.target

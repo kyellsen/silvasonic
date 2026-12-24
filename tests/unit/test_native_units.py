@@ -431,7 +431,7 @@ class TestStage2UnitSetAndDirectives:
         assert expected_wants <= wants, f"silvasonic.target Wants= missing {expected_wants - wants}"
 
     def test_optional_root_network_helper_is_not_unconditionally_started_by_target(self) -> None:
-        """ADR-0056 §2.2, §2.6 (P4): network-helper joins Wants=, gated by marker, drops [Install]."""
+        """ADR-0056 §2.2, §2.6 (P4): network-helper joins Wants=, gated by marker, no [Install]."""
         target = _parse_unit(_STAGE2_SYSTEMD_DIR / "silvasonic.target")
         helper = _parse_unit(_STAGE2_SYSTEMD_DIR / "silvasonic-network-helper.service")
         wants = set(_tokens(target, "Unit", "Wants"))
