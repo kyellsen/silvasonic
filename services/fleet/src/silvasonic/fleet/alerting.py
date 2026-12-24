@@ -468,7 +468,14 @@ async def judge(
     for station in stations:
         raised_before = current.get(station.id, {})
         try:
-            ending, candidates, absent_updates, source_updates, param_updates = _changes_of(
+            (
+                ending,
+                candidates,
+                absent_updates,
+                source_updates,
+                param_updates,
+                unsuppress,
+            ) = _changes_of(
                 station,
                 raised_before,
                 now=now,
@@ -550,6 +557,8 @@ async def judge(
             alert.params = new_params
         for alert, absent_at in absent_updates:
             alert.absent_since = absent_at
+        for alert in unsuppress:
+            alert.suppress_push = False
         station_lifecycle = station.lifecycle or Lifecycle.REPORTING.value
         for alert, params in ending:
             alert.resolved_at = now
@@ -602,8 +611,9 @@ def _changes_of(
     list[tuple[models.Alert, datetime | None]],
     list[tuple[models.Alert, uuid.UUID]],
     list[tuple[models.Alert, dict[str, Any]]],
+    list[models.Alert],
 ]:
-    """The alerts of one station that end, candidate conditions to raise, hold/source/param updates.
+    """The alerts of one station that end, candidates to raise, and active-row updates.
 
     Nothing is changed here, so a station whose state cannot be judged
     leaves its alerts as they were.
@@ -616,6 +626,7 @@ def _changes_of(
     absent_updates: list[tuple[models.Alert, datetime | None]] = []
     source_updates: list[tuple[models.Alert, uuid.UUID]] = []
     param_updates: list[tuple[models.Alert, dict[str, Any]]] = []
+    unsuppress: list[models.Alert] = []
     active_source_ids = {
         alert.source_alert_id
         for alert in raised_before.values()
@@ -625,6 +636,8 @@ def _changes_of(
         if key in wanted:
             if alert.absent_since is not None:
                 absent_updates.append((alert, None))
+            if lifecycle == Lifecycle.REPORTING.value and alert.suppress_push:
+                unsuppress.append(alert)
             matched = wanted[key]
             if (
                 alert.code == AlertCode.RECORDING_STALLED.value
@@ -706,4 +719,4 @@ def _changes_of(
         if condition.source_alert_id is not None:
             still_active_source_ids.add(condition.source_alert_id)
         candidates.append(condition)
-    return ending, candidates, absent_updates, source_updates, param_updates
+    return ending, candidates, absent_updates, source_updates, param_updates, unsuppress

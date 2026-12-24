@@ -854,4 +854,5 @@ class TestStationDuplicate:
         sent = outbox.take()
         assert len(sent) == 1
         assert sent[0].urgent is True
-        assert "station.duplicate" in sent[0].title
+        assert "BENCH-A" in sent[0].body
+        assert "BENCH-B" in sent[0].body
