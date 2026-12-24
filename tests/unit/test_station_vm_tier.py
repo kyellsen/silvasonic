@@ -454,27 +454,42 @@ class TestVmSuiteWiring:
         assert captured[-1].get("memory_limit") == "8G", captured
 
     def test_p4_vm_network_cases_cover_lan_wifi_and_ten_minute_outage(self) -> None:
-        """ADR-0056 P4 (R6): VM suite defines LAN, Wi-Fi, and 10-min outage recovery cases."""
+        """ADR-0056 P4 (R6, Review-2 L1): LAN + Wi-Fi boot and outage/wrong-PSK with timeouts."""
         src = (_ROOT / "tests" / "vm" / "test_station_vm.py").read_text(encoding="utf-8")
         tree = ast.parse(src)
-        funcs = {
-            node.name: ast.unparse(node)
+        func_nodes = {
+            node.name: node
             for node in tree.body
             if isinstance(node, ast.FunctionDef) and node.name.startswith("test_")
         }
-        fn = funcs.get("test_case_p4_network_lan_wifi_and_ten_minute_outage_without_watchdog")
-        assert fn is not None, "missing P4 VM network proof test"
-        assert "mac80211_hwsim" in fn
-        assert "hostapd" in fn
-        assert "WIFI_OUTAGE_DURATION_S" in fn
-        assert "WIFI_RECOVERY_BOUND_S" in fn
-        assert "silvasonic-wifi-watchdog" in fn
-        # Review-1 H1: must NOT fit the Wi-Fi profile with autoconnect-retries 0, and must
-        # include a wrong-passphrase phase provoking failed handshakes before real AP recovery.
-        assert "autoconnect-retries" not in fn
-        assert "WIFI_WRONG_PSK_DURATION_S" in fn
-        # Review-1 L8: down_state check must require a parsed non-empty nmcli state.
-        assert "split(':')[-1:]" not in fn
+        funcs = {name: ast.unparse(node) for name, node in func_nodes.items()}
+
+        boot_node = func_nodes.get("test_case_p4_network_lan_alone_and_wifi_boot_without_watchdog")
+        assert boot_node is not None, "missing P4 LAN + Wi-Fi boot autoconnect VM case"
+        boot_fn = funcs["test_case_p4_network_lan_alone_and_wifi_boot_without_watchdog"]
+        assert any("timeout" in ast.unparse(d) for d in boot_node.decorator_list)
+        assert "mac80211_hwsim" in boot_fn
+        assert "hostapd" in boot_fn
+        assert "reboot(" in boot_fn
+        assert "autoconnect-retries" not in boot_fn
+        assert "silvasonic-wifi-watchdog" in boot_fn
+
+        outage_node = func_nodes.get(
+            "test_case_p4_network_wifi_ten_minute_outage_and_wrong_psk_without_watchdog"
+        )
+        assert outage_node is not None, "missing P4 Wi-Fi 10-min outage & wrong-PSK VM case"
+        outage_fn = funcs[
+            "test_case_p4_network_wifi_ten_minute_outage_and_wrong_psk_without_watchdog"
+        ]
+        assert any("timeout" in ast.unparse(d) for d in outage_node.decorator_list)
+        assert "mac80211_hwsim" in outage_fn
+        assert "hostapd" in outage_fn
+        assert "WIFI_OUTAGE_DURATION_S" in outage_fn
+        assert "WIFI_RECOVERY_BOUND_S" in outage_fn
+        assert "WIFI_WRONG_PSK_DURATION_S" in outage_fn
+        assert "autoconnect-retries" not in outage_fn
+        assert "split(':')[-1:]" not in outage_fn
+        assert "silvasonic-wifi-watchdog" in outage_fn
 
         slot_src = (_ROOT / "tests" / "vm" / "test_slot_rehearsal.py").read_text(encoding="utf-8")
         slot_tree = ast.parse(slot_src)
