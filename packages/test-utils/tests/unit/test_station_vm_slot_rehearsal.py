@@ -1402,3 +1402,40 @@ class TestNegativeBundlesAndEvaluators:
             files={"/silvasonic/database/silvasonic.db-shm": b"SHM_V2_REBUILT"},
         )
         assert snapshot_sqlite_files(disk) == snap1
+
+    def test_l3_create_case_disk_supports_nested_qcow2_overlays_and_sector_diff(
+        self, tmp_path: Path
+    ) -> None:
+        """L3: create_case_disk must detect qcow2 backing format so Case 7 uses instant overlays."""
+        compact = SlotDiskLayout(bootsel_mib=4, data_mib=16, boot_mib=4, root_mib=12)
+        _priv, pub = ensure_ssh_keypair(tmp_path / "ssh")
+        boot_a = _make_small_boot_fat(tmp_path / "boot-a.img", kernel_bytes=b"K")
+        root_a = _make_small_root_ext4(tmp_path / "root-a.img")
+        data_img = build_data_partition_image(
+            tmp_path / "data.img",
+            size_mib=compact.data_mib,
+            persistence_path=_PERSISTENCE_TSV,
+            ssh_login_pub=pub,
+            host_keys_dir=tmp_path / "host-keys",
+            slot_a_meta=_meta_for(boot_a, root_a, release="0.9.5+11111111", schema_head=9),
+        )
+        base_disk = assemble_ab_slot_disk(
+            tmp_path / "base.raw",
+            boot_a_img=boot_a,
+            root_a_img=root_a,
+            data_img=data_img,
+            layout=compact,
+        )
+        ov1 = create_case_disk(base_disk, tmp_path / "ov1.qcow2")
+        ov2 = create_case_disk(ov1, tmp_path / "ov2.qcow2")
+        assert detect_disk_format(ov2) == "qcow2"
+        table = read_partition_table(ov2)
+        assert [p.label for p in table.partitions] == [
+            "bootsel",
+            "data",
+            "boot-a",
+            "boot-b",
+            "root-a",
+            "root-b",
+        ]
+        assert diff_disk_sectors(ov1, ov2).sectors_by_partition() == {}
