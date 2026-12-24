@@ -605,6 +605,7 @@ def _case_step6_boot_a_and_autoboot(harness: VMHarness) -> VMCaseResult:
 
 def _fault_step6_kernel_partition_mismatch(harness: VMHarness) -> VMFaultResult:
     """Seeded fault: calling step6 autoboot before p3 proof -> refused with partition 3 error."""
+    harness.inject_fault("autoboot_before_p3_proof")
     rc, _out, err = harness.exec_guest(
         _cli(
             "step6",
@@ -852,6 +853,7 @@ def _case_step9_clean_rewrite_commit_and_rollback(harness: VMHarness) -> VMCaseR
 
 def _fault_step9_fault_left_behind(harness: VMHarness) -> VMFaultResult:
     """Seeded fault: confirming step 9 while still booted on slot A (p3) -> refused (M3)."""
+    harness.inject_fault("confirm_on_wrong_slot")
     rc, _out, err = harness.exec_guest(
         _cli(
             "step9",
@@ -932,6 +934,7 @@ def _case_step10_first_local_update_and_p1_fallback(harness: VMHarness) -> VMCas
 
 def _fault_step10_p1_legacy_broken(harness: VMHarness) -> VMFaultResult:
     """Seeded fault: step10 post check run while still on slot B (p4) -> refused (M3)."""
+    harness.inject_fault("post_before_slot_a_confirmed")
     rc, _out, err = harness.exec_guest(
         _cli(
             "step10",
@@ -1010,6 +1013,7 @@ def _case_step11_atomic_retire_and_rollback(harness: VMHarness) -> VMCaseResult:
 
 def _fault_step11_broken_link(harness: VMHarness) -> VMFaultResult:
     """Seeded fault: mistyped --keep path -> step11 refuses before renaming anything (M3/M5)."""
+    harness.inject_fault("unknown_keep_path")
     rc, _out, err = harness.exec_guest(
         _cli(
             "step11",
@@ -1126,8 +1130,8 @@ _VM_CASES: tuple[VMCaseSpec, ...] = (
             "Verify kernel partition list, format boot-a, one-shot boot p3, prove DT "
             "partition 3, write autoboot.txt via switcher, and confirm plain reboot."
         ),
-        fault_name="kernel_partition_mismatch",
-        fault_description="Running kernel partition list differs from GPT -> format refused.",
+        fault_name="autoboot_before_p3_proof",
+        fault_description="Calling step6 autoboot before partition 3 DT proof -> refused.",
         run=_case_step6_boot_a_and_autoboot,
         run_fault=_fault_step6_kernel_partition_mismatch,
     ),
@@ -1165,8 +1169,8 @@ _VM_CASES: tuple[VMCaseSpec, ...] = (
             "Rewrite boot-b and root-b cleanly from bundle, activate via switcher, "
             "sign in as station, and confirm commit."
         ),
-        fault_name="step8_fault_left_behind",
-        fault_description="Seeded Step 8 fault still present -> activation refused.",
+        fault_name="confirm_on_wrong_slot",
+        fault_description="Confirming step 9 while booted on slot A (p3) -> refused.",
         run=_case_step9_clean_rewrite_commit_and_rollback,
         run_fault=_fault_step9_fault_left_behind,
     ),
@@ -1178,8 +1182,8 @@ _VM_CASES: tuple[VMCaseSpec, ...] = (
             "Run step10 pre check, silvasonic-slot install+activate into slot A, and step10 "
             "post check proving partition 1 still boots today's system."
         ),
-        fault_name="p1_legacy_boot_broken",
-        fault_description="Partition 1 legacy boot file hash changed -> post check refuses.",
+        fault_name="post_before_slot_a_confirmed",
+        fault_description="Step 10 post check while booted on slot B (p4) -> refused.",
         run=_case_step10_first_local_update_and_p1_fallback,
         run_fault=_fault_step10_p1_legacy_broken,
     ),
@@ -1191,8 +1195,8 @@ _VM_CASES: tuple[VMCaseSpec, ...] = (
             "Exchange silvasonic and identity atomically, archive legacy-root and "
             "legacy-boot, test rollback, and re-apply."
         ),
-        fault_name="broken_link_after_swap",
-        fault_description="Broken silvasonic link detected -> refused.",
+        fault_name="unknown_keep_path",
+        fault_description="Mistyped --keep path -> refused before any rename.",
         run=_case_step11_atomic_retire_and_rollback,
         run_fault=_fault_step11_broken_link,
     ),
