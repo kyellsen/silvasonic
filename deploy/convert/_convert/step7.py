@@ -49,8 +49,8 @@ from _convert.common import (
     get_disk_size_bytes,
     invalidate_steps_after,
     require_copies_verified,
+    require_no_later_step_active_or_proven,
     require_no_later_step_proven,
-    require_step12_not_started,
     require_step_proven,
     sha256_file,
     under_root,
@@ -65,6 +65,11 @@ _REGDOM_RE = re.compile(r"(?:^|\s)cfg80211\.ieee80211_regdom=([A-Za-z]{2})(?:\s|
 
 #: Non-persistent persistence.tsv kinds that intentionally carry no data_rel.
 _NON_DATA_KINDS: frozenset[str] = frozenset({"image", "volatile", "absent"})
+
+#: Persistent persistence.tsv kinds that carry a data_rel (L4).
+_DATA_KINDS: frozenset[str] = frozenset(
+    {"bind", "data_only", "config_path", "oneshot", "seeded", "converted_unused"}
+)
 
 #: Exact set of ``data_rel`` paths that Step 7 knows how to stage (R3).
 _KNOWN_DATA_RELS: frozenset[str] = frozenset(
@@ -141,6 +146,11 @@ def _validate_persistence_rows(rows: Sequence[slot_bridge.PersistenceRow]) -> No
                     f"row {row.row_number} ({row.adr_item!r}): unexpected kind {row.kind!r} "
                     "without data_rel"
                 )
+        elif row.kind not in _DATA_KINDS:
+            unknown.append(
+                f"row {row.row_number} ({row.adr_item!r}): unexpected kind {row.kind!r} "
+                f"for data_rel {row.data_rel!r}"
+            )
         elif row.data_rel not in _KNOWN_DATA_RELS:
             unknown.append(
                 f"row {row.row_number} ({row.adr_item!r}): unknown data_rel {row.data_rel!r} "
@@ -1050,6 +1060,7 @@ def run_step7(
     slot_lib_dir: Path | None = None,
     slot_bin: Path | None = None,
     slot_b_root_dir: Path | None = None,
+    dt_root: Path | None = None,
     systemd_io_runner: Callable[[list[str]], subprocess.CompletedProcess[str]] | None = None,
     allow_unweighted_io: bool = False,
     free_space_fn: Callable[[Path], int] | None = None,
@@ -1065,6 +1076,19 @@ def run_step7(
     require_copies_verified(state)
     require_step_proven(state, 6)
     require_no_later_step_proven(state, 7)
+
+    # L4: refuse if device tree shows we are running inside slot B or a tryboot trial.
+    dt_available = dt_root is not None or (
+        Path("/proc/device-tree/chosen/bootloader/partition").is_file()
+        or Path("/run/silvasonic-dt/chosen/bootloader/partition").is_file()
+    )
+    if dt_available:
+        booted_part, is_trial = slot_bridge.read_raw_dt_boot_info(dt_root)
+        if booted_part != 3 or is_trial:
+            raise PreconditionError(
+                f"step 7 must run on today's system (partition 3, tryboot=False); "
+                f"found partition={booted_part}, tryboot={is_trial}"
+            )
 
     rec_fp = state.get("disk_fingerprint", {})
     sector_size = int(rec_fp.get("sector_size", 512))
@@ -1098,6 +1122,14 @@ def run_step7(
     if manifest.platform != platform:
         raise PreconditionError(
             f"bundle platform {manifest.platform!r} does not match expected platform {platform!r}"
+        )
+
+    # L4: fail early before streaming multi-GB images when bundle release != station release.
+    station_rel_pre, _station_sh_pre = slot_bridge.read_release_info(root)
+    if station_rel_pre is not None and manifest.release != station_rel_pre:
+        raise PreconditionError(
+            f"bundle release {manifest.release!r} does not match station release "
+            f"{station_rel_pre!r}; update today's station or supply a matching bundle before step 7"
         )
 
     # Check slot B partitions exist, are unmounted, and fit both images
@@ -1581,19 +1613,11 @@ def run_step7_rollback(
     """Way back from Step 7: remove the two symlinks, ``host/``, and ``update/`` (idempotent)."""
     store = StateStore(state_dir)
     state = store.load()
-    require_step12_not_started(state, action="roll back step 7")
+    require_no_later_step_active_or_proven(state, 7, action="roll back step 7")
     rec_fp = state.get("disk_fingerprint", {})
     sector_size = int(rec_fp.get("sector_size", 512))
     table = gpt.parse_disk_table(disk_path, sector_size=sector_size)
     verify_disk_fingerprint(state, fingerprint_from_table(disk_path, table))
-
-    for later in ("9", "10", "11"):
-        st_later = state.get("steps", {}).get(later, {}).get("status")
-        if st_later in ("in_progress", "proven"):
-            raise PreconditionError(
-                f"cannot roll back step 7 while step {later} is {st_later}; "
-                "roll back later steps first"
-            )
 
     # L7: inspect switcher state & live DT — never delete links/host/update under a committed slot!
     state_mod = slot_bridge.load_slot_module("state", slot_lib_dir=slot_lib_dir)
@@ -1624,7 +1648,8 @@ def run_step7_rollback(
         f"Step 7 rollback plan for {root}:",
         "  - Remove symlink silvasonic (ONLY if symlink; never touch var/lib/silvasonic)",
         "  - Remove symlink identity (ONLY if symlink; never touch etc/silvasonic)",
-        "  - Remove host/ and update/ directories staged by step 7",
+        "  - Remove the entire host/ and update/ directories "
+        "(including update-log.jsonl and state.json)",
         "  - Leave slot B partitions unused (nothing points to them)",
     ]
     for line in plan:

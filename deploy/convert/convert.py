@@ -492,6 +492,7 @@ def _cmd_step6_rollback(args: argparse.Namespace) -> int:
     res = step6.run_step6_rollback(
         disk_path=disk,
         state_dir=args.state_dir,
+        data_dir=args.data_dir or args.root,
         boot_part_path=boot_p1,
         apply=args.apply,
     )
@@ -1106,6 +1107,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_step6_rb = sub.add_parser(
         "step6-rollback", help="Step 6 way back: delete autoboot.txt from partition 1."
+    )
+    p_step6_rb.add_argument(
+        "--data-dir",
+        type=Path,
+        default=None,
+        help="Data root to check for Step 11 symlinks (default: --root).",
     )
     p_step6_rb.set_defaults(func=_cmd_step6_rollback)
 

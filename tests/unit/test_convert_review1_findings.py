@@ -63,17 +63,26 @@ class TestHighFindingsH1H2H3AndL7BootSafetyGates:
         slot_bridge = _import_convert("_convert.slot_bridge")
         autoboot_mod = slot_bridge.load_slot_module("autoboot")
 
-        # 1. Rolling back Step 6 after Step 10 invalidates Steps 7..10 -> Step 11 MUST refuse!
+        # 1. Under H1, step6-rollback refuses while later steps are proven (naming step10-rollback);
+        #    rolling back Step 10 first invalidates later steps and Step 11 MUST refuse!
         fx_rb = _make_step10_proven_layout(tmp_path / "h1_rb")
-        step6.run_step6_rollback(
+        with pytest.raises(common.PreconditionError, match="step10-rollback"):
+            step6.run_step6_rollback(
+                disk_path=fx_rb["disk_img"],
+                state_dir=fx_rb["state_dir"],
+                bootsel_mount_dir=fx_rb["bootsel_dir"],
+                apply=True,
+            )
+        step10 = _import_convert("_convert.step10")
+        step10.run_step10_rollback(
             disk_path=fx_rb["disk_img"],
+            data_dir=fx_rb["data_dir"],
             state_dir=fx_rb["state_dir"],
             bootsel_mount_dir=fx_rb["bootsel_dir"],
             apply=True,
         )
         st_after_rb = common.StateStore(fx_rb["state_dir"]).load()
-        for later in ("7", "8", "9", "10"):
-            assert st_after_rb["steps"][later]["status"] != "proven"
+        assert st_after_rb["steps"]["10"]["status"] == "rolled_back"
         p1_before = _snapshot_dir(fx_rb["bootsel_dir"])
         with pytest.raises(common.PreconditionError):
             step11.run_step11(
@@ -496,6 +505,7 @@ class TestMediumFindingsM1M2M5AndL4Step11AndStep8:
             boot_b_mount_dir=fx["boot_b_dir"],
             slot_b_root_dir=fx["slot_b_root"],
             dt_root=fx["dt_root"],
+            active_recorders_fn=lambda: ["mic1"],
             reboot_fn=lambda _a: None,
             now_wall_s=2000.0,
             apply=True,
@@ -826,6 +836,7 @@ class TestLowFindingsL3L5L8:
             boot_b_mount_dir=fx8_rec["boot_b_dir"],
             slot_b_root_dir=fx8_rec["slot_b_root"],
             dt_root=fx8_rec["dt_root"],
+            active_recorders_fn=lambda: ["mic1"],
             reboot_fn=lambda _a: None,
             apply=True,
             hook=arm_pts.append,
@@ -845,6 +856,7 @@ class TestLowFindingsL3L5L8:
                     boot_b_mount_dir=fx8["boot_b_dir"],
                     slot_b_root_dir=fx8["slot_b_root"],
                     dt_root=fx8["dt_root"],
+                    active_recorders_fn=lambda: ["mic1"],
                     reboot_fn=lambda _a: None,
                     apply=True,
                     hook=_kill_at(common, pt),
@@ -860,6 +872,7 @@ class TestLowFindingsL3L5L8:
                 boot_b_mount_dir=fx8["boot_b_dir"],
                 slot_b_root_dir=fx8["slot_b_root"],
                 dt_root=fx8["dt_root"],
+                active_recorders_fn=lambda: ["mic1"],
                 reboot_fn=lambda _a: None,
                 apply=True,
             )

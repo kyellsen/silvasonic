@@ -891,13 +891,17 @@ class TestCliGatingAndFingerprintDrift:
             str(state_dir),
         ]
         # Every single one of the five commands MUST refuse with EXIT_FINGERPRINT_MISMATCH (5)!
-        for sub_argv in (
-            ["step2"],
-            ["step2-rollback"],
-            ["step3", "--phase", "thin"],
-            ["step3-rollback"],
-            ["step4-rollback"],
+        # Set proven steps up to each command's valid stage so H1's later-step rollback gate
+        # passes and the live disk fingerprint check is what refuses the foreign disk.
+        for max_proven, sub_argv in (
+            (2, ["step2"]),
+            (2, ["step2-rollback"]),
+            (3, ["step3", "--phase", "thin"]),
+            (3, ["step3-rollback"]),
+            (4, ["step4-rollback"]),
         ):
+            state["steps"] = {str(i): {"status": "proven"} for i in range(max_proven + 1)}
+            common.StateStore(state_dir).save(state)
             rc = convert.main([*base_flags, *sub_argv])
             assert rc == common.EXIT_FINGERPRINT_MISMATCH, (
                 f"{sub_argv} returned rc={rc}, expected EXIT_FINGERPRINT_MISMATCH (5)"

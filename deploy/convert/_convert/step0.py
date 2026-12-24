@@ -808,7 +808,13 @@ def run_step0(
                 station_user=user_info,
                 mbr_id_files=mbr_refs["rewritable"],
             )
-        state["kept_spec"] = resolved_keeps.to_state_spec()
+        # L2: re-running step0 --apply without --keep preserves an existing non-empty kept_spec.
+        prev_spec = state.get("kept_spec")
+        has_prev_keeps = isinstance(prev_spec, dict) and bool(
+            prev_spec.get("recordings") or prev_spec.get("external_dirs")
+        )
+        if keep_paths or not has_prev_keeps:
+            state["kept_spec"] = resolved_keeps.to_state_spec()
         state["steps"]["0"] = {
             "status": status,
             "completed_at": utc_now_iso(),

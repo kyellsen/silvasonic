@@ -332,13 +332,59 @@ def invalidate_steps_after(state: dict[str, Any], step_num: int) -> list[int]:
 
 
 def require_step12_not_started(state: dict[str, Any], *, action: str) -> None:
-    """Refuse any rollback of Steps 5..11 once Step 12 has started removing legacy trees (M1)."""
+    """Refuse any rollback of Steps 1..11 once Step 12 has started removing legacy trees (M1)."""
     step12_status = state.get("steps", {}).get("12", {}).get("status")
     if isinstance(state.get("step12_pending"), dict) or step12_status in ("in_progress", "proven"):
         raise PreconditionError(
             f"cannot {action}: step 12 has already started removing legacy-root/ and "
             "legacy-boot/; run step 12 again to completion instead"
         )
+
+
+def require_no_later_step_active_or_proven(
+    state: dict[str, Any],
+    step_num: int,
+    *,
+    action: str,
+) -> None:
+    """Shared rollback gate for Steps 1..10: refuse while any later step is active/proven (H1).
+
+    Refuses whenever Step 12 has started or any step ``k > step_num`` has status
+    ``proven``, ``in_progress``, or ``rolling_back`` — except rolling back Step 7 when
+    Step 8 is the only proven later step (Step 8 has no rollback of its own). Always
+    names the highest later rollback command to run first.
+    """
+    require_step12_not_started(state, action=action)
+    steps = state.get("steps", {})
+    blocking: list[tuple[int, str]] = []
+    for spec in STEP_REGISTRY:
+        if spec.number <= step_num:
+            continue
+        entry = steps.get(str(spec.number))
+        if not isinstance(entry, dict):
+            continue
+        st = str(entry.get("status") or "")
+        if st not in ("proven", "in_progress", "rolling_back"):
+            continue
+        if step_num == 7 and spec.number == 8 and st == "proven":
+            continue
+        blocking.append((spec.number, st))
+
+    if not blocking:
+        return
+
+    highest_num, highest_st = blocking[-1]
+    rollback_target: int | None = None
+    for spec in reversed(STEP_REGISTRY):
+        if step_num < spec.number <= highest_num and spec.has_rollback:
+            rollback_target = spec.number
+            break
+    hint = (
+        f"run step{rollback_target}-rollback first"
+        if rollback_target is not None
+        else "roll back later steps first"
+    )
+    raise PreconditionError(f"cannot {action}: later step {highest_num} is {highest_st}; {hint}")
 
 
 def require_copies_verified(state: dict[str, Any]) -> None:

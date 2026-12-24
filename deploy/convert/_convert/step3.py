@@ -28,6 +28,7 @@ from _convert.common import (
     emit_kill_point,
     fingerprint_from_table,
     require_copies_verified,
+    require_no_later_step_active_or_proven,
     require_step_proven,
     under_root,
     utc_now_iso,
@@ -723,10 +724,7 @@ def run_step3_rollback(
     """Optional way back for Step 3: grow ext4 back to fill partition 2 (ADR-0044 §5.6)."""
     store = StateStore(state_dir)
     state = store.load()
-    if state.get("steps", {}).get("5", {}).get("status") == "proven":
-        raise PreconditionError(
-            "cannot grow ext4 back over partition 3..6 while GPT is active; roll back step 5 first"
-        )
+    require_no_later_step_active_or_proven(state, 3, action="roll back step 3")
 
     # Always inspect the LIVE disk partition table & fingerprint (never trust state alone, M3/M4)
     fp = state.get("disk_fingerprint")

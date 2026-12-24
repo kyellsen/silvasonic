@@ -321,8 +321,9 @@ def _convert_cmd(
     return cmd
 
 
-def _combined_err(res: Any) -> str:
-    return f"{res.stderr or ''}\n{res.stdout or ''}".lower()
+def _stderr_err(res: Any) -> str:
+    """Return lowercased stderr ONLY so fault matchers never false-pass on stdout plans (M3)."""
+    return str(res.stderr or "").lower()
 
 
 class FirmwareVmHarness:
@@ -555,7 +556,7 @@ def fault_step6(ctx: RehearsalContext) -> RehearsalStepResult:
         )
     finally:
         ctx.vm.exec(["python3", "-I", "-B", "-c", restore_state_py], check=False, timeout=30.0)
-    msg = _combined_err(res)
+    msg = _stderr_err(res)
     caught = res.returncode == 3 and "device tree" in msg and "partition 3" in msg
     return RehearsalStepResult(
         6,
@@ -649,9 +650,12 @@ def fault_step7(ctx: RehearsalContext) -> RehearsalStepResult:
         check=False,
         timeout=120.0,
     )
-    msg = _combined_err(res)
+    msg = _stderr_err(res)
     caught = res.returncode == 3 and (
-        "certificate_untrusted" in msg or "signature" in msg or "untrusted" in msg
+        "certificate_untrusted" in msg
+        or "signature verification failed" in msg
+        or "bundle verification failed" in msg
+        or "untrusted" in msg
     )
     return RehearsalStepResult(
         7,
@@ -771,7 +775,7 @@ def fault_step8(ctx: RehearsalContext) -> RehearsalStepResult:
         check=False,
         timeout=60.0,
     )
-    msg = _combined_err(res)
+    msg = _stderr_err(res)
     caught = res.returncode == 3 and "plain" in msg and ("prerequisite" in msg or "order" in msg)
     return RehearsalStepResult(
         8,
@@ -833,7 +837,7 @@ def rehearse_step9(ctx: RehearsalContext) -> RehearsalStepResult:
         wait_timeout_s=30.0,
     )
 
-    exec_as_operator(
+    rb9 = exec_as_operator(
         ctx.vm,
         user="station",
         ssh_key=ctx.ssh_key,
@@ -844,13 +848,17 @@ def rehearse_step9(ctx: RehearsalContext) -> RehearsalStepResult:
         ),
         timeout=120.0,
     )
+    if rb9.returncode not in (0, 255):
+        return RehearsalStepResult(
+            9, "step9", False, f"step9-rollback failed (rc={rb9.returncode}): {rb9.stderr}"
+        )
     plan_back = _wait_reboot_and_start(ctx.vm)
     if plan_back.partition_index != 3:
         return RehearsalStepResult(
             9, "step9", False, f"step9-rollback expected slot A (3), got {plan_back}"
         )
 
-    ctx.vm.exec(
+    act2 = ctx.vm.exec(
         _convert_cmd(
             "--apply",
             "step9",
@@ -871,8 +879,19 @@ def rehearse_step9(ctx: RehearsalContext) -> RehearsalStepResult:
         check=False,
         timeout=600.0,
     )
-    _wait_reboot_and_start(ctx.vm)
-    exec_as_operator(
+    if act2.returncode not in (0, 255):
+        return RehearsalStepResult(
+            9,
+            "step9",
+            False,
+            f"second step9 activate failed (rc={act2.returncode}): {act2.stderr}",
+        )
+    plan_b2 = _wait_reboot_and_start(ctx.vm)
+    if plan_b2.partition_index != 4:
+        return RehearsalStepResult(
+            9, "step9", False, f"second step9 activate expected slot B (4), got {plan_b2}"
+        )
+    conf2 = exec_as_operator(
         ctx.vm,
         user="station",
         ssh_key=ctx.ssh_key,
@@ -883,6 +902,13 @@ def rehearse_step9(ctx: RehearsalContext) -> RehearsalStepResult:
         ),
         timeout=120.0,
     )
+    if conf2.returncode != 0:
+        return RehearsalStepResult(
+            9,
+            "step9",
+            False,
+            f"second step9 confirm failed (rc={conf2.returncode}): {conf2.stderr}",
+        )
     return RehearsalStepResult(
         9,
         "step9",
@@ -907,7 +933,7 @@ def fault_step9(ctx: RehearsalContext) -> RehearsalStepResult:
         check=False,
         timeout=60.0,
     )
-    msg = _combined_err(res)
+    msg = _stderr_err(res)
     caught = res.returncode == 3 and "partition 4" in msg
     return RehearsalStepResult(
         9,
@@ -1108,7 +1134,7 @@ def fault_step10(ctx: RehearsalContext) -> RehearsalStepResult:
         ),
         timeout=60.0,
     )
-    msg = _combined_err(res)
+    msg = _stderr_err(res)
     caught = res.returncode == 3 and "partition 3" in msg
     return RehearsalStepResult(
         10,
@@ -1361,7 +1387,7 @@ def fault_step11(ctx: RehearsalContext) -> RehearsalStepResult:
         ),
         timeout=60.0,
     )
-    msg = _combined_err(res)
+    msg = _stderr_err(res)
     caught = res.returncode == 3 and "does not match" in msg
     return RehearsalStepResult(
         11,
@@ -1384,8 +1410,8 @@ def fault_step12(ctx: RehearsalContext) -> RehearsalStepResult:
         ),
         timeout=60.0,
     )
-    msg = _combined_err(res)
-    caught = res.returncode == 3 and ("younger" in msg or "days" in msg or "wait" in msg)
+    msg = _stderr_err(res)
+    caught = res.returncode == 3 and "younger than" in msg and "days" in msg
     return RehearsalStepResult(
         12,
         "step12_fault_too_young",
@@ -1421,7 +1447,7 @@ def rehearse_step12(ctx: RehearsalContext) -> RehearsalStepResult:
         command=f"{base} --apply step12 --data-dir /data --confirm-delete 'DELETE wrong'",
         timeout=60.0,
     )
-    if wrong.returncode != 3 or "confirm" not in _combined_err(wrong):
+    if wrong.returncode != 3 or "confirm" not in _stderr_err(wrong):
         return RehearsalStepResult(
             12,
             "step12",

@@ -39,8 +39,8 @@ from _convert.common import (
     fsync_directory,
     invalidate_steps_after,
     require_copies_verified,
+    require_no_later_step_active_or_proven,
     require_no_later_step_proven,
-    require_step12_not_started,
     require_step_proven,
     sha256_file,
     under_root,
@@ -672,14 +672,8 @@ def run_step6_rollback(
     """Way back from Step 6: delete ``autoboot.txt`` from partition 1 (idempotent, R17)."""
     store = StateStore(state_dir)
     state = store.load()
-    require_step12_not_started(state, action="roll back step 6")
+    require_no_later_step_active_or_proven(state, 6, action="roll back step 6")
     _verify_gpt_and_fingerprint(disk_path, state)
-
-    step11_status = state.get("steps", {}).get("11", {}).get("status")
-    if step11_status in ("in_progress", "proven"):
-        raise PreconditionError(
-            f"cannot roll back step 6 while step 11 is {step11_status}; run step11-rollback first"
-        )
 
     # M2: also verify on disk that today's data/identity paths were not exchanged by step 11
     # and that partition 1 still holds today's boot files (never leave an unbootable p1!).

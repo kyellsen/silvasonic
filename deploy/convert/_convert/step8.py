@@ -373,6 +373,17 @@ def _inject_fault_into_slot_b(
     return meta
 
 
+def _list_active_recorders(*, root: Path, slot_lib_dir: Path | None = None) -> list[str]:
+    """Return active ``silvasonic-recorder@<inst>.service`` instance names on this host (M1)."""
+    confirm_mod = slot_bridge.load_slot_module("confirm", slot_lib_dir=slot_lib_dir)
+    env = confirm_mod.build_default_confirmation_environment(data_dir=root)
+    return [
+        inst
+        for inst in env.list_recorder_instances()
+        if env.is_unit_active(f"silvasonic-recorder@{inst}.service")
+    ]
+
+
 def _check_recording_back_live(
     *,
     root: Path,
@@ -515,6 +526,7 @@ def run_step8_arm(
     slot_b_root_dir: Path | None = None,
     dt_root: Path | None = None,
     slot_lib_dir: Path | None = None,
+    active_recorders_fn: Callable[[], Sequence[str]] | None = None,
     reboot_fn: Callable[[str], None] | None = None,
     trigger_reboot: bool = True,
     now_wall_s: float | None = None,
@@ -534,6 +546,21 @@ def run_step8_arm(
             f"step 8 trials must be armed from today's system (partition 3, tryboot=False); "
             f"found partition={booted_part}, tryboot={is_trial}"
         )
+
+    # M1: plain trial relies on slot B's Check 1 (active Recorder check) failing when the
+    # Recorder drop-in disables all Recorders. If zero Recorders are active on today's station,
+    # slot B would skip Check 1 and commit [all] boot_partition=4 with the fault drop-in active!
+    if trial == "plain":
+        active_recs = (
+            list(active_recorders_fn())
+            if active_recorders_fn is not None
+            else _list_active_recorders(root=root, slot_lib_dir=slot_lib_dir)
+        )
+        if not active_recs:
+            raise PreconditionError(
+                "refusing to arm 'plain' trial with zero active recorder units: "
+                "slot B would skip Check 1 and commit with the recorder fault drop-in installed"
+            )
 
     plan = [f"Step 8 trial {trial!r} (arm) plan:"]
     if trial == "control":
@@ -907,6 +934,7 @@ def run_step8_record(
     store = StateStore(state_dir)
     state = store.load()
     _verify_step8_preconditions(disk_path, state)
+    require_no_later_step_proven(state, 8)
     if trial not in ALL_TRIALS:
         raise PreconditionError(f"unknown step 8 trial {trial!r}")
 

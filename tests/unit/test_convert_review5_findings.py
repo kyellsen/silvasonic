@@ -194,11 +194,17 @@ class TestReview5HighAndMediumFindings:
             fx1["data_dir"] / "var/lib/silvasonic/recorder/old-disk-20261205/pair_01.wav"
         ).exists()
 
-        # Scenario 2: same kill, then resume step11 WITHOUT --keep -> MUST preserve record!
+        # Scenario 2: same kill -> a narrower explicit --keep MUST be refused, while
+        # resuming step11 WITHOUT --keep inherits the planned keep set!
         fx2 = _make_step10_proven_layout(tmp_path / "m2_resume")
         ext2 = fx2["data_dir"] / "old-disk-20261205"
         ext2.mkdir()
         (ext2 / "pair_01.wav").write_bytes(b"ARCHIVE-WAV-01")
+        other_rec = (
+            fx2["data_dir"] / "var/lib/silvasonic/recorder/mic1/data/raw/2026-12-05/keep2.flac"
+        )
+        other_rec.parent.mkdir(parents=True, exist_ok=True)
+        other_rec.write_bytes(b"KEEP2")
 
         with pytest.raises(common.SimulatedKillError):
             step11.run_step11(
@@ -210,6 +216,17 @@ class TestReview5HighAndMediumFindings:
                 keep_paths=[Path("/old-disk-20261205")],
                 apply=True,
                 hook=_kill_at(common, "step11.after_move_kept_ext:old-disk-20261205"),
+            )
+        # Second run naming less (omitting /old-disk-20261205) MUST be refused!
+        with pytest.raises(common.PreconditionError, match="old-disk-20261205"):
+            step11.run_step11(
+                disk_path=fx2["disk_img"],
+                state_dir=fx2["state_dir"],
+                data_dir=fx2["data_dir"],
+                bootsel_mount_dir=fx2["bootsel_dir"],
+                dt_root=fx2["dt_root"],
+                keep_paths=[Path("mic1/data/raw/2026-12-05/keep2.flac")],
+                apply=True,
             )
         res2 = step11.run_step11(
             disk_path=fx2["disk_img"],

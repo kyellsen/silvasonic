@@ -34,8 +34,8 @@ from _convert.common import (
     get_disk_size_bytes,
     invalidate_steps_after,
     require_copies_verified,
+    require_no_later_step_active_or_proven,
     require_no_later_step_proven,
-    require_step12_not_started,
     require_step_proven,
     under_root,
     utc_now_iso,
@@ -274,6 +274,11 @@ def run_step9_activate(
         after_point="step9.after_slot_state",
     )
 
+    # L5: fresh boot-b image wiped any Step 8 no-root cmdline edit.
+    if isinstance(state.get("step8"), dict):
+        state["step8"]["boot_b_cmdline_dirty"] = False
+        state["step8"].pop("orig_boot_b_cmdline", None)
+
     state["step9"] = {
         "phase": "activated",
         "activated_at": utc_now_iso(),
@@ -412,26 +417,15 @@ def run_step9_rollback(
     """One-command way back from Step 9: ``autoboot.txt`` back to slot A (in place, R6, R17)."""
     store = StateStore(state_dir)
     state = store.load()
-    require_step12_not_started(state, action="roll back step 9")
+    require_no_later_step_active_or_proven(state, 9, action="roll back step 9")
     _verify_gpt(disk_path, state)
 
-    step11_st = state.get("steps", {}).get("11", {}).get("status")
-    if step11_st in ("in_progress", "proven"):
-        raise PreconditionError(
-            f"cannot roll back to today's system while step 11 is {step11_st}; "
-            "run step11-rollback first"
-        )
     for legacy_rel in ("var/lib/silvasonic", "etc/silvasonic"):
         if (data_dir / legacy_rel).is_symlink():
             raise PreconditionError(
                 f"refusing step9-rollback: {data_dir / legacy_rel} is a symlink "
                 "(step 11 exchange already ran); run step11-rollback first"
             )
-    if state.get("steps", {}).get("10", {}).get("status") == "proven":
-        raise PreconditionError(
-            "step 10 already updated slot A; slot A is no longer today's system — "
-            "use `step10-rollback` to delete autoboot.txt and boot partition 1 instead"
-        )
 
     autoboot_mod = slot_bridge.load_slot_module("autoboot", slot_lib_dir=slot_lib_dir)
     state_mod = slot_bridge.load_slot_module("state", slot_lib_dir=slot_lib_dir)

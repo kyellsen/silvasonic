@@ -188,6 +188,7 @@ class TestStep8FirmwareTrialsR5:
             boot_b_mount_dir=fx["boot_b_dir"],
             slot_b_root_dir=fx["slot_b_root"],
             dt_root=fx["dt_root"],
+            active_recorders_fn=lambda: ["mic1"],
             reboot_fn=arm_reboots.append,
             now_wall_s=2000.0,
             apply=True,

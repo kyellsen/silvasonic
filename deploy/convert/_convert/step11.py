@@ -442,20 +442,57 @@ def run_step11(
         raise PreconditionError(f"missing {ident_link}; cannot retire today's system")
 
     # Resolve kept recordings and external top-level directories via shared keep logic
-    # (LF17, LF18, LF19a). Accepts already-moved entries when resuming Step 11.
+    # (LF17, LF18, LF19a, M2). Persisted planned keep entries from an in_progress or
+    # prior run are inherited when --keep is omitted and enforced against a narrower --keep.
     step11_prev = dict(state.get("step11") or {})
-    step11_in_progress = state.get("steps", {}).get("11", {}).get("status") == "in_progress"
+    step11_status = str(state.get("steps", {}).get("11", {}).get("status") or "")
+    step11_in_progress = step11_status == "in_progress"
+    planned_prev_recs = [
+        str(x)
+        for x in (
+            *(step11_prev.get("planned_kept_recordings") or ()),
+            *(step11_prev.get("moved_kept_recordings") or ()),
+        )
+        if str(x).strip()
+    ]
+    planned_prev_exts = [
+        str(x)
+        for x in (
+            *(step11_prev.get("planned_external_dirs") or ()),
+            *(step11_prev.get("moved_external_dirs") or ()),
+        )
+        if str(x).strip()
+    ]
+    effective_keep_state = state
+    if step11_status in ("in_progress", "proven") and (planned_prev_recs or planned_prev_exts):
+        base_spec = dict(state.get("kept_spec") or {})
+        merged_recs = list(
+            dict.fromkeys([*(base_spec.get("recordings") or ()), *planned_prev_recs])
+        )
+        base_exts = [dict(x) for x in (base_spec.get("external_dirs") or ()) if isinstance(x, dict)]
+        have_ext_names = {str(x.get("name")) for x in base_exts if x.get("name")}
+        for ename in planned_prev_exts:
+            if ename not in have_ext_names:
+                base_exts.append({"name": ename, "abs_path": f"/{ename}"})
+                have_ext_names.add(ename)
+        effective_keep_state = {
+            **state,
+            "kept_spec": {
+                "recordings": merged_recs,
+                "external_dirs": base_exts,
+            },
+        }
     kept_dir = data_dir / "kept"
     recorder_dir = (data_dir / "silvasonic").resolve() / "recorder"
     db_path_pre = (data_dir / "silvasonic").resolve() / "database" / "silvasonic.db"
     resolved_keeps, used_recorded_keeps = merge_and_enforce_recorded_keeps(
-        state,
+        effective_keep_state,
         keep_paths,
         root_dir=data_dir,
         recorder_dir=recorder_dir,
         kept_root=kept_dir,
-        already_moved_recordings=list(step11_prev.get("moved_kept_recordings") or []),
-        already_moved_external_dirs=list(step11_prev.get("moved_external_dirs") or []),
+        already_moved_recordings=sorted(set(planned_prev_recs)),
+        already_moved_external_dirs=sorted(set(planned_prev_exts)),
         allow_unrecorded_kept_resume=step11_in_progress,
     )
     if used_recorded_keeps:
@@ -573,13 +610,23 @@ def run_step11(
     soft_deleted_ids: list[str] = list(step11_rec.get("soft_deleted_recording_ids") or [])
     moved_boot_entries: list[str] = list(step11_rec.get("moved_boot_entries") or [])
 
-    # M2: mark Step 11 in_progress BEFORE its first rename so step6/9/10-rollback refuse
-    # to delete autoboot.txt while Step 11 is half done.
-    if state.get("steps", {}).get("11", {}).get("status") != "in_progress":
+    # M2: persist Step 11 in_progress AND the resolved keep set BEFORE the first rename so
+    # rollbacks refuse mid-run, step11-rollback knows every external dir even after a kill,
+    # and a resumed/second run inherits the keep set and refuses any narrower --keep.
+    planned_recs_merged = sorted(set(planned_prev_recs) | set(kept_rels))
+    planned_exts_merged = sorted(set(planned_prev_exts) | set(kept_ext_names))
+    if (
+        state.get("steps", {}).get("11", {}).get("status") != "in_progress"
+        or step11_rec.get("planned_kept_recordings") != planned_recs_merged
+        or step11_rec.get("planned_external_dirs") != planned_exts_merged
+    ):
         state["steps"]["11"] = {
             "status": "in_progress",
-            "started_at": utc_now_iso(),
+            "started_at": state.get("steps", {}).get("11", {}).get("started_at") or utc_now_iso(),
         }
+        step11_rec["planned_kept_recordings"] = planned_recs_merged
+        step11_rec["planned_external_dirs"] = planned_exts_merged
+        state["step11"] = step11_rec
         store.save(state)
 
     # 1. RENAME_EXCHANGE: var/lib/silvasonic <-> silvasonic (atomic, idempotent on resume)
@@ -824,6 +871,14 @@ def run_step11_rollback(
     step11_rec = dict(state.get("step11") or {})
     soft_deleted_ids: list[str] = list(step11_rec.get("soft_deleted_recording_ids") or [])
 
+    # L3: mark Step 11 rolling_back BEFORE the first move so Step 12 refuses if rollback is killed.
+    if state.get("steps", {}).get("11", {}).get("status") != "rolling_back":
+        state["steps"]["11"] = {
+            "status": "rolling_back",
+            "started_at": utc_now_iso(),
+        }
+        store.save(state)
+
     # 1. Move legacy-boot/* back to partition 1 root
     with _open_bootsel(
         boot_part_path=boot_part_path, bootsel_mount_dir=bootsel_mount_dir, writable=True
@@ -841,9 +896,11 @@ def run_step11_rollback(
                 legacy_boot.rmdir()
                 fsync_directory(p1_dir)
 
-    # 2a. Return kept external directories from kept/<name>/ back to data/<name>/ (LF19a)
+    # 2a. Return kept external directories from kept/<name>/ back to data/<name>/ (LF19a, M2)
     kept_dir = data_dir / "kept"
-    known_ext_names: set[str] = set(step11_rec.get("moved_external_dirs") or [])
+    known_ext_names: set[str] = set(step11_rec.get("moved_external_dirs") or []) | set(
+        step11_rec.get("planned_external_dirs") or []
+    )
     for item in (state.get("kept_spec") or {}).get("external_dirs") or []:
         if isinstance(item, dict) and isinstance(item.get("name"), str):
             known_ext_names.add(item["name"])
@@ -882,7 +939,9 @@ def run_step11_rollback(
         fsync_directory(data_dir)
 
     all_restore_rels = sorted(
-        set(restored_kept_rels) | set(step11_rec.get("moved_kept_recordings") or [])
+        set(restored_kept_rels)
+        | set(step11_rec.get("moved_kept_recordings") or [])
+        | set(step11_rec.get("planned_kept_recordings") or [])
     )
     if soft_deleted_ids or all_restore_rels:
         db_path = (data_dir / "silvasonic").resolve() / "database" / "silvasonic.db"
@@ -946,6 +1005,8 @@ def run_step11_rollback(
         rename_exchange(silv_top, var_silv)
         emit_kill_point(hook, "step11_rb.after_exchange_silvasonic")
 
+    # L1: clear per-run step11 record so stale soft_deleted_recording_ids never shadow cycle 2.
+    state.pop("step11", None)
     state["steps"]["11"] = {
         "status": "rolled_back",
         "rolled_back_at": utc_now_iso(),
