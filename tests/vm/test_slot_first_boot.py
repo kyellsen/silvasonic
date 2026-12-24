@@ -18,7 +18,8 @@ on the Pi 5 firmware stand-in VM rig (`tests/vm/`):
   followed by ``silvasonic-slot activate`` completes the slot-B trial and
   removes the mark. Seeded-fault control: giving
   ``silvasonic-slot-first-boot.service`` ``FailureAction=reboot`` causes the
-  guest to reboot in a loop. *(Console display joins in ND7/ND8.)*
+  guest to reboot once on first-boot failure instead of staying up on slot A.
+  *(Console display joins in ND7/ND8.)*
 
 Requires KVM and prepared slot rehearsal images (``just build-vm-slots``).
 """
