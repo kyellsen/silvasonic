@@ -3764,31 +3764,76 @@ def _validate_uuid(label: str, raw: str) -> str:
         raise InstallerError(EXIT_PRECONDITION, f"{label} is not a valid UUID: {raw!r}") from exc
 
 
+_READ_DB_STATION_ID_HELPER = """
+import json, os, sqlite3, stat, sys, urllib.parse
+
+def _main():
+    db_path = sys.argv[1]
+    st = os.lstat(db_path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise RuntimeError(f"database path is not a regular file: {db_path}")
+    wal_path = db_path + "-wal"
+    has_nonempty_wal = False
+    try:
+        wst = os.lstat(wal_path)
+        has_nonempty_wal = stat.S_ISREG(wst.st_mode) and wst.st_size > 0
+    except OSError:
+        has_nonempty_wal = False
+    query = "mode=ro" if has_nonempty_wal else "mode=ro&immutable=1"
+    uri = "file:" + urllib.parse.quote(db_path, safe="/") + "?" + query
+    con = sqlite3.connect(uri, uri=True, timeout=15.0)
+    try:
+        con.execute("PRAGMA query_only = ON")
+        tbl = con.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='settings'"
+        ).fetchone()
+        if tbl is None:
+            print(json.dumps({"status": "absent"}))
+            return
+        row = con.execute("SELECT value FROM settings WHERE section='station'").fetchone()
+        if row is None or row[0] is None:
+            print(json.dumps({"status": "absent"}))
+            return
+        doc = json.loads(row[0])
+        if not isinstance(doc, dict):
+            raise ValueError("settings.station row is not a JSON object")
+        sid = doc.get("id")
+        if sid is None or (isinstance(sid, str) and not sid.strip()):
+            print(json.dumps({"status": "absent"}))
+            return
+        if not isinstance(sid, str):
+            raise ValueError(f"settings.station.id must be a string, got {type(sid).__name__}")
+        print(json.dumps({"status": "found", "station_id": sid.strip()}))
+    finally:
+        con.close()
+
+try:
+    _main()
+except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
+    sys.stderr.write(f"{exc}\\n")
+    sys.exit(1)
+"""
+
+
 def _read_db_station_id(
     db_path: Path,
     *,
     db_owner: OwnerInfo | None = None,
     use_runuser: bool = False,
 ) -> str | None:
-    """Read ``settings.station.id`` read-only in a child process (never sqlite3 in-process)."""
-    if not db_path.exists() or db_path.is_symlink() or not db_path.is_file():
+    """Read ``settings.station.id`` read-only in a child process (never sqlite3 in-process).
+
+    Returns ``None`` only when the database does not exist or has no seeded
+    ``settings.station.id`` row yet. Refuses with ``EXIT_PRECONDITION`` when an
+    existing database file cannot be opened, is corrupt, or holds a non-UUID id.
+    """
+    if not db_path.exists() and not db_path.is_symlink():
         return None
-    py_ro_live = (
-        "import json, sqlite3, sys\n"
-        "con = sqlite3.connect(f'file:{sys.argv[1]}?mode=ro', uri=True)\n"
-        "try:\n"
-        "    con.execute('PRAGMA query_only = ON')\n"
-        "    q = \"SELECT value FROM settings WHERE section='station'\"\n"
-        "    row = con.execute(q).fetchone()\n"
-        "    if row:\n"
-        "        doc = json.loads(row[0])\n"
-        "        sid = doc.get('id') if isinstance(doc, dict) else None\n"
-        "        if isinstance(sid, str) and sid.strip():\n"
-        "            print(sid.strip())\n"
-        "finally:\n"
-        "    con.close()\n"
-    )
-    py_ro_imm = py_ro_live.replace("?mode=ro", "?mode=ro&immutable=1")
+    if db_path.is_symlink() or not db_path.is_file():
+        raise InstallerError(
+            EXIT_PRECONDITION,
+            f"refusing symlink or non-regular database file: {db_path}",
+        )
     if use_runuser and os.geteuid() == 0 and db_owner is not None and db_owner.uid != 0:
         cmd = [
             "runuser",
@@ -3799,21 +3844,72 @@ def _read_db_station_id(
             "-I",
             "-B",
             "-c",
-            py_ro_live,
+            _READ_DB_STATION_ID_HELPER,
             str(db_path),
         ]
     else:
-        cmd = [sys.executable, "-I", "-B", "-c", py_ro_imm, str(db_path)]
+        cmd = [sys.executable, "-I", "-B", "-c", _READ_DB_STATION_ID_HELPER, str(db_path)]
     proc = _run_tool(cmd, check=False, timeout=15.0)
     if proc.returncode != 0:
-        return None
+        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+        raise InstallerError(
+            EXIT_PRECONDITION,
+            f"cannot read station identifier from existing database {db_path}: {detail}",
+        )
     out = proc.stdout.strip()
-    if not out:
-        return None
     try:
-        return str(uuid.UUID(out))
-    except ValueError as _exc:
+        doc = json.loads(out)
+    except json.JSONDecodeError as exc:
+        raise InstallerError(
+            EXIT_PRECONDITION,
+            f"cannot parse station identifier helper output for {db_path}: {exc}",
+        ) from exc
+    if not isinstance(doc, dict):
+        raise InstallerError(
+            EXIT_PRECONDITION,
+            f"unexpected station identifier helper output for {db_path}",
+        )
+    if doc.get("status") == "absent":
         return None
+    raw_sid = doc.get("station_id")
+    if not isinstance(raw_sid, str):
+        raise InstallerError(
+            EXIT_PRECONDITION,
+            f"database {db_path} returned non-string station identifier",
+        )
+    return _validate_uuid(f"database {db_path} settings.station.id", raw_sid)
+
+
+def _check_station_id_preflight(
+    root: Path,
+    env: StationEnv,
+    owner: OwnerInfo | None,
+) -> None:
+    """Validate existing ``station-id`` or readable DB identity before mutating a station (M1)."""
+    sid_path = root / _STATION_ID_REL
+    if sid_path.is_symlink():
+        raise InstallerError(EXIT_PRECONDITION, f"refusing symlink station-id file: {sid_path}")
+    if sid_path.exists():
+        if not sid_path.is_file():
+            raise InstallerError(
+                EXIT_PRECONDITION, f"station-id path is not a regular file: {sid_path}"
+            )
+        try:
+            raw = sid_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise InstallerError(
+                EXIT_PRECONDITION, f"cannot read existing station-id {sid_path}: {exc}"
+            ) from exc
+        _validate_uuid(str(sid_path), raw)
+        return
+    db_path = under_root(root, env.data_root) / "database" / "silvasonic.db"
+    if not db_path.exists() and not db_path.is_symlink():
+        return
+    is_live = root == Path("/")
+    db_owner: OwnerInfo | None = None
+    if is_live and os.geteuid() == 0 and owner is not None:
+        db_owner = _resolve_db_owner(db_path, owner)
+    _read_db_station_id(db_path, db_owner=db_owner, use_runuser=is_live)
 
 
 def _ensure_encryption_key_in_dir(
@@ -9068,15 +9164,15 @@ def cmd_init_identity(args: argparse.Namespace) -> dict[str, Any]:
         root: Path = args.root
         try:
             env = read_station_env(root)
+        except InstallerError:
+            env = None
+        if env is not None:
             candidate_db = under_root(root, env.data_root) / "database" / "silvasonic.db"
-            if candidate_db.is_file() and not candidate_db.is_symlink():
+            if candidate_db.exists() or candidate_db.is_symlink():
                 db_path = candidate_db
                 if is_live and os.geteuid() == 0:
-                    with contextlib.suppress(InstallerError, OSError):
-                        owner_fallback = resolve_data_root_owner(root, env.data_root)
-                        db_owner = _resolve_db_owner(candidate_db, owner_fallback)
-        except InstallerError:
-            pass
+                    owner_fallback = resolve_data_root_owner(root, env.data_root)
+                    db_owner = _resolve_db_owner(candidate_db, owner_fallback)
     return init_identity(
         identity_dir,
         station_id=station_id_arg,
@@ -9685,6 +9781,7 @@ def cmd_install(args: argparse.Namespace) -> dict[str, Any]:
     current_before_preflight = _read_symlink_release(root, _CURRENT_REL)
     if is_stage2_manifest(manifest):
         _check_gateway_env(root)
+        _check_station_id_preflight(root, env, owner_pre)
         caddy_exec_path = _resolve_caddy_binary_path_from_mapping(files, root=root)
         _check_caddy_version(root, caddy_exec_path)
         _check_no_running_containers(
@@ -9763,6 +9860,7 @@ def _cmd_install_unlocked(
     caddy_version: tuple[int, int, int] | None = None
     if is_stage2:
         _check_gateway_env(root)
+        _check_station_id_preflight(root, env, owner_pre)
         caddy_exec_path = _resolve_caddy_binary_path_from_mapping(files, root=root)
         caddy_version, _ = _check_caddy_version(root, caddy_exec_path)
         _check_no_running_containers(
@@ -9810,10 +9908,19 @@ def _cmd_install_unlocked(
             )
         if is_stage2:
             db_path_conv_id = under_root(root, env.data_root) / "database" / "silvasonic.db"
+            db_owner_conv = (
+                _resolve_db_owner(db_path_conv_id, owner)
+                if root == Path("/") and os.geteuid() == 0 and db_path_conv_id.is_file()
+                else owner
+            )
             init_identity(
                 root / "etc" / "silvasonic",
-                db_path=db_path_conv_id if db_path_conv_id.is_file() else None,
-                db_owner=owner,
+                db_path=(
+                    db_path_conv_id
+                    if (db_path_conv_id.exists() or db_path_conv_id.is_symlink())
+                    else None
+                ),
+                db_owner=db_owner_conv,
                 use_runuser=root == Path("/"),
                 dry_run=dry_run,
                 actions=actions,
@@ -10257,10 +10364,15 @@ def _cmd_install_unlocked(
     try:
         if is_stage2:
             db_path_id = under_root(root, env.data_root) / "database" / "silvasonic.db"
+            db_owner_live = (
+                _resolve_db_owner(db_path_id, owner)
+                if root == Path("/") and os.geteuid() == 0 and db_path_id.is_file()
+                else owner
+            )
             init_identity(
                 root / "etc" / "silvasonic",
-                db_path=db_path_id if db_path_id.is_file() else None,
-                db_owner=owner,
+                db_path=(db_path_id if (db_path_id.exists() or db_path_id.is_symlink()) else None),
+                db_owner=db_owner_live,
                 use_runuser=root == Path("/"),
                 dry_run=False,
                 actions=actions,
