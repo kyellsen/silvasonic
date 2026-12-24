@@ -101,7 +101,7 @@ Times are estimates (N-1, N-2) until the hardware test of §2.10 has measured th
 | `batch.update_channel` | batch | `stable` or `beta` (§2.8) | `stable` |
 | `name` | station | 1 to 100 characters, as the server allows (`docs/api/fleet-openapi.yaml:542`); unique in file, ledger and server | required |
 | `host` | station | a host name by `build_image.py:431`, at most 63 characters; unique | `silvasonic-` and the name as lower-case ASCII with hyphens |
-| `latitude`, `longitude`, `timezone`, `language` | station or defaults | ranges of the Station API; a zone the workstation's zone database knows | none, none, none (`config/defaults.yml:32-36`); `en`, the one language a station takes today (`docs/api/openapi.yaml:2233`) |
+| `latitude`, `longitude`, `timezone`, `language` | station or defaults | ranges of the Station API; a zone the workstation's zone database knows | none, none, none (`config/defaults.yml:32-36`); `en`, the one language a station takes today (`docs/api/openapi.yaml:2233`). The station's settings have no language yet (`packages/core/src/silvasonic/core/schemas/settings.py:57-68`), so the seed carries one only from the release that adds it |
 | `microphone_profile`, `microphones_expected` | station or defaults | a profile slug of the bundle's release; 0 to the release's `max_microphones` (`config/defaults.yml:43`) | none; 1 |
 | `wifi`, `wifi_country` | station or defaults | a secret reference; two letters (`build_image.py:432`) | none: Ethernet only; country required with `wifi` |
 | `gateway_login` | station or defaults | a secret reference to a user name and a password hash | required: there is no default login |
@@ -117,7 +117,7 @@ Times are estimates (N-1, N-2) until the hardware test of §2.10 has measured th
 **Never a clone.**
 
 - *Prevented:* the writer has no mode that reads a station's medium as a source. Identity is made per write. A name the ledger lists as `written` is refused unless the command is `replace`. The server refuses a second registration of an identifier (§2.7).
-- *Noticed:* a report carries the board's serial number (`docs/api/openapi.yaml:2211`; `services/api/src/silvasonic/api/routes/station.py:99`). Two serials that alternate under one station within 15 minutes raise `station.duplicate`, critical, naming both. A serial that changes once and stays is a replaced board and is shown, not sent.
+- *Noticed:* a report carries the board's serial number (`docs/api/openapi.yaml:2211`; `services/api/src/silvasonic/api/routes/station.py:99`). The server keeps the serial of the last report, the one before it, and the time of the change (§2.7). A report that brings back the serial before the last within 15 minutes of that change raises `station.duplicate`, critical, naming both. A serial that changes once and stays is a replaced board and is shown, not sent.
 
 ### 2.4 The writer (D1, D3)
 
@@ -125,7 +125,11 @@ Times are estimates (N-1, N-2) until the hardware test of §2.10 has measured th
 
 **One artifact.** The bundle is verified by `verify_and_read_bundle` and `verify_bundle_images` (`bundle.py:411`, `:666`) against the keyring the image carries (`deploy/image/keyring/slot-keyring.pem`), before a station is registered and before a byte is written. The writer refuses a bundle whose signing certificate ends within 180 days (§2.9).
 
-**Privileges.** The tool runs as the operator. Only the step that opens the disk runs as root, as one child process started with `sudo`. It takes a plan file and the staged tree and opens the device exclusively. The staged tree with its secrets lies in a directory of mode `0700` in memory and is removed when the child ends. Nothing of the medium is ever mounted on the workstation: the file systems are made at byte offsets on the whole disk (N-3).
+**Privileges.** The tool runs as the operator. Only the step that opens the disk runs as root, as one child process started with `sudo`. It takes a plan and the staged tree and opens the device exclusively. Plan and tree, with their secrets, lie in a directory of mode `0700` in memory and are removed when the child ends.
+
+**Owners are set in the file system, not in the tree.** An operator cannot give a file to another account, and `mke2fs -d` copies the numbers it finds. The plan therefore lists every entry of `data` with its numeric owner, group and mode. The numbers are those of the bundle's image, read from its `/etc/passwd` and `/etc/group` as the converter resolves them (`integ/ab:…/step7.py:166-182`). After `mke2fs -d` the child sets them with `debugfs -w`, and reads every one back.
+
+**No mount and no partition device.** Every file system is made, changed and checked at a byte offset on the whole disk, which is what lets the table be written last: `mkfs.vfat --offset`, `mcopy -i <disk>@@<offset>`, `mke2fs -d -E offset=`, and `e2fsck` and `debugfs` with the device named `<disk>?offset=<bytes>`. Each was run for this text on a sparse file (§7); the bench's versions are N-3.
 
 **Which disk.** The writer notes the disks that exist, then waits. A target is a disk that appeared after that (`scripts/flash_station.py:226-237` has the rule) or one named with `--device`. It writes only if every line holds:
 
@@ -144,8 +148,8 @@ Times are estimates (N-1, N-2) until the hardware test of §2.10 has measured th
 1. Ledger: `started`. Sector 0 and both places of the GPT are cleared.
 2. `bootsel`: a FAT32 with `autoboot.txt` naming partition 3.
 3. `boot-a`, `root-a`, `boot-b`, `root-b`: the same two images, each hashed from the device with the page cache dropped (`bundle.py:172`).
-4. `machine-id` into both roots (`build_image.py:691-704`).
-5. `data`: an ext4 made with the staged tree (`mke2fs -d`), checked with `e2fsck -fn`, its identity files read back and compared.
+4. `machine-id` into both roots: `debugfs -w` writes the file into each ext4 at its offset, sets its mode, and reads it back. The switcher mounts the slot for the same write (`silvasonic_slot/switcher.py:1073-1096`); the workstation does not mount.
+5. `data`: an ext4 made from the staged tree (`mke2fs -d`). Owners, groups and modes are set from the plan. `e2fsck -fn` checks it. Owner, group and mode of every entry and the content of the identity files are read back with `debugfs` and compared with the plan.
 6. The GPT, its backup first and sector 0 last (`gpt.py:581-646`), then parsed again.
 7. Ledger: `written`.
 
@@ -172,8 +176,8 @@ Days of audio at 70 % (Housekeeping) and at 90 % (Panic). **The minimum is 64 GB
 | --- | --- | --- | --- |
 | The table, `bootsel` with `autoboot.txt` | generic | writer | made again |
 | `boot-a`, `boot-b`, `root-a`, `root-b` | generic | the bundle's two images, twice | the current bundle |
-| `update/` with `state.json` | generic | writer: both slots `written`, with the bundle's release and hashes, and the mark `provisioned` (§2.6) | made again |
-| `silvasonic/`, the data root, with its directories | generic | writer, owner 450 (`persistence.tsv:20`) | empty: recordings were on the dead medium |
+| `update/` with `state.json` and `provisioned.json` | generic | writer. `state.json` in the schema the switcher reads today: `confirmed_slot` is `a`, the slot `autoboot.txt` names; slot A `confirmed`, slot B `written`, each with the bundle's release and hashes (`silvasonic_slot/state.py:267-301`). `provisioned.json` is the mark of §2.6 | made again |
+| `silvasonic/`, the data root, and `silvasonic/models/` | generic | writer, owner 450 (`persistence.tsv:20`). The other directories below it are made at every boot by the release's `tmpfiles.d` file, `network-helper/` as root's with mode `0700` ([ADR-0056 §2.6](0056-station-state-layout-for-ab-updates.md)) | empty: recordings were on the dead medium |
 | Models | generic | writer, from the cache, at the hashes the manifest's `models` list pins (`contracts/slot-bundle/schema.json`; `scripts/model_assets.py:516`, `:722`) | made again |
 | Database | the device's | **first boot**: the first connection builds the schema ([ADR-0056 §2.4](0056-station-state-layout-for-ab-updates.md)) | new; detections and reviews are lost |
 | `identity/station-id` | the device's | writer: a UUIDv7. The seeder takes it when it creates the row (ADR-0056 P4) | the same value |
@@ -201,24 +205,24 @@ Days of audio at 70 % (Housekeeping) and at 90 % (Panic). **The minimum is 64 GB
 
 **A plain boot, the same acceptance, then one real trial.**
 
-1. The writer's `state.json` carries a mark, `provisioned`, with the number of microphones the bench expects. Today a guard that boots plainly into the slot `autoboot.txt` names, with a state that names no such confirmed slot, lets the state follow the file and marks the slot confirmed (`silvasonic_slot/guard.py:169-180`). With the mark it does not.
-2. The confirming unit runs the local acceptance of [ADR-0044 §5.5](0044-rollout-and-updates.md) with its two limits (`silvasonic_slot/confirm.py:39-45`, `:599`). Its first check has no "before": it asks that as many Recorders record as the mark expects.
-3. **Passed:** slot A is `confirmed`. The unit then arms slot B, which holds the same image, and reboots into a trial. This is the update path, unchanged: trial, acceptance, commit. After it both slots are confirmed, by this board's firmware, on this medium, and the mark is gone. The trial is armed once. If it ends unconfirmed, the station stays on slot A, the mark records it, and nothing is armed again by itself (ADR-0044 §5.4, step 6): the operator runs `silvasonic-slot activate` over SSH or writes the medium again.
-4. **Failed:** nothing reboots, because there is no older slot to return to. The mark stays, the log names the check, and the station keeps recording if it can. The Console shows it as not accepted.
+1. **The mark is a file of its own,** `update/provisioned.json`: the number of microphones the bench expects, and what the bench has shown so far. `state.json` stays in today's schema. A reader takes a state without a confirmed slot as no state at all (`silvasonic_slot/state.py:299-301`), and the guard then writes a new one in which slot B is empty. In `state.json`, `confirmed_slot` therefore names the slot the firmware boots; whether the device is accepted is the mark's to say. An image without ND5 never reads the mark and behaves as today, which is the station of the shortest chain (§6). While the mark exists, `install` and `rollback` are refused.
+2. **A unit of its own, `silvasonic-slot-first-boot.service`,** runs the local acceptance of [ADR-0044 §5.5](0044-rollout-and-updates.md) with its two limits (`silvasonic_slot/confirm.py:39-45`, `:599`). It runs on a plain boot with the mark and on no other, and it has no `FailureAction=`. The confirming unit is not changed. It reboots on every failure and is therefore gated to trial boots (`deploy/slot/etc/systemd/system/silvasonic-slot-confirm.service:16`, `:25`), and the switcher refuses to arm a slot whose unit lacks that gate (`silvasonic_slot/units.py:223-231`). The first check has no "before": it asks that as many Recorders record as the mark expects.
+3. **Passed:** the mark records that slot A passed. The unit then arms slot B, which holds the same image, and reboots into a trial. This is the update path, unchanged: trial, acceptance, commit. After it both slots are confirmed, by this board's firmware, on this medium, and the commit removes the mark. The trial is armed once. If it ends unconfirmed, the station stays on slot A, the mark records it, and nothing is armed again by itself (ADR-0044 §5.4, step 6): the operator runs `silvasonic-slot activate` over SSH or writes the medium again.
+4. **Failed:** the unit fails and nothing reboots, because there is no older slot to return to. The mark stays, the log names the check, and the station keeps recording if it can. The Console shows it as not accepted.
 
 - **What it proves, and when.** That the board's bootloader follows `autoboot.txt` and runs a trial. That the device records. That it reaches the fleet server. All within about five minutes of power, before it leaves the bench.
 - **What the operator sees.** The Console lists the station as `prepared`, then: seen for the first time, records 1 of 1, version, slot `b`, confirmed. For that the station's own document gains `software.slot` (booted slot, confirmed or not), an optional field of the Station API read from a status file the switcher writes under `/run` (§6, ND6). The switcher's own state is root's (`persistence.tsv:21`), so the API cannot read it.
 - **Both slots are filled at the bench (D3).** One slot would be enough to boot. Two are written because the trial into the second is the proof, and because a station with one slot has no way back from its first update.
-- **A bootloader older than 2025-03-10** does not select the command line by partition ([ADR-0044 §5.2](0044-rollout-and-updates.md)). The first boot reads the bootloader's date and fails the acceptance with that reason (N-7).
+- **A bootloader older than 2025-03-10 is caught by the bench, not by a check.** It does not select the command line by partition ([ADR-0044 §5.2](0044-rollout-and-updates.md)), and the image has no command line outside the two partition sections (`deploy/image/boot/config.txt:9-21`). Such a board never reaches a running system, so nothing on it can report its date. It shows as a station that is written and not seen: `provision status` lists it after ten minutes and names the bootloader first. The remedy is the bootloader's update at the bench (N-7).
 
 ### 2.7 The fleet side (D5)
 
-**Stage 1 of ADR-0047 stays:** one server, two listeners, no accounts. All of the following is on the administration listener, which only the tailnet reaches, with the role the token operations have (`docs/api/fleet-openapi.yaml:340`). No new public path, no claim code.
+**Stage 1 of ADR-0047 stays:** one server, two listeners, no accounts. All of the following is on the administration listener, which only the tailnet reaches, with the role the token operations have (`docs/api/fleet-openapi.yaml:340`) and the header every changing request needs there (`services/fleet/src/silvasonic/fleet/csrf.py:67-68`). No new public path, no claim code.
 
 | Change | Contract | Why |
 | --- | --- | --- |
-| **A station can be expected.** `PUT /stations/{station_id}` with `name` and `group` | new operation. `201` for a new station, `200` for the same content again, `409` for an identifier that has reported or carries another name | The token rule then holds as built: `POST /station-tokens` with `station_id` finds a station the server knows (`tokens.py:55-56`). Its `404` does not change |
-| **A station has a lifecycle:** `prepared`, `delivered`, `reporting`, `retired` | `FleetStation.lifecycle`, `group`, `prepared_at`, optional. `first_report_at`, `last_report_at` and `report` are `null` until the first report. `PATCH /stations/{station_id}` sets `delivered` or `retired` | The states before a first report. A station made by a report, as today (`reports.py:209-213`), starts as `reporting` |
+| **A station can be expected.** `PUT /stations/{station_id}` with `name` and `group` | new operation. `201` for a new station, `200` for the same content again, `409` for an identifier that has reported or carries another name, and `409` for a name another station was registered with or last reported | The token rule then holds as built: `POST /station-tokens` with `station_id` finds a station the server knows (`tokens.py:55-56`). Its `404` does not change |
+| **A station has a lifecycle:** `prepared`, `delivered`, `reporting`, `retired` | `FleetStation.lifecycle`, `group`, `prepared_at`, `registered_name`, optional. Until the first report `first_report_at`, `last_report_at` and `report` are `null`, `name` is the registered one, and `state` is `pending`, a new value of the open enum (`docs/api/fleet-openapi.yaml:423-427`; `packages/core/src/silvasonic/core/schemas/fleet.py:117-118`). `PATCH /stations/{station_id}` sets `delivered` or `retired` | The states before a first report. A station made by a report, as today (`reports.py:209-213`), starts as `reporting` |
 | **The list by default is unchanged.** `GET /stations` returns stations that have reported; `?lifecycle=` asks for the others | a new parameter | A reader of today's contract never meets a station without a report (`docs/api/fleet-openapi.yaml:213`) |
 | **`station.duplicate`** (§2.3) | a third code of the server's own | Two devices with one identity |
 
@@ -230,9 +234,10 @@ Days of audio at 70 % (Housekeeping) and at 90 % (Panic). **The minimum is 64 GB
 | `retired` | `provision retire`, or the Console | refused: its tokens are revoked | none | none |
 
 - **Why a lifecycle.** A hundred devices report from the bench and are then switched off. Without it each of them raises `station.silent` a quarter of an hour later.
-- **The database.** The `stations` table gets the three columns, and its report columns lose `NOT NULL` (`migrations/0001_baseline.sql:26-31`). The token's reference to a station stays (`models.py:51-53`).
+- **The database.** The `stations` table gets seven columns: `lifecycle`, `group_name`, `prepared_at`, `registered_name`, and for §2.3 `board_serial`, `previous_board_serial` and `board_serial_changed_at`. Its report columns lose `NOT NULL` (`migrations/0001_baseline.sql:26-35`), for which SQLite rebuilds the table. The token's reference to a station stays (`models.py:51-53`).
+- **Two names.** A report names its station, and the server takes that name as today (`reports.py:214`). The registered name is kept beside it. A station that still reports the default name (`config/defaults.yml:28`), as every station does before ND6, is found by the name on its label.
 - **A token that is never used.** It stays with its `prepared` station. The Console lists prepared stations with their age. Nothing expires by itself: `retire` or `DELETE /stations/{station_id}` revokes it, as today.
-- **The server cannot be reached at the bench.** The writer makes the medium without `fleet.env` and token, and the ledger says `token: pending`. The agent's unit is then skipped (`silvasonic-fleet-agent.service:11`), and the station records. `provision enrol <name>` later takes the medium into the reader once more, registers, and writes the two files.
+- **The server cannot be reached at the bench.** The writer makes the medium without `fleet.env` and token, and the ledger says `token: pending`. The agent's unit is then skipped (`silvasonic-fleet-agent.service:11`), and the station records. `provision enrol <name>` later takes the medium into the reader once more. It reads `identity/station-id` from the medium and refuses another station's. It registers, takes the token, and writes the two files with `debugfs -w` at the offset of `data`, with owner and mode set and read back (§2.4).
 - **Replacing a medium.** `provision replace <name>`: a second token for the known station (`docs/api/fleet-openapi.yaml:338`), then the first is revoked. The dead medium's token answers `401` from then on. History, alerts and daily counts continue under one identifier.
 - **Groups** are one label per station, no table. A hundred devices need it for two things: to filter the Console and to name a wave of an update (§2.8).
 - **What needs ADR-0050 first:** accounts and roles for who may provision; organisations; a station set up by somebody outside the tailnet, which is where a claim code belongs; an operator's key on a third party's station (§2.9).
@@ -272,15 +277,15 @@ No unit reads `update.env` today. It is an operator setting and survives every s
 
 | # | Case | Seen to fail by |
 | --- | --- | --- |
-| N1 | A blank disk of each of the four sizes is written. The table equals `compute_layout`. It boots, passes the first acceptance, runs the trial into slot B, records, and reports. The server shows `prepared`, the first report, version and slot | the mark taken out: slot A is confirmed without an acceptance |
+| N1 | A blank disk of each of the four sizes is written. The table equals `compute_layout`. It boots, passes the first acceptance, runs the trial into slot B, records, and reports. The server shows `prepared`, the first report, version and slot | the mark not written: no acceptance runs and slot B is never tried |
 | N2 | The station takes its first update from a local file into the other slot | as case 3 of ADR-0044 §5.7 |
 | N3 | Two stations of one batch side by side: two identifiers, tokens, machine identifiers, host keys and host names | the identity made once per batch: the server refuses the second registration |
-| N4 | A copy of N1's disk boots beside it | the rule taken out: no `station.duplicate` |
+| N4 | A copy of N1's disk boots beside it. The rig gives each guest a board serial of its own in the device tree it injects | the rule taken out: no `station.duplicate` |
 | N5 | Each refusal of §2.4, with nothing written: the image of the disk before and after is equal | each check skipped in turn |
 | N6 | The writer killed at each of its steps. The disk has no table before step 6. The second run completes, and the server holds exactly one token of the station | the GPT written first: a half-written disk boots |
 | N7 | The server is down at the write. The station records without an agent. `enrol` makes it report | `fleet.env` written without a token: the agent fails at every start |
 | N8 | A replacement medium: the same identifier, the old disk's reports answered `401`, one history | the old token not revoked |
-| N9 | A first boot whose Recorder is masked: not confirmed, no reboot loop, shown as not accepted | — |
+| N9 | A first boot whose Recorder is masked: the first-boot unit fails, the guest does not reboot within both limits and a minute more, the mark says not accepted, and the Console shows it | the unit given `FailureAction=reboot`: the guest reboots in a loop |
 | N10 | The `data` tree of a written disk and of a converted disk are equal in paths, owners and modes | one row handled in one tool only |
 | N11 | A batch of ten is reported from the bench, switched off, delivered, and switched on again: no alarm before `reporting`, an alarm for one left off | the lifecycle ignored: ten alarms |
 
@@ -357,33 +362,33 @@ The times of §2.1 are replaced by what this test measures.
 | --- | --- | --- | --- | --- | --- | --- |
 | ND1 | **One definition** (§2.2, step 1) | `deploy/layout/**`, its unit tests | The layout of every size of §2.4; equality with each duplicate; the staged tree against `persistence.tsv`, row by row | unit | default | — |
 | ND2 | **Batch, ledger, staging** | `deploy/provision/**` (the model, the secret references, the ledger, identity, the staged tree, `check`) | Every validation of §2.3; no secret in any output or ledger line; two stations never share a value of §2.5's column "the device's" | unit | default | ND1, P4 |
-| ND3 | **The device side** | `deploy/provision/**` (finding the disk, the refusals, the order of writes, reading back, `write`, `rpiboot`) | N5 and N6 on sparse files; a written file boots in the rig | unit, VM | default | ND2 |
-| ND4 | **The fleet side** (§2.7) | `services/fleet/**`, `docs/api/fleet-openapi.yaml`, `packages/core/src/silvasonic/core/schemas/fleet.py`, a migration; `deploy/provision/**` (`status`, `deliver`, `enrol`, `replace`, `retire`) | N3, N4, N7, N8, N11; a reader of today's contract sees no change | unit, integration | `deep`: it decides which token speaks for which station | ND3 for the tool's part |
-| ND5 | **The first boot** (§2.6) | `deploy/slot/**` | N1 and N9; a station without the mark behaves as today | unit, VM | default | — |
-| ND6 | **Seed and slot in the station's document** | `services/controller/**` (the seeder), `services/api/**`, `docs/api/openapi.yaml`, `packages/core/src/silvasonic/core/schemas/`, `deploy/slot/**` (the status file) | A seeded name, location and zone on a new database and on a recreated one; a later change in the app survives a restart; `software.slot` on an image station, `null` elsewhere | unit, integration, box | default | P4, ND5 |
+| ND3 | **The device side** | `deploy/provision/**` (finding the disk, the refusals, the order of writes, owners, reading back, `write`, `rpiboot`; one token without a station from the administration listener, with its header) | N5 and N6 on sparse files, without a mount and without root; owner, group and mode of every entry of `data` read back; the writer's `state.json` is read by today's `read_state`, and slot B's record is unchanged after a guard run; a written file boots in the rig | unit, VM | default | ND2 |
+| ND4 | **The fleet side** (§2.7) | `services/fleet/**`, `docs/api/fleet-openapi.yaml`, `packages/core/src/silvasonic/core/schemas/fleet.py`, a migration; `deploy/provision/**` (`write` registers the station and takes a token bound to it; `status`, `deliver`, `enrol`, `replace`, `retire`) | N3, N4, N7, N8, N11; a registered station answers `GET` by identifier and by lifecycle in the contract's schema; a second station with a registered name is refused; a reader of today's contract sees no change | unit, integration | `deep`: it decides which token speaks for which station | ND3 for the tool's part |
+| ND5 | **The first boot** (§2.6) | `deploy/slot/**` (the first-boot unit, the mark, the refusals while it exists) | N1 and N9; a station without the mark behaves as today; the confirming unit and its gate are unchanged | unit, VM | default | — |
+| ND6 | **Seed and slot in the station's document** | `services/controller/**` (the seeder), `services/api/**`, `docs/api/openapi.yaml`, `packages/core/src/silvasonic/core/schemas/`, `deploy/slot/**` (the status file) | The API's device-tree root can be set, as the switcher's default can (`silvasonic_slot/boot.py:59`); today it is a constant (`routes/station.py:79`), and the rig's injected tree does not reach it. A seeded name, location and zone on a new database and on a recreated one; a later change in the app survives a restart; `software.slot` on an image station, `null` elsewhere | unit, integration, box | default | P4, ND5 |
 | ND7 | **The Console** | `web/**` | The list by lifecycle; a prepared station with its bench report | unit, e2e | default | ND4, ND6 |
-| ND8 | **The VM cases** | `tests/vm/**`, `packages/test-utils/**` | N1 to N11, each with its fault | VM | default | ND3 to ND6 |
+| ND8 | **The VM cases** | `tests/vm/**`, `packages/test-utils/**` (with a board serial per guest in the injected device tree, `station_vm/firmware.py:882`, `:1049`) | N1 to N11, each with its fault | VM | default | ND3 to ND6 |
 | ND9 | **Fold the duplicates** (§2.2, step 3; §2.11) | `deploy/convert/**`, `scripts/build_image.py`, `packages/test-utils/**`, `scripts/flash_station.py` | The converter's cases and the image build unchanged | unit, VM | default | the first station converted |
 
-**The shortest chain to one new device, provisioned and seen in the Console: ND1, ND2, ND3.** Its token is created without a station, as the contract allows today, and the station appears in the Console with its first report. ND4 to ND6 then complete D5 and D6.
+**The shortest chain to one new device, provisioned and seen in the Console: ND1, ND2, ND3.** Its token is created without a station, as the contract allows today, and the station appears in the Console with its first report, under the name its release reports. Its `state.json` is one the switcher of today reads, and it carries no mark: it runs no bench acceptance and no trial. ND4 to ND6 then complete D5 and D6.
 
 **Side by side.** ND4 (`services/fleet`), ND5 (`deploy/slot`) and the chain ND1 to ND3 share no file, except that ND4's commands follow ND3 in `deploy/provision/**`. ND6 follows ND5 in `deploy/slot/**`. ND7 and ND8 come last.
 
 ## 7. Assumptions, and What Was Not Verified
 
-One thing was executed for this text: `compute_target_layout` on the four nominal sizes and on 32 GB, and `openssl x509` on the committed certificate. Nothing was run on hardware.
+Executed for this text: `compute_target_layout` on the four nominal sizes and on 32 GB; `openssl x509` on the committed certificate; and, on a sparse file with e2fsprogs 1.47.4, dosfstools 4.2 and mtools, each call of §2.4 at an offset: `mkfs.vfat --offset`, `mcopy` with `@@`, `mke2fs -d -E offset=`, `e2fsck -fn` and `debugfs` (read, write, owner, group, mode) with `?offset=`, with a clean check afterwards. Nothing was run on hardware.
 
 | # | Assumption | The check that settles it |
 | --- | --- | --- |
 | N-1 | A card writes about 50 MB/s and reads about 90 MB/s. `root.img` is about 3 GiB; its limit is 6 GiB (`build_image.py:126`) | the hardware test of §2.10 |
 | N-2 | A board in USB disk mode offers its SSD at USB 2.0 speed, about 30 MB/s | the hardware test, step 5 |
-| N-3 | `mkfs.vfat`, `mcopy` and `mke2fs -d` accept a byte offset into a whole disk. If one does not, the child asks the kernel to read the table again and uses the partition's device | the first proofs of ND3 |
+| N-3 | The bench's e2fsprogs, dosfstools and mtools take a byte offset as the versions tried here do. Where one does not, the child attaches a loop device at the partition's offset and size, which needs no table either. The table is never written early | `provision check` tries each tool on a file; the first proofs of ND3 |
 | N-4 | Database, models, journal and one staged bundle stay below 4 GiB on `data`. The first station holds 128 MiB and 757 MiB of the first two ([ADR-0044 §5](0044-rollout-and-updates.md), AS-IS) | the hardware test reads the size after a day |
 | N-5 | One inode per 64 KiB is enough for 10 s segments in FLAC, and `mke2fs` with these options makes a 900 GiB file system within the write's time | ND1 computes the inodes per day; ND3 times it |
 | N-6 | The time-sync daemon takes the modification time of its saved-clock file as the earliest time | N1: the first boot's clock before it has a network |
-| N-7 | A new board's bootloader is from 2025-03-10 or later, and its date can be read from the device tree | the hardware test; if not, the bootloader is updated at the bench over `rpiboot` |
+| N-7 | A new board's bootloader is from 2025-03-10 or later. That an older one does not start the image is read from `config.txt`, not tried | the hardware test; a board that is written and never seen gets its bootloader updated at the bench over `rpiboot` |
 | N-8 | The keyring can hold a root CA beside today's certificate, and a bundle signed by an intermediate verifies with the switcher as it is | the first package of §2.8 |
-| N-9 | A workstation reports transport and removability of a card reader and of a board in USB disk mode as `flash_station.py:200-213` reads them | the hardware test |
+| N-9 | A workstation reports the transport of a card reader and of a board in USB disk mode as `scripts/flash_station.py:201-211` reads it. Removability is not read there today, and the writer adds it | the hardware test |
 | N-10 | A real medium is at most 3 % smaller than its nominal size | the writer prints the real size |
 | N-11 | How a microphone gets a given profile when automatic enrolment is on (`config/defaults.yml:41`) | read when ND6 is briefed; until then the batch's profile is an expectation the bench check compares |
 
