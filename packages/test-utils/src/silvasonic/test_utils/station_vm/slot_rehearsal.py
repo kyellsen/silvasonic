@@ -870,6 +870,42 @@ def render_vm_sshd_dropin() -> str:
     return "PermitRootLogin prohibit-password\nAllowUsers root station\n"
 
 
+def _expand_dir_prefixes(paths: Sequence[str]) -> list[str]:
+    """Expand directory paths into sorted unique ancestor prefixes."""
+    prefixes: set[str] = set()
+    for path in paths:
+        cur = ""
+        for part in path.strip("/").split("/"):
+            if not part:
+                continue
+            cur = f"{cur}/{part}"
+            prefixes.add(cur)
+    return sorted(prefixes)
+
+
+def _existing_ext4_dirs(spec: str, candidate_dirs: Sequence[str]) -> set[str]:
+    """Return the subset of ``candidate_dirs`` (and ancestors) already present in ``spec`` (LV1).
+
+    ``debugfs -w`` allocates and leaks an unconnected inode when ``mkdir`` is
+    called on an existing directory, causing ``e2fsck -fn`` to fail. Checking
+    with read-only ``debugfs -R 'stat <path>'`` first prevents any duplicate
+    ``mkdir``.
+    """
+    debugfs = _require_tool("debugfs")
+    existing: set[str] = set()
+    for prefix in _expand_dir_prefixes(candidate_dirs):
+        proc = subprocess.run(
+            [debugfs, "-R", f"stat {prefix}", spec],
+            capture_output=True,
+            text=True,
+            timeout=30.0,
+            check=False,
+        )
+        if proc.returncode == 0 and "Inode:" in proc.stdout:
+            existing.add(prefix)
+    return existing
+
+
 def _ensure_debugfs_mkdir_chain(path: str, created: set[str], cmds: list[str]) -> None:
     parts = [p for p in path.strip("/").split("/") if p]
     cur = ""
@@ -928,7 +964,16 @@ def prepare_vm_slot_image(
             encoding="utf-8",
         )
 
-        created_dirs: set[str] = set()
+        candidate_dirs = [
+            "/usr/local/lib/silvasonic-vm",
+            "/usr/local/sbin",
+            "/etc/ssh/sshd_config.d",
+            "/etc/systemd/system/multi-user.target.wants",
+            *(f"/etc/systemd/system/{unit}.d" for unit in _SLOT_UNIT_DROPIN_NAMES),
+            "/etc",
+            "/var/lib/dbus",
+        ]
+        created_dirs: set[str] = _existing_ext4_dirs(str(dst_root_img), candidate_dirs)
         cmds: list[str] = []
 
         def _put_file(host_src: Path, guest_dst: str, *, mode: int) -> None:
@@ -983,7 +1028,7 @@ def prepare_vm_slot_image(
         cmds.append("rm /var/lib/dbus/machine-id")
         cmds.append("symlink /var/lib/dbus/machine-id /etc/machine-id")
 
-        _run_debugfs_script(str(dst_root_img), cmds)
+        _run_debugfs_script(str(dst_root_img), cmds, ignore_mkdir_exists=False)
         _check_ext4_clean(dst_root_img)
 
     return dst_root_img
@@ -1164,7 +1209,18 @@ def inject_root_files(
 
     with tempfile.TemporaryDirectory(dir=disk_path.parent, prefix=".inject-") as td:
         td_path = Path(td)
-        created_dirs: set[str] = set()
+        parent_dirs: list[str] = []
+        for guest_path in files or {}:
+            norm = guest_path if guest_path.startswith("/") else f"/{guest_path}"
+            parent = str(Path(norm).parent)
+            if parent not in ("", "/"):
+                parent_dirs.append(parent)
+        for link_path, _target in symlinks:
+            norm = link_path if link_path.startswith("/") else f"/{link_path}"
+            parent = str(Path(norm).parent)
+            if parent not in ("", "/"):
+                parent_dirs.append(parent)
+        created_dirs: set[str] = _existing_ext4_dirs(spec, parent_dirs)
         cmds: list[str] = []
 
         for rem in removals:
@@ -1194,7 +1250,7 @@ def inject_root_files(
             cmds.append(f"symlink {norm} {target}")
 
         if cmds:
-            _run_debugfs_script(spec, cmds)
+            _run_debugfs_script(spec, cmds, ignore_mkdir_exists=False)
 
 
 def mutate_root_fstab_remove_bind(
