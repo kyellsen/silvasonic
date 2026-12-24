@@ -5949,7 +5949,7 @@
 <tr>
 <td>N9</td>
 <td>A first boot whose Recorder is masked: the first-boot unit fails, the guest does not reboot within both limits and a minute more, the mark says not accepted, and the Console shows it</td>
-<td>the unit given <code>FailureAction=reboot</code>: the guest reboots in a loop</td>
+<td>the unit given <code>FailureAction=reboot</code>: the guest reboots. It does so once, because the mark then holds the failure and the next boot tries nothing</td>
 </tr>
 <tr>
 <td>N10</td>

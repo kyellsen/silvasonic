@@ -5888,7 +5888,7 @@
 <hr />
 <h2 id="step-9-clean-rewrite-of-slot-b-activate-and-commit">Step 9 — Clean Rewrite of Slot B, Activate, and Commit<a class="headerlink" href="#step-9-clean-rewrite-of-slot-b-activate-and-commit" title="Permanent link">&para;</a></h2>
 <ul>
-<li><strong>What stops recording:</strong> One trial reboot into slot B (about 30 to 60 seconds). The clean rewrite of both <code>boot-b</code> and <code>root-b</code> happens while today's system keeps recording at <code>IOWeight=50</code>.</li>
+<li><strong>What stops recording:</strong> One trial reboot into slot B (about 18 seconds on the first station). The clean rewrite of both <code>boot-b</code> and <code>root-b</code> happens while today's system keeps recording at <code>IOWeight=50</code>.</li>
 <li><strong>Expected duration:</strong> 4 to 9 minutes (rewrite + verify + reboot + confirmation).</li>
 <li><strong>The way back:</strong> One command (<code>step9-rollback --apply</code>), which overwrites <code>autoboot.txt</code> in place back to slot A (<code>boot_partition=3</code>) and reboots into today's system.</li>
 </ul>
@@ -5929,7 +5929,7 @@
 <hr />
 <h2 id="step-10-first-local-update-into-slot-a">Step 10 — First Local Update into Slot A<a class="headerlink" href="#step-10-first-local-update-into-slot-a" title="Permanent link">&para;</a></h2>
 <ul>
-<li><strong>What stops recording:</strong> One A/B update reboot into slot A (about 30 to 60 seconds). Installing via <code>silvasonic-slot</code> happens while slot B keeps recording.</li>
+<li><strong>What stops recording:</strong> One A/B update reboot into slot A (about 18 seconds on the first station). Installing via <code>silvasonic-slot</code> happens while slot B keeps recording.</li>
 <li><strong>Expected duration:</strong> 5 to 10 minutes.</li>
 <li><strong>The way back:</strong> To return from slot A to slot B (the confirmed A/B image), run <code>sudo silvasonic-slot rollback</code> (ADR-0044 §5.6 row 10). Today's legacy system is also <strong>still intact</strong> on partition 1 and partition 2 even after slot A's boot partition (partition 3) is overwritten by the A/B update: run <code>step10-rollback --apply</code> to delete <code>autoboot.txt</code> on partition 1 so the firmware boots partition 1 directly (today's system).</li>
 </ul>

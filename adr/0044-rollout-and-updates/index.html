@@ -5957,7 +5957,7 @@
 <td>A Recorder is silent</td>
 <td>check 1</td>
 <td>120 s</td>
-<td>boots the old slot and records there: about three minutes without recording with both boots (A-13)</td>
+<td>boots the old slot and records there: about three minutes without recording with both boots (A-13). Measured in the VM on 2026-12-24 with <code>data</code> 60 s late: the reboot 185 s after the kernel's start</td>
 </tr>
 <tr>
 <td>The power is cut</td>
@@ -6301,7 +6301,7 @@
 <td><code>data</code> mounts late, after a check that takes minutes: the SSH server, NetworkManager, the journal's flush, Caddy, the guard and the station's units all start after it, and a trial is not ended by the wait, also when the check takes longer than the second limit. A check of <code>data</code> that never ends: the outer limit, scaled down in the VM, ends the trial in the old slot. <code>data</code> does not mount: the boot goes on after the device timeout, nothing records, nothing is written elsewhere, and a trial ends in the old slot. The units generated from the image's <code>fstab</code> have <code>data</code> and every bind among what <code>local-fs.target</code> wants, not requires, and ordered before it</td>
 <td>yes</td>
 <td>—</td>
-<td>one <code>RequiresMountsFor=</code> line taken out; <code>nofail</code> taken out of one bind: the boot ends in the emergency shell; <code>x-systemd.before=</code> taken out: the SSH server starts without its keys; the outer timer given default dependencies, and then only its service: the reboot never comes, and the trial hangs with the check</td>
+<td>one <code>RequiresMountsFor=</code> line taken out; <code>nofail</code> taken out of one bind: the boot ends in the emergency shell; <code>x-systemd.before=</code> taken out of <code>/data</code> and its binds: <code>local-fs.target</code> finishes before <code>data.mount</code> (<code>ssh.service</code> carries the AB1 <code>10-silvasonic-mounts.conf</code> <code>RequiresMountsFor=/data /home</code> drop-in and <code>silvasonic-slot-guard.service</code> is ordered after <code>sysinit.target</code>, which waits on <code>/var/lib/systemd/timesync</code> and <code>/var/log/journal</code> binds, so neither starts before <code>data.mount</code>); the outer timer given default dependencies, and then only its service: the reboot never comes, and the trial hangs with the check</td>
 </tr>
 <tr>
 <td>11</td>
@@ -6610,7 +6610,7 @@
 </tr>
 <tr>
 <td>A-13</td>
-<td>A boot on this layout takes about the 20 s of today (<a href="../0056-station-state-layout-for-ab-updates/">ADR-0056 §1</a>)</td>
+<td>A boot on this layout takes about the 20 s of today (<a href="../0056-station-state-layout-for-ab-updates/">ADR-0056 §1</a>). <strong>Confirmed on the first station, 2026-12-24:</strong> from the last sample to the first, an update left out 18.0 s, a change of the slot without an install 17.8 s and 17.7 s, a plain reboot 16.7 to 17.5 s. Of it about 3 s are the shutdown, 11 s the firmware and the boot loader, 3 s the kernel's start to the first sample. The new slot was confirmed 26 s after its boot</td>
 <td>case 11; the gaps of steps 4 to 9</td>
 </tr>
 <tr>
