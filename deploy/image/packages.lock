@@ -2950,11 +2950,11 @@
         {
           "arch": "amd64",
           "archive": "debian",
-          "filename": "pool/updates/main/s/sudo/sudo_1.9.16p2-3+deb13u8_amd64.deb",
+          "filename": "pool/updates/main/s/sudo/sudo_1.9.16p2-3+deb13u9_amd64.deb",
           "name": "sudo",
-          "sha256": "9836e36eaee41a8cee59eb9c5e22665864d54681ecec6df099d89690d9cf7caf",
-          "size": 2087880,
-          "version": "1.9.16p2-3+deb13u8"
+          "sha256": "890f4df01c8d753988a4a11a950a34f7e8537e5406605b5451f6293efa4f94af",
+          "size": 2089364,
+          "version": "1.9.16p2-3+deb13u9"
         },
         {
           "arch": "amd64",
