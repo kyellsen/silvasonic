@@ -47,11 +47,23 @@ from .confirm import (
     DEFAULT_CONFIRM_TIMEOUT_S,
     DEFAULT_RECORDING_TIMEOUT_S,
     ConfirmationEnvironment,
+    ConfirmationOutcome,
     DatabaseReadError,
     load_recorder_check,
     run_confirmation,
 )
 from .guard import GuardInput, PendingTrialStatus, decide_guard
+from .provisioned import (
+    ProvisionedMark,
+    ProvisionedMarkError,
+    ProvisionedState,
+    format_first_boot_status_line,
+    provisioned_mark_exists,
+    read_provisioned_mark,
+    remove_provisioned_mark_durable,
+    sanitize_single_line,
+    write_provisioned_mark_durable,
+)
 from .state import (
     KillHook,
     PendingFinalize,
@@ -116,6 +128,23 @@ GUARD_WRITE_KILL_POINTS: tuple[str, ...] = (
     "guard.finalize.after_prune_set_aside",
 )
 
+#: Ordered registry of first-boot mark write/remove kill-hook points (ADR-0057 ND5).
+FIRST_BOOT_WRITE_KILL_POINTS: tuple[str, ...] = (
+    "first_boot.before_mark_slot_a_passed",
+    "first_boot.after_mark_slot_a_passed",
+    "first_boot.before_mark_trial_armed",
+    "first_boot.after_mark_trial_armed",
+    "first_boot.after_failed_log_before_mark",
+    "first_boot.before_mark_failed",
+    "first_boot.after_mark_failed",
+    "step10.before_provisioned_remove",
+    "step10.after_provisioned_remove",
+    "guard.before_mark_trial_unconfirmed",
+    "guard.after_mark_trial_unconfirmed",
+    "guard.finalize.before_provisioned_remove",
+    "guard.finalize.after_provisioned_remove",
+)
+
 
 class _SlotLockTimeoutError(RuntimeError):
     """Internal exception raised when bounded wait on ``slot.lock`` expires (G2)."""
@@ -173,6 +202,11 @@ class SwitcherConfig:
     def state_path(self) -> Path:
         """Path to ``data/update/state.json``."""
         return self.data_dir / "update" / "state.json"
+
+    @property
+    def provisioned_path(self) -> Path:
+        """Path to ``data/update/provisioned.json`` (ADR-0057 §2.6)."""
+        return self.data_dir / "update" / "provisioned.json"
 
     @property
     def log_path(self) -> Path:
@@ -708,13 +742,96 @@ class SlotSwitcher:
                 f"available {avail} bytes",
             )
 
+    def _require_no_provisioned_mark(self, *, op: str) -> None:
+        if self._env.is_data_mounted() and provisioned_mark_exists(self._cfg.provisioned_path):
+            raise SlotRefusalError(
+                "provisioning_incomplete",
+                f"refusing {op} while {self._cfg.provisioned_path} exists: "
+                "complete first-boot acceptance first",
+            )
+
+    def _run_first_boot_acceptance_on_slot(
+        self, *, slot: SlotId, state: SlotState, mark: ProvisionedMark
+    ) -> ConfirmationOutcome:
+        slot_rec = state.slots[slot]
+        meta_release, _meta_built_at = self._running_metadata()
+        expected_release = slot_rec.release or meta_release or ""
+        if not expected_release:
+            return ConfirmationOutcome(
+                ok=False,
+                reason=f"cannot determine running release for slot {slot!r}",
+                failed_check="running_release_unknown",
+            )
+        expected_schema = slot_rec.schema_head or self._running_schema_head()
+        boot_wall_s = (
+            max(0.0, self._now_utc().timestamp() - 5.0) if self._is_clock_synced() else 0.0
+        )
+        return run_confirmation(
+            env=self._env,
+            expected_release=expected_release,
+            expected_schema_head=expected_schema,
+            boot_wall_s=boot_wall_s,
+            pre_switch_recorders={},
+            recorders_known=False,
+            recording_timeout_s=self._cfg.recording_timeout_s,
+            confirm_timeout_s=self._cfg.confirm_timeout_s,
+            expected_recording_count=mark.microphones_expected,
+        )
+
+    def _record_first_boot_failure(
+        self,
+        *,
+        slot: SlotId,
+        release: str | None,
+        mark: ProvisionedMark | None,
+        failed_check: str,
+        reason: str,
+        target_state: ProvisionedState = "failed",
+    ) -> None:
+        now_iso = utc_now_iso(self._now_utc())
+        clean_check = sanitize_single_line(failed_check) or "first_boot_failed"
+        clean_reason = sanitize_single_line(reason) or clean_check
+        log_reason = (
+            clean_reason
+            if clean_reason.startswith(f"{clean_check}:")
+            else f"{clean_check}: {clean_reason}"
+        )
+        with contextlib.suppress(OSError):
+            append_audit_log(
+                self._cfg.log_path,
+                timestamp=now_iso,
+                from_slot=slot,
+                to_slot=slot,
+                from_release=release,
+                to_release=release,
+                bundle_name=None,
+                bundle_sha256=None,
+                result="first_boot_failed",
+                reason=log_reason,
+            )
+        self._hit_kill_hook("first_boot.after_failed_log_before_mark")
+        if mark is not None:
+            mark.state = target_state
+            mark.failed_check = clean_check
+            mark.failure_reason = clean_reason
+            mark.failed_at = now_iso
+            mark.updated_at = now_iso
+            write_provisioned_mark_durable(
+                self._cfg.provisioned_path,
+                mark,
+                kill_hook=self._kill_hook,
+                before_point="first_boot.before_mark_failed",
+                after_point="first_boot.after_mark_failed",
+            )
+
     def status(self) -> dict[str, Any]:
         """Return structured status of both slots, autoboot.txt, and pending trial."""
         booted = self._boot.booted_slot()
         ab_state = self._boot.inspect_autoboot()
         ab_default = self._boot.default_slot()
-        state = read_state(self._cfg.state_path) if self._env.is_data_mounted() else None
-        return {
+        data_mounted = self._env.is_data_mounted()
+        state = read_state(self._cfg.state_path) if data_mounted else None
+        out: dict[str, Any] = {
             "booted_slot": booted.slot,
             "boot_partition": booted.partition,
             "is_trial": booted.is_trial,
@@ -724,6 +841,28 @@ class SlotSwitcher:
             "slots": state.to_dict()["slots"] if state is not None else None,
             "pending_trial": state.to_dict()["pending_trial"] if state is not None else None,
         }
+        if data_mounted and provisioned_mark_exists(self._cfg.provisioned_path):
+            can_activate = (
+                not booted.is_trial
+                and state is not None
+                and state.confirmed_slot == booted.slot
+                and ab_default == booted.slot
+                and state.slots[other_slot(booted.slot)].status == "written"
+            )
+            try:
+                mark = read_provisioned_mark(self._cfg.provisioned_path)
+            except ProvisionedMarkError as exc:
+                out["first_boot"] = format_first_boot_status_line(
+                    None, error=str(exc), can_activate=False, in_trial=booted.is_trial
+                )
+                out["provisioned"] = {"valid": False, "error": str(exc)}
+            else:
+                if mark is not None:
+                    out["first_boot"] = format_first_boot_status_line(
+                        mark, can_activate=can_activate, in_trial=booted.is_trial
+                    )
+                    out["provisioned"] = mark.to_dict()
+        return out
 
     def log(self, *, limit: int | None = None) -> list[dict[str, Any]]:
         """Read entries from ``data/update/update-log.jsonl``."""
@@ -890,6 +1029,13 @@ class SlotSwitcher:
                         reason=str(exc),
                     )
             fin.pruned = True
+        if provisioned_mark_exists(self._cfg.provisioned_path):
+            remove_provisioned_mark_durable(
+                self._cfg.provisioned_path,
+                kill_hook=self._kill_hook,
+                before_point=f"{prefix}.before_provisioned_remove",
+                after_point=f"{prefix}.after_provisioned_remove",
+            )
         state.pending_finalize = None
         state.last_updated_at = now_iso
         write_state_durable(self._cfg.state_path, state)
@@ -907,6 +1053,7 @@ class SlotSwitcher:
     def _install_locked(self, bundle_path: Path, *, allow_downgrade: bool) -> dict[str, Any]:
         # --- STEP 1: All checks before ANY write ---
         running_slot, state = self._require_confirmed_running_slot()
+        self._require_no_provisioned_mark(op="install")
         target_slot = other_slot(running_slot)
         running_rec = state.slots[running_slot]
 
@@ -1147,6 +1294,7 @@ class SlotSwitcher:
         target_slot: SlotId,
         state: SlotState,
         trial_kind: Literal["update", "rollback"],
+        provisioned_mark: ProvisionedMark | None = None,
     ) -> dict[str, Any]:
         target_rec = state.slots[target_slot]
         running_rec = state.slots[running_slot]
@@ -1175,7 +1323,13 @@ class SlotSwitcher:
                 f"refusing to arm slot {target_slot!r}: no recorded boot partition hash to verify",
             )
         boot_dev = self._part_path(boot_label)
-        actual_sha = hash_partition_prefix(boot_dev, target_rec.boot_size_bytes)
+        try:
+            actual_sha = hash_partition_prefix(boot_dev, target_rec.boot_size_bytes)
+        except OSError as exc:
+            raise SlotRefusalError(
+                "boot_partition_read_error",
+                f"cannot read target boot partition {boot_label} at {boot_dev}: {exc}",
+            ) from exc
         if actual_sha != target_rec.boot_sha256:
             raise SlotRefusalError(
                 "boot_partition_hash_mismatch",
@@ -1200,9 +1354,19 @@ class SlotSwitcher:
         meta_release, _meta_built_at = self._running_metadata()
         running_release = running_rec.release or meta_release
         recorders = self._capture_recorders_for_trial(running_release)
+        if provisioned_mark is not None and provisioned_mark.microphones_expected > 0:
+            rec_count = sum(1 for v in recorders.values() if v.get("state") == "recording")
+            if rec_count < provisioned_mark.microphones_expected:
+                raise SlotRefusalError(
+                    "recorders_not_recording",
+                    f"only {rec_count} of {provisioned_mark.microphones_expected} expected "
+                    "Recorders are recording; refusing activation",
+                )
         now = self._now_utc()
+        now_iso = utc_now_iso(now)
         if state.pending_install_log is not None:
-            self._finalize_step5_install_log(state, now_iso=utc_now_iso(now), by_guard=True)
+            self._finalize_step5_install_log(state, now_iso=now_iso, by_guard=True)
+        trial_id = secrets.token_hex(8)
         state.pending_trial = PendingTrial(
             kind=trial_kind,
             from_slot=running_slot,
@@ -1212,14 +1376,14 @@ class SlotSwitcher:
             bundle_name=target_rec.bundle_name,
             bundle_sha256=target_rec.bundle_sha256,
             status="armed",
-            armed_at=utc_now_iso(now),
+            armed_at=now_iso,
             started_at=None,
             boot_wall_s=now.timestamp(),
             recorders=recorders,
             recorders_known=True,
-            trial_id=secrets.token_hex(8),
+            trial_id=trial_id,
         )
-        state.last_updated_at = utc_now_iso(now)
+        state.last_updated_at = now_iso
         write_state_durable(
             self._cfg.state_path,
             state,
@@ -1227,6 +1391,22 @@ class SlotSwitcher:
             before_point="step6.before_state_armed",
             after_point="step6.after_state_armed",
         )
+
+        if provisioned_mark is not None:
+            provisioned_mark.state = "trial_armed"
+            provisioned_mark.trial_armed_at = now_iso
+            provisioned_mark.trial_id = trial_id
+            provisioned_mark.failed_check = None
+            provisioned_mark.failure_reason = None
+            provisioned_mark.failed_at = None
+            provisioned_mark.updated_at = now_iso
+            write_provisioned_mark_durable(
+                self._cfg.provisioned_path,
+                provisioned_mark,
+                kill_hook=self._kill_hook,
+                before_point="first_boot.before_mark_trial_armed",
+                after_point="first_boot.after_mark_trial_armed",
+            )
 
         for note in notices:
             self._emit_notice(note)
@@ -1256,17 +1436,274 @@ class SlotSwitcher:
                     f"refusing to activate slot {target_slot!r}: status is {target_rec.status!r}, "
                     "expected 'written'",
                 )
-            return self._arm_trial(
-                running_slot=running_slot,
+            mark: ProvisionedMark | None = None
+            if provisioned_mark_exists(self._cfg.provisioned_path):
+                try:
+                    mark = read_provisioned_mark(self._cfg.provisioned_path)
+                except ProvisionedMarkError as exc:
+                    raise SlotRefusalError("provisioned_mark_invalid", str(exc)) from exc
+                if mark is not None and mark.state in ("pending", "failed"):
+                    outcome = self._run_first_boot_acceptance_on_slot(
+                        slot=running_slot, state=state, mark=mark
+                    )
+                    if not outcome.ok:
+                        meta_release, _ = self._running_metadata()
+                        self._record_first_boot_failure(
+                            slot=running_slot,
+                            release=state.slots[running_slot].release or meta_release,
+                            mark=mark,
+                            failed_check=outcome.failed_check or "first_boot_failed",
+                            reason=outcome.reason,
+                        )
+                        raise SlotRefusalError(
+                            "first_boot_acceptance_failed",
+                            f"{outcome.failed_check}: {outcome.reason}",
+                        )
+                    now_iso = utc_now_iso(self._now_utc())
+                    mark.state = "slot_a_passed"
+                    mark.slot_a_passed_at = mark.slot_a_passed_at or now_iso
+                    mark.failed_check = None
+                    mark.failure_reason = None
+                    mark.failed_at = None
+                    mark.updated_at = now_iso
+                    write_provisioned_mark_durable(
+                        self._cfg.provisioned_path,
+                        mark,
+                        kill_hook=self._kill_hook,
+                        before_point="first_boot.before_mark_slot_a_passed",
+                        after_point="first_boot.after_mark_slot_a_passed",
+                    )
+            try:
+                return self._arm_trial(
+                    running_slot=running_slot,
+                    target_slot=target_slot,
+                    state=state,
+                    trial_kind="update",
+                    provisioned_mark=mark,
+                )
+            except SlotRefusalError as exc:
+                if mark is not None:
+                    meta_release, _ = self._running_metadata()
+                    target_state: ProvisionedState = (
+                        "trial_unconfirmed" if exc.code == "boot_arm_failed" else "failed"
+                    )
+                    self._record_first_boot_failure(
+                        slot=running_slot,
+                        release=state.slots[running_slot].release or meta_release,
+                        mark=mark,
+                        failed_check=exc.code,
+                        reason=str(exc),
+                        target_state=target_state,
+                    )
+                raise
+            except OSError as exc:
+                if mark is not None:
+                    meta_release, _ = self._running_metadata()
+                    with contextlib.suppress(OSError):
+                        self._record_first_boot_failure(
+                            slot=running_slot,
+                            release=state.slots[running_slot].release or meta_release,
+                            mark=mark,
+                            failed_check="arm_io_error",
+                            reason=str(exc),
+                        )
+                raise
+
+    def first_boot(self) -> dict[str, Any]:
+        """Run first-boot acceptance on slot A and arm slot B once (ADR-0057 §2.6)."""
+        booted = self._boot.booted_slot()
+        if booted.is_trial:
+            return {"result": "not_a_plain_boot", "slot": booted.slot}
+        try:
+            with self._acquire_lock(wait_timeout_s=self._cfg.lock_wait_timeout_s):
+                return self._first_boot_locked(booted)
+        except _SlotLockTimeoutError as exc:
+            return {
+                "result": "failed",
+                "slot": booted.slot,
+                "failed_check": "slot_lock_timeout",
+                "reason": str(exc),
+            }
+
+    def _first_boot_locked(self, booted: Any) -> dict[str, Any]:
+        if not self._env.is_data_mounted():
+            return {"result": "data_not_mounted", "slot": booted.slot}
+        if not provisioned_mark_exists(self._cfg.provisioned_path):
+            return {"result": "no_provisioned_mark", "slot": booted.slot}
+
+        meta_release, _ = self._running_metadata()
+        try:
+            mark = read_provisioned_mark(self._cfg.provisioned_path)
+        except ProvisionedMarkError as exc:
+            self._record_first_boot_failure(
+                slot=booted.slot,
+                release=meta_release,
+                mark=None,
+                failed_check="provisioned_mark",
+                reason=str(exc),
+            )
+            return {
+                "result": "failed",
+                "slot": booted.slot,
+                "failed_check": "provisioned_mark",
+                "reason": str(exc),
+            }
+        if mark is None:
+            return {"result": "no_provisioned_mark", "slot": booted.slot}
+
+        if mark.state in ("failed", "trial_unconfirmed"):
+            return {
+                "result": "already_stopped",
+                "mark_state": mark.state,
+                "slot": booted.slot,
+                "failed_check": mark.failed_check,
+                "reason": mark.failure_reason,
+            }
+
+        state = read_state(self._cfg.state_path)
+        running_release = (
+            state.slots[booted.slot].release if state is not None else None
+        ) or meta_release
+
+        if mark.state == "trial_armed":
+            # Defensive: plain boot while mark still says trial_armed; never re-arm automatically.
+            reason = "first-boot trial was previously armed and did not confirm"
+            self._record_first_boot_failure(
+                slot=booted.slot,
+                release=running_release,
+                mark=mark,
+                failed_check="trial_unconfirmed",
+                reason=reason,
+                target_state="trial_unconfirmed",
+            )
+            return {
+                "result": "already_stopped",
+                "mark_state": "trial_unconfirmed",
+                "slot": booted.slot,
+                "failed_check": "trial_unconfirmed",
+                "reason": reason,
+            }
+
+        ab_default = self._boot.default_slot()
+        if state is None or state.confirmed_slot != booted.slot or ab_default != booted.slot:
+            reason = (
+                f"booted slot {booted.slot!r} is not the confirmed default "
+                f"(state={state.confirmed_slot if state else None!r}, autoboot={ab_default!r})"
+            )
+            self._record_first_boot_failure(
+                slot=booted.slot,
+                release=running_release,
+                mark=mark,
+                failed_check="slot_state",
+                reason=reason,
+            )
+            return {
+                "result": "failed",
+                "slot": booted.slot,
+                "failed_check": "slot_state",
+                "reason": reason,
+            }
+
+        outcome = self._run_first_boot_acceptance_on_slot(slot=booted.slot, state=state, mark=mark)
+        if not outcome.ok:
+            self._record_first_boot_failure(
+                slot=booted.slot,
+                release=running_release,
+                mark=mark,
+                failed_check=outcome.failed_check or "first_boot_failed",
+                reason=outcome.reason,
+            )
+            return {
+                "result": "failed",
+                "slot": booted.slot,
+                "failed_check": outcome.failed_check,
+                "reason": outcome.reason,
+            }
+
+        now_iso = utc_now_iso(self._now_utc())
+        mark.state = "slot_a_passed"
+        mark.slot_a_passed_at = mark.slot_a_passed_at or now_iso
+        mark.failed_check = None
+        mark.failure_reason = None
+        mark.failed_at = None
+        mark.updated_at = now_iso
+        write_provisioned_mark_durable(
+            self._cfg.provisioned_path,
+            mark,
+            kill_hook=self._kill_hook,
+            before_point="first_boot.before_mark_slot_a_passed",
+            after_point="first_boot.after_mark_slot_a_passed",
+        )
+
+        target_slot = other_slot(booted.slot)
+        target_rec = state.slots[target_slot]
+        if target_rec.status != "written":
+            reason = (
+                f"refusing to arm slot {target_slot!r}: status is {target_rec.status!r}, "
+                "expected 'written'"
+            )
+            self._record_first_boot_failure(
+                slot=booted.slot,
+                release=running_release,
+                mark=mark,
+                failed_check="slot_not_written",
+                reason=reason,
+            )
+            return {
+                "result": "failed",
+                "slot": booted.slot,
+                "failed_check": "slot_not_written",
+                "reason": reason,
+            }
+
+        try:
+            arm_res = self._arm_trial(
+                running_slot=booted.slot,
                 target_slot=target_slot,
                 state=state,
                 trial_kind="update",
+                provisioned_mark=mark,
             )
+        except SlotRefusalError as exc:
+            target_state: ProvisionedState = (
+                "trial_unconfirmed" if exc.code == "boot_arm_failed" else "failed"
+            )
+            self._record_first_boot_failure(
+                slot=booted.slot,
+                release=running_release,
+                mark=mark,
+                failed_check=exc.code,
+                reason=str(exc),
+                target_state=target_state,
+            )
+            return {
+                "result": "failed",
+                "slot": booted.slot,
+                "failed_check": exc.code,
+                "reason": str(exc),
+            }
+        except OSError as exc:
+            self._record_first_boot_failure(
+                slot=booted.slot,
+                release=running_release,
+                mark=mark,
+                failed_check="arm_io_error",
+                reason=str(exc),
+            )
+            return {
+                "result": "failed",
+                "slot": booted.slot,
+                "failed_check": "arm_io_error",
+                "reason": str(exc),
+            }
+
+        return {"result": "trial_armed", **arm_res}
 
     def rollback(self) -> dict[str, Any]:
         """Arm a trial of the other slot if previously confirmed, same schema head, not legacy."""
         with self._acquire_lock(wait_timeout_s=None):
             running_slot, state = self._require_confirmed_running_slot()
+            self._require_no_provisioned_mark(op="rollback")
             target_slot = other_slot(running_slot)
             target_rec = state.slots[target_slot]
 
@@ -1541,6 +1978,26 @@ class SlotSwitcher:
                                 trial_id=log_trial_id,
                             )
                         self._hit_kill_hook("guard.after_recovery_log_before_state")
+                    if decision.action in (
+                        "trial_never_started",
+                        "trial_fallback",
+                    ) and provisioned_mark_exists(self._cfg.provisioned_path):
+                        with contextlib.suppress(ProvisionedMarkError):
+                            fb_mark = read_provisioned_mark(self._cfg.provisioned_path)
+                            if fb_mark is not None:
+                                fb_mark.state = "trial_unconfirmed"
+                                fb_mark.failed_check = decision.action
+                                fb_mark.failure_reason = decision.reason
+                                fb_mark.failed_at = now_iso
+                                fb_mark.trial_id = log_trial_id
+                                fb_mark.updated_at = now_iso
+                                write_provisioned_mark_durable(
+                                    self._cfg.provisioned_path,
+                                    fb_mark,
+                                    kill_hook=self._kill_hook,
+                                    before_point="guard.before_mark_trial_unconfirmed",
+                                    after_point="guard.after_mark_trial_unconfirmed",
+                                )
                     if decision.new_confirmed_slot is not None:
                         state.confirmed_slot = decision.new_confirmed_slot
                         rec = state.slots[decision.new_confirmed_slot]
@@ -1674,6 +2131,13 @@ class SlotSwitcher:
             slot_rec.schema_head if slot_rec is not None else None
         ) or self._running_schema_head()
         boot_wall_s = pending.boot_wall_s if pending is not None else time.time() - 5.0
+        if (
+            data_mounted
+            and provisioned_mark_exists(self._cfg.provisioned_path)
+            and not self._is_clock_synced()
+            and self._now_utc().timestamp() < boot_wall_s
+        ):
+            boot_wall_s = 0.0
         pre_recorders = pending.recorders if pending is not None else {}
         recorders_known = pending.recorders_known if pending is not None else False
         refused_reason = pending.confirm_refused_reason if pending is not None else None

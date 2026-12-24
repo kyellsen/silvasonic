@@ -38,6 +38,10 @@ REQUIRED_ENABLED_UNITS: dict[str, tuple[str, ...]] = {
     "silvasonic-slot-outer-deadline.timer": ("sysinit.target.wants",),
 }
 
+#: Optional first-boot acceptance unit validated when present in a slot root (ADR-0057 ND5).
+#: Deliberately excluded from :data:`REQUIRED_SLOT_UNITS` so pre-ND5 slots remain armable.
+FIRST_BOOT_UNIT = "silvasonic-slot-first-boot.service"
+
 _UNIT_SEARCH_DIRS: tuple[str, ...] = (
     "etc/systemd/system",
     "usr/lib/systemd/system",
@@ -246,5 +250,38 @@ def validate_slot_root_units(slot_root: Path) -> list[str]:
                 f"unit {unit_name} is not enabled (missing wants symlink in "
                 f"{' or '.join(wants_dirs)})"
             )
+
+    # Optional first-boot unit (ADR-0057 §2.6, ND5): validated when present in the target root.
+    fb_path, _fb_err = _resolve_unit_path(slot_root, FIRST_BOOT_UNIT)
+    if fb_path is not None:
+        try:
+            fb_raw = fb_path.read_text(encoding="utf-8")
+        except OSError as exc:
+            issues.append(f"cannot read unit {FIRST_BOOT_UNIT}: {exc}")
+        else:
+            if not fb_raw.strip():
+                issues.append(f"unit {FIRST_BOOT_UNIT} is empty")
+            else:
+                fb_sections = _merge_dropins(
+                    slot_root, FIRST_BOOT_UNIT, _parse_unit_sections(fb_raw)
+                )
+                fb_unit_sec = fb_sections.get("Unit", {})
+
+                fb_before_tokens: list[str] = []
+                for val in fb_unit_sec.get("Before", ()):
+                    fb_before_tokens.extend(val.split())
+                for tok in fb_before_tokens:
+                    if any(tok.startswith(pfx) for pfx in _FORBIDDEN_BEFORE_PREFIXES):
+                        issues.append(
+                            f"unit {FIRST_BOOT_UNIT} orders Before={tok} "
+                            "(forbidden before Recorder)"
+                        )
+
+                fb_failure_actions = [v.lower() for v in fb_unit_sec.get("FailureAction", ())]
+                if fb_failure_actions and fb_failure_actions[-1] not in ("", "none"):
+                    issues.append(
+                        f"first-boot unit {FIRST_BOOT_UNIT} must not set FailureAction= "
+                        f"(got {fb_failure_actions[-1]!r})"
+                    )
 
     return issues

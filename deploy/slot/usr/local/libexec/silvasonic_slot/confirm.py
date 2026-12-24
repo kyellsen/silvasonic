@@ -607,8 +607,9 @@ def run_confirmation(
     confirm_refused_reason: str | None = None,
     recording_timeout_s: float = DEFAULT_RECORDING_TIMEOUT_S,
     confirm_timeout_s: float = DEFAULT_CONFIRM_TIMEOUT_S,
+    expected_recording_count: int | None = None,
 ) -> ConfirmationOutcome:
-    """Run Check 1 (recording again) and Check 2 (station health) for a trial boot."""
+    """Run Check 1 (recording again or expected count) and Check 2 (station health)."""
     # Both time limits count from the same start moment after local-fs.target (ADR §5.5, F14b).
     start_monotonic = time.monotonic()
 
@@ -633,68 +634,137 @@ def run_confirmation(
             ok=False, reason=f"partition topology invalid: {topo_reason}", failed_check="topology"
         )
 
-    # Check 1: Recording again within 120 s (or Recorder wait + 60 s), counted from
-    # start_monotonic as ONE shared limit across all Recorders (ADR §5.5, F14a, R4 F1, R5 G1).
+    # Check 1: Recording again (trial boot) or expected recording count (first boot, ADR-0057 §2.6)
+    # within 120 s (or Recorder wait + 60 s), counted from start_monotonic (ADR §5.5, F14a).
     rc = load_recorder_check()
-    known = recorders_known if recorders_known is not None else bool(pre_switch_recorders)
     check1_note: str | None = None
-    if known:
-        instances = sorted(pre_switch_recorders.keys())
-        if not instances:
-            check1_note = "no Recorders were recording before switch; Check 1 skipped"
+    if expected_recording_count is not None:
+        if expected_recording_count == 0:
+            check1_note = "microphones_expected=0; Check 1 skipped"
+        else:
+            while True:
+                instances = sorted(env.list_recorder_instances())
+                eff_timeout = compute_recording_timeout_s(
+                    recording_timeout_s,
+                    [env.recorder_config_path(inst) for inst in instances],
+                )
+                recording_instances: list[str] = []
+                non_recording: dict[str, str] = {}
+                for inst in instances:
+                    unit = f"silvasonic-recorder@{inst}.service"
+                    if not env.is_unit_active(unit):
+                        non_recording[inst] = "unit_not_active"
+                        continue
+                    pid = env.unit_main_pid(unit)
+                    exe = env.read_proc_exe(pid)
+                    if not env.exe_in_release(exe, expected_release):
+                        non_recording[inst] = f"exe_outside_release (pid={pid}, exe={exe!r})"
+                        continue
+                    doc, st, err = env.read_and_validate_status(
+                        env.recorder_status_path(inst), inst
+                    )
+                    if doc is None or st is None:
+                        non_recording[inst] = err or "status_invalid"
+                        continue
+                    ts_val = float(doc["timestamp"])
+                    if not (ts_val >= boot_wall_s - 2.0 or st.st_mtime >= boot_wall_s - 2.0):
+                        non_recording[inst] = "status_stale"
+                        continue
+                    ok, rec_reason, _obs = rc.evaluate_recorder_status(
+                        doc,
+                        expected_release=expected_release,
+                        switch_wall_s=boot_wall_s,
+                        before=None,
+                    )
+                    if ok:
+                        recording_instances.append(inst)
+                    else:
+                        non_recording[inst] = rec_reason
+
+                if len(recording_instances) >= expected_recording_count:
+                    check1_note = (
+                        f"first-boot: {len(recording_instances)}/{expected_recording_count} "
+                        f"Recorders recording ({', '.join(recording_instances)})"
+                    )
+                    break
+
+                if time.monotonic() >= start_monotonic + eff_timeout:
+                    if non_recording:
+                        detail = "; ".join(
+                            f"{inst}={reason}" for inst, reason in sorted(non_recording.items())
+                        )
+                    else:
+                        detail = "no recorder instances"
+                    return ConfirmationOutcome(
+                        ok=False,
+                        reason=(
+                            f"first-boot check 1 failed: expected {expected_recording_count} "
+                            f"recording Recorder(s), found {len(recording_instances)} ({detail})"
+                        ),
+                        failed_check="check1_recorder",
+                    )
+                env.poll_sleep()
     else:
-        # Not known (guard rebuilt state or older state.json): demand every configured
-        # Recorder whose unit is switched on (active or failed).
-        switched_on = {
-            inst
-            for inst in env.list_recorder_instances()
-            if env.is_unit_active(f"silvasonic-recorder@{inst}.service")
-            or env.unit_status(f"silvasonic-recorder@{inst}.service")[0] == "failed"
-        }
-        instances = sorted(set(pre_switch_recorders.keys()) | switched_on)
-    ordered_instances = sorted(
-        (
+        known = recorders_known if recorders_known is not None else bool(pre_switch_recorders)
+        if known:
+            instances = sorted(pre_switch_recorders.keys())
+            if not instances:
+                check1_note = "no Recorders were recording before switch; Check 1 skipped"
+        else:
+            # Not known (guard rebuilt state or older state.json): demand every configured
+            # Recorder whose unit is switched on (active or failed).
+            switched_on = {
+                inst
+                for inst in env.list_recorder_instances()
+                if env.is_unit_active(f"silvasonic-recorder@{inst}.service")
+                or env.unit_status(f"silvasonic-recorder@{inst}.service")[0] == "failed"
+            }
+            instances = sorted(set(pre_switch_recorders.keys()) | switched_on)
+        ordered_instances = sorted(
             (
-                compute_recording_timeout_s(recording_timeout_s, [env.recorder_config_path(inst)]),
-                inst,
-            )
-            for inst in instances
-        ),
-        key=lambda item: (item[0], item[1]),
-    )
-    for eff_timeout, inst in ordered_instances:
-        before_raw = pre_switch_recorders.get(inst)
-        before_state = (
-            rc.PreSwitchRecorderState(
-                state=before_raw.get("state"),
-                reason=before_raw.get("reason"),
-            )
-            if isinstance(before_raw, dict)
-            else None
+                (
+                    compute_recording_timeout_s(
+                        recording_timeout_s, [env.recorder_config_path(inst)]
+                    ),
+                    inst,
+                )
+                for inst in instances
+            ),
+            key=lambda item: (item[0], item[1]),
         )
-        remaining_s = max(0.0, start_monotonic + eff_timeout - time.monotonic())
-        ok, rec_reason, _rec_ts, _obs = rc.verify_recorder_after_switch(
-            unit=f"silvasonic-recorder@{inst}.service",
-            instance_id=inst,
-            status_path=env.recorder_status_path(inst),
-            expected_release=expected_release,
-            before_mtime_ns=0,
-            switch_wall_s=boot_wall_s,
-            timeout_s=remaining_s,
-            is_unit_active=env.is_unit_active,
-            unit_main_pid=env.unit_main_pid,
-            read_proc_exe=env.read_proc_exe,
-            exe_in_release=env.exe_in_release,
-            read_and_validate_status=env.read_and_validate_status,
-            before_state=before_state,
-            poll_sleep=env.poll_sleep,
-        )
-        if not ok:
-            return ConfirmationOutcome(
-                ok=False,
-                reason=f"recorder {inst} check 1 failed: {rec_reason}",
-                failed_check="check1_recorder",
+        for eff_timeout, inst in ordered_instances:
+            before_raw = pre_switch_recorders.get(inst)
+            before_state = (
+                rc.PreSwitchRecorderState(
+                    state=before_raw.get("state"),
+                    reason=before_raw.get("reason"),
+                )
+                if isinstance(before_raw, dict)
+                else None
             )
+            remaining_s = max(0.0, start_monotonic + eff_timeout - time.monotonic())
+            ok, rec_reason, _rec_ts, _obs = rc.verify_recorder_after_switch(
+                unit=f"silvasonic-recorder@{inst}.service",
+                instance_id=inst,
+                status_path=env.recorder_status_path(inst),
+                expected_release=expected_release,
+                before_mtime_ns=0,
+                switch_wall_s=boot_wall_s,
+                timeout_s=remaining_s,
+                is_unit_active=env.is_unit_active,
+                unit_main_pid=env.unit_main_pid,
+                read_proc_exe=env.read_proc_exe,
+                exe_in_release=env.exe_in_release,
+                read_and_validate_status=env.read_and_validate_status,
+                before_state=before_state,
+                poll_sleep=env.poll_sleep,
+            )
+            if not ok:
+                return ConfirmationOutcome(
+                    ok=False,
+                    reason=f"recorder {inst} check 1 failed: {rec_reason}",
+                    failed_check="check1_recorder",
+                )
 
     # Check 2: Everything else within confirm_timeout_s counted from start_monotonic (F14b).
     deadline = start_monotonic + confirm_timeout_s

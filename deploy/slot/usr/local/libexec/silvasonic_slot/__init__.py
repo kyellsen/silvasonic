@@ -6,7 +6,7 @@ inside every A/B slot image.
 
 from __future__ import annotations
 
-from . import autoboot, boot, bundle, cli, confirm, guard, state, switcher, units
+from . import autoboot, boot, bundle, cli, confirm, guard, provisioned, state, switcher, units
 
 __all__ = [
     "autoboot",
@@ -15,6 +15,7 @@ __all__ = [
     "cli",
     "confirm",
     "guard",
+    "provisioned",
     "state",
     "switcher",
     "units",

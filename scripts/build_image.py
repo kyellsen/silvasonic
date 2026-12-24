@@ -1815,6 +1815,8 @@ def apply_overlay_trees(
             for fname in sorted(filenames):
                 src = cur / fname
                 rel = (rel_dir / fname).as_posix()
+                if rel == "README.md":
+                    continue
                 dest = root / rel
                 if dest.is_symlink() or dest.exists():
                     dest.unlink()
