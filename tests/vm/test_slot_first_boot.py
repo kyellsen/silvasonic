@@ -1,0 +1,319 @@
+"""VM rehearsal cases N1 and N9 for first-boot acceptance and slot-B trial (ADR-0057 §2.10, ND5).
+
+Exercises ``silvasonic-slot-first-boot.service`` and ``/data/update/provisioned.json``
+on the Pi 5 firmware stand-in VM rig (`tests/vm/`):
+
+- **N1 (ND5 scope):** A two-slot disk (slot A confirmed, slot B written with the
+  same verified image) carrying ``/data/update/provisioned.json`` boots plainly
+  into slot A, passes local first-boot acceptance with the virtual USB
+  microphone recording, arms slot B once through the update path, confirms and
+  commits slot B, and removes ``provisioned.json`` leaving both slots confirmed.
+  Control (mark omitted): no first-boot acceptance runs and slot B is never
+  tried. *(Blank-disk layout across the four card/SSD sizes from ND3 and fleet
+  server ``prepared`` / ``software.slot`` checks join in ND8.)*
+- **N9 (ND5 scope):** On a provisioned disk whose Recorder unit is masked,
+  ``silvasonic-slot-first-boot.service`` fails cleanly and the guest does NOT
+  reboot within both acceptance limits plus 60 s, the mark records failure,
+  ``silvasonic-slot status`` reports it in one line, and unmasking the Recorder
+  followed by ``silvasonic-slot activate`` completes the slot-B trial and
+  removes the mark. Seeded-fault control: giving
+  ``silvasonic-slot-first-boot.service`` ``FailureAction=reboot`` causes the
+  guest to reboot in a loop. *(Console display joins in ND7/ND8.)*
+
+Requires KVM and prepared slot rehearsal images (``just build-vm-slots``).
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import pytest
+from silvasonic.test_utils.station_vm import (
+    DEFAULT_SLOT_DISK_LAYOUT,
+    PreparedSlotRehearsal,
+    SlotRehearsalVm,
+    assemble_ab_slot_disk,
+    build_data_partition_image,
+    inject_root_files,
+    read_ext4_file_optional,
+)
+
+pytestmark = pytest.mark.vm
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_PERSISTENCE_TSV = _REPO_ROOT / "deploy" / "image" / "persistence.tsv"
+
+
+def _render_first_boot_vm_dropin(
+    *,
+    arch: str,
+    platform: str,
+    recording_timeout_s: int | None = None,
+    confirm_timeout_s: int | None = None,
+    failure_action: str | None = None,
+) -> bytes:
+    """Render ``90-vm.conf`` for ``silvasonic-slot-first-boot.service`` in the VM guest."""
+    lines: list[str] = []
+    if failure_action is not None:
+        lines.extend(["[Unit]", f"FailureAction={failure_action}"])
+    env_parts = [f"SILVASONIC_SLOT_PLATFORM={platform}"]
+    if arch != "arm64":
+        env_parts.insert(0, "SILVASONIC_SLOT_DT_ROOT=/run/silvasonic-dt")
+    if recording_timeout_s is not None:
+        env_parts.append(f"SILVASONIC_SLOT_RECORDING_TIMEOUT_S={recording_timeout_s}")
+    if confirm_timeout_s is not None:
+        env_parts.append(f"SILVASONIC_SLOT_CONFIRM_TIMEOUT_S={confirm_timeout_s}")
+    lines.extend(["[Service]", f"Environment={' '.join(env_parts)}"])
+    if arch != "arm64":
+        lines.append("ExecCondition=")
+        lines.append(
+            "ExecCondition=/usr/bin/sh -c "
+            "'test \"$(od -An -tx1 -N4 /run/silvasonic-dt/chosen/bootloader/tryboot "
+            '2>/dev/null | tr -d " \\n")" != "00000001"\''
+        )
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+def _build_provisioned_vm_disk(
+    slot_rehearsal: PreparedSlotRehearsal,
+    work_dir: Path,
+    *,
+    disk_name: str,
+    with_mark: bool = True,
+    microphones_expected: int = 1,
+    recording_timeout_s: int | None = None,
+    confirm_timeout_s: int | None = None,
+    mask_recorder_on_slot_a: bool = False,
+    first_boot_failure_action: str | None = None,
+) -> Path:
+    """Assemble a two-slot VM disk matching ADR-0057 §2.5 (slot A confirmed, slot B written)."""
+    work_dir.mkdir(parents=True, exist_ok=True)
+    host_keys_dir = slot_rehearsal.rehearsal_dir / "host-keys"
+    data_img = build_data_partition_image(
+        work_dir / f"{disk_name}.data.img",
+        size_mib=DEFAULT_SLOT_DISK_LAYOUT.data_mib,
+        persistence_path=_PERSISTENCE_TSV,
+        ssh_login_pub=slot_rehearsal.ssh_public_key,
+        host_keys_dir=host_keys_dir,
+        slot_a_meta=slot_rehearsal.image_a,
+        slot_b_meta=slot_rehearsal.image_a,
+        machine_id=slot_rehearsal.machine_id,
+        hostname=slot_rehearsal.hostname,
+    )
+    disk = assemble_ab_slot_disk(
+        work_dir / f"{disk_name}.raw",
+        boot_a_img=slot_rehearsal.image_a.boot_img,
+        root_a_img=slot_rehearsal.image_a.root_img,
+        data_img=data_img,
+        boot_b_img=slot_rehearsal.image_a.boot_img,
+        root_b_img=slot_rehearsal.image_a.root_img,
+        default_partition=3,
+        trial_partition=4,
+        layout=DEFAULT_SLOT_DISK_LAYOUT,
+    )
+
+    dropin_bytes = _render_first_boot_vm_dropin(
+        arch=slot_rehearsal.arch,
+        platform=slot_rehearsal.platform,
+        recording_timeout_s=recording_timeout_s,
+        confirm_timeout_s=confirm_timeout_s,
+        failure_action=first_boot_failure_action,
+    )
+    dropin_path = "/etc/systemd/system/silvasonic-slot-first-boot.service.d/90-vm.conf"
+    for root_part in ("root-a", "root-b"):
+        extra_symlinks: list[tuple[str, str]] = []
+        if root_part == "root-a" and mask_recorder_on_slot_a:
+            extra_symlinks.append(("/etc/systemd/system/silvasonic-recorder@.service", "/dev/null"))
+        inject_root_files(
+            disk,
+            root_part,
+            files={dropin_path: dropin_bytes},
+            symlinks=extra_symlinks,
+        )
+
+    if with_mark:
+        mark_payload = (
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "microphones_expected": microphones_expected,
+                    "state": "pending",
+                },
+                indent=2,
+            )
+            + "\n"
+        ).encode("utf-8")
+        inject_root_files(
+            disk,
+            "data",
+            files={"/update/provisioned.json": mark_payload},
+            modes={"/update/provisioned.json": 0o600},
+        )
+    return disk
+
+
+@pytest.mark.timeout(600)
+def test_case_n1_first_boot_accepts_tries_slot_b_and_control_without_mark(
+    slot_rehearsal: PreparedSlotRehearsal,
+    open_rehearsal_vm: Callable[..., SlotRehearsalVm],
+    tmp_path: Path,
+) -> None:
+    """Case N1 (ADR-0057 §2.10, ND5): first boot confirms both slots; no-mark control stays on A."""
+    # Positive proof: with update/provisioned.json, slot A passes acceptance and arms slot B once.
+    disk_ok = _build_provisioned_vm_disk(
+        slot_rehearsal,
+        tmp_path / "n1-positive",
+        disk_name="n1-ok",
+        with_mark=True,
+        microphones_expected=1,
+    )
+    vm = open_rehearsal_vm(disk_ok, case_name="case-n1-positive")
+    plan_a = vm.start(boot_timeout=180.0, wait_ssh=False, wait_systemd=False)
+    assert (plan_a.partition_index, plan_a.tryboot) == (3, False)
+
+    # First boot passes on slot A and reboots into slot B via `reboot '0 tryboot'`.
+    rec_a = vm.wait_for_exit(timeout=240.0)
+    assert rec_a.exit_kind == "guest_reset", rec_a
+
+    # Second boot MUST be a one-shot trial of slot B.
+    plan_b = vm.start(boot_timeout=180.0, wait_systemd=True)
+    assert (plan_b.partition_index, plan_b.tryboot) == (4, True)
+
+    status_b = vm.wait_for_trial_confirmation(timeout=180.0)
+    assert status_b["confirmed_slot"] == "b"
+    assert status_b["autoboot_default_slot"] == "b"
+    assert status_b["slots"]["a"]["confirmed_once"] is True
+    assert status_b["slots"]["b"]["confirmed_once"] is True
+    assert "first_boot" not in status_b
+    vm.wait_for_recorder_segment_after_boot(timeout=120.0)
+    vm.shutdown(timeout=60.0)
+
+    # Mark is removed on data partition after commit.
+    assert read_ext4_file_optional(disk_ok, "data", "/update/provisioned.json") is None
+
+    # Control (ADR-0057 §2.10 N1): mark not written -> no acceptance runs and slot B is never tried.
+    disk_ctrl = _build_provisioned_vm_disk(
+        slot_rehearsal,
+        tmp_path / "n1-control",
+        disk_name="n1-no-mark",
+        with_mark=False,
+    )
+    vm_ctrl = open_rehearsal_vm(disk_ctrl, case_name="case-n1-ctrl-no-mark")
+    plan_ctrl = vm_ctrl.start(boot_timeout=180.0, wait_systemd=True)
+    assert (plan_ctrl.partition_index, plan_ctrl.tryboot) == (3, False)
+    vm_ctrl.wait_for_recorder_segment_after_boot(timeout=120.0)
+    res_unit = vm_ctrl.exec(
+        ["systemctl", "show", "silvasonic-slot-first-boot.service", "--property=ConditionResult"],
+        check=True,
+    )
+    assert "ConditionResult=no" in res_unit.stdout
+    st_ctrl: dict[str, Any] = vm_ctrl.slot_status()
+    assert st_ctrl["booted_slot"] == "a"
+    assert st_ctrl["confirmed_slot"] == "a"
+    assert st_ctrl["slots"]["b"]["confirmed_once"] is False
+    vm_ctrl.shutdown(timeout=60.0)
+
+
+@pytest.mark.timeout(600)
+def test_case_n9_masked_recorder_fails_without_reboot_loop_and_seeded_fault(
+    slot_rehearsal: PreparedSlotRehearsal,
+    open_rehearsal_vm: Callable[..., SlotRehearsalVm],
+    tmp_path: Path,
+) -> None:
+    """Case N9 (ADR-0057 §2.10, ND5): masked Recorder -> no reboot; FailureAction=reboot reboots."""
+    # Bounded limits (20 s Check 1, 30 s Check 2) so both limits + 60 s dwell fit in the timeout.
+    rec_limit_s = 20
+    confirm_limit_s = 30
+    dwell_after_limits_s = 60.0
+
+    disk_n9 = _build_provisioned_vm_disk(
+        slot_rehearsal,
+        tmp_path / "n9-positive",
+        disk_name="n9-masked-recorder",
+        with_mark=True,
+        microphones_expected=1,
+        recording_timeout_s=rec_limit_s,
+        confirm_timeout_s=confirm_limit_s,
+        mask_recorder_on_slot_a=True,
+    )
+    vm = open_rehearsal_vm(disk_n9, case_name="case-n9-masked-recorder")
+    plan_a = vm.start(boot_timeout=180.0, wait_systemd=False)
+    assert (plan_a.partition_index, plan_a.tryboot) == (3, False)
+
+    # Wait for first-boot unit to fail on masked Recorder.
+    deadline = time.monotonic() + rec_limit_s + confirm_limit_s + 60.0
+    unit_state = ""
+    while time.monotonic() < deadline:
+        proc = vm.exec(
+            ["systemctl", "show", "silvasonic-slot-first-boot.service", "--property=ActiveState"],
+            check=False,
+        )
+        unit_state = proc.stdout.strip()
+        if unit_state == "ActiveState=failed":
+            break
+        time.sleep(2.0)
+    assert unit_state == "ActiveState=failed", unit_state
+
+    # Capture boot_id and prove the guest does NOT reboot across both limits + 60 s more.
+    boot_id_before = vm.exec(["cat", "/proc/sys/kernel/random/boot_id"], check=True).stdout.strip()
+    time.sleep(confirm_limit_s + dwell_after_limits_s)
+    boot_id_after = vm.exec(["cat", "/proc/sys/kernel/random/boot_id"], check=True).stdout.strip()
+    assert boot_id_after == boot_id_before, "guest rebooted after failed first-boot acceptance"
+
+    # Mark records failure, log names check1_recorder, and status says it in one line.
+    mark_doc = json.loads(vm.exec(["cat", "/data/update/provisioned.json"], check=True).stdout)
+    assert mark_doc["state"] == "failed"
+    assert mark_doc["failed_check"] == "check1_recorder"
+
+    plain_status = vm.slot_cmd("status", json_output=False, check=True).stdout
+    fb_lines = [ln for ln in plain_status.splitlines() if ln.startswith("first_boot:")]
+    assert len(fb_lines) == 1, plain_status
+    assert "failed" in fb_lines[0] and "check1_recorder" in fb_lines[0]
+
+    # Shut down, unmask the Recorder on root-a, boot plainly: first-boot MUST NOT re-arm by
+    # itself; operator `silvasonic-slot activate` completes slot B and removes the mark.
+    vm.shutdown(timeout=60.0)
+    inject_root_files(
+        disk_n9,
+        "root-a",
+        removals=["/etc/systemd/system/silvasonic-recorder@.service"],
+    )
+    plan_a2 = vm.start(boot_timeout=180.0, wait_systemd=True)
+    assert (plan_a2.partition_index, plan_a2.tryboot) == (3, False)
+    vm.wait_for_recorder_segment_after_boot(timeout=120.0)
+    assert vm.slot_status()["booted_slot"] == "a"
+    vm.slot_cmd("activate", timeout=180.0, check=True)
+    assert vm.wait_for_exit(timeout=120.0).exit_kind == "guest_reset"
+
+    plan_b = vm.start(boot_timeout=180.0, wait_systemd=True)
+    assert (plan_b.partition_index, plan_b.tryboot) == (4, True)
+    status_b = vm.wait_for_trial_confirmation(timeout=180.0)
+    assert status_b["confirmed_slot"] == "b"
+    assert status_b["slots"]["a"]["confirmed_once"] is True
+    assert status_b["slots"]["b"]["confirmed_once"] is True
+    vm.shutdown(timeout=60.0)
+    assert read_ext4_file_optional(disk_n9, "data", "/update/provisioned.json") is None
+
+    # Seeded-fault control (R2 / N9): giving silvasonic-slot-first-boot.service FailureAction=reboot
+    # causes systemd to reboot the guest on first-boot failure instead of staying up on slot A.
+    disk_fault = _build_provisioned_vm_disk(
+        slot_rehearsal,
+        tmp_path / "n9-seeded-fault",
+        disk_name="n9-failure-action-reboot",
+        with_mark=True,
+        microphones_expected=1,
+        recording_timeout_s=rec_limit_s,
+        confirm_timeout_s=confirm_limit_s,
+        mask_recorder_on_slot_a=True,
+        first_boot_failure_action="reboot",
+    )
+    vm_fault = open_rehearsal_vm(disk_fault, case_name="case-n9-ctrl-failure-action-reboot")
+    plan_f1 = vm_fault.start(boot_timeout=180.0, wait_ssh=False, wait_systemd=False)
+    assert (plan_f1.partition_index, plan_f1.tryboot) == (3, False)
+    rec_f1 = vm_fault.wait_for_exit(timeout=180.0)
+    assert rec_f1.exit_kind == "guest_reset", rec_f1
+    vm_fault.close()
