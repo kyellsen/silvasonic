@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""Silvasonic workstation station-provisioning CLI (ADR-0057, package ND2).
+
+Standard library only (Python 3.12+). Currently implements ``check <batch>``;
+disk writing (ND3) and fleet operations (ND4) build on these modules.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+# Allow invoking ``python3 deploy/provision/provision.py`` from any working directory.
+_SELF_DIR = Path(__file__).resolve().parent
+if str(_SELF_DIR) not in sys.path:
+    sys.path.insert(0, str(_SELF_DIR))
+
+from _provision import DEFAULT_KEYRING_PATH, batch, bundle_cache  # noqa: E402
+from _provision.secrets import SecretRedactor  # noqa: E402
+
+EXIT_OK = 0
+EXIT_ERROR = 1
+EXIT_USAGE = 2
+
+
+def _cmd_check(args: argparse.Namespace, *, redactor: SecretRedactor) -> int:
+    batch_path = Path(args.batch)
+    cache_dir = Path(args.cache_dir) if args.cache_dir is not None else None
+    model_cache = Path(args.model_cache) if args.model_cache is not None else None
+    keyring_path = Path(args.keyring) if args.keyring is not None else DEFAULT_KEYRING_PATH
+
+    # Pass 1: syntax, keys, secrets, structural validation (all errors at once).
+    spec, issues = batch.parse_and_validate_batch(batch_path)
+
+    # Also check ledger state if ledger module is present and file exists.
+    ledger_used_names: set[str] = set()
+    ledger_used_hosts: set[str] = set()
+    ledger_error: str | None = None
+    try:
+        from _provision import ledger as ledger_mod
+    except ImportError:
+        ledger_mod = None
+
+    if ledger_mod is not None:
+        lp = ledger_mod.ledger_path_for_batch(batch_path)
+        if lp.exists() or lp.is_symlink():
+            try:
+                events = ledger_mod.read_ledger(lp)
+                for ev in events:
+                    if ev.event in {"written", "enrolled", "delivered", "retired"}:
+                        ledger_used_names.add(ev.name)
+                        ledger_used_hosts.add(ev.host)
+            except ledger_mod.LedgerError as exc:
+                ledger_error = redactor.redact(str(exc))
+
+    prepared: bundle_cache.PreparedBundle | None = None
+    bundle_error: str | None = None
+
+    # Attempt bundle verification whenever the batch file points to an existing bundle path,
+    # even if other fields had errors, so release-aware checks can report everything together.
+    candidate_bundle: Path | None = spec.bundle_path if spec is not None else None
+    candidate_sha: str | None = spec.bundle_sha256 if spec is not None else None
+    if candidate_bundle is not None:
+        try:
+            prepared = bundle_cache.prepare_bundle_and_models(
+                candidate_bundle,
+                expected_sha256=candidate_sha,
+                keyring_path=keyring_path,
+                cache_dir=cache_dir,
+                model_source_cache=model_cache,
+                redactor=redactor,
+            )
+        except bundle_cache.BundleCheckError as exc:
+            bundle_error = redactor.redact(str(exc))
+
+    # Pass 2: re-validate with release profiles, max_microphones, and ledger uniqueness.
+    if prepared is not None or ledger_used_names or ledger_used_hosts:
+        spec, issues = batch.parse_and_validate_batch(
+            batch_path,
+            known_profiles=prepared.profile_slugs if prepared is not None else None,
+            max_microphones=prepared.max_microphones if prepared is not None else None,
+            ledger_used_names=ledger_used_names or None,
+            ledger_used_hosts=ledger_used_hosts or None,
+        )
+
+    all_errors: list[str] = [redactor.redact(i.format_line(batch_path)) for i in issues]
+    if bundle_error is not None:
+        all_errors.append(f"{batch_path}: [bundle] {bundle_error}")
+    if ledger_error is not None:
+        all_errors.append(f"{batch_path}: [ledger] {ledger_error}")
+
+    if all_errors or spec is None or prepared is None:
+        if args.json:
+            payload: dict[str, Any] = {
+                "ok": False,
+                "batch": str(batch_path),
+                "issues": [
+                    {
+                        "line": i.line,
+                        "field": i.field,
+                        "code": i.code,
+                        "message": redactor.redact(i.message),
+                    }
+                    for i in issues
+                ],
+                "bundle_error": bundle_error,
+                "ledger_error": ledger_error,
+            }
+            print(redactor.redact(json.dumps(payload, indent=2, sort_keys=True)))
+        else:
+            for line in all_errors:
+                print(line, file=sys.stderr)
+        return EXIT_ERROR
+
+    summary: dict[str, Any] = {
+        "ok": True,
+        "batch_id": spec.batch_id,
+        "group": spec.group,
+        "update_channel": spec.update_channel,
+        "bundle_release": prepared.bundle_manifest.release,
+        "bundle_sha256": prepared.bundle_manifest.bundle_sha256,
+        "cert_not_after": prepared.cert_not_after.isoformat().replace("+00:00", "Z"),
+        "models_verified": len(prepared.release_models),
+        "station_count": len(spec.stations),
+        "stations": [{"name": st.name, "host": st.host} for st in spec.stations],
+    }
+    if args.json:
+        print(redactor.redact(json.dumps(summary, indent=2, sort_keys=True)))
+    else:
+        print(
+            f"OK: batch {spec.batch_id} ({len(spec.stations)} station(s), "
+            f"release {prepared.bundle_manifest.release}, "
+            f"{len(prepared.release_models)} model(s) verified)"
+        )
+    return EXIT_OK
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build the ``provision.py`` CLI argument parser."""
+    parser = argparse.ArgumentParser(
+        prog="provision.py",
+        description="Silvasonic workstation station provisioning tool (ADR-0057).",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_check = sub.add_parser(
+        "check",
+        help="Validate a batch file, verify its bundle and models, and check its ledger.",
+    )
+    p_check.add_argument("batch", help="Path to the TOML batch file.")
+    p_check.add_argument(
+        "--keyring",
+        default=None,
+        help="Slot signing keyring PEM path (default: deploy/image/keyring/slot-keyring.pem).",
+    )
+    p_check.add_argument(
+        "--cache-dir",
+        default=None,
+        help="Workstation cache directory for unpacked bundle images and models.",
+    )
+    p_check.add_argument(
+        "--model-cache",
+        default=None,
+        help="Optional local directory of pre-downloaded model files or archives.",
+    )
+    p_check.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON output.",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entrypoint."""
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    redactor = SecretRedactor()
+    try:
+        if args.command == "check":
+            return _cmd_check(args, redactor=redactor)
+        parser.error(f"unknown command: {args.command}")
+    except Exception as exc:
+        print(f"error: {redactor.redact(str(exc))}", file=sys.stderr)
+        return EXIT_ERROR
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
