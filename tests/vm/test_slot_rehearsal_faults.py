@@ -1265,13 +1265,49 @@ def test_case_05b_adr0056_mid_migration_cut_and_controls(
         assert exit_cut.exit_kind == "power_cut", (stage, exit_cut)
 
         # L3: snapshot post-commit cut disk BEFORE recovery to run both ADR-0056 §6.3 controls!
+        d_cut_nr = tmp_path / "c5b-after-commit-ctrl-norec.raw"
+        d_cut_nj = tmp_path / "c5b-after-commit-ctrl-nojrn.raw"
         if stage == "migrate.after_commit":
-            d_cut_nr = create_case_disk(
-                disk_cut, tmp_path / "c5b-after-commit-ctrl-norec.raw", writable_raw=True
-            )
-            d_cut_nj = create_case_disk(
-                disk_cut, tmp_path / "c5b-after-commit-ctrl-nojrn.raw", writable_raw=True
-            )
+            create_case_disk(disk_cut, d_cut_nr, writable_raw=True)
+            create_case_disk(disk_cut, d_cut_nj, writable_raw=True)
+
+        plan_rec = vm_cut.start(boot_timeout=180.0, wait_systemd=True)
+        assert (plan_rec.partition_index, plan_rec.tryboot) == (3, False)
+        db_rec = _read_db_info(vm_cut)
+        assert db_rec["integrity"] == "ok", (stage, db_rec)
+        assert db_rec["user_version"] == base_schema, (stage, db_rec)
+        assert db_rec["marker"] is not None, (stage, db_rec)
+        if stage == "migrate.after_commit":
+            sa = _list_set_aside_dbs(vm_cut)
+            assert len(sa) == 1 and _read_db_info(vm_cut, sa[0])["user_version"] == new_schema
+        assert all(v == "active" for v in _db_client_states(vm_cut).values()), (
+            stage,
+            _db_client_states(vm_cut),
+        )
+        vm_cut.wait_for_recorder_segment_after_boot(timeout=120.0)
+        post_files, post_entries = _snapshot_recorder_data(vm_cut)
+        login_post = _check_station_login_and_gateway(vm_cut, host_keys=hk_cut, work_dir=tmp_path)
+        m1_findings = evaluate_case5_in_every_case(
+            pre_files=pre_files,
+            post_files=post_files,
+            pre_entries=pre_entries,
+            post_entries=post_entries,
+            # Mid-migration SIGKILL lands ~3-5 s into boot (before a 10 s FLAC segment can
+            # rotate), so a trial run_id is not required here, while total gap stays <= 60 s.
+            max_reboot_gap_s=60.0,
+            require_trial_run=False,
+            station_id_before=sid_pre,
+            station_id_after=db_rec["station_id"],
+            login_ok_before=login_pre,
+            login_ok_after=login_post,
+            slot_a_models_ok=models_a,
+            slot_b_models_ok=models_b,
+        )
+        assert m1_findings == [], (stage, m1_findings)
+        vm_cut.close()
+
+        # The controls run last: between cut and recovery their time would count as a gap.
+        if stage == "migrate.after_commit":
             inject_root_files(
                 d_cut_nr,
                 "root-a",
@@ -1319,41 +1355,6 @@ def test_case_05b_adr0056_mid_migration_cut_and_controls(
             )
             vm_cnj.wait_for_recorder_segment_after_boot(timeout=120.0)
             vm_cnj.close()
-
-        plan_rec = vm_cut.start(boot_timeout=180.0, wait_systemd=True)
-        assert (plan_rec.partition_index, plan_rec.tryboot) == (3, False)
-        db_rec = _read_db_info(vm_cut)
-        assert db_rec["integrity"] == "ok", (stage, db_rec)
-        assert db_rec["user_version"] == base_schema, (stage, db_rec)
-        assert db_rec["marker"] is not None, (stage, db_rec)
-        if stage == "migrate.after_commit":
-            sa = _list_set_aside_dbs(vm_cut)
-            assert len(sa) == 1 and _read_db_info(vm_cut, sa[0])["user_version"] == new_schema
-        assert all(v == "active" for v in _db_client_states(vm_cut).values()), (
-            stage,
-            _db_client_states(vm_cut),
-        )
-        vm_cut.wait_for_recorder_segment_after_boot(timeout=120.0)
-        post_files, post_entries = _snapshot_recorder_data(vm_cut)
-        login_post = _check_station_login_and_gateway(vm_cut, host_keys=hk_cut, work_dir=tmp_path)
-        m1_findings = evaluate_case5_in_every_case(
-            pre_files=pre_files,
-            post_files=post_files,
-            pre_entries=pre_entries,
-            post_entries=post_entries,
-            # Mid-migration SIGKILL lands ~3-5 s into boot (before a 10 s FLAC segment can
-            # rotate), so a trial run_id is not required here, while total gap stays <= 60 s.
-            max_reboot_gap_s=60.0,
-            require_trial_run=False,
-            station_id_before=sid_pre,
-            station_id_after=db_rec["station_id"],
-            login_ok_before=login_pre,
-            login_ok_after=login_post,
-            slot_a_models_ok=models_a,
-            slot_b_models_ok=models_b,
-        )
-        assert m1_findings == [], (stage, m1_findings)
-        vm_cut.close()
 
 
 @pytest.mark.timeout(900)
@@ -2127,8 +2128,7 @@ def test_case_10b_never_ending_check_no_mount_and_four_controls(
     mutate_gpt_partition_label(d_nodata, 2, "data-missing")
     vm2 = open_rehearsal_vm(d_nodata, case_name="case10b-no-data-plain")
     vm2.start(boot_timeout=180.0, wait_ssh=False, wait_systemd=False)
-    obs_line = vm2.wait_for_serial_pattern(r"CASE10_NO_DATA_REPORT ", timeout=120.0)
-    obs_doc = json.loads(obs_line.split("CASE10_NO_DATA_REPORT ", 1)[1])
+    obs_doc = vm2.wait_for_serial_report("CASE10_NO_DATA_REPORT", timeout=120.0)
     assert obs_doc["data_mounted"] is False, obs_doc
     assert obs_doc["emergency_state"] != "active", obs_doc
     assert obs_doc["multi_user_state"] == "active", obs_doc
@@ -2181,8 +2181,7 @@ def test_case_10b_never_ending_check_no_mount_and_four_controls(
     mutate_gpt_partition_label(d_c1, 2, "data-missing")
     vm_c1 = open_rehearsal_vm(d_c1, case_name="case10b-ctrl-reqmounts")
     vm_c1.start(boot_timeout=180.0, wait_ssh=False, wait_systemd=False)
-    c1_line = vm_c1.wait_for_serial_pattern(r"CASE10_NO_DATA_REPORT ", timeout=120.0)
-    c1_doc = json.loads(c1_line.split("CASE10_NO_DATA_REPORT ", 1)[1])
+    c1_doc = vm_c1.wait_for_serial_report("CASE10_NO_DATA_REPORT", timeout=120.0)
     assert int(c1_doc["caddy"].get("ExecMainStartTimestampMonotonic", "0") or "0") > 0, c1_doc
     assert int(c1_doc["api"].get("ExecMainStartTimestampMonotonic", "0") or "0") == 0, c1_doc
     vm_c1.power_cut()

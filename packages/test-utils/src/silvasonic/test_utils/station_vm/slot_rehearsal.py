@@ -1861,27 +1861,24 @@ def evaluate_case3_pruned_set_asides(
     *,
     seeded_timestamps: Sequence[str],
 ) -> list[str]:
-    """Verify Case 3 step 10 pruned every seeded set-aside and kept at most one newer file (L6)."""
+    """Verify step 10 kept exactly one set-aside, the newest seeded one or a newer one (L6).
+
+    One copy stays for a rollback (ADR-0056 P1 R4); a trial that restored nothing adds none.
+    """
     findings: list[str] = []
-    if len(remaining_paths) > 1:
+    if len(remaining_paths) != 1:
         findings.append(
-            f"expected at most 1 surviving set-aside database, got {len(remaining_paths)}: "
+            f"expected exactly 1 surviving set-aside database, got {len(remaining_paths)}: "
             f"{list(remaining_paths)}"
         )
-    seeded_set = set(seeded_timestamps)
-    max_seeded = max(seeded_timestamps) if seeded_timestamps else ""
+    max_seeded = max(seeded_timestamps)
     ts_re = re.compile(r"\.rollback-(\d{8}T\d{6}Z)$")
     for path in remaining_paths:
-        for ts in seeded_set:
-            if ts in path:
-                findings.append(f"seeded set-aside timestamp {ts} was not pruned: {path}")
         match = ts_re.search(path)
         if match is None:
             findings.append(f"unexpected set-aside filename without UTC timestamp: {path}")
-        elif max_seeded and match.group(1) <= max_seeded:
-            findings.append(
-                f"surviving set-aside {path} is not newer than seeded timestamp {max_seeded}"
-            )
+        elif match.group(1) < max_seeded:
+            findings.append(f"older set-aside {path} was kept instead of {max_seeded}")
     return findings
 
 
@@ -3106,10 +3103,24 @@ def render_slow_data_check_unit(delay_s: int) -> str:
     )
 
 
+def parse_serial_report(text: str, prefix: str) -> dict[str, Any] | None:
+    """Return the first intact ``<prefix> <JSON> END`` line of a serial log.
+
+    The kernel writes to the same console: a copy with a message in its middle is passed over.
+    """
+    for match in re.finditer(rf"{re.escape(prefix)} (\{{.*\}}) END", text):
+        try:
+            report: dict[str, Any] = json.loads(match.group(1))
+        except json.JSONDecodeError:
+            continue
+        return report
+    return None
+
+
 def render_no_data_observer_unit() -> str:
     """Render test-only serial observer for Case 10 when ``data`` does not mount (R4, LX3)."""
     py = (
-        "import json, subprocess, sys; from pathlib import Path; "
+        "import json, subprocess, sys, time; from pathlib import Path; "
         "rec_active = subprocess.run(['systemctl', 'is-active', '--quiet', "
         "'silvasonic-recorder@0869-0389-VM000001.service']).returncode == 0; "
         "emerg = subprocess.run(['systemctl', 'is-active', 'emergency.target'], "
@@ -3126,12 +3137,15 @@ def render_no_data_observer_unit() -> str:
         "caddy_props = subprocess.run(['systemctl', 'show', 'caddy.service', "
         "'--property=ActiveState,Result,ExecMainStartTimestampMonotonic'], "
         "capture_output=True, text=True).stdout.strip().splitlines(); "
-        "print('CASE10_NO_DATA_REPORT ' + json.dumps({"
+        "report = json.dumps({"
         "'data_mounted': data_mnt, 'recorder_active': rec_active, "
         "'emergency_state': emerg, 'multi_user_state': mu, "
         "'dir_contents': empties, "
         "'api': dict(l.split('=', 1) for l in api_props if '=' in l), "
-        "'caddy': dict(l.split('=', 1) for l in caddy_props if '=' in l)}), flush=True)"
+        "'caddy': dict(l.split('=', 1) for l in caddy_props if '=' in l)}); "
+        # A kernel message may split one line, so the finished report goes out several times.
+        "[(print('CASE10_NO_DATA_REPORT ' + report + ' END', flush=True), time.sleep(1)) "
+        "for _ in range(10)]"
     )
     return (
         "[Unit]\n"
@@ -4203,6 +4217,21 @@ class SlotRehearsalVm:
             f"serial.log in {self.case_name} did not match {regex.pattern!r} within {timeout}s"
         )
 
+    def wait_for_serial_report(self, prefix: str, *, timeout: float = 120.0) -> dict[str, Any]:
+        """Poll ``serial.log`` for the first intact ``<prefix> <JSON> END`` line."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            running = self.vm.is_running
+            if self.vm.serial_log.is_file():
+                text = self.vm.serial_log.read_text(encoding="utf-8", errors="replace")
+                report = parse_serial_report(text, prefix)
+                if report is not None:
+                    return report
+            if not running:
+                raise VmError(f"VM {self.case_name} exited before an intact {prefix} line")
+            time.sleep(0.1)
+        raise VmError(f"no intact {prefix} line in {self.case_name} within {timeout}s")
+
     def power_cut_on_serial_pattern(
         self,
         pattern: str | re.Pattern[str],
@@ -4523,6 +4552,7 @@ __all__ = [
     "parse_iw_reg_country",
     "parse_journal_unit_first_monotonic_s",
     "parse_recorder_segment_journal",
+    "parse_serial_report",
     "prepare_slot_rehearsal",
     "prepare_vm_slot_image",
     "read_ext4_file_optional",

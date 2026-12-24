@@ -702,7 +702,7 @@ def test_case_03_signed_local_update_and_schema_migration(
     assert db_after["user_version"] == slot_rehearsal.image_b_schema.schema_head
     assert db_after["user_version"] > db_before["user_version"]
 
-    # Older set-aside databases pruned: none of the seeded timestamps survive (L6, LX5).
+    # Older set-aside databases pruned, the newest one stays for a rollback (L6, LX5).
     remaining_sa = vm.list_set_aside_dbs()
     seeded_ts = ("20260101T000001Z", "20260101T000002Z", "20260101T000003Z")
     prune_findings = evaluate_case3_pruned_set_asides(remaining_sa, seeded_timestamps=seeded_ts)

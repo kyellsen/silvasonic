@@ -899,37 +899,36 @@ class TestNegativeBundlesAndEvaluators:
             )
         )
 
-    def test_l6_case3_pruning_evaluator_rejects_seeded_survivor(self) -> None:
-        """L6: Case 3 pruning must fail if the newest seeded set-aside survives."""
+    def test_l6_case3_pruning_evaluator_wants_exactly_the_newest_copy(self) -> None:
+        """L6: Case 3 pruning keeps one set-aside, the newest seeded one or a newer one."""
         from silvasonic.test_utils.station_vm.slot_rehearsal import (
             evaluate_case3_pruned_set_asides,
         )
 
+        base = "/var/lib/silvasonic/database/silvasonic.db.rollback-"
         seeded = ("20260101T000001Z", "20260101T000002Z", "20260101T000003Z")
-        # Zero survivors or one strictly newer migration survivor -> pass.
-        assert evaluate_case3_pruned_set_asides([], seeded_timestamps=seeded) == []
-        assert (
-            evaluate_case3_pruned_set_asides(
-                ["/var/lib/silvasonic/database/silvasonic.db.rollback-20261223T120000Z"],
-                seeded_timestamps=seeded,
+
+        def findings(*stamps: str) -> list[str]:
+            return evaluate_case3_pruned_set_asides(
+                [base + ts for ts in stamps], seeded_timestamps=seeded
             )
-            == []
+
+        assert findings("20260101T000003Z") == []
+        assert findings("20261223T120000Z") == []
+        assert any("got 0" in m for m in findings())
+        assert any("got 3" in m for m in findings(*seeded))
+        assert any("was kept instead of" in m for m in findings("20260101T000002Z"))
+
+    def test_serial_report_passes_over_copies_split_by_kernel_messages(self) -> None:
+        """Live run 4: a kernel message inside the report line broke Case 10b."""
+        from silvasonic.test_utils.station_vm.slot_rehearsal import parse_serial_report
+
+        split = (
+            '[   32.5] usb: x\nREPORT {"a": [   32.6] hub 5-0:1.0: USB hub found\n1} END\n'
+            'REPORT {"a": [   32.7] usb usb5: Product 1} END\n'
         )
-        # Seeded 000003Z surviving alone MUST fail!
-        bad_seeded = evaluate_case3_pruned_set_asides(
-            ["/var/lib/silvasonic/database/silvasonic.db.rollback-20260101T000003Z"],
-            seeded_timestamps=seeded,
-        )
-        assert any("20260101T000003Z" in m for m in bad_seeded), bad_seeded
-        # Two newer files surviving MUST fail!
-        bad_count = evaluate_case3_pruned_set_asides(
-            [
-                "/var/lib/silvasonic/database/silvasonic.db.rollback-20261223T120000Z",
-                "/var/lib/silvasonic/database/silvasonic.db.rollback-20261223T120001Z",
-            ],
-            seeded_timestamps=seeded,
-        )
-        assert any("at most 1" in m for m in bad_count), bad_count
+        assert parse_serial_report(split, "REPORT") is None
+        assert parse_serial_report(split + 'REPORT {"a": 1} END\n', "REPORT") == {"a": 1}
 
     def test_f1_r12_probe_runs_without_flac_binary_and_verifies_flac_framing(
         self, tmp_path: Path
