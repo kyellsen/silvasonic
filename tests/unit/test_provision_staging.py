@@ -441,7 +441,7 @@ class TestStagedTreeAndManifest:
             assert "identity/credentials/fleet-token" not in mm
 
     def test_wifi_profile_escapes_glib_keyfile_special_chars(self, tmp_path: Path) -> None:
-        """F3: Wi-Fi SSID and PSK must use GLib KeyFile escaping so NetworkManager reads them intact."""
+        """F3: Wi-Fi SSID and PSK must use GLib KeyFile escaping for NetworkManager."""
         from _provision import secrets as prov_secrets
         from _provision import staging
 
@@ -495,10 +495,8 @@ class TestStagedTreeAndManifest:
     def test_small_coordinates_near_zero_parse_as_yaml_floats(self, tmp_path: Path) -> None:
         """F12: coordinates < 1e-4 must not render as YAML 1.1 scientific-notation strings."""
         import yaml
-
-        from _provision import batch
+        from _provision import batch, staging
         from _provision import secrets as prov_secrets
-        from _provision import staging
 
         built, prepared = _build_prepared(tmp_path)
         bf = tmp_path / "equator.toml"
@@ -718,11 +716,9 @@ class TestAbp4GuardsAndImports:
         spec = _make_batch_spec(tmp_path, built, with_wifi=False, with_fleet=False)
         gw = prov_secrets.GatewayLoginSecret(user="admin", password_hash=TEST_BCRYPT_HASH)
 
-        # Build a persistence.tsv lacking the 'identity' row so data/identity is absent at write time.
+        # Build a persistence.tsv lacking 'identity' so data/identity is absent at write time.
         orig_tsv = (REPO_ROOT / "deploy" / "image" / "persistence.tsv").read_text(encoding="utf-8")
-        no_identity_lines = [
-            ln for ln in orig_tsv.splitlines() if "\tidentity\t" not in ln
-        ]
+        no_identity_lines = [ln for ln in orig_tsv.splitlines() if "\tidentity\t" not in ln]
         custom_tsv = tmp_path / "persistence_no_identity.tsv"
         custom_tsv.write_text("\n".join(no_identity_lines) + "\n", encoding="utf-8")
 

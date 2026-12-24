@@ -380,10 +380,8 @@ gateway_login = "bench-gw"
         assert "SILVASONIC_WIFI_PSK" not in clean
         assert "ARBITRARY_VAR_WITH_OUR_SECRET" not in clean
 
-    def test_secret_resolver_reads_operator_env_var_and_cli_override(
-        self, tmp_path: Path
-    ) -> None:
-        """F10: operator can configure the secret helper via SILVASONIC_PROVISION_SECRET_CMD or CLI."""
+    def test_secret_resolver_reads_operator_env_var_and_cli_override(self, tmp_path: Path) -> None:
+        """F10: configure the secret helper via SILVASONIC_PROVISION_SECRET_CMD or CLI."""
         from _provision import secrets as prov_secrets
 
         record = tmp_path / "env_helper.json"

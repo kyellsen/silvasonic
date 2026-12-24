@@ -141,7 +141,7 @@ def validate_secret_ref(ref: str, *, field: str) -> str:
 
 
 def _is_tool_secret_env_key(key: str) -> bool:
-    """Return True for Silvasonic secret env keys (never drop operator store vars like pass/vault)."""
+    """Return True for Silvasonic secret env keys (preserve operator store vars)."""
     return key.upper().startswith("SILVASONIC_") and bool(_SECRET_ENV_KEY_RE.search(key))
 
 
@@ -267,7 +267,7 @@ def resolve_secret_command(
     env: Mapping[str, str] | None = None,
     redactor: SecretRedactor | None = None,
 ) -> tuple[str, ...] | None:
-    """Parse an operator-configured secret helper command from CLI or ``SILVASONIC_PROVISION_SECRET_CMD``."""
+    """Parse secret helper command from CLI or ``SILVASONIC_PROVISION_SECRET_CMD``."""
     raw_source: str | Sequence[str] | None = cli_command
     if raw_source is None:
         source_env = os.environ if env is None else env
@@ -282,7 +282,9 @@ def resolve_secret_command(
         try:
             tokens = tuple(shlex.split(stripped))
         except ValueError as exc:
-            raise SecretResolutionError(f"invalid {SECRET_CMD_ENV_VAR} command syntax: {exc}") from exc
+            raise SecretResolutionError(
+                f"invalid {SECRET_CMD_ENV_VAR} command syntax: {exc}"
+            ) from exc
     else:
         tokens = tuple(raw_source)
     if not tokens:
@@ -291,9 +293,7 @@ def resolve_secret_command(
         if _value_contains_inline_secret(tok) or (
             redactor is not None and redactor.contains_secret(tok)
         ):
-            raise SecretLeakError(
-                f"refusing secret-like literal in secret command token {idx}"
-            )
+            raise SecretLeakError(f"refusing secret-like literal in secret command token {idx}")
     return tokens
 
 
@@ -326,7 +326,7 @@ class SecretResolver:
         prompt_text: Callable[[str], str] | None = None,
         prompt_secret: Callable[[str], str] | None = None,
     ) -> SecretResolver:
-        """Construct a :class:`SecretResolver` from CLI override or ``SILVASONIC_PROVISION_SECRET_CMD``."""
+        """Construct a :class:`SecretResolver` from CLI or ``SILVASONIC_PROVISION_SECRET_CMD``."""
         active_redactor = redactor if redactor is not None else SecretRedactor()
         cmd = resolve_secret_command(cli_command, env=env, redactor=active_redactor)
         return cls(

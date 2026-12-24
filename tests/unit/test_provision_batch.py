@@ -797,7 +797,12 @@ timezone = "No/SuchZone"
         built_path = build_test_slot_bundle(
             tmp_path / "diff_path",
             bundle_models=[
-                {"id": "m-a", "path": "birdnet/other.bin", "size_bytes": len(blob_a), "sha256": sha_a}
+                {
+                    "id": "m-a",
+                    "path": "birdnet/other.bin",
+                    "size_bytes": len(blob_a),
+                    "sha256": sha_a,
+                }
             ],
             release_models=release_models,
             model_blobs={"birdnet/a.bin": blob_a},
@@ -814,7 +819,12 @@ timezone = "No/SuchZone"
         built_id = build_test_slot_bundle(
             tmp_path / "diff_id",
             bundle_models=[
-                {"id": "m-other", "path": "birdnet/a.bin", "size_bytes": len(blob_a), "sha256": sha_a}
+                {
+                    "id": "m-other",
+                    "path": "birdnet/a.bin",
+                    "size_bytes": len(blob_a),
+                    "sha256": sha_a,
+                }
             ],
             release_models=release_models,
             model_blobs={"birdnet/a.bin": blob_a},

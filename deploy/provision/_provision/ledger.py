@@ -333,7 +333,9 @@ def _write_active_claims_unlocked(
     claims_path = _claims_path_for_ledger(ledger_path)
     tmp_path = claims_path.with_name(f"{claims_path.name}.tmp.{os.getpid()}")
     payload = (json.dumps(dict(claims), sort_keys=True) + "\n").encode("utf-8")
-    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    fd = os.open(
+        tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600
+    )
     try:
         os.write(fd, payload)
         os.fsync(fd)

@@ -127,9 +127,8 @@ class TestLedgerAppendAndDurability:
         self, tmp_path: Path
     ) -> None:
         """F1: fleet server prefixes use urlsafe base64 alphabet including '-' and '_'."""
-        from silvasonic.fleet import tokens as fleet_tokens
-
         from _provision import ledger
+        from silvasonic.fleet import tokens as fleet_tokens
 
         lp = tmp_path / "prefixes.ledger.jsonl"
         for idx, prefix in enumerate(("sft_Ab3d", "sft_a-b3", "sft_a_b3", "sft_-_-_", "sft_9-0_")):
@@ -394,7 +393,7 @@ print(json.dumps(claimed))
     def test_named_claim_enforces_exclusivity_replace_flag_and_host_ownership(
         self, tmp_path: Path
     ) -> None:
-        """F2: concurrent named claims have one winner; written requires replace=True; hosts unique."""
+        """F2: concurrent named claims have 1 winner; written needs replace=True; hosts unique."""
         from _provision import ledger
 
         lp = tmp_path / "named_race.ledger.jsonl"
@@ -456,7 +455,7 @@ except ledger.LedgerError as exc:
         assert len(ledger.read_ledger(lp)) == 1
 
         # 2. A station whose latest event is 'started' is refused without retry_interrupted=True.
-        with pytest.raises(ledger.LedgerError, match="started|in progress"):
+        with pytest.raises(ledger.LedgerError, match=r"started|in progress"):
             ledger.claim_station_for_retry_or_replace(
                 lp,
                 batch_id="race-named",
@@ -493,7 +492,7 @@ while not Path({str(live_stop)!r}).exists():
             while not live_started.exists() and time.monotonic() < deadline:
                 time.sleep(0.01)
             assert live_started.exists()
-            with pytest.raises(ledger.LedgerError, match="active|live"):
+            with pytest.raises(ledger.LedgerError, match=r"active|live"):
                 ledger.claim_station_for_retry_or_replace(
                     live_lp,
                     batch_id="live-b",
