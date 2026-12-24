@@ -423,3 +423,30 @@ class TestVmSuiteWiring:
         monkeypatch.setattr(test_runner.time, "monotonic", lambda: next(ticks_slow))
         monkeypatch.setenv("SILVASONIC_VM_SLOT_MAX_TOTAL_S", "0")
         assert test_runner.run_vm_slots() == 0
+
+    def test_lv2_vm_slots_uses_12g_default_cap_and_bounds_workers_to_explicit_cap(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """LV2: vm-slots must not OOM 4x2 GiB guests under the default 8G memory_cap."""
+        captured: list[dict[str, object]] = []
+
+        def _fake_run_capped(
+            cmd: list[str], **kwargs: object
+        ) -> subprocess.CompletedProcess[bytes]:
+            captured.append(dict(kwargs))
+            return subprocess.CompletedProcess(cmd, 0)
+
+        monkeypatch.setattr(test_runner, "run_capped", _fake_run_capped)
+        monkeypatch.setenv("TMPDIR", str(tmp_path))
+        monkeypatch.delenv("SILVASONIC_TEST_MEMORY_MAX", raising=False)
+        monkeypatch.delenv("SILVASONIC_VM_SLOT_WORKERS", raising=False)
+        monkeypatch.setenv("SILVASONIC_VM_SLOT_MAX_TOTAL_S", "0")
+
+        assert test_runner.run_vm_slots() == 0
+        assert captured and captured[-1].get("memory_limit") == "12G", captured
+
+        # Explicit 8G cap must bound workers to <= 2 (2048 MiB guest + 512 MiB overhead each).
+        monkeypatch.setenv("SILVASONIC_TEST_MEMORY_MAX", "8G")
+        assert test_runner._vm_slot_workers() <= 2
+        assert test_runner.run_vm_slots() == 0
+        assert captured[-1].get("memory_limit") == "8G", captured
