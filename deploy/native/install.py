@@ -41,10 +41,12 @@ import dataclasses
 import datetime as dt
 import errno
 import fcntl
+import getpass
 import grp
 import hashlib
 import importlib
 import importlib.util
+import ipaddress
 import json
 import math
 import os
@@ -64,6 +66,7 @@ import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 import zipfile
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -206,8 +209,21 @@ _DEFAULT_DATA_ROOT = "/var/lib/silvasonic"
 _DEFAULT_RUNTIME_PATH = "/run/silvasonic"
 _DEFAULT_STATION_USER = "silvasonic"
 _DEFAULT_STATION_GROUP = "silvasonic"
+_DEFAULT_STATION_UID = 450
+_DEFAULT_STATION_GID = 450
+_DEFAULT_GATEWAY_USER = "admin"
+_FLEET_TOKEN_PREFIX = "sft_"
+_BCRYPT_COST = 12
+_BCRYPT_HASH_RE = re.compile(r"^\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}$")
+_GATEWAY_USER_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _STATION_ENV_REL = "etc/silvasonic/station.env"
+_STATION_ID_REL = "etc/silvasonic/station-id"
 _GATEWAY_ENV_REL = "etc/silvasonic/gateway.env"
+_FLEET_ENV_REL = "etc/silvasonic/fleet.env"
+_FLEET_TOKEN_REL = f"{_CREDENTIALS_DIR_REL}/fleet-token"
+_NETWORK_HELPER_MARKER_REL = "etc/silvasonic/network-helper.enabled"
+_LEGACY_NH_WANTS_DIR_REL = "etc/systemd/system/silvasonic.target.wants"
+_LEGACY_NH_LINK_REL = f"{_LEGACY_NH_WANTS_DIR_REL}/silvasonic-network-helper.service"
 _SYSUSERS_DIR_REL = "etc/sysusers.d"
 _RELEASES_REL = "opt/silvasonic/releases"
 _CURRENT_REL = "opt/silvasonic/current"
@@ -281,6 +297,14 @@ _STRUCTURED_INSTALLER_JSON_KEYS: frozenset[str] = frozenset(
         "error_type",
         "failed_unit",
         "station_user",
+        "identity_dir",
+        "station_id_path",
+        "fleet_env_path",
+        "fleet_token_path",
+        "marker_path",
+        "gateway_user",
+        "gateway_address",
+        "fleet_url",
     }
 )
 
@@ -324,11 +348,19 @@ class ManagedHostStateError(InstallerError):
         )
 
 
-def _collect_credential_secrets(root: Path | None) -> list[str]:
+def _collect_credential_secrets(
+    root: Path | None,
+    *,
+    identity_dir: Path | None = None,
+) -> list[str]:
     """Collect high-confidence secrets (runtime keys and ``credentials/*`` files) (B5)."""
     found: set[str] = {s for s in _RUNTIME_SECRETS if s}
+    cred_dirs: list[Path] = []
     if root is not None:
-        cred_dir = root / _CREDENTIALS_DIR_REL
+        cred_dirs.append(root / _CREDENTIALS_DIR_REL)
+    if identity_dir is not None:
+        cred_dirs.append(identity_dir / "credentials")
+    for cred_dir in cred_dirs:
         if cred_dir.is_dir() and not cred_dir.is_symlink():
             try:
                 cred_entries = sorted(cred_dir.iterdir())
@@ -352,11 +384,19 @@ def _collect_credential_secrets(root: Path | None) -> list[str]:
     return sorted(found, key=len, reverse=True)
 
 
-def _collect_env_secrets(root: Path | None) -> list[str]:
-    """Collect secret strings and env lines from env/credential files under ``root`` (B5)."""
-    found: set[str] = set(_collect_credential_secrets(root))
+def _collect_env_secrets(
+    root: Path | None,
+    *,
+    identity_dir: Path | None = None,
+) -> list[str]:
+    """Collect secret strings and env lines from env/credential files (B5)."""
+    found: set[str] = set(_collect_credential_secrets(root, identity_dir=identity_dir))
+    etc_dirs: list[Path] = []
     if root is not None:
-        etc_dir = root / "etc" / "silvasonic"
+        etc_dirs.append(root / "etc" / "silvasonic")
+    if identity_dir is not None:
+        etc_dirs.append(identity_dir)
+    for etc_dir in etc_dirs:
         if etc_dir.is_dir() and not etc_dir.is_symlink():
             try:
                 entries = sorted(etc_dir.iterdir())
@@ -407,15 +447,25 @@ def _redact_text_with_literals(text: str, literals: list[str]) -> str:
     return result
 
 
-def _redact_secrets(text: str, *, root: Path | None = None) -> str:
+def _redact_secrets(
+    text: str,
+    *,
+    root: Path | None = None,
+    identity_dir: Path | None = None,
+) -> str:
     """Scrub env lines, hashes, keys, and tokens from ``text`` before output (B5)."""
-    return _redact_text_with_literals(text, _collect_env_secrets(root))
+    return _redact_text_with_literals(text, _collect_env_secrets(root, identity_dir=identity_dir))
 
 
-def _redact_json(obj: Any, *, root: Path | None = None) -> Any:
+def _redact_json(
+    obj: Any,
+    *,
+    root: Path | None = None,
+    identity_dir: Path | None = None,
+) -> Any:
     """Recursively scrub secrets from JSON output without mangling structured paths (B5, L2)."""
-    full_literals = _collect_env_secrets(root)
-    cred_literals = _collect_credential_secrets(root)
+    full_literals = _collect_env_secrets(root, identity_dir=identity_dir)
+    cred_literals = _collect_credential_secrets(root, identity_dir=identity_dir)
 
     def _walk(node: Any, *, path_field: bool = False) -> Any:
         if isinstance(node, str):
@@ -1022,19 +1072,18 @@ def read_station_env(root: Path) -> StationEnv:
 
 
 def _check_gateway_env(root: Path) -> None:
-    """Verify ``<root>/etc/silvasonic/gateway.env`` exists with a password hash (ADR-0056 R8).
+    """Verify ``<root>/etc/silvasonic/gateway.env`` exists with a password hash (ADR-0056 §2.6).
 
     Called during Stage 2 ``install`` preflight before any host mutation so an
     empty root lacking Gateway credentials fails in one clear refusal leaving
-    zero bytes written (``set-gateway-login`` arrives in ADR-0056 P4).
+    zero bytes written.
     """
     gw_path = root / _GATEWAY_ENV_REL
     if not gw_path.exists() and not gw_path.is_symlink():
         raise InstallerError(
             EXIT_PRECONDITION,
-            f"missing Gateway login file {gw_path} (required for Stage 2; "
-            "set-gateway-login arrives in P4): create it as 0600 root:root with "
-            "SILVASONIC_GATEWAY_USER and SILVASONIC_GATEWAY_PASSWORD_HASH before installing",
+            f"missing Gateway login file {gw_path} (required for Stage 2): "
+            "run `install.py set-gateway-login` before installing",
         )
     if gw_path.is_symlink() or not gw_path.is_file():
         raise InstallerError(
@@ -3545,18 +3594,243 @@ def _find_stale_stage1_recorder_dropins(root: Path, env: StationEnv) -> list[Pat
     return stale
 
 
-def _ensure_encryption_key(
-    root: Path,
+def _read_sysusers_station_ids() -> tuple[int, int]:
+    """Return fixed ``(uid, gid)`` for ``silvasonic`` from ``deploy/native/sysusers/`` (R8)."""
+    sysusers_path = Path(__file__).resolve().parent / "sysusers" / "silvasonic.conf"
+    if sysusers_path.is_file():
+        try:
+            for raw_line in sysusers_path.read_text(encoding="utf-8").splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                parts = line.split()
+                if len(parts) >= 3 and parts[0] == "u" and parts[1] == _DEFAULT_STATION_USER:
+                    id_token = parts[2]
+                    if ":" in id_token:
+                        uid_s, gid_s = id_token.split(":", 1)
+                        return int(uid_s), int(gid_s)
+                    val = int(id_token)
+                    return val, val
+        except (OSError, ValueError) as _exc:
+            pass
+    return _DEFAULT_STATION_UID, _DEFAULT_STATION_GID
+
+
+def _resolve_station_gid_for_identity(
+    *,
+    root: Path | None,
+    identity_dir: Path | None,
+) -> int:
+    """Resolve station group ID without workstation NSS lookups in offline mode (R8)."""
+    _, default_gid = _read_sysusers_station_ids()
+    if identity_dir is not None:
+        return default_gid
+    if root is not None and root != Path("/"):
+        group_file = root / "etc" / "group"
+        if group_file.is_file() and not group_file.is_symlink():
+            try:
+                for raw_line in group_file.read_text(encoding="utf-8").splitlines():
+                    parts = raw_line.split(":")
+                    if len(parts) >= 3 and parts[0] == _DEFAULT_STATION_GROUP:
+                        return int(parts[2])
+            except (OSError, ValueError) as _exc:
+                pass
+        return default_gid
+    # Live station (root == Path("/")): prefer existing data root group, else /etc/group, else 450.
+    live_root = root if root is not None else Path("/")
+    try:
+        env = read_station_env(live_root)
+        data_dir = under_root(live_root, env.data_root)
+        if data_dir.is_dir() and not data_dir.is_symlink():
+            st = os.stat(data_dir)
+            if st.st_uid != 0:
+                return st.st_gid
+    except (InstallerError, OSError) as _exc:
+        pass
+    try:
+        return grp.getgrnam(_DEFAULT_STATION_GROUP).gr_gid
+    except KeyError:
+        return default_gid
+
+
+def _ensure_identity_dir_strict(target: Path, *, mode: int) -> None:
+    """Create and enforce mode/owner on an identity directory without host NSS lookups."""
+    if target.is_symlink():
+        raise InstallerError(EXIT_PRECONDITION, f"refusing symlink identity directory: {target}")
+    if target.exists() and not target.is_dir():
+        raise InstallerError(EXIT_PRECONDITION, f"identity path is not a directory: {target}")
+    if not target.exists():
+        # Create missing ancestors (e.g. <root>/etc or <mnt>/identity) safely.
+        missing: list[Path] = []
+        cur = target
+        while not cur.exists():
+            if cur.is_symlink():
+                raise InstallerError(
+                    EXIT_PRECONDITION, f"refusing symlink ancestor directory: {cur}"
+                )
+            missing.append(cur)
+            parent = cur.parent
+            if parent == cur:
+                break
+            cur = parent
+        for ancestor in reversed(missing):
+            anc_mode = mode if ancestor == target else 0o755
+            os.mkdir(ancestor, anc_mode)
+            os.chmod(ancestor, anc_mode)
+            if os.geteuid() == 0:
+                os.chown(ancestor, 0, 0)
+            _fsync_dir(ancestor.parent)
+        return
+    st = os.lstat(target)
+    if stat.S_IMODE(st.st_mode) != mode:
+        os.chmod(target, mode)
+    if os.geteuid() == 0 and (st.st_uid != 0 or st.st_gid != 0):
+        os.chown(target, 0, 0)
+
+
+def _atomic_write_identity_bytes(
+    dest: Path,
+    content: bytes,
+    *,
+    mode: int,
+    uid: int,
+    gid: int,
+    parent_mode: int = 0o755,
+) -> bool:
+    """Write an identity file atomically with ``O_EXCL|O_NOFOLLOW``, mode & owner before rename."""
+    if dest.is_symlink():
+        raise InstallerError(EXIT_PRECONDITION, f"refusing symlink identity file: {dest}")
+    if dest.exists() and not dest.is_file():
+        raise InstallerError(EXIT_PRECONDITION, f"identity path is not a regular file: {dest}")
+
+    _ensure_identity_dir_strict(dest.parent, mode=parent_mode)
+
+    if dest.exists():
+        try:
+            st = os.lstat(dest)
+            owner_matches = os.geteuid() != 0 or (st.st_uid == uid and st.st_gid == gid)
+            if (
+                stat.S_ISREG(st.st_mode)
+                and stat.S_IMODE(st.st_mode) == mode
+                and owner_matches
+                and dest.read_bytes() == content
+            ):
+                return False
+        except OSError:
+            pass
+
+    tmp_path = dest.parent / f".{dest.name}.tmp.{os.getpid()}.{secrets.token_hex(6)}"
+    try:
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
+        try:
+            os.fchmod(fd, mode)
+            if os.geteuid() == 0:
+                os.fchown(fd, uid, gid)
+            view = memoryview(content)
+            written = 0
+            while written < len(view):
+                written += os.write(fd, view[written:])
+            _fsync_fd(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp_path, dest)
+        _fsync_dir(dest.parent)
+    finally:
+        if tmp_path.exists() or tmp_path.is_symlink():
+            with contextlib.suppress(OSError):
+                tmp_path.unlink()
+    return True
+
+
+def _generate_uuid7() -> str:
+    """Return a new RFC 9562 UUIDv7 string using the standard library (Python 3.11+)."""
+    uuid7_fn = getattr(uuid, "uuid7", None)
+    if callable(uuid7_fn):
+        return str(uuid7_fn())
+    ts_ms = time.time_ns() // 1_000_000
+    rand_a = secrets.randbits(12)
+    rand_b = secrets.randbits(62)
+    val = ((ts_ms & 0xFFFFFFFFFFFF) << 80) | (0x7 << 76) | (rand_a << 64) | (0x2 << 62) | rand_b
+    return str(uuid.UUID(int=val))
+
+
+def _validate_uuid(label: str, raw: str) -> str:
+    cleaned = raw.strip()
+    if not cleaned:
+        raise InstallerError(EXIT_PRECONDITION, f"{label} must be a non-empty UUID")
+    try:
+        return str(uuid.UUID(cleaned))
+    except ValueError as exc:
+        raise InstallerError(EXIT_PRECONDITION, f"{label} is not a valid UUID: {raw!r}") from exc
+
+
+def _read_db_station_id(
+    db_path: Path,
+    *,
+    db_owner: OwnerInfo | None = None,
+    use_runuser: bool = False,
+) -> str | None:
+    """Read ``settings.station.id`` read-only in a child process (never sqlite3 in-process)."""
+    if not db_path.exists() or db_path.is_symlink() or not db_path.is_file():
+        return None
+    py_ro_live = (
+        "import json, sqlite3, sys\n"
+        "con = sqlite3.connect(f'file:{sys.argv[1]}?mode=ro', uri=True)\n"
+        "try:\n"
+        "    con.execute('PRAGMA query_only = ON')\n"
+        "    q = \"SELECT value FROM settings WHERE section='station'\"\n"
+        "    row = con.execute(q).fetchone()\n"
+        "    if row:\n"
+        "        doc = json.loads(row[0])\n"
+        "        sid = doc.get('id') if isinstance(doc, dict) else None\n"
+        "        if isinstance(sid, str) and sid.strip():\n"
+        "            print(sid.strip())\n"
+        "finally:\n"
+        "    con.close()\n"
+    )
+    py_ro_imm = py_ro_live.replace("?mode=ro", "?mode=ro&immutable=1")
+    if use_runuser and os.geteuid() == 0 and db_owner is not None and db_owner.uid != 0:
+        cmd = [
+            "runuser",
+            "-u",
+            db_owner.user,
+            "--",
+            sys.executable,
+            "-I",
+            "-B",
+            "-c",
+            py_ro_live,
+            str(db_path),
+        ]
+    else:
+        cmd = [sys.executable, "-I", "-B", "-c", py_ro_imm, str(db_path)]
+    proc = _run_tool(cmd, check=False, timeout=15.0)
+    if proc.returncode != 0:
+        return None
+    out = proc.stdout.strip()
+    if not out:
+        return None
+    try:
+        return str(uuid.UUID(out))
+    except ValueError as _exc:
+        return None
+
+
+def _ensure_encryption_key_in_dir(
+    identity_dir: Path,
     *,
     dry_run: bool,
     actions: list[str] | None,
 ) -> tuple[Path, bool]:
-    """Ensure ``<root>/etc/silvasonic/credentials/encryption-key`` exists (0600 root:root, E-4).
+    """Ensure ``<identity_dir>/credentials/encryption-key`` exists (0600 root:root, E-4).
 
-    Never overwrites an existing key file; never logs or prints the key value (B5).
+    Never overwrites an existing key file; never logs or prints the key value (B5);
+    never performs workstation account lookups (R8).
     """
-    cred_dir = root / _CREDENTIALS_DIR_REL
-    key_path = root / _ENCRYPTION_KEY_REL
+    cred_dir = identity_dir / "credentials"
+    key_path = cred_dir / "encryption-key"
+    if identity_dir.is_symlink():
+        raise InstallerError(EXIT_PRECONDITION, f"refusing symlink identity dir: {identity_dir}")
     if cred_dir.is_symlink():
         raise InstallerError(EXIT_PRECONDITION, f"refusing symlink credentials dir: {cred_dir}")
     if cred_dir.exists() and not cred_dir.is_dir():
@@ -3588,35 +3862,638 @@ def _ensure_encryption_key(
     if dry_run:
         return key_path, True
 
-    _ensure_dir_mode(cred_dir.parent, mode=0o755, root=root)
-    if not cred_dir.exists():
-        os.mkdir(cred_dir, 0o700)
-    os.chmod(cred_dir, 0o700)
-    if os.geteuid() == 0:
-        os.chown(cred_dir, 0, 0)
-
+    _ensure_identity_dir_strict(identity_dir, mode=0o755)
     raw_key = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode("ascii")
     _RUNTIME_SECRETS.add(raw_key)
-    tmp_path = cred_dir / f".encryption-key.tmp.{os.getpid()}"
-    try:
-        if tmp_path.exists() or tmp_path.is_symlink():
-            tmp_path.unlink()
-        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-        try:
-            os.fchmod(fd, 0o600)
-            if os.geteuid() == 0:
-                os.fchown(fd, 0, 0)
-            os.write(fd, raw_key.encode("ascii"))
-            _fsync_fd(fd)
-        finally:
-            os.close(fd)
-        os.replace(tmp_path, key_path)
-        _fsync_dir(key_path.parent)
-    finally:
-        if tmp_path.exists() or tmp_path.is_symlink():
-            with contextlib.suppress(OSError):
-                tmp_path.unlink()
+    _atomic_write_identity_bytes(
+        key_path,
+        raw_key.encode("ascii"),
+        mode=0o600,
+        uid=0,
+        gid=0,
+        parent_mode=0o700,
+    )
     return key_path, True
+
+
+def _ensure_encryption_key(
+    root: Path,
+    *,
+    dry_run: bool,
+    actions: list[str] | None,
+) -> tuple[Path, bool]:
+    """Ensure ``<root>/etc/silvasonic/credentials/encryption-key`` exists (0600 root:root, E-4)."""
+    return _ensure_encryption_key_in_dir(
+        root / "etc" / "silvasonic",
+        dry_run=dry_run,
+        actions=actions,
+    )
+
+
+def _hash_gateway_password(password: str) -> str:
+    """Hash a Gateway plaintext password with bcrypt ``$2b$`` via libcrypt (no argv secrets)."""
+    _RUNTIME_SECRETS.add(password)
+    if not password:
+        raise InstallerError(EXIT_PRECONDITION, "Gateway password must not be empty")
+    if "\n" in password or "\r" in password or "\x00" in password:
+        raise InstallerError(
+            EXIT_PRECONDITION, "Gateway password must not contain newline or NUL characters"
+        )
+    pw_bytes = password.encode("utf-8")
+    if len(pw_bytes) > 72:
+        raise InstallerError(
+            EXIT_PRECONDITION,
+            "Gateway password exceeds bcrypt's 72-byte limit",
+        )
+
+    for lib_name in ("libcrypt.so.2", "libcrypt.so.1"):
+        try:
+            lib = ctypes.CDLL(lib_name)
+        except OSError:
+            continue
+        if not (hasattr(lib, "crypt_gensalt_rn") and hasattr(lib, "crypt_rn")):
+            continue
+        lib.crypt_gensalt_rn.argtypes = [
+            ctypes.c_char_p,
+            ctypes.c_ulong,
+            ctypes.c_char_p,
+            ctypes.c_int,
+            ctypes.c_char_p,
+            ctypes.c_int,
+        ]
+        lib.crypt_gensalt_rn.restype = ctypes.c_char_p
+        lib.crypt_rn.argtypes = [
+            ctypes.c_char_p,
+            ctypes.c_char_p,
+            ctypes.c_void_p,
+            ctypes.c_int,
+        ]
+        lib.crypt_rn.restype = ctypes.c_char_p
+
+        salt_buf = ctypes.create_string_buffer(64)
+        data_buf = ctypes.create_string_buffer(32768)
+        rbytes = secrets.token_bytes(16)
+        try:
+            salt = lib.crypt_gensalt_rn(
+                b"$2b$", _BCRYPT_COST, rbytes, len(rbytes), salt_buf, len(salt_buf)
+            )
+            if not salt:
+                continue
+            hashed = lib.crypt_rn(pw_bytes, salt, data_buf, len(data_buf))
+            if not hashed:
+                continue
+            pw_hash = hashed.decode("ascii")
+        finally:
+            ctypes.memset(ctypes.addressof(data_buf), 0, len(data_buf))
+            ctypes.memset(ctypes.addressof(salt_buf), 0, len(salt_buf))
+        if _BCRYPT_HASH_RE.fullmatch(pw_hash):
+            _RUNTIME_SECRETS.add(pw_hash)
+            return pw_hash
+
+    raise InstallerError(
+        EXIT_ERROR,
+        "unable to hash Gateway password: libxcrypt bcrypt ($2b$) is unavailable on this host",
+    )
+
+
+def _validate_gateway_user(user: str) -> str:
+    cleaned = user.strip()
+    if not cleaned or not _GATEWAY_USER_RE.fullmatch(cleaned):
+        raise InstallerError(
+            EXIT_PRECONDITION,
+            "Gateway user must match [A-Za-z0-9._-]+ with no whitespace",
+        )
+    return cleaned
+
+
+def _validate_gateway_address(address: str) -> str:
+    cleaned = address.strip()
+    if not cleaned or any(ch.isspace() or ch in ("'", '"', "\x00") for ch in cleaned):
+        raise InstallerError(
+            EXIT_PRECONDITION,
+            f"invalid Gateway listen address: {address!r}",
+        )
+    if ":" not in cleaned:
+        raise InstallerError(
+            EXIT_PRECONDITION,
+            f"Gateway listen address must include ':port': {address!r}",
+        )
+    port_str = cleaned.rsplit(":", 1)[1]
+    if not port_str.isdigit() or not (1 <= int(port_str) <= 65535):
+        raise InstallerError(
+            EXIT_PRECONDITION,
+            f"Gateway listen address port must be 1..65535: {address!r}",
+        )
+    return cleaned
+
+
+def _is_local_fleet_host(host: str) -> bool:
+    if host == "localhost" or (host and "." not in host and ":" not in host):
+        return True
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return addr.is_loopback or addr.is_private
+
+
+def _validate_fleet_url(url: str, *, allow_http: bool) -> str:
+    cleaned = url.strip().rstrip("/")
+    if not cleaned or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        raise InstallerError(EXIT_PRECONDITION, "invalid fleet URL: whitespace or control chars")
+    parts = urllib.parse.urlsplit(cleaned)
+    if parts.username is not None or parts.password is not None:
+        raise InstallerError(EXIT_PRECONDITION, "fleet URL must not embed credentials")
+    if parts.scheme == "https" and parts.hostname:
+        return cleaned
+    if parts.scheme == "http" and parts.hostname:
+        if not allow_http:
+            raise InstallerError(
+                EXIT_PRECONDITION,
+                "fleet URL uses http:// without --allow-http",
+            )
+        if not _is_local_fleet_host(parts.hostname):
+            raise InstallerError(
+                EXIT_PRECONDITION,
+                "fleet URL with http:// is permitted for loopback/private/LAN hosts only",
+            )
+        return cleaned
+    raise InstallerError(
+        EXIT_PRECONDITION,
+        "fleet URL must be a valid https:// URL (or local http:// with --allow-http)",
+    )
+
+
+def _validate_fleet_token(token: str) -> str:
+    _RUNTIME_SECRETS.add(token)
+    cleaned = token.strip("\r\n")
+    _RUNTIME_SECRETS.add(cleaned)
+    if not cleaned:
+        raise InstallerError(EXIT_PRECONDITION, "fleet station token must not be empty")
+    if len(cleaned.encode("utf-8")) > 4096:
+        raise InstallerError(EXIT_PRECONDITION, "fleet station token exceeds maximum length")
+    if not cleaned.startswith(_FLEET_TOKEN_PREFIX) or len(cleaned) <= len(_FLEET_TOKEN_PREFIX):
+        raise InstallerError(
+            EXIT_PRECONDITION,
+            f"fleet station token must start with {_FLEET_TOKEN_PREFIX}",
+        )
+    if not cleaned.isascii() or any(
+        ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned
+    ):
+        raise InstallerError(
+            EXIT_PRECONDITION,
+            "fleet station token must be ASCII without whitespace or control characters",
+        )
+    return cleaned
+
+
+def init_identity(
+    identity_dir: Path,
+    *,
+    station_id: str | None = None,
+    db_path: Path | None = None,
+    db_owner: OwnerInfo | None = None,
+    use_runuser: bool = False,
+    dry_run: bool = False,
+    actions: list[str] | None = None,
+) -> dict[str, Any]:
+    """Ensure ``station-id`` and ``credentials/encryption-key`` in ``identity_dir`` (R1, R8).
+
+    Pure filesystem writer: runs no ``systemctl`` and performs no workstation
+    account lookup. Refuses to change an existing ``station-id`` (R8).
+    """
+    act = actions if actions is not None else []
+    provided_id = _validate_uuid("--station-id", station_id) if station_id is not None else None
+
+    if identity_dir.is_symlink():
+        raise InstallerError(EXIT_PRECONDITION, f"refusing symlink identity dir: {identity_dir}")
+    if identity_dir.exists() and not identity_dir.is_dir():
+        raise InstallerError(EXIT_PRECONDITION, f"identity path is not a directory: {identity_dir}")
+
+    sid_path = identity_dir / "station-id"
+    if sid_path.is_symlink():
+        raise InstallerError(EXIT_PRECONDITION, f"refusing symlink station-id file: {sid_path}")
+    if sid_path.exists() and not sid_path.is_file():
+        raise InstallerError(
+            EXIT_PRECONDITION, f"station-id path is not a regular file: {sid_path}"
+        )
+
+    station_id_created = False
+    station_id_source: str
+    resolved_id: str
+
+    if sid_path.exists():
+        try:
+            existing_raw = sid_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise InstallerError(
+                EXIT_PRECONDITION, f"cannot read existing station-id {sid_path}: {exc}"
+            ) from exc
+        existing_id = _validate_uuid(str(sid_path), existing_raw)
+        if provided_id is not None and provided_id.lower() != existing_id.lower():
+            raise InstallerError(
+                EXIT_PRECONDITION,
+                f"station-id already exists at {sid_path} ({existing_id}); "
+                "refusing to change an existing station identifier",
+            )
+        resolved_id = existing_id
+        station_id_source = "existing"
+        if not dry_run:
+            _atomic_write_identity_bytes(
+                sid_path,
+                f"{resolved_id}\n".encode("ascii"),
+                mode=0o644,
+                uid=0,
+                gid=0,
+            )
+    else:
+        db_id = (
+            _read_db_station_id(db_path, db_owner=db_owner, use_runuser=use_runuser)
+            if db_path is not None
+            else None
+        )
+        if db_id is not None:
+            if provided_id is not None and provided_id.lower() != db_id.lower():
+                raise InstallerError(
+                    EXIT_PRECONDITION,
+                    f"database {db_path} already holds station id {db_id}; "
+                    f"refusing conflicting --station-id {provided_id}",
+                )
+            resolved_id = db_id
+            station_id_source = "database"
+        elif provided_id is not None:
+            resolved_id = provided_id
+            station_id_source = "argument"
+        else:
+            resolved_id = _generate_uuid7()
+            station_id_source = "generated"
+        station_id_created = True
+        act.append(f"write station-id {sid_path} ({station_id_source}, mode 0644)")
+        if not dry_run:
+            _atomic_write_identity_bytes(
+                sid_path,
+                f"{resolved_id}\n".encode("ascii"),
+                mode=0o644,
+                uid=0,
+                gid=0,
+            )
+
+    enc_path, enc_created = _ensure_encryption_key_in_dir(
+        identity_dir,
+        dry_run=dry_run,
+        actions=act,
+    )
+    return {
+        "ok": True,
+        "command": "init-identity",
+        "dry_run": dry_run,
+        "changed": bool(station_id_created or enc_created),
+        "identity_dir": str(identity_dir),
+        "station_id": resolved_id,
+        "station_id_path": str(sid_path),
+        "station_id_created": station_id_created,
+        "station_id_source": station_id_source,
+        "encryption_key_path": str(enc_path),
+        "encryption_key_created": enc_created,
+        "actions": act,
+    }
+
+
+def set_gateway_login(
+    identity_dir: Path,
+    *,
+    password: str,
+    user: str = _DEFAULT_GATEWAY_USER,
+    address: str | None = None,
+    dry_run: bool = False,
+    actions: list[str] | None = None,
+) -> dict[str, Any]:
+    """Write ``<identity_dir>/gateway.env`` (``0600 root:root``) atomically (R1, R3, R8).
+
+    Pure filesystem writer: hashes ``password`` with bcrypt ``$2b$``, runs no
+    ``systemctl`` and performs no workstation account lookup.
+    """
+    _RUNTIME_SECRETS.add(password)
+    act = actions if actions is not None else []
+    validated_user = _validate_gateway_user(user)
+    validated_addr = _validate_gateway_address(address) if address is not None else None
+    pw_hash = _hash_gateway_password(password)
+
+    gw_path = identity_dir / "gateway.env"
+    if gw_path.is_symlink():
+        raise InstallerError(EXIT_PRECONDITION, f"refusing symlink gateway.env: {gw_path}")
+    if gw_path.exists() and not gw_path.is_file():
+        raise InstallerError(
+            EXIT_PRECONDITION, f"gateway.env path is not a regular file: {gw_path}"
+        )
+
+    # Preserve existing SILVASONIC_GATEWAY_ADDRESS on password rotation unless overridden.
+    effective_addr = validated_addr
+    if effective_addr is None and gw_path.exists():
+        try:
+            for raw_line in gw_path.read_text(encoding="utf-8").splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                if k.strip() == "SILVASONIC_GATEWAY_ADDRESS" and v.strip():
+                    effective_addr = v.strip().strip("'\"")
+                    break
+        except (OSError, UnicodeDecodeError) as _exc:
+            pass
+
+    lines = [
+        f"SILVASONIC_GATEWAY_USER={validated_user}",
+        f"SILVASONIC_GATEWAY_PASSWORD_HASH={pw_hash}",
+    ]
+    if effective_addr is not None:
+        lines.append(f"SILVASONIC_GATEWAY_ADDRESS={effective_addr}")
+    payload = ("\n".join(lines) + "\n").encode("utf-8")
+
+    act.append(f"write {gw_path} (mode 0600, user={validated_user})")
+    changed = True
+    if not dry_run:
+        changed = _atomic_write_identity_bytes(
+            gw_path,
+            payload,
+            mode=0o600,
+            uid=0,
+            gid=0,
+        )
+    return {
+        "ok": True,
+        "command": "set-gateway-login",
+        "dry_run": dry_run,
+        "changed": changed,
+        "identity_dir": str(identity_dir),
+        "path": str(gw_path),
+        "gateway_user": validated_user,
+        "gateway_address": effective_addr,
+        "service_restarted": False,
+        "actions": act,
+    }
+
+
+def set_fleet(
+    identity_dir: Path,
+    *,
+    url: str | None = None,
+    token: str | None = None,
+    report_interval_s: float | None = None,
+    allow_http: bool = False,
+    disable: bool = False,
+    station_gid: int | None = None,
+    dry_run: bool = False,
+    actions: list[str] | None = None,
+) -> dict[str, Any]:
+    """Write or remove ``fleet.env`` and ``credentials/fleet-token`` atomically (R1, R3, R8).
+
+    Pure filesystem writer: runs no ``systemctl`` and performs no workstation
+    account lookup; defaults group ownership of ``fleet.env`` to the fixed
+    ``silvasonic`` GID (450) from ``deploy/native/sysusers/silvasonic.conf``.
+    """
+    if token is not None:
+        _RUNTIME_SECRETS.add(token)
+    act = actions if actions is not None else []
+    env_path = identity_dir / "fleet.env"
+    tok_path = identity_dir / "credentials" / "fleet-token"
+
+    for p, label in ((env_path, "fleet.env"), (tok_path, "credentials/fleet-token")):
+        if p.is_symlink():
+            raise InstallerError(EXIT_PRECONDITION, f"refusing symlink {label}: {p}")
+        if p.exists() and not p.is_file():
+            raise InstallerError(EXIT_PRECONDITION, f"{label} path is not a regular file: {p}")
+
+    if disable:
+        changed = False
+        if env_path.exists():
+            act.append(f"remove {env_path}")
+            if not dry_run:
+                env_path.unlink()
+                _fsync_dir(env_path.parent)
+            changed = True
+        if tok_path.exists():
+            act.append(f"remove {tok_path}")
+            if not dry_run:
+                tok_path.unlink()
+                _fsync_dir(tok_path.parent)
+            changed = True
+        return {
+            "ok": True,
+            "command": "set-fleet",
+            "dry_run": dry_run,
+            "changed": changed,
+            "identity_dir": str(identity_dir),
+            "enabled": False,
+            "fleet_env_path": str(env_path),
+            "fleet_token_path": str(tok_path),
+            "fleet_url": None,
+            "allow_http": False,
+            "report_interval_s": None,
+            "service_restarted": False,
+            "actions": act,
+        }
+
+    if url is None:
+        raise InstallerError(EXIT_PRECONDITION, "fleet --url is required unless --disable is set")
+    if token is None:
+        raise InstallerError(EXIT_PRECONDITION, "fleet station token is required")
+
+    validated_url = _validate_fleet_url(url, allow_http=allow_http)
+    validated_token = _validate_fleet_token(token)
+    if report_interval_s is not None and (
+        not math.isfinite(report_interval_s) or report_interval_s < 60.0
+    ):
+        raise InstallerError(
+            EXIT_PRECONDITION,
+            "--report-interval must be a finite number >= 60",
+        )
+
+    gid = station_gid if station_gid is not None else _read_sysusers_station_ids()[1]
+    env_lines = [f"SILVASONIC_FLEET_URL={validated_url}"]
+    if report_interval_s is not None:
+        interval_str = (
+            str(int(report_interval_s))
+            if float(report_interval_s).is_integer()
+            else str(report_interval_s)
+        )
+        env_lines.append(f"SILVASONIC_FLEET_REPORT_INTERVAL_S={interval_str}")
+    if allow_http:
+        env_lines.append("SILVASONIC_FLEET_ALLOW_HTTP=true")
+    env_payload = ("\n".join(env_lines) + "\n").encode("utf-8")
+    tok_payload = f"{validated_token}\n".encode("ascii")
+
+    act.append(f"write {tok_path} (mode 0600)")
+    act.append(f"write {env_path} (mode 0640, gid={gid})")
+    changed = True
+    if not dry_run:
+        _ensure_identity_dir_strict(identity_dir, mode=0o755)
+        tok_changed = _atomic_write_identity_bytes(
+            tok_path,
+            tok_payload,
+            mode=0o600,
+            uid=0,
+            gid=0,
+            parent_mode=0o700,
+        )
+        env_changed = _atomic_write_identity_bytes(
+            env_path,
+            env_payload,
+            mode=0o640,
+            uid=0,
+            gid=gid,
+            parent_mode=0o755,
+        )
+        changed = tok_changed or env_changed
+    return {
+        "ok": True,
+        "command": "set-fleet",
+        "dry_run": dry_run,
+        "changed": changed,
+        "identity_dir": str(identity_dir),
+        "enabled": True,
+        "fleet_env_path": str(env_path),
+        "fleet_token_path": str(tok_path),
+        "fleet_url": validated_url,
+        "allow_http": allow_http,
+        "report_interval_s": report_interval_s,
+        "service_restarted": False,
+        "actions": act,
+    }
+
+
+def set_network_helper(
+    identity_dir: Path,
+    *,
+    enabled: bool,
+    dry_run: bool = False,
+    actions: list[str] | None = None,
+) -> dict[str, Any]:
+    """Create or remove ``<identity_dir>/network-helper.enabled`` atomically (R1, R3, R8).
+
+    Pure filesystem writer: runs no ``systemctl`` and performs no workstation
+    account lookup.
+    """
+    act = actions if actions is not None else []
+    marker_path = identity_dir / "network-helper.enabled"
+    if marker_path.is_symlink():
+        raise InstallerError(EXIT_PRECONDITION, f"refusing symlink marker: {marker_path}")
+    if marker_path.exists() and not marker_path.is_file():
+        raise InstallerError(
+            EXIT_PRECONDITION, f"network-helper marker path is not a regular file: {marker_path}"
+        )
+
+    if enabled:
+        content = b"# Enabled by silvasonic install.py set-network-helper\n"
+        changed = not marker_path.exists()
+        if not dry_run:
+            changed = _atomic_write_identity_bytes(
+                marker_path,
+                content,
+                mode=0o644,
+                uid=0,
+                gid=0,
+            )
+        if changed:
+            act.append(f"write {marker_path} (mode 0644)")
+    else:
+        changed = marker_path.exists()
+        if changed:
+            act.append(f"remove {marker_path}")
+            if not dry_run:
+                marker_path.unlink()
+                _fsync_dir(marker_path.parent)
+
+    return {
+        "ok": True,
+        "command": "set-network-helper",
+        "dry_run": dry_run,
+        "changed": changed,
+        "identity_dir": str(identity_dir),
+        "enabled": enabled,
+        "marker_path": str(marker_path),
+        "service_action": None,
+        "actions": act,
+    }
+
+
+def _release_uses_network_helper_marker(
+    release_dir: Path | None = None,
+    *,
+    source_files: dict[str, bytes] | None = None,
+) -> bool:
+    """Return True if a release's ``silvasonic.target`` lists network-helper in ``Wants=``."""
+    target_rel = "deploy/native/stage2/systemd/silvasonic.target"
+    text: str | None = None
+    if source_files is not None and target_rel in source_files:
+        try:
+            text = source_files[target_rel].decode("utf-8")
+        except UnicodeDecodeError:
+            return False
+    elif release_dir is not None:
+        target_path = release_dir / target_rel
+        if target_path.is_file():
+            try:
+                text = target_path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as _exc:
+                return False
+    if text is None:
+        return False
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if (
+            line.startswith("Wants=")
+            and "silvasonic-network-helper.service" in line.split("=", 1)[1].split()
+        ):
+            return True
+    return False
+
+
+def _has_legacy_network_helper_link(root: Path) -> bool:
+    """Return True if the pre-P4 ``silvasonic-network-helper.service`` enablement link exists."""
+    link = root / _LEGACY_NH_LINK_REL
+    return link.is_symlink()
+
+
+def _remove_legacy_network_helper_link(
+    root: Path,
+    *,
+    dry_run: bool,
+    actions: list[str] | None,
+) -> bool:
+    """Remove pre-P4 ``silvasonic-network-helper.service`` enablement link after verification."""
+    link = root / _LEGACY_NH_LINK_REL
+    if not link.is_symlink():
+        return False
+    if actions is not None:
+        actions.append(f"remove legacy enablement link {link}")
+    if not dry_run:
+        link.unlink()
+        _fsync_dir(link.parent)
+        with contextlib.suppress(OSError):
+            link.parent.rmdir()
+            _fsync_dir(link.parent.parent)
+        _run_tool(["systemctl", "daemon-reload"], check=False)
+    return True
+
+
+def _restore_legacy_network_helper_link(
+    root: Path,
+    *,
+    dry_run: bool,
+    actions: list[str] | None,
+) -> bool:
+    """Put back pre-P4 ``silvasonic-network-helper.service`` enablement link on rollback (R4)."""
+    link = root / _LEGACY_NH_LINK_REL
+    target_val = "/etc/systemd/system/silvasonic-network-helper.service"
+    if link.is_symlink() and os.readlink(link) == target_val:
+        return False
+    if actions is not None:
+        actions.append(f"restore legacy enablement link {link} -> {target_val}")
+    if not dry_run:
+        _atomic_symlink(link, target_val, root=root)
+        _run_tool(["systemctl", "daemon-reload"], check=False)
+    return True
 
 
 def _render_dropin(env: StationEnv, owner: OwnerInfo) -> bytes | None:
@@ -7737,6 +8614,17 @@ def _execute_rollback(
         legacy_state_location=prev_uses_legacy_records,
     )
 
+    # ADR-0056 §2.6 / R4: when rolling back to a pre-P4 Stage 2 release whose
+    # silvasonic.target does not list silvasonic-network-helper.service in Wants=,
+    # put the legacy enablement link back when the marker is present.
+    network_helper_link_restored = False
+    if prev_is_stage2 and not _release_uses_network_helper_marker(prev_dir):
+        nh_marker = root / _NETWORK_HELPER_MARKER_REL
+        if nh_marker.is_file() and not nh_marker.is_symlink():
+            network_helper_link_restored = _restore_legacy_network_helper_link(
+                root, dry_run=dry_run, actions=actions
+            )
+
     # (b) Restart the Recorders on previous and check them — Recorder has no DB access (D1, R7).
     # Record any verification failure without skipping steps (c) DB recovery and (d) Stage 2 (M1).
     if target_units is not None:
@@ -8017,10 +8905,17 @@ def _execute_rollback(
         "previous_current": cur_id,
         "current": prev_id,
         "changed": bool(
-            symlink_changed or host_changed or db_changed or restarted or stage2_services_started
+            symlink_changed
+            or host_changed
+            or db_changed
+            or restarted
+            or stage2_services_started
+            or network_helper_link_restored
         ),
         "restarted_units": restarted,
     }
+    if network_helper_link_restored:
+        res_rb["network_helper_link_restored"] = True
     if needs_db_check or db_changed or db_hold_active or prev_is_stage2 or managed_has_target:
         res_rb["database_rollback"] = db_rollback
         if hold_cleared:
@@ -8104,7 +8999,7 @@ def cmd_init_env(args: argparse.Namespace) -> dict[str, Any]:
     content = f"SILVASONIC_DATA_ROOT={data_root}\nSILVASONIC_RUNTIME_PATH={runtime_path}\n".encode()
     actions.append(f"write {env_path} (mode 0640)")
     if not dry_run:
-        _atomic_write_bytes(env_path, content, mode=0o640, uid=0, gid=owner.gid, root=root)
+        _atomic_write_identity_bytes(env_path, content, mode=0o640, uid=0, gid=owner.gid)
 
     return {
         "ok": True,
@@ -8118,6 +9013,164 @@ def cmd_init_env(args: argparse.Namespace) -> dict[str, Any]:
         "station_user": owner.user,
         "actions": actions,
     }
+
+
+def _resolve_identity_command_target(args: argparse.Namespace) -> tuple[Path, bool]:
+    """Resolve ``(identity_dir, is_live_host)`` for R1/R8 commands."""
+    identity_dir: Path | None = getattr(args, "identity_dir", None)
+    root_explicit: bool = bool(getattr(args, "_root_explicit", False))
+    root: Path = args.root
+    if identity_dir is not None:
+        if root_explicit:
+            raise InstallerError(
+                EXIT_USAGE,
+                "--identity-dir cannot be combined with --root; pass one or the other",
+            )
+        return identity_dir, False
+    return root / "etc" / "silvasonic", root == Path("/")
+
+
+def _read_secret_from_stdin_or_prompt(
+    *,
+    from_stdin: bool,
+    prompt: str,
+    confirm_prompt: str | None = None,
+) -> str:
+    """Read a secret from stdin or interactive TTY prompt (R1: never from CLI arguments)."""
+    if from_stdin or not sys.stdin.isatty():
+        raw = sys.stdin.readline()
+        if raw.endswith("\r\n"):
+            secret = raw[:-2]
+        elif raw.endswith("\n"):
+            secret = raw[:-1]
+        else:
+            secret = raw
+        _RUNTIME_SECRETS.add(secret)
+        return secret
+    secret = getpass.getpass(prompt)
+    _RUNTIME_SECRETS.add(secret)
+    if confirm_prompt is not None:
+        confirm = getpass.getpass(confirm_prompt)
+        _RUNTIME_SECRETS.add(confirm)
+        if secret != confirm:
+            raise InstallerError(EXIT_PRECONDITION, "entered secrets do not match")
+    return secret
+
+
+def cmd_init_identity(args: argparse.Namespace) -> dict[str, Any]:
+    """CLI handler for ``install.py init-identity`` (ADR-0056 §2.6, R1, R8)."""
+    identity_dir, is_live = _resolve_identity_command_target(args)
+    dry_run: bool = args.dry_run
+    station_id_arg: str | None = args.station_id
+    db_path: Path | None = None
+    db_owner: OwnerInfo | None = None
+    if getattr(args, "identity_dir", None) is None:
+        root: Path = args.root
+        try:
+            env = read_station_env(root)
+            candidate_db = under_root(root, env.data_root) / "database" / "silvasonic.db"
+            if candidate_db.is_file() and not candidate_db.is_symlink():
+                db_path = candidate_db
+                if is_live and os.geteuid() == 0:
+                    with contextlib.suppress(InstallerError, OSError):
+                        owner_fallback = resolve_data_root_owner(root, env.data_root)
+                        db_owner = _resolve_db_owner(candidate_db, owner_fallback)
+        except InstallerError:
+            pass
+    return init_identity(
+        identity_dir,
+        station_id=station_id_arg,
+        db_path=db_path,
+        db_owner=db_owner,
+        use_runuser=is_live,
+        dry_run=dry_run,
+    )
+
+
+def cmd_set_gateway_login(args: argparse.Namespace) -> dict[str, Any]:
+    """CLI handler for ``install.py set-gateway-login`` (ADR-0056 §2.6, R1, R8)."""
+    identity_dir, is_live = _resolve_identity_command_target(args)
+    dry_run: bool = args.dry_run
+    password = _read_secret_from_stdin_or_prompt(
+        from_stdin=bool(args.password_stdin),
+        prompt="Gateway password: ",
+        confirm_prompt="Confirm gateway password: ",
+    )
+    res = set_gateway_login(
+        identity_dir,
+        password=password,
+        user=args.user,
+        address=args.address,
+        dry_run=dry_run,
+    )
+    if is_live and not dry_run and _is_systemd_unit_active("caddy.service"):
+        res["actions"].append("run systemctl restart caddy.service")
+        _run_tool(["systemctl", "restart", "caddy.service"])
+        res["service_restarted"] = True
+    return res
+
+
+def cmd_set_fleet(args: argparse.Namespace) -> dict[str, Any]:
+    """CLI handler for ``install.py set-fleet`` (ADR-0056 §2.6, R1, R8)."""
+    identity_dir, is_live = _resolve_identity_command_target(args)
+    dry_run: bool = args.dry_run
+    disable: bool = bool(args.disable)
+    if disable and (args.url is not None or args.token_stdin or args.allow_http):
+        raise InstallerError(
+            EXIT_USAGE,
+            "--disable cannot be combined with --url, --token-stdin, or --allow-http",
+        )
+    token: str | None = None
+    if not disable:
+        if args.url is None:
+            raise InstallerError(EXIT_USAGE, "--url is required unless --disable is specified")
+        token = _read_secret_from_stdin_or_prompt(
+            from_stdin=bool(args.token_stdin),
+            prompt="Fleet station token (sft_...): ",
+        )
+    station_gid = _resolve_station_gid_for_identity(
+        root=args.root if getattr(args, "identity_dir", None) is None else None,
+        identity_dir=getattr(args, "identity_dir", None),
+    )
+    res = set_fleet(
+        identity_dir,
+        url=args.url,
+        token=token,
+        report_interval_s=args.report_interval,
+        allow_http=bool(args.allow_http),
+        disable=disable,
+        station_gid=station_gid,
+        dry_run=dry_run,
+    )
+    if is_live and not dry_run and _is_systemd_unit_active("silvasonic.target"):
+        if disable:
+            if _is_systemd_unit_active("silvasonic-fleet-agent.service"):
+                res["actions"].append("run systemctl stop silvasonic-fleet-agent.service")
+                _run_tool(["systemctl", "stop", "silvasonic-fleet-agent.service"])
+                res["service_restarted"] = True
+        else:
+            res["actions"].append("run systemctl restart silvasonic-fleet-agent.service")
+            _run_tool(["systemctl", "restart", "silvasonic-fleet-agent.service"])
+            res["service_restarted"] = True
+    return res
+
+
+def cmd_set_network_helper(args: argparse.Namespace) -> dict[str, Any]:
+    """CLI handler for ``install.py set-network-helper on|off`` (ADR-0056 §2.6, R1, R8)."""
+    identity_dir, is_live = _resolve_identity_command_target(args)
+    dry_run: bool = args.dry_run
+    enabled = args.state == "on"
+    res = set_network_helper(identity_dir, enabled=enabled, dry_run=dry_run)
+    if is_live and not dry_run:
+        if enabled and _is_systemd_unit_active("silvasonic.target"):
+            res["actions"].append("run systemctl start silvasonic-network-helper.service")
+            _run_tool(["systemctl", "start", "silvasonic-network-helper.service"])
+            res["service_action"] = "started"
+        elif not enabled and _is_systemd_unit_active("silvasonic-network-helper.service"):
+            res["actions"].append("run systemctl stop silvasonic-network-helper.service")
+            _run_tool(["systemctl", "stop", "silvasonic-network-helper.service"])
+            res["service_action"] = "stopped"
+    return res
 
 
 def _web_bundle_changed(
@@ -8755,6 +9808,28 @@ def _cmd_install_unlocked(
                 dry_run=dry_run,
                 actions=actions,
             )
+        if is_stage2:
+            db_path_conv_id = under_root(root, env.data_root) / "database" / "silvasonic.db"
+            init_identity(
+                root / "etc" / "silvasonic",
+                db_path=db_path_conv_id if db_path_conv_id.is_file() else None,
+                db_owner=owner,
+                use_runuser=root == Path("/"),
+                dry_run=dry_run,
+                actions=actions,
+            )
+            conv_uses_nh_marker = _release_uses_network_helper_marker(release_dir)
+            if (
+                conv_uses_nh_marker
+                and _has_legacy_network_helper_link(root)
+                and not (root / _NETWORK_HELPER_MARKER_REL).exists()
+            ):
+                set_network_helper(
+                    root / "etc" / "silvasonic",
+                    enabled=True,
+                    dry_run=dry_run,
+                    actions=actions,
+                )
         prev_start_pending = _is_stage2_start_pending(root) if is_stage2 else False
         apply_changes: dict[str, Any] = {}
         host_changed = apply_host_files(
@@ -8936,9 +10011,14 @@ def _cmd_install_unlocked(
                     },
                 )
             pruned_set_aside_conv: list[str] = []
+            nh_link_migrated_conv = False
             if not dry_run:
                 _clear_switch_record(root)
                 if is_stage2:
+                    if _release_uses_network_helper_marker(release_dir):
+                        nh_link_migrated_conv = _remove_legacy_network_helper_link(
+                            root, dry_run=False, actions=actions
+                        )
                     db_path_conv = under_root(root, env.data_root) / "database" / "silvasonic.db"
                     pruned_set_aside_conv = _run_set_aside_prune(
                         release_dir,
@@ -8965,6 +10045,8 @@ def _cmd_install_unlocked(
                 res["pruned_backups"] = pruned_backups
                 if pruned_set_aside_conv:
                     res["pruned_set_aside"] = pruned_set_aside_conv
+                if nh_link_migrated_conv:
+                    res["network_helper_link_migrated"] = True
                 if warnings:
                     res["warnings"] = warnings
                 if started_stage2_conv:
@@ -8973,9 +10055,14 @@ def _cmd_install_unlocked(
                     res["encryption_key_path"] = apply_changes["encryption_key_path"]
             return res
         pruned_set_aside_cur: list[str] = []
+        nh_link_migrated_cur = False
         if not dry_run:
             _clear_switch_record(root)
             if is_stage2:
+                if _release_uses_network_helper_marker(release_dir):
+                    nh_link_migrated_cur = _remove_legacy_network_helper_link(
+                        root, dry_run=False, actions=actions
+                    )
                 db_path_cur = under_root(root, env.data_root) / "database" / "silvasonic.db"
                 pruned_set_aside_cur = _run_set_aside_prune(
                     release_dir,
@@ -8991,7 +10078,9 @@ def _cmd_install_unlocked(
             "command": "install",
             "dry_run": dry_run,
             "release_id": release_id,
-            "changed": host_changed or models_changed or bool(started_stage2_conv),
+            "changed": (
+                host_changed or models_changed or bool(started_stage2_conv) or nh_link_migrated_cur
+            ),
             "already_current": True,
             "restarted_units": [],
             "actions": actions,
@@ -9002,6 +10091,8 @@ def _cmd_install_unlocked(
             res_cur["pruned_backups"] = pruned_backups
             if pruned_set_aside_cur:
                 res_cur["pruned_set_aside"] = pruned_set_aside_cur
+            if nh_link_migrated_cur:
+                res_cur["network_helper_link_migrated"] = True
             if warnings:
                 res_cur["warnings"] = warnings
             if started_stage2_conv:
@@ -9161,7 +10252,33 @@ def _cmd_install_unlocked(
     prev_start_pending_live = _is_stage2_start_pending(root) if is_stage2 else False
     stage2_restart_attempted = False
     started_stage2_live: list[str] = []
+    nh_marker_created_for_move = False
+    target_uses_nh_marker = is_stage2 and _release_uses_network_helper_marker(release_dir)
     try:
+        if is_stage2:
+            db_path_id = under_root(root, env.data_root) / "database" / "silvasonic.db"
+            init_identity(
+                root / "etc" / "silvasonic",
+                db_path=db_path_id if db_path_id.is_file() else None,
+                db_owner=owner,
+                use_runuser=root == Path("/"),
+                dry_run=False,
+                actions=actions,
+            )
+            # ADR-0056 §2.6 / R4: write the marker when migrating from a legacy enablement
+            # link, but KEEP the link until post-switch verification has passed!
+            if (
+                target_uses_nh_marker
+                and _has_legacy_network_helper_link(root)
+                and not (root / _NETWORK_HELPER_MARKER_REL).exists()
+            ):
+                set_network_helper(
+                    root / "etc" / "silvasonic",
+                    enabled=True,
+                    dry_run=False,
+                    actions=actions,
+                )
+                nh_marker_created_for_move = True
         apply_host_files(
             root,
             env,
@@ -9216,6 +10333,14 @@ def _cmd_install_unlocked(
             _set_stage2_start_pending(root, False)
         active_units = _list_active_recorder_units()
     except Exception as exc:
+        if nh_marker_created_for_move:
+            with contextlib.suppress(InstallerError, OSError):
+                set_network_helper(
+                    root / "etc" / "silvasonic",
+                    enabled=False,
+                    dry_run=False,
+                    actions=actions,
+                )
         rolled_back = False
         rollback_error: str | None = None
         rollback_info_err: dict[str, Any] | None = None
@@ -9349,6 +10474,14 @@ def _cmd_install_unlocked(
         before_states_out=live_before_states,
     )
     if failure is not None:
+        if nh_marker_created_for_move:
+            with contextlib.suppress(InstallerError, OSError):
+                set_network_helper(
+                    root / "etc" / "silvasonic",
+                    enabled=False,
+                    dry_run=False,
+                    actions=actions,
+                )
         failed_unit, failed_check, failed_state = failure
         rolled_back = False
         rollback_info: dict[str, Any] | None = None
@@ -9425,7 +10558,12 @@ def _cmd_install_unlocked(
 
     _clear_switch_record(root)
     pruned_set_aside_live: list[str] = []
+    nh_link_migrated_live = False
     if is_stage2:
+        if target_uses_nh_marker:
+            nh_link_migrated_live = _remove_legacy_network_helper_link(
+                root, dry_run=False, actions=actions
+            )
         db_path_live = under_root(root, env.data_root) / "database" / "silvasonic.db"
         pruned_set_aside_live = _run_set_aside_prune(
             release_dir,
@@ -9455,6 +10593,8 @@ def _cmd_install_unlocked(
         final_res["pruned_backups"] = pruned_backups
         if pruned_set_aside_live:
             final_res["pruned_set_aside"] = pruned_set_aside_live
+        if nh_link_migrated_live:
+            final_res["network_helper_link_migrated"] = True
         final_res["skip_models"] = skip_models
         if started_stage2_live:
             final_res["started_stage2_units"] = started_stage2_live
@@ -9897,6 +11037,21 @@ class _JsonArgumentParser(argparse.ArgumentParser):
         raise InstallerError(EXIT_USAGE, message)
 
 
+class _TrackRootAction(argparse.Action):
+    """Store ``--root`` as a Path and record that ``--root`` was explicitly passed."""
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: str | None = None,
+    ) -> None:
+        _ = parser, option_string
+        setattr(namespace, self.dest, Path(values))
+        namespace._root_explicit = True
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Construct the CLI parser for ``deploy/native/install.py``."""
     parser = _JsonArgumentParser(
@@ -9907,7 +11062,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--root",
-        type=Path,
+        action=_TrackRootAction,
         default=Path("/"),
         help="Root filesystem prefix for all operations (default: /).",
     )
@@ -9930,6 +11085,105 @@ def build_parser() -> argparse.ArgumentParser:
         help="Station runtime status directory (default: /run/silvasonic).",
     )
     p_env.set_defaults(func=cmd_init_env)
+
+    p_id = sub.add_parser(
+        "init-identity",
+        help="Write station-id and credentials/encryption-key (never overwrites existing values).",
+    )
+    p_id.add_argument(
+        "--identity-dir",
+        type=Path,
+        default=None,
+        help="Target identity directory directly (e.g. <data>/identity on an offline medium).",
+    )
+    p_id.add_argument(
+        "--station-id",
+        default=None,
+        help="Explicit station UUID to write when none exists yet (refuses changing existing).",
+    )
+    p_id.set_defaults(func=cmd_init_identity)
+
+    p_gw = sub.add_parser(
+        "set-gateway-login",
+        help="Write gateway.env with a bcrypt hash from stdin or interactive prompt.",
+    )
+    p_gw.add_argument(
+        "--identity-dir",
+        type=Path,
+        default=None,
+        help="Target identity directory directly (e.g. <data>/identity on an offline medium).",
+    )
+    p_gw.add_argument(
+        "--user",
+        default=_DEFAULT_GATEWAY_USER,
+        help=f"Gateway Basic-Auth username (default: {_DEFAULT_GATEWAY_USER}).",
+    )
+    p_gw.add_argument(
+        "--address",
+        default=None,
+        help="Optional Caddy listen address written as SILVASONIC_GATEWAY_ADDRESS (e.g. :80).",
+    )
+    p_gw.add_argument(
+        "--password-stdin",
+        action="store_true",
+        help="Read the Gateway password from standard input (one line).",
+    )
+    p_gw.set_defaults(func=cmd_set_gateway_login)
+
+    p_fl = sub.add_parser(
+        "set-fleet",
+        help="Configure or disable fleet status reporting (fleet.env + credentials/fleet-token).",
+    )
+    p_fl.add_argument(
+        "--identity-dir",
+        type=Path,
+        default=None,
+        help="Target identity directory directly (e.g. <data>/identity on an offline medium).",
+    )
+    p_fl.add_argument(
+        "--url",
+        default=None,
+        help="Fleet server URL (https://..., or local http://... with --allow-http).",
+    )
+    p_fl.add_argument(
+        "--report-interval",
+        type=float,
+        default=None,
+        help="Optional reporting interval in seconds (>= 60).",
+    )
+    p_fl.add_argument(
+        "--allow-http",
+        action="store_true",
+        help="Allow plain http:// for a fleet server on loopback/LAN.",
+    )
+    p_fl.add_argument(
+        "--token-stdin",
+        action="store_true",
+        help="Read the sft_... fleet station token from standard input (one line).",
+    )
+    p_fl.add_argument(
+        "--disable",
+        action="store_true",
+        help="Remove fleet.env and credentials/fleet-token to disable fleet reporting.",
+    )
+    p_fl.set_defaults(func=cmd_set_fleet)
+
+    p_nh = sub.add_parser(
+        "set-network-helper",
+        help="Enable or disable the network helper opt-in marker (network-helper.enabled).",
+    )
+    p_nh.add_argument(
+        "state",
+        choices=("on", "off"),
+        help="Turn the network helper opt-in marker on or off.",
+    )
+    p_nh.add_argument(
+        "--identity-dir",
+        type=Path,
+        default=None,
+        help="Target identity directory directly (e.g. <data>/identity on an offline medium).",
+    )
+    p_nh.set_defaults(func=cmd_set_network_helper)
 
     p_inst = sub.add_parser(
         "install",
@@ -10121,16 +11375,24 @@ def main(argv: list[str] | None = None) -> int:
     completed_steps: list[str] = []
     args: argparse.Namespace | None = None
     root: Path | None = None
+    identity_dir: Path | None = None
     try:
         try:
             parser = build_parser()
             args = parser.parse_args(argv)
             raw_root = getattr(args, "root", None)
             root = raw_root if isinstance(raw_root, Path) else None
+            raw_id_dir = getattr(args, "identity_dir", None)
+            identity_dir = raw_id_dir if isinstance(raw_id_dir, Path) else None
             args._completed_steps = completed_steps
             _verify_root_only_writable(Path(__file__), label="install.py")
             result = args.func(args)
-            rendered = json.dumps(_redact_json(result, root=root), indent=2)
+            redacted = (
+                _redact_json(result, root=root, identity_dir=identity_dir)
+                if identity_dir is not None
+                else _redact_json(result, root=root)
+            )
+            rendered = json.dumps(redacted, indent=2)
         except InstallerError as exc:
             payload: dict[str, Any] = {
                 "ok": False,
@@ -10142,14 +11404,27 @@ def main(argv: list[str] | None = None) -> int:
             }
             if "completed_steps" not in payload and completed_steps:
                 payload["completed_steps"] = list(completed_steps)
-            rendered_err = json.dumps(_redact_json(payload, root=root), indent=2)
+            redacted_err = (
+                _redact_json(payload, root=root, identity_dir=identity_dir)
+                if identity_dir is not None
+                else _redact_json(payload, root=root)
+            )
+            rendered_err = json.dumps(redacted_err, indent=2)
             print(rendered_err)
             return exc.code
         print(rendered)
         return EXIT_OK
     except Exception as exc:
-        safe_msg = _redact_secrets(str(exc), root=root)
-        safe_tb = _redact_secrets(traceback.format_exc(), root=root)
+        safe_msg = (
+            _redact_secrets(str(exc), root=root, identity_dir=identity_dir)
+            if identity_dir is not None
+            else _redact_secrets(str(exc), root=root)
+        )
+        safe_tb = (
+            _redact_secrets(traceback.format_exc(), root=root, identity_dir=identity_dir)
+            if identity_dir is not None
+            else _redact_secrets(traceback.format_exc(), root=root)
+        )
         with contextlib.suppress(OSError):
             sys.stderr.write(f"{type(exc).__name__}: {safe_msg}\n")
         cmd_raw = getattr(args, "command", None)
@@ -10160,11 +11435,23 @@ def main(argv: list[str] | None = None) -> int:
             "exit_code": EXIT_ERROR,
             "error_type": type(exc).__name__,
             "error": safe_msg,
-            "completed_steps": [_redact_secrets(str(step), root=root) for step in completed_steps],
+            "completed_steps": [
+                (
+                    _redact_secrets(str(step), root=root, identity_dir=identity_dir)
+                    if identity_dir is not None
+                    else _redact_secrets(str(step), root=root)
+                )
+                for step in completed_steps
+            ],
             "traceback": safe_tb,
         }
         try:
-            rendered_unhandled = json.dumps(_redact_json(err_payload, root=root), indent=2)
+            redacted_unhandled = (
+                _redact_json(err_payload, root=root, identity_dir=identity_dir)
+                if identity_dir is not None
+                else _redact_json(err_payload, root=root)
+            )
+            rendered_unhandled = json.dumps(redacted_unhandled, indent=2)
         except Exception:
             rendered_unhandled = json.dumps(err_payload, indent=2, default=str)
         with contextlib.suppress(OSError):

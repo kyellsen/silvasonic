@@ -1941,7 +1941,7 @@ def _check_host_files(
                 else:
                     uuid.UUID(raw_sid)
                     sid_valid = True
-            except UnicodeDecodeError, ValueError:
+            except (UnicodeDecodeError, ValueError) as _exc:
                 sid_issues.append("station-id does not contain a valid UUID")
             except OSError as exc:
                 sid_issues.append(f"cannot read station-id: {exc}")

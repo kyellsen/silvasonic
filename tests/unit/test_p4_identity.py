@@ -434,8 +434,10 @@ class TestR1IdentityCommands:
         outputs.extend([out4, err4])
 
         enc_key = (
-            root / "etc" / "silvasonic" / "credentials" / "encryption-key"
-        ).read_text(encoding="utf-8").strip()
+            (root / "etc" / "silvasonic" / "credentials" / "encryption-key")
+            .read_text(encoding="utf-8")
+            .strip()
+        )
         gw_lines = dict(
             line.split("=", 1)
             for line in (root / "etc" / "silvasonic" / "gateway.env")
@@ -537,9 +539,7 @@ class TestR3AtomicIdentityWrites:
             rep_idx, src = replaces[dst]
             assert src != dst
             open_ev = next(
-                (i, ev)
-                for i, ev in enumerate(events[:rep_idx])
-                if ev[0] == "open" and ev[2] == src
+                (i, ev) for i, ev in enumerate(events[:rep_idx]) if ev[0] == "open" and ev[2] == src
             )
             open_idx, (_, fd, _, flags, open_mode) = open_ev
             assert flags & os.O_CREAT
@@ -574,7 +574,7 @@ class TestR8OfflineMountedTree:
     """R8: every R1 command works offline without systemctl or workstation NSS lookup."""
 
     @staticmethod
-    def _forbid_workstation_accounts_and_tools(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _forbid_workstation_accounts_and_tools(inst: Any, monkeypatch: pytest.MonkeyPatch) -> None:
         def _boom(*_args: Any, **_kwargs: Any) -> Any:
             raise AssertionError("workstation account lookup is forbidden in offline mode (R8)")
 
@@ -585,14 +585,14 @@ class TestR8OfflineMountedTree:
         monkeypatch.setattr(pwd, "getpwnam", _boom)
         monkeypatch.setattr(grp, "getgrgid", _boom)
         monkeypatch.setattr(grp, "getgrnam", _boom)
-        monkeypatch.setattr(subprocess, "run", _no_tool)
-        monkeypatch.setattr(subprocess, "Popen", _no_tool)
+        monkeypatch.setattr(inst, "_run_tool", _no_tool)
+        monkeypatch.setattr(inst, "_is_systemd_unit_active", _no_tool)
 
     def test_r8_init_identity_on_mounted_data_partition_and_root(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         inst = _load_install()
-        self._forbid_workstation_accounts_and_tools(monkeypatch)
+        self._forbid_workstation_accounts_and_tools(inst, monkeypatch)
         chowns: dict[str, tuple[int, int]] = {}
         real_fchown = os.fchown
 
@@ -618,7 +618,13 @@ class TestR8OfflineMountedTree:
         # 2. Mounted data partition via CLI --identity-dir with empty PATH.
         data_identity_cli = tmp_path / "mnt-data-cli" / "identity"
         rc, doc, _, _ = _run_cli(
-            ["init-identity", "--identity-dir", str(data_identity_cli), "--station-id", explicit_id],
+            [
+                "init-identity",
+                "--identity-dir",
+                str(data_identity_cli),
+                "--station-id",
+                explicit_id,
+            ],
             env={"PATH": ""},
         )
         assert rc == 0, doc
@@ -652,7 +658,7 @@ class TestR8OfflineMountedTree:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         inst = _load_install()
-        self._forbid_workstation_accounts_and_tools(monkeypatch)
+        self._forbid_workstation_accounts_and_tools(inst, monkeypatch)
         owners_seen: list[tuple[int, int]] = []
         monkeypatch.setattr(os, "geteuid", lambda: 0)
         monkeypatch.setattr(os, "fchown", lambda _fd, u, g: owners_seen.append((u, g)))
@@ -686,7 +692,7 @@ class TestR8OfflineMountedTree:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         inst = _load_install()
-        self._forbid_workstation_accounts_and_tools(monkeypatch)
+        self._forbid_workstation_accounts_and_tools(inst, monkeypatch)
         # Confirm fixed UID/GID 450 comes from deploy/native/sysusers/silvasonic.conf.
         assert "u silvasonic 450 " in _SYSUSERS_CONF.read_text(encoding="utf-8")
 
@@ -750,7 +756,7 @@ class TestR8OfflineMountedTree:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         inst = _load_install()
-        self._forbid_workstation_accounts_and_tools(monkeypatch)
+        self._forbid_workstation_accounts_and_tools(inst, monkeypatch)
         owners_seen: list[tuple[int, int]] = []
         monkeypatch.setattr(os, "geteuid", lambda: 0)
         monkeypatch.setattr(os, "fchown", lambda _fd, u, g: owners_seen.append((u, g)))
@@ -809,9 +815,7 @@ _PRE_P4_HELPER = (
 class TestR4NetworkHelperEnablementMove:
     """R4: one-time move of helper link -> marker after verification, and rollback."""
 
-    def _build_pre_p4_and_p4_tarballs(
-        self, s2: Any, tmp_path: Path
-    ) -> tuple[Path, str, Path, str]:
+    def _build_pre_p4_and_p4_tarballs(self, s2: Any, tmp_path: Path) -> tuple[Path, str, Path, str]:
         pre_tb, pre_id = s2._build_stage2_tarball(
             tmp_path / "tb-pre",
             version="0.13.0",
