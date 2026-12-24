@@ -1054,3 +1054,139 @@ class TestM1DatabaseAdoptionAndPreflight:
         assert "rolled_back" not in out2
         assert (root / "opt" / "silvasonic" / "current").readlink().name == pre_id
         assert not (root / "opt" / "silvasonic" / "releases" / p4_id).exists()
+
+
+@pytest.mark.unit
+class TestReview1LowFindingsL1ToL4:
+    """Review-1 L1–L4: stale temp sweep, gateway user preservation, non-root owner honesty, L4."""
+
+    def test_l1_atomic_write_sweeps_stale_dead_pid_temp_files(self, tmp_path: Path) -> None:
+        inst = _load_install()
+        identity_dir = tmp_path / "identity"
+        identity_dir.mkdir()
+        stale_tmp = identity_dir / ".gateway.env.tmp.999999999.deadbeefcafe"
+        stale_tmp.write_text("partial interrupted write", encoding="utf-8")
+
+        res = inst.set_gateway_login(identity_dir, password="SweepTempPassword-1!")
+        assert res["ok"] is True
+        assert not stale_tmp.exists()
+
+    def test_l2_password_rotation_without_user_preserves_existing_gateway_user(
+        self, tmp_path: Path
+    ) -> None:
+        identity_dir = tmp_path / "identity"
+        rc1, doc1, _, _ = _run_cli(
+            [
+                "set-gateway-login",
+                "--identity-dir",
+                str(identity_dir),
+                "--user",
+                "operator",
+                "--address",
+                ":8443",
+                "--password-stdin",
+            ],
+            stdin_text="FirstOperatorPass-1!\n",
+        )
+        assert rc1 == 0, doc1
+        assert doc1["gateway_user"] == "operator"
+
+        # Rotate password without passing --user: must keep 'operator' (not reset to 'admin').
+        rc2, doc2, _, _ = _run_cli(
+            [
+                "set-gateway-login",
+                "--identity-dir",
+                str(identity_dir),
+                "--password-stdin",
+            ],
+            stdin_text="SecondOperatorPass-2!\n",
+        )
+        assert rc2 == 0, doc2
+        assert doc2["gateway_user"] == "operator"
+        assert doc2["gateway_address"] == ":8443"
+        gw_text = (identity_dir / "gateway.env").read_text(encoding="utf-8")
+        assert "SILVASONIC_GATEWAY_USER=operator" in gw_text
+        assert "SILVASONIC_GATEWAY_ADDRESS=:8443" in gw_text
+
+    def test_l3_non_root_identity_write_reports_skipped_ownership_honestly(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Unprivileged CLI run: must report ownership_applied=False + warning, not claim gid=450.
+        identity_dir = tmp_path / "identity-nonroot"
+        rc, doc, _, _ = _run_cli(
+            [
+                "set-fleet",
+                "--identity-dir",
+                str(identity_dir),
+                "--url",
+                "https://fleet.example.invalid",
+                "--token-stdin",
+            ],
+            stdin_text="sft_NonRootOwnerCheck123456\n",
+        )
+        assert rc == 0, doc
+        assert doc.get("ownership_applied") is False, doc
+        warnings = doc.get("warnings", [])
+        assert any("root" in w.lower() and "owner" in w.lower() for w in warnings), doc
+        assert not any("(mode 0640, gid=450)" in a for a in doc.get("actions", [])), doc
+
+        # Root in-process run: applies fchown and reports ownership_applied=True without warning.
+        inst = _load_install()
+        fchown_calls: list[tuple[int, int]] = []
+        monkeypatch.setattr(os, "geteuid", lambda: 0)
+        monkeypatch.setattr(os, "fchown", lambda _fd, u, g: fchown_calls.append((u, g)))
+        monkeypatch.setattr(os, "chown", lambda _p, u, g: fchown_calls.append((u, g)))
+        res_root = inst.set_fleet(
+            tmp_path / "identity-root",
+            url="https://fleet.example.invalid",
+            token="sft_RootOwnerCheck12345678",
+        )
+        assert res_root.get("ownership_applied") is True, res_root
+        assert not res_root.get("warnings"), res_root
+        assert (0, 450) in fchown_calls
+
+    def test_l4_rollback_removes_marker_so_disabling_on_older_release_stays_off_on_next_update(
+        self, tmp_path: Path
+    ) -> None:
+        s2 = _load_stage2_helpers()
+        root, _data_dir = s2._setup_station_root(tmp_path)
+        bin_dir, _log_file, _state_file = s2._install_fake_tools(tmp_path, root=root)
+        helper = TestR4NetworkHelperEnablementMove()
+        pre_tb, pre_id, p4_tb, _p4_id = helper._build_pre_p4_and_p4_tarballs(s2, tmp_path)
+
+        # 1. Install pre-P4 with legacy enablement link.
+        rc1, out1 = s2._run_installer(
+            bin_dir, ["--root", str(root), "install", "--skip-models", str(pre_tb)]
+        )
+        assert rc1 == 0, out1
+        wants_dir = root / "etc" / "systemd" / "system" / "silvasonic.target.wants"
+        wants_dir.mkdir(parents=True, exist_ok=True)
+        legacy_link = wants_dir / "silvasonic-network-helper.service"
+        legacy_link.symlink_to("/etc/systemd/system/silvasonic-network-helper.service")
+        marker = root / "etc" / "silvasonic" / "network-helper.enabled"
+
+        # 2. Update to P4: link moves to marker.
+        rc2, out2 = s2._run_installer(
+            bin_dir, ["--root", str(root), "install", "--skip-models", str(p4_tb)]
+        )
+        assert rc2 == 0, out2
+        assert marker.is_file()
+        assert not legacy_link.is_symlink()
+
+        # 3. Roll back to pre-P4: legacy link is restored AND marker is removed.
+        rc3, out3 = s2._run_installer(bin_dir, ["--root", str(root), "rollback"])
+        assert rc3 == 0, out3
+        assert out3["current"] == pre_id
+        assert legacy_link.is_symlink()
+        assert not marker.exists()
+
+        # 4. Operator disables helper on pre-P4 (`systemctl disable` removes only the link).
+        legacy_link.unlink()
+
+        # 5. Next update to P4 must NOT re-enable the helper!
+        rc4, out4 = s2._run_installer(
+            bin_dir, ["--root", str(root), "install", "--skip-models", str(p4_tb)]
+        )
+        assert rc4 == 0, out4
+        assert not marker.exists()
+        assert not legacy_link.is_symlink()

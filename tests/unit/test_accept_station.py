@@ -3176,6 +3176,24 @@ class TestAdr0056P4NetworkHelperMarkerAndEtcAllowlist:
         finally:
             st.close()
 
+    def test_l1_legacy_stage1_recorder_dir_warns_instead_of_failing_host_files(
+        self, tmp_path: Path
+    ) -> None:
+        """Review-1 L1: pre-cutover /etc/silvasonic/recorder/ warns instead of failing."""
+        st = _FakeStage2Station(tmp_path / "l1-rec", include_recorder=False)
+        try:
+            rec_dir = st.etc_dir / "recorder"
+            rec_dir.mkdir(mode=0o755)
+            (rec_dir / "legacy.conf").write_text("# legacy\n", encoding="utf-8")
+            res = st.run_cli(st.default_argv(extra=["--skip-recorder"]))
+            assert res.returncode == 0, res.stdout
+            hf = res.check("host_files")
+            assert hf["ok"] is True, hf
+            warnings = hf.get("warnings", [])
+            assert any("/etc/silvasonic/recorder" in w for w in warnings), hf
+        finally:
+            st.close()
+
 
 @pytest.mark.unit
 class TestAdr0056P6bWorkerMemoryClassAcceptance:
