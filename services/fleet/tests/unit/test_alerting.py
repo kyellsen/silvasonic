@@ -79,13 +79,21 @@ def _verdict(
 
 @pytest.mark.unit
 class TestVerdict:
-    def test_the_verdict_is_the_same_without_a_stored_report(
-        self, example: dict[str, Any]
-    ) -> None:
+    def test_the_verdict_is_the_same_without_a_stored_report(self, example: dict[str, Any]) -> None:
         arrived = datetime(2027, 1, 1, 6, 30, 2, tzinfo=UTC)
         station = _station(None, last_report_at=None, lifecycle="prepared")
-        rule = SilenceRule.at(arrived + timedelta(hours=2), listening_since=arrived - timedelta(days=1), silent_after=PERIOD)
-        verdict = verdict_of(station, read_report(station), rule=rule, stalled_after=PERIOD, now=arrived + timedelta(hours=2))
+        rule = SilenceRule.at(
+            arrived + timedelta(hours=2),
+            listening_since=arrived - timedelta(days=1),
+            silent_after=PERIOD,
+        )
+        verdict = verdict_of(
+            station,
+            read_report(station),
+            rule=rule,
+            stalled_after=PERIOD,
+            now=arrived + timedelta(hours=2),
+        )
         assert verdict.conditions == []
         assert verdict.unknown == frozenset()
 
@@ -98,7 +106,9 @@ class TestVerdict:
         station = _station(example, last_report_at=arrived, lifecycle=lifecycle)
         rule = SilenceRule.at(now, listening_since=arrived - timedelta(days=1), silent_after=PERIOD)
 
-        verdict = verdict_of(station, read_report(station), rule=rule, stalled_after=PERIOD, now=now)
+        verdict = verdict_of(
+            station, read_report(station), rule=rule, stalled_after=PERIOD, now=now
+        )
 
         assert [c.code for c in verdict.conditions] == []
         assert SILENT not in verdict.unknown
@@ -120,7 +130,9 @@ class TestVerdict:
         )
         rule = SilenceRule.at(now, listening_since=arrived - timedelta(days=1), silent_after=PERIOD)
 
-        verdict = verdict_of(station, read_report(station), rule=rule, stalled_after=PERIOD, now=now)
+        verdict = verdict_of(
+            station, read_report(station), rule=rule, stalled_after=PERIOD, now=now
+        )
 
         assert verdict == Verdict()
 
