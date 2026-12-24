@@ -753,6 +753,20 @@ class TestStationBoxWorkflowAndDocs:
         assert "SILVASONIC_ARCHIVE_BUDGET_BYTES" in move
         assert "network-helper.enabled" in move
         assert "rollback" in move
+        # Review-1 M2: predecessor must come from a real git commit (not P4's own scripts),
+        # and the upgrade case must verify writes stay on with an authenticated PATCH.
+        assert "LEGACY_PRE_P4_COMMIT" in src
+        helper_fn = next(
+            (
+                ast.unparse(node)
+                for node in tree.body
+                if isinstance(node, ast.FunctionDef) and node.name == "_repack_pre_p4_bundle"
+            ),
+            "",
+        )
+        assert "_git_show_native_tree(LEGACY_PRE_P4_COMMIT)" in helper_fn
+        assert "/api/v1/station" in move and "PATCH" in move
+        assert "If-Match" in src
 
         fail_rb = funcs.get("test_case_p4_failed_verification_rollback_keeps_helper_enabled")
         assert fail_rb is not None, "missing P4 failed-verification rollback box case"

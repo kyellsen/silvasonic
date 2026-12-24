@@ -469,6 +469,12 @@ class TestVmSuiteWiring:
         assert "WIFI_OUTAGE_DURATION_S" in fn
         assert "WIFI_RECOVERY_BOUND_S" in fn
         assert "silvasonic-wifi-watchdog" in fn
+        # Review-1 H1: must NOT fit the Wi-Fi profile with autoconnect-retries 0, and must
+        # include a wrong-passphrase phase provoking failed handshakes before real AP recovery.
+        assert "autoconnect-retries" not in fn
+        assert "WIFI_WRONG_PSK_DURATION_S" in fn
+        # Review-1 L8: down_state check must require a parsed non-empty nmcli state.
+        assert "split(':')[-1:]" not in fn
 
         slot_src = (_ROOT / "tests" / "vm" / "test_slot_rehearsal.py").read_text(encoding="utf-8")
         slot_tree = ast.parse(slot_src)
@@ -481,3 +487,5 @@ class TestVmSuiteWiring:
         assert slot_p4 is not None, "missing P4 slot shared-identity & delayed-bind test"
         assert "/etc/silvasonic" in slot_p4
         assert "station-id" in slot_p4 or "station_id" in slot_p4
+        # Review-1 L8: both roots must report the same station identifier through /api/v1/station.
+        assert "/api/v1/station" in slot_p4
