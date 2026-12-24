@@ -15,15 +15,14 @@ import fcntl
 import json
 import os
 import re
-import secrets
 import stat
-import time
 import uuid
 from collections.abc import Generator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+from _provision import load_abp4_install_module
 from _provision.secrets import BCRYPT_INLINE_RE, SecretLeakError, SecretRedactor
 
 #: Current ledger line schema version.
@@ -53,8 +52,8 @@ def _parse_event_kind(raw: Any) -> LedgerEventKind:
     raise ValueError(f"invalid ledger event kind: {raw!r}")
 
 
-#: Short public prefix of a fleet token (never a full token).
-_TOKEN_PREFIX_RE: re.Pattern[str] = re.compile(r"^sft_[A-Za-z0-9]{4,12}$")
+#: Short public prefix of a fleet token (urlsafe base64 alphabet, never a full token).
+_TOKEN_PREFIX_RE: re.Pattern[str] = re.compile(r"^sft_[A-Za-z0-9_-]{4,12}$")
 
 #: Full fleet token pattern (forbidden anywhere in the ledger).
 _FULL_FLEET_TOKEN_RE: re.Pattern[str] = re.compile(r"\bsft_[A-Za-z0-9._-]{17,}\b")
@@ -269,15 +268,8 @@ def utc_now_iso(now: dt.datetime | None = None) -> str:
 
 
 def generate_uuid7() -> str:
-    """Generate an RFC 9562 UUIDv7 string using the Python standard library."""
-    uuid7_fn = getattr(uuid, "uuid7", None)
-    if callable(uuid7_fn):
-        return str(uuid7_fn())
-    ts_ms = time.time_ns() // 1_000_000
-    rand_a = secrets.randbits(12)
-    rand_b = secrets.randbits(62)
-    val = ((ts_ms & 0xFFFFFFFFFFFF) << 80) | (0x7 << 76) | (rand_a << 64) | (0x2 << 62) | rand_b
-    return str(uuid.UUID(int=val))
+    """Generate an RFC 9562 UUIDv7 string through imported ``deploy/native/install.py``."""
+    return str(load_abp4_install_module()._generate_uuid7())
 
 
 def ledger_path_for_batch(batch_path: Path) -> Path:
@@ -289,6 +281,79 @@ def ledger_path_for_batch(batch_path: Path) -> Path:
 
 def _lock_path_for_ledger(ledger_path: Path) -> Path:
     return ledger_path.with_name(f".{ledger_path.name}.lock")
+
+
+def _claims_path_for_ledger(ledger_path: Path) -> Path:
+    return ledger_path.with_name(f".{ledger_path.name}.claims.json")
+
+
+def _proc_starttime(pid: int) -> str | None:
+    """Read Linux ``/proc/<pid>/stat`` start time (field 22) to guard against PID reuse."""
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="ascii", errors="replace")
+    except OSError:
+        return None
+    rparen = raw.rfind(")")
+    if rparen < 0:
+        return None
+    fields = raw[rparen + 2 :].split()
+    return fields[19] if len(fields) > 19 else None
+
+
+def _pid_is_live(pid: int, starttime: str | None) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    if starttime is not None:
+        current_start = _proc_starttime(pid)
+        if current_start is not None and current_start != starttime:
+            return False
+    return True
+
+
+def _read_active_claims_unlocked(ledger_path: Path) -> dict[str, dict[str, Any]]:
+    claims_path = _claims_path_for_ledger(ledger_path)
+    if not claims_path.is_file() or claims_path.is_symlink():
+        return {}
+    try:
+        doc = json.loads(claims_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return doc if isinstance(doc, dict) else {}
+
+
+def _write_active_claims_unlocked(
+    ledger_path: Path, claims: Mapping[str, Mapping[str, Any]]
+) -> None:
+    claims_path = _claims_path_for_ledger(ledger_path)
+    tmp_path = claims_path.with_name(f"{claims_path.name}.tmp.{os.getpid()}")
+    payload = (json.dumps(dict(claims), sort_keys=True) + "\n").encode("utf-8")
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        os.write(fd, payload)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp_path, claims_path)
+
+
+def _record_active_claim_unlocked(ledger_path: Path, station_name: str) -> None:
+    claims = _read_active_claims_unlocked(ledger_path)
+    pid = os.getpid()
+    claims[station_name] = {"pid": pid, "starttime": _proc_starttime(pid)}
+    _write_active_claims_unlocked(ledger_path, claims)
+
+
+def _clear_active_claim_unlocked(ledger_path: Path, station_name: str) -> None:
+    claims = _read_active_claims_unlocked(ledger_path)
+    if station_name in claims:
+        del claims[station_name]
+        _write_active_claims_unlocked(ledger_path, claims)
 
 
 @contextlib.contextmanager
@@ -458,6 +523,8 @@ def append_event(
     """Durably append one event line to *ledger_path* under an exclusive lock."""
     with _exclusive_ledger_lock(ledger_path):
         _append_event_unlocked(ledger_path, event, redactor=redactor)
+        if event.event in {"written", "enrolled", "delivered", "retired"}:
+            _clear_active_claim_unlocked(ledger_path, event.name)
 
 
 def claim_next_station(
@@ -493,6 +560,7 @@ def claim_next_station(
                 timestamp=utc_now_iso(),
             )
             _append_event_unlocked(ledger_path, started, redactor=redactor)
+            _record_active_claim_unlocked(ledger_path, name)
             return started
         return None
 
@@ -505,15 +573,73 @@ def claim_station_for_retry_or_replace(
     host: str,
     bundle_release: str,
     bundle_sha256: str,
+    replace: bool = False,
+    retry_interrupted: bool = False,
     redactor: SecretRedactor | None = None,
 ) -> LedgerEvent:
-    """Claim *name* for a retry or replacement, reusing its recorded ``station_id``."""
+    """Claim one named station under the ledger lock, enforcing exclusivity and lifecycle rules.
+
+    - Refuses a ``retired`` station.
+    - Refuses a ``host`` already owned by a different station in the ledger.
+    - Refuses a ``written`` / ``enrolled`` / ``delivered`` station unless ``replace=True``
+      (ADR-0057 §2.3).
+    - Refuses an already ``started`` station unless ``retry_interrupted=True`` AND no other live
+      process holds the active claim.
+    - Reuses the station's recorded ``station_id`` on retry or replace.
+    """
     with _exclusive_ledger_lock(ledger_path):
         events = _read_ledger_unlocked(ledger_path)
+        host_lower = host.lower()
+        for ev in events:
+            if ev.host.lower() == host_lower and ev.name != name:
+                raise LedgerError(
+                    f"host {host!r} already belongs to another station ({ev.name!r}) in the ledger"
+                )
+
         station_events = [ev for ev in events if ev.name == name]
-        if station_events and station_events[-1].event == "retired":
-            raise LedgerError(f"station {name!r} is retired and cannot be replaced or retried")
-        station_id = station_events[-1].station_id if station_events else generate_uuid7()
+        if station_events:
+            last = station_events[-1]
+            if last.host.lower() != host_lower:
+                raise LedgerError(
+                    f"station {name!r} is recorded with host {last.host!r}, not {host!r}"
+                )
+            if last.event == "retired":
+                raise LedgerError(f"station {name!r} is retired and cannot be replaced or retried")
+            if last.event in {"written", "enrolled", "delivered"}:
+                if not replace:
+                    raise LedgerError(
+                        f"station {name!r} is already {last.event} in the ledger; "
+                        "pass replace=True to replace its medium"
+                    )
+            elif last.event == "started":
+                if not retry_interrupted:
+                    raise LedgerError(
+                        f"station {name!r} is already started (in progress); "
+                        "pass retry_interrupted=True only after an interrupted write"
+                    )
+                claims = _read_active_claims_unlocked(ledger_path)
+                active = claims.get(name)
+                if isinstance(active, dict):
+                    owner_pid = active.get("pid")
+                    owner_start = active.get("starttime")
+                    if (
+                        isinstance(owner_pid, int)
+                        and owner_pid != os.getpid()
+                        and _pid_is_live(
+                            owner_pid, owner_start if isinstance(owner_start, str) else None
+                        )
+                    ):
+                        raise LedgerError(
+                            f"station {name!r} has an active claim held by live process {owner_pid}"
+                        )
+            station_id = last.station_id
+        else:
+            if replace:
+                raise LedgerError(
+                    f"cannot replace station {name!r}: no existing record in the ledger"
+                )
+            station_id = generate_uuid7()
+
         started = LedgerEvent(
             event="started",
             batch_id=batch_id,
@@ -525,4 +651,5 @@ def claim_station_for_retry_or_replace(
             timestamp=utc_now_iso(),
         )
         _append_event_unlocked(ledger_path, started, redactor=redactor)
+        _record_active_claim_unlocked(ledger_path, name)
         return started
