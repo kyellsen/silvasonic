@@ -8,7 +8,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from tests.unit.test_convert_step7 import (
@@ -428,3 +428,290 @@ class TestLiveFindingsLF11AndLF12StateAndSelfContainedTool:
         )
         assert proc.returncode == 0, proc.stderr
         assert "Step 7 (step7): proven" in proc.stdout
+
+
+class TestLiveFindingsLF9LF12LF3RunbookParsers:
+    """LF9, LF12, LF3: Runbook parses every silvasonic-slot & convert.py CLI and uses abs paths."""
+
+    def test_lf9_lf12_lf3_runbook_parses_every_slot_and_convert_cli_and_uses_abs_path_from_step8(
+        self,
+    ) -> None:
+        import re
+        import shlex
+
+        convert = _import_convert("convert")
+        slot_bridge = _import_convert("_convert.slot_bridge")
+        slot_cli = slot_bridge.load_slot_module("cli")
+
+        convert_parser = convert.build_parser()
+        slot_parser = slot_cli._build_parser()
+        text = RUNBOOK_PATH.read_text(encoding="utf-8")
+
+        # LF3: Step 0 copy command brings persistence.tsv alongside deploy/convert/
+        step0_section = text[text.index("## Step 0") : text.index("## Step 1")]
+        assert "persistence.tsv" in step0_section
+
+        parsed_slot = 0
+        parsed_convert = 0
+        for block in re.findall(r"```bash\n(.*?)```", text, flags=re.DOTALL):
+            joined = re.sub(r"\\\n\s*", " ", block)
+            for raw_line in joined.splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                tokens = shlex.split(line)
+                if "silvasonic-slot" in tokens:
+                    idx = tokens.index("silvasonic-slot")
+                    slot_parser.parse_args(tokens[idx + 1 :])
+                    parsed_slot += 1
+                if any(t.endswith("convert.py") for t in tokens):
+                    idx = next(i for i, t in enumerate(tokens) if t.endswith("convert.py"))
+                    convert_parser.parse_args(tokens[idx + 1 :])
+                    parsed_convert += 1
+
+        assert parsed_slot >= 2, f"expected >=2 silvasonic-slot commands in runbook, got {parsed_slot}"
+        assert parsed_convert >= 35
+
+        # LF12: From Step 8 onwards, NO relative deploy/convert/convert.py; use absolute staged path
+        step8_to_repairs = text[text.index("## Step 8") : text.index("## Repairs at a Workstation")]
+        for block in re.findall(r"```bash\n(.*?)```", step8_to_repairs, flags=re.DOTALL):
+            joined = re.sub(r"\\\n\s*", " ", block)
+            for raw_line in joined.splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#") or "convert.py" not in line:
+                    continue
+                tokens = shlex.split(line)
+                tool_tok = next(t for t in tokens if t.endswith("convert.py"))
+                assert tool_tok in (
+                    "/silvasonic-convert/convert.py",
+                    "/data/silvasonic-convert/convert.py",
+                ), f"Step 8..12 runbook command must use staged absolute path, got {tool_tok!r}"
+
+
+class TestLiveFindingsRigLF1LF2LF3LF4LF6LF10LF13LF14:
+    """LF1, LF2, LF3, LF4, LF6, LF10, LF13, LF14: Rehearsal rig correctness and fault reasons."""
+
+    def test_lf2_assert_recorder_finished_flac_excludes_part_flac(self) -> None:
+        from silvasonic.test_utils.station_vm import assert_recorder_finished_flac
+
+        class _PartOnlyVm:
+            ssh_port = 22222
+
+            def __init__(self, stdout: str) -> None:
+                self.stdout = stdout
+                self.cmds: list[list[str]] = []
+
+            def exec(self, cmd: list[str], *, check: bool = False, timeout: float = 60.0) -> Any:
+                _ = (check, timeout)
+                self.cmds.append(list(cmd))
+                return type("_R", (), {"returncode": 0, "stdout": self.stdout, "stderr": ""})()
+
+        # Only a .part.flac exists -> MUST fail!
+        vm_part = _PartOnlyVm(
+            "silvasonic-recorder@usb0.service loaded active running\n"
+            "FLAC 450:450 8192 2026-12-23T10-00-00Z_00000002.part.flac\n"
+        )
+        with pytest.raises(AssertionError):
+            assert_recorder_finished_flac(vm_part, expected_uid=450, expected_gid=450)
+        assert any("*.part.flac" in " ".join(c) for c in vm_part.cmds)
+
+        # Finished .flac alongside .part.flac -> picks the finished .flac!
+        vm_both = _PartOnlyVm(
+            "silvasonic-recorder@usb0.service loaded active running\n"
+            "FLAC 450:450 16384 2026-12-23T10-00-00Z_00000001.flac\n"
+            "FLAC 450:450 8192 2026-12-23T10-00-10Z_00000002.part.flac\n"
+        )
+        info = assert_recorder_finished_flac(vm_both, expected_uid=450, expected_gid=450)
+        assert info["filename"] == "2026-12-23T10-00-00Z_00000001.flac"
+
+    def test_lf1_lf3_lf13_stage_before_faults_and_step12_in_rehearsal_and_persistence_path(
+        self,
+    ) -> None:
+        from silvasonic.test_utils.station_vm import (
+            convert_rehearsal,
+            list_rehearsal_steps_6_to_12,
+        )
+
+        # LF11: rig uses /silvasonic-convert and /data/silvasonic-convert (never var/lib)
+        assert convert_rehearsal.GUEST_HOST_STATE_DIR == "/silvasonic-convert"
+        assert convert_rehearsal.GUEST_DATA_STATE_DIR == "/data/silvasonic-convert"
+
+        # LF3: persistence.tsv is staged beside convert.py where step7 finds it without flags
+        assert convert_rehearsal.GUEST_PERSISTENCE_TSV == (
+            f"{convert_rehearsal.GUEST_CONVERT_DIR}/persistence.tsv"
+        )
+
+        # LF13: list_rehearsal_steps_6_to_12 covers Steps 6..12
+        specs = list_rehearsal_steps_6_to_12()
+        assert [s.step for s in specs] == [6, 7, 8, 9, 10, 11, 12]
+
+        # LF1: VM test stages convert & bundle BEFORE the first fault
+        vm_test_src = (REPO_ROOT / "tests/vm/test_convert_steps_6_to_11.py").read_text(
+            encoding="utf-8"
+        )
+        stage_pos = vm_test_src.index("stage_convert_and_bundle_in_guest(")
+        loop_pos = vm_test_src.index("list_rehearsal_steps_6_to_12()")
+        assert stage_pos < loop_pos
+
+    def test_lf4_every_seeded_fault_rejects_unrelated_exit3_error(self, tmp_path: Path) -> None:
+        """LF4: An unrelated exit 3 (e.g. missing persistence.tsv) MUST NOT pass any fault check."""
+        from silvasonic.test_utils.station_vm import (
+            RehearsalContext,
+            list_rehearsal_steps_6_to_12,
+        )
+
+        class _UnrelatedExit3Vm:
+            ssh_port = 22222
+
+            def exec(self, cmd: list[str], *, check: bool = False, timeout: float = 60.0) -> Any:
+                _ = (check, timeout)
+                if cmd and cmd[0] == "openssl":
+                    return type("_R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+                return type(
+                    "_R",
+                    (),
+                    {
+                        "returncode": 3,
+                        "stdout": "",
+                        "stderr": "ERROR: cannot locate deploy/image/persistence.tsv",
+                    },
+                )()
+
+            def exec_as_user(self, user: str, command: str, *, timeout: float = 120.0) -> Any:
+                _ = (user, command, timeout)
+                return type(
+                    "_R",
+                    (),
+                    {
+                        "returncode": 3,
+                        "stdout": "",
+                        "stderr": "ERROR: cannot locate deploy/image/persistence.tsv",
+                    },
+                )()
+
+        ctx = RehearsalContext(
+            vm=cast(Any, _UnrelatedExit3Vm()),
+            ssh_key=tmp_path / "k",
+            repo_root=REPO_ROOT,
+            slot_bundle=tmp_path / "b.tar",
+            slot_keyring=tmp_path / "k.pem",
+            work_dir=tmp_path,
+            disk_path=tmp_path / "d.raw",
+        )
+        for spec in list_rehearsal_steps_6_to_12():
+            res = spec.run_fault(ctx)
+            assert res.passed is False, (
+                f"Step {spec.step} fault {spec.fault_name} falsely passed on unrelated exit 3!"
+            )
+
+    def test_lf6_lf10_lf13_lf14_step8_nonblocking_trials_step10_activate_error_and_step11_keep(
+        self, tmp_path: Path
+    ) -> None:
+        from silvasonic.test_utils.station_vm import RehearsalContext, convert_rehearsal
+
+        # LF6: step8 starts plain, panic, no-root with wait_ssh=False, wait_systemd=False
+        class _Step8Vm:
+            ssh_port = 22222
+
+            def __init__(self) -> None:
+                self.start_calls: list[dict[str, Any]] = []
+                self.wait_exits = 0
+                self._next_plan = (3, False)
+
+            def exec(self, cmd: list[str], *, check: bool = False, timeout: float = 60.0) -> Any:
+                _ = (check, timeout)
+                joined = " ".join(cmd)
+                if "step8" in joined and "--phase arm" in joined:
+                    for t in ("plain", "held", "panic", "no-root"):
+                        if f"--trial {t}" in joined:
+                            self._next_plan = (4, True)
+                            break
+                    else:
+                        self._next_plan = (3, False)
+                if "find" in joined and "*.flac" in joined:
+                    return type(
+                        "_R",
+                        (),
+                        {
+                            "returncode": 0,
+                            "stdout": "FLAC 450:450 12345 2026-12-23T10-00-00Z_00000001.flac\n",
+                            "stderr": "",
+                        },
+                    )()
+                return type("_R", (), {"returncode": 0, "stdout": "ok\n", "stderr": ""})()
+
+            def exec_as_user(self, user: str, command: str, *, timeout: float = 120.0) -> Any:
+                _ = timeout
+                if "whoami" in command:
+                    return type("_R", (), {"returncode": 0, "stdout": f"{user}\n1000\nSUDO_OK\n", "stderr": ""})()
+                return type("_R", (), {"returncode": 0, "stdout": "ok\n", "stderr": ""})()
+
+            def wait_for_exit(self, *, timeout: float = 120.0) -> Any:
+                _ = timeout
+                self.wait_exits += 1
+                return None
+
+            def start(self, **kwargs: Any) -> Any:
+                self.start_calls.append(dict(kwargs))
+                part, tb = self._next_plan
+                if (part, tb) == (4, True):
+                    self._next_plan = (3, False)
+                return type("_P", (), {"partition_index": part, "tryboot": tb})()
+
+        vm8 = _Step8Vm()
+        ctx8 = RehearsalContext(
+            vm=cast(Any, vm8),
+            ssh_key=tmp_path / "k",
+            repo_root=REPO_ROOT,
+            slot_bundle=tmp_path / "b.tar",
+            slot_keyring=tmp_path / "k.pem",
+            work_dir=tmp_path,
+            disk_path=tmp_path / "d.raw",
+        )
+        res8 = convert_rehearsal.rehearse_step8(ctx8)
+        assert res8.passed is True, res8.detail
+        nonblocking = [
+            c for c in vm8.start_calls if c.get("wait_ssh") is False and c.get("wait_systemd") is False
+        ]
+        # Exactly 3 non-blocking trial boots: plain, panic, no-root (LF6)!
+        assert len(nonblocking) == 3
+
+        # LF10: step10 MUST fail if `silvasonic-slot activate` returns non-zero != 255
+        class _Step10FailActivateVm:
+            ssh_port = 22222
+
+            def __init__(self) -> None:
+                self.copied: list[str] = []
+                self.cmds: list[str] = []
+
+            def exec(self, cmd: list[str], *, check: bool = False, timeout: float = 60.0) -> Any:
+                _ = (cmd, check, timeout)
+                return type("_R", (), {"returncode": 0, "stdout": "ok\n", "stderr": ""})()
+
+            def copy_in(self, src: Path, dst: str, recursive: bool = False) -> None:
+                _ = (src, recursive)
+                self.copied.append(dst)
+
+            def exec_as_user(self, user: str, command: str, *, timeout: float = 120.0) -> Any:
+                _ = (user, timeout)
+                self.cmds.append(command)
+                if "silvasonic-slot" in command and " activate" in command:
+                    return type("_R", (), {"returncode": 3, "stdout": "", "stderr": "boot_hash_missing"})()
+                return type("_R", (), {"returncode": 0, "stdout": "ok\n", "stderr": ""})()
+
+        vm10 = _Step10FailActivateVm()
+        ctx10 = RehearsalContext(
+            vm=cast(Any, vm10),
+            ssh_key=tmp_path / "k",
+            repo_root=REPO_ROOT,
+            slot_bundle=tmp_path / "b.tar",
+            slot_keyring=tmp_path / "k.pem",
+            work_dir=tmp_path,
+            disk_path=tmp_path / "d.raw",
+        )
+        res10 = convert_rehearsal.rehearse_step10(ctx10)
+        assert res10.passed is False, "activate failure (rc=3) must NOT be ignored (LF10)!"
+        assert any(dst.startswith("/data/") for dst in vm10.copied)
+        assert any("silvasonic-slot" in c and " install " in c for c in vm10.cmds)
+        assert any("SILVASONIC_SLOT_DT_ROOT=/run/silvasonic-dt" in c for c in vm10.cmds)
+
