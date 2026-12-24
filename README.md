@@ -2,7 +2,7 @@
 
 **Autonomous Bioacoustic Recording Station for Raspberry Pi 5**
 
-> **Status:** v0.9.5 — Clock Correction ✅
+> **Status:** v0.9.6 — Slot Groundwork ✅
 
 ---
 

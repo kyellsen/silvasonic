@@ -25,8 +25,8 @@ VIRTUAL_USB_SOUND_DRIVER: str = "vhci_hcd+uac1"
 #: Kernel modules required in the Debian 13 generic kernel for the virtual USB mic.
 REQUIRED_USB_MIC_MODULES: tuple[str, ...] = ("vhci_hcd", "snd_usb_audio")
 
-#: Systemd unit of the virtual microphone; not named ``silvasonic-*`` because
-#: conversion steps stop ``silvasonic-*.service`` (ADR-0044 §5.6, R15).
+#: Systemd unit of the virtual microphone; the device exists while it runs.
+#: Not named ``silvasonic-*`` because product tools stop matching station units (ADR-0044, R12).
 USB_MIC_UNIT: str = "vm-usb-mic.service"
 
 #: Default known sine frequency (Hz) of the virtual microphone.

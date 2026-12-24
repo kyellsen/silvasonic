@@ -222,6 +222,14 @@ build-vm *args:
 test-vm:
     @{{ BOOTSTRAP_PYTHON }} scripts/test.py vm
 
+# 💿 Prepare cached A/B slot images, ephemeral test certs, signed bundles, and 6-partition GPT disk
+build-vm-slots *args:
+    @uv run python -m silvasonic.test_utils.station_vm build-slots {{args}}
+
+# 🔁 Run the real-image A/B slot rehearsal offline in parallel (2 GiB/guest, up to 4 guests)
+test-vm-slots:
+    @{{ BOOTSTRAP_PYTHON }} scripts/test.py vm-slots
+
 # ==============================================================================
 # MAINTENANCE & DOCS
 # ==============================================================================

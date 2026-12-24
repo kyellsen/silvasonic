@@ -844,6 +844,30 @@ class TestR2PackagesLockAndArchives:
             "41587F7DB8C774BCCF131416762F67A0B2C39DE4",
         } <= fingerprints
 
+    def test_rpi_keyring_is_committed_and_holds_the_archive_signing_key(self) -> None:
+        """The Raspberry Pi archive's one key, by the fingerprint its archive publishes."""
+        gpg = shutil.which("gpg")
+        if gpg is None:
+            pytest.skip("gpg is not installed")
+        listing = subprocess.run(
+            [gpg, "--show-keys", "--with-colons", str(build_image.DEFAULT_RPI_KEYRING)],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.splitlines()
+        primary = [
+            listing[n + 1].split(":")[9]
+            for n, line in enumerate(listing)
+            if line.startswith("pub:")
+        ]
+        assert primary == ["CF8A1AF502A2AA2D763BAE7E82B129927FA3303E"]
+
+    def test_slot_keyring_is_a_public_certificate(self) -> None:
+        """The committed trust anchor of slot bundles is one certificate and no key."""
+        text = build_image.DEFAULT_SLOT_KEYRING.read_text(encoding="utf-8")
+        assert text.count("-----BEGIN CERTIFICATE-----") == 1
+        assert "PRIVATE KEY" not in text
+
     def test_mirror_serves_only_files_whose_digest_is_already_known(self, tmp_path: Path) -> None:
         """Signed metadata comes from the archive itself; a bad or silent mirror is passed over."""
         good, evil = b"the real file", b"something else"
@@ -2000,3 +2024,47 @@ class TestR9RecipeDocsAndWorkflow:
                 f"artifact {art_name!r} uses github.sha instead of checked-out commit SHA"
             )
             assert "steps." in art_name and ".outputs.sha" in art_name, art_name
+
+    def test_r2_check_root_static_verifies_slot_switcher_program_units_and_links(
+        self, tmp_path: Path
+    ) -> None:
+        """AB3b R2: check_root_static catches missing/non-exec slot program, units, or links."""
+        clean = _make_clean_fabricated_root(tmp_path / "clean", arch="amd64")
+        assert build_image.check_root_static(clean, arch="amd64", check_fstab_generator=False) == []
+
+        # 1. Missing silvasonic-slot executable.
+        no_bin = _make_clean_fabricated_root(tmp_path / "no-bin", arch="amd64")
+        (no_bin / "usr" / "local" / "sbin" / "silvasonic-slot").unlink()
+        findings = build_image.check_root_static(no_bin, arch="amd64", check_fstab_generator=False)
+        assert any("silvasonic-slot" in f for f in findings), findings
+
+        # 2. Non-executable silvasonic-slot binary.
+        no_exec = _make_clean_fabricated_root(tmp_path / "no-exec", arch="amd64")
+        (no_exec / "usr" / "local" / "sbin" / "silvasonic-slot").chmod(0o644)
+        findings = build_image.check_root_static(no_exec, arch="amd64", check_fstab_generator=False)
+        assert any("silvasonic-slot" in f and "executable" in f for f in findings), findings
+
+        # 3. Missing slot switcher library module.
+        no_lib = _make_clean_fabricated_root(tmp_path / "no-lib", arch="amd64")
+        (no_lib / "usr" / "local" / "libexec" / "silvasonic_slot" / "cli.py").unlink()
+        findings = build_image.check_root_static(no_lib, arch="amd64", check_fstab_generator=False)
+        assert any("silvasonic_slot" in f for f in findings), findings
+
+        # 4. Missing one of the six slot units (e.g. outer-deadline.service).
+        no_unit = _make_clean_fabricated_root(tmp_path / "no-unit", arch="amd64")
+        (no_unit / "etc" / "systemd" / "system" / "silvasonic-slot-outer-deadline.service").unlink()
+        findings = build_image.check_root_static(no_unit, arch="amd64", check_fstab_generator=False)
+        assert any("silvasonic-slot-outer-deadline.service" in f for f in findings), findings
+
+        # 5. Missing enablement symlink for silvasonic-slot-guard.service.
+        no_link = _make_clean_fabricated_root(tmp_path / "no-link", arch="amd64")
+        (
+            no_link
+            / "etc"
+            / "systemd"
+            / "system"
+            / "multi-user.target.wants"
+            / "silvasonic-slot-guard.service"
+        ).unlink()
+        findings = build_image.check_root_static(no_link, arch="amd64", check_fstab_generator=False)
+        assert any("silvasonic-slot-guard.service" in f for f in findings), findings

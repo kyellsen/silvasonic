@@ -296,6 +296,46 @@ class TestVmSuiteWiring:
         assert "--offline" in cmd, f"cmd_vm missing --offline: {cmd}"
         assert "--no-sync" in cmd, f"cmd_vm missing --no-sync: {cmd}"
 
+    def test_cmd_vm_excludes_slot_rehearsal_suite(self) -> None:
+        """M1: `just test-vm` must not collect tests/vm/test_slot_rehearsal.py."""
+        cmd = test_runner.cmd_vm()
+        assert "--ignore=tests/vm/test_slot_rehearsal.py" in cmd, (
+            f"cmd_vm must exclude test_slot_rehearsal.py so station-vm.yml stays green: {cmd}"
+        )
+        pytest_args = cmd[cmd.index("pytest") + 1 :]
+        # Drop -n <workers> and -v so --collect-only -q prints plain node IDs.
+        filtered: list[str] = []
+        skip_next = False
+        for arg in pytest_args:
+            if skip_next:
+                skip_next = False
+                continue
+            if arg == "-n":
+                skip_next = True
+                continue
+            if arg == "-v":
+                continue
+            filtered.append(arg)
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                *filtered,
+                "-p",
+                "no:cacheprovider",
+                "--collect-only",
+                "-q",
+            ],
+            cwd=_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert "test_slot_rehearsal.py" not in proc.stdout, proc.stdout
+        assert "test_station_vm.py::" in proc.stdout, proc.stdout
+
     def test_vm_provision_base_diffs_installed_packages_for_transitive_deps(self) -> None:
         """L3: vm_provision_base.sh must report transitive apt installs by diffing dpkg-query."""
         sh_text = (
@@ -310,3 +350,104 @@ class TestVmSuiteWiring:
             / "vm_provision_base.sh"
         ).read_text(encoding="utf-8")
         assert "comm -13" in sh_text, "expected dpkg-query before/after diff via comm -13"
+
+    def test_slot_rehearsal_suite_recipes_docs_and_retired_grub_case(self) -> None:
+        """AB3b R9/R10: recipes, offline vm-slots runner, docs, and retired GRUB case."""
+        assert "vm-slots" in test_runner.SUITES
+        cmd = test_runner.cmd_vm_slots()
+        assert "--offline" in cmd and "--no-sync" in cmd
+        assert "tests/vm/test_slot_rehearsal.py" in cmd
+
+        justfile = (_ROOT / "justfile").read_text(encoding="utf-8")
+        assert "build-vm-slots" in justfile
+        assert "test-vm-slots:" in justfile
+        assert "scripts/test.py vm-slots" in justfile
+
+        doc = _TESTING_DOC.read_text(encoding="utf-8")
+        assert "just build-vm-slots" in doc
+        assert "just test-vm-slots" in doc
+        assert "vm-usb-mic.service" in doc
+        assert "test_case_03_signed_local_update_and_schema_migration" in doc
+
+        # Old GRUB case retired from test_station_vm.py.
+        station_vm_src = (_ROOT / "tests" / "vm" / "test_station_vm.py").read_text(encoding="utf-8")
+        assert "def test_slot_rig_root_a_root_b_and_unconfirmed_fallback" not in station_vm_src
+
+        # Every case in test_slot_rehearsal.py defines an explicit timeout and waits for R12.
+        rehearsal_src = (_ROOT / "tests" / "vm" / "test_slot_rehearsal.py").read_text(
+            encoding="utf-8"
+        )
+        tree = ast.parse(rehearsal_src)
+        test_funcs = [
+            node
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name.startswith("test_case_")
+        ]
+        assert {fn.name for fn in test_funcs} == {
+            "test_case_01_readonly_boot_and_controls",
+            "test_case_02_persistence_across_slot_switch",
+            "test_case_03_signed_local_update_and_schema_migration",
+            "test_case_07_signature_and_tamper_refusal",
+            "test_case_08_autoboot_guard_and_single_sector_commit",
+            "test_case_13a_rollback_same_schema",
+            "test_case_13b_rollback_schema_guard_and_control",
+        }
+        for fn in test_funcs:
+            decs = [ast.unparse(d) for d in fn.decorator_list]
+            assert any("timeout(" in d for d in decs), f"{fn.name} missing explicit timeout"
+            called = {
+                node.func.attr if isinstance(node.func, ast.Attribute) else node.func.id
+                for node in ast.walk(fn)
+                if isinstance(node, ast.Call) and isinstance(node.func, (ast.Attribute, ast.Name))
+            }
+            assert "wait_for_recorder_segment_after_boot" in called, (
+                f"{fn.name} missing R12 wait_for_recorder_segment_after_boot call"
+            )
+
+    def test_l4_run_vm_slots_enforces_ten_minute_wall_clock_budget(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """L4 (R9): run_vm_slots fails when total wall time exceeds the 600s KVM budget."""
+        ticks = iter([100.0, 701.0])
+        monkeypatch.setattr(test_runner.time, "monotonic", lambda: next(ticks))
+        monkeypatch.setattr(test_runner, "_pytest", lambda _label, _cmd, **_kw: 0)
+        monkeypatch.delenv("SILVASONIC_VM_SLOT_MAX_TOTAL_S", raising=False)
+        assert test_runner.run_vm_slots() != 0
+
+        # Under 600s passes cleanly.
+        ticks_ok = iter([100.0, 400.0])
+        monkeypatch.setattr(test_runner.time, "monotonic", lambda: next(ticks_ok))
+        assert test_runner.run_vm_slots() == 0
+
+        # Setting SILVASONIC_VM_SLOT_MAX_TOTAL_S=0 disables the cap (e.g. non-KVM TCG).
+        ticks_slow = iter([100.0, 2000.0])
+        monkeypatch.setattr(test_runner.time, "monotonic", lambda: next(ticks_slow))
+        monkeypatch.setenv("SILVASONIC_VM_SLOT_MAX_TOTAL_S", "0")
+        assert test_runner.run_vm_slots() == 0
+
+    def test_lv2_vm_slots_uses_12g_default_cap_and_bounds_workers_to_explicit_cap(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """LV2: vm-slots must not OOM 4x2 GiB guests under the default 8G memory_cap."""
+        captured: list[dict[str, object]] = []
+
+        def _fake_run_capped(
+            cmd: list[str], **kwargs: object
+        ) -> subprocess.CompletedProcess[bytes]:
+            captured.append(dict(kwargs))
+            return subprocess.CompletedProcess(cmd, 0)
+
+        monkeypatch.setattr(test_runner, "run_capped", _fake_run_capped)
+        monkeypatch.setenv("TMPDIR", str(tmp_path))
+        monkeypatch.delenv("SILVASONIC_TEST_MEMORY_MAX", raising=False)
+        monkeypatch.delenv("SILVASONIC_VM_SLOT_WORKERS", raising=False)
+        monkeypatch.setenv("SILVASONIC_VM_SLOT_MAX_TOTAL_S", "0")
+
+        assert test_runner.run_vm_slots() == 0
+        assert captured and captured[-1].get("memory_limit") == "12G", captured
+
+        # Explicit 8G cap must bound workers to <= 2 (2048 MiB guest + 512 MiB overhead each).
+        monkeypatch.setenv("SILVASONIC_TEST_MEMORY_MAX", "8G")
+        assert test_runner._vm_slot_workers() <= 2
+        assert test_runner.run_vm_slots() == 0
+        assert captured[-1].get("memory_limit") == "8G", captured
