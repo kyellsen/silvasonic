@@ -1846,7 +1846,7 @@ class TestNativeAcceptRecorder:
         starts = [t0 + dt.timedelta(seconds=10 * n) for n in range(3)]
         journal = tmp_path / "mic" / "journal"
         journal.mkdir(parents=True)
-        lines = [
+        lines: list[dict[str, Any]] = [
             {
                 "run_id": "8a333061",
                 "sequence": n,
