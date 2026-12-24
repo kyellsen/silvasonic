@@ -289,10 +289,44 @@ def run_step6_format(
 
     verify_kernel_partitions_match_table(disk_path, table, sys_block_dir=sys_block_dir)
 
+    # L3: tie --boot-a-part strictly to partition 3 of --disk so a typo cannot format p1 or disk.
+    disk_res = disk_path.resolve()
+    boot_p1_res = boot_part_path.resolve()
+    boot_a_res = boot_a_part_path.resolve()
+    if boot_a_res in (boot_p1_res, disk_res):
+        raise PreconditionError(
+            f"refusing to format {boot_a_part_path}: --boot-a-part must be partition 3 (boot-a), "
+            f"not {boot_part_path} or {disk_path}"
+        )
+    disk_sys_dir = sys_block_dir / disk_res.name
+    part_sys_dir = disk_sys_dir / boot_a_res.name
+    is_blk = boot_a_res.exists() and stat.S_ISBLK(boot_a_res.stat().st_mode)
+    if part_sys_dir.is_dir():
+        p3 = table.partitions[2]
+        part_num_raw = (part_sys_dir / "partition").read_text(encoding="utf-8").strip()
+        start_raw = (part_sys_dir / "start").read_text(encoding="utf-8").strip()
+        size_raw = (part_sys_dir / "size").read_text(encoding="utf-8").strip()
+        if (
+            int(part_num_raw) != 3
+            or int(start_raw) != p3.start_lba
+            or int(size_raw) != p3.size_sectors
+        ):
+            raise PreconditionError(
+                f"refusing to format {boot_a_part_path}: sysfs reports partition {part_num_raw} "
+                f"(start={start_raw}, size={size_raw}), expected partition 3 "
+                f"(boot-a, start={p3.start_lba}, size={p3.size_sectors})"
+            )
+    elif is_blk and disk_sys_dir.is_dir():
+        raise PreconditionError(
+            f"refusing to format {boot_a_part_path}: block device {boot_a_res.name!r} is not "
+            f"partition 3 of {disk_path} (not found under {disk_sys_dir})"
+        )
+
     proc_mounts = under_root(root, "/proc/mounts")
     if memroot.is_device_mounted(boot_a_part_path, proc_mounts=proc_mounts):
         raise PreconditionError(
-            f"refusing to format {boot_a_part_path}: partition 3 (boot-a) is currently mounted"
+            f"refusing to format {boot_a_part_path}: partition 3 (boot-a) is currently mounted "
+            "(unmount it first, e.g. `umount /run/silvasonic-convert/mnt-boot-a`)"
         )
 
     plan = [

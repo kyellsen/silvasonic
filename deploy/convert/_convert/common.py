@@ -351,8 +351,9 @@ def require_no_later_step_active_or_proven(
 
     Refuses whenever Step 12 has started or any step ``k > step_num`` has status
     ``proven``, ``in_progress``, or ``rolling_back`` — except rolling back Step 7 when
-    Step 8 is the only proven later step (Step 8 has no rollback of its own). Always
-    names the highest later rollback command to run first.
+    Step 8 is ``proven`` or ``in_progress`` (Step 8 has no rollback of its own; Step 7's
+    rollback still enforces ``pending_trial is None`` and live DT guards). Always names
+    the highest later rollback command to run first.
     """
     require_step12_not_started(state, action=action)
     steps = state.get("steps", {})
@@ -366,7 +367,7 @@ def require_no_later_step_active_or_proven(
         st = str(entry.get("status") or "")
         if st not in ("proven", "in_progress", "rolling_back"):
             continue
-        if step_num == 7 and spec.number == 8 and st == "proven":
+        if step_num == 7 and spec.number == 8 and st in ("proven", "in_progress"):
             continue
         blocking.append((spec.number, st))
 

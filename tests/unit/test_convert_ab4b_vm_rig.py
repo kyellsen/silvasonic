@@ -262,79 +262,97 @@ class TestStep9AndStep10KillSweepsR17:
 
             return _h
 
-        # 1. Step 9 rollback kill sweep (including after last write before state save)
+        def _fresh_step9_fx(tag: str) -> dict[str, Any]:
+            fx = _make_step7_proven_env(tmp_path / tag)
+            st = common.StateStore(fx["state_dir"]).load()
+            st["steps"]["8"] = {"status": "proven"}
+            st["steps"]["9"] = {"status": "proven"}
+            common.StateStore(fx["state_dir"]).save(st)
+            autoboot_mod.write_autoboot_in_place(fx["bootsel_dir"] / "autoboot.txt", "b")
+            return fx
+
+        # 1. Step 9 rollback kill sweep (fresh proven fixture for EVERY kill point, L9)
+        base_fx9 = _fresh_step9_fx("base_rb9")
         rb9_pts: list[str] = []
-        autoboot_mod.write_autoboot_in_place(base_fx["bootsel_dir"] / "autoboot.txt", "b")
         step9.run_step9_rollback(
-            disk_path=base_fx["disk_img"],
-            data_dir=base_fx["root"],
-            state_dir=base_fx["state_dir"],
-            bootsel_mount_dir=base_fx["bootsel_dir"],
+            disk_path=base_fx9["disk_img"],
+            data_dir=base_fx9["root"],
+            state_dir=base_fx9["state_dir"],
+            bootsel_mount_dir=base_fx9["bootsel_dir"],
             reboot_fn=lambda _arg: None,
             apply=True,
             hook=rb9_pts.append,
         )
         assert len(rb9_pts) >= 2
-        for pt in rb9_pts:
-            autoboot_mod.write_autoboot_in_place(base_fx["bootsel_dir"] / "autoboot.txt", "b")
+        for idx, pt in enumerate(rb9_pts):
+            fx9 = _fresh_step9_fx(f"rb9_kill_{idx}")
             with pytest.raises(common.SimulatedKillError):
                 step9.run_step9_rollback(
-                    disk_path=base_fx["disk_img"],
-                    data_dir=base_fx["root"],
-                    state_dir=base_fx["state_dir"],
-                    bootsel_mount_dir=base_fx["bootsel_dir"],
+                    disk_path=fx9["disk_img"],
+                    data_dir=fx9["root"],
+                    state_dir=fx9["state_dir"],
+                    bootsel_mount_dir=fx9["bootsel_dir"],
                     reboot_fn=lambda _arg: None,
                     apply=True,
                     hook=_kill_at(pt),
                 )
             res_rb9 = step9.run_step9_rollback(
-                disk_path=base_fx["disk_img"],
-                data_dir=base_fx["root"],
-                state_dir=base_fx["state_dir"],
-                bootsel_mount_dir=base_fx["bootsel_dir"],
+                disk_path=fx9["disk_img"],
+                data_dir=fx9["root"],
+                state_dir=fx9["state_dir"],
+                bootsel_mount_dir=fx9["bootsel_dir"],
                 reboot_fn=lambda _arg: None,
                 apply=True,
             )
             assert res_rb9["status"] == "rolled_back"
-            assert not list(base_fx["state_dir"].glob("*.tmp.*")), pt
+            assert not list(fx9["state_dir"].glob("*.tmp.*")), pt
             assert (
-                autoboot_mod.inspect_autoboot_file(base_fx["bootsel_dir"] / "autoboot.txt")
-                == "valid_a"
+                autoboot_mod.inspect_autoboot_file(fx9["bootsel_dir"] / "autoboot.txt") == "valid_a"
             )
-            assert common.StateStore(base_fx["state_dir"]).load()["steps"]["9"]["status"] == (
+            assert common.StateStore(fx9["state_dir"]).load()["steps"]["9"]["status"] == (
                 "rolled_back"
             )
 
-        # 2. Step 10 rollback kill sweep (delete autoboot.txt -> killed -> re-run converges)
+        # 2. Step 10 rollback kill sweep (fresh proven fixture for EVERY kill point, L9)
+        def _fresh_step10_fx(tag: str) -> dict[str, Any]:
+            fx = _make_step7_proven_env(tmp_path / tag)
+            st = common.StateStore(fx["state_dir"]).load()
+            st["steps"]["8"] = {"status": "proven"}
+            st["steps"]["9"] = {"status": "proven"}
+            st["steps"]["10"] = {"status": "proven"}
+            common.StateStore(fx["state_dir"]).save(st)
+            autoboot_mod.repair_autoboot_file(fx["bootsel_dir"] / "autoboot.txt", "a")
+            return fx
+
+        base_fx10 = _fresh_step10_fx("base_rb10")
         rb10_pts: list[str] = []
-        autoboot_mod.repair_autoboot_file(base_fx["bootsel_dir"] / "autoboot.txt", "a")
         step10.run_step10_rollback(
-            disk_path=base_fx["disk_img"],
-            state_dir=base_fx["state_dir"],
-            bootsel_mount_dir=base_fx["bootsel_dir"],
+            disk_path=base_fx10["disk_img"],
+            state_dir=base_fx10["state_dir"],
+            bootsel_mount_dir=base_fx10["bootsel_dir"],
             apply=True,
             hook=rb10_pts.append,
         )
         assert len(rb10_pts) >= 2
-        for pt in rb10_pts:
-            autoboot_mod.repair_autoboot_file(base_fx["bootsel_dir"] / "autoboot.txt", "a")
+        for idx, pt in enumerate(rb10_pts):
+            fx10 = _fresh_step10_fx(f"rb10_kill_{idx}")
             with pytest.raises(common.SimulatedKillError):
                 step10.run_step10_rollback(
-                    disk_path=base_fx["disk_img"],
-                    state_dir=base_fx["state_dir"],
-                    bootsel_mount_dir=base_fx["bootsel_dir"],
+                    disk_path=fx10["disk_img"],
+                    state_dir=fx10["state_dir"],
+                    bootsel_mount_dir=fx10["bootsel_dir"],
                     apply=True,
                     hook=_kill_at(pt),
                 )
             res_rb10 = step10.run_step10_rollback(
-                disk_path=base_fx["disk_img"],
-                state_dir=base_fx["state_dir"],
-                bootsel_mount_dir=base_fx["bootsel_dir"],
+                disk_path=fx10["disk_img"],
+                state_dir=fx10["state_dir"],
+                bootsel_mount_dir=fx10["bootsel_dir"],
                 apply=True,
             )
             assert res_rb10["status"] == "rolled_back"
-            assert not list(base_fx["state_dir"].glob("*.tmp.*")), pt
-            assert not (base_fx["bootsel_dir"] / "autoboot.txt").exists()
-            assert common.StateStore(base_fx["state_dir"]).load()["steps"]["10"]["status"] == (
+            assert not list(fx10["state_dir"].glob("*.tmp.*")), pt
+            assert not (fx10["bootsel_dir"] / "autoboot.txt").exists()
+            assert common.StateStore(fx10["state_dir"]).load()["steps"]["10"]["status"] == (
                 "rolled_back"
             )

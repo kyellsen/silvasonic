@@ -1040,7 +1040,14 @@ def rehearse_step10(ctx: RehearsalContext) -> RehearsalStepResult:
         return RehearsalStepResult(10, "step10", False, f"step10 post failed: {post.stderr}")
 
     # R7 / M4: prove the way back to today's system (delete autoboot.txt -> p1 boots & records!),
-    # then restore autoboot.txt -> slot A (p3) and re-confirm step10 post before Step 11.
+    # then restore autoboot.txt + pre-rollback state -> slot A (p3) and re-confirm step10 post
+    # before Step 11 (since step10-rollback invalidates Steps 6/8/9 when leaving A/B, M1b).
+    state_bak = f"{GUEST_DATA_STATE_DIR}/.state.json.pre-rb10.bak"
+    ctx.vm.exec(
+        ["cp", "-p", f"{GUEST_DATA_STATE_DIR}/state.json", state_bak],
+        check=True,
+        timeout=30.0,
+    )
     rb10 = exec_as_operator(
         ctx.vm,
         user="station",
@@ -1069,13 +1076,17 @@ def rehearse_step10(ctx: RehearsalContext) -> RehearsalStepResult:
         ctx.vm, expected_uid=450, expected_gid=450, wait_timeout_s=30.0
     )
 
-    # Restore autoboot.txt -> slot A (partition 3) and reboot back into confirmed image slot A.
+    # Restore autoboot.txt -> slot A (partition 3) and pre-rollback conversion state, then reboot
+    # back into confirmed image slot A.
+    host_state_bak = f"{GUEST_HOST_STATE_DIR}/.state.json.pre-rb10.bak"
     ctx.vm.exec(
         [
             "sh",
             "-c",
             "printf '[all]\\ntryboot_a_b=1\\nboot_partition=3\\n"
-            "[tryboot]\\nboot_partition=4\\n' > /boot/firmware/autoboot.txt && sync",
+            "[tryboot]\\nboot_partition=4\\n' > /boot/firmware/autoboot.txt && "
+            f"if test -f {host_state_bak}; then mv -f {host_state_bak} "
+            f"{GUEST_HOST_STATE_DIR}/state.json; fi && sync",
         ],
         check=True,
         timeout=30.0,

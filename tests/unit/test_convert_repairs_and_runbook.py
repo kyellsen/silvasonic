@@ -127,22 +127,21 @@ class TestWorkstationRepairsR10:
         )
         assert broken_chk.returncode != 0
 
-        # Apply exact workstation repair command from runbook: e2fsck -f -y
-        repaired = subprocess.run(
-            ["e2fsck", "-f", "-y", str(ext4_img)],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        # Extract and run the EXACT Row 1 commands from the runbook (L8)!
+        rb_text = RUNBOOK_PATH.read_text(encoding="utf-8")
+        m_row1 = re.search(r"#### Row 1.*?```bash\n(.*?)```", rb_text, re.DOTALL)
+        assert m_row1 is not None, "Row 1 bash block missing from runbook"
+        row1_cmds = [
+            shlex.split(line.removeprefix("sudo ").replace("<usb-part2>", str(ext4_img)))
+            for line in m_row1.group(1).splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        ]
+        assert len(row1_cmds) == 2
+        repaired = subprocess.run(row1_cmds[0], capture_output=True, text=True, check=False)
         assert repaired.returncode in (0, 1), repaired.stderr
 
-        # After repair: strictly clean!
-        clean_chk = subprocess.run(
-            ["e2fsck", "-f", "-n", str(ext4_img)],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        # After repair: second extracted command (e2fsck -f -n) is strictly clean!
+        clean_chk = subprocess.run(row1_cmds[1], capture_output=True, text=True, check=False)
         assert clean_chk.returncode == 0, clean_chk.stderr
 
     def test_repair_row2_step4_bad_cmdline_restored_from_verified_copies(
@@ -253,36 +252,27 @@ class TestWorkstationRepairsR10:
         assert before["partitiontable"]["label"] == "gpt"
         assert len(before["partitiontable"]["partitions"]) == 6
 
-        # Run the exact 3 workstation dd commands (MBR first, then primary GPT, then backup GPT)
+        # Extract and run the EXACT Row 3 dd commands from the runbook (L8)!
+        rb_text = RUNBOOK_PATH.read_text(encoding="utf-8")
+        m_row3 = re.search(r"#### Row 3.*?```bash\n(.*?)```", rb_text, re.DOTALL)
+        assert m_row3 is not None, "Row 3 bash block missing from runbook"
+        copies_dir = saved_1mib.parents[1]
         backup_start = total_sectors - 33
-        for cmd in (
-            [
-                "dd",
-                f"if={saved_1mib}",
-                f"of={disk_img}",
-                "bs=512",
-                "count=1",
-                "conv=notrunc,fsync",
-            ],
-            [
-                "dd",
-                "if=/dev/zero",
-                f"of={disk_img}",
-                "bs=512",
-                "seek=1",
-                "count=33",
-                "conv=notrunc,fsync",
-            ],
-            [
-                "dd",
-                "if=/dev/zero",
-                f"of={disk_img}",
-                "bs=512",
-                f"seek={backup_start}",
-                "count=33",
-                "conv=notrunc,fsync",
-            ],
-        ):
+        dd_cmds: list[list[str]] = []
+        for raw_line in m_row3.group(1).splitlines():
+            line = raw_line.strip()
+            if not line.startswith("sudo dd "):
+                continue
+            resolved = (
+                line.removeprefix("sudo ")
+                .replace("<copies-dir>/disk/disk_first_1mib.bin", str(saved_1mib))
+                .replace("<copies-dir>", str(copies_dir))
+                .replace("<usb-disk>", str(disk_img))
+                .replace("${BACKUP_START}", str(backup_start))
+            )
+            dd_cmds.append(shlex.split(resolved))
+        assert len(dd_cmds) == 3, f"expected 3 dd commands in Row 3, got {dd_cmds}"
+        for cmd in dd_cmds:
             subprocess.run(cmd, check=True, capture_output=True)
 
         # After repair: sfdisk confirms MBR with original 2 partitions and no GPT signatures

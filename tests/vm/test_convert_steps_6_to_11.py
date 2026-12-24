@@ -30,7 +30,10 @@ from silvasonic.test_utils.station_vm import (
     stage_convert_and_bundle_in_guest,
 )
 
-pytestmark = pytest.mark.vm
+#: Multi-step KVM rehearsal timeout covering Steps 6..12 (exceeds sum of rig waits, M3).
+VM_REHEARSAL_TIMEOUT_S = 5400
+
+pytestmark = [pytest.mark.vm, pytest.mark.timeout(VM_REHEARSAL_TIMEOUT_S)]
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 POST_STEP5_DISK_ENV = "SILVASONIC_VM_POST_STEP5_DISK"
