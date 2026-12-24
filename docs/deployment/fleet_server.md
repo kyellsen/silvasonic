@@ -112,7 +112,7 @@ The six faults the review of 2026-12-05 found first. Each fix of these tables is
 **AS-IS:**
 
 *   Outbound HTTPS to `https://fleet.silvasonic.de` (or, for a server in the house's LAN, HTTP to its address with `SILVASONIC_FLEET_ALLOW_HTTP=true`). No port forwarding and no VPN.
-*   One station token, created on the server, and the server's address, placed by hand in the station's `.env` (`SILVASONIC_FLEET_TOKEN`, `SILVASONIC_FLEET_URL`).
+*   One station token, created on the server, and the server's address: on a Stage 2 native station set via `sudo python3 -I /opt/silvasonic/current/deploy/native/install.py set-fleet --url <url>` (reads the `sft_...` token from a prompt or `--token-stdin`, writing `/etc/silvasonic/credentials/fleet-token` and `/etc/silvasonic/fleet.env`; pass `--identity-dir <data>/identity` when provisioning an offline data partition); on a legacy Stage 1 compose station placed in `.env` (`SILVASONIC_FLEET_TOKEN`, `SILVASONIC_FLEET_URL`).
 *   The compose profile `fleet`, which starts the [Fleet-Agent](../services/fleet_agent.md).
 
 ### Operator steps on the station (AS-IS)

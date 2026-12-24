@@ -476,7 +476,7 @@ class TestR3AtomicIdentityWrites:
     ) -> None:
         inst = _load_install()
         identity_dir = tmp_path / "identity"
-        events: list[tuple[str, Any]] = []
+        events: list[tuple[Any, ...]] = []
 
         real_open = os.open
         real_fchmod = os.fchmod

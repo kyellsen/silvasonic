@@ -701,3 +701,239 @@ def test_case_d_recorder_boot_to_recording_ten_boot_baseline(
     )
     save_baseline(baseline, out_path)
     assert out_path.is_file()
+
+
+#: ADR-0056 §6.1 P4: Wi-Fi AP stays down for ten minutes (> 3-minute watchdog window).
+WIFI_OUTAGE_DURATION_S: int = 600
+
+#: Stated upper bound for NetworkManager Wi-Fi reconnection after the AP returns (ADR-0056 P4).
+WIFI_RECOVERY_BOUND_S: int = 120
+
+
+def _vm_gateway_info_from_netns(
+    vm: StationVm,
+    *,
+    netns: str,
+    target_ip: str,
+    user: str,
+    password: str,
+) -> tuple[int, str]:
+    """Query the station's Gateway ``GET /api/v1/info`` from inside ``netns``."""
+    py = (
+        "import base64, json, sys, urllib.error, urllib.request\n"
+        "cfg = json.loads(sys.stdin.read())\n"
+        "req = urllib.request.Request(f\"http://{cfg['ip']}:80/api/v1/info\", method='GET')\n"
+        "raw = f\"{cfg['user']}:{cfg['password']}\".encode('utf-8')\n"
+        "req.add_header('Authorization', 'Basic ' + base64.b64encode(raw).decode('ascii'))\n"
+        "try:\n"
+        "    with urllib.request.urlopen(req, timeout=10) as resp:\n"
+        "        print(json.dumps({'status': resp.status, 'body': resp.read().decode('utf-8')}))\n"
+        "except Exception as exc:\n"
+        "    print(json.dumps({'status': 0, 'body': str(exc)}))\n"
+    )
+    res = vm.exec(
+        ["ip", "netns", "exec", netns, "python3", "-I", "-B", "-c", py],
+        input_text=json.dumps({"ip": target_ip, "user": user, "password": password}),
+        check=True,
+    )
+    doc = json.loads(res.stdout.strip())
+    return int(doc["status"]), str(doc["body"])
+
+
+def test_case_p4_network_lan_wifi_and_ten_minute_outage_without_watchdog(
+    station_vm: StationVm, vm_bundles: VmBundleSet
+) -> None:
+    """ADR-0056 P4 (R6): LAN alone, Wi-Fi alone, and 10-min Wi-Fi outage without watchdog.
+
+    Uses a virtual Ethernet link (``veth`` + ``lanns``) and a simulated 802.11
+    radio pair (``mac80211_hwsim`` + ``hostapd`` + ``dnsmasq`` in ``apns``)
+    managed by Debian 13's NetworkManager with ``silvasonic-wifi-watchdog``
+    absent. Fails naming the exact case if NetworkManager does not recover
+    within ``WIFI_RECOVERY_BOUND_S`` (120 s) after ``WIFI_OUTAGE_DURATION_S``
+    (600 s).
+    """
+    tar_a = station_vm.stage_tarball(vm_bundles.box_bundles.release_a.tarball_path)
+    cache = station_vm.stage_models_cache(vm_bundles.box_bundles.models_cache)
+
+    gw_user = "vm-op"
+    gw_pw = "VmNetworkProofPass-42!"
+
+    rc_id, doc_id, _ = station_vm.run_installer(["init-identity"])
+    assert rc_id == 0 and doc_id.get("ok") is True, doc_id
+    rc_gw, doc_gw, _ = station_vm.run_installer(
+        ["set-gateway-login", "--user", gw_user, "--password-stdin"],
+        input_text=f"{gw_pw}\n",
+    )
+    assert rc_gw == 0 and doc_gw.get("ok") is True, doc_gw
+    rc_in, doc_in, res_in = station_vm.run_installer(
+        ["install", "--offline-models", "--models-cache", cache, tar_a]
+    )
+    assert rc_in == 0 and doc_in.get("ok") is True, f"{res_in.stdout}\n{res_in.stderr}"
+
+    # Confirm the Wi-Fi watchdog is absent on this station.
+    wd_active = station_vm.exec(
+        ["systemctl", "is-active", "silvasonic-wifi-watchdog.timer"], check=False
+    )
+    assert wd_active.stdout.strip() != "active", wd_active.stdout
+    station_vm.exec(["test", "!", "-e", "/usr/local/sbin/silvasonic-wifi-watchdog.py"], check=True)
+
+    # Enable NetworkManager inside the VM for the network cases (without disturbing QEMU SSH eth0).
+    station_vm.exec(["systemctl", "start", "NetworkManager.service"], check=True)
+    station_vm.wait_for_unit("NetworkManager.service", state="active", timeout=30.0)
+
+    # 1. LAN alone: virtual Ethernet link between station root netns and peer netns `lanns`.
+    station_vm.exec(
+        [
+            "sh",
+            "-eu",
+            "-c",
+            "ip netns add lanns\n"
+            "ip link add veth-lan type veth peer name veth-lan-peer\n"
+            "ip link set veth-lan-peer netns lanns\n"
+            "ip netns exec lanns ip addr add 198.51.100.1/24 dev veth-lan-peer\n"
+            "ip netns exec lanns ip link set veth-lan-peer up\n"
+            "nmcli device set veth-lan managed yes\n"
+            "nmcli connection add type ethernet ifname veth-lan con-name vm-lan "
+            "ipv4.method manual ipv4.addresses 198.51.100.2/24 autoconnect yes\n"
+            "nmcli connection up vm-lan\n",
+        ],
+        check=True,
+    )
+    lan_status, lan_body = _vm_gateway_info_from_netns(
+        station_vm, netns="lanns", target_ip="198.51.100.2", user=gw_user, password=gw_pw
+    )
+    assert lan_status == 200, f"LAN-alone Gateway probe failed: {lan_status} {lan_body}"
+
+    # Tear down LAN before testing Wi-Fi alone.
+    station_vm.exec(
+        [
+            "sh",
+            "-eu",
+            "-c",
+            "nmcli connection delete vm-lan || true\n"
+            "ip link del veth-lan || true\n"
+            "ip netns del lanns || true\n",
+        ],
+        check=True,
+    )
+
+    # 2. Wi-Fi alone: simulated 802.11 radios via mac80211_hwsim + hostapd + dnsmasq in `apns`.
+    station_vm.exec(
+        [
+            "sh",
+            "-eu",
+            "-c",
+            "modprobe mac80211_hwsim radios=2\n"
+            "ip netns add apns\n"
+            "PHY_AP=$(iw dev | awk '/^phy#1/{print $1; exit}' | tr -d '#')\n"
+            'iw phy "$PHY_AP" set netns name apns\n'
+            "AP_IF=$(ip netns exec apns iw dev | awk '/Interface/{print $2; exit}')\n"
+            "STA_IF=$(iw dev | awk '/Interface/{print $2; exit}')\n"
+            "printf '%s\\n' \"$AP_IF\" > /run/vm-ap-if\n"
+            "printf '%s\\n' \"$STA_IF\" > /run/vm-sta-if\n"
+            'ip netns exec apns ip addr add 192.0.2.1/24 dev "$AP_IF"\n'
+            'ip netns exec apns ip link set "$AP_IF" up\n'
+            "cat > /run/vm-hostapd.conf <<EOF\n"
+            "interface=${AP_IF}\n"
+            "driver=nl80211\n"
+            "ssid=SilvasonicVmTestAP\n"
+            "hw_mode=g\n"
+            "channel=6\n"
+            "wpa=2\n"
+            "wpa_passphrase=SilvasonicVmWifiPass123\n"
+            "wpa_key_mgmt=WPA-PSK\n"
+            "rsn_pairwise=CCMP\n"
+            "EOF\n"
+            "ip netns exec apns hostapd -B -P /run/vm-hostapd.pid /run/vm-hostapd.conf\n"
+            'ip netns exec apns dnsmasq --interface="$AP_IF" --bind-interfaces '
+            "--dhcp-range=192.0.2.50,192.0.2.100,12h --pid-file=/run/vm-dnsmasq.pid\n"
+            'nmcli device set "$STA_IF" managed yes\n'
+            'nmcli connection add type wifi ifname "$STA_IF" con-name vm-wifi '
+            "ssid SilvasonicVmTestAP wifi-sec.key-mgmt wpa-psk "
+            "wifi-sec.psk SilvasonicVmWifiPass123 connection.autoconnect yes "
+            "connection.autoconnect-retries 0\n"
+            "nmcli connection up vm-wifi\n",
+        ],
+        check=True,
+    )
+
+    def _read_sta_ip() -> str:
+        res = station_vm.exec(
+            [
+                "sh",
+                "-c",
+                "STA_IF=$(cat /run/vm-sta-if); "
+                "ip -4 -o addr show dev \"$STA_IF\" | awk '{print $4}' | cut -d/ -f1 | head -n1",
+            ],
+            check=False,
+        )
+        return res.stdout.strip()
+
+    sta_ip = ""
+    deadline = time.monotonic() + 60.0
+    while time.monotonic() < deadline:
+        sta_ip = _read_sta_ip()
+        if sta_ip.startswith("192.0.2."):
+            break
+        time.sleep(1.0)
+    assert sta_ip.startswith("192.0.2."), f"Wi-Fi station never obtained DHCP IP: {sta_ip!r}"
+
+    wifi_status, wifi_body = _vm_gateway_info_from_netns(
+        station_vm, netns="apns", target_ip=sta_ip, user=gw_user, password=gw_pw
+    )
+    assert wifi_status == 200, f"Wi-Fi-alone Gateway probe failed: {wifi_status} {wifi_body}"
+
+    # 3. Wi-Fi outage for WIFI_OUTAGE_DURATION_S (10 min > 3 min watchdog threshold) + recovery.
+    station_vm.exec(
+        ["sh", "-eu", "-c", "kill $(cat /run/vm-hostapd.pid) && rm -f /run/vm-hostapd.pid"],
+        check=True,
+    )
+    time.sleep(WIFI_OUTAGE_DURATION_S)
+
+    # Confirm Wi-Fi link dropped during the outage before bringing the AP back.
+    down_state = station_vm.exec(
+        [
+            "sh",
+            "-c",
+            'STA_IF=$(cat /run/vm-sta-if); nmcli -t -f DEVICE,STATE device | grep "^${STA_IF}:"',
+        ],
+        check=False,
+    ).stdout.strip()
+    assert "connected" not in down_state.split(":")[-1:] or "disconnected" in down_state, (
+        f"expected Wi-Fi disconnected during outage, got {down_state!r}"
+    )
+
+    # Bring AP back and measure recovery without the watchdog.
+    t_ap_back = time.monotonic()
+    station_vm.exec(
+        [
+            "ip",
+            "netns",
+            "exec",
+            "apns",
+            "hostapd",
+            "-B",
+            "-P",
+            "/run/vm-hostapd.pid",
+            "/run/vm-hostapd.conf",
+        ],
+        check=True,
+    )
+
+    recovered = False
+    rec_deadline = t_ap_back + WIFI_RECOVERY_BOUND_S
+    while time.monotonic() < rec_deadline:
+        cur_ip = _read_sta_ip()
+        if cur_ip.startswith("192.0.2."):
+            st_rec, _ = _vm_gateway_info_from_netns(
+                station_vm, netns="apns", target_ip=cur_ip, user=gw_user, password=gw_pw
+            )
+            if st_rec == 200:
+                recovered = True
+                break
+        time.sleep(2.0)
+
+    assert recovered, (
+        f"Wi-Fi did not recover and answer through Gateway within {WIFI_RECOVERY_BOUND_S}s "
+        f"after a {WIFI_OUTAGE_DURATION_S}s outage without the watchdog"
+    )

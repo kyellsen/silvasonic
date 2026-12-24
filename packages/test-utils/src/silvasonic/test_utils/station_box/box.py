@@ -1070,6 +1070,7 @@ class StationBox:
         *,
         env: Mapping[str, str] | None = None,
         timeout: float = 180.0,
+        input_text: str | None = None,
     ) -> tuple[int, dict[str, Any], BoxCommandResult]:
         """Invoke staged ``install.py`` and return ``(returncode, json_doc, result)``."""
         res = self.exec(
@@ -1077,6 +1078,7 @@ class StationBox:
             env=env,
             timeout=timeout,
             check=False,
+            input_text=input_text,
         )
         doc = parse_json_stdout(res.stdout, context=f"install.py {' '.join(args)}")
         return res.returncode, doc, res
