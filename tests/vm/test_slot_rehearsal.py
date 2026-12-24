@@ -65,7 +65,6 @@ from silvasonic.test_utils.station_vm import (
     read_fat_file,
     render_autoboot_txt,
     scan_vm_ssh_host_keys,
-    snapshot_sqlite_files,
     validate_persistence_table_coverage,
     verify_pinned_ssh_login,
     write_bootsel_autoboot,
@@ -206,6 +205,39 @@ def _read_db_info(vm: SlotRehearsalVm, db_path: str = _STATION_DB) -> dict[str, 
     )
     parsed: dict[str, Any] = json.loads(res.stdout.strip())
     return parsed
+
+
+def _write_rollback_marker(vm: SlotRehearsalVm) -> None:
+    """Commit one marked row to the live database, so that a restored older one shows itself."""
+    vm.exec(
+        [
+            "runuser",
+            "-u",
+            "silvasonic",
+            "--",
+            "python3",
+            "-I",
+            "-B",
+            "-c",
+            (
+                "import sqlite3\n"
+                f"con = sqlite3.connect({_STATION_DB!r})\n"
+                'con.execute("INSERT OR REPLACE INTO settings (section, value) '
+                "VALUES ('ab3b_rollback_marker', '{\\\"marker\\\":true}')\")\n"
+                "con.commit()\n"
+                "con.execute('PRAGMA wal_checkpoint(TRUNCATE)')\n"
+                "con.close()\n"
+            ),
+        ],
+        check=True,
+    )
+
+
+def _database_dir_names(vm: SlotRehearsalVm) -> list[str]:
+    """List the database directory without the live file's sidecars: backups and set-asides."""
+    parent = str(Path(_STATION_DB).parent)
+    names = vm.exec(["ls", "-1A", parent], check=True).stdout.split()
+    return sorted(n for n in names if not n.endswith(("-wal", "-shm")))
 
 
 def _install_and_activate_bundle(
@@ -1018,26 +1050,27 @@ def test_case_13a_rollback_same_schema(
     )
     vm1.start(boot_timeout=180.0, wait_systemd=True)
     vm1.wait_for_recorder_segment_after_boot(timeout=120.0)
+    _write_rollback_marker(vm1)
+    db_before = _read_db_info(vm1)
+    assert db_before["integrity"] == "ok" and db_before["rollback_marker"] is not None
+    names_before = _database_dir_names(vm1)
     vm1.slot_cmd("rollback", timeout=180.0, check=True)
     assert vm1.wait_for_exit(timeout=120.0).exit_kind == "guest_reset"
-
-    # Snapshot main DB + WAL bytes on disk right before the failing rollback trial boots (LV6).
-    db_before_trial = snapshot_sqlite_files(disk1)
 
     plan_fail_a = vm1.start(boot_timeout=180.0, wait_ssh=False, wait_systemd=False)
     assert (plan_fail_a.partition_index, plan_fail_a.tryboot) == (3, True)
     rec_fb = vm1.wait_for_exit(timeout=240.0)
     assert rec_fb.exit_kind == "guest_reset", rec_fb
 
-    # Main DB and -wal on disk must be byte-for-byte identical after failed rollback trial (-shm
-    # is excluded as a cache rebuilt on open, LV6).
-    db_after_trial = snapshot_sqlite_files(disk1)
-    assert db_after_trial == db_before_trial
-
     # Newer slot B boots again cleanly and records.
     plan_back_b = vm1.start(boot_timeout=180.0, wait_systemd=True)
     assert (plan_back_b.partition_index, plan_back_b.tryboot) == (4, False)
     assert vm1.slot_status()["confirmed_slot"] == "b"
+
+    # Its database is the one it had: the marked row is there and nothing was restored or set aside.
+    # Not byte for byte: the other services of the trial slot write to it as usual.
+    assert _read_db_info(vm1) == db_before
+    assert _database_dir_names(vm1) == names_before
     vm1.wait_for_recorder_segment_after_boot(timeout=120.0)
 
 
@@ -1108,28 +1141,7 @@ def test_case_13b_rollback_schema_guard_and_control(
     # Control: refusal taken out, marked row written before rollback, fault slot A's Recorder
     # (120 s Check 1, LV7/LV10) -> slot A's recover unit restores the pre-migration backup,
     # Check 1 fails, slot B boots and migrates the restored backup forward -> marked row is GONE!
-    vm2.exec(
-        [
-            "runuser",
-            "-u",
-            "silvasonic",
-            "--",
-            "python3",
-            "-I",
-            "-B",
-            "-c",
-            (
-                "import sqlite3\n"
-                f"con = sqlite3.connect({_STATION_DB!r})\n"
-                'con.execute("INSERT OR REPLACE INTO settings (section, value) '
-                "VALUES ('ab3b_rollback_marker', '{\\\"marker\\\":true}')\")\n"
-                "con.commit()\n"
-                "con.execute('PRAGMA wal_checkpoint(TRUNCATE)')\n"
-                "con.close()\n"
-            ),
-        ],
-        check=True,
-    )
+    _write_rollback_marker(vm2)
     assert _read_db_info(vm2)["rollback_marker"] is not None
     vm2.shutdown(timeout=60.0)
 
