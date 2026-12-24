@@ -918,6 +918,10 @@ class TestLiveFindingsRigLF1LF2LF3LF4LF6LF10LF13LF14:
                             "stderr": "",
                         },
                     )()
+                if "old-disk-20261205" in joined and "sha256sum" in joined:
+                    return type(
+                        "_R", (), {"returncode": 0, "stdout": ("b" * 64) + "  f\n", "stderr": ""}
+                    )()
                 if cmd and cmd[0] == "sha256sum":
                     return type(
                         "_R", (), {"returncode": 0, "stdout": ("a" * 64) + "  f\n", "stderr": ""}

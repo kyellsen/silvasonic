@@ -243,15 +243,32 @@ def run_step3_prepare(
     verify_disk_for_shrink(state, live_fp, layout.new_fs_blocks)
 
     thin_res: dict[str, Any] | None = None
+    recordings_dir = under_root(root, f"{data_root_rel}/recorder")
+    effective_keeps, used_recorded_keeps = common.merge_and_enforce_recorded_keeps(
+        state,
+        keep_paths,
+        root_dir=root,
+        recorder_dir=recordings_dir,
+    )
+    if used_recorded_keeps:
+        print(
+            f"Using {len(effective_keeps.recording_entries) + len(effective_keeps.external_dirs)} "
+            "recorded --keep entry/entries from step 0 state."
+        )
+    if effective_keeps.external_dirs:
+        for ext_d in effective_keeps.external_dirs:
+            print(
+                f"Kept external directory (never thinned, counted as used): "
+                f"{ext_d['abs_path']} ({ext_d['file_count']} file(s), {ext_d['total_bytes']} bytes)"
+            )
     if not skip_thinning:
-        recordings_dir = under_root(root, f"{data_root_rel}/recorder")
         db_path = under_root(root, f"{data_root_rel}/database/silvasonic.db")
         thin_res = thinning.run_thinning(
             root_part_path=root_part_path,
             recordings_dir=recordings_dir,
             db_path=db_path,
             new_block_count=layout.new_fs_blocks,
-            keep_paths=keep_paths,
+            keep_paths=effective_keeps.all_resolved_paths,
             root=root,
             janitor_python=janitor_python,
             max_tail_bytes=max_tail_bytes,

@@ -23,9 +23,11 @@ from typing import Any
 
 from _convert import gpt, slot_bridge
 from _convert.common import (
+    DEBIAN_TOP_LEVEL_ENTRIES,
     KillHook,
     PreconditionError,
     StateStore,
+    dir_file_count_and_bytes,
     emit_kill_point,
     fingerprint_from_table,
     fsync_directory,
@@ -33,6 +35,11 @@ from _convert.common import (
     require_step_proven,
     utc_now_iso,
     verify_disk_fingerprint,
+)
+
+#: Allowed top-level names inside ``legacy-root/`` (Debian system dirs + excluded identity, LF19c).
+_ALLOWED_LEGACY_ROOT_ENTRIES: frozenset[str] = DEBIAN_TOP_LEVEL_ENTRIES | frozenset(
+    {"etc-silvasonic-excluded"}
 )
 
 #: Minimum waiting period after Step 11 before Step 12 may remove legacy trees (runbook & R9).
@@ -199,6 +206,25 @@ def run_step12(
         )
         legacy_root = data_dir / "legacy-root"
         legacy_boot = p1_dir / "legacy-boot"
+
+        # LF19(c): Refuse while legacy-root/ holds any top-level entry outside Debian's list!
+        if legacy_root.is_dir() and not legacy_root.is_symlink():
+            stray_legacy = [
+                entry
+                for entry in sorted(legacy_root.iterdir(), key=lambda p: p.name)
+                if entry.name not in _ALLOWED_LEGACY_ROOT_ENTRIES
+            ]
+            if stray_legacy:
+                details = "; ".join(
+                    f"{e.name} ({dir_file_count_and_bytes(e)[0]} file(s), "
+                    f"{dir_file_count_and_bytes(e)[1]} bytes)"
+                    for e in stray_legacy
+                )
+                raise PreconditionError(
+                    "refusing step 12: legacy-root/ holds unexpected entry/entries outside "
+                    f"the Debian system list: {details}. Move them out of legacy-root/ before "
+                    "deleting."
+                )
 
         # Support idempotent resume after a kill between removal and final state write (R17)
         pending = state.get("step12_pending")

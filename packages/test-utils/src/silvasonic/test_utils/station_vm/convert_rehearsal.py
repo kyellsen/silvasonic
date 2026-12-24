@@ -85,6 +85,8 @@ class RehearsalContext:
     keep_paths: tuple[str, ...] = ()
     kept_probe_rel: str | None = None
     kept_probe_sha256: str | None = None
+    kept_external_dir: str | None = None
+    kept_external_sha256: str | None = None
     platform: str = "x86_64"
 
 
@@ -1169,32 +1171,60 @@ def _pick_real_recording_to_keep(ctx: RehearsalContext) -> tuple[str, str]:
 
 def _query_recording_row_state(
     ctx: RehearsalContext, rel_path: str
-) -> tuple[int | None, str | None]:
-    """Query ``(deleted_at, deletion_reason)`` for *rel_path* from the live station SQLite DB."""
+) -> tuple[str, int | None, str | None]:
+    """Query ``(state, deleted_at, deletion_reason)`` for *rel_path* matching raw or processed.
+
+    Returns ``("missing", None, None)`` when no row matches, ``("live", None, None)``
+    when ``deleted_at IS NULL``, and ``("deleted", deleted_at, deletion_reason)``
+    when soft-deleted (LF15).
+    """
     py = (
         "import json, sqlite3, sys\n"
         "conn = sqlite3.connect('file:/data/silvasonic/database/silvasonic.db?mode=ro', uri=True)\n"
         "row = conn.execute("
-        "'SELECT deleted_at, deletion_reason FROM recordings WHERE raw_path = ?', "
-        "(sys.argv[1],)).fetchone()\n"
+        "'SELECT deleted_at, deletion_reason FROM recordings "
+        "WHERE raw_path = ? OR processed_path = ?', "
+        "(sys.argv[1], sys.argv[1])).fetchone()\n"
         "conn.close()\n"
         "print(json.dumps(list(row) if row else None))\n"
     )
     res = ctx.vm.exec(["python3", "-I", "-B", "-c", py, rel_path], check=True, timeout=30.0)
     val = json.loads(res.stdout.strip() or "null")
     if val is None:
-        return None, None
-    return (int(val[0]) if val[0] is not None else None), (
-        str(val[1]) if val[1] is not None else None
-    )
+        return "missing", None, None
+    del_at = int(val[0]) if val[0] is not None else None
+    del_reason = str(val[1]) if val[1] is not None else None
+    if del_at is None:
+        return "live", None, del_reason
+    return "deleted", del_at, del_reason
 
 
 def rehearse_step11(ctx: RehearsalContext) -> RehearsalStepResult:
-    """R8, R15, LF13, LF14: Atomic swap with ``--keep``, rollback, re-apply, reboot, and verify."""
+    """R8, R15, LF13, LF14, LF15, LF19: Atomic swap with --keep (recording + external dir)."""
     keep_rel, keep_sha = _pick_real_recording_to_keep(ctx)
     ctx.kept_probe_rel = keep_rel
     ctx.kept_probe_sha256 = keep_sha
-    all_keeps = tuple(dict.fromkeys([*ctx.keep_paths, keep_rel]))
+
+    # LF19: seed an external top-level directory outside recorder dir and track its digest
+    ext_name = "old-disk-20261205"
+    ext_probe_file = "archive.wav"
+    seed_ext_res = ctx.vm.exec(
+        [
+            "sh",
+            "-c",
+            f"mkdir -p /data/{ext_name} && "
+            f"test -f /data/{ext_name}/{ext_probe_file} || "
+            f"printf 'SILVASONIC-EXTERNAL-ARCHIVE\\n' > /data/{ext_name}/{ext_probe_file}; "
+            f"sha256sum /data/{ext_name}/{ext_probe_file}",
+        ],
+        check=True,
+        timeout=30.0,
+    )
+    ext_sha = seed_ext_res.stdout.strip().split()[0]
+    ctx.kept_external_dir = ext_name
+    ctx.kept_external_sha256 = ext_sha
+
+    all_keeps = tuple(dict.fromkeys([*ctx.keep_paths, keep_rel, f"/{ext_name}"]))
     keep_flags = " ".join(f"--keep {shlex.quote(p)}" for p in all_keeps)
     base = (
         f"sudo python3 -I -B {GUEST_DATA_STATE_DIR}/convert.py "
@@ -1202,7 +1232,7 @@ def rehearse_step11(ctx: RehearsalContext) -> RehearsalStepResult:
         f"--boot-part {GUEST_BOOT_PART} --apply"
     )
 
-    # 1. Forward step11 with --keep -> file in /data/kept/, SHA unchanged, DB row soft-deleted
+    # 1. Forward step11 with --keep -> file & external dir in /data/kept/, DB row soft-deleted
     r_fwd = exec_as_operator(
         ctx.vm,
         user="station",
@@ -1217,16 +1247,23 @@ def rehearse_step11(ctx: RehearsalContext) -> RehearsalStepResult:
         return RehearsalStepResult(
             11, "step11", False, "kept recording SHA-256 mismatch after step11"
         )
-    del_at, del_reason = _query_recording_row_state(ctx, keep_rel)
-    if del_at is None or del_reason != "retention":
+    ext_kept_sum = ctx.vm.exec(
+        ["sha256sum", f"/data/kept/{ext_name}/{ext_probe_file}"], check=True
+    ).stdout.split()[0]
+    if ext_kept_sum != ext_sha:
+        return RehearsalStepResult(
+            11, "step11", False, "kept external directory SHA-256 mismatch after step11"
+        )
+    row_state, del_at, del_reason = _query_recording_row_state(ctx, keep_rel)
+    if row_state != "deleted" or del_at is None or del_reason != "retention":
         return RehearsalStepResult(
             11,
             "step11",
             False,
-            f"expected soft-deleted DB row for kept file, got {(del_at, del_reason)}",
+            f"expected soft-deleted DB row for kept file, got {(row_state, del_at, del_reason)}",
         )
 
-    # 2. Rollback -> file back in recorder, DB row live again (LF14)
+    # 2. Rollback -> file back in recorder, external dir back at /data/, DB row live again (LF14)
     r_rb = exec_as_operator(
         ctx.vm,
         user="station",
@@ -1236,13 +1273,20 @@ def rehearse_step11(ctx: RehearsalContext) -> RehearsalStepResult:
     )
     if r_rb.returncode != 0:
         return RehearsalStepResult(11, "step11", False, f"step11-rollback failed: {r_rb.stderr}")
-    rb_del_at, rb_del_reason = _query_recording_row_state(ctx, keep_rel)
-    if rb_del_at is not None or rb_del_reason is not None:
+    rb_state, rb_del_at, rb_del_reason = _query_recording_row_state(ctx, keep_rel)
+    if rb_state != "live" or rb_del_at is not None or rb_del_reason is not None:
         return RehearsalStepResult(
             11,
             "step11",
             False,
-            f"expected live DB row after rollback, got {(rb_del_at, rb_del_reason)}",
+            f"expected live DB row after rollback, got {(rb_state, rb_del_at, rb_del_reason)}",
+        )
+    ext_rb_sum = ctx.vm.exec(
+        ["sha256sum", f"/data/{ext_name}/{ext_probe_file}"], check=True
+    ).stdout.split()[0]
+    if ext_rb_sum != ext_sha:
+        return RehearsalStepResult(
+            11, "step11", False, "kept external directory missing or changed after step11-rollback"
         )
 
     # 3. Re-apply step11 with --keep, then REBOOT and verify real dirs + clean units (LF13)
@@ -1438,6 +1482,17 @@ def rehearse_step12(ctx: RehearsalContext) -> RehearsalStepResult:
         if after_sha != ctx.kept_probe_sha256:
             return RehearsalStepResult(
                 12, "step12", False, "kept recording bytes changed or disappeared after step 12!"
+            )
+    if ctx.kept_external_dir and ctx.kept_external_sha256:
+        ext_after_sha = ctx.vm.exec(
+            ["sha256sum", f"/data/kept/{ctx.kept_external_dir}/archive.wav"], check=True
+        ).stdout.split()[0]
+        if ext_after_sha != ctx.kept_external_sha256:
+            return RehearsalStepResult(
+                12,
+                "step12",
+                False,
+                "kept external directory bytes changed or disappeared after step 12!",
             )
 
     flac = assert_recorder_finished_flac(

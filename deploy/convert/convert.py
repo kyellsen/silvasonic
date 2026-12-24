@@ -57,6 +57,7 @@ def _cmd_step0(args: argparse.Namespace) -> int:
         root_part_path=Path(args.root_part),
         boot_part_path=Path(args.boot_part) if args.boot_part is not None else None,
         state_dir=args.state_dir,
+        keep_paths=args.keep,
         apply=args.apply,
         min_memory_mib=args.min_memory_mib,
     )
@@ -274,12 +275,22 @@ def _cmd_step3(args: argparse.Namespace) -> int:
             root_block_count=live_ext4.block_count,
         )
         step3.verify_disk_for_shrink(state, live_fp, layout.new_fs_blocks)
+        recordings_dir = common.under_root(args.root, "var/lib/silvasonic/recorder")
+        effective_keeps, used_recorded_keeps = common.merge_and_enforce_recorded_keeps(
+            state,
+            args.keep,
+            root_dir=args.root,
+            recorder_dir=recordings_dir,
+        )
+        if used_recorded_keeps:
+            total_k = len(effective_keeps.recording_entries) + len(effective_keeps.external_dirs)
+            print(f"Using {total_k} recorded --keep entry/entries from step 0 state.")
         res = thinning.run_thinning(
             root_part_path=Path(args.root_part),
-            recordings_dir=common.under_root(args.root, "var/lib/silvasonic/recorder"),
+            recordings_dir=recordings_dir,
             db_path=common.under_root(args.root, "var/lib/silvasonic/database/silvasonic.db"),
             new_block_count=layout.new_fs_blocks,
-            keep_paths=args.keep,
+            keep_paths=effective_keeps.all_resolved_paths,
             root=args.root,
             janitor_python=args.janitor_python,
             max_tail_bytes=args.max_tail_bytes,
@@ -905,6 +916,13 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=step0.DEFAULT_MIN_MEMORY_MIB,
         help=f"Minimum RAM in MiB for memory system (default: {step0.DEFAULT_MIN_MEMORY_MIB}).",
+    )
+    p_step0.add_argument(
+        "--keep",
+        type=Path,
+        action="append",
+        default=[],
+        help="Repeatable recording path or external top-level directory to keep.",
     )
     p_step0.set_defaults(func=_cmd_step0)
 

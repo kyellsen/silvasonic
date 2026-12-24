@@ -11,8 +11,8 @@ import secrets
 import stat
 import sys
 import time
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -432,6 +432,376 @@ def verify_disk_fingerprint(state: dict[str, Any], live: dict[str, Any]) -> None
     if diffs:
         joined = "; ".join(diffs)
         raise FingerprintMismatchError(f"disk fingerprint mismatch: {joined}")
+
+
+#: Top-level names belonging to a Debian root filesystem (LF19b).
+DEBIAN_TOP_LEVEL_ENTRIES: frozenset[str] = frozenset(
+    {
+        "bin",
+        "boot",
+        "dev",
+        "etc",
+        "home",
+        "lib",
+        "lib64",
+        "lost+found",
+        "media",
+        "mnt",
+        "opt",
+        "proc",
+        "root",
+        "run",
+        "sbin",
+        "srv",
+        "sys",
+        "tmp",
+        "usr",
+        "var",
+    }
+)
+
+#: Top-level names belonging to the A/B layout or the conversion tool itself (LF11, LF19b).
+AB_AND_TOOL_TOP_LEVEL_ENTRIES: frozenset[str] = frozenset(
+    {
+        "silvasonic",
+        "identity",
+        "host",
+        "update",
+        "kept",
+        "legacy-root",
+        "legacy-boot",
+        "silvasonic-convert",
+    }
+)
+
+
+def dir_file_count_and_bytes(directory: Path) -> tuple[int, int]:
+    """Count regular files and total byte size under *directory* without following symlinks."""
+    if not directory.exists() or directory.is_symlink():
+        if directory.is_file() and not directory.is_symlink():
+            return 1, int(directory.lstat().st_size)
+        return 0, 0
+    if directory.is_file():
+        return 1, int(directory.lstat().st_size)
+    files = 0
+    total = 0
+    for dirpath, _dirnames, filenames in os.walk(directory, followlinks=False):
+        cur = Path(dirpath)
+        for name in filenames:
+            p = cur / name
+            with contextlib.suppress(OSError):
+                st = p.lstat()
+                if stat.S_ISREG(st.st_mode):
+                    files += 1
+                    total += int(st.st_size)
+    return files, total
+
+
+def find_unknown_top_level_entries(
+    root_dir: Path,
+    *,
+    exempt_names: set[str] | frozenset[str] = frozenset(),
+) -> list[dict[str, Any]]:
+    """Return top-level entries under *root_dir* outside Debian + A/B + *exempt_names* (LF19b)."""
+    allowed = DEBIAN_TOP_LEVEL_ENTRIES | AB_AND_TOOL_TOP_LEVEL_ENTRIES | set(exempt_names)
+    found: list[dict[str, Any]] = []
+    if not root_dir.is_dir():
+        return found
+    for entry in sorted(root_dir.iterdir(), key=lambda p: p.name):
+        if entry.name in allowed:
+            continue
+        fc, tb = dir_file_count_and_bytes(entry)
+        found.append(
+            {
+                "name": entry.name,
+                "path": f"/{entry.name}",
+                "is_dir": entry.is_dir() and not entry.is_symlink(),
+                "file_count": fc,
+                "total_bytes": tb,
+            }
+        )
+    return found
+
+
+@dataclass(frozen=True)
+class ResolvedKeeps:
+    """Validated ``--keep`` selections shared by Step 0, copies, Step 3, and Step 11 (LF17-19)."""
+
+    recording_rels: tuple[str, ...] = ()
+    recording_entries: tuple[str, ...] = ()
+    external_dirs: tuple[dict[str, Any], ...] = ()
+    resolved_recording_paths: tuple[Path, ...] = ()
+    all_resolved_paths: tuple[Path, ...] = ()
+    external_dir_names: frozenset[str] = field(default_factory=frozenset)
+
+    def to_state_spec(self) -> dict[str, Any]:
+        """Serialize into ``state['kept_spec']`` for Step 3 and Step 11 reuse (LF18, LF19a)."""
+        return {
+            "recordings": list(self.recording_entries),
+            "external_dirs": [dict(d) for d in self.external_dirs],
+        }
+
+
+def _collect_regular_rels(target: Path, base: Path) -> list[str]:
+    base_res = base.resolve()
+    target_res = target.resolve()
+    if not target_res.is_relative_to(base_res):
+        return []
+    if target_res.is_file() and not target_res.is_symlink():
+        return [target_res.relative_to(base_res).as_posix()]
+    if target_res.is_dir():
+        out: list[str] = []
+        for dirpath, dirnames, filenames in os.walk(target_res):
+            dirnames.sort()
+            filenames.sort()
+            cur = Path(dirpath)
+            for name in filenames:
+                p = cur / name
+                if p.is_file() and not p.is_symlink():
+                    out.append(p.relative_to(base_res).as_posix())
+        return out
+    return []
+
+
+def resolve_keep_paths(
+    keep_paths: Sequence[Path],
+    *,
+    root_dir: Path,
+    recorder_dir: Path,
+    kept_root: Path | None = None,
+    already_moved_recordings: Sequence[str] = (),
+    already_moved_external_dirs: Sequence[str] = (),
+    allow_unrecorded_kept_resume: bool = False,
+) -> ResolvedKeeps:
+    """Validate and classify every ``--keep`` path in one shared function (LF17, LF19a).
+
+    Accepts:
+    - Recording files or directories inside *recorder_dir* (recorder-relative,
+      ``var/lib/silvasonic/recorder/...``, ``/var/lib/silvasonic/recorder/...``,
+      ``/data/silvasonic/recorder/...``, or absolute path below *recorder_dir*).
+    - An absolute path naming a top-level directory on *root_dir* outside
+      *recorder_dir* and outside standard Debian / A/B system directories
+      (e.g. ``/old-disk-20261205`` or ``<root>/old-disk-20261205``).
+
+    Refuses any missing path — except that on a resumed or repeated Step 11
+    (when *kept_root* is given), paths recorded in *already_moved_recordings* /
+    *already_moved_external_dirs* (or present under *kept_root* while Step 11 is
+    ``in_progress``) are accepted.
+    """
+    root_res = root_dir.resolve()
+    rec_res = recorder_dir.resolve() if recorder_dir.exists() else recorder_dir
+    kept_res = kept_root.resolve() if kept_root is not None and kept_root.exists() else None
+    moved_rec_set = set(already_moved_recordings)
+    moved_ext_set = set(already_moved_external_dirs)
+
+    recording_rels: set[str] = set()
+    recording_entries: list[str] = []
+    resolved_rec_paths: list[Path] = []
+    all_resolved: list[Path] = []
+    ext_by_name: dict[str, dict[str, Any]] = {}
+
+    for raw_kp in keep_paths:
+        kp = Path(raw_kp)
+        kp_str = str(kp).rstrip("/") or "/"
+        is_recording = False
+        rec_rel_hint: Path | None = None
+
+        # Detect recording paths in all accepted forms
+        for prefix in (
+            "/var/lib/silvasonic/recorder/",
+            "/data/silvasonic/recorder/",
+            "var/lib/silvasonic/recorder/",
+            "silvasonic/recorder/",
+        ):
+            if kp_str.startswith(prefix):
+                rec_rel_hint = Path(kp_str.removeprefix(prefix))
+                is_recording = True
+                break
+
+        if not is_recording and kp.is_absolute():
+            cand_abs = kp.resolve(strict=False)
+            if cand_abs == rec_res or cand_abs.is_relative_to(rec_res):
+                rec_rel_hint = cand_abs.relative_to(rec_res)
+                is_recording = True
+
+        if not is_recording and not kp.is_absolute():
+            rec_rel_hint = kp
+            is_recording = True
+
+        if is_recording:
+            assert rec_rel_hint is not None
+            rel_posix = rec_rel_hint.as_posix().strip("/")
+            if not rel_posix or rel_posix == "." or ".." in Path(rel_posix).parts:
+                raise PreconditionError(f"invalid --keep recording path: {kp}")
+            live_cand = recorder_dir / rel_posix
+            matched: list[str] = []
+            if live_cand.exists():
+                matched.extend(_collect_regular_rels(live_cand, recorder_dir))
+                resolved_rec_paths.append(live_cand.resolve())
+                all_resolved.append(live_cand.resolve())
+
+            if kept_res is not None:
+                kept_cand = kept_res / rel_posix
+                if kept_cand.exists():
+                    kept_rels_found = _collect_regular_rels(kept_cand, kept_res)
+                    allowed_rels = [
+                        r
+                        for r in kept_rels_found
+                        if allow_unrecorded_kept_resume or r in moved_rec_set
+                    ]
+                    if allowed_rels:
+                        matched.extend(allowed_rels)
+                        if not live_cand.exists():
+                            all_resolved.append(kept_cand.resolve())
+
+            if not matched:
+                raise PreconditionError(
+                    f"--keep path does not exist or matches no file: {kp} "
+                    f"(checked under {recorder_dir}"
+                    + (f" and {kept_root}" if kept_root is not None else "")
+                    + ")"
+                )
+            recording_rels.update(matched)
+            if rel_posix not in recording_entries:
+                recording_entries.append(rel_posix)
+            continue
+
+        # Absolute path outside recorder_dir: must name a top-level external directory (LF19a)
+        cand_abs = kp.resolve(strict=False)
+        if root_res != Path("/") and cand_abs.is_relative_to(root_res):
+            rel_on_root = cand_abs.relative_to(root_res)
+        elif kp_str.startswith("/data/") and root_res != Path("/"):
+            rel_on_root = Path(kp_str.removeprefix("/data/"))
+        else:
+            rel_on_root = Path(kp_str.lstrip("/"))
+
+        if len(rel_on_root.parts) != 1:
+            raise PreconditionError(
+                f"--keep path {kp} resolves outside recorder directory {recorder_dir} "
+                "and is not a top-level directory on the root filesystem"
+            )
+        top_name = rel_on_root.parts[0]
+        if top_name in DEBIAN_TOP_LEVEL_ENTRIES or top_name in AB_AND_TOOL_TOP_LEVEL_ENTRIES:
+            raise PreconditionError(
+                f"--keep path {kp} cannot name a system or A/B directory ({top_name!r})"
+            )
+
+        live_ext = root_dir / top_name
+        kept_ext = (kept_res / top_name) if kept_res is not None else None
+        if live_ext.is_dir() and not live_ext.is_symlink():
+            fc, tb = dir_file_count_and_bytes(live_ext)
+            ext_by_name[top_name] = {
+                "name": top_name,
+                "abs_path": f"/{top_name}",
+                "file_count": fc,
+                "total_bytes": tb,
+            }
+            all_resolved.append(live_ext.resolve())
+        elif (
+            kept_ext is not None
+            and kept_ext.is_dir()
+            and not kept_ext.is_symlink()
+            and (allow_unrecorded_kept_resume or top_name in moved_ext_set)
+        ):
+            fc, tb = dir_file_count_and_bytes(kept_ext)
+            ext_by_name[top_name] = {
+                "name": top_name,
+                "abs_path": f"/{top_name}",
+                "file_count": fc,
+                "total_bytes": tb,
+            }
+            all_resolved.append(kept_ext.resolve())
+        else:
+            raise PreconditionError(
+                f"--keep external directory does not exist: {kp} (expected directory {live_ext})"
+            )
+
+    ext_list = tuple(ext_by_name[k] for k in sorted(ext_by_name))
+    return ResolvedKeeps(
+        recording_rels=tuple(sorted(recording_rels)),
+        recording_entries=tuple(recording_entries),
+        external_dirs=ext_list,
+        resolved_recording_paths=tuple(resolved_rec_paths),
+        all_resolved_paths=tuple(all_resolved),
+        external_dir_names=frozenset(ext_by_name.keys()),
+    )
+
+
+def merge_and_enforce_recorded_keeps(
+    state: dict[str, Any],
+    explicit_keep_paths: Sequence[Path],
+    *,
+    root_dir: Path,
+    recorder_dir: Path,
+    kept_root: Path | None = None,
+    already_moved_recordings: Sequence[str] = (),
+    already_moved_external_dirs: Sequence[str] = (),
+    allow_unrecorded_kept_resume: bool = False,
+) -> tuple[ResolvedKeeps, bool]:
+    """Use Step 0's recorded ``kept_spec`` when omitted, and refuse omissions (LF18, LF17).
+
+    Returns ``(resolved_keeps, used_recorded_defaults)``.
+    """
+    raw_spec = state.get("kept_spec")
+    rec_recordings: list[str] = []
+    rec_ext_dirs: list[dict[str, Any]] = []
+    if isinstance(raw_spec, dict):
+        rec_recordings = [str(x) for x in (raw_spec.get("recordings") or []) if str(x).strip()]
+        rec_ext_dirs = [
+            dict(x) for x in (raw_spec.get("external_dirs") or []) if isinstance(x, dict)
+        ]
+
+    has_recorded = bool(rec_recordings or rec_ext_dirs)
+    recorded_paths: list[Path] = [Path(r) for r in rec_recordings] + [
+        Path(str(d.get("abs_path") or f"/{d['name']}")) for d in rec_ext_dirs if d.get("name")
+    ]
+
+    if not explicit_keep_paths:
+        if not has_recorded:
+            return ResolvedKeeps(), False
+        resolved = resolve_keep_paths(
+            recorded_paths,
+            root_dir=root_dir,
+            recorder_dir=recorder_dir,
+            kept_root=kept_root,
+            already_moved_recordings=already_moved_recordings,
+            already_moved_external_dirs=already_moved_external_dirs,
+            allow_unrecorded_kept_resume=allow_unrecorded_kept_resume,
+        )
+        return resolved, True
+
+    resolved_explicit = resolve_keep_paths(
+        explicit_keep_paths,
+        root_dir=root_dir,
+        recorder_dir=recorder_dir,
+        kept_root=kept_root,
+        already_moved_recordings=already_moved_recordings,
+        already_moved_external_dirs=already_moved_external_dirs,
+        allow_unrecorded_kept_resume=allow_unrecorded_kept_resume,
+    )
+    if has_recorded:
+        resolved_recorded = resolve_keep_paths(
+            recorded_paths,
+            root_dir=root_dir,
+            recorder_dir=recorder_dir,
+            kept_root=kept_root,
+            already_moved_recordings=already_moved_recordings,
+            already_moved_external_dirs=already_moved_external_dirs,
+            allow_unrecorded_kept_resume=allow_unrecorded_kept_resume,
+        )
+        missing_recs = sorted(
+            set(resolved_recorded.recording_rels) - set(resolved_explicit.recording_rels)
+        )
+        missing_exts = sorted(
+            resolved_recorded.external_dir_names - resolved_explicit.external_dir_names
+        )
+        if missing_recs or missing_exts:
+            missing_desc = [*missing_recs, *(f"/{n}" for n in missing_exts)]
+            raise PreconditionError(
+                "explicit --keep leaves out path(s) recorded in step 0: "
+                + ", ".join(missing_desc[:10])
+            )
+    return resolved_explicit, False
 
 
 #: How long the last lines stay readable before a session that reboots by itself does so.

@@ -37,14 +37,18 @@ from typing import Any
 
 from _convert import gpt, slot_bridge
 from _convert.common import (
+    AB_AND_TOOL_TOP_LEVEL_ENTRIES,
     ConvertError,
     KillHook,
     PreconditionError,
     StateStore,
+    dir_file_count_and_bytes,
     emit_kill_point,
+    find_unknown_top_level_entries,
     fingerprint_from_table,
     fsync_directory,
     invalidate_steps_after,
+    merge_and_enforce_recorded_keeps,
     require_copies_verified,
     require_no_later_step_proven,
     require_step_proven,
@@ -60,18 +64,7 @@ _AT_FDCWD = -100
 _RENAME_EXCHANGE = 2
 
 #: Top-level names on ``data`` that belong to the A/B layout and never move to ``legacy-root/``.
-_AB_DATA_TOP_ENTRIES: frozenset[str] = frozenset(
-    {
-        "silvasonic",
-        "identity",
-        "host",
-        "update",
-        "kept",
-        "legacy-root",
-        "silvasonic-convert",
-        "lost+found",
-    }
-)
+_AB_DATA_TOP_ENTRIES: frozenset[str] = AB_AND_TOOL_TOP_LEVEL_ENTRIES | frozenset({"lost+found"})
 
 #: Subdirectory inside ``legacy-root/`` holding excluded files moved out of ``identity/``.
 _EXCLUDED_IDENTITY_SUBDIR = "etc-silvasonic-excluded"
@@ -282,77 +275,63 @@ def _run_db_recording_update(
         conn.close()
 
 
-def _collect_kept_rel_files(
-    recorder_root: Path,
-    keep_paths: Sequence[Path],
+def _expand_kept_recording_pairs(
     *,
-    kept_root: Path | None = None,
-) -> list[str]:
-    """Resolve ``--keep`` paths relative to *recorder_root* (or *kept_root* on resume, M1/M5)."""
-    rec_resolved = recorder_root.resolve()
-    kept_resolved = kept_root.resolve() if kept_root is not None else None
-    rels: set[str] = set()
-    for kp in keep_paths:
-        kp_str = str(kp)
-        if kp_str.startswith("/var/lib/silvasonic/recorder/"):
-            rel_hint = Path(kp_str.removeprefix("/var/lib/silvasonic/recorder/"))
-            cand = recorder_root / rel_hint
-        elif kp.is_absolute():
-            cand = kp
-            try:
-                rel_hint = cand.resolve().relative_to(rec_resolved)
-            except ValueError as exc:
-                raise PreconditionError(
-                    f"--keep path {kp} resolves outside recorder directory {rec_resolved}"
-                ) from exc
-        else:
-            rel_hint = kp
-            cand = recorder_root / kp
+    db_path: Path,
+    recorder_root: Path,
+    kept_root: Path,
+    seed_rels: Sequence[str],
+) -> tuple[list[str], int, int]:
+    """Expand kept recording paths to include both ``raw_path`` and ``processed_path`` (LF16).
 
-        matched_here: set[str] = set()
-        if cand.exists():
-            cand_res = cand.resolve()
-            if not cand_res.is_relative_to(rec_resolved):
-                raise PreconditionError(
-                    f"--keep path {kp} resolves outside recorder directory {rec_resolved}"
-                )
-            if cand_res.is_file():
-                matched_here.add(cand_res.relative_to(rec_resolved).as_posix())
-            elif cand_res.is_dir():
-                for dirpath, dirnames, filenames in os.walk(cand_res):
-                    dirnames.sort()
-                    filenames.sort()
-                    cur = Path(dirpath)
-                    for name in filenames:
-                        p = cur / name
-                        if p.is_file() and not p.is_symlink():
-                            matched_here.add(p.relative_to(rec_resolved).as_posix())
+    Returns ``(all_file_rels, recording_count, total_bytes)``.
+    """
+    if not seed_rels:
+        return [], 0, 0
+    expanded: set[str] = set(seed_rels)
+    matched_ids: set[str] = set()
+    covered_rels: set[str] = set()
 
-        # On resume after a kill, already-moved files live under kept_root (M1).
-        if kept_resolved is not None and kept_resolved.is_dir():
-            kept_cand = kept_resolved / rel_hint
-            if kept_cand.exists():
-                kept_cand_res = kept_cand.resolve()
-                if kept_cand_res.is_relative_to(kept_resolved):
-                    if kept_cand_res.is_file():
-                        matched_here.add(kept_cand_res.relative_to(kept_resolved).as_posix())
-                    elif kept_cand_res.is_dir():
-                        for dirpath, dirnames, filenames in os.walk(kept_cand_res):
-                            dirnames.sort()
-                            filenames.sort()
-                            cur = Path(dirpath)
-                            for name in filenames:
-                                p = cur / name
-                                if p.is_file() and not p.is_symlink():
-                                    matched_here.add(p.relative_to(kept_resolved).as_posix())
+    if db_path.is_file():
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        try:
+            tables = {
+                r[0]
+                for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            if "recordings" in tables:
+                rels = sorted(expanded)
+                ph = ",".join("?" for _ in rels)
+                rows = conn.execute(
+                    f"SELECT id, raw_path, processed_path FROM recordings "
+                    f"WHERE raw_path IN ({ph}) OR processed_path IN ({ph})",
+                    [*rels, *rels],
+                ).fetchall()
+                for rid, raw_p, proc_p in rows:
+                    matched_ids.add(str(rid))
+                    for partner in (raw_p, proc_p):
+                        if not isinstance(partner, str) or not partner.strip():
+                            continue
+                        rel = partner.strip()
+                        covered_rels.add(rel)
+                        if (recorder_root / rel).is_file() or (kept_root / rel).is_file():
+                            expanded.add(rel)
+        finally:
+            conn.close()
 
-        if not matched_here:
-            raise PreconditionError(
-                f"--keep path {kp} does not match any file under {rec_resolved}"
-                + (f" or {kept_resolved}" if kept_resolved is not None else "")
-            )
-        rels.update(matched_here)
-    return sorted(rels)
+    unindexed_count = len(set(seed_rels) - covered_rels)
+    recording_count = len(matched_ids) + unindexed_count
+    sorted_files = sorted(expanded)
+    total_bytes = 0
+    for rel in sorted_files:
+        cand = recorder_root / rel
+        if not cand.is_file():
+            cand = kept_root / rel
+        if cand.is_file() and not cand.is_symlink():
+            total_bytes += int(cand.lstat().st_size)
+    return sorted_files, recording_count, total_bytes
 
 
 def _prune_empty_dirs(directory: Path, *, stop_at: Path) -> None:
@@ -497,10 +476,70 @@ def run_step11(
     if not (ident_link.exists() or ident_link.is_symlink()):
         raise PreconditionError(f"missing {ident_link}; cannot retire today's system")
 
-    # Determine kept recordings (supports resume if some already moved to kept/; refuses unknown)
+    # Resolve kept recordings and external top-level directories via shared keep logic
+    # (LF17, LF18, LF19a). Accepts already-moved entries when resuming Step 11.
+    step11_prev = dict(state.get("step11") or {})
+    step11_in_progress = state.get("steps", {}).get("11", {}).get("status") == "in_progress"
     kept_dir = data_dir / "kept"
     recorder_dir = (data_dir / "silvasonic").resolve() / "recorder"
-    kept_rels = _collect_kept_rel_files(recorder_dir, keep_paths, kept_root=kept_dir)
+    db_path_pre = (data_dir / "silvasonic").resolve() / "database" / "silvasonic.db"
+    resolved_keeps, used_recorded_keeps = merge_and_enforce_recorded_keeps(
+        state,
+        keep_paths,
+        root_dir=data_dir,
+        recorder_dir=recorder_dir,
+        kept_root=kept_dir,
+        already_moved_recordings=list(step11_prev.get("moved_kept_recordings") or []),
+        already_moved_external_dirs=list(step11_prev.get("moved_external_dirs") or []),
+        allow_unrecorded_kept_resume=step11_in_progress,
+    )
+    if used_recorded_keeps:
+        total_rec_k = len(resolved_keeps.recording_entries) + len(resolved_keeps.external_dirs)
+        print(f"Using {total_rec_k} recorded --keep entry/entries from conversion state.")
+
+    # LF16: Expand kept recordings to include BOTH raw_path and processed_path of every row.
+    kept_rels, kept_recordings_count, kept_recording_bytes = _expand_kept_recording_pairs(
+        db_path=db_path_pre,
+        recorder_root=recorder_dir,
+        kept_root=kept_dir,
+        seed_rels=resolved_keeps.recording_rels,
+    )
+
+    # LF19(a): Compare external directories against Step 0's recorded counts when present.
+    recorded_ext_by_name: dict[str, dict[str, Any]] = {}
+    for item in (state.get("kept_spec") or {}).get("external_dirs") or []:
+        if isinstance(item, dict) and isinstance(item.get("name"), str):
+            recorded_ext_by_name[item["name"]] = item
+    for ext_d in resolved_keeps.external_dirs:
+        rec_ext = recorded_ext_by_name.get(ext_d["name"])
+        if rec_ext is not None:
+            exp_fc = rec_ext.get("file_count")
+            exp_tb = rec_ext.get("total_bytes")
+            if (exp_fc is not None and int(exp_fc) != int(ext_d["file_count"])) or (
+                exp_tb is not None and int(exp_tb) != int(ext_d["total_bytes"])
+            ):
+                raise PreconditionError(
+                    f"kept external directory /{ext_d['name']} changed since step 0: "
+                    f"recorded=({exp_fc} files, {exp_tb} bytes), "
+                    f"current=({ext_d['file_count']} files, {ext_d['total_bytes']} bytes)"
+                )
+
+    exempt_top = _exempt_top_entries(data_dir, state_dir)
+    kept_ext_names = set(resolved_keeps.external_dir_names)
+
+    # LF19(b): Refuse BEFORE moving anything if any top-level entry is outside Debian + A/B + keep!
+    unknown_top = find_unknown_top_level_entries(data_dir, exempt_names=exempt_top | kept_ext_names)
+    if unknown_top:
+        details = "; ".join(
+            f"/{u['name']} ({u['file_count']} file(s), {u['total_bytes']} bytes)"
+            for u in unknown_top
+        )
+        raise PreconditionError(
+            "refusing step 11: unexpected top-level entry/entries on data outside Debian "
+            f"system layout and --keep: {details}. Pass --keep /<name> to preserve in kept/ "
+            "or remove them before running step 11."
+        )
+
     excluded_id_files = list(
         dict.fromkeys(
             [
@@ -517,10 +556,19 @@ def run_step11(
         if (ident_resolved / rel).exists() or (ident_resolved / rel).is_symlink()
     ]
 
-    exempt_top = _exempt_top_entries(data_dir, state_dir)
-    old_top_entries = sorted(p.name for p in data_dir.iterdir() if p.name not in exempt_top)
+    old_top_entries = sorted(
+        p.name for p in data_dir.iterdir() if p.name not in (exempt_top | kept_ext_names)
+    )
 
     excl_display = ", ".join(excluded_present) if excluded_present else "none"
+    ext_display = (
+        ", ".join(
+            f"/{d['name']} ({d['file_count']} file(s), {d['total_bytes']} bytes)"
+            for d in resolved_keeps.external_dirs
+        )
+        if resolved_keeps.external_dirs
+        else "none"
+    )
     plan = [
         f"Step 11 plan (retire today's system by atomic renames only) on {data_dir}:",
         "  1. renameat2(RENAME_EXCHANGE): var/lib/silvasonic <-> silvasonic + fsync parents",
@@ -529,8 +577,11 @@ def run_step11(
         f"legacy-root/{_EXCLUDED_IDENTITY_SUBDIR}/",
         f"  4. Move old root entries ({len(old_top_entries)}: {', '.join(old_top_entries[:8])}) "
         "into legacy-root/ by rename",
-        f"  5. Move {len(kept_rels)} kept recording(s) into kept/ by rename and soft-delete "
-        "matching live recordings rows like the Janitor (deletion_reason='retention')",
+        f"  5. Move {kept_recordings_count} kept recording(s) "
+        f"({len(kept_rels)} file(s), {kept_recording_bytes} bytes) into kept/ by rename and "
+        "soft-delete matching live recordings rows like the Janitor (deletion_reason='retention')",
+        f"  5b. Move kept external directories ({len(resolved_keeps.external_dirs)}: "
+        f"{ext_display}) whole into kept/ by single rename (no DB rows touched)",
         "  6. On partition 1 (bootsel): move everything except autoboot.txt into legacy-boot/",
         "  - Today's system will no longer boot after this step (reversible via step11-rollback)",
     ]
@@ -543,13 +594,17 @@ def run_step11(
             "plan": plan,
             "old_top_entries": old_top_entries,
             "excluded_identity_files": excluded_present,
-            "kept_recordings_count": len(kept_rels),
+            "kept_recordings_count": kept_recordings_count,
+            "kept_files_count": len(kept_rels),
+            "kept_recording_bytes": kept_recording_bytes,
+            "kept_external_dirs": [dict(d) for d in resolved_keeps.external_dirs],
         }
 
     step11_rec = dict(state.get("step11") or {})
     moved_excluded: list[str] = list(step11_rec.get("moved_excluded_identity") or [])
     moved_old_top: list[str] = list(step11_rec.get("moved_old_top_entries") or [])
     moved_kept: list[str] = list(step11_rec.get("moved_kept_recordings") or [])
+    moved_external_dirs: list[str] = list(step11_rec.get("moved_external_dirs") or [])
     soft_deleted_ids: list[str] = list(step11_rec.get("soft_deleted_recording_ids") or [])
     moved_boot_entries: list[str] = list(step11_rec.get("moved_boot_entries") or [])
 
@@ -636,7 +691,9 @@ def run_step11(
                     moved_excluded.append(frel)
 
     # 4. Move the rest of the old root tree on data into legacy-root/ by rename
-    for name in sorted(p.name for p in data_dir.iterdir() if p.name not in exempt_top):
+    for name in sorted(
+        p.name for p in data_dir.iterdir() if p.name not in (exempt_top | kept_ext_names)
+    ):
         src = data_dir / name
         dst = legacy_root / name
         if dst.exists() or dst.is_symlink():
@@ -655,7 +712,38 @@ def run_step11(
         if entry.name != _EXCLUDED_IDENTITY_SUBDIR and entry.name not in moved_old_top:
             moved_old_top.append(entry.name)
 
-    # 5. Move kept recordings into kept/ by rename and soft-delete live DB rows (like Janitor)
+    # 5a. Move kept external directories as a whole by one rename to kept/<name>/ (LF19a)
+    for ext_d in resolved_keeps.external_dirs:
+        ext_name = str(ext_d["name"])
+        src_ext = data_dir / ext_name
+        dst_ext = kept_dir / ext_name
+        if src_ext.is_dir() and not src_ext.is_symlink():
+            kept_dir.mkdir(parents=True, exist_ok=True)
+            if dst_ext.exists() or dst_ext.is_symlink():
+                raise PreconditionError(
+                    f"collision moving {src_ext} to {dst_ext}: already exists in kept/"
+                )
+            emit_kill_point(hook, f"step11.before_move_kept_ext:{ext_name}")
+            os.rename(src_ext, dst_ext)
+            fsync_directory(data_dir)
+            fsync_directory(kept_dir)
+            emit_kill_point(hook, f"step11.after_move_kept_ext:{ext_name}")
+        if dst_ext.is_dir():
+            post_fc, post_tb = dir_file_count_and_bytes(dst_ext)
+            rec_ext = recorded_ext_by_name.get(ext_name)
+            if rec_ext is not None and (
+                int(rec_ext.get("file_count", post_fc)) != post_fc
+                or int(rec_ext.get("total_bytes", post_tb)) != post_tb
+            ):
+                raise PreconditionError(
+                    f"kept external directory {dst_ext} mismatch after rename: "
+                    f"got ({post_fc} files, {post_tb} bytes), expected "
+                    f"({rec_ext.get('file_count')} files, {rec_ext.get('total_bytes')} bytes)"
+                )
+            if ext_name not in moved_external_dirs:
+                moved_external_dirs.append(ext_name)
+
+    # 5b. Move kept recordings (both raw & processed pairs) into kept/ and soft-delete DB rows
     recorder_dir_post = data_dir / "silvasonic" / "recorder"
     for rel in kept_rels:
         src = recorder_dir_post / rel
@@ -713,6 +801,7 @@ def run_step11(
         "moved_excluded_identity": sorted(moved_excluded),
         "moved_old_top_entries": sorted(moved_old_top),
         "moved_kept_recordings": sorted(moved_kept),
+        "moved_external_dirs": sorted(moved_external_dirs),
         "soft_deleted_recording_ids": sorted(soft_deleted_ids),
         "moved_boot_entries": sorted(moved_boot_entries),
         "kept_db_policy": (
@@ -730,6 +819,7 @@ def run_step11(
         "completed_at": completed_iso,
         "moved_old_top_entries": moved_old_top,
         "moved_kept_recordings": moved_kept,
+        "moved_external_dirs": sorted(moved_external_dirs),
         "soft_deleted_recording_ids": soft_deleted_ids,
         "moved_boot_entries": moved_boot_entries,
     }
@@ -790,8 +880,24 @@ def run_step11_rollback(
                 legacy_boot.rmdir()
                 fsync_directory(p1_dir)
 
-    # 2. Move kept/* back into silvasonic/recorder/ and restore DB rows
+    # 2a. Return kept external directories from kept/<name>/ back to data/<name>/ (LF19a)
     kept_dir = data_dir / "kept"
+    known_ext_names: set[str] = set(step11_rec.get("moved_external_dirs") or [])
+    for item in (state.get("kept_spec") or {}).get("external_dirs") or []:
+        if isinstance(item, dict) and isinstance(item.get("name"), str):
+            known_ext_names.add(item["name"])
+    if kept_dir.is_dir():
+        for ext_name in sorted(known_ext_names):
+            src_ext = kept_dir / ext_name
+            dst_ext = data_dir / ext_name
+            if src_ext.is_dir() and not src_ext.is_symlink():
+                emit_kill_point(hook, f"step11_rb.before_restore_kept_ext:{ext_name}")
+                os.rename(src_ext, dst_ext)
+                fsync_directory(kept_dir)
+                fsync_directory(data_dir)
+                emit_kill_point(hook, f"step11_rb.after_restore_kept_ext:{ext_name}")
+
+    # 2b. Move kept recording files back into silvasonic/recorder/ and restore DB rows
     recorder_dir = (data_dir / "silvasonic").resolve() / "recorder"
     restored_kept_rels: list[str] = []
     if kept_dir.is_dir():

@@ -18,6 +18,7 @@ from _convert.common import (
     KillHook,
     PreconditionError,
     emit_kill_point,
+    resolve_keep_paths,
 )
 
 #: Default release Python executable holding ``silvasonic.processor.janitor``.
@@ -115,22 +116,22 @@ def resolve_and_validate_keep_paths(
     root: Path | None = None,
     recordings_dir: Path | None = None,
 ) -> list[Path]:
-    """Resolve every ``--keep`` path against *root* (like ``copies``) and verify it exists.
+    """Validate and resolve every ``--keep`` path via the shared keep resolver (LF17, LF19a).
 
-    Raises ``PreconditionError`` before any deletion if any path does not exist (R3 M1).
+    Raises ``PreconditionError`` before any deletion if any path does not exist.
+    Returns resolved recording paths for Janitor exclusion (external top-level directories
+    are validated and never thinned by the Janitor).
     """
-    resolved: list[Path] = []
-    base = root if root is not None else recordings_dir
-    for kp in keep_paths:
-        cand = kp if kp.is_absolute() else ((base / kp) if base is not None else kp)
-        cand_resolved = cand.resolve()
-        if not cand_resolved.exists():
-            raise PreconditionError(
-                f"--keep path does not exist: {kp} (resolved to {cand_resolved}); "
-                "refusing to remove any recordings"
-            )
-        resolved.append(cand_resolved)
-    return resolved
+    if not keep_paths:
+        return []
+    rec_dir = (
+        recordings_dir
+        if recordings_dir is not None
+        else ((root / "var/lib/silvasonic/recorder") if root is not None else Path("."))
+    )
+    root_dir = root if root is not None else rec_dir
+    resolved = resolve_keep_paths(keep_paths, root_dir=root_dir, recorder_dir=rec_dir)
+    return list(resolved.resolved_recording_paths)
 
 
 def _resolve_db_owner_user(db_path: Path) -> str | None:
