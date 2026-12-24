@@ -134,7 +134,7 @@ class TestBlockAndPartitionArithmetic:
         numbers = [p.number for p in layout.partitions]
         assert numbers == [1, 2, 3, 4, 5, 6]
         assert layout.partitions[0].type_guid == gpt.GUID_BASIC_DATA
-        assert layout.partitions[1].type_guid == gpt.GUID_LINUX_FS
+        assert layout.partitions[1].type_guid == gpt.GUID_BASIC_DATA
         assert layout.partitions[2].type_guid == gpt.GUID_BASIC_DATA
         assert layout.partitions[3].type_guid == gpt.GUID_BASIC_DATA
         assert layout.partitions[4].type_guid == gpt.GUID_LINUX_FS
@@ -377,6 +377,70 @@ class TestStep5GptAtomicOrderAndCase12Controls:
             # Freed room untouched at every kill point too
             k_bytes = k_img.read_bytes()
             assert k_bytes[middle_start:middle_end] == pristine_bytes[middle_start:middle_end]
+
+    def test_step5_data_type_corrects_a_disk_of_the_earlier_step5(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Only the type of partition 2 changes, a stop at each write leaves a readable GPT."""
+        _, common, gpt, step5 = _import_convert_modules()
+        img = tmp_path / "disk.img"
+        sec0 = _make_station_mbr_image(img)
+        state_dir = tmp_path / "state"
+        store = self._seed_state_through_step4(state_dir, img, sec0, common, gpt)
+        state = store.load()
+        state["target_layout"]["partitions"][1]["type_guid"] = str(gpt.GUID_LINUX_FS)
+        store.save(state)
+        fs = ("ABCD-1234", "11111111-2222-3333-4444-555555555555", 4096, None)
+        step5.run_step5(disk_path=img, state_dir=state_dir, apply=True, live_fs_uuids=fs)
+        before = img.read_bytes()
+        old = gpt.parse_disk_table(img)
+        assert [gpt.firmware_partition_number(old, n) for n in range(1, 7)] == [
+            1,
+            None,
+            2,
+            3,
+            None,
+            None,
+        ]
+
+        assert step5.run_step5_data_type(disk_path=img, state_dir=state_dir)["changed"]
+        assert img.read_bytes() == before
+
+        real = gpt._pwrite_sync
+        for allowed in (0, 1, 2):
+            img.write_bytes(before)
+            left = [allowed]
+
+            def stop(fd: int, offset: int, data: bytes, left: list[int] = left) -> None:
+                if not left[0]:
+                    raise KeyboardInterrupt
+                left[0] -= 1
+                real(fd, offset, data)
+
+            monkeypatch.setattr(gpt, "_pwrite_sync", stop)
+            if allowed < 2:
+                with pytest.raises(KeyboardInterrupt):
+                    step5.run_step5_data_type(disk_path=img, state_dir=state_dir, apply=True)
+                assert len(gpt.parse_disk_table(img).partitions) == 6
+                monkeypatch.setattr(gpt, "_pwrite_sync", real)
+            res = step5.run_step5_data_type(disk_path=img, state_dir=state_dir, apply=True)
+            assert res["firmware_numbers"]["boot-a"] == 3
+            assert res["firmware_numbers"]["boot-b"] == 4
+            new = gpt.parse_disk_table(img)
+            for o, n in zip(old.partitions, new.partitions, strict=True):
+                assert (o.number, o.start_lba, o.size_sectors, o.label, o.unique_guid) == (
+                    n.number,
+                    n.start_lba,
+                    n.size_sectors,
+                    n.label,
+                    n.unique_guid,
+                )
+            step5.verify_only_table_sectors_changed(before, img.read_bytes())
+            again = step5.run_step5_data_type(disk_path=img, state_dir=state_dir, apply=True)
+            assert not again["changed"]
+            state = store.load()
+            state["target_layout"]["partitions"][1]["type_guid"] = str(gpt.GUID_LINUX_FS)
+            store.save(state)
 
     def test_step5_rollback_kill_after_every_write_and_case12_controls(
         self, tmp_path: Path

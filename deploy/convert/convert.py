@@ -409,6 +409,18 @@ def _cmd_step5(args: argparse.Namespace) -> int:
     return common.EXIT_OK
 
 
+def _cmd_step5_data_type(args: argparse.Namespace) -> int:
+    """Run or preview the correction of the type of ``data`` after step 5."""
+    common.ensure_root(args.allow_non_root)
+    if args.disk is None:
+        raise common.PreconditionError("--disk is required for step5-data-type")
+    res = step5.run_step5_data_type(
+        disk_path=Path(args.disk), state_dir=args.state_dir, apply=args.apply
+    )
+    print(json.dumps(res, indent=2, sort_keys=True))
+    return common.EXIT_OK
+
+
 def _cmd_step5_rollback(args: argparse.Namespace) -> int:
     """Run or preview Step 5 rollback (restore sector 0 first, clear GPT copies)."""
     common.ensure_root(args.allow_non_root)
@@ -1085,6 +1097,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_step5 = sub.add_parser("step5", help="Step 5: write the 6-partition GPT in atomic order.")
     p_step5.set_defaults(func=_cmd_step5)
+
+    p_step5_type = sub.add_parser(
+        "step5-data-type",
+        help="Correct the type of data on a disk that an earlier version of step 5 wrote.",
+    )
+    p_step5_type.set_defaults(func=_cmd_step5_data_type)
 
     p_step5_rb = sub.add_parser(
         "step5-rollback", help="Step 5 way back: restore saved MBR first, then clear GPT."

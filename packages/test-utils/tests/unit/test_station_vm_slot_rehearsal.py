@@ -194,7 +194,7 @@ class TestLayoutAccountsAndSigning:
         parts = DEFAULT_SLOT_DISK_LAYOUT.partitions()
         assert [(idx, lbl, sz, tguid) for idx, lbl, sz, tguid in parts] == [
             (1, "bootsel", 512, GPT_TYPE_BASIC_DATA),
-            (2, "data", 3072, GPT_TYPE_LINUX_FS),
+            (2, "data", 3072, GPT_TYPE_BASIC_DATA),
             (3, "boot-a", 512, GPT_TYPE_BASIC_DATA),
             (4, "boot-b", 512, GPT_TYPE_BASIC_DATA),
             (5, "root-a", 12288, GPT_TYPE_LINUX_FS),

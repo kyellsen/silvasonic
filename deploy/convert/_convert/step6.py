@@ -438,7 +438,12 @@ def run_step6_test_boot(
     state = store.load()
     require_copies_verified(state)
     require_step_proven(state, 5)
-    _verify_gpt_and_fingerprint(disk_path, state)
+    table, _ = _verify_gpt_and_fingerprint(disk_path, state)
+    if [gpt.firmware_partition_number(table, n) for n in (3, 4)] != [3, 4]:
+        raise PreconditionError(
+            "the firmware would not know boot-a and boot-b as partitions 3 and 4 (it counts only "
+            "the type basic data); run step5-data-type first"
+        )
 
     step6_state = state.get("step6")
     if not isinstance(step6_state, dict) or step6_state.get("phase") not in (
