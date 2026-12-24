@@ -14,11 +14,16 @@ from datetime import datetime
 
 from silvasonic.core.schemas.fleet import STATION_TOKEN_PREFIX
 from silvasonic.fleet import models
+from silvasonic.fleet.lifecycle import Lifecycle
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 #: Characters of the secret after ``sft_`` that the server keeps to recognise it.
 PREFIX_LENGTH = 4
+
+
+class RetiredStationError(Exception):
+    """Raised when a token is requested for a station whose lifecycle is ``retired``."""
 
 
 def new_secret() -> str:
@@ -51,9 +56,14 @@ async def create_token(
 
     Raises:
         LookupError: If ``station_id`` names no station.
+        RetiredStationError: If ``station_id`` names a ``retired`` station.
     """
-    if station_id is not None and await session.get(models.Station, station_id) is None:
-        raise LookupError(station_id)
+    if station_id is not None:
+        station = await session.get(models.Station, station_id)
+        if station is None:
+            raise LookupError(station_id)
+        if station.lifecycle == Lifecycle.RETIRED.value:
+            raise RetiredStationError(station_id)
     secret = new_secret()
     token = models.Token(
         name=name,
@@ -84,3 +94,11 @@ async def revoke_token(session: AsyncSession, token_id: uuid.UUID) -> bool:
         delete(models.Token).where(models.Token.id == token_id).returning(models.Token.id)
     )
     return result.first() is not None
+
+
+async def revoke_station_tokens(session: AsyncSession, station_id: uuid.UUID) -> int:
+    """Delete every token bound to ``station_id`` in the current transaction."""
+    result = await session.execute(
+        delete(models.Token).where(models.Token.station_id == station_id).returning(models.Token.id)
+    )
+    return len(result.all())

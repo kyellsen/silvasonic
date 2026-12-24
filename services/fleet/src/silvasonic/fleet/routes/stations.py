@@ -30,11 +30,27 @@ from silvasonic.apikit.params import (
 from silvasonic.apikit.problems import ApiError, invalid_parameter, not_found
 from silvasonic.core.schemas import api as v1
 from silvasonic.core.schemas.alerts import AlertCode
-from silvasonic.core.schemas.fleet import AlertCounts, FleetStationHead, StationReport
+from silvasonic.core.schemas.fleet import (
+    AlertCounts,
+    FleetStationHead,
+    StationLifecycle,
+    StationLifecycleUpdate,
+    StationRegister,
+    StationReport,
+)
 from silvasonic.fleet import models
 from silvasonic.fleet.deps import ListeningSince, Now, Session, Settings, WriteSession
-from silvasonic.fleet.judgement import DEGRADED, SILENT, STATES, SilenceRule, degraded_reasons
+from silvasonic.fleet.judgement import (
+    DEGRADED,
+    PENDING,
+    SILENT,
+    STATES,
+    SilenceRule,
+    degraded_reasons,
+)
+from silvasonic.fleet.lifecycle import LIFECYCLES, Lifecycle, can_deliver, can_transition
 from silvasonic.fleet.reports import timezone_of
+from silvasonic.fleet.tokens import revoke_station_tokens
 from sqlalchemy import (
     ColumnElement,
     and_,
@@ -90,24 +106,49 @@ _STATIONS = select(
 
 
 def silent_condition(rule: SilenceRule) -> ColumnElement[bool]:
-    """:meth:`SilenceRule.shown` in SQL: the stations shown as silent."""
+    """:meth:`SilenceRule.shown` in SQL: the ``reporting`` stations shown as silent."""
     judged = true() if rule.listened else _SILENT_ALERT
-    return and_(models.Station.last_report_at <= rule.cutoff, judged)
+    return and_(
+        models.Station.lifecycle == Lifecycle.REPORTING.value,
+        models.Station.last_report_at.is_not(None),
+        models.Station.last_report_at <= rule.cutoff,
+        judged,
+    )
 
 
 def state_condition(states: list[str], rule: SilenceRule) -> ColumnElement[bool]:
     """The condition for stations whose state is one of ``states``.
 
-    A station shown as silent is ``silent`` whatever its last report said.
+    A station without a report is ``pending``; a ``reporting`` station shown as
+    silent is ``silent`` whatever its last report said.
     """
     silent = silent_condition(rule)
-    reported = [state for state in states if state != SILENT]
+    reported = [state for state in states if state not in (SILENT, PENDING)]
     conditions: list[ColumnElement[bool]] = []
+    if PENDING in states:
+        conditions.append(models.Station.last_report_at.is_(None))
     if SILENT in states:
         conditions.append(silent)
     if reported:
-        conditions.append(and_(not_(silent), models.Station.report_state.in_(reported)))
+        conditions.append(
+            and_(
+                models.Station.last_report_at.is_not(None),
+                not_(silent),
+                models.Station.report_state.in_(reported),
+            )
+        )
     return or_(*conditions)
+
+
+def _lifecycle_of(value: str) -> StationLifecycle:
+    """Narrow a stored lifecycle string to the contract literal."""
+    if value == "prepared":
+        return "prepared"
+    if value == "delivered":
+        return "delivered"
+    if value == "retired":
+        return "retired"
+    return "reporting"
 
 
 def _degraded_reasons_of(station: models.Station, *, state: str) -> list[str]:
@@ -126,10 +167,12 @@ def station_document(row: Any, rule: SilenceRule) -> dict[str, Any]:
     station: models.Station = row.Station
     if station.last_report_at is None:
         silent = False
-        state = "pending"
+        state = PENDING
     else:
-        silent = rule.shown(station.last_report_at, alerted=bool(row.silent_alert))
-        state = SILENT if silent else (station.report_state or "pending")
+        silent = station.lifecycle == Lifecycle.REPORTING.value and rule.shown(
+            station.last_report_at, alerted=bool(row.silent_alert)
+        )
+        state = SILENT if silent else (station.report_state or PENDING)
     head = FleetStationHead(
         id=station.id,
         name=station.name,
@@ -140,6 +183,12 @@ def station_document(row: Any, rule: SilenceRule) -> dict[str, Any]:
         silent_since=station.last_report_at if silent else None,
         clock_offset_s=station.clock_offset_s,
         alerts=AlertCounts(critical_count=row.critical_count, warning_count=row.warning_count),
+        lifecycle=_lifecycle_of(station.lifecycle),
+        group=station.group_name,
+        prepared_at=station.prepared_at,
+        registered_name=station.registered_name,
+        previous_board_serial=station.previous_board_serial,
+        board_serial_changed_at=station.board_serial_changed_at,
     )
     return head.model_dump(mode="json") | {"report": station.report}
 
@@ -151,12 +200,22 @@ async def list_stations(
     now: Now,
     listening_since: ListeningSince,
     state: ListParam = None,
+    lifecycle: ListParam = None,
     limit: Limit = DEFAULT_LIMIT,
     cursor: Cursor = None,
 ) -> JSONResponse:
-    """Every station that has reported, with its last report, ordered by name."""
+    """Stations known to the fleet server, ordered by name.
+
+    Without ``lifecycle``, returns only stations that have reported so readers
+    of the initial contract never see a station without a report.
+    """
     rule = SilenceRule.at(now, listening_since=listening_since, silent_after=settings.silent_after)
     statement = _STATIONS
+    lifecycles = parse_choices("lifecycle", lifecycle, LIFECYCLES)
+    if lifecycles:
+        statement = statement.where(models.Station.lifecycle.in_(lifecycles))
+    else:
+        statement = statement.where(models.Station.first_report_at.is_not(None))
     states = parse_choices("state", state, STATES)
     if states:
         statement = statement.where(state_condition(states, rule))
@@ -186,6 +245,136 @@ async def get_station(
         raise not_found("station", station_id)
     rule = SilenceRule.at(now, listening_since=listening_since, silent_after=settings.silent_after)
     return JSONResponse(station_document(row, rule))
+
+
+@router.put("/stations/{station_id}")
+async def register_station(
+    session: WriteSession,
+    settings: Settings,
+    now: Now,
+    listening_since: ListeningSince,
+    station_id: uuid.UUID,
+    body: StationRegister,
+) -> JSONResponse:
+    """Register an expected station in lifecycle ``prepared`` before its first report.
+
+    Returns ``201`` for a new station, ``200`` for the same name and group on a
+    ``prepared`` station that has not reported yet, and ``409`` for any other
+    existing station or a name already registered or last reported by another.
+    """
+    rule = SilenceRule.at(now, listening_since=listening_since, silent_after=settings.silent_after)
+    existing = await session.get(models.Station, station_id)
+    if existing is not None:
+        if existing.lifecycle == Lifecycle.RETIRED.value:
+            raise ApiError(
+                409,
+                "station_retired",
+                "A retired station cannot be registered again.",
+            )
+        if existing.first_report_at is not None:
+            raise ApiError(
+                409,
+                "station_already_reported",
+                "This station identifier has already reported.",
+            )
+        if (
+            existing.lifecycle == Lifecycle.PREPARED.value
+            and existing.registered_name == body.name
+            and existing.group_name == body.group
+        ):
+            row = (await session.execute(_STATIONS.where(models.Station.id == station_id))).first()
+            assert row is not None
+            return JSONResponse(station_document(row, rule), status_code=200)
+        raise ApiError(
+            409,
+            "station_conflict",
+            "This station identifier is already registered with different details.",
+        )
+
+    conflict = await session.execute(
+        select(models.Station.id)
+        .where(
+            or_(
+                models.Station.registered_name.collate("NOCASE") == body.name,
+                collate(models.Station.name, "NOCASE") == body.name,
+            )
+        )
+        .limit(1)
+    )
+    if conflict.first() is not None:
+        raise ApiError(
+            409,
+            "station_name_taken",
+            "Another station is already registered with or last reported this name.",
+        )
+
+    station = models.Station(
+        id=station_id,
+        name=body.name,
+        registered_name=body.name,
+        group_name=body.group,
+        lifecycle=Lifecycle.PREPARED.value,
+        prepared_at=now,
+    )
+    session.add(station)
+    await session.flush()
+    row = (await session.execute(_STATIONS.where(models.Station.id == station_id))).first()
+    assert row is not None
+    document = station_document(row, rule)
+    await session.commit()
+    return JSONResponse(document, status_code=201)
+
+
+@router.patch("/stations/{station_id}")
+async def update_station_lifecycle(
+    request: Request,
+    session: WriteSession,
+    settings: Settings,
+    now: Now,
+    listening_since: ListeningSince,
+    station_id: uuid.UUID,
+    body: StationLifecycleUpdate,
+) -> JSONResponse:
+    """Advance a station's lifecycle to ``delivered`` or ``retired`` (ADR-0057 §2.7)."""
+    station = await session.get(models.Station, station_id)
+    if station is None:
+        raise not_found("station", station_id)
+
+    current = Lifecycle(station.lifecycle)
+    target = Lifecycle(body.lifecycle)
+    if not can_transition(current, target):
+        if current is Lifecycle.RETIRED:
+            raise ApiError(
+                409,
+                "station_retired",
+                "A retired station is final and cannot change lifecycle.",
+            )
+        raise ApiError(
+            409,
+            "invalid_transition",
+            f"Cannot transition station from '{current.value}' to '{target.value}'.",
+        )
+    if target is Lifecycle.DELIVERED and not can_deliver(
+        last_report_at=station.last_report_at, now=now
+    ):
+        raise ApiError(
+            409,
+            "station_recently_reported",
+            "A station that reported within the last five minutes cannot be marked delivered.",
+        )
+
+    station.lifecycle = target.value
+    if target is Lifecycle.RETIRED:
+        await revoke_station_tokens(session, station_id)
+    await session.flush()
+    row = (await session.execute(_STATIONS.where(models.Station.id == station_id))).first()
+    assert row is not None
+    rule = SilenceRule.at(now, listening_since=listening_since, silent_after=settings.silent_after)
+    document = station_document(row, rule)
+    await session.commit()
+    if target is Lifecycle.RETIRED:
+        request.app.state.watch.wake()
+    return JSONResponse(document, status_code=200)
 
 
 @router.delete("/stations/{station_id}", status_code=204, response_class=Response)

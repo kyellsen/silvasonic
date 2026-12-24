@@ -6,7 +6,6 @@ from typing import Any
 
 import httpx
 import pytest
-from fastapi import FastAPI
 from silvasonic.fleet import models
 from silvasonic.fleet.__main__ import build_parser, run_token_command
 from silvasonic.fleet.routes import reports as reports_route
@@ -110,7 +109,9 @@ class TestStationRegistration:
         assert (await _register(client, bench_id, "Bench One")).status_code == 201
         token = await _mint_token(client, "Bench One", bench_id)
         report = build_report(example, clock(), station_id=bench_id, name="Bench One")
-        assert (await client.post(REPORTS, json=report, headers=bearer(token["token"]))).status_code == 204
+        assert (
+            await client.post(REPORTS, json=report, headers=bearer(token["token"]))
+        ).status_code == 204
 
         refused_bench = await _register(client, bench_id, "Bench One")
         assert refused_bench.status_code == 409
@@ -163,7 +164,9 @@ class TestStationRegistration:
         assert (await _register(client, bench_id, "Label West")).status_code == 201
         token = await _mint_token(client, "Label West", bench_id)
         report = build_report(example, clock(), station_id=bench_id, name="Reported West")
-        assert (await client.post(REPORTS, json=report, headers=bearer(token["token"]))).status_code == 204
+        assert (
+            await client.post(REPORTS, json=report, headers=bearer(token["token"]))
+        ).status_code == 204
 
         assert (await _register(client, new_station_id(), "Label West")).status_code == 409
         assert (await _register(client, new_station_id(), "Reported West")).status_code == 409
@@ -218,7 +221,9 @@ class TestStationLifecycle:
         contract: Contract,
     ) -> None:
         station_id = new_station_id()
-        assert (await _register(client, station_id, "Bench Box", group="batch-1")).status_code == 201
+        assert (
+            await _register(client, station_id, "Bench Box", group="batch-1")
+        ).status_code == 201
         token = await _mint_token(client, "Bench Box", station_id)
 
         # Bench report keeps lifecycle = prepared and keeps registered_name.
@@ -266,10 +271,14 @@ class TestStationLifecycle:
 
         async with sessions() as session:
             remaining = (
-                await session.execute(
-                    select(models.Token).where(models.Token.station_id == uuid.UUID(station_id))
+                (
+                    await session.execute(
+                        select(models.Token).where(models.Token.station_id == uuid.UUID(station_id))
+                    )
                 )
-            ).scalars().all()
+                .scalars()
+                .all()
+            )
         assert remaining == []
 
         clock.advance(minutes=1)
@@ -332,9 +341,7 @@ class TestStationLifecycle:
             await client.patch(f"{STATIONS}/{reporting.id}", json={"lifecycle": "retired"})
         ).status_code == 200
         for target in ("delivered", "retired"):
-            refused = await client.patch(
-                f"{STATIONS}/{reporting.id}", json={"lifecycle": target}
-            )
+            refused = await client.patch(f"{STATIONS}/{reporting.id}", json={"lifecycle": target})
             assert refused.status_code == 409
             contract.assert_conforms(refused)
 
@@ -345,7 +352,9 @@ class TestStationLifecycle:
             contract.assert_conforms(bad)
 
         # Unknown station returns 404
-        missing = await client.patch(f"{STATIONS}/{new_station_id()}", json={"lifecycle": "retired"})
+        missing = await client.patch(
+            f"{STATIONS}/{new_station_id()}", json={"lifecycle": "retired"}
+        )
         assert missing.status_code == 404
         contract.assert_conforms(missing)
 
@@ -406,9 +415,7 @@ class TestTokensAndConcurrency:
         ).status_code == 200
 
         # API POST /station-tokens refuses retired station with 409.
-        api_token = await client.post(
-            TOKENS, json={"name": "New Token", "station_id": station_id}
-        )
+        api_token = await client.post(TOKENS, json={"name": "New Token", "station_id": station_id})
         assert api_token.status_code == 409
         contract.assert_conforms(api_token)
 
@@ -462,7 +469,9 @@ class TestTokensAndConcurrency:
         release_report = asyncio.Event()
         real_read_capped = reports_route.read_capped
 
-        async def paused_read_capped(request: Any, limit: int, *, timeout_s: float | None = None) -> bytes:
+        async def paused_read_capped(
+            request: Any, limit: int, *, timeout_s: float | None = None
+        ) -> bytes:
             data = await real_read_capped(request, limit, timeout_s=timeout_s)
             report_paused.set()
             await release_report.wait()
@@ -518,7 +527,7 @@ class TestTokensAndConcurrency:
 
 @pytest.mark.integration
 class TestLifecycleFilteringAndCompatibility:
-    """R7: default ``GET /stations`` shows only stations that have reported; ``?lifecycle=`` shows others."""
+    """R7: default ``GET /stations`` returns reported stations; ``?lifecycle=`` returns others."""
 
     async def test_default_list_hides_unreported_stations_and_lifecycle_param_returns_them(
         self,

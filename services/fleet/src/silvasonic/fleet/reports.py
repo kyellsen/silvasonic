@@ -15,6 +15,7 @@ from silvasonic.core.schemas.api import TimelineBucket
 from silvasonic.core.schemas.fleet import TIMELINE_DAYS, StationReport
 from silvasonic.fleet import models
 from silvasonic.fleet.judgement import report_state
+from silvasonic.fleet.lifecycle import Lifecycle
 from sqlalchemy import select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -196,6 +197,12 @@ async def accept_report(
             "station_mismatch",
             "This station is known to the server; a token for it is created with its id.",
         )
+    if station is not None and station.lifecycle == Lifecycle.RETIRED.value:
+        raise ApiError(
+            409,
+            "station_retired",
+            "This station is retired and no longer accepts reports.",
+        )
     replay = await session.execute(
         select(models.Sample.id).where(
             models.Sample.station_id == station_id, models.Sample.id == report.id
@@ -210,9 +217,17 @@ async def accept_report(
     state = report_state(report, clock_offset_s=clock_offset_s, stalled_after=stalled_after)
     is_new_station = station is None
     if is_new_station:
-        station = models.Station(id=station_id, first_report_at=now)
+        station = models.Station(
+            id=station_id,
+            first_report_at=now,
+            lifecycle=Lifecycle.REPORTING.value,
+        )
         session.add(station)
     assert station is not None
+    if station.first_report_at is None:
+        station.first_report_at = now
+    if station.lifecycle == Lifecycle.DELIVERED.value:
+        station.lifecycle = Lifecycle.REPORTING.value
     station.name = report.station.name
     station.last_report_at = now
     station.last_sent_at = report.sent_at

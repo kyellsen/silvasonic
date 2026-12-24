@@ -35,7 +35,7 @@ class TestLifecycleTransitions:
         assert can_transition(source, target) is expected
 
     def test_deliver_quiet_period_is_five_minutes(self) -> None:
-        assert DELIVER_QUIET_PERIOD == timedelta(minutes=5)
+        assert DELIVER_QUIET_PERIOD.total_seconds() == 300
         assert can_deliver(last_report_at=None, now=T0) is True
         assert can_deliver(last_report_at=T0 - timedelta(minutes=4, seconds=59), now=T0) is False
         assert can_deliver(last_report_at=T0 - timedelta(minutes=5), now=T0) is True
