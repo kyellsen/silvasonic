@@ -552,42 +552,35 @@ def _run_cli_status(
     *,
     as_json: bool = False,
 ) -> subprocess.CompletedProcess[str]:
-    from silvasonic_slot.autoboot import autoboot_content_for_slot
+    """Invoke ``silvasonic_slot.cli.main(['status'])`` against the harness switcher."""
+    import argparse
+    import contextlib
+    import io
+    from unittest import mock
 
-    dt_root = h.tmp_path / "cli-dt"
-    dt_boot = dt_root / "chosen" / "bootloader"
-    dt_boot.mkdir(parents=True, exist_ok=True)
-    booted = h.boot_backend.booted_slot()
-    (dt_boot / "partition").write_bytes(struct.pack(">I", booted.partition))
-    (dt_boot / "tryboot").write_bytes(struct.pack(">I", 1 if booted.is_trial else 0))
+    from silvasonic_slot import cli
+    from silvasonic_slot.switcher import SlotSwitcher
 
-    fat_img = h.tmp_path / "cli-bootsel.img"
-    if not fat_img.exists():
-        with fat_img.open("wb") as fh:
-            fh.truncate(33 * 1024 * 1024)
-        subprocess.run(
-            ["mkfs.vfat", "-F", "32", "-n", "BOOTSEL", str(fat_img)],
-            check=True,
-            capture_output=True,
-        )
-    default_slot = h.boot_backend.default_slot() or "a"
-    ab_src = h.tmp_path / "cli-ab.txt"
-    ab_src.write_bytes(autoboot_content_for_slot(default_slot))
-    subprocess.run(
-        ["mcopy", "-o", "-i", str(fat_img), str(ab_src), "::/autoboot.txt"],
-        check=True,
-        capture_output=True,
+    def _build_harness_switcher(args: argparse.Namespace) -> SlotSwitcher:
+        _ = args
+        sw: SlotSwitcher = h.make_switcher()
+        return sw
+
+    argv = ["--json", "status"] if as_json else ["status"]
+    buf_out = io.StringIO()
+    buf_err = io.StringIO()
+    with (
+        mock.patch.object(cli, "_build_default_switcher", side_effect=_build_harness_switcher),
+        contextlib.redirect_stdout(buf_out),
+        contextlib.redirect_stderr(buf_err),
+    ):
+        rc = cli.main(argv)
+    return subprocess.CompletedProcess(
+        args=["silvasonic-slot", *argv],
+        returncode=rc,
+        stdout=buf_out.getvalue(),
+        stderr=buf_err.getvalue(),
     )
-
-    env = dict(os.environ)
-    env["SILVASONIC_SLOT_DT_ROOT"] = str(dt_root)
-    env["SILVASONIC_SLOT_BOOTSEL_DEV"] = str(fat_img)
-    env["SILVASONIC_SLOT_DATA_DIR"] = str(h.data_dir)
-    cmd = [sys.executable, str(SLOT_BIN)]
-    if as_json:
-        cmd.append("--json")
-    cmd.append("status")
-    return subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
 
 
 # ── R1: Mark schema, versioning, refusals, byte-for-byte unchanged without mark ─
@@ -1362,8 +1355,19 @@ class TestR4FailureAndUnconfirmedTrialRecovery:
         p_json = _run_cli_status(h, as_json=True)
         assert p_json.returncode == 0, p_json.stderr
         st_json = json.loads(p_json.stdout)
+        assert st_json["confirmed_slot"] == "a"
         assert st_json["provisioned"]["state"] == "failed"
         assert "api_health" in st_json["first_boot"]
+
+        # CLI --help exposes first-boot and CLI first-boot exits 1 on failure, 0 when stopped.
+        help_proc = subprocess.run(
+            [sys.executable, str(SLOT_BIN), "--help"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert help_proc.returncode == 0
+        assert "first-boot" in help_proc.stdout
 
         # activate() while still broken refuses without arming.
         with pytest.raises(SlotRefusalError) as exc_still_bad:

@@ -112,6 +112,10 @@ def _build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("guard", help="Internal: run boot guard decision table (systemd unit).")
     sub.add_parser("confirm", help="Internal: run local acceptance and commit (systemd unit).")
+    sub.add_parser(
+        "first-boot",
+        help="Internal: run first-boot acceptance and one-shot slot-B trial (systemd unit).",
+    )
 
     p_dead = sub.add_parser("deadline", help="Internal: deadline timer fallback (systemd unit).")
     p_dead.add_argument(
@@ -176,6 +180,8 @@ def _emit(payload: Any, *, as_json: bool) -> None:
             print(json.dumps(item, ensure_ascii=False))
     elif isinstance(payload, dict):
         for k, v in payload.items():
+            if k == "provisioned" and "first_boot" in payload:
+                continue
             print(f"{k}: {v}")
     else:
         print(payload)
@@ -214,6 +220,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 return EXIT_ERROR
         elif args.command == "confirm":
             result = switcher.confirm()
+            if result.get("result") == "failed":
+                _emit(result, as_json=args.json)
+                return EXIT_ERROR
+        elif args.command == "first-boot":
+            result = switcher.first_boot()
             if result.get("result") == "failed":
                 _emit(result, as_json=args.json)
                 return EXIT_ERROR

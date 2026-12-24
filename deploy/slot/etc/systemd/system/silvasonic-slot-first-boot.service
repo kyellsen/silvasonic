@@ -1,0 +1,41 @@
+# Silvasonic A/B first-boot acceptance and one-shot slot-B trial (ADR-0057 §2.6).
+#
+# Runs only on a plain boot when /data/update/provisioned.json exists.
+# Verifies local acceptance (expected number of recording Recorders within 120 s
+# or config-derived wait + 60 s, and station health within 600 s), then arms
+# slot B once through the normal update path.
+# Deliberately has NO FailureAction= so a failed first boot never enters a
+# reboot loop (there is no older slot to fall back to).
+# Never requires /data and is never ordered before a Recorder (ADR-0056 rule 3).
+
+[Unit]
+Description=Silvasonic A/B First-Boot Acceptance and Slot-B Trial
+Documentation=https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0044-rollout-and-updates.md
+After=local-fs.target silvasonic-slot-guard.service
+ConditionPathExists=/data/update/provisioned.json
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=630s
+# Gate strictly to plain boots (chosen/bootloader/tryboot != 1): on a trial boot
+# ExecCondition exits 1 so systemd skips this unit cleanly while confirm runs.
+ExecCondition=/usr/bin/sh -c 'test "$(od -An -tx1 -N4 /proc/device-tree/chosen/bootloader/tryboot 2>/dev/null | tr -d " \n")" != "00000001"'
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=SILVASONIC_SLOT_RECORDING_TIMEOUT_S=120
+Environment=SILVASONIC_SLOT_CONFIRM_TIMEOUT_S=600
+ExecStart=/usr/local/sbin/silvasonic-slot first-boot
+
+# Resource Limits & QoS (ADR-0020)
+MemoryHigh=128M
+MemoryMax=192M
+CPUQuota=50%
+IOWeight=100
+OOMScoreAdjust=300
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=silvasonic-slot-first-boot
+
+[Install]
+WantedBy=multi-user.target
