@@ -15,8 +15,8 @@ Every command is provided by `deploy/convert/convert.py` (Python standard librar
 2. **State file and disk fingerprint.** Conversion state is stored at the root of partition 2 in `/silvasonic-convert/state.json` on today's system (and accessed at `/data/silvasonic-convert` once booted into an A/B image slot; pass `--state-dir /data/silvasonic-convert` when running from slot B or slot A). Step 11 never moves `/data/silvasonic-convert` and Step 12 never touches it. Each step refuses to run if the previous step is not `proven`, if off-station copies have not been verified, or if the disk size, partition table, or filesystem identifiers differ from what Step 0 recorded.
 3. **You may pause after any step.** Every step from 0 to 12 ends with a confirmed system running and recording. You can stop after any step for an hour, a day, or a month.
 4. **Device placeholders.** Replace `<disk>`, `<boot-part>`, `<root-part>`, `<boot-a-part>`, `<boot-b-part>`, and `<root-b-part>` with the station's NVMe block devices (for example `/dev/nvme0n1`, `/dev/nvme0n1p1`, `/dev/nvme0n1p2`, `/dev/nvme0n1p3`, `/dev/nvme0n1p4`, `/dev/nvme0n1p6`).
-5. **Operator window for Step 3 to Step 6 and Step 9.** Steps 3, 4, 5, 6, and 9 change the filesystem, boot command line, partition table, or `autoboot.txt`. Run them only when a person could reach the station with a USB cable and workstation within a day if a rare power cut or firmware issue occurs (ADR-0044 §5.9, question 1).
-6. **Keep the recordings of 5 December.** Whenever a command accepts `--keep` (repeatable), pass the path(s) to the recordings of 5 December so they are included in the off-station copies, never removed during Step 3 thinning, and moved into `kept/` during Step 11 (untouched by Step 12).
+5. **Operator window for Step 3 to Step 6, Step 8 (`no-root`), and Step 9.** Steps 3, 4, 5, 6, Step 8's final `no-root` watchdog trial, and Step 9 change the filesystem, boot command line, partition table, or `autoboot.txt`, or test hardware watchdog recovery. Run them only when a person could reach the station with a USB cable and workstation (or cycle power if the watchdog fails in `no-root`) within a day (ADR-0044 §5.6, §5.7, §5.9).
+6. **Keep the recordings of 5 December (and any external archive directory).** Pass `--keep` (repeatable) in Step 0 (`step0` / `copies`) — either recording paths inside the recorder directory or an absolute top-level directory on the root filesystem outside the recorder directory (for example `/old-disk-20261205`). Step 0 records them in `state.json`; Steps 3 and 11 reuse that recorded list automatically when `--keep` is omitted, and refuse if an explicit `--keep` leaves out any recorded entry. Step 11 moves kept recording pairs (both `raw_path` and `processed_path`) and kept external directories into `/data/kept/`, which Step 12 never touches.
 
 ---
 
@@ -507,7 +507,7 @@ sudo python3 deploy/convert/convert.py --disk <disk> --apply step7-rollback
 
 - **What stops recording:** Recording stops during each short trial reboot (30 seconds to 10 minutes depending on the trial) and resumes automatically when the station returns to today's system (slot A).
 - **Expected duration:** 20 to 30 minutes across the control reboot and all four ordered trials (`plain`, `held`, `panic`, `no-root`).
-- **The way back:** Every trial uses one-shot `tryboot` (`reboot '0 tryboot'`). A power cycle or plain reboot always returns directly to slot A (today's system). No trial commits slot B.
+- **The way back:** Every trial uses one-shot `tryboot` (`reboot '0 tryboot'`). For `plain`, `held`, and `panic`, a plain reboot or power cycle returns directly to slot A (today's system); run `no-root` last inside the operator's window so a person can cycle power if the hardware watchdog fails to reset (ADR-0044 §5.7). No trial commits slot B (both `held` and `panic` carry the confirmation hold marker).
 
 Trials MUST run in strict order: **`plain` -> `held` -> `panic` -> `no-root`**, plus the **`control`** plain reboot proving that a plain reboot never enters a trial. If any trial ends differently than expected, the tool records it as `failed` and refuses to start the next trial until you investigate. After each reboot, `--phase record` waits up to 120 s for the first finished recording segment (without adding that wait to the reported return time).
 
@@ -580,7 +580,7 @@ sudo python3 /silvasonic-convert/convert.py --disk <disk> --apply \
 **What must be seen before moving on:**
 
 - `control` stayed on partition 3 (`tryboot=0`).
-- `plain`, `held`, `panic`, and `no-root` each recorded `trial_status: passed`, with partition 3 back, expected return reason/elapsed time (including `no-root` taking at least the configured hardware watchdog `open_timeout`), and recording active again.
+- `plain`, `held`, `panic`, and `no-root` each recorded `trial_status: passed`, with partition 3 back, expected return reason/elapsed time (`no-root` elapsed time from arming within `[0.75 * open_timeout, open_timeout + 60 s + 2 * control_boot]`, and `panic` well below the 600 s deadline with no confirm/deadline audit entry), and recording active again.
 - Inside `held`, SSH sign-in as `station` succeeded and `accept_station.py` passed.
 - `status` shows `Step 8 (step8): proven`.
 
@@ -622,7 +622,7 @@ sudo python3 /data/silvasonic-convert/convert.py \
 
 - Device tree reports partition `4` (`tryboot=0` after a plain reboot, or `silvasonic-slot status` shows `confirmed_slot: b`).
 - SSH sign-in as `station`, `sudo`, and Recorders are working and writing FLAC files owned by `450:450`.
-- `status` shows `Step 9 (step9): proven`.
+- `sudo python3 /data/silvasonic-convert/convert.py --state-dir /data/silvasonic-convert status` shows `Step 9 (step9): proven`.
 
 ### Way back from Step 9 (one command)
 
@@ -643,7 +643,7 @@ sudo python3 /data/silvasonic-convert/convert.py \
 
 - **What stops recording:** One A/B update reboot into slot A (about 30 to 60 seconds). Installing via `silvasonic-slot` happens while slot B keeps recording.
 - **Expected duration:** 5 to 10 minutes.
-- **The way back:** Today's system is **still intact** on partition 1 and partition 2 even after slot A's boot partition (partition 3) is overwritten by the A/B update. Run `step10-rollback --apply` to delete `autoboot.txt` on partition 1 so the firmware boots partition 1 directly (today's system).
+- **The way back:** To return from slot A to slot B (the confirmed A/B image), run `sudo silvasonic-slot rollback` (ADR-0044 §5.6 row 10). Today's legacy system is also **still intact** on partition 1 and partition 2 even after slot A's boot partition (partition 3) is overwritten by the A/B update: run `step10-rollback --apply` to delete `autoboot.txt` on partition 1 so the firmware boots partition 1 directly (today's system).
 
 ### 1. Pre-update conversion check (on Slot B)
 
@@ -681,7 +681,7 @@ sudo python3 /data/silvasonic-convert/convert.py \
 - `silvasonic-slot status` shows `confirmed_slot: a`, both slots `a` and `b` are `kind: image`, and both have `confirmed_once: true`.
 - `step10 --phase post` confirms partition 1 still holds today's boot files unmodified (except `autoboot.txt`).
 - Recorders are active and writing FLAC files owned by `450:450`.
-- `status` shows `Step 10 (step10): proven`.
+- `sudo python3 /data/silvasonic-convert/convert.py --state-dir /data/silvasonic-convert status` shows `Step 10 (step10): proven`.
 
 ### Way back from Step 10 (return to today's system)
 
@@ -705,7 +705,7 @@ sudo systemctl reboot
 - **Expected duration:** Under 1 minute (all operations are renames on the same filesystem).
 - **The way back:** Run `step11-rollback --apply`, which reverses the moves, restores any kept recordings back into `silvasonic/recorder/` with their database rows restored to live (`deleted_at = NULL`, `deletion_reason = NULL`), and atomically re-exchanges `silvasonic` and `identity` back into symlinks.
 
-> **Kept recordings and the SQLite database (R8):** Recordings named with `--keep` (the recordings of 5 December) are moved by rename from `silvasonic/recorder/` into `/data/kept/` so the Janitor never touches them. Pass each `--keep` path either relative to `/var/lib/silvasonic/recorder/` (for example `<mic-id>/data/raw/2026-12-05/` or a single `.flac` relative path) or as an absolute path under `/var/lib/silvasonic/recorder/`; a `--keep` path that matches no file is refused before any rename runs. Their matching live rows in `recordings` are soft-deleted (`deleted_at = <utc-epoch-us>`, `deletion_reason = 'retention'`), the exact same way the Janitor marks a removed file, so every live row (`deleted_at IS NULL`) continues to point at an existing file in the workspace. Rolling back Step 11 moves those files back and clears `deleted_at` and `deletion_reason`.
+> **Kept recordings, external directories, and the SQLite database (R8, LF16–LF19):** Recordings named with `--keep` are moved by rename from `silvasonic/recorder/` into `/data/kept/` — always moving BOTH `raw_path` and `processed_path` of every matched row — so the Janitor never touches them, and their live rows in `recordings` are soft-deleted (`deleted_at = <utc-epoch-us>`, `deletion_reason = 'retention'`). `--keep` also accepts an absolute top-level directory on the root filesystem outside the recorder directory (for example `/old-disk-20261205`), moved as a whole by one rename to `/data/kept/<name>/` without touching the database. Any top-level entry outside Debian's standard directory list and `--keep` is refused before anything moves. If `--keep` was recorded in Step 0, Step 11 reuses it automatically when omitted and refuses an explicit `--keep` that leaves out any recorded entry. Rolling back Step 11 moves recordings and external directories back and clears `deleted_at` and `deletion_reason`.
 
 ### 1. Preview and apply Step 11
 
@@ -727,7 +727,7 @@ sudo python3 /data/silvasonic-convert/convert.py \
 - Old OS directories (`bin`, `etc`, `usr`, `var`, `opt`, `home`, ...) and any unreferenced `/etc/silvasonic` files sit under `/data/legacy-root/`.
 - Partition 1 top level holds only `autoboot.txt` and `legacy-boot/`.
 - Kept recordings sit under `/data/kept/`.
-- `status` shows `Step 11 (step11): proven` and records `completed_at` (which starts the 7-day soak timer for Step 12).
+- `sudo python3 /data/silvasonic-convert/convert.py --state-dir /data/silvasonic-convert status` shows `Step 11 (step11): proven` and records `completed_at` (which starts the 7-day soak timer for Step 12).
 
 ### Way back from Step 11
 
@@ -775,7 +775,7 @@ sudo python3 /data/silvasonic-convert/convert.py \
 
 - `/data/legacy-root` and `<bootsel>/legacy-boot` are removed.
 - `/data/kept` still holds the recordings of 5 December untouched.
-- `status` shows `Step 12 (step12): proven` (conversion complete).
+- `sudo python3 /data/silvasonic-convert/convert.py --state-dir /data/silvasonic-convert status` shows `Step 12 (step12): proven` (conversion complete).
 
 ---
 
@@ -783,7 +783,7 @@ sudo python3 /data/silvasonic-convert/convert.py \
 
 If the station fails to come back after a step (signaled by the fleet silence alarm or after exceeding the 3x silence window in Step 3):
 
-1. **First cycle power.** Until Step 3 (and after any failed trial in Steps 8–10), power-cycling boots today's system directly.
+1. **First cycle power.** Until Step 3 (and after any failed trial in Steps 8–9), power-cycling boots today's system directly; after a failed trial in Step 10, power-cycling returns to slot B (the confirmed A/B image slot).
 2. **If power-cycling does not recover the station**, connect the board to a workstation over USB in mass-storage mode (`rpiboot`, see `scripts/flash_station.py`) so the NVMe SSD appears as a block device `<usb-disk>` (with partitions `<usb-part1>`, `<usb-part2>`, ...) on the workstation, confirm the device with `lsblk -o NAME,SIZE,MODEL,PARTLABEL <usb-disk>`, and apply the exact matching repair below before considering a full reflash:
 
 | What failed | Repair at a workstation | What makes it rare |
