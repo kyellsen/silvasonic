@@ -15,7 +15,7 @@ from silvasonic.core.schemas.api import TimelineBucket
 from silvasonic.core.schemas.fleet import TIMELINE_DAYS, StationReport
 from silvasonic.fleet import models
 from silvasonic.fleet.judgement import report_state
-from silvasonic.fleet.lifecycle import Lifecycle
+from silvasonic.fleet.lifecycle import DUPLICATE_FLIP_WINDOW, Lifecycle
 from sqlalchemy import select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -152,6 +152,35 @@ def rate_limited(wait_s: float) -> ApiError:
     )
 
 
+def _update_board_serial(station: models.Station, serial: str | None, *, now: datetime) -> None:
+    """Track reported board serials and note flips on the station row (ADR-0057 §2.3).
+
+    A report without a serial changes nothing.  A report bringing back the
+    serial before the last within :data:`DUPLICATE_FLIP_WINDOW` of that change
+    is a flip and updates ``duplicate_seen_at``.  Intake writes the station
+    row only; alerting judges ``station.duplicate`` from these columns.
+    """
+    if serial is None:
+        return
+    cleaned = serial.strip()
+    if not cleaned:
+        return
+    if station.board_serial is None:
+        station.board_serial = cleaned
+        return
+    if cleaned == station.board_serial:
+        return
+    if (
+        station.previous_board_serial == cleaned
+        and station.board_serial_changed_at is not None
+        and timedelta(0) <= now - station.board_serial_changed_at <= DUPLICATE_FLIP_WINDOW
+    ):
+        station.duplicate_seen_at = now
+    station.previous_board_serial = station.board_serial
+    station.board_serial = cleaned
+    station.board_serial_changed_at = now
+
+
 async def accept_report(
     session: AsyncSession,
     token: models.Token,
@@ -234,6 +263,7 @@ async def accept_report(
     station.clock_offset_s = clock_offset_s
     station.report_state = state
     station.report = document
+    _update_board_serial(station, report.station.hardware.serial_number, now=now)
     if is_new_station:
         # The station row must exist before the rows that refer to it.
         await session.flush()

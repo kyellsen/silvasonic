@@ -52,16 +52,24 @@ from silvasonic.core.schemas.fleet import StationReport
 from silvasonic.fleet import models
 from silvasonic.fleet.alert_bounds import alert_bound_violation
 from silvasonic.fleet.judgement import SilenceRule, dig, judged_microphones, stalled_microphones
+from silvasonic.fleet.lifecycle import DUPLICATE_FLIP_WINDOW, Lifecycle
 from silvasonic.fleet.names import short_name
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 logger = structlog.get_logger()
 
-#: The codes this server judges itself.  ``station.silent`` is fleet-only;
-#: ``recording.stalled`` has two witnesses (fleet segment age and the station's
-#: own critical alert) unified into one condition.
-JUDGED = frozenset({AlertCode.STATION_SILENT.value, AlertCode.RECORDING_STALLED.value})
+#: The codes this server judges itself.  ``station.silent`` and
+#: ``station.duplicate`` are fleet-only; ``recording.stalled`` has two
+#: witnesses (fleet segment age and the station's own critical alert) unified
+#: into one condition.
+JUDGED = frozenset(
+    {
+        AlertCode.STATION_SILENT.value,
+        AlertCode.RECORDING_STALLED.value,
+        AlertCode.STATION_DUPLICATE.value,
+    }
+)
 
 #: ``subject.type`` of a ``recording.stalled`` alert.
 MICROPHONE = "microphone"
@@ -87,6 +95,7 @@ REPORTED = "reported"
 RECORDING = "recording"
 NOT_EXPECTED = "not_expected"
 CLEARED = "cleared"
+RETIRED = "retired"
 
 
 def timestamp(value: datetime) -> str:
@@ -160,6 +169,7 @@ def verdict_of(
     *,
     rule: SilenceRule,
     stalled_after: timedelta,
+    now: datetime | None = None,
 ) -> Verdict:
     """What is wrong with one station now.
 
@@ -167,16 +177,40 @@ def verdict_of(
     both of its times are the station's, so the answer is the one the report
     gave when it arrived, and it stands until a report says otherwise.
     """
+    lifecycle = station.lifecycle or Lifecycle.REPORTING.value
+    if lifecycle == Lifecycle.RETIRED.value or station.last_report_at is None:
+        return Verdict()
+
     conditions: list[Condition] = []
     unknown: set[str] = set()
 
-    if station.last_report_at is not None:
+    if lifecycle == Lifecycle.REPORTING.value:
         silent = rule.judge(station.last_report_at)
         if silent is None:
             unknown.add(AlertCode.STATION_SILENT.value)
         elif silent:
             params = {"last_report_at": timestamp(station.last_report_at)}
             conditions.append(Condition(AlertCode.STATION_SILENT, None, params))
+
+    judge_now = now if now is not None else rule.cutoff
+    if (
+        station.duplicate_seen_at is not None
+        and station.board_serial is not None
+        and station.previous_board_serial is not None
+        and judge_now - station.duplicate_seen_at < DUPLICATE_FLIP_WINDOW
+    ):
+        conditions.append(
+            Condition(
+                AlertCode.STATION_DUPLICATE,
+                None,
+                {
+                    "board_serial": short_name(station.board_serial),
+                    "previous_board_serial": short_name(station.previous_board_serial),
+                    "duplicate_seen_at": timestamp(station.duplicate_seen_at),
+                },
+                severity=ALERT_SEVERITY[AlertCode.STATION_DUPLICATE],
+            )
+        )
 
     fleet_stalls: dict[str, Condition] = {}
     mics_by_id: dict[str, Any] = {}
@@ -210,7 +244,10 @@ def verdict_of(
                 continue
             if alert_bound_violation(item) is not None:
                 continue
-            if item.code == AlertCode.STATION_SILENT.value or item.id in seen_ids:
+            if (
+                item.code in (AlertCode.STATION_SILENT.value, AlertCode.STATION_DUPLICATE.value)
+                or item.id in seen_ids
+            ):
                 continue
             subject_type = item.subject.type if item.subject is not None else None
             subject_id = item.subject.id if item.subject is not None else None
@@ -309,6 +346,12 @@ def resolution_of(
     A station-reported critical alert: cleared when absent from a later report,
     measured until the condition first disappeared.
     """
+    if (station.lifecycle or Lifecycle.REPORTING.value) == Lifecycle.RETIRED.value:
+        ended = now if now is not None else alert.raised_at
+        return {
+            "resolution": RETIRED,
+            "duration_s": max(0, int((ended - alert.raised_at).total_seconds())),
+        }
     if alert.code == AlertCode.STATION_SILENT.value:
         end_at = station.last_report_at or now
         return {
@@ -355,6 +398,16 @@ def resolution_of(
             ended = _ended_at(alert, station, now)
             duration_s = max(0, int((ended - alert.raised_at).total_seconds()))
         return {"resolution": RECORDING, "duration_s": duration_s}
+    if alert.code == AlertCode.STATION_DUPLICATE.value:
+        if station.duplicate_seen_at is not None:
+            window_ended = station.duplicate_seen_at + DUPLICATE_FLIP_WINDOW
+            ended = min(window_ended, now) if now is not None else window_ended
+        else:
+            ended = _ended_at(alert, station, now)
+        return {
+            "resolution": CLEARED,
+            "duration_s": max(0, int((ended - alert.raised_at).total_seconds())),
+        }
     ended = _ended_at(alert, station, now)
     return {
         "resolution": CLEARED,
@@ -495,9 +548,12 @@ async def judge(
             alert.source_alert_id = source_id
         for alert, absent_at in absent_updates:
             alert.absent_since = absent_at
+        station_lifecycle = station.lifecycle or Lifecycle.REPORTING.value
         for alert, params in ending:
             alert.resolved_at = now
             alert.absent_since = None
+            if station_lifecycle != Lifecycle.REPORTING.value and alert.raise_notified_at is None:
+                alert.push_held = True
             alert.params = {**alert.params, **params}
             resolved += 1
         if ending and starting:
@@ -522,6 +578,7 @@ async def judge(
                     source_alert_id=condition.source_alert_id,
                     params=condition.params,
                     raised_at=now,
+                    push_held=station_lifecycle != Lifecycle.REPORTING.value,
                 )
             )
             raised += 1
@@ -549,7 +606,8 @@ def _changes_of(
     leaves its alerts as they were.
     """
     report = read_report(station)
-    verdict = verdict_of(station, report, rule=rule, stalled_after=stalled_after)
+    verdict = verdict_of(station, report, rule=rule, stalled_after=stalled_after, now=now)
+    lifecycle = station.lifecycle or Lifecycle.REPORTING.value
     wanted = {condition.key: condition for condition in verdict.conditions}
     ending: list[tuple[models.Alert, dict[str, Any]]] = []
     absent_updates: list[tuple[models.Alert, datetime | None]] = []
@@ -585,13 +643,25 @@ def _changes_of(
             if alert.absent_since is not None:
                 absent_updates.append((alert, None))
             continue
-        if alert.code != AlertCode.STATION_SILENT.value and resolve_hold > timedelta(0):
-            # A backward wall-clock step resets the hold instead of extending it indefinitely.
-            since_absent = (
-                alert.absent_since
-                if alert.absent_since is not None and alert.absent_since <= now
-                else now
-            )
+        if (
+            lifecycle != Lifecycle.RETIRED.value
+            and alert.code != AlertCode.STATION_SILENT.value
+            and resolve_hold > timedelta(0)
+        ):
+            # For station.duplicate, absence begins when the 15-minute flip window closes.
+            if (
+                alert.code == AlertCode.STATION_DUPLICATE.value
+                and station.duplicate_seen_at is not None
+            ):
+                window_ended = station.duplicate_seen_at + DUPLICATE_FLIP_WINDOW
+                since_absent = window_ended if window_ended <= now else now
+            else:
+                # A backward wall-clock step resets the hold instead of extending it indefinitely.
+                since_absent = (
+                    alert.absent_since
+                    if alert.absent_since is not None and alert.absent_since <= now
+                    else now
+                )
             if now - since_absent < resolve_hold:
                 if alert.absent_since != since_absent:
                     absent_updates.append((alert, since_absent))

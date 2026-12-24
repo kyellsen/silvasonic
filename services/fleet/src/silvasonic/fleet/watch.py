@@ -46,6 +46,7 @@ from silvasonic.fleet import models
 from silvasonic.fleet.alerting import MAX_STATION_ALERTS_PER_HOUR, judge
 from silvasonic.fleet.deps import Clock
 from silvasonic.fleet.judgement import SilenceRule
+from silvasonic.fleet.lifecycle import Lifecycle
 from silvasonic.fleet.listening import Listening
 from silvasonic.fleet.messages import Language, Message, Notice, message_for
 from silvasonic.fleet.notify import ChannelsRestingError, Notifier, NotifyError
@@ -136,6 +137,7 @@ async def due_messages(
             .where(
                 models.Alert.resolved_at.is_(None),
                 models.Alert.raise_notified_at.is_(None),
+                models.Station.lifecycle == Lifecycle.REPORTING.value,
             )
             .order_by(models.Alert.raised_at, models.Alert.id)
         )
@@ -148,6 +150,7 @@ async def due_messages(
                 models.Alert.resolved_at.is_not(None),
                 models.Alert.resolve_notified_at.is_(None),
                 not_(models.Alert.push_held),
+                models.Station.lifecycle == Lifecycle.REPORTING.value,
             )
             .order_by(models.Alert.raised_at, models.Alert.id)
         )
@@ -185,6 +188,10 @@ async def due_messages(
 
     for alert, station in rows:
         is_resolved = alert.resolved_at is not None
+        if not is_resolved and alert.push_held and alert.absent_since is not None:
+            # A held alert (e.g. from the bench) whose condition is already absent
+            # and waiting out the resolve hold must not send a late raise push.
+            continue
         is_silent = alert.code == AlertCode.STATION_SILENT.value
         needs_budget = not is_silent and not (is_resolved and alert.raise_notified_at is not None)
         if needs_budget:

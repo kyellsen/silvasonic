@@ -2,7 +2,6 @@
 
 import copy
 import uuid
-from datetime import timedelta
 from typing import Any
 
 import httpx
@@ -118,7 +117,9 @@ class TestLifecycleAlarms:
 
         # First report in the field is healthy (no storage.critical): enters reporting,
         # bench alert enters resolve hold and must NOT be pushed while absent or when resolved.
-        healthy = build_report(example, clock(), station_id=station_id, name="Bench Alpha", alerts=[])
+        healthy = build_report(
+            example, clock(), station_id=station_id, name="Bench Alpha", alerts=[]
+        )
         assert (await client.post(REPORTS, json=healthy, headers=bearer(secret))).status_code == 204
         await watch.run_once()
         assert outbox.take() == []
@@ -143,7 +144,7 @@ class TestLifecycleAlarms:
         outbox: Outbox,
         example: dict[str, Any],
     ) -> None:
-        """Server half of N11 (ADR-0057 §2.10): 10 prepared stations raise nothing until reporting."""
+        """Server half of N11 (ADR-0057 §2.10): 10 prepared stations stay quiet until reporting."""
         stations = [await _prepare_with_token(client, f"Batch Station {i:02d}") for i in range(10)]
 
         # 1. All 10 report at the bench.

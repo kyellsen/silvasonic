@@ -29,6 +29,9 @@ LIFECYCLES: tuple[str, ...] = tuple(state.value for state in Lifecycle)
 #: Minimum silence before a ``prepared`` station may be marked ``delivered``.
 DELIVER_QUIET_PERIOD = timedelta(minutes=5)
 
+#: Window within which a returning board serial counts as a flip (ADR-0057 §2.3).
+DUPLICATE_FLIP_WINDOW = timedelta(minutes=15)
+
 #: Allowed transitions by source lifecycle (ADR-0057 §2.7).
 ALLOWED_TRANSITIONS: dict[Lifecycle, frozenset[Lifecycle]] = {
     Lifecycle.PREPARED: frozenset({Lifecycle.DELIVERED, Lifecycle.RETIRED}),
