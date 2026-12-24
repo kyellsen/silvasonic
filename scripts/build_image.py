@@ -354,7 +354,6 @@ REQUIRED_ENABLED_UNITS: dict[str, str] = {
     "systemd-timesyncd.service": "sysinit.target.wants",
     "silvasonic-hostname.service": "sysinit.target.wants",
     "silvasonic-wifi-country.service": "multi-user.target.wants",
-    "silvasonic-wifi-watchdog.timer": "timers.target.wants",
 }
 
 #: Passive systemd synchronization targets that must never be used in ``WantedBy=`` (M1).
@@ -370,7 +369,6 @@ _PASSIVE_SYSTEMD_WANTS: frozenset[str] = frozenset(
 _REQUIRED_EXECUTABLE_HELPERS: tuple[str, ...] = (
     "usr/local/sbin/silvasonic-set-hostname",
     "usr/local/sbin/silvasonic-set-wifi-country",
-    "usr/local/sbin/silvasonic-wifi-watchdog.py",
     "usr/local/sbin/silvasonic-slot",
 )
 
@@ -1828,34 +1826,6 @@ def apply_overlay_trees(
     return copied
 
 
-def install_wifi_watchdog(root: Path, repo_root: Path = PROJECT_ROOT) -> None:
-    """Install the Wi-Fi watchdog script and units into ``root`` (ADR-0044 §5.3)."""
-    wd_dir = repo_root / "deploy" / "wifi-watchdog"
-    mapping = (
-        (
-            wd_dir / "silvasonic-wifi-watchdog.py",
-            root / "usr/local/sbin/silvasonic-wifi-watchdog.py",
-            0o755,
-        ),
-        (
-            wd_dir / "silvasonic-wifi-watchdog.service",
-            root / "etc/systemd/system/silvasonic-wifi-watchdog.service",
-            0o644,
-        ),
-        (
-            wd_dir / "silvasonic-wifi-watchdog.timer",
-            root / "etc/systemd/system/silvasonic-wifi-watchdog.timer",
-            0o644,
-        ),
-    )
-    for src, dest, mode in mapping:
-        if not src.is_file():
-            raise ImageBuildError(f"Missing Wi-Fi watchdog file: {src}")
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src, dest)
-        dest.chmod(mode)
-
-
 def install_slot_keyring(root: Path, keyring_cert: Path) -> Path:
     """Install the public X.509 slot-bundle signing certificate into ``root`` (ADR-0044 §5.3)."""
     if not keyring_cert.is_file():
@@ -3193,9 +3163,8 @@ def _assemble_in_container(args: argparse.Namespace) -> int:
             check=True,
         )
 
-        # 4. Apply overlay trees (deploy/image/rootfs + AB2's deploy/slot), watchdog, keyring.
+        # 4. Apply overlay trees (deploy/image/rootfs + AB2's deploy/slot) and keyring.
         apply_overlay_trees(root, repo_root, trees=ROOT_OVERLAY_TREES)
-        install_wifi_watchdog(root, repo_root)
         if Path(args.slot_keyring).is_file():
             install_slot_keyring(root, Path(args.slot_keyring))
 
